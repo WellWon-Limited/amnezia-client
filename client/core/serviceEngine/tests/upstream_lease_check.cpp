@@ -666,8 +666,10 @@ static void probeLease()
     CHECK(s.has(LeaseActionKind::LeaseReady) && m.kind() == LeaseKind::Probe);
     CHECK(s.wakeAtMs == m.deadlineMs()); // only the end of the lease
     m.onTunnelBytes(65536, 4096);
-    for (qint64 t = T; t < T + 3600000; t += 10000)
-        CHECK(!m.tick(t).has(LeaseActionKind::SendRenew) && !m.tick(t).has(LeaseActionKind::SendAcquire));
+    for (qint64 t = T; t < T + 3600000; t += 10000) {
+        const LeaseStep pt = m.tick(t); // one tick per moment: a second call would hide an acquire in flight
+        CHECK(!pt.has(LeaseActionKind::SendRenew) && !pt.has(LeaseActionKind::SendAcquire));
+    }
     s = m.disconnect(T + 3600000);
     const LeaseAction *rel = s.find(LeaseActionKind::SendRelease);
     CHECK(rel && rel->leaseId == kLeaseA && rel->meter.seq == 1 && rel->meter.rxDelta == 65536 && rel->meter.txDelta == 4096);
