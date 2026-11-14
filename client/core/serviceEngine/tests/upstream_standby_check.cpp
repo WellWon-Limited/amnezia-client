@@ -114,6 +114,24 @@ static void parse()
     CHECK(p.pack.entries.size() == 2 && p.pack.find("bbbbbbbbbbbbbbbb") && p.pack.find("bbbbbbbbbbbbbbbb")->config == kCfgB);
     CHECK(p.pack.find("aaaaaaaaaaaaaaaa")->countryCode == QLatin1String("FI") && !p.pack.find("cccccccccccccccc"));
     CHECK(p.pack.find("aaaaaaaaaaaaaaaa")->probeClass == UpstreamProbeClass::Single);
+    // Release A display parts of an entry: absent = 0 / false; present = parsed; malformed = ignored, not refused.
+    CHECK(p.pack.find("aaaaaaaaaaaaaaaa")->ordinal == 0 && !p.pack.find("aaaaaaaaaaaaaaaa")->labelCustom);
+    {
+        QJsonObject o = pack();
+        QJsonArray es = o.value("entries").toArray();
+        QJsonObject e0 = es.at(0).toObject();
+        e0.insert("ordinal", 3);
+        e0.insert("label_custom", true);
+        QJsonObject e1 = es.at(1).toObject();
+        e1.insert("ordinal", "three");
+        e1.insert("label_custom", "yes");
+        es.replace(0, e0);
+        es.replace(1, e1);
+        o.insert("entries", es);
+        const StandbyParse q = parsed(o);
+        CHECK(q.ok() && q.pack.find("aaaaaaaaaaaaaaaa")->ordinal == 3 && q.pack.find("aaaaaaaaaaaaaaaa")->labelCustom);
+        CHECK(q.pack.find("bbbbbbbbbbbbbbbb")->ordinal == 0 && !q.pack.find("bbbbbbbbbbbbbbbb")->labelCustom);
+    }
     // Signature: the standby context only.
     const QByteArray b = ser(pack());
     CHECK(refused(parseStandbyPack(b, key().sign(b), key().pubHex()), StandbyRefusal::Signature));

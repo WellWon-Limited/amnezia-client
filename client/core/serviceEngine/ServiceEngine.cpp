@@ -1794,13 +1794,18 @@ DebugSnapshot ServiceEngine::debugSnapshot() const
         row.transports = transportsByLoc.value(loc);
         row.transportRank = n.transportRank;
         row.transportSupported = isSupportedProtoNode(n);
-        // Upstream nodes (point 16): the row is a provider profile - its tier for the UI lane; the label
-        // the server sent is never shown (it may name the provider): the UI falls back to the country.
+        // Upstream nodes (point 16): the row is a provider profile - its tier and display name parts for the
+        // UI lane. The server's label reaches the row ONLY when the admin set it (label_custom); a fallback
+        // such as "NL 1" never does - the facade builds «<country> <n>» (UpstreamNode.h::upstreamDisplayName).
         row.upstream = isUpstreamNode(n);
         row.upstreamTier = upstreamTierOf(n);
         row.packSourced = n.upstream.has_value() && n.upstream->packSourced;
-        if (row.upstream)
-            row.name.clear();
+        if (row.upstream) {
+            row.upstreamOrdinal = n.upstream->ordinal;
+            row.upstreamLabelCustom = n.upstream->labelCustom;
+            if (!row.upstreamLabelCustom)
+                row.name.clear();
+        }
         row.activeProto = (!curLoc.isEmpty() && loc == curLoc) ? s.activeProto : QString();
         s.pool << row;
     }

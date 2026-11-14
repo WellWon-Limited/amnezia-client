@@ -98,6 +98,11 @@ struct UpstreamStub {
     // that profile (cold start without the API; UpstreamEngine.h::standbyPackCandidates). Such a candidate
     // runs only through the provisional path (direct acquire first; transport failure -> the pack).
     bool    packSourced = false;
+    // Display name parts (release A, owner decision 14.11): our stable number of the profile inside its
+    // country (>= 1; 0 = not given) and whether the stub's `label` is the admin's own display name (false
+    // = a server fallback such as "NL 1", never shown - UpstreamNode.h::upstreamDisplayName).
+    int     ordinal = 0;
+    bool    labelCustom = false;
 };
 
 struct SubscriptionNode {

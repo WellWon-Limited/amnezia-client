@@ -1176,14 +1176,16 @@ static QByteArray standbyPackBody(const TestKey &key, qint64 issuedMs, qint64 re
                                   QHash<QString, QByteArray> &configs)
 {
     QJsonArray entries;
+    int ordinal = 0;
     for (const auto &p : profiles) {
+        ++ordinal;
         const QByteArray cfg = QByteArrayLiteral("{\"inbounds\":[],\"p\":\"") + p.first.toLatin1() + "\"}";
         configs.insert(p.first, cfg);
         entries << QJsonObject{{"profile_id", p.first}, {"node_id", QStringLiteral("up:") + p.first}, {"label", "L"},
                                {"country_code", "NL"}, {"tier", p.second}, {"probe_class", "single"},
                                {"config", QString::fromUtf8(cfg)},
                                {"config_sha256", QString::fromLatin1(QCryptographicHash::hash(cfg, QCryptographicHash::Sha256).toHex())},
-                               {"meter_tags", QJsonArray{"proxy"}}};
+                               {"meter_tags", QJsonArray{"proxy"}}, {"ordinal", ordinal}};
     }
     const QJsonObject pack{{"type", "upstream_standby"}, {"version", 1},
                            {"issued_at", QDateTime::fromMSecsSinceEpoch(issuedMs, QTimeZone::UTC).toString(Qt::ISODateWithMs)},
@@ -1377,6 +1379,8 @@ static void coldStartWhitelistWindow()
         QList<SubscriptionNode> c = standbyPackCandidates(p.pack, sub.nodes, sub.upstreamRevision, now, 259200);
         CHECK(c.size() == 1 && c[0].nodeId == QLatin1String("up:ddddddddddddddd0") && c[0].upstream->packSourced
               && c[0].upstream->tier == 2 && c[0].countryCode == QLatin1String("NL") && c[0].endpoint.isEmpty());
+        // Release A naming: a pack candidate carries the entry's display parts (label "L" is not custom).
+        CHECK(c[0].upstream->ordinal == 2 && !c[0].upstream->labelCustom);
         CHECK(standbyPackCandidates(p.pack, sub.nodes, 100, now, 259200).isEmpty());        // the subscription is not older
         CHECK(standbyPackCandidates(p.pack, {}, 0, now, 259200).size() == 2);               // no pool at all
         CHECK(standbyPackCandidates(p.pack, sub.nodes, 99, now + 80LL * 3600000, 259200).isEmpty()); // pack expired
@@ -1674,7 +1678,7 @@ static void picker16AndNotices()
     const NodeDebugRow own = rows.value("9"), up0 = rows.value("up:aaaaaaaaaaaaaaa0"), up2 = rows.value("up:aaaaaaaaaaaaaaa2");
     CHECK(!own.upstream && own.location == QLatin1String("h:9") && own.transports == QStringList{"awg"});
     CHECK(up0.upstream && up0.upstreamTier == 1 && up0.location != own.location && up0.transports == QStringList{"xray"});
-    CHECK(up0.name.isEmpty() && up0.endpoint.isEmpty());          // the server's label is never shown
+    CHECK(up0.name.isEmpty() && up0.endpoint.isEmpty());          // a non-custom label never reaches the row
     CHECK(up2.upstream && up2.upstreamTier == 2 && up2.countryCode.isEmpty());
     // The label shown for a row: pickerDisplay never borrows an own host's label for a stub.
     QList<PickerRow> display;
@@ -1685,6 +1689,45 @@ static void picker16AndNotices()
     for (int i = 0; i < snap.pool.size(); ++i)
         if (snap.pool.at(i).upstream)
             CHECK(display.at(i).rttMs == -1 && display.at(i).name != QLatin1String("Provider Name Ltd"));
+
+    // Release A naming (owner decision 14.11): the admin's own label, else «<localized country> <n>», else
+    // «Сервер <n>»; a server fallback such as "NL 1" is never shown.
+    const QString srv = QStringLiteral("Сервер");
+    CHECK(upstreamDisplayName("NL 1", false, 1, QStringLiteral("Нидерланды"), srv) == QStringLiteral("Нидерланды 1"));
+    CHECK(upstreamDisplayName("NL 1", false, 0, QStringLiteral("Нидерланды"), srv) == QStringLiteral("Нидерланды"));
+    CHECK(upstreamDisplayName("Быстрый Амстердам", true, 3, QStringLiteral("Нидерланды"), srv) == QStringLiteral("Быстрый Амстердам"));
+    CHECK(upstreamDisplayName("  Свой  ", true, 3, QString(), srv) == QStringLiteral("Свой"));
+    CHECK(upstreamDisplayName("   ", true, 3, QStringLiteral("Германия"), srv) == QStringLiteral("Германия 3")); // empty custom
+    CHECK(upstreamDisplayName(QString(), false, 7, QString(), srv) == QStringLiteral("Сервер 7"));
+    CHECK(upstreamDisplayName("Сервер 9", false, 0, QString(), srv) == QStringLiteral("Сервер"));
+    CHECK(upstreamDisplayName("NL 1", false, 2, QStringLiteral("Netherlands"), QStringLiteral("Server")) == QStringLiteral("Netherlands 2"));
+    // The engine row: the label only when custom, with the parts for the facade.
+    {
+        QJsonObject named = stubNode("aaaaaaaaaaaaaaa3", 1, 2, sha64('a'), "NL");
+        QJsonObject plain = stubNode("aaaaaaaaaaaaaaa4", 1, 3, sha64('a'), "NL");
+        QJsonObject nu = named.value("upstream").toObject();
+        nu.insert("ordinal", 4);
+        nu.insert("label_custom", true);
+        named.insert("upstream", nu);
+        named.insert("label", "Быстрый Амстердам");
+        QJsonObject pu = plain.value("upstream").toObject();
+        pu.insert("ordinal", 1);
+        plain.insert("upstream", pu);
+        plain.insert("label", "NL 1");
+        ServiceEngine en;
+        FakeTunnel tn;
+        en.setTunnel(&tn);
+        CHECK(en.loadSubscription(body(QJsonArray{awgNode("9", 9, "EE"), named, plain}), err));
+        QHash<QString, NodeDebugRow> byId;
+        for (const NodeDebugRow &r : en.debugSnapshot().pool)
+            byId.insert(r.nodeId, r);
+        const NodeDebugRow rn = byId.value("up:aaaaaaaaaaaaaaa3"), rp = byId.value("up:aaaaaaaaaaaaaaa4");
+        CHECK(rn.name == QStringLiteral("Быстрый Амстердам") && rn.upstreamLabelCustom && rn.upstreamOrdinal == 4);
+        CHECK(rp.name.isEmpty() && !rp.upstreamLabelCustom && rp.upstreamOrdinal == 1);
+        CHECK(upstreamDisplayName(rp.name, rp.upstreamLabelCustom, rp.upstreamOrdinal, QStringLiteral("Нидерланды"), srv)
+              == QStringLiteral("Нидерланды 1"));
+        CHECK(byId.value("9").name.isEmpty() || byId.value("9").name != QStringLiteral("NL 1")); // own rows untouched
+    }
 
     // Notices: one kind per outcome, a "code/detail" start failure by its code, nothing for the rest.
     CHECK(upstreamNoticeFor("no_seat") == UpstreamNotice::SeatsBusy);

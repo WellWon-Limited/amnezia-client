@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <tuple>
 
 using namespace avpn;
 
@@ -197,6 +198,27 @@ static void stubValidation()
 {
     setFlags(true);
     CHECK(keptWith(stubBlock()));
+    // Release A display parts: optional and cosmetic - absent/malformed = 0 / false, never a refusal.
+    {
+        const auto parts = [](const QJsonValue &ordinal, const QJsonValue &custom) {
+            QJsonObject o = stubBlock();
+            if (!ordinal.isUndefined()) o.insert("ordinal", ordinal);
+            if (!custom.isUndefined()) o.insert("label_custom", custom);
+            UpstreamStub s;
+            QString why;
+            const bool ok = parseUpstreamStub(o, s, why);
+            return std::make_tuple(ok, s.ordinal, s.labelCustom);
+        };
+        CHECK(parts(QJsonValue(QJsonValue::Undefined), QJsonValue(QJsonValue::Undefined)) == std::make_tuple(true, 0, false));
+        CHECK(parts(3, true) == std::make_tuple(true, 3, true));
+        CHECK(parts(9999, false) == std::make_tuple(true, 9999, false));
+        CHECK(parts(0, "yes") == std::make_tuple(true, 0, false));
+        CHECK(parts(-1, 1) == std::make_tuple(true, 0, false));
+        CHECK(parts(10000, QJsonValue()) == std::make_tuple(true, 0, false));
+        CHECK(parts("2", true) == std::make_tuple(true, 0, true));
+        CHECK(parts(2.5, true) == std::make_tuple(true, 0, true));
+        CHECK(keptWith([] { QJsonObject o = stubBlock(); o.insert("ordinal", "x"); return o; }()));
+    }
     const auto with = [](const char *key, const QJsonValue &v) {
         QJsonObject o = stubBlock();
         if (v.isUndefined())

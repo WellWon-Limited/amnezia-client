@@ -830,6 +830,9 @@ struct NodeDebugRow {
     bool        upstream = false;
     int         upstreamTier = 0;
     bool        packSourced = false; // synthesized from the standby pack (no stub in the subscription)
+    // Display name parts (UpstreamNode.h::upstreamDisplayName); `name` carries the label only when custom.
+    int         upstreamOrdinal = 0;
+    bool        upstreamLabelCustom = false;
 };
 
 // AVPN (A5, жалоба владельца 2026-09-23 «Connected, VPN работает, а карточка пишет «Умный выбор

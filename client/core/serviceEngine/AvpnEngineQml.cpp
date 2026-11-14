@@ -2147,6 +2147,10 @@ QVariantMap AvpnEngineQml::currentNode() const
                 if (&r != pick && r.location == pick->location)
                     loc.append({r.location, r.proto, r.name, QString(), -1});
         pickName = pickerDisplay(loc).constFirst().name;
+        if (pick->upstream) // release A: the same name as its row in the server list
+            pickName = avpn::upstreamDisplayName(pick->name, pick->upstreamLabelCustom, pick->upstreamOrdinal,
+                                                 doctor::countryDisplayName(pick->countryCode, appLang()),
+                                                 tr("Сервер"));
     }
     QVariantMap node;
     node["nodeId"]    = pick ? pick->nodeId : QString();
@@ -2216,7 +2220,14 @@ QVariantList AvpnEngineQml::nodePool() const
         QVariantMap n = pool.at(i).toMap();
         const QString id = n.value(QStringLiteral("nodeId")).toString();
         const int rtt = display.at(i).rttMs;
-        n[QStringLiteral("name")] = display.at(i).name;
+        // Upstream nodes (release A): our form of the name - the admin's own label or «<country> <n>».
+        n[QStringLiteral("name")] = n.value(QStringLiteral("upstream")).toBool()
+            ? avpn::upstreamDisplayName(n.value(QStringLiteral("name")).toString(),
+                                        n.value(QStringLiteral("upstreamLabelCustom")).toBool(),
+                                        n.value(QStringLiteral("upstreamOrdinal")).toInt(),
+                                        doctor::countryDisplayName(n.value(QStringLiteral("countryCode")).toString(), lang),
+                                        tr("Сервер"))
+            : display.at(i).name;
         n[QStringLiteral("measuredRttMs")] = rtt;
         n[QStringLiteral("measuredBars")] = (rtt >= 0) ? barsForNode(rtt) : -1;
         byId.insert(id, n);
@@ -8665,6 +8676,8 @@ QVariantMap AvpnEngineQml::debugSnapshot() const
         n["upstream"] = r.upstream;
         n["upstreamTier"] = r.upstreamTier;
         n["packSourced"] = r.packSourced;
+        n["upstreamOrdinal"] = r.upstreamOrdinal;
+        n["upstreamLabelCustom"] = r.upstreamLabelCustom;
         pool.append(n);
     }
     m["pool"] = pool;

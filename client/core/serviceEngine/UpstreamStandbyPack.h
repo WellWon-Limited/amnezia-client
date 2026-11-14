@@ -72,6 +72,8 @@ struct StandbyEntry {
     QByteArray config;     // exact UTF-8 bytes - secret, never log
     QString configSha256;  // lower-case hex
     QStringList meterTags; // as UpstreamLeaseGrant::meterTags (optional; malformed = entry_field)
+    int ordinal = 0;          // display name parts (UpstreamNode.h::upstreamParseDisplayParts), optional
+    bool labelCustom = false;
 };
 
 struct StandbyPack {
@@ -198,6 +200,7 @@ inline StandbyParse parseStandbyPack(const QByteArray &body, const QByteArray &s
         if (!upstreamJsonInt(eo.value(QLatin1String("tier")), 1, kUpstreamMaxTier, n))
             return refuse(StandbyRefusal::EntryField, at + QStringLiteral(".tier"));
         e.tier = int(n);
+        upstreamParseDisplayParts(eo, e.ordinal, e.labelCustom); // cosmetic: never a refusal
         const QString pc = eo.value(QLatin1String("probe_class")).toString();
         if (pc == QLatin1String("single"))
             e.probeClass = UpstreamProbeClass::Single;

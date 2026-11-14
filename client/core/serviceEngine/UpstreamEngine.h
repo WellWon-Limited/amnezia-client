@@ -535,6 +535,8 @@ inline QList<SubscriptionNode> standbyPackCandidates(const StandbyPack &pack, co
         s.tier = e.tier;
         s.priority = kUpstreamMaxPriority / 2 + i;
         s.packSourced = true;
+        s.ordinal = e.ordinal;          // the same display name rule as a stub
+        s.labelCustom = e.labelCustom;
         n.upstream = s;
         out << n;
     }

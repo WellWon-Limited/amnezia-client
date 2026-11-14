@@ -188,6 +188,7 @@ inline int xrayMemoryLimitMiBTuned()
 // Hard cap of one normalized profile (D3) - the same number the sanitizer enforces on the config itself.
 inline constexpr int kUpstreamProfileMaxBytes = 256 * 1024;
 inline constexpr int kUpstreamMaxTier = 1000;
+inline constexpr int kUpstreamMaxOrdinal = 9999;
 inline constexpr int kUpstreamMaxPriority = 1000000;
 inline constexpr int kUpstreamMaxListEntries = 64;
 inline constexpr int kUpstreamMaxListEntryChars = 128;
@@ -226,6 +227,33 @@ inline bool upstreamStringList(const QJsonValue &v, QStringList &out)
     }
     out = l;
     return true;
+}
+
+// Display name parts of a stub's `upstream` object or a standby entry: `ordinal` (int 1..9999) and
+// `label_custom` (bool). Optional and cosmetic: absent or malformed = 0 / false, never a refusal (a node is
+// not dropped for its name).
+inline void upstreamParseDisplayParts(const QJsonObject &o, int &ordinal, bool &labelCustom)
+{
+    qint64 n = 0;
+    ordinal = upstreamJsonInt(o.value(QLatin1String("ordinal")), 1, kUpstreamMaxOrdinal, n) ? int(n) : 0;
+    const QJsonValue c = o.value(QLatin1String("label_custom"));
+    labelCustom = c.isBool() && c.toBool();
+}
+
+// The name a provider profile is shown under (release A, owner decision 14.11; the artboard's
+// «Нидерланды 1»): the admin's own name when the server marks the label custom; otherwise OUR form -
+// the localized country name and our stable number, or «Сервер <n>» without a country. A label that is
+// not custom (a server fallback like "NL 1") is never shown. countryName = the localized name the list
+// uses for own nodes (doctor::countryDisplayName), serverWord = the localized «Сервер». Pure.
+inline QString upstreamDisplayName(const QString &label, bool labelCustom, int ordinal, const QString &countryName,
+                                   const QString &serverWord)
+{
+    const QString custom = label.trimmed();
+    if (labelCustom && !custom.isEmpty())
+        return custom;
+    const QString country = countryName.trimmed();
+    const QString base = country.isEmpty() ? serverWord : country;
+    return ordinal > 0 ? base + QLatin1Char(' ') + QString::number(ordinal) : base;
 }
 
 // Validates nodes[].upstream. true -> out filled; false -> why (field name only, never a value). The
@@ -287,6 +315,7 @@ inline bool parseUpstreamStub(const QJsonValue &v, UpstreamStub &out, QString &w
         return false;
     }
     s.priority = int(n);
+    upstreamParseDisplayParts(o, s.ordinal, s.labelCustom);
     out = s;
     why.clear();
     return true;
