@@ -81,7 +81,9 @@ class TribeXrayGeo(ConanFile):
         env = Environment()
         env.define("GOPATH", os.path.join(self.build_folder, ".tribe-go-path"))
         env.define("GOCACHE", os.path.join(self.build_folder, ".tribe-go-cache"))
-        env.define("GOFLAGS", "-mod=readonly -trimpath -buildvcs=false")
+        # -modcacherw: the private module cache lives in the build folder; read-only module files
+        # would make Conan fail to remove or rebuild the package folder.
+        env.define("GOFLAGS", "-mod=readonly -modcacherw -trimpath -buildvcs=false")
         env.define("GOTOOLCHAIN", "local")
         env.define("TRIBE_GEO_DIR", out_dir)
         with env.vars(self).apply():

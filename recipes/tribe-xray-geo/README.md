@@ -44,15 +44,21 @@ CMake variables (`find_package(tribe-xray-geo)`, target `tribe::xray-geo`):
   `xray.location.asset` to the given value even when empty, and the core then looks in the
   current directory (`common/platform/others.go`), so every `geosite:`/`geoip:` rule fails.
   The bundle is signed and read-only, which is what the core needs.
-- **macOS service.** Both files sit in the same directory as `Tribe-service` (the daemon's
-  executable directory), same file names. The daemon leaves `xray.location.asset` unset, so the
-  core reads them from the executable directory; when a file is missing it falls back to
-  `/usr/local/share/xray/`, `/usr/share/xray/`, `/opt/share/xray/` (a Homebrew xray could change
-  routing), so the installer must ship both and the app should gate on their presence.
-  `service/server/CMakeLists.txt` still copies `GEOSITE_DAT_PATH`/`GEOIP_DAT_PATH` from
-  `v2ray-rules-dat`; switching those two lines to the `TRIBE_XRAY_GEO*_PATH` variables (and
-  dropping the `v2ray-rules-dat` requirement in the root `conanfile.py`) is the packaging lane's
-  step, together with `deploy/tribe/make-macos-dist.sh` / `tribe-svc-install.sh`.
+- **Desktop service (macOS, Windows, Linux).** Both files sit in the same directory as
+  `Tribe-service` (the daemon's executable directory), same file names:
+  `service/server/CMakeLists.txt` copies `TRIBE_XRAY_GEO*_PATH` next to the service (and installs
+  them on Windows/Linux), on macOS also `tribe-xray-geo.sha256` (build tree only). The daemon
+  leaves `xray.location.asset` unset, so the core reads them from the executable directory; on
+  macOS/Linux a missing file would fall back to `/usr/local/share/xray/`, `/usr/share/xray/`,
+  `/opt/share/xray/` (a Homebrew xray could change routing), so `Xray::startXray` refuses a config
+  that needs a file missing next to the binary (`service/server/xrayassets.h`).
+- **macOS packaging.** `deploy/tribe/make-svc-payload.sh` (step 4 of `make-macos-dist.sh`)
+  refuses a pair that does not match `tribe-xray-geo.sha256`, packs `geoip.dat`, `geosite.dat`
+  and `geo.sha256` into `tribe-svc.tar.gz`, adds both files to the service marker (`VERSION` /
+  `tribe-svc.version`) and writes the app resource `tribe-svc-geo.sha256`.
+  `tribe-svc-install.sh` verifies the pair before touching the running service and installs it
+  with tmp + `mv`. The app checks the installed pair with
+  `MacServiceInstaller::macUpstreamGeoPresent()` (hashes from `tribe-svc-geo.sha256`).
 
 ## Build
 
