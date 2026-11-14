@@ -1,5 +1,7 @@
 patches:
   "3.1.4-tribe.12":
+    # + 0011: LibXrayTribeOutboundStats (C export of libxray 0007; core 0008 counts the buffered
+    # first write of a stream outbound).
     # tribe.11 (all unchanged) + 0010: LibXrayTribeHTTP, one HTTPS request through the running
     # core's local SOCKS5 inbound (tribehttp.go + its host test, export in api-tribehttp.go,
     # declaration in wireguard.h). The Xray core moves to amnezia-xray-core v1.261101.0 (Go
@@ -17,6 +19,7 @@ patches:
     - patch_file: "patches/0008-tribe-logger-context-loss-gate.patch"
     - patch_file: "patches/0009-tribe-userspace-direct-split.patch"
     - patch_file: "patches/0010-tribe-upstream-http.patch"
+    - patch_file: "patches/0011-tribe-outbound-stats.patch"
   "3.1.4-tribe.11":
     # tribe.10 (all unchanged) + 0009: userspace direct split. The TUN wrapper hands TCP/UDP packets
     # whose destination is in the list (wgSetDirectSplit, a CIDR file) to a gVisor stack that

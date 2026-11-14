@@ -8,7 +8,7 @@ and macOS Network Extension targets compile.
 
 | Version | Patches | Notes |
 |---|---|---|
-| `3.1.4-tribe.12` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 + 0010 (+ vendored: core 0004-261101, libxray 0005 + 0006) | current; Xray core v1.261101.0 on Go 1.27.4, 0010 = `LibXrayTribeHTTP`, libxray 0005 = FreeOSMemory loop once per process, libxray 0006 = StopXray restores the Go memory settings |
+| `3.1.4-tribe.12` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 + 0010 + 0011 (+ vendored: core 0004-261101 + 0008-261101, libxray 0005 + 0006 + 0007) | current; Xray core v1.261101.0 on Go 1.27.4, 0010 = `LibXrayTribeHTTP`, 0011 = `LibXrayTribeOutboundStats` (libxray 0007, core 0008), libxray 0005 = FreeOSMemory loop once per process, libxray 0006 = StopXray restores the Go memory settings |
 | `3.1.4-tribe.11` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 | shipped (5.1.109 / 139); 0009 = userspace direct split (`directsplit.go`), off unless the app configures it |
 | `3.1.4-tribe.10` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 | shipped (iOS 5.1.98-5.1.99); 0008 = immortal logger context (NE crash), real-loss gate, no stale flag |
 | `3.1.4-tribe.9` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 | built for iOS 5.1.97 (127, not released to users); 0007 = fresh port on a returning path, ladder fresh port -> soft restart |
@@ -192,7 +192,7 @@ send, a flow surviving a device restart, toggle. An independent review (Opus) pr
 its three blocking findings (unbounded UDP flows, TCP memory sizing, session torn down by a send
 error) and the reset, path-change, buffer and clock findings are fixed in this patch.
 
-## tribe.12 behaviour (core v1.261101.0, patch 0010, libxray 0005 + 0006)
+## tribe.12 behaviour (core v1.261101.0, patches 0010 + 0011, libxray 0005-0007, core 0008)
 
 Swift sources and `TribeRoaming.swift` are those of tribe.11 (= tribe.10).
 
@@ -267,6 +267,65 @@ Swift sources and `TribeRoaming.swift` are those of tribe.11 (= tribe.10).
     body and a stalled proxy; body cap exact/over/explicit; cross-host redirect refused without
     dialling the target, same-origin redirect followed, loop refused; bad input; system roots refuse
     an unknown CA; 32 concurrent calls; also clean under `-race`).
+
+- **`LibXrayTribeOutboundStats` (0011 + libxray 0007 + core 0008).** Per-outbound byte counters of
+  the running core, read in process: no gRPC API inbound, no listener, the export never changes the
+  config. Frozen ABI `libxray-tribe-stats-v1` (`AWG_APPLE_TRIBE_STATS_ABI`):
+
+  ```c
+  extern char *LibXrayTribeOutboundStats(void);
+  ```
+
+  - Returns a malloc'd JSON string, never NULL; the caller releases it with `free()`:
+
+    ```json
+    {"running":true,"outbounds":{"proxy":{"uplink":150034,"downlink":250002}},
+     "error":"","error_code":""}
+    ```
+
+    `running:false` with `"outbounds":{}` when no core runs (also right after `StopXray`);
+    `error_code:"stats_disabled"` (`outbounds` empty) when the running config has no stats feature.
+    Counters are cumulative since this core instance started, never reset by the call; a new
+    `RunXray` starts from zero. Tagged outbounds are present from start (zeros); an outbound that
+    never carried traffic may also be absent. `uplink` = bytes the outbound wrote to its peer,
+    `downlink` = bytes it read, on the outbound's own connection: the proxy protocol's framing is
+    included (VLESS: 26 B request header + 2 B response header per connection in the test), TLS /
+    REALITY record overhead is not (the counter sits above the transport's security layer).
+  - Safe from any thread, concurrently with traffic and with `RunXray`/`StopXray`: libxray's
+    instance pointer is now guarded by an RWMutex (`coreMu`); counters are atomics.
+  - **The caller enables the counters before start** by MERGING into the config (never replacing
+    an existing `policy`, which may carry `levels` and other `system` keys):
+
+    ```json
+    "stats": {},
+    "policy": {"system": {"statsOutboundUplink": true, "statsOutboundDownlink": true}}
+    ```
+
+    No `api` section, no extra inbound. Only outbounds with a non-empty `tag` get counters (the
+    core skips untagged ones), so the sanitizer must keep or assign a tag on every outbound.
+  - **What to bill.** Count only user-facing tags (outbounds that routing rules or balancers
+    send user traffic to). A `sockopt.dialerProxy` hop counts the same bytes again: measured,
+    `chainA` (dialled through `hopB`) = `{uplink 120034, downlink 220002}` and `hopB` = the same
+    `{120034, 220002}` for a 120 008 / 220 000 B payload, so summing every tag double-counts chains.
+    `direct`/freedom outbounds count what the profile sends past the provider (exactly the payload:
+    200 008 / 300 000 B). Also counted under a proxy tag: DNS queries the profile routes through it
+    and observatory / balancer probes (`burstObservatory` downloads through every subject).
+  - **Core 0008 (a counter bug in Xray 26.10.31).** `buf.NewWriter` unwraps the stats connection
+    into a `BufferToBytesWriter` whose embedded writer's `Write` was promoted, so the buffered first
+    write of a stream outbound (the VLESS header plus the first payload, up to 8 KiB) bypassed the
+    uplink counter: before the fix `proxy` showed 141 816 for a 150 034 B wire upload (-8 218 B per
+    connection). `BufferToBytesWriter.Write` now counts. Gate `TestTribeBufferedFlushIsCounted`
+    (counted 3 000 of 7 014 bytes without the fix).
+  - Gate `TestTribeOutboundStats` (`-race`): a real client core (SOCKS5 inbound; `direct`
+    freedom, `proxy` VLESS to a second local core, `chainA` VLESS through `hopB` freedom) against
+    local sinks with known payloads; each tag within payload .. payload + 1 % + 1 KiB, no
+    cross-tag leakage, cumulative, `stats_disabled` for a config without stats, four readers
+    hammering the export through the traffic and through three stop/start cycles, zero after a
+    restart, `running:false` after stop. Measured (uplink / downlink, payload 8 + N bytes up):
+    direct 200 008 / 300 000 for 200 008 / 300 000; proxy 150 034 / 250 002 for 150 008 / 250 000;
+    chainA and hopB 120 034 / 220 002 each for 120 008 / 220 000. Verified on plain VLESS over TCP
+    only; TLS, REALITY, xhttp, gRPC, WebSocket, Hysteria2 and Vision splice paths are not covered
+    by this test.
 
 ## Tests
 
