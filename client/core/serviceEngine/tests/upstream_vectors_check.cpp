@@ -39,7 +39,9 @@
 //               "leave_node" | "try_next_candidate" | "restart_byte_counters" | "config_changed" |
 //               "revision_changed", ... }
 //     send_acquire: request_id, profile_id, lease_kind, standby, config_sha256, renew_token, api_base
-//     send_renew / send_release: request_id, lease_id, meter { seq, rx, tx, scope }, renew_token, api_base
+//     send_renew / send_release: request_id, lease_id, meter { seq, rx, tx, scope, epoch }, renew_token, api_base
+//       (epoch = the accounting epoch the device believes when the report is SENT: the grant's, replaced
+//        by a rebaseline answer's or a re-acquire's; 0 = none known, the body then carries no "epoch")
 //     lease_ready: lease_id, renew_token, api_base, provisional
 //     lease_confirmed: lease_id, renew_token, api_base
 //     leave_node / try_next_candidate: reason
@@ -162,7 +164,8 @@ static qint64 i64(const QJsonValue &v) { return qint64(v.toDouble()); }
 // --- serialization of machine outputs -----------------------------------------------------------------
 static QJsonObject meterJson(const UpstreamMeter &m)
 {
-    return QJsonObject{{"seq", num(m.seq)}, {"rx", num(m.rxDelta)}, {"tx", num(m.txDelta)}, {"scope", meterScopeName(m.scope)}};
+    return QJsonObject{{"seq", num(m.seq)}, {"rx", num(m.rxDelta)}, {"tx", num(m.txDelta)}, {"scope", meterScopeName(m.scope)},
+                       {"epoch", num(m.epoch)}};
 }
 static QJsonObject actionJson(const LeaseAction &a)
 {
@@ -531,6 +534,40 @@ static QJsonArray leaseScenarios()
             r.bytes(40, 4);
             r.baseline(1000, 100);
             r.bytes(1010, 101);
+        });
+    // Backend review 14.11: the server fences every report by `epoch` (a report with another epoch is not
+    // charged and is answered rebaseline). After a rebaseline the NEXT report - a fresh one and a retry of
+    // an unanswered one alike - and the release must carry the new epoch, never the stale one.
+    add("epoch_fence", {"epoch_on_every_report", "epoch_after_rebaseline", "epoch_on_retry", "epoch_on_release",
+                        "epoch_after_reacquire", "cancelled_release_grant_epoch"},
+        [](Rec &r) {
+            r.start();
+            r.acquire(grantJ(kLA, 0, S0 + 900000, "session", 300, /*epoch=*/7), T);
+            r.bytes(1000, 100);
+            r.tick(T + 300000);                                                   // renew seq 1, epoch 7
+            r.renew(renewalJ(1, S0 + 1200000, /*rebaseline=*/true, false, /*epoch=*/8), T + 300100);
+            r.bytes(1500, 150);
+            r.tick(r.wake());                                                     // renew seq 2, epoch 8
+            r.renew(failedJ(), r.now + 100);                                      // no answer
+            r.tick(r.wake());                                                     // retry seq 2, epoch 8
+            r.renew(renewalJ(2, S0 + 1500000, false, false, 8), r.now + 100);
+            r.bytes(1600, 160);
+            r.disconnect(r.now + 1000);                                           // release seq 3, epoch 8
+            // A re-acquire after the TTL moved the epoch: the reports of the new lease carry it.
+            r.start("session", "tunnel", 100, r.now + 2000);
+            r.acquire(grantJ(kLB, 0, S0 + 5000000, "session", 300, /*epoch=*/8), r.now + 100);
+            r.tick(r.wake());
+            r.failUntilAcquire();
+            r.acquire(grantJ(kLB, 1, S0 + 9000000, "session", 300, /*epoch=*/9), r.now + 100);
+            r.bytes(2000, 200);
+            r.tick(r.wake());                                                     // renew of the re-acquired lease, epoch 9
+            r.renew(renewalJ(2, S0 + 9300000, false, false, 9, kLB), r.now + 100);
+            r.disconnect(r.now + 100);
+            // A cancelled acquire's late grant is given back with that grant's own epoch.
+            r.start("session", "tunnel", 100, r.now + 1000);
+            const qint64 cancelled = r.id("send_acquire");
+            r.disconnect(r.now + 10);
+            r.acquireId(cancelled, grantJ(kLA, 4, S0 + 9900000, "session", 300, /*epoch=*/11), r.now + 50);
         });
     for (const char *code : {"not_entitled", "over_quota", "disabled", "lease_gone"}) {
         add(qPrintable(QStringLiteral("terminal_on_renew_%1").arg(QLatin1String(code))), {"terminal_leaves", "no_release_after_terminal"},

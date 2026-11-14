@@ -135,12 +135,16 @@ struct UpstreamRenewal {
     qint64 shadowBytes = 0; // absent (older server) = 0; reported, never used for a decision
 };
 
-// One metering report (renew body, optional release body).
+// One metering report (renew body, optional release body). epoch = the traffic accounting epoch the
+// device believes is current (the lease answer's traffic_accounting_epoch, replaced by the one of a
+// `rebaseline` answer); the server charges a report only when it equals the device's epoch and answers
+// `rebaseline` otherwise (an exact fence). 0 = unknown: the field is not sent (older owner).
 struct UpstreamMeter {
     qint64 seq = 0;
     qint64 rxDelta = 0;
     qint64 txDelta = 0;
     MeterScope scope = MeterScope::Tunnel;
+    qint64 epoch = 0;
 };
 
 // Contract cap of one delta (UpstreamMeter.*_bytes_delta maximum, 1 TiB).
@@ -167,11 +171,13 @@ inline QByteArray upstreamAcquireBody(const QString &profileId, LeaseKind kind,
 
 inline QByteArray upstreamMeterBody(const UpstreamMeter &m)
 {
-    return QJsonDocument(QJsonObject{{QStringLiteral("seq"), double(m.seq)},
-                                     {QStringLiteral("rx_bytes_delta"), double(qBound<qint64>(0, m.rxDelta, kUpstreamMaxDeltaBytes))},
-                                     {QStringLiteral("tx_bytes_delta"), double(qBound<qint64>(0, m.txDelta, kUpstreamMaxDeltaBytes))},
-                                     {QStringLiteral("meter_scope"), meterScopeName(m.scope)}})
-        .toJson(QJsonDocument::Compact);
+    QJsonObject o{{QStringLiteral("seq"), double(m.seq)},
+                  {QStringLiteral("rx_bytes_delta"), double(qBound<qint64>(0, m.rxDelta, kUpstreamMaxDeltaBytes))},
+                  {QStringLiteral("tx_bytes_delta"), double(qBound<qint64>(0, m.txDelta, kUpstreamMaxDeltaBytes))},
+                  {QStringLiteral("meter_scope"), meterScopeName(m.scope)}};
+    if (m.epoch > 0 && m.epoch <= kUpstreamMaxRevision)
+        o.insert(QStringLiteral("epoch"), double(m.epoch));
+    return QJsonDocument(o).toJson(QJsonDocument::Compact);
 }
 
 // renew_token: an opaque header-safe token (visible ASCII, 1..1024 characters).

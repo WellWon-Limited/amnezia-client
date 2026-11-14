@@ -195,6 +195,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 300,
                                     "scope": "tunnel",
                                     "seq": 6,
@@ -326,6 +327,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 200,
                                     "scope": "tunnel",
                                     "seq": 7,
@@ -496,6 +498,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 1000,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -616,6 +619,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 1000,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -725,6 +729,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 1000,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -804,6 +809,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 500,
                                     "scope": "tunnel",
                                     "seq": 2,
@@ -946,6 +952,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -1014,6 +1021,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -1082,6 +1090,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -1150,6 +1159,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -1218,6 +1228,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -1286,6 +1297,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -1354,6 +1366,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -1426,6 +1439,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -1601,6 +1615,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 11,
@@ -1680,6 +1695,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 12,
@@ -1759,6 +1775,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 21,
@@ -1929,6 +1946,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 5000,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -2065,6 +2083,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 2,
                                     "rx": 100,
                                     "scope": "tunnel",
                                     "seq": 2,
@@ -2147,6 +2166,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 2,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 3,
@@ -2300,6 +2320,1460 @@
         },
         {
             "app_only": false,
+            "name": "epoch_fence",
+            "rules": [
+                "epoch_on_every_report",
+                "epoch_after_rebaseline",
+                "epoch_on_retry",
+                "epoch_on_release",
+                "epoch_after_reacquire",
+                "cancelled_release_grant_epoch"
+            ],
+            "steps": [
+                {
+                    "args": {
+                        "kind": "session",
+                        "known_revision": 100,
+                        "meter_scope": "tunnel",
+                        "profile_id": "3f9c2a7b1d4e8f60"
+                    },
+                    "event": "start",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "config_sha256": "",
+                                "kind": "send_acquire",
+                                "lease_kind": "session",
+                                "profile_id": "3f9c2a7b1d4e8f60",
+                                "renew_token": "",
+                                "request_id": 1,
+                                "standby": false
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 0,
+                            "epoch": 0,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "",
+                            "meter_scope": "tunnel",
+                            "phase": "acquiring",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 1000000
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "grant": {
+                                "config_changed": false,
+                                "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                "expires_at_ms": 1763117900000,
+                                "kind": "session",
+                                "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                "profile_id": "3f9c2a7b1d4e8f60",
+                                "renew_after_s": 300,
+                                "renew_token": "",
+                                "seq": 0,
+                                "traffic_accounting_epoch": 7,
+                                "ttl_s": 900,
+                                "tunnel_api_base": "",
+                                "upstream_revision": 100
+                            },
+                            "kind": "granted"
+                        },
+                        "request_id": 1
+                    },
+                    "event": "acquire_reply",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "lease_ready",
+                                "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                "provisional": false,
+                                "renew_token": ""
+                            },
+                            {
+                                "kind": "restart_byte_counters"
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 1900000,
+                            "epoch": 7,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 1300000
+                    },
+                    "now_ms": 1000000
+                },
+                {
+                    "args": {
+                        "rx": 1000,
+                        "tx": 100
+                    },
+                    "event": "tunnel_bytes",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 1900000,
+                            "epoch": 7,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 1000,
+                            "unreported_tx": 100
+                        },
+                        "wake_at_ms": null
+                    },
+                    "now_ms": 1000000
+                },
+                {
+                    "args": {
+                    },
+                    "event": "tick",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_renew",
+                                "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                "meter": {
+                                    "epoch": 7,
+                                    "rx": 1000,
+                                    "scope": "tunnel",
+                                    "seq": 1,
+                                    "tx": 100
+                                },
+                                "renew_token": "",
+                                "request_id": 2
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 1900000,
+                            "epoch": 7,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 1300000
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "kind": "granted",
+                            "renewal": {
+                                "applied_bytes": 0,
+                                "config_changed": false,
+                                "expires_at_ms": 1763118200000,
+                                "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                "renew_after_s": 300,
+                                "seq": 1,
+                                "shadow_bytes": 0,
+                                "status": "rebaseline",
+                                "traffic_accounting_epoch": 8,
+                                "upstream_revision": 100
+                            }
+                        },
+                        "request_id": 2
+                    },
+                    "event": "renew_reply",
+                    "expect": {
+                        "actions": [
+                            {
+                                "kind": "restart_byte_counters"
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2200000,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 1,
+                            "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 1600100
+                    },
+                    "now_ms": 1300100
+                },
+                {
+                    "args": {
+                        "rx": 1500,
+                        "tx": 150
+                    },
+                    "event": "tunnel_bytes",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2200000,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 1,
+                            "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 500,
+                            "unreported_tx": 50
+                        },
+                        "wake_at_ms": null
+                    },
+                    "now_ms": 1300100
+                },
+                {
+                    "args": {
+                    },
+                    "event": "tick",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_renew",
+                                "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                "meter": {
+                                    "epoch": 8,
+                                    "rx": 500,
+                                    "scope": "tunnel",
+                                    "seq": 2,
+                                    "tx": 50
+                                },
+                                "renew_token": "",
+                                "request_id": 3
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2200000,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 1,
+                            "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 1600100
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "kind": "failed",
+                            "why": "transport"
+                        },
+                        "request_id": 3
+                    },
+                    "event": "renew_reply",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2200000,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 1,
+                            "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 1615200
+                    },
+                    "now_ms": 1600200
+                },
+                {
+                    "args": {
+                    },
+                    "event": "tick",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_renew",
+                                "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                "meter": {
+                                    "epoch": 8,
+                                    "rx": 500,
+                                    "scope": "tunnel",
+                                    "seq": 2,
+                                    "tx": 50
+                                },
+                                "renew_token": "",
+                                "request_id": 4
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2200000,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 1,
+                            "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 1615200
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "kind": "granted",
+                            "renewal": {
+                                "applied_bytes": 0,
+                                "config_changed": false,
+                                "expires_at_ms": 1763118500000,
+                                "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                "renew_after_s": 300,
+                                "seq": 2,
+                                "shadow_bytes": 0,
+                                "status": "ok",
+                                "traffic_accounting_epoch": 8,
+                                "upstream_revision": 100
+                            }
+                        },
+                        "request_id": 4
+                    },
+                    "event": "renew_reply",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2500000,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 2,
+                            "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 1915300
+                    },
+                    "now_ms": 1615300
+                },
+                {
+                    "args": {
+                        "rx": 1600,
+                        "tx": 160
+                    },
+                    "event": "tunnel_bytes",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2500000,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 2,
+                            "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 100,
+                            "unreported_tx": 10
+                        },
+                        "wake_at_ms": null
+                    },
+                    "now_ms": 1615300
+                },
+                {
+                    "args": {
+                    },
+                    "event": "disconnect",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_release",
+                                "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                "meter": {
+                                    "epoch": 8,
+                                    "rx": 100,
+                                    "scope": "tunnel",
+                                    "seq": 3,
+                                    "tx": 10
+                                },
+                                "renew_token": "",
+                                "request_id": 5
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2500000,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 2,
+                            "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "meter_scope": "tunnel",
+                            "phase": "released",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 100,
+                            "unreported_tx": 10
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 1616300
+                },
+                {
+                    "args": {
+                        "kind": "session",
+                        "known_revision": 100,
+                        "meter_scope": "tunnel",
+                        "profile_id": "3f9c2a7b1d4e8f60"
+                    },
+                    "event": "start",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "config_sha256": "",
+                                "kind": "send_acquire",
+                                "lease_kind": "session",
+                                "profile_id": "3f9c2a7b1d4e8f60",
+                                "renew_token": "",
+                                "request_id": 6,
+                                "standby": false
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 0,
+                            "epoch": 0,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "",
+                            "meter_scope": "tunnel",
+                            "phase": "acquiring",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 1618300
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "grant": {
+                                "config_changed": false,
+                                "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                "expires_at_ms": 1763122000000,
+                                "kind": "session",
+                                "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                                "profile_id": "3f9c2a7b1d4e8f60",
+                                "renew_after_s": 300,
+                                "renew_token": "",
+                                "seq": 0,
+                                "traffic_accounting_epoch": 8,
+                                "ttl_s": 900,
+                                "tunnel_api_base": "",
+                                "upstream_revision": 100
+                            },
+                            "kind": "granted"
+                        },
+                        "request_id": 6
+                    },
+                    "event": "acquire_reply",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "lease_ready",
+                                "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                                "provisional": false,
+                                "renew_token": ""
+                            },
+                            {
+                                "kind": "restart_byte_counters"
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 1918400
+                    },
+                    "now_ms": 1618400
+                },
+                {
+                    "args": {
+                    },
+                    "event": "tick",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_renew",
+                                "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                                "meter": {
+                                    "epoch": 8,
+                                    "rx": 0,
+                                    "scope": "tunnel",
+                                    "seq": 1,
+                                    "tx": 0
+                                },
+                                "renew_token": "",
+                                "request_id": 7
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 1918400
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "kind": "failed",
+                            "why": "transport"
+                        },
+                        "request_id": 7
+                    },
+                    "event": "renew_reply",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 1933400
+                    },
+                    "now_ms": 1918400
+                },
+                {
+                    "args": {
+                    },
+                    "event": "tick",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_renew",
+                                "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                                "meter": {
+                                    "epoch": 8,
+                                    "rx": 0,
+                                    "scope": "tunnel",
+                                    "seq": 1,
+                                    "tx": 0
+                                },
+                                "renew_token": "",
+                                "request_id": 8
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 1933400
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "kind": "failed",
+                            "why": "transport"
+                        },
+                        "request_id": 8
+                    },
+                    "event": "renew_reply",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 1963400
+                    },
+                    "now_ms": 1933400
+                },
+                {
+                    "args": {
+                    },
+                    "event": "tick",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_renew",
+                                "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                                "meter": {
+                                    "epoch": 8,
+                                    "rx": 0,
+                                    "scope": "tunnel",
+                                    "seq": 1,
+                                    "tx": 0
+                                },
+                                "renew_token": "",
+                                "request_id": 9
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 1963400
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "kind": "failed",
+                            "why": "transport"
+                        },
+                        "request_id": 9
+                    },
+                    "event": "renew_reply",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 2023400
+                    },
+                    "now_ms": 1963400
+                },
+                {
+                    "args": {
+                    },
+                    "event": "tick",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_renew",
+                                "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                                "meter": {
+                                    "epoch": 8,
+                                    "rx": 0,
+                                    "scope": "tunnel",
+                                    "seq": 1,
+                                    "tx": 0
+                                },
+                                "renew_token": "",
+                                "request_id": 10
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 2023400
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "kind": "failed",
+                            "why": "transport"
+                        },
+                        "request_id": 10
+                    },
+                    "event": "renew_reply",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 2143400
+                    },
+                    "now_ms": 2023400
+                },
+                {
+                    "args": {
+                    },
+                    "event": "tick",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_renew",
+                                "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                                "meter": {
+                                    "epoch": 8,
+                                    "rx": 0,
+                                    "scope": "tunnel",
+                                    "seq": 1,
+                                    "tx": 0
+                                },
+                                "renew_token": "",
+                                "request_id": 11
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 2143400
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "kind": "failed",
+                            "why": "transport"
+                        },
+                        "request_id": 11
+                    },
+                    "event": "renew_reply",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 2263400
+                    },
+                    "now_ms": 2143400
+                },
+                {
+                    "args": {
+                    },
+                    "event": "tick",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_renew",
+                                "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                                "meter": {
+                                    "epoch": 8,
+                                    "rx": 0,
+                                    "scope": "tunnel",
+                                    "seq": 1,
+                                    "tx": 0
+                                },
+                                "renew_token": "",
+                                "request_id": 12
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 2263400
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "kind": "failed",
+                            "why": "transport"
+                        },
+                        "request_id": 12
+                    },
+                    "event": "renew_reply",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 2383400
+                    },
+                    "now_ms": 2263400
+                },
+                {
+                    "args": {
+                    },
+                    "event": "tick",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_renew",
+                                "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                                "meter": {
+                                    "epoch": 8,
+                                    "rx": 0,
+                                    "scope": "tunnel",
+                                    "seq": 1,
+                                    "tx": 0
+                                },
+                                "renew_token": "",
+                                "request_id": 13
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 2383400
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "kind": "failed",
+                            "why": "transport"
+                        },
+                        "request_id": 13
+                    },
+                    "event": "renew_reply",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 2503400
+                    },
+                    "now_ms": 2383400
+                },
+                {
+                    "args": {
+                    },
+                    "event": "tick",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_renew",
+                                "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                                "meter": {
+                                    "epoch": 8,
+                                    "rx": 0,
+                                    "scope": "tunnel",
+                                    "seq": 1,
+                                    "tx": 0
+                                },
+                                "renew_token": "",
+                                "request_id": 14
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 2503400
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "kind": "failed",
+                            "why": "transport"
+                        },
+                        "request_id": 14
+                    },
+                    "event": "renew_reply",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 2518300
+                    },
+                    "now_ms": 2503400
+                },
+                {
+                    "args": {
+                    },
+                    "event": "tick",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "config_sha256": "",
+                                "kind": "send_acquire",
+                                "lease_kind": "session",
+                                "profile_id": "3f9c2a7b1d4e8f60",
+                                "renew_token": "",
+                                "request_id": 15,
+                                "standby": false
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 2518300,
+                            "epoch": 8,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 2518300
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "grant": {
+                                "config_changed": false,
+                                "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                "expires_at_ms": 1763126000000,
+                                "kind": "session",
+                                "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                                "profile_id": "3f9c2a7b1d4e8f60",
+                                "renew_after_s": 300,
+                                "renew_token": "",
+                                "seq": 1,
+                                "traffic_accounting_epoch": 9,
+                                "ttl_s": 900,
+                                "tunnel_api_base": "",
+                                "upstream_revision": 100
+                            },
+                            "kind": "granted"
+                        },
+                        "request_id": 15
+                    },
+                    "event": "acquire_reply",
+                    "expect": {
+                        "actions": [
+                            {
+                                "kind": "restart_byte_counters"
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 3418300,
+                            "epoch": 9,
+                            "known_revision": 100,
+                            "last_seq": 1,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 2818400
+                    },
+                    "now_ms": 2518400
+                },
+                {
+                    "args": {
+                        "rx": 2000,
+                        "tx": 200
+                    },
+                    "event": "tunnel_bytes",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 3418300,
+                            "epoch": 9,
+                            "known_revision": 100,
+                            "last_seq": 1,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 2000,
+                            "unreported_tx": 200
+                        },
+                        "wake_at_ms": null
+                    },
+                    "now_ms": 2518400
+                },
+                {
+                    "args": {
+                    },
+                    "event": "tick",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_renew",
+                                "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                                "meter": {
+                                    "epoch": 9,
+                                    "rx": 2000,
+                                    "scope": "tunnel",
+                                    "seq": 2,
+                                    "tx": 200
+                                },
+                                "renew_token": "",
+                                "request_id": 16
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 3418300,
+                            "epoch": 9,
+                            "known_revision": 100,
+                            "last_seq": 1,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": true,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 2818400
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "kind": "granted",
+                            "renewal": {
+                                "applied_bytes": 0,
+                                "config_changed": false,
+                                "expires_at_ms": 1763126300000,
+                                "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                                "renew_after_s": 300,
+                                "seq": 2,
+                                "shadow_bytes": 0,
+                                "status": "ok",
+                                "traffic_accounting_epoch": 9,
+                                "upstream_revision": 100
+                            }
+                        },
+                        "request_id": 16
+                    },
+                    "event": "renew_reply",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 3718300,
+                            "epoch": 9,
+                            "known_revision": 100,
+                            "last_seq": 2,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "active",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": 3118500
+                    },
+                    "now_ms": 2818500
+                },
+                {
+                    "args": {
+                    },
+                    "event": "disconnect",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_release",
+                                "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                                "meter": {
+                                    "epoch": 9,
+                                    "rx": 0,
+                                    "scope": "tunnel",
+                                    "seq": 3,
+                                    "tx": 0
+                                },
+                                "renew_token": "",
+                                "request_id": 17
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 3718300,
+                            "epoch": 9,
+                            "known_revision": 100,
+                            "last_seq": 2,
+                            "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                            "meter_scope": "tunnel",
+                            "phase": "released",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 2818600
+                },
+                {
+                    "args": {
+                        "kind": "session",
+                        "known_revision": 100,
+                        "meter_scope": "tunnel",
+                        "profile_id": "3f9c2a7b1d4e8f60"
+                    },
+                    "event": "start",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "config_sha256": "",
+                                "kind": "send_acquire",
+                                "lease_kind": "session",
+                                "profile_id": "3f9c2a7b1d4e8f60",
+                                "renew_token": "",
+                                "request_id": 18,
+                                "standby": false
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 0,
+                            "epoch": 0,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "",
+                            "meter_scope": "tunnel",
+                            "phase": "acquiring",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 2819600
+                },
+                {
+                    "args": {
+                    },
+                    "event": "disconnect",
+                    "expect": {
+                        "actions": [
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 0,
+                            "epoch": 0,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "",
+                            "meter_scope": "tunnel",
+                            "phase": "released",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 2819610
+                },
+                {
+                    "args": {
+                        "reply": {
+                            "grant": {
+                                "config_changed": false,
+                                "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                "expires_at_ms": 1763126900000,
+                                "kind": "session",
+                                "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                "profile_id": "3f9c2a7b1d4e8f60",
+                                "renew_after_s": 300,
+                                "renew_token": "",
+                                "seq": 4,
+                                "traffic_accounting_epoch": 11,
+                                "ttl_s": 900,
+                                "tunnel_api_base": "",
+                                "upstream_revision": 100
+                            },
+                            "kind": "granted"
+                        },
+                        "request_id": 18
+                    },
+                    "event": "acquire_reply",
+                    "expect": {
+                        "actions": [
+                            {
+                                "api_base": "",
+                                "kind": "send_release",
+                                "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                "meter": {
+                                    "epoch": 11,
+                                    "rx": 0,
+                                    "scope": "tunnel",
+                                    "seq": 5,
+                                    "tx": 0
+                                },
+                                "renew_token": "",
+                                "request_id": 19
+                            }
+                        ],
+                        "state": {
+                            "api_base": "",
+                            "deadline_ms": 0,
+                            "epoch": 0,
+                            "known_revision": 100,
+                            "last_seq": 0,
+                            "lease_id": "",
+                            "meter_scope": "tunnel",
+                            "phase": "released",
+                            "renew_token": "",
+                            "report_in_doubt": false,
+                            "unreported_rx": 0,
+                            "unreported_tx": 0
+                        },
+                        "wake_at_ms": -1
+                    },
+                    "now_ms": 2819660
+                }
+            ]
+        },
+        {
+            "app_only": false,
             "name": "terminal_on_renew_not_entitled",
             "rules": [
                 "terminal_leaves",
@@ -2410,6 +3884,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -2725,6 +4200,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -3040,6 +4516,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -3355,6 +4832,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -4422,6 +5900,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -4517,6 +5996,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -4585,6 +6065,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -4653,6 +6134,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -4721,6 +6203,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -4789,6 +6272,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -4857,6 +6341,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -4925,6 +6410,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -5072,6 +6558,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 200,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -5239,6 +6726,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -5307,6 +6795,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -5375,6 +6864,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -5443,6 +6933,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -5511,6 +7002,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -5579,6 +7071,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -5647,6 +7140,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -5715,6 +7209,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -5862,6 +7357,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -6004,6 +7500,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -6270,6 +7767,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -6479,6 +7977,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -6551,6 +8050,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -6783,6 +8283,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -6851,6 +8352,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -6919,6 +8421,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -6987,6 +8490,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -7055,6 +8559,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -7123,6 +8628,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -7191,6 +8697,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -7259,6 +8766,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 700,
                                     "scope": "tunnel",
                                     "seq": 5,
@@ -8257,6 +9765,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -8336,6 +9845,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 2,
@@ -8671,6 +10181,7 @@
                                 "kind": "send_release",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 65536,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -8841,6 +10352,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 100,
                                     "scope": "tunnel",
                                     "seq": 4,
@@ -8906,6 +10418,7 @@
                                 "kind": "send_release",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 150,
                                     "scope": "tunnel",
                                     "seq": 4,
@@ -9130,6 +10643,7 @@
                                 "kind": "send_release",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 10,
                                     "scope": "tunnel",
                                     "seq": 4,
@@ -9300,6 +10814,7 @@
                                 "kind": "send_release",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "proxy",
                                     "seq": 3,
@@ -9484,6 +10999,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -9670,6 +11186,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 1,
@@ -9749,6 +11266,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "tunnel",
                                     "seq": 2,
@@ -10372,6 +11890,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 10,
                                     "scope": "proxy",
                                     "seq": 1,
@@ -10440,6 +11959,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 10,
                                     "scope": "proxy",
                                     "seq": 1,
@@ -10508,6 +12028,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 10,
                                     "scope": "proxy",
                                     "seq": 1,
@@ -10576,6 +12097,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 10,
                                     "scope": "proxy",
                                     "seq": 1,
@@ -10644,6 +12166,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 10,
                                     "scope": "proxy",
                                     "seq": 1,
@@ -10712,6 +12235,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 10,
                                     "scope": "proxy",
                                     "seq": 1,
@@ -10780,6 +12304,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 10,
                                     "scope": "proxy",
                                     "seq": 1,
@@ -10848,6 +12373,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 10,
                                     "scope": "proxy",
                                     "seq": 1,
@@ -10995,6 +12521,7 @@
                                 "kind": "send_release",
                                 "lease_id": "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "proxy",
                                     "seq": 1,
@@ -11250,6 +12777,7 @@
                                 "kind": "send_renew",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 9000,
                                     "scope": "proxy",
                                     "seq": 1,
@@ -12799,6 +14327,7 @@
                                 "kind": "send_release",
                                 "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "meter": {
+                                    "epoch": 1,
                                     "rx": 0,
                                     "scope": "proxy",
                                     "seq": 1,

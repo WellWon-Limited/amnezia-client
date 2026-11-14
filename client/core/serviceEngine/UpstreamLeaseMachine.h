@@ -38,7 +38,10 @@
 //    backoff until the confirm budget (from tunnelUp) runs out -> LeaveNode(standby_unconfirmed).
 //    disconnect() before a grant releases nothing (a late grant is given back, as for any cancelled
 //    acquire).
-//  - Every report carries the session's meter scope (start()); it never changes for a lease. The lease's
+//  - Every report carries the session's meter scope (start()); it never changes for a lease. Every report
+//    also carries `epoch` = the accounting epoch the machine believes now (the grant's, replaced by the
+//    one of a rebaseline answer or a re-acquire): the server's exact fence - a report with another epoch
+//    is not charged. A cancelled acquire's late grant is released with that grant's own epoch. The lease's
 //    renew_token and tunnel_api_base ride on LeaseReady, SendRenew and SendRelease (LeaseAction::route).
 //  - rebaseline: zero bytes of the report were charged; the counters restart from now, the new epoch is
 //    kept. config_changed: reported once; the running session is never interrupted for it.
@@ -264,7 +267,7 @@ public:
                 a.kind = LeaseActionKind::SendRelease;
                 a.requestId = ++m_nextId;
                 a.leaseId = r.grant.leaseId;
-                a.meter = UpstreamMeter{r.grant.seq + 1, 0, 0, m_cancelledScope};
+                a.meter = UpstreamMeter{r.grant.seq + 1, 0, 0, m_cancelledScope, r.grant.accountingEpoch};
                 a.route = LeaseRoute{r.grant.renewToken, r.grant.tunnelApiBase};
                 s.actions << a;
             }
@@ -406,7 +409,7 @@ public:
                 if (nowMs >= m_retryAtMs)
                     sendRenew(nowMs, s);
             } else if (m_nextRenewMs >= 0 && nowMs >= m_nextRenewMs) { // a probe has no schedule (-1)
-                m_frozen = UpstreamMeter{m_lastSeq + 1, m_unRx, m_unTx, m_scope};
+                m_frozen = UpstreamMeter{m_lastSeq + 1, m_unRx, m_unTx, m_scope, m_epoch};
                 m_frozenValid = true;
                 m_unRx = m_unTx = 0;
                 sendRenew(nowMs, s);
@@ -425,8 +428,8 @@ public:
             a.kind = LeaseActionKind::SendRelease;
             a.requestId = ++m_nextId;
             a.leaseId = m_leaseId;
-            a.meter = m_frozenValid ? UpstreamMeter{m_frozen.seq, m_frozen.rxDelta + m_unRx, m_frozen.txDelta + m_unTx, m_scope}
-                                    : UpstreamMeter{m_lastSeq + 1, m_unRx, m_unTx, m_scope};
+            a.meter = m_frozenValid ? UpstreamMeter{m_frozen.seq, m_frozen.rxDelta + m_unRx, m_frozen.txDelta + m_unTx, m_scope, m_epoch}
+                                    : UpstreamMeter{m_lastSeq + 1, m_unRx, m_unTx, m_scope, m_epoch};
             a.route = m_route;
             s.actions << a;
         } else if ((m_phase == LeasePhase::Acquiring || m_phase == LeasePhase::Provisional)
@@ -587,6 +590,7 @@ private:
         a.kind = LeaseActionKind::SendRenew;
         a.requestId = m_inflightId;
         a.leaseId = m_leaseId;
+        m_frozen.epoch = m_epoch; // the epoch the device believes NOW (a retry after a rebaseline carries the new one)
         a.meter = m_frozen;
         a.route = m_route;
         s.actions << a;

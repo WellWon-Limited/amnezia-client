@@ -268,6 +268,9 @@ static void wire()
           && m.value("tx_bytes_delta").toInteger() == 0);
     CHECK(QJsonDocument::fromJson(upstreamMeterBody({1, kUpstreamMaxDeltaBytes * 2, 0})).object()
               .value("rx_bytes_delta").toInteger() == kUpstreamMaxDeltaBytes);
+    // Backend review 14.11: `epoch` is sent when known, absent when not (0).
+    CHECK(QJsonDocument::fromJson(upstreamMeterBody({1, 2, 3, MeterScope::Tunnel, 9})).object().value("epoch").toInteger() == 9);
+    CHECK(!QJsonDocument::fromJson(upstreamMeterBody({1, 2, 3, MeterScope::Tunnel, 0})).object().contains("epoch"));
 }
 
 // --- 3) the machine -----------------------------------------------------------------------------------
@@ -427,6 +430,37 @@ static void rebaselineAndConfigChanged()
     m.baselineBytes(1000, 100);
     m.onTunnelBytes(1010, 101);
     CHECK(m.unreportedRx() == 50 && m.unreportedTx() == 5);
+}
+
+// Backend review 14.11: the server fences reports by `epoch`. Every renew/release carries the epoch the
+// machine believes when it SENDS: the grant's, the rebaseline answer's after it (a fresh report and the
+// retry of an unanswered one alike), and a cancelled acquire's late grant is released with its own.
+static void epochFence()
+{
+    LeaseStep s;
+    UpstreamLeaseMachine m = started(s);
+    s = m.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson(kLeaseA, 0, kServerT0 + 900000,
+                                                                                     "session", 300, 7)), T);
+    s = m.tick(T + 300000);
+    CHECK(must(s, LeaseActionKind::SendRenew).meter.epoch == 7);
+    s = m.onRenewReply(sentId(s, LeaseActionKind::SendRenew), renewed(1, kServerT0 + 1200000, true, false, 8), T + 300100);
+    s = m.tick(T + 600100);
+    const LeaseAction r2 = must(s, LeaseActionKind::SendRenew);
+    CHECK(r2.meter.epoch == 8 && r2.meter.seq == 2);
+    s = m.onRenewReply(r2.requestId, RenewReply(), T + 600200); // no answer: retried
+    s = m.tick(T + 700000);
+    const LeaseAction r2b = must(s, LeaseActionKind::SendRenew);
+    CHECK(r2b.meter.seq == 2 && r2b.meter.epoch == 8);
+    CHECK(QJsonDocument::fromJson(upstreamMeterBody(r2b.meter)).object().value("epoch").toInteger() == 8);
+    s = m.disconnect(T + 700100);
+    CHECK(must(s, LeaseActionKind::SendRelease).meter.epoch == 8);
+    // Cancelled acquire: released with the late grant's own epoch.
+    LeaseStep s2;
+    UpstreamLeaseMachine c = started(s2);
+    const quint64 aid = sentId(s2, LeaseActionKind::SendAcquire);
+    c.disconnect(T + 10);
+    s2 = c.onAcquireReply(aid, granted(leaseJson(kLeaseA, 4, kServerT0 + 900000, "session", 300, 11)), T + 20);
+    CHECK(must(s2, LeaseActionKind::SendRelease).meter.epoch == 11);
 }
 
 static void terminalCodes()
@@ -1002,6 +1036,7 @@ int main(int argc, char **argv)
     retrySameSeq();
     seqMonotonic();
     rebaselineAndConfigChanged();
+    epochFence();
     terminalCodes();
     beforeBringUp();
     expiryRule();
