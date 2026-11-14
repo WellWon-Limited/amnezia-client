@@ -928,6 +928,40 @@ private func testRenewerProxyScope() {
     r2.stop()
 }
 
+// The status after the renewer object is gone: a terminal answer keeps its code for the rest of the tunnel
+// session (before: `state: terminal` with an empty code once the renewer was torn down).
+private func testTerminalMemoAfterRenewerGone() {
+    var memo = UpstreamTerminalMemo()
+    expect(memo.status == nil, "no terminal answer -> no status object")
+    // The terminal answer arrives through the real renewer, then the renewer is torn down (stop/release).
+    let transport = FakeTransport(), clock = TestClock(), bytes = Bytes()
+    let terminalDone = DispatchSemaphore(value: 0)
+    var renewer: UpstreamLeaseRenewer? = makeRenewer(transport, clock, bytes) { code in
+        memo.record(code)
+        terminalDone.signal()
+    }
+    renewer?.startActive(lease: lease(seq: 1, epoch: 2))
+    clock.advance(300_000)
+    transport.answer(403, #"{"code":"not_entitled"}"#)
+    renewer?.fireForTest()
+    renewer?.drainForTest()
+    expect(terminalDone.wait(timeout: .now() + 2) == .success, "terminal handler ran")
+    renewer?.stop()
+    renewer = nil
+    let st = memo.status
+    expect(st?.state == "terminal" && st?.code == "not_entitled", "terminal code persists after the renewer: \(String(describing: st))")
+    expect(str(st?.dictionary["code"]) == "not_entitled" && str(st?.dictionary["state"]) == "terminal", "status dictionary carries the code")
+    expect(st?.expiresInMs == 0 && st?.seq == 0, "no lease data after the renewer is gone")
+    // A later terminal code in the same session does not overwrite the first one.
+    memo.record("lease_gone")
+    expect(memo.status?.code == "not_entitled", "first terminal answer wins")
+    // A fresh tunnel start clears it.
+    memo.reset()
+    expect(memo.status == nil, "fresh tunnel start: no terminal status")
+    memo.record("")
+    expect(memo.status?.state == "terminal" && memo.status?.code == "", "an empty code is still terminal")
+}
+
 @main
 struct UpstreamLeaseTestsMain {
     static func main() {
@@ -954,6 +988,7 @@ struct UpstreamLeaseTestsMain {
         testProxyAccumulator()
         testMeterTagsEnvelope()
         testRenewerProxyScope()
+        testTerminalMemoAfterRenewerGone()
         if failures > 0 {
             fputs("Upstream lease tests: \(failures) of \(checks) checks FAILED\n", stderr)
             exit(1)

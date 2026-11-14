@@ -18,6 +18,7 @@ final class TribeUpstreamState {
     private var wantsStatsStorage = false
     private var proxyMeterStorage = UpstreamProxyMeterAccumulator()
     private var lastStatsErrorStorage = ""
+    private var terminalStorage = UpstreamTerminalMemo()
 
     var renewer: UpstreamLeaseRenewer? {
         get { lock.lock(); defer { lock.unlock() }; return renewerStorage }
@@ -61,6 +62,19 @@ final class TribeUpstreamState {
     var coreStoppedByLease: Bool {
         get { lock.lock(); defer { lock.unlock() }; return coreStoppedStorage }
         set { lock.lock(); coreStoppedStorage = newValue; lock.unlock() }
+    }
+
+    // The terminal answer's code for the rest of the tunnel session (status after the renewer is gone).
+    func recordTerminal(code: String) {
+        lock.lock(); terminalStorage.record(code); lock.unlock()
+    }
+
+    func resetTerminal() {
+        lock.lock(); terminalStorage.reset(); lock.unlock()
+    }
+
+    var terminalStatus: UpstreamLeaseStatus? {
+        lock.lock(); defer { lock.unlock() }; return terminalStorage.status
     }
 }
 
@@ -139,6 +153,7 @@ extension PacketTunnelProvider {
         tribeUpstream.renewer?.stop()
         tribeUpstream.renewer = nil
         tribeUpstream.coreStoppedByLease = false
+        tribeUpstream.resetTerminal()
         let profileId: String
         switch plan {
         case .none, .invalid:
@@ -236,6 +251,7 @@ extension PacketTunnelProvider {
     // no On-Demand (never armed for Xray, CONNECT-INVARIANTS §27). The app reads `upstream.state =
     // terminal` + code from the next status reply and leaves the node through its dead-session path.
     func upstreamLeaseTerminal(code: String) {
+        tribeUpstream.recordTerminal(code: code)
         tribeUpstream.coreStoppedByLease = true
         let stopped: Bool = xrayNativeLifecycleGate.withExclusive {
             let active = xrayRuntimeSession.snapshot()
@@ -272,26 +288,22 @@ extension PacketTunnelProvider {
     // Adds `upstream` to the Xray status reply of an upstream session (absent for every other session).
     func appendUpstreamStatus(to response: inout [String: Any]) {
         guard let renewer = tribeUpstream.renewer else {
-            if upstreamBlocksCoreRestart {
-                // Renewer gone after the terminal answer was applied: keep telling the app.
-                response["upstream"] = lastUpstreamTerminalStatus()
+            // Renewer gone after the terminal answer was applied: keep telling the app, code included.
+            if let terminal = tribeUpstream.terminalStatus {
+                response["upstream"] = terminal.dictionary
             }
             return
         }
         response["upstream"] = renewer.status().dictionary
     }
 
-    private func lastUpstreamTerminalStatus() -> [String: Any] {
-        var s = UpstreamLeaseStatus()
-        s.state = "terminal"
-        return s.dictionary
-    }
-
     // {"action":"upstream_lease_set","upstream_lease":{...}} -> the reply {"upstream":{...}} (the same
     // object as in the status reply). A broken lease leaves the session pending (logged by field name).
     func handleUpstreamLeaseSetMessage(_ message: [String: Any], completionHandler: @escaping (Data?) -> Void) {
         guard protoType == .xray, let renewer = tribeUpstream.renewer else {
-            completionHandler(try? JSONSerialization.data(withJSONObject: ["upstream": UpstreamLeaseStatus().dictionary]))
+            // The same object as the status reply: a session that ended on a terminal answer says so.
+            let status = (protoType == .xray ? tribeUpstream.terminalStatus : nil) ?? UpstreamLeaseStatus()
+            completionHandler(try? JSONSerialization.data(withJSONObject: ["upstream": status.dictionary]))
             return
         }
         let (lease, why) = UpstreamLeaseWire.parseLeaseEnvelope(message[UpstreamProviderKeys.lease])

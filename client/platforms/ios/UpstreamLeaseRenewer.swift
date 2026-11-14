@@ -53,6 +53,30 @@ struct UpstreamLeaseStatus: Equatable {
     }
 }
 
+// The terminal lease answer of this tunnel session, kept after the renewer object is gone (stopped or
+// released): the status reply keeps `state: terminal` WITH the server's code for the rest of the session,
+// so the app's journal and its leave path see why the core was stopped. A fresh tunnel start clears it.
+struct UpstreamTerminalMemo: Equatable {
+    private(set) var code: String?
+
+    // A fresh tunnel start (not a core restart): no terminal answer yet.
+    mutating func reset() { code = nil }
+
+    // The first terminal answer of the session wins; an empty code is still a terminal answer.
+    mutating func record(_ terminalCode: String) {
+        if code == nil { code = terminalCode }
+    }
+
+    // The status object for a session whose renewer is gone; nil = no terminal answer in this session.
+    var status: UpstreamLeaseStatus? {
+        guard let code else { return nil }
+        var s = UpstreamLeaseStatus()
+        s.state = "terminal"
+        s.code = code
+        return s
+    }
+}
+
 enum UpstreamLeaseClock {
     // Milliseconds of a clock that keeps running while the device sleeps (contract section 7):
     // CLOCK_MONOTONIC_RAW = mach_continuous_time (ContinuousClock on iOS 16+). Never DispatchTime,
