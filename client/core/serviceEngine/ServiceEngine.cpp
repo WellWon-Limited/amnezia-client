@@ -187,6 +187,10 @@ UpstreamTierGate ServiceEngine::tierGate() const
     g.failed = m_failedThisSession;
     for (auto it = m_attemptExcluded.constBegin(); it != m_attemptExcluded.constEnd(); ++it)
         g.failed.insert(it.key());
+    if (m_fastTierOpen)
+        for (const SubscriptionNode &n : m_merged)
+            if (!n.upstream.has_value())
+                g.ownPreFailed.insert(n.nodeId);
     return g;
 }
 
@@ -861,6 +865,31 @@ bool ServiceEngine::connect(QString &error)
     if (!candidate)
         if (const SubscriptionNode *pinned = pinnedCandidate())
             candidate = *pinned;
+    // Upstream nodes: own tier pre-exhausted by evidence (decideFastTierOpen) - decided for this attempt
+    // before network memory and the automatic pick; never when a pin / an interrupted target decided.
+    m_fastTierOpen = false;
+    m_fastTierWhy.clear();
+    if (upstreamNodesEnabled()) {
+        int own = 0;
+        bool upstreamUsable = false;
+        const UpstreamTierGate g0 = tierGate();
+        for (const SubscriptionNode *n : autoTierPool(m_merged, m_modeGate.inForce())) {
+            if (n->upstream.has_value())
+                upstreamUsable = upstreamUsable || (!g0.failed.contains(n->nodeId));
+            else
+                ++own;
+        }
+        FastTierEvidence ev = m_fastEvidence;
+        if (ev.nowMs <= 0)
+            ev.nowMs = QDateTime::currentMSecsSinceEpoch();
+        const FastTierDecision fd = decideFastTierOpen(ev, TuningStore::flag(QLatin1String(kUpstreamFastTierFlag), true),
+                                                       candidate.has_value(), own, upstreamUsable,
+                                                       upstreamFastOpenWindowMsTuned());
+        m_fastTierOpen = fd.fire;
+        m_fastTierWhy = fd.why;
+        if (fd.fire)
+            appendSwitchLog(QStringLiteral("own tier pre-exhausted by evidence: %1 own=%2").arg(fd.evidence).arg(own));
+    }
     // Plan v3 step 5: network memory - the node that last carried data on this network goes first
     // after the manual choice (same eligibility as the automatic paths; no I/O).
     m_networkMemoryStartNodeId.clear();
@@ -1379,6 +1408,7 @@ void ServiceEngine::requestStop() // AVPN
     m_rebindHealTries = 0; // AVPN BUG-4
     // AVPN awg31-xray-v1: новая сессия пользователя — сессионные провалы транспортов и стрик проб забыты.
     m_failedThisSession.clear();
+    m_fastTierOpen = false; // the next connect() decides on fresh evidence
     m_networkMemoryStartNodeId.clear();
     m_probeFailStreak = 0;
     m_dataPlaneFailStreak = 0;  // AVPN (ревью волны, MAJOR-1): явный стоп = новая сессия наблюдения

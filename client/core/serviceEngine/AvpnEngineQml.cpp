@@ -658,6 +658,11 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // The direct base is read at each call (edge walk moves m_baseUrl).
     m_tunnel.configureUpstream(m_nam, [this]() { return m_baseUrl; }, kConfigPubKeyHex,
                                [this]() { return authToken(); });
+    // The /v1/config requests are API path evidence too (same rule as noteApiOutcome).
+    connect(m_configSvc, &avpn::ConfigService::transportFailed, this,
+            [this]() { m_apiTransportFailMs = QDateTime::currentMSecsSinceEpoch(); });
+    connect(m_configSvc, &avpn::ConfigService::transportOk, this,
+            [this]() { m_apiAnswerMs = QDateTime::currentMSecsSinceEpoch(); });
     // AVPN (разбор 2026-09-23): IP ВСЕХ edge-кандидатов — в carve-out заранее: любой обычный старт
     // уже вырезает каждый вход, поэтому смена edge не требует перезапуска туннеля.
     resolveApiCarveHosts(avpn::edgeHosts(avpn::edgeCandidates(avpn::ConfigStore::loadEdges(), kBakedEdges)));
@@ -2264,6 +2269,9 @@ void AvpnEngineQml::probeNodeRtt()
         finishStartPreparation(QStringLiteral("no_rtt_targets"));
         return;
     }
+    // Upstream nodes: the round is also reachability evidence of own nodes (stubs have no ICMP target).
+    m_fastRoundTargets = int(targets.size());
+    m_fastRoundAnswered.clear();
 
     m_rttProbe->probeAll(
         targets, 1500,
@@ -2273,6 +2281,8 @@ void AvpnEngineQml::probeNodeRtt()
             avpn::TribeJournal::append(QStringLiteral("rtt"),
                                        {{QStringLiteral("node"), nodeId}, {QStringLiteral("ms"), rttMs}});
             mergeRttSample(m_nodeRtt, nodeId, rttMs);
+            if (rttMs >= 0)
+                m_fastRoundAnswered.insert(nodeId);
             // AVPN: авто-выбор «быстрейший» берёт RTT отсюда (pickByMeasuredRtt); merge — остальные
             // ноды кэша сохраняются, «нет ответа» не затирает свежий прошлый замер (K5/B9).
             m_engine.mergeMeasuredRtt({{nodeId, rttMs}});
@@ -2282,6 +2292,9 @@ void AvpnEngineQml::probeNodeRtt()
             if (epoch != m_rttEpoch) return;
             m_rttInFlight = false;
             m_prepRoundDone = true;
+            m_fastRoundAtMs = QDateTime::currentMSecsSinceEpoch();
+            m_fastRoundProbed = m_fastRoundTargets;
+            m_fastRoundAnsweredN = int(m_fastRoundAnswered.size());
             // A11: подготовка старта завершается, когда есть и замер, и ответ refresh (или его провал);
             // бюджет 6 с — страховка (onSelectionBudget).
             if (!m_preparingStart || m_prepPoolSettled)
@@ -5474,6 +5487,7 @@ void AvpnEngineQml::guardedStart()
     // на время вызова, чтобы переисполнение guardedStart из этого цикла отложилось (см. гард выше), а не
     // застекало второй loop.exec(). QScopedValueRollback гарантирует сброс даже при исключении.
     syncStandbyCandidates(); // upstream nodes: pack candidates against the pool in force (pure, no I/O)
+    m_engine.setFastTierEvidence(fastTierEvidenceNow()); // decided inside connect() (pure, no I/O)
     bool ok;
     {
         QScopedValueRollback<bool> syncGuard(m_inSyncNetCall, true);
@@ -7916,6 +7930,12 @@ void AvpnEngineQml::noteApiOutcome(QNetworkReply *reply)
         else if (o == ApiOutcome::Success && m_configSvc->reportNetworkSuccess())
             reliabilityEvent(QStringLiteral("config_refetch why=api_path_back"));
     }
+    // Upstream nodes: direct API path evidence (decideFastTierOpen) - only "no HTTP answer at all" is a
+    // transport failure; any HTTP answer (a refusal, a 5xx) is our server or its edge speaking.
+    if (code > 0)
+        m_apiAnswerMs = now;
+    else if (o == ApiOutcome::Failure)
+        m_apiTransportFailMs = now;
     if (m_whitelistDetector) {
         if (code > 0)
             m_whitelistDetector->noteControlPlaneOk();
@@ -10071,6 +10091,19 @@ void AvpnEngineQml::applyUpstreamTunnelStatus(const QJsonObject &upstream)
     }
 }
 
+avpn::FastTierEvidence AvpnEngineQml::fastTierEvidenceNow() const
+{
+    avpn::FastTierEvidence e;
+    e.nowMs = QDateTime::currentMSecsSinceEpoch();
+    e.rttRoundAtMs = m_fastRoundAtMs;
+    e.ownProbed = m_fastRoundProbed;
+    e.ownAnswered = m_fastRoundAnsweredN;
+    e.apiTransportFailAtMs = m_apiTransportFailMs;
+    e.apiAnswerAtMs = m_apiAnswerMs;
+    e.whitelistActive = m_whitelistDetector && m_whitelistDetector->active();
+    return e;
+}
+
 QString AvpnEngineQml::upstreamNetworkKeyNow() const
 {
     // With our tunnel up the platform reports the tunnel's medium (macOS utun, iOS Wi-Fi as cellular):
@@ -10146,6 +10179,7 @@ void AvpnEngineQml::maybeRefreshStandby(const char *why, bool force)
         avpn::UpstreamLeaseClient *c = m_tunnel.upstreamClient();
         if (!c)
             return;
+        (status > 0 ? m_apiAnswerMs : m_apiTransportFailMs) = QDateTime::currentMSecsSinceEpoch();
         if (status == 200) {
             const avpn::StandbyParse p = avpn::parseStandbyPack(body, sig, c->publicKeyHex());
             if (!p.ok()) {

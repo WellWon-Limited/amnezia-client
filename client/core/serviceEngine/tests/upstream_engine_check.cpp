@@ -1161,7 +1161,15 @@ struct ColdResult {
     QStringList standbyAcquires; // profiles acquired through the tunnel
     QStringList leaves;      // codes of leave events
     bool provisionalUsed = false;
+    int ownUps = 0;          // own nodes the tunnel was asked to start
+    qint64 firstProviderAtMs = -1; // fake clock from the tap to the first provider bring-up
 };
+
+// The modelled costs on the fake clock (from the code, see the report): the start preparation's ICMP
+// round (probeAll timeout 1500 ms < soft budget kStartPrepSoftBudgetMs 2000 ms), an own start that does
+// not come up (iOS: the start watchdog, up to 3 x 15 s), a direct acquire without an answer (its bound).
+static const qint64 kIcmpRoundMs = 1500;
+static const qint64 kOwnStartFailMs = 45000;
 
 static QByteArray standbyPackBody(const TestKey &key, qint64 issuedMs, qint64 revision, const QList<QPair<QString, int>> &profiles,
                                   QHash<QString, QByteArray> &configs)
@@ -1184,7 +1192,8 @@ static QByteArray standbyPackBody(const TestKey &key, qint64 issuedMs, qint64 re
     return QJsonDocument(pack).toJson(QJsonDocument::Compact);
 }
 
-static ColdResult coldStart(qint64 configAgeH, bool packFresh, bool lkgHasStubs, TunnelAnswer answer)
+static ColdResult coldStart(qint64 configAgeH, bool packFresh, bool lkgHasStubs, TunnelAnswer answer,
+                            bool fastEvidence = false)
 {
     const TestKey key;
     const qint64 now = 1763200000000LL;
@@ -1218,6 +1227,17 @@ static ColdResult coldStart(qint64 configAgeH, bool packFresh, bool lkgHasStubs,
     UpstreamLeaseOwner owner(&io);
     ColdResult res;
     e.beginUserAttempt();
+    // The tap at fake time 0; the start preparation runs its ICMP round (own nodes: no answer).
+    qint64 clock = kIcmpRoundMs;
+    if (fastEvidence) {
+        FastTierEvidence ev;
+        ev.nowMs = now;
+        ev.rttRoundAtMs = now;          // the round just completed
+        ev.ownProbed = 4;
+        ev.ownAnswered = 0;
+        ev.apiTransportFailAtMs = now - 20000; // the startup /v1/config got no answer (its 15 s bound)
+        e.setFastTierEvidence(ev);
+    }
     bool connecting = e.connect(err);
     qint64 mono = 1000;
     for (int round = 0; round < 12 && connecting && !res.connected; ++round) {
@@ -1230,6 +1250,8 @@ static ColdResult coldStart(qint64 configAgeH, bool packFresh, bool lkgHasStubs,
             break;
         if (!isUpstreamNode(*n)) {
             // Own node: no handshake in the whitelist window -> native Error during the start.
+            ++res.ownUps;
+            clock += kOwnStartFailMs;
             e.onTunnelError();
             e.noteStartFailedForTier(QStringLiteral("native_error"));
             connecting = e.connect(err);
@@ -1242,6 +1264,7 @@ static ColdResult coldStart(qint64 configAgeH, bool packFresh, bool lkgHasStubs,
             sc = c;
         auto ev = owner.begin(*n, e.upstreamRevision(), sc, mono, now);
         ev = owner.onAcquireReply(io.last("acquire")->id, failed("transport"), mono + 50); // the API is unreachable
+        clock += upstreamAcquireTimeoutMsTuned(); // the direct acquire's bound
         if (const UpstreamOwnerEvent *f = findEv(ev, UpstreamOwnerEventKind::StartFailed)) {
             e.excludeForAttempt(n->nodeId, f->code);
             e.onTunnelError();
@@ -1251,6 +1274,8 @@ static ColdResult coldStart(qint64 configAgeH, bool packFresh, bool lkgHasStubs,
         const UpstreamOwnerEvent *b = findEv(ev, UpstreamOwnerEventKind::BringUp);
         CHECK(b && b->provisional && b->config == packConfigs.value(n->upstream->profileId));
         res.provisionalUsed = res.provisionalUsed || (b && b->provisional);
+        if (res.firstProviderAtMs < 0)
+            res.firstProviderAtMs = clock;
         // The core started from the pack; the platform reports Connected -> Verifying + tunnelUp.
         CHECK(e.onTunnelConnected() && e.isVerifying());
         owner.tunnelUp(mono + 200);
@@ -1306,6 +1331,19 @@ static void coldStartWhitelistWindow()
     for (int i = 0; i < 3 && i < r.ups.size(); ++i)
         CHECK(!isStubId(r.ups.at(i))); // own nodes first, K = 3 of them
     CHECK(r.ups.value(3) == QLatin1String("up:aaaaaaaaaaaaaaa0") && r.standbyAcquires == QStringList({"aaaaaaaaaaaaaaa0"}));
+    CHECK(r.ownUps == 3 && r.firstProviderAtMs == kIcmpRoundMs + 3 * kOwnStartFailMs + upstreamAcquireTimeoutMsTuned());
+    // With the evidence of a whitelist window (no own node answered the round, the API got no answer):
+    // the first provider start without any own bring-up, ~7.5 s after the tap instead of ~2.5 min.
+    r = coldStart(24, true, true, TunnelAnswer::Grant, /*fastEvidence=*/true);
+    CHECK(r.connected && isStubId(r.node) && r.ownUps == 0 && !r.ups.isEmpty() && isStubId(r.ups.first()));
+    CHECK(r.firstProviderAtMs == kIcmpRoundMs + upstreamAcquireTimeoutMsTuned() && r.firstProviderAtMs <= 8000);
+    r = coldStart(24, true, false, TunnelAnswer::Grant, true); // pack-sourced candidates: the same
+    CHECK(r.connected && r.ownUps == 0);
+    // Every provider refuses the seat: the attempt ends - never a silent fall-back into own-node starts.
+    r = coldStart(24, true, true, TunnelAnswer::NoSeat, true);
+    CHECK(!r.connected && r.ownUps == 0);
+    for (const QString &u : r.ups)
+        CHECK(isStubId(u));
     // The LKG subscription predates the profiles (no stubs): pack-sourced candidates, same result.
     r = coldStart(24, true, false, TunnelAnswer::Grant);
     CHECK(r.connected && isStubId(r.node) && r.provisionalUsed);
@@ -1366,6 +1404,143 @@ static void coldStartWhitelistWindow()
     CHECK(geo.nodes.size() == 2 && !isSupportedProtoNode(geo.nodes[0]) && isSupportedProtoNode(geo.nodes[1]));
 }
 
+// --- 9) own tier pre-exhausted by evidence (D9 "unreachable in stage 1") -----------------------------
+static void fastTierOpen()
+{
+    const qint64 now = 1763200000000LL, w = 60000;
+    FastTierEvidence ev;
+    ev.nowMs = now;
+    ev.rttRoundAtMs = now - 2000;
+    ev.ownProbed = 4;
+    ev.ownAnswered = 0;
+    ev.apiTransportFailAtMs = now - 10000;
+    CHECK(decideFastTierOpen(ev, true, false, 4, true, w).fire);
+    CHECK(decideFastTierOpen(ev, true, false, 4, true, w).evidence.contains(QLatin1String("own_probed=4")));
+    const auto why = [&](const FastTierEvidence &x, bool en = true, bool manual = false, int own = 4, bool up = true) {
+        return decideFastTierOpen(x, en, manual, own, up, w).why;
+    };
+    FastTierEvidence x = ev;
+    x.ownAnswered = 1;
+    CHECK(why(x) == QLatin1String("own_answered"));             // one own node answered: never
+    x = ev;
+    x.apiAnswerAtMs = now - 5000;                                // a refusal / HTTP answer after the failure
+    CHECK(why(x) == QLatin1String("api_alive"));
+    x.whitelistActive = true;                                     // ... unless the whitelist detector says so
+    CHECK(why(x) == QLatin1String("fired"));
+    x = ev;
+    x.apiTransportFailAtMs = -1;
+    CHECK(why(x) == QLatin1String("api_alive"));                  // ICMP blocked but the API path unknown/alive
+    x.apiTransportFailAtMs = now - w - 1;
+    CHECK(why(x) == QLatin1String("api_alive"));                  // the failure is older than the window
+    CHECK(why(ev, true, false, 4, false) == QLatin1String("no_upstream"));
+    x = ev;
+    x.rttRoundAtMs = now - w - 1;
+    CHECK(why(x) == QLatin1String("stale_round"));
+    x.rttRoundAtMs = -1;
+    CHECK(why(x) == QLatin1String("no_round"));
+    x = ev;
+    x.ownProbed = 1;
+    CHECK(why(x) == QLatin1String("too_few_probed"));             // min(2, own count) must be probed
+    CHECK(why(x, true, false, 1) == QLatin1String("fired"));      // a pool with one own node: one is enough
+    x.ownProbed = 0;
+    CHECK(why(x, true, false, 0) == QLatin1String("too_few_probed"));
+    CHECK(why(ev, true, true) == QLatin1String("manual"));
+    CHECK(why(ev, false) == QLatin1String("off"));
+    CHECK(upstreamFastOpenWindowMsFrom(0) == 10000 && upstreamFastOpenWindowMsFrom(1e9) == 300000
+          && upstreamFastOpenWindowMsFrom(std::numeric_limits<double>::quiet_NaN()) == 60000);
+
+    // The engine: Auto goes straight to the upstream tier; a pin is unaffected; the next attempt decides
+    // again; the kill switch off = the decision without the rule.
+    QString err;
+    const auto fresh = [&](bool fastSwitch) {
+        TuningStore::set({}, {{QStringLiteral("upstream_nodes"), true}, {QStringLiteral("xray_client"), true},
+                              {QStringLiteral("transport_auto_pick"), true},
+                              {QLatin1String(kUpstreamFastTierFlag), fastSwitch}}, {}, {});
+    };
+    fresh(true);
+    {
+        ServiceEngine e;
+        FakeTunnel t;
+        e.setTunnel(&t);
+        CHECK(e.loadSubscription(body(realisticPool()), err));
+        e.setFastTierEvidence(ev);
+        CHECK(e.connect(err) && t.ups.last() == QLatin1String("up:aaaaaaaaaaaaaaa0") && e.fastTierOpen());
+        CHECK(e.switchLog().join('\n').contains(QLatin1String("own tier pre-exhausted by evidence: own_probed=4")));
+        // The upstream tier used up too (both tier 1 and tier 2 fail their data check): no own node.
+        e.setVerifyEveryTransport(true);
+        for (int i = 0; i < 6 && e.state() != EngineState::Error; ++i) {
+            if (!e.onTunnelConnected())
+                break;
+            e.verifyFailed(QStringLiteral("upstream no_data (failover)"));
+            if (e.state() == EngineState::Switching)
+                e.onTunnelDisconnected();
+        }
+        for (const QString &u : t.ups)
+            CHECK(isStubId(u));
+        CHECK(e.state() == EngineState::Error);
+        // Next attempt: an own node answered the new round - own nodes again.
+        e.requestStop();
+        e.beginUserAttempt();
+        FastTierEvidence recovered = ev;
+        recovered.ownAnswered = 2;
+        e.setFastTierEvidence(recovered);
+        CHECK(e.connect(err) && !isStubId(t.ups.last()) && !e.fastTierOpen()
+              && e.fastTierWhy() == QLatin1String("own_answered"));
+        // A pin of an own node: never pre-exhausted.
+        e.requestStop();
+        e.beginUserAttempt();
+        e.setFastTierEvidence(ev);
+        CHECK(e.setPinnedNode(QStringLiteral("9"), err) && e.connect(err) && t.ups.last() == QLatin1String("9")
+              && e.fastTierWhy() == QLatin1String("manual"));
+    }
+    // The facade's own restart inside the attempt (a start Error, no stop): connect() decides again on the
+    // evidence of that moment - an own node answered now, so own nodes are used again.
+    {
+        ServiceEngine e;
+        FakeTunnel t;
+        e.setTunnel(&t);
+        CHECK(e.loadSubscription(body(realisticPool()), err));
+        e.setFastTierEvidence(ev);
+        CHECK(e.connect(err) && isStubId(t.ups.last()));
+        e.excludeForAttempt(t.ups.last(), QStringLiteral("transport"));
+        e.onTunnelError();
+        FastTierEvidence answered = ev;
+        answered.ownAnswered = 1;
+        e.setFastTierEvidence(answered);
+        CHECK(e.connect(err) && !isStubId(t.ups.last()) && !e.fastTierOpen());
+    }
+    // Kill switch off: the same evidence changes nothing (own nodes first).
+    fresh(false);
+    {
+        ServiceEngine e;
+        FakeTunnel t;
+        e.setTunnel(&t);
+        CHECK(e.loadSubscription(body(realisticPool()), err));
+        e.setFastTierEvidence(ev);
+        CHECK(e.connect(err) && !isStubId(t.ups.last()) && !e.fastTierOpen() && e.fastTierWhy() == QLatin1String("off"));
+    }
+    // upstream_nodes off: identical picks with or without the evidence (deterministic pool: measured RTT).
+    TuningStore::set({}, {{QStringLiteral("upstream_nodes"), false}, {QStringLiteral("xray_client"), true},
+                          {QStringLiteral("transport_auto_pick"), true}}, {}, {});
+    for (int k = 0; k < 2; ++k) {
+        QStringList picks;
+        for (bool withEvidence : {false, true}) {
+            ServiceEngine e;
+            FakeTunnel t;
+            e.setTunnel(&t);
+            CHECK(e.loadSubscription(body(realisticPool()), err));
+            e.setMeasuredRtt({{"9", 40 + k}, {"2", 20}, {"5", 90}, {"3", 30}, {"7", 10 + 30 * k}});
+            if (withEvidence)
+                e.setFastTierEvidence(ev);
+            CHECK(e.connect(err));
+            picks << t.ups.last() + QLatin1Char('|') + e.switchLog().join('\n');
+            CHECK(!e.fastTierOpen());
+        }
+        CHECK(picks[0].section('|', 0, 0) == picks[1].section('|', 0, 0));
+    }
+    setFlags(true);
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -1381,6 +1556,7 @@ int main(int argc, char **argv)
     standbyAndStatus();
     envelopeAndParsing();
     coldStartWhitelistWindow();
+    fastTierOpen();
     if (g_fail) {
         std::printf("upstream_engine_check: %d of %d FAILED\n", g_fail, g_total);
         return 1;

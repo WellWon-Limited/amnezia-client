@@ -1572,6 +1572,15 @@ private:
     int                          m_standbyEntries = -1;       // -1 = no usable pack
     QString                      m_standbyNetKey;
     QHash<QString, qint64>       m_accessAsnByNet;            // network-memory key -> access ASN of the last direct acquire
+    // Evidence of "own tier pre-exhausted" (UpstreamTier.h::decideFastTierOpen), wall clock ms:
+    qint64                       m_fastRoundAtMs = -1;        // the last completed off-tunnel ICMP round
+    int                          m_fastRoundProbed = 0;       // own nodes probed in it
+    int                          m_fastRoundAnsweredN = 0;    // of them answered
+    QSet<QString>                m_fastRoundAnswered;         // the round in flight
+    int                          m_fastRoundTargets = 0;
+    qint64                       m_apiTransportFailMs = -1;   // the last direct API request without an HTTP answer
+    qint64                       m_apiAnswerMs = -1;          // the last one with any HTTP answer
+    avpn::FastTierEvidence fastTierEvidenceNow() const;
     QString                      m_lastWhoamiFacts;
     bool                         m_whoamiTiebreak = false;         // generate_204 runs as the whoami tiebreak
     // Who asked for the next start (set by start/reprobe/rotate/pin/Doctor) and the snapshot for the

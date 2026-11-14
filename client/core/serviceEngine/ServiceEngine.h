@@ -218,6 +218,14 @@ public:
     // A user start / stop: a new attempt - its exclusions are forgotten. The engine's own stops inside
     // one attempt (watchdog, restart) keep them.
     void beginUserAttempt() { m_attemptExcluded.clear(); }
+    // "Own tier pre-exhausted by evidence" (UpstreamTier.h::decideFastTierOpen): the facade hands the
+    // reachability evidence it has before each start; connect() decides for THIS attempt (a pin / manual
+    // pick never), logs one line, and the tier gate then treats every own node as freshly failed on this
+    // network - Auto commits to the upstream tier without starting an own node. The next connect()
+    // decides again on fresh evidence.
+    void setFastTierEvidence(const FastTierEvidence &e) { m_fastEvidence = e; }
+    bool fastTierOpen() const { return m_fastTierOpen; }
+    QString fastTierWhy() const { return m_fastTierWhy; }
 
     // AVPN awg31-xray-v1: транспорт текущей ноды ("awg"/"xray"; пусто = нет текущей) и её локация.
     QString currentNodeProto() const;
@@ -634,6 +642,9 @@ private:
     bool          m_historyDirty = false;
     QSet<QString> m_failedThisSession;   // узлы, провалившие data-plane с последнего стопа (failover не ходит по кругу)
     QHash<QString, QString> m_attemptExcluded; // upstream: start failed in this attempt (nodeId -> code)
+    FastTierEvidence m_fastEvidence;           // upstream: reachability evidence of the facade
+    bool          m_fastTierOpen = false;      // upstream: own tier pre-exhausted for this attempt
+    QString       m_fastTierWhy;
     QList<SubscriptionNode> m_packCandidates;  // upstream: synthesized from the standby pack
     QList<SubscriptionNode> m_merged;          // subscription nodes + pack candidates (the pick pool)
     void rebuildCandidates();
