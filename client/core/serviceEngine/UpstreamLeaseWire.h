@@ -97,7 +97,90 @@ struct UpstreamErrorReply {
     UpstreamErrorCode code = UpstreamErrorCode::Unknown;
     int retryAfterS = -1;        // -1 = not given
     qint64 upstreamRevision = 0; // 0 = not given
+    // Optional detail of the server (backend 14.11: a lease_gone because the seat was taken shortly before
+    // expiry, or the source over capacity after the seat count was lowered). A stable lower-case code for
+    // the switch log only - it never changes a decision. Empty = not given or not a valid code.
+    QString reason;
 };
+
+// Tags of the outbounds whose per-outbound counters are the provider-carried bytes (meter_scope proxy):
+// computed by the server (dialer-only hops, freedom/blackhole/dns/loopback never listed). Empty = the
+// owner must report scope "tunnel". At most 64 tags of 1..128 visible characters.
+inline bool parseUpstreamMeterTags(const QJsonValue &v, QStringList &out)
+{
+    out.clear();
+    if (v.isUndefined() || v.isNull())
+        return true;
+    if (!v.isArray() || v.toArray().size() > 64)
+        return false;
+    static const QRegularExpression tagRe(QStringLiteral("^[\\x21-\\x7e]{1,128}$"));
+    QStringList l;
+    for (const QJsonValue &t : v.toArray()) {
+        if (!t.isString() || !tagRe.match(t.toString()).hasMatch() || l.contains(t.toString()))
+            return false;
+        l << t.toString();
+    }
+    out = l;
+    return true;
+}
+
+// The data-check grant inside a lease answer (`probe`, backend 14.11): a scan token for GET /v1/probe
+// through the tunnel and the facts of the network the ACQUIRE came from (the device's own access network
+// on a direct acquire; null on a standby acquire, which arrives through the provider). Absent = older
+// server: no token, the data check falls back (UpstreamEngine.h::decideUpstreamVerifyRoute).
+struct UpstreamProbeGrant {
+    bool present = false;
+    QString scanToken;      // secret, never log; header X-Tribe-Scan-Token
+    int expiresInS = 0;     // from the moment the acquire was sent (the owner anchors it)
+    qint64 accessAsn = 0;   // 0 = null
+    QString accessNetToken; // empty = null
+    QString path = QStringLiteral("/v1/probe");
+};
+
+// Validates the optional `probe` object. Absent/null -> true with present=false; present but malformed ->
+// false (a broken signed answer is refused as a whole, like every other optional field).
+inline bool parseUpstreamProbeGrant(const QJsonValue &v, UpstreamProbeGrant &out)
+{
+    out = UpstreamProbeGrant();
+    if (v.isUndefined() || v.isNull())
+        return true;
+    if (!v.isObject())
+        return false;
+    const QJsonObject o = v.toObject();
+    static const QRegularExpression tokenRe(QStringLiteral("^[\\x21-\\x7e]{1,128}$"));
+    static const QRegularExpression netRe(QStringLiteral("^[\\x21-\\x7e]{1,32}$"));
+    static const QRegularExpression pathRe(QStringLiteral("^/[A-Za-z0-9_/.-]{1,63}$"));
+    UpstreamProbeGrant p;
+    const QJsonValue tok = o.value(QLatin1String("scan_token"));
+    if (!tok.isString() || !tokenRe.match(tok.toString()).hasMatch())
+        return false;
+    p.scanToken = tok.toString();
+    qint64 n = 0;
+    if (!upstreamJsonInt(o.value(QLatin1String("expires_in_s")), 1, 86400, n))
+        return false;
+    p.expiresInS = int(n);
+    const QJsonValue asn = o.value(QLatin1String("access_asn"));
+    if (!asn.isUndefined() && !asn.isNull()) {
+        if (!upstreamJsonInt(asn, 1, 4294967295LL, n))
+            return false;
+        p.accessAsn = n;
+    }
+    const QJsonValue net = o.value(QLatin1String("access_net_token"));
+    if (!net.isUndefined() && !net.isNull()) {
+        if (!net.isString() || !netRe.match(net.toString()).hasMatch())
+            return false;
+        p.accessNetToken = net.toString();
+    }
+    const QJsonValue path = o.value(QLatin1String("path"));
+    if (!path.isUndefined() && !path.isNull()) {
+        if (!path.isString() || !pathRe.match(path.toString()).hasMatch() || path.toString().contains(QLatin1String("..")))
+            return false;
+        p.path = path.toString();
+    }
+    p.present = true;
+    out = p;
+    return true;
+}
 
 struct UpstreamLeaseGrant {
     QString leaseId;
@@ -120,6 +203,8 @@ struct UpstreamLeaseGrant {
     // The server's config differs from the one the device asked about (a standby acquire's
     // config_sha256). Optional; absent = false.
     bool configChanged = false;
+    UpstreamProbeGrant probe; // optional (see UpstreamProbeGrant)
+    QStringList meterTags;    // optional (parseUpstreamMeterTags); empty = scope "tunnel"
 };
 
 struct UpstreamRenewal {
@@ -315,6 +400,14 @@ inline bool parseUpstreamLeaseGrant(const QByteArray &body, UpstreamLeaseGrant &
         }
         g.configChanged = changed.toBool();
     }
+    if (!parseUpstreamProbeGrant(o.value(QLatin1String("probe")), g.probe)) {
+        why = QStringLiteral("probe");
+        return false;
+    }
+    if (!parseUpstreamMeterTags(o.value(QLatin1String("meter_tags")), g.meterTags)) {
+        why = QStringLiteral("meter_tags");
+        return false;
+    }
     out = g;
     why.clear();
     return true;
@@ -397,6 +490,10 @@ inline UpstreamErrorReply parseUpstreamError(const QByteArray &body)
         e.retryAfterS = int(n);
     if (upstreamJsonInt(o.value(QLatin1String("upstream_revision")), 1, kUpstreamMaxRevision, n))
         e.upstreamRevision = n;
+    static const QRegularExpression reasonRe(QStringLiteral("^[a-z][a-z0-9_.-]{0,63}$"));
+    const QJsonValue reason = o.value(QLatin1String("reason"));
+    if (reason.isString() && reasonRe.match(reason.toString()).hasMatch())
+        e.reason = reason.toString();
     return e;
 }
 

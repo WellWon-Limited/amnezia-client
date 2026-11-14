@@ -128,6 +128,7 @@ struct LeaseAction {
     bool standby = false;        // SendAcquire through the tunnel for a provisional session
     QString configSha256;        // SendAcquire with standby: the pack entry's sha
     QString reason;
+    QString detail;              // LeaveNode: the server's optional reason (switch log only; never decides)
     qint64 upstreamRevision = 0;
 };
 
@@ -336,7 +337,7 @@ public:
         m_inflight = Inflight::None;
         noteRevision(r.kind == LeaseReplyKind::Granted ? r.renewal.upstreamRevision : r.error.upstreamRevision, s);
         if (r.kind == LeaseReplyKind::Refused && isTerminalUpstreamError(r.error.code)) {
-            leave(s, QLatin1String(upstreamErrorCodeName(r.error.code)));
+            leave(s, QLatin1String(upstreamErrorCodeName(r.error.code)), r.error.reason);
             return s;
         }
         if (r.kind != LeaseReplyKind::Granted || r.renewal.leaseId != m_leaseId) {
@@ -596,12 +597,13 @@ private:
         s.actions << a;
     }
 
-    void leave(LeaseStep &s, const QString &reason)
+    void leave(LeaseStep &s, const QString &reason, const QString &detail = QString())
     {
         m_phase = LeasePhase::Left;
         m_inflight = Inflight::None;
         m_ready = false;
         push(s, LeaseActionKind::LeaveNode, reason);
+        s.actions.last().detail = detail;
     }
 
     LeaseStep onAcquireProblem(const AcquireReply &r, qint64 nowMs)
@@ -610,7 +612,7 @@ private:
         noteRevision(r.error.upstreamRevision, s);
         const bool refused = r.kind == LeaseReplyKind::Refused;
         if (refused && isTerminalUpstreamError(r.error.code)) {
-            leave(s, QLatin1String(upstreamErrorCodeName(r.error.code)));
+            leave(s, QLatin1String(upstreamErrorCodeName(r.error.code)), r.error.reason);
             return s;
         }
         if (!m_ready) {

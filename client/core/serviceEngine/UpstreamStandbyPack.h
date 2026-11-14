@@ -71,6 +71,7 @@ struct StandbyEntry {
     UpstreamProbeClass probeClass = UpstreamProbeClass::Composite;
     QByteArray config;     // exact UTF-8 bytes - secret, never log
     QString configSha256;  // lower-case hex
+    QStringList meterTags; // as UpstreamLeaseGrant::meterTags (optional; malformed = entry_field)
 };
 
 struct StandbyPack {
@@ -216,6 +217,8 @@ inline StandbyParse parseStandbyPack(const QByteArray &body, const QByteArray &s
         e.configSha256 = sha.toString().toLower();
         if (QCryptographicHash::hash(e.config, QCryptographicHash::Sha256).toHex() != e.configSha256.toLatin1())
             return refuse(StandbyRefusal::EntrySha, at);
+        if (!parseUpstreamMeterTags(eo.value(QLatin1String("meter_tags")), e.meterTags))
+            return refuse(StandbyRefusal::EntryField, at + QStringLiteral(".meter_tags"));
         if (seen.contains(e.profileId))
             return refuse(StandbyRefusal::EntryDuplicate, at);
         seen.insert(e.profileId);
