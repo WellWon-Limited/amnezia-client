@@ -1,0 +1,388 @@
+// client/core/serviceEngine/UpstreamLeaseWire.h
+// AVPN serviceEngine - wire format of the upstream seat lease (POST /v1/upstream/lease, POST
+// /v1/upstream/lease/{id}/renew, DELETE /v1/upstream/lease/{id}): request bodies, answer parsers and
+// the classification of an answer into granted / refused / failed. [header-only, QtCore; pure, except
+// that classifyAcquireReply verifies the signature through Ed25519Verify.cpp]
+//
+// Plan provider-pool v2, D6 and D13; contract api/openapi.yaml (UpstreamLease, UpstreamRenewal,
+// UpstreamMeter, UpstreamError). An acquire answer is accepted only when, in this order: the signature
+// verifies over "tribe-upstream-lease-v1" + "\n" + the exact body bytes with the /v1/config key,
+// `type` == "upstream_lease", every field is present and sane, and sha256(config) == config_sha256.
+// Renewal answers are not signed (they carry no config). Error answers are bodies {"code": ...};
+// only a known code is ever terminal - an unknown body (a proxy page, an empty 403) is a transient
+// failure, never a reason to leave a working node.
+//
+// Tests: tests/upstream_lease_check.cpp (build_upstream_lease.sh).
+#pragma once
+
+#include "SignedContext.h"
+#include "UpstreamNode.h"
+
+#include <QByteArray>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonValue>
+#include <QRegularExpression>
+#include <QString>
+
+namespace avpn {
+
+enum class LeaseKind { Session, Probe };
+
+inline QString leaseKindName(LeaseKind k)
+{
+    return k == LeaseKind::Probe ? QStringLiteral("probe") : QStringLiteral("session");
+}
+
+enum class UpstreamErrorCode {
+    NotEntitled,         // 403, terminal
+    OverQuota,           // 410, terminal
+    Disabled,            // 410, terminal
+    LeaseGone,           // 404, terminal
+    NoSeat,              // 409, acquire only: try the next candidate
+    RateLimited,         // 429, retry
+    UpstreamUnavailable, // 503, retry
+    Unknown,             // no / unknown code: transient, never terminal
+};
+
+inline UpstreamErrorCode upstreamErrorCodeFrom(const QString &code)
+{
+    if (code == QLatin1String("not_entitled")) return UpstreamErrorCode::NotEntitled;
+    if (code == QLatin1String("over_quota")) return UpstreamErrorCode::OverQuota;
+    if (code == QLatin1String("disabled")) return UpstreamErrorCode::Disabled;
+    if (code == QLatin1String("lease_gone")) return UpstreamErrorCode::LeaseGone;
+    if (code == QLatin1String("no_seat")) return UpstreamErrorCode::NoSeat;
+    if (code == QLatin1String("rate_limited")) return UpstreamErrorCode::RateLimited;
+    if (code == QLatin1String("upstream_unavailable")) return UpstreamErrorCode::UpstreamUnavailable;
+    return UpstreamErrorCode::Unknown;
+}
+
+// Stable code (journal, reason of a leave action).
+inline const char *upstreamErrorCodeName(UpstreamErrorCode c)
+{
+    switch (c) {
+    case UpstreamErrorCode::NotEntitled: return "not_entitled";
+    case UpstreamErrorCode::OverQuota: return "over_quota";
+    case UpstreamErrorCode::Disabled: return "disabled";
+    case UpstreamErrorCode::LeaseGone: return "lease_gone";
+    case UpstreamErrorCode::NoSeat: return "no_seat";
+    case UpstreamErrorCode::RateLimited: return "rate_limited";
+    case UpstreamErrorCode::UpstreamUnavailable: return "upstream_unavailable";
+    case UpstreamErrorCode::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
+// The four answers after which the session leaves the upstream node at once (D6).
+inline bool isTerminalUpstreamError(UpstreamErrorCode c)
+{
+    return c == UpstreamErrorCode::NotEntitled || c == UpstreamErrorCode::OverQuota
+           || c == UpstreamErrorCode::Disabled || c == UpstreamErrorCode::LeaseGone;
+}
+
+struct UpstreamErrorReply {
+    UpstreamErrorCode code = UpstreamErrorCode::Unknown;
+    int retryAfterS = -1;        // -1 = not given
+    qint64 upstreamRevision = 0; // 0 = not given
+};
+
+struct UpstreamLeaseGrant {
+    QString leaseId;
+    QString profileId;
+    LeaseKind kind = LeaseKind::Session;
+    qint64 expiresAtMs = 0; // server clock; only differences between two server times are used
+    int ttlS = 0;
+    int renewAfterS = 0;    // 0 for probe leases
+    qint64 seq = 0;         // last accepted metering seq (0 for a new lease)
+    QByteArray config;      // UTF-8 bytes of `config` - secret, never log
+    QString configSha256;   // lower-case hex
+    qint64 upstreamRevision = 0;
+    qint64 accountingEpoch = 0;
+};
+
+struct UpstreamRenewal {
+    bool rebaseline = false;
+    QString leaseId;
+    qint64 expiresAtMs = 0;
+    int renewAfterS = 0;
+    qint64 seq = 0;
+    qint64 upstreamRevision = 0;
+    qint64 accountingEpoch = 0;
+    bool configChanged = false;
+    qint64 appliedBytes = 0;
+};
+
+// One metering report (renew body, optional release body).
+struct UpstreamMeter {
+    qint64 seq = 0;
+    qint64 rxDelta = 0;
+    qint64 txDelta = 0;
+};
+
+// Contract cap of one delta (UpstreamMeter.*_bytes_delta maximum, 1 TiB).
+inline constexpr qint64 kUpstreamMaxDeltaBytes = 1099511627776LL;
+// Lease id goes into a URL path: contract length 32..64, URL-safe characters only.
+inline bool upstreamLeaseIdValid(const QString &id)
+{
+    static const QRegularExpression re(QStringLiteral("^[A-Za-z0-9_-]{32,64}$"));
+    return re.match(id).hasMatch();
+}
+
+inline QByteArray upstreamAcquireBody(const QString &profileId, LeaseKind kind)
+{
+    return QJsonDocument(QJsonObject{{QStringLiteral("profile_id"), profileId},
+                                     {QStringLiteral("kind"), leaseKindName(kind)}})
+        .toJson(QJsonDocument::Compact);
+}
+
+inline QByteArray upstreamMeterBody(const UpstreamMeter &m)
+{
+    return QJsonDocument(QJsonObject{{QStringLiteral("seq"), double(m.seq)},
+                                     {QStringLiteral("rx_bytes_delta"), double(qBound<qint64>(0, m.rxDelta, kUpstreamMaxDeltaBytes))},
+                                     {QStringLiteral("tx_bytes_delta"), double(qBound<qint64>(0, m.txDelta, kUpstreamMaxDeltaBytes))}})
+        .toJson(QJsonDocument::Compact);
+}
+
+inline bool upstreamParseTime(const QJsonValue &v, qint64 &outMs)
+{
+    if (!v.isString())
+        return false;
+    const QDateTime t = QDateTime::fromString(v.toString(), Qt::ISODateWithMs);
+    if (!t.isValid())
+        return false;
+    outMs = t.toMSecsSinceEpoch();
+    return true;
+}
+
+// Parses a lease answer body that has already passed the signature check. Checks `type`, every field,
+// and that config_sha256 is the sha256 of the config bytes. why = the field name only.
+inline bool parseUpstreamLeaseGrant(const QByteArray &body, UpstreamLeaseGrant &out, QString &why)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(body);
+    if (!doc.isObject()) {
+        why = QStringLiteral("not_object");
+        return false;
+    }
+    const QJsonObject o = doc.object();
+    if (o.value(QLatin1String("type")).toString() != QLatin1String("upstream_lease")) {
+        why = QStringLiteral("type");
+        return false;
+    }
+    UpstreamLeaseGrant g;
+    qint64 n = 0;
+    g.leaseId = o.value(QLatin1String("lease_id")).toString();
+    if (!upstreamLeaseIdValid(g.leaseId)) {
+        why = QStringLiteral("lease_id");
+        return false;
+    }
+    g.profileId = o.value(QLatin1String("profile_id")).toString();
+    if (g.profileId.isEmpty()) {
+        why = QStringLiteral("profile_id");
+        return false;
+    }
+    const QString kind = o.value(QLatin1String("kind")).toString();
+    if (kind == QLatin1String("session"))
+        g.kind = LeaseKind::Session;
+    else if (kind == QLatin1String("probe"))
+        g.kind = LeaseKind::Probe;
+    else {
+        why = QStringLiteral("kind");
+        return false;
+    }
+    if (!upstreamParseTime(o.value(QLatin1String("expires_at")), g.expiresAtMs)) {
+        why = QStringLiteral("expires_at");
+        return false;
+    }
+    if (!upstreamJsonInt(o.value(QLatin1String("ttl_s")), 1, 86400, n)) {
+        why = QStringLiteral("ttl_s");
+        return false;
+    }
+    g.ttlS = int(n);
+    if (!upstreamJsonInt(o.value(QLatin1String("renew_after_s")), 0, 86400, n)) {
+        why = QStringLiteral("renew_after_s");
+        return false;
+    }
+    g.renewAfterS = int(n);
+    if (!upstreamJsonInt(o.value(QLatin1String("seq")), 0, kUpstreamMaxRevision, g.seq)) {
+        why = QStringLiteral("seq");
+        return false;
+    }
+    const QJsonValue cfg = o.value(QLatin1String("config"));
+    if (!cfg.isString() || cfg.toString().isEmpty()) {
+        why = QStringLiteral("config");
+        return false;
+    }
+    g.config = cfg.toString().toUtf8();
+    static const QRegularExpression shaRe(QStringLiteral("^[0-9a-fA-F]{64}$"));
+    g.configSha256 = o.value(QLatin1String("config_sha256")).toString().toLower();
+    if (!shaRe.match(g.configSha256).hasMatch()) {
+        why = QStringLiteral("config_sha256");
+        return false;
+    }
+    if (QCryptographicHash::hash(g.config, QCryptographicHash::Sha256).toHex() != g.configSha256.toLatin1()) {
+        why = QStringLiteral("config_sha256_mismatch");
+        return false;
+    }
+    if (!upstreamJsonInt(o.value(QLatin1String("upstream_revision")), 0, kUpstreamMaxRevision, g.upstreamRevision)) {
+        why = QStringLiteral("upstream_revision");
+        return false;
+    }
+    if (!upstreamJsonInt(o.value(QLatin1String("traffic_accounting_epoch")), 1, kUpstreamMaxRevision,
+                         g.accountingEpoch)) {
+        why = QStringLiteral("traffic_accounting_epoch");
+        return false;
+    }
+    out = g;
+    why.clear();
+    return true;
+}
+
+inline bool parseUpstreamRenewal(const QByteArray &body, UpstreamRenewal &out, QString &why)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(body);
+    if (!doc.isObject()) {
+        why = QStringLiteral("not_object");
+        return false;
+    }
+    const QJsonObject o = doc.object();
+    UpstreamRenewal r;
+    qint64 n = 0;
+    const QString status = o.value(QLatin1String("status")).toString();
+    if (status == QLatin1String("rebaseline"))
+        r.rebaseline = true;
+    else if (status != QLatin1String("ok")) {
+        why = QStringLiteral("status");
+        return false;
+    }
+    r.leaseId = o.value(QLatin1String("lease_id")).toString();
+    if (!upstreamLeaseIdValid(r.leaseId)) {
+        why = QStringLiteral("lease_id");
+        return false;
+    }
+    if (!upstreamParseTime(o.value(QLatin1String("expires_at")), r.expiresAtMs)) {
+        why = QStringLiteral("expires_at");
+        return false;
+    }
+    if (!upstreamJsonInt(o.value(QLatin1String("renew_after_s")), 0, 86400, n)) {
+        why = QStringLiteral("renew_after_s");
+        return false;
+    }
+    r.renewAfterS = int(n);
+    if (!upstreamJsonInt(o.value(QLatin1String("seq")), 0, kUpstreamMaxRevision, r.seq)) {
+        why = QStringLiteral("seq");
+        return false;
+    }
+    if (!upstreamJsonInt(o.value(QLatin1String("upstream_revision")), 0, kUpstreamMaxRevision, r.upstreamRevision)) {
+        why = QStringLiteral("upstream_revision");
+        return false;
+    }
+    if (!upstreamJsonInt(o.value(QLatin1String("traffic_accounting_epoch")), 1, kUpstreamMaxRevision,
+                         r.accountingEpoch)) {
+        why = QStringLiteral("traffic_accounting_epoch");
+        return false;
+    }
+    const QJsonValue cc = o.value(QLatin1String("config_changed"));
+    if (!cc.isBool()) {
+        why = QStringLiteral("config_changed");
+        return false;
+    }
+    r.configChanged = cc.toBool();
+    if (!upstreamJsonInt(o.value(QLatin1String("applied_bytes")), 0, kUpstreamMaxRevision, r.appliedBytes)) {
+        why = QStringLiteral("applied_bytes");
+        return false;
+    }
+    out = r;
+    why.clear();
+    return true;
+}
+
+// An error body. Only the body's code counts - the HTTP status alone never makes an answer terminal.
+inline UpstreamErrorReply parseUpstreamError(const QByteArray &body)
+{
+    UpstreamErrorReply e;
+    const QJsonObject o = QJsonDocument::fromJson(body).object();
+    const QJsonValue code = o.value(QLatin1String("code"));
+    e.code = code.isString() ? upstreamErrorCodeFrom(code.toString()) : UpstreamErrorCode::Unknown;
+    qint64 n = 0;
+    if (upstreamJsonInt(o.value(QLatin1String("retry_after_s")), 0, 86400, n))
+        e.retryAfterS = int(n);
+    if (upstreamJsonInt(o.value(QLatin1String("upstream_revision")), 1, kUpstreamMaxRevision, n))
+        e.upstreamRevision = n;
+    return e;
+}
+
+// Outcome of one HTTP exchange, as the lease machine consumes it.
+enum class LeaseReplyKind {
+    Granted, // acquire: signed, typed, sane lease; renew: a renewal (ok or rebaseline)
+    Refused, // a non-2xx answer with an UpstreamError body
+    Failed,  // transport failure, timeout, bad signature, malformed answer - transient
+};
+
+struct AcquireReply {
+    LeaseReplyKind kind = LeaseReplyKind::Failed;
+    UpstreamLeaseGrant grant;
+    UpstreamErrorReply error;
+    QString why; // Failed: a short reason for the journal ("transport", "signature", a field name)
+};
+
+struct RenewReply {
+    LeaseReplyKind kind = LeaseReplyKind::Failed;
+    UpstreamRenewal renewal;
+    UpstreamErrorReply error;
+    QString why;
+};
+
+// httpStatus 0 = no HTTP answer (transport failure / timeout). pubKeyHex = the /v1/config key
+// (ConfigService::publicKeyHex()).
+inline AcquireReply classifyAcquireReply(int httpStatus, const QByteArray &body, const QByteArray &sigB64,
+                                         const QString &pubKeyHex)
+{
+    AcquireReply r;
+    if (httpStatus <= 0) {
+        r.why = QStringLiteral("transport");
+        return r;
+    }
+    if (httpStatus < 200 || httpStatus >= 300) {
+        r.error = parseUpstreamError(body);
+        if (r.error.code == UpstreamErrorCode::Unknown) {
+            r.why = QStringLiteral("http_%1").arg(httpStatus);
+            return r; // Failed
+        }
+        r.kind = LeaseReplyKind::Refused;
+        return r;
+    }
+    if (!verifyDetachedWithContext(pubKeyHex, QLatin1String(kUpstreamLeaseSigContext), body, sigB64)) {
+        r.why = QStringLiteral("signature");
+        return r;
+    }
+    if (!parseUpstreamLeaseGrant(body, r.grant, r.why))
+        return r;
+    r.kind = LeaseReplyKind::Granted;
+    return r;
+}
+
+inline RenewReply classifyRenewReply(int httpStatus, const QByteArray &body)
+{
+    RenewReply r;
+    if (httpStatus <= 0) {
+        r.why = QStringLiteral("transport");
+        return r;
+    }
+    if (httpStatus < 200 || httpStatus >= 300) {
+        r.error = parseUpstreamError(body);
+        if (r.error.code == UpstreamErrorCode::Unknown) {
+            r.why = QStringLiteral("http_%1").arg(httpStatus);
+            return r;
+        }
+        r.kind = LeaseReplyKind::Refused;
+        return r;
+    }
+    if (!parseUpstreamRenewal(body, r.renewal, r.why))
+        return r;
+    r.kind = LeaseReplyKind::Granted;
+    return r;
+}
+
+} // namespace avpn

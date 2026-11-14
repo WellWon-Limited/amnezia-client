@@ -173,7 +173,7 @@ private slots:
     // A copy with a receive time inside the bound is trusted: the S4.1 tests below.
     void cachedXrayDoesNotThawUntilFreshSignedResponse()
     {
-        const QByteArray cached = R"({"features":{"xray_client":true,"node_scan":true}})";
+        const QByteArray cached = R"({"features":{"xray_client":true,"node_scan":true,"upstream_nodes":true}})";
         avpn::cachedConfig = cached;
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost));
@@ -182,7 +182,7 @@ private slots:
                 connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
                 connect(socket, &QTcpSocket::readyRead, socket, [socket]() {
                     socket->readAll();
-                    const QByteArray body = R"({"features":{"xray_client":true,"node_scan":true},"recommended_version":{"macos":"fresh"}})";
+                    const QByteArray body = R"({"features":{"xray_client":true,"node_scan":true,"upstream_nodes":true},"recommended_version":{"macos":"fresh"}})";
                     socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nX-Tribe-Sig: fixture-signature\r\nContent-Length: "
                                   + QByteArray::number(body.size()) + "\r\n\r\n" + body);
                     socket->disconnectFromHost();
@@ -195,11 +195,13 @@ private slots:
         service.start();
         QVERIFY(!service.config().features.value("xray_client", true));
         QVERIFY(!service.config().features.value("node_scan", true)); // 5.1.108: frozen like xray_client
+        QVERIFY(!service.config().features.value("upstream_nodes", true)); // upstream nodes: frozen like node_scan
         QCOMPARE(avpn::cachedConfig, cached); // no forged write of the modified signed LKG.
         QCOMPARE(avpn::savedConfigs, 0);
         QTRY_COMPARE(service.config().recommendedVersion.value("macos"), QString("fresh"));
         QVERIFY(service.config().features.value("xray_client", false));
         QVERIFY(service.config().features.value("node_scan", false));   // fresh signed answer authorizes it
+        QVERIFY(service.config().features.value("upstream_nodes", false)); // and upstream nodes with it
         QCOMPARE(avpn::savedConfigs, 1);
     }
     // Owner test of 5.1.102 (2026-11-05): a cold start with the tunnel off - the engine's abort of
