@@ -9,10 +9,16 @@
 // { "schema": 1,
 //   "timing": { max_ttl_s, min_renew_s, default_renew_s, retry_base_s, retry_max_s, max_retry_after_s },
 //   "request_ids": "...",                      // rule: see below
-//   "scenarios": [ { "name": str, "rules": [str], "steps": [ STEP ] } ] }
+//   "scenarios": [ { "name": str, "rules": [str], "app_only": bool, "steps": [ STEP ] } ] }
+// app_only = true: a provisional (standby-pack) scenario. Only the app process starts sessions from the
+// standby pack; the iOS extension only ever receives an already granted lease, so the Swift twin may
+// SKIP these scenarios (and the events start_provisional / tunnel_up).
 // A scenario starts with a NEW machine. STEP = { "event": EVENT, "args": {...}, "now_ms": int, "expect": EXPECT }
 //   EVENT / args:
 //     "start"          { profile_id, kind: "session"|"probe", meter_scope: "proxy"|"tunnel", known_revision }
+//     "start_provisional" { profile_id, meter_scope, config_sha256, tunnel_api_base, known_revision,
+//                          confirm_budget_ms }                       (app_only)
+//     "tunnel_up"      {}                                            (app_only)
 //     "acquire_reply"  { request_id, reply: ACQ }    ACQ = { kind: "granted", grant: GRANT }
 //                                                       | { kind: "refused", error: ERR } | { kind: "failed", why }
 //     "renew_reply"    { request_id, reply: REN }    REN = { kind: "granted", renewal: RENEWAL } | refused | failed
@@ -21,18 +27,21 @@
 //     "tick"           {}
 //     "disconnect"     {}
 //   GRANT   = { lease_id, profile_id, kind, expires_at_ms, ttl_s, renew_after_s, seq, upstream_revision,
-//               traffic_accounting_epoch, renew_token, tunnel_api_base }   (expires_at_ms = server clock)
+//               traffic_accounting_epoch, renew_token, tunnel_api_base, config_sha256, config_changed }
+//               (expires_at_ms = server clock)
 //   RENEWAL = { status: "ok"|"rebaseline", lease_id, expires_at_ms, renew_after_s, seq, upstream_revision,
 //               traffic_accounting_epoch, config_changed, applied_bytes, shadow_bytes }
 //   ERR     = { code: "not_entitled"|...|"unknown", retry_after_s (-1 = absent), upstream_revision (0 = absent) }
 //   EXPECT  = { "actions": [ACTION], "wake_at_ms": int (-1 = none; null for tunnel_bytes/baseline_bytes),
 //               "state": { phase, lease_id, last_seq, epoch, known_revision, deadline_ms, report_in_doubt,
 //                          unreported_rx, unreported_tx, meter_scope, renew_token, api_base } }
-//   ACTION  = { "kind": "send_acquire" | "send_renew" | "send_release" | "lease_ready" | "leave_node" |
-//               "try_next_candidate" | "restart_byte_counters" | "config_changed" | "revision_changed", ... }
-//     send_acquire: request_id, profile_id, lease_kind
+//   ACTION  = { "kind": "send_acquire" | "send_renew" | "send_release" | "lease_ready" | "lease_confirmed" |
+//               "leave_node" | "try_next_candidate" | "restart_byte_counters" | "config_changed" |
+//               "revision_changed", ... }
+//     send_acquire: request_id, profile_id, lease_kind, standby, config_sha256, renew_token, api_base
 //     send_renew / send_release: request_id, lease_id, meter { seq, rx, tx, scope }, renew_token, api_base
-//     lease_ready: lease_id, renew_token, api_base
+//     lease_ready: lease_id, renew_token, api_base, provisional
+//     lease_confirmed: lease_id, renew_token, api_base
 //     leave_node / try_next_candidate: reason
 //     revision_changed: upstream_revision
 //   Actions compare as an ordered list, objects by exact key set and value.
@@ -43,7 +52,7 @@
 // { "schema": 1, "pub_key_hex": hex, "context": "tribe-upstream-lease-v1",
 //   "cases": [ { name, op: "acquire"|"renew", http_status (0 = no answer), body (UTF-8 bytes = the string),
 //                sig (base64, acquire only), expect: { kind: "granted"|"refused"|"failed", why,
-//                grant: {...GRANT fields + config_sha256, config} | renewal: {...} | error: ERR } } ] }
+//                grant: {...GRANT fields + config, config_changed} | renewal: {...} | error: ERR } } ] }
 //   why is compared for "failed" only; grant/renewal for "granted"; error for "refused".
 //
 // ---- upstream_signature_vectors.json (signingInput + verifyDetachedWithContext) ---------------------
@@ -123,6 +132,7 @@ static const char *actionName(LeaseActionKind k)
     case LeaseActionKind::SendRenew: return "send_renew";
     case LeaseActionKind::SendRelease: return "send_release";
     case LeaseActionKind::LeaseReady: return "lease_ready";
+    case LeaseActionKind::LeaseConfirmed: return "lease_confirmed";
     case LeaseActionKind::LeaveNode: return "leave_node";
     case LeaseActionKind::TryNextCandidate: return "try_next_candidate";
     case LeaseActionKind::RestartByteCounters: return "restart_byte_counters";
@@ -140,6 +150,7 @@ static const char *phaseName(LeasePhase p)
     case LeasePhase::Released: return "released";
     case LeasePhase::Left: return "left";
     case LeasePhase::Failed: return "failed";
+    case LeasePhase::Provisional: return "provisional";
     }
     return "?";
 }
@@ -161,6 +172,10 @@ static QJsonObject actionJson(const LeaseAction &a)
         o.insert("request_id", num(qint64(a.requestId)));
         o.insert("profile_id", a.profileId);
         o.insert("lease_kind", leaseKindName(a.leaseKind));
+        o.insert("standby", a.standby);
+        o.insert("config_sha256", a.configSha256);
+        o.insert("renew_token", a.route.renewToken);
+        o.insert("api_base", a.route.apiBase);
         break;
     case LeaseActionKind::SendRenew:
     case LeaseActionKind::SendRelease:
@@ -171,6 +186,9 @@ static QJsonObject actionJson(const LeaseAction &a)
         o.insert("api_base", a.route.apiBase);
         break;
     case LeaseActionKind::LeaseReady:
+        o.insert("provisional", a.provisional);
+        Q_FALLTHROUGH();
+    case LeaseActionKind::LeaseConfirmed:
         o.insert("lease_id", a.leaseId);
         o.insert("renew_token", a.route.renewToken);
         o.insert("api_base", a.route.apiBase);
@@ -228,6 +246,8 @@ static AcquireReply acquireFrom(const QJsonObject &o)
         r.grant.accountingEpoch = i64(g.value("traffic_accounting_epoch"));
         r.grant.renewToken = g.value("renew_token").toString();
         r.grant.tunnelApiBase = g.value("tunnel_api_base").toString();
+        r.grant.configSha256 = g.value("config_sha256").toString();
+        r.grant.configChanged = g.value("config_changed").toBool();
     } else if (k == QLatin1String("refused")) {
         r.kind = LeaseReplyKind::Refused;
         r.error = errorFrom(o.value("error").toObject());
@@ -271,7 +291,13 @@ static QJsonObject apply(UpstreamLeaseMachine &m, const QJsonObject &step)
     const QJsonObject a = step.value("args").toObject();
     const qint64 now = i64(step.value("now_ms"));
     LeaseStep s;
-    if (ev == QLatin1String("start"))
+    if (ev == QLatin1String("start_provisional"))
+        s = m.startProvisional(a.value("profile_id").toString(), scopeFrom(a.value("meter_scope").toString()),
+                               a.value("config_sha256").toString(), a.value("tunnel_api_base").toString(),
+                               i64(a.value("known_revision")), i64(a.value("confirm_budget_ms")), now);
+    else if (ev == QLatin1String("tunnel_up"))
+        s = m.tunnelUp(now);
+    else if (ev == QLatin1String("start"))
         s = m.start(a.value("profile_id").toString(), kindFrom(a.value("kind").toString()),
                     scopeFrom(a.value("meter_scope").toString()), i64(a.value("known_revision")), now);
     else if (ev == QLatin1String("acquire_reply"))
@@ -304,14 +330,16 @@ static const qint64 S0 = 1763117000000LL;
 
 static QJsonObject grantJ(const QString &lease = kLA, qint64 seq = 0, qint64 expiresServer = S0 + 900000,
                           const char *kind = "session", int renewAfter = 300, qint64 epoch = 1, qint64 rev = 100,
-                          const QString &token = QString(), const QString &base = QString(), const QString &profile = kP)
+                          const QString &token = QString(), const QString &base = QString(), const QString &profile = kP,
+                          const QString &sha = QString(64, QLatin1Char('a')), bool configChanged = false)
 {
     return QJsonObject{{"kind", "granted"},
                        {"grant", QJsonObject{{"lease_id", lease}, {"profile_id", profile}, {"kind", kind},
                                              {"expires_at_ms", num(expiresServer)}, {"ttl_s", 900},
                                              {"renew_after_s", renewAfter}, {"seq", num(seq)},
                                              {"upstream_revision", num(rev)}, {"traffic_accounting_epoch", num(epoch)},
-                                             {"renew_token", token}, {"tunnel_api_base", base}}}};
+                                             {"renew_token", token}, {"tunnel_api_base", base},
+                                             {"config_sha256", sha}, {"config_changed", configChanged}}}};
 }
 static QJsonObject renewalJ(qint64 seq, qint64 expiresServer, bool rebaseline = false, bool configChanged = false,
                             qint64 epoch = 1, const QString &lease = kLA, int renewAfter = 300, qint64 rev = 100)
@@ -337,6 +365,7 @@ static QJsonObject failedJ(const char *why = "transport")
 struct Rec {
     QString name;
     QStringList rules;
+    bool appOnly = false;
     UpstreamLeaseMachine m;
     QJsonArray steps;
     QJsonObject last; // expectation of the last step
@@ -386,6 +415,14 @@ struct Rec {
     {
         ev("start", {{"profile_id", profile}, {"kind", kind}, {"meter_scope", scope}, {"known_revision", num(rev)}}, at);
     }
+    void startProvisional(const char *scope = "tunnel", qint64 budget = 12000, qint64 at = T,
+                          const QString &sha = QString(64, QLatin1Char('a')), const QString &base = QStringLiteral("https://t.example.net"))
+    {
+        appOnly = true;
+        ev("start_provisional", {{"profile_id", kP}, {"meter_scope", scope}, {"config_sha256", sha},
+                                 {"tunnel_api_base", base}, {"known_revision", 100}, {"confirm_budget_ms", num(budget)}}, at);
+    }
+    void tunnelUp(qint64 at) { ev("tunnel_up", {}, at); }
     void acquire(const QJsonObject &reply, qint64 at) { ev("acquire_reply", {{"request_id", num(id("send_acquire"))}, {"reply", reply}}, at); }
     void acquireId(qint64 rid, const QJsonObject &reply, qint64 at) { ev("acquire_reply", {{"request_id", num(rid)}, {"reply", reply}}, at); }
     void renew(const QJsonObject &reply, qint64 at) { ev("renew_reply", {{"request_id", num(id("send_renew"))}, {"reply", reply}}, at); }
@@ -410,7 +447,7 @@ struct Rec {
         QJsonArray r;
         for (const QString &x : rules)
             r << x;
-        return QJsonObject{{"name", name}, {"rules", r}, {"steps", steps}};
+        return QJsonObject{{"name", name}, {"rules", r}, {"app_only", appOnly}, {"steps", steps}};
     }
 };
 
@@ -690,6 +727,65 @@ static QJsonArray leaseScenarios()
             r.acquire(grantJ(kLB, 0, S0 + 2000000, "session", 300, 1, 100, "tokB"), r.now + 1);
             r.disconnect(r.now + 2);
         });
+    // --- provisional (standby pack) sessions: app_only ---
+    add("provisional_confirmed", {"provisional_ready_before_lease", "standby_acquire_through_tunnel", "bytes_kept_on_confirm", "confirmed_session_is_normal"},
+        [](Rec &r) {
+            r.startProvisional("proxy");
+            r.bytes(4000, 400);                       // carried before the tunnel is reported up
+            r.tick(T + 1000);                         // nothing until tunnel_up
+            r.tunnelUp(T + 2000);
+            r.bytes(9000, 900);
+            r.acquire(grantJ(kLA, 0, S0 + 900000, "session", 300, 1, 100, "tokA", QString()), T + 2500);
+            r.tick(r.wake());                         // first report carries everything since bring-up
+            r.renew(renewalJ(1, S0 + 1200000), r.now + 100);
+        });
+    add("provisional_config_changed", {"confirm_with_other_sha_keeps_session"}, [](Rec &r) {
+        r.startProvisional();
+        r.tunnelUp(T + 2000);
+        r.acquire(grantJ(kLA, 0, S0 + 900000, "session", 300, 1, 100, "tokA", "https://g.example.net", kP,
+                         QString(64, QLatin1Char('b'))), T + 2500);
+    });
+    add("provisional_config_changed_flag", {"confirm_with_config_changed_keeps_session"}, [](Rec &r) {
+        r.startProvisional();
+        r.tunnelUp(T + 2000);
+        r.acquire(grantJ(kLA, 0, S0 + 900000, "session", 300, 1, 100, "tokA", QString(), kP,
+                         QString(64, QLatin1Char('a')), true), T + 2500);
+    });
+    add("provisional_no_seat", {"no_seat_standby"}, [](Rec &r) {
+        r.startProvisional();
+        r.tunnelUp(T + 2000);
+        r.acquire(refusedJ("no_seat", 30), T + 2500);
+        r.disconnect(T + 2600);
+    });
+    for (const char *code : {"not_entitled", "over_quota", "disabled", "lease_gone"})
+        add(qPrintable(QStringLiteral("provisional_terminal_%1").arg(QLatin1String(code))), {"terminal_leaves"}, [code](Rec &r) {
+            r.startProvisional();
+            r.tunnelUp(T + 2000);
+            r.acquire(refusedJ(code), T + 2500);
+        });
+    add("provisional_unconfirmed", {"provisional_transient_retried", "standby_unconfirmed_at_budget"}, [](Rec &r) {
+        r.startProvisional("tunnel", 40000);
+        r.tunnelUp(T + 2000);
+        r.acquire(failedJ(), T + 3000);           // retry in 15 s
+        r.tick(r.wake());
+        r.acquire(refusedJ("upstream_unavailable"), r.now + 500); // retry in 30 s - past the budget
+        r.tick(r.wake());                         // = the confirm deadline: leave
+        r.disconnect(r.now + 1);
+    });
+    add("provisional_late_failure_after_budget", {"standby_unconfirmed_at_budget"}, [](Rec &r) {
+        r.startProvisional("tunnel", 5000);
+        r.tunnelUp(T + 2000);
+        r.acquire(failedJ(), T + 9000);           // the answer itself came after the budget
+    });
+    add("provisional_disconnect_before_grant", {"nothing_to_release_before_grant", "late_grant_released"}, [](Rec &r) {
+        r.startProvisional();
+        r.disconnect(T + 500);                    // before tunnel_up: nothing in flight
+        r.startProvisional("proxy", 12000, T + 1000);
+        r.tunnelUp(T + 2000);
+        const qint64 aid = r.id("send_acquire");
+        r.disconnect(T + 2100);
+        r.acquireId(aid, grantJ(kLA, 0, S0 + 900000, "session", 300, 1, 100, "tokA"), T + 2200);
+    });
     return out;
 }
 
@@ -727,7 +823,7 @@ static QJsonObject acquireResultJson(const AcquireReply &r)
                                       {"seq", num(g.seq)}, {"config", QString::fromUtf8(g.config)},
                                       {"config_sha256", g.configSha256}, {"upstream_revision", num(g.upstreamRevision)},
                                       {"traffic_accounting_epoch", num(g.accountingEpoch)}, {"renew_token", g.renewToken},
-                                      {"tunnel_api_base", g.tunnelApiBase}});
+                                      {"tunnel_api_base", g.tunnelApiBase}, {"config_changed", g.configChanged}});
     }
     return o;
 }
@@ -796,6 +892,8 @@ static QJsonObject wireVectors(const TestKey &key)
     acq("api_base_http", edit([](QJsonObject &o) { o.insert("tunnel_api_base", "http://t.example.net"); }));
     acq("api_base_userinfo", edit([](QJsonObject &o) { o.insert("tunnel_api_base", "https://u:p@t.example.net"); }));
     acq("api_base_null_is_absent", edit([](QJsonObject &o) { o.insert("tunnel_api_base", QJsonValue()); }));
+    acq("grant_config_changed", edit([](QJsonObject &o) { o.insert("config_changed", true); }));
+    acq("grant_config_changed_not_bool", edit([](QJsonObject &o) { o.insert("config_changed", "yes"); }));
     add("acquire_no_seat", "acquire", 409, R"({"code":"no_seat","retry_after_s":30,"upstream_revision":200})", {});
     add("acquire_not_entitled", "acquire", 403, R"({"code":"not_entitled"})", {});
     add("acquire_403_html_is_transient", "acquire", 403, "<html>blocked</html>", {});
@@ -842,6 +940,11 @@ static QJsonObject sigVectors(const TestKey &key)
     add("lease_signed_without_newline_fails", QStringLiteral("tribe-upstream-lease-v1"), lease,
         QByteArray("tribe-upstream-lease-v1") + lease);
     add("invalid_context_refused", QStringLiteral("Tribe-Lease"), lease, QByteArray("Tribe-Lease\n") + lease);
+    const QByteArray standby = R"({"type":"upstream_standby","version":1,"entries":[]})";
+    add("standby_context", QStringLiteral("tribe-upstream-standby-v1"), standby,
+        QByteArray("tribe-upstream-standby-v1\n") + standby);
+    add("standby_body_signed_as_lease_fails", QStringLiteral("tribe-upstream-standby-v1"), standby,
+        QByteArray("tribe-upstream-lease-v1\n") + standby);
     return QJsonObject{{"schema", 1}, {"seed_hex", QString::fromLatin1(key.seed.toHex())}, {"pub_key_hex", key.pubHex()},
                        {"cases", cases}};
 }

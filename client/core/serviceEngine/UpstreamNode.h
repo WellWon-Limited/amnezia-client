@@ -108,6 +108,34 @@ inline int xrayMemoryLimitMiBFrom(double v)
     return clampTunable(v, kXrayMemoryLimitDefaultMiB, kXrayMemoryLimitMinMiB, kXrayMemoryLimitMaxMiB);
 }
 
+// Standby pack (UpstreamStandbyPack.h): refetch interval while the API is reachable (default 6 h,
+// 15 min..24 h) and the device-side cap of a pack's age (default 72 h, 1 h..14 days).
+inline constexpr char kUpstreamStandbyRefreshKey[] = "upstream_standby_refresh_s";
+inline constexpr char kUpstreamStandbyMaxAgeKey[] = "upstream_standby_max_age_s";
+inline constexpr int kUpstreamStandbyRefreshDefaultS = 21600, kUpstreamStandbyRefreshMinS = 900,
+                     kUpstreamStandbyRefreshMaxS = 86400;
+inline constexpr int kUpstreamStandbyMaxAgeDefaultS = 259200, kUpstreamStandbyMaxAgeMinS = 3600,
+                     kUpstreamStandbyMaxAgeMaxS = 1209600;
+
+inline int upstreamStandbyRefreshSFrom(double v)
+{
+    return clampTunable(v, kUpstreamStandbyRefreshDefaultS, kUpstreamStandbyRefreshMinS, kUpstreamStandbyRefreshMaxS);
+}
+inline int upstreamStandbyMaxAgeSFrom(double v)
+{
+    return clampTunable(v, kUpstreamStandbyMaxAgeDefaultS, kUpstreamStandbyMaxAgeMinS, kUpstreamStandbyMaxAgeMaxS);
+}
+inline int upstreamStandbyRefreshSTuned()
+{
+    return upstreamStandbyRefreshSFrom(
+        TuningStore::numberOr(QLatin1String(kUpstreamStandbyRefreshKey), kUpstreamStandbyRefreshDefaultS));
+}
+inline int upstreamStandbyMaxAgeSTuned()
+{
+    return upstreamStandbyMaxAgeSFrom(
+        TuningStore::numberOr(QLatin1String(kUpstreamStandbyMaxAgeKey), kUpstreamStandbyMaxAgeDefaultS));
+}
+
 inline int upstreamLeaseTtlSTuned()
 {
     return upstreamLeaseTtlSFrom(TuningStore::numberOr(QLatin1String(kUpstreamLeaseTtlKey), kUpstreamLeaseTtlDefaultS));

@@ -841,9 +841,115 @@ static void routeAndScope()
     CHECK(must(st, LeaseActionKind::SendRelease).route == ra && must(st, LeaseActionKind::SendRelease).meter.scope == MeterScope::Proxy);
 }
 
+
+// Provisional start from a standby-pack entry (decision of 14.11).
+static void provisional()
+{
+    const QString packSha = QString::fromLatin1(QCryptographicHash::hash(kConfig, QCryptographicHash::Sha256).toHex());
+    const QString base = QStringLiteral("https://t.example.net");
+    UpstreamLeaseMachine m;
+    LeaseStep s = m.startProvisional(kProfileId, MeterScope::Proxy, packSha, base, 100, 12000, T);
+    const LeaseAction ready = must(s, LeaseActionKind::LeaseReady);
+    CHECK(ready.provisional && ready.leaseId.isEmpty() && ready.route == (LeaseRoute{QString(), base}));
+    CHECK(s.has(LeaseActionKind::RestartByteCounters) && !s.has(LeaseActionKind::SendAcquire) && s.wakeAtMs == -1);
+    CHECK(m.phase() == LeasePhase::Provisional && m.provisional());
+    CHECK(m.tick(T + 1000).actions.isEmpty());                          // nothing before the tunnel is up
+    CHECK(m.start(kProfileId, LeaseKind::Session, MeterScope::Tunnel, 100, T + 1).actions.isEmpty()); // busy
+    m.onTunnelBytes(3000, 300);
+    s = m.tunnelUp(T + 2000);
+    const LeaseAction acq = must(s, LeaseActionKind::SendAcquire);
+    CHECK(acq.standby && acq.configSha256 == packSha && acq.route == (LeaseRoute{QString(), base}) && acq.leaseKind == LeaseKind::Session);
+    CHECK(m.tunnelUp(T + 2001).actions.isEmpty());                      // once
+    m.onTunnelBytes(5000, 500);
+    QJsonObject g = leaseJson(kLeaseA, 2);
+    g.insert("renew_token", "tokP");
+    s = m.onAcquireReply(acq.requestId, granted(g), T + 2500);
+    const LeaseAction conf = must(s, LeaseActionKind::LeaseConfirmed);
+    CHECK(conf.leaseId == kLeaseA && conf.route == (LeaseRoute{QStringLiteral("tokP"), base})); // pack base kept
+    CHECK(!s.has(LeaseActionKind::LeaseReady) && !s.has(LeaseActionKind::RestartByteCounters) && !s.has(LeaseActionKind::ConfigChanged));
+    CHECK(m.phase() == LeasePhase::Active && m.lastAcceptedSeq() == 2 && m.deadlineMs() == T + 2000 + 900000);
+    s = m.tick(s.wakeAtMs);
+    const LeaseAction rn = must(s, LeaseActionKind::SendRenew);
+    CHECK(rn.meter.seq == 3 && rn.meter.rxDelta == 5000 && rn.meter.txDelta == 500 && rn.meter.scope == MeterScope::Proxy);
+    CHECK(rn.route == (LeaseRoute{QStringLiteral("tokP"), base}));
+
+    // Another sha, or config_changed: the session stays, ConfigChanged once.
+    for (int variant = 0; variant < 2; ++variant) {
+        UpstreamLeaseMachine c;
+        s = c.startProvisional(kProfileId, MeterScope::Tunnel, variant == 0 ? QString(64, QLatin1Char('e')) : packSha, base, 100, 12000, T);
+        s = c.tunnelUp(T + 1);
+        QJsonObject gc = leaseJson();
+        if (variant == 1)
+            gc.insert("config_changed", true);
+        s = c.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(gc), T + 2);
+        CHECK(s.has(LeaseActionKind::LeaseConfirmed) && s.has(LeaseActionKind::ConfigChanged) && !s.has(LeaseActionKind::LeaveNode));
+        CHECK(c.phase() == LeasePhase::Active);
+    }
+    // no_seat -> no_seat_standby; terminal codes -> the code; nothing released afterwards.
+    const auto refusedAfterUp = [&](UpstreamErrorCode code) {
+        UpstreamLeaseMachine q;
+        LeaseStep st = q.startProvisional(kProfileId, MeterScope::Tunnel, packSha, base, 100, 12000, T);
+        st = q.tunnelUp(T + 1);
+        st = q.onAcquireReply(sentId(st, LeaseActionKind::SendAcquire), acquireRefused(code), T + 2);
+        const QString reason = must(st, LeaseActionKind::LeaveNode).reason;
+        CHECK(q.phase() == LeasePhase::Left && q.disconnect(T + 3).actions.isEmpty());
+        return reason;
+    };
+    CHECK(refusedAfterUp(UpstreamErrorCode::NoSeat) == QLatin1String("no_seat_standby"));
+    for (UpstreamErrorCode c : {UpstreamErrorCode::NotEntitled, UpstreamErrorCode::OverQuota, UpstreamErrorCode::Disabled,
+                                UpstreamErrorCode::LeaseGone})
+        CHECK(refusedAfterUp(c) == QLatin1String(upstreamErrorCodeName(c)));
+    // Transient: retried on the backoff, then standby_unconfirmed exactly at the budget.
+    UpstreamLeaseMachine u;
+    s = u.startProvisional(kProfileId, MeterScope::Tunnel, packSha, base, 100, 40000, T);
+    s = u.tunnelUp(T + 2000);
+    s = u.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireFailed(), T + 3000);
+    CHECK(!s.has(LeaseActionKind::LeaveNode) && s.wakeAtMs == T + 3000 + 15000);
+    s = u.tick(T + 18000);
+    CHECK(must(s, LeaseActionKind::SendAcquire).standby);
+    s = u.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireRefused(UpstreamErrorCode::RateLimited, 5), T + 18500);
+    CHECK(s.wakeAtMs == T + 23500);                                     // the server's retry_after inside the budget
+    s = u.tick(T + 23500);
+    s = u.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireFailed(), T + 24000);
+    CHECK(s.wakeAtMs == T + 2000 + 40000);                              // the next retry would be past the budget
+    CHECK(u.tick(T + 41999).actions.isEmpty());
+    s = u.tick(T + 42000);
+    CHECK(must(s, LeaseActionKind::LeaveNode).reason == QLatin1String("standby_unconfirmed") && u.phase() == LeasePhase::Left);
+    // A failure answering after the budget: leave at once.
+    UpstreamLeaseMachine late;
+    s = late.startProvisional(kProfileId, MeterScope::Tunnel, packSha, base, 100, 5000, T);
+    s = late.tunnelUp(T);
+    s = late.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireFailed(), T + 5000);
+    CHECK(must(s, LeaseActionKind::LeaveNode).reason == QLatin1String("standby_unconfirmed"));
+    // ... but a GRANT after the budget is taken (the seat is ours).
+    UpstreamLeaseMachine lg;
+    s = lg.startProvisional(kProfileId, MeterScope::Tunnel, packSha, base, 100, 5000, T);
+    s = lg.tunnelUp(T);
+    s = lg.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson()), T + 9000);
+    CHECK(s.has(LeaseActionKind::LeaseConfirmed) && lg.phase() == LeasePhase::Active);
+    // A grant for another profile is not ours: retried.
+    UpstreamLeaseMachine wrong;
+    s = wrong.startProvisional(QStringLiteral("0000000000000001"), MeterScope::Tunnel, packSha, base, 100, 12000, T);
+    s = wrong.tunnelUp(T);
+    s = wrong.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson()), T + 1);
+    CHECK(!s.has(LeaseActionKind::LeaseConfirmed) && wrong.phase() == LeasePhase::Provisional
+          && s.wakeAtMs == T + 12000); // the 15 s retry is capped by the confirm deadline
+    // disconnect before a grant: nothing to release; a late grant is given back.
+    UpstreamLeaseMachine d;
+    s = d.startProvisional(kProfileId, MeterScope::Proxy, packSha, base, 100, 12000, T);
+    CHECK(d.disconnect(T + 1).actions.isEmpty() && d.phase() == LeasePhase::Released);
+    s = d.startProvisional(kProfileId, MeterScope::Proxy, packSha, base, 100, 12000, T + 2);
+    s = d.tunnelUp(T + 3);
+    const quint64 aid = sentId(s, LeaseActionKind::SendAcquire);
+    CHECK(d.disconnect(T + 4).actions.isEmpty());
+    s = d.onAcquireReply(aid, granted(leaseJson(kLeaseA, 7)), T + 5);
+    const LeaseAction rel = must(s, LeaseActionKind::SendRelease);
+    CHECK(rel.leaseId == kLeaseA && rel.meter.seq == 8 && rel.meter.scope == MeterScope::Proxy);
+}
+
 struct FakeIo : IUpstreamLeaseIo {
     QStringList calls;
-    void acquire(quint64 id, const QString &p, LeaseKind k) override
+    void acquire(quint64 id, const QString &p, LeaseKind k, const QString &, const LeaseRoute &) override
     {
         calls << QStringLiteral("acquire %1 %2 %3").arg(id).arg(p, leaseKindName(k));
     }
@@ -895,6 +1001,7 @@ int main(int argc, char **argv)
     renewSchedule();
     dispatch();
     routeAndScope();
+    provisional();
     if (g_fail) {
         std::printf("upstream_lease_check: %d of %d FAILED\n", g_fail, g_total);
         return 1;

@@ -117,6 +117,9 @@ struct UpstreamLeaseGrant {
     // API base for the requests that must go THROUGH the tunnel (renew, release, data check), without a
     // trailing slash. Empty = absent (older server): the owner uses its usual API base.
     QString tunnelApiBase;
+    // The server's config differs from the one the device asked about (a standby acquire's
+    // config_sha256). Optional; absent = false.
+    bool configChanged = false;
 };
 
 struct UpstreamRenewal {
@@ -149,11 +152,17 @@ inline bool upstreamLeaseIdValid(const QString &id)
     return re.match(id).hasMatch();
 }
 
-inline QByteArray upstreamAcquireBody(const QString &profileId, LeaseKind kind)
+// standbyConfigSha256 non-empty = a standby acquire: the device already runs that profile from its
+// standby pack ("standby": true + the pack entry's config_sha256).
+inline QByteArray upstreamAcquireBody(const QString &profileId, LeaseKind kind,
+                                      const QString &standbyConfigSha256 = QString())
 {
-    return QJsonDocument(QJsonObject{{QStringLiteral("profile_id"), profileId},
-                                     {QStringLiteral("kind"), leaseKindName(kind)}})
-        .toJson(QJsonDocument::Compact);
+    QJsonObject o{{QStringLiteral("profile_id"), profileId}, {QStringLiteral("kind"), leaseKindName(kind)}};
+    if (!standbyConfigSha256.isEmpty()) {
+        o.insert(QStringLiteral("standby"), true);
+        o.insert(QStringLiteral("config_sha256"), standbyConfigSha256);
+    }
+    return QJsonDocument(o).toJson(QJsonDocument::Compact);
 }
 
 inline QByteArray upstreamMeterBody(const UpstreamMeter &m)
@@ -292,6 +301,14 @@ inline bool parseUpstreamLeaseGrant(const QByteArray &body, UpstreamLeaseGrant &
             return false;
         }
     }
+    const QJsonValue changed = o.value(QLatin1String("config_changed"));
+    if (!changed.isUndefined() && !changed.isNull()) {
+        if (!changed.isBool()) {
+            why = QStringLiteral("config_changed");
+            return false;
+        }
+        g.configChanged = changed.toBool();
+    }
     out = g;
     why.clear();
     return true;
@@ -425,6 +442,20 @@ inline AcquireReply classifyAcquireReply(int httpStatus, const QByteArray &body,
         return r;
     r.kind = LeaseReplyKind::Granted;
     return r;
+}
+
+// May the engine bring the tunnel up from a standby pack entry after this DIRECT acquire answer?
+// Only when our server did not answer at all: no HTTP answer (transport), an HTTP error without an
+// UpstreamError code (a block page, a 5xx of a proxy) or a 200 whose signature does not verify (not our
+// server). Never for a refusal with a code (not_entitled, no_seat, disabled, ... - the server spoke),
+// never for a grant, never for a correctly signed but malformed answer (our server answered; a bug).
+// A provisional session must still get its lease granted through the tunnel (UpstreamLeaseMachine).
+inline bool mayStartProvisional(const AcquireReply &direct)
+{
+    if (direct.kind != LeaseReplyKind::Failed)
+        return false;
+    return direct.why == QLatin1String("transport") || direct.why == QLatin1String("signature")
+           || direct.why.startsWith(QLatin1String("http_"));
 }
 
 inline RenewReply classifyRenewReply(int httpStatus, const QByteArray &body)

@@ -27,6 +27,17 @@
 //    During a session (a re-acquire after the TTL passed while the API was unreachable): no_seat means
 //    the seat went to someone else and the paid seat count must not be exceeded - LeaveNode with
 //    reason "no_seat_reacquire" (decision of 14.11); 429/503/transport are retried, the session stays.
+//  - Provisional start (startProvisional, decision of 14.11): the direct acquire failed by transport
+//    (mayStartProvisional) and a usable standby-pack entry exists (UpstreamStandbyPack.h). The machine
+//    says LeaseReady{provisional} at once - the owner brings the tunnel up from the PACK config, there is no
+//    lease id yet - and on tunnelUp() sends the acquire THROUGH the tunnel ("standby": true + the entry's
+//    sha, route {"", pack tunnel_api_base}). Grant -> LeaseConfirmed and the normal Active session; the
+//    bytes carried so far are not lost (counters started at bring-up, the first report includes them);
+//    a grant with another sha or config_changed -> ConfigChanged, the running session stays. no_seat ->
+//    LeaveNode(no_seat_standby); terminal codes -> LeaveNode(code); anything transient -> retried on the
+//    backoff until the confirm budget (from tunnelUp) runs out -> LeaveNode(standby_unconfirmed).
+//    disconnect() before a grant releases nothing (a late grant is given back, as for any cancelled
+//    acquire).
 //  - Every report carries the session's meter scope (start()); it never changes for a lease. The lease's
 //    renew_token and tunnel_api_base ride on LeaseReady, SendRenew and SendRelease (LeaseAction::route).
 //  - rebaseline: zero bytes of the report were charged; the counters restart from now, the new epoch is
@@ -84,7 +95,9 @@ enum class LeaseActionKind {
     SendAcquire,         // profileId, leaseKind, requestId
     SendRenew,           // leaseId, meter, requestId
     SendRelease,         // leaseId, meter, requestId (fire and forget: the server always answers 204)
-    LeaseReady,          // the first grant of this session: the config may go to the core (route)
+    LeaseReady,          // the first grant of this session: the config may go to the core (route);
+                         // provisional = no lease yet, bring the tunnel up from the standby-pack config
+    LeaseConfirmed,      // a provisional session got its lease (leaseId, route): now accounted
     LeaveNode,           // terminal: leave the node now (reason = the server's code)
     TryNextCandidate,    // before bring-up only: this candidate is not usable now (reason)
     RestartByteCounters, // counters restart from now (new lease, rebaseline, a new accounting epoch)
@@ -107,7 +120,10 @@ struct LeaseAction {
     LeaseKind leaseKind = LeaseKind::Session;
     QString leaseId;
     UpstreamMeter meter;
-    LeaseRoute route;            // LeaseReady, SendRenew, SendRelease
+    LeaseRoute route;            // LeaseReady, LeaseConfirmed, SendAcquire (standby), SendRenew, SendRelease
+    bool provisional = false;    // LeaseReady of a provisional start
+    bool standby = false;        // SendAcquire through the tunnel for a provisional session
+    QString configSha256;        // SendAcquire with standby: the pack entry's sha
     QString reason;
     qint64 upstreamRevision = 0;
 };
@@ -133,6 +149,7 @@ enum class LeasePhase {
     Released,  // disconnect() ended the session
     Left,      // a terminal answer ended the session
     Failed,    // the first acquire did not succeed: the owner tries another candidate
+    Provisional, // running from a standby-pack entry, the seat not confirmed yet
 };
 
 // I/O the owner implements (HTTPS through the running tunnel for renewals - D6). Each acquire/renew is
@@ -142,7 +159,10 @@ class IUpstreamLeaseIo
 {
 public:
     virtual ~IUpstreamLeaseIo() = default;
-    virtual void acquire(quint64 requestId, const QString &profileId, LeaseKind kind) = 0;
+    // standbyConfigSha256 non-empty = a standby acquire (upstreamAcquireBody), sent THROUGH the tunnel via
+    // route.apiBase; empty = the normal direct acquire (route empty).
+    virtual void acquire(quint64 requestId, const QString &profileId, LeaseKind kind,
+                         const QString &standbyConfigSha256, const LeaseRoute &route) = 0;
     virtual void renew(quint64 requestId, const QString &leaseId, const UpstreamMeter &meter,
                        const LeaseRoute &route) = 0;
     virtual void release(quint64 requestId, const QString &leaseId, const UpstreamMeter &meter,
@@ -155,7 +175,9 @@ inline QVector<LeaseAction> dispatchLeaseIo(const LeaseStep &step, IUpstreamLeas
     QVector<LeaseAction> rest;
     for (const LeaseAction &a : step.actions) {
         switch (a.kind) {
-        case LeaseActionKind::SendAcquire: io.acquire(a.requestId, a.profileId, a.leaseKind); break;
+        case LeaseActionKind::SendAcquire:
+            io.acquire(a.requestId, a.profileId, a.leaseKind, a.configSha256, a.route);
+            break;
         case LeaseActionKind::SendRenew: io.renew(a.requestId, a.leaseId, a.meter, a.route); break;
         case LeaseActionKind::SendRelease: io.release(a.requestId, a.leaseId, a.meter, a.route); break;
         default: rest << a; break;
@@ -175,24 +197,57 @@ public:
     LeaseStep start(const QString &profileId, LeaseKind kind, MeterScope scope, qint64 knownRevision, qint64 nowMs)
     {
         LeaseStep s;
-        if (m_phase == LeasePhase::Acquiring || m_phase == LeasePhase::Active)
+        if (busy())
             return s;
-        // Request ids stay unique across sessions (a late answer of the old one is never taken for the
-        // new one), and a cancelled acquire's late grant is still given back.
-        const quint64 nextId = m_nextId, cancelled = m_cancelledAcquireId;
-        const MeterScope cancelledScope = m_cancelledScope;
-        const qint64 lastNow = m_lastNow;
-        *this = UpstreamLeaseMachine(m_t);
-        m_nextId = nextId;
-        m_cancelledAcquireId = cancelled;
-        m_cancelledScope = cancelledScope;
-        m_lastNow = lastNow;
+        reset();
         nowMs = clock(nowMs);
         m_profileId = profileId;
         m_kind = kind;
         m_scope = scope;
         m_knownRevision = knownRevision;
         m_phase = LeasePhase::Acquiring;
+        sendAcquire(nowMs, s);
+        return s;
+    }
+
+    // A session from a standby-pack entry (see the header). packConfigSha256 = the entry's sha;
+    // tunnelApiBase = the pack's tunnel_api_base (requests through the tunnel); confirmBudgetMs = how long
+    // after tunnelUp() the seat may stay unconfirmed (from the data-check budget). Always a session lease.
+    LeaseStep startProvisional(const QString &profileId, MeterScope scope, const QString &packConfigSha256,
+                               const QString &tunnelApiBase, qint64 knownRevision, qint64 confirmBudgetMs,
+                               qint64 nowMs)
+    {
+        LeaseStep s;
+        if (busy())
+            return s;
+        reset();
+        clock(nowMs);
+        m_profileId = profileId;
+        m_kind = LeaseKind::Session;
+        m_scope = scope;
+        m_knownRevision = knownRevision;
+        m_standbySha = packConfigSha256;
+        m_route = LeaseRoute{QString(), tunnelApiBase};
+        m_confirmBudgetMs = qMax<qint64>(0, confirmBudgetMs);
+        m_phase = LeasePhase::Provisional;
+        LeaseAction ready;
+        ready.kind = LeaseActionKind::LeaseReady;
+        ready.provisional = true;
+        ready.route = m_route;
+        s.actions << ready;
+        push(s, LeaseActionKind::RestartByteCounters);
+        return s;
+    }
+
+    // The provisional tunnel is up: confirm the seat through it.
+    LeaseStep tunnelUp(qint64 nowMs)
+    {
+        LeaseStep s;
+        nowMs = clock(nowMs);
+        if (m_phase != LeasePhase::Provisional || m_tunnelUp)
+            return s;
+        m_tunnelUp = true;
+        m_confirmDeadlineMs = nowMs + m_confirmBudgetMs;
         sendAcquire(nowMs, s);
         return s;
     }
@@ -216,6 +271,8 @@ public:
             return s;
         }
         m_inflight = Inflight::None;
+        if (m_phase == LeasePhase::Provisional)
+            return onProvisionalReply(r, nowMs);
         if (r.kind == LeaseReplyKind::Granted
             && (r.grant.profileId != m_profileId || r.grant.kind != m_kind)) {
             AcquireReply bad;
@@ -310,7 +367,7 @@ public:
     // is read as restarted from 0.
     void onTunnelBytes(qint64 rxTotal, qint64 txTotal)
     {
-        if (m_phase != LeasePhase::Active)
+        if (m_phase != LeasePhase::Active && m_phase != LeasePhase::Provisional)
             return;
         rxTotal = qMax<qint64>(0, rxTotal);
         txTotal = qMax<qint64>(0, txTotal);
@@ -331,6 +388,12 @@ public:
     {
         LeaseStep s;
         nowMs = clock(nowMs);
+        if (m_phase == LeasePhase::Provisional && m_tunnelUp && m_inflight == Inflight::None) {
+            if (nowMs >= m_confirmDeadlineMs)
+                leave(s, QStringLiteral("standby_unconfirmed"));
+            else if (nowMs >= m_retryAtMs)
+                sendAcquire(nowMs, s);
+        }
         if (m_phase == LeasePhase::Active && m_inflight == Inflight::None) {
             if (nowMs >= m_deadlineMs) {
                 // The lease is dead: a session re-acquires (never renews a dead lease) - once at once,
@@ -366,11 +429,12 @@ public:
                                     : UpstreamMeter{m_lastSeq + 1, m_unRx, m_unTx, m_scope};
             a.route = m_route;
             s.actions << a;
-        } else if (m_phase == LeasePhase::Acquiring && m_inflight == Inflight::Acquire) {
+        } else if ((m_phase == LeasePhase::Acquiring || m_phase == LeasePhase::Provisional)
+                   && m_inflight == Inflight::Acquire) {
             m_cancelledAcquireId = m_inflightId;
             m_cancelledScope = m_scope;
         }
-        if (m_phase == LeasePhase::Acquiring || m_phase == LeasePhase::Active)
+        if (busy())
             m_phase = LeasePhase::Released;
         m_inflight = Inflight::None;
         m_ready = false;
@@ -378,6 +442,7 @@ public:
     }
 
     LeasePhase phase() const { return m_phase; }
+    bool provisional() const { return m_phase == LeasePhase::Provisional; }
     const QString &profileId() const { return m_profileId; }
     const QString &leaseId() const { return m_leaseId; }
     LeaseKind kind() const { return m_kind; }
@@ -393,6 +458,80 @@ public:
 
 private:
     enum class Inflight { None, Acquire, Renew };
+
+    bool busy() const
+    {
+        return m_phase == LeasePhase::Acquiring || m_phase == LeasePhase::Active || m_phase == LeasePhase::Provisional;
+    }
+
+    // A fresh session. Request ids stay unique across sessions (a late answer of the old one is never
+    // taken for the new one), and a cancelled acquire's late grant is still given back.
+    void reset()
+    {
+        const quint64 nextId = m_nextId, cancelled = m_cancelledAcquireId;
+        const MeterScope cancelledScope = m_cancelledScope;
+        const qint64 lastNow = m_lastNow;
+        *this = UpstreamLeaseMachine(m_t);
+        m_nextId = nextId;
+        m_cancelledAcquireId = cancelled;
+        m_cancelledScope = cancelledScope;
+        m_lastNow = lastNow;
+    }
+
+    // A provisional session's answer to its standby acquire.
+    LeaseStep onProvisionalReply(const AcquireReply &r, qint64 nowMs)
+    {
+        LeaseStep s;
+        noteRevision(r.kind == LeaseReplyKind::Granted ? r.grant.upstreamRevision : r.error.upstreamRevision, s);
+        const bool ours = r.kind == LeaseReplyKind::Granted && r.grant.profileId == m_profileId
+                          && r.grant.kind == LeaseKind::Session;
+        if (ours) {
+            const UpstreamLeaseGrant &g = r.grant;
+            m_lastSeq = g.seq;
+            m_frozenValid = false; // bytes carried since bring-up stay in the unreported counters
+            m_leaseId = g.leaseId;
+            m_route = LeaseRoute{g.renewToken, g.tunnelApiBase.isEmpty() ? m_route.apiBase : g.tunnelApiBase};
+            m_epoch = g.accountingEpoch;
+            m_ttlS = qMin(g.ttlS, m_t.maxTtlS);
+            m_anchorLocalMs = m_requestSentMs + qint64(m_ttlS) * 1000;
+            m_anchorServerMs = g.expiresAtMs;
+            m_deadlineMs = m_anchorLocalMs;
+            m_nextRenewMs = nowMs + renewDelayMs(g.renewAfterS);
+            m_retryAtMs = 0;
+            m_failures = 0;
+            m_expiryAttempted = false;
+            m_phase = LeasePhase::Active;
+            m_ready = true;
+            LeaseAction c;
+            c.kind = LeaseActionKind::LeaseConfirmed;
+            c.leaseId = m_leaseId;
+            c.route = m_route;
+            s.actions << c;
+            if (g.configSha256 != m_standbySha || g.configChanged) {
+                m_configChangedNoted = true;
+                push(s, LeaseActionKind::ConfigChanged);
+            }
+            s.wakeAtMs = wake(nowMs);
+            return s;
+        }
+        const bool refused = r.kind == LeaseReplyKind::Refused;
+        if (refused && r.error.code == UpstreamErrorCode::NoSeat) {
+            leave(s, QStringLiteral("no_seat_standby"));
+            return s;
+        }
+        if (refused && isTerminalUpstreamError(r.error.code)) {
+            leave(s, QLatin1String(upstreamErrorCodeName(r.error.code)));
+            return s;
+        }
+        // Transient (or a grant that is not ours): retried on the backoff inside the confirm budget.
+        if (nowMs >= m_confirmDeadlineMs) {
+            leave(s, QStringLiteral("standby_unconfirmed"));
+            return s;
+        }
+        scheduleRetry(nowMs, refused ? r.error.retryAfterS : -1);
+        s.wakeAtMs = wake(nowMs);
+        return s;
+    }
 
     qint64 clock(qint64 nowMs)
     {
@@ -431,6 +570,11 @@ private:
         a.requestId = m_inflightId;
         a.profileId = m_profileId;
         a.leaseKind = m_kind;
+        if (m_phase == LeasePhase::Provisional) {
+            a.standby = true;
+            a.configSha256 = m_standbySha;
+            a.route = m_route;
+        }
         s.actions << a;
     }
 
@@ -506,6 +650,8 @@ private:
 
     qint64 wake(qint64 nowMs) const
     {
+        if (m_phase == LeasePhase::Provisional && m_tunnelUp && m_inflight == Inflight::None)
+            return qMin(m_confirmDeadlineMs, qMax(nowMs, m_retryAtMs));
         if (m_phase != LeasePhase::Active || m_inflight != Inflight::None)
             return -1;
         if (nowMs >= m_deadlineMs) {
@@ -545,6 +691,9 @@ private:
     bool m_ready = false;
     bool m_configChangedNoted = false;
     bool m_expiryAttempted = false; // the one immediate re-acquire at the deadline was sent
+    QString m_standbySha;           // provisional: the pack entry's config sha
+    qint64 m_confirmBudgetMs = 0, m_confirmDeadlineMs = 0;
+    bool m_tunnelUp = false;
     qint64 m_lastNow = 0;
 };
 

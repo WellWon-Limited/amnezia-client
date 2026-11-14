@@ -44,6 +44,24 @@
             "signing_input_hex": "",
             "verifies_bare": false,
             "verifies_with_context": false
+        },
+        {
+            "body": "{\"type\":\"upstream_standby\",\"version\":1,\"entries\":[]}",
+            "context": "tribe-upstream-standby-v1",
+            "name": "standby_context",
+            "sig": "amncGGy1j1Z17SSPmRikTP3BxrfLjEuSfO0jmQgDPGkK6yNxMM9gyNqWYQhihJ//2CZILznt6+FJMoVFd7O6CQ==",
+            "signing_input_hex": "74726962652d757073747265616d2d7374616e6462792d76310a7b2274797065223a22757073747265616d5f7374616e646279222c2276657273696f6e223a312c22656e7472696573223a5b5d7d",
+            "verifies_bare": false,
+            "verifies_with_context": true
+        },
+        {
+            "body": "{\"type\":\"upstream_standby\",\"version\":1,\"entries\":[]}",
+            "context": "tribe-upstream-standby-v1",
+            "name": "standby_body_signed_as_lease_fails",
+            "sig": "7QijpO8uYVTqFyxpktiIrqgXWrIV69dJWPhlO3OleOE/Cv4wH/3i2b6QYbqOTGolIbxxLMkZrYBrrqi3feE5Cw==",
+            "signing_input_hex": "74726962652d757073747265616d2d7374616e6462792d76310a7b2274797065223a22757073747265616d5f7374616e646279222c2276657273696f6e223a312c22656e7472696573223a5b5d7d",
+            "verifies_bare": false,
+            "verifies_with_context": false
         }
     ],
     "pub_key_hex": "b340ca1942f62a7035b6fe42d17a08fe7379eb06634cec0cad33b40bc567d5c5",

@@ -5,6 +5,7 @@
             "expect": {
                 "grant": {
                     "config": "{\"inbounds\":[],\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"proxy\"}]}",
+                    "config_changed": false,
                     "config_sha256": "1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092",
                     "expires_at_ms": 1763117900000,
                     "kind": "session",
@@ -30,6 +31,7 @@
             "expect": {
                 "grant": {
                     "config": "{\"inbounds\":[],\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"proxy\"}]}",
+                    "config_changed": false,
                     "config_sha256": "1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092",
                     "expires_at_ms": 1763117900000,
                     "kind": "session",
@@ -55,6 +57,7 @@
             "expect": {
                 "grant": {
                     "config": "{\"inbounds\":[],\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"proxy\"}]}",
+                    "config_changed": false,
                     "config_sha256": "1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092",
                     "expires_at_ms": 1763117900000,
                     "kind": "probe",
@@ -366,6 +369,7 @@
             "expect": {
                 "grant": {
                     "config": "{\"inbounds\":[],\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"proxy\"}]}",
+                    "config_changed": false,
                     "config_sha256": "1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092",
                     "expires_at_ms": 1763117900000,
                     "kind": "session",
@@ -385,6 +389,43 @@
             "name": "api_base_null_is_absent",
             "op": "acquire",
             "sig": "oLbfbWUKtUc8FiBvHPF5rY0PUT0YLpzgg6uGnNzdUYgQRE19x86dpdF/x7+gk/Cj643mW7a15b0XBTKNCpRUBQ=="
+        },
+        {
+            "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_changed\":true,\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
+            "expect": {
+                "grant": {
+                    "config": "{\"inbounds\":[],\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"proxy\"}]}",
+                    "config_changed": true,
+                    "config_sha256": "1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092",
+                    "expires_at_ms": 1763117900000,
+                    "kind": "session",
+                    "lease_id": "leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    "profile_id": "3f9c2a7b1d4e8f60",
+                    "renew_after_s": 300,
+                    "renew_token": "",
+                    "seq": 0,
+                    "traffic_accounting_epoch": 1,
+                    "ttl_s": 900,
+                    "tunnel_api_base": "",
+                    "upstream_revision": 100
+                },
+                "kind": "granted"
+            },
+            "http_status": 200,
+            "name": "grant_config_changed",
+            "op": "acquire",
+            "sig": "pACwJ/fRn4YhiwTA5Grwg0iG/XpUQEhB8X3v7+vwROHn9GTpbMifBdfPBMonUhgAd3GbFdCjQZNYgcS+ton1Ag=="
+        },
+        {
+            "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_changed\":\"yes\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
+            "expect": {
+                "kind": "failed",
+                "why": "config_changed"
+            },
+            "http_status": 200,
+            "name": "grant_config_changed_not_bool",
+            "op": "acquire",
+            "sig": "8XqnSVVqrLmOJylBRJLRdsxWtOGiuiqCjThf5bTDwO/bZ5et6DpVd50mSk0VONS8IwMcUT8oolkOkwwHkTBMDA=="
         },
         {
             "body": "{\"code\":\"no_seat\",\"retry_after_s\":30,\"upstream_revision\":200}",
