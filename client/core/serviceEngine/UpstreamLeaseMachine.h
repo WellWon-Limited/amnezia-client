@@ -27,6 +27,10 @@
 //    During a session (a re-acquire after the TTL passed while the API was unreachable): no_seat means
 //    the seat went to someone else and the paid seat count must not be exceeded - LeaveNode with
 //    reason "no_seat_reacquire" (decision of 14.11); 429/503/transport are retried, the session stays.
+//  - A renewal our server rejected as malformed (422 invalid_request, upstreamRenewRejected) is retried
+//    like a transient failure, but kUpstreamRenewRejectedLimit such answers in a row (no other HTTP answer
+//    in between; a transport failure does not break the row) end the session: LeaveNode "renew_rejected"
+//    - a contract bug must not look like a network blip and silently let the lease expire (lab 14.11 D2).
 //  - Provisional start (startProvisional, decision of 14.11): the direct acquire failed by transport
 //    (mayStartProvisional) and a usable standby-pack entry exists (UpstreamStandbyPack.h). The machine
 //    says LeaseReady{provisional} at once - the owner brings the tunnel up from the PACK config, there is no
@@ -34,8 +38,10 @@
 //    sha, route {"", pack tunnel_api_base}). Grant -> LeaseConfirmed and the normal Active session; the
 //    bytes carried so far are not lost (counters started at bring-up, the first report includes them);
 //    a grant with another sha or config_changed -> ConfigChanged, the running session stays. no_seat ->
-//    LeaveNode(no_seat_standby); terminal codes -> LeaveNode(code); anything transient -> retried on the
-//    backoff until the confirm budget (from tunnelUp) runs out -> LeaveNode(standby_unconfirmed).
+//    LeaveNode(no_seat_standby); terminal codes -> LeaveNode(code); anything transient -> retried until the
+//    confirm budget (from tunnelUp) runs out -> LeaveNode(standby_unconfirmed). The spacing is the SHORT
+//    early one (300 ms doubling to 2 s, or the server's retry_after_s): the profile may refuse every
+//    connection in its first seconds (lab 14.11 D3), so one early refusal never decides.
 //    disconnect() before a grant releases nothing (a late grant is given back, as for any cancelled
 //    acquire).
 //  - Every report carries the session's meter scope (start()); it never changes for a lease. Every report
@@ -77,6 +83,21 @@
 #include <QVector>
 
 namespace avpn {
+
+// Renewals in a row that our server rejected as malformed before the session leaves the node.
+inline constexpr int kUpstreamRenewRejectedLimit = 3;
+
+// Lab 14.11 D3: the first seconds of a provider profile may refuse every connection. Spacing before the
+// n-th early retry (n >= 1): 300, 600, 1200, 2000, 2000, ... ms - used by the provisional seat confirmation
+// below and by the data check (UpstreamEngine.h::decideUpstreamEarlyRetry).
+inline constexpr qint64 kUpstreamEarlyRetryBaseMs = 300;
+inline constexpr qint64 kUpstreamEarlyRetryCapMs = 2000;
+
+inline qint64 upstreamEarlyRetryDelayMs(int retryNumber)
+{
+    const int n = qBound(1, retryNumber, 16);
+    return qMin<qint64>(kUpstreamEarlyRetryBaseMs << (n - 1), kUpstreamEarlyRetryCapMs);
+}
 
 struct UpstreamLeaseTiming {
     int maxTtlS = kUpstreamLeaseTtlMaxS;    // a lease is never trusted longer than this after its request
@@ -340,6 +361,14 @@ public:
             leave(s, QLatin1String(upstreamErrorCodeName(r.error.code)), r.error.reason);
             return s;
         }
+        if (upstreamRenewRejected(r)) {
+            if (++m_renewRejected >= kUpstreamRenewRejectedLimit) {
+                leave(s, QStringLiteral("renew_rejected"));
+                return s;
+            }
+        } else if (!(r.kind == LeaseReplyKind::Failed && r.why == QLatin1String("transport"))) {
+            m_renewRejected = 0; // any other HTTP answer breaks the row
+        }
         if (r.kind != LeaseReplyKind::Granted || r.renewal.leaseId != m_leaseId) {
             // No usable answer: the same report is resent later, under the same seq.
             scheduleRetry(nowMs, r.kind == LeaseReplyKind::Refused ? r.error.retryAfterS : -1);
@@ -459,6 +488,7 @@ public:
     bool reportInDoubt() const { return m_frozenValid; }
     qint64 unreportedRx() const { return m_unRx; }
     qint64 unreportedTx() const { return m_unTx; }
+    int renewRejectedInRow() const { return m_renewRejected; }
 
 private:
     enum class Inflight { None, Acquire, Renew };
@@ -527,12 +557,19 @@ private:
             leave(s, QLatin1String(upstreamErrorCodeName(r.error.code)));
             return s;
         }
-        // Transient (or a grant that is not ours): retried on the backoff inside the confirm budget.
+        // Transient (or a grant that is not ours): retried inside the confirm budget, on the short early
+        // spacing (lab 14.11 D3) unless the server named its own retry_after_s.
         if (nowMs >= m_confirmDeadlineMs) {
             leave(s, QStringLiteral("standby_unconfirmed"));
             return s;
         }
-        scheduleRetry(nowMs, refused ? r.error.retryAfterS : -1);
+        const int retryAfterS = refused ? r.error.retryAfterS : -1;
+        if (retryAfterS > 0) {
+            scheduleRetry(nowMs, retryAfterS);
+        } else {
+            ++m_failures;
+            m_retryAtMs = nowMs + upstreamEarlyRetryDelayMs(m_failures);
+        }
         s.wakeAtMs = wake(nowMs);
         return s;
     }
@@ -691,6 +728,7 @@ private:
     qint64 m_anchorLocalMs = 0, m_anchorServerMs = 0, m_deadlineMs = 0;
     qint64 m_nextRenewMs = -1, m_retryAtMs = 0;
     int m_failures = 0;
+    int m_renewRejected = 0; // renewals in a row rejected as malformed (upstreamRenewRejected)
     Inflight m_inflight = Inflight::None;
     quint64 m_inflightId = 0, m_nextId = 0, m_cancelledAcquireId = 0;
     qint64 m_requestSentMs = 0;

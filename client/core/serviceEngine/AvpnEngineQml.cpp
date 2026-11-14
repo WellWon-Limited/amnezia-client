@@ -9959,8 +9959,11 @@ void AvpnEngineQml::upstreamVerifyAttempt(int epoch)
         return;
     const int budget = avpn::xrayVerifyTimeoutMsTuned();
     const qint64 left = budget - m_verifyClock.elapsed();
+    // Lab 14.11 D3: the poll is also the clock of the seat confirmation's short early retries (the lease
+    // owner's due work, normally on the 4 s health tick) - this loop's epoch and budget, no timer of its own.
+    m_tunnel.upstreamTick();
     const avpn::UpstreamProbeGrant grant = m_tunnel.upstreamProbeGrant();
-    constexpr int kGrantPollMs = 600;
+    constexpr int kGrantPollMs = 300;
     switch (avpn::decideUpstreamVerifyRoute(grant.present, m_tunnel.upstreamProvisionalPending(), left - kGrantPollMs)) {
     case avpn::UpstreamVerifyRoute::WaitForGrant:
         // A provisional session: the seat (and with it the scan token) arrives through the tunnel.
@@ -10012,10 +10015,15 @@ void AvpnEngineQml::upstreamVerifyAttempt(int epoch)
                                   .arg(f.egressClass.isEmpty() ? QStringLiteral("-") : f.egressClass.left(16))
                                   .arg(int(in.egressAsn > 0 && in.accessAsn > 0)).arg(m_upstreamVerifyAttempts);
         const qint64 leftNow = avpn::xrayVerifyTimeoutMsTuned() - m_verifyClock.elapsed();
-        if (f.httpStatus == 0 && f.bytesReceived == 0 && m_upstreamVerifyAttempts < 2 && leftNow > 2500) {
-            // No answer at all: one retry (routes of a fresh tunnel may not have settled).
-            reliabilityEvent(QStringLiteral("upstream_verify_retry ") + facts);
-            QTimer::singleShot(1000, this, [this, epoch]() { upstreamVerifyAttempt(epoch); });
+        // Lab 14.11 D3: a profile may refuse every connection in its first seconds - an attempt that got
+        // nothing yet is retried inside this check's budget on a short growing spacing; a complete answer
+        // (also a bad one: not through the provider, wrong digest) decides at once; when the budget is
+        // spent the last outcome decides.
+        const avpn::UpstreamEarlyRetry next =
+            avpn::decideUpstreamEarlyRetry(avpn::upstreamProbeNotYet(f), m_upstreamVerifyAttempts - 1, leftNow);
+        if (next.retry) {
+            reliabilityEvent(QStringLiteral("upstream_verify_retry in_ms=%1 ").arg(next.delayMs) + facts);
+            QTimer::singleShot(int(next.delayMs), this, [this, epoch]() { upstreamVerifyAttempt(epoch); });
             return;
         }
         finishUpstreamVerify(epoch, v, facts);

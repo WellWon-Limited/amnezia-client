@@ -41,7 +41,7 @@
 //     send_acquire: request_id, profile_id, lease_kind, standby, config_sha256, renew_token, api_base
 //     send_renew / send_release: request_id, lease_id, meter { seq, rx, tx, scope, epoch }, renew_token, api_base
 //       (epoch = the accounting epoch the device believes when the report is SENT: the grant's, replaced
-//        by a rebaseline answer's or a re-acquire's; 0 = none known, the body then carries no "epoch")
+//        by a rebaseline answer's or a re-acquire's; 0 = none known - the body still carries "epoch": 0)
 //     lease_ready: lease_id, renew_token, api_base, provisional
 //     lease_confirmed: lease_id, renew_token, api_base
 //     leave_node / try_next_candidate: reason
@@ -53,8 +53,10 @@
 // ---- upstream_wire_vectors.json (classifyAcquireReply / classifyRenewReply) -------------------------
 // { "schema": 1, "pub_key_hex": hex, "context": "tribe-upstream-lease-v1",
 //   "cases": [ { name, op: "acquire"|"renew", http_status (0 = no answer), body (UTF-8 bytes = the string),
-//                sig (base64, acquire only), expect: { kind: "granted"|"refused"|"failed", why,
-//                grant: {...GRANT fields + config, config_changed} | renewal: {...} | error: ERR } } ] }
+//                sig (base64, acquire only), tribe_api (acquire only, optional: the answer carried
+//                `X-Tribe-Api: 1`; absent = false), expect: { kind: "granted"|"refused"|"failed", why,
+//                grant: {...GRANT fields + config, config_changed} | renewal: {...} | error: ERR,
+//                may_start_provisional (acquire only: mayStartProvisional of that answer) } } ] }
 //   why is compared for "failed" only; grant/renewal for "granted"; error for "refused".
 //
 // ---- upstream_signature_vectors.json (signingInput + verifyDetachedWithContext) ---------------------
@@ -800,14 +802,32 @@ static QJsonArray leaseScenarios()
             r.tunnelUp(T + 2000);
             r.acquire(refusedJ(code), T + 2500);
         });
-    add("provisional_unconfirmed", {"provisional_transient_retried", "standby_unconfirmed_at_budget"}, [](Rec &r) {
-        r.startProvisional("tunnel", 40000);
+    // Lab 14.11 D3: transient answers of the seat confirmation are retried on the SHORT early spacing
+    // (300, 600, 1200, 2000 ms; the profile may refuse every connection in its first seconds) until the
+    // confirm budget; the server's retry_after_s is honoured; at the budget: standby_unconfirmed.
+    add("provisional_unconfirmed", {"provisional_transient_retried_early_spacing", "standby_unconfirmed_at_budget"}, [](Rec &r) {
+        r.startProvisional("tunnel", 12000);
         r.tunnelUp(T + 2000);
-        r.acquire(failedJ(), T + 3000);           // retry in 15 s
-        r.tick(r.wake());
-        r.acquire(refusedJ("upstream_unavailable"), r.now + 500); // retry in 30 s - past the budget
-        r.tick(r.wake());                         // = the confirm deadline: leave
+        r.acquire(failedJ(), T + 2010);           // refused at once: retry in 300 ms
+        for (int i = 0; i < 30 && !r.lastHas("leave_node"); ++i) {
+            r.tick(r.wake());
+            if (r.lastHas("send_acquire"))
+                r.acquire(i == 3 ? refusedJ("upstream_unavailable", 3) : failedJ(), r.now + 10);
+        }
+        CHECK(r.lastHas("leave_node"));
         r.disconnect(r.now + 1);
+    });
+    add("provisional_warmup_then_grant", {"provisional_transient_retried_early_spacing", "provisional_confirmed"}, [](Rec &r) {
+        r.startProvisional("tunnel", 12000);
+        r.tunnelUp(T);
+        r.acquire(failedJ(), T + 5);              // the first ~1.2 s: every connection refused
+        r.tick(r.wake());
+        r.acquire(failedJ(), r.now + 5);
+        r.tick(r.wake());
+        r.acquire(failedJ(), r.now + 5);
+        r.tick(r.wake());
+        r.acquire(grantJ(kLA, 0, S0 + 900000, "session", 300, 1, 100, "tokA"), r.now + 80);
+        r.disconnect(r.now + 100);
     });
     add("provisional_late_failure_after_budget", {"standby_unconfirmed_at_budget"}, [](Rec &r) {
         r.startProvisional("tunnel", 5000);
@@ -822,6 +842,37 @@ static QJsonArray leaseScenarios()
         const qint64 aid = r.id("send_acquire");
         r.disconnect(T + 2100);
         r.acquireId(aid, grantJ(kLA, 0, S0 + 900000, "session", 300, 1, 100, "tokA"), T + 2200);
+    });
+    // Lab 14.11 D2: renewals our server rejects as malformed are retried, but kUpstreamRenewRejectedLimit in
+    // a row leave the node (renew_rejected); a transport failure in between does not break the row.
+    add("renew_rejected_in_row", {"renew_rejected_leaves", "transport_keeps_row"}, [](Rec &r) {
+        r.start();
+        r.acquire(grantJ(), T);
+        r.tick(T + 300000);
+        r.renew(refusedJ("invalid_request"), r.now + 100);
+        r.tick(r.wake());
+        r.renew(failedJ("transport"), r.now + 100);
+        r.tick(r.wake());
+        r.renew(failedJ("http_422"), r.now + 100);
+        r.tick(r.wake());
+        r.renew(refusedJ("invalid_request"), r.now + 100); // the third: leave
+        r.tick(r.now + 10000000);
+        r.disconnect(r.now + 1);
+    });
+    add("renew_rejected_row_broken", {"renew_rejected_leaves", "other_answer_breaks_row"}, [](Rec &r) {
+        r.start();
+        r.acquire(grantJ(), T);
+        r.tick(T + 300000);
+        r.renew(refusedJ("invalid_request"), r.now + 100);
+        r.tick(r.wake());
+        r.renew(refusedJ("invalid_request"), r.now + 100);
+        r.tick(r.wake());
+        r.renew(refusedJ("rate_limited", 20), r.now + 100); // another HTTP answer: the row starts again
+        r.tick(r.wake());
+        r.renew(refusedJ("invalid_request"), r.now + 100);
+        r.tick(r.wake());
+        r.renew(refusedJ("invalid_request"), r.now + 100); // two in the new row: still on the node
+        r.disconnect(r.now + 100);
     });
     return out;
 }
@@ -847,7 +898,8 @@ static QJsonObject renewBody()
 
 static QJsonObject acquireResultJson(const AcquireReply &r)
 {
-    QJsonObject o{{"kind", r.kind == LeaseReplyKind::Granted ? "granted" : r.kind == LeaseReplyKind::Refused ? "refused" : "failed"}};
+    QJsonObject o{{"kind", r.kind == LeaseReplyKind::Granted ? "granted" : r.kind == LeaseReplyKind::Refused ? "refused" : "failed"},
+                  {"may_start_provisional", mayStartProvisional(r)}};
     if (r.kind == LeaseReplyKind::Failed)
         o.insert("why", r.why);
     if (r.kind == LeaseReplyKind::Refused)
@@ -889,16 +941,20 @@ static QJsonObject wireRun(const QJsonObject &c, const QString &pub)
     const QByteArray body = c.value("body").toString().toUtf8();
     const int status = c.value("http_status").toInt();
     if (c.value("op").toString() == QLatin1String("acquire"))
-        return acquireResultJson(classifyAcquireReply(status, body, c.value("sig").toString().toLatin1(), pub));
+        return acquireResultJson(classifyAcquireReply(status, body, c.value("sig").toString().toLatin1(), pub,
+                                                      c.value("tribe_api").toBool(false)));
     return renewResultJson(classifyRenewReply(status, body));
 }
 
 static QJsonObject wireVectors(const TestKey &key)
 {
     QJsonArray cases;
-    const auto add = [&](const char *name, const char *op, int status, const QByteArray &body, const QByteArray &sig) {
+    const auto add = [&](const char *name, const char *op, int status, const QByteArray &body, const QByteArray &sig,
+                         bool tribeApi = false) {
         QJsonObject c{{"name", name}, {"op", op}, {"http_status", status}, {"body", QString::fromUtf8(body)},
                       {"sig", QString::fromLatin1(sig)}};
+        if (tribeApi)
+            c.insert("tribe_api", true);
         c.insert("expect", wireRun(c, key.pubHex()));
         cases << c;
     };
@@ -936,6 +992,13 @@ static QJsonObject wireVectors(const TestKey &key)
     add("acquire_403_html_is_transient", "acquire", 403, "<html>blocked</html>", {});
     add("acquire_unknown_code_is_transient", "acquire", 403, R"({"code":"new_code"})", {});
     add("acquire_transport", "acquire", 0, {}, {});
+    // Lab 14.11 D1: `X-Tribe-Api: 1` = our server answered - never a provisional start, whatever the body.
+    add("acquire_429_tribe_api_unknown_body", "acquire", 429, R"({"detail":"rate limit exceeded"})", {}, true);
+    add("acquire_429_no_header_unknown_body", "acquire", 429, R"({"detail":"rate limit exceeded"})", {});
+    add("acquire_rate_limited_tribe_api", "acquire", 429, R"({"code":"rate_limited","retry_after_s":60})", {}, true);
+    add("acquire_401_tribe_api", "acquire", 401, R"({"detail":"Not authenticated"})", {}, true);
+    { const QByteArray b = ser(leaseBody()); add("bare_signature_tribe_api", "acquire", 200, b, key.sign(b), true); }
+    add("acquire_422_invalid_request", "acquire", 422, R"({"code":"invalid_request"})", {});
     add("renew_ok", "renew", 200, ser(renewBody()), {});
     { QJsonObject o = renewBody(); o.insert("status", "rebaseline"); o.insert("traffic_accounting_epoch", 3); o.insert("config_changed", true); add("renew_rebaseline", "renew", 200, ser(o), {}); }
     { QJsonObject o = renewBody(); o.insert("shadow_bytes", 8192); add("renew_shadow_bytes", "renew", 200, ser(o), {}); }
@@ -945,6 +1008,9 @@ static QJsonObject wireVectors(const TestKey &key)
     add("renew_lease_gone", "renew", 404, R"({"code":"lease_gone"})", {});
     add("renew_rate_limited", "renew", 429, R"({"code":"rate_limited","retry_after_s":42})", {});
     add("renew_502_empty", "renew", 502, {}, {});
+    // Lab 14.11 D2: 422 invalid_request is a code of its own (not terminal); a 422 without one is failed.
+    add("renew_422_invalid_request", "renew", 422, R"({"code":"invalid_request"})", {});
+    add("renew_422_no_code", "renew", 422, R"({"detail":[{"loc":["body","epoch"],"type":"missing"}]})", {});
     add("renew_transport", "renew", 0, {}, {});
     return QJsonObject{{"schema", 1}, {"pub_key_hex", key.pubHex()}, {"context", kUpstreamLeaseSigContext}, {"cases", cases}};
 }

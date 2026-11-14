@@ -75,6 +75,12 @@ VpnConnectionTunnelControl::VpnConnectionTunnelControl(VpnConnection *conn, QObj
         applyUpstreamEvents(m_upOwner.onAcquireReply(id, r, upstreamClockMs()));
     };
     m_leaseClient->onRenew = [this](quint64 id, const RenewReply &r) {
+        // Lab 14.11 D2: a renewal our server rejects as malformed is a contract bug - journaled with its
+        // code (the machine leaves the node after kUpstreamRenewRejectedLimit of them in a row).
+        if (upstreamRenewRejected(r))
+            qWarning().noquote() << QStringLiteral("avpn upstream: renew rejected by the server code=%1")
+                                        .arg(QLatin1String(r.kind == LeaseReplyKind::Refused
+                                                               ? upstreamErrorCodeName(r.error.code) : "http_422"));
         applyUpstreamEvents(m_upOwner.onRenewReply(id, r, upstreamClockMs(), QDateTime::currentMSecsSinceEpoch()));
     };
     m_leaseClient->onReleaseDone = [this](quint64 id) {

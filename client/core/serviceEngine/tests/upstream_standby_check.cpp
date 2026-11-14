@@ -10,6 +10,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QList>
+#include <QPair>
 #include <QTimeZone>
 
 #include <openssl/evp.h>
@@ -260,6 +262,18 @@ static void fallbackDecision()
     CHECK(mayStartProvisional(classifyAcquireReply(200, "<html>portal</html>", {}, key().pubHex())));
     CHECK(!mayStartProvisional(classifyAcquireReply(409, R"({"code":"no_seat"})", {}, key().pubHex())));
     CHECK(!mayStartProvisional(classifyAcquireReply(429, R"({"code":"rate_limited"})", {}, key().pubHex())));
+    // Lab 14.11 D1: `X-Tribe-Api: 1` = our server answered - never the pack, whatever the body; the same
+    // answers without the header keep today's rule.
+    for (const auto &c : QList<QPair<int, QByteArray>>{{429, R"({"detail":"rate limit exceeded"})"},
+                                                       {401, R"({"detail":"Not authenticated"})"},
+                                                       {403, "<html>blocked</html>"},
+                                                       {502, {}},
+                                                       {200, "<html>portal</html>"}}) {
+        CHECK(!mayStartProvisional(classifyAcquireReply(c.first, c.second, {}, key().pubHex(), /*fromTribeApi=*/true)));
+        CHECK(mayStartProvisional(classifyAcquireReply(c.first, c.second, {}, key().pubHex(), /*fromTribeApi=*/false)));
+    }
+    CHECK(mayStartProvisional(classifyAcquireReply(0, {}, {}, key().pubHex(), true))); // no answer, no header
+    CHECK(!mayStartProvisional(classifyAcquireReply(422, R"({"code":"invalid_request"})", {}, key().pubHex())));
 }
 
 static void wireAdditions()

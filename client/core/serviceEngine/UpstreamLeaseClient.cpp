@@ -108,8 +108,10 @@ void UpstreamLeaseClient::acquire(quint64 requestId, const QString &profileId, L
         const int status = answerStatus(r); // 0 = no complete HTTP answer (transport, timeout)
         const QByteArray body = r->read(kMaxLeaseAnswerBytes);
         const QByteArray sig = r->rawHeader(QByteArrayLiteral("X-Tribe-Sig"));
+        // Lab 14.11 D1: an answer of our server (any status, any body) never starts from the standby pack.
+        const bool fromTribeApi = upstreamFromTribeApi(r->rawHeader(QByteArray(kUpstreamTribeApiHeader)));
         if (onAcquire)
-            onAcquire(requestId, classifyAcquireReply(status, body, sig, m_pubKeyHex));
+            onAcquire(requestId, classifyAcquireReply(status, body, sig, m_pubKeyHex, fromTribeApi));
     });
 }
 

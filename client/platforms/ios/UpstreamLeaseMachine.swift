@@ -42,6 +42,7 @@ enum UpstreamErrorCode: String {
     case noSeat = "no_seat"
     case rateLimited = "rate_limited"
     case upstreamUnavailable = "upstream_unavailable"
+    case invalidRequest = "invalid_request" // 422: a contract bug, never terminal by itself
     case unknown
 
     init(code: String) {
@@ -236,6 +237,8 @@ struct UpstreamLeaseMachine {
     private var nextRenewMs: Int64 = -1
     private var retryAtMs: Int64 = 0
     private var failures = 0
+    private(set) var renewRejectedInRow = 0 // kUpstreamRenewRejectedLimit in UpstreamLeaseMachine.h
+    static let renewRejectedLimit = 3
     private var inflight: Inflight = .none
     private var inflightId: UInt64 = 0
     private var nextId: UInt64 = 0
@@ -397,6 +400,16 @@ struct UpstreamLeaseMachine {
         if r.kind == .refused && r.error.code.isTerminal {
             leave(&s, r.error.code.rawValue)
             return s
+        }
+        // Lab 14.11 D2 (C++ twin): renewals rejected as malformed in a row end the session.
+        if UpstreamLeaseWire.renewRejected(r) {
+            renewRejectedInRow += 1
+            if renewRejectedInRow >= Self.renewRejectedLimit {
+                leave(&s, "renew_rejected")
+                return s
+            }
+        } else if !(r.kind == .failed && r.why == "transport") {
+            renewRejectedInRow = 0 // any other HTTP answer breaks the row
         }
         if r.kind != .granted || r.renewal.leaseId != leaseId {
             // No usable answer: the same report is resent later, under the same seq.

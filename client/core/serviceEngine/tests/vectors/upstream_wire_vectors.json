@@ -19,7 +19,8 @@
                     "tunnel_api_base": "",
                     "upstream_revision": 100
                 },
-                "kind": "granted"
+                "kind": "granted",
+                "may_start_provisional": false
             },
             "http_status": 200,
             "name": "grant_ok",
@@ -45,7 +46,8 @@
                     "tunnel_api_base": "https://t.example.net/api",
                     "upstream_revision": 100
                 },
-                "kind": "granted"
+                "kind": "granted",
+                "may_start_provisional": false
             },
             "http_status": 200,
             "name": "grant_route",
@@ -71,7 +73,8 @@
                     "tunnel_api_base": "",
                     "upstream_revision": 100
                 },
-                "kind": "granted"
+                "kind": "granted",
+                "may_start_provisional": false
             },
             "http_status": 200,
             "name": "grant_probe",
@@ -82,6 +85,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": true,
                 "why": "signature"
             },
             "http_status": 200,
@@ -93,6 +97,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": true,
                 "why": "signature"
             },
             "http_status": 200,
@@ -104,6 +109,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100} ",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": true,
                 "why": "signature"
             },
             "http_status": 200,
@@ -115,6 +121,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_renewal\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "type"
             },
             "http_status": 200,
@@ -126,6 +133,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "type"
             },
             "http_status": 200,
@@ -137,6 +145,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]} \",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "config_sha256_mismatch"
             },
             "http_status": 200,
@@ -148,6 +157,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "lease_id"
             },
             "http_status": 200,
@@ -159,6 +169,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "profile_id"
             },
             "http_status": 200,
@@ -170,6 +181,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "kind"
             },
             "http_status": 200,
@@ -181,6 +193,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "expires_at"
             },
             "http_status": 200,
@@ -192,6 +205,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "ttl_s"
             },
             "http_status": 200,
@@ -203,6 +217,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "renew_after_s"
             },
             "http_status": 200,
@@ -214,6 +229,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "seq"
             },
             "http_status": 200,
@@ -225,6 +241,7 @@
             "body": "{\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "config"
             },
             "http_status": 200,
@@ -236,6 +253,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "config_sha256"
             },
             "http_status": 200,
@@ -247,6 +265,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\"}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "upstream_revision"
             },
             "http_status": 200,
@@ -258,6 +277,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "traffic_accounting_epoch"
             },
             "http_status": 200,
@@ -269,6 +289,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"short\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "lease_id"
             },
             "http_status": 200,
@@ -280,6 +301,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"lease/../../AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "lease_id"
             },
             "http_status": 200,
@@ -291,6 +313,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":-1,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "seq"
             },
             "http_status": 200,
@@ -302,6 +325,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":0,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "traffic_accounting_epoch"
             },
             "http_status": 200,
@@ -313,6 +337,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"tomorrow\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "expires_at"
             },
             "http_status": 200,
@@ -324,6 +349,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"renew_token\":\"has space\",\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "renew_token"
             },
             "http_status": 200,
@@ -335,6 +361,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"renew_token\":\"\",\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "renew_token"
             },
             "http_status": 200,
@@ -346,6 +373,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"tunnel_api_base\":\"http://t.example.net\",\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "tunnel_api_base"
             },
             "http_status": 200,
@@ -357,6 +385,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"tunnel_api_base\":\"https://u:p@t.example.net\",\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "tunnel_api_base"
             },
             "http_status": 200,
@@ -383,7 +412,8 @@
                     "tunnel_api_base": "",
                     "upstream_revision": 100
                 },
-                "kind": "granted"
+                "kind": "granted",
+                "may_start_provisional": false
             },
             "http_status": 200,
             "name": "api_base_null_is_absent",
@@ -409,7 +439,8 @@
                     "tunnel_api_base": "",
                     "upstream_revision": 100
                 },
-                "kind": "granted"
+                "kind": "granted",
+                "may_start_provisional": false
             },
             "http_status": 200,
             "name": "grant_config_changed",
@@ -420,6 +451,7 @@
             "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_changed\":\"yes\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": false,
                 "why": "config_changed"
             },
             "http_status": 200,
@@ -435,7 +467,8 @@
                     "retry_after_s": 30,
                     "upstream_revision": 200
                 },
-                "kind": "refused"
+                "kind": "refused",
+                "may_start_provisional": false
             },
             "http_status": 409,
             "name": "acquire_no_seat",
@@ -450,7 +483,8 @@
                     "retry_after_s": -1,
                     "upstream_revision": 0
                 },
-                "kind": "refused"
+                "kind": "refused",
+                "may_start_provisional": false
             },
             "http_status": 403,
             "name": "acquire_not_entitled",
@@ -461,6 +495,7 @@
             "body": "<html>blocked</html>",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": true,
                 "why": "http_403"
             },
             "http_status": 403,
@@ -472,6 +507,7 @@
             "body": "{\"code\":\"new_code\"}",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": true,
                 "why": "http_403"
             },
             "http_status": 403,
@@ -483,10 +519,95 @@
             "body": "",
             "expect": {
                 "kind": "failed",
+                "may_start_provisional": true,
                 "why": "transport"
             },
             "http_status": 0,
             "name": "acquire_transport",
+            "op": "acquire",
+            "sig": ""
+        },
+        {
+            "body": "{\"detail\":\"rate limit exceeded\"}",
+            "expect": {
+                "kind": "failed",
+                "may_start_provisional": false,
+                "why": "http_429"
+            },
+            "http_status": 429,
+            "name": "acquire_429_tribe_api_unknown_body",
+            "op": "acquire",
+            "sig": "",
+            "tribe_api": true
+        },
+        {
+            "body": "{\"detail\":\"rate limit exceeded\"}",
+            "expect": {
+                "kind": "failed",
+                "may_start_provisional": true,
+                "why": "http_429"
+            },
+            "http_status": 429,
+            "name": "acquire_429_no_header_unknown_body",
+            "op": "acquire",
+            "sig": ""
+        },
+        {
+            "body": "{\"code\":\"rate_limited\",\"retry_after_s\":60}",
+            "expect": {
+                "error": {
+                    "code": "rate_limited",
+                    "retry_after_s": 60,
+                    "upstream_revision": 0
+                },
+                "kind": "refused",
+                "may_start_provisional": false
+            },
+            "http_status": 429,
+            "name": "acquire_rate_limited_tribe_api",
+            "op": "acquire",
+            "sig": "",
+            "tribe_api": true
+        },
+        {
+            "body": "{\"detail\":\"Not authenticated\"}",
+            "expect": {
+                "kind": "failed",
+                "may_start_provisional": false,
+                "why": "http_401"
+            },
+            "http_status": 401,
+            "name": "acquire_401_tribe_api",
+            "op": "acquire",
+            "sig": "",
+            "tribe_api": true
+        },
+        {
+            "body": "{\"config\":\"{\\\"inbounds\\\":[],\\\"outbounds\\\":[{\\\"protocol\\\":\\\"vless\\\",\\\"tag\\\":\\\"proxy\\\"}]}\",\"config_sha256\":\"1cb4c824cf1db47a7b14e59b2d5d9ee272ca67f29713c20817b43a4c25040092\",\"expires_at\":\"2025-11-14T10:58:20.000Z\",\"kind\":\"session\",\"lease_id\":\"leaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"profile_id\":\"3f9c2a7b1d4e8f60\",\"renew_after_s\":300,\"seq\":0,\"traffic_accounting_epoch\":1,\"ttl_s\":900,\"type\":\"upstream_lease\",\"upstream_revision\":100}",
+            "expect": {
+                "kind": "failed",
+                "may_start_provisional": false,
+                "why": "signature"
+            },
+            "http_status": 200,
+            "name": "bare_signature_tribe_api",
+            "op": "acquire",
+            "sig": "7ajPJxO6KoU83UbIZUXXKcXM2pmHOBdaAFLBTX9gmLhYWD/2eiPTgZXlIqH+4ZDHazDzykah4TBKOLXoPYMZDw==",
+            "tribe_api": true
+        },
+        {
+            "body": "{\"code\":\"invalid_request\"}",
+            "expect": {
+                "error": {
+                    "code": "invalid_request",
+                    "retry_after_s": -1,
+                    "upstream_revision": 0
+                },
+                "kind": "refused",
+                "may_start_provisional": false
+            },
+            "http_status": 422,
+            "name": "acquire_422_invalid_request",
             "op": "acquire",
             "sig": ""
         },
@@ -627,6 +748,32 @@
             },
             "http_status": 502,
             "name": "renew_502_empty",
+            "op": "renew",
+            "sig": ""
+        },
+        {
+            "body": "{\"code\":\"invalid_request\"}",
+            "expect": {
+                "error": {
+                    "code": "invalid_request",
+                    "retry_after_s": -1,
+                    "upstream_revision": 0
+                },
+                "kind": "refused"
+            },
+            "http_status": 422,
+            "name": "renew_422_invalid_request",
+            "op": "renew",
+            "sig": ""
+        },
+        {
+            "body": "{\"detail\":[{\"loc\":[\"body\",\"epoch\"],\"type\":\"missing\"}]}",
+            "expect": {
+                "kind": "failed",
+                "why": "http_422"
+            },
+            "http_status": 422,
+            "name": "renew_422_no_code",
             "op": "renew",
             "sig": ""
         },

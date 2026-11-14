@@ -121,11 +121,12 @@ enum UpstreamLeaseWire {
     // MARK: - renew / release
 
     // Renew / release body (UpstreamMeter); keys in the order QJsonDocument writes them. `epoch` (the
-    // owner's accounting epoch, contract addition 14.11) only when known.
+    // owner's accounting epoch, contract addition 14.11) is ALWAYS sent, also as 0: the backend requires
+    // the field (a missing one is a 422; lab 14.11 D2) and answers an unknown epoch with `rebaseline`.
     static func meterBody(_ m: UpstreamMeter) -> String {
         let rx = max(0, min(m.rxDelta, maxDeltaBytes))
         let tx = max(0, min(m.txDelta, maxDeltaBytes))
-        let epoch = m.epoch > 0 ? "\"epoch\":\(m.epoch)," : ""
+        let epoch = "\"epoch\":\(max(0, min(m.epoch, maxInteger))),"
         return "{\(epoch)\"meter_scope\":\"\(m.scope.rawValue)\",\"rx_bytes_delta\":\(rx),\"seq\":\(m.seq),\"tx_bytes_delta\":\(tx)}"
     }
 
@@ -198,6 +199,12 @@ enum UpstreamLeaseWire {
         r.kind = .granted
         r.renewal = renewal
         return r
+    }
+
+    // A renewal our server refused as a malformed request (422 `invalid_request`, or a 422 without a known
+    // code): a contract bug, counted by the machine (UpstreamLeaseMachine.renewRejectedLimit).
+    static func renewRejected(_ r: UpstreamRenewReply) -> Bool {
+        (r.kind == .refused && r.error.code == .invalidRequest) || (r.kind == .failed && r.why == "http_422")
     }
 
     // MARK: - LibXrayTribeHTTP answer (ABI libxray-tribe-http-v1)

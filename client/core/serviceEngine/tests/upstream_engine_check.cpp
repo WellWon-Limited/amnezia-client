@@ -1541,10 +1541,113 @@ static void fastTierOpen()
     setFlags(true);
 }
 
+// Lab 14.11 D3: the first seconds of a provider profile may refuse every connection. The data check's loop
+// as the facade runs it (AvpnEngineQml::upstreamVerifyAttempt), on a fake clock: first attempt at 800 ms,
+// each attempt then decideUpstreamEarlyRetry(upstreamProbeNotYet(facts), retries so far, budget left).
+struct EarlyRun {
+    UpstreamVerdictResult verdict;
+    int attempts = 0;
+    qint64 endedAtMs = 0;
+    QList<qint64> spacing;
+};
+static EarlyRun runEarlyCheck(const std::function<UpstreamProbeFacts(qint64)> &attemptAt, qint64 budgetMs,
+                              const UpstreamProbeGrant &access)
+{
+    EarlyRun r;
+    qint64 t = 800;
+    for (int guard = 0; guard < 100; ++guard) {
+        ++r.attempts;
+        const UpstreamProbeFacts f = attemptAt(t);
+        t += qMax<qint64>(1, f.elapsedMs);
+        r.verdict = judgeUpstreamCheck(upstreamCheckInputFrom(f, access, false));
+        const UpstreamEarlyRetry next = decideUpstreamEarlyRetry(upstreamProbeNotYet(f), r.attempts - 1, budgetMs - t);
+        if (!next.retry)
+            break;
+        r.spacing << next.delayMs;
+        t += next.delayMs;
+    }
+    r.endedAtMs = t;
+    return r;
+}
+
+static void earlyRefusals()
+{
+    // The spacing and the classification.
+    CHECK(upstreamEarlyRetryDelayMs(1) == 300 && upstreamEarlyRetryDelayMs(2) == 600 && upstreamEarlyRetryDelayMs(3) == 1200
+          && upstreamEarlyRetryDelayMs(4) == 2000 && upstreamEarlyRetryDelayMs(9) == 2000 && upstreamEarlyRetryDelayMs(0) == 300);
+    UpstreamProbeFacts f;
+    f.bytesRequested = 131072;
+    CHECK(upstreamProbeNotYet(f));                       // refused / reset: no HTTP answer, no byte
+    f.httpStatus = 200;
+    CHECK(upstreamProbeNotYet(f));                       // headers but no first byte
+    f.httpStatus = 401;
+    CHECK(!upstreamProbeNotYet(f));                      // our server answered: judged at once
+    f.httpStatus = 200;
+    f.bytesReceived = 10;
+    CHECK(!upstreamProbeNotYet(f));                      // data started: judged at once
+    CHECK(!decideUpstreamEarlyRetry(false, 0, 12000).retry);
+    CHECK(decideUpstreamEarlyRetry(true, 0, 12000).retry && decideUpstreamEarlyRetry(true, 0, 12000).delayMs == 300);
+    CHECK(decideUpstreamEarlyRetry(true, 0, 1300).retry && !decideUpstreamEarlyRetry(true, 0, 1299).retry); // >= 1 s left after
+    CHECK(!decideUpstreamEarlyRetry(true, 3, 2999).retry && decideUpstreamEarlyRetry(true, 3, 3000).delayMs == 2000);
+
+    const QByteArray nonce = "abcdefgh12345678";
+    const qint64 n = 131072;
+    UpstreamProbeGrant access;
+    access.present = true;
+    access.accessAsn = 12389;
+    access.accessNetToken = QStringLiteral("net-a");
+    const auto refused = []() {
+        UpstreamProbeFacts x;
+        x.bytesRequested = 131072;
+        x.elapsedMs = 3;
+        return x;
+    };
+    const auto complete = [&](const char *net, const QByteArray &sha) {
+        UpstreamProbeFacts x;
+        x.httpStatus = 200;
+        x.bytesRequested = n;
+        x.bytesReceived = n;
+        x.nonce = nonce;
+        x.bodySha256Hex = sha;
+        x.elapsedMs = 700;
+        x.ttfbMs = 250;
+        x.maxStallMs = 80;
+        x.egressClass = QStringLiteral("other");
+        x.egressAsnHeader = QStringLiteral("8881");
+        x.egressNetToken = QLatin1String(net);
+        return x;
+    };
+    const QByteArray good = tribeProbeExpectedSha256Hex(nonce, n);
+    // Refused for the first 1.2 s after the core start, then the profile carries data: Works.
+    EarlyRun w = runEarlyCheck([&](qint64 t) { return t < 1200 ? refused() : complete("net-b", good); }, 12000, access);
+    CHECK(w.verdict.verdict == UpstreamVerdict::Works && w.verdict.passes);
+    CHECK(w.attempts == 3 && w.spacing == QList<qint64>({300, 600})); // 800 refused, 1103 refused, 1706 data
+    // A longer mobile warm-up (refused for 4 s): still Works inside the 12 s budget.
+    w = runEarlyCheck([&](qint64 t) { return t < 4000 ? refused() : complete("net-b", good); }, 12000, access);
+    CHECK(w.verdict.verdict == UpstreamVerdict::Works && w.spacing == QList<qint64>({300, 600, 1200, 2000}));
+    // Refused for the whole budget: NoData from the last attempt, never past the budget.
+    w = runEarlyCheck([&](qint64) { return refused(); }, 12000, access);
+    CHECK(w.verdict.verdict == UpstreamVerdict::NoData && w.verdict.reason == QLatin1String("no_first_byte") && !w.verdict.passes);
+    CHECK(w.endedAtMs <= 12000 && w.attempts >= 6);
+    // The first COMPLETE answer says "not through the provider": final at once, no retries.
+    w = runEarlyCheck([&](qint64) { return complete("net-a", good); }, 12000, access);
+    CHECK(w.verdict.verdict == UpstreamVerdict::NotThroughProvider && w.attempts == 1 && w.spacing.isEmpty());
+    // A complete download with a wrong digest: final at once.
+    w = runEarlyCheck([&](qint64) { return complete("net-b", QByteArray(64, 'f')); }, 12000, access);
+    CHECK(w.verdict.reason == QLatin1String("digest_mismatch") && w.attempts == 1);
+    // Refused first, then a complete bad answer: that last answer decides.
+    w = runEarlyCheck([&](qint64 t) { return t < 1000 ? refused() : complete("net-a", good); }, 12000, access);
+    CHECK(w.verdict.verdict == UpstreamVerdict::NotThroughProvider && w.attempts == 2);
+    // A tiny budget (the server's minimum 3 s): one early retry at most fits.
+    w = runEarlyCheck([&](qint64) { return refused(); }, 3000, access);
+    CHECK(w.verdict.verdict == UpstreamVerdict::NoData && w.endedAtMs <= 3000);
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    earlyRefusals();
     pickerTiers();
     flagOffIdentical();
     identityAndReseed();

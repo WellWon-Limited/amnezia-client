@@ -268,9 +268,34 @@ static void wire()
           && m.value("tx_bytes_delta").toInteger() == 0);
     CHECK(QJsonDocument::fromJson(upstreamMeterBody({1, kUpstreamMaxDeltaBytes * 2, 0})).object()
               .value("rx_bytes_delta").toInteger() == kUpstreamMaxDeltaBytes);
-    // Backend review 14.11: `epoch` is sent when known, absent when not (0).
+    // Backend review 14.11 + lab 14.11 D2: `epoch` is ALWAYS sent (the backend requires it), also as 0.
     CHECK(QJsonDocument::fromJson(upstreamMeterBody({1, 2, 3, MeterScope::Tunnel, 9})).object().value("epoch").toInteger() == 9);
-    CHECK(!QJsonDocument::fromJson(upstreamMeterBody({1, 2, 3, MeterScope::Tunnel, 0})).object().contains("epoch"));
+    {
+        const QJsonObject zero = QJsonDocument::fromJson(upstreamMeterBody({1, 2, 3, MeterScope::Tunnel, 0})).object();
+        CHECK(zero.contains("epoch") && zero.value("epoch").isDouble() && zero.value("epoch").toInteger() == 0);
+        CHECK(QJsonDocument::fromJson(upstreamMeterBody({1, 2, 3, MeterScope::Tunnel, -4})).object().value("epoch").toInteger() == 0);
+        CHECK(upstreamMeterBody({6, 10, 2, MeterScope::Tunnel, 0})
+              == QByteArray(R"({"epoch":0,"meter_scope":"tunnel","rx_bytes_delta":10,"seq":6,"tx_bytes_delta":2})"));
+    }
+    // Lab 14.11 D2: 422 invalid_request is its own code (never terminal by itself); a 422 without a code
+    // is "rejected" too; nothing else is.
+    {
+        const RenewReply bad = classifyRenewReply(422, R"({"code":"invalid_request"})");
+        CHECK(bad.kind == LeaseReplyKind::Refused && bad.error.code == UpstreamErrorCode::InvalidRequest);
+        CHECK(!isTerminalUpstreamError(UpstreamErrorCode::InvalidRequest));
+        CHECK(upstreamRenewRejected(bad));
+        CHECK(upstreamRenewRejected(classifyRenewReply(422, R"({"detail":[{"loc":["body","epoch"]}]})")));
+        CHECK(!upstreamRenewRejected(classifyRenewReply(400, R"({"detail":"x"})")));
+        CHECK(!upstreamRenewRejected(classifyRenewReply(0, {})));
+        CHECK(!upstreamRenewRejected(classifyRenewReply(429, R"({"code":"rate_limited"})")));
+        CHECK(QLatin1String(upstreamErrorCodeName(UpstreamErrorCode::InvalidRequest)) == QLatin1String("invalid_request"));
+    }
+    // Lab 14.11 D1: the X-Tribe-Api header is read exactly ("1"), and only on an HTTP answer.
+    CHECK(upstreamFromTribeApi("1") && upstreamFromTribeApi(" 1 ") && !upstreamFromTribeApi("") && !upstreamFromTribeApi("0")
+          && !upstreamFromTribeApi("true"));
+    CHECK(classifyAcquireReply(429, R"({"detail":"rate limit exceeded"})", {}, QString(), true).fromTribeApi);
+    CHECK(!classifyAcquireReply(0, {}, {}, QString(), true).fromTribeApi); // no HTTP answer: no header either
+    CHECK(classifyAcquireReply(429, R"({"detail":"rate limit exceeded"})", {}, QString(), true).why == QLatin1String("http_429"));
 }
 
 // --- 3) the machine -----------------------------------------------------------------------------------
@@ -492,6 +517,52 @@ static void terminalCodes()
         s = m.onRenewReply(sentId(s, LeaseActionKind::SendRenew), renewRefused(c), T + 300100);
         CHECK(!s.has(LeaseActionKind::LeaveNode) && m.phase() == LeasePhase::Active && m.reportInDoubt());
     }
+}
+
+// Lab 14.11 D2: renewals rejected as malformed (422) are retried like a transient failure, but
+// kUpstreamRenewRejectedLimit in a row leave the node with "renew_rejected"; another HTTP answer in between
+// breaks the row, a transport failure does not.
+static void renewRejectedInRow()
+{
+    const RenewReply bad = classifyRenewReply(422, R"({"code":"invalid_request"})");
+    const RenewReply bare422 = classifyRenewReply(422, "{}");
+    LeaseStep s;
+    UpstreamLeaseMachine m = started(s);
+    s = m.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson()), T);
+    s = m.tick(T + 300000);
+    qint64 now = T + 300000;
+    const auto answer = [&](const RenewReply &r) {
+        const quint64 id = sentId(s, LeaseActionKind::SendRenew);
+        CHECK(id != 0);
+        s = m.onRenewReply(id, r, now + 100);
+        if (!s.has(LeaseActionKind::LeaveNode)) {
+            now = s.wakeAtMs;
+            s = m.tick(now);
+        }
+    };
+    answer(bad);
+    CHECK(m.renewRejectedInRow() == 1 && m.phase() == LeasePhase::Active && !s.has(LeaseActionKind::LeaveNode));
+    answer(renewFailed()); // no HTTP answer: the row stays
+    CHECK(m.renewRejectedInRow() == 1);
+    answer(bare422);
+    CHECK(m.renewRejectedInRow() == 2 && m.phase() == LeasePhase::Active);
+    answer(renewRefused(UpstreamErrorCode::RateLimited, 5)); // another HTTP answer: the row is broken
+    CHECK(m.renewRejectedInRow() == 0 && m.phase() == LeasePhase::Active);
+    answer(bad);
+    answer(bad);
+    CHECK(m.renewRejectedInRow() == 2 && m.phase() == LeasePhase::Active && !s.has(LeaseActionKind::LeaveNode));
+    answer(bad);
+    const LeaseAction *leave = s.find(LeaseActionKind::LeaveNode);
+    CHECK(leave && leave->reason == QLatin1String("renew_rejected") && m.phase() == LeasePhase::Left);
+    CHECK(m.disconnect(now + 1000).actions.isEmpty()); // a left lease sends nothing more
+    // A granted renewal resets the row.
+    UpstreamLeaseMachine g = started(s);
+    s = g.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson()), T);
+    s = g.tick(T + 300000);
+    s = g.onRenewReply(sentId(s, LeaseActionKind::SendRenew), bad, T + 300100);
+    s = g.tick(s.wakeAtMs);
+    s = g.onRenewReply(sentId(s, LeaseActionKind::SendRenew), renewed(1, kServerT0 + 1200000), s.wakeAtMs + 100);
+    CHECK(g.renewRejectedInRow() == 0 && g.phase() == LeasePhase::Active);
 }
 
 // Before bring-up: no_seat and every transient problem = try the next candidate.
@@ -933,22 +1004,45 @@ static void provisional()
     for (UpstreamErrorCode c : {UpstreamErrorCode::NotEntitled, UpstreamErrorCode::OverQuota, UpstreamErrorCode::Disabled,
                                 UpstreamErrorCode::LeaseGone})
         CHECK(refusedAfterUp(c) == QLatin1String(upstreamErrorCodeName(c)));
-    // Transient: retried on the backoff, then standby_unconfirmed exactly at the budget.
+    // Transient (lab 14.11 D3): the profile refuses every connection in its first seconds - retried on the
+    // SHORT early spacing (300, 600, 1200, 2000, 2000 ms) or the server's retry_after_s, then
+    // standby_unconfirmed exactly at the budget.
     UpstreamLeaseMachine u;
-    s = u.startProvisional(kProfileId, MeterScope::Tunnel, packSha, base, 100, 40000, T);
+    s = u.startProvisional(kProfileId, MeterScope::Tunnel, packSha, base, 100, 12000, T);
     s = u.tunnelUp(T + 2000);
-    s = u.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireFailed(), T + 3000);
-    CHECK(!s.has(LeaseActionKind::LeaveNode) && s.wakeAtMs == T + 3000 + 15000);
-    s = u.tick(T + 18000);
-    CHECK(must(s, LeaseActionKind::SendAcquire).standby);
-    s = u.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireRefused(UpstreamErrorCode::RateLimited, 5), T + 18500);
-    CHECK(s.wakeAtMs == T + 23500);                                     // the server's retry_after inside the budget
-    s = u.tick(T + 23500);
-    s = u.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireFailed(), T + 24000);
-    CHECK(s.wakeAtMs == T + 2000 + 40000);                              // the next retry would be past the budget
-    CHECK(u.tick(T + 41999).actions.isEmpty());
-    s = u.tick(T + 42000);
+    qint64 at = T + 2010;
+    for (qint64 spacing : {300, 600, 1200, 2000, 2000}) {
+        s = u.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireFailed(), at);
+        CHECK(!s.has(LeaseActionKind::LeaveNode) && s.wakeAtMs == at + spacing);
+        CHECK(u.tick(at + spacing - 1).actions.isEmpty());
+        s = u.tick(at + spacing);
+        CHECK(must(s, LeaseActionKind::SendAcquire).standby);
+        at += spacing + 10;
+    }
+    s = u.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireRefused(UpstreamErrorCode::RateLimited, 9), at);
+    CHECK(s.wakeAtMs == T + 2000 + 12000); // retry_after 9 s (from T+8160) capped by the budget
+    s = u.tick(T + 13999);
+    CHECK(s.actions.isEmpty());
+    s = u.tick(T + 14000);
     CHECK(must(s, LeaseActionKind::LeaveNode).reason == QLatin1String("standby_unconfirmed") && u.phase() == LeasePhase::Left);
+    // The server's retry_after_s inside the budget is honoured as before.
+    UpstreamLeaseMachine ra;
+    s = ra.startProvisional(kProfileId, MeterScope::Tunnel, packSha, base, 100, 40000, T);
+    s = ra.tunnelUp(T + 2000);
+    s = ra.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireRefused(UpstreamErrorCode::RateLimited, 5), T + 2500);
+    CHECK(s.wakeAtMs == T + 7500);
+    // Refused for the first ~1.2 s, then the seat: confirmed (one early refusal never decides).
+    UpstreamLeaseMachine warm;
+    s = warm.startProvisional(kProfileId, MeterScope::Tunnel, packSha, base, 100, 12000, T);
+    s = warm.tunnelUp(T);
+    s = warm.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireFailed(), T + 5);
+    s = warm.tick(T + 305);
+    s = warm.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireFailed(), T + 310);
+    s = warm.tick(T + 910);
+    s = warm.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireFailed(), T + 915);
+    s = warm.tick(T + 2115);
+    s = warm.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson()), T + 2200);
+    CHECK(s.has(LeaseActionKind::LeaseConfirmed) && warm.phase() == LeasePhase::Active);
     // A failure answering after the budget: leave at once.
     UpstreamLeaseMachine late;
     s = late.startProvisional(kProfileId, MeterScope::Tunnel, packSha, base, 100, 5000, T);
@@ -978,7 +1072,7 @@ static void provisional()
     s = wrong.tunnelUp(T);
     s = wrong.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson()), T + 1);
     CHECK(!s.has(LeaseActionKind::LeaseConfirmed) && wrong.phase() == LeasePhase::Provisional
-          && s.wakeAtMs == T + 12000); // the 15 s retry is capped by the confirm deadline
+          && s.wakeAtMs == T + 1 + 300); // the first early retry (lab 14.11 D3)
     // disconnect before a grant: nothing to release; a late grant is given back.
     UpstreamLeaseMachine d;
     s = d.startProvisional(kProfileId, MeterScope::Proxy, packSha, base, 100, 12000, T);
@@ -1038,6 +1132,7 @@ int main(int argc, char **argv)
     rebaselineAndConfigChanged();
     epochFence();
     terminalCodes();
+    renewRejectedInRow();
     beforeBringUp();
     expiryRule();
     clockSkewAndBackwards();

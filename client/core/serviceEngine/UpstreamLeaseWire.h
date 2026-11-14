@@ -55,6 +55,7 @@ enum class UpstreamErrorCode {
     NoSeat,              // 409, acquire only: try the next candidate
     RateLimited,         // 429, retry
     UpstreamUnavailable, // 503, retry
+    InvalidRequest,      // 422, our server refused the request body: a contract bug, never a network blip
     Unknown,             // no / unknown code: transient, never terminal
 };
 
@@ -67,6 +68,7 @@ inline UpstreamErrorCode upstreamErrorCodeFrom(const QString &code)
     if (code == QLatin1String("no_seat")) return UpstreamErrorCode::NoSeat;
     if (code == QLatin1String("rate_limited")) return UpstreamErrorCode::RateLimited;
     if (code == QLatin1String("upstream_unavailable")) return UpstreamErrorCode::UpstreamUnavailable;
+    if (code == QLatin1String("invalid_request")) return UpstreamErrorCode::InvalidRequest;
     return UpstreamErrorCode::Unknown;
 }
 
@@ -81,6 +83,7 @@ inline const char *upstreamErrorCodeName(UpstreamErrorCode c)
     case UpstreamErrorCode::NoSeat: return "no_seat";
     case UpstreamErrorCode::RateLimited: return "rate_limited";
     case UpstreamErrorCode::UpstreamUnavailable: return "upstream_unavailable";
+    case UpstreamErrorCode::InvalidRequest: return "invalid_request";
     case UpstreamErrorCode::Unknown: return "unknown";
     }
     return "unknown";
@@ -223,7 +226,8 @@ struct UpstreamRenewal {
 // One metering report (renew body, optional release body). epoch = the traffic accounting epoch the
 // device believes is current (the lease answer's traffic_accounting_epoch, replaced by the one of a
 // `rebaseline` answer); the server charges a report only when it equals the device's epoch and answers
-// `rebaseline` otherwise (an exact fence). 0 = unknown: the field is not sent (older owner).
+// `rebaseline` otherwise (an exact fence). The backend requires the field: it is ALWAYS sent, also as 0
+// (nothing known - the server's fence then answers `rebaseline` with the real epoch, never a 422).
 struct UpstreamMeter {
     qint64 seq = 0;
     qint64 rxDelta = 0;
@@ -260,8 +264,7 @@ inline QByteArray upstreamMeterBody(const UpstreamMeter &m)
                   {QStringLiteral("rx_bytes_delta"), double(qBound<qint64>(0, m.rxDelta, kUpstreamMaxDeltaBytes))},
                   {QStringLiteral("tx_bytes_delta"), double(qBound<qint64>(0, m.txDelta, kUpstreamMaxDeltaBytes))},
                   {QStringLiteral("meter_scope"), meterScopeName(m.scope)}};
-    if (m.epoch > 0 && m.epoch <= kUpstreamMaxRevision)
-        o.insert(QStringLiteral("epoch"), double(m.epoch));
+    o.insert(QStringLiteral("epoch"), double(qBound<qint64>(0, m.epoch, kUpstreamMaxRevision)));
     return QJsonDocument(o).toJson(QJsonDocument::Compact);
 }
 
@@ -509,7 +512,18 @@ struct AcquireReply {
     UpstreamLeaseGrant grant;
     UpstreamErrorReply error;
     QString why; // Failed: a short reason for the journal ("transport", "signature", a field name)
+    // The HTTP answer carried kUpstreamTribeApiHeader: our server answered (whatever the body says).
+    bool fromTribeApi = false;
 };
+
+// Response header the backend puts on EVERY answer of the upstream/scan routes (also on rate-limit and
+// auth errors): `X-Tribe-Api: 1`. A block page or a foreign proxy never carries it.
+inline constexpr char kUpstreamTribeApiHeader[] = "X-Tribe-Api";
+
+inline bool upstreamFromTribeApi(const QByteArray &headerValue)
+{
+    return headerValue.trimmed() == QByteArrayLiteral("1");
+}
 
 struct RenewReply {
     LeaseReplyKind kind = LeaseReplyKind::Failed;
@@ -519,11 +533,13 @@ struct RenewReply {
 };
 
 // httpStatus 0 = no HTTP answer (transport failure / timeout). pubKeyHex = the /v1/config key
-// (ConfigService::publicKeyHex()).
+// (ConfigService::publicKeyHex()). fromTribeApi = the answer carried `X-Tribe-Api: 1`
+// (upstreamFromTribeApi); it changes no classification, only mayStartProvisional.
 inline AcquireReply classifyAcquireReply(int httpStatus, const QByteArray &body, const QByteArray &sigB64,
-                                         const QString &pubKeyHex)
+                                         const QString &pubKeyHex, bool fromTribeApi = false)
 {
     AcquireReply r;
+    r.fromTribeApi = httpStatus > 0 && fromTribeApi;
     if (httpStatus <= 0) {
         r.why = QStringLiteral("transport");
         return r;
@@ -550,16 +566,22 @@ inline AcquireReply classifyAcquireReply(int httpStatus, const QByteArray &body,
 // May the engine bring the tunnel up from a standby pack entry after this DIRECT acquire answer?
 // Only when our server did not answer at all: no HTTP answer (transport), an HTTP error without an
 // UpstreamError code (a block page, a 5xx of a proxy) or a 200 whose signature does not verify (not our
-// server). Never for a refusal with a code (not_entitled, no_seat, disabled, ... - the server spoke),
-// never for a grant, never for a correctly signed but malformed answer (our server answered; a bug).
-// A provisional session must still get its lease granted through the tunnel (UpstreamLeaseMachine).
+// server). Never for an answer that carries `X-Tribe-Api: 1` - our server answered, whatever the body
+// (a 429 of the shared device-auth limit, an auth error; lab 14.11 D1). Never for a refusal with a code
+// (not_entitled, no_seat, disabled, ... - the server spoke), never for a grant, never for a correctly
+// signed but malformed answer (our server answered; a bug). A provisional session must still get its
+// lease granted through the tunnel (UpstreamLeaseMachine).
 inline bool mayStartProvisional(const AcquireReply &direct)
 {
-    if (direct.kind != LeaseReplyKind::Failed)
+    if (direct.kind != LeaseReplyKind::Failed || direct.fromTribeApi)
         return false;
     return direct.why == QLatin1String("transport") || direct.why == QLatin1String("signature")
            || direct.why.startsWith(QLatin1String("http_"));
 }
+
+// A renewal our server refused as a malformed request (422 `invalid_request`, or a 422 without a known
+// code): a contract bug on the device side, counted by the machine (kUpstreamRenewRejectedLimit).
+inline bool upstreamRenewRejected(const RenewReply &r);
 
 inline RenewReply classifyRenewReply(int httpStatus, const QByteArray &body)
 {
@@ -581,6 +603,12 @@ inline RenewReply classifyRenewReply(int httpStatus, const QByteArray &body)
         return r;
     r.kind = LeaseReplyKind::Granted;
     return r;
+}
+
+inline bool upstreamRenewRejected(const RenewReply &r)
+{
+    return (r.kind == LeaseReplyKind::Refused && r.error.code == UpstreamErrorCode::InvalidRequest)
+           || (r.kind == LeaseReplyKind::Failed && r.why == QLatin1String("http_422"));
 }
 
 } // namespace avpn
