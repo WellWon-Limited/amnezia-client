@@ -921,6 +921,17 @@ static void provisional()
     s = late.tunnelUp(T);
     s = late.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireFailed(), T + 5000);
     CHECK(must(s, LeaseActionKind::LeaveNode).reason == QLatin1String("standby_unconfirmed"));
+    // A provisional start is ignored while a session runs (normal or provisional).
+    UpstreamLeaseMachine busy;
+    s = busy.start(kProfileId, LeaseKind::Session, MeterScope::Tunnel, 100, T);
+    s = busy.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson()), T);
+    CHECK(busy.startProvisional(kProfileId, MeterScope::Proxy, packSha, base, 100, 12000, T + 1).actions.isEmpty());
+    CHECK(busy.phase() == LeasePhase::Active && busy.leaseId() == kLeaseA && busy.meterScope() == MeterScope::Tunnel);
+    UpstreamLeaseMachine twice;
+    s = twice.startProvisional(kProfileId, MeterScope::Proxy, packSha, base, 100, 12000, T);
+    s = twice.tunnelUp(T + 1);
+    CHECK(twice.startProvisional(kProfileId, MeterScope::Tunnel, packSha, base, 100, 12000, T + 2).actions.isEmpty());
+    CHECK(twice.phase() == LeasePhase::Provisional && twice.meterScope() == MeterScope::Proxy);
     // ... but a GRANT after the budget is taken (the seat is ours).
     UpstreamLeaseMachine lg;
     s = lg.startProvisional(kProfileId, MeterScope::Tunnel, packSha, base, 100, 5000, T);

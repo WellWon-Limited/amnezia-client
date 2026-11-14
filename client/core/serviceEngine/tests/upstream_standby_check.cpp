@@ -247,6 +247,9 @@ static void fallbackDecision()
                                 UpstreamErrorCode::UpstreamUnavailable}) {
         r.error.code = c;
         CHECK(!mayStartProvisional(r)); // the server spoke: never the pack
+        r.why = QStringLiteral("transport");
+        CHECK(!mayStartProvisional(r)); // whatever else the reply carries
+        r.why.clear();
     }
     r = AcquireReply();
     r.kind = LeaseReplyKind::Granted;
