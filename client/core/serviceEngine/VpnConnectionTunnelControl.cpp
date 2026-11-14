@@ -544,6 +544,9 @@ void VpnConnectionTunnelControl::down()
     // most kUpstreamReleaseTimeoutMs later (its own transfer bound; the facade's stop watchdog stays the
     // backstop). Elsewhere the extension releases on its own stop.
     m_stopAfterRelease = false;
+#if defined(Q_OS_IOS)
+    IosController::Instance()->clearUpstreamStart(); // abort: an armed, not yet taken start is dropped
+#endif
     if (m_afterRelease)
         std::exchange(m_afterRelease, {})(); // a repeated stop: what waited for the release runs now
     if (m_upOwner.active()) {
@@ -623,6 +626,27 @@ TunnelResult VpnConnectionTunnelControl::upUpstream(const Subscription &sub, con
     return TunnelResult::success();
 }
 
+#if defined(Q_OS_IOS)
+// The bridge's view of contract §1 upstream_lease (IosNativePolicy.h::UpstreamLeaseEnvelope).
+static avpn_ios::UpstreamLeaseEnvelope iosLeaseEnvelope(const QJsonObject &l)
+{
+    avpn_ios::UpstreamLeaseEnvelope e;
+    e.leaseId = l.value(QStringLiteral("lease_id")).toString().toStdString();
+    e.renewToken = l.value(QStringLiteral("renew_token")).toString().toStdString();
+    e.apiBase = l.value(QStringLiteral("api_base")).toString().toStdString();
+    e.renewAfterS = l.value(QStringLiteral("renew_after_s")).toInteger();
+    e.ttlS = l.value(QStringLiteral("ttl_s")).toInteger();
+    e.expiresInMs = l.value(QStringLiteral("expires_in_ms")).toInteger();
+    e.seq = l.value(QStringLiteral("seq")).toInteger();
+    e.epoch = l.value(QStringLiteral("epoch")).toInteger();
+    e.revision = l.value(QStringLiteral("revision")).toInteger();
+    e.meterScope = l.value(QStringLiteral("meter_scope")).toString().toStdString();
+    for (const QJsonValue &t : l.value(QStringLiteral("meter_tags")).toArray())
+        e.meterTags.push_back(t.toString().toStdString());
+    return e;
+}
+#endif
+
 void VpnConnectionTunnelControl::applyUpstreamEvents(const QVector<UpstreamOwnerEvent> &events)
 {
     for (const UpstreamOwnerEvent &e : events) {
@@ -642,6 +666,11 @@ void VpnConnectionTunnelControl::applyUpstreamEvents(const QVector<UpstreamOwner
             m_lastConfigReport.insert(QStringLiteral("stage"), QStringLiteral("confirmed"));
             break;
         case UpstreamOwnerEventKind::HandOver:
+#if defined(Q_OS_IOS)
+            // Contract §2: the provisional session's seat goes to the extension (upstream_lease_set).
+            if (!IosController::Instance()->sendUpstreamLeaseSet(iosLeaseEnvelope(e.lease)))
+                qWarning() << "avpn upstream: lease hand-over not sent (no live tunnel) - the seat lapses at TTL";
+#endif
             emit upstreamLeaseHandover(e.lease);
             break;
         case UpstreamOwnerEventKind::Persist:
@@ -722,6 +751,24 @@ void VpnConnectionTunnelControl::bringUpUpstream(const UpstreamOwnerEvent &e)
     if (m_xrayStatsTimer)
         m_xrayStatsTimer->start();
 #endif
+#if defined(Q_OS_IOS)
+    // The bridge arms the NEXT connectVpn for this node (it matches tribeSessionMetadata.node_id) and
+    // writes tribeSessionMetadata / upstream_lease into the extension's provider configuration.
+    {
+        avpn_ios::UpstreamStartEnvelope start;
+        start.nodeId = m_upStub.nodeId.toStdString();
+        start.profileId = in.profileId.toStdString();
+        start.configSha256 = in.configSha256.toStdString();
+        start.hasLease = !e.provisional && !e.lease.isEmpty();
+        if (start.hasLease)
+            start.lease = iosLeaseEnvelope(e.lease);
+        if (!IosController::Instance()->setUpstreamStart(start)) {
+            applyUpstreamEvents(m_upOwner.disconnect(upstreamClockMs()));
+            failUpstreamStart(QStringLiteral("bridge_refused"));
+            return;
+        }
+    }
+#endif
     qInfo() << "avpn upstream: starting the core for" << m_upStub.nodeId << (e.provisional ? "(provisional)" : "");
     if (!invokeConnect(xcfg, m_upStub.nodeId, DockerContainer::Xray)) {
         applyUpstreamEvents(m_upOwner.disconnect(upstreamClockMs()));
@@ -736,6 +783,9 @@ void VpnConnectionTunnelControl::failUpstreamStart(const QString &codeIn, const 
     qWarning() << "avpn upstream: start failed on" << nodeId << "code" << code;
     m_lastConfigReport.insert(QStringLiteral("stage"), QStringLiteral("failed"));
     m_lastConfigReport.insert(QStringLiteral("start_failure"), code);
+#if defined(Q_OS_IOS)
+    IosController::Instance()->clearUpstreamStart(); // an armed start never reaches another connect
+#endif
     // The engine first (the restart must not pick this node again), then the real tunnel Error through
     // the existing path (queued into VpnConnection's thread; it comes back as connectionStateChanged).
     if (m_upStartFailureSink && !nodeId.isEmpty())

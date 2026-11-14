@@ -17,6 +17,9 @@
 #include "UpstreamTier.h"
 #include "UpstreamVerdict.h"
 #include "dto/Subscription.h"
+#if defined(Q_OS_IOS)
+    #include "platforms/ios/IosNativePolicy.h" // kUpstreamProxyMeterSupported (the bridge's constant)
+#endif
 
 #include <QByteArray>
 #include <QCryptographicHash>
@@ -117,6 +120,14 @@ inline QByteArray tribeProbeBody(const QByteArray &nonce, qint64 n)
 inline QByteArray tribeProbeExpectedSha256Hex(const QByteArray &nonce, qint64 n)
 {
     return QCryptographicHash::hash(tribeProbeBody(nonce, n), QCryptographicHash::Sha256).toHex();
+}
+
+// The Authorization header of GET /v1/probe (openapi scanToken scheme, bearerFormat "tsc1.<base64url>"):
+// the lease answer's probe.scan_token already IS the whole opaque "tsc1.…" value - it is sent exactly as
+// delivered, never with a second prefix.
+inline QByteArray upstreamProbeAuthorization(const QString &scanToken)
+{
+    return QByteArrayLiteral("Bearer ") + scanToken.toUtf8();
 }
 
 // What the facade measured for one GET /v1/probe through the tunnel.
@@ -477,9 +488,10 @@ inline QJsonObject xrayTunablesFor(bool upstreamSession)
         o.insert(QStringLiteral("memory_limit_mib"), xrayMemoryLimitMiBFrom(mem));
     struct HevKey { const char *key; const char *field; int def, lo, hi; };
     static const HevKey hev[] = {
-        {"xray_hev_tcp_buffer_size", "hev_tcp_buffer_size", 4096, 1024, 65536},
-        {"xray_hev_max_session_count", "hev_max_session_count", 1200, 64, 8192},
-        {"xray_hev_task_stack_size", "hev_task_stack_size", 24576, 16384, 131072},
+        // The backend table and the extension (IosNativePolicy.h hev*From, XrayTunables.swift): one set.
+        {"xray_hev_tcp_buffer_size", "hev_tcp_buffer_size", 4096, 4096, 65536},
+        {"xray_hev_max_session_count", "hev_max_session_count", 1200, 128, 65535},
+        {"xray_hev_task_stack_size", "hev_task_stack_size", 24576, 20480, 131072},
     };
     for (const HevKey &h : hev) {
         const double v = upstreamTunedOrNaN(h.key);
@@ -496,15 +508,15 @@ inline MeterScope upstreamEffectiveScope(MeterScope buildScope, const QStringLis
     return (buildScope == MeterScope::Proxy && !meterTags.isEmpty()) ? MeterScope::Proxy : MeterScope::Tunnel;
 }
 
-// meter_scope of a session this build starts (contract §4): "proxy" only when the per-outbound read is
-// implemented AND verified on the platform. Today no platform has it: the macOS daemon reports utun
-// counters only (service/server/xray.cpp runtimeStatus: getifaddrs if_data, no stats query export in
-// amnezia-xray-bindings); the iOS lane may define AVPN_UPSTREAM_PROXY_METER for its extension once its
-// stats export is verified.
+// meter_scope a session of this build requests (contract §4): "proxy" only where the tunnel owner reads
+// the core's per-outbound counters. iOS: the extension does (LibXrayTribeOutboundStats; the one source
+// of truth is the bridge constant avpn_ios::kUpstreamProxyMeterSupported) - narrowed per lease by its
+// meter_tags (upstreamEffectiveScope). macOS: the daemon reports utun counters only (service/server/
+// xray.cpp runtimeStatus; no stats export in amnezia-xray-bindings) - "tunnel".
 inline MeterScope upstreamMeterScopeForBuild()
 {
-#if defined(AVPN_UPSTREAM_PROXY_METER)
-    return MeterScope::Proxy;
+#if defined(Q_OS_IOS)
+    return avpn_ios::kUpstreamProxyMeterSupported ? MeterScope::Proxy : MeterScope::Tunnel;
 #else
     return MeterScope::Tunnel;
 #endif

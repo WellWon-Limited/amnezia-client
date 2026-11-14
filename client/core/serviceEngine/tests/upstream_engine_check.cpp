@@ -1098,7 +1098,10 @@ static void envelopeAndParsing()
                      {{QStringLiteral("upstream_nodes"), true}, {QStringLiteral("xray_client"), true}}, {}, {});
     const QJsonObject tun = xrayTunablesFor(false);
     CHECK(tun.value("memory_limit_mib").toInt() == 40 && tun.value("hev_tcp_buffer_size").toInt() == 8192
-          && tun.value("hev_max_session_count").toInt() == 64 && !tun.contains("hev_task_stack_size"));
+          && tun.value("hev_max_session_count").toInt() == 128 && !tun.contains("hev_task_stack_size"));
+    TuningStore::set({{QStringLiteral("xray_hev_tcp_buffer_size"), 100}, {QStringLiteral("xray_hev_task_stack_size"), 1e9}}, {}, {}, {});
+    CHECK(xrayTunablesFor(false).value("hev_tcp_buffer_size").toInt() == 4096
+          && xrayTunablesFor(false).value("hev_task_stack_size").toInt() == 131072);
     setFlags(true);
 
     // Probe grant / meter tags / error reason parsing.
@@ -1110,6 +1113,15 @@ static void envelopeAndParsing()
     CHECK(parseUpstreamProbeGrant(QJsonObject{{"scan_token", "t"}, {"expires_in_s", 60}, {"access_asn", 12389},
                                               {"access_net_token", "nt"}}, pg) && pg.accessAsn == 12389 && pg.path == QLatin1String("/v1/probe"));
     CHECK(!parseUpstreamProbeGrant(QJsonObject{{"expires_in_s", 60}}, pg));
+    // The final contract's literal form: probe.scan_token is the whole opaque "tsc1.<base64url>" value and
+    // goes into Authorization: Bearer exactly as delivered (no second prefix).
+    CHECK(parseUpstreamProbeGrant(QJsonObject{{"scan_token", "tsc1.Zm9vYmFyLWJhei1xdXV4LTEyMzQ1Njc4OTA"}, {"expires_in_s", 600},
+                                              {"access_asn", QJsonValue()}, {"access_net_token", QJsonValue()},
+                                              {"path", "/v1/probe"}}, pg)
+          && pg.scanToken == QLatin1String("tsc1.Zm9vYmFyLWJhei1xdXV4LTEyMzQ1Njc4OTA"));
+    CHECK(upstreamProbeAuthorization(pg.scanToken) == QByteArrayLiteral("Bearer tsc1.Zm9vYmFyLWJhei1xdXV4LTEyMzQ1Njc4OTA"));
+    // Every report carries epoch (required by the final contract, minimum 1): the machine's epoch after a grant.
+    CHECK(QJsonDocument::fromJson(upstreamMeterBody({1, 0, 0, MeterScope::Tunnel, 1})).object().value("epoch").toInteger() == 1);
     CHECK(!parseUpstreamProbeGrant(QJsonObject{{"scan_token", "t"}, {"expires_in_s", 60}, {"path", "/../x"}}, pg));
     CHECK(!parseUpstreamProbeGrant(QJsonObject{{"scan_token", "t t"}, {"expires_in_s", 60}}, pg));
     CHECK(!parseUpstreamProbeGrant(QJsonValue(5), pg));

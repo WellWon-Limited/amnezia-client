@@ -246,7 +246,7 @@ void UpstreamLeaseClient::runProbe(const ProbeRequest &pr, std::function<void(co
     // Backend 14.11: the scan token travels as Authorization Bearer, exactly as the lease answer gave it
     // (the edge logs every request header except Authorization); the token is bound to its lease
     // server-side, so no lease header is sent.
-    req.setRawHeader(QByteArrayLiteral("Authorization"), QByteArrayLiteral("Bearer ") + pr.scanToken.toUtf8());
+    req.setRawHeader(QByteArrayLiteral("Authorization"), upstreamProbeAuthorization(pr.scanToken));
     if (!pr.accessNetToken.isEmpty())
         req.setRawHeader(QByteArrayLiteral("X-Tribe-Access-Net-Token"), pr.accessNetToken.toUtf8());
     if (pr.accessAsn > 0)

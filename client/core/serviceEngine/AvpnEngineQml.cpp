@@ -229,6 +229,12 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
             });
     connect(&m_tunnel, &avpn::VpnConnectionTunnelControl::upstreamRevisionSeen, this,
             [this](qint64 rev) { noteUpstreamRevision(rev); });
+#if defined(Q_OS_IOS)
+    // Contract §5: the extension's upstream status (every change and every upstream_lease_set reply).
+    connect(IosController::Instance(), &IosController::upstreamLeaseEvent, this,
+            [this](const QVariantMap &upstream) { applyUpstreamTunnelStatus(QJsonObject::fromVariantMap(upstream)); },
+            Qt::QueuedConnection);
+#endif
     connect(&m_tunnel, &avpn::VpnConnectionTunnelControl::upstreamSessionAdopted, this,
             [this](const QString &nodeId) {
                 // macOS: the daemon's live Xray session is this upstream node (its record) - identify it.
