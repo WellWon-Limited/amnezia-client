@@ -244,8 +244,9 @@ inline bool upstreamRevisionNeedsRefresh(qint64 seen, qint64 subscriptionRevisio
     return seen > 0 && seen > subscriptionRevision && seen > alreadyAskedFor;
 }
 
-// R11: the parser drops stubs while features.upstream_nodes is off (frozen off on a cached config at
-// cold start); the moment the switch turns on the pool must be fetched again, once.
+// R11: the parser drops stubs while features.upstream_nodes is off (on a cached config it is on only
+// within the bounded trust of its signed value, UpstreamNode.h::upstreamTrustedFromCache); the moment
+// the switch turns on the pool must be fetched again, once.
 inline bool upstreamFlagFlippedOn(bool wasOn, bool isOn)
 {
     return isOn && !wasOn;

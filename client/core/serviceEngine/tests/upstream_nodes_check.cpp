@@ -360,12 +360,9 @@ static void tunables()
     TuningStore::reset();
 }
 
-// 6) Cache freeze helper + the config path refuses a typed body.
+// 6) Bounded trust of the cached switch + the config path refuses a typed body.
 static void configPath()
 {
-    QMap<QString, bool> f{{"upstream_nodes", true}, {"node_scan", true}};
-    freezeUpstreamOnCachedConfig(f);
-    CHECK(f.value("upstream_nodes", true) == false && f.value("node_scan") == true);
     // Bounded trust of the cached signed value (replaces the hard freeze in ConfigService::start).
     const qint64 h = 3600LL * 1000, now = 1763100000000LL;
     CHECK(upstreamCacheMaxAgeMs(std::numeric_limits<double>::quiet_NaN()) == 72 * h);

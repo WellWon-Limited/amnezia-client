@@ -195,7 +195,7 @@ private slots:
         service.start();
         QVERIFY(!service.config().features.value("xray_client", true));
         QVERIFY(!service.config().features.value("node_scan", true)); // 5.1.108: frozen like xray_client
-        QVERIFY(!service.config().features.value("upstream_nodes", true)); // upstream nodes: frozen like node_scan
+        QVERIFY(!service.config().features.value("upstream_nodes", true)); // upstream nodes: no receive time = outside the bounded trust
         QCOMPARE(avpn::cachedConfig, cached); // no forged write of the modified signed LKG.
         QCOMPARE(avpn::savedConfigs, 0);
         QTRY_COMPARE(service.config().recommendedVersion.value("macos"), QString("fresh"));

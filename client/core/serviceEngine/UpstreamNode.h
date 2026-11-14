@@ -75,12 +75,6 @@ inline bool upstreamTrustedFromCache(bool signedValue, qint64 receivedAtMs, qint
     return signedValue && maxAgeMs > 0 && receivedAtMs > 0 && nowMs >= receivedAtMs && nowMs - receivedAtMs < maxAgeMs;
 }
 
-// Kept for callers that must freeze unconditionally (none in the app since the bounded trust).
-inline void freezeUpstreamOnCachedConfig(QMap<QString, bool> &features)
-{
-    features.insert(QLatin1String(kUpstreamNodesFlag), false);
-}
-
 // --- clamped server tunables (numbers of /v1/config; REMOTE-TUNING conventions) --------------------
 // The default is the value used when the key is absent (the default /v1/config body carries none of
 // them); a value outside the range is clamped, a non-finite one falls back to the default. Ranges match

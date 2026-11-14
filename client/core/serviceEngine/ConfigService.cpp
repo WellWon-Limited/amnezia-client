@@ -5,7 +5,7 @@
 #include "Ed25519Verify.h"
 #include "EdgeWalk.h"
 #include "NetAwait.h"
-#include "UpstreamNode.h" // AVPN upstream nodes: the cache freeze of features.upstream_nodes
+#include "UpstreamNode.h" // AVPN upstream nodes: the bounded trust of the cached features.upstream_nodes
 
 #include <QDateTime>
 #include <QNetworkAccessManager>
