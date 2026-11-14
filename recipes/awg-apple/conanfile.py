@@ -34,8 +34,8 @@ class AwgApple(ConanFile):
     # Swift sources and TribeRoaming.swift are those of tribe.10.
     # tribe.12: tribe.11 + Xray core amnezia-xray-core v1.261101.0 (Go 1.27.4) with its own
     # controller-error patch, 0010 LibXrayTribeHTTP (one HTTPS request through the core's local
-    # SOCKS5 inbound), FreeOSMemory loop started once per process (vendored libxray, shared
-    # patch ../amnezia-libxray/patches/0005-libxray-forcefree-once.patch).
+    # SOCKS5 inbound), FreeOSMemory loop started once per process and the Xray memory regime
+    # undone by StopXray (vendored libxray, shared patches ../amnezia-libxray/patches/0005, 0006).
     # Swift sources and TribeRoaming.swift are those of tribe.11 (= tribe.10).
     version = "3.1.4-tribe.12"
     settings = "os", "arch", "compiler"
@@ -69,7 +69,8 @@ class AwgApple(ConanFile):
             "go": "1.27.4",
             "core": "1.261101.0",
             "core_patch": "0004-xray-core-261101-controller-errors.patch",
-            "libxray_patches": ("0005-libxray-forcefree-once.patch",),
+            "libxray_patches": ("0005-libxray-forcefree-once.patch",
+                                "0006-libxray-restore-runtime-on-stop.patch"),
             "tribe_http": True,
         },
     }
@@ -234,9 +235,15 @@ class AwgApple(ConanFile):
             )
             if self._pins["libxray_patches"]:
                 # tribe.12 (libxray 0005): N RunXray-equivalent starts leave one FreeOSMemory loop.
+                # (0006): GOGC/memory limit restored and the loop parked by StopXray or a failed
+                # RunXray, so a later AWG session in the same extension keeps its own settings.
                 self.run(
-                    "go test -count=1 -run '^TestTribeForceFreeLoopStartsOnce$' "
+                    "go test -count=1 -run '^TestTribe(ForceFreeLoopStartsOnce|RestoreRuntimeAfterSession)$' "
                     "github.com/amnezia-vpn/amnezia-libxray/nodep"
+                )
+                self.run(
+                    "go test -count=1 -run '^TestTribeXraySessionRestoresRuntime$' "
+                    "github.com/amnezia-vpn/amnezia-libxray/xray"
                 )
             if self._pins["tribe_http"]:
                 # tribe.12 (0010): LibXrayTribeHTTP against a local SOCKS5 + local HTTPS servers.

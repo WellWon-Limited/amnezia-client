@@ -23,7 +23,8 @@ from pathlib import Path
 class AmneziaLibxray(ConanFile):
     name = "amnezia-libxray"
     # tribe.2: tribe.1 + Xray core moved to amnezia-xray-core v1.261101.0 (Go 1.27.4) with its
-    # own controller-error patch, and 0005 (FreeOSMemory loop started once per process). Same
+    # own controller-error patch, 0005 (FreeOSMemory loop started once per process) and 0006
+    # (StopXray restores the Go memory settings). Same
     # pinned geo data. Its AAR has not been built or locked yet (release C): package() refuses
     # to produce it until _pins_by_version records a reproduced artifact_sha256.
     version = "1.0.3-tribe.2"
@@ -186,8 +187,11 @@ class AmneziaLibxray(ConanFile):
         with vendor_env.vars(self).apply():
             self.run("go test -count=1 -run '^TestTribeAndroidControllerSlot' .")
             if os.path.exists(os.path.join(self.source_folder, "nodep", "memory_tribe_test.go")):
-                # tribe.2 (0005): N RunXray-equivalent starts leave one FreeOSMemory loop.
-                self.run("go test -count=1 -run '^TestTribeForceFreeLoopStartsOnce$' ./nodep")
+                # tribe.2 (0005): N RunXray-equivalent starts leave one FreeOSMemory loop;
+                # (0006): StopXray / a failed RunXray restore GOGC and the memory limit.
+                self.run("go test -count=1 -run "
+                         "'^TestTribe(ForceFreeLoopStartsOnce|RestoreRuntimeAfterSession)$' ./nodep")
+                self.run("go test -count=1 -run '^TestTribeXraySessionRestoresRuntime$' ./xray")
             self.run(
                 "go test -count=1 -run '^TestTribeExternalControllerErrorsArePropagated$' "
                 "github.com/xtls/xray-core/transport/internet"

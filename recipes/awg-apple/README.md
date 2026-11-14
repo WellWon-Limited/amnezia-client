@@ -8,7 +8,7 @@ and macOS Network Extension targets compile.
 
 | Version | Patches | Notes |
 |---|---|---|
-| `3.1.4-tribe.12` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 + 0010 (+ vendored: core 0004-261101, libxray 0005) | current; Xray core v1.261101.0 on Go 1.27.4, 0010 = `LibXrayTribeHTTP`, libxray 0005 = FreeOSMemory loop once per process |
+| `3.1.4-tribe.12` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 + 0010 (+ vendored: core 0004-261101, libxray 0005 + 0006) | current; Xray core v1.261101.0 on Go 1.27.4, 0010 = `LibXrayTribeHTTP`, libxray 0005 = FreeOSMemory loop once per process, libxray 0006 = StopXray restores the Go memory settings |
 | `3.1.4-tribe.11` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 | shipped (5.1.109 / 139); 0009 = userspace direct split (`directsplit.go`), off unless the app configures it |
 | `3.1.4-tribe.10` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 | shipped (iOS 5.1.98-5.1.99); 0008 = immortal logger context (NE crash), real-loss gate, no stale flag |
 | `3.1.4-tribe.9` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 | built for iOS 5.1.97 (127, not released to users); 0007 = fresh port on a returning path, ladder fresh port -> soft restart |
@@ -192,7 +192,7 @@ send, a flow surviving a device restart, toggle. An independent review (Opus) pr
 its three blocking findings (unbounded UDP flows, TCP memory sizing, session torn down by a send
 error) and the reset, path-change, buffer and clock findings are fixed in this patch.
 
-## tribe.12 behaviour (core v1.261101.0, patch 0010, libxray 0005)
+## tribe.12 behaviour (core v1.261101.0, patch 0010, libxray 0005 + 0006)
 
 Swift sources and `TribeRoaming.swift` are those of tribe.11 (= tribe.10).
 
@@ -215,6 +215,14 @@ Swift sources and `TribeRoaming.swift` are those of tribe.11 (= tribe.10).
   (`sync.Once`) and survives `StopXray`/`RunXray`; every call still applies its own
   `SetGCPercent(10)` and `SetMemoryLimit(maxMemory)`, and updates the interval. Gate:
   `TestTribeForceFreeLoopStartsOnce` (51 starts -> 1 loop, no goroutine growth).
+- **Xray memory regime ends with the session (libxray 0006).** The first `InitForceFree` of a
+  session saves the process's GC percent and soft memory limit; `StopXray` (and a `RunXray` that
+  failed) restores them and parks the release loop. Before, a later AWG session in the same
+  extension process kept `GOGC=10`, the Xray limit and a `FreeOSMemory` call every second (the
+  AWG path sets only a 36 MiB limit, only with the direct split on and only when no lower limit is
+  in place, and never touches the GC percent). Gates: `TestTribeRestoreRuntimeAfterSession`
+  (nodep: restore, parked loop, resume, still one loop) and `TestTribeXraySessionRestoresRuntime`
+  (xray: a real core start/stop and a failed start).
 - **`LibXrayTribeHTTP` (0010).** One HTTPS request through the running core's local SOCKS5
   inbound, for the lease renewer in the iOS extension (its own sockets bypass its tunnel, and
   iOS 16 has no URLSession SOCKS proxy). Frozen ABI `libxray-tribe-http-v1`
