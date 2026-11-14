@@ -366,6 +366,15 @@ static void configPath()
     QMap<QString, bool> f{{"upstream_nodes", true}, {"node_scan", true}};
     freezeUpstreamOnCachedConfig(f);
     CHECK(f.value("upstream_nodes", true) == false && f.value("node_scan") == true);
+    // Bounded trust of the cached signed value (replaces the hard freeze in ConfigService::start).
+    const qint64 h = 3600LL * 1000, now = 1763100000000LL;
+    CHECK(upstreamCacheMaxAgeMs(std::numeric_limits<double>::quiet_NaN()) == 72 * h);
+    CHECK(upstreamCacheMaxAgeMs(0) == h && upstreamCacheMaxAgeMs(1e9) == 336 * h && upstreamCacheMaxAgeMs(24) == 24 * h);
+    CHECK(upstreamTrustedFromCache(true, now - h, now, 72 * h));          // fresh cache trusted
+    CHECK(!upstreamTrustedFromCache(true, now - 72 * h, now, 72 * h));    // stale not
+    CHECK(!upstreamTrustedFromCache(false, now - h, now, 72 * h));        // false never upgraded
+    CHECK(!upstreamTrustedFromCache(true, 0, now, 72 * h));               // no receive time
+    CHECK(!upstreamTrustedFromCache(true, now + h, now, 72 * h));         // clock behind the stamp
 
     RemoteConfig c;
     QString err;

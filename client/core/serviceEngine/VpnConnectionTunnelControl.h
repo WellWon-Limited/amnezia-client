@@ -97,6 +97,7 @@ public:
     }
     // The standby pack in force (validated by the facade; nullopt = none). Looked up at bring-up only.
     void setStandbyPack(const std::optional<StandbyPack> &pack) { m_standbyPack = pack; }
+    const std::optional<StandbyPack> &standbyPack() const { return m_standbyPack; }
     UpstreamLeaseClient *upstreamClient() const { return m_leaseClient; }
     // The platform reported the tunnel of the current session up (facade, Connected): a provisional
     // session confirms its seat through the tunnel now.

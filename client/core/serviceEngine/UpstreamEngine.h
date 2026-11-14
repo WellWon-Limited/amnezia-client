@@ -411,6 +411,53 @@ inline bool standbyCandidateFor(const StandbyPack &pack, const SubscriptionNode 
     return true;
 }
 
+// Candidates from the standby pack for profiles the subscription in force has no stub for (cold start in a
+// whitelist window: the API unreachable, the cached subscription may predate a profile). Rules:
+//  - the pack must be usable now (standbyPackUsable on the wall clock, the tuned cap) and carry a
+//    tunnel_api_base (the seat is confirmed through the tunnel);
+//  - an entry whose profile HAS a stub in the subscription adds nothing: the stub is the candidate and
+//    standbyEntryUsable decides at bring-up whether its pack entry may start it;
+//  - an entry without a stub is synthesized only when the pack is NEWER than the subscription's
+//    upstream_revision, or there is no subscription pool at all - a fresh subscription that lacks a stub
+//    withdrew that profile on purpose.
+// The candidate: node_id/profile_id/label/country_code/tier/probe_class/config_sha256 of the entry,
+// proto xray, no endpoint, priority after any stub (pack order kept), packSourced = true.
+inline QList<SubscriptionNode> standbyPackCandidates(const StandbyPack &pack, const QList<SubscriptionNode> &pool,
+                                                     qint64 subscriptionRevision, qint64 nowWallMs, int maxAgeCapS)
+{
+    QList<SubscriptionNode> out;
+    if (pack.tunnelApiBase.isEmpty() || !standbyPackUsable(pack, nowWallMs, maxAgeCapS).usable)
+        return out;
+    if (!pool.isEmpty() && pack.upstreamRevision <= subscriptionRevision)
+        return out;
+    for (int i = 0; i < pack.entries.size(); ++i) {
+        const StandbyEntry &e = pack.entries.at(i);
+        bool known = false;
+        for (const SubscriptionNode &n : pool)
+            if (n.nodeId == e.nodeId || (n.upstream && n.upstream->profileId == e.profileId))
+                known = true;
+        if (known)
+            continue;
+        SubscriptionNode n;
+        n.nodeId = e.nodeId;
+        n.region = QStringLiteral("upstream");
+        n.name = e.label;
+        n.countryCode = e.countryCode;
+        n.proto = QStringLiteral("xray");
+        UpstreamStub s;
+        s.profileId = e.profileId;
+        s.configSha256 = e.configSha256;
+        s.probeClass = e.probeClass;
+        s.sizeBytes = int(e.config.size());
+        s.tier = e.tier;
+        s.priority = kUpstreamMaxPriority / 2 + i;
+        s.packSourced = true;
+        n.upstream = s;
+        out << n;
+    }
+    return out;
+}
+
 // --- Xray tunables of the envelope (contract §3) --------------------------------------------------------
 
 inline double upstreamTunedOrNaN(const char *key)

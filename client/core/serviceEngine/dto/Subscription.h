@@ -94,6 +94,10 @@ struct UpstreamStub {
     int     sizeBytes = 0;               // size of the normalized config
     int     tier = 1;                    // policy tier (D9), >= 1; 0 is reserved for own nodes
     int     priority = 0;                // order inside the tier, lower first
+    // Synthesized by the app from a standby-pack entry because the subscription in force has no stub for
+    // that profile (cold start without the API; UpstreamEngine.h::standbyPackCandidates). Such a candidate
+    // runs only through the provisional path (direct acquire first; transport failure -> the pack).
+    bool    packSourced = false;
 };
 
 struct SubscriptionNode {

@@ -10,9 +10,13 @@
 //
 // Kill switch features.upstream_nodes, default OFF (absent = off): builds 138/139 drop such a node at
 // parse time because parseXrayParams fails; with the switch off this build drops it in exactly the same
-// place for exactly the same reason. Like node_scan, the switch is frozen to false on a config loaded
-// from the cache until a fresh signed /v1/config arrives (ConfigService::start ->
-// freezeUpstreamOnCachedConfig) - an operator "off" is never overridden by an old cached "on".
+// place for exactly the same reason. On a config loaded from the cache the last SIGNED "true" is trusted
+// for a bounded time since that copy was received (numbers.upstream_nodes_cache_max_age_h of the same
+// signed copy, default 72 h, 1..336 h) - the mechanism build 139 introduced for xray_client
+// (ConfigCachePolicy.h::decideXrayClient); past the bound, without a receive time or with a signed "false"
+// it reads as off (fail-closed) until a fresh signed /v1/config arrives. Why not frozen like node_scan:
+// the main use of upstream nodes is a cold start in a whitelist window, when the API is unreachable and
+// only a cached config and the standby pack exist.
 //
 // Upstream Amnezia has no counterpart: the pool, the subscription and the kill switches exist only in
 // this layer. Tests: tests/upstream_nodes_check.cpp (build_upstream_nodes.sh).
@@ -45,8 +49,33 @@ inline bool upstreamNodesEnabled()
     return TuningStore::flag(QLatin1String(kUpstreamNodesFlag), false);
 }
 
-// A config loaded from the cache never turns upstream nodes on: frozen like node_scan until a fresh
-// verified /v1/config authorizes it again (ConfigService::start). In-memory only.
+// numbers.upstream_nodes_cache_max_age_h: how long a cached signed upstream_nodes=true is trusted.
+// Default 72 h, clamped 1..336 h (14 days: an operator typo cannot make it "forever"); non-finite =
+// default. Read from the same cached signed config.
+inline constexpr char kUpstreamCacheMaxAgeKey[] = "upstream_nodes_cache_max_age_h";
+inline constexpr double kUpstreamCacheMaxAgeDefaultH = 72.0;
+inline constexpr double kUpstreamCacheMaxAgeMinH = 1.0;
+inline constexpr double kUpstreamCacheMaxAgeMaxH = 336.0;
+
+inline qint64 upstreamCacheMaxAgeMs(double hours)
+{
+    double h = std::isfinite(hours) ? hours : kUpstreamCacheMaxAgeDefaultH;
+    if (h < kUpstreamCacheMaxAgeMinH)
+        h = kUpstreamCacheMaxAgeMinH;
+    if (h > kUpstreamCacheMaxAgeMaxH)
+        h = kUpstreamCacheMaxAgeMaxH;
+    return qint64(h * 3600.0 * 1000.0);
+}
+
+// The cached signed value of the switch, judged (pure). true only for a signed "true" received less than
+// maxAgeMs ago by a clock that is not behind the receive time; everything doubtful = off. A cached
+// "false" is never upgraded.
+inline bool upstreamTrustedFromCache(bool signedValue, qint64 receivedAtMs, qint64 nowMs, qint64 maxAgeMs)
+{
+    return signedValue && maxAgeMs > 0 && receivedAtMs > 0 && nowMs >= receivedAtMs && nowMs - receivedAtMs < maxAgeMs;
+}
+
+// Kept for callers that must freeze unconditionally (none in the app since the bounded trust).
 inline void freezeUpstreamOnCachedConfig(QMap<QString, bool> &features)
 {
     features.insert(QLatin1String(kUpstreamNodesFlag), false);
@@ -291,6 +320,17 @@ inline bool sameUpstreamIdentity(const SubscriptionNode &a, const SubscriptionNo
 // The build carries every geo tag the profile routes by (D5). `available` = the tags of the geo files
 // this build ships ("geoip:ru", "geosite:category-ru", ...; empty = none - today's iOS and Tribe macOS
 // builds). Comparison is case-insensitive; "@attr" suffixes are not expected (the server strips them).
+// The tags of the cut geo pair every Tribe Xray runner ships (recipes/tribe-xray-geo: geosite private,
+// category-ru, tiktok, speedtest, youtube; geoip private, ru). Changing the pair changes this list.
+inline const QStringList &upstreamBuildGeoTags()
+{
+    static const QStringList tags{QStringLiteral("geosite:private"), QStringLiteral("geosite:category-ru"),
+                                  QStringLiteral("geosite:tiktok"),  QStringLiteral("geosite:speedtest"),
+                                  QStringLiteral("geosite:youtube"), QStringLiteral("geoip:private"),
+                                  QStringLiteral("geoip:ru")};
+    return tags;
+}
+
 inline bool upstreamGeoSupported(const UpstreamStub &s, const QStringList &available)
 {
     for (const QString &tag : s.requiredGeo)

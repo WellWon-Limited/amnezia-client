@@ -386,10 +386,16 @@ static void engineAttempt()
         CHECK(e.connect(err) && t.ups.last() == QLatin1String("up:aaaaaaaaaaaaaaa1"));
         e.excludeForAttempt(QStringLiteral("up:aaaaaaaaaaaaaaa1"), QStringLiteral("not_entitled"));
         e.onTunnelError();
-        CHECK(!e.connect(err)); // nothing left in this attempt (no retry of an excluded stub)
+        // The engine's own stop inside the attempt (watchdog, restart) keeps the exclusions.
         e.requestStop();
-        CHECK(!e.hasAttemptExclusions());
+        CHECK(e.hasAttemptExclusions());
+        // Every candidate failed to start in this attempt: the exclusions are forgotten and the pick runs
+        // again (the app keeps trying, never "no nodes" because of its own exclusions).
         CHECK(e.connect(err) && t.ups.last() == QLatin1String("up:aaaaaaaaaaaaaaa0"));
+        CHECK(e.switchLog().join('\n').contains(QLatin1String("exclusions cleared")));
+        e.excludeForAttempt(QStringLiteral("up:aaaaaaaaaaaaaaa0"), QStringLiteral("no_seat"));
+        e.beginUserAttempt(); // a user start / stop: a new attempt
+        CHECK(!e.hasAttemptExclusions());
     }
     // b) The tier walk through data-plane failures (whitelist mode: ICMP dead, own data-plane dead).
     for (int cap : {4, 10}) {
@@ -1128,6 +1134,226 @@ static void envelopeAndParsing()
     CHECK(upstreamAcquireTimeoutMsTuned() == 6000);
 }
 
+// --- 8) cold start in a whitelist window (end to end at the engine level, fakes) ---------------------
+// The phone: cached signed config (age in/out of its bound), LKG subscription (with or without the stubs),
+// a stored standby pack (usable/expired). The API is unreachable directly (every direct acquire = no
+// answer) and own nodes do not start. Auto tries own nodes, the upstream tier opens, a profile starts
+// FROM THE PACK, the seat is acquired through the tunnel (grant / no_seat / terminal), the data check
+// runs, Connected. The glue the facade does (reconcile restart after an Error, onTunnelUp, verification)
+// is done by the loop below exactly in the facade's order.
+enum class TunnelAnswer { Grant, NoSeat, Terminal };
+struct ColdResult {
+    bool connected = false;
+    QString node;            // the node Connected on
+    QStringList ups;         // every bring-up asked of the tunnel
+    QStringList standbyAcquires; // profiles acquired through the tunnel
+    QStringList leaves;      // codes of leave events
+    bool provisionalUsed = false;
+};
+
+static QByteArray standbyPackBody(const TestKey &key, qint64 issuedMs, qint64 revision, const QList<QPair<QString, int>> &profiles,
+                                  QHash<QString, QByteArray> &configs)
+{
+    QJsonArray entries;
+    for (const auto &p : profiles) {
+        const QByteArray cfg = QByteArrayLiteral("{\"inbounds\":[],\"p\":\"") + p.first.toLatin1() + "\"}";
+        configs.insert(p.first, cfg);
+        entries << QJsonObject{{"profile_id", p.first}, {"node_id", QStringLiteral("up:") + p.first}, {"label", "L"},
+                               {"country_code", "NL"}, {"tier", p.second}, {"probe_class", "single"},
+                               {"config", QString::fromUtf8(cfg)},
+                               {"config_sha256", QString::fromLatin1(QCryptographicHash::hash(cfg, QCryptographicHash::Sha256).toHex())},
+                               {"meter_tags", QJsonArray{"proxy"}}};
+    }
+    const QJsonObject pack{{"type", "upstream_standby"}, {"version", 1},
+                           {"issued_at", QDateTime::fromMSecsSinceEpoch(issuedMs, QTimeZone::UTC).toString(Qt::ISODateWithMs)},
+                           {"max_age_s", 259200}, {"upstream_revision", double(revision)},
+                           {"tunnel_api_base", "https://tunnel-api.example.net"}, {"entries", entries}};
+    Q_UNUSED(key)
+    return QJsonDocument(pack).toJson(QJsonDocument::Compact);
+}
+
+static ColdResult coldStart(qint64 configAgeH, bool packFresh, bool lkgHasStubs, TunnelAnswer answer)
+{
+    const TestKey key;
+    const qint64 now = 1763200000000LL;
+    // 1) The cached signed config, judged exactly as ConfigService::start does (UpstreamNode.h).
+    const bool flag = upstreamTrustedFromCache(true, now - configAgeH * 3600000LL, now, upstreamCacheMaxAgeMs(72));
+    TuningStore::set({}, {{QStringLiteral("upstream_nodes"), flag}, {QStringLiteral("xray_client"), true},
+                          {QStringLiteral("transport_auto_pick"), true}}, {}, {});
+    // 2) The LKG subscription, parsed after the config (AvpnEngineQml constructor order).
+    QJsonArray nodes{awgNode("9", 9, "EE"), awgNode("2", 2, "PL"), awgNode("5", 5, "US"), awgNode("3", 3, "FI")};
+    QHash<QString, QByteArray> packConfigs;
+    const QByteArray packBody = standbyPackBody(key, packFresh ? now - 3600000LL : now - 80LL * 3600000LL, 1763117000999LL,
+                                                {{"aaaaaaaaaaaaaaa0", 1}, {"aaaaaaaaaaaaaaa1", 1}}, packConfigs);
+    const QByteArray sig = key.sign(QByteArrayLiteral("tribe-upstream-standby-v1\n") + packBody);
+    if (lkgHasStubs)
+        for (const QString &pid : {QStringLiteral("aaaaaaaaaaaaaaa0"), QStringLiteral("aaaaaaaaaaaaaaa1")})
+            nodes << stubNode(pid, 1, pid.endsWith('0') ? 0 : 1,
+                              QString::fromLatin1(QCryptographicHash::hash(packConfigs.value(pid), QCryptographicHash::Sha256).toHex()));
+    ServiceEngine e;
+    FakeTunnel t;
+    e.setTunnel(&t);
+    QString err;
+    CHECK(e.loadSubscriptionFromLkg(body(nodes, 1, 1763117000123.0), err));
+    // 3) The stored pack (re-verified on load) and its candidates.
+    const StandbyParse pp = parseStandbyPack(packBody, sig, key.pubHex());
+    CHECK(pp.ok());
+    if (flag)
+        e.setStandbyCandidates(standbyPackCandidates(pp.pack, e.subscriptionNodes(), e.upstreamRevision(), now,
+                                                     upstreamStandbyMaxAgeSTuned()));
+    // 4) The tunnel owner of the adapter (iOS semantics: it hands over; the decisions are the same).
+    FakeIo io;
+    UpstreamLeaseOwner owner(&io);
+    ColdResult res;
+    e.beginUserAttempt();
+    bool connecting = e.connect(err);
+    qint64 mono = 1000;
+    for (int round = 0; round < 12 && connecting && !res.connected; ++round) {
+        mono += 1000;
+        const QString node = t.ups.isEmpty() ? QString() : t.ups.last();
+        res.ups = t.ups;
+        const SubscriptionNode *n = e.nodeById(node);
+        CHECK(n != nullptr);
+        if (!n)
+            break;
+        if (!isUpstreamNode(*n)) {
+            // Own node: no handshake in the whitelist window -> native Error during the start.
+            e.onTunnelError();
+            e.noteStartFailedForTier(QStringLiteral("native_error"));
+            connecting = e.connect(err);
+            continue;
+        }
+        // Upstream bring-up (VpnConnectionTunnelControl::upUpstream): the pack entry if usable.
+        std::optional<StandbyCandidate> sc;
+        StandbyCandidate c;
+        if (standbyCandidateFor(pp.pack, *n, e.upstreamRevision(), now, upstreamStandbyMaxAgeSTuned(), c))
+            sc = c;
+        auto ev = owner.begin(*n, e.upstreamRevision(), sc, mono, now);
+        ev = owner.onAcquireReply(io.last("acquire")->id, failed("transport"), mono + 50); // the API is unreachable
+        if (const UpstreamOwnerEvent *f = findEv(ev, UpstreamOwnerEventKind::StartFailed)) {
+            e.excludeForAttempt(n->nodeId, f->code);
+            e.onTunnelError();
+            connecting = e.connect(err);
+            continue;
+        }
+        const UpstreamOwnerEvent *b = findEv(ev, UpstreamOwnerEventKind::BringUp);
+        CHECK(b && b->provisional && b->config == packConfigs.value(n->upstream->profileId));
+        res.provisionalUsed = res.provisionalUsed || (b && b->provisional);
+        // The core started from the pack; the platform reports Connected -> Verifying + tunnelUp.
+        CHECK(e.onTunnelConnected() && e.isVerifying());
+        owner.tunnelUp(mono + 200);
+        const FakeIo::Call *a = io.last("acquire");
+        CHECK(a && a->route.apiBase == QLatin1String("https://tunnel-api.example.net") && !a->sha.isEmpty());
+        res.standbyAcquires << a->profileOrLease;
+        AcquireReply r = answer == TunnelAnswer::Grant ? granted(n->upstream->profileId, a->sha, 1, true)
+                         : answer == TunnelAnswer::NoSeat ? refused(UpstreamErrorCode::NoSeat)
+                                                          : refused(UpstreamErrorCode::NotEntitled);
+        if (answer == TunnelAnswer::Grant) {
+            r.grant.probe.accessAsn = 0; // a standby acquire arrives through the provider: no access facts
+            r.grant.probe.accessNetToken.clear();
+        }
+        ev = owner.onAcquireReply(a->id, r, mono + 400);
+        if (const UpstreamOwnerEvent *l = findEv(ev, UpstreamOwnerEventKind::Leave)) {
+            res.leaves << l->code;
+            CHECK(e.leaveUpstreamNode(l->code));
+            if (e.state() == EngineState::Switching) {
+                e.onTunnelDisconnected();
+                connecting = e.state() == EngineState::Switching || e.state() == EngineState::Connecting;
+            } else {
+                connecting = false;
+            }
+            continue;
+        }
+        CHECK(findEv(ev, UpstreamOwnerEventKind::LeaseConfirmed));
+        // The data check (the facade): the probe grant of the confirmed lease, the verdict.
+        const UpstreamProbeGrant g = owner.probeGrant(mono + 500);
+        CHECK(decideUpstreamVerifyRoute(g.present, owner.provisionalPending(), 5000) == UpstreamVerifyRoute::Probe);
+        UpstreamProbeFacts f;
+        f.httpStatus = 200;
+        f.nonce = "abcdefgh12345678";
+        f.bytesRequested = f.bytesReceived = 131072;
+        f.bodySha256Hex = tribeProbeExpectedSha256Hex(f.nonce, f.bytesRequested);
+        f.elapsedMs = 900;
+        f.egressClass = QStringLiteral("other");
+        const UpstreamVerdictResult v = judgeUpstreamCheck(upstreamCheckInputFrom(f, g, false));
+        CHECK(v.passes);
+        CHECK(e.verifySucceeded());
+        res.connected = e.state() == EngineState::Connected;
+        res.node = e.currentNodeId();
+    }
+    res.ups = t.ups;
+    return res;
+}
+
+static void coldStartWhitelistWindow()
+{
+    // The main case: config 1 day old (inside the 72 h bound), fresh pack, LKG with the stubs.
+    ColdResult r = coldStart(24, true, true, TunnelAnswer::Grant);
+    CHECK(r.connected && isStubId(r.node) && r.provisionalUsed);
+    CHECK(r.ups.size() == 4);
+    for (int i = 0; i < 3 && i < r.ups.size(); ++i)
+        CHECK(!isStubId(r.ups.at(i))); // own nodes first, K = 3 of them
+    CHECK(r.ups.value(3) == QLatin1String("up:aaaaaaaaaaaaaaa0") && r.standbyAcquires == QStringList({"aaaaaaaaaaaaaaa0"}));
+    // The LKG subscription predates the profiles (no stubs): pack-sourced candidates, same result.
+    r = coldStart(24, true, false, TunnelAnswer::Grant);
+    CHECK(r.connected && isStubId(r.node) && r.provisionalUsed);
+    // The config is older than the bound: the switch reads off - own nodes only, never a profile.
+    r = coldStart(80, true, true, TunnelAnswer::Grant);
+    CHECK(!r.connected && r.standbyAcquires.isEmpty());
+    for (const QString &u : r.ups)
+        CHECK(!isStubId(u));
+    // The pack is expired: the profile cannot start (no provisional), excluded; no seat acquired.
+    r = coldStart(24, false, true, TunnelAnswer::Grant);
+    CHECK(!r.connected && !r.provisionalUsed && r.standbyAcquires.isEmpty());
+    // The tunnel acquire answers no_seat: leave that profile, the next one is tried (and also refused).
+    r = coldStart(24, true, true, TunnelAnswer::NoSeat);
+    CHECK(!r.connected && r.leaves.value(0) == QLatin1String("no_seat_standby"));
+    CHECK(r.standbyAcquires.size() >= 1 && r.standbyAcquires.value(0) == QLatin1String("aaaaaaaaaaaaaaa0"));
+    // A terminal answer through the tunnel: leave with its code.
+    r = coldStart(24, true, true, TunnelAnswer::Terminal);
+    CHECK(!r.connected && r.leaves.value(0) == QLatin1String("not_entitled"));
+    // Pack candidates are not synthesized when the subscription is newer than the pack, nor for a
+    // profile the subscription has a stub for.
+    {
+        const TestKey key;
+        QHash<QString, QByteArray> cfgs;
+        const qint64 now = 1763200000000LL;
+        const QByteArray b = standbyPackBody(key, now - 3600000LL, 100, {{"aaaaaaaaaaaaaaa0", 1}, {"ddddddddddddddd0", 2}}, cfgs);
+        const StandbyParse p = parseStandbyPack(b, key.sign(QByteArrayLiteral("tribe-upstream-standby-v1\n") + b), key.pubHex());
+        CHECK(p.ok());
+        setFlags(true);
+        const Subscription sub = parse(body(QJsonArray{awgNode("9", 9, "EE"), stubNode("aaaaaaaaaaaaaaa0", 1, 0)}, 1, 99));
+        QList<SubscriptionNode> c = standbyPackCandidates(p.pack, sub.nodes, sub.upstreamRevision, now, 259200);
+        CHECK(c.size() == 1 && c[0].nodeId == QLatin1String("up:ddddddddddddddd0") && c[0].upstream->packSourced
+              && c[0].upstream->tier == 2 && c[0].countryCode == QLatin1String("NL") && c[0].endpoint.isEmpty());
+        CHECK(standbyPackCandidates(p.pack, sub.nodes, 100, now, 259200).isEmpty());        // the subscription is not older
+        CHECK(standbyPackCandidates(p.pack, {}, 0, now, 259200).size() == 2);               // no pool at all
+        CHECK(standbyPackCandidates(p.pack, sub.nodes, 99, now + 80LL * 3600000, 259200).isEmpty()); // pack expired
+        // The engine: the candidates are pickable and marked pack-sourced in the snapshot; a refused
+        // direct acquire never falls back to the pack (the owner rule) - see ownerAcquireOutcomes.
+        ServiceEngine e;
+        FakeTunnel t;
+        e.setTunnel(&t);
+        QString err;
+        CHECK(e.loadSubscription(body(QJsonArray{awgNode("9", 9, "EE"), stubNode("aaaaaaaaaaaaaaa0", 1, 0)}, 1, 99), err));
+        e.setStandbyCandidates(c);
+        bool marked = false;
+        for (const NodeDebugRow &r : e.debugSnapshot().pool)
+            marked = marked || (r.nodeId == QLatin1String("up:ddddddddddddddd0") && r.packSourced && r.upstream && r.upstreamTier == 2);
+        CHECK(marked);
+        CHECK(e.setPinnedNode(QStringLiteral("up:ddddddddddddddd0"), err) && e.connect(err)
+              && t.ups.last() == QLatin1String("up:ddddddddddddddd0"));
+    }
+    // Device-side geo check: a stub routing by a tag the build does not ship is never offered.
+    setFlags(true);
+    QJsonObject cn = stubNode("eeeeeeeeeeeeeee0", 1, 0);
+    QJsonObject up = cn.value("upstream").toObject();
+    up.insert("required_geo", QJsonArray{"geoip:ru", "geosite:cn"});
+    cn.insert("upstream", up);
+    const Subscription geo = parse(body(QJsonArray{cn, stubNode("aaaaaaaaaaaaaaa0", 1, 0)}));
+    CHECK(geo.nodes.size() == 2 && !isSupportedProtoNode(geo.nodes[0]) && isSupportedProtoNode(geo.nodes[1]));
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -1142,6 +1368,7 @@ int main(int argc, char **argv)
     dataCheck();
     standbyAndStatus();
     envelopeAndParsing();
+    coldStartWhitelistWindow();
     if (g_fail) {
         std::printf("upstream_engine_check: %d of %d FAILED\n", g_fail, g_total);
         return 1;

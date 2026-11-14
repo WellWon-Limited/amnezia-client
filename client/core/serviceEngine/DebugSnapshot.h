@@ -829,6 +829,7 @@ struct NodeDebugRow {
     // neutral RTT) and its policy tier (own nodes 0). Model roles `upstream` / `upstreamTier` for the UI.
     bool        upstream = false;
     int         upstreamTier = 0;
+    bool        packSourced = false; // synthesized from the standby pack (no stub in the subscription)
 };
 
 // AVPN (A5, жалоба владельца 2026-09-23 «Connected, VPN работает, а карточка пишет «Умный выбор

@@ -1046,6 +1046,9 @@ private:
     // revision moves, and every numbers.upstream_standby_refresh_s from the existing tick.
     void maybeRefreshStandby(const char *why, bool force = false);
     void loadStandbyPackFromDisk();
+    // Pack entries without a stub in the subscription in force become pack-sourced candidates
+    // (UpstreamEngine.h::standbyPackCandidates) - at pack load/fetch and before every start.
+    void syncStandbyCandidates();
     QString upstreamNetworkKeyNow() const;
     void startWhoamiVerification();
     void whoamiAttempt(int epoch);

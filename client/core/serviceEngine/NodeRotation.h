@@ -139,7 +139,10 @@ inline bool isSupportedProtoNode(const SubscriptionNode &n)
     // AVPN upstream nodes: a stub (no xray, an upstream block) runs on the same Xray engine, so it needs
     // xray_client above AND its own kill switch upstream_nodes, read at every choice.
     if (isXrayProto(n.proto) && !n.xray.has_value())
-        return n.upstream.has_value() && upstreamNodesEnabled() && upstreamPlatformRuntimeReady().load();
+        return n.upstream.has_value() && upstreamNodesEnabled() && upstreamPlatformRuntimeReady().load()
+               // a profile routing by a geo tag the build does not ship is never offered (device-side
+               // check; a pack-sourced candidate has no list - the extension's own start check covers it)
+               && upstreamGeoSupported(*n.upstream, upstreamBuildGeoTags());
     return true;
 }
 

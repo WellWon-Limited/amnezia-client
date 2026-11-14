@@ -36,7 +36,7 @@ const SubscriptionNode *ServiceEngine::findNode(const QString &nodeId) const
 {
     if (nodeId.isEmpty())
         return nullptr;
-    for (const SubscriptionNode &n : m_pool.nodes())
+    for (const SubscriptionNode &n : m_merged)
         if (n.nodeId == nodeId)
             return &n;
     return nullptr;
@@ -44,7 +44,7 @@ const SubscriptionNode *ServiceEngine::findNode(const QString &nodeId) const
 
 bool ServiceEngine::anySupportedNode() const
 {
-    for (const SubscriptionNode &n : m_pool.nodes())
+    for (const SubscriptionNode &n : m_merged)
         if (isSupportedProtoNode(n) && healthAggregate(n) > 0.0)
             return true;
     return false;
@@ -198,6 +198,49 @@ void ServiceEngine::excludeForAttempt(const QString &nodeId, const QString &code
     if (m_networkMemoryStartNodeId == nodeId)
         m_networkMemoryStartNodeId.clear();
     appendSwitchLog(QStringLiteral("upstream start failed on %1 code=%2 (excluded for this attempt)").arg(nodeId, code));
+}
+
+void ServiceEngine::rebuildCandidates()
+{
+    m_merged = m_pool.nodes();
+    for (const SubscriptionNode &n : m_packCandidates) {
+        bool dup = false;
+        for (const SubscriptionNode &p : m_pool.nodes())
+            if (p.nodeId == n.nodeId)
+                dup = true;
+        if (!dup)
+            m_merged << n;
+    }
+}
+
+void ServiceEngine::setStandbyCandidates(const QList<SubscriptionNode> &nodes)
+{
+    // The node the session runs on keeps its record while it runs (identity for health and leave).
+    QList<SubscriptionNode> next = nodes;
+    for (const SubscriptionNode &old : m_packCandidates) {
+        if (old.nodeId != m_currentNodeId && old.nodeId != m_pendingSwitchNodeId)
+            continue;
+        bool kept = false;
+        for (const SubscriptionNode &n : next)
+            kept = kept || n.nodeId == old.nodeId;
+        if (!kept)
+            next << old;
+    }
+    m_packCandidates = next;
+    rebuildCandidates();
+}
+
+void ServiceEngine::noteStartFailedForTier(const QString &why)
+{
+    if (!upstreamNodesEnabled() || m_currentNodeId.isEmpty() || m_attemptExcluded.contains(m_currentNodeId))
+        return;
+    bool anyUpstream = false;
+    for (const SubscriptionNode &n : m_merged)
+        anyUpstream = anyUpstream || (n.upstream.has_value() && isSupportedProtoNode(n));
+    if (!anyUpstream)
+        return;
+    m_attemptExcluded.insert(m_currentNodeId, QStringLiteral("start_failed"));
+    appendSwitchLog(QStringLiteral("start failed on %1 (%2): counted for its tier in this attempt").arg(m_currentNodeId, why));
 }
 
 bool ServiceEngine::currentNodeIsUpstream() const
@@ -354,7 +397,7 @@ const SubscriptionNode *ServiceEngine::pickTransport(const QString &preferLocati
         return static_cast<int>(QRandomGenerator::global()->bounded(size));
     };
     // Decision 2026-11-05: an Xray listener ranks by its exit host, not by the shared RU entry.
-    return pickTransportNode(m_pool.nodes(), rankingRtt(useLastKnownRtt ? failoverRtt() : measuredRtt()),
+    return pickTransportNode(m_merged, rankingRtt(useLastKnownRtt ? failoverRtt() : measuredRtt()),
                              m_transportHistory, in, randomIndex);
 }
 
@@ -385,7 +428,7 @@ const SubscriptionNode *ServiceEngine::networkMemoryCandidate() const
     // ping: inside its tier "not failed in this attempt" stands in for the reachability gate below.
     if (m_attemptExcluded.contains(n->nodeId))
         return nullptr;
-    const int commitTier = autoCommitTier(m_pool.nodes(), transportMode(), tierGate());
+    const int commitTier = autoCommitTier(m_merged, transportMode(), tierGate());
     if (commitTier >= 0 && upstreamTierOf(*n) != commitTier)
         return nullptr;
     if (isUpstreamNode(*n))
@@ -608,6 +651,7 @@ void ServiceEngine::applyReseedNow(const Subscription &sub)
     }
 
     m_pool.setSubscription(sub);
+    rebuildCandidates();
     m_lkgActive = false;
     m_pendingReseed.reset();
 
@@ -840,6 +884,18 @@ bool ServiceEngine::connect(QString &error)
         const SubscriptionNode *c = pickTransport(QString(), QString(), QString(), /*withExclusions=*/true, lastKnown);
         if (!c && !m_failedThisSession.isEmpty())
             c = pickTransport(QString(), QString(), QString(), /*withExclusions=*/false, lastKnown);
+        if (c)
+            candidate = *c;
+    }
+    // Upstream nodes: every candidate's start failed in this attempt (a long whitelist window, rounds of
+    // the facade's retry backoff) - the attempt exclusions are forgotten and the pick runs again, so the
+    // app keeps trying as it did before (never "no nodes" because of its own exclusions).
+    if (!candidate && !m_attemptExcluded.isEmpty() && (autoPick || m_modeGate.inForce() != TransportMode::Auto)) {
+        appendSwitchLog(QStringLiteral("every candidate failed to start in this attempt: exclusions cleared"));
+        m_attemptExcluded.clear();
+        const SubscriptionNode *c = pickTransport(QString(), QString(), QString(), /*withExclusions=*/true, interrupted.active);
+        if (!c && !m_failedThisSession.isEmpty())
+            c = pickTransport(QString(), QString(), QString(), /*withExclusions=*/false, interrupted.active);
         if (c)
             candidate = *c;
     }
@@ -1323,7 +1379,6 @@ void ServiceEngine::requestStop() // AVPN
     m_rebindHealTries = 0; // AVPN BUG-4
     // AVPN awg31-xray-v1: новая сессия пользователя — сессионные провалы транспортов и стрик проб забыты.
     m_failedThisSession.clear();
-    m_attemptExcluded.clear(); // upstream nodes: a new attempt may try them again
     m_networkMemoryStartNodeId.clear();
     m_probeFailStreak = 0;
     m_dataPlaneFailStreak = 0;  // AVPN (ревью волны, MAJOR-1): явный стоп = новая сессия наблюдения
@@ -1485,7 +1540,7 @@ bool ServiceEngine::requestSwitch(const QString &targetNodeId, bool tunnelUp, co
     // Task 10: цель с неподдерживаемым proto = «нет такой ноды» — up() на неё заведомо мёртв
     // (страховка последнего рубежа: все выборные пути её уже отфильтровали).
     bool found = false;
-    for (const SubscriptionNode &n : m_pool.nodes())
+    for (const SubscriptionNode &n : m_merged)
         if (n.nodeId == targetNodeId) { found = isSupportedProtoNode(n); break; }
     if (!found)
         return false;
@@ -1555,7 +1610,7 @@ bool ServiceEngine::continuePendingSwitch() // AVPN
     }
     SubscriptionNode target;
     bool found = false;
-    for (const SubscriptionNode &n : m_pool.nodes())
+    for (const SubscriptionNode &n : m_merged)
         if (n.nodeId == m_pendingSwitchNodeId) { target = n; found = true; break; }
     if (!found || !m_tunnel) {
         noteSwitchInterrupted(QStringLiteral("error_down"));
@@ -1677,7 +1732,7 @@ DebugSnapshot ServiceEngine::debugSnapshot() const
 
     const QString curLoc = currentLocation();
     QHash<QString, QStringList> transportsByLoc; // кэш на снапшот: локация → транспорты
-    for (const SubscriptionNode &n : sub.nodes) {
+    for (const SubscriptionNode &n : m_merged) { // upstream nodes: pack candidates after the subscription's
         NodeDebugRow row;
         row.nodeId = n.nodeId;
         row.region = n.region;
@@ -1705,7 +1760,7 @@ DebugSnapshot ServiceEngine::debugSnapshot() const
         row.hostId = n.hostId;
         row.location = loc;
         if (!transportsByLoc.contains(loc))
-            transportsByLoc.insert(loc, locationTransports(sub.nodes, loc));
+            transportsByLoc.insert(loc, locationTransports(m_merged, loc));
         row.transports = transportsByLoc.value(loc);
         row.transportRank = n.transportRank;
         row.transportSupported = isSupportedProtoNode(n);
@@ -1713,6 +1768,7 @@ DebugSnapshot ServiceEngine::debugSnapshot() const
         // the server sent is never shown (it may name the provider): the UI falls back to the country.
         row.upstream = isUpstreamNode(n);
         row.upstreamTier = upstreamTierOf(n);
+        row.packSourced = n.upstream.has_value() && n.upstream->packSourced;
         if (row.upstream)
             row.name.clear();
         row.activeProto = (!curLoc.isEmpty() && loc == curLoc) ? s.activeProto : QString();
@@ -1769,7 +1825,7 @@ ServiceEngine::LocationTransports ServiceEngine::locationTransportsFor(const QSt
                                                                       TransportMode mode) const
 {
     LocationTransports lt;
-    for (const SubscriptionNode &n : m_pool.nodes()) {
+    for (const SubscriptionNode &n : m_merged) {
         if (locationKeyOf(n) != loc || !isSupportedProtoNode(n))
             continue;
         lt.anySupported = true;

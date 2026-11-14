@@ -58,8 +58,11 @@ void ConfigService::start()
             // a server-side node_scan=false (06.11.2026 incident) must not be overridden by a stale
             // cache that still says true - until a fresh verified response authorizes it again.
             c.features.insert(QStringLiteral("node_scan"), false);
-            // Upstream nodes: the same rule as node_scan (UpstreamNode.h).
-            freezeUpstreamOnCachedConfig(c.features);
+            // Upstream nodes: bounded trust of the signed cached value (UpstreamNode.h), its own bound
+            // from the same copy; judged with xray_client (one-way expiry within the run).
+            m_cachedUpstreamSigned = featureFlag(c, QLatin1String(kUpstreamNodesFlag), false);
+            m_cachedUpstreamMaxAgeMs = upstreamCacheMaxAgeMs(
+                numberOr(c, QLatin1String(kUpstreamCacheMaxAgeKey), kUpstreamCacheMaxAgeDefaultH));
             m_config = c;
             judgeCachedXray();
             emit configApplied(m_config);
@@ -109,8 +112,18 @@ bool ConfigService::judgeCachedXray()
     m_xrayPolicy = d.why;
     m_cachedAgeMs = (m_cachedAtMs > 0 && now >= m_cachedAtMs) ? now - m_cachedAtMs : -1;
     const QString key = QStringLiteral("xray_client");
-    const bool changed = featureFlag(m_config, key, !d.allowed) != d.allowed;
+    bool changed = featureFlag(m_config, key, !d.allowed) != d.allowed;
     m_config.features.insert(key, d.allowed);
+    // Upstream nodes: the same one-way judgement with its own bound (Apple platforms only, like Xray).
+    bool upstream = kXrayPlatform
+                    && upstreamTrustedFromCache(m_cachedUpstreamSigned, m_cachedAtMs, now, m_cachedUpstreamMaxAgeMs);
+    if (m_cachedUpstreamSigned && m_cachedAtMs > 0 && now - m_cachedAtMs >= m_cachedUpstreamMaxAgeMs)
+        m_upstreamTrustExpired = true;
+    if (m_upstreamTrustExpired)
+        upstream = false;
+    const QString ukey = QLatin1String(kUpstreamNodesFlag);
+    changed = changed || featureFlag(m_config, ukey, !upstream) != upstream;
+    m_config.features.insert(ukey, upstream);
     return changed;
 }
 

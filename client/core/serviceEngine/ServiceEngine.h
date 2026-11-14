@@ -205,6 +205,19 @@ public:
     qint64 upstreamRevision() const { return m_pool.subscription().upstreamRevision; }
     // The node by id (the tunnel adapter builds an upstream bring-up from it). nullptr = not in the pool.
     const SubscriptionNode *nodeById(const QString &nodeId) const { return findNode(nodeId); }
+    // Standby-pack candidates (UpstreamEngine.h::standbyPackCandidates, computed by the facade): merged
+    // after the subscription's nodes into every pick, the pin and the debug rows. Empty = none.
+    void setStandbyCandidates(const QList<SubscriptionNode> &nodes);
+    const QList<SubscriptionNode> &subscriptionNodes() const { return m_pool.nodes(); }
+    const QList<SubscriptionNode> &candidateNodes() const { return m_merged; }
+    // A start of this attempt failed before its tunnel came up (native error, protocol error, start
+    // watchdog): with upstream candidates in the pool it counts as a failure of the node's tier (the
+    // tier rule must see own nodes fail in a whitelist window) and the node is not retried in the
+    // attempt. Switch off or no upstream candidate = no-op (the behaviour before: §29.7).
+    void noteStartFailedForTier(const QString &why);
+    // A user start / stop: a new attempt - its exclusions are forgotten. The engine's own stops inside
+    // one attempt (watchdog, restart) keep them.
+    void beginUserAttempt() { m_attemptExcluded.clear(); }
 
     // AVPN awg31-xray-v1: транспорт текущей ноды ("awg"/"xray"; пусто = нет текущей) и её локация.
     QString currentNodeProto() const;
@@ -621,6 +634,9 @@ private:
     bool          m_historyDirty = false;
     QSet<QString> m_failedThisSession;   // узлы, провалившие data-plane с последнего стопа (failover не ходит по кругу)
     QHash<QString, QString> m_attemptExcluded; // upstream: start failed in this attempt (nodeId -> code)
+    QList<SubscriptionNode> m_packCandidates;  // upstream: synthesized from the standby pack
+    QList<SubscriptionNode> m_merged;          // subscription nodes + pack candidates (the pick pool)
+    void rebuildCandidates();
     bool          m_verifyEveryTransport = false; // plan v3 step 5: features.node_scan (see setter)
     QString       m_networkMemoryNodeId;           // plan v3 step 5: last node that carried data on this network
     QString       m_networkMemoryStartNodeId;      // owner test 06.11: started from memory, not up yet

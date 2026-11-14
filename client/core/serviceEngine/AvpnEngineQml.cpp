@@ -5084,6 +5084,7 @@ void AvpnEngineQml::start()
     // Намерение: хотим быть онлайн (к авто/закреплённой ноде). Факт догонит reconcile() из терминала.
     m_wantConnected = true;
     m_startOrigin = StartOrigin::User; // plan v3 step 5: network memory may be read and written
+    m_engine.beginUserAttempt(); // upstream nodes: a new attempt - its start-failure exclusions are new
     m_startAttempts = 0;        // ручной запуск — свежая серия попыток
     m_startBackoffRound = 0;    // волна-3: свежая серия пауз
     ++m_startRetryEpoch;        // волна-3: отменить отложенный повтор
@@ -5138,6 +5139,7 @@ void AvpnEngineQml::stop()
     if (m_probe) m_probe->cancel();
     // Cancel internal failover immediately, even while its down/up is awaiting native.
     m_engine.requestStop();
+    m_engine.beginUserAttempt(); // upstream nodes: the attempt ended
     // AVPN (Task 7): явный stop() отменяет ожидающую авто-паузу (пользователь сам выключил VPN).
     m_pauseTimer.stop();
     m_paused = false;
@@ -5465,10 +5467,11 @@ void AvpnEngineQml::guardedStart()
     // AVPN (краш-фикс): startFlow() входит во вложенный QEventLoop (awaitReply). Держим m_inSyncNetCall
     // на время вызова, чтобы переисполнение guardedStart из этого цикла отложилось (см. гард выше), а не
     // застекало второй loop.exec(). QScopedValueRollback гарантирует сброс даже при исключении.
+    syncStandbyCandidates(); // upstream nodes: pack candidates against the pool in force (pure, no I/O)
     bool ok;
     {
         QScopedValueRollback<bool> syncGuard(m_inSyncNetCall, true);
-        ok = m_engine.hasSubscription() && m_engine.connect(err);
+        ok = (m_engine.hasSubscription() || !m_engine.candidateNodes().isEmpty()) && m_engine.connect(err);
     }
     if (!ok) {
         // Подъём не удался ДО туннеля (терминального колбэка не будет) — снимаем op-in-flight, считаем
@@ -6861,6 +6864,10 @@ void AvpnEngineQml::forgetNetworkPath(const QString &nodeId)
 // the retry of this attempt and later starts take the RTT pick.
 void AvpnEngineQml::forgetNetworkMemoryAfterFailedStart(const char *why)
 {
+    // Upstream nodes: every failed start of this attempt (native error, protocol error, start watchdog)
+    // also counts for the node's tier - in a whitelist window own nodes fail to start, and the upstream
+    // tier must open after K of them (no-op with the switch off or without upstream candidates).
+    m_engine.noteStartFailedForTier(QLatin1String(why));
     const QString node = m_engine.networkMemoryStartNode();
     if (node.isEmpty())
         return;
@@ -8603,6 +8610,7 @@ QVariantMap AvpnEngineQml::debugSnapshot() const
         // AVPN upstream nodes (point 16): roles for the UI lane - a provider profile row and its tier.
         n["upstream"] = r.upstream;
         n["upstreamTier"] = r.upstreamTier;
+        n["packSourced"] = r.packSourced;
         pool.append(n);
     }
     m["pool"] = pool;
@@ -10089,6 +10097,17 @@ void AvpnEngineQml::loadStandbyPackFromDisk()
     m_standbyEntries = int(p.pack.entries.size());
     m_standbyFetchedWallMs = st.fetchedWallMs;
     m_standbyNetKey = st.networkKey;
+    syncStandbyCandidates();
+}
+
+void AvpnEngineQml::syncStandbyCandidates()
+{
+    const std::optional<avpn::StandbyPack> &pack = m_tunnel.standbyPack();
+    QList<avpn::SubscriptionNode> c;
+    if (pack && avpn::upstreamNodesEnabled())
+        c = avpn::standbyPackCandidates(*pack, m_engine.subscriptionNodes(), m_engine.upstreamRevision(),
+                                        QDateTime::currentMSecsSinceEpoch(), avpn::upstreamStandbyMaxAgeSTuned());
+    m_engine.setStandbyCandidates(c);
 }
 
 void AvpnEngineQml::maybeRefreshStandby(const char *why, bool force)
@@ -10137,6 +10156,7 @@ void AvpnEngineQml::maybeRefreshStandby(const char *why, bool force)
             m_standbyEntries = int(p.pack.entries.size());
             m_standbyNetKey = key;
             m_tunnel.setStandbyPack(p.pack);
+            syncStandbyCandidates();
             reliabilityEvent(QStringLiteral("upstream_standby entries=%1 net=%2 why=%3").arg(m_standbyEntries).arg(key, reason));
             if (avpn::upstreamRevisionNeedsRefresh(p.pack.upstreamRevision, m_engine.upstreamRevision(), m_upstreamRefreshAskedRev)) {
                 m_upstreamRefreshAskedRev = p.pack.upstreamRevision;
@@ -10149,6 +10169,7 @@ void AvpnEngineQml::maybeRefreshStandby(const char *why, bool force)
             avpn::UpstreamLeaseClient::clearStandby();
             m_tunnel.setStandbyPack(std::nullopt);
             m_standbyEntries = -1;
+            syncStandbyCandidates();
         }
         reliabilityEvent(QStringLiteral("upstream_standby http=%1 why=%2").arg(status).arg(reason));
     });
