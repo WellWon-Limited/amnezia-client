@@ -31,6 +31,9 @@ public:
     bool isFresh() const { return m_fresh; }
     bool isPinned() const { return m_pinned; }
     QString activeBaseUrl() const { return m_activeBase; }
+    // AVPN upstream nodes: the config signing key (dev or prod, as chosen by the facade) - the lease
+    // answer is signed by the same key under its own context (SignedContext.h).
+    const QString &publicKeyHex() const { return m_pubKeyHex; }
     // 5.1.109: why features.xray_client of config() is what it is (ConfigCachePolicy.h::decideXrayClient).
     // On the cached copy the signed "true" is honoured for a bounded time since it was received; while
     // the process is still on that copy the trust is judged again before every config request, on the

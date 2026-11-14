@@ -5,6 +5,7 @@
 #pragma once
 
 #include "TuningStore.h" // AVPN awg31-xray-v1: kill-switch'и xray_client / transport_auto_pick
+#include "UpstreamNode.h" // AVPN upstream nodes: kill switch upstream_nodes
 #include "dto/Subscription.h"
 
 #include <QHash>
@@ -123,8 +124,10 @@ inline bool isSupportedProtoNode(const SubscriptionNode &n)
 {
     if (!isSupportedProto(n.proto))
         return false;
+    // AVPN upstream nodes: a stub (no xray, an upstream block) runs on the same Xray engine, so it needs
+    // xray_client above AND its own kill switch upstream_nodes, read at every choice.
     if (isXrayProto(n.proto) && !n.xray.has_value())
-        return false;
+        return n.upstream.has_value() && upstreamNodesEnabled();
     return true;
 }
 

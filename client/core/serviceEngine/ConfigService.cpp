@@ -5,6 +5,7 @@
 #include "Ed25519Verify.h"
 #include "EdgeWalk.h"
 #include "NetAwait.h"
+#include "UpstreamNode.h" // AVPN upstream nodes: the cache freeze of features.upstream_nodes
 
 #include <QDateTime>
 #include <QNetworkAccessManager>
@@ -57,6 +58,8 @@ void ConfigService::start()
             // a server-side node_scan=false (06.11.2026 incident) must not be overridden by a stale
             // cache that still says true - until a fresh verified response authorizes it again.
             c.features.insert(QStringLiteral("node_scan"), false);
+            // Upstream nodes: the same rule as node_scan (UpstreamNode.h).
+            freezeUpstreamOnCachedConfig(c.features);
             m_config = c;
             judgeCachedXray();
             emit configApplied(m_config);
