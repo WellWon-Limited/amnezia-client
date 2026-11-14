@@ -24,7 +24,8 @@ class AmneziaLibxray(ConanFile):
     name = "amnezia-libxray"
     # tribe.2: tribe.1 + Xray core moved to amnezia-xray-core v1.261101.0 (Go 1.27.4) with its
     # own controller-error patch, 0005 (FreeOSMemory loop started once per process) and 0006
-    # (StopXray restores the Go memory settings). Same
+    # (StopXray restores the Go memory settings), 0007 (in-process per-outbound counters,
+    # xray.OutboundStatsJSON) with core 0008 (the buffered first write is counted). Same
     # pinned geo data. Its AAR has not been built or locked yet (release C): package() refuses
     # to produce it until _pins_by_version records a reproduced artifact_sha256.
     version = "1.0.3-tribe.2"
@@ -34,14 +35,15 @@ class AmneziaLibxray(ConanFile):
     _pins_default = {
         "go": "1.26.0",
         "core": "1.260728.0",
-        "core_patch": "0004-xray-core-controller-errors.patch",
+        "core_patches": ("0004-xray-core-controller-errors.patch",),
         "artifact_sha256": "3bc7786bc21db0a5af66a268ab9ab34ad1158ad0fbd8cc63d2b9513eabf4984c",
     }
     _pins_by_version = {
         "1.0.3-tribe.2": {
             "go": "1.27.4",
             "core": "1.261101.0",
-            "core_patch": "0004-xray-core-261101-controller-errors.patch",
+            "core_patches": ("0004-xray-core-261101-controller-errors.patch",
+                             "0008-xray-core-261101-counted-buffered-flush.patch"),
             "artifact_sha256": None,
         },
     }
@@ -63,12 +65,13 @@ class AmneziaLibxray(ConanFile):
 
     def export_sources(self):
         export_conandata_patches(self)
-        copy(
-            self,
-            self._pins["core_patch"],
-            src=os.path.join(self.recipe_folder, "patches"),
-            dst=os.path.join(self.export_sources_folder, "patches"),
-        )
+        for core_patch in self._pins["core_patches"]:
+            copy(
+                self,
+                core_patch,
+                src=os.path.join(self.recipe_folder, "patches"),
+                dst=os.path.join(self.export_sources_folder, "patches"),
+            )
 
     def configure(self):
         self.settings.rm_safe("compiler.libcxx")
@@ -174,11 +177,12 @@ class AmneziaLibxray(ConanFile):
                     dst=str(local_xray_core),
                     keep_path=False,
                 )
-        patch(
-            self,
-            base_path=os.path.join(self.source_folder, "vendor", "github.com", "xtls", "xray-core"),
-            patch_file=os.path.join(self.source_folder, "patches", self._pins["core_patch"]),
-        )
+        for core_patch in self._pins["core_patches"]:
+            patch(
+                self,
+                base_path=os.path.join(self.source_folder, "vendor", "github.com", "xtls", "xray-core"),
+                patch_file=os.path.join(self.source_folder, "patches", core_patch),
+            )
         vendor_env = Environment()
         vendor_env.define("GOPATH", go_path)
         vendor_env.define("GOCACHE", go_cache)
@@ -192,6 +196,11 @@ class AmneziaLibxray(ConanFile):
                 self.run("go test -count=1 -run "
                          "'^TestTribe(ForceFreeLoopStartsOnce|RestoreRuntimeAfterSession)$' ./nodep")
                 self.run("go test -count=1 -run '^TestTribeXraySessionRestoresRuntime$' ./xray")
+            if os.path.exists(os.path.join(self.source_folder, "xray", "stats_tribe_test.go")):
+                # tribe.2 (0007 + core 0008): per-outbound counters of a real core, under -race.
+                self.run("go test -count=1 -run '^TestTribeBufferedFlushIsCounted$' "
+                         "github.com/xtls/xray-core/common/buf")
+                self.run("go test -race -count=1 -run '^TestTribeOutboundStats$' ./xray")
             self.run(
                 "go test -count=1 -run '^TestTribeExternalControllerErrorsArePropagated$' "
                 "github.com/xtls/xray-core/transport/internet"

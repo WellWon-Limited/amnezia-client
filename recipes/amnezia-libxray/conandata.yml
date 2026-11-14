@@ -8,6 +8,7 @@ patches:
     - patch_file: "patches/0003-android-controller-slot.patch"
     - patch_file: "patches/0005-libxray-forcefree-once.patch"
     - patch_file: "patches/0006-libxray-restore-runtime-on-stop.patch"
+    - patch_file: "patches/0007-libxray-outbound-stats.patch"
   "1.0.3-tribe.1":
     - patch_file: "patches/0001-add-16kb-page-support-amnezia-libxray.patch"
     - patch_file: "patches/0002-use-pinned-geo-data.patch"

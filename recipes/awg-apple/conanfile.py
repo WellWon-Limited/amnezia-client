@@ -55,23 +55,27 @@ class AwgApple(ConanFile):
 
     # Xray core + Go toolchain per released version. Absent = the tribe.3-tribe.11 pins (the
     # upstream go.mod replace to amnezia-xray-core v1.260728.0, Go 1.26.0, patch 0004).
-    # core_patch and libxray_patches live in ../amnezia-libxray/patches (shared with Android) and
+    # core_patches and libxray_patches live in ../amnezia-libxray/patches (shared with Android) and
     # are applied to the vendored modules after `go mod vendor`.
     _xray_pins_default = {
         "go": "1.26.0",
         "core": "1.260728.0",
-        "core_patch": "0004-xray-core-controller-errors.patch",
+        "core_patches": ("0004-xray-core-controller-errors.patch",),
         "libxray_patches": (),
         "tribe_http": False,
+        "tribe_stats": False,
     }
     _xray_pins = {
         "3.1.4-tribe.12": {
             "go": "1.27.4",
             "core": "1.261101.0",
-            "core_patch": "0004-xray-core-261101-controller-errors.patch",
+            "core_patches": ("0004-xray-core-261101-controller-errors.patch",
+                             "0008-xray-core-261101-counted-buffered-flush.patch"),
             "libxray_patches": ("0005-libxray-forcefree-once.patch",
-                                "0006-libxray-restore-runtime-on-stop.patch"),
+                                "0006-libxray-restore-runtime-on-stop.patch",
+                                "0007-libxray-outbound-stats.patch"),
             "tribe_http": True,
+            "tribe_stats": True,
         },
     }
 
@@ -98,7 +102,7 @@ class AwgApple(ConanFile):
              dst=os.path.join(self.export_sources_folder, "tests"))
         # Both mobile adapters bind the same pinned Xray core. Reuse its reviewed error-
         # propagation delta, but copy it into this recipe's immutable exported sources.
-        for shared in (self._pins["core_patch"],) + tuple(self._pins["libxray_patches"]):
+        for shared in tuple(self._pins["core_patches"]) + tuple(self._pins["libxray_patches"]):
             copy(
                 self,
                 shared,
@@ -202,11 +206,12 @@ class AwgApple(ConanFile):
             if resolved.getvalue().strip() != expected:
                 raise ConanException(
                     f"xray-core resolves to {resolved.getvalue().strip()!r}, expected {expected!r}")
-        patch(
-            self,
-            base_path=os.path.join(self.build_folder, "vendor", "github.com", "xtls", "xray-core"),
-            patch_file=os.path.join(self.source_folder, "patches", self._pins["core_patch"]),
-        )
+        for core_patch in self._pins["core_patches"]:
+            patch(
+                self,
+                base_path=os.path.join(self.build_folder, "vendor", "github.com", "xtls", "xray-core"),
+                patch_file=os.path.join(self.source_folder, "patches", core_patch),
+            )
         for libxray_patch in self._pins["libxray_patches"]:
             patch(
                 self,
@@ -243,6 +248,18 @@ class AwgApple(ConanFile):
                 )
                 self.run(
                     "go test -count=1 -run '^TestTribeXraySessionRestoresRuntime$' "
+                    "github.com/amnezia-vpn/amnezia-libxray/xray"
+                )
+            if self._pins["tribe_stats"]:
+                # tribe.12 (core 0008): the buffered first write (VLESS header + first payload) is
+                # counted; (libxray 0007 + 0011): per-outbound counters of a real core against
+                # known payloads, chain case, concurrent readers across start/stop, under -race.
+                self.run(
+                    "go test -count=1 -run '^TestTribeBufferedFlushIsCounted$' "
+                    "github.com/xtls/xray-core/common/buf"
+                )
+                self.run(
+                    "go test -race -count=1 -run '^TestTribeOutboundStats$' "
                     "github.com/amnezia-vpn/amnezia-libxray/xray"
                 )
             if self._pins["tribe_http"]:
@@ -296,6 +313,8 @@ class AwgApple(ConanFile):
             "AWG_APPLE_XRAY_SOCKET_ABI": "awg-apple-libxray-c-v2-protect-result",
             # tribe.12+: LibXrayTribeHTTP present (README "tribe.12"); "" = absent.
             "AWG_APPLE_TRIBE_HTTP_ABI": "libxray-tribe-http-v1" if self._pins["tribe_http"] else "",
+            # tribe.12+: LibXrayTribeOutboundStats present (README "tribe.12"); "" = absent.
+            "AWG_APPLE_TRIBE_STATS_ABI": "libxray-tribe-stats-v1" if self._pins["tribe_stats"] else "",
             "AWG_APPLE_ENGINE_CAPABILITIES": "awg.random_trailers;awg.disable_cookies",
             # Tribe seamless roaming (patch 0003 + TribeRoaming.swift): the NE CMake target
             # compiles TribeRoaming.swift only when the package declares it.
