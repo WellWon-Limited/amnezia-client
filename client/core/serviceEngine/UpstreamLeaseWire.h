@@ -26,10 +26,21 @@
 #include <QJsonValue>
 #include <QRegularExpression>
 #include <QString>
+#include <QUrl>
 
 namespace avpn {
 
 enum class LeaseKind { Session, Probe };
+
+// What the byte deltas of a lease measure (UpstreamMeter.meter_scope): "proxy" = bytes per proxy
+// outbound of the profile, "tunnel" = everything that entered the tunnel. Fixed for the life of a lease
+// by its first report; the owner chooses it once per session (UpstreamLeaseMachine::start).
+enum class MeterScope { Proxy, Tunnel };
+
+inline QString meterScopeName(MeterScope s)
+{
+    return s == MeterScope::Proxy ? QStringLiteral("proxy") : QStringLiteral("tunnel");
+}
 
 inline QString leaseKindName(LeaseKind k)
 {
@@ -100,6 +111,12 @@ struct UpstreamLeaseGrant {
     QString configSha256;   // lower-case hex
     qint64 upstreamRevision = 0;
     qint64 accountingEpoch = 0;
+    // Used INSTEAD of the device token for renew/release of this lease (the iOS extension has no device
+    // token). Empty = absent (older server): the owner authenticates with the device token.
+    QString renewToken;
+    // API base for the requests that must go THROUGH the tunnel (renew, release, data check), without a
+    // trailing slash. Empty = absent (older server): the owner uses its usual API base.
+    QString tunnelApiBase;
 };
 
 struct UpstreamRenewal {
@@ -112,6 +129,7 @@ struct UpstreamRenewal {
     qint64 accountingEpoch = 0;
     bool configChanged = false;
     qint64 appliedBytes = 0;
+    qint64 shadowBytes = 0; // absent (older server) = 0; reported, never used for a decision
 };
 
 // One metering report (renew body, optional release body).
@@ -119,6 +137,7 @@ struct UpstreamMeter {
     qint64 seq = 0;
     qint64 rxDelta = 0;
     qint64 txDelta = 0;
+    MeterScope scope = MeterScope::Tunnel;
 };
 
 // Contract cap of one delta (UpstreamMeter.*_bytes_delta maximum, 1 TiB).
@@ -141,8 +160,30 @@ inline QByteArray upstreamMeterBody(const UpstreamMeter &m)
 {
     return QJsonDocument(QJsonObject{{QStringLiteral("seq"), double(m.seq)},
                                      {QStringLiteral("rx_bytes_delta"), double(qBound<qint64>(0, m.rxDelta, kUpstreamMaxDeltaBytes))},
-                                     {QStringLiteral("tx_bytes_delta"), double(qBound<qint64>(0, m.txDelta, kUpstreamMaxDeltaBytes))}})
+                                     {QStringLiteral("tx_bytes_delta"), double(qBound<qint64>(0, m.txDelta, kUpstreamMaxDeltaBytes))},
+                                     {QStringLiteral("meter_scope"), meterScopeName(m.scope)}})
         .toJson(QJsonDocument::Compact);
+}
+
+// renew_token: an opaque header-safe token (visible ASCII, 1..1024 characters).
+inline bool upstreamRenewTokenValid(const QString &t)
+{
+    static const QRegularExpression re(QStringLiteral("^[\\x21-\\x7e]{1,1024}$"));
+    return re.match(t).hasMatch();
+}
+
+// tunnel_api_base: an https URL with a host, no user info, query or fragment. Normalized without a
+// trailing slash; anything else -> empty.
+inline QString upstreamApiBaseNormalized(const QString &s)
+{
+    const QUrl u(s, QUrl::StrictMode);
+    if (!u.isValid() || u.scheme() != QLatin1String("https") || u.host().isEmpty() || !u.userInfo().isEmpty()
+        || u.hasQuery() || u.hasFragment())
+        return QString();
+    QString out = u.toString(QUrl::FullyEncoded);
+    while (out.endsWith(QLatin1Char('/')))
+        out.chop(1);
+    return out;
 }
 
 inline bool upstreamParseTime(const QJsonValue &v, qint64 &outMs)
@@ -234,6 +275,23 @@ inline bool parseUpstreamLeaseGrant(const QByteArray &body, UpstreamLeaseGrant &
         why = QStringLiteral("traffic_accounting_epoch");
         return false;
     }
+    // Optional (absent on an older server). Present but malformed = a broken signed answer: refused.
+    const QJsonValue tok = o.value(QLatin1String("renew_token"));
+    if (!tok.isUndefined() && !tok.isNull()) {
+        if (!tok.isString() || !upstreamRenewTokenValid(tok.toString())) {
+            why = QStringLiteral("renew_token");
+            return false;
+        }
+        g.renewToken = tok.toString();
+    }
+    const QJsonValue base = o.value(QLatin1String("tunnel_api_base"));
+    if (!base.isUndefined() && !base.isNull()) {
+        g.tunnelApiBase = base.isString() ? upstreamApiBaseNormalized(base.toString()) : QString();
+        if (g.tunnelApiBase.isEmpty()) {
+            why = QStringLiteral("tunnel_api_base");
+            return false;
+        }
+    }
     out = g;
     why.clear();
     return true;
@@ -291,6 +349,12 @@ inline bool parseUpstreamRenewal(const QByteArray &body, UpstreamRenewal &out, Q
     r.configChanged = cc.toBool();
     if (!upstreamJsonInt(o.value(QLatin1String("applied_bytes")), 0, kUpstreamMaxRevision, r.appliedBytes)) {
         why = QStringLiteral("applied_bytes");
+        return false;
+    }
+    const QJsonValue shadow = o.value(QLatin1String("shadow_bytes"));
+    if (!shadow.isUndefined() && !shadow.isNull()
+        && !upstreamJsonInt(shadow, 0, kUpstreamMaxRevision, r.shadowBytes)) {
+        why = QStringLiteral("shadow_bytes");
         return false;
     }
     out = r;

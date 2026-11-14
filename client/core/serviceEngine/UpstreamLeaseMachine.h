@@ -22,16 +22,30 @@
 //    is accepted (owner, 13.11). Once the lease's TTL has passed without a successful renewal, the next
 //    contact is a fresh acquire, never a renewal of the dead lease.
 //  - not_entitled, over_quota, disabled, lease_gone: leave the node at once (LeaveNode + the code).
-//    no_seat (and a 429/503/transport failure) before the tunnel is up: try the next candidate; during
-//    a session (a re-acquire after expiry) it is retried, the session stays.
+//    no_seat (and a 429/503/transport failure) before the tunnel is up: try the next candidate.
+//    During a session (a re-acquire after the TTL passed while the API was unreachable): no_seat means
+//    the seat went to someone else and the paid seat count must not be exceeded - LeaveNode with
+//    reason "no_seat_reacquire" (decision of 14.11); 429/503/transport are retried, the session stays.
+//  - Every report carries the session's meter scope (start()); it never changes for a lease. The lease's
+//    renew_token and tunnel_api_base ride on LeaseReady, SendRenew and SendRelease (LeaseAction::route).
 //  - rebaseline: zero bytes of the report were charged; the counters restart from now, the new epoch is
 //    kept. config_changed: reported once; the running session is never interrupted for it.
 //  - The deadline is measured on the device's own clock from the moment the acquire was SENT (+ ttl_s),
 //    later renewals move it by the difference of two server times - a wrong device clock cannot make a
-//    lease look dead or alive. `now` is milliseconds of a clock that never goes back and keeps running
-//    while the device sleeps (Darwin: clock_gettime(CLOCK_MONOTONIC) / mach_continuous_time, not
-//    QElapsedTimer; Android: SystemClock.elapsedRealtime); a value earlier than the last one is read as
-//    the last one.
+//    lease look dead or alive. A value of `now` earlier than the last one is read as the last one.
+//
+// Clock for `now` (wiring lane): milliseconds of a clock that never goes back and KEEPS RUNNING WHILE THE
+// DEVICE SLEEPS - the server's TTL runs during sleep too, so a clock that stops would make a dead lease
+// look alive after the lid opens.
+//  - macOS / iOS, C++ (app, daemon): clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000 (the same
+//    counter as mach_continuous_time(); CLOCK_MONOTONIC also counts sleep). Measured 14.11.2026 on a Mac
+//    that had slept ~90 h since boot: Qt 6.11.1 QElapsedTimer and libc++ std::chrono::steady_clock
+//    followed this counter too, but that is an implementation detail of the Qt/libc++ version - call the
+//    Darwin API directly. NOT CLOCK_UPTIME_RAW / mach_absolute_time() (they stop during sleep).
+//  - iOS extension, Swift: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1_000_000 (or ContinuousClock on
+//    iOS 16+). NOT DispatchTime.now() or ProcessInfo.processInfo.systemUptime: measured on the same Mac,
+//    both equal CLOCK_UPTIME_RAW and stop during sleep (CACurrentMediaTime is mach_absolute_time too).
+//  - Android: SystemClock.elapsedRealtime(), not uptimeMillis().
 //  - A late answer to an older request (another request id) is ignored; a lease granted to an acquire
 //    that was cancelled by disconnect() is released at once.
 //  - Release on disconnect carries the final deltas: an unanswered report is resent under its own seq
@@ -69,12 +83,20 @@ enum class LeaseActionKind {
     SendAcquire,         // profileId, leaseKind, requestId
     SendRenew,           // leaseId, meter, requestId
     SendRelease,         // leaseId, meter, requestId (fire and forget: the server always answers 204)
-    LeaseReady,          // the first grant of this session: the config may go to the core
+    LeaseReady,          // the first grant of this session: the config may go to the core (route)
     LeaveNode,           // terminal: leave the node now (reason = the server's code)
     TryNextCandidate,    // before bring-up only: this candidate is not usable now (reason)
     RestartByteCounters, // counters restart from now (new lease, rebaseline, a new accounting epoch)
     ConfigChanged,       // the profile config changed on the server: applies at the next connect
     RevisionChanged,     // upstreamRevision moved past the known one: refetch the subscription
+};
+
+// How requests of one lease are sent: its own token and the API base inside the tunnel. Empty fields =
+// the server did not send them (older server): the device token and the usual API base apply.
+struct LeaseRoute {
+    QString renewToken;
+    QString apiBase;
+    bool operator==(const LeaseRoute &o) const { return renewToken == o.renewToken && apiBase == o.apiBase; }
 };
 
 struct LeaseAction {
@@ -84,6 +106,7 @@ struct LeaseAction {
     LeaseKind leaseKind = LeaseKind::Session;
     QString leaseId;
     UpstreamMeter meter;
+    LeaseRoute route;            // LeaseReady, SendRenew, SendRelease
     QString reason;
     qint64 upstreamRevision = 0;
 };
@@ -119,8 +142,10 @@ class IUpstreamLeaseIo
 public:
     virtual ~IUpstreamLeaseIo() = default;
     virtual void acquire(quint64 requestId, const QString &profileId, LeaseKind kind) = 0;
-    virtual void renew(quint64 requestId, const QString &leaseId, const UpstreamMeter &meter) = 0;
-    virtual void release(quint64 requestId, const QString &leaseId, const UpstreamMeter &meter) = 0;
+    virtual void renew(quint64 requestId, const QString &leaseId, const UpstreamMeter &meter,
+                       const LeaseRoute &route) = 0;
+    virtual void release(quint64 requestId, const QString &leaseId, const UpstreamMeter &meter,
+                         const LeaseRoute &route) = 0;
 };
 
 // Sends the Send* actions of a step through io; returns the other actions for the owner to apply.
@@ -130,8 +155,8 @@ inline QVector<LeaseAction> dispatchLeaseIo(const LeaseStep &step, IUpstreamLeas
     for (const LeaseAction &a : step.actions) {
         switch (a.kind) {
         case LeaseActionKind::SendAcquire: io.acquire(a.requestId, a.profileId, a.leaseKind); break;
-        case LeaseActionKind::SendRenew: io.renew(a.requestId, a.leaseId, a.meter); break;
-        case LeaseActionKind::SendRelease: io.release(a.requestId, a.leaseId, a.meter); break;
+        case LeaseActionKind::SendRenew: io.renew(a.requestId, a.leaseId, a.meter, a.route); break;
+        case LeaseActionKind::SendRelease: io.release(a.requestId, a.leaseId, a.meter, a.route); break;
         default: rest << a; break;
         }
     }
@@ -143,9 +168,10 @@ class UpstreamLeaseMachine
 public:
     explicit UpstreamLeaseMachine(const UpstreamLeaseTiming &t = UpstreamLeaseTiming()) : m_t(t) {}
 
-    // A new session on profileId. knownRevision = the subscription's upstream_revision (answers that
-    // carry a newer one produce RevisionChanged). Ignored while a session is running (disconnect first).
-    LeaseStep start(const QString &profileId, LeaseKind kind, qint64 knownRevision, qint64 nowMs)
+    // A new session on profileId. scope = what this session's byte counters measure (sent in every
+    // report, never changed for a lease). knownRevision = the subscription's upstream_revision (answers
+    // that carry a newer one produce RevisionChanged). Ignored while a session runs (disconnect first).
+    LeaseStep start(const QString &profileId, LeaseKind kind, MeterScope scope, qint64 knownRevision, qint64 nowMs)
     {
         LeaseStep s;
         if (m_phase == LeasePhase::Acquiring || m_phase == LeasePhase::Active)
@@ -153,14 +179,17 @@ public:
         // Request ids stay unique across sessions (a late answer of the old one is never taken for the
         // new one), and a cancelled acquire's late grant is still given back.
         const quint64 nextId = m_nextId, cancelled = m_cancelledAcquireId;
+        const MeterScope cancelledScope = m_cancelledScope;
         const qint64 lastNow = m_lastNow;
         *this = UpstreamLeaseMachine(m_t);
         m_nextId = nextId;
         m_cancelledAcquireId = cancelled;
+        m_cancelledScope = cancelledScope;
         m_lastNow = lastNow;
         nowMs = clock(nowMs);
         m_profileId = profileId;
         m_kind = kind;
+        m_scope = scope;
         m_knownRevision = knownRevision;
         m_phase = LeasePhase::Acquiring;
         sendAcquire(nowMs, s);
@@ -179,7 +208,8 @@ public:
                 a.kind = LeaseActionKind::SendRelease;
                 a.requestId = ++m_nextId;
                 a.leaseId = r.grant.leaseId;
-                a.meter = UpstreamMeter{r.grant.seq + 1, 0, 0};
+                a.meter = UpstreamMeter{r.grant.seq + 1, 0, 0, m_cancelledScope};
+                a.route = LeaseRoute{r.grant.renewToken, r.grant.tunnelApiBase};
                 s.actions << a;
             }
             return s;
@@ -212,10 +242,15 @@ public:
             m_frozenValid = false;
             m_unRx = m_unTx = 0;
             m_lastRx = m_lastTx = 0;
-            push(s, LeaseActionKind::LeaseReady);
+            LeaseAction ready;
+            ready.kind = LeaseActionKind::LeaseReady;
+            ready.leaseId = g.leaseId;
+            ready.route = LeaseRoute{g.renewToken, g.tunnelApiBase};
+            s.actions << ready;
             push(s, LeaseActionKind::RestartByteCounters);
         }
         m_leaseId = g.leaseId;
+        m_route = LeaseRoute{g.renewToken, g.tunnelApiBase};
         m_epoch = g.accountingEpoch;
         m_ttlS = qMin(g.ttlS, m_t.maxTtlS);
         m_anchorLocalMs = m_requestSentMs + qint64(m_ttlS) * 1000;
@@ -303,7 +338,7 @@ public:
                 if (nowMs >= m_retryAtMs)
                     sendRenew(nowMs, s);
             } else if (m_nextRenewMs >= 0 && nowMs >= m_nextRenewMs) { // a probe has no schedule (-1)
-                m_frozen = UpstreamMeter{m_lastSeq + 1, m_unRx, m_unTx};
+                m_frozen = UpstreamMeter{m_lastSeq + 1, m_unRx, m_unTx, m_scope};
                 m_frozenValid = true;
                 m_unRx = m_unTx = 0;
                 sendRenew(nowMs, s);
@@ -322,11 +357,13 @@ public:
             a.kind = LeaseActionKind::SendRelease;
             a.requestId = ++m_nextId;
             a.leaseId = m_leaseId;
-            a.meter = m_frozenValid ? UpstreamMeter{m_frozen.seq, m_frozen.rxDelta + m_unRx, m_frozen.txDelta + m_unTx}
-                                    : UpstreamMeter{m_lastSeq + 1, m_unRx, m_unTx};
+            a.meter = m_frozenValid ? UpstreamMeter{m_frozen.seq, m_frozen.rxDelta + m_unRx, m_frozen.txDelta + m_unTx, m_scope}
+                                    : UpstreamMeter{m_lastSeq + 1, m_unRx, m_unTx, m_scope};
+            a.route = m_route;
             s.actions << a;
         } else if (m_phase == LeasePhase::Acquiring && m_inflight == Inflight::Acquire) {
             m_cancelledAcquireId = m_inflightId;
+            m_cancelledScope = m_scope;
         }
         if (m_phase == LeasePhase::Acquiring || m_phase == LeasePhase::Active)
             m_phase = LeasePhase::Released;
@@ -339,6 +376,8 @@ public:
     const QString &profileId() const { return m_profileId; }
     const QString &leaseId() const { return m_leaseId; }
     LeaseKind kind() const { return m_kind; }
+    MeterScope meterScope() const { return m_scope; }
+    const LeaseRoute &route() const { return m_route; }
     qint64 lastAcceptedSeq() const { return m_lastSeq; }
     qint64 accountingEpoch() const { return m_epoch; }
     qint64 knownRevision() const { return m_knownRevision; }
@@ -400,6 +439,7 @@ private:
         a.requestId = m_inflightId;
         a.leaseId = m_leaseId;
         a.meter = m_frozen;
+        a.route = m_route;
         s.actions << a;
     }
 
@@ -429,7 +469,12 @@ private:
                                                                 : QStringLiteral("invalid_answer")));
             return s;
         }
-        // A re-acquire during a working session: the session stays, the acquire is retried.
+        // A re-acquire during a working session. no_seat: the seat went to someone else while the lease
+        // was dead - running on would exceed the paid seat count: leave. Anything transient: retried.
+        if (refused && r.error.code == UpstreamErrorCode::NoSeat) {
+            leave(s, QStringLiteral("no_seat_reacquire"));
+            return s;
+        }
         scheduleRetry(nowMs, refused ? r.error.retryAfterS : -1);
         s.wakeAtMs = wake(nowMs);
         return s;
@@ -472,6 +517,9 @@ private:
     LeasePhase m_phase = LeasePhase::Idle;
     QString m_profileId;
     LeaseKind m_kind = LeaseKind::Session;
+    MeterScope m_scope = MeterScope::Tunnel;
+    MeterScope m_cancelledScope = MeterScope::Tunnel;
+    LeaseRoute m_route;
     qint64 m_knownRevision = 0;
     QString m_leaseId;
     qint64 m_lastSeq = 0;

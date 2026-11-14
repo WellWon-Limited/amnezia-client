@@ -276,7 +276,7 @@ static const qint64 T = 1000000; // the device clock at start (deliberately far 
 static UpstreamLeaseMachine started(LeaseStep &s, LeaseKind kind = LeaseKind::Session)
 {
     UpstreamLeaseMachine m;
-    s = m.start(kProfileId, kind, 100, T);
+    s = m.start(kProfileId, kind, MeterScope::Tunnel, 100, T);
     return m;
 }
 
@@ -483,16 +483,16 @@ static void beforeBringUp()
     // A grant for another profile or kind is not ours.
     LeaseStep s;
     UpstreamLeaseMachine m;
-    s = m.start(kProfileId, LeaseKind::Probe, 100, T);
+    s = m.start(kProfileId, LeaseKind::Probe, MeterScope::Tunnel, 100, T);
     s = m.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson()), T + 10); // session grant
     CHECK(s.has(LeaseActionKind::TryNextCandidate) && !s.has(LeaseActionKind::LeaseReady));
     // A failed candidate can be restarted on another profile; old answers stay stale.
     const quint64 oldId = 1;
-    s = m.start(QStringLiteral("0000000000000001"), LeaseKind::Session, 100, T + 20);
+    s = m.start(QStringLiteral("0000000000000001"), LeaseKind::Session, MeterScope::Tunnel, 100, T + 20);
     CHECK(sentId(s, LeaseActionKind::SendAcquire) > oldId && m.phase() == LeasePhase::Acquiring);
     CHECK(m.onAcquireReply(oldId, granted(leaseJson()), T + 30).actions.isEmpty());
     // start() while a session runs is ignored.
-    CHECK(m.start(kProfileId, LeaseKind::Session, 100, T + 40).actions.isEmpty());
+    CHECK(m.start(kProfileId, LeaseKind::Session, MeterScope::Tunnel, 100, T + 40).actions.isEmpty());
 }
 
 // Fails every renewal (no answer) until the machine turns to a fresh acquire; returns that moment. On the
@@ -562,12 +562,22 @@ static void expiryRule()
     s = d.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson(kLeaseA, 5)), dAt + 1);
     CHECK(!d.reportInDoubt() && d.lastAcceptedSeq() == 5);
 
-    // A re-acquire during the session answered no_seat / 503 / transport: the session stays, retried.
+    // A re-acquire during the session answered no_seat: the seat went to someone else while the lease
+    // was dead - leave (decision of 14.11), with its own reason, not "try next".
+    UpstreamLeaseMachine q = started(s);
+    s = q.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson()), T);
+    s = q.tick(q.deadlineMs());
+    s = q.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireRefused(UpstreamErrorCode::NoSeat, 60), q.deadlineMs());
+    CHECK(s.find(LeaseActionKind::LeaveNode) && s.find(LeaseActionKind::LeaveNode)->reason == QLatin1String("no_seat_reacquire"));
+    CHECK(!s.has(LeaseActionKind::TryNextCandidate) && q.phase() == LeasePhase::Left);
+    CHECK(q.disconnect(q.deadlineMs() + 1).actions.isEmpty());
+
+    // A re-acquire during the session answered 503 / transport: the session stays, retried.
     UpstreamLeaseMachine r = started(s);
     s = r.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson()), T);
     s = r.tick(r.deadlineMs());
     CHECK(s.has(LeaseActionKind::SendAcquire));
-    s = r.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireRefused(UpstreamErrorCode::NoSeat, 60), r.deadlineMs());
+    s = r.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireRefused(UpstreamErrorCode::UpstreamUnavailable, 60), r.deadlineMs());
     CHECK(!s.has(LeaseActionKind::TryNextCandidate) && !s.has(LeaseActionKind::LeaveNode) && r.phase() == LeasePhase::Active);
     CHECK(s.wakeAtMs == r.deadlineMs() + 60000);
     CHECK(r.tick(r.deadlineMs() + 59999).actions.isEmpty());
@@ -593,7 +603,7 @@ static void clockSkewAndBackwards()
 {
     LeaseStep s;
     UpstreamLeaseMachine m;
-    s = m.start(kProfileId, LeaseKind::Session, 100, 5);
+    s = m.start(kProfileId, LeaseKind::Session, MeterScope::Tunnel, 100, 5);
     const qint64 farServer = kServerT0 + 86400000LL * 400;
     s = m.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson(kLeaseA, 0, farServer)), 300);
     CHECK(m.deadlineMs() == 5 + 900000 && s.wakeAtMs == 300 + 300000);
@@ -693,7 +703,7 @@ static void renewSchedule()
     const auto firstRenewDelay = [](int renewAfter) {
         LeaseStep s;
         UpstreamLeaseMachine m;
-        s = m.start(kProfileId, LeaseKind::Session, 100, T);
+        s = m.start(kProfileId, LeaseKind::Session, MeterScope::Tunnel, 100, T);
         s = m.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire),
                              granted(leaseJson(kLeaseA, 0, kServerT0 + 900000, "session", renewAfter)), T);
         return s.wakeAtMs - T;
@@ -706,9 +716,91 @@ static void renewSchedule()
     t.defaultRenewS = 120;
     LeaseStep s;
     UpstreamLeaseMachine m(t);
-    s = m.start(kProfileId, LeaseKind::Session, 100, T);
+    s = m.start(kProfileId, LeaseKind::Session, MeterScope::Tunnel, 100, T);
     s = m.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson(kLeaseA, 0, kServerT0 + 900000, "session", 0)), T);
     CHECK(s.wakeAtMs - T == 120000);
+}
+
+
+// Contract additions of 14.11: renew_token + tunnel_api_base on the grant, meter_scope on every report,
+// shadow_bytes on renewals.
+static void routeAndScope()
+{
+    Key key;
+    const auto signedWith = [&key](const QJsonObject &o) {
+        const QByteArray b = bytes(o);
+        return classifyAcquireReply(200, b, key.sign(QByteArray("tribe-upstream-lease-v1\n") + b), key.pubHex());
+    };
+    QJsonObject o = leaseJson();
+    AcquireReply r = signedWith(o);
+    CHECK(r.kind == LeaseReplyKind::Granted && r.grant.renewToken.isEmpty() && r.grant.tunnelApiBase.isEmpty());
+    o.insert("renew_token", "rt.Opaque-123_~");
+    o.insert("tunnel_api_base", "https://t.example.net/api/");
+    r = signedWith(o);
+    CHECK(r.kind == LeaseReplyKind::Granted && r.grant.renewToken == QLatin1String("rt.Opaque-123_~")
+          && r.grant.tunnelApiBase == QLatin1String("https://t.example.net/api"));
+    o.insert("tunnel_api_base", QJsonValue());
+    CHECK(signedWith(o).kind == LeaseReplyKind::Granted && signedWith(o).grant.tunnelApiBase.isEmpty());
+    for (const QJsonValue &bad : {QJsonValue("http://t.example.net"), QJsonValue("https://u:p@t.example.net"),
+                                  QJsonValue("https://t.example.net/?x=1"), QJsonValue("not a url"), QJsonValue(5),
+                                  QJsonValue("")}) {
+        o.insert("tunnel_api_base", bad);
+        CHECK(signedWith(o).kind == LeaseReplyKind::Failed && signedWith(o).why == QLatin1String("tunnel_api_base"));
+    }
+    o.remove("tunnel_api_base");
+    for (const QJsonValue &bad : {QJsonValue("has space"), QJsonValue(""), QJsonValue(7),
+                                  QJsonValue(QString(1025, QLatin1Char('a'))), QJsonValue(QStringLiteral("t\u00e9"))}) {
+        o.insert("renew_token", bad);
+        CHECK(signedWith(o).kind == LeaseReplyKind::Failed && signedWith(o).why == QLatin1String("renew_token"));
+    }
+    // shadow_bytes: optional on a renewal.
+    QJsonObject rw{{"status", "ok"}, {"lease_id", kLeaseA}, {"expires_at", iso(kServerT0)}, {"renew_after_s", 300},
+                   {"seq", 1}, {"upstream_revision", 7}, {"traffic_accounting_epoch", 1}, {"config_changed", false},
+                   {"applied_bytes", 10}};
+    CHECK(classifyRenewReply(200, bytes(rw)).renewal.shadowBytes == 0);
+    rw.insert("shadow_bytes", 4096);
+    CHECK(classifyRenewReply(200, bytes(rw)).renewal.shadowBytes == 4096);
+    rw.insert("shadow_bytes", -1);
+    CHECK(classifyRenewReply(200, bytes(rw)).kind == LeaseReplyKind::Failed);
+    // meter_scope in the body.
+    CHECK(QJsonDocument::fromJson(upstreamMeterBody({1, 2, 3, MeterScope::Proxy})).object().value("meter_scope")
+          == QJsonValue("proxy"));
+    CHECK(QJsonDocument::fromJson(upstreamMeterBody({1, 2, 3, MeterScope::Tunnel})).object().value("meter_scope")
+          == QJsonValue("tunnel"));
+
+    // The machine: the route rides on LeaseReady / renew / release; the scope on every report, unchanged
+    // across a new lease of the same session.
+    QJsonObject g1 = leaseJson(kLeaseA, 0);
+    g1.insert("renew_token", "tokA");
+    g1.insert("tunnel_api_base", "https://a.example.net");
+    QJsonObject g2 = leaseJson(kLeaseB, 0, kServerT0 + 2000000);
+    g2.insert("renew_token", "tokB");
+    UpstreamLeaseMachine m;
+    LeaseStep st = m.start(kProfileId, LeaseKind::Session, MeterScope::Proxy, 100, T);
+    st = m.onAcquireReply(sentId(st, LeaseActionKind::SendAcquire), granted(g1), T);
+    const LeaseRoute ra{QStringLiteral("tokA"), QStringLiteral("https://a.example.net")};
+    CHECK(must(st, LeaseActionKind::LeaseReady).route == ra && must(st, LeaseActionKind::LeaseReady).leaseId == kLeaseA);
+    CHECK(m.meterScope() == MeterScope::Proxy && m.route() == ra);
+    st = m.tick(T + 300000);
+    CHECK(must(st, LeaseActionKind::SendRenew).route == ra && must(st, LeaseActionKind::SendRenew).meter.scope == MeterScope::Proxy);
+    const quint64 rid = sentId(st, LeaseActionKind::SendRenew);
+    st = m.onRenewReply(rid, renewFailed(), T + 300000);
+    st = m.tick(st.wakeAtMs);
+    CHECK(must(st, LeaseActionKind::SendRenew).meter.scope == MeterScope::Proxy); // the retry too
+    const qint64 at = failUntilAcquire(m, st, T + 315000);
+    st = m.onAcquireReply(sentId(st, LeaseActionKind::SendAcquire), granted(g2), at + 1);
+    CHECK(m.route() == (LeaseRoute{QStringLiteral("tokB"), QString()}));       // the new lease's own route
+    st = m.disconnect(at + 2);
+    CHECK(must(st, LeaseActionKind::SendRelease).route == (LeaseRoute{QStringLiteral("tokB"), QString()}));
+    CHECK(must(st, LeaseActionKind::SendRelease).meter.scope == MeterScope::Proxy);
+    // A cancelled acquire's late grant is released with that grant's own route and the old scope.
+    UpstreamLeaseMachine c;
+    st = c.start(kProfileId, LeaseKind::Session, MeterScope::Proxy, 100, T);
+    const quint64 aid = sentId(st, LeaseActionKind::SendAcquire);
+    c.disconnect(T + 1);
+    c.start(kProfileId, LeaseKind::Session, MeterScope::Tunnel, 100, T + 2);
+    st = c.onAcquireReply(aid, granted(g1), T + 3);
+    CHECK(must(st, LeaseActionKind::SendRelease).route == ra && must(st, LeaseActionKind::SendRelease).meter.scope == MeterScope::Proxy);
 }
 
 struct FakeIo : IUpstreamLeaseIo {
@@ -717,11 +809,11 @@ struct FakeIo : IUpstreamLeaseIo {
     {
         calls << QStringLiteral("acquire %1 %2 %3").arg(id).arg(p, leaseKindName(k));
     }
-    void renew(quint64 id, const QString &l, const UpstreamMeter &m) override
+    void renew(quint64 id, const QString &l, const UpstreamMeter &m, const LeaseRoute &) override
     {
         calls << QStringLiteral("renew %1 %2 %3").arg(id).arg(l).arg(m.seq);
     }
-    void release(quint64 id, const QString &l, const UpstreamMeter &m) override
+    void release(quint64 id, const QString &l, const UpstreamMeter &m, const LeaseRoute &) override
     {
         calls << QStringLiteral("release %1 %2 %3").arg(id).arg(l).arg(m.seq);
     }
@@ -764,6 +856,7 @@ int main(int argc, char **argv)
     revisions();
     renewSchedule();
     dispatch();
+    routeAndScope();
     if (g_fail) {
         std::printf("upstream_lease_check: %d of %d FAILED\n", g_fail, g_total);
         return 1;
