@@ -8,7 +8,8 @@ and macOS Network Extension targets compile.
 
 | Version | Patches | Notes |
 |---|---|---|
-| `3.1.4-tribe.11` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 | current; 0009 = userspace direct split (`directsplit.go`), off unless the app configures it |
+| `3.1.4-tribe.12` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 + 0010 (+ vendored: core 0004-261101, libxray 0005 + 0006) | current; Xray core v1.261101.0 on Go 1.27.4, 0010 = `LibXrayTribeHTTP`, libxray 0005 = FreeOSMemory loop once per process, libxray 0006 = StopXray restores the Go memory settings |
+| `3.1.4-tribe.11` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 | shipped (5.1.109 / 139); 0009 = userspace direct split (`directsplit.go`), off unless the app configures it |
 | `3.1.4-tribe.10` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 | shipped (iOS 5.1.98-5.1.99); 0008 = immortal logger context (NE crash), real-loss gate, no stale flag |
 | `3.1.4-tribe.9` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 | built for iOS 5.1.97 (127, not released to users); 0007 = fresh port on a returning path, ladder fresh port -> soft restart |
 | `3.1.4-tribe.8` | 0001 + 0002 + 0003 + 0005 + 0006 | shipped (iOS 5.1.90-5.1.96); 0006 = persistent heal (stage 3) + in-place soft restart |
@@ -24,8 +25,13 @@ Rules:
   built from (git `0d2dd24c`).
 - `3.1.4-tribe.6` was an unpublished review build that edited 0003 in place; it is superseded by
   tribe.7 and intentionally absent from `conandata.yml`.
-- Patch slot 0004 is used by `../amnezia-libxray/patches/0004-xray-core-controller-errors.patch`,
-  which `export_sources()` copies here and `build()` applies to the vendored xray-core.
+- Patch slot 0004 is used by `../amnezia-libxray/patches/0004-xray-core-controller-errors.patch`
+  (core v1.260728.0, tribe.3-tribe.11) or `0004-xray-core-261101-controller-errors.patch` (core
+  v1.261101.0, tribe.12), which `export_sources()` copies here and `build()` applies to the
+  vendored xray-core. The same holds for libxray patches such as
+  `../amnezia-libxray/patches/0005-libxray-forcefree-once.patch` (applied to the vendored
+  `amnezia-libxray`). Which core, Go toolchain and shared patches a version uses is the
+  `_xray_pins` table in `conanfile.py` (absent = the tribe.3-tribe.11 pins).
 - `TribeRoaming.swift` and its build-gate test are **frozen per released version** (tribe.8):
   `tribe/snapshots/<version>/TribeRoaming.swift` + `tests/snapshots/<version>/TribeRoamingTests.swift`
   (tribe.4 and tribe.5 shipped the same file, git `0d2dd24c`; tribe.7 = the file its package was
@@ -186,6 +192,82 @@ send, a flow surviving a device restart, toggle. An independent review (Opus) pr
 its three blocking findings (unbounded UDP flows, TCP memory sizing, session torn down by a send
 error) and the reset, path-change, buffer and clock findings are fixed in this patch.
 
+## tribe.12 behaviour (core v1.261101.0, patch 0010, libxray 0005 + 0006)
+
+Swift sources and `TribeRoaming.swift` are those of tribe.11 (= tribe.10).
+
+- **Core.** `go mod edit -replace github.com/xtls/xray-core=github.com/amnezia-vpn/amnezia-xray-core@v1.261101.0`
+  (Xray 26.10.31; no upstream wrapper pins it), Go 1.27.4 (the core's `go.mod` says `go 1.27`;
+  `go mod tidy` raises the wrapper's `go` line). `build()` fails unless `go list -m` resolves the
+  replacement to exactly that tag. libxray stays v1.0.3 (compiles unchanged against the new core).
+- **Core patch.** Since 261101 the system dialer itself returns controller errors (TCP and UDP);
+  the listener still logged and continued. `0004-xray-core-261101-controller-errors.patch` patches
+  only the listener and its test pins all three paths (listener, TCP dial, UDP dial) fail-closed.
+- **Go runtime diff.** `goruntime-boottime-over-monotonic.diff` applies to Go 1.27.4 unchanged
+  (offsets only); `nanotime` uses `mach_continuous_time` in both darwin assembly files.
+- **Go 1.27 minimum macOS.** The Go 1.27 linker stamps `go.o` with macOS 13.0 (`cmd/link`
+  `macOS = macVersionFlag{13, 0, 0}`), so the macOS NE package (deployment target 12.0) now has
+  one object with minos 13.0. The macOS app uses the daemon (target 13.0), not the NE; iOS objects
+  stay at 16.0.
+- **FreeOSMemory loop once (libxray 0005).** libxray v1.0.3 `nodep.InitForceFree` started a new,
+  unstoppable `debug.FreeOSMemory` goroutine on every `RunXray`; each core restart in one extension
+  process (reconnect, uplink change) added one. The loop now starts once per process
+  (`sync.Once`) and survives `StopXray`/`RunXray`; every call still applies its own
+  `SetGCPercent(10)` and `SetMemoryLimit(maxMemory)`, and updates the interval. Gate:
+  `TestTribeForceFreeLoopStartsOnce` (51 starts -> 1 loop, no goroutine growth).
+- **Xray memory regime ends with the session (libxray 0006).** The first `InitForceFree` of a
+  session saves the process's GC percent and soft memory limit; `StopXray` (and a `RunXray` that
+  failed) restores them and parks the release loop. Before, a later AWG session in the same
+  extension process kept `GOGC=10`, the Xray limit and a `FreeOSMemory` call every second (the
+  AWG path sets only a 36 MiB limit, only with the direct split on and only when no lower limit is
+  in place, and never touches the GC percent). Gates: `TestTribeRestoreRuntimeAfterSession`
+  (nodep: restore, parked loop, resume, still one loop) and `TestTribeXraySessionRestoresRuntime`
+  (xray: a real core start/stop and a failed start).
+- **`LibXrayTribeHTTP` (0010).** One HTTPS request through the running core's local SOCKS5
+  inbound, for the lease renewer in the iOS extension (its own sockets bypass its tunnel, and
+  iOS 16 has no URLSession SOCKS proxy). Frozen ABI `libxray-tribe-http-v1`
+  (`AWG_APPLE_TRIBE_HTTP_ABI`):
+
+  ```c
+  extern char *LibXrayTribeHTTP(const char *socksAddr, const char *user, const char *pass,
+                                const char *method, const char *url, const char *headersJSON,
+                                const char *body, int64_t timeoutMs, int64_t maxBodyBytes);
+  ```
+
+  - Arguments may be NULL (= empty). `socksAddr` must be a loopback IP literal with port
+    (`[::1]:10808`, `127.0.0.1:10808`); `user`/`pass` empty = no auth, else RFC 1929.
+    `method`: GET, HEAD, POST, PUT, PATCH, DELETE (case-insensitive). `url`: `https://` only, no
+    userinfo. `headersJSON`: a JSON object of strings (`{"Authorization":"Bearer ..."}`) or empty;
+    Host, Content-Length, Transfer-Encoding, Connection, Proxy-*, Upgrade, TE, Trailer and
+    Keep-Alive are refused. `body`: the request body as text (no NUL bytes), at most 256 KiB.
+    `timeoutMs` <= 0 -> 10 s, clamped to 60 s; it bounds the whole call (SOCKS handshake, TLS,
+    headers, body). `maxBodyBytes` <= 0 -> 64 KiB, clamped to 1 MiB.
+  - Returns a malloc'd UTF-8 JSON string that the caller releases with `free()`; never NULL:
+
+    ```json
+    {"status":200,"headers":{"Content-Type":"application/json","X-Multi":"a, b"},
+     "body_base64":"eyJvayI6dHJ1ZX0=","error":"","error_code":""}
+    ```
+
+    `status` = 0 when no HTTP response arrived; header names are canonical, repeated values are
+    joined with `", "`. On failure `error` carries Go's text and `error_code` one of
+    `bad_request`, `socks_auth` (wrong or missing credentials), `socks` (the proxy refused the
+    CONNECT, e.g. host unreachable), `timeout`, `tls` (certificate or handshake), `redirect_refused`
+    (a redirect to another scheme/host/port, or more than 3 same-origin hops; `status` = the 3xx),
+    `body_too_large` (`status` kept, body dropped), `transport` (anything else).
+  - The host NAME goes to the proxy (SOCKS5 ATYP domain), so the profile's routing and DNS decide
+    where the request leaves; the extension never resolves it. TLS is Go's `crypto/tls` (TLS 1.2+)
+    with the platform verifier and system roots (`RootCAs` nil; on `GOOS=ios` that is
+    Security.framework). Each call builds its own transport (no keep-alive, no proxy environment,
+    no compression) and touches no global state: safe concurrently with itself and with a running
+    core.
+  - Gate: `go test -run '^TestTribeHTTP' tribehttp.go tribehttp_test.go`: local SOCKS5 server with
+    password auth + local HTTPS servers behind names only the proxy resolves (success with method,
+    headers, body and the ATYP-domain check; wrong/missing credentials; total timeout with a stalled
+    body and a stalled proxy; body cap exact/over/explicit; cross-host redirect refused without
+    dialling the target, same-origin redirect followed, loop refused; bad input; system roots refuse
+    an unknown CA; 32 concurrent calls; also clean under `-race`).
+
 ## Tests
 
 ```sh
@@ -214,7 +296,7 @@ compiler.libcxx=libc++
 [conf]
 tools.cmake.cmaketoolchain:generator=Xcode
 EOF
-conan export recipes/go --version 1.26.0            # or `conan cache restore` a go/1.26.0 package
+conan export recipes/go --version 1.27.4            # tribe.12 (1.26.0 for tribe.3-tribe.11)
 conan create recipes/awg-apple \
   --profile:host=default --profile:host=ios-host-profile --profile:build=default \
   -s build_type=Release --build="missing:awg-apple/*"
@@ -263,9 +345,10 @@ v4-only VPN (sum.golang.org writes fail), point Go at an already verified module
 `GOPROXY=file://<GOPATH>/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local`.
 
 The app build picks the package up through the root `conanfile.py`
-(`self.requires("awg-apple/3.1.4-tribe.11")`); CMake configure exports all `recipes/` itself
+(`self.requires("awg-apple/3.1.4-tribe.12")`); CMake configure exports all `recipes/` itself
 (`client/cmake/recipes_bootstrap.cmake`), so use the same `CONAN_HOME` for configure. Rollback =
-pin the root requirement back to `awg-apple/3.1.4-tribe.10` (then drop the `wgSetDirectSplit` /
+pin the root requirement back to `awg-apple/3.1.4-tribe.11` (then drop the `LibXrayTribeHTTP`
+calls; the extension keeps working on core v1.260728.0), `awg-apple/3.1.4-tribe.10` (then drop the `wgSetDirectSplit` /
 `wgDirectSplitStats` calls from `PacketTunnelProvider+WireGuard.swift`), `3.1.4-tribe.9` or `3.1.4-tribe.8` (iOS; all binaries are
 in the release cache), `3.1.4-tribe.7` (the NE sources then lose the `soft_restart` provider message:
 revert `PacketTunnelProvider*.swift` to their tribe.7 state) or `3.1.4-tribe.5`. Both can be resolved from a cache that holds their binaries or rebuilt from this

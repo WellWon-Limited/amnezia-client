@@ -41,4 +41,12 @@ QString macForeignVpnName();
 // it: without it the Xray path cannot start, so the client treats Xray as unsupported (NodeRotation.h).
 bool macXrayRuntimePresent();
 
+// Upstream nodes: the cut geo pair (geoip.dat + geosite.dat, recipes/tribe-xray-geo) sits next to the
+// installed service and matches, byte for byte, the hashes this app build carries (resource
+// tribe-svc-geo.sha256, written by deploy/tribe/make-svc-payload.sh). false when the resource is
+// missing (a build without the pair), a file is missing, or a hash differs. Reads both files
+// (~380 KB): call at the same points as macXrayRuntimePresent, not per tick. Pure part with an
+// injectable directory: MacUpstreamGeo.h (avpn::upstreamGeoPresentAt).
+bool macUpstreamGeoPresent();
+
 }

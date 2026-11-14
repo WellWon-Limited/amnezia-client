@@ -363,8 +363,19 @@ list(APPEND CONAN_EXECS $<TARGET_FILE:openvpn::openvpn>)
 find_package(tun2socks REQUIRED)
 list(APPEND CONAN_EXECS $<TARGET_FILE:xjasonlyu::tun2socks>)
 
-find_package(v2ray-rules-dat REQUIRED)
-list(APPEND CONAN_BINS ${GEOSITE_DAT_PATH} ${GEOIP_DAT_PATH})
+# AVPN (upstream nodes): the one pinned, cut geo pair (recipes/tribe-xray-geo) instead of the
+# Loyalsoldier files; same names next to the service binary, where the core looks first.
+find_package(tribe-xray-geo REQUIRED)
+list(APPEND CONAN_BINS ${TRIBE_XRAY_GEOSITE_DAT_PATH} ${TRIBE_XRAY_GEOIP_DAT_PATH})
+if(APPLE)
+    # AVPN: expected sha256 of the pair for make-macos-dist.sh (packaging check + app resource
+    # tribe-svc-geo.sha256 read by MacServiceInstaller::macUpstreamGeoPresent). Build tree only.
+    add_custom_command(TARGET ${PROJECT} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${TRIBE_XRAY_GEO_SHA256SUMS_PATH}
+            "$<TARGET_FILE_DIR:${PROJECT}>/tribe-xray-geo.sha256"
+    )
+endif()
 
 add_custom_command(TARGET ${PROJECT} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different

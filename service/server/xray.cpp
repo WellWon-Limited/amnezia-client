@@ -33,6 +33,7 @@
 
 // AVPN: чтение сырых счётчиков интерфейса tun2socks для runtimeStatus (macOS-демон).
 #include <QDateTime>
+#include "xrayassets.h" // AVPN: geo data only from the service's own directory
 #include <QRegularExpression>
 
 namespace {
@@ -89,6 +90,12 @@ bool isSaneIfaceName(const QString &name)
 bool Xray::startXray(const QString &cfg)
 {
     qDebug() << "Xray::startXray()";
+    // AVPN (upstream nodes): never let the core fall back to a foreign geo copy (xrayassets.h).
+    if (const QStringList missing = avpn::xrayMissingAssets(cfg, QCoreApplication::applicationDirPath());
+        !missing.isEmpty()) {
+        qWarning() << "[xray] refusing config: asset files missing next to the service:" << missing;
+        return false;
+    }
     const auto gatewayAndIface = NetworkUtilities::getGatewayAndIface();
     const QString defaultGateway = gatewayAndIface.first;
     const QNetworkInterface defaultIface = gatewayAndIface.second;

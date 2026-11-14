@@ -1,5 +1,5 @@
 from conan import ConanFile
-from conan.errors import ConanInvalidConfiguration
+from conan.errors import ConanException, ConanInvalidConfiguration
 from conan.tools.layout import basic_layout
 from conan.tools.files import (
     apply_conandata_patches,
@@ -13,6 +13,7 @@ from conan.tools.apple import is_apple_os
 from conan.tools.env import Environment
 from conan.tools.gnu import AutotoolsToolchain, Autotools
 
+import io
 import os
 
 class AwgApple(ConanFile):
@@ -31,7 +32,12 @@ class AwgApple(ConanFile):
     # tribe.11: tribe.10 + 0009 userspace direct split (directsplit.go): destinations from a list
     # file leave through the extension's own sockets instead of 10.8k system excluded routes.
     # Swift sources and TribeRoaming.swift are those of tribe.10.
-    version = "3.1.4-tribe.11"
+    # tribe.12: tribe.11 + Xray core amnezia-xray-core v1.261101.0 (Go 1.27.4) with its own
+    # controller-error patch, 0010 LibXrayTribeHTTP (one HTTPS request through the core's local
+    # SOCKS5 inbound), FreeOSMemory loop started once per process and the Xray memory regime
+    # undone by StopXray (vendored libxray, shared patches ../amnezia-libxray/patches/0005, 0006).
+    # Swift sources and TribeRoaming.swift are those of tribe.11 (= tribe.10).
+    version = "3.1.4-tribe.12"
     settings = "os", "arch", "compiler"
 
     _upstream_version = "3.1.4"
@@ -46,6 +52,32 @@ class AwgApple(ConanFile):
         "3.1.4-tribe.8": "3.1.4-tribe.8",
         "3.1.4-tribe.9": "3.1.4-tribe.9",
     }
+
+    # Xray core + Go toolchain per released version. Absent = the tribe.3-tribe.11 pins (the
+    # upstream go.mod replace to amnezia-xray-core v1.260728.0, Go 1.26.0, patch 0004).
+    # core_patch and libxray_patches live in ../amnezia-libxray/patches (shared with Android) and
+    # are applied to the vendored modules after `go mod vendor`.
+    _xray_pins_default = {
+        "go": "1.26.0",
+        "core": "1.260728.0",
+        "core_patch": "0004-xray-core-controller-errors.patch",
+        "libxray_patches": (),
+        "tribe_http": False,
+    }
+    _xray_pins = {
+        "3.1.4-tribe.12": {
+            "go": "1.27.4",
+            "core": "1.261101.0",
+            "core_patch": "0004-xray-core-261101-controller-errors.patch",
+            "libxray_patches": ("0005-libxray-forcefree-once.patch",
+                                "0006-libxray-restore-runtime-on-stop.patch"),
+            "tribe_http": True,
+        },
+    }
+
+    @property
+    def _pins(self):
+        return self._xray_pins.get(str(self.version), self._xray_pins_default)
 
     def _roaming_sources(self):
         snapshot = self._roaming_snapshots.get(str(self.version))
@@ -66,12 +98,13 @@ class AwgApple(ConanFile):
              dst=os.path.join(self.export_sources_folder, "tests"))
         # Both mobile adapters bind the same pinned Xray core. Reuse its reviewed error-
         # propagation delta, but copy it into this recipe's immutable exported sources.
-        copy(
-            self,
-            "0004-xray-core-controller-errors.patch",
-            src=os.path.join(self.recipe_folder, "..", "amnezia-libxray", "patches"),
-            dst=os.path.join(self.export_sources_folder, "patches"),
-        )
+        for shared in (self._pins["core_patch"],) + tuple(self._pins["libxray_patches"]):
+            copy(
+                self,
+                shared,
+                src=os.path.join(self.recipe_folder, "..", "amnezia-libxray", "patches"),
+                dst=os.path.join(self.export_sources_folder, "patches"),
+            )
 
     @property
     def _goarch(self):
@@ -90,7 +123,7 @@ class AwgApple(ConanFile):
         basic_layout(self, build_folder=os.path.join(self.folders.source, "Sources/WireGuardKitGo"))
 
     def build_requirements(self):
-        self.tool_requires("go/1.26.0")
+        self.tool_requires(f"go/{self._pins['go']}")
 
     def validate(self):
         if not is_apple_os(self):
@@ -149,21 +182,42 @@ class AwgApple(ConanFile):
         prep_env = Environment()
         prep_env.define("GOPATH", go_path)
         prep_env.define("GOCACHE", go_cache)
+        prep_env.define("GOTOOLCHAIN", "local")
         prep_env.define("GOFLAGS", "")
         with prep_env.vars(self).apply():
             # AVPN: upstream wrapper is unchanged; ship the verified AWG fixes
             # for DisableCookies under load and UDP-window padding on every platform.
             self.run("go mod edit -require=github.com/amnezia-vpn/amneziawg-go/v3@v3.1.20260828")
+            if self._pins is not self._xray_pins_default:
+                # tribe.12+: our own core pin; no upstream wrapper pins it (the tidy below also
+                # raises the module's `go` line to what the core requires).
+                self.run("go mod edit -replace=github.com/xtls/xray-core="
+                         f"github.com/amnezia-vpn/amnezia-xray-core@v{self._pins['core']}")
             self.run("go mod tidy")
             self.run("go mod vendor")
+            resolved = io.StringIO()
+            self.run("go list -m -f '{{.Replace.Path}}@{{.Replace.Version}}' github.com/xtls/xray-core",
+                     stdout=resolved)
+            expected = f"github.com/amnezia-vpn/amnezia-xray-core@v{self._pins['core']}"
+            if resolved.getvalue().strip() != expected:
+                raise ConanException(
+                    f"xray-core resolves to {resolved.getvalue().strip()!r}, expected {expected!r}")
         patch(
             self,
             base_path=os.path.join(self.build_folder, "vendor", "github.com", "xtls", "xray-core"),
-            patch_file=os.path.join(self.source_folder, "patches", "0004-xray-core-controller-errors.patch"),
+            patch_file=os.path.join(self.source_folder, "patches", self._pins["core_patch"]),
         )
+        for libxray_patch in self._pins["libxray_patches"]:
+            patch(
+                self,
+                base_path=os.path.join(self.build_folder, "vendor", "github.com", "amnezia-vpn",
+                                       "amnezia-libxray"),
+                patch_file=os.path.join(self.source_folder, "patches", libxray_patch),
+            )
         vendor_env = Environment()
         vendor_env.define("GOPATH", go_path)
         vendor_env.define("GOCACHE", go_cache)
+        vendor_env.define("GOTOOLCHAIN", "local")
         # Define rather than append: a builder-level GOFLAGS=-mod=mod must never bypass the
         # reviewed vendored core patch in either tests or the final c-archive.
         vendor_env.define("GOFLAGS", "-mod=vendor -trimpath -buildvcs=false")
@@ -179,6 +233,21 @@ class AwgApple(ConanFile):
                 "-run '^TestTribeXraySockCallbackSlot' "
                 "api-xray.go api-xray_testhelper.go api-xray_callback_test.go"
             )
+            if self._pins["libxray_patches"]:
+                # tribe.12 (libxray 0005): N RunXray-equivalent starts leave one FreeOSMemory loop.
+                # (0006): GOGC/memory limit restored and the loop parked by StopXray or a failed
+                # RunXray, so a later AWG session in the same extension keeps its own settings.
+                self.run(
+                    "go test -count=1 -run '^TestTribe(ForceFreeLoopStartsOnce|RestoreRuntimeAfterSession)$' "
+                    "github.com/amnezia-vpn/amnezia-libxray/nodep"
+                )
+                self.run(
+                    "go test -count=1 -run '^TestTribeXraySessionRestoresRuntime$' "
+                    "github.com/amnezia-vpn/amnezia-libxray/xray"
+                )
+            if self._pins["tribe_http"]:
+                # tribe.12 (0010): LibXrayTribeHTTP against a local SOCKS5 + local HTTPS servers.
+                self.run("go test -count=1 -run '^TestTribeHTTP' tribehttp.go tribehttp_test.go")
             # tribe.11: the userspace direct split is a build gate too (absent before 0009).
             if os.path.exists(os.path.join(self.build_folder, "directsplit.go")):
                 self.run(
@@ -222,8 +291,11 @@ class AwgApple(ConanFile):
             "AWG_APPLE_AWG_CORE_VERSION": "3.1.20260828",
             "AWG_APPLE_XRAY_ADAPTER_VERSION": "1.0.3",
             "AWG_APPLE_XRAY_SOURCE_COMMIT": "e8cc06d7427251fa549093e7cc32c28b0f5fbafa",
-            "AWG_APPLE_XRAY_CORE_VERSION": "1.260728.0",
+            "AWG_APPLE_XRAY_CORE_VERSION": self._pins["core"],
+            "AWG_APPLE_GO_VERSION": self._pins["go"],
             "AWG_APPLE_XRAY_SOCKET_ABI": "awg-apple-libxray-c-v2-protect-result",
+            # tribe.12+: LibXrayTribeHTTP present (README "tribe.12"); "" = absent.
+            "AWG_APPLE_TRIBE_HTTP_ABI": "libxray-tribe-http-v1" if self._pins["tribe_http"] else "",
             "AWG_APPLE_ENGINE_CAPABILITIES": "awg.random_trailers;awg.disable_cookies",
             # Tribe seamless roaming (patch 0003 + TribeRoaming.swift): the NE CMake target
             # compiles TribeRoaming.swift only when the package declares it.

@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #include "MacServiceInstaller.h"
+#include "MacUpstreamGeo.h"
 #include <QProcess>
 #include <QThread>
 
@@ -59,6 +60,17 @@ bool macXrayRuntimePresent()
 {
     return [[NSFileManager defaultManager]
             isExecutableFileAtPath:@"/Library/PrivilegedHelperTools/TribeVPN/tun2socks"];
+}
+
+bool macUpstreamGeoPresent()
+{
+    @autoreleasepool {
+        NSString *res = [[NSBundle mainBundle] pathForResource:@"tribe-svc-geo" ofType:@"sha256"];
+        if (res == nil)
+            return false;
+        return upstreamGeoPresentAt(QStringLiteral("/Library/PrivilegedHelperTools/TribeVPN"),
+                                    QString::fromNSString(res));
+    }
 }
 
 QString macForeignVpnName()
