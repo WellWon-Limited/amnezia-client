@@ -354,7 +354,7 @@ extension PacketTunnelProvider {
                 // Launch xray (protect-колбэк взводится ДО старта ядра — внутри setupAndStartXray)
                 self.setupAndStartXray(configData: updatedData,
                                        datDir: datDir, // AVPN (upstream nodes): geo dir + Go limit
-                                       maxMemory: XrayTunables.goMemoryLimitBytes(xrayConfig.tunables),
+                                       maxMemory: XrayTunables.goMemoryLimitBytes(xrayConfig.tunables), // AVPN (upstream nodes)
                                        callbackIdentity: callbackIdentity) { xrayError in
                     if let xrayError {
                         fail(xrayError)
@@ -370,7 +370,7 @@ extension PacketTunnelProvider {
                                               connectTimeoutMs: xrayConfig.connectTimeoutMs,
                                               readWriteTimeoutMs: xrayConfig.readWriteTimeoutMs,
                                               tunables: xrayConfig.tunables, // AVPN (upstream nodes)
-                                              callbackIdentity: callbackIdentity) { error in
+                                              callbackIdentity: callbackIdentity) { error in // AVPN (upstream nodes)
                         // AVPN (upstream nodes): core and hev run - the lease owner starts (a core
                         // restart on an uplink change keeps the renewer it has).
                         if error == nil && !preservingCounters { self.attachUpstreamRenewer(upstreamPlan) }
@@ -447,7 +447,7 @@ extension PacketTunnelProvider {
         if let failure = lastXrayStartFailure {
             core["last_start_failure"] = failure
         }
-        var response = xrayRuntimeSession.payload(core: core)
+        var response = xrayRuntimeSession.payload(core: core) // AVPN (upstream nodes): var for the upstream status
         appendUpstreamStatus(to: &response) // AVPN (upstream nodes): contract section 5
         completionHandler(try? JSONSerialization.data(withJSONObject: response, options: []))
     }
@@ -618,8 +618,8 @@ extension PacketTunnelProvider {
     }
 
     private func setupAndStartXray(configData: Data,
-                                   datDir: String,
-                                   maxMemory: Int64,
+                                   datDir: String, // AVPN (upstream nodes): geo data dir
+                                   maxMemory: Int64, // AVPN (upstream nodes): Go soft memory limit
                                    callbackIdentity: XraySocketCallbackIdentity,
                                    completionHandler: @escaping (Error?) -> Void) {
         let path = Constants.cachesDirectory.appendingPathComponent("config.json", isDirectory: false).path
@@ -694,7 +694,7 @@ extension PacketTunnelProvider {
                                       password: String,
                                       connectTimeoutMs: Int?,
                                       readWriteTimeoutMs: Int?,
-                                      tunables: XrayTunables?,
+                                      tunables: XrayTunables?, // AVPN (upstream nodes): hev misc sizes
                                       callbackIdentity: XraySocketCallbackIdentity,
                                       completionHandler: @escaping (Error?) -> Void) {
         let sessionGeneration = callbackIdentity.generation

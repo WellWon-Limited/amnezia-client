@@ -1253,7 +1253,7 @@ void IosController::checkStatus()
 
         QMetaObject::invokeMethod(this, [this, gen, request, metadata, txBytes, rxBytes, last_handshake_time_sec, runtimeState, // AVPN: capture list - status generation/request (C5/H7), session metadata, xray runtime (D3), roam counters
                                          startFailure, ifaceName, coreLogTail, roamSummary, roamSoftRestarts, roamResumes,
-                                         xrayProtectBound, xrayProtectUnbound, xrayProtectRejected, upstreamStatus]() {
+                                         xrayProtectBound, xrayProtectUnbound, xrayProtectRejected, upstreamStatus]() { // AVPN (upstream nodes): + upstreamStatus
             // AVPN: ответ чужого (старого) поколения сессии — выбросить целиком.
             // AVPN (C5/H7): владение заявкой (complete — exactly-once) и применение полезной нагрузки
             // (accept — request новее последнего применённого) разделены: ответ, опоздавший за
