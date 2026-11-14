@@ -1,4 +1,11 @@
 patches:
+  "1.0.3-tribe.2":
+    # tribe.1 (all unchanged) + 0005: the FreeOSMemory loop starts once per process. The core
+    # patch (0004-xray-core-261101-controller-errors.patch) is applied to vendor/ in build().
+    - patch_file: "patches/0001-add-16kb-page-support-amnezia-libxray.patch"
+    - patch_file: "patches/0002-use-pinned-geo-data.patch"
+    - patch_file: "patches/0003-android-controller-slot.patch"
+    - patch_file: "patches/0005-libxray-forcefree-once.patch"
   "1.0.3-tribe.1":
     - patch_file: "patches/0001-add-16kb-page-support-amnezia-libxray.patch"
     - patch_file: "patches/0002-use-pinned-geo-data.patch"

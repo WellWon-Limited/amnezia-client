@@ -22,8 +22,32 @@ from pathlib import Path
 
 class AmneziaLibxray(ConanFile):
     name = "amnezia-libxray"
-    version = "1.0.3-tribe.1"
+    # tribe.2: tribe.1 + Xray core moved to amnezia-xray-core v1.261101.0 (Go 1.27.4) with its
+    # own controller-error patch, and 0005 (FreeOSMemory loop started once per process). Same
+    # pinned geo data. Its AAR has not been built or locked yet (release C): package() refuses
+    # to produce it until _pins_by_version records a reproduced artifact_sha256.
+    version = "1.0.3-tribe.2"
     settings = "os", "arch", "compiler"
+
+    # Core + Go per version (absent = tribe.1: the upstream go.mod pin v1.260728.0, Go 1.26.0).
+    _pins_default = {
+        "go": "1.26.0",
+        "core": "1.260728.0",
+        "core_patch": "0004-xray-core-controller-errors.patch",
+        "artifact_sha256": "3bc7786bc21db0a5af66a268ab9ab34ad1158ad0fbd8cc63d2b9513eabf4984c",
+    }
+    _pins_by_version = {
+        "1.0.3-tribe.2": {
+            "go": "1.27.4",
+            "core": "1.261101.0",
+            "core_patch": "0004-xray-core-261101-controller-errors.patch",
+            "artifact_sha256": None,
+        },
+    }
+
+    @property
+    def _pins(self):
+        return self._pins_by_version.get(str(self.version), self._pins_default)
 
     _upstream_version = "1.0.3"
     _geosite_release = "20260827152101"
@@ -32,16 +56,15 @@ class AmneziaLibxray(ConanFile):
     _geoip_sha256 = "c67bd077eb102cec74fab759b73d17f99275f56af10a87c14d9fd983508f5ce1"
     # Release time of the newer pinned data set (domain-list-community), not build time.
     _geo_data_epoch = "1787844067"
-    # Rebuilt from the controller-slot/core patches in independent clean Conan
-    # homes and compared byte-for-byte before this lock was recorded.  The
-    # release-packaged per-ABI hashes are a separate Gradle gate.
-    _android_artifact_sha256 = "3bc7786bc21db0a5af66a268ab9ab34ad1158ad0fbd8cc63d2b9513eabf4984c"
+    # Artifact lock per version (_pins["artifact_sha256"]): tribe.1 was rebuilt from the
+    # controller-slot/core patches in independent clean Conan homes and compared byte-for-byte
+    # before its lock was recorded.  The release-packaged per-ABI hashes are a separate Gradle gate.
 
     def export_sources(self):
         export_conandata_patches(self)
         copy(
             self,
-            "0004-xray-core-controller-errors.patch",
+            self._pins["core_patch"],
             src=os.path.join(self.recipe_folder, "patches"),
             dst=os.path.join(self.export_sources_folder, "patches"),
         )
@@ -63,7 +86,7 @@ class AmneziaLibxray(ConanFile):
         basic_layout(self, build_folder=".")
 
     def build_requirements(self):
-        self.tool_requires("go/1.26.0")
+        self.tool_requires(f"go/{self._pins['go']}")
     
     def validate(self):
         if self.settings.os != "Android":
@@ -118,7 +141,12 @@ class AmneziaLibxray(ConanFile):
         prep_env.define("GOPATH", go_path)
         prep_env.define("GOCACHE", go_cache)
         prep_env.define("GOFLAGS", "")
+        prep_env.define("GOTOOLCHAIN", "local")
         with prep_env.vars(self).apply():
+            if self._pins is not self._pins_default:
+                # tribe.2+: our own core pin (upstream libxray v1.0.3 pins v1.260728.0).
+                self.run("go mod edit -replace=github.com/xtls/xray-core="
+                         f"github.com/amnezia-vpn/amnezia-xray-core@v{self._pins['core']}")
             self.run("go mod tidy")
             self.run("go mod vendor")
             # gomobile creates its own temporary module and therefore cannot
@@ -128,7 +156,7 @@ class AmneziaLibxray(ConanFile):
             # to the unpatched upstream core.
             xray_modules = list(
                 (Path(go_path) / "pkg" / "mod" / "github.com" / "amnezia-vpn").glob(
-                    "amnezia-xray-core@v1.260728.0"
+                    f"amnezia-xray-core@v{self._pins['core']}"
                 )
             )
             if len(xray_modules) != 1:
@@ -148,14 +176,18 @@ class AmneziaLibxray(ConanFile):
         patch(
             self,
             base_path=os.path.join(self.source_folder, "vendor", "github.com", "xtls", "xray-core"),
-            patch_file=os.path.join(self.source_folder, "patches", "0004-xray-core-controller-errors.patch"),
+            patch_file=os.path.join(self.source_folder, "patches", self._pins["core_patch"]),
         )
         vendor_env = Environment()
         vendor_env.define("GOPATH", go_path)
         vendor_env.define("GOCACHE", go_cache)
         vendor_env.define("GOFLAGS", "-mod=vendor -trimpath -buildvcs=false")
+        vendor_env.define("GOTOOLCHAIN", "local")
         with vendor_env.vars(self).apply():
             self.run("go test -count=1 -run '^TestTribeAndroidControllerSlot' .")
+            if os.path.exists(os.path.join(self.source_folder, "nodep", "memory_tribe_test.go")):
+                # tribe.2 (0005): N RunXray-equivalent starts leave one FreeOSMemory loop.
+                self.run("go test -count=1 -run '^TestTribeForceFreeLoopStartsOnce$' ./nodep")
             self.run(
                 "go test -count=1 -run '^TestTribeExternalControllerErrorsArePropagated$' "
                 "github.com/xtls/xray-core/transport/internet"
@@ -169,6 +201,7 @@ class AmneziaLibxray(ConanFile):
         gomobile_env.define("GOPATH", go_path)
         gomobile_env.define("GOCACHE", go_cache)
         gomobile_env.define("GOFLAGS", "-mod=mod -trimpath -buildvcs=false")
+        gomobile_env.define("GOTOOLCHAIN", "local")
         with gomobile_env.vars(self).apply():
             replacement = io.StringIO()
             self.run(
@@ -189,15 +222,16 @@ class AmneziaLibxray(ConanFile):
         artifact = os.path.join(self.package_folder, "aar", "libxray.aar")
         with open(artifact, "rb") as handle:
             digest = hashlib.sha256(handle.read()).hexdigest()
-        if self._android_artifact_sha256 is None:
+        locked = self._pins["artifact_sha256"]
+        if locked is None:
             raise ConanException(
-                "amnezia-libxray/1.0.3-tribe.1 artifact lock is pending: "
+                f"amnezia-libxray/{self.version} artifact lock is pending: "
                 f"candidate universal AAR SHA-256 is {digest}; do not release"
             )
-        if digest != self._android_artifact_sha256:
+        if digest != locked:
             raise ConanException(
                 "amnezia-libxray Android artifact reproducibility drift: "
-                f"expected {self._android_artifact_sha256}, got {digest}"
+                f"expected {locked}, got {digest}"
             )
         save(self, os.path.join(self.package_folder, "aar", "libxray.aar.sha256"), digest + "\n")
 
@@ -211,6 +245,7 @@ class AmneziaLibxray(ConanFile):
             "AMNEZIA_LIBXRAY_ARTIFACT_SHA256": artifact_sha256,
             "AMNEZIA_LIBXRAY_ADAPTER_VERSION": self.version,
             "AMNEZIA_LIBXRAY_SOURCE_COMMIT": "e8cc06d7427251fa549093e7cc32c28b0f5fbafa",
-            "AMNEZIA_LIBXRAY_CORE_VERSION": "1.260728.0",
+            "AMNEZIA_LIBXRAY_CORE_VERSION": self._pins["core"],
+            "AMNEZIA_LIBXRAY_GO_VERSION": self._pins["go"],
             "AMNEZIA_LIBXRAY_ABI": "gomobile-libxray-v2-controller-slot",
         })

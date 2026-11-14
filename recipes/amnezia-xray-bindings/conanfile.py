@@ -1,20 +1,29 @@
 from conan import ConanFile
 from conan.tools.files import get, copy, collect_libs, chdir, rename
 from conan.tools.layout import basic_layout
-from conan.errors import ConanInvalidConfiguration
+from conan.errors import ConanException, ConanInvalidConfiguration
 from conan.tools.gnu import Autotools, AutotoolsToolchain
 from conan.tools.apple import XCRun, is_apple_os
 from conan.tools.apple.apple import _to_apple_arch
 from conan.tools.env import Environment
 
+import io
 import os
 import shlex
 
 
 class AmneziaXrayBindings(ConanFile):
     name = "amnezia-xray-bindings"
-    version = "1.4.0"
+    # AVPN: tribe.1 = upstream v1.4.0 sources with the Xray core moved from the upstream pin
+    # (amnezia-xray-core v1.260728.0) to v1.261101.0 by a `go mod edit -replace` in build(); no
+    # source patch. Built with Go 1.27.4 (the new core declares `go 1.27`). Upstream v1.5.0 still
+    # pins 260728, so there is no upstream tag to move to.
+    version = "1.4.0-tribe.1"
     settings = "os", "arch", "compiler"
+
+    _upstream_version = "1.4.0"
+    _xray_core_version = "1.261101.0"
+    _go_version = "1.27.4"
 
     _arch_map = {
         "x86": "386",
@@ -57,7 +66,7 @@ class AmneziaXrayBindings(ConanFile):
         basic_layout(self)
 
     def build_requirements(self):
-        self.tool_requires("go/1.26.0")
+        self.tool_requires(f"go/{self._go_version}")
         if self._is_windows:
             self.win_bash = True
             if not self.conf.get("tools.microsoft.bash:path", check_type=str):
@@ -76,7 +85,7 @@ class AmneziaXrayBindings(ConanFile):
             )
 
     def source(self):
-        get(self, f"https://github.com/amnezia-vpn/amnezia-xray-bindings/archive/refs/tags/v{self.version}.zip",
+        get(self, f"https://github.com/amnezia-vpn/amnezia-xray-bindings/archive/refs/tags/v{self._upstream_version}.zip",
             sha256="8977896bba99f1a3bad61d734b2929ec3d01c3ca0e206ee8ce5eb013d38ab118", strip_root=True)
 
     def generate(self):
@@ -93,8 +102,27 @@ class AmneziaXrayBindings(ConanFile):
         self._cflags = tc.cflags
         tc.generate(env)
 
+    def _pin_core(self):
+        env = Environment()
+        env.define("GOFLAGS", "")
+        env.define("GOTOOLCHAIN", "local")
+        with env.vars(self).apply():
+            self.run("go mod edit -replace=github.com/xtls/xray-core="
+                     f"github.com/amnezia-vpn/amnezia-xray-core@v{self._xray_core_version}")
+            # `go get .`, not `go mod tidy`: GOPATH (generate()) lives inside the module root,
+            # and tidy would walk the module cache as packages of this module.
+            self.run("go get .")
+            resolved = io.StringIO()
+            self.run("go list -m -f '{{.Replace.Path}}@{{.Replace.Version}}' github.com/xtls/xray-core",
+                     stdout=resolved)
+        expected = f"github.com/amnezia-vpn/amnezia-xray-core@v{self._xray_core_version}"
+        if resolved.getvalue().strip() != expected:
+            raise ConanException(
+                f"xray-core resolves to {resolved.getvalue().strip()!r}, expected {expected!r}")
+
     def build(self):
         with chdir(self, self.source_folder):
+            self._pin_core()
             for arch in self._archs:
                 build_dir = os.path.join(self.build_folder, arch) if self._is_multiarch else self.build_folder
                 goarch = self._arch_map.get(arch)
@@ -144,4 +172,9 @@ class AmneziaXrayBindings(ConanFile):
 
     def package_info(self):
         self.cpp_info.set_property("cmake_target_name", "amnezia::xray-bindings")
+        self.cpp_info.set_property("cmake_extra_variables", {
+            "AMNEZIA_XRAY_BINDINGS_UPSTREAM_VERSION": self._upstream_version,
+            "AMNEZIA_XRAY_BINDINGS_CORE_VERSION": self._xray_core_version,
+            "AMNEZIA_XRAY_BINDINGS_GO_VERSION": self._go_version,
+        })
         self.cpp_info.libs = collect_libs(self)
