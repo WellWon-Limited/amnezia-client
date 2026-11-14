@@ -43,6 +43,7 @@ xcrun --sdk macosx swiftc -Onone -parse-as-library \
     "$IOS_DIR/UpstreamLeaseMachine.swift" \
     "$IOS_DIR/UpstreamLeaseWire.swift" \
     "$IOS_DIR/UpstreamLeaseRenewer.swift" \
+    "$IOS_DIR/UpstreamProxyMeter.swift" \
     "$IOS_DIR/XrayTunables.swift" \
     "$IOS_DIR/XrayConfig.swift" \
     "$SCRIPT_DIR/UpstreamLeaseTests.swift"
@@ -74,6 +75,7 @@ for rr in d.values():
     OVPN="${OPENVPNADAPTER_PACKAGE_DIR:-$(pkg openvpnadapter/1.0.0 "s.get('os') == 'iOS'")}"
     WGS="$AWG/src/Sources"
     grep -q LibXrayTribeHTTP "$AWG/include/wireguard.h" || { echo "СТОП: $AWG без LibXrayTribeHTTP" >&2; exit 1; }
+    grep -q LibXrayTribeOutboundStats "$AWG/include/wireguard.h" || { echo "СТОП: $AWG без LibXrayTribeOutboundStats" >&2; exit 1; }
     sed 's/@BUILD_IOS_GROUP_IDENTIFIER@/group.typecheck/' "$IOS_DIR/GroupIdentifier.swift.in" > "$WORK_DIR/GroupIdentifier.swift"
     SDK=$(xcrun --sdk iphoneos --show-sdk-path)
     xcrun --sdk iphoneos swiftc -typecheck -target arm64-apple-ios16.0 -sdk "$SDK" -swift-version 5 \
@@ -99,6 +101,7 @@ for rr in d.values():
         "$IOS_DIR/XrayConfig.swift" "$IOS_DIR/TunnelRuntimeStatus.swift" \
         "$IOS_DIR/XraySocketCallbackLifecycle.swift" "$IOS_DIR/UpstreamLeaseMachine.swift" \
         "$IOS_DIR/UpstreamLeaseWire.swift" "$IOS_DIR/UpstreamLeaseRenewer.swift" \
+        "$IOS_DIR/UpstreamProxyMeter.swift" \
         "$IOS_DIR/XrayTunables.swift" "$IOS_DIR/PacketTunnelProvider+Upstream.swift"
     echo "NE typecheck passed (awg-apple: $AWG)"
     exit 0

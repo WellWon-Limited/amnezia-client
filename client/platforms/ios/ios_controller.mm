@@ -139,6 +139,8 @@ long long upstreamClockMs() {
 }
 
 NSDictionary *upstreamLeaseDictionary(const avpn_ios::UpstreamLeaseEnvelope &l, long long expiresInMs) {
+    NSMutableArray *tags = [NSMutableArray arrayWithCapacity:l.meterTags.size()];
+    for (const std::string &t : l.meterTags) [tags addObject:[NSString stringWithUTF8String:t.c_str()]];
     return @{
         @"lease_id": [NSString stringWithUTF8String:l.leaseId.c_str()],
         @"renew_token": [NSString stringWithUTF8String:l.renewToken.c_str()],
@@ -149,7 +151,8 @@ NSDictionary *upstreamLeaseDictionary(const avpn_ios::UpstreamLeaseEnvelope &l, 
         @"seq": @(l.seq),
         @"epoch": @(l.epoch),
         @"revision": @(l.revision),
-        @"meter_scope": [NSString stringWithUTF8String:avpn_ios::upstreamEnvelopeScope(l.meterScope).c_str()],
+        @"meter_scope": [NSString stringWithUTF8String:avpn_ios::upstreamEnvelopeScope(l.meterScope, l.meterTags).c_str()],
+        @"meter_tags": tags,
     };
 }
 

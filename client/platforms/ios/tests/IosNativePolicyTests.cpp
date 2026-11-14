@@ -477,10 +477,22 @@ static void testUpstreamEnvelope()
     start.configSha256 = "xyz";
     assert(!upstreamStartEnvelopeValid(start, why) && why == "config_sha256");
 
-    // This build cannot measure "proxy": the envelope always says "tunnel".
-    assert(!kUpstreamProxyMeterSupported);
-    assert(upstreamEnvelopeScope("proxy") == "tunnel");
-    assert(upstreamEnvelopeScope("tunnel") == "tunnel");
+    // "proxy" only with meter_tags (contract section 1); this build measures it.
+    assert(kUpstreamProxyMeterSupported);
+    assert(upstreamEnvelopeScope("proxy", {"proxy"}) == "proxy");
+    assert(upstreamEnvelopeScope("proxy", {}) == "tunnel");
+    assert(upstreamEnvelopeScope("tunnel", {"proxy"}) == "tunnel");
+    {
+        UpstreamLeaseEnvelope l = validLease();
+        l.meterTags = {"proxy", "proxy-b"};
+        assert(upstreamLeaseEnvelopeValid(l, why));
+        l.meterTags = {""};
+        assert(!upstreamLeaseEnvelopeValid(l, why) && why == "meter_tags");
+        l.meterTags = {std::string("a\nb")};
+        assert(!upstreamLeaseEnvelopeValid(l, why) && why == "meter_tags");
+        l.meterTags = std::vector<std::string>(65, "t");
+        assert(!upstreamLeaseEnvelopeValid(l, why) && why == "meter_tags");
+    }
 }
 
 static void testHevClamps()

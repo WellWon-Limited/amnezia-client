@@ -9,19 +9,15 @@ import NetworkExtension
 // `// AVPN` points. Nothing here runs for AWG/OpenVPN, nor for an Xray session whose
 // tribeSessionMetadata does not say `upstream: 1`.
 
-enum UpstreamStartPlan {
-    case none                                           // AWG, own Xray: nothing of this file applies
-    case pending(profileId: String)                     // provisional start: the lease comes by app message
-    case active(profileId: String, lease: UpstreamLeaseEnvelope)
-    case invalid(why: String)                           // fail the start: never run unaccounted provider traffic
-}
-
 // All upstream state of one provider (one stored property in PacketTunnelProvider).
 final class TribeUpstreamState {
     private let lock = NSLock()
     private var renewerStorage: UpstreamLeaseRenewer?
     private var socksStorage: (port: Int, user: String, pass: String)?
     private var coreStoppedStorage = false
+    private var wantsStatsStorage = false
+    private var proxyMeterStorage = UpstreamProxyMeterAccumulator()
+    private var lastStatsErrorStorage = ""
 
     var renewer: UpstreamLeaseRenewer? {
         get { lock.lock(); defer { lock.unlock() }; return renewerStorage }
@@ -32,6 +28,33 @@ final class TribeUpstreamState {
     var socks: (port: Int, user: String, pass: String)? {
         get { lock.lock(); defer { lock.unlock() }; return socksStorage }
         set { lock.lock(); socksStorage = newValue; lock.unlock() }
+    }
+
+    // This tunnel session's core config carries the stats keys (decided at the tunnel start, kept for
+    // core restarts inside the session).
+    var wantsStats: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return wantsStatsStorage }
+        set { lock.lock(); wantsStatsStorage = newValue; lock.unlock() }
+    }
+
+    // Session totals of the core's per-outbound counters over core restarts. Returns the totals over
+    // `tags` and the error code of a failed read the first time it differs from the last one ("" else).
+    func recordProxyRead(_ read: XrayOutboundStatsRead, coreWillStop: Bool,
+                         tags: [String]) -> (totals: (rx: Int64, tx: Int64), newError: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if coreWillStop { proxyMeterStorage.coreWillStop(read) } else { proxyMeterStorage.record(read) }
+        let code = read.usable ? "" : (read.errorCode.isEmpty ? "not_running" : read.errorCode)
+        let newError = code != lastStatsErrorStorage ? code : ""
+        lastStatsErrorStorage = code
+        return (proxyMeterStorage.totals(tags: tags), newError)
+    }
+
+    func resetProxyMeter() {
+        lock.lock()
+        proxyMeterStorage = UpstreamProxyMeterAccumulator()
+        lastStatsErrorStorage = ""
+        lock.unlock()
     }
 
     // A terminal lease answer stopped the core (decision E): no restart of it on a network change.
@@ -126,7 +149,11 @@ extension PacketTunnelProvider {
         let renewer = UpstreamLeaseRenewer(
             profileId: profileId,
             transport: XrayCoreSocksTransport(provider: self),
-            byteTotals: { [weak self] in self?.upstreamTunnelTotals() },
+            byteTotals: { [weak self] scope, tags in self?.upstreamMeterTotals(scope: scope, tags: tags) },
+            statsAvailable: { [weak self] in
+                guard let self, self.tribeUpstream.wantsStats else { return false }
+                return Self.readOutboundStats().usable
+            },
             onTerminal: { [weak self] code in self?.upstreamLeaseTerminal(code: code) },
             log: { xrayLog(.info, message: $0) })
         tribeUpstream.renewer = renewer
@@ -148,11 +175,53 @@ extension PacketTunnelProvider {
         return (rx: Int64(clamping: counters.rxBytes), tx: Int64(clamping: counters.txBytes))
     }
 
+    // The meter of a lease's scope: "tunnel" = hev (above); "proxy" = the core's counters over `tags`.
+    func upstreamMeterTotals(scope: UpstreamMeterScope, tags: [String]) -> (rx: Int64, tx: Int64)? {
+        guard scope == .proxy else { return upstreamTunnelTotals() }
+        return recordProxyMeter(coreWillStop: false, tags: tags)
+    }
+
+    // One LibXrayTribeOutboundStats read (ABI libxray-tribe-stats-v1; malloc'd JSON, freed here).
+    static func readOutboundStats() -> XrayOutboundStatsRead {
+        guard let raw = LibXrayTribeOutboundStats() else {
+            return XrayOutboundStatsRead(running: false, outbounds: [:], errorCode: "no_answer")
+        }
+        defer { free(raw) }
+        return XrayOutboundStatsRead.parse(String(cString: raw))
+    }
+
+    @discardableResult
+    func recordProxyMeter(coreWillStop: Bool, tags: [String]) -> (rx: Int64, tx: Int64) {
+        let result = tribeUpstream.recordProxyRead(Self.readOutboundStats(), coreWillStop: coreWillStop, tags: tags)
+        if !result.newError.isEmpty {
+            xrayLog(.info, message: "Tribe upstream: outbound stats read failed (\(result.newError))")
+        }
+        return result.totals
+    }
+
     // Before a core restart on an uplink change: the bytes of the stopping hev go into the session
-    // cumulative (hev zeroes its counters on the next start). Only for an upstream session.
+    // cumulative (hev zeroes its counters on the next start), and the stopping core's per-outbound
+    // counters into the proxy meter's base (the next core counts from zero). Only for an upstream session.
     func noteUpstreamBytesBeforeCoreRestart() {
         guard tribeUpstream.renewer != nil else { return }
         _ = upstreamTunnelTotals()
+        if tribeUpstream.wantsStats { recordProxyMeter(coreWillStop: true, tags: []) }
+    }
+
+    // The provider's core config of this start gets the stats keys (contract section 4) - merged, never
+    // replacing its policy. Upstream sessions only (UpstreamMeterPlan.wantsStats).
+    func mergeUpstreamStatsKeys(into config: inout [String: Any]) {
+        guard tribeUpstream.wantsStats else { return }
+        if !XrayStatsConfig.merge(into: &config) {
+            tribeUpstream.wantsStats = false
+            xrayLog(.error, message: "Tribe upstream: config has a non-object policy/stats; metering tunnel")
+        }
+    }
+
+    // A fresh tunnel start (not a core restart): this session's metering state.
+    func beginUpstreamMeter(_ plan: UpstreamStartPlan) {
+        tribeUpstream.resetProxyMeter()
+        tribeUpstream.wantsStats = UpstreamMeterPlan.wantsStats(plan)
     }
 
     // A network change must not restart a core a terminal lease answer stopped (decision E).

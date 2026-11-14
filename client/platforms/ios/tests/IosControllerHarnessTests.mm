@@ -1603,12 +1603,25 @@ static void test_upstream_start_envelope()
     const long long expiresIn = [lease[@"expires_in_ms"] longLongValue];
     CHECK(expiresIn <= 900000 && expiresIn > 800000, "expires_in_ms counts from the write");
     CHECK([lease[@"seq"] longLongValue] == 1 && [lease[@"epoch"] longLongValue] == 7, "seq/epoch");
-    CHECK([lease[@"meter_scope"] isEqual:@"tunnel"], "proxy asked, this build measures only tunnel");
+    CHECK([lease[@"meter_scope"] isEqual:@"tunnel"], "proxy asked without meter_tags -> tunnel");
+    CHECK([lease[@"meter_tags"] isKindOfClass:[NSArray class]] && [lease[@"meter_tags"] count] == 0, "empty meter_tags");
     NSDictionary *md = pc[@"tribeSessionMetadata"];
     CHECK([md[@"upstream"] intValue] == 1 && [md[@"profile_id"] isEqual:@"3f9c2a7b1d4e8f60"], "metadata upstream");
     CHECK([md[@"proto"] isEqual:@"xray"] && [md[@"node_id"] isEqual:@"up:3f9c2a7b1d4e8f60"], "metadata node");
     CHECK([md[@"config_sha256"] length] == 64 && md[@"generation"] != nil, "metadata sha/generation");
     CHECK(!xrayBlob(m).contains("xray_tunables"), "xray_tunables without server numbers");
+}
+
+// meter_tags pass through; with them the envelope keeps "proxy".
+static void test_upstream_meter_tags_in_envelope()
+{
+    avpn_ios::UpstreamStartEnvelope start = upstreamStart(true, "proxy");
+    start.lease.meterTags = {"proxy", "proxy-b"};
+    CHECK(IosController::Instance()->setUpstreamStart(start), "start with meter_tags refused");
+    NETunnelProviderManager *m = startXrayConnect(xrayConfigFor(QStringLiteral("up:3f9c2a7b1d4e8f60")), nullptr);
+    NSDictionary *lease = providerConfig(m)[@"upstream_lease"];
+    CHECK([lease[@"meter_scope"] isEqual:@"proxy"], "proxy with meter_tags");
+    CHECK([lease[@"meter_tags"] isEqual:(@[@"proxy", @"proxy-b"])], "meter_tags in the envelope");
 }
 
 // A provisional start: metadata, no lease. An armed start for another node is dropped.
@@ -1670,6 +1683,7 @@ static const Test kTests[] = {
 #ifndef HARNESS_OLD
     {"upstream_status_event_on_change", test_upstream_status_event_on_change},
     {"upstream_start_envelope", test_upstream_start_envelope},
+    {"upstream_meter_tags_in_envelope", test_upstream_meter_tags_in_envelope},
     {"upstream_start_provisional_and_foreign", test_upstream_start_provisional_and_foreign},
     {"xray_tunables_in_envelope", test_xray_tunables_in_envelope},
     {"upstream_lease_set_message", test_upstream_lease_set_message},

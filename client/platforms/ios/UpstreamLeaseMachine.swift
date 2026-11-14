@@ -198,6 +198,7 @@ struct UpstreamLeaseEnvelope: Equatable {
     var epoch: Int64 = 0
     var revision: Int64 = 0
     var meterScope: UpstreamMeterScope = .tunnel
+    var meterTags: [String] = [] // scope "proxy": the outbound tags summed (UpstreamProxyMeter.swift)
 }
 
 struct UpstreamLeaseMachine {

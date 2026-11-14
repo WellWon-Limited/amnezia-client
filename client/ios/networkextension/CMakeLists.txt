@@ -110,6 +110,7 @@ target_sources(${CLIENT_IOS_NE_TARGET_NAME} PRIVATE
     ${CLIENT_ROOT_DIR}/platforms/ios/UpstreamLeaseMachine.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/UpstreamLeaseWire.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/UpstreamLeaseRenewer.swift
+    ${CLIENT_ROOT_DIR}/platforms/ios/UpstreamProxyMeter.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/XrayTunables.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/PacketTunnelProvider+Upstream.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/iosglue.mm

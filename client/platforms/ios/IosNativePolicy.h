@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <vector>
 #include <sys/file.h>
 #include <unistd.h>
 
@@ -432,10 +433,11 @@ inline bool tryLockExclusive(int fd, int attempts = 20, useconds_t sleepMicros =
 // The plain structs the engine lane fills for the iOS bridge (IosController::setUpstreamStart /
 // sendUpstreamLeaseSet) and the decode of the extension's `upstream` status object (section 5).
 
-// Whether this iOS build measures the scope "proxy" (per-outbound counters of the running core).
-// false: the envelope builder must ask for "tunnel" (the extension reports "tunnel" anyway - a wrong
-// proxy figure would be billed). Mirrors UpstreamLeaseRenewer.proxyMeterSupported in the extension.
-inline constexpr bool kUpstreamProxyMeterSupported = false;
+// Whether this iOS build measures the scope "proxy": per-outbound counters of the running core
+// (LibXrayTribeOutboundStats, awg-apple tribe.12 patch 0011), summed over the lease's meter_tags in the
+// extension (UpstreamProxyMeter.swift). The extension still falls back to "tunnel" when the lease has
+// no meter_tags or the running core reports stats_disabled (UpstreamMeterPlan.scope).
+inline constexpr bool kUpstreamProxyMeterSupported = true;
 
 // `upstream_lease` (section 1): the lease the app got from POST /v1/upstream/lease (signature, type,
 // sha and sanitizer already checked by the app). expiresInMs is relative to the moment the struct is
@@ -451,6 +453,8 @@ struct UpstreamLeaseEnvelope {
     long long epoch = 0;      // traffic_accounting_epoch (>= 1)
     long long revision = 0;   // upstream_revision at acquire
     std::string meterScope = "tunnel"; // "proxy" | "tunnel"
+    // meter_tags of the lease answer: the only outbound tags summed for "proxy" (empty = "tunnel").
+    std::vector<std::string> meterTags;
 };
 
 // One upstream start: tribeSessionMetadata fields + the lease (hasLease = false: provisional start
@@ -491,6 +495,18 @@ inline bool upstreamApiBaseValid(const std::string &base)
     return !host.empty();
 }
 
+// At most 64 tags of 1..128 bytes without control characters (the extension parses the same rule).
+inline bool upstreamMeterTagsValid(const std::vector<std::string> &tags)
+{
+    if (tags.size() > 64) return false;
+    for (const std::string &t : tags) {
+        if (t.empty() || t.size() > 128) return false;
+        for (unsigned char c : t)
+            if (c < 0x20 || c == 0x7f) return false;
+    }
+    return true;
+}
+
 // why = the field name only (never a value).
 inline bool upstreamLeaseEnvelopeValid(const UpstreamLeaseEnvelope &l, std::string &why)
 {
@@ -505,6 +521,7 @@ inline bool upstreamLeaseEnvelopeValid(const UpstreamLeaseEnvelope &l, std::stri
     else if (l.epoch < 1 || l.epoch > maxInt) why = "epoch";
     else if (l.revision < 0 || l.revision > maxInt) why = "revision";
     else if (l.meterScope != "proxy" && l.meterScope != "tunnel") why = "meter_scope";
+    else if (!upstreamMeterTagsValid(l.meterTags)) why = "meter_tags";
     else { why.clear(); return true; }
     return false;
 }
@@ -519,10 +536,11 @@ inline bool upstreamStartEnvelopeValid(const UpstreamStartEnvelope &s, std::stri
     return false;
 }
 
-// The envelope's meter scope: "proxy" only when this build can measure it.
-inline std::string upstreamEnvelopeScope(const std::string &requested)
+// The envelope's meter scope: "proxy" only when this build can measure it and the lease names its tags
+// (contract section 1: empty or missing meter_tags -> "tunnel").
+inline std::string upstreamEnvelopeScope(const std::string &requested, const std::vector<std::string> &meterTags)
 {
-    return requested == "proxy" && kUpstreamProxyMeterSupported ? "proxy" : "tunnel";
+    return requested == "proxy" && kUpstreamProxyMeterSupported && !meterTags.empty() ? "proxy" : "tunnel";
 }
 
 // hev-socks5-tunnel sizes (xray_tunables, section 3; /v1/config numbers xray_hev_*): the same ranges

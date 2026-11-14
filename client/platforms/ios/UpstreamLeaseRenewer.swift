@@ -67,24 +67,23 @@ final class UpstreamLeaseRenewer {
     static let releaseTimeoutMs: Int64 = 1_500
     static let maxTimerAheadMs: Int64 = 60_000
 
-    // Whether this build can measure the scope "proxy" (per-outbound counters of the running core).
-    // false: an envelope asking for "proxy" is reported as "tunnel" (shadow by default) - a wrong proxy
-    // figure would be billed. The engine lane reads the same capability on the app side
-    // (avpn_ios::kUpstreamProxyMeterSupported) and should never ask for it.
-    static let proxyMeterSupported = false
-
     let profileId: String
     private let queue: DispatchQueue
     private let ioQueue: DispatchQueue
     private let transport: UpstreamLeaseTransport
     private let nowMs: () -> Int64
-    private let byteTotals: () -> (rx: Int64, tx: Int64)?
+    // Cumulative session totals of the lease's scope: "tunnel" = the tunnel interface, "proxy" = the
+    // core's counters summed over the given tags (UpstreamProxyMeter.swift).
+    private let byteTotals: (UpstreamMeterScope, [String]) -> (rx: Int64, tx: Int64)?
+    // Whether the running core has its per-outbound counters (read once when a lease is adopted).
+    private let statsAvailable: () -> Bool
     private let onTerminal: (String) -> Void
     private let log: (String) -> Void
     private var machine: UpstreamLeaseMachine
     private var timer: DispatchSourceTimer?
     private var stopped = false
     private var scope: UpstreamMeterScope = .tunnel
+    private var meterTags: [String] = []
 
     init(profileId: String,
          transport: UpstreamLeaseTransport,
@@ -92,7 +91,8 @@ final class UpstreamLeaseRenewer {
          ioQueue: DispatchQueue = DispatchQueue(label: "hk.wellwon.vpn.upstream-lease.io"),
          timing: UpstreamLeaseTiming = UpstreamLeaseTiming(),
          nowMs: @escaping () -> Int64 = UpstreamLeaseClock.nowMs,
-         byteTotals: @escaping () -> (rx: Int64, tx: Int64)?,
+         byteTotals: @escaping (UpstreamMeterScope, [String]) -> (rx: Int64, tx: Int64)?,
+         statsAvailable: @escaping () -> Bool = { false },
          onTerminal: @escaping (String) -> Void,
          log: @escaping (String) -> Void = { _ in }) {
         self.profileId = profileId
@@ -101,13 +101,10 @@ final class UpstreamLeaseRenewer {
         self.ioQueue = ioQueue
         self.nowMs = nowMs
         self.byteTotals = byteTotals
+        self.statsAvailable = statsAvailable
         self.onTerminal = onTerminal
         self.log = log
         machine = UpstreamLeaseMachine(timing: timing, expiryPolicy: .renewUntilGone)
-    }
-
-    static func effectiveScope(_ requested: UpstreamMeterScope) -> UpstreamMeterScope {
-        requested == .proxy && !proxyMeterSupported ? .tunnel : requested
     }
 
     // MARK: - lifecycle (any thread)
@@ -204,12 +201,16 @@ final class UpstreamLeaseRenewer {
     // MARK: - state queue only
 
     private func adoptLocked(_ lease: UpstreamLeaseEnvelope) {
+        // Scope fixed here for the life of the lease (contract section 4).
         var effective = lease
-        effective.meterScope = Self.effectiveScope(lease.meterScope)
+        let available = lease.meterScope == .proxy && !lease.meterTags.isEmpty && statsAvailable()
+        effective.meterScope = UpstreamMeterPlan.scope(requested: lease.meterScope, meterTags: lease.meterTags,
+                                                       statsAvailable: available)
         if effective.meterScope != lease.meterScope {
-            log("Tribe upstream: meter_scope proxy is not measurable in this build, reporting tunnel")
+            log("Tribe upstream: meter_scope proxy not measurable (tags=\(lease.meterTags.count) stats=\(available)), reporting tunnel")
         }
         scope = effective.meterScope
+        meterTags = scope == .proxy ? lease.meterTags : []
         let step = machine.adopt(lease: effective, profileId: profileId, nowMs: nowMs())
         log("Tribe upstream: active seq=\(lease.seq) epoch=\(lease.epoch) scope=\(scope.rawValue)")
         apply(step)
@@ -237,7 +238,7 @@ final class UpstreamLeaseRenewer {
     }
 
     private func feedBytesLocked() {
-        guard let totals = byteTotals() else { return }
+        guard let totals = byteTotals(scope, meterTags) else { return }
         machine.onTunnelBytes(rxTotal: totals.rx, txTotal: totals.tx)
     }
 
@@ -261,7 +262,7 @@ final class UpstreamLeaseRenewer {
                 DispatchQueue.global(qos: .userInitiated).async { onTerminal(code) }
             case .restartByteCounters:
                 // rebaseline: zero bytes of the report were charged; restart from the current totals.
-                if let totals = byteTotals() {
+                if let totals = byteTotals(scope, meterTags) {
                     machine.baselineBytes(rxTotal: totals.rx, txTotal: totals.tx)
                 }
                 log("Tribe upstream: rebaseline epoch=\(machine.accountingEpoch)")

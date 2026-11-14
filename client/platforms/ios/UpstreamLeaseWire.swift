@@ -8,6 +8,14 @@ import Foundation
 //
 // Secrets: renew_token and the profile config are never logged; callers log codes and field names.
 
+// What one tunnel start is, from its start envelope (PacketTunnelProvider+Upstream.swift).
+enum UpstreamStartPlan {
+    case none                                           // AWG, own Xray: nothing of the upstream lane applies
+    case pending(profileId: String)                     // provisional start: the lease comes by app message
+    case active(profileId: String, lease: UpstreamLeaseEnvelope)
+    case invalid(why: String)                           // fail the start: never run unaccounted provider traffic
+}
+
 enum UpstreamLeaseWire {
     // Contract cap of one delta (UpstreamMeter.*_bytes_delta maximum, 1 TiB).
     static let maxDeltaBytes: Int64 = 1_099_511_627_776
@@ -240,6 +248,21 @@ enum UpstreamLeaseWire {
                 return (nil, "meter_scope")
             }
             e.meterScope = parsed
+        }
+        // meter_tags (added 14.11 evening): the only outbound tags summed for scope "proxy"; absent or
+        // empty = the owner meters "tunnel".
+        let tags = o["meter_tags"]
+        if !isAbsent(tags) {
+            guard let list = tags as? [Any], list.count <= 64 else { return (nil, "meter_tags") }
+            var out: [String] = []
+            for item in list {
+                guard let tag = item as? String, (1...128).contains(tag.utf8.count),
+                      tag.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f }) else {
+                    return (nil, "meter_tags")
+                }
+                if !out.contains(tag) { out.append(tag) }
+            }
+            e.meterTags = out
         }
         return (e, "")
     }

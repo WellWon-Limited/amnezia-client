@@ -220,6 +220,7 @@ extension PacketTunnelProvider {
             completionHandler(XrayErrors.upstreamLeaseInvalid)
             return
         }
+        if !preservingCounters { beginUpstreamMeter(upstreamPlan) }
 
         // AVPN (этап D3): новое поколение runtime-сессии — все висящие колбэки прежнего старта
         // (setTunnelNetworkSettings, tun2socks) становятся стейл и игнорируются.
@@ -323,6 +324,8 @@ extension PacketTunnelProvider {
             let socksCredentials = ensureInboundAuth(jsonDict: &jsonDict, port: port, address: address)
             // AVPN (upstream nodes): the lease renewer's requests go through this inbound.
             tribeUpstream.socks = (port: port, user: socksCredentials.username, pass: socksCredentials.password)
+            // AVPN (upstream nodes): per-outbound counters for meter_scope "proxy" (merged, never replacing).
+            mergeUpstreamStatsKeys(into: &jsonDict)
 
             // AVPN (девайс-разбор 2026-09-02): без файла ядро пишет в stderr NE — то есть в никуда,
             // и REALITY-ошибки/отказы дозвона не видит никто. Кладём лог рядом с конфигом и

@@ -669,7 +669,7 @@ private func renewBody(seq: Int64, status: String = "ok", epoch: Int64 = 7, expi
 private func makeRenewer(_ transport: FakeTransport, _ clock: TestClock, _ bytes: Bytes,
                          terminal: @escaping (String) -> Void = { _ in }) -> UpstreamLeaseRenewer {
     UpstreamLeaseRenewer(profileId: "3f9c2a7b1d4e8f60", transport: transport, nowMs: { clock.now },
-                         byteTotals: { bytes.totals }, onTerminal: terminal)
+                         byteTotals: { _, _ in bytes.totals }, onTerminal: terminal)
 }
 
 private func testRenewerFlow() {
@@ -771,7 +771,7 @@ private func testRenewerPendingAndScope() {
     clock.advance(20_000)
     st = renewer.handOver(lease: lease(seq: 0, scope: .proxy))
     expect(st.state == "active", "handed over")
-    expect(st.meterScope == .tunnel, "proxy not measurable in this build -> tunnel")
+    expect(st.meterScope == .tunnel, "proxy without meter_tags / stats -> tunnel")
     st = renewer.handOver(lease: lease(seq: 40))
     expect(st.seq == 0, "a second hand-over is ignored")
     clock.advance(300_000)
@@ -781,6 +781,151 @@ private func testRenewerPendingAndScope() {
     let body = transport.snapshot.first?.body ?? ""
     expect(body == #"{"epoch":7,"meter_scope":"tunnel","rx_bytes_delta":10000,"seq":1,"tx_bytes_delta":1000}"#, "first report has the bytes since start: \(body)")
     renewer.stop()
+}
+
+// MARK: - proxy metering (UpstreamProxyMeter.swift)
+
+private func testScopeDecision() {
+    // requested x tags x stats -> scope; proxy only when all three hold.
+    for requested in [UpstreamMeterScope.proxy, .tunnel] {
+        for tags in [[String](), ["proxy"]] {
+            for stats in [false, true] {
+                let got = UpstreamMeterPlan.scope(requested: requested, meterTags: tags, statsAvailable: stats)
+                let want: UpstreamMeterScope = (requested == .proxy && !tags.isEmpty && stats) ? .proxy : .tunnel
+                expect(got == want, "scope(\(requested), tags \(tags.count), stats \(stats)) = \(got)")
+            }
+        }
+    }
+    var l = lease(scope: .proxy)
+    l.meterTags = ["proxy"]
+    expect(UpstreamMeterPlan.wantsStats(.active(profileId: "p", lease: l)), "active proxy lease merges stats")
+    l.meterTags = []
+    expect(!UpstreamMeterPlan.wantsStats(.active(profileId: "p", lease: l)), "proxy without tags: no stats keys")
+    expect(!UpstreamMeterPlan.wantsStats(.active(profileId: "p", lease: lease(scope: .tunnel))), "tunnel lease: no stats keys")
+    expect(UpstreamMeterPlan.wantsStats(.pending(profileId: "p")), "provisional start: stats keys (lease may ask proxy)")
+    expect(!UpstreamMeterPlan.wantsStats(.none), "own Xray / AWG untouched")
+}
+
+private func testStatsMerge() {
+    var empty: [String: Any] = ["outbounds": [["tag": "proxy", "protocol": "vless"]]]
+    expect(XrayStatsConfig.merge(into: &empty), "merge into a config without policy")
+    expect(canonical(empty["stats"] ?? "") == "{}", "stats added")
+    expect(canonical(empty["policy"] ?? "") == #"{"system":{"statsOutboundDownlink":true,"statsOutboundUplink":true}}"#, "policy added")
+    var provider: [String: Any] = [
+        "stats": ["keep": 1],
+        "policy": ["levels": ["0": ["handshake": 4, "connIdle": 300]],
+                   "system": ["statsInboundUplink": false, "statsOutboundUplink": false]]]
+    expect(XrayStatsConfig.merge(into: &provider), "merge into a provider policy")
+    let once = canonical(provider)
+    expect(once == #"{"policy":{"levels":{"0":{"connIdle":300,"handshake":4}},"system":{"statsInboundUplink":false,"statsOutboundDownlink":true,"statsOutboundUplink":true}},"stats":{"keep":1}}"#,
+           "existing policy/levels/system keys and stats kept: \(once)")
+    XrayStatsConfig.merge(into: &provider)
+    expect(canonical(provider) == once, "idempotent")
+    var bad: [String: Any] = ["policy": "nope"]
+    expect(!XrayStatsConfig.merge(into: &bad) && (bad["policy"] as? String) == "nope" && bad["stats"] == nil, "non-object policy left untouched")
+    var badSystem: [String: Any] = ["policy": ["system": 5]]
+    expect(!XrayStatsConfig.merge(into: &badSystem), "non-object policy.system refused")
+}
+
+private func statsJSON(_ outbounds: [String: (Int64, Int64)], running: Bool = true, code: String = "") -> String {
+    let o = outbounds.map { "\"\($0.key)\":{\"uplink\":\($0.value.0),\"downlink\":\($0.value.1)}" }.joined(separator: ",")
+    return #"{"running":\#(running),"outbounds":{\#(o)},"error":"","error_code":"\#(code)"}"#
+}
+
+private func testStatsRead() {
+    let r = XrayOutboundStatsRead.parse(statsJSON(["proxy": (150034, 250002), "direct": (7, 9)]))
+    expect(r.usable && r.outbounds["proxy"] == XrayOutboundTraffic(uplink: 150034, downlink: 250002), "parse")
+    expect(!XrayOutboundStatsRead.parse(statsJSON([:], running: false)).usable, "running false")
+    let disabled = XrayOutboundStatsRead.parse(statsJSON([:], code: "stats_disabled"))
+    expect(!disabled.usable && disabled.errorCode == "stats_disabled", "stats_disabled")
+    expect(XrayOutboundStatsRead.parse("garbage").errorCode == "bad_answer", "bad answer")
+}
+
+private func testProxyAccumulator() {
+    let tags = ["proxy", "proxy-b"]
+    var a = UpstreamProxyMeterAccumulator()
+    a.record(XrayOutboundStatsRead.parse(statsJSON(["proxy": (100, 1000), "hop": (100, 1000), "direct": (5, 50)])))
+    expect(a.totals(tags: tags) == (rx: 1000, tx: 100), "only meter_tags (no hop, no direct)")
+    a.record(XrayOutboundStatsRead.parse(statsJSON(["proxy": (300, 3000), "proxy-b": (10, 20)])))
+    expect(a.totals(tags: tags) == (rx: 3020, tx: 310), "cumulative within one core")
+    // Network change: the read before the stop moves this core's counters into the base.
+    a.coreWillStop(XrayOutboundStatsRead.parse(statsJSON(["proxy": (400, 4000), "proxy-b": (10, 20)])))
+    expect(a.totals(tags: tags) == (rx: 4020, tx: 410), "final read before the stop")
+    a.record(XrayOutboundStatsRead.parse(statsJSON(["proxy": (0, 0)]))) // new core from zero
+    expect(a.totals(tags: tags) == (rx: 4020, tx: 410), "restart from zero keeps the total")
+    a.record(XrayOutboundStatsRead.parse(statsJSON(["proxy": (50, 500)])))
+    expect(a.totals(tags: tags) == (rx: 4520, tx: 460), "new core adds on top")
+    // A failed read (stopped core, no answer) loses nothing and adds nothing.
+    a.record(XrayOutboundStatsRead.parse(statsJSON([:], running: false)))
+    a.record(XrayOutboundStatsRead.parse("garbage"))
+    expect(a.totals(tags: tags) == (rx: 4520, tx: 460) && a.failedReads == 2, "failed reads change nothing")
+    a.coreWillStop(XrayOutboundStatsRead.parse(statsJSON([:], running: false)))
+    expect(a.totals(tags: tags) == (rx: 4520, tx: 460), "stop with a failed read keeps the last good one")
+    // A restart that was not read before its stop: the drop is detected, the last read kept.
+    a.record(XrayOutboundStatsRead.parse(statsJSON(["proxy": (70, 700)])))
+    a.record(XrayOutboundStatsRead.parse(statsJSON(["proxy": (5, 60)])))
+    expect(a.totals(tags: tags) == (rx: 4520 + 700 + 60, tx: 460 + 70 + 5), "unread restart: monotonic, nothing lost")
+    var prev: (rx: Int64, tx: Int64) = (0, 0)
+    var b = UpstreamProxyMeterAccumulator()
+    for (i, v) in [(10, 100), (20, 200), (0, 0), (3, 30), (1, 10), (8, 80)].enumerated() {
+        if i == 2 || i == 4 {
+            b.coreWillStop(XrayOutboundStatsRead.parse(statsJSON([:], running: false)))
+        }
+        b.record(XrayOutboundStatsRead.parse(statsJSON(["proxy": (Int64(v.0), Int64(v.1))])))
+        let t = b.totals(tags: ["proxy"])
+        expect(t.rx >= prev.rx && t.tx >= prev.tx, "monotonic at step \(i)")
+        prev = t
+    }
+    expect(b.totals(tags: ["nope"]) == (rx: 0, tx: 0), "a tag outside meter_tags never counts")
+}
+
+private func testMeterTagsEnvelope() {
+    var d = envelopeDict()
+    d["meter_scope"] = "proxy"
+    d["meter_tags"] = ["proxy", "proxy-b", "proxy"]
+    let (e, why) = UpstreamLeaseWire.parseLeaseEnvelope(d)
+    expect(e?.meterTags == ["proxy", "proxy-b"] && e?.meterScope == .proxy, "meter_tags parsed, deduplicated (\(why))")
+    d["meter_tags"] = [NSNumber(value: 1)]
+    expect(UpstreamLeaseWire.parseLeaseEnvelope(d).1 == "meter_tags", "non-string tag refused")
+    d["meter_tags"] = [""]
+    expect(UpstreamLeaseWire.parseLeaseEnvelope(d).1 == "meter_tags", "empty tag refused")
+    d["meter_tags"] = "proxy"
+    expect(UpstreamLeaseWire.parseLeaseEnvelope(d).1 == "meter_tags", "not a list refused")
+    d.removeValue(forKey: "meter_tags")
+    expect(UpstreamLeaseWire.parseLeaseEnvelope(d).0?.meterTags == [], "absent = no tags")
+}
+
+private func testRenewerProxyScope() {
+    final class ScopeLog { var calls: [(UpstreamMeterScope, [String])] = [] }
+    let transport = FakeTransport(), clock = TestClock(), log = ScopeLog()
+    let lock = NSLock()
+    func make(stats: Bool) -> UpstreamLeaseRenewer {
+        UpstreamLeaseRenewer(profileId: "p", transport: transport, nowMs: { clock.now },
+                             byteTotals: { scope, tags in
+                                 lock.lock(); log.calls.append((scope, tags)); lock.unlock()
+                                 return scope == .proxy ? (rx: 777, tx: 33) : (rx: 1, tx: 1)
+                             },
+                             statsAvailable: { stats }, onTerminal: { _ in })
+    }
+    var l = lease(seq: 0, scope: .proxy)
+    l.meterTags = ["proxy"]
+    let r = make(stats: true)
+    r.startActive(lease: l)
+    expect(r.status().meterScope == .proxy, "proxy with tags and stats")
+    clock.advance(300_000)
+    transport.answer(200, renewBody(seq: 1))
+    r.fireForTest()
+    r.drainForTest()
+    expect(transport.snapshot.last?.body == #"{"epoch":7,"meter_scope":"proxy","rx_bytes_delta":777,"seq":1,"tx_bytes_delta":33}"#,
+           "proxy report from the tag sum: \(transport.snapshot.last?.body ?? "")")
+    lock.lock()
+    expect(log.calls.allSatisfy { $0.0 == .proxy && $0.1 == ["proxy"] }, "meter read with scope proxy over meter_tags")
+    lock.unlock()
+    r.stop()
+    let r2 = make(stats: false) // stats_disabled after start
+    r2.startActive(lease: l)
+    expect(r2.status().meterScope == .tunnel, "stats_disabled -> tunnel")
+    r2.stop()
 }
 
 @main
@@ -803,6 +948,12 @@ struct UpstreamLeaseTestsMain {
         testRenewerFlow()
         testRenewerRelease()
         testRenewerPendingAndScope()
+        testScopeDecision()
+        testStatsMerge()
+        testStatsRead()
+        testProxyAccumulator()
+        testMeterTagsEnvelope()
+        testRenewerProxyScope()
         if failures > 0 {
             fputs("Upstream lease tests: \(failures) of \(checks) checks FAILED\n", stderr)
             exit(1)
