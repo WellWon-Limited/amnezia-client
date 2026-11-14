@@ -20,7 +20,8 @@
 //  - Transport failures alone never make the machine leave a working node: it keeps retrying (15 s
 //    doubling to 120 s, or the server's retry_after_s). The server frees the seat after TTL; that gap
 //    is accepted (owner, 13.11). Once the lease's TTL has passed without a successful renewal, the next
-//    contact is a fresh acquire, never a renewal of the dead lease.
+//    contact is a fresh acquire, never a renewal of the dead lease: one attempt AT the deadline itself
+//    (whatever retry was pending - the seat is unaccounted from that moment), then the normal backoff.
 //  - not_entitled, over_quota, disabled, lease_gone: leave the node at once (LeaveNode + the code).
 //    no_seat (and a 429/503/transport failure) before the tunnel is up: try the next candidate.
 //    During a session (a re-acquire after the TTL passed while the API was unreachable): no_seat means
@@ -259,6 +260,7 @@ public:
         m_nextRenewMs = (m_kind == LeaseKind::Session) ? nowMs + renewDelayMs(g.renewAfterS) : -1;
         m_retryAtMs = 0;
         m_failures = 0;
+        m_expiryAttempted = false;
         m_phase = LeasePhase::Active;
         m_ready = true;
         s.wakeAtMs = wake(nowMs);
@@ -331,9 +333,12 @@ public:
         nowMs = clock(nowMs);
         if (m_phase == LeasePhase::Active && m_inflight == Inflight::None) {
             if (nowMs >= m_deadlineMs) {
-                // The lease is dead: a session re-acquires (never renews a dead lease); a probe ends.
-                if (m_kind == LeaseKind::Session && nowMs >= m_retryAtMs)
+                // The lease is dead: a session re-acquires (never renews a dead lease) - once at once,
+                // then on the backoff; a probe ends.
+                if (m_kind == LeaseKind::Session && (!m_expiryAttempted || nowMs >= m_retryAtMs)) {
+                    m_expiryAttempted = true;
                     sendAcquire(nowMs, s);
+                }
             } else if (m_frozenValid) {
                 if (nowMs >= m_retryAtMs)
                     sendRenew(nowMs, s);
@@ -503,8 +508,11 @@ private:
     {
         if (m_phase != LeasePhase::Active || m_inflight != Inflight::None)
             return -1;
-        if (nowMs >= m_deadlineMs)
-            return m_kind == LeaseKind::Session ? qMax(nowMs, m_retryAtMs) : -1;
+        if (nowMs >= m_deadlineMs) {
+            if (m_kind != LeaseKind::Session)
+                return -1;
+            return m_expiryAttempted ? qMax(nowMs, m_retryAtMs) : nowMs;
+        }
         qint64 next = m_deadlineMs;
         if (m_frozenValid)
             next = qMin(next, qMax(nowMs, m_retryAtMs));
@@ -536,6 +544,7 @@ private:
     qint64 m_requestSentMs = 0;
     bool m_ready = false;
     bool m_configChangedNoted = false;
+    bool m_expiryAttempted = false; // the one immediate re-acquire at the deadline was sent
     qint64 m_lastNow = 0;
 };
 

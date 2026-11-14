@@ -535,7 +535,7 @@ static QJsonArray leaseScenarios()
             r.acquireId(oldId, grantJ(), T + 30);
             r.start("session", "tunnel", 100, T + 40);
         });
-    add("expiry_reacquire_new_lease", {"dead_lease_reacquired", "seq_restarts_on_new_lease", "doubt_dropped_on_new_lease", "unsent_bytes_carry"},
+    add("expiry_reacquire_new_lease", {"dead_lease_reacquired", "reacquire_at_deadline_immediately", "seq_restarts_on_new_lease", "doubt_dropped_on_new_lease", "unsent_bytes_carry"},
         [](Rec &r) {
             r.start();
             r.acquire(grantJ(kLA, 4), T);
@@ -554,6 +554,31 @@ static QJsonArray leaseScenarios()
         r.failUntilAcquire();
         r.acquire(grantJ(kLA, 4), r.now + 1);
         r.tick(r.now + 1000);
+    });
+    add("expiry_immediate_despite_pending_retry", {"reacquire_at_deadline_immediately", "backoff_after_the_immediate_attempt", "immediate_again_for_the_next_lease"},
+        [](Rec &r) {
+            r.start();
+            r.acquire(grantJ(), T);
+            r.tick(T + 300000);
+            r.renew(refusedJ("upstream_unavailable", 900), T + 300000); // retry pending until T + 1200000
+            r.tick(r.deadline() - 1);
+            r.tick(r.deadline());                                          // re-acquire at the deadline
+            r.acquire(failedJ(), r.now + 100);
+            r.tick(r.now + 100);                                           // backoff: nothing yet
+            r.tick(r.wake());
+            r.acquire(grantJ(kLB, 0, S0 + 3000000), r.now + 1);
+            r.tick(r.wake());                                              // renewal of the new lease
+            r.renew(refusedJ("rate_limited", 900), r.now);
+            r.tick(r.wake());                                              // = the new deadline
+        });
+    add("renew_in_flight_across_deadline", {"reacquire_at_deadline_immediately"}, [](Rec &r) {
+        r.start();
+        r.acquire(grantJ(kLA, 0, S0 + 900000, "session", 450), T);
+        r.tick(T + 450000);
+        r.renew(refusedJ("rate_limited", 449), T + 450000);
+        r.tick(r.wake());                                  // T + 899000: the retry, just before the deadline
+        r.renew(failedJ(), r.deadline() + 500);           // its failure lands after the deadline
+        r.tick(r.wake());                                  // re-acquire at once
     });
     add("expiry_same_lease_applied", {"doubt_dropped_if_applied"}, [](Rec &r) {
         r.start();

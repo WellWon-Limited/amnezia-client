@@ -588,6 +588,42 @@ static void expiryRule()
     s = r.tick(s.wakeAtMs);
     s = r.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireRefused(UpstreamErrorCode::Disabled), r.deadlineMs() + 200000);
     CHECK(s.has(LeaseActionKind::LeaveNode) && r.phase() == LeasePhase::Left);
+    // At the deadline the re-acquire goes out AT ONCE, even with a long retry pending (here the server
+    // asked for 900 s right before the deadline); after that attempt fails, the normal backoff applies.
+    UpstreamLeaseMachine w = started(s);
+    s = w.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson()), T);
+    s = w.tick(T + 300000);
+    s = w.onRenewReply(sentId(s, LeaseActionKind::SendRenew), renewRefused(UpstreamErrorCode::UpstreamUnavailable, 900), T + 300000);
+    const qint64 dl = w.deadlineMs();
+    CHECK(s.wakeAtMs == dl);                         // not T + 1200000
+    CHECK(w.tick(dl - 1).actions.isEmpty());
+    s = w.tick(dl);
+    CHECK(s.has(LeaseActionKind::SendAcquire) && !s.has(LeaseActionKind::SendRenew));
+    s = w.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), acquireFailed(), dl + 100);
+    CHECK(s.wakeAtMs > dl + 100);                    // backoff, not another immediate attempt
+    CHECK(w.tick(dl + 200).actions.isEmpty());
+    s = w.tick(s.wakeAtMs);
+    CHECK(s.has(LeaseActionKind::SendAcquire));
+    // The rule holds again for the NEXT lease: granted, renewals fail past its deadline -> at once again.
+    s = w.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson(kLeaseB, 0, kServerT0 + 3000000)), w.deadlineMs() + 1);
+    const qint64 t2 = w.deadlineMs() - 1000;
+    s = w.tick(t2 - 100000);
+    s = w.onRenewReply(sentId(s, LeaseActionKind::SendRenew), renewRefused(UpstreamErrorCode::RateLimited, 900), t2 - 100000);
+    CHECK(s.wakeAtMs == w.deadlineMs());
+    s = w.tick(w.deadlineMs());
+    CHECK(s.has(LeaseActionKind::SendAcquire));
+    // A renewal sent before the deadline and failing after it: the re-acquire is due at once.
+    UpstreamLeaseMachine y = started(s);
+    s = y.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson(kLeaseA, 0, kServerT0 + 900000, "session", 450)), T);
+    s = y.tick(T + 450000);
+    s = y.onRenewReply(sentId(s, LeaseActionKind::SendRenew), renewRefused(UpstreamErrorCode::RateLimited, 449), T + 450000);
+    CHECK(s.wakeAtMs == T + 899000);
+    s = y.tick(T + 899000);
+    CHECK(s.has(LeaseActionKind::SendRenew));
+    s = y.onRenewReply(sentId(s, LeaseActionKind::SendRenew), renewFailed(), y.deadlineMs() + 500);
+    CHECK(s.wakeAtMs == y.deadlineMs() + 500);       // immediate, not the 30 s backoff
+    s = y.tick(y.deadlineMs() + 500);
+    CHECK(s.has(LeaseActionKind::SendAcquire));
     // A new accounting epoch on the re-acquire: counters restart.
     UpstreamLeaseMachine e = started(s);
     s = e.onAcquireReply(sentId(s, LeaseActionKind::SendAcquire), granted(leaseJson()), T);

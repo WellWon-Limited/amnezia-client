@@ -121,11 +121,28 @@ static void verdict()
     CHECK(is(judgeUpstreamCheck(in), UpstreamVerdict::Unverifiable, "unverifiable", true));
     in.egressClass = QStringLiteral("upstream-known");
     CHECK(is(judgeUpstreamCheck(in), UpstreamVerdict::Works, "verified_upstream_class", true));
-    // The leak proof wins over the class.
+    // b above c: an equal net token wins over the class.
     in = good();
     in.egressClass = QStringLiteral("upstream-known");
     in.egressNetToken = in.accessNetToken;
     CHECK(is(judgeUpstreamCheck(in), UpstreamVerdict::NotThroughProvider, "egress_is_access_net", false));
+    // c above d: a provider's Russian exit in the user's own ASN, the exit known as upstream: passes
+    // (tokens differ, and also when tokens are unknown).
+    in = good();
+    in.egressClass = QStringLiteral("upstream-known");
+    in.egressAsn = in.accessAsn;
+    CHECK(is(judgeUpstreamCheck(in), UpstreamVerdict::Works, "verified_upstream_class", true));
+    in.egressNetToken.clear();
+    CHECK(is(judgeUpstreamCheck(in), UpstreamVerdict::Works, "verified_upstream_class", true));
+    // d: the same equal ASN without the class is a leak, also when the tokens differ.
+    in.egressClass = QStringLiteral("other");
+    CHECK(is(judgeUpstreamCheck(in), UpstreamVerdict::NotThroughProvider, "egress_is_access_asn", false));
+    in.egressClass.clear();
+    in.egressNetToken = QStringLiteral("net-b");
+    CHECK(is(judgeUpstreamCheck(in), UpstreamVerdict::NotThroughProvider, "egress_is_access_asn", false));
+    // An equal ASN never becomes "unverifiable" or "verified_net_token".
+    in.accessNetToken.clear();
+    CHECK(is(judgeUpstreamCheck(in), UpstreamVerdict::NotThroughProvider, "egress_is_access_asn", false));
     // Unverifiable: one side missing (each way), the strict switch decides.
     for (int side = 0; side < 4; ++side) {
         in = good();

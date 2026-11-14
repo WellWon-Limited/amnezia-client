@@ -10,13 +10,19 @@
 //  1. data (any failure -> NoData): requested > 0 (bad_request), a first byte (no_first_byte), TTFB within
 //     its limit (ttfb_timeout), no stall above its limit (stalled), exactly the requested size
 //     (incomplete / oversize), digest (digest_mismatch), total time within its hard limit (total_timeout);
-//  2. path: egress class "tribe-node" is impossible for an upstream node - the bytes came out of one of
-//     OUR exits, so the leased profile did not carry them (a stale own tunnel, a wrong route): treated as
-//     NotThroughProvider (egress_tribe_node), never as works. Then the leak proof: egress net token equal
-//     to the access net token (egress_is_access_net), or egress ASN equal to the access ASN when both are
-//     known (egress_is_access_asn) -> NotThroughProvider. Then the positive proof: class
-//     "upstream-known" (verified_upstream_class), different net tokens (verified_net_token), different
-//     ASNs (verified_asn). Nothing comparable on one side -> Unverifiable (reason unverifiable).
+//  2. path, in this order (decision of 14.11):
+//     a. egress class "tribe-node" is impossible for an upstream node - the bytes came out of one of OUR
+//        exits, so the leased profile did not carry them (a stale own tunnel, a wrong route):
+//        NotThroughProvider (egress_tribe_node), never works;
+//     b. both net tokens known and EQUAL (the same /20): NotThroughProvider (egress_is_access_net) -
+//        decisive, nothing overrides it;
+//     c. class "upstream-known": verified (verified_upstream_class) - ABOVE the ASN comparison: the server
+//        learns an exit as upstream-known only from devices whose own network differed, so it outweighs an
+//        ASN coincidence (large Russian operators run access and cloud hosting in one ASN);
+//     d. both ASNs known and equal (tokens differ or unknown): NotThroughProvider (egress_is_access_asn);
+//     e. tokens known and different: verified (verified_net_token); ASNs known and different: verified
+//        (verified_asn);
+//     f. nothing comparable: Unverifiable (reason unverifiable).
 //  3. time: a verified, complete check past the soft time -> Slow (reason slow; pathReason keeps the
 //     proof). `slow` is reported for an Unverifiable result too.
 // passes = Works or Slow, or Unverifiable when the server has not made it strict
@@ -134,11 +140,10 @@ inline UpstreamVerdictResult judgeUpstreamCheck(const UpstreamCheckInput &in)
         return leak("egress_tribe_node");
     if (tokensKnown && in.egressNetToken == in.accessNetToken)
         return leak("egress_is_access_net");
-    if (asnKnown && in.egressAsn == in.accessAsn)
-        return leak("egress_is_access_asn");
-
     if (cls == UpstreamEgressClass::UpstreamKnown)
         r.pathReason = QStringLiteral("verified_upstream_class");
+    else if (asnKnown && in.egressAsn == in.accessAsn)
+        return leak("egress_is_access_asn");
     else if (tokensKnown)
         r.pathReason = QStringLiteral("verified_net_token");
     else if (asnKnown)
