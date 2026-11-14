@@ -840,6 +840,9 @@ signals:
     void rollbackNoticeChanged();
     void changed();
     void error(const QString &message);
+    // AVPN upstream nodes (release A): a short non-blocking message (the notification toast, never the error
+    // pop-up) - the app left an upstream node and is already connecting the next one.
+    void notice(const QString &message);
     // AVPN (macOS): на старте коннекта обнаружен другой активный VPN (чужой full-tunnel/демон) →
     // конфликт маршрутов («крутится, не подключается»). UI показывает уведомление «отключите другой VPN».
     void vpnConflict(const QString &name);
@@ -1040,6 +1043,8 @@ private:
     void finishUpstreamVerify(int epoch, const avpn::UpstreamVerdictResult &v, const QString &facts);
     // The lease owner asked to leave the running upstream node (deferred from the adapter's signal).
     void onUpstreamLeave(const QString &code, const QString &detail = QString());
+    // Release A: the notice (signal notice) for leaving an upstream node by its code; no text = nothing.
+    void noticeUpstreamLeft(const QString &code);
     // A newer upstream_revision was seen (lease answer, renewal, status, standby pack): one refresh.
     void noteUpstreamRevision(qint64 revision);
     // Standby pack (contract §2): fetched while the API is reachable - at start, on foreground, when the

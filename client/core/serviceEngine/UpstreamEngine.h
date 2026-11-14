@@ -245,6 +245,35 @@ inline UpstreamEarlyRetry decideUpstreamEarlyRetry(bool notYet, int retriesSoFar
     return d;
 }
 
+// --- what the user is told when the app leaves an upstream node (release A, point 16) ------------------
+// One short non-blocking message per kind (AvpnEngineQml::upstreamNoticeText, the notification toast); the
+// code itself goes only to the journal - never on screen. Slow and Unverifiable are not errors: no message.
+enum class UpstreamNotice {
+    None,        // no message (transient start problems, slow, unverifiable, unknown codes)
+    SeatsBusy,   // every seat of the provider is taken: the next node is being connected
+    NoTraffic,   // the provider path does not carry data / not through the provider / seat unconfirmed
+    Unavailable, // the server ended or refused this node for us (disabled, lease gone, entitlement, quota)
+};
+
+// code = a lease reason (UpstreamLeaseMachine LeaveNode / TryNextCandidate, the start failure sink, the
+// extension status) or an upstream verdict name (upstreamVerdictName); a "code/detail" start failure is
+// judged by its code.
+inline UpstreamNotice upstreamNoticeFor(const QString &codeIn)
+{
+    const QString code = codeIn.section(QLatin1Char('/'), 0, 0).trimmed();
+    if (code == QLatin1String("no_seat") || code == QLatin1String("no_seat_reacquire")
+        || code == QLatin1String("no_seat_standby"))
+        return UpstreamNotice::SeatsBusy;
+    if (code == QLatin1String("no_data") || code == QLatin1String("not_through_provider")
+        || code == QLatin1String("standby_unconfirmed"))
+        return UpstreamNotice::NoTraffic;
+    if (code == QLatin1String("disabled") || code == QLatin1String("lease_gone") || code == QLatin1String("not_entitled")
+        || code == QLatin1String("over_quota") || code == QLatin1String("bridge_refused")
+        || code == QLatin1String("renew_rejected"))
+        return UpstreamNotice::Unavailable;
+    return UpstreamNotice::None;
+}
+
 // --- tunnel owner status (contract §5) and its rules ----------------------------------------------------
 
 struct UpstreamStatusDecision {

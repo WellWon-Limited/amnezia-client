@@ -15,6 +15,10 @@ import "../../Controls2" // PageType
 // реконнект-семантика — в TribeEngine.pinAndReconnect (kill-switch features.picker_instant_reconnect).
 // AVPN awg31-xray-v1 (спека 2026-09-01 §2.3): у локации может быть несколько транспортов
 // (Amnezia/Xray) — бейджи в строке + селектор режима «Авто / Amnezia / Xray» над списком.
+// AVPN upstream nodes (release A, point 16): a provider profile (role `upstream`) is an ordinary row - our
+// label (the engine never passes the server's text), flag or a globe tile, the Xray badge, neutral RTT
+// ("—", bars off: no ICMP target). The engine keys it as a location of its own (never merged with ours);
+// such rows come after ours in the engine's order (tier, then pool order). Flag off: no such row exists.
 PageType {
     id: root
 
@@ -101,11 +105,12 @@ PageType {
 
     function computeCountries() {
         const byLoc = {}
+        const firstAt = {}   // AVPN upstream nodes: the engine's order of a location (its first pool row)
         for (let i = 0; i < pool.length; ++i) {
             const n = pool[i]
             if (!n || n.alive !== true) continue
             const key = root.locationKeyOf(n)
-            if (!byLoc[key]) byLoc[key] = []
+            if (!byLoc[key]) { byLoc[key] = []; firstAt[key] = i }
             byLoc[key].push(n)
         }
         const q = query.trim().toLowerCase()
@@ -130,9 +135,12 @@ PageType {
             const disabled = usable.length === 0
             const best = root.bestOf(disabled ? nodes : usable)
             const cc = String(best.countryCode || "??").toUpperCase()
+            // AVPN upstream nodes: a provider profile row (its location holds only itself).
+            const isUp = best.upstream === true
             // Имя локации: движок отдаёт подпись самой ноды, иначе подпись соседа по хосту (AWG),
             // иначе название страны (nodePool, pickerDisplay) — код региона («ee») не показываем.
-            const name = best.name || cc
+            // Upstream without a country: a neutral word, never a code.
+            const name = best.name || (isUp ? qsTr("Сервер") : cc)
             if (q && !(name.toLowerCase().includes(q) || cc.toLowerCase().includes(q)
                        || String(best.region || "").toLowerCase().includes(q)))
                 continue
@@ -162,8 +170,13 @@ PageType {
             }
             out.push({ key: key, cc: cc, name: name, nodeId: best.nodeId,
                        rtt: best.measuredRttMs,
+                       // upstream: no RTT is ever measured (no ICMP target) - bars stay off, not a
+                       // health guess that would read as a signal
                        bars: best.measuredBars >= 0 ? best.measuredBars
-                                                    : Math.round((best.health || 0) * 5),
+                                                    : (isUp ? 0 : Math.round((best.health || 0) * 5)),
+                       upstream: isUp,
+                       tier: isUp ? Number(best.upstreamTier || 0) : 0,
+                       order: isUp ? firstAt[key] : 0,
                        badges: badges,
                        disabled: disabled,
                        // причина серой строки: транспорт есть, но не тот режим — или клиент его не умеет
@@ -174,6 +187,9 @@ PageType {
         }
         out.sort(function(a, b) {
             if (a.disabled !== b.disabled) return a.disabled ? 1 : -1   // серые — вниз
+            // AVPN upstream nodes: provider rows after ours, in the engine's order (tier, then pool)
+            if (a.upstream !== b.upstream) return a.upstream ? 1 : -1
+            if (a.upstream) return (a.tier - b.tier) || (a.order - b.order)
             const am = a.rtt >= 0, bm = b.rtt >= 0
             if (am !== bm) return am ? -1 : 1
             if (am) return a.rtt - b.rtt
@@ -191,6 +207,24 @@ PageType {
     }
 
     Rectangle { anchors.fill: parent; color: Theme.color.bg800 }
+
+    // AVPN upstream nodes: placeholder of a row without a flag - the kit's "globe" stroke icon on the flag tile.
+    Component {
+        id: globeTile
+        Rectangle {
+            radius: width / 2
+            color: Theme.color.surface3
+            border.width: 1
+            border.color: Theme.color.border
+            TribeStrokeIcon {
+                anchors.centerIn: parent
+                width: parent.width * 0.5
+                height: parent.height * 0.5
+                icon: "globe"
+                tint: Theme.color.text3
+            }
+        }
+    }
 
     // свайп слева-направо = «назад» (жалоба 2026-07-11)
     TribeEdgeBack { onTriggered: root.back() }
@@ -458,6 +492,9 @@ PageType {
                             Layout.preferredWidth: 38
                             Layout.preferredHeight: 38
                             code: row.modelData.cc
+                            // AVPN upstream nodes: a provider row without a country - the kit's globe on a
+                            // flag tile (own rows keep their previous look)
+                            fallback: row.modelData.upstream ? globeTile : null
                         }
 
                         ColumnLayout {

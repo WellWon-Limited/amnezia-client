@@ -254,6 +254,12 @@ PageType {
         function onError(message) {
             Haptic.playArmed("error") // AVPN (haptics): ошибка коннекта после действия юзера
         }
+        // AVPN upstream nodes (release A): the app left a provider node and is connecting the next one -
+        // the short non-blocking toast (closes by itself), never the error pop-up. Only an upstream node
+        // emits it (features.upstream_nodes off: never).
+        function onNotice(message) {
+            PageController.showNotificationMessage(message)
+        }
         // AVPN (device_fingerprint): rehome-гейт 403 при переносе по диплинку/QR — диплинк может
         // прилететь, когда живёт только эта вкладка. Терминально: тост без ретраев.
         function onFingerprintMismatch() {
@@ -1006,7 +1012,9 @@ PageType {
                         Text {
                             id: nodeName
                             width: parent.width
-                            text: root.curNode.hasNode ? (root.curNode.name || root.curNode.countryCode || "")
+                            // AVPN upstream nodes: a provider node without a country - a neutral word, never a code
+                            text: root.curNode.hasNode ? (root.curNode.name || root.curNode.countryCode
+                                                          || (root.curNode.upstream === true ? qsTr("Сервер") : ""))
                                   : !root.subLoadedNow ? (root.subOfflineNow ? qsTr("Нет связи с Tribe")
                                                                              : qsTr("Загружаем серверы…"))
                                   : qsTr("Умный выбор сервера")
@@ -1026,7 +1034,9 @@ PageType {
                                 anchors.verticalCenter: parent.verticalCenter
                                 visible: root.shownProto.length > 0
                                 readonly property bool xray: root.shownProto === "xray"
-                                label: xray ? qsTr("Xray Reality")
+                                // AVPN upstream nodes: a provider profile is Xray, not necessarily Reality -
+                                // the same word as its badge in the server list
+                                label: xray ? (root.curNode.upstream === true ? qsTr("Xray") : qsTr("Xray Reality"))
                                             : (root.shownProtoVersion.length > 0
                                                ? qsTr("Amnezia v%1").arg(root.shownProtoVersion)
                                                : qsTr("Amnezia"))

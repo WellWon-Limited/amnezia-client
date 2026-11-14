@@ -222,6 +222,11 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     m_tunnel.setUpstreamStartFailureSink([this](const QString &nodeId, const QString &code) {
         m_engine.excludeForAttempt(nodeId, code);
         reliabilityEvent(QStringLiteral("upstream_start_failed node=%1 code=%2").arg(nodeId, code));
+        // Release A: tell the user only when the restart really goes on to another node (with none left the
+        // existing error path speaks). Deferred: this runs inside the tunnel adapter's stack.
+        const avpn::SubscriptionNode *next = m_engine.nextCandidate();
+        if (next && next->nodeId != nodeId)
+            noticeUpstreamLeft(code);
     });
     connect(&m_tunnel, &avpn::VpnConnectionTunnelControl::upstreamLeaveRequested, this,
             [this](const QString &code, const QString &detail) {
@@ -6188,6 +6193,23 @@ static QString humanPinError(const QString &technical)
 
 // AVPN awg31-xray-v1: тот же маппер для ошибок connect() (guardedStart): стабильные префиксы движка
 // → человеческий текст; всё прочее — как пришло (те же строки, что и раньше).
+// AVPN upstream nodes (release A, point 16): the user's text for leaving an upstream node; the code stays in
+// the journal. UpstreamEngine.h::upstreamNoticeFor decides the kind.
+static QString upstreamNoticeText(avpn::UpstreamNotice n)
+{
+    switch (n) {
+    case avpn::UpstreamNotice::SeatsBusy:
+        return AvpnEngineQml::tr("Сейчас все места заняты — подключаем следующую");
+    case avpn::UpstreamNotice::NoTraffic:
+        return AvpnEngineQml::tr("Сервер не пропускает трафик — подключаем следующий");
+    case avpn::UpstreamNotice::Unavailable:
+        return AvpnEngineQml::tr("Этот сервер сейчас недоступен — подключаем другой");
+    case avpn::UpstreamNotice::None:
+        break;
+    }
+    return QString();
+}
+
 static QString humanEngineError(const QString &technical)
 {
     if (technical.startsWith(QLatin1String("no_transport")))
@@ -6611,15 +6633,21 @@ void AvpnEngineQml::finishVerify(int epoch, bool ok, const QString &failReason)
     // Движок: история (провал) + другой транспорт той же локации через двухфазный свитч
     // (down → Disconnected → up), потом соседняя локация; кандидатов нет → Error при поднятом
     // туннеле — гасим честно через reconcile (намерение OFF), как внешний провал.
+    const bool leftUpstream = m_engine.currentNodeIsUpstream(); // release A: before the engine moves on
     m_engine.verifyFailed(reason);
     persistTransportHistory();
     // AVPN (независимое ревью волны, MAJOR-1): исчерпан кап подряд идущих провалов data-plane —
     // отдельный текст (дело не в конкретном сервере, а в сети/ТСПУ), намерение снимается там же.
-    if (!surrenderIfDataPlaneDead() && m_engine.state() == avpn::EngineState::Error) {
+    const bool surrendered = surrenderIfDataPlaneDead();
+    if (!surrendered && m_engine.state() == avpn::EngineState::Error) {
         emit error(tr("Сервер не пропускает трафик — попробуйте другой сервер"));
         m_wantConnected = false;
         reliabilityEvent(QStringLiteral("intent_off why=verify_failed")); // U10: кто снял намерение
         m_needsRestart = false;
+    } else if (!surrendered && leftUpstream && m_wantConnected) {
+        // Upstream nodes (release A): the data check of a provider node failed and the next node is being
+        // connected - a short notice by the verdict (no_data / not_through_provider); never for own nodes.
+        noticeUpstreamLeft(m_pathCheck);
     }
     m_busy = m_engine.state() == avpn::EngineState::Switching || m_op != Op::None; // волна-4: стоп surrender в пути
     emit changed();
@@ -10051,6 +10079,15 @@ void AvpnEngineQml::finishUpstreamVerify(int epoch, const avpn::UpstreamVerdictR
     finishVerify(epoch, false, QStringLiteral("upstream %1 (failover)").arg(m_pathCheck));
 }
 
+void AvpnEngineQml::noticeUpstreamLeft(const QString &code)
+{
+    const QString text = upstreamNoticeText(avpn::upstreamNoticeFor(code));
+    if (text.isEmpty())
+        return;
+    reliabilityEvent(QStringLiteral("upstream_notice code=%1").arg(code.section(QLatin1Char('/'), 0, 0)));
+    QTimer::singleShot(0, this, [this, text]() { emit notice(text); });
+}
+
 void AvpnEngineQml::onUpstreamLeave(const QString &code, const QString &detail)
 {
     const QString node = m_engine.currentNodeId();
@@ -10062,11 +10099,14 @@ void AvpnEngineQml::onUpstreamLeave(const QString &code, const QString &detail)
     persistTransportHistory();
     // The same handling as a failed data check (finishVerify): the cap gives up honestly; no candidate
     // left -> Error with the tunnel up -> intent off, the tunnel goes down through reconcile.
-    if (!surrenderIfDataPlaneDead() && m_engine.state() == avpn::EngineState::Error) {
+    const bool surrendered = surrenderIfDataPlaneDead();
+    if (!surrendered && m_engine.state() == avpn::EngineState::Error) {
         emit error(tr("Сервер не пропускает трафик — попробуйте другой сервер"));
         m_wantConnected = false;
         reliabilityEvent(QStringLiteral("intent_off why=upstream_leave"));
         m_needsRestart = false;
+    } else if (!surrendered && m_wantConnected) {
+        noticeUpstreamLeft(code); // release A: moving on to the next node
     }
     m_busy = m_engine.state() == avpn::EngineState::Switching || m_op != Op::None;
     emit changed();

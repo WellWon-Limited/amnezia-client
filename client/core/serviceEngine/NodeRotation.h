@@ -196,6 +196,11 @@ inline bool isManualOnlyNode(const SubscriptionNode &n)
 // транспорта и ротация «Сменить сервер» работают по локациям, не по узлам.
 inline QString locationKeyOf(const SubscriptionNode &n)
 {
+    // AVPN upstream nodes (release A, point 16): a provider profile is always a location of its own - a
+    // host_id the server might send must never merge it into one of OUR hosts (picker row, pin, display
+    // label and exit RTT of the location), nor ours into it.
+    if (n.upstream.has_value())
+        return QStringLiteral("u:") + n.nodeId;
     if (n.hostId > 0)
         return QStringLiteral("h:") + QString::number(n.hostId);
     if (!n.countryCode.isEmpty())

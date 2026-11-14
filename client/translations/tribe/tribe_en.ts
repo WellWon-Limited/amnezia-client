@@ -1025,7 +1025,7 @@
         <translation>Our servers are starting up — trial access will arrive in an upcoming update, no account needed</translation>
     </message>
     <message>
-        <location line="+17"/>
+        <location line="+23"/>
         <source>Это устройство привязано к другому аккаунту. Обратитесь в поддержку — мы поможем.</source>
         <translation>This device is linked to another account. Contact support — we&apos;ll help.</translation>
     </message>
@@ -1066,12 +1066,12 @@
     </message>
     <message>
         <location line="+203"/>
-        <location line="+449"/>
+        <location line="+453"/>
         <source>Проверяем трафик…</source>
         <translation>Checking traffic…</translation>
     </message>
     <message>
-        <location line="-447"/>
+        <location line="-451"/>
         <source>Трафик шёл мимо VPN — пробуем другой путь</source>
         <translation>Traffic went around the VPN — trying another route</translation>
     </message>
@@ -1096,7 +1096,7 @@
         <translation>Connected, but traffic is not getting through</translation>
     </message>
     <message>
-        <location line="-679"/>
+        <location line="-685"/>
         <source>Нет связи</source>
         <translation>No connection</translation>
     </message>
@@ -1106,7 +1106,7 @@
         <translation>Loading…</translation>
     </message>
     <message>
-        <location line="+681"/>
+        <location line="+687"/>
         <source>Доступ приостановлен — подписка истекла</source>
         <translation>Access paused — subscription expired</translation>
     </message>
@@ -1121,9 +1121,19 @@
         <translation>ONLINE</translation>
     </message>
     <message>
-        <location line="+74"/>
+        <location line="+56"/>
+        <source>Сервер</source>
+        <translation>Server</translation>
+    </message>
+    <message>
+        <location line="+22"/>
         <source>Xray Reality</source>
         <translation>Xray Reality</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Xray</source>
+        <translation>Xray</translation>
     </message>
     <message>
         <location line="+2"/>
@@ -1136,7 +1146,7 @@
         <translation>Amnezia</translation>
     </message>
     <message>
-        <location line="-22"/>
+        <location line="-24"/>
         <source>Нет связи с Tribe</source>
         <translation>No connection to Tribe</translation>
     </message>
@@ -1151,7 +1161,7 @@
         <translation>Smart server selection</translation>
     </message>
     <message>
-        <location line="+31"/>
+        <location line="+33"/>
         <source>Повторяем автоматически</source>
         <translation>Retrying automatically</translation>
     </message>
@@ -1166,12 +1176,12 @@
         <translation>The service is starting a node</translation>
     </message>
     <message>
-        <location line="-55"/>
+        <location line="-59"/>
         <source> мс</source>
         <translation> ms</translation>
     </message>
     <message>
-        <location line="+101"/>
+        <location line="+105"/>
         <source>Российский сервер: доступность сервисов — как внутри РФ</source>
         <translation>Russian server: service availability matches what you get inside Russia</translation>
     </message>
@@ -1677,7 +1687,12 @@ A gift for every friend!</translation>
 <context>
     <name>PageServersTribe</name>
     <message>
-        <location filename="../../ui/qml/Tribe/Pages/PageServersTribe.qml" line="+171"/>
+        <location filename="../../ui/qml/Tribe/Pages/PageServersTribe.qml" line="+143"/>
+        <source>Сервер</source>
+        <translation>Server</translation>
+    </message>
+    <message>
+        <location line="+41"/>
         <source>недоступно для этого режима</source>
         <translation>unavailable for this mode</translation>
     </message>
@@ -1687,7 +1702,7 @@ A gift for every friend!</translation>
         <translation>unavailable in this version</translation>
     </message>
     <message>
-        <location line="+44"/>
+        <location line="+65"/>
         <source>Выбор сервера</source>
         <translation>Choose server</translation>
     </message>
@@ -1752,7 +1767,7 @@ A gift for every friend!</translation>
         <translation>ALL LOCATIONS</translation>
     </message>
     <message>
-        <location line="+92"/>
+        <location line="+95"/>
         <source>ONLINE</source>
         <translation>ONLINE</translation>
     </message>
@@ -2439,12 +2454,12 @@ You can attach a photo or video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+2928"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+3142"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Label «%1» — measurement WITHOUT our tunnel. Turn off Tribe VPN first.</translation>
     </message>
     <message>
-        <location line="+64"/>
+        <location line="+67"/>
         <source>Свип: пул нод пуст — обнови подписку</source>
         <translation>Sweep: node pool is empty — refresh your subscription</translation>
     </message>
@@ -2539,7 +2554,7 @@ You can attach a photo or video.</translation>
         <translation>Report sent to developer ✓</translation>
     </message>
     <message>
-        <location line="-2319"/>
+        <location line="-2418"/>
         <source>Предыдущей версии для возврата нет</source>
         <translation>There is no previous version to go back to</translation>
     </message>
@@ -2574,7 +2589,7 @@ You can attach a photo or video.</translation>
         <translation>Current server</translation>
     </message>
     <message>
-        <location line="+354"/>
+        <location line="+366"/>
         <source>Нет активной подписки. Оформите её, чтобы подключиться.</source>
         <translation>No active subscription. Get one to connect.</translation>
     </message>
@@ -2584,7 +2599,7 @@ You can attach a photo or video.</translation>
         <translation>Could not refresh the server list. Try connecting again.</translation>
     </message>
     <message>
-        <location line="+168"/>
+        <location line="+247"/>
         <source>Отправляем…</source>
         <translation>Sending…</translation>
     </message>
@@ -2599,7 +2614,7 @@ You can attach a photo or video.</translation>
         <translation>Recording, sent at %1</translation>
     </message>
     <message>
-        <location line="+1116"/>
+        <location line="+1124"/>
         <source>Этот отчёт уже доставлен</source>
         <translation>This report has already been delivered</translation>
     </message>
@@ -2680,17 +2695,17 @@ You can attach a photo or video.</translation>
         <translation>baseline and amnezia see the same egress (%1) — looks like the VPN wasn&apos;t off during the baseline measurement</translation>
     </message>
     <message>
-        <location line="+1050"/>
+        <location line="+1079"/>
         <source>Установка службы VPN отменена</source>
         <translation>VPN service installation cancelled</translation>
     </message>
     <message>
-        <location line="+135"/>
+        <location line="+139"/>
         <source>Не удалось установить службу VPN</source>
         <translation>Couldn&apos;t install the VPN service</translation>
     </message>
     <message>
-        <location line="+484"/>
+        <location line="+551"/>
         <source>Не удалось отключить VPN. Повторите или отключите его в Настройках iOS.</source>
         <translation>Could not turn off the VPN. Try again or turn it off in iOS Settings.</translation>
     </message>
@@ -2706,38 +2721,54 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+55"/>
-        <location line="+14"/>
+        <location line="+31"/>
         <source>Сервер недоступен в этой версии приложения — обновите приложение</source>
         <translation>This server is not supported in this app version — please update the app</translation>
     </message>
     <message>
-        <location line="-11"/>
-        <location line="+9"/>
+        <location line="-28"/>
+        <location line="+26"/>
         <source>У этого сервера нет выбранного транспорта — переключите режим на «Авто»</source>
         <translation>This server has no transport for the selected mode — switch the mode to “Auto”</translation>
     </message>
     <message>
-        <location line="-8"/>
+        <location line="-25"/>
         <source>Не удалось выбрать сервер — обновите список серверов</source>
         <translation>Could not pick a server — refresh the server list</translation>
     </message>
     <message>
-        <location line="+120"/>
+        <location line="+11"/>
+        <source>Сейчас все места заняты — подключаем следующую</source>
+        <translation>All seats are taken right now — connecting the next server</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Сервер не пропускает трафик — подключаем следующий</source>
+        <translation>The server is not passing traffic — connecting the next one</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Этот сервер сейчас недоступен — подключаем другой</source>
+        <translation>This server is unavailable right now — connecting another one</translation>
+    </message>
+    <message>
+        <location line="+122"/>
         <source>Недостаточно живых серверов для переключения</source>
         <translation>Not enough live servers to switch</translation>
     </message>
     <message>
-        <location line="+43"/>
+        <location line="+48"/>
         <source>Xray недоступен в этой версии приложения</source>
         <translation>Xray is not available in this app version</translation>
     </message>
     <message>
-        <location line="+244"/>
+        <location line="+267"/>
+        <location line="+3461"/>
         <source>Сервер не пропускает трафик — попробуйте другой сервер</source>
         <translation>The server is not passing traffic — try another server</translation>
     </message>
     <message>
-        <location line="+306"/>
+        <location line="-3141"/>
         <source>Трафик не проходит ни через один сервер — проверьте сеть и попробуйте снова</source>
         <translation>Traffic gets through no server — check your network and try again</translation>
     </message>
@@ -2843,7 +2874,7 @@ You can attach a photo or video.</translation>
         <translation>Could not disconnect the device (HTTP %1)</translation>
     </message>
     <message>
-        <location line="+668"/>
+        <location line="+684"/>
         <source>Сначала войдите или подключитесь</source>
         <translation>Sign in or connect first</translation>
     </message>

@@ -15,6 +15,7 @@
 //     the lease record, the probe grant / meter tags parsing, the acquire timeout bound.
 // Build/run: build_upstream_engine.sh (QtCore/QtNetwork + libcrypto; no network, no tunnel).
 #include "../ConnectTunables.h"
+#include "../NodeRanking.h" // pickerDisplay
 #include "../NodeRotation.h"
 #include "../ServiceEngine.h"
 #include "../SubscriptionParser.h"
@@ -1643,11 +1644,72 @@ static void earlyRefusals()
     CHECK(w.verdict.verdict == UpstreamVerdict::NoData && w.endedAtMs <= 3000);
 }
 
+// Release A (point 16): the picker rows of provider profiles and the user's notices.
+static void picker16AndNotices()
+{
+    // A stub is always its own location, also when the server sends the host_id of one of OUR hosts:
+    // its row never merges with ours (label, exit RTT, transport badges, pin) and ours never with it.
+    setFlags(true);
+    QJsonObject collide = stubNode("aaaaaaaaaaaaaaa0", 1, 0, sha64('a'), "EE");
+    collide.insert("host_id", 9);
+    QJsonObject second = stubNode("aaaaaaaaaaaaaaa1", 1, 1, sha64('a'), "EE");
+    second.insert("host_id", 9);
+    const QJsonArray pool{awgNode("9", 9, "EE"), collide, second, stubNode("aaaaaaaaaaaaaaa2", 2, 0)};
+    const Subscription sub = parse(body(pool));
+    CHECK(sub.nodes.size() == 4);
+    CHECK(locationKeyOf(sub.nodes.at(0)) == QLatin1String("h:9"));
+    CHECK(locationKeyOf(sub.nodes.at(1)) == QLatin1String("u:up:aaaaaaaaaaaaaaa0"));
+    CHECK(locationKeyOf(sub.nodes.at(2)) == QLatin1String("u:up:aaaaaaaaaaaaaaa1"));
+    CHECK(locationKeyOf(sub.nodes.at(3)) == QLatin1String("u:up:aaaaaaaaaaaaaaa2")); // no country, no host
+    ServiceEngine e;
+    FakeTunnel t;
+    e.setTunnel(&t);
+    QString err;
+    CHECK(e.loadSubscription(body(pool), err));
+    const DebugSnapshot snap = e.debugSnapshot();
+    QHash<QString, NodeDebugRow> rows;
+    for (const NodeDebugRow &r : snap.pool)
+        rows.insert(r.nodeId, r);
+    CHECK(rows.size() == 4);
+    const NodeDebugRow own = rows.value("9"), up0 = rows.value("up:aaaaaaaaaaaaaaa0"), up2 = rows.value("up:aaaaaaaaaaaaaaa2");
+    CHECK(!own.upstream && own.location == QLatin1String("h:9") && own.transports == QStringList{"awg"});
+    CHECK(up0.upstream && up0.upstreamTier == 1 && up0.location != own.location && up0.transports == QStringList{"xray"});
+    CHECK(up0.name.isEmpty() && up0.endpoint.isEmpty());          // the server's label is never shown
+    CHECK(up2.upstream && up2.upstreamTier == 2 && up2.countryCode.isEmpty());
+    // The label shown for a row: pickerDisplay never borrows an own host's label for a stub.
+    QList<PickerRow> display;
+    for (const NodeDebugRow &r : snap.pool)
+        display.append({r.location, r.proto, r.name, r.countryCode == QLatin1String("EE") ? QStringLiteral("Эстония") : QString(),
+                        r.nodeId == QLatin1String("9") ? 40 : -1});
+    display = pickerDisplay(display);
+    for (int i = 0; i < snap.pool.size(); ++i)
+        if (snap.pool.at(i).upstream)
+            CHECK(display.at(i).rttMs == -1 && display.at(i).name != QLatin1String("Provider Name Ltd"));
+
+    // Notices: one kind per outcome, a "code/detail" start failure by its code, nothing for the rest.
+    CHECK(upstreamNoticeFor("no_seat") == UpstreamNotice::SeatsBusy);
+    CHECK(upstreamNoticeFor("no_seat_reacquire") == UpstreamNotice::SeatsBusy);
+    CHECK(upstreamNoticeFor("no_seat_standby") == UpstreamNotice::SeatsBusy);
+    CHECK(upstreamNoticeFor("no_seat/retry") == UpstreamNotice::SeatsBusy);
+    CHECK(upstreamNoticeFor(QLatin1String(upstreamVerdictName(UpstreamVerdict::NoData))) == UpstreamNotice::NoTraffic);
+    CHECK(upstreamNoticeFor(QLatin1String(upstreamVerdictName(UpstreamVerdict::NotThroughProvider))) == UpstreamNotice::NoTraffic);
+    CHECK(upstreamNoticeFor("standby_unconfirmed") == UpstreamNotice::NoTraffic);
+    for (const char *c : {"disabled", "lease_gone", "not_entitled", "over_quota", "bridge_refused", "renew_rejected"})
+        CHECK(upstreamNoticeFor(QLatin1String(c)) == UpstreamNotice::Unavailable);
+    CHECK(upstreamNoticeFor(QLatin1String(upstreamVerdictName(UpstreamVerdict::Slow))) == UpstreamNotice::None);
+    CHECK(upstreamNoticeFor(QLatin1String(upstreamVerdictName(UpstreamVerdict::Unverifiable))) == UpstreamNotice::None);
+    CHECK(upstreamNoticeFor(QLatin1String(upstreamVerdictName(UpstreamVerdict::Works))) == UpstreamNotice::None);
+    for (const char *c : {"transport", "http_429", "rate_limited", "invalid_answer", "profile_bad_json", "envelope",
+                          "invoke", "", "something_new"})
+        CHECK(upstreamNoticeFor(QLatin1String(c)) == UpstreamNotice::None);
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     earlyRefusals();
+    picker16AndNotices();
     pickerTiers();
     flagOffIdentical();
     identityAndReseed();
