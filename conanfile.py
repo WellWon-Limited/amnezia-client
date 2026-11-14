@@ -30,12 +30,10 @@ class AmneziaVPN(ConanFile):
             self.requires("amnezia-xray-bindings/1.4.0-tribe.1")
             self.requires("tun2socks/2.6.0")
             self.requires("openvpn/2.7.0")
-            # AVPN: Loyalsoldier data still feeds service/server/CMakeLists.txt
-            # (find_package(v2ray-rules-dat)); tribe-xray-geo replaces it once the service
-            # packaging switches to TRIBE_XRAY_GEO*_PATH, then this requirement goes.
-            self.requires("v2ray-rules-dat/202603162227")
             # AVPN: the one pinned, cut geo pair (v2fly, tags private/category-ru/tiktok/
-            # speedtest/youtube + private/ru); installed next to Tribe-service.
+            # speedtest/youtube + private/ru); installed next to Tribe-service on every desktop OS
+            # (service/server/CMakeLists.txt). It replaces v2ray-rules-dat (Loyalsoldier), whose
+            # only consumer was that CMake file; the recipe stays for rebuilding old releases.
             self.requires("tribe-xray-geo/1.0.0")
 
         if has_ne:
