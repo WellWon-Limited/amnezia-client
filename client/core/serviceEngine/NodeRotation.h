@@ -92,6 +92,18 @@ inline std::atomic<bool> &xrayPlatformRuntimeReady()
     return ready;
 }
 
+// Upstream nodes, macOS root service (plan point 14, decision F): a provider profile routes by geo tags,
+// so it may run only when the cut geo pair sits next to Tribe-service and matches this build
+// (MacServiceInstaller::macUpstreamGeoPresent). A SEPARATE input from xrayPlatformRuntimeReady: a missing
+// pair withholds upstream candidates only, own Xray nodes are untouched. Set by the facade where it
+// checks tun2socks (AvpnEngineQml::refreshXrayRuntimeGate: start, foreground, idle - never per tick);
+// default true (iOS ships the pair inside the extension; tests).
+inline std::atomic<bool> &upstreamPlatformRuntimeReady()
+{
+    static std::atomic<bool> ready{true};
+    return ready;
+}
+
 inline bool xrayClientSupported()
 {
 #if defined(Q_OS_MACOS) || defined(Q_OS_IOS)
@@ -127,7 +139,7 @@ inline bool isSupportedProtoNode(const SubscriptionNode &n)
     // AVPN upstream nodes: a stub (no xray, an upstream block) runs on the same Xray engine, so it needs
     // xray_client above AND its own kill switch upstream_nodes, read at every choice.
     if (isXrayProto(n.proto) && !n.xray.has_value())
-        return n.upstream.has_value() && upstreamNodesEnabled();
+        return n.upstream.has_value() && upstreamNodesEnabled() && upstreamPlatformRuntimeReady().load();
     return true;
 }
 
@@ -230,8 +242,10 @@ inline QString nextLiveNodeId(const QList<SubscriptionNode> &nodes, const QStrin
     for (const SubscriptionNode &n : nodes) {
         if (n.nodeId == currentNodeId)
             currentLoc = locationKeyOf(n);
+        // Upstream nodes are not in the ring: «Заменить сервер» is a round of OUR locations; a provider
+        // profile is reached by Auto through its tier or by the user's own tap (plan point 4).
         if (!isAutoEligibleNode(n) || !transportAllowed(n, mode) || isManualOnlyNode(n)
-            || healthAggregate(n) <= 0.0)
+            || healthAggregate(n) <= 0.0 || isUpstreamNode(n))
             continue;
         const QString key = locationKeyOf(n);
         if (!byLoc.contains(key))

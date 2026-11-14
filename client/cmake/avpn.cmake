@@ -101,6 +101,18 @@ list(APPEND HEADERS
     ${AVPN_SE}/JournalPolicy.h
     ${AVPN_SE}/TribeJournal.h
     ${AVPN_SE}/UplinkMonitor.h
+    ${AVPN_SE}/SignedContext.h
+    ${AVPN_SE}/UpstreamNode.h
+    ${AVPN_SE}/UpstreamLeaseWire.h
+    ${AVPN_SE}/UpstreamLeaseMachine.h
+    ${AVPN_SE}/UpstreamVerdict.h
+    ${AVPN_SE}/UpstreamTierRule.h
+    ${AVPN_SE}/UpstreamTier.h
+    ${AVPN_SE}/UpstreamStandbyPack.h
+    ${AVPN_SE}/UpstreamEngine.h
+    ${AVPN_SE}/UpstreamLeaseOwner.h
+    ${AVPN_SE}/UpstreamLeaseClient.h
+    ${AVPN_SE}/XrayProfileSanitizer.h
 )
 
 set(AVPN_ENGINE_SRC
@@ -135,6 +147,7 @@ set(AVPN_ENGINE_SRC
     ${AVPN_SE}/TribeNetInfo.cpp
     ${AVPN_SE}/RuSplitSentinel.cpp
     ${AVPN_SE}/TribeJournal.cpp
+    ${AVPN_SE}/UpstreamLeaseClient.cpp
 )
 list(APPEND SOURCES ${AVPN_ENGINE_SRC})
 

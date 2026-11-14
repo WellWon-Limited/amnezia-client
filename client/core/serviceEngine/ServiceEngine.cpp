@@ -4,6 +4,7 @@
 #include "NodeRotation.h" // AVPN: healthAggregate/isRuNode/nextLiveNodeId (чистая логика, тестируется автономно)
 #include "SubscriptionParser.h"
 #include "TransportPick.h" // AVPN awg31-xray-v1: локации × транспорты, история
+#include "UpstreamTier.h"   // AVPN upstream nodes: policy tier of the automatic pick
 
 #include <QDateTime>
 #include <QDebug>
@@ -172,6 +173,52 @@ QHash<QString, int> ServiceEngine::failoverRtt() const
     return out;
 }
 
+// Upstream nodes (point 4): the tier gate. Failures of this attempt = data-plane failures of the session
+// + start failures (excludeForAttempt). Off (features.upstream_nodes) = disabled: no stub can be in the
+// pool's candidates anyway (isSupportedProtoNode), and the pick is the pick without tiers.
+UpstreamTierGate ServiceEngine::tierGate() const
+{
+    UpstreamTierGate g;
+    if (!upstreamNodesEnabled())
+        return g;
+    g.enabled = true;
+    g.dataPlaneFailCap = dataPlaneFailMaxTriesTuned();
+    g.k = upstreamTierKTuned(g.dataPlaneFailCap);
+    g.failed = m_failedThisSession;
+    for (auto it = m_attemptExcluded.constBegin(); it != m_attemptExcluded.constEnd(); ++it)
+        g.failed.insert(it.key());
+    return g;
+}
+
+void ServiceEngine::excludeForAttempt(const QString &nodeId, const QString &code)
+{
+    if (nodeId.isEmpty())
+        return;
+    m_attemptExcluded.insert(nodeId, code);
+    if (m_networkMemoryStartNodeId == nodeId)
+        m_networkMemoryStartNodeId.clear();
+    appendSwitchLog(QStringLiteral("upstream start failed on %1 code=%2 (excluded for this attempt)").arg(nodeId, code));
+}
+
+bool ServiceEngine::currentNodeIsUpstream() const
+{
+    const SubscriptionNode *n = findNode(m_currentNodeId);
+    return n && isUpstreamNode(*n);
+}
+
+bool ServiceEngine::leaveUpstreamNode(const QString &code, const QString &detail)
+{
+    if (m_state != EngineState::Connected && m_state != EngineState::Verifying)
+        return false;
+    if (!currentNodeIsUpstream())
+        return false;
+    m_attemptExcluded.insert(m_currentNodeId, code);
+    appendSwitchLog(QStringLiteral("upstream lease %1%2 on %3: leaving the node")
+                        .arg(code, detail.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(detail), m_currentNodeId));
+    onDead(/*tunnelStillUp=*/true, QStringLiteral("upstream lease %1 (failover)").arg(code));
+    return true;
+}
+
 void ServiceEngine::markUpStarted()
 {
     m_upStartedMs = nowMs(); // 5.1.109: the engine clock (tests) - QDateTime in the app
@@ -298,6 +345,10 @@ const SubscriptionNode *ServiceEngine::pickTransport(const QString &preferLocati
         in.excluded = m_failedThisSession;
     in.preferLocation = preferLocation;
     in.preferNodeId = preferNodeId;
+    // Upstream nodes: a start failure of this attempt is never retried in it; the automatic pick is tiered.
+    for (auto it = m_attemptExcluded.constBegin(); it != m_attemptExcluded.constEnd(); ++it)
+        in.hardExcluded.insert(it.key());
+    in.tierGate = tierGate();
     // Случайный индекс в ярусе равного weight — авто реально чередует равноценные локации.
     const auto randomIndex = [](int size) {
         return static_cast<int>(QRandomGenerator::global()->bounded(size));
@@ -329,6 +380,16 @@ const SubscriptionNode *ServiceEngine::networkMemoryCandidate() const
         return nullptr;
     if (healthAggregate(*n) <= 0.0 || isManualOnlyNode(*n) || m_failedThisSession.contains(n->nodeId))
         return nullptr;
+    // Upstream nodes (point 5): the memory never crosses a tier - it is used only inside the tier the
+    // automatic pick commits to now (own nodes while tier 0 is open). An upstream node has no endpoint to
+    // ping: inside its tier "not failed in this attempt" stands in for the reachability gate below.
+    if (m_attemptExcluded.contains(n->nodeId))
+        return nullptr;
+    const int commitTier = autoCommitTier(m_pool.nodes(), transportMode(), tierGate());
+    if (commitTier >= 0 && upstreamTierOf(*n) != commitTier)
+        return nullptr;
+    if (isUpstreamNode(*n))
+        return n;
     // Owner test 06.11 (device 36, build 135): the remembered EE2 was unreachable from that Wi-Fi
     // (ICMP -1 on every round, absent from the selection pool) and every start still raised it - no
     // handshake, rx=0. The remembered node goes first only with a fresh measured RTT (this round,
@@ -363,7 +424,7 @@ QString ServiceEngine::networkMemorySkipReason() const
     if (m_networkMemoryNodeId.isEmpty() || networkMemoryCandidate())
         return QString();
     const SubscriptionNode *n = findNode(m_networkMemoryNodeId);
-    if (n && !measuredRtt().contains(n->nodeId))
+    if (n && !isUpstreamNode(*n) && !measuredRtt().contains(n->nodeId))
         return QStringLiteral("unreachable");
     return QStringLiteral("ineligible");
 }
@@ -446,6 +507,11 @@ bool ServiceEngine::sameNodeIdentity(const SubscriptionNode &a, const Subscripti
 {
     if (a.nodeId != b.nodeId || protoOf(a) != protoOf(b) || a.endpoint != b.endpoint)
         return false;
+    // Upstream nodes (point 3, R2): a stub has no endpoint and no xray params - its identity is the
+    // profile and the config digest (a new sha = the provider rotated its servers: the running session
+    // is "changed", the new config applies at the next bring-up).
+    if (a.upstream.has_value() || b.upstream.has_value())
+        return sameUpstreamIdentity(a, b);
     if (isXrayProto(protoOf(a))) {
         if (!a.xray.has_value() || !b.xray.has_value())
             return false;
@@ -461,6 +527,13 @@ bool ServiceEngine::sameNodeContent(const SubscriptionNode &a, const Subscriptio
 {
     if (!sameNodeIdentity(a, b))
         return false;
+    if (a.upstream.has_value() && b.upstream.has_value()) {
+        const UpstreamStub &x = *a.upstream, &y = *b.upstream;
+        if (x.tier != y.tier || x.priority != y.priority || x.probeClass != y.probeClass
+            || x.protocols != y.protocols || x.requiredGeo != y.requiredGeo || x.sizeBytes != y.sizeBytes
+            || a.dns != b.dns)
+            return false;
+    }
     return a.weight == b.weight && a.manualOnly == b.manualOnly && a.transportRank == b.transportRank
         && a.health == b.health && a.hostId == b.hostId && a.location == b.location
         && a.name == b.name && a.region == b.region && a.countryCode == b.countryCode;
@@ -556,6 +629,8 @@ void ServiceEngine::applyReseedNow(const Subscription &sub)
     pruneRtt(m_rttFresh);
     pruneRtt(m_rttLastKnown);
     m_failedThisSession.intersect(newIds);
+    for (auto it = m_attemptExcluded.begin(); it != m_attemptExcluded.end();)
+        it = newIds.contains(it.key()) ? std::next(it) : m_attemptExcluded.erase(it);
 
     // Ревалидация pin по ЛОКАЦИИ: узел исчез → сосед той же локации (представитель), иначе снять.
     // Актуальный pin фасад берёт из pinnedNodeId() (A7: персистит его, старый id не восстанавливает).
@@ -642,15 +717,25 @@ bool ServiceEngine::applyPendingReseed()
 // ЕДИНСТВЕННАЯ нода пула с тем же endpoint и proto. Неоднозначно/нет — identity остаётся неизвестной.
 bool ServiceEngine::tryIdentifyCurrentNode()
 {
-    if (!m_currentNodeId.isEmpty() || m_sessionHintEndpoint.isEmpty())
+    // Upstream nodes (point 11): a stub session has no endpoint - it is identified by its node id
+    // ("up:<profile>") alone, proto xray; there is no endpoint-only fallback for it.
+    const bool upstreamHint = m_sessionHintNodeId.startsWith(QLatin1String("up:"));
+    if (!m_currentNodeId.isEmpty() || (m_sessionHintEndpoint.isEmpty() && !upstreamHint))
         return false;
     if (m_state != EngineState::Connected && m_state != EngineState::Verifying)
         return false;
     const QString hintProto = m_sessionHintProto.isEmpty() ? QStringLiteral("awg") : m_sessionHintProto;
     const SubscriptionNode *match = nullptr;
-    if (const SubscriptionNode *byId = findNode(m_sessionHintNodeId))
-        if (byId->endpoint == m_sessionHintEndpoint && protoOf(*byId) == hintProto)
-            match = byId;
+    if (upstreamHint) {
+        const SubscriptionNode *byId = findNode(m_sessionHintNodeId);
+        if (!byId || !isUpstreamNode(*byId) || protoOf(*byId) != hintProto)
+            return false;
+        match = byId;
+    }
+    if (!match)
+        if (const SubscriptionNode *byId = findNode(m_sessionHintNodeId))
+            if (byId->endpoint == m_sessionHintEndpoint && protoOf(*byId) == hintProto)
+                match = byId;
     if (!match) {
         int hits = 0;
         for (const SubscriptionNode &n : m_pool.nodes()) {
@@ -725,7 +810,8 @@ bool ServiceEngine::connect(QString &error)
     if (interrupted.active && !interrupted.target.isEmpty()) {
         const SubscriptionNode *t = findNode(interrupted.target);
         if (t && isSupportedProtoNode(*t) && transportAllowed(*t, m_modeGate.inForce())
-            && healthAggregate(*t) > 0.0 && !m_failedThisSession.contains(t->nodeId))
+            && healthAggregate(*t) > 0.0 && !m_failedThisSession.contains(t->nodeId)
+            && !m_attemptExcluded.contains(t->nodeId))
             candidate = *t;
     }
     if (!candidate)
@@ -1237,6 +1323,7 @@ void ServiceEngine::requestStop() // AVPN
     m_rebindHealTries = 0; // AVPN BUG-4
     // AVPN awg31-xray-v1: новая сессия пользователя — сессионные провалы транспортов и стрик проб забыты.
     m_failedThisSession.clear();
+    m_attemptExcluded.clear(); // upstream nodes: a new attempt may try them again
     m_networkMemoryStartNodeId.clear();
     m_probeFailStreak = 0;
     m_dataPlaneFailStreak = 0;  // AVPN (ревью волны, MAJOR-1): явный стоп = новая сессия наблюдения
@@ -1622,6 +1709,12 @@ DebugSnapshot ServiceEngine::debugSnapshot() const
         row.transports = transportsByLoc.value(loc);
         row.transportRank = n.transportRank;
         row.transportSupported = isSupportedProtoNode(n);
+        // Upstream nodes (point 16): the row is a provider profile - its tier for the UI lane; the label
+        // the server sent is never shown (it may name the provider): the UI falls back to the country.
+        row.upstream = isUpstreamNode(n);
+        row.upstreamTier = upstreamTierOf(n);
+        if (row.upstream)
+            row.name.clear();
         row.activeProto = (!curLoc.isEmpty() && loc == curLoc) ? s.activeProto : QString();
         s.pool << row;
     }

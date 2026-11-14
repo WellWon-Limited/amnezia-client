@@ -36,6 +36,7 @@
 #include "CrashGuard.h" // AVPN (CR-1): свой краш-репортинг (sentinel+сигналы) -> type:"crash" в /v1/bench/report
 #include "TribeNetInfo.h" // AVPN (Доктор D-3): поколение сотовой/metered/roaming для стадии network
 #include "NetworkMemory.h" // plan v3 step 5: last server that carried data on this network
+#include "UpstreamLeaseClient.h" // AVPN upstream nodes: standby pack fetch/store, data probe
 #include "UplinkMonitor.h" // AVPN (волна-3): физический аплинк без учёта собственного utun
 #include "RuSplitSentinel.h" // AVPN (Доктор D-3 п.26): фоновый дозор RU-сайтов при вкл. сплите
 #include "TuningStore.h" // AVPN backend-first (T8): потокобезопасный снапшот numbers/features/lists
@@ -211,7 +212,35 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // 5.1.108: no tun2socks in the installed service = no Xray candidates. Silent here (the
     // reliability ring is restored later in the constructor); guardedStart journals a change.
     avpn::xrayPlatformRuntimeReady().store(avpn::macXrayRuntimePresent());
+    // Upstream nodes (point 14): the cut geo pair next to the service - a separate input that withholds
+    // upstream candidates only (own Xray untouched); same check points as tun2socks, never per tick.
+    avpn::upstreamPlatformRuntimeReady().store(avpn::macUpstreamGeoPresent());
 #endif
+    // AVPN upstream nodes (lane L1): a stub's start failure is excluded for the attempt BEFORE the tunnel
+    // Error reaches reconcile (the restart picks another node); the lease owner's verdicts come back as
+    // signals and are applied deferred (CONNECT-INVARIANTS §3: never from inside a tunnel callback stack).
+    m_tunnel.setUpstreamStartFailureSink([this](const QString &nodeId, const QString &code) {
+        m_engine.excludeForAttempt(nodeId, code);
+        reliabilityEvent(QStringLiteral("upstream_start_failed node=%1 code=%2").arg(nodeId, code));
+    });
+    connect(&m_tunnel, &avpn::VpnConnectionTunnelControl::upstreamLeaveRequested, this,
+            [this](const QString &code, const QString &detail) {
+                QTimer::singleShot(0, this, [this, code, detail]() { onUpstreamLeave(code, detail); });
+            });
+    connect(&m_tunnel, &avpn::VpnConnectionTunnelControl::upstreamRevisionSeen, this,
+            [this](qint64 rev) { noteUpstreamRevision(rev); });
+    connect(&m_tunnel, &avpn::VpnConnectionTunnelControl::upstreamSessionAdopted, this,
+            [this](const QString &nodeId) {
+                // macOS: the daemon's live Xray session is this upstream node (its record) - identify it.
+                m_engine.adoptTunnelConnected(nodeId, QStringLiteral("xray"), QString());
+                reliabilityEvent(QStringLiteral("upstream_adopt node=%1").arg(nodeId));
+                emit changed();
+            });
+    connect(&m_tunnel, &avpn::VpnConnectionTunnelControl::upstreamAccessFacts, this, [this](qint64 asn) {
+        const QString net = currentNetworkMemoryKey();
+        if (!net.isEmpty() && asn > 0)
+            m_accessAsnByNet.insert(net, asn);
+    });
 
     // AVPN (выбор по скорости): прямой ICMP-пробер RTT до нод (off-tunnel). Кроссплатформенный за швом
     // IRttProbe; Windows — graceful-стаб (нет измерения → health-фолбэк). Запуск — из probeNodeRtt().
@@ -619,6 +648,10 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                                          QStringLiteral("https://vpn.wellwon.hk")};
     // 5.1.108: AVPN_API_URL pins the control plane - no stored edge, no edge walk to the prod edges.
     m_configSvc = new avpn::ConfigService(m_nam, m_baseUrl, kConfigPubKeyHex, kBakedEdges, this, devApi);
+    // AVPN upstream nodes: lease / standby / probe I/O with the same client, key and token as /v1 calls.
+    // The direct base is read at each call (edge walk moves m_baseUrl).
+    m_tunnel.configureUpstream(m_nam, [this]() { return m_baseUrl; }, kConfigPubKeyHex,
+                               [this]() { return authToken(); });
     // AVPN (разбор 2026-09-23): IP ВСЕХ edge-кандидатов — в carve-out заранее: любой обычный старт
     // уже вырезает каждый вход, поэтому смена edge не требует перезапуска туннеля.
     resolveApiCarveHosts(avpn::edgeHosts(avpn::edgeCandidates(avpn::ConfigStore::loadEdges(), kBakedEdges)));
@@ -675,6 +708,27 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                 // running (otherwise it waits for the engine to be idle). No tunnel restart here.
                 syncTransportMode(QStringLiteral("config"));
                 journalXrayPolicy();
+                // AVPN upstream nodes (R11): stubs are dropped at parse while the switch is off (frozen off
+                // on a cached config at cold start) - when it turns on, fetch the pool once again. The
+                // standby pack is loaded / refreshed only while the switch is on.
+                {
+                    const bool upOn = avpn::upstreamNodesEnabled();
+                    if (avpn::upstreamFlagFlippedOn(m_upstreamFlagWasOn, upOn)) {
+                        reliabilityEvent(QStringLiteral("upstream_nodes on: subscription refresh"));
+                        if (m_engine.hasSubscription())
+                            QTimer::singleShot(0, this, [this]() { refreshSubscription(); });
+                        loadStandbyPackFromDisk();
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+                        // A live Xray session adopted at startup (switch still frozen off then) may be an
+                        // upstream one of the previous GUI: confirm its seat now.
+                        if (m_lastTunnelState == Vpn::Connected)
+                            m_tunnel.retryUpstreamAdoption();
+#endif
+                    }
+                    m_upstreamFlagWasOn = upOn;
+                    if (upOn && m_configSvc && m_configSvc->isFresh())
+                        maybeRefreshStandby("start");
+                }
                 emit changed();
             });
     connect(m_configSvc, &avpn::ConfigService::activeEdgeChanged, this,
@@ -2089,6 +2143,9 @@ QVariantMap AvpnEngineQml::currentNode() const
     // Connect. Даём из currentNode (а не сканом nodePool в QML): nodePool пересобирает и ранжирует
     // весь снапшот на КАЖДЫЙ changed() (тик ~4с) — биндинг главного экрана этого не стоит.
     node["proto"]        = pick ? pick->proto : QString();
+    // AVPN upstream nodes (point 16): the shown node is a provider profile (its own badge, no provider name).
+    node["upstream"]     = pick ? pick->upstream : false;
+    node["upstreamTier"] = pick ? pick->upstreamTier : 0;
     node["protoVersion"] = pick ? pick->protoVersion : QString(); // "2"/"3"/"3.1"; xray — пусто
     node["connected"] = (s.state == QLatin1String("connected"));
     node["hasNode"]   = (pick != nullptr) || hintOnly;
@@ -2269,6 +2326,7 @@ bool AvpnEngineQml::freshRttCoversPool()
         if (n.value(QStringLiteral("manualOnly")).toBool()) continue;
         if (n.value(QStringLiteral("countryCode")).toString().compare(QStringLiteral("RU"), Qt::CaseInsensitive) == 0) continue;
         if (!avpn::isSupportedProto(n.value(QStringLiteral("proto")).toString())) continue;
+        if (n.value(QStringLiteral("upstream")).toBool()) continue; // no ICMP target: never measured
         const QString id = n.value(QStringLiteral("nodeId")).toString();
         if (id.isEmpty()) continue;
         ++eligible;
@@ -2806,6 +2864,11 @@ void AvpnEngineQml::identifyAdoptedSession()
 
 void AvpnEngineQml::onTick()
 {
+    // AVPN upstream nodes: the lease owner's due work (macOS renewals, a provisional seat's retries and
+    // deadline) and the standby pack's refresh ride on this existing tick - no timer of their own. Before
+    // the health gates: a renewal is due whatever the health sampling does.
+    m_tunnel.upstreamTick();
+    maybeRefreshStandby("periodic");
     // AVPN (фикс-волна 2026-09-22, A1): health глушит только НАШ стоп в пути или пауза. Error
     // (needStatusBeforeStart) health не выключает — иначе ложный Error убивал DEAD-детект и roaming.
     if (!healthTickAllowed(m_latch, m_lastTunnelState == Vpn::Connected, m_paused)) {
@@ -3111,6 +3174,9 @@ void AvpnEngineQml::startNodeSweep()
     for (const QVariant &v : pool) {
         const QVariantMap n = v.toMap();
         if (!avpn::isSupportedProto(n.value(QStringLiteral("proto")).toString()))
+            continue;
+        // Upstream nodes (R16): a sweep would lease a provider seat per row - not in release A.
+        if (n.value(QStringLiteral("upstream")).toBool())
             continue;
         m_sweepQueue << n.value(QStringLiteral("nodeId")).toString();
     }
@@ -4430,6 +4496,10 @@ void AvpnEngineQml::onConnectionStateChanged(Vpn::ConnectionState s) // AVPN
 #endif
         if (m_rttProbe)
             m_rttProbe->cancel(); // подключились → off-tunnel ICMP больше не нужен (был бы внутри туннеля)
+        // AVPN upstream nodes (contract §2): a provisional session confirms its seat through the tunnel now
+        // (after this transition's abort snapshot above - the acquire is not cut by it).
+        if (m_engine.currentNodeIsUpstream())
+            m_tunnel.upstreamTunnelUp();
         // AVPN awg31-xray-v1 (инвариант волны §4.3): xray поднят платформой → движок в Verifying —
         // «Подключено» и все его эффекты (пуши/чипы/живой RTT/история) ТОЛЬКО после первой удачной
         // пробы через туннель (startXrayVerification → finishVerify → onTunnelUpEffects). awg — сразу.
@@ -5447,10 +5517,21 @@ void AvpnEngineQml::finishSvcInstall(bool ok, const QString &err)
 // once (TransportModeGate::nextRuntimeGate).
 bool AvpnEngineQml::refreshXrayRuntimeGate(const QString &why)
 {
+    // Upstream nodes (point 14): the geo pair is a separate input, checked at the same points (start,
+    // foreground, idle) - it withholds upstream candidates only. A change is journalled.
+    bool geoChanged = false;
+    {
+        const bool geoNow = avpn::macUpstreamGeoPresent();
+        if (geoNow != avpn::upstreamPlatformRuntimeReady().load()) {
+            avpn::upstreamPlatformRuntimeReady().store(geoNow);
+            reliabilityEvent(QStringLiteral("upstream_geo present=%1 why=%2").arg(geoNow ? 1 : 0).arg(why));
+            geoChanged = true;
+        }
+    }
     const bool readyNow = avpn::xrayPlatformRuntimeReady().load();
     const bool next = m_engine.nextXrayRuntimeGate(readyNow, avpn::macXrayRuntimePresent(), modeActivity());
     if (next == readyNow)
-        return false;
+        return geoChanged;
     avpn::xrayPlatformRuntimeReady().store(next);
     reliabilityEvent(QStringLiteral("xray_runtime tun2socks=%1").arg(next ? 1 : 0));
     syncTransportMode(why);
@@ -5739,7 +5820,9 @@ void AvpnEngineQml::guardedStop(const char *why, bool keepEngineSwitch)
     // (null-протокол шлёт синхронный Disconnected) + факт деактивации демона этой командой.
     if (m_adoptedNoProto) {
         m_adoptedNoProto = false;
-        daemonDirectDeactivate();
+        // Upstream nodes (contract §6): an adopted upstream session releases its seat through the tunnel
+        // first - the direct deactivate waits for that release (bounded 1.5 s).
+        m_tunnel.runAfterUpstreamRelease([this]() { daemonDirectDeactivate(); });
     }
 #endif
     emit changed();
@@ -6472,6 +6555,23 @@ void AvpnEngineQml::finishVerify(int epoch, bool ok, const QString &failReason)
                      /*tiebreakDone=*/true);
         return;
     }
+    QString reason = failReason;
+    if (m_upstreamFallbackVerify) {
+        // Upstream node without a probe grant (older server): the generate_204 + rx proof check carried
+        // data, but the path cannot be compared - Unverifiable (strict switch decides), else NoData.
+        m_upstreamFallbackVerify = false;
+        const avpn::UpstreamVerdictResult v = avpn::upstreamFallbackVerdict(ok, avpn::upstreamUnverifiableStrictTuned());
+        m_pathCheck = QLatin1String(avpn::upstreamVerdictName(v.verdict));
+        reliabilityEvent(QStringLiteral("upstream_verdict verdict=%1 reason=%2 node=%3 fallback=generate_204")
+                             .arg(m_pathCheck, v.reason, m_engine.currentNodeId()));
+        if (v.passes) {
+            rememberNetworkPath(m_engine.currentNodeId());
+        } else {
+            forgetNetworkPath(m_engine.currentNodeId());
+            ok = false;
+            reason = QStringLiteral("upstream %1 (failover)").arg(m_pathCheck);
+        }
+    }
     m_lastVerifyMs = m_verifyClock.elapsed();
     m_lastVerifyOk = ok ? 1 : 0;
     if (ok) {
@@ -6484,11 +6584,11 @@ void AvpnEngineQml::finishVerify(int epoch, bool ok, const QString &failReason)
         return;
     }
     qWarning() << "[avpn verify]" << m_engine.currentNodeProto() << "data-plane NOT verified after"
-               << m_lastVerifyMs << "ms — failover" << failReason;
+               << m_lastVerifyMs << "ms — failover" << reason;
     // Движок: история (провал) + другой транспорт той же локации через двухфазный свитч
     // (down → Disconnected → up), потом соседняя локация; кандидатов нет → Error при поднятом
     // туннеле — гасим честно через reconcile (намерение OFF), как внешний провал.
-    m_engine.verifyFailed(failReason);
+    m_engine.verifyFailed(reason);
     persistTransportHistory();
     // AVPN (независимое ревью волны, MAJOR-1): исчерпан кап подряд идущих провалов data-plane —
     // отдельный текст (дело не в конкретном сервере, а в сети/ТСПУ), намерение снимается там же.
@@ -6508,6 +6608,12 @@ void AvpnEngineQml::finishVerify(int epoch, bool ok, const QString &failReason)
 // GET /v1/whoami; flag off: only xray verifies, with the generate_204 loop (as before).
 void AvpnEngineQml::startDataPathVerification()
 {
+    m_upstreamFallbackVerify = false;
+    // Upstream nodes: their own check (sized /v1/probe through the provider); whoami never applies.
+    if (m_engine.currentNodeIsUpstream()) {
+        startUpstreamVerification();
+        return;
+    }
     if (m_engine.verifyEveryTransport())
         startWhoamiVerification();
     else
@@ -7748,6 +7854,7 @@ void AvpnEngineQml::onForegroundDebounced()
     if (refreshXrayRuntimeGate(QStringLiteral("foreground")))
         emit changed(); // Xray nodes became (un)supported: the server list reads it from the pool
 #endif
+    maybeRefreshStandby("foreground"); // AVPN upstream nodes: the pack while the API is reachable
     syncTransportMode(QStringLiteral("foreground"));
     if (m_effectsPending && state() == QLatin1String("connected") && uiForeground())
         runConnectEffects();
@@ -8493,9 +8600,22 @@ QVariantMap AvpnEngineQml::debugSnapshot() const
         n["activeProto"] = r.activeProto;
         n["transportRank"] = r.transportRank;
         n["transportSupported"] = r.transportSupported;
+        // AVPN upstream nodes (point 16): roles for the UI lane - a provider profile row and its tier.
+        n["upstream"] = r.upstream;
+        n["upstreamTier"] = r.upstreamTier;
         pool.append(n);
     }
     m["pool"] = pool;
+    // AVPN upstream nodes: the lease owner's status (contract §5) and the standby pack - debug only.
+    {
+        QVariantMap up = m_tunnel.upstreamStatus().toVariantMap();
+        up["node"] = m_tunnel.upstreamNodeId();
+        up["standbyEntries"] = m_standbyEntries;
+        up["standbyAgeMin"] = m_standbyFetchedWallMs > 0
+            ? int((QDateTime::currentMSecsSinceEpoch() - m_standbyFetchedWallMs) / 60000) : -1;
+        up["standbyNet"] = m_standbyNetKey;
+        m["upstream"] = up;
+    }
 
     QVariantList log;
     for (const QString &l : s.switchLog)
@@ -9298,6 +9418,8 @@ void AvpnEngineQml::docStartAltNodes()
         const QString id = n.value(QStringLiteral("nodeId")).toString();
         if (id.isEmpty() || id == curId) continue;
         if (!avpn::isSupportedProto(n.value(QStringLiteral("proto")).toString())) continue;
+        // Upstream nodes (R16): Doctor alternatives are OUR nodes - trying a provider row leases a seat.
+        if (n.value(QStringLiteral("upstream")).toBool()) continue;
         // manual_only/RU (§14.3) — вне авто-выбора ВЕЗДЕ: иначе Доктор проверял бы RU-ноду и,
         // пройди её проба, пересадил бы пользователя на RU-egress (реальный случай 2026-07-20).
         if (n.value(QStringLiteral("manualOnly")).toBool()) continue;
@@ -9777,6 +9899,259 @@ QVariantList AvpnEngineQml::doctorStages() const
         out.append(m);
     }
     return out;
+}
+
+// ---- AVPN upstream nodes (plan provider-pool v2, lane L1) ---------------------------------------------
+
+void AvpnEngineQml::startUpstreamVerification()
+{
+    const int epoch = ++m_verifyEpoch;
+    m_whoamiTiebreak = false;
+    m_upstreamFallbackVerify = false;
+    m_verifyClock.start();
+    m_verifyAttempts = 0;
+    m_upstreamVerifyAttempts = 0;
+    m_lastVerifyRxProof = false;
+    m_busy = true;
+    m_pathCheck = QStringLiteral("checking");
+    qInfo() << "[avpn upstream] tunnel up on" << m_engine.currentNodeId() << "- checking the data path";
+    // The same first-attempt delay as the other checks: routes/DNS of a fresh tunnel settle.
+    QTimer::singleShot(800, this, [this, epoch]() { upstreamVerifyAttempt(epoch); });
+}
+
+void AvpnEngineQml::upstreamVerifyAttempt(int epoch)
+{
+    if (epoch != m_verifyEpoch || !m_engine.isVerifying() || m_lastTunnelState != Vpn::Connected)
+        return;
+    const int budget = avpn::xrayVerifyTimeoutMsTuned();
+    const qint64 left = budget - m_verifyClock.elapsed();
+    const avpn::UpstreamProbeGrant grant = m_tunnel.upstreamProbeGrant();
+    constexpr int kGrantPollMs = 600;
+    switch (avpn::decideUpstreamVerifyRoute(grant.present, m_tunnel.upstreamProvisionalPending(), left - kGrantPollMs)) {
+    case avpn::UpstreamVerifyRoute::WaitForGrant:
+        // A provisional session: the seat (and with it the scan token) arrives through the tunnel.
+        QTimer::singleShot(kGrantPollMs, this, [this, epoch]() { upstreamVerifyAttempt(epoch); });
+        return;
+    case avpn::UpstreamVerifyRoute::Fallback204:
+        // Older server (no probe grant): the generate_204 + rx-proof loop of this same epoch and budget;
+        // finishVerify turns its result into Unverifiable / NoData (upstreamFallbackVerdict).
+        reliabilityEvent(QStringLiteral("upstream_verify fallback=generate_204 node=%1").arg(m_engine.currentNodeId()));
+        m_upstreamFallbackVerify = true;
+        verifyAttempt(epoch);
+        return;
+    case avpn::UpstreamVerifyRoute::Probe:
+        break;
+    }
+    if (left <= 0 || !m_tunnel.upstreamClient()) {
+        avpn::UpstreamVerdictResult v;
+        v.reason = QStringLiteral("budget");
+        finishUpstreamVerify(epoch, v, QStringLiteral("budget_spent"));
+        return;
+    }
+    ++m_upstreamVerifyAttempts;
+    QByteArray nonce;
+    for (int i = 0; i < 4; ++i)
+        nonce += QByteArray::number(QRandomGenerator::system()->generate(), 16).rightJustified(8, '0');
+    avpn::UpstreamLeaseClient::ProbeRequest pr;
+    pr.base = m_tunnel.upstreamTunnelApiBase();
+    if (pr.base.isEmpty()) // older lease without tunnel_api_base: the alternate edge (never the Xray entry, R5)
+        pr.base = avpn::whoamiBaseUrl(m_baseUrl, true, !qgetenv("AVPN_API_URL").isEmpty());
+    pr.path = grant.path;
+    pr.scanToken = grant.scanToken;
+    pr.bytes = avpn::upstreamVerifyBytesTuned();
+    pr.nonce = nonce;
+    pr.profileId = m_tunnel.upstreamProfileId();
+    pr.accessAsn = grant.accessAsn;
+    pr.accessNetToken = grant.accessNetToken;
+    const avpn::UpstreamCheckLimits limits;
+    pr.timeoutMs = int(qMin<qint64>(left, limits.totalMs + 1000));
+    m_tunnel.upstreamClient()->runProbe(pr, [this, epoch, grant, limits](const avpn::UpstreamProbeFacts &f) {
+        if (epoch != m_verifyEpoch || !m_engine.isVerifying())
+            return;
+        const avpn::UpstreamCheckInput in =
+            avpn::upstreamCheckInputFrom(f, grant, avpn::upstreamUnverifiableStrictTuned(), limits);
+        const avpn::UpstreamVerdictResult v = avpn::judgeUpstreamCheck(in);
+        // Facts for the journal: codes and timings only - no host, token, address or lease id.
+        const QString facts = QStringLiteral("http=%1 bytes=%2/%3 ms=%4 ttfb=%5 stall=%6 class=%7 asn_known=%8 attempt=%9")
+                                  .arg(f.httpStatus).arg(f.bytesReceived).arg(f.bytesRequested).arg(f.elapsedMs)
+                                  .arg(f.ttfbMs).arg(f.maxStallMs)
+                                  .arg(f.egressClass.isEmpty() ? QStringLiteral("-") : f.egressClass.left(16))
+                                  .arg(int(in.egressAsn > 0 && in.accessAsn > 0)).arg(m_upstreamVerifyAttempts);
+        const qint64 leftNow = avpn::xrayVerifyTimeoutMsTuned() - m_verifyClock.elapsed();
+        if (f.httpStatus == 0 && f.bytesReceived == 0 && m_upstreamVerifyAttempts < 2 && leftNow > 2500) {
+            // No answer at all: one retry (routes of a fresh tunnel may not have settled).
+            reliabilityEvent(QStringLiteral("upstream_verify_retry ") + facts);
+            QTimer::singleShot(1000, this, [this, epoch]() { upstreamVerifyAttempt(epoch); });
+            return;
+        }
+        finishUpstreamVerify(epoch, v, facts);
+    });
+}
+
+void AvpnEngineQml::finishUpstreamVerify(int epoch, const avpn::UpstreamVerdictResult &v, const QString &facts)
+{
+    if (epoch != m_verifyEpoch || !m_engine.isVerifying())
+        return;
+    const QString node = m_engine.currentNodeId();
+    m_pathCheck = QLatin1String(avpn::upstreamVerdictName(v.verdict));
+    reliabilityEvent(QStringLiteral("upstream_verdict verdict=%1 reason=%2 path=%3 node=%4 %5")
+                         .arg(m_pathCheck, v.reason, v.pathReason.isEmpty() ? QStringLiteral("-") : v.pathReason, node,
+                              facts));
+    if (v.passes) {
+        rememberNetworkPath(node); // the memory of this network (inside the upstream tier, point 5)
+        const avpn::TunnelStats st = m_tunnel.readStats();
+        m_lastVerifyRxProof = st.valid && st.rxBytes > 0;
+        finishVerify(epoch, true);
+        return;
+    }
+    // No data / not through the provider / strict unverifiable: the existing verifyFailed ladder.
+    forgetNetworkPath(node);
+    finishVerify(epoch, false, QStringLiteral("upstream %1 (failover)").arg(m_pathCheck));
+}
+
+void AvpnEngineQml::onUpstreamLeave(const QString &code, const QString &detail)
+{
+    const QString node = m_engine.currentNodeId();
+    if (!m_engine.leaveUpstreamNode(code, detail))
+        return; // not (any more) connected on an upstream node
+    reliabilityEvent(QStringLiteral("upstream_leave code=%1 detail=%2 node=%3")
+                         .arg(code, detail.isEmpty() ? QStringLiteral("-") : detail, node));
+    ++m_verifyEpoch; // a check of the left session is over
+    persistTransportHistory();
+    // The same handling as a failed data check (finishVerify): the cap gives up honestly; no candidate
+    // left -> Error with the tunnel up -> intent off, the tunnel goes down through reconcile.
+    if (!surrenderIfDataPlaneDead() && m_engine.state() == avpn::EngineState::Error) {
+        emit error(tr("Сервер не пропускает трафик — попробуйте другой сервер"));
+        m_wantConnected = false;
+        reliabilityEvent(QStringLiteral("intent_off why=upstream_leave"));
+        m_needsRestart = false;
+    }
+    m_busy = m_engine.state() == avpn::EngineState::Switching || m_op != Op::None;
+    emit changed();
+    QTimer::singleShot(0, this, [this]() { reconcile(); });
+}
+
+void AvpnEngineQml::noteUpstreamRevision(qint64 revision)
+{
+    if (!avpn::upstreamRevisionNeedsRefresh(revision, m_engine.upstreamRevision(), m_upstreamRefreshAskedRev))
+        return;
+    m_upstreamRefreshAskedRev = revision;
+    reliabilityEvent(QStringLiteral("upstream_revision moved: subscription refresh"));
+    QTimer::singleShot(0, this, [this]() { refreshSubscription(); });
+    maybeRefreshStandby("revision", /*force=*/true);
+}
+
+void AvpnEngineQml::applyUpstreamTunnelStatus(const QJsonObject &upstream)
+{
+    const avpn::UpstreamStatusDecision d =
+        avpn::decideUpstreamStatus(upstream, qMax(m_engine.upstreamRevision(), m_upstreamRefreshAskedRev));
+    if (!d.valid)
+        return;
+    if (d.refreshRevision > 0)
+        noteUpstreamRevision(d.refreshRevision);
+    if (d.configChanged)
+        reliabilityEvent(QStringLiteral("upstream_config_changed node=%1").arg(m_engine.currentNodeId()));
+    if (!d.leaveCode.isEmpty()) {
+        const QString code = d.leaveCode;
+        QTimer::singleShot(0, this, [this, code]() { onUpstreamLeave(code); });
+    }
+}
+
+QString AvpnEngineQml::upstreamNetworkKeyNow() const
+{
+    // With our tunnel up the platform reports the tunnel's medium (macOS utun, iOS Wi-Fi as cellular):
+    // the key of the last fetch made with the tunnel down is the honest one then.
+    if (m_lastTunnelState != Vpn::Disconnected && m_lastTunnelState != Vpn::Unknown)
+        return m_standbyNetKey.isEmpty() ? QStringLiteral("unknown") : m_standbyNetKey;
+    return avpn::upstreamNetworkKey(doctorNetType(), diagCarrierAuto(), avpn::cellularGeneration(),
+                                    m_accessAsnByNet.value(currentNetworkMemoryKey()));
+}
+
+void AvpnEngineQml::loadStandbyPackFromDisk()
+{
+    avpn::UpstreamLeaseClient *client = m_tunnel.upstreamClient();
+    if (!client || !avpn::upstreamNodesEnabled())
+        return;
+    avpn::StandbyStored st;
+    if (!avpn::UpstreamLeaseClient::loadStandby(st)) {
+        m_tunnel.setStandbyPack(std::nullopt);
+        m_standbyEntries = -1;
+        return;
+    }
+    const avpn::StandbyParse p = avpn::parseStandbyPack(st.body, st.sigB64, client->publicKeyHex());
+    if (!p.ok()) {
+        reliabilityEvent(QStringLiteral("upstream_standby_load refused=%1").arg(p.code()));
+        m_tunnel.setStandbyPack(std::nullopt);
+        m_standbyEntries = -1;
+        return;
+    }
+    m_tunnel.setStandbyPack(p.pack); // the age is judged at every bring-up (standbyCandidateFor)
+    m_standbyEntries = int(p.pack.entries.size());
+    m_standbyFetchedWallMs = st.fetchedWallMs;
+    m_standbyNetKey = st.networkKey;
+}
+
+void AvpnEngineQml::maybeRefreshStandby(const char *why, bool force)
+{
+    if (!avpn::upstreamNodesEnabled() || !m_configSvc || !m_configSvc->isFresh())
+        return;
+    avpn::UpstreamLeaseClient *client = m_tunnel.upstreamClient();
+    if (!client || client->standbyInFlight() || authToken().isEmpty())
+        return;
+    // "While the API is reachable" and not through a provider: no fetch during an upstream session or
+    // while our own start/stop is in flight (its transitions abort running requests anyway).
+    if (m_engine.currentNodeIsUpstream() || m_op != Op::None)
+        return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 intervalMs = qint64(avpn::upstreamStandbyRefreshSTuned()) * 1000;
+    // Server limit 12/h per device: a failed attempt waits 5 min, even a forced one 1 min.
+    const qint64 sinceTry = m_standbyLastTryWallMs > 0 ? now - m_standbyLastTryWallMs : -1;
+    if (!force) {
+        if (m_standbyFetchedWallMs > 0 && now - m_standbyFetchedWallMs >= 0 && now - m_standbyFetchedWallMs < intervalMs)
+            return;
+        if (sinceTry >= 0 && sinceTry < 300000)
+            return;
+    } else if (sinceTry >= 0 && sinceTry < 60000) {
+        return;
+    }
+    m_standbyLastTryWallMs = now;
+    const QString key = upstreamNetworkKeyNow();
+    const QString reason = QLatin1String(why);
+    client->fetchStandby(key, [this, key, reason](int status, const QByteArray &body, const QByteArray &sig) {
+        avpn::UpstreamLeaseClient *c = m_tunnel.upstreamClient();
+        if (!c)
+            return;
+        if (status == 200) {
+            const avpn::StandbyParse p = avpn::parseStandbyPack(body, sig, c->publicKeyHex());
+            if (!p.ok()) {
+                reliabilityEvent(QStringLiteral("upstream_standby refused=%1 detail=%2").arg(p.code(), p.detail.left(32)));
+                return;
+            }
+            avpn::StandbyStored st;
+            st.body = body;
+            st.sigB64 = sig;
+            st.networkKey = key;
+            st.fetchedWallMs = QDateTime::currentMSecsSinceEpoch();
+            avpn::UpstreamLeaseClient::saveStandby(st);
+            m_standbyFetchedWallMs = st.fetchedWallMs;
+            m_standbyEntries = int(p.pack.entries.size());
+            m_standbyNetKey = key;
+            m_tunnel.setStandbyPack(p.pack);
+            reliabilityEvent(QStringLiteral("upstream_standby entries=%1 net=%2 why=%3").arg(m_standbyEntries).arg(key, reason));
+            if (avpn::upstreamRevisionNeedsRefresh(p.pack.upstreamRevision, m_engine.upstreamRevision(), m_upstreamRefreshAskedRev)) {
+                m_upstreamRefreshAskedRev = p.pack.upstreamRevision;
+                QTimer::singleShot(0, this, [this]() { refreshSubscription(); });
+            }
+            return;
+        }
+        if (status == 403 || status == 410) {
+            // Not entitled / over quota: no standby start for this device - drop the pack.
+            avpn::UpstreamLeaseClient::clearStandby();
+            m_tunnel.setStandbyPack(std::nullopt);
+            m_standbyEntries = -1;
+        }
+        reliabilityEvent(QStringLiteral("upstream_standby http=%1 why=%2").arg(status).arg(reason));
+    });
 }
 
 } // namespace avpn

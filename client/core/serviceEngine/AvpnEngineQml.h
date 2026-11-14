@@ -14,6 +14,7 @@
 #include "TribeJournal.h"    // AVPN (журнал тестирования, 2026-09-23): запись + досылка на /v1/diag/journal
 #include "TuningStore.h"     // AVPN backend-first (T10): probeServicesIntervalMs inline-геттер
 #include "VpnConnectionTunnelControl.h"
+#include "UpstreamEngine.h"  // AVPN upstream nodes: verdict / network key / status rules (pure)
 #include "WhoamiVerdict.h"   // plan v3 step 5: honest "Connected" (GET /v1/whoami verdict)
 
 #include "core/protocols/vpnProtocol.h" // AVPN: Vpn::ConnectionState
@@ -336,6 +337,13 @@ public:
     bool verifying() const;
     QString activeProto() const;
     QString pathCheck() const { return m_pathCheck; } // plan v3 step 5, see Q_PROPERTY
+    // ---- Upstream nodes: status seam for the iOS bridge (contract §5; platform-neutral) ----
+    // The tunnel owner's `upstream` status object ({state, code, seq, renewed_ms_ago, expires_in_ms,
+    // revision, config_changed, applied_bytes, shadow_bytes, meter_scope}). Rules: terminal -> leave the
+    // node through the dead-session path (deferred, like every leave); a newer revision -> one refresh
+    // of /v1/subscription; config_changed is noted, never interrupts. The iOS bridge calls it with the
+    // object of every status reply; the macOS in-process owner applies the same rules itself.
+    Q_INVOKABLE void applyUpstreamTunnelStatus(const QJsonObject &upstream);
     bool dataFlowing() const { return m_dataFlowing; } // 5.1.108, see Q_PROPERTY
     // Переключатель «Авто / Amnezia / Xray» пикера (mode: "auto"|"awg"|"xray"; kill-switch не
     // нужен — локальная настройка). Режим "xray" при неподдерживаемом xray (платформа/kill-switch
@@ -1024,6 +1032,21 @@ private:
     // statuses) -> the existing generate_204 check with the rest of the budget is the tiebreak
     // (passes -> CheckLimited, fails -> NoData). Without the flag only xray verifies, as before.
     void startDataPathVerification();
+    // Upstream nodes (decision D): one sized GET /v1/probe on the lease's tunnel_api_base through the
+    // tunnel, digest computed locally (tribe-probe-v1), verdict UpstreamVerdict.h::judgeUpstreamCheck;
+    // whoami is never applied to an upstream session. Same verify epoch and budget as every check.
+    void startUpstreamVerification();
+    void upstreamVerifyAttempt(int epoch);
+    void finishUpstreamVerify(int epoch, const avpn::UpstreamVerdictResult &v, const QString &facts);
+    // The lease owner asked to leave the running upstream node (deferred from the adapter's signal).
+    void onUpstreamLeave(const QString &code, const QString &detail = QString());
+    // A newer upstream_revision was seen (lease answer, renewal, status, standby pack): one refresh.
+    void noteUpstreamRevision(qint64 revision);
+    // Standby pack (contract §2): fetched while the API is reachable - at start, on foreground, when the
+    // revision moves, and every numbers.upstream_standby_refresh_s from the existing tick.
+    void maybeRefreshStandby(const char *why, bool force = false);
+    void loadStandbyPackFromDisk();
+    QString upstreamNetworkKeyNow() const;
     void startWhoamiVerification();
     void whoamiAttempt(int epoch);
     // tiebreakDone: the verdict came from the generate_204 tiebreak and is final.
@@ -1536,6 +1559,16 @@ private:
     // Plan v3 step 5: data-path check (whoami) - verdict for QML (pathCheck), facts of the last
     // answer for the journal/bench report, network-memory key of the current attempt.
     QString                      m_pathCheck;
+    // AVPN upstream nodes (lane L1):
+    bool                         m_upstreamFlagWasOn = false; // R11: features.upstream_nodes at the last config
+    qint64                       m_upstreamRefreshAskedRev = 0; // the newest revision a refresh was asked for
+    bool                         m_upstreamFallbackVerify = false; // the generate_204 fallback runs for an upstream node
+    int                          m_upstreamVerifyAttempts = 0;
+    qint64                       m_standbyFetchedWallMs = 0;  // wall clock of the last successful pack fetch
+    qint64                       m_standbyLastTryWallMs = 0;  // wall clock of the last attempt (throttle)
+    int                          m_standbyEntries = -1;       // -1 = no usable pack
+    QString                      m_standbyNetKey;
+    QHash<QString, qint64>       m_accessAsnByNet;            // network-memory key -> access ASN of the last direct acquire
     QString                      m_lastWhoamiFacts;
     bool                         m_whoamiTiebreak = false;         // generate_204 runs as the whoami tiebreak
     // Who asked for the next start (set by start/reprobe/rotate/pin/Doctor) and the snapshot for the

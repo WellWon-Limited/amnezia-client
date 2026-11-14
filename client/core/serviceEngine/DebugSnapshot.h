@@ -825,6 +825,10 @@ struct NodeDebugRow {
     int         transportRank = 0;
     bool        transportSupported = true;
     QString     activeProto;
+    // Upstream nodes (plan provider-pool v2, point 16): a provider profile row (no endpoint, no ICMP target,
+    // neutral RTT) and its policy tier (own nodes 0). Model roles `upstream` / `upstreamTier` for the UI.
+    bool        upstream = false;
+    int         upstreamTier = 0;
 };
 
 // AVPN (A5, жалоба владельца 2026-09-23 «Connected, VPN работает, а карточка пишет «Умный выбор

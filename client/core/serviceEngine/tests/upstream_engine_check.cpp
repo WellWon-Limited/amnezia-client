@@ -1,0 +1,1174 @@
+// AVPN upstream nodes - the engine wiring of lane L1 (plan provider-pool v2, points 3-9, 11, 14, 16):
+//  1) the policy tier in the automatic pick over realistic pools (whitelist mode with ICMP dead incl.),
+//     the server priority inside a tier, a pin of a stub regardless of tiers, the rotation ring;
+//  2) flag off = identical decisions (picker over random pools, reseed and switch log);
+//  3) stub identity: reseed Unchanged for an unchanged stub, quiet switch log, Deferred on a new sha,
+//     identification of an adopted stub session by node id;
+//  4) the engine: attempt exclusions (start failures), the tier walk through verify failures, leaving
+//     an upstream node, network memory inside a tier;
+//  5) the lease owner (UpstreamLeaseOwner) with a fake I/O and a fake clock: acquire outcomes -> bring-up
+//     / start failure / provisional start, the macOS owner's renew / terminal / release / rebaseline /
+//     adoption, the iOS hand-over;
+//  6) the data check: the tribe-probe-v1 digest against vectors derived from the contract text with an
+//     independent implementation, facts -> verdict routing, the verify route, the fallback verdict;
+//  7) the standby pack at rest, its candidate rule, the status handler, the network key, the envelope,
+//     the lease record, the probe grant / meter tags parsing, the acquire timeout bound.
+// Build/run: build_upstream_engine.sh (QtCore/QtNetwork + libcrypto; no network, no tunnel).
+#include "../ConnectTunables.h"
+#include "../NodeRotation.h"
+#include "../ServiceEngine.h"
+#include "../SubscriptionParser.h"
+#include "../TransportPick.h"
+#include "../TuningStore.h"
+#include "../UpstreamEngine.h"
+#include "../UpstreamLeaseOwner.h"
+#include "../XrayConfigBuilder.h"
+
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRandomGenerator>
+#include <QTimeZone>
+
+#include <openssl/evp.h>
+
+#include <cstdio>
+#include <functional>
+
+using namespace avpn;
+
+static int g_fail = 0, g_total = 0;
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        ++g_total;                                                                                 \
+        if (!(cond)) {                                                                             \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                           \
+            ++g_fail;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+// --- fixtures ------------------------------------------------------------------------------------------
+
+static void setFlags(bool upstream, int failCap = -1)
+{
+    QMap<QString, bool> f{{QStringLiteral("upstream_nodes"), upstream}, {QStringLiteral("xray_client"), true},
+                          {QStringLiteral("transport_auto_pick"), true}};
+    QMap<QString, double> n;
+    if (failCap > 0)
+        n.insert(QStringLiteral("data_plane_fail_max_tries"), failCap);
+    TuningStore::set(n, f, {}, {});
+}
+
+static QString sha64(char c) { return QString(64, QLatin1Char(c)); }
+
+static QJsonObject awgNode(const QString &id, int hostId, const char *cc, double weight = 1.0)
+{
+    return QJsonObject{
+        {"node_id", id}, {"region", "eu"}, {"host_id", hostId}, {"transport_rank", 10},
+        {"endpoint", QStringLiteral("198.51.100.%1:585").arg(hostId)}, {"proto", "awg"},
+        {"server_pubkey", "K1nDpUbLiCkEyExAmPlE0000000000000000000000="}, {"weight", weight},
+        {"country_code", cc}, {"allowed_ips", QJsonArray{"0.0.0.0/0", "::/0"}}, {"dns", QJsonArray{"1.1.1.1", "1.0.0.1"}},
+        {"mtu", 1280}, {"persistent_keepalive", 25},
+        {"awg_params", QJsonObject{{"Jc", 4}, {"Jmin", 50}, {"Jmax", 1000}, {"S1", 86}, {"S2", 57},
+                                   {"H1", 1}, {"H2", 2}, {"H3", 3}, {"H4", 4}}}};
+}
+
+static QJsonObject stubNode(const QString &profileId, int tier, int priority, const QString &sha = sha64('a'),
+                            const char *cc = nullptr)
+{
+    const QJsonObject up{{"profile_id", profileId}, {"config_sha256", sha}, {"probe_class", "single"},
+                         {"protocols", QJsonArray{"proto:vless", "net:tcp"}}, {"required_geo", QJsonArray{"geoip:ru"}},
+                         {"size_bytes", 4096}, {"tier", tier}, {"priority", priority}};
+    return QJsonObject{{"node_id", QStringLiteral("up:") + profileId}, {"region", "upstream"},
+                       {"label", "Provider Name Ltd"}, {"country_code", cc ? QJsonValue(cc) : QJsonValue()},
+                       {"endpoint", ""}, {"proto", "xray"}, {"upstream", up}, {"health", QJsonObject{}},
+                       {"allowed_ips", QJsonArray{"0.0.0.0/0"}}, {"dns", QJsonArray{"1.1.1.1"}}};
+}
+
+static QByteArray body(const QJsonArray &nodes, double poolRev = 1, double upRev = 1763117000123.0)
+{
+    QJsonObject root{{"version", 1}, {"address", QJsonArray{"10.8.0.2/32"}}, {"status", "active"},
+                     {"pool_revision", poolRev}, {"nodes", nodes}};
+    if (upRev > 0)
+        root.insert("upstream_revision", upRev);
+    return QJsonDocument(root).toJson(QJsonDocument::Compact);
+}
+
+static Subscription parse(const QByteArray &b)
+{
+    Subscription s;
+    QString err;
+    const bool ok = SubscriptionParser::parse(b, s, err);
+    if (!ok)
+        std::printf("parse error: %s\n", qPrintable(err));
+    CHECK(ok);
+    return s;
+}
+
+// The realistic pool of the whitelist case: five own locations, two tier-1 profiles, one tier-2.
+static QJsonArray realisticPool()
+{
+    return QJsonArray{awgNode("9", 9, "EE"), awgNode("2", 2, "PL"), awgNode("5", 5, "US"), awgNode("3", 3, "FI"),
+                      awgNode("7", 7, "DE"), stubNode("aaaaaaaaaaaaaaa1", 1, 1), stubNode("aaaaaaaaaaaaaaa0", 1, 0),
+                      stubNode("bbbbbbbbbbbbbbb0", 2, 0)};
+}
+
+struct FakeTunnel : ITunnelControl {
+    QStringList ups;
+    int downs = 0;
+    TunnelStats st;
+    TunnelResult up(const Subscription &, const SubscriptionNode &n) override
+    {
+        ups << n.nodeId;
+        return TunnelResult::success();
+    }
+    TunnelResult applyPeer(const Subscription &, const SubscriptionNode &) override { return TunnelResult::success(); }
+    TunnelStats readStats() override { return st; }
+    void down() override { ++downs; }
+};
+
+static bool isStubId(const QString &id) { return id.startsWith(QLatin1String("up:")); }
+
+// --- 1) the tier in the pure picker ---------------------------------------------------------------------
+static void pickerTiers()
+{
+    setFlags(true);
+    const Subscription sub = parse(body(realisticPool()));
+    CHECK(sub.nodes.size() == 8);
+    TransportHistory hist;
+    const auto first = [](int) { return 0; };
+    const auto pick = [&](const QSet<QString> &failed, const QHash<QString, int> &rtt, const QString &preferLoc = {}) {
+        TransportPickInput in;
+        in.excluded = failed;
+        in.preferLocation = preferLoc;
+        in.tierGate.enabled = true;
+        in.tierGate.dataPlaneFailCap = 4; // K = min(6, 4 - 1) = 3
+        in.tierGate.k = 6;
+        in.tierGate.failed = failed;
+        const SubscriptionNode *n = pickTransportNode(sub.nodes, rtt, hist, in, first);
+        return n ? n->nodeId : QString();
+    };
+    // Whitelist mode: ICMP dead (no RTT anywhere). A stub is never the first pick - own nodes first.
+    CHECK(!isStubId(pick({}, {})));
+    for (int seed = 0; seed < 50; ++seed) {
+        TransportPickInput in;
+        in.tierGate.enabled = true;
+        in.tierGate.dataPlaneFailCap = 4;
+        const SubscriptionNode *n = pickTransportNode(sub.nodes, {}, hist, in, [seed](int size) { return seed % size; });
+        CHECK(n && !isStubId(n->nodeId));
+    }
+    // K-1 own failures: still tier 0.
+    CHECK(!isStubId(pick({"9", "2"}, {})));
+    // K own failures: tier 1 commits, best priority first.
+    CHECK(pick({"9", "2", "5"}, {}) == QLatin1String("up:aaaaaaaaaaaaaaa0"));
+    // ... even when the leftover own nodes are MEASURED and fast (memory/RTT rank only inside a tier).
+    CHECK(pick({"9", "2", "5"}, {{"3", 10}, {"7", 12}}) == QLatin1String("up:aaaaaaaaaaaaaaa0"));
+    // The first profile failed: the next priority of the same tier.
+    CHECK(pick({"9", "2", "5", "up:aaaaaaaaaaaaaaa0"}, {}) == QLatin1String("up:aaaaaaaaaaaaaaa1"));
+    // Tier 1 exhausted (both failed): tier 2.
+    CHECK(pick({"9", "2", "5", "up:aaaaaaaaaaaaaaa0", "up:aaaaaaaaaaaaaaa1"}, {}) == QLatin1String("up:bbbbbbbbbbbbbbb0"));
+    // Everything failed: the retry without exclusions starts again from own nodes.
+    {
+        TransportPickInput in;
+        in.tierGate.enabled = true;
+        in.tierGate.dataPlaneFailCap = 4;
+        for (const SubscriptionNode &n : sub.nodes)
+            in.tierGate.failed.insert(n.nodeId);
+        const SubscriptionNode *n = pickTransportNode(sub.nodes, {}, hist, in, first);
+        CHECK(n && !isStubId(n->nodeId));
+    }
+    // Measured own nodes: the fastest own node (tiers do not change the order inside tier 0).
+    CHECK(pick({}, {{"9", 30}, {"2", 20}, {"5", 150}, {"3", 25}, {"7", 40}}) == QLatin1String("2"));
+    // A pin (preferLocation) of a stub is the user's choice: no tier applies.
+    {
+        const SubscriptionNode *stub = nullptr;
+        for (const SubscriptionNode &n : sub.nodes)
+            if (n.nodeId == QLatin1String("up:bbbbbbbbbbbbbbb0"))
+                stub = &n;
+        CHECK(stub && pick({}, {}, locationKeyOf(*stub)) == QLatin1String("up:bbbbbbbbbbbbbbb0"));
+    }
+    // A hard exclusion is never picked, not even without the session exclusions.
+    {
+        TransportPickInput in;
+        in.tierGate.enabled = true;
+        in.tierGate.dataPlaneFailCap = 4;
+        in.tierGate.failed = {"9", "2", "5", "up:aaaaaaaaaaaaaaa0"};
+        in.hardExcluded = {"up:aaaaaaaaaaaaaaa0"};
+        const SubscriptionNode *n = pickTransportNode(sub.nodes, {}, hist, in, first);
+        CHECK(n && n->nodeId == QLatin1String("up:aaaaaaaaaaaaaaa1"));
+    }
+    // Commit tier helper: -1 without upstream candidates (no gate at all).
+    {
+        const Subscription own = parse(body(QJsonArray{awgNode("9", 9, "EE"), awgNode("2", 2, "PL")}));
+        UpstreamTierGate g;
+        g.enabled = true;
+        CHECK(autoCommitTier(own.nodes, TransportMode::Auto, g) == -1);
+        CHECK(autoCommitTier(sub.nodes, TransportMode::Auto, g) == 0);
+        g.enabled = false;
+        CHECK(autoCommitTier(sub.nodes, TransportMode::Auto, g) == -1);
+    }
+    // Manual transport mode "Amnezia" never sees a stub; "Xray" sees only stubs (no own Xray here).
+    {
+        TransportPickInput in;
+        in.mode = TransportMode::Awg;
+        in.tierGate.enabled = true;
+        in.tierGate.dataPlaneFailCap = 4;
+        const SubscriptionNode *n = pickTransportNode(sub.nodes, {}, hist, in, first);
+        CHECK(n && !isStubId(n->nodeId));
+        in.mode = TransportMode::Xray;
+        n = pickTransportNode(sub.nodes, {}, hist, in, first);
+        CHECK(n && n->nodeId == QLatin1String("up:aaaaaaaaaaaaaaa0"));
+    }
+    // The rotation ring («Заменить сервер») holds our locations only.
+    for (int i = 0; i < 12; ++i) {
+        const QString id = nextLiveNodeId(sub.nodes, i % 2 ? QStringLiteral("9") : QStringLiteral("up:aaaaaaaaaaaaaaa0"));
+        CHECK(!id.isEmpty() && !isStubId(id));
+    }
+    // Geo gate (macOS, point 14): a missing geo pair withholds stubs only.
+    upstreamPlatformRuntimeReady().store(false);
+    {
+        const SubscriptionNode *own = nullptr, *stub = nullptr;
+        for (const SubscriptionNode &n : sub.nodes)
+            (isStubId(n.nodeId) ? stub : own) = &n;
+        CHECK(own && isSupportedProtoNode(*own) && stub && !isSupportedProtoNode(*stub));
+        CHECK(pick({"9", "2", "5", "3", "7"}, {}).isEmpty() || !isStubId(pick({"9", "2", "5", "3", "7"}, {})));
+    }
+    upstreamPlatformRuntimeReady().store(true);
+}
+
+// --- 2) flag off = identical decisions ----------------------------------------------------------------
+static void flagOffIdentical()
+{
+    // A pool parsed with stubs (switch on), then the switch turned off, decides exactly like the pool
+    // without stubs - over random pools, random failures and random RTTs.
+    QRandomGenerator rnd(20261114);
+    TransportHistory hist;
+    for (int round = 0; round < 300; ++round) {
+        QJsonArray own, all;
+        const int nOwn = 1 + int(rnd.bounded(6));
+        for (int i = 0; i < nOwn; ++i) {
+            const QJsonObject n = awgNode(QString::number(10 + i), 10 + i, "EE", 1.0 + rnd.bounded(3));
+            own << n;
+            all << n;
+        }
+        const int nUp = int(rnd.bounded(5));
+        for (int i = 0; i < nUp; ++i)
+            all << stubNode(QStringLiteral("%1").arg(i, 16, 10, QLatin1Char('c')), 1 + int(rnd.bounded(3)), int(rnd.bounded(4)));
+        setFlags(true);
+        const Subscription withStubs = parse(body(all));
+        setFlags(false);
+        const Subscription without = parse(body(own));
+        QHash<QString, int> rtt;
+        QSet<QString> failed;
+        for (int i = 0; i < nOwn; ++i) {
+            if (rnd.bounded(2))
+                rtt.insert(QString::number(10 + i), 5 + int(rnd.bounded(200)));
+            if (rnd.bounded(3) == 0)
+                failed.insert(QString::number(10 + i));
+        }
+        const int seed = int(rnd.bounded(1000));
+        TransportPickInput in;
+        in.excluded = failed;
+        // As ServiceEngine::tierGate() builds it with the switch off: disabled.
+        in.tierGate.enabled = upstreamNodesEnabled();
+        const auto idx = [seed](int size) { return seed % size; };
+        const SubscriptionNode *a = pickTransportNode(withStubs.nodes, rtt, hist, in, idx);
+        const SubscriptionNode *b = pickTransportNode(without.nodes, rtt, hist, in, idx);
+        CHECK((a ? a->nodeId : QString()) == (b ? b->nodeId : QString()));
+        CHECK(nextLiveNodeId(withStubs.nodes, QStringLiteral("10")) == nextLiveNodeId(without.nodes, QStringLiteral("10")));
+    }
+    // With the switch off the parser drops stubs: the engine's pool, picks and reseed log are those of
+    // the own pool (the same body twice = Unchanged, no switch log line).
+    setFlags(false);
+    ServiceEngine e;
+    FakeTunnel t;
+    e.setTunnel(&t);
+    QString err;
+    CHECK(e.loadSubscription(body(realisticPool()), err));
+    CHECK(e.debugSnapshot().pool.size() == 5);
+    const int logBefore = e.switchLog().size();
+    CHECK(e.reseedPool(parse(body(realisticPool(), 1))) == ReseedResult::Unchanged);
+    CHECK(e.switchLog().size() == logBefore);
+    CHECK(e.connect(err) && !isStubId(t.ups.last()));
+    CHECK(!e.hasAttemptExclusions());
+}
+
+// --- 3) identity / reseed -------------------------------------------------------------------------------
+static void identityAndReseed()
+{
+    setFlags(true);
+    ServiceEngine e;
+    FakeTunnel t;
+    e.setTunnel(&t);
+    QString err;
+    const QJsonArray pool{awgNode("9", 9, "EE"), stubNode("aaaaaaaaaaaaaaa0", 1, 0)};
+    CHECK(e.loadSubscription(body(pool), err));
+    // Unchanged stub: Unchanged reseed, quiet switch log (R2).
+    const int logBefore = e.switchLog().size();
+    for (int i = 0; i < 5; ++i)
+        CHECK(e.reseedPool(parse(body(pool, 1))) == ReseedResult::Unchanged);
+    CHECK(e.switchLog().size() == logBefore);
+    // Connected on the stub (pin = the user's tap).
+    CHECK(e.setPinnedNode(QStringLiteral("up:aaaaaaaaaaaaaaa0"), err));
+    CHECK(e.connect(err) && t.ups.last() == QLatin1String("up:aaaaaaaaaaaaaaa0"));
+    CHECK(e.onTunnelConnected() && e.isVerifying());
+    CHECK(e.verifySucceeded() && e.state() == EngineState::Connected && e.currentNodeIsUpstream());
+    // Another node changed, the stub did not: the refresh applies now (the pool is not frozen).
+    QJsonArray changedOther{awgNode("9", 9, "EE", 3.0), stubNode("aaaaaaaaaaaaaaa0", 1, 0)};
+    CHECK(e.reseedPool(parse(body(changedOther, 2))) == ReseedResult::Applied);
+    // The provider rotated its servers (new sha): Deferred while connected on it.
+    QJsonArray rotated{awgNode("9", 9, "EE", 3.0), stubNode("aaaaaaaaaaaaaaa0", 1, 0, sha64('b'))};
+    CHECK(e.reseedPool(parse(body(rotated, 3))) == ReseedResult::Deferred);
+    // Tier / priority change is content (Applied), not identity.
+    {
+        ServiceEngine e2;
+        FakeTunnel t2;
+        e2.setTunnel(&t2);
+        CHECK(e2.loadSubscription(body(pool), err));
+        CHECK(e2.reseedPool(parse(body(QJsonArray{awgNode("9", 9, "EE"), stubNode("aaaaaaaaaaaaaaa0", 2, 0)}, 2)))
+              == ReseedResult::Applied);
+    }
+    // Adoption by node id (point 11): a stub session hint has no endpoint; the stub is not in the pool at
+    // adoption (frozen switch at cold start), the reseed brings it - identified by id.
+    {
+        ServiceEngine a;
+        FakeTunnel ta;
+        a.setTunnel(&ta);
+        CHECK(a.loadSubscription(body(QJsonArray{awgNode("9", 9, "EE")}), err));
+        CHECK(a.adoptTunnelConnected(QStringLiteral("up:aaaaaaaaaaaaaaa0"), QStringLiteral("xray"), QString()));
+        CHECK(!a.currentIdentityKnown());
+        CHECK(a.reseedPool(parse(body(pool, 2))) == ReseedResult::Applied);
+        CHECK(a.currentNodeId() == QLatin1String("up:aaaaaaaaaaaaaaa0") && a.currentNodeIsUpstream());
+        // A stub hint with the wrong proto is not identified.
+        ServiceEngine b;
+        FakeTunnel tb;
+        b.setTunnel(&tb);
+        CHECK(b.loadSubscription(body(QJsonArray{awgNode("9", 9, "EE")}), err));
+        b.adoptTunnelConnected(QStringLiteral("up:aaaaaaaaaaaaaaa0"), QStringLiteral("awg"), QString());
+        b.reseedPool(parse(body(pool, 2)));
+        CHECK(!b.currentIdentityKnown());
+        // Direct adoption when the stub is already in the pool.
+        ServiceEngine c;
+        FakeTunnel tc;
+        c.setTunnel(&tc);
+        CHECK(c.loadSubscription(body(pool), err));
+        c.adoptTunnelConnected(QStringLiteral("up:aaaaaaaaaaaaaaa0"), QStringLiteral("xray"), QString());
+        CHECK(c.currentNodeId() == QLatin1String("up:aaaaaaaaaaaaaaa0"));
+    }
+    // The UI model: upstream roles, tier, no provider label.
+    for (const NodeDebugRow &r : e.debugSnapshot().pool) {
+        if (isStubId(r.nodeId)) {
+            CHECK(r.upstream && r.upstreamTier == 1 && r.name.isEmpty() && r.endpoint.isEmpty());
+        } else {
+            CHECK(!r.upstream && r.upstreamTier == 0);
+        }
+    }
+}
+
+// --- 4) the engine ------------------------------------------------------------------------------------
+static void engineAttempt()
+{
+    setFlags(true, /*failCap=*/4);
+    QString err;
+    // a) Start failures: excluded for the attempt; the restart never retries the same stub; stop clears.
+    {
+        ServiceEngine e;
+        FakeTunnel t;
+        e.setTunnel(&t);
+        CHECK(e.loadSubscription(body(QJsonArray{stubNode("aaaaaaaaaaaaaaa0", 1, 0), stubNode("aaaaaaaaaaaaaaa1", 1, 1)}), err));
+        CHECK(e.connect(err) && t.ups.last() == QLatin1String("up:aaaaaaaaaaaaaaa0"));
+        e.excludeForAttempt(QStringLiteral("up:aaaaaaaaaaaaaaa0"), QStringLiteral("no_seat"));
+        CHECK(e.switchLog().last().contains(QLatin1String("code=no_seat")));
+        CHECK(e.onTunnelError());
+        CHECK(e.connect(err) && t.ups.last() == QLatin1String("up:aaaaaaaaaaaaaaa1"));
+        e.excludeForAttempt(QStringLiteral("up:aaaaaaaaaaaaaaa1"), QStringLiteral("not_entitled"));
+        e.onTunnelError();
+        CHECK(!e.connect(err)); // nothing left in this attempt (no retry of an excluded stub)
+        e.requestStop();
+        CHECK(!e.hasAttemptExclusions());
+        CHECK(e.connect(err) && t.ups.last() == QLatin1String("up:aaaaaaaaaaaaaaa0"));
+    }
+    // b) The tier walk through data-plane failures (whitelist mode: ICMP dead, own data-plane dead).
+    for (int cap : {4, 10}) {
+        setFlags(true, cap);
+        ServiceEngine e;
+        FakeTunnel t;
+        e.setTunnel(&t);
+        e.setVerifyEveryTransport(true); // every transport verifies (node_scan): a failed check = data-plane failure
+        CHECK(e.loadSubscription(body(realisticPool()), err));
+        CHECK(e.connect(err));
+        for (int i = 0; i < 12 && e.state() != EngineState::Error; ++i) {
+            if (!e.onTunnelConnected())
+                break;
+            e.verifyFailed(QStringLiteral("whoami no data (failover)"));
+            if (e.state() == EngineState::Switching)
+                e.onTunnelDisconnected();
+        }
+        const int k = qMin(upstreamTierK(6, cap), 5); // min(K, size of tier 0)
+        CHECK(t.ups.size() >= k + 1);
+        for (int i = 0; i < k && i < t.ups.size(); ++i)
+            CHECK(!isStubId(t.ups.at(i))); // own nodes first
+        if (t.ups.size() > k)
+            CHECK(t.ups.at(k) == QLatin1String("up:aaaaaaaaaaaaaaa0")); // the first try after K: the best profile
+        if (cap == 4)
+            CHECK(t.ups.size() == 4 && e.dataPlaneExhausted()); // K = 3: exactly one profile try before giving up
+        if (cap == 10)
+            CHECK(t.ups.contains(QStringLiteral("up:bbbbbbbbbbbbbbb0"))); // tier 2 after tier 1 is used up
+    }
+    // c) Leaving an upstream node (lease terminal): step 3 to another node, the stub excluded.
+    setFlags(true, 4);
+    {
+        ServiceEngine e;
+        FakeTunnel t;
+        e.setTunnel(&t);
+        CHECK(e.loadSubscription(body(QJsonArray{awgNode("9", 9, "EE"), stubNode("aaaaaaaaaaaaaaa0", 1, 0)}), err));
+        CHECK(e.setPinnedNode(QStringLiteral("up:aaaaaaaaaaaaaaa0"), err) && e.connect(err));
+        e.onTunnelConnected();
+        e.verifySucceeded();
+        CHECK(e.leaveUpstreamNode(QStringLiteral("lease_gone"), QStringLiteral("seat_taken")));
+        CHECK(e.state() == EngineState::Switching && t.downs == 1);
+        bool named = false;
+        for (const QString &l : e.switchLog())
+            named = named || l.contains(QLatin1String("lease_gone (seat_taken)"));
+        CHECK(named);
+        e.onTunnelDisconnected();
+        CHECK(t.ups.last() == QLatin1String("9"));
+        CHECK(!e.leaveUpstreamNode(QStringLiteral("lease_gone"))); // not on an upstream node any more
+        CHECK(e.attemptExclusionCode(QStringLiteral("up:aaaaaaaaaaaaaaa0")) == QLatin1String("lease_gone"));
+    }
+    // d) Network memory never crosses a tier; inside the upstream tier no RTT gate.
+    {
+        setFlags(true, 4);
+        ServiceEngine e;
+        FakeTunnel t;
+        e.setTunnel(&t);
+        CHECK(e.loadSubscription(body(realisticPool()), err));
+        e.setNetworkMemoryNode(QStringLiteral("up:aaaaaaaaaaaaaaa1"));
+        CHECK(e.connect(err) && !isStubId(t.ups.last())); // tier 0 open: the remembered stub is not used
+        CHECK(e.networkMemorySkipReason() == QLatin1String("ineligible"));
+        e.requestStop();
+        // Own nodes exhausted in this attempt (start failures of stubs do not count for tier 0 - use
+        // data-plane failures through verify).
+        e.setVerifyEveryTransport(true);
+        CHECK(e.connect(err));
+        for (int i = 0; i < 3; ++i) {
+            e.onTunnelConnected();
+            e.verifyFailed(QStringLiteral("whoami no data (failover)"));
+            if (i < 2)
+                e.onTunnelDisconnected();
+        }
+        // Tier 1 is the commit tier now: the remembered profile (not the best priority) is usable with
+        // no RTT at all - "not failed in this attempt" stands in for the reachability gate.
+        CHECK(e.networkMemorySkipReason().isEmpty());
+        e.onTunnelDisconnected();
+        // The 4th up is the engine's own failover: the best profile of tier 1.
+        CHECK(t.ups.last() == QLatin1String("up:aaaaaaaaaaaaaaa0"));
+        // Its start fails (the switch's up phase): a new connect() of this attempt takes the remembered
+        // profile of the commit tier (tier 1), with no RTT measured for it.
+        e.onTunnelError();
+        CHECK(e.connect(err) && t.ups.last() == QLatin1String("up:aaaaaaaaaaaaaaa1"));
+        // An own remembered node with a fresh RTT is not used while tier 1 is the commit tier.
+        e.setMeasuredRtt({{"3", 30}, {"7", 30}, {"9", 30}, {"2", 30}, {"5", 30}});
+        e.setNetworkMemoryNode(QStringLiteral("3"));
+        CHECK(e.networkMemorySkipReason() == QLatin1String("ineligible"));
+    }
+    // e) Own remembered node with fresh RTT while tier 0 is open: used as before.
+    {
+        setFlags(true, 4);
+        ServiceEngine e;
+        FakeTunnel t;
+        e.setTunnel(&t);
+        CHECK(e.loadSubscription(body(realisticPool()), err));
+        e.setMeasuredRtt({{"3", 40}, {"9", 20}});
+        e.setNetworkMemoryNode(QStringLiteral("3"));
+        CHECK(e.connect(err) && t.ups.last() == QLatin1String("3"));
+    }
+}
+
+// --- 5) the lease owner -------------------------------------------------------------------------------
+struct FakeIo : IUpstreamLeaseIo {
+    struct Call { QString what; quint64 id; QString profileOrLease; QString sha; LeaseRoute route; UpstreamMeter meter; };
+    QVector<Call> calls;
+    void acquire(quint64 id, const QString &profileId, LeaseKind, const QString &sha, const LeaseRoute &route) override
+    {
+        calls << Call{QStringLiteral("acquire"), id, profileId, sha, route, {}};
+    }
+    void renew(quint64 id, const QString &leaseId, const UpstreamMeter &m, const LeaseRoute &route) override
+    {
+        calls << Call{QStringLiteral("renew"), id, leaseId, {}, route, m};
+    }
+    void release(quint64 id, const QString &leaseId, const UpstreamMeter &m, const LeaseRoute &route) override
+    {
+        calls << Call{QStringLiteral("release"), id, leaseId, {}, route, m};
+    }
+    const Call *last(const char *what) const
+    {
+        for (int i = calls.size() - 1; i >= 0; --i)
+            if (calls[i].what == QLatin1String(what))
+                return &calls[i];
+        return nullptr;
+    }
+};
+
+static const char *kLease = "LeaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+static const qint64 kServerT0 = 1763120000000LL;
+
+static AcquireReply granted(const QString &profile, const QString &sha, qint64 epoch = 1, bool withProbe = true,
+                            const QStringList &tags = {}, const QString &base = QStringLiteral("https://t.example.net"))
+{
+    AcquireReply r;
+    r.kind = LeaseReplyKind::Granted;
+    UpstreamLeaseGrant &g = r.grant;
+    g.leaseId = QLatin1String(kLease);
+    g.profileId = profile;
+    g.kind = LeaseKind::Session;
+    g.expiresAtMs = kServerT0 + 900000;
+    g.ttlS = 900;
+    g.renewAfterS = 300;
+    g.seq = 0;
+    g.config = QByteArrayLiteral("{\"cfg\":1}");
+    g.configSha256 = sha;
+    g.upstreamRevision = 1763117000123LL;
+    g.accountingEpoch = epoch;
+    g.renewToken = QStringLiteral("tlr1.secret");
+    g.tunnelApiBase = base;
+    g.meterTags = tags;
+    if (withProbe) {
+        g.probe.present = true;
+        g.probe.scanToken = QStringLiteral("tsc1.scan");
+        g.probe.expiresInS = 600;
+        g.probe.accessAsn = 12389;
+        g.probe.accessNetToken = QStringLiteral("net-a");
+    }
+    return r;
+}
+static AcquireReply refused(UpstreamErrorCode c, const QString &reason = {})
+{
+    AcquireReply r;
+    r.kind = LeaseReplyKind::Refused;
+    r.error.code = c;
+    r.error.reason = reason;
+    return r;
+}
+static AcquireReply failed(const char *why)
+{
+    AcquireReply r;
+    r.why = QLatin1String(why);
+    return r;
+}
+static RenewReply renewedOk(qint64 seq, qint64 expires, bool rebaseline = false, qint64 epoch = 1)
+{
+    RenewReply r;
+    r.kind = LeaseReplyKind::Granted;
+    r.renewal.leaseId = QLatin1String(kLease);
+    r.renewal.expiresAtMs = expires;
+    r.renewal.renewAfterS = 300;
+    r.renewal.seq = seq;
+    r.renewal.upstreamRevision = 1763117000123LL;
+    r.renewal.accountingEpoch = epoch;
+    r.renewal.rebaseline = rebaseline;
+    r.renewal.appliedBytes = 1000;
+    return r;
+}
+
+static const UpstreamOwnerEvent *findEv(const QVector<UpstreamOwnerEvent> &ev, UpstreamOwnerEventKind k)
+{
+    for (const UpstreamOwnerEvent &e : ev)
+        if (e.kind == k)
+            return &e;
+    return nullptr;
+}
+
+static SubscriptionNode stubOf(const QString &profile = QStringLiteral("aaaaaaaaaaaaaaa0"))
+{
+    setFlags(true);
+    const Subscription s = parse(body(QJsonArray{stubNode(profile, 1, 0)}));
+    return s.nodes.value(0);
+}
+
+static void ownerAcquireOutcomes()
+{
+    const SubscriptionNode stub = stubOf();
+    const QString sha = stub.upstream->configSha256;
+    StandbyCandidate sc;
+    sc.config = QByteArrayLiteral("{\"pack\":1}");
+    sc.configSha256 = sha64('c');
+    sc.tunnelApiBase = QStringLiteral("https://pack.example.net");
+    sc.packRevision = 5;
+    const qint64 T = 5000000;
+    // Grant -> BringUp with the lease (contract §1 upstream_lease), the sent acquire is DIRECT.
+    {
+        FakeIo io;
+        UpstreamLeaseOwner o(&io);
+        UpstreamLeaseOwner::Options op;
+        op.keepOwnership = true;
+        o.setOptions(op);
+        QVector<UpstreamOwnerEvent> ev = o.begin(stub, 1, std::nullopt, T, 1700000000000LL);
+        CHECK(io.calls.size() == 1 && io.calls[0].what == QLatin1String("acquire") && io.calls[0].route.apiBase.isEmpty()
+              && io.calls[0].sha.isEmpty());
+        ev = o.onAcquireReply(io.calls[0].id, granted(stub.upstream->profileId, sha), T + 300);
+        const UpstreamOwnerEvent *b = findEv(ev, UpstreamOwnerEventKind::BringUp);
+        CHECK(b && !b->provisional && b->config == QByteArrayLiteral("{\"cfg\":1}") && b->configSha256 == sha);
+        CHECK(b && b->lease.value("lease_id").toString() == QLatin1String(kLease)
+              && b->lease.value("renew_token").toString() == QLatin1String("tlr1.secret")
+              && b->lease.value("api_base").toString() == QLatin1String("https://t.example.net")
+              && b->lease.value("renew_after_s").toInt() == 300 && b->lease.value("ttl_s").toInt() == 900
+              && b->lease.value("seq").toInteger() == 0 && b->lease.value("epoch").toInteger() == 1
+              && b->lease.value("meter_scope").toString() == QLatin1String("tunnel")
+              && b->lease.value("expires_in_ms").toInteger() == 900000 - 300 && b->lease.contains("revision")
+              && b->lease.value("meter_tags").isArray());
+        CHECK(findEv(ev, UpstreamOwnerEventKind::Persist) != nullptr);
+        CHECK(o.probeGrant(T + 1000).present && o.probeGrant(T + 1000).accessAsn == 12389);
+        CHECK(!o.probeGrant(T + 600001).present); // the scan token's own expiry from the acquire's send time
+    }
+    struct Case { const char *name; AcquireReply reply; bool withStandby; bool provisional; const char *code; };
+    const QList<Case> cases{
+        {"no_seat", refused(UpstreamErrorCode::NoSeat), true, false, "no_seat"},
+        {"not_entitled", refused(UpstreamErrorCode::NotEntitled), true, false, "not_entitled"},
+        {"disabled", refused(UpstreamErrorCode::Disabled), false, false, "disabled"},
+        {"rate_limited", refused(UpstreamErrorCode::RateLimited), true, false, "rate_limited"},
+        {"transport+standby", failed("transport"), true, true, nullptr},
+        {"signature+standby", failed("signature"), true, true, nullptr},
+        {"http_502+standby", failed("http_502"), true, true, nullptr},
+        {"transport", failed("transport"), false, false, "transport"},
+        {"malformed+standby", failed("config_sha256_mismatch"), true, false, "invalid_answer"},
+    };
+    for (const Case &c : cases) {
+        FakeIo io;
+        UpstreamLeaseOwner o(&io);
+        o.begin(stub, 1, c.withStandby ? std::optional<StandbyCandidate>(sc) : std::nullopt, T, 1700000000000LL);
+        const QVector<UpstreamOwnerEvent> ev = o.onAcquireReply(io.calls[0].id, c.reply, T + 100);
+        const UpstreamOwnerEvent *b = findEv(ev, UpstreamOwnerEventKind::BringUp);
+        const UpstreamOwnerEvent *f = findEv(ev, UpstreamOwnerEventKind::StartFailed);
+        if (c.provisional) {
+            CHECK(b && b->provisional && b->config == sc.config && b->configSha256 == sc.configSha256 && b->lease.isEmpty());
+            CHECK(!f && o.provisionalPending());
+        } else {
+            if (!(f && !b && f->code == QLatin1String(c.code)))
+                std::printf("case %s\n", c.name);
+            CHECK(f && !b && f->code == QLatin1String(c.code));
+            CHECK(!o.active());
+        }
+    }
+    // Provisional: tunnelUp -> the standby acquire through the tunnel (pack base, pack sha); grant ->
+    // LeaseConfirmed. macOS keeps ownership (Persist); iOS hands over (HandOver), never renews/releases.
+    for (bool keep : {true, false}) {
+        FakeIo io;
+        UpstreamLeaseOwner o(&io);
+        UpstreamLeaseOwner::Options op;
+        op.keepOwnership = keep;
+        op.provisionalConfirmBudgetMs = 18000;
+        o.setOptions(op);
+        o.begin(stub, 1, sc, T, 1700000000000LL);
+        o.onAcquireReply(io.calls[0].id, failed("transport"), T + 100);
+        CHECK(io.calls.size() == 1); // nothing sent before the tunnel is up
+        o.tunnelUp(T + 2000);
+        const FakeIo::Call *a = io.last("acquire");
+        CHECK(io.calls.size() == 2 && a && a->sha == sc.configSha256 && a->route.apiBase == sc.tunnelApiBase);
+        CHECK(o.provisionalPending());
+        QVector<UpstreamOwnerEvent> ev = o.onAcquireReply(a->id, granted(stub.upstream->profileId, sc.configSha256, 1, true), T + 2500);
+        CHECK(findEv(ev, UpstreamOwnerEventKind::LeaseConfirmed));
+        CHECK(!o.provisionalPending());
+        if (keep) {
+            CHECK(findEv(ev, UpstreamOwnerEventKind::Persist) && !findEv(ev, UpstreamOwnerEventKind::HandOver));
+        } else {
+            const UpstreamOwnerEvent *h = findEv(ev, UpstreamOwnerEventKind::HandOver);
+            CHECK(h && h->lease.value("lease_id").toString() == QLatin1String(kLease));
+            const int before = io.calls.size();
+            o.tick(T + 400000);
+            o.disconnect(T + 400001);
+            CHECK(io.calls.size() == before); // the extension owns the lease now
+        }
+    }
+    // Provisional seat never confirmed inside the budget -> Leave(standby_unconfirmed).
+    {
+        FakeIo io;
+        UpstreamLeaseOwner o(&io);
+        UpstreamLeaseOwner::Options op;
+        op.keepOwnership = true;
+        op.provisionalConfirmBudgetMs = 18000;
+        o.setOptions(op);
+        o.begin(stub, 1, sc, T, 1);
+        o.onAcquireReply(io.calls[0].id, failed("transport"), T + 100);
+        o.tunnelUp(T + 1000);
+        o.onAcquireReply(io.last("acquire")->id, failed("transport"), T + 2000);
+        QVector<UpstreamOwnerEvent> ev;
+        for (qint64 now = T + 2000; now < T + 40000 && !findEv(ev, UpstreamOwnerEventKind::Leave); now += 4000) {
+            ev = o.tick(now);
+            if (const FakeIo::Call *a = io.last("acquire"))
+                if (!findEv(ev, UpstreamOwnerEventKind::Leave) && ev.isEmpty())
+                    o.onAcquireReply(a->id, failed("transport"), now + 1);
+        }
+        const UpstreamOwnerEvent *l = findEv(ev, UpstreamOwnerEventKind::Leave);
+        CHECK(l && l->code == QLatin1String("standby_unconfirmed"));
+        // no_seat on the standby acquire -> no_seat_standby.
+        FakeIo io2;
+        UpstreamLeaseOwner o2(&io2);
+        o2.setOptions(op);
+        o2.begin(stub, 1, sc, T, 1);
+        o2.onAcquireReply(io2.calls[0].id, failed("transport"), T + 100);
+        o2.tunnelUp(T + 1000);
+        ev = o2.onAcquireReply(io2.last("acquire")->id, refused(UpstreamErrorCode::NoSeat), T + 2000);
+        CHECK(findEv(ev, UpstreamOwnerEventKind::Leave) && findEv(ev, UpstreamOwnerEventKind::Leave)->code == QLatin1String("no_seat_standby"));
+    }
+    // A disconnect while the first acquire is in flight; its late grant is given back at once.
+    {
+        FakeIo io;
+        UpstreamLeaseOwner o(&io);
+        UpstreamLeaseOwner::Options op;
+        op.keepOwnership = true;
+        o.setOptions(op);
+        o.begin(stub, 1, std::nullopt, T, 1);
+        o.disconnect(T + 10);
+        CHECK(!o.releaseSent());
+        const QVector<UpstreamOwnerEvent> ev = o.onAcquireReply(io.calls[0].id, granted(stub.upstream->profileId, sha), T + 50);
+        CHECK(!findEv(ev, UpstreamOwnerEventKind::BringUp));
+        CHECK(io.last("release") && io.last("release")->profileOrLease == QLatin1String(kLease));
+    }
+}
+
+static void ownerMacRenewals()
+{
+    const SubscriptionNode stub = stubOf();
+    const QString sha = stub.upstream->configSha256;
+    const qint64 T = 9000000;
+    FakeIo io;
+    UpstreamLeaseOwner o(&io);
+    UpstreamLeaseOwner::Options op;
+    op.keepOwnership = true;
+    o.setOptions(op);
+    o.begin(stub, 1, std::nullopt, T, 1700000000000LL);
+    o.onAcquireReply(io.calls[0].id, granted(stub.upstream->profileId, sha, 4), T + 200);
+    o.tunnelUp(T + 3000);
+    CHECK(o.wakeAtMs() == T + 200 + 300000);
+    o.onBytes(1000, 100);
+    CHECK(o.tick(T + 100000).isEmpty() && !io.last("renew")); // nothing due
+    o.onBytes(5000, 600);
+    o.tick(T + 300200);
+    const FakeIo::Call *r = io.last("renew");
+    CHECK(r && r->meter.seq == 1 && r->meter.rxDelta == 5000 && r->meter.txDelta == 600 && r->meter.epoch == 4
+          && r->meter.scope == MeterScope::Tunnel && r->route.renewToken == QLatin1String("tlr1.secret")
+          && r->route.apiBase == QLatin1String("https://t.example.net"));
+    QVector<UpstreamOwnerEvent> ev = o.onRenewReply(r->id, renewedOk(1, kServerT0 + 1200000, false, 4), T + 300300, 1700000300000LL);
+    CHECK(findEv(ev, UpstreamOwnerEventKind::Persist));
+    CHECK(o.statusJson(T + 300400).value("state").toString() == QLatin1String("active")
+          && o.statusJson(T + 300400).value("applied_bytes").toInteger() == 1000
+          && o.statusJson(T + 300400).value("renewed_ms_ago").toInteger() == 100);
+    // Rebaseline: counters re-base on the current totals - the next report carries only later bytes.
+    o.onBytes(8000, 900);
+    o.tick(o.wakeAtMs());
+    r = io.last("renew");
+    CHECK(r && r->meter.seq == 2 && r->meter.rxDelta == 3000);
+    o.onRenewReply(r->id, renewedOk(2, kServerT0 + 1500000, /*rebaseline=*/true, /*epoch=*/5), o.wakeAtMs() - 299000);
+    o.onBytes(8500, 950);
+    o.tick(o.wakeAtMs());
+    r = io.last("renew");
+    CHECK(r && r->meter.seq == 3 && r->meter.rxDelta == 500 && r->meter.txDelta == 50 && r->meter.epoch == 5);
+    // Terminal answer -> Leave(code, detail) + ClearRecord; no release after a terminal answer.
+    RenewReply gone;
+    gone.kind = LeaseReplyKind::Refused;
+    gone.error.code = UpstreamErrorCode::LeaseGone;
+    gone.error.reason = QStringLiteral("seat_taken");
+    ev = o.onRenewReply(r->id, gone, o.wakeAtMs());
+    const UpstreamOwnerEvent *l = findEv(ev, UpstreamOwnerEventKind::Leave);
+    CHECK(l && l->code == QLatin1String("lease_gone") && l->detail == QLatin1String("seat_taken"));
+    CHECK(findEv(ev, UpstreamOwnerEventKind::ClearRecord));
+    const int before = io.calls.size();
+    o.disconnect(T + 2000000);
+    CHECK(io.calls.size() == before && !o.releaseSent());
+    // A user disconnect of a live lease: the release carries the final deltas and the epoch.
+    FakeIo io2;
+    UpstreamLeaseOwner o2(&io2);
+    o2.setOptions(op);
+    o2.begin(stub, 1, std::nullopt, T, 1);
+    o2.onAcquireReply(io2.calls[0].id, granted(stub.upstream->profileId, sha, 2), T + 100);
+    o2.tunnelUp(T + 2000);
+    o2.onBytes(700, 70);
+    ev = o2.disconnect(T + 5000);
+    const FakeIo::Call *rel = io2.last("release");
+    CHECK(o2.releaseSent() && rel && rel->meter.seq == 1 && rel->meter.rxDelta == 700 && rel->meter.epoch == 2);
+    CHECK(findEv(ev, UpstreamOwnerEventKind::ClearRecord));
+    // no_seat on a re-acquire after the TTL passed -> Leave(no_seat_reacquire).
+    FakeIo io3;
+    UpstreamLeaseOwner o3(&io3);
+    o3.setOptions(op);
+    o3.begin(stub, 1, std::nullopt, T, 1);
+    o3.onAcquireReply(io3.calls[0].id, granted(stub.upstream->profileId, sha), T + 100);
+    o3.tunnelUp(T + 2000);
+    QVector<UpstreamOwnerEvent> e3;
+    for (int i = 0; i < 60 && !io3.last("acquire") ; ++i) {}
+    qint64 now = T + 100;
+    for (int i = 0; i < 80; ++i) {
+        now = qMax(now + 1, o3.wakeAtMs());
+        e3 = o3.tick(now);
+        const FakeIo::Call &c = io3.calls.last();
+        if (c.what == QLatin1String("acquire") && c.id != io3.calls[0].id) {
+            e3 = o3.onAcquireReply(c.id, refused(UpstreamErrorCode::NoSeat), now + 1);
+            break;
+        }
+        if (c.what == QLatin1String("renew"))
+            o3.onRenewReply(c.id, RenewReply(), now + 1);
+    }
+    CHECK(findEv(e3, UpstreamOwnerEventKind::Leave) && findEv(e3, UpstreamOwnerEventKind::Leave)->code == QLatin1String("no_seat_reacquire"));
+}
+
+static void ownerAdoption()
+{
+    UpstreamLeaseRecord rec;
+    rec.nodeId = QStringLiteral("up:aaaaaaaaaaaaaaa0");
+    rec.profileId = QStringLiteral("aaaaaaaaaaaaaaa0");
+    rec.configSha256 = sha64('a');
+    rec.apiBase = QStringLiteral("https://t.example.net");
+    rec.leaseId = QLatin1String(kLease);
+    const qint64 wall = 1700000000000LL;
+    rec.startedWallMs = wall - 3600000;
+    rec.savedWallMs = wall - 60000;
+    rec.expiresWallMs = wall + 400000;
+    rec.meterTags = {QStringLiteral("proxy-a")};
+    rec.scope = MeterScope::Tunnel;
+    // JSON round trip; never a token in it.
+    const QByteArray j = rec.toJson();
+    CHECK(!j.contains("tlr1") && !j.contains("renew_token"));
+    const UpstreamLeaseRecord back = UpstreamLeaseRecord::fromJson(j);
+    CHECK(back.valid() && back.nodeId == rec.nodeId && back.startedWallMs == rec.startedWallMs
+          && back.meterTags == rec.meterTags && back.expiresWallMs == rec.expiresWallMs);
+    CHECK(upstreamRecordAdoptable(rec, wall));
+    CHECK(!upstreamRecordAdoptable(rec, wall + kUpstreamRecordMaxAgeMs));
+    // The record belongs to THE daemon session (started within the window after the bring-up).
+    CHECK(upstreamRecordMatchesSession(rec, rec.startedWallMs + 4000));
+    CHECK(!upstreamRecordMatchesSession(rec, rec.startedWallMs + kUpstreamRecordStartWindowMs + 1));
+    CHECK(!upstreamRecordMatchesSession(rec, 0));
+    CHECK(upstreamAdoptConfirmBudgetMs(rec, wall) == 400000);
+    CHECK(upstreamAdoptConfirmBudgetMs(rec, wall + 1000000) == 60000);
+    UpstreamLeaseRecord bad = rec;
+    bad.nodeId = QStringLiteral("up:other");
+    CHECK(!bad.valid());
+    // Adoption: a standby acquire of the same profile with the record's sha through the record's base at
+    // once; the first byte sample re-bases (the daemon's totals include old bytes).
+    FakeIo io;
+    UpstreamLeaseOwner o(&io);
+    UpstreamLeaseOwner::Options op;
+    op.keepOwnership = true;
+    o.setOptions(op);
+    const qint64 T = 777000;
+    QVector<UpstreamOwnerEvent> ev = o.adopt(rec, T, wall);
+    CHECK(!findEv(ev, UpstreamOwnerEventKind::BringUp)); // the tunnel already runs
+    const FakeIo::Call *a = io.last("acquire");
+    CHECK(a && a->sha == rec.configSha256 && a->route.apiBase == rec.apiBase && o.provisionalPending());
+    o.onBytes(50000000, 4000000); // the daemon's cumulative: not counted
+    ev = o.onAcquireReply(a->id, granted(rec.profileId, rec.configSha256, 3), T + 500);
+    CHECK(findEv(ev, UpstreamOwnerEventKind::LeaseConfirmed) && findEv(ev, UpstreamOwnerEventKind::Persist));
+    CHECK(findEv(ev, UpstreamOwnerEventKind::Persist)->record.startedWallMs == rec.startedWallMs);
+    o.onBytes(50001000, 4000100);
+    o.tick(o.wakeAtMs());
+    const FakeIo::Call *r = io.last("renew");
+    CHECK(r && r->meter.rxDelta == 1000 && r->meter.txDelta == 100);
+    // An expired record is not adopted.
+    FakeIo io2;
+    UpstreamLeaseOwner o2(&io2);
+    o2.setOptions(op);
+    CHECK(o2.adopt(rec, T, wall + kUpstreamRecordMaxAgeMs + 1).isEmpty() && io2.calls.isEmpty());
+}
+
+// --- 6) the data check -------------------------------------------------------------------------------
+static void dataCheck()
+{
+    // Vectors derived from the contract text (openapi /v1/probe, body scheme tribe-probe-v1) with an
+    // independent implementation (Python hashlib, 14.11.2026).
+    CHECK(tribeProbeBody("abcdefgh12345678", 40).left(8).toHex() == QByteArrayLiteral("494b8d5157dd5161"));
+    CHECK(tribeProbeExpectedSha256Hex("abcdefgh12345678", 40)
+          == QByteArrayLiteral("1a8a8ef14b12194c84e15ddd3a443bd99da626a2570b33222472313a5a6bd220"));
+    CHECK(tribeProbeExpectedSha256Hex("abcdefgh12345678", 1024)
+          == QByteArrayLiteral("5c86d6a852fa9f8d739c051e7afa15eeb6fb637bfe8f1de08e569bf7555b24e9"));
+    CHECK(tribeProbeExpectedSha256Hex("abcdefgh12345678", 1)
+          == QByteArrayLiteral("a83dd0ccbffe39d071cc317ddf6e97f5c6b1c87af91919271f9fa140b0508c6c"));
+    CHECK(tribeProbeExpectedSha256Hex("Nonce.-_x", 131072)
+          == QByteArrayLiteral("21eb1ab157da102fe50295581b954225b3a47ac95ec75a6393edc3f7c24dee6f"));
+    CHECK(tribeProbeBody("x", 0).isEmpty() && tribeProbeBody("x", 33).size() == 33);
+
+    const QByteArray nonce = "abcdefgh12345678";
+    const qint64 n = 131072;
+    UpstreamProbeGrant access;
+    access.present = true;
+    access.accessAsn = 12389;
+    access.accessNetToken = QStringLiteral("net-a");
+    const auto facts = [&](int http, qint64 bytes, const QByteArray &sha, const char *cls, const char *asn, const char *net) {
+        UpstreamProbeFacts f;
+        f.httpStatus = http;
+        f.bytesRequested = n;
+        f.bytesReceived = bytes;
+        f.bodySha256Hex = sha;
+        f.nonce = nonce;
+        f.elapsedMs = 900;
+        f.ttfbMs = 200;
+        f.maxStallMs = 100;
+        f.egressClass = QLatin1String(cls);
+        f.egressAsnHeader = QLatin1String(asn);
+        f.egressNetToken = QLatin1String(net);
+        return f;
+    };
+    const QByteArray good = tribeProbeExpectedSha256Hex(nonce, n);
+    const auto judge = [&](const UpstreamProbeFacts &f, bool strict = false, const UpstreamProbeGrant &acc = UpstreamProbeGrant()) {
+        return judgeUpstreamCheck(upstreamCheckInputFrom(f, acc.present ? acc : access, strict));
+    };
+    CHECK(judge(facts(200, n, good, "other", "8881", "net-b")).verdict == UpstreamVerdict::Works);
+    CHECK(judge(facts(200, n, good, "upstream-known", "12389", "net-b")).verdict == UpstreamVerdict::Works);
+    // The header is not trusted: a body whose digest is not ours fails even with matching length.
+    CHECK(judge(facts(200, n, QByteArray(64, 'f'), "other", "8881", "net-b")).reason == QLatin1String("digest_mismatch"));
+    CHECK(judge(facts(200, n - 1, good, "other", "8881", "net-b")).reason == QLatin1String("incomplete"));
+    CHECK(judge(facts(401, 120, good, "", "", "")).reason == QLatin1String("no_first_byte")); // a non-200 carries no data
+    CHECK(judge(facts(200, n, good, "tribe-node", "8881", "net-b")).verdict == UpstreamVerdict::NotThroughProvider);
+    CHECK(judge(facts(200, n, good, "other", "8881", "net-a")).reason == QLatin1String("egress_is_access_net"));
+    // Same ASN as the access network (tokens differ): not through the provider (L0 rule d).
+    CHECK(judge(facts(200, n, good, "other", "12389", "net-b")).reason == QLatin1String("egress_is_access_asn"));
+    CHECK(judge(facts(200, n, good, "other", "unknown", "net-b")).pathReason == QLatin1String("verified_net_token"));
+    // A standby acquire carries no access facts: Unverifiable, passes unless strict.
+    UpstreamProbeGrant noAccess;
+    noAccess.present = true;
+    UpstreamProbeFacts sf = facts(200, n, good, "other", "8881", "net-b");
+    CHECK(judgeUpstreamCheck(upstreamCheckInputFrom(sf, noAccess, false)).verdict == UpstreamVerdict::Unverifiable);
+    CHECK(judgeUpstreamCheck(upstreamCheckInputFrom(sf, noAccess, false)).passes);
+    CHECK(!judgeUpstreamCheck(upstreamCheckInputFrom(sf, noAccess, true)).passes);
+    // Timings: past the hard limit -> no data; past the soft one -> slow but passes.
+    UpstreamProbeFacts slow = facts(200, n, good, "other", "8881", "net-b");
+    slow.elapsedMs = 4000;
+    CHECK(judge(slow).verdict == UpstreamVerdict::Slow && judge(slow).passes);
+    slow.elapsedMs = 6000;
+    CHECK(judge(slow).reason == QLatin1String("total_timeout"));
+    // The route.
+    CHECK(decideUpstreamVerifyRoute(true, true, 0) == UpstreamVerifyRoute::Probe);
+    CHECK(decideUpstreamVerifyRoute(false, true, 5000) == UpstreamVerifyRoute::WaitForGrant);
+    CHECK(decideUpstreamVerifyRoute(false, true, 0) == UpstreamVerifyRoute::Fallback204);
+    CHECK(decideUpstreamVerifyRoute(false, false, 5000) == UpstreamVerifyRoute::Fallback204);
+    CHECK(upstreamFallbackVerdict(true, false).passes && upstreamFallbackVerdict(true, false).verdict == UpstreamVerdict::Unverifiable);
+    CHECK(!upstreamFallbackVerdict(true, true).passes && !upstreamFallbackVerdict(false, false).passes);
+}
+
+// --- 7) standby, status, key, envelope, parsing ------------------------------------------------------
+struct TestKey {
+    EVP_PKEY *k = nullptr;
+    TestKey()
+    {
+        const QByteArray seed = QCryptographicHash::hash("tribe-upstream-engine-test-NOT-A-REAL-KEY", QCryptographicHash::Sha256);
+        k = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, reinterpret_cast<const unsigned char *>(seed.constData()),
+                                         size_t(seed.size()));
+    }
+    ~TestKey() { EVP_PKEY_free(k); }
+    QString pubHex() const
+    {
+        unsigned char raw[32];
+        size_t len = sizeof raw;
+        EVP_PKEY_get_raw_public_key(k, raw, &len);
+        return QString::fromLatin1(QByteArray(reinterpret_cast<const char *>(raw), int(len)).toHex());
+    }
+    QByteArray sign(const QByteArray &msg) const
+    {
+        unsigned char sig[64];
+        size_t len = sizeof sig;
+        EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+        EVP_DigestSignInit(ctx, nullptr, nullptr, nullptr, k);
+        EVP_DigestSign(ctx, sig, &len, reinterpret_cast<const unsigned char *>(msg.constData()), size_t(msg.size()));
+        EVP_MD_CTX_free(ctx);
+        return QByteArray(reinterpret_cast<const char *>(sig), int(len)).toBase64();
+    }
+};
+
+static void standbyAndStatus()
+{
+    TestKey key;
+    const QByteArray cfg = "{\"inbounds\":[]}";
+    const QString cfgSha = QString::fromLatin1(QCryptographicHash::hash(cfg, QCryptographicHash::Sha256).toHex());
+    const qint64 issued = 1763100000000LL;
+    QJsonObject entry{{"profile_id", "aaaaaaaaaaaaaaa0"}, {"node_id", "up:aaaaaaaaaaaaaaa0"}, {"label", "x"},
+                      {"country_code", QJsonValue()}, {"tier", 1}, {"probe_class", "single"},
+                      {"config", QString::fromUtf8(cfg)}, {"config_sha256", cfgSha},
+                      {"meter_tags", QJsonArray{"proxy-a", "proxy-b"}}};
+    QJsonObject pack{{"type", "upstream_standby"}, {"version", 1},
+                     {"issued_at", QDateTime::fromMSecsSinceEpoch(issued, QTimeZone::UTC).toString(Qt::ISODateWithMs)},
+                     {"max_age_s", 259200}, {"upstream_revision", 1763117000999.0},
+                     {"tunnel_api_base", "https://t.example.net"}, {"entries", QJsonArray{entry}}};
+    const QByteArray bodyBytes = QJsonDocument(pack).toJson(QJsonDocument::Compact);
+    const QByteArray sig = key.sign(QByteArrayLiteral("tribe-upstream-standby-v1\n") + bodyBytes);
+    // Store/load round trip of the exact signed bytes.
+    StandbyStored st{bodyBytes, sig, QStringLiteral("cell:250-02:4g"), issued + 1000};
+    StandbyStored back;
+    CHECK(parseStandbyStored(serializeStandbyStored(st), back));
+    CHECK(back.body == bodyBytes && back.sigB64 == sig && back.networkKey == st.networkKey && back.fetchedWallMs == st.fetchedWallMs);
+    CHECK(!parseStandbyStored("not json", back) && !parseStandbyStored("{}", back));
+    const StandbyParse p = parseStandbyPack(back.body, back.sigB64, key.pubHex());
+    CHECK(p.ok() && p.pack.entries.size() == 1 && p.pack.entries[0].meterTags == QStringList({"proxy-a", "proxy-b"}));
+    // A tampered stored body never loads.
+    QByteArray tampered = back.body;
+    tampered.replace("\"tier\":1", "\"tier\":2");
+    CHECK(!parseStandbyPack(tampered, back.sigB64, key.pubHex()).ok());
+    // Candidate rule: fresh, same sha -> usable with the pack's base and tags; expired; stale; no entry.
+    setFlags(true);
+    const Subscription sameSha = parse(body(QJsonArray{stubNode("aaaaaaaaaaaaaaa0", 1, 0, cfgSha)}, 1, 1763117000123.0));
+    StandbyCandidate c;
+    QString why;
+    CHECK(standbyCandidateFor(p.pack, sameSha.nodes[0], sameSha.upstreamRevision, issued + 3600000, upstreamStandbyMaxAgeSTuned(), c, &why));
+    CHECK(c.config == cfg && c.tunnelApiBase == QLatin1String("https://t.example.net") && c.meterTags.size() == 2);
+    CHECK(!standbyCandidateFor(p.pack, sameSha.nodes[0], sameSha.upstreamRevision, issued + 259200000LL, 259200, c, &why)
+          && why == QLatin1String("expired"));
+    const Subscription otherSha = parse(body(QJsonArray{stubNode("aaaaaaaaaaaaaaa0", 1, 0, sha64('d'))}, 1, 1763117009999.0));
+    CHECK(!standbyCandidateFor(p.pack, otherSha.nodes[0], otherSha.upstreamRevision, issued + 1000, 259200, c, &why)
+          && why == QLatin1String("entry_stale"));
+    const Subscription none = parse(body(QJsonArray{stubNode("ccccccccccccccc0", 1, 0)}));
+    CHECK(!standbyCandidateFor(p.pack, none.nodes[0], none.upstreamRevision, issued + 1000, 259200, c, &why)
+          && why == QLatin1String("no_entry"));
+    StandbyPack noBase = p.pack;
+    noBase.tunnelApiBase.clear();
+    CHECK(!standbyCandidateFor(noBase, sameSha.nodes[0], sameSha.upstreamRevision, issued + 1000, 259200, c, &why)
+          && why == QLatin1String("no_tunnel_api_base"));
+
+    // Status handler (contract §5).
+    UpstreamStatusDecision d = decideUpstreamStatus(QJsonObject{{"state", "terminal"}, {"code", "over_quota"}, {"revision", 10.0}}, 10);
+    CHECK(d.valid && d.leaveCode == QLatin1String("over_quota") && d.refreshRevision == 0);
+    d = decideUpstreamStatus(QJsonObject{{"state", "active"}, {"revision", 11.0}, {"config_changed", true}}, 10);
+    CHECK(d.leaveCode.isEmpty() && d.refreshRevision == 11 && d.configChanged);
+    d = decideUpstreamStatus(QJsonObject{{"state", "terminal"}, {"code", "Bad Code!"}}, 0);
+    CHECK(d.leaveCode == QLatin1String("terminal"));
+    d = decideUpstreamStatus(QJsonObject{{"state", "weird"}}, 0);
+    CHECK(d.valid && d.state == QLatin1String("none") && d.leaveCode.isEmpty());
+    CHECK(!decideUpstreamStatus(QJsonObject(), 0).valid);
+    // One refresh per newer revision.
+    CHECK(upstreamRevisionNeedsRefresh(11, 10, 0) && !upstreamRevisionNeedsRefresh(11, 10, 11) && !upstreamRevisionNeedsRefresh(10, 10, 0)
+          && !upstreamRevisionNeedsRefresh(0, 0, 0));
+    CHECK(upstreamFlagFlippedOn(false, true) && !upstreamFlagFlippedOn(true, true) && !upstreamFlagFlippedOn(false, false));
+
+    // Network key grammar: operator level only.
+    CHECK(upstreamNetworkKey("cellular", "250-02", "lte", 0) == QLatin1String("cell:250-02:4g"));
+    CHECK(upstreamNetworkKey("cellular", "", "5g", 31133) == QLatin1String("cell:asn:31133:5g"));
+    CHECK(upstreamNetworkKey("cellular", "", "", 0) == QLatin1String("unknown"));
+    CHECK(upstreamNetworkKey("cellular", "25002", "3g", 0) == QLatin1String("unknown")); // malformed code is never sent
+    CHECK(upstreamNetworkKey("wifi", "250-02", "lte", 12389) == QLatin1String("wifi:asn:12389"));
+    CHECK(upstreamNetworkKey("ethernet", "", "", 0) == QLatin1String("wifi"));
+    CHECK(upstreamNetworkKey("", "", "", 0) == QLatin1String("unknown"));
+    for (const QString &k : {upstreamNetworkKey("cellular", "250-020", "2g", 0), upstreamNetworkKey("wifi", "", "", 4294967295LL),
+                             QStringLiteral("unknown")})
+        CHECK(upstreamNetworkKeyValid(k));
+    CHECK(!upstreamNetworkKeyValid("wifi:ssid:Home") && !upstreamNetworkKeyValid("wifi:aa:bb:cc:dd:ee:ff"));
+}
+
+static void envelopeAndParsing()
+{
+    setFlags(true);
+    const SubscriptionNode stub = stubOf();
+    XrayConfigBuilder::UpstreamEnvelopeInput in;
+    in.nodeId = stub.nodeId;
+    in.profileId = stub.upstream->profileId;
+    in.configSha256 = stub.upstream->configSha256;
+    in.coreConfig = "{\"outbounds\":[]}";
+    in.dns = stub.dns;
+    in.lease = QJsonObject{{"lease_id", "x"}};
+    in.tunables = xrayTunablesFor(true);
+    const QJsonObject env = XrayConfigBuilder::buildUpstream(in);
+    CHECK(env.value("protocol").toString() == QLatin1String("xray") && env.value("splitTunnelType").toInt() == 0);
+    CHECK(env.value("hostName").toString() == QLatin1String(kUpstreamDisplayHost)
+          && env.value("xray_config_data").toObject().value("hostName").toString() == QLatin1String(kUpstreamDisplayHost));
+    CHECK(env.value("xray_config_data").toObject().value("config").toString() == QLatin1String("{\"outbounds\":[]}"));
+    CHECK(env.value("dns1").toString() == QLatin1String("1.1.1.1"));
+    const QJsonObject meta = env.value("tribeSessionMetadata").toObject();
+    CHECK(meta.value("node_id").toString() == stub.nodeId && meta.value("proto").toString() == QLatin1String("xray")
+          && meta.value("upstream").toInt() == 1 && meta.value("profile_id").toString() == stub.upstream->profileId
+          && meta.value("config_sha256").toString() == stub.upstream->configSha256 && meta.value("schema_version").toInt() == 1);
+    CHECK(env.contains("upstream_lease") && env.value("xray_tunables").toObject().value("memory_limit_mib").toInt() == 30);
+    in.lease = QJsonObject(); // provisional
+    CHECK(!XrayConfigBuilder::buildUpstream(in).contains("upstream_lease"));
+    in.coreConfig.clear();
+    CHECK(XrayConfigBuilder::buildUpstream(in).isEmpty());
+    // The report: no host, no config, no token.
+    const QJsonObject rep = XrayConfigBuilder::reportSummaryUpstream(stub, true, QStringLiteral("tunnel"));
+    CHECK(rep.value("profile_id").toString() == stub.upstream->profileId && rep.value("provisional").toBool()
+          && !rep.contains("endpoint") && !rep.contains("config"));
+    // Tunables: own Xray only with server keys (none = today's envelope); clamps.
+    TuningStore::set({}, {{QStringLiteral("upstream_nodes"), true}, {QStringLiteral("xray_client"), true}}, {}, {});
+    CHECK(xrayTunablesFor(false).isEmpty());
+    TuningStore::set({{QStringLiteral("xray_memory_limit_mib"), 99}, {QStringLiteral("xray_hev_tcp_buffer_size"), 8192},
+                      {QStringLiteral("xray_hev_max_session_count"), 5}},
+                     {{QStringLiteral("upstream_nodes"), true}, {QStringLiteral("xray_client"), true}}, {}, {});
+    const QJsonObject tun = xrayTunablesFor(false);
+    CHECK(tun.value("memory_limit_mib").toInt() == 40 && tun.value("hev_tcp_buffer_size").toInt() == 8192
+          && tun.value("hev_max_session_count").toInt() == 64 && !tun.contains("hev_task_stack_size"));
+    setFlags(true);
+
+    // Probe grant / meter tags / error reason parsing.
+    UpstreamProbeGrant pg;
+    CHECK(parseUpstreamProbeGrant(QJsonValue(), pg) && !pg.present);
+    CHECK(parseUpstreamProbeGrant(QJsonObject{{"scan_token", "tsc1.abc"}, {"expires_in_s", 600}, {"access_asn", QJsonValue()},
+                                              {"access_net_token", QJsonValue()}, {"path", "/v1/probe"}}, pg)
+          && pg.present && pg.accessAsn == 0 && pg.accessNetToken.isEmpty() && pg.scanToken == QLatin1String("tsc1.abc"));
+    CHECK(parseUpstreamProbeGrant(QJsonObject{{"scan_token", "t"}, {"expires_in_s", 60}, {"access_asn", 12389},
+                                              {"access_net_token", "nt"}}, pg) && pg.accessAsn == 12389 && pg.path == QLatin1String("/v1/probe"));
+    CHECK(!parseUpstreamProbeGrant(QJsonObject{{"expires_in_s", 60}}, pg));
+    CHECK(!parseUpstreamProbeGrant(QJsonObject{{"scan_token", "t"}, {"expires_in_s", 60}, {"path", "/../x"}}, pg));
+    CHECK(!parseUpstreamProbeGrant(QJsonObject{{"scan_token", "t t"}, {"expires_in_s", 60}}, pg));
+    CHECK(!parseUpstreamProbeGrant(QJsonValue(5), pg));
+    QStringList tags;
+    CHECK(parseUpstreamMeterTags(QJsonValue(), tags) && tags.isEmpty());
+    CHECK(parseUpstreamMeterTags(QJsonArray{"a", "b"}, tags) && tags.size() == 2);
+    CHECK(!parseUpstreamMeterTags(QJsonArray{"a", "a"}, tags) && !parseUpstreamMeterTags(QJsonArray{1}, tags)
+          && !parseUpstreamMeterTags(QJsonValue("a"), tags));
+    CHECK(upstreamEffectiveScope(MeterScope::Proxy, {"a"}) == MeterScope::Proxy);
+    CHECK(upstreamEffectiveScope(MeterScope::Proxy, {}) == MeterScope::Tunnel);
+    CHECK(upstreamEffectiveScope(MeterScope::Tunnel, {"a"}) == MeterScope::Tunnel);
+    CHECK(upstreamMeterScopeForBuild() == MeterScope::Tunnel); // no platform has a verified per-outbound read
+    CHECK(parseUpstreamError(R"({"code":"lease_gone","reason":"seat_taken"})").reason == QLatin1String("seat_taken"));
+    CHECK(parseUpstreamError(R"({"code":"lease_gone","reason":"Seat Taken"})").reason.isEmpty());
+    // The acquire's bound is below the reconcile watchdog (bounds in code, §17.2).
+    for (double wd : {5000.0, 15000.0, 120000.0})
+        for (double v : {0.0, 6000.0, 1e9}) {
+            TuningStore::set({{QStringLiteral("reconcile_watchdog_ms"), wd}, {QStringLiteral("upstream_acquire_timeout_ms"), v}}, {}, {}, {});
+            CHECK(upstreamAcquireTimeoutMsTuned() >= 2000 && upstreamAcquireTimeoutMsTuned() <= qMax(2000, reconcileWatchdogMsTuned() - 4000));
+        }
+    TuningStore::set({}, {}, {}, {});
+    CHECK(upstreamAcquireTimeoutMsTuned() == 6000);
+}
+
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    pickerTiers();
+    flagOffIdentical();
+    identityAndReseed();
+    engineAttempt();
+    ownerAcquireOutcomes();
+    ownerMacRenewals();
+    ownerAdoption();
+    dataCheck();
+    standbyAndStatus();
+    envelopeAndParsing();
+    if (g_fail) {
+        std::printf("upstream_engine_check: %d of %d FAILED\n", g_fail, g_total);
+        return 1;
+    }
+    std::printf("upstream_engine_check: OK (%d checks)\n", g_total);
+    return 0;
+}
+
+// --- link stubs: the network parts of the engine are not called by this check (as transport_pick_check).
+namespace avpn {
+
+bool Enrollment::enroll(QNetworkAccessManager *, const QString &, Identity &, SecureAppSettingsRepository *,
+                        TrialResponse &, QString &error, FetchOutcome *)
+{
+    error = QStringLiteral("stub");
+    return false;
+}
+bool Enrollment::fetchSubscription(QNetworkAccessManager *, const QString &, const QString &, QByteArray &,
+                                   QString &error, FetchOutcome *)
+{
+    error = QStringLiteral("stub");
+    return false;
+}
+void Enrollment::saveLkgSubscription(const QByteArray &) {}
+QByteArray Enrollment::loadLkgSubscription() { return {}; }
+QString Enrollment::loadToken() { return {}; }
+void Enrollment::clearToken() {}
+bool Identity::ensureKeys(SecureAppSettingsRepository *, QString &) { return true; }
+
+} // namespace avpn

@@ -185,6 +185,27 @@ public:
     bool rebindAwaitingResult() const { return m_rebindAwaiting; }
     QString currentNodeId() const { return m_currentNodeId; }
 
+    // ---- Upstream nodes (plan provider-pool v2, lane L1; CONNECT-INVARIANTS proposal §31) ----
+    // excludeForAttempt: the start of an upstream node failed BEFORE its tunnel came up (no seat, refused,
+    // bad or no answer) - the tunnel adapter calls it right before it reports the tunnel Error, so the
+    // restart of this attempt (reconcile -> connect, or the engine's own switch) never picks the same
+    // node again: excluded from every pick of this attempt (also from the retry without session
+    // exclusions) and counted as a failure of its tier. Cleared by requestStop() (a new attempt), pruned
+    // by a pool refresh. code = a stable code for the switch log, never a credential.
+    void excludeForAttempt(const QString &nodeId, const QString &code);
+    QString attemptExclusionCode(const QString &nodeId) const { return m_attemptExcluded.value(nodeId); }
+    bool hasAttemptExclusions() const { return !m_attemptExcluded.isEmpty(); }
+    // The lease owner said the running upstream session must leave its node (terminal answer, no seat on
+    // a re-acquire, the seat of a provisional start never confirmed): step 3 of the §20 ladder through
+    // the reconcile owner's dead-session path (the facade calls it deferred). The node is excluded for
+    // the attempt. false = nothing to leave (not connected on an upstream node).
+    bool leaveUpstreamNode(const QString &code, const QString &detail = QString());
+    bool currentNodeIsUpstream() const;
+    // upstream_revision of the subscription in force (0 = none).
+    qint64 upstreamRevision() const { return m_pool.subscription().upstreamRevision; }
+    // The node by id (the tunnel adapter builds an upstream bring-up from it). nullptr = not in the pool.
+    const SubscriptionNode *nodeById(const QString &nodeId) const { return findNode(nodeId); }
+
     // AVPN awg31-xray-v1: транспорт текущей ноды ("awg"/"xray"; пусто = нет текущей) и её локация.
     QString currentNodeProto() const;
     bool currentNodeIsXray() const { return isXrayProto(currentNodeProto()); }
@@ -501,6 +522,8 @@ private:
                                           const QString &exclA, bool withExclusions,
                                           bool useLastKnownRtt = false) const;
     QHash<QString, int> failoverRtt() const;
+    // Upstream nodes: the tier gate of the automatic pick (disabled while features.upstream_nodes is off).
+    UpstreamTierGate tierGate() const;
     const SubscriptionNode *findNode(const QString &nodeId) const;
     const SubscriptionNode *pinnedCandidate() const;
     const SubscriptionNode *networkMemoryCandidate() const; // plan v3 step 5
@@ -597,6 +620,7 @@ private:
     TransportHistory m_transportHistory;
     bool          m_historyDirty = false;
     QSet<QString> m_failedThisSession;   // узлы, провалившие data-plane с последнего стопа (failover не ходит по кругу)
+    QHash<QString, QString> m_attemptExcluded; // upstream: start failed in this attempt (nodeId -> code)
     bool          m_verifyEveryTransport = false; // plan v3 step 5: features.node_scan (see setter)
     QString       m_networkMemoryNodeId;           // plan v3 step 5: last node that carried data on this network
     QString       m_networkMemoryStartNodeId;      // owner test 06.11: started from memory, not up yet
