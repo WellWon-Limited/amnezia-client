@@ -22,6 +22,17 @@
     #include "platforms/ios/IosNativePolicy.h" // kUpstreamProxyMeterSupported (the bridge's constant)
 #endif
 
+// Who owns an upstream session's lease (decision B; release C, lane P1). 1 = the app's GUI process renews,
+// meters (the service's runtime status), keeps the adoption record and ends the session on a real quit:
+// macOS desktop (root daemon) and Windows (Tribe-service.exe) - the desktop service has no device token
+// and no TLS backend. 0 = the tunnel process owns it after the hand-over: iOS / macOS NE (the extension)
+// and Android (the Xray service process, decision A-1; ~/avpn-build/plans/provider-pool/android-ipc-contract.md).
+#if (defined(Q_OS_MACOS) && !defined(MACOS_NE)) || defined(Q_OS_WIN)
+    #define AVPN_UPSTREAM_GUI_OWNER 1
+#else
+    #define AVPN_UPSTREAM_GUI_OWNER 0
+#endif
+
 #include <QByteArray>
 #include <QCryptographicHash>
 #include <QJsonArray>
@@ -640,7 +651,9 @@ inline MeterScope upstreamEffectiveScope(MeterScope buildScope, const QStringLis
 // the core's per-outbound counters. iOS: the extension does (LibXrayTribeOutboundStats; the one source
 // of truth is the bridge constant avpn_ios::kUpstreamProxyMeterSupported) - narrowed per lease by its
 // meter_tags (upstreamEffectiveScope). macOS: the daemon reports utun counters only (service/server/
-// xray.cpp runtimeStatus; no stats export in amnezia-xray-bindings) - "tunnel".
+// xray.cpp runtimeStatus; no stats export in amnezia-xray-bindings) - "tunnel". Release C: Android
+// (TrafficStats of tun0 in the Xray service, decision A-4) and Windows (the service's tun2 counters, no
+// stats patch in the bindings) start with "tunnel" too - recorded, charged as shadow.
 inline MeterScope upstreamMeterScopeForBuild()
 {
 #if defined(Q_OS_IOS)

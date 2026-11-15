@@ -6,6 +6,7 @@
 
 #include "TuningStore.h" // AVPN awg31-xray-v1: kill-switch'и xray_client / transport_auto_pick
 #include "UpstreamNode.h" // AVPN upstream nodes: kill switch upstream_nodes
+#include "XrayPlatformGate.h" // AVPN release C: per-platform Xray decision (Android/Windows switches)
 #include "dto/Subscription.h"
 
 #include <QHash>
@@ -104,13 +105,30 @@ inline std::atomic<bool> &upstreamPlatformRuntimeReady()
     return ready;
 }
 
+// Release C (lane P1): Android and Windows join behind their OWN server switch (xray_client_android /
+// xray_client_windows, compiled default false) on top of xray_client and the platform runtime
+// (XrayPlatformGate.h::decideXrayClientSupported). iOS/macOS read exactly what they read before; with
+// the new switch absent Android/Windows stay without Xray, as before. Upstream nodes keep their own
+// switches on top (isSupportedProtoNode).
 inline bool xrayClientSupported()
 {
-#if defined(Q_OS_MACOS) || defined(Q_OS_IOS)
-    return TuningStore::flag(QStringLiteral("xray_client"), false) && xrayPlatformRuntimeReady().load();
-#else
-    return false;
-#endif
+    constexpr XrayPlatform p = xrayBuildPlatform();
+    if (p == XrayPlatform::Apple)
+        return TuningStore::flag(QStringLiteral("xray_client"), false) && xrayPlatformRuntimeReady().load();
+    if (p == XrayPlatform::Other)
+        return false;
+    return decideXrayClientSupported(p, TuningStore::flag(QStringLiteral("xray_client"), false),
+                                     TuningStore::flag(xrayPlatformSwitchKey(p), false),
+                                     xrayPlatformRuntimeReady().load());
+}
+
+// The platform half of the gate (the former constant kXrayPlatform of ConfigService.cpp): Apple always;
+// Android/Windows when their own switch in the given features (the config the caller holds) is on and
+// the runtime is present; anything else never.
+inline bool xrayPlatformEnabledBy(const QMap<QString, bool> &features)
+{
+    constexpr XrayPlatform p = xrayBuildPlatform();
+    return decideXrayPlatform(p, xrayPlatformSwitchIn(features, p), xrayPlatformRuntimeReady().load());
 }
 
 // Форвард-совместимость по протоколу (Task 10, backend-first-3; расширено волной awg31-xray-v1):

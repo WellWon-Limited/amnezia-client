@@ -5,6 +5,7 @@
 #include <QPixmap>
 
 #include "core/protocols/vpnProtocol.h"
+#include "core/serviceEngine/UpstreamStatusWire.h" // AVPN (upstream nodes, release C): status of the Xray service
 
 using namespace amnezia;
 
@@ -61,6 +62,11 @@ public:
     QJsonObject upgradeSubscription(const QString &offerToken, const QString &oldPurchaseToken);
     QJsonObject acknowledgePurchase(const QString &purchaseToken);
     QJsonObject queryPurchases();
+    // AVPN (upstream nodes, release C): the late lease hand-over to the Xray service process, which owns the
+    // lease from then on (android-ipc-contract.md §2). message = {"action":"upstream_lease_set",
+    // "upstream_lease":{...}} - secret, never logged. true = the activity handed it to the bound service;
+    // false = no activity, no bound service, or the Kotlin half is missing (the seat lapses at TTL).
+    bool sendUpstreamLeaseSet(const QByteArray &message);
 
     static bool initLogging();
     static void messageHandler(QtMsgType type, const QMessageLogContext &context, const QString &message);
@@ -85,9 +91,18 @@ signals:
     void systemBarsInsetsChanged(int navBarHeightDp, int statusBarHeightDp);
     void activityPaused();
     void activityResumed();
+    // AVPN (upstream nodes, release C): the Xray service's lease status (contract §5, android-ipc-contract.md
+    // §3), normalized, emitted only when something the engine acts on changed - the same map as
+    // IosController::upstreamLeaseEvent (AvpnEngineQml::applyUpstreamTunnelStatus).
+    void upstreamLeaseEvent(const QVariantMap &upstream);
+    // AVPN: the raw JNI event (Android thread) -> decoded on the controller's thread.
+    void upstreamStatusReceived(const QByteArray &json);
 
 private:
     bool isWaitingStatus = true;
+    avpn::UpstreamTunnelStatus m_lastUpstreamStatus; // AVPN (release C): the controller's thread only
+    void applyUpstreamStatusEvent(const QByteArray &json); // AVPN (release C)
+    void resetUpstreamStatus(); // AVPN (release C): a new session starts from "nothing seen"
 
     static jclass log;
     static jmethodID logDebug;
@@ -118,6 +133,7 @@ private:
     static void onSystemBarsInsetsChanged(JNIEnv *env, jobject thiz, jint navBarHeightDp, jint statusBarHeightDp);
     static void onActivityPaused(JNIEnv *env, jobject thiz);
     static void onActivityResumed(JNIEnv *env, jobject thiz);
+    static void onUpstreamStatus(JNIEnv *env, jobject thiz, jstring json); // AVPN (release C), optional native
 
     template <typename Ret, typename ...Args>
     static auto callActivityMethod(const char *methodName, const char *signature, Args &&...args);
