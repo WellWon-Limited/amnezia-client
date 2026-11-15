@@ -50,7 +50,7 @@ class AmneziaVPN(ConanFile):
         if os == "Android":
             # tribe.2 (core v1.261101.0) is not built or artifact-locked yet; Android stays on
             # tribe.1 until release C locks the new AAR.
-            self.requires("amnezia-libxray/1.0.3-tribe.1")
+            self.requires("amnezia-libxray/1.0.3-tribe.2")
             self.requires("awg-android/3.1.20260814-tribe.1")
             self.requires("openvpn-pt-android/1.0.0")
 
