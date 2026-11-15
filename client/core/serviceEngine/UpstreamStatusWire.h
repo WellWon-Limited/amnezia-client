@@ -42,12 +42,16 @@ struct UpstreamTunnelStatus {
     QString meterScope = QStringLiteral("tunnel");
 };
 
-// Contract section 5: the terminal codes the owner may send.
+// The terminal codes the owner may send: contract section 5, plus renew_rejected - the shared lease machine
+// ends a renewing session with it after kUpstreamRenewRejectedLimit 422 answers in a row
+// (UpstreamLeaseMachine.h, vectors renew_rejected_in_row). The iOS bridge's list (IosNativePolicy.h
+// upstreamTerminalCodeKnown) lacks it today: there the code reads as "" and the app still leaves the node,
+// without the notice and the journal code (reported to the iOS lane).
 inline bool upstreamStatusTerminalCodeKnown(const QString &c)
 {
     return c == QLatin1String("disabled") || c == QLatin1String("lease_gone") || c == QLatin1String("not_entitled")
            || c == QLatin1String("over_quota") || c == QLatin1String("no_seat_reacquire")
-           || c == QLatin1String("standby_unconfirmed");
+           || c == QLatin1String("standby_unconfirmed") || c == QLatin1String("renew_rejected");
 }
 
 // Keeps only contract values (the iOS bridge's rule): an unknown state reads as "none", a code outside the

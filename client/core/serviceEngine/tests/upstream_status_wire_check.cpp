@@ -120,7 +120,7 @@ static void parityWithIos()
 {
     const char *states[] = {"none", "pending", "active", "terminal", "weird", ""};
     const char *codes[] = {"", "disabled", "lease_gone", "not_entitled", "over_quota", "no_seat_reacquire",
-                           "standby_unconfirmed", "unknown_code"};
+                           "standby_unconfirmed", "renew_rejected", "unknown_code"};
     const char *scopes[] = {"proxy", "tunnel", "", "PROXY"};
     const qint64 nums[] = {-5, -1, 0, 7};
     std::vector<UpstreamTunnelStatus> all;
@@ -137,11 +137,22 @@ static void parityWithIos()
                     f.configChanged = n > 0;
                     all.push_back(f);
                 }
-    int mismatches = 0;
-    for (const UpstreamTunnelStatus &f : all)
-        if (!same(normalizeUpstreamTunnelStatus(f), avpn_ios::normalizeUpstreamStatus(toIos(f))))
+    // One known difference: renew_rejected (the shared lease machine's code after 422s in a row) is kept
+    // here and dropped by the iOS list today - reported to the iOS lane. Everything else is identical.
+    int mismatches = 0, renewRejectedKept = 0;
+    for (const UpstreamTunnelStatus &f : all) {
+        const UpstreamTunnelStatus q = normalizeUpstreamTunnelStatus(f);
+        avpn_ios::UpstreamStatusFields i = avpn_ios::normalizeUpstreamStatus(toIos(f));
+        if (f.state == QLatin1String("terminal") && f.code == QLatin1String("renew_rejected")) {
+            if (q.code == QLatin1String("renew_rejected") && i.code.empty())
+                ++renewRejectedKept;
+            i.code = "renew_rejected"; // compare the rest
+        }
+        if (!same(q, i))
             ++mismatches;
-    check(mismatches == 0, "normalize: identical to IosNativePolicy.h on every input");
+    }
+    check(mismatches == 0, "normalize: identical to IosNativePolicy.h on every input but renew_rejected");
+    check(renewRejectedKept == 4 * 4, "normalize: renew_rejected kept on every terminal input");
 
     // Change rule on pairs of normalized statuses (a sample of the cross product).
     int changeMismatches = 0;
@@ -199,6 +210,10 @@ static void engineDecision()
     UpstreamStatusDecision d =
         decideUpstreamStatus(QJsonObject::fromVariantMap(upstreamTunnelStatusMap(decodeUpstreamStatusEvent(event(t)))), 0);
     check(d.valid && d.state == "terminal" && d.leaveCode == "over_quota", "terminal over_quota leaves with its code");
+    t["code"] = "renew_rejected";
+    d = decideUpstreamStatus(QJsonObject::fromVariantMap(upstreamTunnelStatusMap(decodeUpstreamStatusEvent(event(t)))), 0);
+    check(d.leaveCode == "renew_rejected", "terminal renew_rejected leaves with its code");
+    check(upstreamNoticeFor(d.leaveCode) == UpstreamNotice::Unavailable, "renew_rejected: the user is told");
     t["code"] = "Gone!";
     d = decideUpstreamStatus(QJsonObject::fromVariantMap(upstreamTunnelStatusMap(decodeUpstreamStatusEvent(event(t)))), 0);
     check(d.leaveCode == "terminal", "terminal unknown code still leaves");
