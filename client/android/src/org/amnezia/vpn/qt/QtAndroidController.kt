@@ -20,6 +20,9 @@ object QtAndroidController {
     external fun onNotificationStateChanged()
     external fun onVpnStateChanged(stateCode: Int)
     external fun onStatisticsUpdate(rxBytes: Long, txBytes: Long, lastHandshakeSec: Long) // AVPN: + handshake
+    // AVPN (upstream nodes, android-ipc-contract.md section 3): {"upstream":{...}} of the Xray service,
+    // registered by AndroidController::initialize as "(Ljava/lang/String;)V".
+    external fun onUpstreamStatus(json: String)
 
     external fun onFileOpened(uri: String)
 
