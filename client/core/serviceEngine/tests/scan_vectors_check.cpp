@@ -11,7 +11,11 @@
 //   "requests": [ { "name", "json": <request object exactly as sent>, "expect": { "error": "" | "unknown_action" |
 //                   "version" | "bad_request", "detail": str (bad_request only), "decoded": SUMMARY | null } } ],
 //   "replies":  [ { "name", "json": <reply object or a string = raw bytes that are not an object>,
-//                   "expect": { "kind": "caps" | "ack" | "progress" | "error", "error": str, "decoded": SUMMARY } } ] }
+//                   "expect": { "kind": "caps" | "ack" | "progress" | "error", "error": str, "decoded": SUMMARY } } ],
+//   "byte_gate": [ { "name", "max_bytes": int (-1 = no cap), "ops": [ { "op": "admit" | "finish" | "charge", "id", "bytes",
+//                    "expect": { "ok": bool, "spent": int, "reserved": int } } ] } ] }
+//   byte_gate = the shared byte cap of every pool and retry (ScanHostByteGate, review F6): a host replays each op
+//   on a fresh gate per case and must answer exactly (finish/charge "ok" = false only for a refused charge).
 // A host implementation (Go, Swift, Kotlin): every request vector must be accepted or refused exactly as
 // stated (same error code; bad_request detail = the first offending field) and a refusal must be answered as
 // {"error": code}; every reply vector is a reply the app accepts as stated - a host's own encoder must produce
@@ -124,6 +128,8 @@ static QJsonObject replySummary(const ScanHostReply &r)
         o.insert(QStringLiteral("scan_id"), r.scanId);
         o.insert(QStringLiteral("accepted"), r.accepted);
         o.insert(QStringLiteral("mem_mb"), r.memMb);
+        o.insert(QStringLiteral("final"), r.finalTotals);
+        o.insert(QStringLiteral("bytes_spent"), double(r.bytesSpent));
         break;
     case ScanHostReplyKind::Progress: {
         const ScanHostProgress &p = r.progress;
@@ -131,6 +137,7 @@ static QJsonObject replySummary(const ScanHostReply &r)
         o.insert(QStringLiteral("seq"), double(p.seq));
         o.insert(QStringLiteral("phase"), p.phase);
         o.insert(QStringLiteral("bytes_spent"), double(p.bytesSpent));
+        o.insert(QStringLiteral("bytes_reserved"), double(p.bytesReserved));
         o.insert(QStringLiteral("done"), p.done);
         o.insert(QStringLiteral("reason"), p.reason);
         o.insert(QStringLiteral("access_asn"), double(p.access.asn));
@@ -305,6 +312,10 @@ static QJsonObject hostVectors()
     rep("caps_version_mismatch", QJsonObject{{QStringLiteral("type"), QStringLiteral("scan_caps")}, {QStringLiteral("version"), QStringLiteral("tribe-scan-v9")}},
         "error", "version");
     rep("ack", scanEncodeAck(QStringLiteral("scan-1789000000000-1"), 12, 38), "ack");
+    rep("ack_cancel_final_total", scanEncodeCancelAck(QStringLiteral("scan-1789000000000-1"), 412345, 36), "ack");
+    QJsonObject noTotal = scanEncodeAck(QStringLiteral("scan-1789000000000-1"), 0, 36);
+    noTotal.insert(QStringLiteral("final"), true);
+    rep("malformed_final_ack_without_total", noTotal, "error", "malformed");
     ScanHostProgress p;
     p.scanId = QStringLiteral("scan-1789000000000-1");
     p.seq = 4;
@@ -370,6 +381,7 @@ static QJsonObject hostVectors()
     p.items << x1;
     p.seq = 5;
     p.bytesSpent = 182528 + 83456;
+    p.bytesReserved = 83968; // one leg still running
     p.memMb = 34;
     p.accessKnown = true;
     p.access.asn = 64500;
@@ -442,8 +454,42 @@ static QJsonObject hostVectors()
         o.remove(QStringLiteral("want_error"));
         outReps << o;
     }
+    // the shared byte gate (F6)
+    struct Op {
+        const char *op;
+        const char *id;
+        qint64 bytes;
+    };
+    const auto gateCase = [](const char *name, qint64 max, const QList<Op> &ops) {
+        ScanHostByteGate g(max);
+        QJsonArray out;
+        for (const Op &o : ops) {
+            bool ok = true;
+            const QString op = QLatin1String(o.op);
+            if (op == QLatin1String("admit"))
+                ok = g.admit(QLatin1String(o.id), o.bytes);
+            else if (op == QLatin1String("charge"))
+                ok = g.charge(o.bytes);
+            else
+                g.finish(QLatin1String(o.id), o.bytes);
+            check(g.maxBytes() < 0 || g.spent() + g.reserved() <= g.maxBytes(), QStringLiteral("gate vector ") + QLatin1String(name));
+            out << QJsonObject{{QStringLiteral("op"), op}, {QStringLiteral("id"), QLatin1String(o.id)}, {QStringLiteral("bytes"), double(o.bytes)},
+                               {QStringLiteral("expect"), QJsonObject{{QStringLiteral("ok"), ok}, {QStringLiteral("spent"), double(g.spent())},
+                                                                      {QStringLiteral("reserved"), double(g.reserved())}}}};
+        }
+        return QJsonObject{{QStringLiteral("name"), QLatin1String(name)}, {QStringLiteral("max_bytes"), double(max)}, {QStringLiteral("ops"), out}};
+    };
+    QJsonArray gates;
+    gates << gateCase("two_pools_share_one_cap", 200000,
+                      {{"admit", "4:xray", 83968}, {"admit", "2", 85292}, {"admit", "up:00000000000000a2#full", 82944},
+                       {"finish", "4:xray", 70000}, {"admit", "up:00000000000000a2#full", 82944}, {"finish", "2", 85292},
+                       {"finish", "up:00000000000000a2#full", 30000}});
+    gates << gateCase("retry_stays_inside_its_reservation", 100000,
+                      {{"admit", "up:00000000000000a1", 83456}, {"admit", "up:00000000000000a1", 83456}, {"finish", "up:00000000000000a1", 99999}});
+    gates << gateCase("reach_bytes_charged_only_if_they_fit", 1000, {{"charge", "", 512}, {"charge", "", 512}, {"admit", "x", 400}, {"charge", "", 100}});
+    gates << gateCase("no_cap", -1, {{"admit", "a", 1 << 20}, {"admit", "b", 1 << 20}, {"finish", "a", 5}, {"finish", "unknown", 7}});
     return QJsonObject{{QStringLiteral("schema"), 1}, {QStringLiteral("version"), QLatin1String(kScanHostVersion)},
-                       {QStringLiteral("requests"), outReqs}, {QStringLiteral("replies"), outReps}};
+                       {QStringLiteral("requests"), outReqs}, {QStringLiteral("replies"), outReps}, {QStringLiteral("byte_gate"), gates}};
 }
 
 static void replayHost(const QJsonObject &f)
@@ -459,6 +505,29 @@ static void replayHost(const QJsonObject &f)
         check(replyExpect(o.value(QStringLiteral("json"))) == o.value(QStringLiteral("expect")).toObject(),
               QStringLiteral("reply ") + o.value(QStringLiteral("name")).toString());
     }
+    for (const QJsonValue &x : f.value(QStringLiteral("byte_gate")).toArray()) {
+        const QJsonObject c = x.toObject();
+        ScanHostByteGate g(qint64(c.value(QStringLiteral("max_bytes")).toDouble()));
+        int i = 0;
+        for (const QJsonValue &ov : c.value(QStringLiteral("ops")).toArray()) {
+            const QJsonObject o = ov.toObject();
+            const QString op = o.value(QStringLiteral("op")).toString();
+            const QString id = o.value(QStringLiteral("id")).toString();
+            const qint64 b = qint64(o.value(QStringLiteral("bytes")).toDouble());
+            bool ok = true;
+            if (op == QLatin1String("admit"))
+                ok = g.admit(id, b);
+            else if (op == QLatin1String("charge"))
+                ok = g.charge(b);
+            else
+                g.finish(id, b);
+            const QJsonObject e = o.value(QStringLiteral("expect")).toObject();
+            check(ok == e.value(QStringLiteral("ok")).toBool() && g.spent() == qint64(e.value(QStringLiteral("spent")).toDouble())
+                      && g.reserved() == qint64(e.value(QStringLiteral("reserved")).toDouble()),
+                  QStringLiteral("byte_gate ") + c.value(QStringLiteral("name")).toString() + QStringLiteral("#") + QString::number(i++));
+        }
+    }
+    check(!f.value(QStringLiteral("byte_gate")).toArray().isEmpty(), QStringLiteral("byte_gate vectors present"));
 }
 
 // --- machine vectors ------------------------------------------------------------------------------------

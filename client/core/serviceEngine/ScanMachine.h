@@ -7,17 +7,24 @@
 // user's tap on a row: ConnectRow = the existing pinAndReconnect of the servers screen plus a one-attempt
 // order hint (the visible order after the country filter, starting after the tapped row) that the existing
 // ladder (ServiceEngine::nextCandidate) consumes for that attempt only. The machine never connects,
-// disconnects or moves the tunnel on its own. Exactly three actions touch the tunnel
+// disconnects or moves the tunnel on its own (REQ S3). Exactly three actions touch the tunnel
 // (scanActionTouchesTunnel), each a test in tests/scan_core_check.cpp:
-//   ConnectRow        - only from rowTapped (the user's tap);
-//   ConnectForScan    - only when a scan is requested (open, «Повторить», the Wi-Fi intent) on a host that
-//                       needs the VPN (iPhone: probes run inside the tunnel extension, plan A1) while no tunnel
-//                       is up or coming up: the normal connect (StartOrigin::Scanner, network memory first).
-//                       The VPN then STAYS ON after the scan;
-//   DisconnectForScan - the single exception that turns the VPN off: «Остановить» / leaving the screen
-//                       DURING that first connect step (phase Connecting) when this machine's own
-//                       ConnectForScan started it. Never after the data passed, never for a tunnel the user
-//                       started.
+//   ConnectRow           - only from rowTapped (the user's tap); carries userOrigin + forceConnect, so a row
+//                          tapped with the VPN off connects through the ordinary user connect (review F4);
+//   UserConnectForScan   - REQ S3 (b), the owner's exception: the user opens the Scanner or presses its scan
+//                          button with the VPN off on a host whose probes need the tunnel process
+//                          (scan_caps.needs_vpn: iPhone, Android) and the client switch
+//                          features.scanner_connect_on_open is on (compiled default true): the ordinary user
+//                          connect («Подключаемся…»). With the switch off the screen shows the last results and
+//                          an explicit «Подключиться и проверить» button (connectAndScanTapped) and nothing
+//                          is emitted until it is pressed. A host that probes with the VPN off (macOS,
+//                          Windows) never gets it. After the connect the VPN stays on like after any user
+//                          connect - whether the scan finishes, is stopped or the screen is closed;
+//   CancelPendingConnect - the ordinary user cancel of THAT connect: «Остановить» or leaving the screen while
+//                          it has not reached «Подключено» (phase Connecting). Never after the data passed,
+//                          never for a tunnel this machine did not start (a fresh machine after an app
+//                          relaunch never cancels anything), never on completion. The machine has no other
+//                          way to turn the VPN off.
 // The scan's own deadline and the light-check bound are wake-ups of this machine (wakeAtMs); they stop
 // probes and fill the screen, they never act on the tunnel. An AmneziaWG mini-session (the device's own key)
 // is never planned for, and leaves the scan the moment it becomes, the live tunnel's node or the target of a
@@ -31,7 +38,20 @@
 //    unless re-verified). Inside the cooldown after a COMPLETED scan of the same network: the last result
 //    and no new scan (S6). A scan that was stopped or interrupted leaves no result: the next open scans.
 //  - Cooldown scan_manual_cooldown_s from the scan START, held by this machine (lives in the coordinator,
-//    survives leaving the page).
+//    survives leaving the page), whether that scan completed or was left (review F8: reopening a left scan
+//    inside the cooldown shows NoScan "cooldown", never a new scan).
+//  - Local network identity (F10): ScanNetwork::generation (bumped by the platform on any path change) decides
+//    what is current; the operator key is only for reports. A bump cancels the running scan and allows one
+//    rescan without the cooldown; rows of another generation never show as results.
+//  - Access evidence (F5) - the ASN / net token the D7 path rules compare against - belongs to this network
+//    and this scan token: cleared at every scan start and network change, set only from this scan's manifest
+//    or host; without it a provider path stays «Не проверено».
+//  - The live connection (F2) is a row «Подключено» at once, but «works» (counted, cached, in the summary)
+//    only after ProbeLiveTunnel - the sized, digest-checked /v1/probe through the live tunnel - says so, once
+//    per scan; the light checks (S8) also run again with every scan (F9).
+//  - Bytes (F6/F7): the host admits probes through one shared byte gate (ScanHostContract.h); a stopped scan
+//    drains - its ledger entry waits for the host's final total (cancel ack or a final poll) or, after
+//    kScanDrainMs, charges spent + reserved.
 //  - Cellular budget (ScanBudget.h): a scan starts only when the rolling hour covers its projection; the
 //    button becomes «Повторить через N мин» (hint «Лимит сканов в мобильной сети на этот час»).
 //  - Flow: Preparing (manifest requested) -> [Connecting (S1, VPN-required host, VPN off)] -> Reach (S2) ->
@@ -152,10 +172,12 @@ enum class ScanActionKind {
     PersistBudget,      // ledger: QSettings avpn/scanBudget
     CloseScreen,        // leave the Scanner page
     OpenScreen,         // open the Scanner page (the Wi-Fi intent fired)
+    ProbeLiveTunnel,    // nodeId, warmBytes, bytes: the sized /v1/probe through the LIVE tunnel (review F2), answer
+                        // with liveProbeResult - the connected row is «works» only after it
     // The only three that touch the tunnel (§32 above):
-    ConnectForScan,     // VPN-required host, VPN off: the normal connect
-    DisconnectForScan,  // Stop / leave during that connect step only
-    ConnectRow,         // the user's tap: pinAndReconnect(nodeId) + attempt order hint (ids, hintTtlMs)
+    UserConnectForScan,   // VPN-required host, VPN off, the user opened / pressed scan: the ordinary user connect
+    CancelPendingConnect, // Stop / leave while that connect has not reached «Подключено»: the ordinary user cancel
+    ConnectRow,           // the user's tap: pinAndReconnect(nodeId, userOrigin, forceConnect) + attempt order hint
 };
 
 inline const char *scanActionName(ScanActionKind k)
@@ -175,8 +197,9 @@ inline const char *scanActionName(ScanActionKind k)
     case ScanActionKind::PersistBudget: return "persist_budget";
     case ScanActionKind::CloseScreen: return "close_screen";
     case ScanActionKind::OpenScreen: return "open_screen";
-    case ScanActionKind::ConnectForScan: return "connect_for_scan";
-    case ScanActionKind::DisconnectForScan: return "disconnect_for_scan";
+    case ScanActionKind::ProbeLiveTunnel: return "probe_live_tunnel";
+    case ScanActionKind::UserConnectForScan: return "user_connect_for_scan";
+    case ScanActionKind::CancelPendingConnect: return "cancel_pending_connect";
     case ScanActionKind::ConnectRow: break;
     }
     return "connect_row";
@@ -184,7 +207,7 @@ inline const char *scanActionName(ScanActionKind k)
 
 inline bool scanActionTouchesTunnel(ScanActionKind k)
 {
-    return k == ScanActionKind::ConnectForScan || k == ScanActionKind::DisconnectForScan || k == ScanActionKind::ConnectRow;
+    return k == ScanActionKind::UserConnectForScan || k == ScanActionKind::CancelPendingConnect || k == ScanActionKind::ConnectRow;
 }
 
 struct ScanAction {
@@ -207,6 +230,10 @@ struct ScanAction {
     ScanCachedResult cached;
     QJsonArray ledger;
     bool withConnection = false;
+    bool userOrigin = false;          // ConnectRow: always true (a user tap)
+    bool forceConnect = false;        // ConnectRow: always true (connect even when the VPN is off)
+    QString reportId;                 // StartReportCheck: the immutable report's id (the support queue acks it)
+    QJsonObject report;               // StartReportCheck: {id, created_at_ms, with_connection, network_key, scan}
     QString reason;
 };
 
@@ -241,7 +268,13 @@ struct ScanOpen {
     ScanCurrent current;
     ScanCachedResult cached;   // the persisted result of this network key (may be absent)
     bool withCheck = false;    // chat run_diag: scan, then run the button's check
+    bool connectOnOpen = true; // features.scanner_connect_on_open (scanConnectOnOpenFlag), compiled default true
 };
+
+inline constexpr char kScannerConnectOnOpenFlag[] = "scanner_connect_on_open";
+
+// REQ S3 (b) kill switch: the scan-initiated user connect on open; compiled default ON.
+inline bool scanConnectOnOpenFlag() { return TuningStore::flag(QLatin1String(kScannerConnectOnOpenFlag), true); }
 
 struct ScanManifestInput {
     ScanManifestView manifest;
@@ -294,7 +327,7 @@ enum class ScanWaitKey { None, RowsAppearHere, SearchingMore };
 enum class ScanRowState { Works, Slow, NotVerified, Connecting, Connected, Failed };
 enum class ScanCardMode { Hidden, Off, Filling, Filled, Checking, Checked };
 enum class ScanCardButton { Hidden, Ready, Disabled, Busy };
-enum class ScanBarButton { Stop, Retry, RetryInSeconds, RetryInMinutes };
+enum class ScanBarButton { Stop, Retry, RetryInSeconds, RetryInMinutes, ConnectAndScan };
 enum class ScanHint { None, CellularCost, CellularBudgetHour };
 enum class ScanEmptyVariant { None, Cellular, Wifi, NoScan };
 
@@ -354,6 +387,7 @@ inline const char *scanBarButtonName(ScanBarButton b)
     case ScanBarButton::Stop: return "stop";
     case ScanBarButton::Retry: return "retry";
     case ScanBarButton::RetryInSeconds: return "retry_in_s";
+    case ScanBarButton::ConnectAndScan: return "connect_and_scan";
     case ScanBarButton::RetryInMinutes: break;
     }
     return "retry_in_min";
@@ -510,6 +544,7 @@ public:
         now = clock(now);
         ScanStep s;
         m_screenOpen = true;
+        m_connectOnOpen = o.connectOnOpen;
         if (o.network != m_net || m_rowsKey != o.network.key)
             adoptNetwork(o.network, o.cached, now);
         setCurrent(o.current, now, s);
@@ -519,9 +554,16 @@ public:
             finishStep(s, now);
             return s;
         }
-        if (m_completed && now < m_cooldownUntil && m_rowsKey == m_net.key) {
-            if (m_checkAfterScan)
-                startReportCheck(s);
+        // The manual cooldown holds from the last scan START, whether that scan completed or was left (F8).
+        if (now < m_cooldownUntil && m_rowsKey == m_net.key) {
+            if (m_completed) {
+                if (m_checkAfterScan)
+                    startReportCheck(s);
+            } else {
+                if (m_rows.isEmpty())
+                    loadCached(o.cached, now);
+                toNoScan(QStringLiteral("cooldown"), now, s);
+            }
             finishStep(s, now);
             return s;
         }
@@ -560,6 +602,18 @@ public:
         ScanStep s;
         if (!scanPhaseScanning(m_phase) && now >= m_cooldownUntil && !budgetBlocked(now).hourly)
             beginScan(now, s);
+        finishStep(s, now);
+        return s;
+    }
+
+    // «Подключиться и проверить» (switch scanner_connect_on_open off): the user's explicit connect-and-scan.
+    ScanStep connectAndScanTapped(qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (!scanPhaseScanning(m_phase) && m_caps.needsVpn && !m_current.working() && now >= m_cooldownUntil
+            && !budgetBlocked(now).hourly)
+            beginScan(now, s, true);
         finishStep(s, now);
         return s;
     }
@@ -655,7 +709,9 @@ public:
         m_manifest = m;
         m_haveManifest = true;
         m_t = ScanTunables::fromNumbers(m.manifest.numbers);
-        if (m.access.asn > 0 || !m.access.netToken.isEmpty())
+        // Access evidence belongs to this network AND this scan token (net tokens are salted per token, F5):
+        // the manifest's facts replace the old ones, also when there are none.
+        if (m_phase == ScanPhase::Preparing || m_phase == ScanPhase::Connecting)
             m_access = m.access;
         if (m_phase == ScanPhase::Preparing || m_phase == ScanPhase::Connecting)
             m_haveManifestForScan = true;
@@ -700,11 +756,22 @@ public:
     {
         now = clock(now);
         ScanStep s;
+        if (m_drain.active && p.scanId == m_drain.scanId) {
+            // A stopped scan still reports its last bytes (F7): the ledger waits for the final total.
+            m_drain.spent = qMax(m_drain.spent, p.bytesSpent);
+            m_drain.reserved = qMax<qint64>(0, p.bytesReserved);
+            if (p.done && p.bytesReserved == 0)
+                commitDrain(now, false, s);
+            finishStep(s, now);
+            return s;
+        }
         if (p.scanId != m_scanId || (m_phase != ScanPhase::Reach && m_phase != ScanPhase::Data)) {
             finishStep(s, now);
             return s;
         }
         m_spent = qMax(m_spent, p.bytesSpent);
+        m_hostReserved = qMax<qint64>(0, p.bytesReserved);
+        m_hostFinal = p.done && p.bytesReserved == 0;
         if (p.accessKnown)
             m_access = p.access;
         QList<ScanProbeFacts> items = p.items;
@@ -752,6 +819,78 @@ public:
             checkStop(now, s);
             if (allFinal() && !hasLeasePending())
                 stopStage2(now, QStringLiteral("complete"), s);
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    // The acknowledgement of scan_cancel with the scan's final byte total (F7).
+    ScanStep hostCancelAck(const QString &scanId, qint64 bytesSpent, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (m_drain.active && scanId == m_drain.scanId) {
+            m_drain.spent = qMax(m_drain.spent, bytesSpent);
+            m_drain.reserved = 0;
+            commitDrain(now, false, s);
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    // The answer of ProbeLiveTunnel (F2): the sized /v1/probe through the live tunnel, judged by the same rules
+    // as every other row (digest computed on the device, egress class and node / D7 path).
+    ScanStep liveProbeResult(const QString &nodeId, const ScanProbeFacts &f, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        const int i = rowIndex(nodeId);
+        if (nodeId.isEmpty() || nodeId != m_liveProbeNode || m_liveProbeDone || i < 0 || !m_rows.at(i).fromLive) {
+            finishStep(s, now);
+            return s;
+        }
+        m_liveProbeDone = true;
+        Row &r = m_rows[i];
+        ScanClassifyInput in;
+        in.origin = r.origin;
+        in.kind = ScanProbeKind::XrayFull;
+        in.candidateId = nodeId;
+        in.hasReach = true;
+        in.data = f;
+        in.access = m_access;
+        const ScanVerdict v = scanClassify(in, m_t);
+        if (scanClassWorking(v.cls)) {
+            r.liveVerified = true;
+            r.base = v.cls;
+            r.speed = v.cls == ScanClass::Slow ? ScanSpeed::Slow : v.speed;
+        } else {
+            m_nvReasons[scanReasonKey(QStringLiteral("live_") + v.reason)] += 1;
+        }
+        ScanOutcomeItem o;
+        const bool up = nodeId.startsWith(QLatin1String("up:"));
+        o.kind = up ? QStringLiteral("upstream") : QStringLiteral("node");
+        o.id = up ? nodeId.mid(3) : nodeId;
+        o.outcome = v.cls;
+        o.stage = ScanOutcomeStage::Data;
+        o.probe = QStringLiteral("tunnel");
+        o.ttfbMs = f.ttfb1Ms;
+        o.bytes = f.bytesReceived;
+        o.durationMs = f.durationMs;
+        o.rttMs = v.ms;
+        const qint64 bytes = f.spentBytes > 0 ? f.spentBytes : scanProbeCostBytes(ScanProbeKind::XrayFull, false, m_t);
+        if (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data || m_phase == ScanPhase::Self) {
+            m_outcomes.add(o);
+            m_spent += bytes;
+            checkStop(now, s);
+        } else {
+            ScanOutcomeCollector one;
+            one.begin(m_net.key);
+            if (one.add(o)) {
+                ScanAction a = act(ScanActionKind::SendOutcomes, one.networkKey());
+                a.outcomes = one.items();
+                s.actions << a;
+            }
+            commitBytes(now, bytes, m_net.kind == ScanNetKind::Cellular, s);
         }
         finishStep(s, now);
         return s;
@@ -854,6 +993,7 @@ public:
             m_reportSending = true;
             ScanAction a = act(ScanActionKind::StartReportCheck);
             a.withConnection = false;
+            stampReport(a, now);
             s.actions << a;
         }
         finishStep(s, now);
@@ -887,11 +1027,13 @@ public:
         return s;
     }
 
-    ScanStep reportCheckDone(ScanReportDelivery d, qint64 now)
+    // reportId = the id of the StartReportCheck's report object (the support queue acked it); empty = the
+    // running one.
+    ScanStep reportCheckDone(ScanReportDelivery d, qint64 now, const QString &reportId = QString())
     {
         now = clock(now);
         ScanStep s;
-        if (m_checking || m_reportSending) {
+        if ((m_checking || m_reportSending) && (reportId.isEmpty() || reportId == m_reportId)) {
             if (m_checking) {
                 m_checking = false;
                 m_checked = true;
@@ -959,6 +1101,8 @@ public:
         a.nodeId = id;
         a.ids = order;
         a.hintTtlMs = qint64(m_t.attemptHintTtlS) * 1000;
+        a.userOrigin = true;
+        a.forceConnect = true;
         s.actions << a;
         finishStep(s, now);
         return s;
@@ -1009,6 +1153,8 @@ public:
         ScanStep s;
         if ((m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data) && m_deadline >= 0 && now >= m_deadline)
             stopStage2(now, QStringLiteral("deadline"), s);
+        if (m_drain.active && now >= m_drain.deadline)
+            commitDrain(now, true, s);
         if (m_lightDeadline >= 0 && now >= m_lightDeadline) {
             for (int k = 0; k < 3; ++k)
                 if (!scanFactFinal(m_facts[k].state))
@@ -1031,8 +1177,12 @@ public:
         v.hero = v.scanning;
         v.net = m_net.kind;
         const QList<ScanRowView> all = displayRows(now);
-        for (const ScanRowView &r : all)
-            (r.verified ? v.verifiedCount : v.unverifiedCount) += 1;
+        for (const ScanRowView &r : all) {
+            if (r.verified)
+                ++v.verifiedCount;
+            else if (!r.current)
+                ++v.unverifiedCount; // the unproven live row is neither (F2)
+        }
         const QString filter = effectiveFilter(all);
         for (const ScanRowView &r : all)
             if (filter.isEmpty() || r.countryCode == filter)
@@ -1128,6 +1278,10 @@ public:
                 v.bar.buttonEnabled = false;
                 v.bar.buttonValue = scanRetryMinutes(b.retryInMs);
                 v.bar.hint = ScanHint::CellularBudgetHour;
+            } else if (m_phase == ScanPhase::NoScan && m_noScanReason == QLatin1String("vpn_off") && m_caps.needsVpn
+                       && !m_current.working() && now >= m_cooldownUntil) {
+                v.bar.button = ScanBarButton::ConnectAndScan; // REQ S3 (b) with the switch off
+                v.bar.buttonEnabled = true;
             } else if (now < m_cooldownUntil) {
                 v.bar.button = ScanBarButton::RetryInSeconds;
                 v.bar.buttonEnabled = false;
@@ -1154,6 +1308,8 @@ public:
 
     // --- introspection (tests, vectors, journal) ----------------------------------------------------------
     ScanPhase phase() const { return m_phase; }
+    const ScanHostCaps &caps() const { return m_caps; }
+    bool draining() const { return m_drain.active; }
     const ScanTunables &tunables() const { return m_t; }
     const QString &scanId() const { return m_scanId; }
     qint64 spentBytes() const { return m_spent; }
@@ -1259,9 +1415,13 @@ private:
         bool cached = false;
         qint64 cachedAt = 0;
         bool fromLive = false;
+        bool liveVerified = false; // fromLive: the sized download through the live tunnel proved it (F2)
         bool crowdWorks = false;
+        qint64 generation = 0;     // local network generation the row belongs to (F10)
         quint64 arrival = 0;
     };
+
+    bool rowVerified(const Row &r) const { return !r.fromLive || r.liveVerified; }
 
     struct Unverified {
         ScanCandidate c;
@@ -1343,13 +1503,19 @@ private:
         if (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data)
             take(m_deadline);
         take(m_lightDeadline);
+        if (m_drain.active)
+            take(m_drain.deadline);
         Q_UNUSED(now);
         s.wakeAtMs = w;
     }
 
     bool rowShown(const Row &r, qint64 now) const
     {
-        if (!r.cached || r.id == m_connectingId || (m_current.working() && r.id == m_current.nodeId))
+        if (r.id == m_connectingId || (m_current.working() && r.id == m_current.nodeId))
+            return true;
+        if (r.generation != m_net.generation)
+            return false; // another local network: never current evidence (F10)
+        if (!r.cached)
             return true;
         const qint64 age = now - r.cachedAt;
         if (age < -60000)
@@ -1379,6 +1545,7 @@ private:
         m_completed = false;
         m_cooldownUntil = 0;
         m_rowsKey = n.key;
+        m_access = ScanAccess(); // evidence of the old network is never compared again (F5)
         m_cachedFailures = ScanCachedResult();
         loadCached(cached, now);
     }
@@ -1408,6 +1575,7 @@ private:
             r.cached = true;
             r.cachedAt = cached.savedAtMs;
             r.crowdWorks = cr.crowdWorks;
+            r.generation = cached.generation;
             m_rows << r;
         }
     }
@@ -1442,6 +1610,8 @@ private:
                 r.sortMs = c.liveRttMs;
                 r.liveMs = c.liveRttMs;
                 r.fromLive = true;
+                r.liveVerified = false;
+                r.generation = m_net.generation;
                 r.arrival = ++m_arrival;
                 for (const Cand &x : m_cands)
                     if (x.c.id == c.nodeId)
@@ -1453,12 +1623,16 @@ private:
                 if (r.cached) {
                     r.cached = false;
                     r.fromLive = true;
+                    r.liveVerified = false; // a cached verdict is not current evidence
                     r.arrival = ++m_arrival;
                 }
+                r.generation = m_net.generation;
                 if (r.fromLive) {
-                    r.speed = scanSpeedOfLive(c.liveRttMs, m_t);
+                    if (!r.liveVerified)
+                        r.speed = scanSpeedOfLive(c.liveRttMs, m_t);
                     r.sortMs = c.liveRttMs;
-                    r.base = ScanClass::Works;
+                    if (!r.liveVerified)
+                        r.base = ScanClass::Works;
                 }
             }
         }
@@ -1520,6 +1694,40 @@ private:
                        || m_phase == ScanPhase::Done || m_phase == ScanPhase::Empty || m_phase == ScanPhase::NoScan)) {
             startLight(now, s);
         }
+        if (c.working() && m_phase != ScanPhase::Idle && m_phase != ScanPhase::Preparing && m_phase != ScanPhase::Connecting)
+            maybeProbeLive(s);
+    }
+
+    // The connected row is «works» only after a sized, digest-checked download through the live tunnel (F2):
+    // once per scan and per node, only for a row no scan probe of this scan already proved.
+    void maybeProbeLive(ScanStep &s)
+    {
+        if (!m_current.working())
+            return;
+        const int i = rowIndex(m_current.nodeId);
+        if (i < 0 || !m_rows.at(i).fromLive || m_rows.at(i).liveVerified)
+            return;
+        if (m_liveProbeNode == m_current.nodeId)
+            return;
+        m_liveProbeNode = m_current.nodeId;
+        m_liveProbeDone = false;
+        ScanAction a = act(ScanActionKind::ProbeLiveTunnel);
+        a.nodeId = m_current.nodeId;
+        a.warmBytes = m_t.warmBytes;
+        a.bytes = m_t.stage2Bytes;
+        s.actions << a;
+    }
+
+    // The report the support queue gets: an immutable object with its own id (review F12).
+    void stampReport(ScanAction &a, qint64 now)
+    {
+        m_reportId = QStringLiteral("report-%1-%2").arg(now).arg(++m_reportSerial);
+        a.reportId = m_reportId;
+        a.report = QJsonObject{{QStringLiteral("id"), m_reportId},
+                               {QStringLiteral("created_at_ms"), double(now)},
+                               {QStringLiteral("with_connection"), a.withConnection},
+                               {QStringLiteral("network_key"), scanNetworkKeyValid(m_net.key) ? m_net.key : QStringLiteral("unknown")},
+                               {QStringLiteral("scan"), m_summary.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(m_summary)}};
     }
 
     void startLight(qint64 now, ScanStep &s)
@@ -1574,10 +1782,11 @@ private:
                 return;
             m_reportSending = true;
         }
+        stampReport(a, m_last);
         s.actions << a;
     }
 
-    void beginScan(qint64 now, ScanStep &s)
+    void beginScan(qint64 now, ScanStep &s, bool userPressedConnect = false)
     {
         // Budget pre-check with the last projection (no manifest fetch on a blocked cellular hour).
         const ScanBudgetDecision pre = budgetBlocked(now);
@@ -1585,9 +1794,31 @@ private:
             toNoScan(QStringLiteral("budget"), now, s);
             return;
         }
+        // REQ S3 (b): with the switch off a VPN-required host waits for «Подключиться и проверить».
+        if (m_caps.needsVpn && !m_current.working() && !m_current.live && !m_current.connecting && !m_connectOnOpen
+            && !userPressedConnect) {
+            toNoScan(QStringLiteral("vpn_off"), now, s);
+            return;
+        }
+        if (m_drain.active)
+            commitDrain(now, true, s); // a new scan replaces the old one on the host
         ++m_serial;
         m_scanId = QStringLiteral("scan-%1-%2").arg(now).arg(m_serial);
         m_cooldownUntil = now + qint64(m_t.manualCooldownS) * 1000;
+        m_access = ScanAccess();     // fresh evidence per scan token (F5)
+        m_hostReserved = 0;
+        m_hostFinal = false;
+        m_liveProbeNode.clear();
+        m_liveProbeDone = false;
+        // Light checks run again with every scan, also on the same connection (S8, F9).
+        m_lightActive = false;
+        m_lightNode.clear();
+        m_lightDeadline = -1;
+        if (!m_checking) {
+            m_checked = false;
+            for (Fact &f : m_facts)
+                f = Fact();
+        }
         m_scanNet = m_net;
         m_completed = false;
         m_cands.clear();
@@ -1616,9 +1847,10 @@ private:
         for (int i = m_rows.size() - 1; i >= 0; --i) {
             Row &r = m_rows[i];
             if (m_current.working() && r.id == m_current.nodeId) {
-                // The live connection is live evidence, never a cached row.
+                // The live connection is live evidence, never a cached row; its proof is redone per scan (F2).
                 r.cached = false;
                 r.fromLive = true;
+                r.liveVerified = false;
                 r.base = ScanClass::Works;
                 r.speed = scanSpeedOfLive(m_current.liveRttMs, m_t);
                 r.sortMs = m_current.liveRttMs;
@@ -1635,7 +1867,7 @@ private:
             m_phase = ScanPhase::Connecting;
             if (!m_current.live && !m_current.connecting) {
                 m_startedVpn = true;
-                s.actions << act(ScanActionKind::ConnectForScan);
+                s.actions << act(ScanActionKind::UserConnectForScan);
             } else {
                 m_startedVpn = false;
             }
@@ -1694,6 +1926,7 @@ private:
         m_phase = ScanPhase::Reach;
         if (m_current.working() && m_lightNode != m_current.nodeId)
             startLight(now, s);
+        maybeProbeLive(s);
         if (m_cands.isEmpty()) {
             m_hostDone = true;
             stopStage2(now, QStringLiteral("nothing_to_probe"), s);
@@ -1800,7 +2033,9 @@ private:
             r.speed = v.speed;
             r.sortMs = v.ms;
             r.fromLive = false;
+            r.liveVerified = false;
             r.crowdWorks = c.c.crowdWorks;
+            r.generation = m_scanNet.generation;
             if (r.cached || ri < 0)
                 r.arrival = ++m_arrival;
             r.cached = false;
@@ -1840,7 +2075,7 @@ private:
     {
         int n = 0;
         for (const Row &r : m_rows)
-            if (!r.cached && scanClassWorking(r.base))
+            if (!r.cached && scanClassWorking(r.base) && rowVerified(r))
                 ++n;
         return n;
     }
@@ -1897,7 +2132,7 @@ private:
     {
         int n = 0;
         for (const Row &r : m_rows)
-            if (!r.cached && scanClassWorking(r.base) && r.tier < tier)
+            if (!r.cached && scanClassWorking(r.base) && rowVerified(r) && r.tier < tier)
                 ++n;
         return n;
     }
@@ -2068,6 +2303,8 @@ private:
         finish(now, s);
     }
 
+    // The end of a scan: its outcomes go at once; its bytes go to the ledger now when the host's total is final
+    // (it reported done with nothing reserved, or it never started), else after the drain (F7).
     void recordScanEnd(qint64 now, ScanStep &s)
     {
         if (!m_outcomes.empty()) {
@@ -2076,14 +2313,41 @@ private:
             s.actions << o;
             m_outcomes.begin(m_net.key);
         }
-        if (m_spent > 0) {
-            m_ledger.add(now, m_spent, m_scanNet.kind == ScanNetKind::Cellular);
-            m_ledger.prune(now);
-            m_spent = 0;
-            ScanAction b = act(ScanActionKind::PersistBudget);
-            b.ledger = m_ledger.toJson();
-            s.actions << b;
+        const bool cellular = m_scanNet.kind == ScanNetKind::Cellular;
+        if (m_hostStarted && !m_hostFinal) {
+            if (m_drain.active)
+                commitDrain(now, true, s);
+            m_drain.active = true;
+            m_drain.scanId = m_scanId;
+            m_drain.spent = m_spent;
+            m_drain.reserved = m_hostReserved;
+            m_drain.cellular = cellular;
+            m_drain.deadline = now + kScanDrainMs;
+        } else {
+            commitBytes(now, m_spent, cellular, s);
         }
+        m_spent = 0;
+        m_hostReserved = 0;
+    }
+
+    void commitBytes(qint64 now, qint64 bytes, bool cellular, ScanStep &s)
+    {
+        if (bytes <= 0)
+            return;
+        m_ledger.add(now, bytes, cellular);
+        m_ledger.prune(now);
+        ScanAction b = act(ScanActionKind::PersistBudget);
+        b.ledger = m_ledger.toJson();
+        s.actions << b;
+    }
+
+    // pessimistic = no final total arrived in time: the bytes still reserved are charged too.
+    void commitDrain(qint64 now, bool pessimistic, ScanStep &s)
+    {
+        if (!m_drain.active)
+            return;
+        m_drain.active = false;
+        commitBytes(now, m_drain.spent + (pessimistic ? m_drain.reserved : 0), m_drain.cellular, s);
     }
 
     void dropCachedRowsExcept(const QString &keep)
@@ -2114,6 +2378,7 @@ private:
         int working = 0;
         ScanCachedResult cache;
         cache.networkKey = m_scanNet.key;
+        cache.generation = m_scanNet.generation;
         cache.savedAtMs = now;
         for (const ScanRowView &r : rows)
             if (r.verified) {
@@ -2165,8 +2430,10 @@ private:
         QMap<QString, int> counts;
         for (auto it = m_verdicts.constBegin(); it != m_verdicts.constEnd(); ++it)
             counts[QLatin1String(scanClassName(it.value()))] += 1;
-        if (m_current.working())
-            counts[QStringLiteral("works")] += m_verdicts.contains(m_current.nodeId) ? 0 : 1;
+        if (m_current.working() && !m_verdicts.contains(m_current.nodeId)) {
+            const int ci = rowIndex(m_current.nodeId);
+            counts[ci >= 0 && rowVerified(m_rows.at(ci)) ? QStringLiteral("works") : QStringLiteral("not_verified")] += 1;
+        }
         for (const Unverified &u : m_unverified)
             if (!m_verdicts.contains(u.c.id))
                 counts[QStringLiteral("not_verified")] += 1;
@@ -2218,7 +2485,7 @@ private:
         m_hostDone = true;
         releaseLeases(s);
         if (m_phase == ScanPhase::Connecting && m_startedVpn)
-            s.actions << act(ScanActionKind::DisconnectForScan);
+            s.actions << act(ScanActionKind::CancelPendingConnect); // the user's cancel of that connect only
         m_startedVpn = false;
         recordScanEnd(now, s);
         // Partial rows are dropped (artboard leaveScanner); the live connection stays.
@@ -2329,6 +2596,9 @@ private:
         for (const Row &r : m_rows) {
             if (!scanClassWorking(r.base) || !rowShown(r, now))
                 continue;
+            const bool liveUnproven = !rowVerified(r);
+            if (liveUnproven && !(m_current.working() && r.id == m_current.nodeId))
+                continue; // a live connection that is gone and was never proven: no row
             Item it;
             ScanRowView &v = it.v;
             v.id = r.id;
@@ -2349,6 +2619,12 @@ private:
                 v.state = ScanRowState::Connected;
                 v.current = true;
                 v.ms = m_current.liveRttMs;
+            }
+            if (liveUnproven) {
+                // Connected, but not counted as verified until the sized check through the tunnel (F2).
+                v.verified = false;
+                v.notVerifiedReason = QStringLiteral("live_unverified");
+                v.bars = scanSpeedBars(v.speed);
             }
             if (m_tapFailed.contains(r.id)) {
                 v.state = ScanRowState::Failed;
@@ -2558,6 +2834,21 @@ private:
     qint64 m_scanStartAt = 0;
     bool m_batchConfig = false;
     int m_batches = 0;
+    bool m_connectOnOpen = true;
+    qint64 m_hostReserved = 0;
+    bool m_hostFinal = false;
+    struct Drain {
+        bool active = false;
+        QString scanId;
+        qint64 spent = 0;
+        qint64 reserved = 0;
+        bool cellular = false;
+        qint64 deadline = -1;
+    } m_drain;
+    QString m_liveProbeNode;
+    bool m_liveProbeDone = false;
+    QString m_reportId;
+    quint64 m_reportSerial = 0;
     int m_fullConc = 0;
     int m_legConc = 0;
     int m_awgConc = 0;
@@ -2676,6 +2967,8 @@ inline QJsonObject scanActionToJson(const ScanAction &a)
         break;
     case ScanActionKind::StartReportCheck:
         o.insert(QStringLiteral("with_connection"), a.withConnection);
+        o.insert(QStringLiteral("report_id"), a.reportId);
+        o.insert(QStringLiteral("report"), a.report);
         break;
     case ScanActionKind::ShowShade: {
         o.insert(QStringLiteral("tone"), QLatin1String(shadeToneName(a.shade.tone)));
@@ -2707,12 +3000,19 @@ inline QJsonObject scanActionToJson(const ScanAction &a)
             ids << x;
         o.insert(QStringLiteral("attempt_order"), ids);
         o.insert(QStringLiteral("hint_ttl_ms"), double(a.hintTtlMs));
+        o.insert(QStringLiteral("user_origin"), a.userOrigin);
+        o.insert(QStringLiteral("force_connect"), a.forceConnect);
         break;
     }
+    case ScanActionKind::ProbeLiveTunnel:
+        o.insert(QStringLiteral("node_id"), a.nodeId);
+        o.insert(QStringLiteral("warm_bytes"), a.warmBytes);
+        o.insert(QStringLiteral("bytes"), a.bytes);
+        break;
     case ScanActionKind::CloseScreen:
     case ScanActionKind::OpenScreen:
-    case ScanActionKind::ConnectForScan:
-    case ScanActionKind::DisconnectForScan:
+    case ScanActionKind::UserConnectForScan:
+    case ScanActionKind::CancelPendingConnect:
         break;
     }
     return o;
@@ -2756,7 +3056,7 @@ inline QJsonObject scanRowViewToJson(const ScanRowView &r)
     if (!r.tappable) flags << QStringLiteral("not_tappable");
     if (r.verifying) flags << QStringLiteral("verifying");
     if (r.current) flags << QStringLiteral("current");
-    if (!r.verified) flags << QStringLiteral("unverified");
+    if (!r.verified) flags << (r.current ? QStringLiteral("live_unverified") : QStringLiteral("unverified"));
     if (r.crowdWorks) flags << QStringLiteral("crowd");
     o.insert(QStringLiteral("flags"), flags);
     return o;

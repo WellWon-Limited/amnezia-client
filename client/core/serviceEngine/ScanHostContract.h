@@ -47,10 +47,13 @@
 //   "max_awg_concurrent":int, "can_verify_composite":bool, "dns_plan":bool, "reach_stage":bool,
 //   "needs_vpn":bool, "kinds":[str], "mem_mb":int|null, "platform":str|null (informational)}
 //   (absent fields = 0 / false, reach_stage absent = true: a minimal host that only sends the first fields stays valid)
-//  {"type":"scan_ack", "scan_id":S, "accepted":int, "mem_mb":int|null}        (start, add, cancel)
+//  {"type":"scan_ack", "scan_id":S, "accepted":int, "mem_mb":int|null}        (start, add)
+//  {"type":"scan_ack", "scan_id":S, "accepted":0, "mem_mb":int|null, "final":true, "bytes_spent":int}
+//                                                                 (cancel: the scan's FINAL byte total, after every
+//                                                                 probe in flight stopped - review F7)
 //  {"type":"scan_progress", "scan_id":S, "seq":int, "phase":"reach"|"data"|"done", "items":[ITEM],
-//   "bytes_spent":int, "mem_mb":int|null, "done":bool, "reason":str, "access":{"asn":int|null,
-//   "net_token":str|null}|null}
+//   "bytes_spent":int, "bytes_reserved":int (absent = 0), "mem_mb":int|null, "done":bool, "reason":str,
+//   "access":{"asn":int|null, "net_token":str|null}|null}
 //  ITEM reach = {"seq":int>=1, "id":str, "stage":"reach", "ok":bool, "ms":int|null, "error":str}
 //  ITEM data  = {"seq", "id", "stage":"data", "http_status":int, "ttfb1_ms", "rtt_ms", "t64_ms",
 //                "duration_ms" (int|null each), "bytes_requested":int, "bytes":int, "sha_ok":bool,
@@ -77,8 +80,8 @@
 //    failed reach is final (no data probe).
 //  - Data: queue order = start list, then scan_add lists in arrival order; each kind has its own pool
 //    (concurrency / leg_concurrency / awg_concurrency); a candidate starts when its pool has a slot, in
-//    queue order; the same per-IP spacing for the path's connection; before each launch spent + cost_bytes
-//    <= max_bytes (null = no cap), else a data item with error "budget"; the host's memory guard refuses a
+//    queue order; the same per-IP spacing for the path's connection; the shared byte cap (review F6) below
+//    decides every launch, else a data item with error "budget"; the host's memory guard refuses a
 //    launch with error "memory" (e.g. iOS os_proc_available_memory() >= 12 MB before, >= 8 MB during). No
 //    launch after deadline_ms; at deadline_ms the scan ends (reason "deadline"); probes in flight end with
 //    "deadline".
@@ -103,6 +106,17 @@
 //  - Probe nonces: 8-64 characters of [A-Za-z0-9._-], fresh per request (the server refuses others).
 //  - bytes_spent = bodies + 8192 per TLS connection + 512 per reach socket + echo bytes both ways
 //    (cumulative, never decreases).
+//  - Shared byte cap (review F6; ScanHostByteGate below is the reference the Go host replays from
+//    scan_host_vectors.json "byte_gate"): ONE gate for every pool (full, leg, awg_mini) and every retry of a
+//    probe. A probe is admitted ATOMICALLY only if spent + reserved + cost_bytes <= max_bytes (null = no cap);
+//    admission reserves its cost_bytes until the probe's final item, then the reservation is replaced by the
+//    bytes it really used. cost_bytes is the probe's hard limit: the host cuts a probe (error "budget") before
+//    it passes it, so spent + reserved <= max_bytes holds at every moment. bytes_reserved in each
+//    scan_progress = the reservations still open.
+//  - Cancel (review F7): scan_cancel stops every probe and is acknowledged with the final bytes_spent once
+//    nothing is in flight (at most total_ms later); a poll of a cancelled scan answers done with the same
+//    total. The app charges its ledger with that total, or - if no total arrives within kScanDrainMs - with
+//    the last bytes_spent + bytes_reserved it saw (pessimistic).
 //  - seq starts at 1 and grows by 1 per item; items stay pollable until the next scan_start or scan_cancel.
 //  - done = every queued candidate has a final item (reason "complete"), or deadline/cancel/budget/memory/
 //    tunnel stop.
@@ -117,6 +131,7 @@
 #include "ScanTypes.h"
 
 #include <QByteArray>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -136,6 +151,8 @@ inline constexpr qint64 kScanHostDeadlineGraceMs = 1000;
 // Two AmneziaWG initiations of one identity closer than this lose handshakes (awg-probe-plan.md §1.2:
 // 10 of 20 without spacing, 0 of 20 with 50 ms).
 inline constexpr int kScanAwgSpacingMs = 50;
+// How long the app waits for a cancelled scan's final byte total before it charges the pessimistic one.
+inline constexpr qint64 kScanDrainMs = 2000;
 
 struct ScanHostLimits {
     int stage1Sockets = 16;
@@ -229,6 +246,7 @@ struct ScanHostProgress {
     QString phase;             // reach | data | done
     QList<ScanProbeFacts> items;
     qint64 bytesSpent = 0;
+    qint64 bytesReserved = 0;  // admitted probes not final yet (the shared byte gate)
     int memMb = -1;
     bool done = false;
     QString reason;
@@ -278,6 +296,8 @@ struct ScanHostReply {
     QString scanId;
     int accepted = 0;
     int memMb = -1;
+    bool finalTotals = false;  // the cancel ack: bytesSpent is the scan's final total
+    qint64 bytesSpent = -1;
     // Progress
     ScanHostProgress progress;
     // Error
@@ -695,6 +715,7 @@ inline QJsonObject scanEncodeProgress(const ScanHostProgress &p)
         items << scanProbeFactsToJson(f);
     o.insert(QStringLiteral("items"), items);
     o.insert(QStringLiteral("bytes_spent"), double(p.bytesSpent));
+    o.insert(QStringLiteral("bytes_reserved"), double(qMax<qint64>(0, p.bytesReserved)));
     o.insert(QStringLiteral("mem_mb"), scanwire::intOrNull(p.memMb));
     o.insert(QStringLiteral("done"), p.done);
     o.insert(QStringLiteral("reason"), p.reason);
@@ -733,6 +754,71 @@ inline QJsonObject scanEncodeAck(const QString &scanId, int accepted, int memMb)
                        {QStringLiteral("accepted"), accepted},
                        {QStringLiteral("mem_mb"), scanwire::intOrNull(memMb)}};
 }
+
+// The acknowledgement of scan_cancel: the scan's final byte total.
+inline QJsonObject scanEncodeCancelAck(const QString &scanId, qint64 bytesSpent, int memMb)
+{
+    QJsonObject o = scanEncodeAck(scanId, 0, memMb);
+    o.insert(QStringLiteral("final"), true);
+    o.insert(QStringLiteral("bytes_spent"), double(qMax<qint64>(0, bytesSpent)));
+    return o;
+}
+
+// Reference of the host's shared byte gate (review F6) - one per scan, every pool and retry. Pure; the Go,
+// Swift and Kotlin hosts replay its vectors.
+class ScanHostByteGate
+{
+public:
+    explicit ScanHostByteGate(qint64 maxBytes = -1) : m_max(maxBytes) {}
+
+    // Atomic admission: true and the cost reserved, or false and nothing changes.
+    bool admit(const QString &probeId, qint64 costBytes)
+    {
+        const qint64 cost = qMax<qint64>(0, costBytes);
+        if (m_open.contains(probeId))
+            return false; // one reservation per probe
+        if (m_max >= 0 && m_spent + m_reserved + cost > m_max)
+            return false;
+        m_open.insert(probeId, cost);
+        m_reserved += cost;
+        return true;
+    }
+
+    // The probe's final item: its reservation is replaced by what it really used (never more than its cost:
+    // the host cuts a probe at cost_bytes). Unknown ids change nothing; bytes outside a probe (a reach
+    // socket) are charged with charge().
+    void finish(const QString &probeId, qint64 usedBytes)
+    {
+        const auto it = m_open.constFind(probeId);
+        if (it == m_open.constEnd())
+            return;
+        const qint64 cost = it.value();
+        m_open.remove(probeId);
+        m_reserved -= cost;
+        m_spent += qBound<qint64>(0, usedBytes, cost);
+    }
+
+    // Bytes outside a reservation (e.g. a reach socket): charged only if they fit; false = refused.
+    bool charge(qint64 bytes)
+    {
+        const qint64 b = qMax<qint64>(0, bytes);
+        if (m_max >= 0 && m_spent + m_reserved + b > m_max)
+            return false;
+        m_spent += b;
+        return true;
+    }
+
+    qint64 spent() const { return m_spent; }
+    qint64 reserved() const { return m_reserved; }
+    qint64 maxBytes() const { return m_max; }
+    int open() const { return m_open.size(); }
+
+private:
+    qint64 m_max = -1;
+    qint64 m_spent = 0;
+    qint64 m_reserved = 0;
+    QHash<QString, qint64> m_open;
+};
 
 // --- decode replies (the app side) ------------------------------------------------------------------------
 
@@ -907,6 +993,10 @@ inline ScanHostReply scanDecodeReply(const QByteArray &bytes)
         if (!intField(o, "mem_mb", 0, 1 << 20, -1, false, true, n))
             return malformed("mem_mb");
         r.memMb = int(n);
+        if (!boolField(o, "final", false, false, r.finalTotals))
+            return malformed("final");
+        if (!intField(o, "bytes_spent", 0, qint64(1) << 36, -1, r.finalTotals, false, r.bytesSpent))
+            return malformed("bytes_spent"); // required with final
         return r;
     }
     if (type == QLatin1String("scan_progress")) {
@@ -930,6 +1020,8 @@ inline ScanHostReply scanDecodeReply(const QByteArray &bytes)
         }
         if (!intField(o, "bytes_spent", 0, qint64(1) << 36, 0, true, false, p.bytesSpent))
             return malformed("bytes_spent");
+        if (!intField(o, "bytes_reserved", 0, qint64(1) << 36, 0, false, false, p.bytesReserved))
+            return malformed("bytes_reserved");
         if (!intField(o, "mem_mb", 0, 1 << 20, -1, false, true, n))
             return malformed("mem_mb");
         p.memMb = int(n);

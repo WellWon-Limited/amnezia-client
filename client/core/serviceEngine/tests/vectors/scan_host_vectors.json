@@ -1,4 +1,210 @@
 {
+    "byte_gate": [
+        {
+            "max_bytes": 200000,
+            "name": "two_pools_share_one_cap",
+            "ops": [
+                {
+                    "bytes": 83968,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 83968,
+                        "spent": 0
+                    },
+                    "id": "4:xray",
+                    "op": "admit"
+                },
+                {
+                    "bytes": 85292,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 169260,
+                        "spent": 0
+                    },
+                    "id": "2",
+                    "op": "admit"
+                },
+                {
+                    "bytes": 82944,
+                    "expect": {
+                        "ok": false,
+                        "reserved": 169260,
+                        "spent": 0
+                    },
+                    "id": "up:00000000000000a2#full",
+                    "op": "admit"
+                },
+                {
+                    "bytes": 70000,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 85292,
+                        "spent": 70000
+                    },
+                    "id": "4:xray",
+                    "op": "finish"
+                },
+                {
+                    "bytes": 82944,
+                    "expect": {
+                        "ok": false,
+                        "reserved": 85292,
+                        "spent": 70000
+                    },
+                    "id": "up:00000000000000a2#full",
+                    "op": "admit"
+                },
+                {
+                    "bytes": 85292,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 0,
+                        "spent": 155292
+                    },
+                    "id": "2",
+                    "op": "finish"
+                },
+                {
+                    "bytes": 30000,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 0,
+                        "spent": 155292
+                    },
+                    "id": "up:00000000000000a2#full",
+                    "op": "finish"
+                }
+            ]
+        },
+        {
+            "max_bytes": 100000,
+            "name": "retry_stays_inside_its_reservation",
+            "ops": [
+                {
+                    "bytes": 83456,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 83456,
+                        "spent": 0
+                    },
+                    "id": "up:00000000000000a1",
+                    "op": "admit"
+                },
+                {
+                    "bytes": 83456,
+                    "expect": {
+                        "ok": false,
+                        "reserved": 83456,
+                        "spent": 0
+                    },
+                    "id": "up:00000000000000a1",
+                    "op": "admit"
+                },
+                {
+                    "bytes": 99999,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 0,
+                        "spent": 83456
+                    },
+                    "id": "up:00000000000000a1",
+                    "op": "finish"
+                }
+            ]
+        },
+        {
+            "max_bytes": 1000,
+            "name": "reach_bytes_charged_only_if_they_fit",
+            "ops": [
+                {
+                    "bytes": 512,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 0,
+                        "spent": 512
+                    },
+                    "id": "",
+                    "op": "charge"
+                },
+                {
+                    "bytes": 512,
+                    "expect": {
+                        "ok": false,
+                        "reserved": 0,
+                        "spent": 512
+                    },
+                    "id": "",
+                    "op": "charge"
+                },
+                {
+                    "bytes": 400,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 400,
+                        "spent": 512
+                    },
+                    "id": "x",
+                    "op": "admit"
+                },
+                {
+                    "bytes": 100,
+                    "expect": {
+                        "ok": false,
+                        "reserved": 400,
+                        "spent": 512
+                    },
+                    "id": "",
+                    "op": "charge"
+                }
+            ]
+        },
+        {
+            "max_bytes": -1,
+            "name": "no_cap",
+            "ops": [
+                {
+                    "bytes": 1048576,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 1048576,
+                        "spent": 0
+                    },
+                    "id": "a",
+                    "op": "admit"
+                },
+                {
+                    "bytes": 1048576,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 2097152,
+                        "spent": 0
+                    },
+                    "id": "b",
+                    "op": "admit"
+                },
+                {
+                    "bytes": 5,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 1048576,
+                        "spent": 5
+                    },
+                    "id": "a",
+                    "op": "finish"
+                },
+                {
+                    "bytes": 7,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 1048576,
+                        "spent": 5
+                    },
+                    "id": "unknown",
+                    "op": "finish"
+                }
+            ]
+        }
+    ],
     "replies": [
         {
             "expect": {
@@ -155,6 +361,8 @@
             "expect": {
                 "decoded": {
                     "accepted": 12,
+                    "bytes_spent": -1,
+                    "final": false,
                     "mem_mb": 38,
                     "scan_id": "scan-1789000000000-1"
                 },
@@ -172,7 +380,49 @@
         {
             "expect": {
                 "decoded": {
+                    "accepted": 0,
+                    "bytes_spent": 412345,
+                    "final": true,
+                    "mem_mb": 36,
+                    "scan_id": "scan-1789000000000-1"
+                },
+                "error": "",
+                "kind": "ack"
+            },
+            "json": {
+                "accepted": 0,
+                "bytes_spent": 412345,
+                "final": true,
+                "mem_mb": 36,
+                "scan_id": "scan-1789000000000-1",
+                "type": "scan_ack"
+            },
+            "name": "ack_cancel_final_total"
+        },
+        {
+            "expect": {
+                "decoded": {
+                    "code": "",
+                    "mem_mb": -1,
+                    "need_mb": -1
+                },
+                "error": "malformed",
+                "kind": "error"
+            },
+            "json": {
+                "accepted": 0,
+                "final": true,
+                "mem_mb": 36,
+                "scan_id": "scan-1789000000000-1",
+                "type": "scan_ack"
+            },
+            "name": "malformed_final_ack_without_total"
+        },
+        {
+            "expect": {
+                "decoded": {
                     "access_asn": 64500,
+                    "bytes_reserved": 83968,
                     "bytes_spent": 265984,
                     "done": false,
                     "items": [
@@ -271,6 +521,7 @@
                     "asn": 64500,
                     "net_token": "net-access"
                 },
+                "bytes_reserved": 83968,
                 "bytes_spent": 265984,
                 "done": false,
                 "items": [
@@ -369,6 +620,7 @@
             "expect": {
                 "decoded": {
                     "access_asn": 0,
+                    "bytes_reserved": 0,
                     "bytes_spent": 182528,
                     "done": true,
                     "items": [
@@ -383,6 +635,7 @@
             },
             "json": {
                 "access": null,
+                "bytes_reserved": 0,
                 "bytes_spent": 182528,
                 "done": true,
                 "items": [
@@ -400,6 +653,7 @@
             "expect": {
                 "decoded": {
                     "access_asn": 0,
+                    "bytes_reserved": 0,
                     "bytes_spent": 182528,
                     "done": true,
                     "items": [
@@ -434,6 +688,7 @@
             },
             "json": {
                 "access": null,
+                "bytes_reserved": 0,
                 "bytes_spent": 182528,
                 "done": true,
                 "items": [
@@ -482,6 +737,7 @@
                     "asn": 64500,
                     "net_token": "net-access"
                 },
+                "bytes_reserved": 83968,
                 "bytes_spent": 265984,
                 "done": false,
                 "items": [
@@ -591,6 +847,7 @@
                     "asn": 64500,
                     "net_token": "net-access"
                 },
+                "bytes_reserved": 83968,
                 "bytes_spent": 265984,
                 "done": false,
                 "items": [
@@ -700,6 +957,7 @@
                     "asn": 64500,
                     "net_token": "net-access"
                 },
+                "bytes_reserved": 83968,
                 "bytes_spent": 265984,
                 "items": [
                     {
@@ -808,6 +1066,7 @@
                     "asn": 64500,
                     "net_token": "net-access"
                 },
+                "bytes_reserved": 83968,
                 "bytes_spent": 265984,
                 "done": false,
                 "items": [
@@ -905,6 +1164,7 @@
             "expect": {
                 "decoded": {
                     "access_asn": 64500,
+                    "bytes_reserved": 83968,
                     "bytes_spent": 265984,
                     "done": false,
                     "items": [
@@ -1003,6 +1263,7 @@
                     "asn": 64500,
                     "net_token": "net-access"
                 },
+                "bytes_reserved": 83968,
                 "bytes_spent": 265984,
                 "done": false,
                 "items": [

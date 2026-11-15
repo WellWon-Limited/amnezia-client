@@ -148,7 +148,7 @@ struct Fail {
 inline bool isScanRequestEvent(const QString &e)
 {
     return e == QLatin1String("opened") || e == QLatin1String("retry") || e == QLatin1String("network_changed")
-           || e == QLatin1String("app_foreground");
+           || e == QLatin1String("app_foreground") || e == QLatin1String("connect_and_scan_tapped");
 }
 
 // Checks one recorded step. prevPhase = the phase before this step (from the previous view).
@@ -162,11 +162,13 @@ inline void checkStepInvariants(const Recorded &r, const QString &prevPhase, con
             continue;
         if (a.kind == ScanActionKind::ConnectRow)
             f.check(e == QLatin1String("row_tapped"), where + QStringLiteral(": ConnectRow outside a tap"));
-        if (a.kind == ScanActionKind::ConnectForScan)
-            f.check(isScanRequestEvent(e), where + QStringLiteral(": ConnectForScan outside a scan request"));
-        if (a.kind == ScanActionKind::DisconnectForScan)
+        if (a.kind == ScanActionKind::UserConnectForScan)
+            f.check(isScanRequestEvent(e) && m.caps().needsVpn, where + QStringLiteral(": UserConnectForScan outside a scan request of a VPN-required host"));
+        if (a.kind == ScanActionKind::CancelPendingConnect)
             f.check((e == QLatin1String("stop") || e == QLatin1String("closed")) && prevPhase == QLatin1String("connecting"),
-                    where + QStringLiteral(": DisconnectForScan outside Stop/close during the connect step"));
+                    where + QStringLiteral(": CancelPendingConnect outside Stop/close during the scan's own connect"));
+        if (a.kind == ScanActionKind::ConnectRow)
+            f.check(a.userOrigin && a.forceConnect, where + QStringLiteral(": ConnectRow without user origin / force"));
     }
     for (const ScanAction &a : r.step.actions)
         if (a.kind == ScanActionKind::StartHostScan || a.kind == ScanActionKind::AddHostCandidates)
@@ -396,7 +398,7 @@ inline QList<Scenario> scenarios()
                           composite = composite || r.toObject().value(QLatin1String("id")).toString() == up(2);
                       f.check(v.value(QLatin1String("verified")).toInt() < 10 ? composite : true,
                               QStringLiteral("composite shown as not verified while fewer than 10"));
-                      f.check(countActions(d, ScanActionKind::ConnectForScan) == 0, QStringLiteral("VPN already on: no connect"));
+                      f.check(countActions(d, ScanActionKind::UserConnectForScan) == 0, QStringLiteral("VPN already on: no connect"));
                   }};
 
     // 3. Cellular, part of the nodes do not carry data: the scan runs to the deadline.
@@ -551,8 +553,8 @@ inline QList<Scenario> scenarios()
                       f.check(!rowIds(lastView(d)).contains(QStringLiteral("77:xray")), QStringLiteral("unverified cached row dropped"));
                       f.check(v0.value(QLatin1String("card")).toObject().value(QLatin1String("mode")).toString() == QLatin1String("off"),
                               QStringLiteral("card off"));
-                      f.check(countActions(d, ScanActionKind::ConnectForScan) == 1, QStringLiteral("one connect"));
-                      f.check(countActions(d, ScanActionKind::DisconnectForScan) == 0, QStringLiteral("never disconnected"));
+                      f.check(countActions(d, ScanActionKind::UserConnectForScan) == 1, QStringLiteral("one connect"));
+                      f.check(countActions(d, ScanActionKind::CancelPendingConnect) == 0, QStringLiteral("never disconnected"));
                       f.check(phaseOf(lastView(d)) == QLatin1String("done"), QStringLiteral("done"));
                       f.check(!d.m.startedVpn(), QStringLiteral("no disconnect duty after S1"));
                   }};
@@ -569,7 +571,7 @@ inline QList<Scenario> scenarios()
                       return w;
                   },
                   [](const Driver &d, Fail &f) {
-                      f.check(countActions(d, ScanActionKind::DisconnectForScan) == 1, QStringLiteral("one disconnect"));
+                      f.check(countActions(d, ScanActionKind::CancelPendingConnect) == 1, QStringLiteral("one disconnect"));
                       f.check(d.closes.size() == 1, QStringLiteral("screen closed"));
                       f.check(phaseOf(lastView(d)) == QLatin1String("idle"), QStringLiteral("idle after stop"));
                   }};
@@ -586,7 +588,7 @@ inline QList<Scenario> scenarios()
                       return w;
                   },
                   [](const Driver &d, Fail &f) {
-                      f.check(countActions(d, ScanActionKind::DisconnectForScan) == 0, QStringLiteral("no disconnect"));
+                      f.check(countActions(d, ScanActionKind::CancelPendingConnect) == 0, QStringLiteral("no disconnect"));
                       f.check(countActions(d, ScanActionKind::StopHostScan) == 1, QStringLiteral("host stopped"));
                   }};
 

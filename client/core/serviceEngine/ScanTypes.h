@@ -253,10 +253,16 @@ struct ScanHostCaps {
 
 // --- network facts -----------------------------------------------------------------------------------------
 
+// The network of the device. `key` is the anonymous operator-level REPORTING key (outcomes, the Doctor
+// summary); it is the same for every Wi-Fi of one ISP, so it never identifies a network locally. `generation`
+// is the LOCAL identity: an integer the platform bumps on any path change (interface, SSID/BSSID where
+// available, gateway). It never leaves the device (not in outcomes, summaries or any request); results and
+// access evidence of another generation are never used as current (review F10). 0 = the platform gives none.
 struct ScanNetwork {
     ScanNetKind kind = ScanNetKind::Unknown;
     QString key = QStringLiteral("unknown"); // openapi NetworkKey (UpstreamEngine.h::upstreamNetworkKey)
-    bool operator==(const ScanNetwork &o) const { return kind == o.kind && key == o.key; }
+    qint64 generation = 0;
+    bool operator==(const ScanNetwork &o) const { return kind == o.kind && key == o.key && generation == o.generation; }
     bool operator!=(const ScanNetwork &o) const { return !(*this == o); }
 };
 
@@ -644,6 +650,7 @@ struct ScanCachedFailure {
 
 struct ScanCachedResult {
     QString networkKey;
+    qint64 generation = 0;    // local network generation of that scan (stored on the device only)
     qint64 savedAtMs = 0;     // wall clock of the end of that scan
     QList<ScanCachedRow> rows;
     QList<ScanCachedFailure> failures;
@@ -698,6 +705,7 @@ inline QJsonObject scanCachedResultToJson(const ScanCachedResult &c)
 {
     QJsonObject o;
     o.insert(QStringLiteral("network_key"), c.networkKey);
+    o.insert(QStringLiteral("generation"), double(c.generation));
     o.insert(QStringLiteral("saved_at_ms"), double(c.savedAtMs));
     QJsonArray rows, fails;
     for (const ScanCachedRow &r : c.rows)
@@ -718,6 +726,7 @@ inline ScanCachedResult scanCachedResultFromJson(const QJsonObject &o)
 {
     ScanCachedResult c;
     c.networkKey = o.value(QLatin1String("network_key")).toString();
+    c.generation = qint64(o.value(QLatin1String("generation")).toDouble(0));
     c.savedAtMs = qint64(o.value(QLatin1String("saved_at_ms")).toDouble(0));
     for (const QJsonValue &v : o.value(QLatin1String("rows")).toArray()) {
         ScanCachedRow r;

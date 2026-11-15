@@ -1267,14 +1267,14 @@ static void machineRules()
         ScanMachine m(wi.caps);
         ScanOpen o = openOf(wi, QStringLiteral("2:xray"), false); // live, connecting, no data yet
         ScanStep s = m.opened(o, kT0);
-        CHECK(m.phase() == ScanPhase::Connecting && !s.has(ScanActionKind::ConnectForScan) && !m.startedVpn());
+        CHECK(m.phase() == ScanPhase::Connecting && !s.has(ScanActionKind::UserConnectForScan) && !m.startedVpn());
         s = m.stopTapped(kT0 + 300);
-        CHECK(!s.has(ScanActionKind::DisconnectForScan) && s.has(ScanActionKind::CloseScreen));
+        CHECK(!s.has(ScanActionKind::CancelPendingConnect) && s.has(ScanActionKind::CloseScreen));
         ScanMachine m2(wi.caps);
         ScanOpen off = openOf(wi, QString(), false);
         off.current.connecting = true; // an attempt without a live tunnel yet
-        CHECK(!m2.opened(off, kT0).has(ScanActionKind::ConnectForScan));
-        CHECK(!m2.closed(kT0 + 100).has(ScanActionKind::DisconnectForScan));
+        CHECK(!m2.opened(off, kT0).has(ScanActionKind::UserConnectForScan));
+        CHECK(!m2.closed(kT0 + 100).has(ScanActionKind::CancelPendingConnect));
     }
     // a failed row stays out of every later attempt order (mutation 34)
     {
@@ -1467,6 +1467,323 @@ static void extras()
     ml.opened(openOf(wd, QStringLiteral("1"), true), kT0);
     const ScanStep sl = ml.manifestReady(manifestInputFrom(manifestArgs(wd)), kT0 + 50);
     CHECK(sl.find(ScanActionKind::RequestProbeBatch) && !sl.find(ScanActionKind::RequestProbeBatch)->includeConfig);
+}
+
+// --- review v2 fixes (F1, F2, F5-F10, F12) and the second-round mutation survivors ---------------------------
+
+static ScanHostProgress progressOf(const ScanMachine &m, QList<ScanProbeFacts> items, qint64 spent = 0, qint64 reserved = 0, bool done = false)
+{
+    ScanHostProgress p;
+    p.scanId = m.scanId();
+    p.phase = done ? QStringLiteral("done") : QStringLiteral("data");
+    qint64 seq = 0;
+    for (ScanProbeFacts &f : items)
+        if (f.seq == 0)
+            f.seq = ++seq;
+    p.items = items;
+    p.seq = seq;
+    p.bytesSpent = spent;
+    p.bytesReserved = reserved;
+    p.done = done;
+    p.reason = done ? QStringLiteral("deadline") : QString();
+    return p;
+}
+
+static void reviewFixes()
+{
+    // F1 (a): switch off -> the last results + «Подключиться и проверить», nothing emitted until pressed
+    {
+        World w = baseWorld("f1", hostIosFull(), ScanNetKind::Wifi);
+        ScanMachine m(w.caps);
+        ScanOpen o = openOf(w, QString(), false);
+        o.connectOnOpen = false;
+        ScanStep s = m.opened(o, kT0);
+        CHECK(s.actions.isEmpty() && m.phase() == ScanPhase::NoScan);
+        ScanView v = m.view(kT0);
+        CHECK(v.empty.reason == QLatin1String("vpn_off") && v.bar.button == ScanBarButton::ConnectAndScan && v.bar.buttonEnabled);
+        CHECK(m.retryTapped(kT0 + 100).actions.isEmpty()); // «Повторить» does not connect with the switch off
+        s = m.connectAndScanTapped(kT0 + 200);
+        CHECK(s.has(ScanActionKind::UserConnectForScan) && s.has(ScanActionKind::RequestManifest) && m.phase() == ScanPhase::Connecting);
+        CHECK(TuningStore::flag(QStringLiteral("scanner_connect_on_open"), true) && scanConnectOnOpenFlag()); // compiled default on
+    }
+    // F1 (b): after «Подключено» nothing turns the VPN off: stop, finish, close
+    {
+        World w = baseWorld("f1b", hostIosFull(), ScanNetKind::Wifi);
+        w.lkg = QStringLiteral("2:xray");
+        w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
+        w.script << qMakePair(qint64(12000), at("closed"));
+        w.script << qMakePair(qint64(50000), at("opened", openArgs(w, QStringLiteral("2:xray"), true)));
+        w.script << qMakePair(qint64(51000), at("stop"));
+        w.runMs = 53000;
+        Driver d(w);
+        d.run();
+        CHECK(countActions(d, ScanActionKind::UserConnectForScan) == 1 && countActions(d, ScanActionKind::CancelPendingConnect) == 0);
+    }
+    // F1: a relaunched app (a fresh machine) never cancels a connect it did not start
+    {
+        World w = baseWorld("f1r", hostIosFull(), ScanNetKind::Wifi);
+        ScanMachine before(w.caps);
+        CHECK(before.opened(openOf(w, QString(), false), kT0).has(ScanActionKind::UserConnectForScan));
+        ScanMachine after(w.caps); // the process restarted while that connect is still coming up
+        ScanOpen o = openOf(w, QString(), false);
+        o.current.connecting = true;
+        CHECK(!after.opened(o, kT0 + 500).has(ScanActionKind::UserConnectForScan) && !after.startedVpn());
+        CHECK(!after.stopTapped(kT0 + 600).has(ScanActionKind::CancelPendingConnect));
+    }
+    // F1 (c): a host that probes with the VPN off never connects except from a tap
+    {
+        World w = baseWorld("f1c", hostMac(), ScanNetKind::Wifi);
+        ScanMachine m(w.caps);
+        ScanStep s = m.opened(openOf(w, QString(), false), kT0);
+        CHECK(!s.has(ScanActionKind::UserConnectForScan) && m.phase() == ScanPhase::Preparing);
+        CHECK(!m.connectAndScanTapped(kT0 + 40000).has(ScanActionKind::UserConnectForScan));
+        m.closed(kT0 + 40100);
+        CHECK(!m.retryTapped(kT0 + 80000).has(ScanActionKind::UserConnectForScan));
+    }
+    // F2: the live connection is a «Подключено» row, but verified only after the sized check through the tunnel
+    {
+        World w = baseWorld("f2", hostMac(), ScanNetKind::Wifi);
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QStringLiteral("1"), true), kT0);
+        ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        const ScanAction *lp = s.find(ScanActionKind::ProbeLiveTunnel);
+        CHECK(lp && lp->nodeId == QLatin1String("1") && lp->bytes == 65536);
+        ScanView v = m.view(kT0 + 60);
+        CHECK(v.verifiedCount == 0 && v.rows.size() == 1 && v.rows.at(0).state == ScanRowState::Connected && !v.rows.at(0).verified);
+        Driver dd(w);
+        ScanProbeFacts bad = dd.liveFacts(QStringLiteral("1"));
+        bad.bytesReceived = 18000; // frozen after 18 KB: not verified
+        bad.error = ScanProbeError::Stalled;
+        m.liveProbeResult(QStringLiteral("1"), bad, kT0 + 700);
+        CHECK(m.view(kT0 + 700).verifiedCount == 0);
+        CHECK(m.liveProbeResult(QStringLiteral("1"), dd.liveFacts(QStringLiteral("1")), kT0 + 800).actions.isEmpty()); // one per scan
+        s = m.tick(kT0 + 50 + 8000);
+        const ScanAction *pr = s.find(ScanActionKind::PersistResults);
+        bool cached = false;
+        if (pr)
+            for (const ScanCachedRow &r : pr->cached.rows)
+                cached = cached || r.id == QLatin1String("1");
+        CHECK(pr && !cached); // never cached as works
+        CHECK(m.lastSummary().value(QStringLiteral("counts")).toObject().value(QStringLiteral("not_verified")).toInt() >= 1);
+        // a good answer verifies it
+        ScanMachine g(w.caps);
+        g.opened(openOf(w, QStringLiteral("1"), true), kT0);
+        g.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        g.liveProbeResult(QStringLiteral("1"), dd.liveFacts(QStringLiteral("1")), kT0 + 650);
+        v = g.view(kT0 + 650);
+        CHECK(v.verifiedCount == 1 && v.rows.at(0).verified && v.rows.at(0).state == ScanRowState::Connected);
+    }
+    // F5: Wi-Fi evidence never certifies a provider path on cellular when the new netinfo failed
+    {
+        World w = baseWorld("f5", hostMac(), ScanNetKind::Wifi);
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QStringLiteral("1"), true), kT0);
+        ScanManifestInput in = manifestInputFrom(manifestArgs(w)); // access {64500, net-access}
+        m.manifestReady(in, kT0 + 50);
+        m.networkChanged(ScanNetwork{ScanNetKind::Cellular, QStringLiteral("cell:250-02:4g"), 7}, ScanCachedResult(), true, kT0 + 300);
+        ScanManifestInput cell = in;
+        cell.access = ScanAccess(); // the direct netinfo failed on the new network
+        const ScanStep s = m.manifestReady(cell, kT0 + 400);
+        const ScanAction *b = s.find(ScanActionKind::RequestProbeBatch);
+        CHECK(b && b->ids.contains(up(1)));
+        m.probeLeaseGranted(up(1), ScanAccess(), kT0 + 500);
+        ScanProbeFacts f = goodData();
+        f.id = up(1);
+        f.egressClass = QStringLiteral("other");
+        f.egressAsn = 64600;               // differs from the OLD network's 64500
+        f.egressNetToken = QStringLiteral("net-exit");
+        f.dnsExercised = true;
+        m.hostProgress(progressOf(m, {f}), kT0 + 900);
+        bool shownWorks = false;
+        for (const ScanRowView &r : m.view(kT0 + 900).rows)
+            shownWorks = shownWorks || (r.id == up(1) && r.verified);
+        CHECK(!shownWorks);
+    }
+    // F6: the shared byte gate - atomic admission across pools and retries
+    {
+        ScanHostByteGate g(200000);
+        CHECK(g.admit(QStringLiteral("a"), 83456) && g.admit(QStringLiteral("b"), 83456));
+        CHECK(!g.admit(QStringLiteral("c"), 83456) && g.reserved() == 166912); // the third would pass the cap
+        CHECK(!g.admit(QStringLiteral("a"), 10)); // one reservation per probe (a retry stays inside it)
+        g.finish(QStringLiteral("a"), 90000);     // never more than its cost
+        CHECK(g.spent() == 83456 && g.reserved() == 83456);
+        CHECK(!g.admit(QStringLiteral("c"), 83456)); // 83456 + 83456 + 83456 > 200000
+        g.finish(QStringLiteral("b"), 20000);
+        CHECK(g.admit(QStringLiteral("c"), 83456) && g.spent() == 103456);
+        CHECK(!g.charge(20000) && g.charge(13088) && g.spent() + g.reserved() == 200000);
+        g.finish(QStringLiteral("nope"), 5000);
+        CHECK(g.spent() == 116544);
+        std::mt19937 rng(61);
+        for (int k = 0; k < 300; ++k) {
+            ScanHostByteGate x(qint64(rng() % 600000));
+            QStringList open;
+            for (int i = 0; i < 60; ++i) {
+                const int op = int(rng() % 3);
+                if (op == 0) {
+                    const QString id = QStringLiteral("p%1").arg(i);
+                    if (x.admit(id, qint64(rng() % 120000)))
+                        open << id;
+                } else if (op == 1 && !open.isEmpty()) {
+                    x.finish(open.takeAt(int(rng() % open.size())), qint64(rng() % 150000));
+                } else {
+                    x.charge(qint64(rng() % 2000));
+                }
+                checkMsg(x.spent() + x.reserved() <= x.maxBytes() && x.spent() >= 0 && x.reserved() >= 0, QStringLiteral("byte gate cap"));
+            }
+        }
+    }
+    // F7: a stopped scan still gets its final bytes into the ledger: the cancel ack, a final poll, or the bound
+    {
+        World w = baseWorld("f7", hostMac(), ScanNetKind::Cellular);
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QStringLiteral("1"), true), kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        m.hostProgress(progressOf(m, {}, 100000, 60000), kT0 + 400);
+        const QString id = m.scanId();
+        ScanStep s = m.stopTapped(kT0 + 500);
+        CHECK(s.has(ScanActionKind::StopHostScan) && !s.has(ScanActionKind::PersistBudget) && m.draining());
+        s = m.hostCancelAck(id, 140000, kT0 + 600);
+        CHECK(s.has(ScanActionKind::PersistBudget) && !m.draining() && m.ledger().spentInHour(kT0 + 600, true) == 140000);
+        // no total in time: charged pessimistically (spent + reserved)
+        ScanMachine p(w.caps);
+        p.opened(openOf(w, QStringLiteral("1"), true), kT0);
+        p.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        p.hostProgress(progressOf(p, {}, 100000, 60000), kT0 + 400);
+        p.stopTapped(kT0 + 500);
+        CHECK(p.tick(kT0 + 500 + kScanDrainMs - 1).actions.isEmpty() && p.draining());
+        s = p.tick(kT0 + 500 + kScanDrainMs);
+        CHECK(s.has(ScanActionKind::PersistBudget) && p.ledger().spentInHour(kT0 + 3000, true) == 160000);
+        // a final poll of the stopped scan closes it too
+        ScanMachine q(w.caps);
+        q.opened(openOf(w, QStringLiteral("1"), true), kT0);
+        q.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        q.hostProgress(progressOf(q, {}, 50000, 30000), kT0 + 400);
+        const ScanHostProgress last = progressOf(q, {}, 70000, 0, true);
+        q.tick(kT0 + 50 + 8000); // the deadline stops it
+        CHECK(q.draining());
+        s = q.hostProgress(last, kT0 + 8200);
+        CHECK(s.has(ScanActionKind::PersistBudget) && q.ledger().spentInHour(kT0 + 8200, true) == 70000);
+        // a host that reported done with nothing reserved is final at once
+        ScanMachine r(w.caps);
+        r.opened(openOf(w, QStringLiteral("1"), true), kT0);
+        r.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        r.hostProgress(progressOf(r, {}, 90000, 0, true), kT0 + 4000);
+        r.tick(kT0 + 50 + 7000); // the card's bound ends the scan
+        CHECK(!r.draining() && r.ledger().spentInHour(kT0 + 7100, true) == 90000);
+    }
+    // F8: leaving an unfinished scan does not reset the manual cooldown
+    {
+        World w = baseWorld("f8", hostMac(), ScanNetKind::Wifi);
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QStringLiteral("1"), true), kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        m.closed(kT0 + 1000);
+        ScanStep s = m.opened(openOf(w, QStringLiteral("1"), true), kT0 + 2000);
+        CHECK(!s.has(ScanActionKind::RequestManifest) && m.phase() == ScanPhase::NoScan);
+        CHECK(m.view(kT0 + 2000).bar.button == ScanBarButton::RetryInSeconds && m.view(kT0 + 2000).bar.buttonValue == 28);
+        m.closed(kT0 + 2100);
+        CHECK(m.opened(openOf(w, QStringLiteral("1"), true), kT0 + 30000).has(ScanActionKind::RequestManifest));
+    }
+    // F9: the light checks run again on a second scan of the same connection
+    {
+        World w = baseWorld("f9", hostMac(), ScanNetKind::Wifi);
+        w.current = QStringLiteral("1");
+        w.script << qMakePair(qint64(0), at("opened", openArgs(w, w.current, true)));
+        w.script << qMakePair(qint64(31000), at("retry"));
+        w.runMs = 45000;
+        Driver d(w);
+        d.run();
+        CHECK(countActions(d, ScanActionKind::StartLightChecks) == 2 && countActions(d, ScanActionKind::RequestManifest) == 2);
+        CHECK(countActions(d, ScanActionKind::ProbeLiveTunnel) == 2); // and the live check too
+    }
+    // F10: another local network with the same operator key: the old results are not this network's
+    {
+        World w = baseWorld("f10", hostMac(), ScanNetKind::Wifi);
+        w.net.generation = 1;
+        w.current = QStringLiteral("1");
+        w.script << qMakePair(qint64(0), at("opened", openArgs(w, w.current, true)));
+        World w2 = w;
+        w2.net.generation = 2; // another Wi-Fi of the same ISP (same wifi:asn key)
+        w.script << qMakePair(qint64(9000), at("closed"));
+        w.script << qMakePair(qint64(10000), at("network_changed", {{QStringLiteral("network"), netJson(w2.net)}, {QStringLiteral("app_in_front"), false}}));
+        w.script << qMakePair(qint64(11000), at("opened", openArgs(w2, w2.current, true)));
+        w.runMs = 20000;
+        Driver d(w);
+        d.run();
+        const QJsonObject v = viewAt(d, 11000);
+        CHECK(phaseOf(v) == QLatin1String("preparing")); // scans although the cooldown of the old network runs
+        for (const QJsonValue &r : v.value(QStringLiteral("rows")).toArray())
+            CHECK(r.toObject().value(QStringLiteral("flags")).toArray().contains(QStringLiteral("current"))); // only the live row
+        CHECK(countActions(d, ScanActionKind::RequestManifest) == 2);
+        // cached rows of another generation never show as a result
+        ScanMachine m(w.caps);
+        ScanCachedResult c;
+        c.networkKey = w.net.key;
+        c.generation = 1;
+        c.savedAtMs = kT0 - 60000;
+        ScanCachedRow row;
+        row.id = QStringLiteral("4:xray");
+        row.speed = ScanSpeed::Fast;
+        c.rows << row;
+        ScanOpen o = openOf(w2, QString(), false);
+        o.cached = c;
+        m.opened(o, kT0);
+        CHECK(m.view(kT0).rows.isEmpty());
+        // the generation never leaves the device: not in outcomes or the summary
+        bool leaked = false;
+        for (const ScanAction &a : actionsOf(d, ScanActionKind::SendOutcomes))
+            for (const ScanOutcomeItem &it : a.outcomes)
+                leaked = leaked || it.toJson(a.networkKey).contains(QStringLiteral("generation"));
+        CHECK(!leaked && !d.m.lastSummary().contains(QStringLiteral("generation")));
+    }
+    // F12: the report is an immutable object with its own id; a done for another id changes nothing
+    {
+        World w = baseWorld("f12", hostMac(), ScanNetKind::Wifi);
+        w.current = QStringLiteral("1");
+        w.script << qMakePair(qint64(0), at("opened", openArgs(w, w.current, true)));
+        w.script << qMakePair(qint64(9000), at("check_tapped"));
+        w.script << qMakePair(qint64(9100), at("report_check_done", {{QStringLiteral("delivery"), QStringLiteral("sent")}, {QStringLiteral("report_id"), QStringLiteral("report-other")}}));
+        w.runMs = 13000;
+        Driver d(w);
+        d.run();
+        const ScanAction a = actionsOf(d, ScanActionKind::StartReportCheck).value(0);
+        CHECK(a.reportId.startsWith(QLatin1String("report-")) && a.report.value(QStringLiteral("id")).toString() == a.reportId);
+        CHECK(a.report.value(QStringLiteral("network_key")).toString() == QLatin1String("wifi:asn:64500") && a.report.value(QStringLiteral("scan")).isObject());
+        CHECK(phaseOf(viewAt(d, 9150)) == QLatin1String("done") && viewAt(d, 9150).value(QStringLiteral("card")).toObject().value(QStringLiteral("mode")).toString() == QLatin1String("checking"));
+        CHECK(shadeCount(d, "report_sent") == 1);
+    }
+    // mutation 32 (second round): provider probes never pass the cap when the host spent more than projected
+    {
+        World wb = baseWorld("m32", hostMac(), ScanNetKind::Cellular);
+        QList<NodeSpec> only;
+        for (const NodeSpec &n : wb.nodes)
+            if (n.provider && !n.composite)
+                only << n;
+        wb.nodes = only;
+        wb.numbers.insert(QStringLiteral("scan_budget_scan_bytes"), 180000);
+        ScanMachine m(wb.caps);
+        m.opened(openOf(wb, QString(), false), kT0);
+        const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(wb)), kT0 + 50);
+        const ScanAction *b = s.find(ScanActionKind::RequestProbeBatch);
+        CHECK(b && b->ids.size() == 2);
+        m.hostProgress(progressOf(m, {}, 150000, 0), kT0 + 80); // the host already spent more than planned
+        int adds = 0;
+        for (const QString &id : b->ids)
+            adds += m.probeLeaseGranted(id, ScanAccess(), kT0 + 100).count(ScanActionKind::AddHostCandidates);
+        CHECK(adds == 0);
+    }
+    // mutation 37 (second round): a grant after a deadline stop goes back at once
+    {
+        World w = baseWorld("m37", hostMac(), ScanNetKind::Wifi);
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QStringLiteral("1"), true), kT0);
+        const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        const ScanAction *b = s.find(ScanActionKind::RequestProbeBatch);
+        CHECK(b && !b->ids.isEmpty());
+        m.tick(kT0 + 50 + 8000); // the deadline: the scan stops with the batch still unanswered
+        const ScanStep late = m.probeLeaseGranted(b->ids.value(0), ScanAccess(), kT0 + 8100);
+        CHECK(late.has(ScanActionKind::ReleaseProbeLeases) && !late.has(ScanActionKind::AddHostCandidates));
+    }
 }
 
 // --- properties --------------------------------------------------------------------------------------------
@@ -1740,6 +2057,7 @@ int main(int argc, char **argv)
     scenariosAll();
     machineRules();
     extras();
+    reviewFixes();
     properties();
     if (g_fail) {
         std::printf("scan_core_check: %d of %d FAILED\n", g_fail, g_total);
