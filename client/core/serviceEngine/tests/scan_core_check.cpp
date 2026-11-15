@@ -1576,28 +1576,41 @@ static void reviewFixes()
     // F5: Wi-Fi evidence never certifies a provider path on cellular when the new netinfo failed
     {
         World w = baseWorld("f5", hostMac(), ScanNetKind::Wifi);
-        ScanMachine m(w.caps);
-        m.opened(openOf(w, QStringLiteral("1"), true), kT0);
-        ScanManifestInput in = manifestInputFrom(manifestArgs(w)); // access {64500, net-access}
-        m.manifestReady(in, kT0 + 50);
-        m.networkChanged(ScanNetwork{ScanNetKind::Cellular, QStringLiteral("cell:250-02:4g"), 7}, ScanCachedResult(), true, kT0 + 300);
-        ScanManifestInput cell = in;
-        cell.access = ScanAccess(); // the direct netinfo failed on the new network
-        const ScanStep s = m.manifestReady(cell, kT0 + 400);
-        const ScanAction *b = s.find(ScanActionKind::RequestProbeBatch);
-        CHECK(b && b->ids.contains(up(1)));
-        m.probeLeaseGranted(up(1), ScanAccess(), kT0 + 500);
-        ScanProbeFacts f = goodData();
-        f.id = up(1);
-        f.egressClass = QStringLiteral("other");
-        f.egressAsn = 64600;               // differs from the OLD network's 64500
-        f.egressNetToken = QStringLiteral("net-exit");
-        f.dnsExercised = true;
-        m.hostProgress(progressOf(m, {f}), kT0 + 900);
-        bool shownWorks = false;
-        for (const ScanRowView &r : m.view(kT0 + 900).rows)
-            shownWorks = shownWorks || (r.id == up(1) && r.verified);
-        CHECK(!shownWorks);
+        QList<NodeSpec> keep;
+        for (const NodeSpec &n : w.nodes)
+            if (n.id == QLatin1String("1") || n.id == up(1)) // the live node and one provider leg (free leg pool)
+                keep << n;
+        w.nodes = keep;
+        const auto runOn = [&w](const ScanAccess &cellAccess) {
+            ScanMachine m(w.caps);
+            m.opened(openOf(w, QStringLiteral("1"), true), kT0);
+            ScanManifestInput in = manifestInputFrom(manifestArgs(w)); // access {64500, net-access}
+            m.manifestReady(in, kT0 + 50);
+            m.networkChanged(ScanNetwork{ScanNetKind::Cellular, QStringLiteral("cell:250-02:4g"), 7}, ScanCachedResult(), true, kT0 + 300);
+            ScanManifestInput cell = in;
+            cell.access = cellAccess;
+            const ScanStep s = m.manifestReady(cell, kT0 + 400);
+            const ScanAction *b = s.find(ScanActionKind::RequestProbeBatch);
+            checkMsg(b && b->ids.contains(up(1)), QStringLiteral("F5 batch"));
+            const ScanStep g = m.probeLeaseGranted(up(1), ScanAccess(), kT0 + 500);
+            checkMsg(g.has(ScanActionKind::AddHostCandidates), QStringLiteral("F5 provider leg enters the host"));
+            ScanProbeFacts f = goodData();
+            f.id = up(1);
+            f.egressClass = QStringLiteral("other");
+            f.egressAsn = 64600;               // differs from both access networks
+            f.egressNetToken = QStringLiteral("net-exit");
+            f.dnsExercised = true;
+            m.hostProgress(progressOf(m, {f}), kT0 + 900);
+            bool shownWorks = false;
+            for (const ScanRowView &r : m.view(kT0 + 900).rows)
+                shownWorks = shownWorks || (r.id == up(1) && r.verified);
+            return shownWorks;
+        };
+        CHECK(!runOn(ScanAccess()));                                       // no fresh evidence: «Не проверено»
+        ScanAccess fresh;
+        fresh.asn = 64501;
+        fresh.netToken = QStringLiteral("net-cell");
+        CHECK(runOn(fresh));                                               // control: fresh evidence verifies it
     }
     // F6: the shared byte gate - atomic admission across pools and retries
     {
