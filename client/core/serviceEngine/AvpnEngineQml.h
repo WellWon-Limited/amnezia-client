@@ -1045,6 +1045,8 @@ private:
     void onUpstreamLeave(const QString &code, const QString &detail = QString());
     // Release A: the notice (signal notice) for leaving an upstream node by its code; no text = nothing.
     void noticeUpstreamLeft(const QString &code);
+    // Point 15 (macOS desktop): on aboutToQuit, a real quit ends an upstream session (no-op elsewhere).
+    void endUpstreamSessionOnQuit();
     // A newer upstream_revision was seen (lease answer, renewal, status, standby pack): one refresh.
     void noteUpstreamRevision(qint64 revision);
     // Standby pack (contract §2): fetched while the API is reachable - at start, on foreground, when the
@@ -1547,6 +1549,8 @@ private:
     QString                      m_lastRedeemedToken;         // AVPN: успешно принятый токен — дедуп повторных сканов того же QR (иначе 401-тост поверх успеха)
     // AVPN (reconcile-машина смены ноды): намерение vs факт + защита от гонок/шторма. См. reconcile().
     Vpn::ConnectionState         m_lastTunnelState = Vpn::Unknown; // ФАКТ: реальное состояние туннеля
+    // Upstream nodes (point 15): what ends the process - a quit unless our own relaunch said otherwise.
+    avpn::AppExitKind            m_appExitKind = avpn::AppExitKind::Quit;
     int                          m_trafficSyncTicks = 0;           // AVPN (#35): счётчик health-тиков для ре-синка /v1/account (каждый 5-й ≈20с)
     bool                         m_wantConnected = false;          // НАМЕРЕНИЕ: туннель должен быть поднят
     bool                         m_needsRestart  = false;          // цель сменилась на подключённом → stop→start

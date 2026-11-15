@@ -1747,11 +1747,116 @@ static void picker16AndNotices()
         CHECK(upstreamNoticeFor(QLatin1String(c)) == UpstreamNotice::None);
 }
 
+// Point 15 (owner 15.11): a real quit of the macOS GUI ends an upstream session (release + stop); a hide, our
+// own relaunch, own-node sessions and the switch off change nothing.
+static void quitEndsUpstreamSession()
+{
+    // The decision table: kind x switch x session.
+    for (AppExitKind k : {AppExitKind::Quit, AppExitKind::Restart, AppExitKind::Hide})
+        for (bool on : {false, true})
+            for (bool up : {false, true})
+                CHECK(upstreamQuitEndsSession(k, on, up) == (k == AppExitKind::Quit && on && up));
+
+    // With fakes: the engine, its tunnel and the macOS lease owner wired the way the facade's user stop is
+    // (stop() -> engine requestStop, VpnConnectionTunnelControl::down -> owner.disconnect = the release).
+    struct Rig {
+        ServiceEngine e;
+        FakeTunnel t;
+        FakeIo io;
+        UpstreamLeaseOwner owner{&io};
+        qint64 clock = 0;
+        int pumps = 0;
+        bool disconnected = false;
+        QStringList journal;
+        UpstreamQuitHooks hooks(bool stopReachesService)
+        {
+            UpstreamQuitHooks h;
+            h.userStop = [this]() {
+                e.requestStop();
+                owner.disconnect(clock);
+                t.down();
+            };
+            h.stopped = [this]() { return disconnected; };
+            h.pump = [this, stopReachesService](int ms) {
+                ++pumps;
+                clock += ms;
+                if (stopReachesService && t.downs > 0 && clock >= 300)
+                    disconnected = true; // the service reported Disconnected
+            };
+            h.nowMs = [this]() { return clock; };
+            h.journal = [this](const QString &l) { journal << l; };
+            return h;
+        }
+    };
+    const SubscriptionNode stub = stubOf();
+    const QString sha = stub.upstream->configSha256;
+    UpstreamLeaseOwner::Options op;
+    op.keepOwnership = true;
+    const auto upstreamRig = [&](Rig &r) {
+        QString err;
+        setFlags(true);
+        r.e.setTunnel(&r.t);
+        CHECK(r.e.loadSubscription(body(QJsonArray{awgNode("9", 9, "EE"), stubNode("aaaaaaaaaaaaaaa0", 1, 0)}), err));
+        CHECK(r.e.adoptTunnelConnected(QStringLiteral("up:aaaaaaaaaaaaaaa0"), QStringLiteral("xray"), QString()));
+        r.owner.setOptions(op);
+        r.owner.begin(stub, 1, std::nullopt, 1000, 1700000000000LL);
+        r.owner.onAcquireReply(r.io.calls[0].id, granted(stub.upstream->profileId, sha, 3), 1100);
+        r.owner.tunnelUp(1200);
+        r.owner.onBytes(4096, 512);
+    };
+    {
+        Rig r;
+        upstreamRig(r);
+        const bool session = r.e.currentNodeIsUpstream() || r.owner.active();
+        CHECK(session);
+        CHECK(runUpstreamQuit(AppExitKind::Quit, upstreamNodesEnabled(), session, r.hooks(true)));
+        const FakeIo::Call *rel = r.io.last("release");
+        CHECK(rel && r.owner.releaseSent() && rel->meter.rxDelta == 4096 && rel->meter.epoch == 3); // final report
+        CHECK(r.t.downs == 1 && r.disconnected && r.clock <= kUpstreamQuitStopBoundMs);
+        CHECK(r.journal == QStringList{QStringLiteral("upstream session ended on app quit")});
+    }
+    {
+        // The stop never reaches the service: the quit still goes on at the bound (never hangs).
+        Rig r;
+        upstreamRig(r);
+        CHECK(runUpstreamQuit(AppExitKind::Quit, true, true, r.hooks(false)));
+        CHECK(r.io.last("release") && r.t.downs == 1 && !r.disconnected);
+        CHECK(r.clock == kUpstreamQuitStopBoundMs && r.pumps == kUpstreamQuitStopBoundMs / 50);
+    }
+    for (AppExitKind k : {AppExitKind::Restart, AppExitKind::Hide}) {
+        Rig r;
+        upstreamRig(r);
+        CHECK(!runUpstreamQuit(k, true, true, r.hooks(true)));
+        CHECK(!r.io.last("release") && r.t.downs == 0 && r.journal.isEmpty() && r.pumps == 0 && r.owner.active());
+    }
+    {
+        // Own node (AWG): BUG-6 - the service keeps the tunnel, nothing is sent, nothing waits.
+        Rig r;
+        QString err;
+        setFlags(true);
+        r.e.setTunnel(&r.t);
+        CHECK(r.e.loadSubscription(body(QJsonArray{awgNode("9", 9, "EE"), stubNode("aaaaaaaaaaaaaaa0", 1, 0)}), err));
+        CHECK(r.e.adoptTunnelConnected(QStringLiteral("9"), QStringLiteral("awg"), QString()));
+        const bool session = r.e.currentNodeIsUpstream() || r.owner.active();
+        CHECK(!session);
+        CHECK(!runUpstreamQuit(AppExitKind::Quit, true, session, r.hooks(true)));
+        CHECK(r.io.calls.isEmpty() && r.t.downs == 0 && r.journal.isEmpty() && r.pumps == 0);
+    }
+    {
+        // Switch off: the quit is the one before, even if a provider session were somehow live.
+        Rig r;
+        upstreamRig(r);
+        CHECK(!runUpstreamQuit(AppExitKind::Quit, false, true, r.hooks(true)));
+        CHECK(!r.io.last("release") && r.t.downs == 0 && r.journal.isEmpty());
+    }
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     earlyRefusals();
+    quitEndsUpstreamSession();
     picker16AndNotices();
     pickerTiers();
     flagOffIdentical();

@@ -192,6 +192,13 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // Предохранитель: на aboutToQuit синхронно флашим настройки и взводим detached-поток, который
     // через 2с (внутри 5с watchdog) завершает процесс штатно, если teardown не успел сам.
     // Overlay: наш файл, апстрим main.cpp/amneziaApplication.cpp не трогаем.
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    // AVPN upstream nodes (point 15, owner 15.11): a REAL quit of the GUI ends an upstream session through the
+    // normal user stop (release + stop, bounded); own nodes keep BUG-6. Every deliberate quit ends in
+    // quit()/exit() and so here - closing/hiding the window never does. Overlay: hooked from our file, the
+    // upstream amneziaApplication.cpp is untouched (as the iOS guard below).
+    connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] { endUpstreamSessionOnQuit(); });
+#endif
 #ifdef Q_OS_IOS
     connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [] {
         { QSettings s; s.sync(); }
@@ -1541,6 +1548,7 @@ void AvpnEngineQml::rollbackToPrevious()
     m_selfUpdateStage = tr("Возвращаем предыдущую версию…");
     emit selfUpdateChanged();
     qInfo() << "[launchguard] rollback requested by user (blocked) — quitting";
+    m_appExitKind = avpn::AppExitKind::Restart; // upstream nodes (point 15): a relaunch, not a quit
     QTimer::singleShot(1500, qApp, &QCoreApplication::quit);
 }
 
@@ -1705,6 +1713,7 @@ void AvpnEngineQml::ensureSelfUpdate()
         emit selfUpdateChanged();
         emit selfUpdateInstalled();
         qInfo() << "[selfupdate] installed — quitting so the finisher can relaunch the new version";
+        m_appExitKind = avpn::AppExitKind::Restart; // upstream nodes (point 15): the new copy adopts the session
         QTimer::singleShot(1500, qApp, &QCoreApplication::quit);
     });
 }
@@ -10090,6 +10099,34 @@ void AvpnEngineQml::finishUpstreamVerify(int epoch, const avpn::UpstreamVerdictR
     // No data / not through the provider / strict unverifiable: the existing verifyFailed ladder.
     forgetNetworkPath(node);
     finishVerify(epoch, false, QStringLiteral("upstream %1 (failover)").arg(m_pathCheck));
+}
+
+// Upstream nodes (point 15, owner 15.11; UpstreamEngine.h::runUpstreamQuit): on aboutToQuit of the macOS GUI.
+// The stop is the user's stop (stop(): intent off - no notice, the release with the final report, then the
+// tunnel down; journal "guarded_stop why=user") plus one line "upstream session ended on app quit"; the event
+// loop runs nested for at most kUpstreamQuitStopBoundMs, then the exit goes on regardless. A crash or a force
+// kill never gets here: the seat is freed at TTL and the next start adopts the session by its lease record.
+void AvpnEngineQml::endUpstreamSessionOnQuit()
+{
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    const bool tunnelUp = m_lastTunnelState != Vpn::Disconnected && m_lastTunnelState != Vpn::Unknown;
+    const bool upstreamSession = tunnelUp && (m_engine.currentNodeIsUpstream() || m_tunnel.upstreamActive());
+    QElapsedTimer clock;
+    clock.start();
+    avpn::UpstreamQuitHooks h;
+    h.userStop = [this]() { stop(); };
+    h.stopped = [this]() { return m_lastTunnelState == Vpn::Disconnected; };
+    h.pump = [](int ms) {
+        QEventLoop loop;
+        QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+        loop.exec(QEventLoop::ExcludeUserInputEvents);
+    };
+    h.nowMs = [&clock]() { return clock.elapsed(); };
+    h.journal = [this](const QString &line) { reliabilityEvent(line); };
+    if (avpn::runUpstreamQuit(m_appExitKind, avpn::upstreamNodesEnabled(), upstreamSession, h))
+        reliabilityEvent(QStringLiteral("upstream_quit_stop stopped=%1 ms=%2")
+                             .arg(int(m_lastTunnelState == Vpn::Disconnected)).arg(clock.elapsed()));
+#endif
 }
 
 void AvpnEngineQml::noticeUpstreamLeft(const QString &code)

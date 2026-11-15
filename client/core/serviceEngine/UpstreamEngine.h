@@ -34,6 +34,7 @@
 #include <QtEndian>
 
 #include <cmath>
+#include <functional>
 #include <limits>
 
 namespace avpn {
@@ -243,6 +244,59 @@ inline UpstreamEarlyRetry decideUpstreamEarlyRetry(bool notYet, int retriesSoFar
     d.retry = true;
     d.delayMs = delay;
     return d;
+}
+
+// --- macOS: the GUI really quits during an upstream session (integration point 15, risk R3) -----------
+// Owner decision 15.11: «Отключить, если прям выйти из приложения, а не свернуть в фон». On a REAL quit of
+// the macOS GUI (Quit in the app or the tray menu, Cmd+Q / Dock, logout or shutdown, SIGINT/SIGTERM - every
+// path that ends in QCoreApplication::quit/exit and so in aboutToQuit) an upstream session is ended through
+// the engine's normal user stop: the lease is released with its final report (the existing 1.5 s bound) and
+// the tunnel goes down, so the seat is free at once and no unaccounted provider session outlives the GUI that
+// owns its lease. Closing or hiding the window, minimising, app nap and sleep never quit the process -
+// nothing changes. Own nodes (AWG, own Xray) keep BUG-6 / CONNECT-INVARIANTS §19: the service holds the
+// tunnel after the GUI quits. A restart for a self-update or a rollback is not a quit (the new copy adopts
+// the session by its lease record). A crash or a force kill cannot run this: the seat is freed at TTL and the
+// next start adopts the session by the lease record (point 9) - no watchdog for it.
+enum class AppExitKind {
+    Quit,    // the user (or the system: logout, shutdown, a signal) ends the GUI process
+    Restart, // our own relaunch: self-update installed, rollback to the previous version
+    Hide,    // window closed / hidden / minimised: the process stays (never reaches the quit hook)
+};
+
+// The whole wait of the quit path: the release's own 1.5 s bound + the stop reaching the service.
+inline constexpr int kUpstreamQuitStopBoundMs = 2000;
+
+inline bool upstreamQuitEndsSession(AppExitKind kind, bool upstreamNodesOn, bool upstreamSession)
+{
+    return kind == AppExitKind::Quit && upstreamNodesOn && upstreamSession;
+}
+
+struct UpstreamQuitHooks {
+    std::function<void()> userStop;               // the engine's normal user stop (release, then stop)
+    std::function<bool()> stopped;                // the stop reached the service (tunnel Disconnected)
+    std::function<void(int)> pump;                // run the event loop for up to N ms
+    std::function<qint64()> nowMs;                // a monotonic clock
+    std::function<void(const QString &)> journal; // the reliability journal
+};
+
+// Runs the quit path when it applies (returns true) and waits at most boundMs for the stop - then the exit
+// goes on regardless (a quit never hangs, a logout is never held beyond the bound). Not applicable: nothing
+// is called at all (the quit is byte-for-byte the one before).
+inline bool runUpstreamQuit(AppExitKind kind, bool upstreamNodesOn, bool upstreamSession, const UpstreamQuitHooks &h,
+                            int boundMs = kUpstreamQuitStopBoundMs)
+{
+    if (!upstreamQuitEndsSession(kind, upstreamNodesOn, upstreamSession))
+        return false;
+    h.journal(QStringLiteral("upstream session ended on app quit"));
+    h.userStop();
+    const qint64 until = h.nowMs() + qMax(0, boundMs);
+    while (!h.stopped()) {
+        const qint64 left = until - h.nowMs();
+        if (left <= 0)
+            break;
+        h.pump(int(qMin<qint64>(50, left)));
+    }
+    return true;
 }
 
 // --- what the user is told when the app leaves an upstream node (release A, point 16) ------------------
