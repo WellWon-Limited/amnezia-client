@@ -134,11 +134,13 @@ typedef struct tagMSG MSG;
 SHIM
   W_INC="-I$SHIM_W/extra -I$SHIM_W"
   for m in $QT_MODULES; do W_INC="$W_INC -I$SHIM_W/$m"; done
+  # zig: -fsyntax-only ends with a bogus FileNotFound and -o /dev/null leaves <name>.obj in the current
+  # directory - the object goes into the temp dir, removed below.
   W_DEF="-DAMNEZIA_DESKTOP -DQT_CORE_LIB -DQT_NETWORK_LIB -DQT_GUI_LIB -DQT_QML_LIB -DQT_QUICK_LIB -DQT_REMOTEOBJECTS_LIB -DQT_NO_DEBUG -DAVPN_ENGINE_ENABLED=1 -D_WINSOCKAPI_"
   for tu in "${RELEASE_C_TUS[@]}" "$CLIENT/core/protocols/xrayProtocol.cpp"; do
     # shellcheck disable=SC2086
     if eval zig c++ -target x86_64-windows-gnu -std=gnu++17 $W_DEF "$STR_DEF" $W_INC $CLIENT_INC \
-        -c -o /dev/null -Wno-deprecated-declarations "\"$tu\"" 2>/tmp/upstream_compile_windows_err.txt; then
+        -c -o "\"$SHIM_W/out.obj\"" -Wno-deprecated-declarations "\"$tu\"" 2>/tmp/upstream_compile_windows_err.txt; then
       echo "Windows (approximate, mingw) syntax OK: ${tu#$CLIENT/}"
     else
       echo "Windows (approximate, mingw) syntax FAIL: ${tu#$CLIENT/}"; grep -v warning /tmp/upstream_compile_windows_err.txt | grep -m 12 "error"; fail=1
