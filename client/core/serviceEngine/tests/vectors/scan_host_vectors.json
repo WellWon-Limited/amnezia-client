@@ -27,7 +27,7 @@
                 "type": "scan_caps",
                 "version": "tribe-scan-v1"
             },
-            "name": "caps_first_slice_ios"
+            "name": "caps_minimal_ios_host"
         },
         {
             "expect": {
@@ -796,6 +796,114 @@
         {
             "expect": {
                 "decoded": {
+                    "code": "",
+                    "mem_mb": -1,
+                    "need_mb": -1
+                },
+                "error": "malformed",
+                "kind": "error"
+            },
+            "json": {
+                "access": {
+                    "asn": 64500,
+                    "net_token": "net-access"
+                },
+                "bytes_spent": 265984,
+                "done": false,
+                "items": [
+                    {
+                        "error": "",
+                        "id": "4:xray",
+                        "ms": 84,
+                        "ok": true,
+                        "seq": 1,
+                        "stage": "reach"
+                    },
+                    {
+                        "error": "reach_timeout",
+                        "id": "7:xray",
+                        "ms": 1500,
+                        "ok": false,
+                        "seq": 2,
+                        "stage": "reach"
+                    },
+                    {
+                        "bytes_requested": 65536,
+                        "dns_exercised": true,
+                        "duration_ms": 760,
+                        "egress_asn": 64600,
+                        "egress_class": "other",
+                        "egress_node": null,
+                        "error": "",
+                        "http_status": 200,
+                        "id": "up:00000000000000a1",
+                        "net_token": "net-exit",
+                        "retries": 0,
+                        "rtt_ms": 62,
+                        "seq": 3,
+                        "sha_ok": true,
+                        "spent_bytes": 83456,
+                        "stage": "data",
+                        "t64_ms": 180,
+                        "ttfb1_ms": 410
+                    },
+                    {
+                        "bytes": 65536,
+                        "bytes_requested": 65536,
+                        "duration_ms": 650,
+                        "echo_replies": 0,
+                        "echo_sent": 1,
+                        "egress_asn": null,
+                        "egress_class": "tribe-node",
+                        "egress_node": "2",
+                        "error": "",
+                        "handshake_ms": 70,
+                        "handshake_ok": true,
+                        "http_status": 200,
+                        "id": "2",
+                        "net_token": null,
+                        "retries": 0,
+                        "rtt_ms": 51,
+                        "seq": 4,
+                        "sha_ok": true,
+                        "spent_bytes": 85292,
+                        "stage": "data",
+                        "t64_ms": 230,
+                        "ttfb1_ms": 390
+                    },
+                    {
+                        "bytes": 65536,
+                        "bytes_requested": 65536,
+                        "duration_ms": 520,
+                        "egress_asn": null,
+                        "egress_class": "tribe-node",
+                        "egress_node": "4",
+                        "error": "",
+                        "http_status": 200,
+                        "id": "4:xray",
+                        "net_token": null,
+                        "retries": 0,
+                        "rtt_ms": 44,
+                        "seq": 5,
+                        "sha_ok": true,
+                        "spent_bytes": 83456,
+                        "stage": "data",
+                        "t64_ms": 150,
+                        "ttfb1_ms": 300
+                    }
+                ],
+                "mem_mb": 34,
+                "phase": "data",
+                "reason": "",
+                "scan_id": "scan-1789000000000-1",
+                "seq": 5,
+                "type": "scan_progress"
+            },
+            "name": "malformed_data_item_without_bytes"
+        },
+        {
+            "expect": {
+                "decoded": {
                     "access_asn": 64500,
                     "bytes_spent": 265984,
                     "done": false,
@@ -1358,7 +1466,7 @@
                 "scan_id": "scan-1789000000000-1",
                 "version": "tribe-scan-v1"
             },
-            "name": "start_first_slice_ios"
+            "name": "start_minimal_ios_host"
         },
         {
             "expect": {
@@ -2645,7 +2753,7 @@
                 "scan_id": "scan-1789000000000-1",
                 "version": "tribe-scan-v1"
             },
-            "name": "first_slice_app_without_pool_fields"
+            "name": "app_without_pool_fields"
         },
         {
             "expect": {

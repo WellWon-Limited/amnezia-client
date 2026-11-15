@@ -17,19 +17,18 @@
 //     - the machine then schedules a full-profile follow-up when it can. A leg that FAILED is a verdict for a
 //     single profile (its only proxy outbound carries nothing). An own Xray path is one outbound by
 //     construction: its leg is the path, no DNS rule.
-//  4. Path:
-//     own node (Xray and awg_mini): the egress net token equal to the access token -> Leak (the request left
-//       from the device's own network); egress class "tribe-node" -> carried by our node, and when the server
-//       names the node (X-Tribe-Egress-Node) it must be this candidate's host (scanHostPartOf) - another node
-//       -> NotVerified (egress_other_node); class "other"/"upstream-known" (the exit is not in the whoami map,
-//       e.g. a split entry/exit node) -> NotVerified (egress_unmapped), never shown; class absent (older
-//       server) -> accepted on the digest alone for Xray (egress_unknown).
-//       awg_mini is stricter (awg-probe-plan.md §3.4): works ONLY with class "tribe-node" AND the egress node
-//       equal to this node; a missing node header -> NotVerified (egress_node_missing).
+//  4. Path (REQ S2: «works» only after a sized download whose digest the device verified and which provably
+//     did not leave through the device's own access network; anything unproven is «Не проверено»):
+//     own node (Xray and awg_mini alike): the egress net token equal to the access token -> Leak (the request
+//       left from the device's own network); works ONLY with class "tribe-node" AND X-Tribe-Egress-Node equal
+//       to this candidate's host node id (scanHostPartOf: "9" for "9:xray"; server 1.5.0 sends both for our
+//       nodes). Another node -> NotVerified (egress_other_node); no node header -> NotVerified
+//       (egress_node_missing); class "other"/"upstream-known" (the exit is not in the whoami map, e.g. a split
+//       entry/exit node) -> NotVerified (egress_unmapped); no class -> NotVerified (egress_unknown). Never shown.
 //     provider: the D7 path rules of UpstreamVerdict.h::judgeUpstreamCheck (egress tribe-node, equal net
-//       token, equal ASN -> Leak; upstream-known / different tokens / different ASNs -> verified; nothing
-//       comparable -> Unverifiable, which counts as works unless the server made it strict - the same rule
-//       as the connect gate - and is NotVerified when strict).
+//       token, equal ASN -> Leak; upstream-known / different tokens / different ASNs -> verified); nothing
+//       comparable (Unverifiable) -> NotVerified ALWAYS in the Scanner (plan v2 C1). The connect gate keeps its
+//       own rule (features.upstream_unverifiable_strict, UpstreamVerdict.h).
 //  5. Slow: works, but ttfb1 > scan_slow_ttfb_ms or t64 > scan_slow_t64_ms.
 //  6. Speed: Slow class -> speed Slow; Works -> q = rtt + 0.5 * t64 (rtt missing -> ttfb1):
 //     q <= scan_class_fast_ms fast, <= scan_class_slow_ms medium, else slow.
@@ -84,7 +83,6 @@ struct ScanClassifyInput {
     ScanProbeError reachError = ScanProbeError::None;
     ScanProbeFacts data;       // the data item (stage Data); ignored when reachFailed
     ScanAccess access;
-    bool strictUnverifiable = false;
 };
 
 inline ScanVerdict scanClassify(const ScanClassifyInput &in, const ScanTunables &t)
@@ -133,18 +131,13 @@ inline ScanVerdict scanClassify(const ScanClassifyInput &in, const ScanTunables 
         const UpstreamEgressClass cls = upstreamEgressClassFrom(f.egressClass);
         if (!f.egressNetToken.isEmpty() && !in.access.netToken.isEmpty() && f.egressNetToken == in.access.netToken)
             return out(ScanClass::Leak, "egress_is_access_net");
-        if (cls == UpstreamEgressClass::TribeNode) {
-            const QString expected = scanHostPartOf(in.candidateId);
-            if (!f.egressNode.isEmpty() && !expected.isEmpty() && f.egressNode != expected)
-                return out(ScanClass::NotVerified, "egress_other_node");
-            if (awg && f.egressNode.isEmpty())
-                return out(ScanClass::NotVerified, "egress_node_missing");
-            v.reason = QStringLiteral("egress_tribe_node");
-        } else if (cls == UpstreamEgressClass::Absent && !awg) {
-            v.reason = QStringLiteral("egress_unknown");
-        } else {
+        if (cls != UpstreamEgressClass::TribeNode)
             return out(ScanClass::NotVerified, cls == UpstreamEgressClass::Absent ? "egress_unknown" : "egress_unmapped");
-        }
+        if (f.egressNode.isEmpty())
+            return out(ScanClass::NotVerified, "egress_node_missing");
+        if (f.egressNode != scanHostPartOf(in.candidateId))
+            return out(ScanClass::NotVerified, "egress_other_node");
+        v.reason = QStringLiteral("egress_tribe_node");
     } else {
         UpstreamCheckInput u;
         u.bytesRequested = u.bytesReceived = f.bytesRequested;
@@ -154,7 +147,6 @@ inline ScanVerdict scanClassify(const ScanClassifyInput &in, const ScanTunables 
         u.egressNetToken = f.egressNetToken;
         u.accessAsn = in.access.asn;
         u.accessNetToken = in.access.netToken;
-        u.strictUnverifiable = in.strictUnverifiable;
         const UpstreamVerdictResult r = judgeUpstreamCheck(u);
         if (r.verdict == UpstreamVerdict::NotThroughProvider) {
             v.cls = ScanClass::Leak;
@@ -166,8 +158,8 @@ inline ScanVerdict scanClassify(const ScanClassifyInput &in, const ScanTunables 
         const bool dnsProven = in.dnsThroughLeg && (in.dnsResolvers == 0 || f.dnsExercised);
         if (in.kind == ScanProbeKind::XrayLeg && (in.trimmed || in.composite || !dnsProven))
             return out(ScanClass::NotVerified, in.trimmed ? "leg_trimmed" : in.composite ? "leg_composite" : "leg_dns");
-        if (r.verdict == UpstreamVerdict::Unverifiable && !r.passes)
-            return out(ScanClass::NotVerified, "unverifiable_strict");
+        if (r.verdict == UpstreamVerdict::Unverifiable)
+            return out(ScanClass::NotVerified, "unverifiable");
         v.reason = r.pathReason;
     }
 

@@ -65,11 +65,18 @@ static void tunables()
     QJsonObject j{{QStringLiteral("scan_stop_works"), 7}, {QStringLiteral("scan_poll_ms"), QStringLiteral("fast")}};
     const ScanTunables tj = ScanTunables::fromJson(j);
     CHECK(tj.stopWorks == 7 && tj.pollMs == 300);
-    // every key of the table is distinct
+    // every key of the table is distinct, named like the server's, documented
     QSet<QString> keys;
-    for (const ScanTunableSpec &s : scanTunableTable())
+    const QRegularExpression keyRe(QStringLiteral("^scan_[a-z0-9_]+$"));
+    int group3 = 0;
+    for (const ScanTunableSpec &s : scanTunableTable()) {
         keys.insert(QLatin1String(s.key));
+        CHECK(keyRe.match(QLatin1String(s.key)).hasMatch());
+        CHECK(QByteArray(s.unit).size() > 0 && QByteArray(s.meaning).size() > 8 && s.group >= 1 && s.group <= 3);
+        group3 += s.group == 3 ? 1 : 0;
+    }
     CHECK(keys.size() == scanTunableTable().size());
+    CHECK(group3 == 6 && !keys.contains(QStringLiteral("scan_auto_race_total_ms"))); // plan v2 C6 / C7
 }
 
 // --- classification ------------------------------------------------------------------------------------------
@@ -94,8 +101,11 @@ static ScanClassifyInput ownIn(const ScanProbeFacts &f, ScanProbeKind kind = Sca
     ScanClassifyInput in;
     in.origin = ScanOrigin::Own;
     in.kind = kind;
+    in.candidateId = QStringLiteral("4:xray");
     in.hasReach = true;
     in.data = f;
+    if (in.data.egressClass == QLatin1String("tribe-node") && in.data.egressNode.isEmpty())
+        in.data.egressNode = QStringLiteral("4"); // the host of "4:xray"
     in.access.netToken = QStringLiteral("net-access");
     in.access.asn = 64500;
     return in;
@@ -178,7 +188,7 @@ static void classify()
     f.egressClass = QStringLiteral("upstream-known");
     CHECK(scanClassify(ownIn(f), t).cls == ScanClass::NotVerified);
     f.egressClass.clear();
-    CHECK(scanClassify(ownIn(f), t).cls == ScanClass::Works && scanClassify(ownIn(f), t).reason == QLatin1String("egress_unknown"));
+    CHECK(scanClassify(ownIn(f), t).cls == ScanClass::NotVerified && scanClassify(ownIn(f), t).reason == QLatin1String("egress_unknown")); // C2
     f = goodData();
     f.egressNetToken = QStringLiteral("net-access");
     CHECK(scanClassify(ownIn(f), t).cls == ScanClass::Leak);
@@ -189,7 +199,7 @@ static void classify()
     nodeIn.data.egressNode = QStringLiteral("9");
     CHECK(scanClassify(nodeIn, t).cls == ScanClass::NotVerified && scanClassify(nodeIn, t).reason == QLatin1String("egress_other_node"));
     nodeIn.data.egressNode.clear();
-    CHECK(scanClassify(nodeIn, t).cls == ScanClass::Works); // older server: no node header on Xray
+    CHECK(scanClassify(nodeIn, t).cls == ScanClass::NotVerified && scanClassify(nodeIn, t).reason == QLatin1String("egress_node_missing")); // C2
     CHECK(scanHostPartOf(QStringLiteral("9:xray")) == QLatin1String("9") && scanHostPartOf(QStringLiteral("9")) == QLatin1String("9"));
     // provider path (D7 rules of UpstreamVerdict.h)
     CHECK(scanClassify(upIn(goodData()), t).cls == ScanClass::Works);
@@ -212,9 +222,7 @@ static void classify()
     u.data.egressAsn = 0;
     u.data.egressNetToken.clear();
     u.access = ScanAccess();
-    CHECK(scanClassify(u, t).cls == ScanClass::Works); // unverifiable passes (not strict)
-    u.strictUnverifiable = true;
-    CHECK(scanClassify(u, t).cls == ScanClass::NotVerified);
+    CHECK(scanClassify(u, t).cls == ScanClass::NotVerified && scanClassify(u, t).reason == QLatin1String("unverifiable")); // C1: never works
     // legs
     ScanClassifyInput leg = upIn(goodData(), ScanProbeKind::XrayLeg);
     leg.dnsThroughLeg = true;
@@ -388,8 +396,8 @@ static bool excluded(const ScanPlan &p, const QString &id, const char *why)
 
 static void plan()
 {
-    // first-slice iPhone host
-    ScanPlan p = buildScanPlan(planInput(hostIosSlice1()));
+    // minimal iPhone host (full probes only)
+    ScanPlan p = buildScanPlan(planInput(hostIosMinimal()));
     CHECK(p.fullConcurrency == 1 && p.legConcurrency == 0 && p.awgConcurrency == 0);
     CHECK(excluded(p, QStringLiteral("1"), "current"));
     CHECK(excluded(p, QStringLiteral("2"), "awg_no_host") && excluded(p, QStringLiteral("6"), "awg_no_host"));
@@ -416,6 +424,9 @@ static void plan()
         CHECK(excluded(q, QStringLiteral("3"), "awg_no_peer"));
         CHECK(excluded(q, QStringLiteral("6"), "awg_live"));     // a connect attempt's target
         CHECK(excluded(q, QStringLiteral("1"), "current"));      // the live tunnel's node
+        CHECK(findC(q.probe, QStringLiteral("2"))->awgEchoTarget == QLatin1String("10.8.1.1")); // manifest-level fallback
+        a.manifest.nodes[1].awgEchoTarget = QStringLiteral("10.8.0.9");                          // "2": its own
+        CHECK(findC(buildScanPlan(a).probe, QStringLiteral("2"))->awgEchoTarget == QLatin1String("10.8.0.9"));
         a.tunables.awgConcurrency = 0;
         CHECK(excluded(buildScanPlan(a), QStringLiteral("2"), "awg_off"));
         a.tunables.awgConcurrency = 2;
@@ -460,7 +471,9 @@ static void plan()
     in.ownNodes[3].manualOnly = true;   // "3"
     in.ownNodes[4].ru = true;           // "4:xray"
     in.ownNodes[5].configAvailable = false; // "5:xray"
-    in.manifest.nodes << ScanManifestNode{QStringLiteral("99:xray"), 0, 0, false};
+    ScanManifestNode stray;
+    stray.nodeId = QStringLiteral("99:xray");
+    in.manifest.nodes << stray;
     in.restrictCountry.clear();
     p = buildScanPlan(in);
     CHECK(findC(p.probe, up(1))->kind == ScanProbeKind::XrayFull && findC(p.probe, up(3))->kind == ScanProbeKind::XrayFull);
@@ -492,7 +505,7 @@ static void plan()
     CHECK(i10 < iUp3);    // but never before tier 0
     CHECK(i2x > i10);     // fresh failure last in tier 0
     // reach offsets: stagger, per-entry-IP spacing; awg / provider full never; reachStage off -> none
-    p = buildScanPlan(planInput(hostIosSlice1()));
+    p = buildScanPlan(planInput(hostIosMinimal()));
     QMap<QString, QList<qint64>> perIp;
     for (const ScanCandidate &c : p.probe)
         if (c.reachAtMs >= 0)
@@ -746,7 +759,7 @@ static void hostContract()
     CHECK(scanDecodeRequest(withField(j, QStringLiteral("deadline_ms"), 9000.5), d) == ScanHostError::BadRequest);
     CHECK(scanDecodeRequest(withField(j, QStringLiteral("limits.concurrency"), 99), d) == ScanHostError::BadRequest);
     CHECK(scanDecodeRequest(withField(j, QStringLiteral("limits.leg_concurrency"), QJsonValue::Undefined), d) == ScanHostError::None
-          && d.start.limits.legConcurrency == 0); // optional for a first-slice app
+          && d.start.limits.legConcurrency == 0); // optional for an app that sends no pool fields
     CHECK(scanDecodeRequest(withField(j, QStringLiteral("scan_id"), QString()), d) == ScanHostError::BadRequest);
     CHECK(scanDecodeRequest(QByteArrayLiteral("[1,2]"), d) == ScanHostError::BadRequest);
     CHECK(scanDecodeRequest(QByteArrayLiteral("{nope"), d) == ScanHostError::BadRequest);
@@ -765,7 +778,7 @@ static void hostContract()
     QJsonObject unknownFields = j;
     unknownFields.insert(QStringLiteral("future_field"), QJsonObject{{QStringLiteral("x"), 1}});
     CHECK(scanDecodeRequest(scanCompact(unknownFields), d) == ScanHostError::None);
-    // replies: caps of a first-slice host (no new fields) and of a full host
+    // replies: caps of a minimal host (no new fields) and of a full host
     ScanHostReply r = scanDecodeReply(QByteArrayLiteral(
         "{\"type\":\"scan_caps\",\"version\":\"tribe-scan-v1\",\"max_full_concurrent\":1,\"can_verify_composite\":false,"
         "\"needs_vpn\":true,\"kinds\":[\"xray_full\"],\"mem_mb\":31}"));
@@ -804,11 +817,14 @@ static void hostContract()
     awg.seq = 3;
     awg.handshakeOk = true;
     awg.handshakeMs = 70;
-    awg.echoSent = 40;
-    awg.echoReplies = 39;
+    awg.echoSent = 1;
+    awg.echoReplies = 1;
+    awg.httpStatus = 200;
     awg.rttMs = 50;
-    awg.bytesRequested = 48000;
-    awg.bytesReceived = 46800;
+    awg.bytesRequested = awg.bytesReceived = 65536;
+    awg.shaOk = true;
+    awg.egressClass = QStringLiteral("tribe-node");
+    awg.egressNode = QStringLiteral("2");
     p.items << reach << data << awg;
     p.bytesSpent = 200000;
     p.memMb = 33;
@@ -820,11 +836,12 @@ static void hostContract()
     CHECK(r.progress.items.at(0).stage == ScanStage::Reach && r.progress.items.at(0).reachOk && r.progress.items.at(0).reachMs == 80);
     CHECK(r.progress.items.at(1).shaOk && r.progress.items.at(1).rttMs == 60 && r.progress.items.at(1).egressClass == QLatin1String("tribe-node")
           && r.progress.items.at(1).dnsExercised);
-    CHECK(r.progress.items.at(2).handshakeOk && r.progress.items.at(2).echoReplies == 39 && r.progress.items.at(2).handshakeMs == 70);
+    CHECK(r.progress.items.at(2).handshakeOk && r.progress.items.at(2).echoReplies == 1 && r.progress.items.at(2).handshakeMs == 70
+          && r.progress.items.at(2).egressNode == QLatin1String("2") && r.progress.items.at(2).shaOk);
     QJsonObject pj = scanEncodeProgress(p);
     QJsonArray items = pj.value(QStringLiteral("items")).toArray();
     QJsonObject badItem = items.at(2).toObject();
-    badItem.insert(QStringLiteral("echo_replies"), 41); // more replies than sent
+    badItem.insert(QStringLiteral("echo_replies"), 2); // more replies than sent
     items[2] = badItem;
     QJsonObject bad = pj;
     bad.insert(QStringLiteral("items"), items);
@@ -835,6 +852,12 @@ static void hostContract()
     items[1] = badItem;
     bad.insert(QStringLiteral("items"), items);
     CHECK(scanDecodeReply(scanCompact(bad)).error == ScanHostError::Malformed);
+    items = pj.value(QStringLiteral("items")).toArray();
+    badItem = items.at(1).toObject();
+    badItem.remove(QStringLiteral("bytes"));
+    items[1] = badItem;
+    bad.insert(QStringLiteral("items"), items);
+    CHECK(scanDecodeReply(scanCompact(bad)).error == ScanHostError::Malformed); // required field
     bad = pj;
     bad.insert(QStringLiteral("phase"), QStringLiteral("dreaming"));
     CHECK(scanDecodeReply(scanCompact(bad)).error == ScanHostError::Malformed);
@@ -969,9 +992,9 @@ static void autoRace()
     TuningStore::reset();
     CHECK(!scanAutoRaceEnabled());
     TuningStore::set({}, {{QStringLiteral("scan_auto_race"), true}});
-    CHECK(scanAutoRaceEnabled());
+    CHECK(!scanAutoRaceEnabled() && !kScanAutoRaceBuild); // compiled off in this release, whatever the server says
     TuningStore::reset();
-    const ScanRaceConfig cfg = scanRaceConfigFrom(ScanTunables(), true);
+    const ScanRaceConfig cfg = scanRaceConfigFrom(ScanTunables(), true); // the module itself, enabled explicitly
     CHECK(cfg.alternates == 3 && cfg.staggerMs == 250 && cfg.commitBytes == 24576 && cfg.probeTotalMs == 5000);
     ScanAutoRace r;
     ScanRaceStep s = r.start(raceCands(), false, scanRaceConfigFrom(ScanTunables(), false), 0);
@@ -1146,15 +1169,13 @@ static void machineRules()
         ScanMachine m(w.caps);
         m.opened(openOf(w, QStringLiteral("1"), true), kT0);
         ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
-        QString leased;
-        for (const ScanAction &a : s.actions)
-            if (a.kind == ScanActionKind::RequestProbeLease)
-                leased = a.nodeId;
-        CHECK(!leased.isEmpty());
+        const ScanAction *batch = s.find(ScanActionKind::RequestProbeBatch);
+        CHECK(batch && !batch->ids.isEmpty() && s.count(ScanActionKind::RequestProbeBatch) == 1);
+        const QString leased = batch ? batch->ids.value(0) : QString();
         m.closed(kT0 + 60);
         s = m.probeLeaseGranted(leased, ScanAccess(), kT0 + 70);
-        CHECK(s.has(ScanActionKind::ReleaseProbeLease) && !s.has(ScanActionKind::AddHostCandidates));
-        CHECK(m.probeLeaseGranted(QStringLiteral("up:ffffffffffffffff"), ScanAccess(), kT0 + 80).has(ScanActionKind::ReleaseProbeLease));
+        CHECK(s.has(ScanActionKind::ReleaseProbeLeases) && !s.has(ScanActionKind::AddHostCandidates));
+        CHECK(m.probeLeaseGranted(QStringLiteral("up:ffffffffffffffff"), ScanAccess(), kT0 + 80).has(ScanActionKind::ReleaseProbeLeases));
     }
     // iPhone: the tunnel goes away during the scan -> the scan ends (the host lived in it), no reconnect
     {
@@ -1178,6 +1199,7 @@ static void machineRules()
         p.phase = QStringLiteral("data");
         ScanProbeFacts f = goodData();
         f.id = QStringLiteral("2:xray");
+        f.egressNode = QStringLiteral("2");
         f.seq = 1;
         p.items << f;
         m.hostProgress(p, kT0 + 600);
@@ -1239,6 +1261,86 @@ static void machineRules()
         const QList<ScanAction> taps = actionsOf(d, ScanActionKind::ConnectRow);
         CHECK(taps.size() == 1 && taps.at(0).hintTtlMs == 45000);
     }
+    // a tunnel the user is bringing up: no second connect, and Stop never turns it off (mutations 26, 42)
+    {
+        World wi = baseWorld("rules", hostIosMinimal(), ScanNetKind::Wifi);
+        ScanMachine m(wi.caps);
+        ScanOpen o = openOf(wi, QStringLiteral("2:xray"), false); // live, connecting, no data yet
+        ScanStep s = m.opened(o, kT0);
+        CHECK(m.phase() == ScanPhase::Connecting && !s.has(ScanActionKind::ConnectForScan) && !m.startedVpn());
+        s = m.stopTapped(kT0 + 300);
+        CHECK(!s.has(ScanActionKind::DisconnectForScan) && s.has(ScanActionKind::CloseScreen));
+        ScanMachine m2(wi.caps);
+        ScanOpen off = openOf(wi, QString(), false);
+        off.current.connecting = true; // an attempt without a live tunnel yet
+        CHECK(!m2.opened(off, kT0).has(ScanActionKind::ConnectForScan));
+        CHECK(!m2.closed(kT0 + 100).has(ScanActionKind::DisconnectForScan));
+    }
+    // a failed row stays out of every later attempt order (mutation 34)
+    {
+        Driver d(w);
+        d.w.current = QStringLiteral("1");
+        d.w.connectFails.insert(QStringLiteral("4:xray"));
+        d.w.script << qMakePair(qint64(0), at("opened", openArgs(w, QStringLiteral("1"), true)));
+        d.w.script << qMakePair(qint64(9000), at("row_tapped", {{QStringLiteral("node_id"), QStringLiteral("4:xray")}}));
+        d.w.script << qMakePair(qint64(16000), at("row_tapped", {{QStringLiteral("node_id"), QStringLiteral("8:xray")}}));
+        d.w.runMs = 20000;
+        d.run();
+        const QList<ScanAction> taps = actionsOf(d, ScanActionKind::ConnectRow);
+        CHECK(taps.size() == 2 && !taps.value(1).ids.contains(QStringLiteral("4:xray")) && !taps.value(1).ids.isEmpty());
+    }
+    // the Wi-Fi intent lives scan_wifi_rescan_window_s, then it is gone (mutation 41)
+    {
+        World wc = baseWorld("rules", hostMacMinimal(), ScanNetKind::Cellular);
+        for (auto it = wc.out.begin(); it != wc.out.end(); ++it)
+            it.value().reachOk = false, it.value().works = false;
+        Driver d(wc);
+        d.w.script << qMakePair(qint64(0), at("opened", openArgs(wc, QString(), false)));
+        d.w.script << qMakePair(qint64(11000), at("got_it"));
+        d.w.script << qMakePair(qint64(11000 + 1800000), at("network_changed", {{QStringLiteral("network"),
+                                                                                netJson(ScanNetwork{ScanNetKind::Wifi, QStringLiteral("wifi")})},
+                                                                               {QStringLiteral("app_in_front"), true}}));
+        d.w.runMs = 11000 + 1800000 + 2000;
+        d.run();
+        CHECK(hasShade(d, "wifi_intent") && d.opens.isEmpty() && countActions(d, ScanActionKind::RequestManifest) == 1);
+        // inside the window but on cellular, then Wi-Fi while in the background, then the foreground
+        Driver e(wc);
+        e.w.script << qMakePair(qint64(0), at("opened", openArgs(wc, QString(), false)));
+        e.w.script << qMakePair(qint64(11000), at("got_it"));
+        e.w.script << qMakePair(qint64(20000), at("network_changed", {{QStringLiteral("network"), netJson(ScanNetwork{ScanNetKind::Wifi, QStringLiteral("wifi")})},
+                                                                     {QStringLiteral("app_in_front"), false}}));
+        e.w.script << qMakePair(qint64(25000), at("app_foreground"));
+        e.w.runMs = 27000;
+        e.run();
+        CHECK(e.opens.size() == 1 && e.opens.value(0) == QLatin1String("25000"));
+    }
+    // the byte cap bounds the seats asked at once (mutation 32)
+    {
+        World wb = baseWorld("budget", hostMac(), ScanNetKind::Cellular);
+        QList<NodeSpec> only;
+        for (const NodeSpec &n : wb.nodes)
+            if (n.provider && !n.composite)
+                only << n;
+        for (int k = 5; k <= 9; ++k) {
+            NodeSpec n = only.value(0);
+            n.id = up(k);
+            n.rank = k;
+            only << n;
+        }
+        wb.nodes = only;
+        wb.out = allWork(wb.nodes);
+        wb.numbers.insert(QStringLiteral("scan_budget_scan_bytes"), 180000);
+        ScanMachine m(wb.caps);
+        m.opened(openOf(wb, QString(), false), kT0);
+        const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(wb)), kT0 + 50);
+        const ScanAction *b = s.find(ScanActionKind::RequestProbeBatch);
+        CHECK(b && b->ids.size() == 2); // 2 leg probes (83968 B each) fit into 180000, a third does not
+        CHECK(m.capBytes() == 180000 && m.view(kT0 + 50).unverifiedCount == 2); // the rest «Не проверено» (budget)
+        int adds = 0;
+        for (const QString &id : b->ids)
+            adds += m.probeLeaseGranted(id, ScanAccess(), kT0 + 100).count(ScanActionKind::AddHostCandidates);
+        CHECK(adds == 2 && m.spentBytes() + m.leaseReservedBytes() <= m.capBytes());
+    }
     // a clock that goes back is read as the last one
     {
         ScanMachine m(w.caps);
@@ -1294,18 +1396,77 @@ static void extras()
     CHECK(shadeTimingFrom({{QStringLiteral("scan_shade_ms"), 50}}).holdMs == 500);
     CHECK(shadeTimingFrom({{QStringLiteral("scan_shade_ms"), 1e9}}).holdMs == 10000);
     CHECK(shadeTimingFrom({{QStringLiteral("scan_shade_ms"), std::numeric_limits<double>::infinity()}}).holdMs == 1500);
-    // seats in batches of at most 12
-    QVector<ScanAction> acts;
-    for (int i = 0; i < 27; ++i) {
-        ScanAction a;
-        a.kind = i % 9 == 0 ? ScanActionKind::ShowShade : ScanActionKind::RequestProbeLease;
-        a.nodeId = QStringLiteral("up:%1").arg(i);
-        acts << a;
+    // seats (plan v2 §2.10): one probe-batch per scan, at most 12, the rest «Не проверено» (batch_cap);
+    // include_config only when a full probe may follow; the server's 30 seats per device per minute hold for
+    // two scans a minute (the 30 s cooldown), follow-ups included
+    World wb = baseWorld("batch", hostMac(), ScanNetKind::Wifi);
+    QList<NodeSpec> nodes;
+    for (const NodeSpec &n : wb.nodes)
+        if (!n.provider)
+            nodes << n;
+    for (int k = 1; k <= 15; ++k) {
+        NodeSpec n = baseWorld("x", hostMac(), ScanNetKind::Wifi).nodes.at(11 + (k % 4));
+        n.id = QStringLiteral("up:%1").arg(k, 16, 16, QLatin1Char('0'));
+        n.rank = k;
+        n.dnsThroughLeg = k % 3 != 0; // every third needs a full follow-up
+        nodes << n;
     }
-    const QList<QStringList> batches = scanLeaseBatches(acts);
-    CHECK(batches.size() == 2 && batches.at(0).size() == 12 && batches.at(1).size() == 12);
-    CHECK(scanLeaseBatches(acts, 5).size() == 5);
-    CHECK(scanLeaseBatches({}).isEmpty());
+    wb.nodes = nodes;
+    wb.out = allWork(wb.nodes);
+    for (const NodeSpec &n : wb.nodes)
+        if (!n.provider)
+            wb.out[n.id].reachOk = false; // own nodes fail: the providers fill the list
+    wb.current = QStringLiteral("1");
+    wb.script << qMakePair(qint64(0), at("opened", openArgs(wb, wb.current, true)));
+    wb.script << qMakePair(qint64(30000), at("retry"));
+    wb.runMs = 59000;
+    Driver db(wb);
+    db.run();
+    const QList<ScanAction> bs = actionsOf(db, ScanActionKind::RequestProbeBatch);
+    CHECK(bs.size() == 2); // one per scan, two scans inside one minute
+    int seats = 0;
+    for (const ScanAction &a : bs) {
+        CHECK(a.ids.size() == 12 && a.includeConfig);
+        seats += a.ids.size();
+    }
+    CHECK(seats <= 30); // UPSTREAM_PROBE_DEVICE_PER_MIN
+    CHECK(db.leasesAsked.size() == seats); // follow-ups never ask again
+    bool followed = false;
+    for (const ScanAction &a : actionsOf(db, ScanActionKind::AddHostCandidates))
+        for (const ScanCandidate &c : a.candidates)
+            followed = followed || c.followUp;
+    CHECK(followed);
+    CHECK(db.releases == seats && db.maxReleaseIds <= 12); // every seat goes back, in batch releases
+    CHECK(db.m.lastSummary().value(QStringLiteral("not_verified_reasons")).toObject().value(QStringLiteral("batch_cap")).toInt() == 3);
+    // a leg host where every leg's DNS plan is proven and no composite: no configs asked
+    World wn = baseWorld("noconfig", hostMac(), ScanNetKind::Wifi);
+    QList<NodeSpec> legsOnly;
+    for (const NodeSpec &n : wn.nodes)
+        if (!n.provider || (!n.composite && n.dnsThroughLeg))
+            legsOnly << n;
+    wn.nodes = legsOnly;
+    ScanMachine mn(wn.caps);
+    mn.opened(openOf(wn, QStringLiteral("1"), true), kT0);
+    const ScanStep sn = mn.manifestReady(manifestInputFrom(manifestArgs(wn)), kT0 + 50);
+    CHECK(sn.find(ScanActionKind::RequestProbeBatch) && !sn.find(ScanActionKind::RequestProbeBatch)->includeConfig);
+    // one single provider whose DNS plan is not through its leg is enough to ask the configs
+    World wd = baseWorld("dnsconfig", hostMac(), ScanNetKind::Wifi);
+    QList<NodeSpec> oneDirect;
+    for (const NodeSpec &n : wd.nodes)
+        if (!n.provider || n.id == up(3)) // up(3): single, DNS direct
+            oneDirect << n;
+    wd.nodes = oneDirect;
+    ScanMachine md(wd.caps);
+    md.opened(openOf(wd, QStringLiteral("1"), true), kT0);
+    const ScanStep sd = md.manifestReady(manifestInputFrom(manifestArgs(wd)), kT0 + 50);
+    CHECK(sd.find(ScanActionKind::RequestProbeBatch) && sd.find(ScanActionKind::RequestProbeBatch)->includeConfig);
+    // ... unless this host cannot run a full probe at all (the follow-up could never run)
+    ScanHostCaps legsOnlyHost = hostMac();
+    legsOnlyHost.maxFullConcurrent = 0;
+    ScanMachine ml(legsOnlyHost);
+    ml.opened(openOf(wd, QStringLiteral("1"), true), kT0);
+    const ScanStep sl = ml.manifestReady(manifestInputFrom(manifestArgs(wd)), kT0 + 50);
+    CHECK(sl.find(ScanActionKind::RequestProbeBatch) && !sl.find(ScanActionKind::RequestProbeBatch)->includeConfig);
 }
 
 // --- properties --------------------------------------------------------------------------------------------
@@ -1313,7 +1474,7 @@ static void extras()
 // Random worlds and random user/env events on top of the Driver: every invariant of every step holds.
 static World randomWorld(std::mt19937 &rng, int k)
 {
-    const ScanHostCaps hosts[] = {hostIosSlice1(), hostIosFull(), hostMac(), hostMacSlice1()};
+    const ScanHostCaps hosts[] = {hostIosMinimal(), hostIosFull(), hostMac(), hostMacMinimal()};
     World w = baseWorld("random", hosts[rng() % 4], rng() % 2 ? ScanNetKind::Cellular : ScanNetKind::Wifi);
     w.name = QStringLiteral("random_%1").arg(k);
     for (auto it = w.out.begin(); it != w.out.end(); ++it) {
@@ -1458,7 +1619,7 @@ static void properties()
     }
     // the schedule never contains the current node (random currents, every host)
     for (int k = 0; k < 300; ++k) {
-        const ScanHostCaps hosts[] = {hostIosSlice1(), hostIosFull(), hostMac(), hostMacSlice1()};
+        const ScanHostCaps hosts[] = {hostIosMinimal(), hostIosFull(), hostMac(), hostMacMinimal()};
         World w = baseWorld("s", hosts[rng() % 4], rng() % 2 ? ScanNetKind::Cellular : ScanNetKind::Wifi);
         const QString cur = w.nodes.at(int(rng() % w.nodes.size())).id;
         ScanPlanInput in = planInput(w.caps, w.net.kind, cur);
@@ -1499,7 +1660,7 @@ static void properties()
                            "light_fact", "row_tapped", "connect_failed", "attempt_ended", "check_tapped", "report_link_tapped",
                            "report_check_started", "report_check_progress", "report_check_done", "tick", "garbage"};
     for (int k = 0; k < 300; ++k) {
-        const ScanHostCaps hosts[] = {hostIosSlice1(), hostIosFull(), hostMac()};
+        const ScanHostCaps hosts[] = {hostIosMinimal(), hostIosFull(), hostMac()};
         World w = baseWorld("fuzz", hosts[rng() % 3], rng() % 2 ? ScanNetKind::Cellular : ScanNetKind::Wifi);
         ScanMachine m(w.caps);
         qint64 now = kT0;
@@ -1521,6 +1682,8 @@ static void properties()
                 p.seq = qint64(rng() % 50);
                 ScanProbeFacts f = goodData(int(rng() % 900), int(rng() % 4000));
                 f.id = w.nodes.at(int(rng() % w.nodes.size())).id + (rng() % 5 == 0 ? QStringLiteral("#full") : QString());
+                if (rng() % 4)
+                    f.egressNode = scanHostPartOf(f.id.section(QLatin1Char('#'), 0, 0));
                 f.seq = qint64(rng() % 60);
                 f.stage = rng() % 3 ? ScanStage::Data : ScanStage::Reach;
                 f.reachOk = rng() % 2;
@@ -1548,7 +1711,7 @@ static void properties()
                 args = {{QStringLiteral("cc"), rng() % 2 ? QStringLiteral("DE") : QStringLiteral("ZZ")}};
             const QJsonObject event = ev(e.toUtf8().constData(), now, args);
             const ScanStep s = applyScanEvent(m, event);
-            Recorded r{event, s, scanViewToJson(m.view(now))};
+            Recorded r{event, s, scanViewToJson(m.view(now)), m.spentBytes(), m.leaseReservedBytes(), m.capBytes()};
             Fail f;
             checkStepInvariants(r, prevPhase, m, QString(), f, QStringLiteral("fuzz"));
             // the current-node check needs the real current: done by checkAllSteps on driven runs

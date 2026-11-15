@@ -41,13 +41,18 @@
 //    network changed while showing results): cached rows within scan_cache_works_ttl_s are the result.
 //  - Stop at scan_stop_works working rows (works + slow, the live connection included) or scan_stop_ms
 //    after the host start (S1 not counted).
-//  - Provider candidates are probed only under a `kind: probe` lease (seats, §2.8): at most `concurrency`
-//    leases held or asked at once, asked only when fewer than `concurrency` own (tier 0) candidates are
-//    still open (tier 0 first, D9), never for a tier whose lower tiers already have scan_list_target_works
-//    working rows, never when spent + leased costs + its cost would pass the scan's byte cap; released
-//    right after its result and on every stop; a grant that arrives after the stop is released at once.
-//    no_seat / rate_limited / transport -> «Не проверено» (never «Не работает»); disabled / not_entitled /
-//    over_quota / lease_gone -> the candidate is dropped.
+//  - Seats (plan v2 §2.10): ONE `POST /v1/upstream/lease/probe-batch` per scan (RequestProbeBatch, at most
+//    kScanProbeBatchMax = 12 provider candidates in schedule order, within the byte cap), `include_config`
+//    decided up front: true when a candidate may need a full probe on this host (a full-kind provider, or a
+//    leg whose DNS plan is not through the leg while the host can run full probes), so a follow-up reuses the
+//    same grant and never asks again (30 probe seats per device per minute: two scans a minute fit). A
+//    granted candidate enters the host only when its pool has a slot (own candidates queued in the pool count
+//    as busy; free slots warm lower tiers up, D9), never for a tier whose lower tiers already have
+//    scan_list_target_works working rows, never past the byte cap; its seat is released right after its
+//    last probe (ReleaseProbeLeases, at most 12 per call: the batch release), on every stop and at once when
+//    a grant comes after the stop. Refused / beyond the batch: no_seat / rate_limited / transport / budget /
+//    batch_cap -> «Не проверено» (never «Не работает»); disabled / not_entitled / over_quota / lease_gone ->
+//    the candidate is dropped.
 //  - Rows: at most scan_list_target_works verified rows (the live connection, the connecting row and rows
 //    whose connect failed always kept; the rest admitted by tier first, fresh before cached, then speed),
 //    shown by speed class (fast, medium, slow), then ms, then tier, rank, id - a total order, so a row moves
@@ -137,8 +142,8 @@ enum class ScanActionKind {
     StartHostScan,      // scanId, candidates (no secrets), limits, deadlineMs, maxBytes, warmBytes, bytes
     AddHostCandidates,  // scanId, candidates (provider candidates whose probe lease arrived)
     StopHostScan,       // scanId: scan_cancel
-    RequestProbeLease,  // nodeId (candidate id), profileId: POST /v1/upstream/lease kind probe
-    ReleaseProbeLease,  // nodeId, profileId: DELETE the probe lease
+    RequestProbeBatch,  // ids + candidates (profile ids), includeConfig: POST /v1/upstream/lease/probe-batch (once per scan)
+    ReleaseProbeLeases, // ids (<= 12): POST /v1/upstream/lease/probe-batch/release with their lease ids
     StartLightChecks,   // nodeId: server + chips state + RU sites, answer with lightFact events
     StartReportCheck,   // withConnection: the full check + report (sent ALWAYS)
     ShowShade,          // shade: enqueue in the app's ShadeQueue
@@ -160,8 +165,8 @@ inline const char *scanActionName(ScanActionKind k)
     case ScanActionKind::StartHostScan: return "start_host_scan";
     case ScanActionKind::AddHostCandidates: return "add_host_candidates";
     case ScanActionKind::StopHostScan: return "stop_host_scan";
-    case ScanActionKind::RequestProbeLease: return "request_probe_lease";
-    case ScanActionKind::ReleaseProbeLease: return "release_probe_lease";
+    case ScanActionKind::RequestProbeBatch: return "request_probe_batch";
+    case ScanActionKind::ReleaseProbeLeases: return "release_probe_leases";
     case ScanActionKind::StartLightChecks: return "start_light_checks";
     case ScanActionKind::StartReportCheck: return "start_report_check";
     case ScanActionKind::ShowShade: return "show_shade";
@@ -188,8 +193,8 @@ struct ScanAction {
     QString networkKey;
     QString nodeId;
     QString profileId;
-    ScanProbeKind probeKind = ScanProbeKind::None; // RequestProbeLease: the probe the seat is for (leg | full)
-    QStringList ids;                  // ConnectRow: the attempt order after the tapped row
+    bool includeConfig = false;       // RequestProbeBatch: ask the configs (a full probe may follow)
+    QStringList ids;                  // ConnectRow: the attempt order; RequestProbeBatch / ReleaseProbeLeases: candidate ids
     qint64 hintTtlMs = 0;
     QList<ScanCandidate> candidates;  // StartHostScan / AddHostCandidates
     ScanHostLimits limits;
@@ -226,26 +231,8 @@ struct ScanStep {
     }
 };
 
-// Probe seats of one step in batches for POST /v1/upstream/lease/probe-batch (at most `max` candidates per
-// call, UPSTREAM_PROBE_BATCH_MAX default 12). A grant has no renew token; release with the batch release or
-// DELETE with the device token. The machine still speaks per candidate (probeLeaseGranted / Refused).
-inline QList<QStringList> scanLeaseBatches(const QVector<ScanAction> &actions, int max = 12)
-{
-    QList<QStringList> out;
-    QStringList cur;
-    for (const ScanAction &a : actions) {
-        if (a.kind != ScanActionKind::RequestProbeLease)
-            continue;
-        cur << a.nodeId;
-        if (cur.size() >= qMax(1, max)) {
-            out << cur;
-            cur.clear();
-        }
-    }
-    if (!cur.isEmpty())
-        out << cur;
-    return out;
-}
+// Server cap of one probe-batch and one batch release (UPSTREAM_PROBE_BATCH_MAX, default 12).
+inline constexpr int kScanProbeBatchMax = 12;
 
 // --- inputs ----------------------------------------------------------------------------------------------------
 
@@ -263,7 +250,6 @@ struct ScanManifestInput {
     QString lastKnownGood;                // engine node id of network memory: first inside its tier
     QMap<QString, QString> upstreamNames; // profile_id -> display name
     ScanAccess access;                    // /v1/netinfo before connect, or the NE's netinfo_direct
-    bool strictUnverifiable = false;      // features.upstream_unverifiable_strict
     QString restrictCountry;
     bool awgMiniEnabled = false;          // features.scanner_awg_mini (ScanPlan.h::scanAwgMiniFlag), default off
     bool awgProbeIpKnown = false;         // the API's IP is known (awg_mini dials it without DNS)
@@ -762,7 +748,7 @@ public:
             m_hostDone = true;
             stopStage2(now, p.reason, s);
         } else {
-            pumpLeases(now, s);
+            pumpProviders(now, s);
             checkStop(now, s);
             if (allFinal() && !hasLeasePending())
                 stopStage2(now, QStringLiteral("complete"), s);
@@ -771,6 +757,8 @@ public:
         return s;
     }
 
+    // One answer item of the scan's probe-batch (the coordinator verifies the signed batch and reports each
+    // profile): a grant (its lease id and config stay with the coordinator) or a refusal code.
     ScanStep probeLeaseGranted(const QString &id, const ScanAccess &access, qint64 now)
     {
         now = clock(now);
@@ -778,29 +766,17 @@ public:
         const int i = candIndex(id);
         const bool live = m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data;
         if (i < 0 || !live || m_cands.at(i).lease != Lease::Requested || m_cands.at(i).finalDone) {
-            ScanAction r = act(ScanActionKind::ReleaseProbeLease);
-            r.nodeId = id;
-            r.profileId = i >= 0 ? m_cands.at(i).c.profileId : QString();
-            s.actions << r;
+            releaseIds({id}, s); // a late or unknown grant: the seat goes back at once
             if (i >= 0 && m_cands.at(i).lease == Lease::Requested)
                 m_cands[i].lease = Lease::Done;
         } else {
             Cand &c = m_cands[i];
             c.lease = Lease::Granted;
-            c.inHost = true;
             if (access.asn > 0 || !access.netToken.isEmpty()) {
                 c.access = access;
                 c.accessSet = true;
             }
-            ScanAction a = act(ScanActionKind::AddHostCandidates);
-            a.scanId = m_scanId;
-            if (c.followUp == FollowUp::Waiting) {
-                c.followUp = FollowUp::Active;
-                a.candidates << c.fu;
-            } else {
-                a.candidates << c.c;
-            }
-            s.actions << a;
+            pumpProviders(now, s);
         }
         finishStep(s, now);
         return s;
@@ -818,18 +794,17 @@ public:
             c.probeDone = true;
             const bool terminal = code == QLatin1String("disabled") || code == QLatin1String("not_entitled")
                                   || code == QLatin1String("over_quota") || code == QLatin1String("lease_gone");
+            const QString reason = code.isEmpty() ? QStringLiteral("lease_failed") : code;
             if (terminal) {
                 c.dropped = true;
                 removeUnverified(c.c.id);
-            } else if (c.followUp == FollowUp::Waiting) {
-                c.followUp = FollowUp::Done; // the leg stays «Не проверено» (leg_dns)
             } else {
-                addUnverified(c.c, code.isEmpty() ? QStringLiteral("lease_failed") : code);
+                addUnverified(c.c, reason);
                 m_verdicts.insert(c.c.id, ScanClass::NotVerified);
-                m_nvReasons[scanReasonKey(code.isEmpty() ? QStringLiteral("lease_failed") : code)] += 1;
+                m_nvReasons[scanReasonKey(reason)] += 1;
             }
             if (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data) {
-                pumpLeases(now, s);
+                pumpProviders(now, s);
                 if (allFinal() && !hasLeasePending())
                     stopStage2(now, QStringLiteral("complete"), s);
             }
@@ -1197,14 +1172,17 @@ public:
             n += (c.lease == Lease::Requested || c.lease == Lease::Granted) ? 1 : 0;
         return n;
     }
+    // Bytes of provider probes handed to the host and still open (what the byte cap is checked against when
+    // the next one is added).
     qint64 leaseReservedBytes() const
     {
         qint64 r = 0;
         for (const Cand &c : m_cands)
-            if ((c.lease == Lease::Requested || c.lease == Lease::Granted) && !c.finalDone)
+            if (c.c.needsLease && !c.finalDone && c.busy())
                 r += c.followUp == FollowUp::None ? c.c.costBytes : c.fu.costBytes;
         return r;
     }
+    int probeBatchesThisScan() const { return m_batches; }
     QStringList scheduledIds() const
     {
         QStringList ids;
@@ -1247,7 +1225,6 @@ private:
         bool inHost = false;      // the current probe was handed to the host
         bool dropped = false;
         Lease lease = Lease::None;
-        ScanProbeKind leaseKind = ScanProbeKind::None;
         FollowUp followUp = FollowUp::None;
         ScanCandidate fu;         // the full-profile follow-up of a provider leg (D8)
         ScanAccess access;
@@ -1259,9 +1236,9 @@ private:
         {
             if (followUp == FollowUp::Active)
                 return true;
-            if (followUp == FollowUp::Waiting)
-                return lease == Lease::Requested || lease == Lease::Granted;
-            return !probeDone && (inHost || lease == Lease::Requested);
+            if (followUp != FollowUp::None)
+                return false;
+            return !probeDone && inHost;
         }
     };
 
@@ -1630,6 +1607,8 @@ private:
         m_failuresThisScan.clear();
         m_verdicts.clear();
         m_nvReasons.clear();
+        m_batches = 0;
+        m_batchConfig = false;
         m_planCandidates = 0;
         m_scanStartAt = now;
         m_outcomes.begin(m_net.key);
@@ -1734,7 +1713,7 @@ private:
         a.bytes = int(qMin<qint64>(m_t.stage2Bytes, m_manifest.manifest.probeMaxBytes > 0 ? m_manifest.manifest.probeMaxBytes : m_t.stage2Bytes));
         s.actions << a;
         m_hostStarted = true;
-        pumpLeases(now, s);
+        requestBatch(s);
         checkStop(now, s);
     }
 
@@ -1751,7 +1730,6 @@ private:
         in.dnsThroughLeg = x.dnsThroughLeg;
         in.dnsResolvers = x.dnsResolvers;
         in.access = c.accessSet ? c.access : m_access;
-        in.strictUnverifiable = m_manifest.strictUnverifiable;
         return in;
     }
 
@@ -1776,32 +1754,30 @@ private:
                  qint64 now, ScanStep &s)
     {
         Cand &c = m_cands[i];
-        if (c.lease == Lease::Granted) {
-            ScanAction r = act(ScanActionKind::ReleaseProbeLease);
-            r.nodeId = c.c.id;
-            r.profileId = c.c.profileId;
-            s.actions << r;
-            c.lease = Lease::Done;
-        }
         c.inHost = false;
         if (!isFollowUp) {
             c.probeDone = true;
             // A provider leg that carried the data but whose DNS plan is unproven: a full-profile follow-up
-            // decides (D8) when the host can run one; until then it is «Не проверено».
+            // decides (D8) when the host can run one and the batch carried the config; it reuses the grant.
+            // Until then the row is «Не проверено».
             const bool legUnproven = c.c.kind == ScanProbeKind::XrayLeg && c.c.origin == ScanOrigin::Upstream
                                      && v.cls == ScanClass::NotVerified && v.reason.startsWith(QLatin1String("leg_"));
             if (legUnproven) {
                 addUnverified(c.c, v.reason);
-                if (m_fullConc > 0 && m_caps.fullProbe() && (!c.c.composite || m_caps.canVerifyComposite)) {
+                if (m_batchConfig && c.lease == Lease::Granted && m_fullConc > 0 && m_caps.fullProbe()
+                    && (!c.c.composite || m_caps.canVerifyComposite)) {
                     c.followUp = FollowUp::Waiting;
                     c.fu = scanFollowUpOf(c.c, m_t);
-                    c.lease = Lease::None;
-                    pumpLeases(now, s);
+                    pumpProviders(now, s);
                     return;
                 }
             }
         } else {
             c.followUp = FollowUp::Done;
+        }
+        if (c.lease == Lease::Granted) {
+            releaseIds({c.c.id}, s);
+            c.lease = Lease::Done;
         }
         c.finalDone = true;
         if (scanClassWorking(v.cls) || scanClassFailure(v.cls))
@@ -1948,32 +1924,90 @@ private:
         return false;
     }
 
-    // Provider probes: a seat (probe lease) per probe, asked in schedule order while the probe's pool has a
-    // slot - own candidates queued in the same pool count as busy, so a one-slot host never holds a seat
-    // that waits behind them; a pool with free slots warms lower tiers up in parallel (D9). A tier whose lower
-    // tiers already have scan_list_target_works working rows is not probed (it could not enter the list);
-    // the byte cap is never committed past; a candidate that can never fit is given up.
-    void pumpLeases(qint64 now, ScanStep &s)
+    // The scan's one probe-batch: provider candidates in schedule order, at most kScanProbeBatchMax, within the
+    // byte cap together with the own candidates' projection; include_config when any of them may need a full
+    // probe here. The rest is «Не проверено» (batch_cap / budget).
+    void requestBatch(ScanStep &s)
+    {
+        qint64 committed = 0;
+        for (const Cand &c : m_cands)
+            if (!c.c.needsLease)
+                committed += c.c.costBytes;
+        ScanAction a = act(ScanActionKind::RequestProbeBatch);
+        a.scanId = m_scanId;
+        const bool fullHere = m_fullConc > 0 && m_caps.fullProbe();
+        for (Cand &c : m_cands) {
+            if (!c.c.needsLease)
+                continue;
+            const char *why = nullptr;
+            if (a.ids.size() >= kScanProbeBatchMax)
+                why = "batch_cap";
+            else if (m_cap >= 0 && committed + c.c.costBytes > m_cap)
+                why = "budget";
+            if (why) {
+                c.finalDone = c.probeDone = true;
+                addUnverified(c.c, QLatin1String(why));
+                m_verdicts.insert(c.c.id, ScanClass::NotVerified);
+                m_nvReasons[QLatin1String(why)] += 1;
+                continue;
+            }
+            committed += c.c.costBytes;
+            c.lease = Lease::Requested;
+            a.ids << c.c.id;
+            a.candidates << c.c;
+            if (c.c.kind == ScanProbeKind::XrayFull || (c.c.kind == ScanProbeKind::XrayLeg && !c.c.dnsThroughLeg && fullHere))
+                a.includeConfig = true;
+        }
+        m_batchConfig = a.includeConfig;
+        if (!a.ids.isEmpty()) {
+            ++m_batches;
+            s.actions << a;
+        }
+    }
+
+    void releaseIds(const QStringList &ids, ScanStep &s)
+    {
+        for (int k = 0; k < ids.size(); k += kScanProbeBatchMax) {
+            ScanAction r = act(ScanActionKind::ReleaseProbeLeases);
+            r.ids = ids.mid(k, kScanProbeBatchMax);
+            s.actions << r;
+        }
+    }
+
+    // Granted provider probes enter the host when their pool has a slot - own candidates queued in the same
+    // pool count as busy, free slots warm lower tiers up (D9); a tier whose lower tiers already fill the list
+    // is not probed (its seat goes back); the byte cap is never committed past; a full follow-up reuses the
+    // grant while the scan has time for it.
+    void pumpProviders(qint64 now, ScanStep &s)
     {
         if (m_phase != ScanPhase::Reach && m_phase != ScanPhase::Data)
             return;
         qint64 reserved = leaseReservedBytes();
+        QStringList release;
+        ScanAction add = act(ScanActionKind::AddHostCandidates);
+        add.scanId = m_scanId;
         for (Cand &c : m_cands) {
-            if (c.dropped || c.finalDone)
+            if (c.dropped || c.finalDone || c.lease != Lease::Granted)
                 continue;
-            const bool initial = c.c.needsLease && c.lease == Lease::None && !c.probeDone && c.followUp == FollowUp::None;
-            const bool follow = c.followUp == FollowUp::Waiting && c.lease == Lease::None;
+            const bool initial = !c.inHost && !c.probeDone && c.followUp == FollowUp::None;
+            const bool follow = c.followUp == FollowUp::Waiting;
             if (!initial && !follow)
                 continue;
-            if (follow && m_deadline >= 0 && m_deadline - now < m_t.followUpMinLeftMs) {
-                c.followUp = FollowUp::Done; // no time left: the leg stays «Не проверено»
+            const auto giveUp = [&](bool keepUnverified) {
                 c.finalDone = true;
+                c.lease = Lease::Done;
+                if (c.followUp == FollowUp::Waiting)
+                    c.followUp = FollowUp::Done;
+                if (!keepUnverified)
+                    removeUnverified(c.c.id);
+                release << c.c.id;
+            };
+            if (follow && m_deadline >= 0 && m_deadline - now < m_t.followUpMinLeftMs) {
+                giveUp(true); // no time left: the leg stays «Не проверено»
                 continue;
             }
             if (workingBelowTier(c.c.tier) >= m_t.listTargetWorks) {
-                c.finalDone = true; // could not enter the list (D9)
-                c.followUp = c.followUp == FollowUp::Waiting ? FollowUp::Done : c.followUp;
-                removeUnverified(c.c.id);
+                giveUp(false); // could not enter the list (D9)
                 continue;
             }
             const ScanProbeKind pool = initial ? c.c.kind : ScanProbeKind::XrayFull;
@@ -1982,37 +2016,36 @@ private:
                 continue;
             if (m_cap >= 0 && m_spent + reserved + cost > m_cap) {
                 if (!anythingInFlight()) {
-                    c.finalDone = true;
                     if (initial)
                         addUnverified(c.c, QStringLiteral("budget"));
-                    else
-                        c.followUp = FollowUp::Done;
+                    giveUp(true);
                 }
                 continue;
             }
-            ScanAction a = act(ScanActionKind::RequestProbeLease);
-            a.nodeId = c.c.id;
-            a.profileId = c.c.profileId;
-            a.probeKind = pool;
-            s.actions << a;
-            c.lease = Lease::Requested;
-            c.leaseKind = pool;
+            c.inHost = true;
+            if (initial) {
+                add.candidates << c.c;
+            } else {
+                c.followUp = FollowUp::Active;
+                add.candidates << c.fu;
+            }
             reserved += cost;
         }
+        if (!add.candidates.isEmpty())
+            s.actions << add;
+        releaseIds(release, s);
     }
 
     void releaseLeases(ScanStep &s)
     {
-        for (Cand &c : m_cands) {
+        QStringList ids;
+        for (Cand &c : m_cands)
             if (c.lease == Lease::Granted) {
-                ScanAction r = act(ScanActionKind::ReleaseProbeLease);
-                r.nodeId = c.c.id;
-                r.profileId = c.c.profileId;
-                s.actions << r;
+                ids << c.c.id;
                 c.lease = Lease::Done;
             }
-            // Requested: a late grant is released at once (probeLeaseGranted outside a live scan).
-        }
+        // Requested: a grant that arrives later is released at once (probeLeaseGranted outside a live scan).
+        releaseIds(ids, s);
     }
 
     void stopStage2(qint64 now, const QString &reason, ScanStep &s)
@@ -2523,6 +2556,8 @@ private:
     qint64 m_manifestRevision = 0;
     QJsonObject m_summary;                    // the last finished scan (lastSummary)
     qint64 m_scanStartAt = 0;
+    bool m_batchConfig = false;
+    int m_batches = 0;
     int m_fullConc = 0;
     int m_legConc = 0;
     int m_awgConc = 0;
@@ -2583,6 +2618,8 @@ inline QJsonObject scanCandidateToJson(const ScanCandidate &c)
         o.insert(QStringLiteral("lkg"), true);
     if (c.crowdWorks)
         o.insert(QStringLiteral("crowd_works"), true);
+    if (!c.awgEchoTarget.isEmpty())
+        o.insert(QStringLiteral("awg_echo_target"), c.awgEchoTarget);
     if (!c.notVerifiedReason.isEmpty())
         o.insert(QStringLiteral("not_verified_reason"), c.notVerifiedReason);
     return o;
@@ -2615,15 +2652,25 @@ inline QJsonObject scanActionToJson(const ScanAction &a)
     case ScanActionKind::StopHostScan:
         o.insert(QStringLiteral("scan_id"), a.scanId);
         break;
-    case ScanActionKind::RequestProbeLease:
-        o.insert(QStringLiteral("node_id"), a.nodeId);
-        o.insert(QStringLiteral("profile_id"), a.profileId);
-        o.insert(QStringLiteral("probe_kind"), QLatin1String(scanProbeKindName(a.probeKind)));
+    case ScanActionKind::RequestProbeBatch: {
+        o.insert(QStringLiteral("scan_id"), a.scanId);
+        QJsonArray ids, pids;
+        for (const ScanCandidate &c : a.candidates) {
+            ids << c.id;
+            pids << c.profileId;
+        }
+        o.insert(QStringLiteral("ids"), ids);
+        o.insert(QStringLiteral("profile_ids"), pids);
+        o.insert(QStringLiteral("include_config"), a.includeConfig);
         break;
-    case ScanActionKind::ReleaseProbeLease:
-        o.insert(QStringLiteral("node_id"), a.nodeId);
-        o.insert(QStringLiteral("profile_id"), a.profileId);
+    }
+    case ScanActionKind::ReleaseProbeLeases: {
+        QJsonArray ids;
+        for (const QString &x : a.ids)
+            ids << x;
+        o.insert(QStringLiteral("ids"), ids);
         break;
+    }
     case ScanActionKind::StartLightChecks:
         o.insert(QStringLiteral("node_id"), a.nodeId);
         break;

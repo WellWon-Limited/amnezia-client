@@ -12,7 +12,8 @@
 //  2. being added with the AWG probe (awg-probe-plan.md §6.1, contract 1.6.0): read by those exact names;
 //  3. proposed by this lane (not published): read by these names - listed in the lane report so the backend
 //     lane can add them.
-// scan_shade_ms also has a compiled fallback outside a manifest (ShadeQueue.h::shadeTimingFrom).
+// scan_shade_ms also has a compiled fallback outside a manifest (ShadeQueue.h::shadeTimingFrom). The limit of a
+// racing probe (ScanAutoRace.h) is a compiled constant there: racing is not part of this release.
 // scanTunableTable() enumerates every key with its default and range (tests and the REMOTE-TUNING registry).
 //
 // Upstream Amnezia has no counterpart. Tests: tests/scan_core_check.cpp (build_scan_core.sh).
@@ -28,110 +29,112 @@
 namespace avpn {
 
 struct ScanTunables {
-    // 1. published (SCAN_CLIENT_NUMBERS)
-    int ownFailureTtlS = 180;              // scan_own_failure_ttl_s
-    int cacheWorksTtlS = 600;              // scan_cache_works_ttl_s
-    int cacheFailTtlS = 180;               // scan_cache_fail_ttl_s
-    int stage1Sockets = 16;                // scan_stage1_sockets
-    int stage1StaggerMs = 50;              // scan_stage1_stagger_ms
-    int stage1PerEntryIp = 2;              // scan_stage1_per_entry_ip
-    int stage1TimeoutMs = 1500;            // scan_stage1_timeout_ms
-    int stage2Bytes = 65536;               // scan_stage2_bytes
-    int stage2ConcurrencyCellular = 4;     // scan_stage2_concurrency_cellular
-    int stage2ConcurrencyWifi = 6;         // scan_stage2_concurrency_wifi
-    int stage2TtfbMs = 3000;               // scan_stage2_ttfb_ms
-    int stage2StallMs = 1500;              // scan_stage2_stall_ms
-    int stage2StallAfterBytes = 16384;     // scan_stage2_stall_after_bytes
-    int stage2TotalMs = 5000;              // scan_stage2_total_ms
-    int stopWorks = 10;                    // scan_stop_works
-    int stopMs = 8000;                     // scan_stop_ms
-    int listTargetWorks = 10;              // scan_list_target_works
-    int budgetScanBytes = 1572864;         // scan_budget_scan_bytes (1.5 MiB)
-    int budgetCellularBytesPerHour = 5242880; // scan_budget_cellular_bytes_per_hour (5 MiB)
-    int manualCooldownS = 30;              // scan_manual_cooldown_s
-    int autoRaceAlternates = 3;            // scan_auto_race_alternates (ScanAutoRace.h)
-    int autoRaceStaggerMs = 250;           // scan_auto_race_stagger_ms
-    int autoCommitBytes = 24576;           // scan_auto_commit_bytes
-    int classFastMs = 400;                 // scan_class_fast_ms
-    int classSlowMs = 1200;                // scan_class_slow_ms (never below classFastMs)
-    int warmBytes = 1024;                  // scan_warm_bytes
-    int unverifiedRowsMax = 2;             // scan_unverified_rows_max
-    int checkSpeedBytes = 1048576;         // scan_check_speed_bytes
-    int pollMs = 300;                      // scan_poll_ms
-    int wifiRescanWindowS = 1800;          // scan_wifi_rescan_window_s
-    int shadeMs = 1500;                    // scan_shade_ms
-    // 2. AWG probe (awg-probe-plan.md)
-    int awgConcurrency = 0;                // scan_awg_concurrency: awg_mini sessions at once; 0 = no AWG probe
-    int awgHandshakeMs = 1500;             // scan_awg_handshake_ms: handshake wait of one session
-    int awgPrimeEchoes = 1;                // scan_awg_prime_echoes: ICMP echoes before the data (S4 first packet)
-    // 3. this lane
-    int slowTtfbMs = 1500;                 // scan_slow_ttfb_ms: first request slower than this = «Медленно»
-    int slowT64Ms = 3000;                  // scan_slow_t64_ms: 64 KB body slower than this = «Медленно»
-    int entryIpSpacingMs = 300;            // scan_entry_ip_spacing_ms: two opens to one entry IP (R8)
-    int lightTimeoutMs = 7000;             // scan_light_timeout_ms: bound of the light checks (stage S4)
-    int attemptHintTtlS = 120;             // scan_attempt_hint_ttl_s: life of the tap's attempt order
-    int followUpMinLeftMs = 3000;          // scan_followup_min_left_ms: a full follow-up of a provider leg
-                                           // starts only with this much of the scan's time left
-    int autoRaceTotalMs = 5000;            // scan_auto_race_total_ms: limit of one race probe
+    // 1. published (contract 1.5.0, SCAN_CLIENT_NUMBERS)
+    int ownFailureTtlS = 180;
+    int cacheWorksTtlS = 600;
+    int cacheFailTtlS = 180;
+    int stage1Sockets = 16;
+    int stage1StaggerMs = 50;
+    int stage1PerEntryIp = 2;
+    int stage1TimeoutMs = 1500;
+    int stage2Bytes = 65536;
+    int stage2ConcurrencyCellular = 4;
+    int stage2ConcurrencyWifi = 6;
+    int stage2TtfbMs = 3000;
+    int stage2StallMs = 1500;
+    int stage2StallAfterBytes = 16384;
+    int stage2TotalMs = 5000;
+    int stopWorks = 10;
+    int stopMs = 8000;
+    int listTargetWorks = 10;
+    int budgetScanBytes = 1572864;
+    int budgetCellularBytesPerHour = 5242880;
+    int manualCooldownS = 30;
+    int autoRaceAlternates = 3;
+    int autoRaceStaggerMs = 250;
+    int autoCommitBytes = 24576;
+    int classFastMs = 400;
+    int classSlowMs = 1200;
+    int warmBytes = 1024;
+    int unverifiedRowsMax = 2;
+    int checkSpeedBytes = 1048576;
+    int pollMs = 300;
+    int wifiRescanWindowS = 1800;
+    int shadeMs = 1500;
+    // 2. being added with the AWG probe (contract 1.6.0, awg-probe-plan.md §6.1)
+    int awgConcurrency = 0;
+    int awgHandshakeMs = 1500;
+    int awgPrimeEchoes = 1;
+    // 3. to be added by the server lane with exactly these names (plan v2 §6 gap 1)
+    int slowTtfbMs = 1500;
+    int slowT64Ms = 3000;
+    int entryIpSpacingMs = 300;
+    int lightTimeoutMs = 7000;
+    int attemptHintTtlS = 120;
+    int followUpMinLeftMs = 3000;
 
     static ScanTunables fromNumbers(const QMap<QString, double> &numbers);
     static ScanTunables fromJson(const QJsonObject &numbers);
 };
 
+// The single authoritative table of the Scanner's numbers: key, field, default, min, max, unit, group, meaning.
+// The default is the compiled fallback for an absent key (and the value the server should publish); min..max
+// is the clamp applied here whatever the server sends. Groups: 1 published (1.5.0), 2 being added with the
+// AWG probe (1.6.0), 3 to be added by the server lane with these names.
 struct ScanTunableSpec {
     const char *key;
     int ScanTunables::*field;
     int def;
     int lo;
     int hi;
-    int group; // 1 published (1.5.0), 2 AWG probe (being added), 3 this lane
+    const char *unit;
+    int group;
+    const char *meaning;
 };
 
 inline const QList<ScanTunableSpec> &scanTunableTable()
 {
     static const QList<ScanTunableSpec> t = {
-        {"scan_own_failure_ttl_s", &ScanTunables::ownFailureTtlS, 180, 30, 3600, 1},
-        {"scan_cache_works_ttl_s", &ScanTunables::cacheWorksTtlS, 600, 60, 3600, 1},
-        {"scan_cache_fail_ttl_s", &ScanTunables::cacheFailTtlS, 180, 30, 3600, 1},
-        {"scan_stage1_sockets", &ScanTunables::stage1Sockets, 16, 1, 64, 1},
-        {"scan_stage1_stagger_ms", &ScanTunables::stage1StaggerMs, 50, 0, 1000, 1},
-        {"scan_stage1_per_entry_ip", &ScanTunables::stage1PerEntryIp, 2, 1, 16, 1},
-        {"scan_stage1_timeout_ms", &ScanTunables::stage1TimeoutMs, 1500, 200, 10000, 1},
-        {"scan_stage2_bytes", &ScanTunables::stage2Bytes, 65536, 16384, 1048576, 1},
-        {"scan_stage2_concurrency_cellular", &ScanTunables::stage2ConcurrencyCellular, 4, 1, 16, 1},
-        {"scan_stage2_concurrency_wifi", &ScanTunables::stage2ConcurrencyWifi, 6, 1, 32, 1},
-        {"scan_stage2_ttfb_ms", &ScanTunables::stage2TtfbMs, 3000, 500, 15000, 1},
-        {"scan_stage2_stall_ms", &ScanTunables::stage2StallMs, 1500, 200, 10000, 1},
-        {"scan_stage2_stall_after_bytes", &ScanTunables::stage2StallAfterBytes, 16384, 1024, 262144, 1},
-        {"scan_stage2_total_ms", &ScanTunables::stage2TotalMs, 5000, 1000, 30000, 1},
-        {"scan_stop_works", &ScanTunables::stopWorks, 10, 1, 48, 1},
-        {"scan_stop_ms", &ScanTunables::stopMs, 8000, 1000, 60000, 1},
-        {"scan_list_target_works", &ScanTunables::listTargetWorks, 10, 1, 48, 1},
-        {"scan_budget_scan_bytes", &ScanTunables::budgetScanBytes, 1572864, 65536, 16 * 1024 * 1024, 1},
-        {"scan_budget_cellular_bytes_per_hour", &ScanTunables::budgetCellularBytesPerHour, 5242880, 262144,
-         256 * 1024 * 1024, 1},
-        {"scan_manual_cooldown_s", &ScanTunables::manualCooldownS, 30, 5, 3600, 1},
-        {"scan_auto_race_alternates", &ScanTunables::autoRaceAlternates, 3, 0, 8, 1},
-        {"scan_auto_race_stagger_ms", &ScanTunables::autoRaceStaggerMs, 250, 0, 5000, 1},
-        {"scan_auto_commit_bytes", &ScanTunables::autoCommitBytes, 24576, 4096, 262144, 1},
-        {"scan_class_fast_ms", &ScanTunables::classFastMs, 400, 50, 10000, 1},
-        {"scan_class_slow_ms", &ScanTunables::classSlowMs, 1200, 100, 30000, 1},
-        {"scan_warm_bytes", &ScanTunables::warmBytes, 1024, 1024, 65536, 1},
-        {"scan_unverified_rows_max", &ScanTunables::unverifiedRowsMax, 2, 0, 10, 1},
-        {"scan_check_speed_bytes", &ScanTunables::checkSpeedBytes, 1048576, 65536, 4 * 1024 * 1024, 1},
-        {"scan_poll_ms", &ScanTunables::pollMs, 300, 100, 5000, 1},
-        {"scan_wifi_rescan_window_s", &ScanTunables::wifiRescanWindowS, 1800, 60, 86400, 1},
-        {"scan_shade_ms", &ScanTunables::shadeMs, 1500, 500, 10000, 1},
-        {"scan_awg_concurrency", &ScanTunables::awgConcurrency, 0, 0, 8, 2},
-        {"scan_awg_handshake_ms", &ScanTunables::awgHandshakeMs, 1500, 300, 5000, 2},
-        {"scan_awg_prime_echoes", &ScanTunables::awgPrimeEchoes, 1, 0, 3, 2},
-        {"scan_slow_ttfb_ms", &ScanTunables::slowTtfbMs, 1500, 300, 10000, 3},
-        {"scan_slow_t64_ms", &ScanTunables::slowT64Ms, 3000, 500, 20000, 3},
-        {"scan_entry_ip_spacing_ms", &ScanTunables::entryIpSpacingMs, 300, 0, 2000, 3},
-        {"scan_light_timeout_ms", &ScanTunables::lightTimeoutMs, 7000, 2000, 20000, 3},
-        {"scan_attempt_hint_ttl_s", &ScanTunables::attemptHintTtlS, 120, 10, 600, 3},
-        {"scan_followup_min_left_ms", &ScanTunables::followUpMinLeftMs, 3000, 1000, 30000, 3},
-        {"scan_auto_race_total_ms", &ScanTunables::autoRaceTotalMs, 5000, 1000, 30000, 3},
+        {"scan_own_failure_ttl_s", &ScanTunables::ownFailureTtlS, 180, 30, 3600, "s", 1, "an own failure on this network stays fresh (orders the candidate last in its tier)"},
+        {"scan_cache_works_ttl_s", &ScanTunables::cacheWorksTtlS, 600, 60, 3600, "s", 1, "cached working rows count as a result when no scan can run"},
+        {"scan_cache_fail_ttl_s", &ScanTunables::cacheFailTtlS, 180, 30, 3600, "s", 1, "a cached failure orders the candidate last in its tier"},
+        {"scan_stage1_sockets", &ScanTunables::stage1Sockets, 16, 1, 64, "count", 1, "reach sockets open at once"},
+        {"scan_stage1_stagger_ms", &ScanTunables::stage1StaggerMs, 50, 0, 1000, "ms", 1, "spacing of reach socket opens"},
+        {"scan_stage1_per_entry_ip", &ScanTunables::stage1PerEntryIp, 2, 1, 16, "count", 1, "connections to one entry IP at once"},
+        {"scan_stage1_timeout_ms", &ScanTunables::stage1TimeoutMs, 1500, 200, 10000, "ms", 1, "reach timeout"},
+        {"scan_stage2_bytes", &ScanTunables::stage2Bytes, 65536, 16384, 1048576, "bytes", 1, "size of the data probe body"},
+        {"scan_stage2_concurrency_cellular", &ScanTunables::stage2ConcurrencyCellular, 4, 1, 16, "count", 1, "Xray probes at once on cellular (per pool)"},
+        {"scan_stage2_concurrency_wifi", &ScanTunables::stage2ConcurrencyWifi, 6, 1, 32, "count", 1, "Xray probes at once on Wi-Fi (per pool)"},
+        {"scan_stage2_ttfb_ms", &ScanTunables::stage2TtfbMs, 3000, 500, 15000, "ms", 1, "first-byte limit of a probe request"},
+        {"scan_stage2_stall_ms", &ScanTunables::stage2StallMs, 1500, 200, 10000, "ms", 1, "longest pause after stall_after_bytes"},
+        {"scan_stage2_stall_after_bytes", &ScanTunables::stage2StallAfterBytes, 16384, 1024, 262144, "bytes", 1, "the stall rule applies after this many bytes"},
+        {"scan_stage2_total_ms", &ScanTunables::stage2TotalMs, 5000, 1000, 30000, "ms", 1, "whole-probe limit"},
+        {"scan_stop_works", &ScanTunables::stopWorks, 10, 1, 48, "rows", 1, "stop at this many working rows"},
+        {"scan_stop_ms", &ScanTunables::stopMs, 8000, 1000, 60000, "ms", 1, "stop this long after the host start"},
+        {"scan_list_target_works", &ScanTunables::listTargetWorks, 10, 1, 48, "rows", 1, "verified rows shown at most; lower tiers fill only below it"},
+        {"scan_budget_scan_bytes", &ScanTunables::budgetScanBytes, 1572864, 65536, 16 * 1024 * 1024, "bytes", 1, "most one cellular scan may spend"},
+        {"scan_budget_cellular_bytes_per_hour", &ScanTunables::budgetCellularBytesPerHour, 5242880, 262144, 256 * 1024 * 1024, "bytes", 1, "most the scans may spend on cellular per rolling hour"},
+        {"scan_manual_cooldown_s", &ScanTunables::manualCooldownS, 30, 5, 3600, "s", 1, "«Повторить» again after a scan start"},
+        {"scan_auto_race_alternates", &ScanTunables::autoRaceAlternates, 3, 0, 8, "count", 1, "racing alternates (ScanAutoRace.h, compiled off)"},
+        {"scan_auto_race_stagger_ms", &ScanTunables::autoRaceStaggerMs, 250, 0, 5000, "ms", 1, "spacing of racing starts (compiled off)"},
+        {"scan_auto_commit_bytes", &ScanTunables::autoCommitBytes, 24576, 4096, 262144, "bytes", 1, "a racing probe commits at this many bytes (compiled off)"},
+        {"scan_class_fast_ms", &ScanTunables::classFastMs, 400, 50, 10000, "ms", 1, "q = rtt + t64/2 at or below: «быстро»"},
+        {"scan_class_slow_ms", &ScanTunables::classSlowMs, 1200, 100, 30000, "ms", 1, "q at or below (and above fast): «средне»; never below fast"},
+        {"scan_warm_bytes", &ScanTunables::warmBytes, 1024, 1024, 65536, "bytes", 1, "warm-up request of a data probe"},
+        {"scan_unverified_rows_max", &ScanTunables::unverifiedRowsMax, 2, 0, 10, "rows", 1, "«Не проверено» rows shown at most"},
+        {"scan_check_speed_bytes", &ScanTunables::checkSpeedBytes, 1048576, 65536, 4 * 1024 * 1024, "bytes", 1, "speed sample of the connection check"},
+        {"scan_poll_ms", &ScanTunables::pollMs, 300, 100, 5000, "ms", 1, "probe host poll period while the screen is open"},
+        {"scan_wifi_rescan_window_s", &ScanTunables::wifiRescanWindowS, 1800, 60, 86400, "s", 1, "life of the «проверим ещё раз на Wi-Fi» intent"},
+        {"scan_shade_ms", &ScanTunables::shadeMs, 1500, 500, 10000, "ms", 1, "hold time of a notification shade"},
+        {"scan_awg_concurrency", &ScanTunables::awgConcurrency, 0, 0, 8, "count", 2, "awg_mini sessions at once; 0 = no AWG probe"},
+        {"scan_awg_handshake_ms", &ScanTunables::awgHandshakeMs, 1500, 300, 5000, "ms", 2, "handshake wait of one awg_mini session"},
+        {"scan_awg_prime_echoes", &ScanTunables::awgPrimeEchoes, 1, 0, 3, "count", 2, "ICMP echoes before the data of an awg_mini session"},
+        {"scan_slow_ttfb_ms", &ScanTunables::slowTtfbMs, 1500, 300, 10000, "ms", 3, "a working probe whose first request is slower is «Медленно»"},
+        {"scan_slow_t64_ms", &ScanTunables::slowT64Ms, 3000, 500, 20000, "ms", 3, "a working probe whose body takes longer is «Медленно»"},
+        {"scan_entry_ip_spacing_ms", &ScanTunables::entryIpSpacingMs, 300, 0, 2000, "ms", 3, "two connection opens to one entry IP at least this far apart (R8)"},
+        {"scan_light_timeout_ms", &ScanTunables::lightTimeoutMs, 7000, 2000, 20000, "ms", 3, "bound of the card's light checks (stage «Проверяем ваше подключение»)"},
+        {"scan_attempt_hint_ttl_s", &ScanTunables::attemptHintTtlS, 120, 10, 600, "s", 3, "life of a tap's attempt order hint in the engine"},
+        {"scan_followup_min_left_ms", &ScanTunables::followUpMinLeftMs, 3000, 1000, 30000, "ms", 3, "a full follow-up of a provider leg starts only with this much scan time left"},
     };
     return t;
 }

@@ -12,7 +12,7 @@ namespace scantest {
 
 // --- hosts (capabilities only: the machine never knows the platform) -----------------------------------------
 
-inline ScanHostCaps hostIosSlice1()
+inline ScanHostCaps hostIosMinimal()
 {
     ScanHostCaps c;
     c.maxFullConcurrent = 1;
@@ -23,7 +23,7 @@ inline ScanHostCaps hostIosSlice1()
 
 inline ScanHostCaps hostIosFull()
 {
-    ScanHostCaps c = hostIosSlice1();
+    ScanHostCaps c = hostIosMinimal();
     c.maxLegConcurrent = 4;
     c.dnsPlan = true;
     c.maxAwgConcurrent = 2;
@@ -42,7 +42,7 @@ inline ScanHostCaps hostMac()
     return c;
 }
 
-inline ScanHostCaps hostMacSlice1()
+inline ScanHostCaps hostMacMinimal()
 {
     ScanHostCaps c;
     c.maxFullConcurrent = 2;
@@ -208,11 +208,22 @@ inline void checkStepInvariants(const Recorded &r, const QString &prevPhase, con
     }
     const double prog = r.view.value(QLatin1String("progress")).toDouble();
     f.check(prog >= -1 && prog <= 1.0001, where + QStringLiteral(": progress out of range"));
-    f.check(m.spentBytes() >= 0, where + QStringLiteral(": negative bytes"));
+    f.check(r.spent >= 0 && r.reserved >= 0, where + QStringLiteral(": negative bytes"));
     for (const ScanLedgerEntry &le : m.ledger().entries())
         f.check(le.bytes > 0, where + QStringLiteral(": a ledger entry <= 0"));
-    if (r.step.has(ScanActionKind::RequestProbeLease) && m.capBytes() >= 0)
-        f.check(m.spentBytes() + m.leaseReservedBytes() <= m.capBytes(), where + QStringLiteral(": leases past the byte cap"));
+    bool providerAdded = false;
+    for (const ScanAction &a : r.step.actions)
+        if (a.kind == ScanActionKind::AddHostCandidates)
+            for (const ScanCandidate &c : a.candidates)
+                providerAdded = providerAdded || c.needsLease;
+    if (providerAdded && r.cap >= 0)
+        f.check(r.spent + r.reserved <= r.cap, where + QStringLiteral(": provider probes past the byte cap"));
+    for (const ScanAction &a : r.step.actions) {
+        if (a.kind == ScanActionKind::RequestProbeBatch)
+            f.check(a.ids.size() >= 1 && a.ids.size() <= kScanProbeBatchMax, where + QStringLiteral(": batch size"));
+        if (a.kind == ScanActionKind::ReleaseProbeLeases)
+            f.check(a.ids.size() >= 1 && a.ids.size() <= kScanProbeBatchMax, where + QStringLiteral(": release size"));
+    }
 }
 
 inline QString phaseOf(const QJsonObject &view) { return view.value(QLatin1String("phase")).toString(); }
@@ -359,12 +370,12 @@ inline QList<Scenario> scenarios()
                               QStringLiteral("cooldown button after the scan"));
                   }};
 
-    // 2. Wi-Fi, everything works, first-slice iPhone host: full probes one at a time, composites «Не проверено».
-    l << Scenario{QStringLiteral("wifi_all_works_slice1"),
-                  {QStringLiteral("first-slice host gets a complete scan"), QStringLiteral("composites not verified on a host that cannot run them"),
+    // 2. Wi-Fi, everything works, minimal iPhone host (full probes only): full probes one at a time, composites «Не проверено».
+    l << Scenario{QStringLiteral("wifi_all_works_minimal_host"),
+                  {QStringLiteral("a minimal host gets a complete scan"), QStringLiteral("composites not verified on a host that cannot run them"),
                    QStringLiteral("own AWG absent without awg_mini"), QStringLiteral("one full probe at a time")},
                   [] {
-                      World w = baseWorld("wifi_all_works_slice1", hostIosSlice1(), ScanNetKind::Wifi);
+                      World w = baseWorld("wifi_all_works_minimal_host", hostIosMinimal(), ScanNetKind::Wifi);
                       w.current = QStringLiteral("1");
                       for (auto it = w.out.begin(); it != w.out.end(); ++it)
                           it.value().durMs = 700;
@@ -455,7 +466,7 @@ inline QList<Scenario> scenarios()
     l << Scenario{QStringLiteral("nothing_works_cellular"),
                   {QStringLiteral("empty state by network kind"), QStringLiteral("Wi-Fi intent fires once while in front")},
                   [] {
-                      World w = baseWorld("nothing_works_cellular", hostMacSlice1(), ScanNetKind::Cellular);
+                      World w = baseWorld("nothing_works_cellular", hostMacMinimal(), ScanNetKind::Cellular);
                       for (auto it = w.out.begin(); it != w.out.end(); ++it)
                           it.value().reachOk = false, it.value().works = false;
                       w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
@@ -485,7 +496,7 @@ inline QList<Scenario> scenarios()
     l << Scenario{QStringLiteral("nothing_works_wifi"),
                   {QStringLiteral("empty state wifi variant"), QStringLiteral("no intent on Wi-Fi")},
                   [] {
-                      World w = baseWorld("nothing_works_wifi", hostMacSlice1(), ScanNetKind::Wifi);
+                      World w = baseWorld("nothing_works_wifi", hostMacMinimal(), ScanNetKind::Wifi);
                       for (auto it = w.out.begin(); it != w.out.end(); ++it)
                           it.value().reachOk = false, it.value().works = false;
                       w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
@@ -520,6 +531,13 @@ inline QList<Scenario> scenarios()
                           r.ms = 50;
                           c.rows << r;
                       }
+                      ScanCachedRow gone; // a node the server no longer lists: its cached row must go
+                      gone.id = QStringLiteral("77:xray");
+                      gone.label = QStringLiteral("Old");
+                      gone.countryCode = QStringLiteral("DE");
+                      gone.speed = ScanSpeed::Fast;
+                      gone.ms = 30;
+                      c.rows << gone;
                       w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false, c)));
                       w.runMs = 14000;
                       return w;
@@ -529,7 +547,8 @@ inline QList<Scenario> scenarios()
                       f.check(phaseOf(v0) == QLatin1String("connecting"), QStringLiteral("S1 first"));
                       f.check(v0.value(QLatin1String("stage")).toString() == QLatin1String("connecting"), QStringLiteral("stage connecting"));
                       f.check(v0.value(QLatin1String("checked_ago_min")).toInt() == 12, QStringLiteral("cached 12 min"));
-                      f.check(rowIds(v0).size() == 3, QStringLiteral("cached rows at once"));
+                      f.check(rowIds(v0).size() == 4, QStringLiteral("cached rows at once"));
+                      f.check(!rowIds(lastView(d)).contains(QStringLiteral("77:xray")), QStringLiteral("unverified cached row dropped"));
                       f.check(v0.value(QLatin1String("card")).toObject().value(QLatin1String("mode")).toString() == QLatin1String("off"),
                               QStringLiteral("card off"));
                       f.check(countActions(d, ScanActionKind::ConnectForScan) == 1, QStringLiteral("one connect"));
@@ -542,7 +561,7 @@ inline QList<Scenario> scenarios()
     l << Scenario{QStringLiteral("vpn_off_cancel_during_connect"),
                   {QStringLiteral("DisconnectForScan only on Stop during S1 of our own connect")},
                   [] {
-                      World w = baseWorld("vpn_off_cancel_during_connect", hostIosSlice1(), ScanNetKind::Wifi);
+                      World w = baseWorld("vpn_off_cancel_during_connect", hostIosMinimal(), ScanNetKind::Wifi);
                       w.lkg = QStringLiteral("2:xray");
                       w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
                       w.script << qMakePair(qint64(700), at("stop"));
@@ -559,7 +578,7 @@ inline QList<Scenario> scenarios()
     l << Scenario{QStringLiteral("vpn_off_cancel_after_connect"),
                   {QStringLiteral("after the data passed the VPN stays on")},
                   [] {
-                      World w = baseWorld("vpn_off_cancel_after_connect", hostIosSlice1(), ScanNetKind::Wifi);
+                      World w = baseWorld("vpn_off_cancel_after_connect", hostIosMinimal(), ScanNetKind::Wifi);
                       w.lkg = QStringLiteral("2:xray");
                       w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
                       w.script << qMakePair(qint64(3000), at("stop"));
@@ -711,7 +730,7 @@ inline QList<Scenario> scenarios()
     l << Scenario{QStringLiteral("report_offline_empty"),
                   {QStringLiteral("report without a connection"), QStringLiteral("queued -> info shade")},
                   [] {
-                      World w = baseWorld("report_offline_empty", hostMacSlice1(), ScanNetKind::Cellular);
+                      World w = baseWorld("report_offline_empty", hostMacMinimal(), ScanNetKind::Cellular);
                       for (auto it = w.out.begin(); it != w.out.end(); ++it)
                           it.value().reachOk = false, it.value().works = false;
                       w.delivery = ScanReportDelivery::Queued;
@@ -744,12 +763,9 @@ inline QList<Scenario> scenarios()
                       return w;
                   },
                   [](const Driver &d, Fail &f) {
-                      bool follow = false, legLease = false;
-                      for (const ScanAction &a : actionsOf(d, ScanActionKind::RequestProbeLease)) {
-                          follow = follow || (a.nodeId == up(3) && a.probeKind == ScanProbeKind::XrayFull);
-                          legLease = legLease || (a.nodeId == up(3) && a.probeKind == ScanProbeKind::XrayLeg);
-                      }
-                      f.check(legLease && follow, QStringLiteral("leg then full lease"));
+                      const QList<ScanAction> b = actionsOf(d, ScanActionKind::RequestProbeBatch);
+                      f.check(b.size() == 1 && b.value(0).ids.contains(up(3)) && b.value(0).includeConfig,
+                              QStringLiteral("one batch with the configs (a follow-up may come)"));
                       bool probeId = false;
                       for (const ScanAction &a : actionsOf(d, ScanActionKind::AddHostCandidates))
                           for (const ScanCandidate &c : a.candidates)
@@ -846,11 +862,11 @@ inline QList<Scenario> scenarios()
                       return w;
                   },
                   [](const Driver &d, Fail &f) {
-                      // the first lease is asked before any own result arrived
+                      // the first provider probe enters the host before any own result arrived
                       f.check(!d.leasesAsked.isEmpty(), QStringLiteral("providers leased"));
                       int firstLeaseStep = -1, firstOwnResult = -1;
                       for (int i = 0; i < d.steps.size(); ++i) {
-                          if (firstLeaseStep < 0 && d.steps.at(i).step.has(ScanActionKind::RequestProbeLease))
+                          if (firstLeaseStep < 0 && d.steps.at(i).step.has(ScanActionKind::AddHostCandidates))
                               firstLeaseStep = i;
                           if (firstOwnResult < 0 && d.steps.at(i).event.value(QLatin1String("event")).toString() == QLatin1String("host_progress")
                               && !d.steps.at(i).event.value(QLatin1String("args")).toObject().value(QLatin1String("reply")).toObject()

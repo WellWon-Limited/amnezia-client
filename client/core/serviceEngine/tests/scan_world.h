@@ -165,7 +165,6 @@ inline ScanManifestInput manifestInputFrom(const QJsonObject &a)
     const QJsonObject acc = a.value(QLatin1String("access")).toObject();
     in.access.asn = qint64(acc.value(QLatin1String("asn")).toDouble(0));
     in.access.netToken = acc.value(QLatin1String("net_token")).toString();
-    in.strictUnverifiable = a.value(QLatin1String("strict_unverifiable")).toBool();
     const QJsonObject names = a.value(QLatin1String("upstream_names")).toObject();
     for (auto it = names.constBegin(); it != names.constEnd(); ++it)
         in.upstreamNames.insert(it.key(), it.value().toString());
@@ -400,7 +399,6 @@ inline QJsonObject manifestArgs(const World &w)
     return QJsonObject{{QStringLiteral("manifest"), manifestBody(w)}, {QStringLiteral("own_nodes"), own},
                        {QStringLiteral("fresh_failures"), QJsonArray()}, {QStringLiteral("last_known_good"), w.lastKnownGood},
                        {QStringLiteral("access"), QJsonObject{{QStringLiteral("asn"), 64500}, {QStringLiteral("net_token"), QStringLiteral("net-access")}}},
-                       {QStringLiteral("strict_unverifiable"), false},
                        {QStringLiteral("awg_mini_enabled"), w.awgMini}, {QStringLiteral("awg_probe_ip_known"), w.awgIpKnown}};
 }
 
@@ -430,6 +428,10 @@ struct Recorded {
     QJsonObject event;
     ScanStep step;
     QJsonObject view;
+    // the machine right after this step (invariants are judged per step, not on the final state)
+    qint64 spent = 0;
+    qint64 reserved = 0;
+    qint64 cap = -1;
 };
 
 // The driver: the coordinator + host + engine stand-in, all on the fake clock.
@@ -448,6 +450,8 @@ public:
     qint64 now = kT0;
     QStringList closes, opens;
     int releases = 0;
+    int batches = 0;
+    int maxReleaseIds = 0;
     QStringList leasesAsked;
     QJsonObject lastView;
 
@@ -488,7 +492,7 @@ public:
     {
         now = qint64(e.value(QLatin1String("now_ms")).toDouble());
         const ScanStep s = applyScanEvent(m, e);
-        Recorded r{e, s, scanViewToJson(m.view(now))};
+        Recorded r{e, s, scanViewToJson(m.view(now)), m.spentBytes(), m.leaseReservedBytes(), m.capBytes()};
         steps << r;
         react(s);
         return s;
@@ -586,18 +590,22 @@ public:
             case ScanActionKind::StopHostScan:
                 hostActive = false;
                 break;
-            case ScanActionKind::RequestProbeLease: {
-                leasesAsked << a.nodeId;
-                const qint64 at = now + w.leaseDelayMs;
-                if (w.leaseRefuse.contains(a.nodeId))
-                    schedule(at, ev("lease_refused", at, {{QStringLiteral("node_id"), a.nodeId}, {QStringLiteral("code"), w.leaseRefuse.value(a.nodeId)}}));
-                else
-                    schedule(at, ev("lease_granted", at, {{QStringLiteral("node_id"), a.nodeId},
-                                                          {QStringLiteral("access"), QJsonObject{{QStringLiteral("asn"), 64500}, {QStringLiteral("net_token"), QStringLiteral("net-access")}}}}));
+            case ScanActionKind::RequestProbeBatch: {
+                ++batches;
+                const qint64 at = now + w.leaseDelayMs; // one signed answer; the coordinator reports each item
+                for (const QString &id : a.ids) {
+                    leasesAsked << id;
+                    if (w.leaseRefuse.contains(id))
+                        schedule(at, ev("lease_refused", at, {{QStringLiteral("node_id"), id}, {QStringLiteral("code"), w.leaseRefuse.value(id)}}));
+                    else
+                        schedule(at, ev("lease_granted", at, {{QStringLiteral("node_id"), id},
+                                                              {QStringLiteral("access"), QJsonObject{{QStringLiteral("asn"), 64500}, {QStringLiteral("net_token"), QStringLiteral("net-access")}}}}));
+                }
                 break;
             }
-            case ScanActionKind::ReleaseProbeLease:
-                ++releases;
+            case ScanActionKind::ReleaseProbeLeases:
+                releases += a.ids.size();
+                maxReleaseIds = qMax(maxReleaseIds, int(a.ids.size()));
                 break;
             case ScanActionKind::StartLightChecks: {
                 const QJsonObject services = w.servicesNeedButton

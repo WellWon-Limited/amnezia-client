@@ -215,10 +215,10 @@ static ScanStartRequest startSample(const ScanHostCaps &caps)
 static QJsonObject hostVectors()
 {
     QJsonArray reqs;
-    const QJsonObject slice1 = scanEncodeStart(startSample(hostIosSlice1()));
+    const QJsonObject minimal = scanEncodeStart(startSample(hostIosMinimal()));
     const QJsonObject full = scanEncodeStart(startSample(hostMac()));
     reqs << reqVector("caps", scanEncodeCaps());
-    reqs << reqVector("start_first_slice_ios", slice1);
+    reqs << reqVector("start_minimal_ios_host", minimal);
     reqs << reqVector("start_full_host_legs_awg", full);
     ScanHostCandidate fu;
     fu.id = up(3) + QStringLiteral("#full");
@@ -257,12 +257,12 @@ static QJsonObject hostVectors()
     l.insert(QStringLiteral("concurrency"), 999);
     lim.insert(QStringLiteral("limits"), l);
     reqs << reqVector("limit_out_of_range", lim, "bad_request", "concurrency");
-    QJsonObject old = slice1;
+    QJsonObject old = minimal;
     l = old.value(QStringLiteral("limits")).toObject();
     for (const char *k : {"leg_concurrency", "awg_concurrency", "awg_handshake_ms", "awg_prime_echoes", "awg_spacing_ms"})
         l.remove(QLatin1String(k));
     old.insert(QStringLiteral("limits"), l);
-    reqs << reqVector("first_slice_app_without_pool_fields", old);
+    reqs << reqVector("app_without_pool_fields", old);
     QJsonObject fut = full;
     fut.insert(QStringLiteral("future_field"), QJsonObject{{QStringLiteral("x"), 1}});
     reqs << reqVector("unknown_field_ignored", fut);
@@ -289,7 +289,7 @@ static QJsonObject hostVectors()
         reps << QJsonObject{{QStringLiteral("name"), QLatin1String(name)}, {QStringLiteral("json"), json},
                             {QStringLiteral("want_kind"), QLatin1String(wantKind)}, {QStringLiteral("want_error"), QLatin1String(wantError)}};
     };
-    rep("caps_first_slice_ios", QJsonObject{{QStringLiteral("type"), QStringLiteral("scan_caps")}, {QStringLiteral("version"), QStringLiteral("tribe-scan-v1")},
+    rep("caps_minimal_ios_host", QJsonObject{{QStringLiteral("type"), QStringLiteral("scan_caps")}, {QStringLiteral("version"), QStringLiteral("tribe-scan-v1")},
                                              {QStringLiteral("max_full_concurrent"), 1}, {QStringLiteral("can_verify_composite"), false},
                                              {QStringLiteral("needs_vpn"), true}, {QStringLiteral("kinds"), QJsonArray{QStringLiteral("xray_full")}},
                                              {QStringLiteral("mem_mb"), 31}}, "caps");
@@ -411,6 +411,13 @@ static QJsonObject hostVectors()
     bad = pj;
     bad.remove(QStringLiteral("done"));
     rep("malformed_missing_done", bad, "error", "malformed");
+    bad = pj;
+    items = bad.value(QStringLiteral("items")).toArray();
+    it2 = items.at(2).toObject();
+    it2.remove(QStringLiteral("bytes"));
+    items[2] = it2;
+    bad.insert(QStringLiteral("items"), items);
+    rep("malformed_data_item_without_bytes", bad, "error", "malformed");
     QJsonObject extra = pj;
     extra.insert(QStringLiteral("platform_detail"), QJsonObject{{QStringLiteral("whatever"), 1}});
     rep("unknown_field_ignored", extra, "progress");

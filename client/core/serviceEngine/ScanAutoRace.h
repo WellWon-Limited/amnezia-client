@@ -9,10 +9,12 @@
 // session: start() with liveWorkingSession = true refuses (CONNECT-INVARIANTS §26 "one authority", §32: the
 // scan never switches the tunnel, D9: "a live session is never moved for a better score"). It does not touch
 // the tunnel itself: Commit is a decision the engine applies through its own bring-up, then the normal
-// data gate (upstream_verify_bytes, 128 KB; §29/§31.3) decides «Подключено». Kill switch
-// features.scan_auto_race, default OFF (absent = off): with it off start() does nothing and the engine keeps
-// its ordinary pick. Wiring (which probe kind races, how StartProbe maps to the host) belongs to the engine
-// lane.
+// data gate (upstream_verify_bytes, 128 KB; §29/§31.3) decides «Подключено». NOT PART OF THIS RELEASE (plan
+// v2 C7): on iOS and Android no probe host exists before a tunnel, and the server publishes no switch. The
+// client switch features.scan_auto_race is compiled OFF (kScanAutoRaceBuild): scanAutoRaceEnabled() stays
+// false whatever the server sends until a release turns the constant on; nothing in ScanMachine.h calls this
+// module. With the switch off start() does nothing and the engine keeps its ordinary pick. Wiring (which probe
+// kind races, how StartProbe maps to the host) belongs to the engine lane.
 // ===========================================================================================================
 //
 // Rules (each one a test in tests/scan_core_check.cpp, vectors in tests/vectors/scan_race_vectors.json):
@@ -46,8 +48,13 @@
 namespace avpn {
 
 inline constexpr char kScanAutoRaceFlag[] = "scan_auto_race";
+inline constexpr bool kScanAutoRaceBuild = false;        // compiled off in this release (plan v2 C7)
+inline constexpr int kScanAutoRaceProbeTotalMs = 5000;   // limit of one racing probe (compiled, no server key)
 
-inline bool scanAutoRaceEnabled() { return TuningStore::flag(QLatin1String(kScanAutoRaceFlag), false); }
+inline bool scanAutoRaceEnabled()
+{
+    return kScanAutoRaceBuild && TuningStore::flag(QLatin1String(kScanAutoRaceFlag), false);
+}
 
 struct ScanRaceConfig {
     bool enabled = false;
@@ -64,7 +71,7 @@ inline ScanRaceConfig scanRaceConfigFrom(const ScanTunables &t, bool enabled)
     c.alternates = t.autoRaceAlternates;
     c.staggerMs = t.autoRaceStaggerMs;
     c.commitBytes = t.autoCommitBytes;
-    c.probeTotalMs = t.autoRaceTotalMs;
+    c.probeTotalMs = kScanAutoRaceProbeTotalMs;
     return c;
 }
 

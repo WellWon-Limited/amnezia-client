@@ -232,6 +232,7 @@ inline ScanPlan buildScanPlan(const ScanPlanInput &in)
                 continue;
             }
             c.kind = ScanProbeKind::AwgMini;
+            c.awgEchoTarget = mn.awgEchoTarget.isEmpty() ? in.manifest.awgEchoTarget : mn.awgEchoTarget;
             p.probe << c;
         } else if (caps.legProbe() && p.legConcurrency > 0) {
             c.kind = ScanProbeKind::XrayLeg;

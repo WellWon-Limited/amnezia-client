@@ -35,7 +35,8 @@
 //     this node, from AwgConfigBuilder with the DEVICE'S OWN key: listen_port=0, no persistent keepalive,
 //     allowed_ip = the probe IP /32 + the echo target /32), "probe": {"host": the active API host (TLS name
 //     and Host), "ip": its IP literal, "port": 443}, "prime_echo_target": ip|null (manifest
-//     awg_echo_target), "bound_if": int|null (the physical interface index)}. No separate probe identity.
+//     awg_echo_target of the node, else of the manifest; ScanCandidate::awgEchoTarget), "bound_if": int|null
+//     (the physical interface index)}. No separate probe identity.
 // Secrets travel only in `probe.token` and `candidates[].config`; the host never logs, echoes or stores
 // them (scanRedactForLog masks both for any journal line on the app side). Nothing in the schema is
 // platform specific: iOS (Swift, tunnel extension), macOS (root service) and Android (Kotlin) read the
@@ -45,7 +46,7 @@
 //  {"type":"scan_caps", "version":"tribe-scan-v1", "max_full_concurrent":int, "max_leg_concurrent":int,
 //   "max_awg_concurrent":int, "can_verify_composite":bool, "dns_plan":bool, "reach_stage":bool,
 //   "needs_vpn":bool, "kinds":[str], "mem_mb":int|null, "platform":str|null (informational)}
-//   (absent new fields = 0 / false, reach_stage absent = true: a first-slice host stays valid)
+//   (absent fields = 0 / false, reach_stage absent = true: a minimal host that only sends the first fields stays valid)
 //  {"type":"scan_ack", "scan_id":S, "accepted":int, "mem_mb":int|null}        (start, add, cancel)
 //  {"type":"scan_progress", "scan_id":S, "seq":int, "phase":"reach"|"data"|"done", "items":[ITEM],
 //   "bytes_spent":int, "mem_mb":int|null, "done":bool, "reason":str, "access":{"asn":int|null,

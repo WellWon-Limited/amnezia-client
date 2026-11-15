@@ -55,8 +55,8 @@ inline ScanTransport scanTransportFrom(const QString &s)
 }
 
 // How a candidate is checked. None = not probed: the current connection (judged by the live tunnel) or an
-// order-only candidate («Не проверено»). XrayLeg and AwgMini are slice 2: the types carry them, the
-// planner of slice 1 never schedules them.
+// order-only candidate («Не проверено»). Which kind a candidate gets depends on the host's capabilities
+// (ScanPlan.h).
 enum class ScanProbeKind { None, XrayFull, XrayLeg, AwgMini };
 
 inline const char *scanProbeKindName(ScanProbeKind k)
@@ -221,8 +221,8 @@ inline bool scanProbeErrorNoVerdict(ScanProbeError e)
 
 // What the probe host of this device can do (answer of `scan_caps`, ScanHostContract.h). Everything the
 // planner and the machine do differently per device comes from these values, never from a platform #ifdef:
-// a host that can only run full probes one at a time (the first-slice iOS host) still gets a complete,
-// valid scan; a host with legs, DNS plans and AWG mini-sessions gets the parallel scan.
+// a minimal host that can only run full probes one at a time still gets a complete, valid scan; a host with
+// legs, DNS plans and AWG mini-sessions gets the parallel scan.
 //   maxFullConcurrent   xray_full probes at once (whole profile in a temporary instance); 0 = none.
 //   canVerifyComposite  a composite provider profile may run as a full probe (macOS yes; iOS only when its
 //                       memory guard says so - the host reports it per scan).
@@ -297,6 +297,7 @@ struct ScanManifestNode {
     int rank = 0;
     bool crowdWorks = false; // crowd_works (G4): «работает у других в вашей сети» - a mark only
     bool awgProbe = false;   // awg_probe (awg-probe-plan.md): the device's own peer is on this AWG node
+    QString awgEchoTarget;   // awg_echo_target of this node ("" = the manifest-level value, if any)
 };
 
 // The host node id a probe's X-Tribe-Egress-Node must name for an own candidate: the part before ':'
@@ -410,7 +411,7 @@ struct ScanManifestView {
     QMap<QString, double> numbers;
     QList<ScanManifestNode> nodes;
     QList<ScanManifestUpstream> upstream;
-    QString awgEchoTarget;             // awg_echo_target: the in-tunnel echo target of AWG probes ("" = null)
+    QString awgEchoTarget;             // manifest-level awg_echo_target: fallback until contract 1.6.0 settles it per node
 };
 
 // Strict reading of the manifest body fields the planner needs (the body is already verified by its
@@ -469,6 +470,9 @@ inline bool scanManifestViewFromJson(const QJsonObject &o, ScanManifestView &out
         node.rank = qMax(0, n.value(QLatin1String("rank")).toInt(0));
         node.crowdWorks = n.value(QLatin1String("crowd_works")).toBool(false);
         node.awgProbe = n.value(QLatin1String("awg_probe")).toBool(false);
+        node.awgEchoTarget = n.value(QLatin1String("awg_echo_target")).toString();
+        if (!scanIsIpLiteralLoose(node.awgEchoTarget))
+            node.awgEchoTarget.clear();
         v.nodes << node;
     }
     for (const QJsonValue &uv : o.value(QLatin1String("upstream")).toArray()) {
@@ -571,6 +575,7 @@ struct ScanCandidate {
     bool dnsThroughLeg = false; // provider single: the DNS plan routes every resolver through the leg
     int dnsResolvers = 0;
     bool followUp = false;    // a full probe scheduled to confirm a provider leg whose DNS plan was not proven
+    QString awgEchoTarget;    // awg_mini: the prime echo target (the node's, else the manifest's; "" = none)
     qint64 reachAtMs = -1;    // earliest reach socket open, ms after the host start (-1 = no reach stage)
     qint64 costBytes = 0;     // projected bytes of its probe
 
