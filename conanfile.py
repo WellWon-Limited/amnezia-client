@@ -48,9 +48,10 @@ class AmneziaVPN(ConanFile):
             self.requires("openvpnadapter/1.0.0")
 
         if os == "Android":
-            # tribe.2 (core v1.261101.0) is not built or artifact-locked yet; Android stays on
-            # tribe.1 until release C locks the new AAR.
+            # tribe.2: core v1.261101.0, root TribeOutboundStatsJSON, no geo in the AAR (ship tribe-xray-geo).
             self.requires("amnezia-libxray/1.0.3-tribe.2")
+            # Cut geo pair, packed as APK assets tribe-geo/ and installed on disk by Xray.kt as datDir.
+            self.requires("tribe-xray-geo/1.0.0")
             self.requires("awg-android/3.1.20260814-tribe.1")
             self.requires("openvpn-pt-android/1.0.0")
 
