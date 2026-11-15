@@ -117,6 +117,7 @@ class UpstreamLeaseRenewer(
     }
     private var timer: UpstreamTimerCancel? = null
     private var stopped = false
+    private var lastEmitted: UpstreamLeaseStatus? = null
     private var scope = UpstreamMeterScope.TUNNEL
     private var meterTags: List<String> = emptyList()
 
@@ -259,8 +260,15 @@ class UpstreamLeaseRenewer(
         )
     }
 
+    // Pushed only when something the engine acts on changed (android-ipc-contract.md section 3: state, code,
+    // seq, revision, config_changed, meter_scope; never on byte or clock ticks). status() is the pull.
     private fun emitStatusLocked() {
         val snapshot = statusLocked()
+        val last = lastEmitted
+        if (last != null && last.state == snapshot.state && last.code == snapshot.code && last.seq == snapshot.seq &&
+            last.revision == snapshot.revision && last.configChanged == snapshot.configChanged &&
+            last.meterScope == snapshot.meterScope) return
+        lastEmitted = snapshot
         try {
             callbacks.execute {
                 try {
@@ -509,6 +517,28 @@ class UpstreamLeaseSession(
 
     fun status(): JSONObject = renewer.status().toJson()
 
+    // The IPC payloads of android-ipc-contract.md (lane P1), string in, string out:
+    // ServiceEvent.UPSTREAM_STATUS = {"upstream": <status>} (compact JSON).
+    fun statusEvent(): String = statusEventOf(status())
+
+    // Action.UPSTREAM_LEASE_SET with the iOS provider message verbatim:
+    // {"action":"upstream_lease_set","upstream_lease":{...}}. Returns the UPSTREAM_STATUS reply. A malformed
+    // message changes nothing (the reply keeps `pending`).
+    fun onLeaseSetMessage(message: String): String {
+        val o = try {
+            JSONObject(message)
+        } catch (e: Exception) {
+            null
+        }
+        val lease = o?.optJSONObject("upstream_lease")
+        if (o == null || o.optString("action") != "upstream_lease_set" || lease == null) {
+            log("Tribe upstream: lease hand-over message ignored (not an upstream_lease_set)")
+            start()
+            return statusEvent()
+        }
+        return statusEventOf(onLeaseSet(lease))
+    }
+
     val isTerminal: Boolean
         get() = renewer.isTerminal
 
@@ -529,6 +559,9 @@ class UpstreamLeaseSession(
         get() = renewer
 
     companion object {
+        // {"upstream": <status>}: the ServiceEvent.UPSTREAM_STATUS payload for a status object of onStatus.
+        fun statusEventOf(status: JSONObject): String = JSONObject().put("upstream", status).toString()
+
         // The whole start config of Xray.startVpn. null = not an upstream session (AWG, own Xray): nothing
         // to do. Throws UpstreamEnvelopeException when the session is upstream but its lease is malformed.
         fun fromEnvelope(envelope: JSONObject, meter: UpstreamMeter = TunnelInterfaceMeter(),

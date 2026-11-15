@@ -377,6 +377,45 @@ class UpstreamLeaseRenewerTest {
         assertFalse(session.isTerminal)
     }
 
+    @Test
+    fun statusPushedOnlyWhenSomethingTheEngineActsOnChanged() {
+        val r = Rig()
+        r.renewer.startActive(lease(seq = 5))
+        r.renewer.drainForTest()
+        assertEquals(listOf("active"), r.statuses.all.map { it.state }, "one push on adopt")
+        r.after(300_000) // transport failure: nothing the engine acts on changed
+        r.after(15_000)
+        assertEquals(1, r.statuses.all.size, "no push on failures or ticks")
+        r.transport.answer(200, renewBody(6))
+        r.after(30_000)
+        assertEquals(listOf(5L, 6L), r.statuses.all.map { it.seq }, "a push when seq moved")
+        r.transport.answer(200, renewBody(7).replace("\"config_changed\":false", "\"config_changed\":true"))
+        r.after(300_000)
+        assertTrue(r.statuses.all.last().configChanged && r.statuses.all.size == 3, "a push when config_changed flipped")
+    }
+
+    @Test
+    fun ipcPayloadsOfTheP1Contract() {
+        val transport = FakeTransport()
+        val clock = TestClock()
+        val session = UpstreamLeaseSession("p", null, FakeMeter(), {}, transport = transport, nowMs = { clock.now },
+            scheduler = ManualScheduler())
+        // android-ipc-contract.md section 2: the iOS provider message verbatim, before start() too.
+        val bad = JSONObject(session.onLeaseSetMessage("""{"action":"something_else"}"""))
+        assertEquals(setOf("upstream"), bad.keySet(), "reply = {upstream: status}")
+        assertEquals("pending", bad.getJSONObject("upstream").getString("state"), "a malformed message keeps pending")
+        assertEquals("pending", JSONObject(session.onLeaseSetMessage("not json")).getJSONObject("upstream").getString("state"))
+        val message = """{"action":"upstream_lease_set","upstream_lease":{"lease_id":"$K_LEASE","renew_token":"tlr1.TOKEN","api_base":"https://t.example.net","renew_after_s":300,"ttl_s":900,"expires_in_ms":900000,"seq":1,"epoch":7,"revision":1763123456789,"meter_scope":"tunnel","meter_tags":["proxy"]}}"""
+        val reply = JSONObject(session.onLeaseSetMessage(message)).getJSONObject("upstream")
+        assertEquals(setOf("state", "code", "seq", "renewed_ms_ago", "expires_in_ms", "revision", "config_changed",
+            "applied_bytes", "shadow_bytes", "meter_scope"), reply.keySet(), "contract section 5 keys")
+        assertTrue(reply.getString("state") == "active" && reply.getLong("seq") == 1L && reply.getLong("revision") == 1_763_123_456_789L &&
+            reply.getString("meter_scope") == "tunnel" && reply.get("seq") is Number && reply.get("config_changed") is Boolean,
+            "handed over, integers as numbers: $reply")
+        assertEquals(reply.toString(), JSONObject(session.statusEvent()).getJSONObject("upstream").toString(), "pull = the same object")
+        session.close()
+    }
+
     // A minimal HTTP/1.1 server on a raw ServerSocket (android.jar on the unit-test compile classpath has no
     // com.sun.net.httpserver): one request per connection, Content-Length bodies, Connection: close.
     private class TinyHttpServer(private val handler: (Req) -> Resp) : AutoCloseable {
