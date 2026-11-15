@@ -1,0 +1,725 @@
+// AVPN Scanner: shared test vectors for the other implementations of the contract (the Go probe engine, the
+// Swift bridge of the iOS extension, the Kotlin side on Android - none of them links Qt) and for later lanes
+// that drive the C++ machine (coordinator, QML mocks). This program REPLAYS tests/vectors/scan_*_vectors.json
+// against the real C++ code (default), so the files can never drift from it, and re-records them from the
+// definitions below (--record; only after a deliberate behaviour change; the JSON diff is part of the review).
+// --record REFUSES TO WRITE when any self-check fails (scenario expectations, per-step invariants, the
+// expected outcome of every host vector).
+//
+// ---- scan_host_vectors.json (ScanHostContract.h, `tribe-scan-v1`) ---------------------------------------
+// { "schema": 1, "version": "tribe-scan-v1",
+//   "requests": [ { "name", "json": <request object exactly as sent>, "expect": { "error": "" | "unknown_action" |
+//                   "version" | "bad_request", "detail": str (bad_request only), "decoded": SUMMARY | null } } ],
+//   "replies":  [ { "name", "json": <reply object or a string = raw bytes that are not an object>,
+//                   "expect": { "kind": "caps" | "ack" | "progress" | "error", "error": str, "decoded": SUMMARY } } ] }
+// A host implementation (Go, Swift, Kotlin): every request vector must be accepted or refused exactly as
+// stated (same error code; bad_request detail = the first offending field) and a refusal must be answered as
+// {"error": code}; every reply vector is a reply the app accepts as stated - a host's own encoder must produce
+// replies that decode to the same SUMMARY. SUMMARY = the decoded fields in a canonical object (see
+// requestSummary / replySummary below); secrets appear only as their length ("token_len", "config_len").
+//
+// ---- scan_machine_vectors.json (ScanMachine.h) ------------------------------------------------------------
+// { "schema": 1, "clock": "wall-clock ms; a fake origin",
+//   "scenarios": [ { "name", "rules": [str], "caps": CAPS, "ledger": [...],
+//                    "steps": [ { "event": EVENT (scan_world.h: {event, now_ms, args}),
+//                                 "expect": { "actions": [ACTION (scanActionToJson)], "wake_at_ms": int,
+//                                             "view": VIEW (scanViewToJson) | null (= unchanged) } } ] } ] }
+// A scenario starts with a NEW machine built from CAPS, the ledger restored. Actions compare as an ordered
+// list, objects by exact key set and value.
+//
+// ---- scan_race_vectors.json (ScanAutoRace.h) ----------------------------------------------------------------
+// { "schema": 1, "cases": [ { "name", "config": {enabled, alternates, stagger_ms, commit_bytes, probe_total_ms},
+//   "candidates": [{id, tier, rank, lkg, eligible}], "live": bool,
+//   "steps": [ { "event": "start" | "progress" | "failed" | "commit_failed" | "tick" | "cancel", "id", "bytes",
+//                "now_ms", "expect": { "actions": [{kind, id, tier, reason}], "wake_at_ms", "state", "tier" } } ] } ] }
+//
+// Build/run: build_scan_core.sh  (re-record: build_scan_core.sh --record)
+#include "scan_scenarios.h"
+
+#include "../ScanAutoRace.h"
+#include "../ScanHostContract.h"
+#include "../ScanMachine.h"
+
+#include <QCoreApplication>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+
+#include <cstdio>
+
+using namespace avpn;
+using namespace scantest;
+
+static int g_fail = 0, g_total = 0;
+static void check(bool ok, const QString &what)
+{
+    ++g_total;
+    if (!ok) {
+        ++g_fail;
+        std::printf("FAIL %s\n", qPrintable(what));
+    }
+}
+
+// --- summaries ------------------------------------------------------------------------------------------
+
+static QJsonObject candSummary(const ScanHostCandidate &c)
+{
+    return QJsonObject{{QStringLiteral("id"), c.id}, {QStringLiteral("kind"), QLatin1String(scanProbeKindName(c.kind))},
+                       {QStringLiteral("config_len"), c.config.size()},
+                       {QStringLiteral("entry"), c.entryIp.isEmpty() ? QString() : c.entryIp + QLatin1Char(':') + QString::number(c.entryPort)},
+                       {QStringLiteral("reach_at_ms"), double(c.reachAtMs)}, {QStringLiteral("profile_id"), c.profileId},
+                       {QStringLiteral("early_retry"), c.earlyRetry}, {QStringLiteral("dns_plan"), c.dnsPlan},
+                       {QStringLiteral("cost_bytes"), double(c.costBytes)}};
+}
+
+static QJsonObject requestSummary(const ScanHostRequest &r)
+{
+    static const char *names[] = {"scan_caps", "scan_start", "scan_add", "scan_poll", "scan_cancel"};
+    QJsonObject o{{QStringLiteral("action"), QLatin1String(names[int(r.action)])}};
+    if (r.action == ScanHostAction::Caps)
+        return o;
+    o.insert(QStringLiteral("scan_id"), r.start.scanId);
+    if (r.action == ScanHostAction::Poll)
+        o.insert(QStringLiteral("since"), double(r.since));
+    if (r.action == ScanHostAction::Add) {
+        QJsonArray cs;
+        for (const ScanHostCandidate &c : r.candidates)
+            cs << candSummary(c);
+        o.insert(QStringLiteral("candidates"), cs);
+    }
+    if (r.action == ScanHostAction::Start) {
+        o.insert(QStringLiteral("deadline_ms"), double(r.start.deadlineMs));
+        o.insert(QStringLiteral("max_bytes"), double(r.start.maxBytes));
+        o.insert(QStringLiteral("limits"), scanHostLimitsToJson(r.start.limits));
+        o.insert(QStringLiteral("probe"), QJsonObject{{QStringLiteral("base"), r.start.probeBase}, {QStringLiteral("path"), r.start.probePath},
+                                                      {QStringLiteral("token_len"), r.start.token.size()},
+                                                      {QStringLiteral("warm_bytes"), r.start.warmBytes}, {QStringLiteral("bytes"), r.start.bytes},
+                                                      {QStringLiteral("access_asn"), double(r.start.access.asn)},
+                                                      {QStringLiteral("access_net_token_len"), r.start.access.netToken.size()}});
+        QJsonArray cs;
+        for (const ScanHostCandidate &c : r.start.candidates)
+            cs << candSummary(c);
+        o.insert(QStringLiteral("candidates"), cs);
+    }
+    return o;
+}
+
+static QJsonObject replySummary(const ScanHostReply &r)
+{
+    QJsonObject o;
+    switch (r.kind) {
+    case ScanHostReplyKind::Caps:
+        o.insert(QStringLiteral("max_full_concurrent"), r.caps.maxFullConcurrent);
+        o.insert(QStringLiteral("max_leg_concurrent"), r.caps.maxLegConcurrent);
+        o.insert(QStringLiteral("max_awg_concurrent"), r.caps.maxAwgConcurrent);
+        o.insert(QStringLiteral("can_verify_composite"), r.caps.canVerifyComposite);
+        o.insert(QStringLiteral("dns_plan"), r.caps.dnsPlan);
+        o.insert(QStringLiteral("reach_stage"), r.caps.reachStage);
+        o.insert(QStringLiteral("needs_vpn"), r.caps.needsVpn);
+        o.insert(QStringLiteral("mem_mb"), r.caps.memMb);
+        o.insert(QStringLiteral("platform"), r.caps.platform);
+        break;
+    case ScanHostReplyKind::Ack:
+        o.insert(QStringLiteral("scan_id"), r.scanId);
+        o.insert(QStringLiteral("accepted"), r.accepted);
+        o.insert(QStringLiteral("mem_mb"), r.memMb);
+        break;
+    case ScanHostReplyKind::Progress: {
+        const ScanHostProgress &p = r.progress;
+        o.insert(QStringLiteral("scan_id"), p.scanId);
+        o.insert(QStringLiteral("seq"), double(p.seq));
+        o.insert(QStringLiteral("phase"), p.phase);
+        o.insert(QStringLiteral("bytes_spent"), double(p.bytesSpent));
+        o.insert(QStringLiteral("done"), p.done);
+        o.insert(QStringLiteral("reason"), p.reason);
+        o.insert(QStringLiteral("access_asn"), double(p.access.asn));
+        QJsonArray items;
+        for (const ScanProbeFacts &f : p.items)
+            items << scanProbeFactsToJson(f);
+        o.insert(QStringLiteral("items"), items);
+        break;
+    }
+    case ScanHostReplyKind::Error:
+        o.insert(QStringLiteral("code"), r.errorCode);
+        o.insert(QStringLiteral("mem_mb"), r.memMb);
+        o.insert(QStringLiteral("need_mb"), r.needMb);
+        break;
+    }
+    return o;
+}
+
+static const char *replyKindName(ScanHostReplyKind k)
+{
+    switch (k) {
+    case ScanHostReplyKind::Caps: return "caps";
+    case ScanHostReplyKind::Ack: return "ack";
+    case ScanHostReplyKind::Progress: return "progress";
+    case ScanHostReplyKind::Error: break;
+    }
+    return "error";
+}
+
+// --- host vectors ----------------------------------------------------------------------------------------
+
+static QJsonObject reqVector(const char *name, const QJsonValue &json, const char *expectError = "", const char *detail = "")
+{
+    return QJsonObject{{QStringLiteral("name"), QLatin1String(name)}, {QStringLiteral("json"), json},
+                       {QStringLiteral("want_error"), QLatin1String(expectError)}, {QStringLiteral("want_detail"), QLatin1String(detail)}};
+}
+
+static QByteArray rawOf(const QJsonValue &v)
+{
+    return v.isString() ? v.toString().toUtf8() : QJsonDocument(v.toObject()).toJson(QJsonDocument::Compact);
+}
+
+static QJsonObject requestExpect(const QJsonValue &json)
+{
+    ScanHostRequest r;
+    QString detail;
+    const ScanHostError e = scanDecodeRequest(rawOf(json), r, &detail);
+    QJsonObject x{{QStringLiteral("error"), QLatin1String(scanHostErrorName(e))}};
+    if (e == ScanHostError::BadRequest)
+        x.insert(QStringLiteral("detail"), detail);
+    x.insert(QStringLiteral("decoded"), e == ScanHostError::None ? QJsonValue(requestSummary(r)) : QJsonValue(QJsonValue::Null));
+    return x;
+}
+
+static QJsonObject replyExpect(const QJsonValue &json)
+{
+    const ScanHostReply r = scanDecodeReply(rawOf(json));
+    return QJsonObject{{QStringLiteral("kind"), QLatin1String(replyKindName(r.kind))},
+                       {QStringLiteral("error"), r.kind == ScanHostReplyKind::Error ? QLatin1String(scanHostErrorName(r.error)) : QLatin1String("")},
+                       {QStringLiteral("decoded"), replySummary(r)}};
+}
+
+static ScanStartRequest startSample(const ScanHostCaps &caps)
+{
+    // A real start request: the planner's schedule for the artboard world on this host, joined with test
+    // secrets the way the coordinator joins them (scanBuildStartRequest).
+    World w = baseWorld("vec", caps, ScanNetKind::Wifi);
+    ScanMachine m(caps);
+    ScanOpen o;
+    o.network = w.net;
+    o.current = liveOf(w, QStringLiteral("1"), true);
+    m.opened(o, kT0);
+    const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 80);
+    ScanAccess acc;
+    acc.asn = 64500;
+    acc.netToken = QStringLiteral("net-access");
+    const ScanAction *a = s.find(ScanActionKind::StartHostScan);
+    return scanBuildStartRequest(*a, QStringLiteral("tsc1.TEST-NOT-A-TOKEN"), QStringLiteral("https://api.example.test"), acc,
+                                 [](const ScanCandidate &c) { return QStringLiteral("{\"test-config-for\":\"%1\"}").arg(c.id); });
+}
+
+static QJsonObject hostVectors()
+{
+    QJsonArray reqs;
+    const QJsonObject slice1 = scanEncodeStart(startSample(hostIosSlice1()));
+    const QJsonObject full = scanEncodeStart(startSample(hostMac()));
+    reqs << reqVector("caps", scanEncodeCaps());
+    reqs << reqVector("start_first_slice_ios", slice1);
+    reqs << reqVector("start_full_host_legs_awg", full);
+    ScanHostCandidate fu;
+    fu.id = up(3) + QStringLiteral("#full");
+    fu.kind = ScanProbeKind::XrayFull;
+    fu.config = QStringLiteral("{\"test\":true}");
+    fu.profileId = QStringLiteral("00000000000000a3");
+    fu.earlyRetry = true;
+    fu.costBytes = 82944;
+    reqs << reqVector("add_follow_up", scanEncodeAdd(QStringLiteral("scan-1789000000000-1"), {fu}));
+    reqs << reqVector("poll", scanEncodePoll(QStringLiteral("scan-1789000000000-1"), 12));
+    reqs << reqVector("cancel", scanEncodeCancel(QStringLiteral("scan-1789000000000-1")));
+    reqs << reqVector("unknown_action", QJsonObject{{QStringLiteral("action"), QStringLiteral("scan_teleport")}}, "unknown_action");
+    reqs << reqVector("other_channel_action", QJsonObject{{QStringLiteral("action"), QStringLiteral("status")}}, "unknown_action");
+    QJsonObject v = full;
+    v.insert(QStringLiteral("version"), QStringLiteral("tribe-scan-v2"));
+    reqs << reqVector("version_mismatch", v, "version");
+    QJsonObject nt = full;
+    QJsonObject probe = nt.value(QStringLiteral("probe")).toObject();
+    probe.remove(QStringLiteral("token"));
+    nt.insert(QStringLiteral("probe"), probe);
+    reqs << reqVector("missing_token", nt, "bad_request", "probe.token");
+    QJsonObject http = full;
+    probe = http.value(QStringLiteral("probe")).toObject();
+    probe.insert(QStringLiteral("base"), QStringLiteral("http://plain.example"));
+    http.insert(QStringLiteral("probe"), probe);
+    reqs << reqVector("plain_http_base", http, "bad_request", "probe.base");
+    QJsonObject nc = full;
+    QJsonArray cs = nc.value(QStringLiteral("candidates")).toArray();
+    QJsonObject c0 = cs.at(0).toObject();
+    c0.remove(QStringLiteral("config"));
+    cs[0] = c0;
+    nc.insert(QStringLiteral("candidates"), cs);
+    reqs << reqVector("candidate_without_config", nc, "bad_request", "candidates");
+    QJsonObject lim = full;
+    QJsonObject l = lim.value(QStringLiteral("limits")).toObject();
+    l.insert(QStringLiteral("concurrency"), 999);
+    lim.insert(QStringLiteral("limits"), l);
+    reqs << reqVector("limit_out_of_range", lim, "bad_request", "concurrency");
+    QJsonObject old = slice1;
+    l = old.value(QStringLiteral("limits")).toObject();
+    for (const char *k : {"leg_concurrency", "awg_concurrency", "awg_handshake_ms", "awg_prime_echoes", "awg_spacing_ms"})
+        l.remove(QLatin1String(k));
+    old.insert(QStringLiteral("limits"), l);
+    reqs << reqVector("first_slice_app_without_pool_fields", old);
+    QJsonObject fut = full;
+    fut.insert(QStringLiteral("future_field"), QJsonObject{{QStringLiteral("x"), 1}});
+    reqs << reqVector("unknown_field_ignored", fut);
+    reqs << reqVector("not_json", QJsonValue(QStringLiteral("{nope")), "bad_request", "json");
+    reqs << reqVector("poll_negative_since", QJsonObject{{QStringLiteral("action"), QStringLiteral("scan_poll")}, {QStringLiteral("scan_id"), QStringLiteral("s")},
+                                                         {QStringLiteral("since"), -1}}, "bad_request", "since");
+    QJsonArray outReqs;
+    for (const QJsonValue &x : reqs) {
+        QJsonObject o = x.toObject();
+        o.insert(QStringLiteral("expect"), requestExpect(o.value(QStringLiteral("json"))));
+        // self-check: the vector means what its name says
+        check(o.value(QStringLiteral("expect")).toObject().value(QStringLiteral("error")).toString() == o.value(QStringLiteral("want_error")).toString(),
+              QStringLiteral("request vector ") + o.value(QStringLiteral("name")).toString());
+        if (!o.value(QStringLiteral("want_detail")).toString().isEmpty())
+            check(o.value(QStringLiteral("expect")).toObject().value(QStringLiteral("detail")).toString() == o.value(QStringLiteral("want_detail")).toString(),
+                  QStringLiteral("request vector detail ") + o.value(QStringLiteral("name")).toString());
+        o.remove(QStringLiteral("want_error"));
+        o.remove(QStringLiteral("want_detail"));
+        outReqs << o;
+    }
+
+    QJsonArray reps;
+    const auto rep = [&reps](const char *name, const QJsonValue &json, const char *wantKind, const char *wantError = "") {
+        reps << QJsonObject{{QStringLiteral("name"), QLatin1String(name)}, {QStringLiteral("json"), json},
+                            {QStringLiteral("want_kind"), QLatin1String(wantKind)}, {QStringLiteral("want_error"), QLatin1String(wantError)}};
+    };
+    rep("caps_first_slice_ios", QJsonObject{{QStringLiteral("type"), QStringLiteral("scan_caps")}, {QStringLiteral("version"), QStringLiteral("tribe-scan-v1")},
+                                             {QStringLiteral("max_full_concurrent"), 1}, {QStringLiteral("can_verify_composite"), false},
+                                             {QStringLiteral("needs_vpn"), true}, {QStringLiteral("kinds"), QJsonArray{QStringLiteral("xray_full")}},
+                                             {QStringLiteral("mem_mb"), 31}}, "caps");
+    rep("caps_macos_service", scanEncodeCapsReply(hostMac(), {QStringLiteral("xray_full"), QStringLiteral("xray_leg"), QStringLiteral("awg_mini")}), "caps");
+    ScanHostCaps android;
+    android.maxFullConcurrent = 1;
+    android.maxLegConcurrent = 4;
+    android.dnsPlan = true;
+    android.maxAwgConcurrent = 2;
+    android.platform = QStringLiteral("android");
+    rep("caps_android_vpnservice", scanEncodeCapsReply(android, {QStringLiteral("xray_full"), QStringLiteral("xray_leg"), QStringLiteral("awg_mini")}), "caps");
+    rep("caps_pools_without_kinds", scanEncodeCapsReply(hostMac(), {QStringLiteral("xray_full")}), "caps");
+    rep("caps_version_mismatch", QJsonObject{{QStringLiteral("type"), QStringLiteral("scan_caps")}, {QStringLiteral("version"), QStringLiteral("tribe-scan-v9")}},
+        "error", "version");
+    rep("ack", scanEncodeAck(QStringLiteral("scan-1789000000000-1"), 12, 38), "ack");
+    ScanHostProgress p;
+    p.scanId = QStringLiteral("scan-1789000000000-1");
+    p.seq = 4;
+    p.phase = QStringLiteral("data");
+    ScanProbeFacts r1;
+    r1.id = QStringLiteral("4:xray");
+    r1.stage = ScanStage::Reach;
+    r1.seq = 1;
+    r1.reachOk = true;
+    r1.reachMs = 84;
+    ScanProbeFacts r2 = r1;
+    r2.id = QStringLiteral("7:xray");
+    r2.seq = 2;
+    r2.reachOk = false;
+    r2.reachMs = 1500;
+    r2.error = ScanProbeError::ReachTimeout;
+    ScanProbeFacts d1;
+    d1.id = up(1);
+    d1.seq = 3;
+    d1.httpStatus = 200;
+    d1.ttfb1Ms = 410;
+    d1.rttMs = 62;
+    d1.t64Ms = 180;
+    d1.durationMs = 760;
+    d1.bytesRequested = d1.bytesReceived = 65536;
+    d1.shaOk = true;
+    d1.egressClass = QStringLiteral("other");
+    d1.egressAsn = 64600;
+    d1.egressNetToken = QStringLiteral("net-exit");
+    d1.dnsExercised = true;
+    d1.spentBytes = 83456;
+    ScanProbeFacts a1;
+    a1.id = QStringLiteral("2");
+    a1.seq = 4;
+    a1.handshakeOk = true;
+    a1.handshakeMs = 70;
+    a1.echoSent = 1;
+    a1.echoReplies = 0;     // the prime echo was lost (S4): diagnostic only
+    a1.httpStatus = 200;
+    a1.ttfb1Ms = 390;
+    a1.rttMs = 51;
+    a1.t64Ms = 230;
+    a1.durationMs = 650;
+    a1.bytesRequested = a1.bytesReceived = 65536;
+    a1.shaOk = true;
+    a1.egressClass = QStringLiteral("tribe-node");
+    a1.egressNode = QStringLiteral("2");
+    a1.spentBytes = 85292;
+    p.items << r1 << r2 << d1 << a1;
+    ScanProbeFacts x1;
+    x1.id = QStringLiteral("4:xray");
+    x1.seq = 5;
+    x1.httpStatus = 200;
+    x1.ttfb1Ms = 300;
+    x1.rttMs = 44;
+    x1.t64Ms = 150;
+    x1.durationMs = 520;
+    x1.bytesRequested = x1.bytesReceived = 65536;
+    x1.shaOk = true;
+    x1.egressClass = QStringLiteral("tribe-node");
+    x1.egressNode = QStringLiteral("4");
+    x1.spentBytes = 83456;
+    p.items << x1;
+    p.seq = 5;
+    p.bytesSpent = 182528 + 83456;
+    p.memMb = 34;
+    p.accessKnown = true;
+    p.access.asn = 64500;
+    p.access.netToken = QStringLiteral("net-access");
+    const QJsonObject pj = scanEncodeProgress(p);
+    rep("progress_reach_data_awg", pj, "progress");
+    ScanHostProgress done;
+    done.scanId = p.scanId;
+    done.seq = 4;
+    done.phase = QStringLiteral("done");
+    done.bytesSpent = 182528;
+    done.done = true;
+    done.reason = QStringLiteral("deadline");
+    rep("progress_done_deadline", scanEncodeProgress(done), "progress");
+    ScanHostProgress budget = done;
+    budget.reason = QStringLiteral("complete");
+    budget.phase = QStringLiteral("data");
+    ScanProbeFacts b1;
+    b1.id = QStringLiteral("10:xray");
+    b1.seq = 5;
+    b1.bytesRequested = 65536;
+    b1.error = ScanProbeError::Budget;
+    budget.items << b1;
+    rep("progress_item_budget_refusal", scanEncodeProgress(budget), "progress");
+    QJsonObject bad = pj;
+    QJsonArray items = bad.value(QStringLiteral("items")).toArray();
+    QJsonObject it3 = items.at(3).toObject();
+    it3.insert(QStringLiteral("echo_replies"), 2); // more replies than echoes sent
+    items[3] = it3;
+    bad.insert(QStringLiteral("items"), items);
+    rep("malformed_more_replies_than_echoes", bad, "error", "malformed");
+    bad = pj;
+    items = bad.value(QStringLiteral("items")).toArray();
+    QJsonObject it2 = items.at(2).toObject();
+    it2.insert(QStringLiteral("bytes"), QStringLiteral("65536"));
+    items[2] = it2;
+    bad.insert(QStringLiteral("items"), items);
+    rep("malformed_bytes_as_string", bad, "error", "malformed");
+    bad = pj;
+    bad.remove(QStringLiteral("done"));
+    rep("malformed_missing_done", bad, "error", "malformed");
+    QJsonObject extra = pj;
+    extra.insert(QStringLiteral("platform_detail"), QJsonObject{{QStringLiteral("whatever"), 1}});
+    rep("unknown_field_ignored", extra, "progress");
+    rep("error_unknown_action", QJsonObject{{QStringLiteral("error"), QStringLiteral("unknown_action")}}, "error", "unknown_action");
+    rep("error_memory_guard", QJsonObject{{QStringLiteral("error"), QStringLiteral("memory")}, {QStringLiteral("mem_mb"), 44}, {QStringLiteral("need_mb"), 12}},
+        "error", "memory");
+    rep("error_no_vpn", QJsonObject{{QStringLiteral("error"), QStringLiteral("no_vpn")}}, "error", "no_vpn");
+    rep("error_unknown_scan", QJsonObject{{QStringLiteral("error"), QStringLiteral("unknown_scan")}, {QStringLiteral("scan_id"), QStringLiteral("old")}},
+        "error", "unknown_scan");
+    rep("error_open_set", QJsonObject{{QStringLiteral("error"), QStringLiteral("thermal_throttle")}}, "error", "other");
+    rep("raw_not_json", QJsonValue(QStringLiteral("<html>captive portal</html>")), "error", "malformed");
+    rep("raw_empty", QJsonValue(QString()), "error", "malformed");
+    QJsonArray outReps;
+    for (const QJsonValue &x : reps) {
+        QJsonObject o = x.toObject();
+        o.insert(QStringLiteral("expect"), replyExpect(o.value(QStringLiteral("json"))));
+        const QJsonObject e = o.value(QStringLiteral("expect")).toObject();
+        check(e.value(QStringLiteral("kind")).toString() == o.value(QStringLiteral("want_kind")).toString()
+                  && e.value(QStringLiteral("error")).toString() == o.value(QStringLiteral("want_error")).toString(),
+              QStringLiteral("reply vector ") + o.value(QStringLiteral("name")).toString());
+        o.remove(QStringLiteral("want_kind"));
+        o.remove(QStringLiteral("want_error"));
+        outReps << o;
+    }
+    return QJsonObject{{QStringLiteral("schema"), 1}, {QStringLiteral("version"), QLatin1String(kScanHostVersion)},
+                       {QStringLiteral("requests"), outReqs}, {QStringLiteral("replies"), outReps}};
+}
+
+static void replayHost(const QJsonObject &f)
+{
+    check(f.value(QStringLiteral("schema")).toInt() == 1, QStringLiteral("host schema"));
+    for (const QJsonValue &x : f.value(QStringLiteral("requests")).toArray()) {
+        const QJsonObject o = x.toObject();
+        check(requestExpect(o.value(QStringLiteral("json"))) == o.value(QStringLiteral("expect")).toObject(),
+              QStringLiteral("request ") + o.value(QStringLiteral("name")).toString());
+    }
+    for (const QJsonValue &x : f.value(QStringLiteral("replies")).toArray()) {
+        const QJsonObject o = x.toObject();
+        check(replyExpect(o.value(QStringLiteral("json"))) == o.value(QStringLiteral("expect")).toObject(),
+              QStringLiteral("reply ") + o.value(QStringLiteral("name")).toString());
+    }
+}
+
+// --- machine vectors ------------------------------------------------------------------------------------
+
+static QJsonObject machineVectors()
+{
+    QJsonArray out;
+    for (const Scenario &s : scenarios()) {
+        Driver d(s.world());
+        d.run();
+        Fail f;
+        checkAllSteps(d, f, s.name);
+        s.expect(d, f);
+        for (const QString &x : f.list)
+            check(false, s.name + QStringLiteral(": ") + x);
+        QJsonArray steps;
+        QJsonObject prev;
+        for (const Recorded &r : d.steps) {
+            QJsonObject e{{QStringLiteral("actions"), actionsJson(r.step)}, {QStringLiteral("wake_at_ms"), double(r.step.wakeAtMs)}};
+            e.insert(QStringLiteral("view"), r.view == prev ? QJsonValue(QJsonValue::Null) : QJsonValue(r.view));
+            prev = r.view;
+            steps << QJsonObject{{QStringLiteral("event"), r.event}, {QStringLiteral("expect"), e}};
+        }
+        QJsonArray rules;
+        for (const QString &x : s.rules)
+            rules << x;
+        out << QJsonObject{{QStringLiteral("name"), s.name}, {QStringLiteral("rules"), rules}, {QStringLiteral("caps"), capsJson(d.w.caps)},
+                           {QStringLiteral("ledger"), d.w.ledger}, {QStringLiteral("steps"), steps}};
+    }
+    return QJsonObject{{QStringLiteral("schema"), 1}, {QStringLiteral("clock"), QStringLiteral("wall-clock ms; a fake origin")},
+                       {QStringLiteral("scenarios"), out}};
+}
+
+static void replayMachine(const QJsonObject &f)
+{
+    check(f.value(QStringLiteral("schema")).toInt() == 1, QStringLiteral("machine schema"));
+    for (const QJsonValue &sv : f.value(QStringLiteral("scenarios")).toArray()) {
+        const QJsonObject s = sv.toObject();
+        const QString name = s.value(QStringLiteral("name")).toString();
+        ScanMachine m(capsFrom(s.value(QStringLiteral("caps")).toObject()));
+        m.restoreBudget(s.value(QStringLiteral("ledger")).toArray());
+        QJsonObject lastView;
+        int i = 0;
+        for (const QJsonValue &stv : s.value(QStringLiteral("steps")).toArray()) {
+            const QJsonObject st = stv.toObject();
+            const QJsonObject e = st.value(QStringLiteral("event")).toObject();
+            const QJsonObject x = st.value(QStringLiteral("expect")).toObject();
+            const ScanStep step = applyScanEvent(m, e);
+            const qint64 now = qint64(e.value(QStringLiteral("now_ms")).toDouble());
+            if (!x.value(QStringLiteral("view")).isNull())
+                lastView = x.value(QStringLiteral("view")).toObject();
+            const QString where = name + QStringLiteral("#") + QString::number(i++);
+            check(actionsJson(step) == x.value(QStringLiteral("actions")).toArray(), where + QStringLiteral(" actions"));
+            check(qint64(x.value(QStringLiteral("wake_at_ms")).toDouble()) == step.wakeAtMs, where + QStringLiteral(" wake"));
+            check(scanViewToJson(m.view(now)) == lastView, where + QStringLiteral(" view"));
+        }
+    }
+}
+
+// --- race vectors ------------------------------------------------------------------------------------------
+
+struct RaceEv {
+    const char *event;
+    const char *id;
+    qint64 bytes;
+    qint64 now;
+};
+
+static QJsonObject raceStepJson(const ScanRaceStep &s, const ScanAutoRace &r)
+{
+    QJsonArray acts;
+    for (const ScanRaceAction &a : s.actions)
+        acts << QJsonObject{{QStringLiteral("kind"), QLatin1String(scanRaceActionName(a.kind))}, {QStringLiteral("id"), a.id},
+                            {QStringLiteral("tier"), a.tier}, {QStringLiteral("reason"), a.reason}};
+    return QJsonObject{{QStringLiteral("actions"), acts}, {QStringLiteral("wake_at_ms"), double(s.wakeAtMs)},
+                       {QStringLiteral("state"), QLatin1String(scanRaceStateName(r.state()))}, {QStringLiteral("tier"), r.tier()}};
+}
+
+static ScanRaceStep raceApply(ScanAutoRace &r, const QJsonObject &c, const QJsonObject &step)
+{
+    const QString e = step.value(QStringLiteral("event")).toString();
+    const qint64 now = qint64(step.value(QStringLiteral("now_ms")).toDouble());
+    const QString id = step.value(QStringLiteral("id")).toString();
+    if (e == QLatin1String("start")) {
+        QList<ScanRaceCandidate> cs;
+        for (const QJsonValue &v : c.value(QStringLiteral("candidates")).toArray()) {
+            const QJsonObject o = v.toObject();
+            cs << ScanRaceCandidate{o.value(QStringLiteral("id")).toString(), o.value(QStringLiteral("tier")).toInt(),
+                                    o.value(QStringLiteral("rank")).toInt(), o.value(QStringLiteral("lkg")).toBool(),
+                                    o.value(QStringLiteral("eligible")).toBool(true)};
+        }
+        const QJsonObject k = c.value(QStringLiteral("config")).toObject();
+        ScanRaceConfig cfg;
+        cfg.enabled = k.value(QStringLiteral("enabled")).toBool();
+        cfg.alternates = k.value(QStringLiteral("alternates")).toInt();
+        cfg.staggerMs = k.value(QStringLiteral("stagger_ms")).toInt();
+        cfg.commitBytes = k.value(QStringLiteral("commit_bytes")).toInt();
+        cfg.probeTotalMs = k.value(QStringLiteral("probe_total_ms")).toInt();
+        return r.start(cs, c.value(QStringLiteral("live")).toBool(), cfg, now);
+    }
+    if (e == QLatin1String("progress"))
+        return r.probeProgress(id, qint64(step.value(QStringLiteral("bytes")).toDouble()), now);
+    if (e == QLatin1String("failed"))
+        return r.probeFailed(id, QStringLiteral("no_data"), now);
+    if (e == QLatin1String("commit_failed"))
+        return r.commitFailed(id, now);
+    if (e == QLatin1String("cancel"))
+        return r.cancel(now);
+    return r.tick(now);
+}
+
+static QJsonObject raceCase(const char *name, bool enabled, bool live, const QList<ScanRaceCandidate> &cands, const QList<RaceEv> &evs,
+                            int alternates = 3)
+{
+    const ScanRaceConfig d = scanRaceConfigFrom(ScanTunables(), enabled);
+    QJsonObject c{{QStringLiteral("name"), QLatin1String(name)}, {QStringLiteral("live"), live},
+                  {QStringLiteral("config"), QJsonObject{{QStringLiteral("enabled"), enabled}, {QStringLiteral("alternates"), alternates},
+                                                         {QStringLiteral("stagger_ms"), d.staggerMs}, {QStringLiteral("commit_bytes"), d.commitBytes},
+                                                         {QStringLiteral("probe_total_ms"), d.probeTotalMs}}}};
+    QJsonArray cs;
+    for (const ScanRaceCandidate &x : cands)
+        cs << QJsonObject{{QStringLiteral("id"), x.id}, {QStringLiteral("tier"), x.tier}, {QStringLiteral("rank"), x.rank},
+                          {QStringLiteral("lkg"), x.lastKnownGood}, {QStringLiteral("eligible"), x.eligible}};
+    c.insert(QStringLiteral("candidates"), cs);
+    ScanAutoRace r;
+    QJsonArray steps;
+    for (const RaceEv &e : evs) {
+        QJsonObject st{{QStringLiteral("event"), QLatin1String(e.event)}, {QStringLiteral("id"), QLatin1String(e.id)},
+                       {QStringLiteral("bytes"), double(e.bytes)}, {QStringLiteral("now_ms"), double(e.now)}};
+        const ScanRaceStep s = raceApply(r, c, st);
+        check(r.inFlight().size() <= 1 + alternates, QString::fromLatin1(name) + QStringLiteral(": race width"));
+        st.insert(QStringLiteral("expect"), raceStepJson(s, r));
+        steps << st;
+    }
+    c.insert(QStringLiteral("steps"), steps);
+    return c;
+}
+
+static QJsonObject raceVectors()
+{
+    const QList<ScanRaceCandidate> one{{QStringLiteral("own-a"), 0, 1, false, true}, {QStringLiteral("own-lkg"), 0, 5, true, true},
+                                       {QStringLiteral("own-b"), 0, 2, false, true}, {QStringLiteral("own-c"), 0, 3, false, true},
+                                       {QStringLiteral("own-d"), 0, 4, false, true}, {QStringLiteral("up-1"), 1, 0, false, true},
+                                       {QStringLiteral("up-2"), 1, 1, true, true}, {QStringLiteral("own-x"), 0, 0, false, false}};
+    QJsonArray cases;
+    cases << raceCase("disabled", false, false, one, {{"start", "", 0, 1000}});
+    cases << raceCase("live_session_never_moved", true, true, one, {{"start", "", 0, 1000}, {"tick", "", 0, 2000}});
+    cases << raceCase("lkg_first_then_alternates_commit", true, false, one,
+                      {{"start", "", 0, 1000}, {"tick", "", 0, 1250}, {"tick", "", 0, 1500}, {"tick", "", 0, 1750}, {"tick", "", 0, 2000},
+                       {"progress", "own-b", 12000, 2100}, {"progress", "own-b", 24576, 2300}, {"progress", "own-a", 30000, 2400}});
+    cases << raceCase("failure_frees_slot_with_stagger", true, false, one,
+                      {{"start", "", 0, 1000}, {"tick", "", 0, 1250}, {"tick", "", 0, 1500}, {"tick", "", 0, 1750},
+                       {"failed", "own-lkg", 0, 1800}, {"tick", "", 0, 2000}, {"failed", "own-a", 0, 2100}, {"tick", "", 0, 2350}});
+    cases << raceCase("tier_blocked_until_exhausted", true, false, one,
+                      {{"start", "", 0, 0}, {"tick", "", 0, 250}, {"tick", "", 0, 500}, {"tick", "", 0, 750},
+                       {"failed", "own-lkg", 0, 900}, {"failed", "own-a", 0, 950}, {"tick", "", 0, 1000}, {"failed", "own-b", 0, 1100},
+                       {"failed", "own-c", 0, 1200}, {"tick", "", 0, 5250}, {"progress", "up-2", 24576, 5600}});
+    cases << raceCase("commit_failed_resumes", true, false, one,
+                      {{"start", "", 0, 0}, {"tick", "", 0, 250}, {"progress", "own-lkg", 24576, 400}, {"commit_failed", "own-lkg", 0, 1500},
+                       {"tick", "", 0, 1750}});
+    cases << raceCase("give_up", true, false, {{QStringLiteral("solo"), 0, 0, true, true}},
+                      {{"start", "", 0, 0}, {"tick", "", 0, 5000}});
+    cases << raceCase("no_alternates", true, false, one, {{"start", "", 0, 0}, {"tick", "", 0, 250}, {"failed", "own-lkg", 0, 300}}, 0);
+    cases << raceCase("cancel", true, false, one, {{"start", "", 0, 0}, {"tick", "", 0, 250}, {"cancel", "", 0, 300}});
+    return QJsonObject{{QStringLiteral("schema"), 1}, {QStringLiteral("cases"), cases}};
+}
+
+static void replayRace(const QJsonObject &f)
+{
+    check(f.value(QStringLiteral("schema")).toInt() == 1, QStringLiteral("race schema"));
+    for (const QJsonValue &cv : f.value(QStringLiteral("cases")).toArray()) {
+        const QJsonObject c = cv.toObject();
+        ScanAutoRace r;
+        int i = 0;
+        for (const QJsonValue &sv : c.value(QStringLiteral("steps")).toArray()) {
+            const QJsonObject st = sv.toObject();
+            const ScanRaceStep s = raceApply(r, c, st);
+            check(raceStepJson(s, r) == st.value(QStringLiteral("expect")).toObject(),
+                  c.value(QStringLiteral("name")).toString() + QStringLiteral("#") + QString::number(i++));
+        }
+    }
+}
+
+// --- files ---------------------------------------------------------------------------------------------------
+
+static QJsonObject readJson(const QString &path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        check(false, QStringLiteral("cannot read ") + path);
+        return QJsonObject();
+    }
+    QJsonParseError e{};
+    const QJsonDocument d = QJsonDocument::fromJson(f.readAll(), &e);
+    check(e.error == QJsonParseError::NoError && d.isObject(), QStringLiteral("parse ") + path);
+    return d.object();
+}
+
+static bool writeJson(const QString &path, const QJsonObject &o)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return false;
+    return f.write(QJsonDocument(o).toJson(QJsonDocument::Indented)) > 0;
+}
+
+// The machine file: one compact line per step (line-based diffs, about a quarter of the indented size).
+static bool writeMachineJson(const QString &path, const QJsonObject &o)
+{
+    const auto c = [](const QJsonValue &v) {
+        return v.isObject() ? QJsonDocument(v.toObject()).toJson(QJsonDocument::Compact)
+                            : QJsonDocument(v.toArray()).toJson(QJsonDocument::Compact);
+    };
+    QByteArray out = "{\n\"schema\": 1,\n\"clock\": " + c(QJsonArray{o.value(QStringLiteral("clock"))}).mid(1).chopped(1)
+                     + ",\n\"scenarios\": [\n";
+    const QJsonArray sc = o.value(QStringLiteral("scenarios")).toArray();
+    for (int i = 0; i < sc.size(); ++i) {
+        QJsonObject head = sc.at(i).toObject();
+        const QJsonArray steps = head.take(QStringLiteral("steps")).toArray();
+        QByteArray h = c(head);
+        h.chop(1);
+        out += h + ",\"steps\": [\n";
+        for (int k = 0; k < steps.size(); ++k)
+            out += c(steps.at(k)) + (k + 1 < steps.size() ? ",\n" : "\n");
+        out += i + 1 < sc.size() ? "]},\n" : "]}\n";
+    }
+    out += "]\n}\n";
+    QJsonParseError e{};
+    if (QJsonDocument::fromJson(out, &e) != QJsonDocument(o) || e.error != QJsonParseError::NoError)
+        return false; // the text must read back as exactly the same document
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return false;
+    return f.write(out) == out.size();
+}
+
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const QStringList args = app.arguments();
+    const int di = args.indexOf(QStringLiteral("--dir"));
+    const QString dir = di > 0 && di + 1 < args.size() ? args.at(di + 1) : QStringLiteral("vectors");
+    if (args.contains(QStringLiteral("--record"))) {
+        const QJsonObject host = hostVectors();
+        const QJsonObject machine = machineVectors();
+        const QJsonObject race = raceVectors();
+        // the recorded files must replay against the same code before they may be written
+        replayHost(host);
+        replayMachine(machine);
+        replayRace(race);
+        if (g_fail) {
+            std::printf("recording REFUSED: %d of %d self-checks failed - nothing written\n", g_fail, g_total);
+            return 1;
+        }
+        const bool ok = writeJson(dir + QStringLiteral("/scan_host_vectors.json"), host)
+                        && writeMachineJson(dir + QStringLiteral("/scan_machine_vectors.json"), machine)
+                        && writeJson(dir + QStringLiteral("/scan_race_vectors.json"), race);
+        std::printf(ok ? "recorded into %s (%d self-checks)\n" : "FAILED to write into %s\n", qPrintable(dir), g_total);
+        return ok ? 0 : 1;
+    }
+    replayHost(readJson(dir + QStringLiteral("/scan_host_vectors.json")));
+    replayMachine(readJson(dir + QStringLiteral("/scan_machine_vectors.json")));
+    replayRace(readJson(dir + QStringLiteral("/scan_race_vectors.json")));
+    if (g_fail) {
+        std::printf("scan_vectors_check: %d of %d FAILED\n", g_fail, g_total);
+        return 1;
+    }
+    std::printf("scan_vectors_check: OK (%d checks)\n", g_total);
+    return 0;
+}

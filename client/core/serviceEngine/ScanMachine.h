@@ -1,0 +1,2826 @@
+// client/core/serviceEngine/ScanMachine.h
+// AVPN serviceEngine - the Scanner («Сканер») as a pure state machine: events in, actions out, plus the
+// whole view state the screen binds. [header-only, QtCore values; no timers, no I/O, no globals]
+//
+// ==== CONNECT-INVARIANTS §32 (owner decision 15.11.2026) ====================================================
+// THE SCAN RUNS BESIDE THE TUNNEL AND NEVER SWITCHES IT. The only path from the Scanner to the tunnel is the
+// user's tap on a row: ConnectRow = the existing pinAndReconnect of the servers screen plus a one-attempt
+// order hint (the visible order after the country filter, starting after the tapped row) that the existing
+// ladder (ServiceEngine::nextCandidate) consumes for that attempt only. The machine never connects,
+// disconnects or moves the tunnel on its own. Exactly three actions touch the tunnel
+// (scanActionTouchesTunnel), each a test in tests/scan_core_check.cpp:
+//   ConnectRow        - only from rowTapped (the user's tap);
+//   ConnectForScan    - only when a scan is requested (open, «Повторить», the Wi-Fi intent) on a host that
+//                       needs the VPN (iPhone: probes run inside the tunnel extension, plan A1) while no tunnel
+//                       is up or coming up: the normal connect (StartOrigin::Scanner, network memory first).
+//                       The VPN then STAYS ON after the scan;
+//   DisconnectForScan - the single exception that turns the VPN off: «Остановить» / leaving the screen
+//                       DURING that first connect step (phase Connecting) when this machine's own
+//                       ConnectForScan started it. Never after the data passed, never for a tunnel the user
+//                       started.
+// The scan's own deadline and the light-check bound are wake-ups of this machine (wakeAtMs); they stop
+// probes and fill the screen, they never act on the tunnel. An AmneziaWG mini-session (the device's own key)
+// is never planned for, and leaves the scan the moment it becomes, the live tunnel's node or the target of a
+// connect attempt in progress (awg-probe-plan.md §5: the same key there would move the live endpoint).
+// =============================================================================================================
+//
+// Plan ~/avpn-build/plans/provider-pool/scanner-client-plan.md §1 (states S0-S11, timers, filters, the reality
+// table 1.4), §2.1, §2.5-§2.10, §4.4; artboard vpn-scanner.js (demo logic). Behaviour, each a test:
+//  - Open (S0): a cached result of this network shows at once (rows marked fromCache, caption «Проверено
+//    N мин назад», shown up to kScanCacheShowMaxMs while a fresh scan runs; dropped when the scan finishes
+//    unless re-verified). Inside the cooldown after a COMPLETED scan of the same network: the last result
+//    and no new scan (S6). A scan that was stopped or interrupted leaves no result: the next open scans.
+//  - Cooldown scan_manual_cooldown_s from the scan START, held by this machine (lives in the coordinator,
+//    survives leaving the page).
+//  - Cellular budget (ScanBudget.h): a scan starts only when the rolling hour covers its projection; the
+//    button becomes «Повторить через N мин» (hint «Лимит сканов в мобильной сети на этот час»).
+//  - Flow: Preparing (manifest requested) -> [Connecting (S1, VPN-required host, VPN off)] -> Reach (S2) ->
+//    Data (S3: from the first data item or the host's phase) -> Self (S4: the light checks of «Ваше
+//    подключение», only with a live connection, bounded by scan_light_timeout_ms) -> Done (S5) | Empty (S7).
+//    NoScan = a scan could not run (scanner switched off / manifest unavailable, budget, host error,
+//    network changed while showing results): cached rows within scan_cache_works_ttl_s are the result.
+//  - Stop at scan_stop_works working rows (works + slow, the live connection included) or scan_stop_ms
+//    after the host start (S1 not counted).
+//  - Provider candidates are probed only under a `kind: probe` lease (seats, §2.8): at most `concurrency`
+//    leases held or asked at once, asked only when fewer than `concurrency` own (tier 0) candidates are
+//    still open (tier 0 first, D9), never for a tier whose lower tiers already have scan_list_target_works
+//    working rows, never when spent + leased costs + its cost would pass the scan's byte cap; released
+//    right after its result and on every stop; a grant that arrives after the stop is released at once.
+//    no_seat / rate_limited / transport -> «Не проверено» (never «Не работает»); disabled / not_entitled /
+//    over_quota / lease_gone -> the candidate is dropped.
+//  - Rows: at most scan_list_target_works verified rows (the live connection, the connecting row and rows
+//    whose connect failed always kept; the rest admitted by tier first, fresh before cached, then speed),
+//    shown by speed class (fast, medium, slow), then ms, then tier, rank, id - a total order, so a row moves
+//    only when its own facts change; the live connection sits where its live ms puts it (artboard). Then
+//    at most scan_unverified_rows_max «Не проверено» rows, only while fewer than the cap are verified.
+//  - Country filter after the scan (the menu is disabled while scanning, hidden with one country), reset
+//    by a new scan; the attempt order hint follows the filtered order.
+//  - Tap (S8): during a scan the scan stops at once and keeps its fresh rows. Connecting -> «Подключение…»;
+//    the engine's live data (vpnState dataFlowing) -> «Подключено», the screen STAYS (owner 15.11), the card
+//    refills for the new node; connectFailed -> «Не удалось» + warning shade «… подключаем следующую» while
+//    the hint has a candidate left, else «… проверьте снова через минуту».
+//  - Card «Ваше подключение»: Off without a live data path; Filling / Filled from the light facts; Checking
+//    while the button's check runs («Проверяем…»); Checked after the report: shade success (sent) or info
+//    (queued offline, «Отчёт уйдёт, когда появится связь»). The report is always sent (the coordinator).
+//  - Empty (S7): «Понял, подключусь к Wi‑Fi» (cellular) arms the Wi-Fi intent for scan_wifi_rescan_window_s:
+//    a Wi-Fi network delivered while the app is in front (networkChanged with appInFront, or appForeground)
+//    opens the Scanner and scans once (A5).
+//  - Network change during a scan: the scan is cancelled (its finished results still reported under the old
+//    key) and restarted on the new network; while showing results: the new network's cached rows (NoScan,
+//    cooldown cleared).
+//  - Outcomes (ScanOutcomes.h): one batch per scan (also for a cancelled one: what was measured is true),
+//    one per tap's connect chain. Budget actuals go to the ledger at every scan end (PersistBudget).
+//
+// Clock: `now` = wall-clock milliseconds (QDateTime::currentMSecsSinceEpoch) - the cached results and the
+// budget ledger are persisted across launches. A value earlier than the last one is read as the last one.
+// The coordinator calls tick(now) at or after wakeAtMs from a timer it already has (the poll timer of the
+// host, 300 ms, runs anyway while the screen is open); view(now) may be re-read at nextChangeAtMs.
+//
+// Upstream Amnezia has no counterpart.
+#pragma once
+
+#include "ScanBudget.h"
+#include "ScanClass.h"
+#include "ScanHostContract.h"
+#include "ScanOutcomes.h"
+#include "ScanPlan.h"
+#include "ScanTunables.h"
+#include "ScanTypes.h"
+#include "ShadeQueue.h"
+
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QList>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+#include <QVector>
+
+#include <algorithm>
+#include <climits>
+
+namespace avpn {
+
+inline constexpr qint64 kScanCacheShowMaxMs = 24LL * 3600 * 1000; // cached rows older than this are never shown
+
+// --- phases --------------------------------------------------------------------------------------------------
+
+enum class ScanPhase { Idle, Preparing, Connecting, Reach, Data, Self, Done, Empty, NoScan };
+
+inline const char *scanPhaseName(ScanPhase p)
+{
+    switch (p) {
+    case ScanPhase::Idle: return "idle";
+    case ScanPhase::Preparing: return "preparing";
+    case ScanPhase::Connecting: return "connecting";
+    case ScanPhase::Reach: return "reach";
+    case ScanPhase::Data: return "data";
+    case ScanPhase::Self: return "self";
+    case ScanPhase::Done: return "done";
+    case ScanPhase::Empty: return "empty";
+    case ScanPhase::NoScan: break;
+    }
+    return "no_scan";
+}
+
+inline bool scanPhaseScanning(ScanPhase p)
+{
+    return p == ScanPhase::Preparing || p == ScanPhase::Connecting || p == ScanPhase::Reach || p == ScanPhase::Data
+           || p == ScanPhase::Self;
+}
+
+// --- actions -------------------------------------------------------------------------------------------------
+
+enum class ScanActionKind {
+    RequestManifest,    // networkKey: answer with manifestReady / manifestUnavailable
+    StartHostScan,      // scanId, candidates (no secrets), limits, deadlineMs, maxBytes, warmBytes, bytes
+    AddHostCandidates,  // scanId, candidates (provider candidates whose probe lease arrived)
+    StopHostScan,       // scanId: scan_cancel
+    RequestProbeLease,  // nodeId (candidate id), profileId: POST /v1/upstream/lease kind probe
+    ReleaseProbeLease,  // nodeId, profileId: DELETE the probe lease
+    StartLightChecks,   // nodeId: server + chips state + RU sites, answer with lightFact events
+    StartReportCheck,   // withConnection: the full check + report (sent ALWAYS)
+    ShowShade,          // shade: enqueue in the app's ShadeQueue
+    SendOutcomes,       // networkKey, outcomes: POST /v1/telemetry/path-outcomes (ScanOutcomeCollector batches)
+    PersistResults,     // cached: store per network key
+    PersistBudget,      // ledger: QSettings avpn/scanBudget
+    CloseScreen,        // leave the Scanner page
+    OpenScreen,         // open the Scanner page (the Wi-Fi intent fired)
+    // The only three that touch the tunnel (§32 above):
+    ConnectForScan,     // VPN-required host, VPN off: the normal connect
+    DisconnectForScan,  // Stop / leave during that connect step only
+    ConnectRow,         // the user's tap: pinAndReconnect(nodeId) + attempt order hint (ids, hintTtlMs)
+};
+
+inline const char *scanActionName(ScanActionKind k)
+{
+    switch (k) {
+    case ScanActionKind::RequestManifest: return "request_manifest";
+    case ScanActionKind::StartHostScan: return "start_host_scan";
+    case ScanActionKind::AddHostCandidates: return "add_host_candidates";
+    case ScanActionKind::StopHostScan: return "stop_host_scan";
+    case ScanActionKind::RequestProbeLease: return "request_probe_lease";
+    case ScanActionKind::ReleaseProbeLease: return "release_probe_lease";
+    case ScanActionKind::StartLightChecks: return "start_light_checks";
+    case ScanActionKind::StartReportCheck: return "start_report_check";
+    case ScanActionKind::ShowShade: return "show_shade";
+    case ScanActionKind::SendOutcomes: return "send_outcomes";
+    case ScanActionKind::PersistResults: return "persist_results";
+    case ScanActionKind::PersistBudget: return "persist_budget";
+    case ScanActionKind::CloseScreen: return "close_screen";
+    case ScanActionKind::OpenScreen: return "open_screen";
+    case ScanActionKind::ConnectForScan: return "connect_for_scan";
+    case ScanActionKind::DisconnectForScan: return "disconnect_for_scan";
+    case ScanActionKind::ConnectRow: break;
+    }
+    return "connect_row";
+}
+
+inline bool scanActionTouchesTunnel(ScanActionKind k)
+{
+    return k == ScanActionKind::ConnectForScan || k == ScanActionKind::DisconnectForScan || k == ScanActionKind::ConnectRow;
+}
+
+struct ScanAction {
+    ScanActionKind kind = ScanActionKind::RequestManifest;
+    QString scanId;
+    QString networkKey;
+    QString nodeId;
+    QString profileId;
+    ScanProbeKind probeKind = ScanProbeKind::None; // RequestProbeLease: the probe the seat is for (leg | full)
+    QStringList ids;                  // ConnectRow: the attempt order after the tapped row
+    qint64 hintTtlMs = 0;
+    QList<ScanCandidate> candidates;  // StartHostScan / AddHostCandidates
+    ScanHostLimits limits;
+    qint64 deadlineMs = 0;
+    qint64 maxBytes = -1;
+    int warmBytes = 0;
+    int bytes = 0;
+    ShadeRequest shade;
+    QList<ScanOutcomeItem> outcomes;
+    ScanCachedResult cached;
+    QJsonArray ledger;
+    bool withConnection = false;
+    QString reason;
+};
+
+struct ScanStep {
+    QVector<ScanAction> actions;
+    qint64 wakeAtMs = -1;
+
+    const ScanAction *find(ScanActionKind k) const
+    {
+        for (const ScanAction &a : actions)
+            if (a.kind == k)
+                return &a;
+        return nullptr;
+    }
+    bool has(ScanActionKind k) const { return find(k) != nullptr; }
+    int count(ScanActionKind k) const
+    {
+        int n = 0;
+        for (const ScanAction &a : actions)
+            n += a.kind == k ? 1 : 0;
+        return n;
+    }
+};
+
+// Probe seats of one step in batches for POST /v1/upstream/lease/probe-batch (at most `max` candidates per
+// call, UPSTREAM_PROBE_BATCH_MAX default 12). A grant has no renew token; release with the batch release or
+// DELETE with the device token. The machine still speaks per candidate (probeLeaseGranted / Refused).
+inline QList<QStringList> scanLeaseBatches(const QVector<ScanAction> &actions, int max = 12)
+{
+    QList<QStringList> out;
+    QStringList cur;
+    for (const ScanAction &a : actions) {
+        if (a.kind != ScanActionKind::RequestProbeLease)
+            continue;
+        cur << a.nodeId;
+        if (cur.size() >= qMax(1, max)) {
+            out << cur;
+            cur.clear();
+        }
+    }
+    if (!cur.isEmpty())
+        out << cur;
+    return out;
+}
+
+// --- inputs ----------------------------------------------------------------------------------------------------
+
+struct ScanOpen {
+    ScanNetwork network;
+    ScanCurrent current;
+    ScanCachedResult cached;   // the persisted result of this network key (may be absent)
+    bool withCheck = false;    // chat run_diag: scan, then run the button's check
+};
+
+struct ScanManifestInput {
+    ScanManifestView manifest;
+    QList<ScanOwnNode> ownNodes;
+    QSet<QString> freshFailures;          // engine node ids (network memory), joined with the cached failures
+    QString lastKnownGood;                // engine node id of network memory: first inside its tier
+    QMap<QString, QString> upstreamNames; // profile_id -> display name
+    ScanAccess access;                    // /v1/netinfo before connect, or the NE's netinfo_direct
+    bool strictUnverifiable = false;      // features.upstream_unverifiable_strict
+    QString restrictCountry;
+    bool awgMiniEnabled = false;          // features.scanner_awg_mini (ScanPlan.h::scanAwgMiniFlag), default off
+    bool awgProbeIpKnown = false;         // the API's IP is known (awg_mini dials it without DNS)
+};
+
+enum class ScanFactKind { Server, Services, Sites, Speed };
+enum class ScanFactState { Pending, Running, Done, Unknown, Off };
+
+inline const char *scanFactStateName(ScanFactState s)
+{
+    switch (s) {
+    case ScanFactState::Pending: return "pending";
+    case ScanFactState::Running: return "running";
+    case ScanFactState::Done: return "done";
+    case ScanFactState::Unknown: return "unknown";
+    case ScanFactState::Off: break;
+    }
+    return "off";
+}
+
+inline bool scanFactFinal(ScanFactState s)
+{
+    return s == ScanFactState::Done || s == ScanFactState::Unknown || s == ScanFactState::Off;
+}
+
+struct ScanLightFact {
+    ScanFactKind kind = ScanFactKind::Sites;
+    ScanFactState state = ScanFactState::Done;
+    QList<int> chips;        // Services: TribeServiceChips states (Telegram, YouTube, Instagram, WhatsApp), -1 unknown
+    bool ok = false;         // Sites: «работают» / «не открываются»
+    int bars = 0;            // Speed: LoadBars level
+    QString word;            // Speed: "comfortable" | "slow"
+    bool needsButton = false; // Services: chips did not run in this connection («?», «проверим по кнопке»)
+};
+
+enum class ScanReportDelivery { Sent, Queued };
+
+// --- view --------------------------------------------------------------------------------------------------------
+
+enum class ScanStageKey { None, Preparing, Connecting, Reach, Data, Self };
+enum class ScanWaitKey { None, RowsAppearHere, SearchingMore };
+enum class ScanRowState { Works, Slow, NotVerified, Connecting, Connected, Failed };
+enum class ScanCardMode { Hidden, Off, Filling, Filled, Checking, Checked };
+enum class ScanCardButton { Hidden, Ready, Disabled, Busy };
+enum class ScanBarButton { Stop, Retry, RetryInSeconds, RetryInMinutes };
+enum class ScanHint { None, CellularCost, CellularBudgetHour };
+enum class ScanEmptyVariant { None, Cellular, Wifi, NoScan };
+
+inline const char *scanStageKeyName(ScanStageKey k)
+{
+    switch (k) {
+    case ScanStageKey::Preparing: return "preparing";
+    case ScanStageKey::Connecting: return "connecting";
+    case ScanStageKey::Reach: return "reach";
+    case ScanStageKey::Data: return "data";
+    case ScanStageKey::Self: return "self";
+    case ScanStageKey::None: break;
+    }
+    return "none";
+}
+
+inline const char *scanRowStateName(ScanRowState s)
+{
+    switch (s) {
+    case ScanRowState::Works: return "works";
+    case ScanRowState::Slow: return "slow";
+    case ScanRowState::NotVerified: return "not_verified";
+    case ScanRowState::Connecting: return "connecting";
+    case ScanRowState::Connected: return "connected";
+    case ScanRowState::Failed: break;
+    }
+    return "failed";
+}
+
+inline const char *scanCardModeName(ScanCardMode m)
+{
+    switch (m) {
+    case ScanCardMode::Hidden: return "hidden";
+    case ScanCardMode::Off: return "off";
+    case ScanCardMode::Filling: return "filling";
+    case ScanCardMode::Filled: return "filled";
+    case ScanCardMode::Checking: return "checking";
+    case ScanCardMode::Checked: break;
+    }
+    return "checked";
+}
+
+inline const char *scanCardButtonName(ScanCardButton b)
+{
+    switch (b) {
+    case ScanCardButton::Hidden: return "hidden";
+    case ScanCardButton::Ready: return "ready";
+    case ScanCardButton::Disabled: return "disabled";
+    case ScanCardButton::Busy: break;
+    }
+    return "busy";
+}
+
+inline const char *scanBarButtonName(ScanBarButton b)
+{
+    switch (b) {
+    case ScanBarButton::Stop: return "stop";
+    case ScanBarButton::Retry: return "retry";
+    case ScanBarButton::RetryInSeconds: return "retry_in_s";
+    case ScanBarButton::RetryInMinutes: break;
+    }
+    return "retry_in_min";
+}
+
+inline const char *scanHintName(ScanHint h)
+{
+    switch (h) {
+    case ScanHint::CellularCost: return "cellular_cost";
+    case ScanHint::CellularBudgetHour: return "cellular_budget_hour";
+    case ScanHint::None: break;
+    }
+    return "none";
+}
+
+inline const char *scanEmptyVariantName(ScanEmptyVariant v)
+{
+    switch (v) {
+    case ScanEmptyVariant::Cellular: return "cellular";
+    case ScanEmptyVariant::Wifi: return "wifi";
+    case ScanEmptyVariant::NoScan: return "no_scan";
+    case ScanEmptyVariant::None: break;
+    }
+    return "none";
+}
+
+struct ScanRowView {
+    QString id;
+    ScanOrigin origin = ScanOrigin::Own;
+    QString label;
+    QString countryCode;
+    ScanTransport transport = ScanTransport::Xray;
+    QString transportVersion;
+    ScanRowState state = ScanRowState::Works;
+    ScanSpeed speed = ScanSpeed::None;  // word under the transport badge: fast «быстро», medium «средне»
+    int bars = 0;                       // 5 / 3 / 2 / 0 (LoadBars level; failed rows: LoadBars `failed`)
+    int ms = -1;                        // -1 = no figure («~N мс» never invented)
+    bool fromCache = false;
+    bool dimmed = false;                // «Не удалось»
+    bool tappable = true;
+    bool verifying = false;             // transport badge yellow while connecting
+    bool current = false;
+    bool verified = true;               // false = a «Не проверено» row
+    bool crowdWorks = false;            // «работает у других в вашей сети» (a mark: never order, never verdict)
+    quint64 arrival = 0;                // grows with every new fresh row (arrive animation once)
+    QString notVerifiedReason;
+};
+
+struct ScanFactView {
+    ScanFactState state = ScanFactState::Pending;
+    QList<int> chips;
+    bool ok = false;
+    int bars = 0;
+    QString word;
+    bool needsButton = false;
+};
+
+struct ScanCardView {
+    ScanCardMode mode = ScanCardMode::Hidden;
+    ScanCardButton button = ScanCardButton::Hidden;
+    double progress = -1;            // Checking: 0..1
+    QString serverLabel;
+    QString serverCountry;
+    int serverMs = -1;
+    ScanFactView server, services, sites, speed;
+    bool speedVisible = false;       // the fourth row appears with the button's check only
+};
+
+struct ScanCountryView {
+    QString countryCode;
+    int count = 0;
+};
+
+struct ScanBarView {
+    bool menuVisible = true;
+    bool menuEnabled = false;
+    QString selected;                // "" = «Все страны»
+    QList<ScanCountryView> countries;
+    int total = 0;
+    ScanBarButton button = ScanBarButton::Stop;
+    bool buttonEnabled = true;
+    int buttonValue = 0;             // seconds / minutes of the countdown
+    ScanHint hint = ScanHint::None;
+    qint64 hintBytes = 0;            // CellularCost: «Скан потратит до N МБ»
+};
+
+struct ScanEmptyView {
+    ScanEmptyVariant variant = ScanEmptyVariant::None;
+    QString reason;                  // NoScan: service_off | budget | host | network_changed | connect_failed
+    bool reportSending = false;      // «Отправляем отчёт…»
+};
+
+struct ScanView {
+    ScanPhase phase = ScanPhase::Idle;
+    bool scanning = false;
+    bool hero = false;               // the rings (upper part); false = the compact header indicator
+    ScanStageKey stage = ScanStageKey::None;
+    int stageCount = 0;
+    int stageTotal = 0;
+    double progress = 0;             // -1 indeterminate
+    ScanWaitKey wait = ScanWaitKey::None;
+    int waitSeconds = 0;
+    int checkedAgoMin = -1;          // caption «Проверено N мин назад» (0 = «только что»); -1 none
+    QList<ScanRowView> rows;         // display order, filter applied
+    int verifiedCount = 0;           // before the filter
+    int unverifiedCount = 0;
+    ScanCardView card;
+    ScanBarView bar;
+    ScanEmptyView empty;
+    ScanNetKind net = ScanNetKind::Unknown;
+    qint64 nextChangeAtMs = -1;      // re-read view() then (countdowns, progress)
+};
+
+// PathOutcomeItem.probe / DoctorScanRow.probe of a probe kind.
+inline const char *scanOutcomeProbeName(ScanProbeKind k)
+{
+    switch (k) {
+    case ScanProbeKind::XrayLeg: return "leg";
+    case ScanProbeKind::AwgMini: return "awg_mini";
+    case ScanProbeKind::XrayFull: return "full";
+    case ScanProbeKind::None: break;
+    }
+    return "tunnel";
+}
+
+// A reason as a summary key: `^[a-z][a-z0-9_]{0,31}$`.
+inline QString scanReasonKey(const QString &reason)
+{
+    QString k;
+    for (const QChar c : reason.toLower()) {
+        if (k.size() >= 32)
+            break;
+        if ((c >= QLatin1Char('a') && c <= QLatin1Char('z')) || (!k.isEmpty() && ((c >= QLatin1Char('0') && c <= QLatin1Char('9')) || c == QLatin1Char('_'))))
+            k += c;
+        else if (!k.isEmpty())
+            k += QLatin1Char('_');
+    }
+    return k.isEmpty() ? QStringLiteral("other") : k;
+}
+
+// --- the machine -----------------------------------------------------------------------------------------------
+
+class ScanMachine
+{
+public:
+    explicit ScanMachine(const ScanHostCaps &caps, const ScanTunables &t = ScanTunables()) : m_caps(caps), m_t(t) {}
+
+    void restoreBudget(const QJsonArray &ledger) { m_ledger = ScanBudgetLedger::fromJson(ledger); }
+    void setCaps(const ScanHostCaps &caps) { m_caps = caps; }
+
+    // --- screen -----------------------------------------------------------------------------------------------
+    ScanStep opened(const ScanOpen &o, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        m_screenOpen = true;
+        if (o.network != m_net || m_rowsKey != o.network.key)
+            adoptNetwork(o.network, o.cached, now);
+        setCurrent(o.current, now, s);
+        if (o.withCheck)
+            m_checkAfterScan = true;
+        if (scanPhaseScanning(m_phase)) {
+            finishStep(s, now);
+            return s;
+        }
+        if (m_completed && now < m_cooldownUntil && m_rowsKey == m_net.key) {
+            if (m_checkAfterScan)
+                startReportCheck(s);
+            finishStep(s, now);
+            return s;
+        }
+        beginScan(now, s);
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep closed(qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (scanPhaseScanning(m_phase))
+            cancelScan(now, s);
+        m_screenOpen = false;
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep stopTapped(qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (scanPhaseScanning(m_phase)) {
+            cancelScan(now, s);
+            m_screenOpen = false;
+            s.actions << act(ScanActionKind::CloseScreen);
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep retryTapped(qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (!scanPhaseScanning(m_phase) && now >= m_cooldownUntil && !budgetBlocked(now).hourly)
+            beginScan(now, s);
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep gotItTapped(qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (m_phase == ScanPhase::Empty) {
+            if (m_net.kind == ScanNetKind::Cellular) {
+                m_wifiIntentUntil = now + qint64(m_t.wifiRescanWindowS) * 1000;
+                s.actions << shade(ShadeTone::Info, QStringLiteral("wifi_intent"));
+            }
+            m_screenOpen = false;
+            s.actions << act(ScanActionKind::CloseScreen);
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep filterChosen(const QString &cc, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (!scanPhaseScanning(m_phase)) {
+            bool present = cc.isEmpty();
+            for (const ScanRowView &r : displayRows(now))
+                present = present || r.countryCode == cc;
+            if (present)
+                m_filter = cc;
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    // --- environment ------------------------------------------------------------------------------------------
+    ScanStep networkChanged(const ScanNetwork &n, const ScanCachedResult &cached, bool appInFront, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        const bool changed = n != m_net;
+        if (changed) {
+            if (m_phase == ScanPhase::Connecting || m_phase == ScanPhase::Preparing) {
+                // Nothing measured yet: the scan simply targets the new network.
+                m_net = n;
+                m_scanNet = n;
+                m_rowsKey = n.key;
+                loadCached(cached, now);
+                m_outcomes.begin(n.key);
+                s.actions << act(ScanActionKind::RequestManifest, n.key);
+            } else if (scanPhaseScanning(m_phase)) {
+                cancelScan(now, s);
+                adoptNetwork(n, cached, now);
+                materializeCurrent();
+                if (m_screenOpen)
+                    beginScan(now, s);
+            } else {
+                adoptNetwork(n, cached, now);
+                materializeCurrent();
+                if (m_screenOpen && m_phase != ScanPhase::Idle)
+                    toNoScan(QStringLiteral("network_changed"), now, s);
+            }
+        }
+        if (appInFront)
+            maybeFireWifiIntent(now, s);
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep appForeground(qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        maybeFireWifiIntent(now, s);
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep vpnState(const ScanCurrent &c, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        setCurrent(c, now, s);
+        finishStep(s, now);
+        return s;
+    }
+
+    // --- manifest -----------------------------------------------------------------------------------------------
+    ScanStep manifestReady(const ScanManifestInput &m, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        m_manifest = m;
+        m_haveManifest = true;
+        m_t = ScanTunables::fromNumbers(m.manifest.numbers);
+        if (m.access.asn > 0 || !m.access.netToken.isEmpty())
+            m_access = m.access;
+        if (m_phase == ScanPhase::Preparing || m_phase == ScanPhase::Connecting)
+            m_haveManifestForScan = true;
+        if (m_phase == ScanPhase::Preparing)
+            startHost(now, s);
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep manifestUnavailable(const QString &reason, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (m_phase == ScanPhase::Preparing || m_phase == ScanPhase::Connecting) {
+            m_startedVpn = false; // the connect (if any) goes on: the VPN stays on
+            toNoScan(reason.isEmpty() ? QStringLiteral("service_off") : reason, now, s);
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    // --- probe host ---------------------------------------------------------------------------------------------
+    ScanStep hostFailed(const QString &scanId, ScanHostError e, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (scanId == m_scanId && (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data)) {
+            m_hostDone = true;
+            if (m_lastSeq == 0 && freshWorkingCount() == 0) {
+                releaseLeases(s);
+                recordScanEnd(now, s);
+                toNoScan(QStringLiteral("host_") + QLatin1String(scanHostErrorName(e)), now, s);
+            } else {
+                stopStage2(now, QStringLiteral("host_error"), s);
+            }
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep hostProgress(const ScanHostProgress &p, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (p.scanId != m_scanId || (m_phase != ScanPhase::Reach && m_phase != ScanPhase::Data)) {
+            finishStep(s, now);
+            return s;
+        }
+        m_spent = qMax(m_spent, p.bytesSpent);
+        if (p.accessKnown)
+            m_access = p.access;
+        QList<ScanProbeFacts> items = p.items;
+        std::stable_sort(items.begin(), items.end(), [](const ScanProbeFacts &a, const ScanProbeFacts &b) { return a.seq < b.seq; });
+        bool data = p.phase == QLatin1String("data") || p.phase == QLatin1String("done");
+        for (const ScanProbeFacts &f : items) {
+            if (f.seq <= m_lastSeq)
+                continue;
+            m_lastSeq = f.seq;
+            bool isFollowUp = false;
+            const int i = candIndexForProbe(f.id, &isFollowUp);
+            if (i < 0 || m_cands.at(i).finalDone || !m_cands.at(i).inHost)
+                continue;
+            if (isFollowUp ? m_cands.at(i).followUp != FollowUp::Active : m_cands.at(i).probeDone)
+                continue;
+            Cand &c = m_cands[i];
+            if (f.stage == ScanStage::Reach) {
+                if (isFollowUp)
+                    continue; // a follow-up has no reach stage
+                c.reachDone = true;
+                c.reachOk = f.reachOk;
+                if (!f.reachOk) {
+                    ScanClassifyInput in = classifyInput(c, false);
+                    in.reachFailed = true;
+                    in.reachError = f.error;
+                    onFinal(i, scanClassify(in, m_t), f, ScanOutcomeStage::Reach, false, now, s);
+                }
+            } else {
+                data = true;
+                ScanClassifyInput in = classifyInput(c, isFollowUp);
+                in.data = f;
+                onFinal(i, scanClassify(in, m_t), f, ScanOutcomeStage::Data, isFollowUp, now, s);
+            }
+        }
+        if (data && m_phase == ScanPhase::Reach)
+            m_phase = ScanPhase::Data;
+        // "complete" = the host's queue is drained; it stays open for scan_add until its deadline, so only
+        // the other reasons end the host's side of the scan.
+        const bool hostEnded = p.done && !p.reason.isEmpty() && p.reason != QLatin1String("complete");
+        if (hostEnded) {
+            m_hostDone = true;
+            stopStage2(now, p.reason, s);
+        } else {
+            pumpLeases(now, s);
+            checkStop(now, s);
+            if (allFinal() && !hasLeasePending())
+                stopStage2(now, QStringLiteral("complete"), s);
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep probeLeaseGranted(const QString &id, const ScanAccess &access, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        const int i = candIndex(id);
+        const bool live = m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data;
+        if (i < 0 || !live || m_cands.at(i).lease != Lease::Requested || m_cands.at(i).finalDone) {
+            ScanAction r = act(ScanActionKind::ReleaseProbeLease);
+            r.nodeId = id;
+            r.profileId = i >= 0 ? m_cands.at(i).c.profileId : QString();
+            s.actions << r;
+            if (i >= 0 && m_cands.at(i).lease == Lease::Requested)
+                m_cands[i].lease = Lease::Done;
+        } else {
+            Cand &c = m_cands[i];
+            c.lease = Lease::Granted;
+            c.inHost = true;
+            if (access.asn > 0 || !access.netToken.isEmpty()) {
+                c.access = access;
+                c.accessSet = true;
+            }
+            ScanAction a = act(ScanActionKind::AddHostCandidates);
+            a.scanId = m_scanId;
+            if (c.followUp == FollowUp::Waiting) {
+                c.followUp = FollowUp::Active;
+                a.candidates << c.fu;
+            } else {
+                a.candidates << c.c;
+            }
+            s.actions << a;
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep probeLeaseRefused(const QString &id, const QString &code, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        const int i = candIndex(id);
+        if (i >= 0 && m_cands.at(i).lease == Lease::Requested) {
+            Cand &c = m_cands[i];
+            c.lease = Lease::Done;
+            c.finalDone = true;
+            c.probeDone = true;
+            const bool terminal = code == QLatin1String("disabled") || code == QLatin1String("not_entitled")
+                                  || code == QLatin1String("over_quota") || code == QLatin1String("lease_gone");
+            if (terminal) {
+                c.dropped = true;
+                removeUnverified(c.c.id);
+            } else if (c.followUp == FollowUp::Waiting) {
+                c.followUp = FollowUp::Done; // the leg stays «Не проверено» (leg_dns)
+            } else {
+                addUnverified(c.c, code.isEmpty() ? QStringLiteral("lease_failed") : code);
+                m_verdicts.insert(c.c.id, ScanClass::NotVerified);
+                m_nvReasons[scanReasonKey(code.isEmpty() ? QStringLiteral("lease_failed") : code)] += 1;
+            }
+            if (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data) {
+                pumpLeases(now, s);
+                if (allFinal() && !hasLeasePending())
+                    stopStage2(now, QStringLiteral("complete"), s);
+            }
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    // --- «Ваше подключение» -----------------------------------------------------------------------------------
+    ScanStep lightFact(const ScanLightFact &f, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (m_lightActive || m_checking) {
+            Fact &x = m_facts[int(f.kind)];
+            x.state = f.state;
+            x.chips = f.chips;
+            x.ok = f.ok;
+            x.bars = f.bars;
+            x.word = f.word;
+            x.needsButton = f.needsButton;
+            if (lightFinal())
+                m_lightDeadline = -1;
+            if (m_phase == ScanPhase::Self && lightFinal())
+                finish(now, s);
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep checkTapped(qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        const ScanCardMode mode = cardMode();
+        if ((mode == ScanCardMode::Filled || mode == ScanCardMode::Checked) && m_connectingId.isEmpty())
+            startReportCheck(s);
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep reportLinkTapped(qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (!m_reportSending && !m_checking && (m_phase == ScanPhase::Empty || m_phase == ScanPhase::NoScan)) {
+            m_reportSending = true;
+            ScanAction a = act(ScanActionKind::StartReportCheck);
+            a.withConnection = false;
+            s.actions << a;
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    // A check the coordinator started by itself (support chat while the screen shows): mirror it.
+    ScanStep reportCheckStarted(qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (!m_checking && !m_reportSending) {
+            if (m_current.working())
+                beginChecking();
+            else
+                m_reportSending = true;
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep reportCheckProgress(int step, int total, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (m_checking) {
+            m_checkTotal = qMax(1, total);
+            m_checkStep = qBound(0, step, m_checkTotal);
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep reportCheckDone(ScanReportDelivery d, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (m_checking || m_reportSending) {
+            if (m_checking) {
+                m_checking = false;
+                m_checked = true;
+                for (Fact &f : m_facts)
+                    if (f.state == ScanFactState::Running || f.state == ScanFactState::Pending)
+                        f.state = ScanFactState::Unknown;
+            }
+            m_reportSending = false;
+            if (d == ScanReportDelivery::Sent)
+                s.actions << shade(ShadeTone::Success, QStringLiteral("report_sent"));
+            else
+                s.actions << shade(ShadeTone::Info, QStringLiteral("report_queued"));
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    // --- connect from a row ---------------------------------------------------------------------------------
+    ScanStep rowTapped(const QString &id, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        bool found = false;
+        for (const ScanRowView &r : displayRows(now))
+            if (r.id == id && (m_filter.isEmpty() || r.countryCode == m_filter))
+                found = true;
+        const bool currentRow = m_current.working() && m_current.nodeId == id;
+        if (!found || !m_connectingId.isEmpty() || currentRow || m_tapFailed.contains(id)) {
+            finishStep(s, now);
+            return s;
+        }
+        m_connectingId = id; // before the finish below: the tapped row is kept whatever its age
+        if (scanPhaseScanning(m_phase)) {
+            // The tap stops the scan at once and keeps what it found (artboard `connect`).
+            if (m_phase == ScanPhase::Connecting)
+                m_startedVpn = false; // the user's tap owns the tunnel now
+            if (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data) {
+                if (!m_hostDone)
+                    s.actions << stopHost();
+                m_hostDone = true;
+                releaseLeases(s);
+            }
+            m_lightActive = false;
+            m_lightDeadline = -1;
+            finishKeeping(now, id, s);
+        }
+        // The attempt order: the visible rows after the filter, after the tapped one, wrapping.
+        const QList<ScanRowView> rows = filteredRows(now);
+        int at = -1;
+        for (int i = 0; i < rows.size(); ++i)
+            if (rows.at(i).id == id)
+                at = i;
+        QStringList order;
+        for (int k = 1; k < rows.size(); ++k) {
+            const ScanRowView &r = rows.at((at + k) % rows.size());
+            if (r.id == id || m_tapFailed.contains(r.id) || (m_current.working() && r.id == m_current.nodeId))
+                continue;
+            order << r.id;
+        }
+        m_connectingId = id;
+        m_chainOrder = order;
+        m_chainLaterShown = false;
+        m_chain.begin(m_net.key);
+        ScanAction a = act(ScanActionKind::ConnectRow);
+        a.nodeId = id;
+        a.ids = order;
+        a.hintTtlMs = qint64(m_t.attemptHintTtlS) * 1000;
+        s.actions << a;
+        finishStep(s, now);
+        return s;
+    }
+
+    ScanStep connectFailed(const QString &nodeId, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (!m_connectingId.isEmpty()) {
+            m_tapFailed.insert(nodeId);
+            addChainOutcome(nodeId, ScanClass::NoData);
+            QString next;
+            for (const QString &id : m_chainOrder)
+                if (!m_tapFailed.contains(id) && !(m_current.working() && id == m_current.nodeId)) {
+                    next = id;
+                    break;
+                }
+            if (!next.isEmpty()) {
+                m_connectingId = next;
+                s.actions << shade(ShadeTone::Warning, QStringLiteral("connect_failed_next"));
+            } else {
+                endChain(s, true);
+            }
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    // The engine's attempt ended in an error (engine Error) while a tap's chain ran.
+    ScanStep attemptEnded(qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (!m_connectingId.isEmpty()) {
+            m_tapFailed.insert(m_connectingId);
+            addChainOutcome(m_connectingId, ScanClass::NoData);
+            endChain(s, true);
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    // --- time -------------------------------------------------------------------------------------------------
+    ScanStep tick(qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if ((m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data) && m_deadline >= 0 && now >= m_deadline)
+            stopStage2(now, QStringLiteral("deadline"), s);
+        if (m_lightDeadline >= 0 && now >= m_lightDeadline) {
+            for (int k = 0; k < 3; ++k)
+                if (!scanFactFinal(m_facts[k].state))
+                    m_facts[k].state = ScanFactState::Unknown;
+            m_lightDeadline = -1;
+            if (m_phase == ScanPhase::Self)
+                finish(now, s);
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    // --- view -------------------------------------------------------------------------------------------------
+    ScanView view(qint64 now) const
+    {
+        now = qMax(now, m_last);
+        ScanView v;
+        v.phase = m_phase;
+        v.scanning = scanPhaseScanning(m_phase);
+        v.hero = v.scanning;
+        v.net = m_net.kind;
+        const QList<ScanRowView> all = displayRows(now);
+        for (const ScanRowView &r : all)
+            (r.verified ? v.verifiedCount : v.unverifiedCount) += 1;
+        const QString filter = effectiveFilter(all);
+        for (const ScanRowView &r : all)
+            if (filter.isEmpty() || r.countryCode == filter)
+                v.rows << r;
+        // Stage line.
+        switch (m_phase) {
+        case ScanPhase::Preparing:
+            v.stage = ScanStageKey::Preparing;
+            break;
+        case ScanPhase::Connecting:
+            v.stage = ScanStageKey::Connecting;
+            v.progress = -1;
+            break;
+        case ScanPhase::Reach:
+            v.stage = ScanStageKey::Reach;
+            v.stageTotal = m_cands.size();
+            v.stageCount = reachedCount();
+            v.progress = v.stageTotal > 0 ? double(v.stageCount) / v.stageTotal : 0;
+            break;
+        case ScanPhase::Data: {
+            v.stage = ScanStageKey::Data;
+            v.stageTotal = m_t.stopWorks;
+            v.stageCount = qMin(freshWorkingCount(), m_t.stopWorks);
+            const double byWorks = double(v.stageCount) / qMax(1, m_t.stopWorks);
+            const double byTime = m_s2Start >= 0 ? double(now - m_s2Start) / qMax(1, m_t.stopMs) : 0;
+            v.progress = qMin(0.92, qMax(byWorks, byTime));
+            break;
+        }
+        case ScanPhase::Self: {
+            v.stage = ScanStageKey::Self;
+            int done = 0;
+            for (int k = 0; k < 3; ++k)
+                done += scanFactFinal(m_facts[k].state) ? 1 : 0;
+            v.progress = 0.92 + 0.02 * done;
+            break;
+        }
+        default:
+            v.progress = 0;
+            break;
+        }
+        v.card = cardView(now);
+        if (v.scanning) {
+            if (all.isEmpty() && v.card.mode == ScanCardMode::Hidden)
+                v.wait = ScanWaitKey::RowsAppearHere;
+            else if (m_phase == ScanPhase::Data && m_deadline >= 0) {
+                const int left = int((m_deadline - now + 999) / 1000);
+                if (left > 0) {
+                    v.wait = ScanWaitKey::SearchingMore;
+                    v.waitSeconds = left;
+                }
+            }
+        }
+        // Caption.
+        qint64 cachedAt = -1;
+        for (const Row &r : m_rows)
+            if (r.cached && rowShown(r, now))
+                cachedAt = qMax(cachedAt, r.cachedAt);
+        if (v.scanning)
+            v.checkedAgoMin = cachedAt > 0 ? int(qMax<qint64>(0, now - cachedAt) / 60000) : -1;
+        else if (m_phase == ScanPhase::Done || m_phase == ScanPhase::Empty)
+            v.checkedAgoMin = int(qMax<qint64>(0, now - m_finishedAt) / 60000);
+        else if (m_phase == ScanPhase::NoScan && cachedAt > 0)
+            v.checkedAgoMin = int(qMax<qint64>(0, now - cachedAt) / 60000);
+        // Bottom bar.
+        for (const ScanRowView &r : all) {
+            bool hit = false;
+            for (ScanCountryView &c : v.bar.countries)
+                if (c.countryCode == r.countryCode) {
+                    ++c.count;
+                    hit = true;
+                }
+            if (!hit)
+                v.bar.countries << ScanCountryView{r.countryCode, 1};
+        }
+        v.bar.total = all.size();
+        v.bar.selected = filter;
+        const bool cellular = m_net.kind == ScanNetKind::Cellular;
+        if (v.scanning) {
+            v.bar.menuVisible = true;
+            v.bar.menuEnabled = false;
+            v.bar.button = ScanBarButton::Stop;
+            v.bar.buttonEnabled = true;
+            if (cellular) {
+                v.bar.hint = ScanHint::CellularCost;
+                v.bar.hintBytes = m_t.budgetScanBytes;
+            }
+        } else {
+            v.bar.menuVisible = v.bar.countries.size() >= 2;
+            v.bar.menuEnabled = true;
+            const ScanBudgetDecision b = budgetBlocked(now);
+            if (b.hourly) {
+                v.bar.button = ScanBarButton::RetryInMinutes;
+                v.bar.buttonEnabled = false;
+                v.bar.buttonValue = scanRetryMinutes(b.retryInMs);
+                v.bar.hint = ScanHint::CellularBudgetHour;
+            } else if (now < m_cooldownUntil) {
+                v.bar.button = ScanBarButton::RetryInSeconds;
+                v.bar.buttonEnabled = false;
+                v.bar.buttonValue = int((m_cooldownUntil - now + 999) / 1000);
+            } else {
+                v.bar.button = ScanBarButton::Retry;
+                v.bar.buttonEnabled = true;
+            }
+            if (cellular && !b.hourly) {
+                v.bar.hint = ScanHint::CellularCost;
+                v.bar.hintBytes = m_t.budgetScanBytes;
+            }
+        }
+        // Empty state.
+        if (m_phase == ScanPhase::Empty)
+            v.empty.variant = cellular ? ScanEmptyVariant::Cellular : ScanEmptyVariant::Wifi;
+        else if (m_phase == ScanPhase::NoScan && all.isEmpty())
+            v.empty.variant = ScanEmptyVariant::NoScan;
+        v.empty.reason = m_phase == ScanPhase::NoScan ? m_noScanReason : m_emptyReason;
+        v.empty.reportSending = m_reportSending;
+        v.nextChangeAtMs = nextChange(now, v);
+        return v;
+    }
+
+    // --- introspection (tests, vectors, journal) ----------------------------------------------------------
+    ScanPhase phase() const { return m_phase; }
+    const ScanTunables &tunables() const { return m_t; }
+    const QString &scanId() const { return m_scanId; }
+    qint64 spentBytes() const { return m_spent; }
+    qint64 capBytes() const { return m_cap; }
+    qint64 cooldownUntil() const { return m_cooldownUntil; }
+    qint64 deadline() const { return m_deadline; }
+    bool startedVpn() const { return m_startedVpn; }
+    bool screenOpen() const { return m_screenOpen; }
+    qint64 wifiIntentUntil() const { return m_wifiIntentUntil; }
+    QString connectingId() const { return m_connectingId; }
+    const ScanBudgetLedger &ledger() const { return m_ledger; }
+    int outstandingLeases() const
+    {
+        int n = 0;
+        for (const Cand &c : m_cands)
+            n += (c.lease == Lease::Requested || c.lease == Lease::Granted) ? 1 : 0;
+        return n;
+    }
+    qint64 leaseReservedBytes() const
+    {
+        qint64 r = 0;
+        for (const Cand &c : m_cands)
+            if ((c.lease == Lease::Requested || c.lease == Lease::Granted) && !c.finalDone)
+                r += c.followUp == FollowUp::None ? c.c.costBytes : c.fu.costBytes;
+        return r;
+    }
+    QStringList scheduledIds() const
+    {
+        QStringList ids;
+        for (const Cand &c : m_cands)
+            ids << c.c.id;
+        return ids;
+    }
+    // DoctorScanSummary (openapi 1.5.0) of the last finished scan: the `scan` object of the connection check
+    // report. Empty before any finished scan.
+    QJsonObject lastSummary() const { return m_summary; }
+
+    // Working rows that could be shown now (before the cap): id, tier, cached, forced (live / connecting / failed).
+    struct DebugRow {
+        QString id;
+        int tier = 0;
+        bool cached = false;
+        bool forced = false;
+    };
+    QList<DebugRow> debugWorkingRows(qint64 now) const
+    {
+        QList<DebugRow> out;
+        for (const Row &r : m_rows)
+            if (scanClassWorking(r.base) && rowShown(r, now))
+                out << DebugRow{r.id, r.tier, r.cached,
+                                (m_current.working() && r.id == m_current.nodeId) || r.id == m_connectingId || m_tapFailed.contains(r.id)};
+        return out;
+    }
+
+private:
+    enum class Lease { None, Requested, Granted, Done };
+
+    enum class FollowUp { None, Waiting, Active, Done };
+
+    struct Cand {
+        ScanCandidate c;          // the scheduled probe (leg, full or awg_mini)
+        bool reachDone = false;
+        bool reachOk = false;
+        bool probeDone = false;   // the scheduled probe has its result
+        bool finalDone = false;   // the candidate has its verdict (or was given up)
+        bool inHost = false;      // the current probe was handed to the host
+        bool dropped = false;
+        Lease lease = Lease::None;
+        ScanProbeKind leaseKind = ScanProbeKind::None;
+        FollowUp followUp = FollowUp::None;
+        ScanCandidate fu;         // the full-profile follow-up of a provider leg (D8)
+        ScanAccess access;
+        bool accessSet = false;
+
+        // The pool the candidate occupies right now.
+        ScanProbeKind pool() const { return followUp == FollowUp::None ? c.kind : ScanProbeKind::XrayFull; }
+        bool busy() const
+        {
+            if (followUp == FollowUp::Active)
+                return true;
+            if (followUp == FollowUp::Waiting)
+                return lease == Lease::Requested || lease == Lease::Granted;
+            return !probeDone && (inHost || lease == Lease::Requested);
+        }
+    };
+
+    struct Row {
+        QString id;
+        ScanOrigin origin = ScanOrigin::Own;
+        QString profileId;
+        QString label;
+        QString countryCode;
+        ScanTransport transport = ScanTransport::Xray;
+        QString transportVersion;
+        int tier = 0;
+        int rank = 0;
+        ScanClass base = ScanClass::Works;
+        ScanSpeed speed = ScanSpeed::None;
+        int sortMs = -1;
+        int liveMs = -1;
+        bool cached = false;
+        qint64 cachedAt = 0;
+        bool fromLive = false;
+        bool crowdWorks = false;
+        quint64 arrival = 0;
+    };
+
+    struct Unverified {
+        ScanCandidate c;
+        QString reason;
+    };
+
+    struct Fact {
+        ScanFactState state = ScanFactState::Pending;
+        QList<int> chips;
+        bool ok = false;
+        int bars = 0;
+        QString word;
+        bool needsButton = false;
+    };
+
+    // --- helpers ----------------------------------------------------------------------------------------------
+    qint64 clock(qint64 now)
+    {
+        if (now < m_last)
+            now = m_last;
+        m_last = now;
+        return now;
+    }
+
+    ScanAction act(ScanActionKind k, const QString &networkKey = QString()) const
+    {
+        ScanAction a;
+        a.kind = k;
+        a.networkKey = networkKey;
+        return a;
+    }
+
+    ScanAction shade(ShadeTone tone, const QString &key, const QStringList &args = {}) const
+    {
+        ScanAction a = act(ScanActionKind::ShowShade);
+        a.shade.tone = tone;
+        a.shade.textKey = key;
+        a.shade.args = args;
+        return a;
+    }
+
+    ScanAction stopHost() const
+    {
+        ScanAction a = act(ScanActionKind::StopHostScan);
+        a.scanId = m_scanId;
+        return a;
+    }
+
+    int candIndex(const QString &id) const
+    {
+        for (int i = 0; i < m_cands.size(); ++i)
+            if (m_cands.at(i).c.id == id)
+                return i;
+        return -1;
+    }
+
+    // A host item id is a probe id: the candidate id, or "<id>#full" for a follow-up.
+    int candIndexForProbe(const QString &probeId, bool *followUp) const
+    {
+        *followUp = probeId.endsWith(QLatin1String("#full"));
+        return candIndex(*followUp ? probeId.left(probeId.size() - 5) : probeId);
+    }
+
+    int rowIndex(const QString &id) const
+    {
+        for (int i = 0; i < m_rows.size(); ++i)
+            if (m_rows.at(i).id == id)
+                return i;
+        return -1;
+    }
+
+    void finishStep(ScanStep &s, qint64 now) const
+    {
+        qint64 w = -1;
+        const auto take = [&w](qint64 t) {
+            if (t >= 0 && (w < 0 || t < w))
+                w = t;
+        };
+        if (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data)
+            take(m_deadline);
+        take(m_lightDeadline);
+        Q_UNUSED(now);
+        s.wakeAtMs = w;
+    }
+
+    bool rowShown(const Row &r, qint64 now) const
+    {
+        if (!r.cached || r.id == m_connectingId || (m_current.working() && r.id == m_current.nodeId))
+            return true;
+        const qint64 age = now - r.cachedAt;
+        if (age < -60000)
+            return false; // stamped in the future: not trusted
+        if (scanPhaseScanning(m_phase))
+            return age <= kScanCacheShowMaxMs;
+        return age <= qint64(m_t.cacheWorksTtlS) * 1000;
+    }
+
+    ScanBudgetDecision budgetBlocked(qint64 now) const
+    {
+        if (m_net.kind != ScanNetKind::Cellular && m_manifest.manifest.deviceBytesPerHour <= 0) {
+            ScanBudgetDecision d;
+            return d;
+        }
+        const qint64 projection = m_lastProjection > 0 ? m_lastProjection : 0;
+        return decideScanBudget(m_ledger, now, m_net.kind, projection, m_manifest.manifest.deviceBytesPerHour, m_t);
+    }
+
+    void adoptNetwork(const ScanNetwork &n, const ScanCachedResult &cached, qint64 now)
+    {
+        m_net = n;
+        m_rows.clear();
+        m_unverified.clear();
+        m_tapFailed.clear();
+        m_filter.clear();
+        m_completed = false;
+        m_cooldownUntil = 0;
+        m_rowsKey = n.key;
+        m_cachedFailures = ScanCachedResult();
+        loadCached(cached, now);
+    }
+
+    void loadCached(const ScanCachedResult &cached, qint64 now)
+    {
+        Q_UNUSED(now);
+        if (!cached.present() || cached.networkKey != m_net.key)
+            return;
+        m_cachedFailures = cached;
+        for (const ScanCachedRow &cr : cached.rows) {
+            if (rowIndex(cr.id) >= 0)
+                continue;
+            Row r;
+            r.id = cr.id;
+            r.origin = cr.origin;
+            r.profileId = cr.profileId;
+            r.label = cr.label;
+            r.countryCode = cr.countryCode;
+            r.transport = cr.transport;
+            r.transportVersion = cr.transportVersion;
+            r.tier = cr.tier;
+            r.rank = cr.rank;
+            r.base = cr.cls;
+            r.speed = cr.speed;
+            r.sortMs = cr.ms;
+            r.cached = true;
+            r.cachedAt = cached.savedAtMs;
+            r.crowdWorks = cr.crowdWorks;
+            m_rows << r;
+        }
+    }
+
+    // The live connection: its row (materialized from the live tunnel), the connect chain, S1, the card.
+    void setCurrent(const ScanCurrent &c, qint64 now, ScanStep &s)
+    {
+        const ScanCurrent prev = m_current;
+        m_current = c;
+        materializeCurrent();
+        setCurrentRest(prev, c, now, s);
+    }
+
+    // The live connection's row: created from the live tunnel (never probed), its ms follows the live ms.
+    void materializeCurrent()
+    {
+        const ScanCurrent &c = m_current;
+        if (c.working()) {
+            const int i = rowIndex(c.nodeId);
+            if (i < 0) {
+                Row r;
+                r.id = c.nodeId;
+                r.origin = c.origin;
+                r.profileId = c.origin == ScanOrigin::Upstream && c.nodeId.startsWith(QLatin1String("up:")) ? c.nodeId.mid(3) : QString();
+                r.label = c.label;
+                r.countryCode = c.countryCode;
+                r.transport = c.transport;
+                r.transportVersion = c.transportVersion;
+                r.tier = c.tier;
+                r.base = ScanClass::Works;
+                r.speed = scanSpeedOfLive(c.liveRttMs, m_t);
+                r.sortMs = c.liveRttMs;
+                r.liveMs = c.liveRttMs;
+                r.fromLive = true;
+                r.arrival = ++m_arrival;
+                for (const Cand &x : m_cands)
+                    if (x.c.id == c.nodeId)
+                        r.crowdWorks = x.c.crowdWorks;
+                m_rows << r;
+            } else {
+                Row &r = m_rows[i];
+                r.liveMs = c.liveRttMs;
+                if (r.cached) {
+                    r.cached = false;
+                    r.fromLive = true;
+                    r.arrival = ++m_arrival;
+                }
+                if (r.fromLive) {
+                    r.speed = scanSpeedOfLive(c.liveRttMs, m_t);
+                    r.sortMs = c.liveRttMs;
+                    r.base = ScanClass::Works;
+                }
+            }
+        }
+    }
+
+    void setCurrentRest(const ScanCurrent &prev, const ScanCurrent &c, qint64 now, ScanStep &s)
+    {
+        // An AmneziaWG session must never run on the live tunnel's node or a connect attempt's target (the
+        // same key there moves the live endpoint): such a candidate leaves the scan at once - the host
+        // cancels its sessions before any tunnel change - and is judged by the live tunnel (or stays «Не
+        // проверено» without a row). Its late items are ignored.
+        for (Cand &x : m_cands)
+            if (x.c.kind == ScanProbeKind::AwgMini && !x.finalDone && !x.c.id.isEmpty()
+                && (x.c.id == c.nodeId || x.c.id == c.attemptNodeId)) {
+                x.finalDone = true;
+                x.probeDone = true;
+                x.inHost = false;
+                m_verdicts.insert(x.c.id, ScanClass::NotVerified);
+                m_nvReasons[QStringLiteral("awg_live")] += 1;
+            }
+        // The tap's chain: the engine moved to another node of the hint.
+        if (!m_connectingId.isEmpty()) {
+            if (c.connecting && c.nodeId != m_connectingId && m_chainOrder.contains(c.nodeId) && !m_tapFailed.contains(c.nodeId))
+                m_connectingId = c.nodeId;
+            if (c.working() && c.nodeId == m_connectingId) {
+                addChainOutcome(c.nodeId, ScanClass::Works);
+                m_connectingId.clear();
+                endChain(s, false);
+            }
+        }
+        // S1: the pre-connect of a VPN-required host.
+        if (m_phase == ScanPhase::Connecting) {
+            if (c.working()) {
+                m_startedVpn = false; // data passed: from now on the VPN stays on
+                if (m_haveManifestForScan)
+                    startHost(now, s);
+                else
+                    m_phase = ScanPhase::Preparing;
+            } else if (c.failed && !c.connecting && !c.live) {
+                m_startedVpn = false;
+                m_emptyReason = QStringLiteral("connect_failed");
+                finish(now, s);
+            }
+        } else if ((m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data) && m_caps.needsVpn && !c.live) {
+            m_hostDone = true; // the host lives in the tunnel: it is gone
+            stopStage2(now, QStringLiteral("tunnel_stopped"), s);
+        }
+        // The card follows the live connection.
+        if (!c.working()) {
+            if (prev.working()) {
+                m_lightActive = false;
+                m_lightDeadline = -1;
+                m_lightNode.clear();
+                if (m_phase == ScanPhase::Self)
+                    finish(now, s);
+            }
+        } else if (c.nodeId != m_lightNode && !m_checking
+                   && (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data || m_phase == ScanPhase::Self
+                       || m_phase == ScanPhase::Done || m_phase == ScanPhase::Empty || m_phase == ScanPhase::NoScan)) {
+            startLight(now, s);
+        }
+    }
+
+    void startLight(qint64 now, ScanStep &s)
+    {
+        if (!m_current.working())
+            return;
+        m_lightNode = m_current.nodeId;
+        m_lightActive = true;
+        m_checked = false;
+        for (Fact &f : m_facts)
+            f = Fact();
+        m_facts[int(ScanFactKind::Server)].state = ScanFactState::Done; // name + live ms: known at once
+        m_facts[int(ScanFactKind::Services)].state = ScanFactState::Running;
+        m_facts[int(ScanFactKind::Sites)].state = ScanFactState::Running;
+        m_lightDeadline = now + m_t.lightTimeoutMs;
+        ScanAction a = act(ScanActionKind::StartLightChecks);
+        a.nodeId = m_current.nodeId;
+        s.actions << a;
+    }
+
+    bool lightFinal() const
+    {
+        for (int k = 0; k < 3; ++k)
+            if (!scanFactFinal(m_facts[k].state))
+                return false;
+        return true;
+    }
+
+    void beginChecking()
+    {
+        m_checking = true;
+        m_checked = false;
+        m_checkStep = 0;
+        m_checkTotal = 4;
+        for (int k = 0; k < 4; ++k) {
+            m_facts[k].state = ScanFactState::Running;
+            m_facts[k].needsButton = false;
+        }
+    }
+
+    void startReportCheck(ScanStep &s)
+    {
+        m_checkAfterScan = false;
+        ScanAction a = act(ScanActionKind::StartReportCheck);
+        a.withConnection = m_current.working();
+        if (a.withConnection) {
+            if (m_checking)
+                return;
+            beginChecking();
+        } else {
+            if (m_reportSending)
+                return;
+            m_reportSending = true;
+        }
+        s.actions << a;
+    }
+
+    void beginScan(qint64 now, ScanStep &s)
+    {
+        // Budget pre-check with the last projection (no manifest fetch on a blocked cellular hour).
+        const ScanBudgetDecision pre = budgetBlocked(now);
+        if (pre.hourly) {
+            toNoScan(QStringLiteral("budget"), now, s);
+            return;
+        }
+        ++m_serial;
+        m_scanId = QStringLiteral("scan-%1-%2").arg(now).arg(m_serial);
+        m_cooldownUntil = now + qint64(m_t.manualCooldownS) * 1000;
+        m_scanNet = m_net;
+        m_completed = false;
+        m_cands.clear();
+        m_unverified.clear();
+        m_tapFailed.clear();
+        m_filter.clear();
+        m_lastSeq = 0;
+        m_spent = 0;
+        m_cap = -1;
+        m_hostStarted = false;
+        m_hostDone = false;
+        m_haveManifestForScan = false;
+        m_s2Start = -1;
+        m_deadline = -1;
+        m_emptyReason.clear();
+        m_noScanReason.clear();
+        m_failuresThisScan.clear();
+        m_verdicts.clear();
+        m_nvReasons.clear();
+        m_planCandidates = 0;
+        m_scanStartAt = now;
+        m_outcomes.begin(m_net.key);
+        // Rows of the previous result become cached rows of this network.
+        for (int i = m_rows.size() - 1; i >= 0; --i) {
+            Row &r = m_rows[i];
+            if (m_current.working() && r.id == m_current.nodeId) {
+                // The live connection is live evidence, never a cached row.
+                r.cached = false;
+                r.fromLive = true;
+                r.base = ScanClass::Works;
+                r.speed = scanSpeedOfLive(m_current.liveRttMs, m_t);
+                r.sortMs = m_current.liveRttMs;
+                continue;
+            }
+            if (!r.cached) {
+                r.cached = true;
+                r.cachedAt = m_finishedAt > 0 ? m_finishedAt : now;
+            }
+            if (!rowShownAt(r, now))
+                m_rows.removeAt(i);
+        }
+        if (m_caps.needsVpn && !m_current.working()) {
+            m_phase = ScanPhase::Connecting;
+            if (!m_current.live && !m_current.connecting) {
+                m_startedVpn = true;
+                s.actions << act(ScanActionKind::ConnectForScan);
+            } else {
+                m_startedVpn = false;
+            }
+        } else {
+            m_phase = ScanPhase::Preparing;
+        }
+        s.actions << act(ScanActionKind::RequestManifest, m_net.key);
+        m_haveManifestForScan = false;
+    }
+
+    bool rowShownAt(const Row &r, qint64 now) const
+    {
+        const qint64 age = now - r.cachedAt;
+        return age >= -60000 && age <= kScanCacheShowMaxMs;
+    }
+
+    void startHost(qint64 now, ScanStep &s)
+    {
+        ScanPlanInput in;
+        in.manifest = m_manifest.manifest;
+        in.ownNodes = m_manifest.ownNodes;
+        in.current = m_current;
+        in.caps = m_caps;
+        in.net = m_scanNet.kind;
+        in.tunables = m_t;
+        in.freshFailures = m_manifest.freshFailures + scanFreshFailures(m_cachedFailures, now, m_t.cacheFailTtlS);
+        in.restrictCountry = m_manifest.restrictCountry;
+        in.upstreamNames = m_manifest.upstreamNames;
+        in.lastKnownGood = m_manifest.lastKnownGood;
+        in.awgMiniEnabled = m_manifest.awgMiniEnabled;
+        in.awgProbeIpKnown = m_manifest.awgProbeIpKnown;
+        const ScanPlan plan = buildScanPlan(in);
+        m_planCandidates = plan.probe.size() + plan.orderOnly.size();
+        m_manifestRevision = m_manifest.manifest.upstreamRevision;
+        m_lastProjection = plan.projectedBytes;
+        const ScanBudgetDecision b = decideScanBudget(m_ledger, now, m_scanNet.kind, plan.projectedBytes,
+                                                      m_manifest.manifest.deviceBytesPerHour, m_t);
+        if (!b.allowed) {
+            m_startedVpn = false;
+            toNoScan(QStringLiteral("budget"), now, s);
+            return;
+        }
+        m_cap = b.capBytes;
+        m_fullConc = plan.fullConcurrency;
+        m_legConc = plan.legConcurrency;
+        m_awgConc = plan.awgConcurrency;
+        for (const ScanCandidate &c : plan.probe) {
+            Cand x;
+            x.c = c;
+            m_cands << x;
+        }
+        for (const ScanCandidate &c : plan.orderOnly)
+            addUnverified(c, c.notVerifiedReason);
+        m_s2Start = now;
+        m_deadline = now + m_t.stopMs;
+        m_phase = ScanPhase::Reach;
+        if (m_current.working() && m_lightNode != m_current.nodeId)
+            startLight(now, s);
+        if (m_cands.isEmpty()) {
+            m_hostDone = true;
+            stopStage2(now, QStringLiteral("nothing_to_probe"), s);
+            return;
+        }
+        ScanAction a = act(ScanActionKind::StartHostScan);
+        a.scanId = m_scanId;
+        for (Cand &c : m_cands)
+            if (!c.c.needsLease) {
+                c.inHost = true;
+                a.candidates << c.c;
+            }
+        a.limits = scanHostLimitsFrom(m_t, m_fullConc, m_legConc, m_awgConc);
+        a.deadlineMs = m_t.stopMs + kScanHostDeadlineGraceMs;
+        a.maxBytes = m_cap;
+        a.warmBytes = m_t.warmBytes;
+        a.bytes = int(qMin<qint64>(m_t.stage2Bytes, m_manifest.manifest.probeMaxBytes > 0 ? m_manifest.manifest.probeMaxBytes : m_t.stage2Bytes));
+        s.actions << a;
+        m_hostStarted = true;
+        pumpLeases(now, s);
+        checkStop(now, s);
+    }
+
+    ScanClassifyInput classifyInput(const Cand &c, bool followUp) const
+    {
+        const ScanCandidate &x = followUp ? c.fu : c.c;
+        ScanClassifyInput in;
+        in.origin = x.origin;
+        in.kind = x.kind;
+        in.candidateId = x.id;
+        in.hasReach = x.hasReach();
+        in.composite = x.composite;
+        in.trimmed = x.trimmed;
+        in.dnsThroughLeg = x.dnsThroughLeg;
+        in.dnsResolvers = x.dnsResolvers;
+        in.access = c.accessSet ? c.access : m_access;
+        in.strictUnverifiable = m_manifest.strictUnverifiable;
+        return in;
+    }
+
+    void removeUnverified(const QString &id)
+    {
+        for (int i = m_unverified.size() - 1; i >= 0; --i)
+            if (m_unverified.at(i).c.id == id)
+                m_unverified.removeAt(i);
+    }
+
+    void addUnverified(const ScanCandidate &c, const QString &reason)
+    {
+        for (const Unverified &u : m_unverified)
+            if (u.c.id == c.id)
+                return;
+        m_unverified << Unverified{c, reason};
+        std::stable_sort(m_unverified.begin(), m_unverified.end(),
+                         [](const Unverified &a, const Unverified &b) { return scanCandidateLess(a.c, b.c); });
+    }
+
+    void onFinal(int i, const ScanVerdict &v, const ScanProbeFacts &f, ScanOutcomeStage stage, bool isFollowUp,
+                 qint64 now, ScanStep &s)
+    {
+        Cand &c = m_cands[i];
+        if (c.lease == Lease::Granted) {
+            ScanAction r = act(ScanActionKind::ReleaseProbeLease);
+            r.nodeId = c.c.id;
+            r.profileId = c.c.profileId;
+            s.actions << r;
+            c.lease = Lease::Done;
+        }
+        c.inHost = false;
+        if (!isFollowUp) {
+            c.probeDone = true;
+            // A provider leg that carried the data but whose DNS plan is unproven: a full-profile follow-up
+            // decides (D8) when the host can run one; until then it is «Не проверено».
+            const bool legUnproven = c.c.kind == ScanProbeKind::XrayLeg && c.c.origin == ScanOrigin::Upstream
+                                     && v.cls == ScanClass::NotVerified && v.reason.startsWith(QLatin1String("leg_"));
+            if (legUnproven) {
+                addUnverified(c.c, v.reason);
+                if (m_fullConc > 0 && m_caps.fullProbe() && (!c.c.composite || m_caps.canVerifyComposite)) {
+                    c.followUp = FollowUp::Waiting;
+                    c.fu = scanFollowUpOf(c.c, m_t);
+                    c.lease = Lease::None;
+                    pumpLeases(now, s);
+                    return;
+                }
+            }
+        } else {
+            c.followUp = FollowUp::Done;
+        }
+        c.finalDone = true;
+        if (scanClassWorking(v.cls) || scanClassFailure(v.cls))
+            removeUnverified(c.c.id);
+        if (scanClassWorking(v.cls)) {
+            const int ri = rowIndex(c.c.id);
+            Row r;
+            if (ri >= 0)
+                r = m_rows.at(ri);
+            r.id = c.c.id;
+            r.origin = c.c.origin;
+            r.profileId = c.c.profileId;
+            r.label = c.c.label;
+            r.countryCode = c.c.countryCode;
+            r.transport = c.c.transport;
+            r.transportVersion = c.c.transportVersion;
+            r.tier = c.c.tier;
+            r.rank = c.c.rank;
+            r.base = v.cls;
+            r.speed = v.speed;
+            r.sortMs = v.ms;
+            r.fromLive = false;
+            r.crowdWorks = c.c.crowdWorks;
+            if (r.cached || ri < 0)
+                r.arrival = ++m_arrival;
+            r.cached = false;
+            if (ri >= 0)
+                m_rows[ri] = r;
+            else
+                m_rows << r;
+        } else if (scanClassFailure(v.cls)) {
+            const int ri = rowIndex(c.c.id);
+            if (ri >= 0 && m_rows.at(ri).cached && c.c.id != m_connectingId)
+                m_rows.removeAt(ri);
+            m_failuresThisScan << ScanCachedFailure{c.c.id, v.cls, m_last};
+        } else if (f.error == ScanProbeError::Memory || f.error == ScanProbeError::Budget) {
+            addUnverified(c.c, QLatin1String(scanProbeErrorName(f.error)));
+        }
+        m_verdicts.insert(c.c.id, v.cls);
+        if (v.cls == ScanClass::NotVerified)
+            m_nvReasons[scanReasonKey(v.reason)] += 1;
+        ScanOutcomeItem o;
+        o.kind = c.c.outcomeKind();
+        o.id = c.c.outcomeId();
+        o.outcome = v.cls;
+        o.stage = stage;
+        o.probe = QLatin1String(scanOutcomeProbeName(isFollowUp ? ScanProbeKind::XrayFull : c.c.kind));
+        if (stage == ScanOutcomeStage::Data) {
+            o.ttfbMs = f.ttfb1Ms;
+            o.bytes = f.bytesReceived;
+            o.durationMs = f.durationMs;
+            o.rttMs = v.ms;
+        } else {
+            o.durationMs = f.reachMs;
+        }
+        m_outcomes.add(o);
+    }
+
+    int freshWorkingCount() const
+    {
+        int n = 0;
+        for (const Row &r : m_rows)
+            if (!r.cached && scanClassWorking(r.base))
+                ++n;
+        return n;
+    }
+
+    int reachedCount() const
+    {
+        int n = 0;
+        for (const Cand &c : m_cands)
+            n += (c.reachDone || c.probeDone || c.finalDone) ? 1 : 0;
+        return n;
+    }
+
+    bool allFinal() const
+    {
+        for (const Cand &c : m_cands)
+            if (!c.finalDone)
+                return false;
+        return true;
+    }
+
+    bool hasLeasePending() const
+    {
+        for (const Cand &c : m_cands)
+            if (c.lease == Lease::Requested || c.lease == Lease::Granted)
+                return true;
+        return false;
+    }
+
+    // Stop at scan_stop_works working rows - unless a candidate of a tier below a row in the list is still
+    // open: it could take that row's place (the list is filled in tier order, D9), so it blocks the stop
+    // until it has its verdict or the deadline comes.
+    void checkStop(qint64 now, ScanStep &s)
+    {
+        if ((m_phase != ScanPhase::Reach && m_phase != ScanPhase::Data) || freshWorkingCount() < m_t.stopWorks)
+            return;
+        int maxTier = -1;
+        for (const ScanRowView &r : displayRows(now))
+            if (r.verified && !r.current && r.state != ScanRowState::Connecting && r.state != ScanRowState::Failed)
+                maxTier = qMax(maxTier, tierOfRow(r.id));
+        for (const Cand &c : m_cands)
+            if (!c.finalDone && !c.dropped && c.c.tier < maxTier)
+                return;
+        stopStage2(now, QStringLiteral("limit"), s);
+    }
+
+    int tierOfRow(const QString &id) const
+    {
+        const int i = rowIndex(id);
+        return i >= 0 ? m_rows.at(i).tier : 0;
+    }
+
+    // Working rows per tier among fresh rows (for the list-target rule of lower tiers).
+    int workingBelowTier(int tier) const
+    {
+        int n = 0;
+        for (const Row &r : m_rows)
+            if (!r.cached && scanClassWorking(r.base) && r.tier < tier)
+                ++n;
+        return n;
+    }
+
+    int poolUse(ScanProbeKind pool) const
+    {
+        int n = 0;
+        for (const Cand &c : m_cands)
+            if (!c.finalDone && c.busy() && c.pool() == pool)
+                ++n;
+        return n;
+    }
+
+    int poolConc(ScanProbeKind pool) const
+    {
+        return pool == ScanProbeKind::XrayLeg ? m_legConc : pool == ScanProbeKind::AwgMini ? m_awgConc : m_fullConc;
+    }
+
+    bool anythingInFlight() const
+    {
+        for (const Cand &c : m_cands)
+            if (!c.finalDone && c.busy())
+                return true;
+        return false;
+    }
+
+    // Provider probes: a seat (probe lease) per probe, asked in schedule order while the probe's pool has a
+    // slot - own candidates queued in the same pool count as busy, so a one-slot host never holds a seat
+    // that waits behind them; a pool with free slots warms lower tiers up in parallel (D9). A tier whose lower
+    // tiers already have scan_list_target_works working rows is not probed (it could not enter the list);
+    // the byte cap is never committed past; a candidate that can never fit is given up.
+    void pumpLeases(qint64 now, ScanStep &s)
+    {
+        if (m_phase != ScanPhase::Reach && m_phase != ScanPhase::Data)
+            return;
+        qint64 reserved = leaseReservedBytes();
+        for (Cand &c : m_cands) {
+            if (c.dropped || c.finalDone)
+                continue;
+            const bool initial = c.c.needsLease && c.lease == Lease::None && !c.probeDone && c.followUp == FollowUp::None;
+            const bool follow = c.followUp == FollowUp::Waiting && c.lease == Lease::None;
+            if (!initial && !follow)
+                continue;
+            if (follow && m_deadline >= 0 && m_deadline - now < m_t.followUpMinLeftMs) {
+                c.followUp = FollowUp::Done; // no time left: the leg stays «Не проверено»
+                c.finalDone = true;
+                continue;
+            }
+            if (workingBelowTier(c.c.tier) >= m_t.listTargetWorks) {
+                c.finalDone = true; // could not enter the list (D9)
+                c.followUp = c.followUp == FollowUp::Waiting ? FollowUp::Done : c.followUp;
+                removeUnverified(c.c.id);
+                continue;
+            }
+            const ScanProbeKind pool = initial ? c.c.kind : ScanProbeKind::XrayFull;
+            const qint64 cost = initial ? c.c.costBytes : c.fu.costBytes;
+            if (poolUse(pool) >= poolConc(pool))
+                continue;
+            if (m_cap >= 0 && m_spent + reserved + cost > m_cap) {
+                if (!anythingInFlight()) {
+                    c.finalDone = true;
+                    if (initial)
+                        addUnverified(c.c, QStringLiteral("budget"));
+                    else
+                        c.followUp = FollowUp::Done;
+                }
+                continue;
+            }
+            ScanAction a = act(ScanActionKind::RequestProbeLease);
+            a.nodeId = c.c.id;
+            a.profileId = c.c.profileId;
+            a.probeKind = pool;
+            s.actions << a;
+            c.lease = Lease::Requested;
+            c.leaseKind = pool;
+            reserved += cost;
+        }
+    }
+
+    void releaseLeases(ScanStep &s)
+    {
+        for (Cand &c : m_cands) {
+            if (c.lease == Lease::Granted) {
+                ScanAction r = act(ScanActionKind::ReleaseProbeLease);
+                r.nodeId = c.c.id;
+                r.profileId = c.c.profileId;
+                s.actions << r;
+                c.lease = Lease::Done;
+            }
+            // Requested: a late grant is released at once (probeLeaseGranted outside a live scan).
+        }
+    }
+
+    void stopStage2(qint64 now, const QString &reason, ScanStep &s)
+    {
+        if (m_phase != ScanPhase::Reach && m_phase != ScanPhase::Data)
+            return;
+        if (m_hostStarted && !m_hostDone)
+            s.actions << stopHost();
+        m_hostDone = true;
+        releaseLeases(s);
+        m_stopReason = reason;
+        if (m_current.working() && (!m_lightActive || m_lightNode != m_current.nodeId))
+            startLight(now, s);
+        if (m_current.working() && !lightFinal()) {
+            m_phase = ScanPhase::Self;
+            if (m_lightDeadline < 0)
+                m_lightDeadline = now + m_t.lightTimeoutMs;
+            return;
+        }
+        finish(now, s);
+    }
+
+    void recordScanEnd(qint64 now, ScanStep &s)
+    {
+        if (!m_outcomes.empty()) {
+            ScanAction o = act(ScanActionKind::SendOutcomes, m_outcomes.networkKey());
+            o.outcomes = m_outcomes.items();
+            s.actions << o;
+            m_outcomes.begin(m_net.key);
+        }
+        if (m_spent > 0) {
+            m_ledger.add(now, m_spent, m_scanNet.kind == ScanNetKind::Cellular);
+            m_ledger.prune(now);
+            m_spent = 0;
+            ScanAction b = act(ScanActionKind::PersistBudget);
+            b.ledger = m_ledger.toJson();
+            s.actions << b;
+        }
+    }
+
+    void dropCachedRowsExcept(const QString &keep)
+    {
+        for (int i = m_rows.size() - 1; i >= 0; --i)
+            if (m_rows.at(i).cached && m_rows.at(i).id != keep && !(m_current.working() && m_rows.at(i).id == m_current.nodeId))
+                m_rows.removeAt(i);
+    }
+
+    void finish(qint64 now, ScanStep &s) { finishImpl(now, QString(), s); }
+    void finishKeeping(qint64 now, const QString &keep, ScanStep &s) { finishImpl(now, keep, s); }
+
+    void finishImpl(qint64 now, const QString &keep, ScanStep &s)
+    {
+        if (!scanPhaseScanning(m_phase))
+            return;
+        m_lightDeadline = lightFinal() ? -1 : m_lightDeadline;
+        const bool connectStep = m_phase == ScanPhase::Connecting || m_phase == ScanPhase::Preparing;
+        dropCachedRowsExcept(keep);
+        if (connectStep && keep.isEmpty() && m_emptyReason.isEmpty() && !m_current.working())
+            m_emptyReason = QStringLiteral("connect_failed");
+        m_finishedAt = now;
+        m_completed = true;
+        m_startedVpn = false;
+        m_hostDone = true;
+        const QList<ScanRowView> rows = displayRows(now);
+        m_phase = rows.isEmpty() ? ScanPhase::Empty : ScanPhase::Done;
+        int working = 0;
+        ScanCachedResult cache;
+        cache.networkKey = m_scanNet.key;
+        cache.savedAtMs = now;
+        for (const ScanRowView &r : rows)
+            if (r.verified) {
+                ++working;
+                const int ri = rowIndex(r.id);
+                if (ri < 0 || m_rows.at(ri).cached)
+                    continue;
+                const Row &x = m_rows.at(ri);
+                ScanCachedRow cr;
+                cr.id = x.id;
+                cr.origin = x.origin;
+                cr.profileId = x.profileId;
+                cr.label = x.label;
+                cr.countryCode = x.countryCode;
+                cr.transport = x.transport;
+                cr.transportVersion = x.transportVersion;
+                cr.tier = x.tier;
+                cr.rank = x.rank;
+                cr.cls = x.base;
+                cr.speed = x.speed;
+                cr.ms = x.sortMs;
+                cr.crowdWorks = x.crowdWorks;
+                cache.rows << cr;
+            }
+        cache.failures = m_failuresThisScan;
+        if (!connectStep)
+            m_summary = buildSummary(rows, now);
+        if (!connectStep) {
+            ScanAction p = act(ScanActionKind::PersistResults, cache.networkKey);
+            p.cached = cache;
+            s.actions << p;
+        }
+        recordScanEnd(now, s);
+        if (m_phase == ScanPhase::Done && working > 0)
+            s.actions << shade(ShadeTone::Info, QStringLiteral("scan_found"), {QString::number(working)});
+        if (m_checkAfterScan)
+            startReportCheck(s);
+    }
+
+    // openapi DoctorScanSummary: aggregates only - candidate ids, classes, ms, probe kinds; never an address,
+    // a leg, a token or a net token; the FULL network key (a bare class is refused by the server).
+    QJsonObject buildSummary(const QList<ScanRowView> &rows, qint64 now) const
+    {
+        QJsonObject o;
+        o.insert(QStringLiteral("schema"), 1);
+        o.insert(QStringLiteral("network_key"), scanNetworkKeyValid(m_scanNet.key) ? m_scanNet.key : QStringLiteral("unknown"));
+        o.insert(QStringLiteral("manifest_revision"), double(qMax<qint64>(0, m_manifestRevision)));
+        o.insert(QStringLiteral("candidates"), qMin(1024, m_planCandidates));
+        QMap<QString, int> counts;
+        for (auto it = m_verdicts.constBegin(); it != m_verdicts.constEnd(); ++it)
+            counts[QLatin1String(scanClassName(it.value()))] += 1;
+        if (m_current.working())
+            counts[QStringLiteral("works")] += m_verdicts.contains(m_current.nodeId) ? 0 : 1;
+        for (const Unverified &u : m_unverified)
+            if (!m_verdicts.contains(u.c.id))
+                counts[QStringLiteral("not_verified")] += 1;
+        QJsonObject c;
+        for (auto it = counts.constBegin(); it != counts.constEnd(); ++it)
+            c.insert(it.key(), qMin(1024, it.value()));
+        o.insert(QStringLiteral("counts"), c);
+        QJsonArray top;
+        for (const ScanRowView &r : rows) {
+            if (top.size() >= 20)
+                break;
+            const bool up = r.id.startsWith(QLatin1String("up:"));
+            QJsonObject t{{QStringLiteral("kind"), up ? QStringLiteral("upstream") : QStringLiteral("node")},
+                          {QStringLiteral("id"), up ? r.id.mid(3) : r.id},
+                          {QStringLiteral("class"), QLatin1String(!r.verified ? "not_verified" : r.state == ScanRowState::Slow ? "slow" : "works")}};
+            if (r.ms >= 0)
+                t.insert(QStringLiteral("ms"), qMin(r.ms, 600000));
+            const int ci = candIndex(r.id);
+            if (r.current)
+                t.insert(QStringLiteral("probe"), QStringLiteral("tunnel"));
+            else if (ci >= 0 && r.verified)
+                t.insert(QStringLiteral("probe"), QLatin1String(scanOutcomeProbeName(
+                    m_cands.at(ci).followUp == FollowUp::Done ? ScanProbeKind::XrayFull : m_cands.at(ci).c.kind)));
+            top << t;
+        }
+        o.insert(QStringLiteral("top"), top);
+        QJsonObject reasons;
+        for (auto it = m_nvReasons.constBegin(); it != m_nvReasons.constEnd() && reasons.size() < 16; ++it)
+            reasons.insert(it.key(), qMin(1024, it.value()));
+        for (const Unverified &u : m_unverified)
+            if (!m_verdicts.contains(u.c.id) && reasons.size() < 16)
+                reasons.insert(scanReasonKey(u.reason), reasons.value(scanReasonKey(u.reason)).toInt() + 1);
+        o.insert(QStringLiteral("not_verified_reasons"), reasons);
+        o.insert(QStringLiteral("stop_reason"), scanReasonKey(m_stopReason.isEmpty() ? QStringLiteral("works") : m_stopReason));
+        o.insert(QStringLiteral("duration_ms"), double(qBound(qint64(0), now - m_scanStartAt, qint64(600000))));
+        o.insert(QStringLiteral("bytes_spent"), double(qBound(qint64(0), m_spent, qint64(1073741824))));
+        o.insert(QStringLiteral("caps"), QJsonObject{{QStringLiteral("leg_probe"), m_caps.legProbe()},
+                                                    {QStringLiteral("full_profile"), m_caps.fullProbe()},
+                                                    {QStringLiteral("full_profile_parallel"), m_caps.maxFullConcurrent > 1},
+                                                    {QStringLiteral("awg_mini"), m_caps.awgMini()},
+                                                    {QStringLiteral("probe_with_vpn_off"), !m_caps.needsVpn}});
+        return o;
+    }
+
+    void cancelScan(qint64 now, ScanStep &s)
+    {
+        if ((m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data) && m_hostStarted && !m_hostDone)
+            s.actions << stopHost();
+        m_hostDone = true;
+        releaseLeases(s);
+        if (m_phase == ScanPhase::Connecting && m_startedVpn)
+            s.actions << act(ScanActionKind::DisconnectForScan);
+        m_startedVpn = false;
+        recordScanEnd(now, s);
+        // Partial rows are dropped (artboard leaveScanner); the live connection stays.
+        for (int i = m_rows.size() - 1; i >= 0; --i)
+            if (!(m_current.working() && m_rows.at(i).id == m_current.nodeId))
+                m_rows.removeAt(i);
+        m_unverified.clear();
+        m_cands.clear();
+        m_completed = false;
+        m_phase = ScanPhase::Idle;
+        m_deadline = -1;
+        if (!lightFinal()) {
+            m_lightActive = false;
+            m_lightDeadline = -1;
+            m_lightNode.clear();
+        }
+        m_checkAfterScan = false;
+    }
+
+    void toNoScan(const QString &reason, qint64 now, ScanStep &s)
+    {
+        m_phase = ScanPhase::NoScan;
+        m_noScanReason = reason;
+        m_completed = false;
+        m_cands.clear();
+        m_deadline = -1;
+        ensureLight(now, s);
+    }
+
+    // The card always has its light facts for the live connection once the scan is over.
+    void ensureLight(qint64 now, ScanStep &s)
+    {
+        if (m_current.working() && !m_checking && (!m_lightActive || m_lightNode != m_current.nodeId))
+            startLight(now, s);
+    }
+
+    void maybeFireWifiIntent(qint64 now, ScanStep &s)
+    {
+        if (m_wifiIntentUntil <= 0 || m_net.kind != ScanNetKind::Wifi)
+            return;
+        const bool valid = now < m_wifiIntentUntil;
+        m_wifiIntentUntil = 0;
+        if (!valid || scanPhaseScanning(m_phase))
+            return;
+        m_screenOpen = true;
+        s.actions << act(ScanActionKind::OpenScreen);
+        beginScan(now, s);
+    }
+
+    void addChainOutcome(const QString &nodeId, ScanClass cls)
+    {
+        ScanOutcomeItem o;
+        const bool up = nodeId.startsWith(QLatin1String("up:"));
+        o.kind = up ? QStringLiteral("upstream") : QStringLiteral("node");
+        o.id = up ? nodeId.mid(3) : nodeId;
+        o.outcome = cls;
+        o.stage = ScanOutcomeStage::Connect;
+        o.probe = QStringLiteral("tunnel");
+        if (cls == ScanClass::Works && m_current.working() && m_current.nodeId == nodeId)
+            o.rttMs = m_current.liveRttMs;
+        m_chain.add(o);
+    }
+
+    void endChain(ScanStep &s, bool failedLast)
+    {
+        if (failedLast && !m_chainLaterShown) {
+            m_chainLaterShown = true;
+            s.actions << shade(ShadeTone::Warning, QStringLiteral("connect_failed_later"));
+        }
+        m_connectingId.clear();
+        m_chainOrder.clear();
+        if (!m_chain.empty()) {
+            ScanAction o = act(ScanActionKind::SendOutcomes, m_chain.networkKey());
+            o.outcomes = m_chain.items();
+            s.actions << o;
+        }
+        m_chain.begin(m_net.key);
+    }
+
+    // --- rows -------------------------------------------------------------------------------------------------
+    static bool displayLess(const ScanRowView &a, int aTier, int aRank, const ScanRowView &b, int bTier, int bRank,
+                            int aSort, int bSort)
+    {
+        const int ra = scanSpeedRank(a.speed), rb = scanSpeedRank(b.speed);
+        if (ra != rb)
+            return ra < rb;
+        const int ma = aSort < 0 ? INT_MAX : aSort, mb = bSort < 0 ? INT_MAX : bSort;
+        if (ma != mb)
+            return ma < mb;
+        if (aTier != bTier)
+            return aTier < bTier;
+        if (aRank != bRank)
+            return aRank < bRank;
+        return a.id < b.id;
+    }
+
+    QList<ScanRowView> displayRows(qint64 now) const
+    {
+        struct Item {
+            ScanRowView v;
+            int tier;
+            int rank;
+            int sort;
+            bool forced;
+            bool cached;
+        };
+        QList<Item> verified;
+        for (const Row &r : m_rows) {
+            if (!scanClassWorking(r.base) || !rowShown(r, now))
+                continue;
+            Item it;
+            ScanRowView &v = it.v;
+            v.id = r.id;
+            v.origin = r.origin;
+            v.label = r.label;
+            v.countryCode = r.countryCode;
+            v.transport = r.transport;
+            v.transportVersion = r.transportVersion;
+            v.speed = r.base == ScanClass::Slow ? ScanSpeed::Slow : r.speed;
+            v.bars = scanSpeedBars(v.speed);
+            v.ms = r.sortMs;
+            v.fromCache = r.cached;
+            v.arrival = r.arrival;
+            v.crowdWorks = r.crowdWorks;
+            v.state = r.base == ScanClass::Slow ? ScanRowState::Slow : ScanRowState::Works;
+            const bool isCurrent = m_current.working() && r.id == m_current.nodeId;
+            if (isCurrent) {
+                v.state = ScanRowState::Connected;
+                v.current = true;
+                v.ms = m_current.liveRttMs;
+            }
+            if (m_tapFailed.contains(r.id)) {
+                v.state = ScanRowState::Failed;
+                v.dimmed = true;
+                v.tappable = false;
+            }
+            if (!m_connectingId.isEmpty() && r.id == m_connectingId) {
+                v.state = ScanRowState::Connecting;
+                v.verifying = true;
+            }
+            if (isCurrent)
+                v.tappable = false;
+            it.tier = r.tier;
+            it.rank = r.rank;
+            it.sort = r.sortMs;
+            it.forced = isCurrent || r.id == m_connectingId || m_tapFailed.contains(r.id);
+            it.cached = r.cached;
+            verified << it;
+        }
+        // Admission: forced rows, then tier first, fresh before cached, speed, ms.
+        std::stable_sort(verified.begin(), verified.end(), [](const Item &a, const Item &b) {
+            if (a.forced != b.forced)
+                return a.forced;
+            if (a.tier != b.tier)
+                return a.tier < b.tier;
+            if (a.cached != b.cached)
+                return !a.cached;
+            return displayLess(a.v, a.tier, a.rank, b.v, b.tier, b.rank, a.sort, b.sort);
+        });
+        const int cap = qMax(1, m_t.listTargetWorks);
+        while (verified.size() > cap)
+            verified.removeLast();
+        std::stable_sort(verified.begin(), verified.end(), [](const Item &a, const Item &b) {
+            return displayLess(a.v, a.tier, a.rank, b.v, b.tier, b.rank, a.sort, b.sort);
+        });
+        QList<ScanRowView> out;
+        QSet<QString> ids;
+        for (const Item &it : verified) {
+            out << it.v;
+            ids.insert(it.v.id);
+        }
+        if (out.size() < cap) {
+            int n = 0;
+            for (const Unverified &u : m_unverified) {
+                if (n >= m_t.unverifiedRowsMax)
+                    break;
+                if (ids.contains(u.c.id) || (m_current.working() && u.c.id == m_current.nodeId))
+                    continue;
+                ScanRowView v;
+                v.id = u.c.id;
+                v.origin = u.c.origin;
+                v.label = u.c.label;
+                v.countryCode = u.c.countryCode;
+                v.transport = u.c.transport;
+                v.transportVersion = u.c.transportVersion;
+                v.state = ScanRowState::NotVerified;
+                v.verified = false;
+                v.crowdWorks = u.c.crowdWorks;
+                v.speed = ScanSpeed::None;
+                v.bars = 0;
+                v.ms = -1;
+                v.notVerifiedReason = u.reason;
+                if (m_tapFailed.contains(u.c.id)) {
+                    v.state = ScanRowState::Failed;
+                    v.dimmed = true;
+                    v.tappable = false;
+                }
+                if (!m_connectingId.isEmpty() && u.c.id == m_connectingId) {
+                    v.state = ScanRowState::Connecting;
+                    v.verifying = true;
+                }
+                out << v;
+                ids.insert(v.id);
+                ++n;
+            }
+        }
+        return out;
+    }
+
+    QString effectiveFilter(const QList<ScanRowView> &all) const
+    {
+        if (m_filter.isEmpty() || scanPhaseScanning(m_phase))
+            return QString();
+        for (const ScanRowView &r : all)
+            if (r.countryCode == m_filter)
+                return m_filter;
+        return QString();
+    }
+
+    QList<ScanRowView> filteredRows(qint64 now) const
+    {
+        const QList<ScanRowView> all = displayRows(now);
+        const QString f = effectiveFilter(all);
+        QList<ScanRowView> out;
+        for (const ScanRowView &r : all)
+            if (f.isEmpty() || r.countryCode == f)
+                out << r;
+        return out;
+    }
+
+    ScanCardMode cardMode() const
+    {
+        if (!m_current.working())
+            return (m_phase == ScanPhase::Idle || m_phase == ScanPhase::Empty) ? ScanCardMode::Hidden : ScanCardMode::Off;
+        if (m_checking)
+            return ScanCardMode::Checking;
+        if (m_phase == ScanPhase::Preparing || m_phase == ScanPhase::Connecting || m_phase == ScanPhase::Reach
+            || m_phase == ScanPhase::Data || m_phase == ScanPhase::Idle)
+            return ScanCardMode::Hidden;
+        if (!m_lightActive || !lightFinal())
+            return ScanCardMode::Filling;
+        return m_checked ? ScanCardMode::Checked : ScanCardMode::Filled;
+    }
+
+    ScanCardView cardView(qint64 now) const
+    {
+        Q_UNUSED(now);
+        ScanCardView c;
+        c.mode = cardMode();
+        if (c.mode == ScanCardMode::Hidden || c.mode == ScanCardMode::Off)
+            return c;
+        c.serverLabel = m_current.label;
+        c.serverCountry = m_current.countryCode;
+        c.serverMs = m_current.liveRttMs;
+        const auto fv = [this](ScanFactKind k) {
+            const Fact &f = m_facts[int(k)];
+            ScanFactView v;
+            v.state = f.state;
+            v.chips = f.chips;
+            v.ok = f.ok;
+            v.bars = f.bars;
+            v.word = f.word;
+            v.needsButton = f.needsButton;
+            return v;
+        };
+        c.server = fv(ScanFactKind::Server);
+        c.services = fv(ScanFactKind::Services);
+        c.sites = fv(ScanFactKind::Sites);
+        c.speed = fv(ScanFactKind::Speed);
+        c.speedVisible = c.mode == ScanCardMode::Checking || c.mode == ScanCardMode::Checked;
+        if (c.mode == ScanCardMode::Checking) {
+            c.button = ScanCardButton::Busy;
+            c.progress = double(m_checkStep) / qMax(1, m_checkTotal);
+        } else if (c.mode == ScanCardMode::Filling) {
+            c.button = ScanCardButton::Hidden;
+        } else {
+            c.button = m_connectingId.isEmpty() ? ScanCardButton::Ready : ScanCardButton::Disabled;
+        }
+        return c;
+    }
+
+    qint64 nextChange(qint64 now, const ScanView &v) const
+    {
+        qint64 w = -1;
+        const auto take = [&w](qint64 t) {
+            if (t >= 0 && (w < 0 || t < w))
+                w = t;
+        };
+        if (v.scanning && (m_phase == ScanPhase::Data || m_phase == ScanPhase::Reach))
+            take(now + 250);
+        if (m_phase == ScanPhase::Data && m_deadline > now)
+            take(now + ((m_deadline - now) % 1000 == 0 ? 1000 : (m_deadline - now) % 1000));
+        if (!v.scanning && now < m_cooldownUntil)
+            take(now + ((m_cooldownUntil - now) % 1000 == 0 ? 1000 : (m_cooldownUntil - now) % 1000));
+        if (v.checkedAgoMin >= 0) {
+            const qint64 base = v.scanning ? -1 : m_finishedAt;
+            if (base > 0)
+                take(base + (qint64(v.checkedAgoMin) + 1) * 60000);
+        }
+        if (v.bar.button == ScanBarButton::RetryInMinutes)
+            take(now + 60000);
+        return w;
+    }
+
+    // --- state ------------------------------------------------------------------------------------------------
+    ScanHostCaps m_caps;
+    ScanTunables m_t;
+    ScanBudgetLedger m_ledger;
+    ScanPhase m_phase = ScanPhase::Idle;
+    ScanNetwork m_net;
+    ScanNetwork m_scanNet;
+    QString m_rowsKey;
+    ScanCurrent m_current;
+    ScanManifestInput m_manifest;
+    bool m_haveManifest = false;
+    bool m_haveManifestForScan = false;
+    ScanAccess m_access;
+    ScanCachedResult m_cachedFailures;
+    QList<Cand> m_cands;
+    QList<Row> m_rows;
+    QList<Unverified> m_unverified;
+    QList<ScanCachedFailure> m_failuresThisScan;
+    QSet<QString> m_tapFailed;
+    QString m_filter;
+    QString m_scanId;
+    quint64 m_serial = 0;
+    quint64 m_arrival = 0;
+    qint64 m_lastSeq = 0;
+    qint64 m_spent = 0;
+    qint64 m_cap = -1;
+    qint64 m_lastProjection = 0;
+    QHash<QString, ScanClass> m_verdicts;     // per candidate of this scan (the Doctor summary)
+    QMap<QString, int> m_nvReasons;
+    int m_planCandidates = 0;
+    qint64 m_manifestRevision = 0;
+    QJsonObject m_summary;                    // the last finished scan (lastSummary)
+    qint64 m_scanStartAt = 0;
+    int m_fullConc = 0;
+    int m_legConc = 0;
+    int m_awgConc = 0;
+    bool m_hostStarted = false;
+    bool m_hostDone = false;
+    qint64 m_s2Start = -1;
+    qint64 m_deadline = -1;
+    qint64 m_cooldownUntil = 0;
+    qint64 m_finishedAt = 0;
+    bool m_completed = false;
+    bool m_screenOpen = false;
+    bool m_startedVpn = false;
+    bool m_checkAfterScan = false;
+    QString m_stopReason;
+    QString m_emptyReason;
+    QString m_noScanReason;
+    qint64 m_wifiIntentUntil = 0;
+    ScanOutcomeCollector m_outcomes;
+    ScanOutcomeCollector m_chain;
+    QString m_connectingId;
+    QStringList m_chainOrder;
+    bool m_chainLaterShown = false;
+    // card
+    Fact m_facts[4];
+    bool m_lightActive = false;
+    QString m_lightNode;
+    qint64 m_lightDeadline = -1;
+    bool m_checking = false;
+    bool m_checked = false;
+    int m_checkStep = 0;
+    int m_checkTotal = 4;
+    bool m_reportSending = false;
+    qint64 m_last = 0;
+};
+
+// --- JSON views (vectors, journals, the QML lane's mocks). No secrets ever live in actions or views. -------
+
+inline QJsonObject scanCandidateToJson(const ScanCandidate &c)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("id"), c.id);
+    o.insert(QStringLiteral("probe_id"), scanProbeIdOf(c));
+    o.insert(QStringLiteral("origin"), c.origin == ScanOrigin::Upstream ? QStringLiteral("upstream") : QStringLiteral("own"));
+    o.insert(QStringLiteral("kind"), QLatin1String(scanProbeKindName(c.kind)));
+    o.insert(QStringLiteral("tier"), c.tier);
+    o.insert(QStringLiteral("rank"), c.rank);
+    if (!c.profileId.isEmpty())
+        o.insert(QStringLiteral("profile_id"), c.profileId);
+    if (!c.entryIp.isEmpty())
+        o.insert(QStringLiteral("entry"), c.entryIp + QLatin1Char(':') + QString::number(c.entryPort));
+    o.insert(QStringLiteral("reach_at_ms"), double(c.reachAtMs));
+    o.insert(QStringLiteral("cost_bytes"), double(c.costBytes));
+    if (c.needsLease)
+        o.insert(QStringLiteral("needs_lease"), true);
+    if (c.dnsThroughLeg)
+        o.insert(QStringLiteral("dns_through_leg"), true);
+    if (c.lastKnownGood)
+        o.insert(QStringLiteral("lkg"), true);
+    if (c.crowdWorks)
+        o.insert(QStringLiteral("crowd_works"), true);
+    if (!c.notVerifiedReason.isEmpty())
+        o.insert(QStringLiteral("not_verified_reason"), c.notVerifiedReason);
+    return o;
+}
+
+inline QJsonObject scanActionToJson(const ScanAction &a)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("kind"), QLatin1String(scanActionName(a.kind)));
+    switch (a.kind) {
+    case ScanActionKind::RequestManifest:
+        o.insert(QStringLiteral("network_key"), a.networkKey);
+        break;
+    case ScanActionKind::StartHostScan:
+    case ScanActionKind::AddHostCandidates: {
+        o.insert(QStringLiteral("scan_id"), a.scanId);
+        QJsonArray cs;
+        for (const ScanCandidate &c : a.candidates)
+            cs << scanCandidateToJson(c);
+        o.insert(QStringLiteral("candidates"), cs);
+        if (a.kind == ScanActionKind::StartHostScan) {
+            o.insert(QStringLiteral("limits"), scanHostLimitsToJson(a.limits));
+            o.insert(QStringLiteral("deadline_ms"), double(a.deadlineMs));
+            o.insert(QStringLiteral("max_bytes"), double(a.maxBytes));
+            o.insert(QStringLiteral("warm_bytes"), a.warmBytes);
+            o.insert(QStringLiteral("bytes"), a.bytes);
+        }
+        break;
+    }
+    case ScanActionKind::StopHostScan:
+        o.insert(QStringLiteral("scan_id"), a.scanId);
+        break;
+    case ScanActionKind::RequestProbeLease:
+        o.insert(QStringLiteral("node_id"), a.nodeId);
+        o.insert(QStringLiteral("profile_id"), a.profileId);
+        o.insert(QStringLiteral("probe_kind"), QLatin1String(scanProbeKindName(a.probeKind)));
+        break;
+    case ScanActionKind::ReleaseProbeLease:
+        o.insert(QStringLiteral("node_id"), a.nodeId);
+        o.insert(QStringLiteral("profile_id"), a.profileId);
+        break;
+    case ScanActionKind::StartLightChecks:
+        o.insert(QStringLiteral("node_id"), a.nodeId);
+        break;
+    case ScanActionKind::StartReportCheck:
+        o.insert(QStringLiteral("with_connection"), a.withConnection);
+        break;
+    case ScanActionKind::ShowShade: {
+        o.insert(QStringLiteral("tone"), QLatin1String(shadeToneName(a.shade.tone)));
+        o.insert(QStringLiteral("text_key"), a.shade.textKey);
+        QJsonArray args;
+        for (const QString &x : a.shade.args)
+            args << x;
+        o.insert(QStringLiteral("args"), args);
+        break;
+    }
+    case ScanActionKind::SendOutcomes: {
+        QJsonArray items;
+        for (const ScanOutcomeItem &it : a.outcomes)
+            items << it.toJson(a.networkKey);
+        o.insert(QStringLiteral("network_key"), a.networkKey);
+        o.insert(QStringLiteral("items"), items);
+        break;
+    }
+    case ScanActionKind::PersistResults:
+        o.insert(QStringLiteral("cached"), scanCachedResultToJson(a.cached));
+        break;
+    case ScanActionKind::PersistBudget:
+        o.insert(QStringLiteral("ledger"), a.ledger);
+        break;
+    case ScanActionKind::ConnectRow: {
+        o.insert(QStringLiteral("node_id"), a.nodeId);
+        QJsonArray ids;
+        for (const QString &x : a.ids)
+            ids << x;
+        o.insert(QStringLiteral("attempt_order"), ids);
+        o.insert(QStringLiteral("hint_ttl_ms"), double(a.hintTtlMs));
+        break;
+    }
+    case ScanActionKind::CloseScreen:
+    case ScanActionKind::OpenScreen:
+    case ScanActionKind::ConnectForScan:
+    case ScanActionKind::DisconnectForScan:
+        break;
+    }
+    return o;
+}
+
+inline QJsonObject scanFactViewToJson(const ScanFactView &f)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("state"), QLatin1String(scanFactStateName(f.state)));
+    if (!f.chips.isEmpty()) {
+        QJsonArray c;
+        for (int x : f.chips)
+            c << x;
+        o.insert(QStringLiteral("chips"), c);
+    }
+    if (f.ok)
+        o.insert(QStringLiteral("ok"), true);
+    if (f.bars)
+        o.insert(QStringLiteral("bars"), f.bars);
+    if (!f.word.isEmpty())
+        o.insert(QStringLiteral("word"), f.word);
+    if (f.needsButton)
+        o.insert(QStringLiteral("needs_button"), true);
+    return o;
+}
+
+inline QJsonObject scanRowViewToJson(const ScanRowView &r)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("id"), r.id);
+    o.insert(QStringLiteral("label"), r.label);
+    o.insert(QStringLiteral("cc"), r.countryCode);
+    o.insert(QStringLiteral("transport"), QLatin1String(scanTransportName(r.transport)));
+    o.insert(QStringLiteral("state"), QLatin1String(scanRowStateName(r.state)));
+    o.insert(QStringLiteral("speed"), QLatin1String(scanSpeedName(r.speed)));
+    o.insert(QStringLiteral("bars"), r.bars);
+    o.insert(QStringLiteral("ms"), r.ms);
+    QJsonArray flags;
+    if (r.fromCache) flags << QStringLiteral("cache");
+    if (r.dimmed) flags << QStringLiteral("dimmed");
+    if (!r.tappable) flags << QStringLiteral("not_tappable");
+    if (r.verifying) flags << QStringLiteral("verifying");
+    if (r.current) flags << QStringLiteral("current");
+    if (!r.verified) flags << QStringLiteral("unverified");
+    if (r.crowdWorks) flags << QStringLiteral("crowd");
+    o.insert(QStringLiteral("flags"), flags);
+    return o;
+}
+
+inline QJsonObject scanViewToJson(const ScanView &v)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("phase"), QLatin1String(scanPhaseName(v.phase)));
+    o.insert(QStringLiteral("hero"), v.hero);
+    o.insert(QStringLiteral("stage"), QLatin1String(scanStageKeyName(v.stage)));
+    o.insert(QStringLiteral("stage_count"), v.stageCount);
+    o.insert(QStringLiteral("stage_total"), v.stageTotal);
+    o.insert(QStringLiteral("progress"), qRound(v.progress * 100) / 100.0);
+    o.insert(QStringLiteral("wait"), v.wait == ScanWaitKey::RowsAppearHere ? QStringLiteral("rows_appear_here")
+                                     : v.wait == ScanWaitKey::SearchingMore ? QStringLiteral("searching_more")
+                                                                            : QStringLiteral("none"));
+    o.insert(QStringLiteral("wait_s"), v.waitSeconds);
+    o.insert(QStringLiteral("checked_ago_min"), v.checkedAgoMin);
+    QJsonArray rows;
+    for (const ScanRowView &r : v.rows)
+        rows << scanRowViewToJson(r);
+    o.insert(QStringLiteral("rows"), rows);
+    o.insert(QStringLiteral("verified"), v.verifiedCount);
+    o.insert(QStringLiteral("unverified"), v.unverifiedCount);
+    QJsonObject card;
+    card.insert(QStringLiteral("mode"), QLatin1String(scanCardModeName(v.card.mode)));
+    card.insert(QStringLiteral("button"), QLatin1String(scanCardButtonName(v.card.button)));
+    if (v.card.mode != ScanCardMode::Hidden && v.card.mode != ScanCardMode::Off) {
+        card.insert(QStringLiteral("server"), scanFactViewToJson(v.card.server));
+        card.insert(QStringLiteral("server_ms"), v.card.serverMs);
+        card.insert(QStringLiteral("services"), scanFactViewToJson(v.card.services));
+        card.insert(QStringLiteral("sites"), scanFactViewToJson(v.card.sites));
+        if (v.card.speedVisible)
+            card.insert(QStringLiteral("speed"), scanFactViewToJson(v.card.speed));
+        if (v.card.progress >= 0)
+            card.insert(QStringLiteral("progress"), qRound(v.card.progress * 100) / 100.0);
+    }
+    o.insert(QStringLiteral("card"), card);
+    QJsonObject bar;
+    bar.insert(QStringLiteral("menu_visible"), v.bar.menuVisible);
+    bar.insert(QStringLiteral("menu_enabled"), v.bar.menuEnabled);
+    bar.insert(QStringLiteral("selected"), v.bar.selected);
+    QJsonArray countries;
+    for (const ScanCountryView &c : v.bar.countries)
+        countries << QJsonObject{{QStringLiteral("cc"), c.countryCode}, {QStringLiteral("count"), c.count}};
+    bar.insert(QStringLiteral("countries"), countries);
+    bar.insert(QStringLiteral("total"), v.bar.total);
+    bar.insert(QStringLiteral("button"), QLatin1String(scanBarButtonName(v.bar.button)));
+    bar.insert(QStringLiteral("button_enabled"), v.bar.buttonEnabled);
+    bar.insert(QStringLiteral("button_value"), v.bar.buttonValue);
+    bar.insert(QStringLiteral("hint"), QLatin1String(scanHintName(v.bar.hint)));
+    if (v.bar.hintBytes)
+        bar.insert(QStringLiteral("hint_bytes"), double(v.bar.hintBytes));
+    o.insert(QStringLiteral("bar"), bar);
+    QJsonObject empty;
+    empty.insert(QStringLiteral("variant"), QLatin1String(scanEmptyVariantName(v.empty.variant)));
+    if (!v.empty.reason.isEmpty())
+        empty.insert(QStringLiteral("reason"), v.empty.reason);
+    if (v.empty.reportSending)
+        empty.insert(QStringLiteral("report_sending"), true);
+    o.insert(QStringLiteral("empty"), empty);
+    o.insert(QStringLiteral("net"), QLatin1String(scanNetKindName(v.net)));
+    return o;
+}
+
+// --- the coordinator's encoding of the host actions (secrets join here, never inside the machine) ---------
+
+// configOf(candidate) = the exact config of a probe (own Xray: XrayConfigBuilder::coreConfig, or its single
+// outbound for a leg; provider full: the probe lease's sanitized config; provider leg: the projection's leg
+// outbound + DNS plan; awg_mini: the awg-probe-plan.md config - the node's UAPI with the device's own key, the
+// API host + IP, the echo target, the bound interface); token = the manifest's scan token; probeBase =
+// tunnel_api_base. Host ids are probe ids (scanProbeIdOf: "<id>#full" for a follow-up).
+template <typename ConfigOf>
+inline QList<ScanHostCandidate> scanBuildHostCandidates(const QList<ScanCandidate> &cands, ConfigOf configOf)
+{
+    QList<ScanHostCandidate> out;
+    for (const ScanCandidate &c : cands) {
+        ScanHostCandidate h;
+        h.id = scanProbeIdOf(c);
+        h.kind = c.kind;
+        h.config = configOf(c);
+        h.entryIp = c.entryIp;
+        h.entryPort = c.entryPort;
+        h.reachAtMs = c.hasReach() ? c.reachAtMs : -1;
+        h.profileId = c.profileId;
+        h.earlyRetry = c.origin == ScanOrigin::Upstream;
+        h.dnsPlan = c.kind == ScanProbeKind::XrayLeg && c.origin == ScanOrigin::Upstream && c.dnsThroughLeg
+                    && c.dnsResolvers > 0;
+        h.costBytes = c.costBytes;
+        out << h;
+    }
+    return out;
+}
+
+template <typename ConfigOf>
+inline ScanStartRequest scanBuildStartRequest(const ScanAction &a, const QString &token, const QString &probeBase,
+                                              const ScanAccess &access, ConfigOf configOf)
+{
+    ScanStartRequest r;
+    r.scanId = a.scanId;
+    r.deadlineMs = a.deadlineMs;
+    r.maxBytes = a.maxBytes;
+    r.limits = a.limits;
+    r.probeBase = probeBase;
+    r.token = token;
+    r.warmBytes = a.warmBytes;
+    r.bytes = a.bytes;
+    r.access = access;
+    r.candidates = scanBuildHostCandidates(a.candidates, configOf);
+    return r;
+}
+
+} // namespace avpn
