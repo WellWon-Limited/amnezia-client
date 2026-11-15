@@ -156,7 +156,7 @@ private:
     void applyUpstreamEvents(const QVector<UpstreamOwnerEvent> &events);
     void bringUpUpstream(const UpstreamOwnerEvent &e);
     void failUpstreamStart(const QString &code, const QString &detail = QString());
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER // macOS desktop; Windows since release C (UpstreamEngine.h)
     // AVPN awg31-xray-v1 (этап D2): статистика xray-пути демона — async QtRO-вызов xrayRuntimeStatus
     // по таймеру, пока поднят xray (кумулятивы rx/tx с подъёма сессии, §17.1). Без nested QEventLoop.
     void pollXrayRuntimeStatus();
