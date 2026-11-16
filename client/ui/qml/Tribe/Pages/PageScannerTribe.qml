@@ -41,8 +41,9 @@ PageType {
     readonly property string blockKind: !noScan ? ""
         : reason === "cooldown" ? "pause"
         : reason === "budget" ? "limit"
-        : reason === "host_service" ? "service"
-        : (reason.indexOf("host_") === 0 || reason === "service_off") ? "engine"
+        : (reason === "host_unavailable" || reason === "host_service") ? "service"
+        : (reason.indexOf("host_") === 0 || reason === "service_off" || reason.indexOf("manifest_") === 0
+           || reason === "not_entitled" || reason === "over_quota") ? "engine"
         : ""
     readonly property bool emptyResult: phase === "empty"
     readonly property bool showBar: phase !== "idle" && blockKind === "" && !emptyResult
@@ -67,15 +68,15 @@ PageType {
 
     Component.onCompleted: {
         syncRows()
-        if (hasScanner) TribeScanner.screenOpened(root.withCheck)
+        if (hasScanner) TribeScanner.open(root.withCheck)
     }
     // leaving the screen = closed(): a running scan stops, a pending connect the scan started is cancelled (S19)
-    Component.onDestruction: if (hasScanner) TribeScanner.screenClosed()
+    Component.onDestruction: if (hasScanner) TribeScanner.close()
 
     Connections {
         target: root.hasScanner ? TribeScanner : null
         ignoreUnknownSignals: true
-        function onCloseScreen() { root.goBack() }
+        function onCloseScreenRequested() { root.goBack() }
         function onViewChanged() { root.syncRows() }
     }
 
@@ -361,10 +362,10 @@ PageType {
                         onClicked: {
                             Haptic.play("light")
                             if (root.blockKind === "limit") {
-                                if (root.hasScanner) TribeScanner.gotItTapped()
+                                if (root.hasScanner) TribeScanner.gotIt()
                                 root.goBack()
                             } else if (root.hasScanner) {
-                                TribeScanner.retryTapped()
+                                TribeScanner.retry()
                             }
                         }
                     }
@@ -379,7 +380,7 @@ PageType {
                     serverCc: root.card.server_cc || root.liveCc
                               || ((typeof TribeEngine !== "undefined" && TribeEngine.currentNode) ? (TribeEngine.currentNode.countryCode || "") : "")
                     // a full report queue answers with the shade «Отчёты ждут связи: N…» (the machine, plan §3.1)
-                    onCheckTapped: if (root.hasScanner) TribeScanner.checkTapped()
+                    onCheckTapped: if (root.hasScanner) TribeScanner.tapCheck()
                 }
 
                 Text {
@@ -427,7 +428,7 @@ PageType {
                             fallbackFlag: globeTile
                             onTapped: {
                                 root.tappedId = rowWrap.model.rid
-                                if (root.hasScanner) TribeScanner.rowTapped(rowWrap.model.rid)
+                                if (root.hasScanner) TribeScanner.tapRow(rowWrap.model.rid)
                             }
                         }
                     }
@@ -544,7 +545,7 @@ PageType {
                 text: emptyBlock.cell ? ScanTexts.emptyCellOk : ScanTexts.emptyWifiOk
                 onClicked: {
                     Haptic.play("light")
-                    if (root.hasScanner) TribeScanner.gotItTapped()
+                    if (root.hasScanner) TribeScanner.gotIt()
                     root.goBack()
                 }
             }
@@ -553,7 +554,7 @@ PageType {
                 variant: "glass"
                 text: bar.retryText
                 enabled: bar.retryEnabled
-                onClicked: { Haptic.play("light"); if (root.hasScanner) TribeScanner.retryTapped() }
+                onClicked: { Haptic.play("light"); if (root.hasScanner) TribeScanner.retry() }
             }
         }
         Text {
@@ -575,7 +576,7 @@ PageType {
                 anchors.margins: -Theme.space.sm
                 enabled: !reportLink.sending
                 cursorShape: Qt.PointingHandCursor
-                onClicked: { Haptic.play("light"); if (root.hasScanner) TribeScanner.reportLinkTapped() }
+                onClicked: { Haptic.play("light"); if (root.hasScanner) TribeScanner.tapReportLink() }
             }
         }
     }
@@ -589,13 +590,15 @@ PageType {
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         bar: root.barView
+        cooldownEndsAtMs: Number(root.view.cooldown_ends_at_ms || 0)
+        viewNowMs: Number(root.view.now_ms || 0)
         onStopTapped: {
-            if (root.hasScanner) TribeScanner.stopTapped()
+            if (root.hasScanner) TribeScanner.stop()
             root.goBack()
         }
-        onRetryTapped: if (root.hasScanner) TribeScanner.retryTapped()
-        onConnectAndScanTapped: if (root.hasScanner) TribeScanner.connectAndScanTapped()
-        onCountryChosen: (cc) => { if (root.hasScanner) TribeScanner.filterChosen(cc) }
+        onRetryTapped: if (root.hasScanner) TribeScanner.retry()
+        onConnectAndScanTapped: if (root.hasScanner) TribeScanner.connectAndScan()
+        onCountryChosen: (cc) => { if (root.hasScanner) TribeScanner.chooseCountry(cc) }
     }
 
     // titles wrap balanced (artboard text-wrap: balance): the narrowest width that keeps the greedy line count,

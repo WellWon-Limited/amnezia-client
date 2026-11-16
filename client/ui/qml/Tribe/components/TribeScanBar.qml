@@ -8,8 +8,9 @@ import ".."   // Theme, ScanTexts, Haptic
 // menu_enabled, selected, countries, total, button stop | retry | retry_in_s | retry_in_min | connect_and_scan,
 // button_enabled, button_value, hint none | cellular_cost | cellular_budget_hour, hint_bytes.
 // The countdown lives INSIDE the button: a 1 s Timer rewrites only the button text from the end time
-// (bar.button_ends_at_ms when the view carries it, else now + button_value at arrival), so the screen is not
-// rebuilt every second; at zero the button turns into «Повторить» (the machine re-checks the cooldown).
+// (the view's cooldown_ends_at_ms against its now_ms; minutes and a view without them: now + button_value at
+// arrival), so the screen is not rebuilt every second; at zero the button turns into «Повторить» (the machine
+// re-checks the cooldown).
 Item {
     id: root
 
@@ -32,16 +33,22 @@ Item {
     // countdown end (wall clock); re-anchored only when the view's figure disagrees by more than 1.5 s
     property double endsAtMs: 0
     property double nowMs: Date.now()
+    // the view's own clock: TribeScanner.view.cooldown_ends_at_ms / now_ms (scanner-api-note.md (b)); the end is
+    // taken relative to now_ms, so a skew between the coordinator's clock and Date.now() does not matter
+    property double cooldownEndsAtMs: 0
+    property double viewNowMs: 0
     function anchorCountdown() {
         if (!countdown) { endsAtMs = 0; return }
         const unit = kind === "retry_in_min" ? 60000 : 1000
-        const target = Number(bar.button_ends_at_ms || 0) > 0 ? Number(bar.button_ends_at_ms)
-                                                                : Date.now() + Number(bar.button_value || 0) * unit
+        const target = (kind === "retry_in_s" && cooldownEndsAtMs > 0 && viewNowMs > 0)
+                       ? Date.now() + Math.max(0, cooldownEndsAtMs - viewNowMs)
+                       : Date.now() + Number(bar.button_value || 0) * unit
         nowMs = Date.now()
         if (Math.abs(target - endsAtMs) > 1500 || endsAtMs === 0)
             endsAtMs = target
     }
     onBarChanged: anchorCountdown()
+    onCooldownEndsAtMsChanged: anchorCountdown()
     Component.onCompleted: anchorCountdown()
     Timer {
         interval: 1000

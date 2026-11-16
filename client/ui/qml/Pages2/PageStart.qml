@@ -88,7 +88,7 @@ PageType {
     Connections {
         target: (typeof TribeScanner !== "undefined") ? TribeScanner : null
         ignoreUnknownSignals: true
-        function onOpenScreen() {
+        function onOpenScreenRequested() {
             if (root.avpnNav && !root.onboardingActive && !root.currentPageIs("PageScannerTribe.qml"))
                 root.openScanner("home", false)
         }
