@@ -430,7 +430,8 @@ PageType {
                 }
 
                 TribeConnectionCard {
-                    visible: !root.blocked && (root.card.mode || "hidden") !== "hidden"
+                    // a blocked state hides the card unless its table entry keeps it (nothing_to_check: the live node)
+                    visible: (!root.blocked || root.block.showCard === true) && (root.card.mode || "hidden") !== "hidden"
                     width: parent.width
                     card: root.card
                     serverLabel: root.card.server_label || root.liveLabel

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <random>
 
 using namespace avpn;
@@ -69,12 +70,19 @@ static void tunables()
     QSet<QString> keys;
     const QRegularExpression keyRe(QStringLiteral("^scan_[a-z0-9_]+$"));
     int group3 = 0;
+    QStringList group5;
     for (const ScanTunableSpec &s : scanTunableTable()) {
         keys.insert(QLatin1String(s.key));
         CHECK(keyRe.match(QLatin1String(s.key)).hasMatch());
-        CHECK(QByteArray(s.unit).size() > 0 && QByteArray(s.meaning).size() > 8 && s.group >= 1 && s.group <= 4);
+        CHECK(QByteArray(s.unit).size() > 0 && QByteArray(s.meaning).size() > 8 && s.group >= 1 && s.group <= 5);
         group3 += s.group == 3 ? 1 : 0;
+        if (s.group == 5)
+            group5 << QLatin1String(s.key);
     }
+    // group 5 = the Android probe process (android-scan-process-plan.md §3.7): exactly the linger, default 30, 0..120
+    CHECK(group5 == QStringList{QStringLiteral("scan_cellular_linger_s")});
+    CHECK(ScanTunables().cellularLingerS == 30 && ScanTunables::fromNumbers({{QStringLiteral("scan_cellular_linger_s"), 500}}).cellularLingerS == 120
+          && ScanTunables::fromNumbers({{QStringLiteral("scan_cellular_linger_s"), -3}}).cellularLingerS == 0);
     CHECK(keys.size() == scanTunableTable().size());
     CHECK(group3 == 6 && !keys.contains(QStringLiteral("scan_auto_race_total_ms"))); // plan v2 C6 / C7
     // plan v2.2 §2.2b / §6 gap 7: exactly these names and defaults; cost clamps x0.5..x4
@@ -3566,6 +3574,488 @@ static void properties()
     }
 }
 
+
+// --- the Android probe process (android-scan-process-plan.md v3 §3.4-§3.8, amendment A-2) -------------------------
+// Every flag of ScanProcessPolicy in both positions: on = the new rule, off = release 140 byte for byte (the vectors
+// and scenarios above run with every flag off).
+
+static ScanHostCaps hostAndroidProcess()
+{
+    ScanHostCaps c;
+    c.maxFullConcurrent = 1;
+    c.maxLegConcurrent = 4;
+    c.dnsPlan = true;
+    c.needsVpn = false; // the probe process probes beside any tunnel, with the VPN off too
+    c.platform = QStringLiteral("android");
+    return c;
+}
+
+static ScanProbeFacts worksItem(const QString &id)
+{
+    ScanProbeFacts f = goodData();
+    f.id = id;
+    f.egressNode = scanHostPartOf(id);
+    return f;
+}
+
+static const ScanNetSource kScanServiceEl{QStringLiteral("scan_service"), 0x5c5c5c5c5c5c5c5cULL, 1};
+
+// The tuple with the probe process's element joined (its pin's kind).
+static ScanNetwork withHost(const ScanNetwork &n, ScanNetKind hostKind = ScanNetKind::Wifi)
+{
+    ScanNetwork j = n;
+    j.sources << kScanServiceEl;
+    j.hostKind = hostKind;
+    return j;
+}
+
+// The running scan to its end: `ids` proven, the deadline, the host's freeze ack and final total (its ledger entry),
+// the light checks' bound (a live connection) - the scan is Done / Empty and settled after this.
+static void finishScan(ScanMachine &m, const QStringList &ids, qint64 at, qint64 hostBytes = 40000)
+{
+    QList<ScanProbeFacts> items;
+    for (const QString &id : ids)
+        items << worksItem(id);
+    if (!items.isEmpty())
+        m.hostProgress(progressOf(m, items, hostBytes / 2), at);
+    const qint64 stop = qMax(at + 1, m.deadline());
+    m.tick(stop);
+    m.hostFreezeAck(m.scanId(), hostBytes, 0, stop + 10);
+    ScanHostProgress fin = progressOf(m, {}, hostBytes, 0, true);
+    fin.finalTotals = true;
+    m.hostProgress(fin, stop + 20);
+    m.tick(stop + 20000);
+}
+
+static qint64 ledgerOf(const ScanMachine &m, qint64 now, int cellular) // -1 all, 0 not cellular, 1 cellular
+{
+    qint64 n = 0;
+    for (const ScanLedgerEntry &e : m.ledger().entries())
+        if (now - e.atMs < kScanHourMs && (cellular < 0 || e.cellular == (cellular == 1)))
+            n += e.bytes;
+    return n;
+}
+
+// lateHostJoin (§3.4): the host's element joins while the scan prepares - no second manifest; a change after the
+// join cancels and restarts the scan.
+static void lateSourceJoin()
+{
+    World w = baseWorld("late_join", hostAndroidProcess(), ScanNetKind::Wifi);
+    w.nodes = ownOnly(w.nodes);
+    const ScanNetwork joined = withHost(w.net);
+    for (const bool on : {true, false}) {
+        ScanMachine m(w.caps);
+        ScanProcessPolicy p;
+        p.lateHostJoin = on;
+        m.setPolicy(p);
+        ScanStep s = m.opened(openOf(w, QString(), false), kT0);
+        CHECK(m.phase() == ScanPhase::Preparing && s.count(ScanActionKind::RequestManifest) == 1);
+        const QString scan = m.scanId();
+        s = m.networkSourceJoined(joined, ScanCachedResult(), kT0 + 30);
+        if (on)
+            CHECK(s.actions.isEmpty() && m.phase() == ScanPhase::Preparing && m.scanId() == scan && m.network() == joined
+                  && m.network().hostKind == ScanNetKind::Wifi);
+        else // release 140: any change in Preparing asks for the manifest again
+            CHECK(s.count(ScanActionKind::RequestManifest) == 1 && m.network() == joined);
+        s = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 80);
+        CHECK(s.has(ScanActionKind::StartHostScan) && m.phase() == ScanPhase::Reach);
+        m.hostProgress(progressOf(m, {worksItem(QStringLiteral("4:xray"))}, 20000), kT0 + 400);
+        CHECK(m.view(kT0 + 400).verifiedCount == 1); // proven on the joined tuple: current evidence
+        // a change of the joined element after the join: a network change - the scan is cancelled and restarted
+        ScanNetwork moved = joined;
+        moved.sources.last().counter = 2;
+        const QString before = m.scanId();
+        s = m.networkSourceJoined(moved, ScanCachedResult(), kT0 + 500);
+        CHECK(m.scanId() != before && s.has(ScanActionKind::FreezeHostScan) && s.count(ScanActionKind::RequestManifest) == 1
+              && m.phase() == ScanPhase::Preparing);
+    }
+    // only the one added element: another identity at the same time is an ordinary change, also with the flag
+    {
+        ScanMachine m(w.caps);
+        m.setPolicy(ScanProcessPolicy::all(true));
+        m.opened(openOf(w, QString(), false), kT0);
+        const ScanNetwork other = withHost(scanNet(ScanNetKind::Cellular, QStringLiteral("cell:250-02:4g")));
+        const ScanStep s = m.networkSourceJoined(other, ScanCachedResult(), kT0 + 30);
+        CHECK(s.count(ScanActionKind::RequestManifest) == 1 && m.network() == other);
+    }
+    // a join outside Connecting / Preparing is not a join: a running scan restarts on the new tuple
+    {
+        ScanMachine m(w.caps);
+        m.setPolicy(ScanProcessPolicy::all(true));
+        m.opened(openOf(w, QString(), false), kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        const QString scan = m.scanId();
+        const ScanStep s = m.networkSourceJoined(joined, ScanCachedResult(), kT0 + 300);
+        CHECK(m.scanId() != scan && s.has(ScanActionKind::FreezeHostScan) && s.has(ScanActionKind::RequestManifest));
+    }
+}
+
+// silentHostRelease (§3.4 point 5): the coordinator's own release of the host after the scan is not a network change.
+static void sourceReleaseSilent()
+{
+    World w = baseWorld("release", hostAndroidProcess(), ScanNetKind::Wifi);
+    w.nodes = ownOnly(w.nodes);
+    const ScanNetwork joined = withHost(w.net);
+    for (const bool on : {true, false}) {
+        ScanMachine m(w.caps);
+        ScanProcessPolicy p;
+        p.silentHostRelease = on;
+        m.setPolicy(p);
+        ScanOpen o = openOf(w, QString(), false);
+        o.network = joined;
+        m.opened(o, kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        finishScan(m, {QStringLiteral("4:xray"), QStringLiteral("5:xray")}, kT0 + 400);
+        CHECK(m.phase() == ScanPhase::Done && m.view(kT0 + 29000).verifiedCount == 2 && m.cooldownUntil() == kT0 + 30000);
+        m.closed(kT0 + 29100);
+        const ScanStep s = m.networkSourceReleased(w.net, ScanCachedResult(), kT0 + 29200);
+        if (on) {
+            CHECK(s.actions.isEmpty() && m.phase() == ScanPhase::Done && m.cooldownUntil() == kT0 + 30000
+                  && m.view(kT0 + 29200).verifiedCount == 2 && m.network() == w.net);
+            // reopened inside the cooldown before the host is back: the last result, no new scan (S6)
+            const ScanStep r = m.opened(openOf(w, QString(), false), kT0 + 29500);
+            CHECK(!r.has(ScanActionKind::RequestManifest) && m.phase() == ScanPhase::Done && m.view(kT0 + 29500).verifiedCount == 2);
+        } else {
+            // release 140: the element's disappearance is a network change - the result becomes cache, the cooldown goes
+            CHECK(m.view(kT0 + 29200).verifiedCount == 0 && m.cooldownUntil() == 0);
+            CHECK(m.opened(openOf(w, QString(), false), kT0 + 29500).has(ScanActionKind::RequestManifest));
+        }
+    }
+    // a release during a scan stays a network change with the flag: the scan restarts
+    {
+        ScanMachine m(w.caps);
+        m.setPolicy(ScanProcessPolicy::all(true));
+        ScanOpen o = openOf(w, QString(), false);
+        o.network = joined;
+        m.opened(o, kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        const QString scan = m.scanId();
+        const ScanStep s = m.networkSourceReleased(w.net, ScanCachedResult(), kT0 + 300);
+        CHECK(m.scanId() != scan && s.has(ScanActionKind::FreezeHostScan) && s.has(ScanActionKind::RequestManifest));
+    }
+}
+
+// nothingToCheck (§3.8, F1): nothing this device can probe (here: only own AmneziaWG nodes, which the process host
+// cannot probe - awg_no_host) is NoScan nothing_to_check, not «nothing works»: no host start, no live probe, no
+// cooldown, nothing cached; with a tunnel the card keeps the live node and its light checks, the row is not claimed.
+static void nothingToCheck()
+{
+    World w = baseWorld("nothing", hostAndroidProcess(), ScanNetKind::Wifi);
+    QList<NodeSpec> awgOnly;
+    for (const NodeSpec &n : w.nodes)
+        if (!n.provider && n.transport == ScanTransport::Awg)
+            awgOnly << n;
+    w.nodes = awgOnly;
+    for (const bool tunnel : {false, true}) {
+        for (const bool on : {true, false}) {
+            ScanMachine m(w.caps);
+            ScanProcessPolicy p;
+            p.nothingToCheck = on;
+            m.setPolicy(p);
+            m.opened(openOf(w, tunnel ? QStringLiteral("1") : QString(), tunnel), kT0);
+            const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+            const ScanView v = m.view(kT0 + 50);
+            if (on) {
+                CHECK(m.phase() == ScanPhase::NoScan && v.empty.reason == QLatin1String("nothing_to_check"));
+                CHECK(!s.has(ScanActionKind::StartHostScan) && !s.has(ScanActionKind::ProbeLiveTunnel)
+                      && !s.has(ScanActionKind::RequestProbeBatch) && !s.has(ScanActionKind::PersistResults)
+                      && !s.has(ScanActionKind::SendOutcomes));
+                CHECK(m.cooldownUntil() == 0 && v.verifiedCount == 0 && v.bar.button == ScanBarButton::Retry && v.bar.buttonEnabled);
+                // only the manifest was charged (and, with a tunnel, the light checks after the scan at their worst case)
+                CHECK(ledgerOf(m, kT0 + 50, -1) == w.manifestBytes + (tunnel ? 40960 : 0));
+                if (tunnel) {
+                    CHECK(s.has(ScanActionKind::StartLightChecks) && v.card.mode == ScanCardMode::Filling);
+                    bool liveRow = false;
+                    for (const ScanRowView &r : v.rows)
+                        liveRow = liveRow || (r.id == QLatin1String("1") && r.current && !r.verified);
+                    CHECK(liveRow); // «Подключено», never counted
+                    ScanCurrent faster = liveOf(w, QStringLiteral("1"), true);
+                    faster.liveRttMs = 33;
+                    CHECK(!m.vpnState(faster, kT0 + 600).has(ScanActionKind::ProbeLiveTunnel)); // never claimed later either
+                }
+            } else {
+                // release 140: an empty plan runs as a scan - VPN off: Empty («ничего не работает»); a tunnel: the live
+                // probe goes out and arms the cooldown
+                if (tunnel)
+                    CHECK(s.has(ScanActionKind::ProbeLiveTunnel) && m.cooldownUntil() == kT0 + 30000 && m.phase() == ScanPhase::Self);
+                else
+                    CHECK(m.phase() == ScanPhase::Empty);
+            }
+        }
+    }
+}
+
+// keepCooldownOnSameIdentity (§3.5, S6 without a linger): a new monitor epoch of the same network keeps the manual
+// cooldown; another network clears it.
+static void cooldownSameIdentity()
+{
+    World w = baseWorld("cool_identity", hostAndroidProcess(), ScanNetKind::Wifi);
+    w.nodes = ownOnly(w.nodes);
+    ScanNetwork again = w.net;
+    again.sources = {ScanNetSource{QStringLiteral("app"), 0x1234123412341234ULL, 1}}; // the app monitor restarted
+    for (const bool on : {true, false}) {
+        ScanMachine m(w.caps);
+        ScanProcessPolicy p;
+        p.keepCooldownOnSameIdentity = on;
+        m.setPolicy(p);
+        m.opened(openOf(w, QString(), false), kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        finishScan(m, {QStringLiteral("4:xray")}, kT0 + 400);
+        m.closed(kT0 + 9100);
+        CHECK(m.cooldownUntil() == kT0 + 30000);
+        m.networkChanged(again, ScanCachedResult(), true, kT0 + 9500);
+        CHECK(m.cooldownUntil() == (on ? kT0 + 30000 : 0));
+        ScanOpen o = openOf(w, QString(), false);
+        o.network = again;
+        const ScanStep r = m.opened(o, kT0 + 12000);
+        if (on)
+            CHECK(!r.has(ScanActionKind::RequestManifest) && m.phase() == ScanPhase::NoScan
+                  && m.view(kT0 + 12000).empty.reason == QLatin1String("cooldown"));
+        else
+            CHECK(r.has(ScanActionKind::RequestManifest));
+    }
+    // another identity clears it, also with the flag
+    {
+        ScanMachine m(w.caps);
+        ScanProcessPolicy p;
+        p.keepCooldownOnSameIdentity = true;
+        m.setPolicy(p);
+        m.opened(openOf(w, QString(), false), kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        finishScan(m, {QStringLiteral("4:xray")}, kT0 + 400);
+        m.networkChanged(scanNet(ScanNetKind::Cellular, QStringLiteral("cell:250-02:4g")), ScanCachedResult(), true, kT0 + 9500);
+        CHECK(m.cooldownUntil() == 0);
+    }
+}
+
+// appSideOnlyWhenOpen (§3.5): the light checks and the live-tunnel probe start only while the screen is open.
+static void appSideOnlyWhenOpen()
+{
+    World w = baseWorld("app_side", hostAndroidProcess(), ScanNetKind::Wifi);
+    w.nodes = ownOnly(w.nodes);
+    for (const bool on : {true, false}) {
+        ScanMachine m(w.caps);
+        ScanProcessPolicy p;
+        p.appSideOnlyWhenOpen = on;
+        m.setPolicy(p);
+        m.opened(openOf(w, QString(), false), kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        finishScan(m, {QStringLiteral("4:xray")}, kT0 + 400);
+        CHECK(m.phase() == ScanPhase::Done);
+        m.closed(kT0 + 29100);
+        const ScanStep s = m.vpnState(liveOf(w, QStringLiteral("2:xray"), true), kT0 + 29500); // the VPN came up, screen closed
+        if (on)
+            CHECK(!s.has(ScanActionKind::StartLightChecks) && !s.has(ScanActionKind::ProbeLiveTunnel));
+        else
+            CHECK(s.has(ScanActionKind::StartLightChecks) && s.has(ScanActionKind::ProbeLiveTunnel));
+        const ScanStep r = m.opened(openOf(w, QStringLiteral("2:xray"), true), kT0 + 29800); // the screen opens: they start
+        if (on)
+            CHECK(r.has(ScanActionKind::StartLightChecks) && r.has(ScanActionKind::ProbeLiveTunnel));
+    }
+}
+
+// splitPathBudget + cellularLinger (§3.7) and the tunnel's outer path (amendment A-2).
+static void splitPathBudget()
+{
+    // the pure rule
+    {
+        ScanAppPath p;
+        p.defaultKind = ScanNetKind::Wifi;
+        p.leftCellularAtMs = 1000;
+        p.linger = true;
+        p.lingerS = 30;
+        CHECK(scanAppCellularAt(p, 1000 + 5000) && scanAppCellularAt(p, 1000 + 29999) && !scanAppCellularAt(p, 1000 + 30000)
+              && !scanAppCellularAt(p, 1000 + 31000));
+        p.lingerS = ScanTunables::fromNumbers({{QStringLiteral("scan_cellular_linger_s"), 999}}).cellularLingerS; // clamped 120
+        CHECK(scanAppCellularAt(p, 1000 + 119999) && !scanAppCellularAt(p, 1000 + 120000));
+        p.lingerS = ScanTunables::fromNumbers({{QStringLiteral("scan_cellular_linger_s"), -5}}).cellularLingerS; // clamped 0
+        CHECK(!scanAppCellularAt(p, 1001));
+        p.lingerS = 30;
+        p.linger = false;
+        CHECK(!scanAppCellularAt(p, 1000 + 5000));
+        p.defaultKind = ScanNetKind::Cellular;
+        CHECK(scanAppCellularAt(p, 999999));
+        ScanAppPath t;
+        t.defaultKind = ScanNetKind::Wifi;
+        t.tunnelUp = true;
+        t.tunnelPathCellular = true; // A-2: rides a tunnel established on cellular
+        CHECK(scanAppRequestCellular(t, 5000) && !scanAppCellularAt(t, 5000));
+        t.tunnelPathCellular = false;
+        CHECK(!scanAppRequestCellular(t, 5000));
+        t.defaultKind = ScanNetKind::Cellular; // never made NON-cellular by the tunnel (it may have roamed)
+        CHECK(scanAppRequestCellular(t, 5000));
+        CHECK(!scanHostPathCellular(ScanNetKind::Wifi, true) && scanHostPathCellular(ScanNetKind::Cellular, false)
+              && scanHostPathCellular(ScanNetKind::Unknown, true) && !scanHostPathCellular(ScanNetKind::Unknown, false));
+    }
+    World wc = baseWorld("split", hostAndroidProcess(), ScanNetKind::Cellular);
+    wc.nodes = ownOnly(wc.nodes);
+    World ww = baseWorld("split_wifi", hostAndroidProcess(), ScanNetKind::Wifi);
+    ww.nodes = ownOnly(ww.nodes);
+    const ScanNetwork cell = wc.net;
+    ScanNetwork wifi = ww.net;
+    const qint64 lingerMs = 30 * 1000;
+    const qint64 left = kT0 + 1000; // the default network leaves cellular here
+    // admission: 5 s after leaving cellular the cellular rules still apply (a nearly used cellular hour blocks the
+    // scan); N + 1 s after, Wi-Fi's
+    QJsonArray nearCap;
+    nearCap << QJsonObject{{QStringLiteral("at_ms"), double(kT0 - 10 * 60000)}, {QStringLiteral("bytes"), double(5242880 - 100000)},
+                           {QStringLiteral("cellular"), true}};
+    for (const bool on : {true, false}) {
+        for (const qint64 after : {qint64(5000), lingerMs + 1000}) {
+            ScanMachine m(wc.caps);
+            m.setPolicy(ScanProcessPolicy::all(on));
+            m.restoreBudget(nearCap);
+            m.networkChanged(cell, ScanCachedResult(), false, kT0);
+            m.networkChanged(wifi, ScanCachedResult(), false, left);
+            CHECK(m.leftCellularAt() == left);
+            ScanOpen o;
+            o.network = withHost(wifi);
+            const ScanStep s = m.opened(o, left + after);
+            if (on && after == 5000)
+                CHECK(m.phase() == ScanPhase::NoScan && m.view(left + after).empty.reason == QLatin1String("budget"));
+            else
+                CHECK(s.has(ScanActionKind::RequestManifest) && m.phase() == ScanPhase::Preparing);
+        }
+    }
+    // charging: app requests sent 5 s after leaving cellular are cellular, N + 1 s after Wi-Fi; the host's bytes go by
+    // its Wi-Fi pin either way - separate entries; off = one entry by the network's kind (release 140)
+    for (const bool on : {true, false}) {
+        for (const qint64 after : {qint64(5000), lingerMs + 1000}) {
+            ScanMachine m(wc.caps);
+            m.setPolicy(ScanProcessPolicy::all(on));
+            m.networkChanged(cell, ScanCachedResult(), false, kT0);
+            m.networkChanged(wifi, ScanCachedResult(), false, left);
+            const qint64 t = left + after;
+            ScanOpen o;
+            o.network = withHost(wifi);
+            m.opened(o, t);
+            m.manifestReady(manifestInputFrom(manifestArgs(ww)), t + 50);
+            finishScan(m, {QStringLiteral("4:xray")}, t + 400, 40000);
+            const qint64 end = t + 40000;
+            CHECK(!m.draining());
+            const qint64 all = ledgerOf(m, end, -1), cellBytes = ledgerOf(m, end, 1);
+            CHECK(all > 40000);
+            if (on) {
+                CHECK(m.ledger().entries().size() == 2 && m.ledger().entries().last().bytes == 40000
+                      && !m.ledger().entries().last().cellular); // the host on its Wi-Fi pin
+                CHECK(after == 5000 ? cellBytes == all - 40000 : cellBytes == 0);
+            } else {
+                CHECK(m.ledger().entries().size() == 1 && cellBytes == 0);
+            }
+        }
+    }
+    // the host pinned to cellular while the app path is Wi-Fi: its bytes are cellular, the app's are not; the scan is
+    // admitted under the cellular rules
+    {
+        ScanMachine m(ww.caps);
+        m.setPolicy(ScanProcessPolicy::all(true));
+        ScanOpen o;
+        o.network = withHost(wifi, ScanNetKind::Cellular);
+        m.opened(o, kT0);
+        const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(ww)), kT0 + 50);
+        const ScanAction *start = s.find(ScanActionKind::StartHostScan);
+        CHECK(start && m.allowanceBytes() == 1572864); // the cellular per-scan cap
+        finishScan(m, {QStringLiteral("4:xray")}, kT0 + 400, 40000);
+        CHECK(ledgerOf(m, kT0 + 40000, 1) == 40000 && ledgerOf(m, kT0 + 40000, 0) > 0);
+    }
+    // amendment A-2: the tunnel came up on cellular, the default network moved to Wi-Fi: the live probe through it N +
+    // 60 s later is still cellular; after the tunnel was re-established on Wi-Fi it is Wi-Fi
+    for (const bool reconnected : {false, true}) {
+        for (const bool on : {true, false}) {
+            ScanMachine m(ww.caps);
+            m.setPolicy(ScanProcessPolicy::all(on));
+            m.networkChanged(cell, ScanCachedResult(), false, kT0);
+            m.noteTunnelPath(true);
+            m.vpnState(liveOf(ww, QStringLiteral("2:xray"), true), kT0 + 100);
+            m.networkChanged(wifi, ScanCachedResult(), false, left);
+            if (reconnected)
+                m.noteTunnelPath(false);
+            const qint64 t = left + lingerMs + 60000;
+            ScanOpen o = openOf(ww, QStringLiteral("2:xray"), true);
+            o.network = withHost(wifi);
+            m.opened(o, t);
+            const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(ww)), t + 50);
+            const ScanAction *live = s.find(ScanActionKind::ProbeLiveTunnel);
+            CHECK(live != nullptr);
+            ScanProbeFacts lf;
+            lf.stage = ScanStage::Data;
+            lf.error = ScanProbeError::Dial;
+            lf.spentBytes = 70000;
+            m.liveProbeResult(QStringLiteral("2:xray"), lf, t + 700);
+            finishScan(m, {QStringLiteral("4:xray")}, t + 900, 40000);
+            const qint64 end = t + 40000;
+            const qint64 all = ledgerOf(m, end, -1), cellBytes = ledgerOf(m, end, 1);
+            if (on && !reconnected)
+                CHECK(cellBytes >= 70000 && cellBytes == all - 40000); // every app request rode the cellular tunnel
+            else
+                CHECK(cellBytes == 0 && all >= 70000 + 40000);
+        }
+    }
+}
+
+
+// The app path of the Android probe process (ScanAppNetwork default_kind, the Kotlin lane 16.11): app requests are
+// admitted and charged by the default physical network, not the tuple's kind; "unknown" (API 31+ before its callback)
+// counts as cellular; the linger starts when that path leaves cellular. Off: release 140 (the tuple's kind).
+static void appPathKind()
+{
+    World ww = baseWorld("app_path", hostAndroidProcess(), ScanNetKind::Wifi);
+    ww.nodes = ownOnly(ww.nodes);
+    QJsonArray nearCap;
+    nearCap << QJsonObject{{QStringLiteral("at_ms"), double(kT0 - 10 * 60000)}, {QStringLiteral("bytes"), double(5242880 - 100000)},
+                           {QStringLiteral("cellular"), true}};
+    ScanOpen o;
+    o.network = withHost(ww.net);
+    for (const bool on : {true, false}) {
+        const auto fresh = [&]() {
+            auto m = std::make_unique<ScanMachine>(ww.caps);
+            m->setPolicy(ScanProcessPolicy::all(on));
+            m->restoreBudget(nearCap);
+            return m;
+        };
+        auto u = fresh(); // unknown: cellular rules (a nearly used cellular hour blocks the scan)
+        u->noteAppPath(true, ScanNetKind::Unknown, kT0);
+        u->opened(o, kT0 + 10);
+        CHECK(on ? (u->phase() == ScanPhase::NoScan && u->view(kT0 + 10).empty.reason == QLatin1String("budget"))
+                 : u->phase() == ScanPhase::Preparing);
+        auto k = fresh(); // known Wi-Fi: Wi-Fi's rules
+        k->noteAppPath(true, ScanNetKind::Wifi, kT0);
+        k->opened(o, kT0 + 10);
+        CHECK(k->phase() == ScanPhase::Preparing);
+        auto c = fresh(); // known cellular under a Wi-Fi tuple: cellular rules
+        c->noteAppPath(true, ScanNetKind::Cellular, kT0);
+        c->opened(o, kT0 + 10);
+        CHECK(on ? c->phase() == ScanPhase::NoScan : c->phase() == ScanPhase::Preparing);
+        // the app path leaves cellular, the tuple unchanged: the linger runs from there
+        auto l = fresh();
+        l->networkChanged(ww.net, ScanCachedResult(), false, kT0);
+        l->noteAppPath(true, ScanNetKind::Cellular, kT0 + 100);
+        l->noteAppPath(true, ScanNetKind::Wifi, kT0 + 1000);
+        CHECK(!on || l->leftCellularAt() == kT0 + 1000);
+        l->opened(o, kT0 + 6000);
+        CHECK(on ? l->phase() == ScanPhase::NoScan : l->phase() == ScanPhase::Preparing);
+        // an unknown path becoming known (the monitor just started) is not a switch: no linger
+        auto q = fresh();
+        q->networkChanged(ww.net, ScanCachedResult(), false, kT0);
+        q->noteAppPath(true, ScanNetKind::Unknown, kT0 + 100);
+        q->noteAppPath(true, ScanNetKind::Wifi, kT0 + 200);
+        CHECK(q->leftCellularAt() < 0);
+        q->opened(o, kT0 + 300);
+        CHECK(q->phase() == ScanPhase::Preparing);
+        auto a = fresh();
+        a->networkChanged(ww.net, ScanCachedResult(), false, kT0);
+        a->noteAppPath(true, ScanNetKind::Cellular, kT0 + 100);
+        a->noteAppPath(true, ScanNetKind::Wifi, kT0 + 1000);
+        a->opened(o, kT0 + 1000 + 31000);
+        CHECK(a->phase() == ScanPhase::Preparing);
+        // no app path (every platform but the Android probe process): the tuple's kind, exactly as before
+        auto n = fresh();
+        n->noteAppPath(false, ScanNetKind::Unknown, kT0);
+        n->opened(o, kT0 + 10);
+        CHECK(n->phase() == ScanPhase::Preparing);
+    }
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -3589,6 +4079,13 @@ int main(int argc, char **argv)
     labSeams();
     cooldownRule();
     overruns();
+    lateSourceJoin();
+    sourceReleaseSilent();
+    nothingToCheck();
+    cooldownSameIdentity();
+    appSideOnlyWhenOpen();
+    splitPathBudget();
+    appPathKind();
     properties();
     if (g_fail) {
         std::printf("scan_core_check: %d of %d FAILED\n", g_fail, g_total);

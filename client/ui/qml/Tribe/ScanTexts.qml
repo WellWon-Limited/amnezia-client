@@ -135,6 +135,11 @@ QtObject {
     readonly property string scannerOffTitle: qsTr("Сканер временно недоступен")               // title, NoScan scanner_off (the server's switch, 404), no button (NO FRAME)
     readonly property string scannerOffText: qsTr("Мы выключили его на время работ. Подключение к VPN работает как обычно.") // text, the same state (NO FRAME)
     readonly property string rejectedWaiting: qsTr("Есть неотправленные отчёты: %1 — отправятся вместе с логами") // chat, the logs confirm sheet: a quiet line while the server-refused reports wait (NO FRAME)
+    // Android probe process (android-scan-process-plan.md v3 §5 Q3, 16.11): AWAITING THE OWNER'S WORDING (NO FRAME)
+    readonly property string otherVpnTitle: qsTr("Проверка недоступна")                     // title, NoScan host_vpn_blocked: another VPN applies to Tribe (or another app's lockdown), button «Повторить»
+    readonly property string otherVpnText: qsTr("Другой VPN не пускает проверку мимо себя. Подключение к Tribe работает как обычно.") // text, the same state
+    readonly property string nothingTitle: qsTr("Здесь пока нечего проверить")               // title, NoScan nothing_to_check: nothing this device can probe; the card «Ваше подключение» stays, no button
+    readonly property string nothingText: qsTr("Сканер проверяет серверы Xray и провайдеров — для этого устройства их пока нет. Подключение работает как обычно.") // text, the same state
     // ELSEWHERE: «Не удалось сохранить отчёт на устройстве — он не отправлен» - chat toast, TribeSupportChat.cpp (queue lane)
     // NO FRAME, existing texts reused (no new wording; listed so the owner sees every fallback):
     //  - stage «preparing» (manifest requested): stageReachShort without the counts + an indeterminate bar
@@ -194,6 +199,11 @@ QtObject {
             return { layout: "blocked", icon: "refresh", title: t.serviceUpdateTitle, action: "ensureService", primary: true }
         case "host_kill_switch":        // state 26 (desktop): the kill switch could not be opened for the probes
             return { layout: "blocked", icon: "lock", title: t.killSwitchTitle, text: "", action: "retry", primary: true }
+        case "host_vpn_blocked":        // NO FRAME (Android probe process): another VPN applies to Tribe; «Повторить» as the view says
+            return { layout: "blocked", icon: "shield-x", title: t.otherVpnTitle, text: t.otherVpnText, action: "retry", primary: true }
+        case "nothing_to_check":        // NO FRAME (Android probe process): nothing to probe here - not «nothing works»; the card
+                                        // keeps the live node and its light checks; no button
+            return { layout: "blocked", icon: "radar", title: t.nothingTitle, text: t.nothingText, action: "none", primary: true, showCard: true }
         case "host_busy":               // NO FRAME: the host's "not now" - the tunnel is switching; «Повторить» at once
         case "host_tunnel_changed":
         case "host_stop_pending":

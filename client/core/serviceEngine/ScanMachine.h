@@ -296,6 +296,8 @@ inline constexpr int kScanProbeBatchMax = 12;
 // apart: a press inside it does nothing (no countdown is shown; the button stays enabled). Compiled, not a
 // server number. It only matters for scans that armed no cooldown (they never reached a host).
 inline constexpr qint64 kScanManifestBackoffMs = 1000;
+// NoScan reason of nothingToCheck (ScanTypes.h ScanProcessPolicy; screen text ScanTexts.qml).
+inline constexpr char kScanNothingToCheck[] = "nothing_to_check";
 // Cached rows older than this are never shown, not even as history while a scan runs (plan §1.2).
 inline constexpr qint64 kScanCacheShowMaxMs = 24LL * 3600 * 1000;
 
@@ -654,6 +656,51 @@ public:
 
     void restoreBudget(const QJsonArray &ledger) { m_ledger = ScanBudgetLedger::fromJson(ledger); }
     void setCaps(const ScanHostCaps &caps) { m_caps = caps; }
+    // The Android probe process's flags (ScanTypes.h ScanProcessPolicy). Default: all off = release 140. The coordinator
+    // flips them only while no scan runs (the mode switch stops the running scan in the same step).
+    void setPolicy(const ScanProcessPolicy &p) { m_policy = p; }
+    const ScanProcessPolicy &policy() const { return m_policy; }
+    // Amendment A-2: the engine's own tunnel was (re-)established; `cellular` = the default network was cellular
+    // then, or unknown. Read only under splitPathBudget (requests riding the tunnel).
+    void noteTunnelPath(bool cellular) { m_tunnelPathCellular = cellular; }
+    bool tunnelPathCellular() const { return m_tunnelPathCellular; }
+    // Is an app request sent now charged (and admitted) as cellular? Without splitPathBudget: the network's kind,
+    // exactly as before. With it: ScanBudget.h scanAppRequestCellular (the linger, the tunnel's outer path).
+    bool appRequestCellular(qint64 now) const
+    {
+        if (!m_policy.splitPathBudget)
+            return m_net.kind == ScanNetKind::Cellular;
+        return scanAppRequestCellular(appPath(), now);
+    }
+    // Are the host's bytes charged as cellular? Without splitPathBudget: the network's kind. With it: the host's
+    // pinned network (ScanNetwork.hostKind), else the app path (without the tunnel: the host never rides it).
+    bool hostPathCellular(qint64 now) const
+    {
+        if (!m_policy.splitPathBudget)
+            return m_net.kind == ScanNetKind::Cellular;
+        return scanHostPathCellular(m_net.hostKind, scanAppCellularAt(appPath(), now));
+    }
+    qint64 leftCellularAt() const { return m_leftCellularAt; }
+    // The Android probe process's app path (ScanAppNetwork default_kind, the Kotlin lane 16.11): under splitPathBudget
+    // app requests are admitted and charged by it; present = false (every other host) = the tuple's kind, as before.
+    // Unknown (not known yet) counts as cellular. The linger starts when a KNOWN cellular path is seen leaving - not
+    // when an unknown one becomes known (the monitor just started: nothing was seen switching).
+    void noteAppPath(bool present, ScanNetKind kind, qint64 now)
+    {
+        now = clock(now);
+        if (!present) {
+            m_appPathPresent = false;
+            return;
+        }
+        if (!m_appPathPresent)
+            m_lastKnownAppKind = m_net.kind; // the tuple's kind is the path's last known one
+        if (kind != ScanNetKind::Unknown) {
+            noteDefaultKind(m_lastKnownAppKind, kind, now);
+            m_lastKnownAppKind = kind;
+        }
+        m_appPathPresent = true;
+        m_appPathKind = kind;
+    }
 
     // --- screen -----------------------------------------------------------------------------------------------
     ScanStep opened(const ScanOpen &o, qint64 now)
@@ -804,13 +851,105 @@ public:
         return s;
     }
 
+    // lateHostJoin (plan android-scan-process-plan.md §3.4): the probe host became Available while the scan connects or
+    // prepares - its element joins the tuple WITHOUT a new manifest request, the scan goes on targeting the same
+    // network. Only when the one added element is the only difference; anything else (or the flag off) is an
+    // ordinary network change. A change after the join cancels and restarts the scan (networkChanged).
+    ScanStep networkSourceJoined(const ScanNetwork &n, const ScanCachedResult &cached, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (m_policy.lateHostJoin && (m_phase == ScanPhase::Preparing || m_phase == ScanPhase::Connecting)
+            && scanNetworkSourceAdded(m_net, n)) {
+            retargetSameNetwork(n);
+        } else if (n != m_net) {
+            applyNetworkChange(n, cached, now, s);
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    // silentHostRelease (§3.4 point 5): the coordinator released the host itself (not needed, nothing scanning, its
+    // records settled) - its element leaves the tuple, which is NOT a network change: the result, its rows and the
+    // cooldown stay. A disappearance nobody asked for, or one during a scan, stays a network change.
+    ScanStep networkSourceReleased(const ScanNetwork &n, const ScanCachedResult &cached, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (m_policy.silentHostRelease && !scanPhaseScanning(m_phase) && scanNetworkSourceAdded(n, m_net)) {
+            retargetSameNetwork(n);
+        } else if (n != m_net) {
+            applyNetworkChange(n, cached, now, s);
+        }
+        finishStep(s, now);
+        return s;
+    }
+
 private:
+    // The same network with one host element more or less: current evidence (fresh rows, the access stamp) moves to
+    // the new tuple with it - nothing was measured on another path.
+    void retargetSameNetwork(const ScanNetwork &n)
+    {
+        const QString oldGen = m_net.generation();
+        const QString oldStamp = currentStamp();
+        const bool scanOnIt = m_scanNet.generation() == oldGen;
+        m_net = n;
+        if (scanOnIt || !scanPhaseScanning(m_phase))
+            m_scanNet = n;
+        for (Row &r : m_rows)
+            if (!r.cached && r.generation == oldGen)
+                r.generation = m_net.generation();
+        if (m_accessStamp == oldStamp)
+            m_accessStamp = currentStamp();
+        if (m_openingStamp == oldStamp)
+            m_openingStamp = currentStamp();
+    }
+
+    // The default network left cellular now (cellularLinger, plan §3.7): app requests within scan_cellular_linger_s
+    // are still charged as cellular.
+    void noteDefaultKind(ScanNetKind from, ScanNetKind to, qint64 now)
+    {
+        if (from == ScanNetKind::Cellular && to != ScanNetKind::Cellular)
+            m_leftCellularAt = now;
+    }
+
+    // The app path's kind now: the noted default network (Unknown = cellular), else the tuple's kind.
+    ScanNetKind appPathKindNow() const
+    {
+        if (!m_appPathPresent)
+            return m_net.kind;
+        return m_appPathKind == ScanNetKind::Unknown ? ScanNetKind::Cellular : m_appPathKind;
+    }
+
+    ScanAppPath appPath() const
+    {
+        ScanAppPath p;
+        p.defaultKind = appPathKindNow();
+        p.leftCellularAtMs = m_leftCellularAt;
+        p.linger = m_policy.cellularLinger;
+        p.lingerS = m_t.cellularLingerS;
+        p.tunnelUp = m_current.live;
+        p.tunnelPathCellular = m_tunnelPathCellular;
+        return p;
+    }
+
+    // The kind a scan's admission and plan see: the network's own kind (as before), or, under splitPathBudget,
+    // cellular whenever either path is cellular now (the host's pin, or the app path with the linger and the tunnel).
+    ScanNetKind admissionKind(const ScanNetwork &n, qint64 now) const
+    {
+        if (!m_policy.splitPathBudget)
+            return n.kind;
+        return (hostPathCellular(now) || appRequestCellular(now)) ? ScanNetKind::Cellular : n.kind;
+    }
+
     // Another strict tuple, kind or key: before anything was measured the scan just targets it; a running
     // scan is cancelled and restarted there; shown results become cache rows of their fingerprint.
     void applyNetworkChange(const ScanNetwork &n, const ScanCachedResult &cached, qint64 now, ScanStep &s)
     {
         if (m_phase == ScanPhase::Connecting || m_phase == ScanPhase::Preparing) {
             // Nothing measured yet: the scan simply targets the new network.
+            if (!m_appPathPresent)
+                noteDefaultKind(m_net.kind, n.kind, now); // with its own app path, that path decides (noteAppPath)
             m_net = n;
             m_scanNet = n;
             m_rowsKey = n.key;
@@ -1087,7 +1226,7 @@ public:
         Settle *st = settleOf(scanId);
         const auto it = st ? st->app.constFind(requestId) : QHash<QString, qint64>::const_iterator();
         if (st && it != st->app.constEnd()) { // until the ledger entry is written
-            st->gate.finish(requestId, bytes < 0 ? it.value() : bytes);
+            st->finishApp(requestId, bytes < 0 ? it.value() : bytes);
             st->app.remove(requestId);
             st->emitted.remove(requestId);
         } else if (m_charged.contains(requestId)) {
@@ -1614,6 +1753,7 @@ public:
 
     // --- introspection (tests, vectors, journal) ----------------------------------------------------------
     ScanPhase phase() const { return m_phase; }
+    const ScanNetwork &network() const { return m_net; }
     const ScanHostCaps &caps() const { return m_caps; }
     bool draining() const { return (m_cur.open && m_cur.hostStarted && m_cur.stage != HostStage::Settled) || m_prev.open; }
     qint64 allowanceBytes() const { return m_cur.gate.maxBytes(); }
@@ -1710,6 +1850,26 @@ private:
         qint64 hostCharge = 0;
         bool scanEnded = false;
         bool hostSeen = false;       // the host answered for this scan (a poll, a freeze, a cancel): it took the start
+        // splitPathBudget (plan android-scan-process-plan.md §3.7): every app request is stamped with its path when it
+        // is sent; the ledger gets cellular app bytes, other app bytes and the host charge as separate entries.
+        bool split = false;
+        QHash<QString, bool> appCell; // app request id -> charged as cellular (stamped when sent)
+        qint64 appCellBytes = 0;      // real (or worst-case) bytes of the cellular app requests so far
+        qint64 appOtherBytes = 0;     // the same for the others
+        bool hostCellular = false;    // the host charge's path (its pin, stamped at the host start)
+
+        // An app request's reservation is replaced by `used` bytes (gate + the per-path sums).
+        void finishApp(const QString &id, qint64 used)
+        {
+            gate.finish(id, used);
+            if (!split)
+                return;
+            const qint64 b = qMax<qint64>(0, used);
+            if (appCell.value(id, cellular))
+                appCellBytes += b;
+            else
+                appOtherBytes += b;
+        }
     };
 
     struct Cand {
@@ -1873,16 +2033,22 @@ private:
 
     ScanBudgetDecision budgetBlocked(qint64 now) const
     {
-        if (m_net.kind != ScanNetKind::Cellular && m_manifest.manifest.deviceBytesPerHour <= 0) {
+        const ScanNetKind kind = admissionKind(m_net, now); // the network's kind unless splitPathBudget
+        if (kind != ScanNetKind::Cellular && m_manifest.manifest.deviceBytesPerHour <= 0) {
             ScanBudgetDecision d;
             return d;
         }
         const qint64 projection = (m_lastProjection > 0 ? m_lastProjection : 0) + appWorstCase();
-        return decideScanBudget(m_ledger, now, m_net.kind, projection, m_manifest.manifest.deviceBytesPerHour, m_t);
+        return decideScanBudget(m_ledger, now, kind, projection, m_manifest.manifest.deviceBytesPerHour, m_t);
     }
 
     void adoptNetwork(const ScanNetwork &n, const ScanCachedResult &cached, qint64 now)
     {
+        // keepCooldownOnSameIdentity (plan §3.5, S6 without a linger): a new monitor epoch of the same kind, key and
+        // fingerprint is not another network for the manual cooldown.
+        const bool keepCooldown = m_policy.keepCooldownOnSameIdentity && scanNetworkSameIdentity(m_net, n);
+        if (!m_appPathPresent)
+            noteDefaultKind(m_net.kind, n.kind, now); // with its own app path, that path decides (noteAppPath)
         m_net = n;
         // Fresh rows of the old generation are no longer current evidence: they stay only as cache rows of
         // their own fingerprint (shown with their age if it matches); unproven live rows go.
@@ -1902,7 +2068,8 @@ private:
         m_tapFailed.clear();
         m_filter.clear();
         m_completed = false;
-        m_cooldownUntil = 0;
+        if (!keepCooldown)
+            m_cooldownUntil = 0;
         m_rowsKey = n.key;
         m_access = ScanAccess(); // evidence of the old network is never compared again (F5)
         m_cachedFailures = ScanCachedResult();
@@ -2065,6 +2232,12 @@ private:
     {
         if (!m_current.working())
             return;
+        // appSideOnlyWhenOpen (plan android-scan-process §3.5): nothing of the app side starts behind a closed screen;
+        // nothingToCheck: the live node is not claimed by a scan that had nothing to check.
+        if (m_policy.appSideOnlyWhenOpen && !m_screenOpen)
+            return;
+        if (m_policy.nothingToCheck && m_phase == ScanPhase::NoScan && m_noScanReason == QLatin1String(kScanNothingToCheck))
+            return;
         const int i = rowIndex(m_current.nodeId);
         if (i < 0 || !m_rows.at(i).fromLive || m_rows.at(i).liveVerified)
             return;
@@ -2111,6 +2284,8 @@ private:
     {
         if (!m_current.working())
             return;
+        if (m_policy.appSideOnlyWhenOpen && !m_screenOpen)
+            return; // appSideOnlyWhenOpen: the light checks start with the screen (reopening starts them)
         m_lightNode = m_current.nodeId;
         m_lightActive = true;
         m_checked = false;
@@ -2212,6 +2387,7 @@ private:
         m_cur.open = true;
         m_cur.scanId = m_scanId;
         m_cur.cellular = m_net.kind == ScanNetKind::Cellular;
+        m_cur.split = m_policy.splitPathBudget; // per-path ledger entries (plan android-scan-process §3.7)
         m_cur.gate = ScanAllowance(pre.capBytes); // the scan's ONE allowance (F6)
         m_opening = ScanAccessAttempt();
         m_openingStamp.clear();
@@ -2332,7 +2508,10 @@ private:
         in.ownNodes = m_manifest.ownNodes;
         in.current = m_current;
         in.caps = m_caps;
-        in.net = m_scanNet.kind;
+        // The scan's admission kind (the network's kind unless splitPathBudget: cellular when either path is).
+        const ScanNetKind admitKind = admissionKind(m_scanNet, now);
+        m_scanAdmitCellular = admitKind == ScanNetKind::Cellular;
+        in.net = admitKind;
         in.tunables = m_t;
         in.freshFailures = m_manifest.freshFailures + scanFreshFailures(m_cachedFailures, now, m_t.cacheFailTtlS);
         in.restrictCountry = m_manifest.restrictCountry;
@@ -2344,9 +2523,17 @@ private:
         const ScanPlan plan = buildScanPlan(in);
         m_planCandidates = plan.probe.size() + plan.orderOnly.size();
         m_manifestRevision = m_manifest.manifest.upstreamRevision;
+        if (m_policy.nothingToCheck && plan.probe.isEmpty() && plan.orderOnly.isEmpty()) {
+            // F1 (plan android-scan-process §3.8): nothing this device can probe here - not «nothing works». Before
+            // any reservation, live probe or cooldown; the card keeps the live node and its light checks (toNoScan),
+            // the connected row is never claimed and nothing is cached.
+            m_startedVpn = false;
+            toNoScan(QLatin1String(kScanNothingToCheck), now, s);
+            return;
+        }
         m_lastProjection = plan.projectedBytes;
         const qint64 attempts = 2 * qint64(m_t.costNetinfoBytes); // the host's opening + closing access attempts
-        const ScanBudgetDecision b = decideScanBudget(m_ledger, now, m_scanNet.kind, plan.projectedBytes + appWorstCase() + attempts,
+        const ScanBudgetDecision b = decideScanBudget(m_ledger, now, admitKind, plan.projectedBytes + appWorstCase() + attempts,
                                                       m_manifest.manifest.deviceBytesPerHour, m_t);
         if (!b.allowed) {
             m_startedVpn = false;
@@ -2444,6 +2631,7 @@ private:
         a.deadlineMs = m_t.stopMs + kScanHostDeadlineGraceMs;
         if (grant >= 0)
             m_cur.gate.admit(QStringLiteral("host"), grant);
+        m_cur.hostCellular = hostPathCellular(now); // splitPathBudget: the host's bytes go by its pin
         m_cur.hostStarted = true;
         m_cur.hostGrant = grant;
         a.maxBytes = grant;
@@ -2537,7 +2725,7 @@ private:
     BatchPick pickBatch()
     {
         BatchPick p;
-        const bool cellular = m_scanNet.kind == ScanNetKind::Cellular;
+        const bool cellular = m_policy.splitPathBudget ? m_scanAdmitCellular : m_scanNet.kind == ScanNetKind::Cellular;
         const bool fullHere = m_fullConc > 0 && m_caps.fullProbe();
         for (Cand &c : m_cands)
             if (c.c.needsLease && cellular && c.c.kind == ScanProbeKind::XrayFull)
@@ -2991,7 +3179,7 @@ private:
                 ++it;
                 continue;
             }
-            m_cur.gate.finish(it.key(), 0);
+            m_cur.finishApp(it.key(), 0);
             it = m_cur.app.erase(it);
         }
         m_cur.scanEnded = true;
@@ -3015,8 +3203,8 @@ private:
         if (!st.open || !st.scanEnded || (st.hostStarted && st.stage != HostStage::Settled))
             return;
         for (auto it = st.app.constBegin(); it != st.app.constEnd(); ++it) {
-            st.gate.finish(it.key(), it.value()); // sent, never reported: its worst case for now
-            remember(it.key(), it.value(), st.cellular); // a later report of more adds the excess
+            st.finishApp(it.key(), it.value()); // sent, never reported: its worst case for now
+            remember(it.key(), it.value(), st.split ? st.appCell.value(it.key(), st.cellular) : st.cellular); // a later report of more adds the excess
         }
         st.app.clear();
         st.emitted.clear();
@@ -3029,6 +3217,13 @@ private:
             total = st.gate.spent() + (st.hostStarted ? st.hostCharge : 0);
         }
         st.open = false;
+        if (st.split) {
+            // splitPathBudget: the same total, one entry per path (app on cellular, app elsewhere, the host by its pin).
+            commitBytes(now, st.appCellBytes, true, s);
+            commitBytes(now, st.appOtherBytes, false, s);
+            commitBytes(now, st.hostStarted ? st.hostCharge : 0, st.hostCellular, s);
+            return;
+        }
         commitBytes(now, total, st.cellular, s);
     }
 
@@ -3097,11 +3292,13 @@ private:
                 m_cur.app.insert(id, cost);
             }
             m_cur.emitted.insert(id);
+            if (m_cur.split)
+                m_cur.appCell.insert(id, appRequestCellular(now)); // its path when it is SENT (plan §3.7)
             a.requestId = id;
             a.costBytes = m_cur.app.value(id); // the reservation is the request's hard limit
             return true;
         }
-        const bool cellular = m_net.kind == ScanNetKind::Cellular;
+        const bool cellular = appRequestCellular(now); // without splitPathBudget: the network's kind, as before
         if (cellular && m_ledger.leftInHour(now, m_t.budgetCellularBytesPerHour, true) < cost)
             return false;
         if (m_manifest.manifest.deviceBytesPerHour > 0 && m_ledger.leftInHour(now, m_manifest.manifest.deviceBytesPerHour, false) < cost)
@@ -3138,7 +3335,7 @@ private:
     {
         const QString id = m_scanId + QLatin1Char('/') + what;
         if (m_cur.app.contains(id) && !m_cur.emitted.contains(id)) {
-            m_cur.gate.finish(id, 0);
+            m_cur.finishApp(id, 0);
             m_cur.app.remove(id);
         }
     }
@@ -3809,6 +4006,13 @@ private:
     // --- state ------------------------------------------------------------------------------------------------
     ScanHostCaps m_caps;
     ScanTunables m_t;
+    ScanProcessPolicy m_policy;        // all off = release 140 (ScanTypes.h)
+    qint64 m_leftCellularAt = -1;      // cellularLinger: when the default network was seen leaving cellular
+    bool m_tunnelPathCellular = true;  // amendment A-2: the tunnel's outer path (unknown = cellular)
+    bool m_appPathPresent = false;     // the app path is its own fact (Android probe process: default_kind)
+    ScanNetKind m_appPathKind = ScanNetKind::Unknown;
+    ScanNetKind m_lastKnownAppKind = ScanNetKind::Unknown; // its last KNOWN kind (the linger's "left cellular")
+    bool m_scanAdmitCellular = false;  // splitPathBudget: this scan was admitted under the cellular rules
     ScanBudgetLedger m_ledger;
     ScanPhase m_phase = ScanPhase::Idle;
     ScanNetwork m_net;
