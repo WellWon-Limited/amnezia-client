@@ -877,7 +877,8 @@ public:
     // installer with the administrator prompt, or the same wait for launchd - never a tunnel start, nothing new
     // privileged. Returns at once; the end: scannerEnsureServiceFinished(ok, detail) - ok = the service runs and
     // is this app's (the page then calls TribeScanner.retry()); !ok detail (journal only): "declined" (the dialog
-    // was refused) | "failed:<installer error>" | "busy" (an install already runs) | "unsupported" (Windows: the
+    // was refused) | "failed:<installer error>" | "busy" (an install already runs) | "vpn_on" (an install /
+    // update would restart the service under the live tunnel: only with the VPN off) | "unsupported" (Windows: the
     // installer owns the service; iOS / Android: no service). Serves service_off (install / start) and
     // service_old / service_mismatch (update).
     Q_INVOKABLE void scannerEnsureService();

@@ -174,6 +174,9 @@ M = [
     ("M49 refusal: queue full shown as busy", "DebugSnapshot.h",
      "    if (why == QLatin1String(\"queue_full\") || why == QLatin1String(\"full\"))\n        return QStringLiteral(\"queue_full\");\n", "",
      ["build_facade_policy.sh"]),
+    ("M50 Scanner's update restarts the service under the tunnel", "DebugSnapshot.h",
+     "    return !(p.needInstall && vpnOnOrComing);", "    return true;",
+     ["build_facade_policy.sh"]),
 ]
 
 

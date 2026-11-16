@@ -978,6 +978,11 @@ static void scannerServicePlan()
     CHECK(QLatin1String(macServiceActionName(true, true, true)) == QLatin1String("update"));
     // Connect after a refusal in this session: keeps the old service; the Scanner's tap passes false and asks again.
     CHECK(!macServicePlan(true, true, true, true).act);
+    // The Scanner's tap never restarts the service under a live tunnel: install / update only with the VPN off.
+    CHECK(!macServiceTapAllowed(old, /*vpnOnOrComing=*/true));
+    CHECK(macServiceTapAllowed(old, false));
+    CHECK(macServiceTapAllowed(stopped, true)); // starting a stopped service cannot cost a tunnel
+    CHECK(!macServiceTapAllowed(macServicePlan(false, false, true, false), true));
     // Running and current: nothing.
     CHECK(!macServicePlan(true, true, false, false).act);
     CHECK(QLatin1String(macServiceActionName(true, true, false)) == QLatin1String("none"));

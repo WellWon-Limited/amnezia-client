@@ -6987,6 +6987,11 @@ void AvpnEngineQml::scannerEnsureService()
         scanServiceDone(QStringLiteral("ok"), QString());
         return;
     }
+    const bool vpnOnOrComing = m_wantConnected || avpn::isTunnelUpStateName(m_engine.debugSnapshot().state);
+    if (!macServiceTapAllowed(plan, vpnOnOrComing)) {
+        scanServiceDone(QStringLiteral("vpn_on"), QString()); // the installer would restart the service under the tunnel
+        return;
+    }
     if (plan.needInstall) {
         QString cerr;
         if (!avpn::macInstallServiceConfirm(&cerr)) { // the same dialog as on Connect

@@ -1249,6 +1249,14 @@ inline MacServicePlan macServicePlan(bool installed, bool running, bool outdated
     p.act = !running || p.needInstall;
     return p;
 }
+// The Scanner's tap must never cost the user the tunnel (§32): the installer replaces and restarts the root
+// service (tribe-svc-install.sh bootstraps it again), which ends a live tunnel - so an install / update runs from the
+// Scanner only while the VPN is off and not coming up; Connect does its own update with the tunnel down anyway.
+// Starting a stopped service is always allowed (no tunnel can run without it).
+inline bool macServiceTapAllowed(const MacServicePlan &p, bool vpnOnOrComing)
+{
+    return !(p.needInstall && vpnOnOrComing);
+}
 // What the Scanner's button would do now (QML text): "install" (no service), "update" (installed, other than
 // this app's: older or newer - the app installs its own bundled one), "start" (installed, current, not running:
 // launchd is given up to ~5 s), "none" (running and current).
