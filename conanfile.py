@@ -24,7 +24,7 @@ class AmneziaVPN(ConanFile):
                 self.requires("win-split-tunnel/1.2.5.0")
                 self.requires("wintun/0.14.1")
             else:
-                self.requires("awg-go/3.1.20260828")
+                self.requires("awg-go/3.1.20260828", options={"tribe_probe": os == "Macos"})
 
             # AVPN: 1.4.0 sources, Xray core amnezia-xray-core v1.261101.0 (Go 1.27.4).
             self.requires("amnezia-xray-bindings/1.4.0-tribe.1")

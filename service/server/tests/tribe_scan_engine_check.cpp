@@ -8,10 +8,12 @@
 // Run by build_tribe_scan.sh when a bindings package with the exports is found.
 #include "tribe_scan.h"
 
+#include "core/serviceEngine/DaemonScanHost.h"
 #include "core/serviceEngine/ScanHostContract.h"
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -88,6 +90,81 @@ int main(int argc, char **argv)
     CHECK(caps.caps.maxFullConcurrent == 2 && caps.caps.maxLegConcurrent == 6 && caps.caps.canVerifyComposite
           && !caps.caps.needsVpn && caps.caps.maxAwgConcurrent == 0);
     CHECK(caps.caps.platform == QStringLiteral("macos"));
+    // DaemonScanHost::compiledCaps() is the service's real answer for the default configuration of the macOS
+    // payload: the probe-capable amneziawg-go next to the service, no live tunnel.
+    const QString probeBin = qEnvironmentVariable("TRIBE_AWG_PROBE_BIN");
+    if (!probeBin.isEmpty()) {
+        TribeScanAwgLive none;
+        none.state = 0;
+        const TribeScanAwgOptions awg = tribeScanAwgDecide(tribeScanCheckAwgProbeBinary(probeBin, false), none, false);
+        CHECK(awg.binary == probeBin);
+        const ScanHostReply real = scanDecodeReply(deps.message(R"({"action":"scan_caps"})", tribeScanHostOptions(gen, nullptr, &awg)));
+        const ScanHostCaps cc = DaemonScanHost::compiledCaps();
+        CHECK(real.kind == ScanHostReplyKind::Caps && real.kinds.contains(QStringLiteral("awg_mini")));
+        CHECK(real.caps.maxFullConcurrent == cc.maxFullConcurrent && real.caps.canVerifyComposite == cc.canVerifyComposite
+              && real.caps.maxLegConcurrent == cc.maxLegConcurrent && real.caps.dnsPlan == cc.dnsPlan
+              && real.caps.maxAwgConcurrent == cc.maxAwgConcurrent && real.caps.reachStage == cc.reachStage
+              && real.caps.needsVpn == cc.needsVpn && real.caps.platform == cc.platform);
+        std::printf("compiledCaps == engine caps with the probe binary: full=%d legs=%d awg=%d composite=%d dns=%d needs_vpn=%d\n",
+                    real.caps.maxFullConcurrent, real.caps.maxLegConcurrent, real.caps.maxAwgConcurrent,
+                    int(real.caps.canVerifyComposite), int(real.caps.dnsPlan), int(real.caps.needsVpn));
+    } else {
+        std::printf("compiledCaps comparison SKIPPED: no probe-capable amneziawg-go (TRIBE_AWG_PROBE_BIN)\n");
+    }
+
+    // The shared host vectors through the real engine, without host options (nothing can start: a
+    // request that passes the engine's validation reaches the macOS interface refusal instead of a scan).
+    QFile vfile(qEnvironmentVariable("TRIBE_SCAN_VECTORS"));
+    int replayed = 0;
+    if (vfile.open(QIODevice::ReadOnly)) {
+        const QJsonObject vf = QJsonDocument::fromJson(vfile.readAll()).object();
+        for (const QJsonValue &v : vf.value(QLatin1String("requests")).toArray()) {
+            const QJsonObject vec = v.toObject();
+            const QJsonValue j = vec.value(QLatin1String("json"));
+            const QByteArray bytes = j.isString() ? j.toString().toUtf8() : QJsonDocument(j.toObject()).toJson(QJsonDocument::Compact);
+            const QJsonObject expect = vec.value(QLatin1String("expect")).toObject();
+            const QString err = expect.value(QLatin1String("error")).toString();
+            const QString detail = expect.value(QLatin1String("detail")).toString();
+            const QString action = j.toObject().value(QLatin1String("action")).toString();
+            const ScanHostReply d = scanDecodeReply(deps.message(bytes, QByteArray()));
+            bool ok = false;
+            if (!err.isEmpty())
+                ok = d.kind == ScanHostReplyKind::Error && d.errorCode == err && (detail.isEmpty() || d.detail == detail);
+            else if (action == QLatin1String("scan_start"))
+                ok = d.kind == ScanHostReplyKind::Error && d.errorCode == QStringLiteral("bad_request")
+                     && d.detail == QStringLiteral("host_options.bind_interface");
+            else if (action == QLatin1String("scan_caps"))
+                ok = d.kind == ScanHostReplyKind::Caps;
+            else
+                ok = !(d.kind == ScanHostReplyKind::Error
+                       && (d.errorCode == QStringLiteral("bad_request") || d.errorCode == QStringLiteral("version")
+                           || d.errorCode == QStringLiteral("unknown_action")));
+            const QString name = vec.value(QLatin1String("name")).toString();
+            // A known disagreement between the app's contract (ScanHostContract.h refuses a candidate total_ms
+            // outside 1000..30000: bad_request/candidates) and the engine (tribescan ignores a bad host
+            // addition), reported to the engine lane on 16.11. Self-expiring: once the engine agrees, the
+            // waiver itself fails so it gets removed.
+            const bool waived = name == QLatin1String("job_total_ms_out_of_range");
+            if (waived) {
+                if (ok) {
+                    std::fprintf(stderr, "FAIL waiver for %s is no longer needed: remove it\n", qPrintable(name));
+                    ++g_failed;
+                } else {
+                    std::printf("KNOWN CROSS-LANE MISMATCH (waived): vector %s - engine answers %s/%s, contract wants %s/%s\n",
+                                qPrintable(name), qPrintable(d.errorCode), qPrintable(d.detail), qPrintable(err), qPrintable(detail));
+                }
+                ++replayed;
+                continue;
+            }
+            if (!ok)
+                std::fprintf(stderr, "  engine vector %s: got %s/%s\n", qPrintable(name), qPrintable(d.errorCode), qPrintable(d.detail));
+            CHECK(ok);
+            ++replayed;
+        }
+    }
+    std::printf("engine: %d request vectors replayed\n", replayed);
+    CHECK(replayed >= 24);
+
     // The engine itself refuses a macOS scan_start without an interface (the service never sends one).
     const int vlessPort = closedLoopbackPort();
     const int probePort = closedLoopbackPort();

@@ -370,6 +370,36 @@ int main(int argc, char **argv)
     rootOther.user = QStringLiteral("root"); // another root process without the service's group
     CHECK(!evaluate(awgScan, rootOther));
 
+    // The AmneziaWG probe child (`amneziawg-go probe`, spawned by the service's engine): pf matches the
+    // socket's owner, and the child runs with the service's group (launchd GroupName, inherited by every
+    // child; the payload installs amneziawg-go without a set-group-id bit - checked below). Its UDP to
+    // another node's AmneziaWG port on the uplink passes with the exemption and only then.
+    Packet child = svc;
+    child.proto = QStringLiteral("udp");
+    child.dst = probeNode;
+    child.dstPort = 51820;
+    CHECK(!evaluate(awg, child) && evaluate(awgScan, child, &why));
+    std::printf("awg, exemption, AmneziaWG probe child -> %s\n", qPrintable(why));
+    Packet userUdp = child;
+    userUdp.group = QStringLiteral("staff");
+    CHECK(!evaluate(awgScan, userUdp));
+    // The payload's modes (deploy/tribe/tribe-svc-install.sh): plain 755 for amneziawg-go, no setgid, root:wheel.
+    if (argc > 2) {
+        QFile inst(QString::fromLocal8Bit(argv[2]));
+        CHECK(inst.open(QIODevice::ReadOnly));
+        const QString text = QString::fromUtf8(inst.readAll());
+        bool chmod755 = false;
+        for (const QString &line : text.split(QLatin1Char('\n'))) {
+            const QString l = line.trimmed();
+            if (l.startsWith(QLatin1String("chmod")) && l.contains(QLatin1String("amneziawg-go")))
+                chmod755 = chmod755 || l.startsWith(QLatin1String("chmod 755 "));
+            if (l.contains(QLatin1String("amneziawg-go")) && QRegularExpression(QStringLiteral("chmod\\s+([gu]\\+s|[2-7][0-7]{3})")).match(l).hasMatch())
+                CHECK(!"a set-id mode for amneziawg-go in the installer");
+        }
+        CHECK(chmod755);
+        CHECK(text.contains(QLatin1String("chown -R root:wheel")));
+    }
+
     // --- Xray tunnel with the kill switch (KillSwitch::enableKillSwitch, splitTunnelType 0) ------------------
     Ruleset xr;
     xr.order = order;

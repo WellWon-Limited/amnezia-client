@@ -82,6 +82,12 @@ public:
     // Production: the root service's socket (amnezia::getIpcServiceUrl()); `url` overrides it (tests).
     static std::unique_ptr<DaemonScanTransport> serviceTransport(const QUrl &url = QUrl());
 
+    // What the desktop host offers before the service answers its first scan_caps: the engine's answer for
+    // the default configuration of this build's service (macOS: the bindings' 2 full / 6 legs / composites /
+    // DNS plans, plus awg_mini 4 with the probe-capable amneziawg-go the payload ships; Windows: no
+    // awg_mini; needs_vpn false). Kept equal to the real answer by tribe_scan_engine_check. The service may
+    // answer less (no probe binary, a live AmneziaWG tunnel whose peer is unknown): its answer wins.
+    static ScanHostCaps compiledCaps();
     ScanHostCaps knownCaps() const override;
     ScanHostAvailability availability() const override;
     void sendMessage(const QByteArray &request, ReplyFn reply) override;

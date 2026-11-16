@@ -10,7 +10,9 @@
 #   3. pf_scan_exemption_check - the real pf anchors (deploy/data/macos/pf) read by a pf-subset evaluator:
 #                               AWG kill switch drops the probes without the exemption, passes them with it,
 #                               never a user application's packets; the Xray kill switch already passes them.
-#   4. tribe_scan_engine_check - against the REAL bindings archive (newest conan package with the
+#   4. tribe_scan_engine_check - against the REAL bindings archive (also: the request vectors replayed through
+#                               it without host options, and DaemonScanHost::compiledCaps() == its caps with
+#                               the probe-capable amneziawg-go of the conan cache) (newest conan package with the
 #                               tribe-scan exports, or TRIBE_SCAN_ENGINE_PKG=<package dir>; TRIBE_SCAN_ENGINE=0
 #                               skips): loopback-only probes, the tunnel socket callback is never invoked,
 #                               every reply decodes with ScanHostContract.h.
@@ -34,6 +36,22 @@ MOCI=(-F"$QT/lib" -I"$QT/lib/QtCore.framework/Headers" -I"$QT/lib/QtRemoteObject
 for h in rep_ipc_scan_interface_source rep_ipc_scan_interface_replica rep_ipc_interface_source rep_ipc_interface_replica; do
   "$QT/libexec/moc" "${MOCI[@]}" "$GEN/$h.h" -o "$GEN/moc_$h.cpp"
 done
+
+# The awg-go packages in the conan cache: the probe-capable amneziawg-go (tribe_probe=True answers
+# `probe --abi` with tribe-awg-probe-v1) and a plain one (prints its usage), for the binary check and the
+# compiledCaps comparison. Running them only prints a line; nothing is installed.
+TRIBE_AWG_PROBE_BIN="${TRIBE_AWG_PROBE_BIN:-}"
+TRIBE_AWG_PLAIN_BIN="${TRIBE_AWG_PLAIN_BIN:-}"
+for b in "$HOME"/.conan2/p/b/awg-g*/p/amneziawg-go; do
+  [ -x "$b" ] || continue
+  if [ "$("$b" probe --abi 2>/dev/null | head -1)" = "tribe-awg-probe-v1" ]; then
+    [ -n "$TRIBE_AWG_PROBE_BIN" ] || TRIBE_AWG_PROBE_BIN="$b"
+  else
+    [ -n "$TRIBE_AWG_PLAIN_BIN" ] || TRIBE_AWG_PLAIN_BIN="$b"
+  fi
+done
+export TRIBE_AWG_PROBE_BIN TRIBE_AWG_PLAIN_BIN
+export TRIBE_SCAN_VECTORS="$VECTORS"
 
 QTI=(-F"$QT/lib" -I"$QT/lib/QtCore.framework/Headers" -I"$QT/lib/QtNetwork.framework/Headers"
      -I"$QT/lib/QtRemoteObjects.framework/Headers" -I"$QT/lib/QtCore5Compat.framework/Headers" -I"$QT/include")
@@ -61,7 +79,7 @@ echo ">>> build ok: tribe_scan_ipc_check"
 if [ "$(uname -s)" = "Darwin" ]; then
   "${CXX[@]}" -I"$ROOT/client" "${QTI[@]}" "$HERE/pf_scan_exemption_check.cpp" "${QTL[@]}" -o "$GEN/pf_scan_exemption_check"
   echo ">>> build ok: pf_scan_exemption_check"
-  "$GEN/pf_scan_exemption_check" "$ROOT/deploy/data/macos/pf"
+  "$GEN/pf_scan_exemption_check" "$ROOT/deploy/data/macos/pf" "$ROOT/deploy/tribe/tribe-svc-install.sh"
 fi
 
 # 4 (the real engine)
@@ -76,6 +94,8 @@ if [ "${TRIBE_SCAN_ENGINE:-1}" != "0" ]; then
   if [ -n "$PKG" ] && [ -f "$PKG/lib/libamnezia_xray.a" ]; then
     "${CXX[@]}" -I"$PKG/include" "${INC[@]}" "${QTI[@]}" \
       "$ROOT/service/server/tribe_scan.cpp" "$HERE/tribe_scan_platform_stubs.cpp" "$HERE/tribe_scan_engine_check.cpp" \
+      "$ROOT/client/core/serviceEngine/DaemonScanHost.cpp" "$GEN/moc_rep_ipc_scan_interface_replica.cpp" \
+      "$GEN/moc_rep_ipc_interface_replica.cpp" \
       "$GEN/moc_rep_ipc_scan_interface_source.cpp" "$PKG/lib/libamnezia_xray.a" \
       -framework CoreFoundation -framework Security -lresolv "${QTL[@]}" -o "$GEN/tribe_scan_engine_check"
     echo ">>> build ok: tribe_scan_engine_check (engine $(basename "$(dirname "$PKG")"))"

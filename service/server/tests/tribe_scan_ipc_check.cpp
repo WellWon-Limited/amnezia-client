@@ -102,6 +102,12 @@ static TribeScanDeps testDeps()
     };
     d.armFirewall = [](const QString &) { return 0; };
     d.disarmFirewall = []() {};
+    d.awgProbeBinary = []() { return QString(); };
+    d.awgLive = []() {
+        TribeScanAwgLive l;
+        l.state = 0;
+        return l;
+    };
     d.routeMonitor = false;
     return d;
 }

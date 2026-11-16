@@ -133,8 +133,11 @@ static void host()
     h.onGenerationChanged = [&]() { ++gens; };
 
     const ScanHostCaps c = h.knownCaps();
-    CHECK(c.maxFullConcurrent == 2 && c.canVerifyComposite && c.maxLegConcurrent == 6 && c.dnsPlan && c.maxAwgConcurrent == 0
+    CHECK(c.maxFullConcurrent == 2 && c.canVerifyComposite && c.maxLegConcurrent == 6 && c.dnsPlan && c.maxAwgConcurrent == 4
           && c.reachStage && !c.needsVpn && c.platform == QStringLiteral("macos"));
+    const ScanHostCaps cc = DaemonScanHost::compiledCaps(); // the same, before any instance exists
+    CHECK(cc.maxFullConcurrent == c.maxFullConcurrent && cc.maxLegConcurrent == c.maxLegConcurrent
+          && cc.maxAwgConcurrent == c.maxAwgConcurrent && cc.needsVpn == c.needsVpn && cc.platform == c.platform);
 
     // Not there yet: no answer, still exactly once and never inside sendMessage; nothing reaches the IPC.
     CHECK(h.availability() == ScanHostAvailability::Unavailable && h.unavailableReason() == QStringLiteral("connecting"));
