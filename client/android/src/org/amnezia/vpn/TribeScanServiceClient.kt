@@ -9,6 +9,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import org.amnezia.vpn.protocol.xray.scan.InTunnelAck
 import org.amnezia.vpn.protocol.xray.scan.InTunnelDelivery
 import org.amnezia.vpn.protocol.xray.scan.ScanCancellable
 import org.amnezia.vpn.protocol.xray.scan.ScanNetElement
@@ -46,8 +47,8 @@ object TribeScanServiceClient {
         // The tunnel service class the activity is bound AND connected to; null = none.
         fun connectedService(): Class<*>?
 
-        // Hands Action.SCAN_IN_TUNNEL_HOST to that service (reply to the activity's messenger); false = not handed.
-        fun sendInTunnelHost(on: Boolean): Boolean
+        // Hands Action.SCAN_IN_TUNNEL_HOST to that service, its answer going to `replyTo`; false = not handed.
+        fun sendInTunnelHost(on: Boolean, replyTo: Messenger): Boolean
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -128,11 +129,15 @@ object TribeScanServiceClient {
         onLost = { forwardState(lostState()) },
     )
 
+    // One aggregated acknowledgement per scanInTunnelHost call (InTunnelAckRound): each service's answer comes to its
+    // own messenger, never straight to C++.
     private val delivery: InTunnelDelivery = InTunnelDelivery(
         activityService = { channel?.connectedService()?.name },
-        sendViaActivity = { on -> channel?.sendInTunnelHost(on) == true },
+        sendViaActivity = { on, ack -> channel?.sendInTunnelHost(on, ackMessenger(ack)) == true },
         runningServices = ::runningTunnelServices,
-        transient = { service, on -> main.post { startTransient(service, on) } },
+        transient = { service, on, ack, gone -> main.post { startTransient(service, on, ack, gone) } },
+        schedule = scheduler,
+        forward = ::forwardState,
     )
 
     // AmneziaActivity.onCreate / onDestroy (Kotlin only, not JNI).
@@ -169,8 +174,9 @@ object TribeScanServiceClient {
     @JvmStatic
     fun setForeground(foreground: Boolean) = binding.setForeground(foreground)
 
-    // Action.SCAN_IN_TUNNEL_HOST to every running tunnel service; the acknowledgement (SCAN_HOST_STATE with in_tunnel)
-    // comes through onScanHostState. false = no tunnel service is running: the wish rides on the next bind / CONNECT.
+    // Action.SCAN_IN_TUNNEL_HOST to every running tunnel service; ONE acknowledgement (SCAN_HOST_STATE with in_tunnel,
+    // aggregated over the services, InTunnelAck) comes through onScanHostState after all answered or within 5 s. false
+    // = no tunnel service is running: the wish rides on the next bind / CONNECT.
     @JvmStatic
     fun scanInTunnelHost(on: Boolean): Boolean {
         inTunnelWish = on
@@ -179,7 +185,20 @@ object TribeScanServiceClient {
             .getOrDefault(false)
     }
 
+    // AmneziaActivity: a tunnel service's SCAN_HOST_STATE on its way to C++ (Kotlin only, not JNI). While an in-tunnel
+    // round collects acknowledgements it passes without in_tunnel (InTunnelAck.passing).
+    fun tunnelServiceState(state: String): String = InTunnelAck.passing(state, delivery.roundOpen)
+
     // ---- internals ----------------------------------------------------------------------------------------------
+
+    // The reply-to of one SCAN_IN_TUNNEL_HOST: its SCAN_HOST_STATE answer goes to `ack` (the round), not to C++.
+    private fun ackMessenger(ack: (String) -> Unit): Messenger = Messenger(object : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: Message) {
+            val event = runCatching { msg.extractIpcMessage<ServiceEvent>() }.getOrNull() ?: return
+            if (event != ServiceEvent.SCAN_HOST_STATE) return
+            msg.data?.getString(MSG_SCAN_STATE)?.let(ack)
+        }
+    })
 
     private fun forwardEvent(msg: Message) {
         val event = runCatching { msg.extractIpcMessage<ServiceEvent>() }.getOrNull() ?: return
@@ -225,20 +244,16 @@ object TribeScanServiceClient {
     }
 
     // One short-lived delivery on the main thread: bind without auto-create, send, unbind on the acknowledgement or
-    // when a bound expires. The acknowledgement is forwarded to C++ like the activity's.
-    private fun startTransient(serviceClassName: String, on: Boolean) {
-        val c = app ?: return
-        val cls = VpnProto.entries.firstOrNull { it.serviceClass.name == serviceClassName }?.serviceClass ?: return
+    // when a bound expires. The acknowledgement goes to the round (`onAck`); an end without one to `gone`.
+    private fun startTransient(serviceClassName: String, on: Boolean, onAck: (String) -> Unit, gone: () -> Unit) {
+        val c = app ?: return gone()
+        val cls = VpnProto.entries.firstOrNull { it.serviceClass.name == serviceClassName }?.serviceClass ?: return gone()
         var remote: Messenger? = null
         lateinit var session: TransientInTunnelDelivery
-        val ack = Messenger(object : Handler(Looper.getMainLooper()) {
-            override fun handleMessage(msg: Message) {
-                val event = runCatching { msg.extractIpcMessage<ServiceEvent>() }.getOrNull() ?: return
-                if (event != ServiceEvent.SCAN_HOST_STATE) return
-                msg.data?.getString(MSG_SCAN_STATE)?.let(::forwardState)
-                session.onAck()
-            }
-        })
+        val ack = ackMessenger { state ->
+            onAck(state)
+            session.onAck()
+        }
         val conn = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
                 remote = service?.let { Messenger(it) }
@@ -263,6 +278,7 @@ object TribeScanServiceClient {
             },
             unbind = { runCatching { c.unbindService(conn) } },
             schedule = scheduler,
+            done = { acknowledged -> if (!acknowledged) gone() },
         )
         session.start()
     }

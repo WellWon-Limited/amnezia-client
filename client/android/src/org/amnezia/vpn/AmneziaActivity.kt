@@ -145,7 +145,11 @@ class AmneziaActivity : QtActivity() {
                     }
 
                     ServiceEvent.SCAN_HOST_STATE -> {
-                        msg.data?.getString(MSG_SCAN_STATE)?.let { QtAndroidController.onScanHostState(it) }
+                        // AVPN (Scanner on Android): while an in-tunnel host round collects acknowledgements the
+                        // state passes without in_tunnel (TribeScanServiceClient.tunnelServiceState)
+                        msg.data?.getString(MSG_SCAN_STATE)?.let {
+                            QtAndroidController.onScanHostState(TribeScanServiceClient.tunnelServiceState(it))
+                        }
                     }
 
                     ServiceEvent.UPSTREAM_STATUS -> {
@@ -235,18 +239,20 @@ class AmneziaActivity : QtActivity() {
 
     // AVPN (Scanner on Android; plan android-scan-process-plan.md v3 §3.6, amendment A-1): the activity's tunnel
     // binding as TribeScanServiceClient sees it - which tunnel service is connected, and Action.SCAN_IN_TUNNEL_HOST
-    // through it (the acknowledgement SCAN_HOST_STATE comes back to activityMessenger and goes to C++ as before).
+    // through it (the acknowledgement SCAN_HOST_STATE goes to the client's round, which gives C++ one per change).
     private val scanTunnelChannel = object : TribeScanServiceClient.TunnelChannel {
         override fun connectedService(): Class<*>? = if (isServiceConnected) vpnProto?.serviceClass else null
 
-        override fun sendInTunnelHost(on: Boolean): Boolean = isServiceConnected && sendScanInTunnelHost(on)
+        override fun sendInTunnelHost(on: Boolean, replyTo: Messenger): Boolean =
+            isServiceConnected && sendScanInTunnelHost(on, replyTo)
     }
 
-    // AVPN (Scanner on Android): Action.SCAN_IN_TUNNEL_HOST to the bound tunnel service; true = handed over.
-    private fun sendScanInTunnelHost(on: Boolean): Boolean =
+    // AVPN (Scanner on Android): Action.SCAN_IN_TUNNEL_HOST to the bound tunnel service, answered to `replyTo` (the
+    // activity's messenger for the re-send at bind, the client's round otherwise); true = handed over.
+    private fun sendScanInTunnelHost(on: Boolean, replyTo: Messenger = activityMessenger): Boolean =
         vpnServiceMessenger.send(
             Action.SCAN_IN_TUNNEL_HOST.packToMessage { putBoolean(MSG_SCAN_IN_TUNNEL_HOST, on) },
-            replyTo = activityMessenger
+            replyTo = replyTo
         ) != null
 
     override fun onSaveInstanceState(outState: Bundle) {
