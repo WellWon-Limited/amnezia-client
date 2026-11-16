@@ -136,6 +136,18 @@ class AmneziaActivity : QtActivity() {
                         QtAndroidController.onServiceError()
                     }
 
+                    ServiceEvent.SCAN_REPLY -> {
+                        // AVPN (Scanner, lane A3): the probe host's reply, bound to its request id; to C++ unchanged
+                        // (AndroidScanHost.cpp), never logged.
+                        msg.data?.let { d ->
+                            d.getString(MSG_SCAN_REPLY)?.let { QtAndroidController.onScanReply(d.getLong(MSG_SCAN_ID), it) }
+                        }
+                    }
+
+                    ServiceEvent.SCAN_HOST_STATE -> {
+                        msg.data?.getString(MSG_SCAN_STATE)?.let { QtAndroidController.onScanHostState(it) }
+                    }
+
                     ServiceEvent.UPSTREAM_STATUS -> {
                         // AVPN (upstream nodes, android-ipc-contract.md section 3): forwarded to C++ unchanged
                         // (UpstreamStatusWire.h decodes it); never logged.
@@ -739,6 +751,22 @@ class AmneziaActivity : QtActivity() {
     // service messenger; false = no bound service (the seat lapses at its TTL). The message carries the
     // renew token: never logged.
     @Suppress("unused")
+    // AVPN (Scanner, lane A3): one tribe-scan-v1 message of the app's probe host (AndroidScanHost.cpp, JNI
+    // "(JLjava/lang/String;)Z", called on its own thread). The service answers ServiceEvent.SCAN_REPLY with the same
+    // id. true = handed to a bound service messenger; false = no bound service (the host answers no_vpn itself).
+    // The request carries the scan token and configs: never logged.
+    @Suppress("unused")
+    fun scanMessage(id: Long, request: String): Boolean {
+        if (!isServiceConnected) return false
+        return vpnServiceMessenger.send(
+            Action.SCAN_MESSAGE.packToMessage {
+                putLong(MSG_SCAN_ID, id)
+                putString(MSG_SCAN_REQUEST, request)
+            },
+            replyTo = activityMessenger
+        ) != null
+    }
+
     fun upstreamLeaseSet(message: String): Boolean {
         if (!isServiceConnected) return false
         return vpnServiceMessenger.send(
