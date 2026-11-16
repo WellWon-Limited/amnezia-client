@@ -286,6 +286,24 @@ TribeSupportChat::TribeSupportChat(QNetworkAccessManager *nam, QObject *parent,
                   + QStringLiteral("/support-report-queue");
         m_reportQueue = std::make_unique<srq::SupportReportQueue>(
             dir, [] { return QDateTime::currentMSecsSinceEpoch(); });
+        // F4: the line support reads about an evicted earlier report (on the next report's text).
+        m_reportQueue->setNoticeFormatter([](const srq::Notice &n) {
+            auto part = [](const QString &kind) {
+                return kind == QLatin1String("text") ? TribeSupportChat::tr("текст")
+                     : kind == QLatin1String("log")  ? TribeSupportChat::tr("лог")
+                                                     : TribeSupportChat::tr("отчёт для разработчиков");
+            };
+            QStringList refused;
+            for (auto it = n.refused.constBegin(); it != n.refused.constEnd(); ++it)
+                refused << TribeSupportChat::tr("%1 на %2").arg(it.value()).arg(part(it.key()));
+            QStringList delivered;
+            for (const QString &k : n.delivered)
+                delivered << part(k);
+            return TribeSupportChat::tr("Более ранний отчёт от %1 не доставлен: сервер ответил %2; доставлено: %3.")
+                .arg(QDateTime::fromMSecsSinceEpoch(n.createdAtMs).toString(QStringLiteral("dd.MM.yyyy HH:mm")),
+                     refused.join(QStringLiteral(", ")),
+                     delivered.isEmpty() ? TribeSupportChat::tr("ничего") : delivered.join(QStringLiteral(", ")));
+        });
         m_reportQueue->load();
         for (const QString &p : m_reportQueue->loadProblems())
             qWarning().noquote() << "[support-queue] load" << p;
