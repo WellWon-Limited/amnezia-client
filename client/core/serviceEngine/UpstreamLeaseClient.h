@@ -80,6 +80,10 @@ public:
         qint64 accessAsn = 0;
         QString accessNetToken;
         int timeoutMs = 5000;
+        // The Scanner's byte allowance of this request: response headers + body as read, the reply aborted the
+        // moment the count would pass it (read in bounded chunks). -1 (default) = today's behaviour: only the
+        // body is bounded, by `bytes` (the upstream session's data check is unchanged).
+        qint64 maxWireBytes = -1;
     };
     void runProbe(const ProbeRequest &req, std::function<void(const UpstreamProbeFacts &)> done);
 

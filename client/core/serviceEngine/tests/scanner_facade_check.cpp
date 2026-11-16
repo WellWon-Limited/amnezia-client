@@ -19,6 +19,7 @@
 #include <QNetworkAccessManager>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QHostAddress>
 
 #include <openssl/evp.h>
 
@@ -54,6 +55,9 @@ static QString g_case;
     } while (0)
 
 static const qint64 kT0 = 1789000000000LL;
+// What the fake live-tunnel probe really transfers: one TLS estimate + the warm and the data request as read
+// (body + 400 bytes of headers each) - reported as is, never clamped (review F2).
+static const qint64 kLiveSpent = 8192 + (1024 + 400) + (65536 + 400);
 
 // --- markers that must never reach a log line -------------------------------------------------------------
 static const char *kApiBase = "https://api.leakhost.example";
@@ -154,7 +158,7 @@ struct FakeEngine : IScanEngine {
     QHash<QString, QStringList> knownIps;
     QString liveBase;
     bool queueFull = false;
-    std::function<void(const QString &)> lightHook; // set by the world: answers the three facts
+    std::function<void(const QString &, quint64)> lightHook; // set by the world: answers the facts (with the ask id)
 
     ScanCurrent current() const override { return cur; }
     ScanNetFacts network() const override { return net; }
@@ -182,11 +186,12 @@ struct FakeEngine : IScanEngine {
     {
         rowCalls << RowCall{nodeId, order, ttl, userOrigin, force};
     }
-    void startLightChecks(const QString &nodeId) override
+    void startLightChecks(const QString &nodeId) override { startLightChecksFor(nodeId, 0); }
+    void startLightChecksFor(const QString &nodeId, quint64 askId) override
     {
         ++lights;
         if (lightHook)
-            lightHook(nodeId);
+            lightHook(nodeId, askId);
     }
     void startReportCheck(const QString &id, const QJsonObject &, bool) override
     {
@@ -215,6 +220,7 @@ struct Server {
     int batchPad = 0;     // extra bytes in the probe-batch answer (to pass its reservation)
     int manifestLatency = 40;
     int latency = 40;
+    int batchLatency = -1; // -1 = latency
     qint64 deviceBytesPerHour = 0;
     int leaseSerial = 0;
     QStringList releasedLeases;
@@ -359,7 +365,10 @@ struct FakeHttp : IScanHttp {
         resp.bytes = bytes;
         sent << Sent{r, resp};
         totalBytes += bytes;
-        const int lat = QUrl(r.url).path() == QLatin1String("/v1/scan/manifest") ? server->manifestLatency : server->latency;
+        const QString path = QUrl(r.url).path();
+        const int lat = path == QLatin1String("/v1/scan/manifest") ? server->manifestLatency
+                        : path == QLatin1String("/v1/upstream/lease/probe-batch") && server->batchLatency >= 0 ? server->batchLatency
+                                                                                                                 : server->latency;
         ev->at(lat, [done, resp]() { done(resp); });
     }
     int count(const char *path) const
@@ -403,6 +412,8 @@ struct FakeHost : IScanHost {
     QString refuseDetail;
     QString reason = QStringLiteral("service_off"); // unavailableReason() while not Available
     QByteArray pollReplyOnce;     // non-empty: the next poll is answered with exactly this
+    QList<QByteArray> startNotNow; // the next scan_start messages are answered with these (one each)
+    QList<QByteArray> addNotNow;   // the same for scan_add
     qint64 loseScansAt = -1;      // the host forgets every scan from this clock time on (unknown_scan)
     bool capsGen = false;         // the caps reply carries the host's element ("gen", as the iOS extension)
     int awgLivePeerUnknown = 0;   // 1: starts / adds WITH awg_mini are refused (live peer unknown); 2: every start
@@ -625,6 +636,8 @@ struct FakeHost : IScanHost {
             return scanCompact(cr);
         }
         case ScanHostAction::Start: {
+            if (!startNotNow.isEmpty())
+                return startNotNow.takeFirst();
             bool hasAwg = false;
             for (const ScanHostCandidate &c : r.start.candidates)
                 hasAwg = hasAwg || c.kind == ScanProbeKind::AwgMini;
@@ -655,6 +668,8 @@ struct FakeHost : IScanHost {
             return scanCompact(scanEncodeAck(s.id, r.start.candidates.size(), 30));
         }
         case ScanHostAction::Add: {
+            if (!addNotNow.isEmpty())
+                return addNotNow.takeFirst();
             if (!scans.contains(r.start.scanId))
                 return scanCompact(QJsonObject{{"error", "unknown_scan"}, {"scan_id", r.start.scanId}});
             for (const ScanHostCandidate &c : r.candidates)
@@ -779,6 +794,8 @@ struct World {
     QList<UpstreamLeaseClient::ProbeRequest> liveProbes;
     bool liveWorks = true;
     bool liveBadDigest = false; // the body arrives in full but is not the one the nonce defines
+    QList<QPair<int, bool>> liveScript; // per runner call (warm, data, ...): {delay ms, bad digest}; empty = 120 ms, liveBadDigest
+    int lightAnswers = -1;              // -1 = every light check is answered; n = only the first n
     int lightDelayMs = 300;
 
     explicit World(const ScanHostCaps &caps = capsMac(), ScanNetKind kind = ScanNetKind::Wifi, int ownNodes = 8)
@@ -828,18 +845,22 @@ struct World {
                                            {"projection", projection}};
             host.outcomes.insert(QStringLiteral("up:") + pid, Outcome{true, 70 + 10 * i, 500});
         }
-        engine.lightHook = [this](const QString &) {
-            ev.at(lightDelayMs, [this]() {
+        engine.lightHook = [this](const QString &, quint64 askId) {
+            if (lightAnswers == 0)
+                return;
+            if (lightAnswers > 0)
+                --lightAnswers;
+            ev.at(lightDelayMs, [this, askId]() {
                 ScanLightFact sv;
                 sv.kind = ScanFactKind::Services;
                 sv.state = ScanFactState::Done;
                 sv.chips = {2, 2, 2, 2};
-                s->lightFact(sv);
+                s->lightFactFor(askId, sv);
                 ScanLightFact st;
                 st.kind = ScanFactKind::Sites;
                 st.state = ScanFactState::Done;
                 st.ok = true;
-                s->lightFact(st);
+                s->lightFactFor(askId, st);
             });
         };
     }
@@ -864,19 +885,27 @@ struct World {
                         []() { return QString::fromLatin1(kDeviceToken); });
         s->api()->setProbeRunner([this](const UpstreamLeaseClient::ProbeRequest &r, std::function<void(const UpstreamProbeFacts &)> done) {
             liveProbes << r;
+            int delay = 120;
+            bool bad = liveBadDigest;
+            if (!liveScript.isEmpty()) {
+                delay = liveScript.first().first;
+                bad = liveScript.first().second;
+                liveScript.removeFirst();
+            }
             UpstreamProbeFacts f;
             f.bytesRequested = r.bytes;
             f.nonce = r.nonce;
             f.httpStatus = liveWorks ? 200 : 502;
             f.bytesReceived = liveWorks ? r.bytes : 0;
-            f.bodySha256Hex = liveWorks ? tribeProbeExpectedSha256Hex(liveBadDigest ? QByteArray("other-nonce") : r.nonce, r.bytes) : QByteArray();
+            f.bodySha256Hex = liveWorks ? tribeProbeExpectedSha256Hex(bad ? QByteArray("other-nonce") : r.nonce, r.bytes) : QByteArray();
+            f.wireBytes = f.bytesReceived + 400;
             f.ttfbMs = 90;
             f.elapsedMs = 160;
             f.maxStallMs = 0;
             f.egressClass = QStringLiteral("tribe-node");
             f.egressNode = scanHostPartOf(engine.cur.nodeId);
             f.egressAsnHeader = QStringLiteral("unknown");
-            ev.at(120, [done, f]() { done(f); });
+            ev.at(delay, [done, f]() { done(f); });
         });
     }
 
@@ -1016,8 +1045,7 @@ static void caseFullScan()
     for (const FakeHost::Scan &sc : w.host.scans)
         hostFinal += sc.gate.spent();
     const qint64 lightWorst = w.s->machine().tunables().costLightBytes;
-    qint64 live = 8192 + 1024 + 1024 + 65536;
-    live = qMin<qint64>(live, w.s->machine().tunables().costTunnelProbeBytes);
+    const qint64 live = kLiveSpent;
     CHECK_EQ(w.ledgerLast(), w.http.totalBytes + hostFinal + lightWorst + live);
     CHECK(w.logsClean());
 }
@@ -1176,7 +1204,7 @@ static void caseCellularBudget()
     qint64 hostFinal = 0;
     for (const FakeHost::Scan &sc : w.host.scans)
         hostFinal += sc.gate.spent();
-    qint64 live = qMin<qint64>(8192 + 1024 + 1024 + 65536, t.costTunnelProbeBytes);
+    qint64 live = kLiveSpent;
     CHECK_EQ(w.ledgerLast(), w.http.totalBytes + hostFinal + t.costLightBytes + live);
     CHECK(w.logsClean());
 }
@@ -1213,7 +1241,7 @@ static qint64 drainCase(FakeHost::Freeze fz, FakeHost::Cancel cn, qint64 *grantO
     *ackOut = ack;
     *finalOut = fin;
     const ScanTunables t = w.s->machine().tunables();
-    qint64 live = qMin<qint64>(8192 + 1024 + 1024 + 65536, t.costTunnelProbeBytes);
+    qint64 live = kLiveSpent;
     *appOut = w.http.totalBytes + t.costLightBytes + live;
     CHECK_EQ(w.engine.cancels, 0);
     CHECK_EQ(w.engine.userConnects, 0);
@@ -1255,7 +1283,7 @@ static void caseDrain()
         }
         w.run(15000);
         const ScanTunables t = w.s->machine().tunables();
-        qint64 live = qMin<qint64>(8192 + 1024 + 1024 + 65536, t.costTunnelProbeBytes);
+        qint64 live = kLiveSpent;
         CHECK(!w.s->machine().draining());
         CHECK_EQ(w.ledgerLast(), w.http.totalBytes + t.costLightBytes + live + spent + reserved);
     }
@@ -1374,7 +1402,7 @@ static void caseAbandonedManifest()
     qint64 hostFinal = 0;
     for (const FakeHost::Scan &sc : w.host.scans)
         hostFinal += sc.gate.spent();
-    const qint64 live = qMin<qint64>(8192 + 1024 + 1024 + 65536, t.costTunnelProbeBytes);
+    const qint64 live = kLiveSpent;
     CHECK_EQ(w.ledgerCount(), 1);
     CHECK_EQ(w.ledgerLast(), w.http.totalBytes + hostFinal + t.costLightBytes + live);
     // the engine moves to a node the scan did not prove (chosen elsewhere): its live proof uses the token of
@@ -1708,7 +1736,7 @@ static void caseHostDied()
     CHECK_EQ(w.ledgerCount(), 1);
     CHECK_EQ(w.host.count("scan_poll"), pollsBefore); // a dead host is not polled
     const ScanTunables t = w.s->machine().tunables();
-    const qint64 live = qMin<qint64>(8192 + 1024 + 1024 + 65536, t.costTunnelProbeBytes);
+    const qint64 live = kLiveSpent;
     CHECK_EQ(w.ledgerLast(), w.http.totalBytes + t.costLightBytes + live + grant);
 
     g_case = QStringLiteral("host_lost_scan");
@@ -1727,7 +1755,7 @@ static void caseHostDied()
     CHECK(!l.s->machine().draining());
     CHECK(l.phase() != QStringLiteral("reach") && l.phase() != QStringLiteral("data"));
     CHECK_EQ(l.ledgerCount(), 1);
-    const qint64 llive = qMin<qint64>(8192 + 1024 + 1024 + 65536, t.costTunnelProbeBytes);
+    const qint64 llive = kLiveSpent;
     CHECK_EQ(l.ledgerLast(), l.http.totalBytes + t.costLightBytes + llive + lgrant);
 }
 
@@ -2204,6 +2232,318 @@ static void caseScannerOff()
     CHECK_EQ(t.http.count("/v1/scan/token"), 1);
 }
 
+
+// --- a transient "not now" of the host: tunnel_changed / stop_pending / stale_epoch -----------------------
+
+static const QByteArray kTunnelChanged = "{\"error\":\"tunnel_changed\"}";
+static const QByteArray kStopPending = "{\"error\":\"internal\",\"detail\":\"stop_pending\"}";
+static const QByteArray kStaleEpoch = "{\"error\":\"stale_epoch\"}";
+
+static void caseHostNotNow()
+{
+    g_case = QStringLiteral("not_now_tunnel_changed_once");
+    World w;
+    w.host.startNotNow = {kTunnelChanged};
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(300);
+    CHECK_EQ(w.host.count("scan_start"), 1);
+    CHECK(w.phase() != QStringLiteral("no_scan")); // not a failure: the scan waits for the tunnel
+    CHECK_EQ(w.host.count("scan_poll"), 0);        // a start the host has not taken is not polled
+    w.s->engineStateChanged();                     // the tunnel reported its state
+    w.run(20000);
+    CHECK_EQ(w.host.count("scan_start"), 2);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+
+    g_case = QStringLiteral("not_now_twice_no_loop");
+    World t; // no live tunnel: nothing proven, so the refusal is the result (with a live row it would be Done)
+    t.host.startNotNow = {kTunnelChanged, kTunnelChanged, kTunnelChanged, kTunnelChanged};
+    t.start();
+    t.s->open();
+    t.run(300);
+    t.s->engineStateChanged();
+    t.run(300);
+    for (int i = 0; i < 3; ++i) {
+        t.s->engineStateChanged();
+        t.run(500);
+    }
+    t.run(5000);
+    CHECK_EQ(t.host.count("scan_start"), 2);       // once more, never a loop
+    CHECK_EQ(t.phase(), QStringLiteral("no_scan"));
+    CHECK_EQ(t.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_busy"));
+    CHECK(!t.s->machine().draining());
+    CHECK_EQ(t.host.count("scan_freeze"), 0);
+
+    g_case = QStringLiteral("not_now_stop_pending_waits");
+    World p;
+    p.host.startNotNow = {kStopPending};
+    p.liveOn(QStringLiteral("4:xray"));
+    p.start();
+    p.s->open();
+    p.run(1500);
+    CHECK_EQ(p.host.count("scan_start"), 1);       // waiting scan_drain_ms (2000)
+    p.run(800);
+    CHECK_EQ(p.host.count("scan_start"), 2);
+    p.run(20000);
+    CHECK_EQ(p.phase(), QStringLiteral("done"));
+
+    g_case = QStringLiteral("not_now_stale_epoch_twice");
+    World e(capsMac(), ScanNetKind::Cellular, 6);
+    e.host.startNotNow = {kStaleEpoch, kStaleEpoch};
+    e.start(); // no live tunnel: nothing was probed, the cooldown is not armed
+    e.s->open();
+    e.run(5000);
+    CHECK_EQ(e.host.count("scan_start"), 2);
+    CHECK_EQ(e.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_busy"));
+    CHECK_EQ(e.s->view().value("bar").toMap().value("button").toString(), QStringLiteral("retry"));
+    const QJsonObject *st = e.host.lastRequest("scan_start");
+    const qint64 grant = st ? qint64(st->value("max_bytes").toDouble(-1)) : -1;
+    CHECK(grant > 0 && e.ledgerLast() < grant); // no host charge
+    e.run(1100);
+    e.s->retry();
+    e.run(20000);
+    CHECK_EQ(e.host.count("scan_start"), 3);    // «Повторить» works
+
+    g_case = QStringLiteral("not_now_tunnel_changed_no_event");
+    World n;
+    n.host.startNotNow = {kTunnelChanged};
+    n.start();
+    n.s->open();
+    n.run(3000); // no vpnState within scan_drain_ms: the start was not taken
+    CHECK_EQ(n.host.count("scan_start"), 1);
+    CHECK_EQ(n.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_busy"));
+
+    g_case = QStringLiteral("not_now_stop_while_held");
+    World s(capsMac(), ScanNetKind::Cellular, 6);
+    s.host.startNotNow = {kStopPending};
+    s.liveOn(QStringLiteral("4:xray"));
+    s.start();
+    s.s->open();
+    s.run(300);
+    s.s->stop();
+    s.run(3000);
+    CHECK_EQ(s.host.count("scan_start"), 1);       // stopped while held: never sent again
+    CHECK_EQ(s.host.count("scan_freeze"), 0);
+    CHECK(!s.s->machine().draining());
+    const QJsonObject *sst = s.host.lastRequest("scan_start");
+    const qint64 sgrant = sst ? qint64(sst->value("max_bytes").toDouble(-1)) : -1;
+    for (const ScanLedgerEntry &x : s.s->machine().ledger().entries())
+        CHECK(x.bytes < sgrant);                    // the host was never charged
+
+    g_case = QStringLiteral("not_now_add_once");
+    World a(capsMac(), ScanNetKind::Wifi, 4);
+    a.host.addNotNow = {kStopPending};
+    a.liveOn(QStringLiteral("4:xray"));
+    a.start();
+    a.s->open();
+    a.run(20000);
+    CHECK(a.host.count("scan_add") >= 2); // the refused add went once more
+    for (int i = 0; i < kPids.size(); ++i)
+        CHECK_EQ(a.row(QStringLiteral("up:") + kPids.at(i)).value("state").toString(), QStringLiteral("works"));
+
+    g_case = QStringLiteral("not_now_teardown_pending");
+    World d; // the desktop service's name of stop_pending
+    d.host.startNotNow = {QByteArrayLiteral("{\"error\":\"teardown_pending\"}")};
+    d.liveOn(QStringLiteral("4:xray"));
+    d.start();
+    d.s->open();
+    d.run(1500);
+    CHECK_EQ(d.host.count("scan_start"), 1);
+    d.run(800);
+    CHECK_EQ(d.host.count("scan_start"), 2);
+    d.run(20000);
+    CHECK_EQ(d.phase(), QStringLiteral("done"));
+
+    g_case = QStringLiteral("not_now_with_live_row");
+    World l; // refused twice with a live connection: its proven row is the result (Done), no third start
+    l.host.startNotNow = {kStopPending, kStopPending};
+    l.liveOn(QStringLiteral("4:xray"));
+    l.start();
+    l.s->open();
+    l.run(20000);
+    CHECK_EQ(l.host.count("scan_start"), 2);
+    CHECK_EQ(l.phase(), QStringLiteral("done"));
+    CHECK(!l.s->machine().draining());
+}
+
+// --- review F1 / F5 / F2: replies bound to their scan, the wire allowance of a probe ------------------------
+
+// F1: a live-probe result that comes after the network changed (a new scan probes the same live node) never
+// proves the new scan's row; its bytes are still accounted.
+static void caseStaleLiveProbe()
+{
+    g_case = QStringLiteral("stale_live_probe");
+    World w;
+    // runner calls: A warm 50 ms, A data 3000 ms (good, late), B warm 50 ms, B data 4000 ms (BAD digest)
+    w.liveScript = {{50, false}, {3000, false}, {50, false}, {4000, true}};
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(400);
+    CHECK_EQ(w.liveProbes.size(), 2);           // A's data request is in flight
+    const QString a = w.s->machine().scanId();
+    w.engine.net.appSources[0].counter = 7;    // the network changes: scan B
+    w.s->networkChanged();
+    w.run(20000);
+    CHECK(w.s->machine().scanId() != a);
+    CHECK_EQ(w.liveProbes.size(), 4);
+    CHECK(w.rowFlag(QStringLiteral("4:xray"), "live_unverified")); // only B's own (bad) result counts
+    CHECK(w.logsClean());
+}
+
+// F5: a probe-batch reply that comes after the network changed never touches the new scan: its seats are
+// released at once, the new scan's leases and verdicts stay its own.
+static void caseStaleBatch()
+{
+    g_case = QStringLiteral("stale_batch");
+    World w(capsMac(), ScanNetKind::Wifi, 4);
+    w.server.batchLatency = 1500;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(300);
+    CHECK_EQ(w.http.count("/v1/upstream/lease/probe-batch"), 1); // A's batch in flight
+    w.engine.net.appSources[0].counter = 7;
+    w.s->networkChanged();
+    w.run(1400); // A's reply (granted 0001..0003) arrives; B's is still in flight
+    QStringList aLeases;
+    for (int i = 1; i <= 3; ++i)
+        aLeases << QStringLiteral("LEASEIDLEASEIDLEASEIDLEASEID%1").arg(i, 4, 10, QLatin1Char('0'));
+    for (const QString &l : aLeases)
+        CHECK(w.server.releasedLeases.contains(l)); // released at once, not handed to scan B
+    CHECK_EQ(w.host.count("scan_add"), 0);         // nothing of A reached B's host scan
+    w.run(20000);
+    for (int i = 0; i < kPids.size(); ++i)
+        CHECK_EQ(w.row(QStringLiteral("up:") + kPids.at(i)).value("state").toString(), QStringLiteral("works"));
+    // B's grants (0004..0006) were probed with their own lease ids and released by B
+    const QJsonObject *add = w.host.lastRequest("scan_add");
+    CHECK(add != nullptr);
+    for (int i = 4; i <= 6; ++i)
+        CHECK(w.server.releasedLeases.contains(QStringLiteral("LEASEIDLEASEIDLEASEIDLEASEID%1").arg(i, 4, 10, QLatin1Char('0'))));
+    CHECK_EQ(w.server.releasedLeases.size(), 6);
+}
+
+// The light checks' facts belong to the scan / network / live node that asked: after a change a late fact of
+// the old check is dropped (here the new check never answers: its card rows end unknown, not the old facts).
+static void caseStaleLightFacts()
+{
+    g_case = QStringLiteral("stale_light_facts");
+    World w;
+    w.lightAnswers = 1;     // only the first light check (scan A's) ever answers
+    w.lightDelayMs = 600;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(200);
+    CHECK_EQ(w.engine.lights, 1);
+    w.engine.net.appSources[0].counter = 7;
+    w.s->networkChanged();
+    w.run(20000);
+    CHECK(w.engine.lights >= 2);
+    const QVariantMap card = w.s->view().value("card").toMap();
+    CHECK_EQ(card.value("sites").toMap().value("state").toString(), QStringLiteral("unknown"));
+}
+
+// F2: the live-tunnel probe's allowance is enforced on the wire (headers + body as read, aborted at once) and
+// the ledger gets what really came - an oversized error body, oversized headers - never a clamped figure.
+static void caseWireCap()
+{
+    g_case = QStringLiteral("wire_cap");
+    QTcpServer srv;
+    CHECK(srv.listen(QHostAddress::LocalHost, 0));
+    QString mode = QStringLiteral("big_error");
+    QObject::connect(&srv, &QTcpServer::newConnection, [&srv, &mode]() {
+        while (QTcpSocket *c = srv.nextPendingConnection()) {
+            QObject::connect(c, &QTcpSocket::readyRead, c, [c, &mode]() {
+                c->readAll();
+                if (mode == QLatin1String("big_headers")) {
+                    c->write("HTTP/1.1 200 OK\r\nX-Pad: " + QByteArray(60000, 'h') + "\r\nContent-Length: 4\r\n\r\nbody");
+                } else {
+                    const QByteArray body(200000, 'e');
+                    c->write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n");
+                    c->write(body);
+                }
+            });
+        }
+    });
+    QNetworkAccessManager nam;
+    UpstreamLeaseClient lease;
+    lease.configure(&nam, []() { return QString(); }, QString(), []() { return QString(); });
+    const QString base = QStringLiteral("http://127.0.0.1:%1").arg(srv.serverPort());
+    const auto run = [&](qint64 cap, qint64 bytes) {
+        UpstreamLeaseClient::ProbeRequest r;
+        r.base = base;
+        r.scanToken = QStringLiteral("tsc1.test");
+        r.bytes = bytes;
+        r.nonce = scanProbeNonce();
+        r.timeoutMs = 5000;
+        r.maxWireBytes = cap;
+        bool done = false;
+        UpstreamProbeFacts got;
+        lease.runProbe(r, [&](const UpstreamProbeFacts &f) {
+            got = f;
+            done = true;
+        });
+        QElapsedTimer t;
+        t.start();
+        while (!done && t.elapsed() < 6000)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        CHECK(done);
+        return got;
+    };
+    // an oversized error body: cut at the allowance, the count is what was read (one chunk past it at most)
+    UpstreamProbeFacts e = run(30000, 65536);
+    CHECK(e.cutAtCap);
+    CHECK(e.wireBytes > 30000 && e.wireBytes <= 30000 + 16384 + 512);
+    // oversized headers: counted, cut
+    mode = QStringLiteral("big_headers");
+    UpstreamProbeFacts h = run(30000, 65536);
+    CHECK(h.cutAtCap);
+    CHECK(h.wireBytes >= 60000);
+    // no allowance (the upstream session's data check): today's behaviour - the body bounded by `bytes` only
+    mode = QStringLiteral("big_error");
+    UpstreamProbeFacts d = run(-1, 65536);
+    CHECK(!d.cutAtCap);
+    CHECK(d.bytesReceived > 65536); // read until past `bytes`, then aborted, as before
+
+    // the coordinator's live probe through the real runner: the ledger figure is what came, past the allowance
+    mode = QStringLiteral("big_headers");
+    ScanSettingsStore store;
+    ScanApiClient api(nullptr, &store);
+    api.configure([]() { return QString(); }, []() { return QString(); }, []() { return QString(); });
+    api.setNetworkManager(&nam);
+    ScanProbeFacts got;
+    bool done = false;
+    const qint64 cost = 40000;
+    api.liveProbe(base, QStringLiteral("tsc1.test"), QString(), 1024, 65536, cost, 5000, [&](const ScanProbeFacts &f) {
+        got = f;
+        done = true;
+    });
+    QElapsedTimer t;
+    t.start();
+    while (!done && t.elapsed() < 6000)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    CHECK(done);
+    CHECK(got.error == ScanProbeError::Budget);
+    CHECK(got.spentBytes > cost);                 // reported as is, never clamped to the allowance
+    CHECK(got.spentBytes <= 8192 + 60000 + 512);  // and the transfer stopped at the headers
+    // an oversized error body: stopped by the warm request's own body bound, counted as read
+    mode = QStringLiteral("big_error");
+    done = false;
+    api.liveProbe(base, QStringLiteral("tsc1.test"), QString(), 1024, 65536, cost, 5000, [&](const ScanProbeFacts &f) {
+        got = f;
+        done = true;
+    });
+    t.restart();
+    while (!done && t.elapsed() < 6000)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    CHECK(done);
+    CHECK_EQ(got.httpStatus, 503);
+    CHECK(got.spentBytes > 8192 + 1024);          // more than the body asked for: what really came
+    CHECK(got.spentBytes <= cost);
+}
+
 // The shade queue surface: a machine shade shows, hides after its hold, frees the slot.
 static void caseShade()
 {
@@ -2295,6 +2635,11 @@ int main(int argc, char **argv)
     caseCapsGen();
     caseCapsFromHost();
     caseShade();
+    caseStaleLiveProbe();
+    caseHostNotNow();
+    caseStaleBatch();
+    caseStaleLightFacts();
+    caseWireCap();
     caseManifestFailureBytes();
     caseScannerOff();
     caseAwgMini();
