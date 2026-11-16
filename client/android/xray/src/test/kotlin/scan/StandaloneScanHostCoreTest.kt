@@ -183,6 +183,8 @@ class StandaloneScanHostCoreTest {
         assertEquals(refused, h.handle(start, "up", h.receive()))
         p.bound = 555 // bound to another network
         assertEquals(refused, h.handle(start, "up", h.receive()))
+        assertTrue(p.armed.isEmpty() && p.resolved.isEmpty(), "nothing past a pin that is not armed: no protector, no lookup")
+        assertEquals(null, h.currentPin())
         // bindProcessToNetwork failed.
         val p2 = FakePlatform(wifiPin).apply { bindOk = false }
         val e2 = StubEngine(p2)
