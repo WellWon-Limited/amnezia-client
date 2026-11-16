@@ -419,8 +419,19 @@ int main()
         CHECK(checkDelivery("sending", "acked", "pending", false) == CheckDelivery::Wait, "delivery: log still pending -> wait");
         CHECK(checkDelivery("queued", "acked", "pending", false) == CheckDelivery::Wait, "delivery: between parts -> wait");
         CHECK(checkDelivery("queued", "pending", "pending", true) == CheckDelivery::Queued, "delivery: the Send bound -> queued");
-        CHECK(checkDelivery("rejected", "rejected", "pending", false) == CheckDelivery::Queued, "delivery: refused -> not sent");
-        CHECK(checkDelivery("unknown", "", "", false) == CheckDelivery::Queued, "delivery: unknown id -> not sent");
+        // Queue lane F3/F4: refused by the server -> kept, retried after an update: rejected, never «уйдёт».
+        CHECK(checkDelivery("rejected", "rejected", "acked", false) == CheckDelivery::Rejected, "delivery: text refused -> rejected");
+        CHECK(checkDelivery("rejected", "acked", "rejected", false) == CheckDelivery::Rejected, "delivery: log refused -> rejected");
+        CHECK(checkDelivery("rejected", "acked", "acked", false) == CheckDelivery::Sent, "delivery: only the bench refused -> sent");
+        CHECK(checkDelivery("queued", "rejected", "pending", false) == CheckDelivery::Wait, "delivery: text refused, log pending -> wait");
+        CHECK(checkDelivery("queued", "rejected", "pending", true) == CheckDelivery::Rejected, "delivery: ... at the bound -> rejected");
+        // Not written to disk: never «уйдёт».
+        CHECK(checkDelivery("unknown", "", "", false) == CheckDelivery::NotSaved, "delivery: unknown id -> not saved");
+        CHECK(checkDelivery("not_saved", "failed", "pending", false) == CheckDelivery::NotSaved, "delivery: not_saved -> not saved");
+        CHECK(checkDelivery("sent_unsaved", "acked", "acked", false) == CheckDelivery::Sent, "delivery: sent_unsaved -> sent");
+        CHECK(checkDelivery("sent_unsaved", "", "", false) == CheckDelivery::Sent, "delivery: sent_unsaved without parts -> sent");
+        CHECK(checkDelivery("unsaved_sending", "acked", "pending", false) == CheckDelivery::Wait, "delivery: unsaved, sending -> wait");
+        CHECK(checkDelivery("unsaved_sending", "acked", "pending", true) == CheckDelivery::NotSaved, "delivery: unsaved at the bound -> not saved");
         CHECK(checkDelivery("queued", "acked", "", false) == CheckDelivery::Sent, "delivery: a report without a log part");
 
         // The card's facts.

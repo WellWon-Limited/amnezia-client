@@ -126,6 +126,14 @@ if [ "${1:-}" = "--mutate" ]; then
     "headers-not-counted@@UpstreamLeaseClient.cpp@@        facts->wireBytes += h;@@        ;"
     "live-spent-clamped@@ScanApiClient.cpp@@            f.spentBytes = base + w.wireBytes; // what really came@@            f.spentBytes = qMin(costBytes, base + w.wireBytes); // what really came"
     "live-allowance-not-passed@@ScanApiClient.cpp@@    warm.maxWireBytes = wireLeft;@@    ;"
+    "not-now-treated-as-host-failed@@TribeScanner.cpp@@        if (scanHostNotNow(r)) {\n            self->holdStart(scanId, req, r);@@        if (false) {\n            self->holdStart(scanId, req, r);"
+    "not-now-retry-loop@@TribeScanner.cpp@@                self->finishHeldStart(key, true, &r); // the second refusal: no third attempt@@                { HeldRetry h2 = self->m_notNow.value(key); h2.fired = false; h2.dueAt = self->now() + 200; self->m_notNow.insert(key, h2); self->reschedule(); }"
+    "not-now-no-retry@@TribeScanner.cpp@@        h.fired = true;\n        const QString scanId = h.scanId;@@        h.fired = true;\n        if (h.isStart) { finishHeldStart(key, running); continue; }\n        const QString scanId = h.scanId;"
+    "not-now-ignores-vpn-event@@TribeScanner.cpp@@    fireNotNow(true); // a start refused with tunnel_changed@@    ; // a start refused with tunnel_changed"
+    "not-now-held-start-polled@@TribeScanner.cpp@@        if (it->pollInFlight || !hostUp || m_notNow.contains(it.key()))@@        if (it->pollInFlight || !hostUp)"
+    "not-now-stop-freezes-host@@TribeScanner.cpp@@    if (m_notNow.contains(a.scanId)) {\n        // The machine stops a scan@@    if (false) {\n        // The machine stops a scan"
+    "teardown-pending-unknown@@TribeScanner.cpp@@               || r.errorCode == QLatin1String(\"teardown_pending\"));@@               || false);"
+    "not-now-add-refused-at-once@@TribeScanner.cpp@@            self->holdAdd(scanId, cands, r);@@            { for (const ScanHostCandidate &c : cands) self->dispatch(self->m_m.candidateRefused(c.id, QStringLiteral(\"host_busy\"), self->now())); }"
     "live-probe-digest-trusted@@ScanApiClient.cpp@@                      && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(data.nonce, data.bytes);@@;"
   )
   caught=0; missed=0; broken=0
