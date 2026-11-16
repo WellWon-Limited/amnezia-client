@@ -1,5 +1,11 @@
 patches:
   "3.1.4-tribe.12":
+    # + 0013: the Scanner's probe engine exports LibXrayTribeScanStart/Poll/Cancel (ABI
+    # libxray-tribe-scan-v1, api-tribescan.go + tribescan_ios.go / tribescan_other.go + their host
+    # test, declarations in wireguard.h). The engine itself (package tribescan/) is the shared
+    # ../amnezia-libxray/patches/0012-tribe-scan-engine.patch and core 0011 makes the dialer state
+    # per instance; both are applied in build() and therefore not listed here. Slot 0012 is the
+    # data watch branch's; rebased onto it this version becomes 3.1.4-tribe.14.
     # + 0011: LibXrayTribeOutboundStats (C export of libxray 0007; core 0008 counts the buffered
     # first write of a stream outbound).
     # tribe.11 (all unchanged) + 0010: LibXrayTribeHTTP, one HTTPS request through the running
@@ -20,6 +26,7 @@ patches:
     - patch_file: "patches/0009-tribe-userspace-direct-split.patch"
     - patch_file: "patches/0010-tribe-upstream-http.patch"
     - patch_file: "patches/0011-tribe-outbound-stats.patch"
+    - patch_file: "patches/0013-tribe-scan-probe.patch"
   "3.1.4-tribe.11":
     # tribe.10 (all unchanged) + 0009: userspace direct split. The TUN wrapper hands TCP/UDP packets
     # whose destination is in the list (wgSetDirectSplit, a CIDR file) to a gVisor stack that

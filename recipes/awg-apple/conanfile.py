@@ -37,6 +37,12 @@ class AwgApple(ConanFile):
     # SOCKS5 inbound), FreeOSMemory loop started once per process and the Xray memory regime
     # undone by StopXray (vendored libxray, shared patches ../amnezia-libxray/patches/0005, 0006).
     # Swift sources and TribeRoaming.swift are those of tribe.11 (= tribe.10).
+    # tribe.12 (unreleased) also carries 0013 (the Scanner's probe engine, ABI libxray-tribe-scan-v1):
+    # the shared engine ../amnezia-libxray/patches/0012-tribe-scan-engine.patch (package tribescan,
+    # applied to this tree before `go mod vendor`) and core 0011 (per-instance dialer state, so a probe
+    # instance never changes how the tunnel core resolves or chains, and its sockets run only the
+    # probe's own protector, never the LibXraySetSockCallback slot). Slot 0012 belongs to the data
+    # watch branch (its tribe.13); rebased onto it, this package becomes 3.1.4-tribe.14.
     version = "3.1.4-tribe.12"
     settings = "os", "arch", "compiler"
 
@@ -62,20 +68,27 @@ class AwgApple(ConanFile):
         "core": "1.260728.0",
         "core_patches": ("0004-xray-core-controller-errors.patch",),
         "libxray_patches": (),
+        "engine_patches": (),
         "tribe_http": False,
         "tribe_stats": False,
+        "tribe_scan": False,
     }
     _xray_pins = {
         "3.1.4-tribe.12": {
             "go": "1.27.4",
             "core": "1.261101.0",
             "core_patches": ("0004-xray-core-261101-controller-errors.patch",
-                             "0008-xray-core-261101-counted-buffered-flush.patch"),
+                             "0008-xray-core-261101-counted-buffered-flush.patch",
+                             "0011-xray-core-261101-instance-dialer-state.patch"),
             "libxray_patches": ("0005-libxray-forcefree-once.patch",
                                 "0006-libxray-restore-runtime-on-stop.patch",
                                 "0007-libxray-outbound-stats.patch"),
+            # New files only (tribescan/), module-agnostic: the same patch builds into
+            # amnezia-xray-bindings and amnezia-libxray. Applied before `go mod vendor`.
+            "engine_patches": ("0012-tribe-scan-engine.patch",),
             "tribe_http": True,
             "tribe_stats": True,
+            "tribe_scan": True,
         },
     }
 
@@ -93,6 +106,11 @@ class AwgApple(ConanFile):
 
     def export_sources(self):
         export_conandata_patches(self)
+        # The app's shared tribe-scan-v1 vectors (client/core/serviceEngine/tests/vectors), replayed by
+        # tribescan's TestTribeScanSharedVectors; absent in a tree without them (the test then skips).
+        copy(self, "scan_host_vectors.json",
+             src=os.path.join(self.recipe_folder, "..", "..", "client", "core", "serviceEngine", "tests", "vectors"),
+             dst=os.path.join(self.export_sources_folder, "vectors"))
         # Tribe seamless roaming: pure policy/watchdog logic + its executable unit test travel
         # with the recipe (tribe.4). The .swift is copied next to WireGuardAdapter.swift in
         # build(); the test is a build gate (see build()).
@@ -102,7 +120,8 @@ class AwgApple(ConanFile):
              dst=os.path.join(self.export_sources_folder, "tests"))
         # Both mobile adapters bind the same pinned Xray core. Reuse its reviewed error-
         # propagation delta, but copy it into this recipe's immutable exported sources.
-        for shared in tuple(self._pins["core_patches"]) + tuple(self._pins["libxray_patches"]):
+        for shared in (tuple(self._pins["core_patches"]) + tuple(self._pins["libxray_patches"])
+                       + tuple(self._pins.get("engine_patches", ()))):
             copy(
                 self,
                 shared,
@@ -181,6 +200,14 @@ class AwgApple(ConanFile):
                  f'"{roaming_swift}" "{roaming_test}"')
         copy(self, "TribeRoaming.swift", src=os.path.dirname(roaming_swift),
              dst=os.path.join(self.source_folder, "Sources", "WireGuardKit"), keep_path=False)
+        # tribe.12 (0013): the shared probe engine (new package tribescan/) must exist before
+        # `go mod tidy/vendor`, which vendor its imports; 0013's api-tribescan.go imports it.
+        for engine_patch in self._pins.get("engine_patches", ()):
+            patch(self, base_path=self.build_folder,
+                  patch_file=os.path.join(self.source_folder, "patches", engine_patch))
+        if self._pins.get("engine_patches"):
+            copy(self, "scan_host_vectors.json", src=os.path.join(self.source_folder, "vectors"),
+                 dst=os.path.join(self.build_folder, "tribescan", "testdata"))
         go_path = os.path.join(self.build_folder, ".tribe-go-path")
         go_cache = os.path.join(self.build_folder, ".tribe-go-cache")
         prep_env = Environment()
@@ -265,6 +292,27 @@ class AwgApple(ConanFile):
             if self._pins["tribe_http"]:
                 # tribe.12 (0010): LibXrayTribeHTTP against a local SOCKS5 + local HTTPS servers.
                 self.run("go test -count=1 -run '^TestTribeHTTP' tribehttp.go tribehttp_test.go")
+            if self._pins.get("tribe_scan"):
+                # tribe.12 (core 0011): a second core instance no longer changes how the first one
+                # resolves (domainStrategy) or finds its dialerProxy hop (failed before the patch), and
+                # a dial with its own socket protector never runs the process-wide controllers.
+                self.run(
+                    "go test -race -count=1 "
+                    "-run '^(TestTribeDialerStatePerInstance|TestTribeSocketProtectorReplacesControllers)$' "
+                    "github.com/xtls/xray-core/transport/internet"
+                )
+                # (engine 0012): full and leg probes through real core instances against local
+                # VLESS + HTTPS /v1/probe servers: every failure class, retry, cancel, deadlines,
+                # memory guard, panics, leaks, DNS plan, the probe's own socket protection, the
+                # tunnel's state left alone; the app's shared tribe-scan-v1 vectors when present.
+                self.run("go test -race -count=1 -tags tribescan_testkit ./tribescan")
+                # (0013): the C exports next to libXray's own tunnel core restarting; probe sockets
+                # never reach the real LibXraySetSockCallback slot (rejecting / cleared: probes work).
+                self.run(
+                    "go test -race -count=1 -tags 'tribe_callback_test tribescan_testkit' "
+                    "api-xray.go api-xray_testhelper.go api-tribescan.go tribescan_other.go "
+                    "api-tribescan_test.go"
+                )
             # tribe.11: the userspace direct split is a build gate too (absent before 0009).
             if os.path.exists(os.path.join(self.build_folder, "directsplit.go")):
                 self.run(
@@ -315,6 +363,8 @@ class AwgApple(ConanFile):
             "AWG_APPLE_TRIBE_HTTP_ABI": "libxray-tribe-http-v1" if self._pins["tribe_http"] else "",
             # tribe.12+: LibXrayTribeOutboundStats present (README "tribe.12"); "" = absent.
             "AWG_APPLE_TRIBE_STATS_ABI": "libxray-tribe-stats-v1" if self._pins["tribe_stats"] else "",
+            # 0013: LibXrayTribeScanStart/Poll/Cancel present (README "tribe-scan"); "" = absent.
+            "AWG_APPLE_TRIBE_SCAN_ABI": "libxray-tribe-scan-v1" if self._pins.get("tribe_scan") else "",
             "AWG_APPLE_ENGINE_CAPABILITIES": "awg.random_trailers;awg.disable_cookies",
             # Tribe seamless roaming (patch 0003 + TribeRoaming.swift): the NE CMake target
             # compiles TribeRoaming.swift only when the package declares it.
