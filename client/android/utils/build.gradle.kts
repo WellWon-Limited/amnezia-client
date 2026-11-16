@@ -20,4 +20,6 @@ dependencies {
     implementation(libs.androidx.core)
     implementation(libs.kotlinx.coroutines)
     implementation(libs.androidx.security.crypto)
+    // AVPN (Scanner on Android): JVM unit tests of the pure ScanAppNetworkState (src/test).
+    testImplementation(kotlin("test-junit"))
 }
