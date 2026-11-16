@@ -33,7 +33,10 @@ char *amnezia_xray_scan_stop_all(int64_t waitMs);                     /* free wi
   `scan_poll`, `scan_freeze`, `scan_cancel`) passed AS IS from the QtRO slot, and its reply JSON.
   `host_options` (NULL = none): `scan_start` reads `{"bind_interface": "en0"}` or
   `{"bind_interface_index": n}` - the physical uplink; REQUIRED on macOS (`bad_request` /
-  `host_options.bind_interface` without it), optional on Windows / Linux. Every message may carry
+  `host_options.bind_interface` without it), optional on Windows / Linux; `"probe_base_ips":
+  ["ip", ...]` (the probe host's addresses for the access attempts, so a DNS failure inside the
+  tunnel never counts as "the network cannot reach it"); `"awg_live_peer"`; `"awg_probe_binary"`
+  (also read by scan_caps). Every message may carry
   `"gen": {"source", "epoch": 16 hex, "counter"}` (the service's path monitor), passed through as
   the progress `gen` and the access attempts' `gen`.
 - `amnezia_xray_scan_stop_all(waitMs)`: ends the running scan (reason `tunnel_stopped`) and waits up
@@ -53,6 +56,19 @@ char *amnezia_xray_scan_stop_all(int64_t waitMs);                     /* free wi
   the default route (a live AWG `amneziawg-go` or Xray utun), and a failed bind is the probe's
   error `bind_failed`. HTTPS is Go's own `crypto/tls` with the system roots: the service needs no TLS
   stack (no Qt TLS plugin).
+- awg_mini: offered (4 sessions at once) only when the host options of the message name the probe
+  binary, `"awg_probe_binary": "/absolute/path/amneziawg-go"` - the service's own `amneziawg-go`
+  built with `recipes/awg-go` option `tribe_probe=True` (scan_caps reads it too). Each session is a
+  child `amneziawg-go probe` (protocol `tribe-awg-probe-v1`, `tribescan_awg.go`): the engine sends
+  the job (UAPI, address, MTU, interface index, echoes, handshake timeout) on its stdin, reads the
+  handshake / echo status, asks it to connect to `probe.ip:port` inside the tunnel and runs the
+  normal data probe over its stdin / stdout; the child binds its UDP socket to the interface
+  (`IP_BOUND_IF` / `SO_BINDTODEVICE`) before its first packet and is killed at the probe's deadline,
+  on cancel and on close. The live AmneziaWG tunnel (the `amneziawg-go` daemon) is another process
+  and is never touched; `awg_live_peer` (scan_start) refuses its node. Gate:
+  `TestTribeScanBindingsAwgChild` (this test binary as a stand-in child: protocol, data probe,
+  refusals, no fd left); the real child's gate is the awg-go recipe's `TestTribeProbe`. Windows: no
+  awg_mini.
 - Logs: probe instances log into their own scope (core 0011), never into the handler that
   `amnezia_xray_setloghandler` feeds or, when no tunnel Xray ever started, xray-core's default
   stdout handler (`/tmp/tribe-daemon.log`); context-free Xray lines and gRPC's stderr lines reach

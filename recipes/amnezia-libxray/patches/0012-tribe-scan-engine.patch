@@ -795,10 +795,10 @@ index 0000000..bd3e6ec
 +}
 diff --git a/tribescan/config.go b/tribescan/config.go
 new file mode 100644
-index 0000000..60b67e8
+index 0000000..968414b
 --- /dev/null
 +++ b/tribescan/config.go
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,201 @@
 +package tribescan
 +
 +// The core config of one temporary probe instance.
@@ -902,8 +902,54 @@ index 0000000..60b67e8
 +	return s
 +}
 +
++// sanitizeProcessState removes what would make a probe instance touch process or system state:
++// a WireGuard outbound's kernel TUN (Linux with CAP_NET_ADMIN creates an interface and routes) is
++// forced to the userspace stack, and a "quic+local" DNS server (dialled by quic-go on a raw socket,
++// past the probe's protector) is dropped.
++func sanitizeProcessState(m map[string]any) {
++	if _, obs, ok := lookup(m, "outbounds"); ok {
++		list, _ := obs.([]any)
++		for _, o := range list {
++			ob, _ := o.(map[string]any)
++			if ob == nil || !strings.EqualFold(stringField(ob, "protocol"), "wireguard") {
++				continue
++			}
++			settings, _ := ob["settings"].(map[string]any)
++			if settings == nil {
++				settings = map[string]any{}
++				ob["settings"] = settings
++			}
++			deleteFold(settings, "noKernelTun")
++			settings["noKernelTun"] = true
++		}
++	}
++	if _, d, ok := lookup(m, "dns"); ok {
++		dns, _ := d.(map[string]any)
++		if _, sv, ok := lookup(dns, "servers"); ok && dns != nil {
++			list, _ := sv.([]any)
++			kept := list[:0]
++			for _, x := range list {
++				addr := ""
++				switch v := x.(type) {
++				case string:
++					addr = v
++				case map[string]any:
++					addr = stringField(v, "address")
++				}
++				if strings.HasPrefix(strings.ToLower(addr), "quic+local://") {
++					continue
++				}
++				kept = append(kept, x)
++			}
++			deleteFold(dns, "servers")
++			dns["servers"] = kept
++		}
++	}
++}
++
 +func loadCore(m map[string]any) (*core.Config, error) {
 +	sanitizeLogging(m)
++	sanitizeProcessState(m)
 +	raw, err := json.Marshal(m)
 +	if err != nil {
 +		return nil, err
@@ -956,10 +1002,10 @@ index 0000000..60b67e8
 +}
 diff --git a/tribescan/direct.go b/tribescan/direct.go
 new file mode 100644
-index 0000000..efdaa2c
+index 0000000..3c0c5b3
 --- /dev/null
 +++ b/tribescan/direct.go
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,207 @@
 +package tribescan
 +
 +// The host's DIRECT access attempts (plan §2.2c, "proof by exclusion"): one HTTPS GET of
@@ -968,18 +1014,34 @@ index 0000000..efdaa2c
 +// a tunnel. The opening attempt runs before the first probe, the closing one during the stop. Each is
 +// admitted by the byte gate (netinfo_cost_bytes, ids netinfo_open / netinfo_close) and charged what
 +// it used: 8192 for the TLS connection + the plaintext read, or 512 when TLS never came up.
-+// http_answered = an HTTP answer of any status; a DNS, TCP or TLS failure or a timeout is false. A 200
-+// of our server also tells the access ASN and net token.
++//
++// Only a failure AFTER packets left on the physical interface is an attempt (attempted, http_answered
++// false: refused, reset, timeout, TLS or HTTP failure). Everything that fails before that is NOT an
++// attempt (null on the wire, a log code), so it can never support the exclusion:
++//   - "dns": the probe host's name did not resolve. The name never goes through Xray's DNS: the
++//     system resolver answers it (darwin/iOS libSystem, Android netd, Windows GetAddrInfo, Linux
++//     /etc/resolv.conf), and with a tunnel up that resolver usually sits inside the tunnel - a DNS
++//     failure says nothing about the access network. probe.base_ips / host option probe_base_ips
++//     (IP literals) are dialled instead of resolving, with the name as the TLS name;
++//   - "bind": the probe's own socket protection failed (interface binding, the host's protector);
++//   - "no_route": the bound interface has no route (ENETUNREACH, EHOSTUNREACH, EADDRNOTAVAIL,
++//     ENETDOWN at connect).
++// http_answered = an HTTP answer of any status; a 200 of our server also tells the access ASN and
++// net token.
 +
 +import (
 +	"bufio"
 +	"context"
 +	"crypto/tls"
 +	"encoding/json"
++	"errors"
 +	"io"
++	"net"
 +	"net/http"
++	"net/netip"
 +	"strings"
 +	"sync/atomic"
++	"syscall"
 +	"time"
 +
 +	clog "github.com/xtls/xray-core/common/log"
@@ -987,15 +1049,20 @@ index 0000000..efdaa2c
 +	"github.com/xtls/xray-core/transport/internet"
 +)
 +
-+// directDialOverride is a test seam (set only by the test kit): the address the direct check dials
-+// instead of the probe host's ("" in production). The TLS name stays the probe host.
-+var directDialOverride atomic.Pointer[string]
++// Test seams (set only by the test kit): directDialOverride is the address the attempt dials
++// instead of the probe host's ("" in production; the TLS name stays the probe host);
++// directResolve replaces the system resolver.
++var (
++	directDialOverride atomic.Pointer[string]
++	directResolve      atomic.Pointer[func(ctx context.Context, host string) ([]netip.Addr, error)]
++)
 +
 +type directResult struct {
-+	answered bool
-+	asn      int64
-+	netToken string
-+	used     int64
++	notAttempted string // "", "dns", "bind", "no_route"
++	answered     bool
++	asn          int64
++	netToken     string
++	used         int64
 +}
 +
 +type countingReader struct {
@@ -1007,6 +1074,48 @@ index 0000000..efdaa2c
 +	n, err := c.r.Read(p)
 +	c.n += int64(n)
 +	return n, err
++}
++
++// directAddrs are the addresses an attempt dials: an IP literal host, the supplied base IPs, or
++// the system resolver's answer.
++func (s *Scan) directAddrs(ctx context.Context) ([]netip.Addr, bool) {
++	if ip, err := netip.ParseAddr(strings.Trim(s.host, "[]")); err == nil {
++		return []netip.Addr{ip}, true
++	}
++	var out []netip.Addr
++	for _, list := range [][]string{s.req.BaseIPs, s.opts.ProbeBaseIPs} {
++		for _, a := range list {
++			if ip, err := netip.ParseAddr(a); err == nil {
++				out = append(out, ip.Unmap())
++			}
++		}
++	}
++	if len(out) > 0 {
++		return out, true
++	}
++	resolve := func(ctx context.Context, host string) ([]netip.Addr, error) {
++		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
++	}
++	if f := directResolve.Load(); f != nil {
++		resolve = *f
++	}
++	ips, err := resolve(ctx, s.host)
++	if err != nil || len(ips) == 0 {
++		return nil, false
++	}
++	for _, ip := range ips {
++		out = append(out, ip.Unmap())
++	}
++	return out, true
++}
++
++func noRoute(err error) bool {
++	for _, e := range []error{syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EADDRNOTAVAIL, syscall.ENETDOWN} {
++		if errors.Is(err, e) {
++			return true
++		}
++	}
++	return false
 +}
 +
 +func (s *Scan) directCheck(timeout time.Duration) (res directResult) {
@@ -1021,14 +1130,47 @@ index 0000000..efdaa2c
 +	base := clog.ContextWithScope(internet.ContextWithSocketProtector(context.Background(), s.protectSocket), scopeHandler{})
 +	ctx, cancel := context.WithTimeout(base, timeout)
 +	defer cancel()
-+	dest := xnet.TCPDestination(xnet.ParseAddress(s.host), xnet.Port(s.port))
++	var dests []xnet.Destination
 +	if o := directDialOverride.Load(); o != nil && *o != "" {
 +		if d, err := xnet.ParseDestination("tcp:" + *o); err == nil {
-+			dest = d
++			dests = append(dests, d)
 +		}
 +	}
-+	conn, err := internet.DialSystem(ctx, dest, nil)
-+	if err != nil {
++	if len(dests) == 0 {
++		addrs, ok := s.directAddrs(ctx)
++		if !ok {
++			res.notAttempted = "dns"
++			return res
++		}
++		for _, a := range addrs {
++			dests = append(dests, xnet.TCPDestination(xnet.IPAddress(a.AsSlice()), xnet.Port(s.port)))
++		}
++	}
++	var conn net.Conn
++	sent := false
++	why := "no_route"
++	for _, dest := range dests {
++		binds := s.bindFailures.Load()
++		c, err := internet.DialSystem(ctx, dest, nil)
++		if err == nil {
++			conn, sent = c, true
++			break
++		}
++		switch {
++		case s.bindFailures.Load() != binds:
++			why = "bind"
++		case noRoute(err):
++		default:
++			sent = true // a SYN left: refused, reset or timed out on the access network
++		}
++		if ctx.Err() != nil {
++			break
++		}
++	}
++	if conn == nil {
++		if !sent {
++			res.notAttempted = why
++		}
 +		return res
 +	}
 +	defer conn.Close()
@@ -1070,6 +1212,155 @@ index 0000000..efdaa2c
 +		}
 +	}
 +	return res
++}
+diff --git a/tribescan/direct_test.go b/tribescan/direct_test.go
+new file mode 100644
+index 0000000..1b4a032
+--- /dev/null
++++ b/tribescan/direct_test.go
+@@ -0,0 +1,143 @@
++//go:build tribescan_testkit
++
++package tribescan
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net"
++	"net/netip"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++// The direct access attempts count only what left on the physical interface (plan §2.2c): a DNS
++// failure, a failed binding and no route on the bound interface are NOT attempts (null on the wire,
++// a log code) and can never support the proof by exclusion; a refusal, a reset or a timeout after
++// the connect are attempts without an HTTP answer.
++func TestTribeScanDirectAttemptClasses(t *testing.T) {
++	e := newKitEnv(t)
++	brokenDNS := func(context.Context, string) ([]netip.Addr, error) {
++		return nil, errors.New("resolver inside a dead tunnel")
++	}
++	defer SetDirectResolve(nil)
++	defer SetDirectAddr(fmt.Sprintf("127.0.0.1:%d", e.srv.Port))
++	var mu sync.Mutex
++	var lines []string
++	plat := e.plat
++	plat.Log = func(l string) bool { mu.Lock(); lines = append(lines, l); mu.Unlock(); return true }
++	logged := func(code string) bool {
++		mu.Lock()
++		defer mu.Unlock()
++		n := 0
++		for _, l := range lines {
++			if strings.Contains(l, "attempted=false code="+code) {
++				n++
++			}
++		}
++		return n == 2 // opening and closing
++	}
++	withBaseIPs := func(req string, ips ...string) string {
++		var m map[string]any
++		json.Unmarshal([]byte(req), &m)
++		m["probe"].(map[string]any)["base_ips"] = ips
++		raw, _ := json.Marshal(m)
++		return string(raw)
++	}
++	scan := func(id, req, opts string, p Platform) Progress {
++		t.Helper()
++		r := KitRun(t, req, opts, p, 20*time.Second)
++		if r.Ack.Type != "scan_ack" {
++			t.Fatalf("%s: %+v", id, r.Err)
++		}
++		_, _, fin := KitStop(t, id, 5*time.Second)
++		return fin
++	}
++	req := func(id string) string {
++		return KitRequest(id, e.srv.Base(), nil, 15000, KitFullCandidate("a", e.vless))
++	}
++
++	SetDirectAddr("")
++	SetDirectResolve(brokenDNS)
++	t.Run("resolver broken, addresses supplied: attempted and answered", func(t *testing.T) {
++		for i, v := range []struct{ req, opts string }{
++			{withBaseIPs(req("d-ips-probe"), "127.0.0.1"), ""},
++			{req("d-ips-host"), `{"probe_base_ips":["127.0.0.1"]}`},
++		} {
++			id := []string{"d-ips-probe", "d-ips-host"}[i]
++			fin := scan(id, v.req, v.opts, plat)
++			for _, a := range []*Attempt{fin.Access, fin.AccessClose} {
++				if a == nil || !a.HTTPAnswered || deref(a.Asn) != 12389 {
++					t.Fatalf("%s: attempts %+v %+v", id, fin.Access, fin.AccessClose)
++				}
++			}
++		}
++	})
++	t.Run("resolver broken, no address: not attempted", func(t *testing.T) {
++		fin := scan("d-dns", req("d-dns"), "", plat)
++		d, _ := (&KitResult{Items: fin.Items}).DataByID("a")
++		if fin.Access != nil || fin.AccessClose != nil || !logged("dns") {
++			t.Fatalf("attempts %+v %+v lines %v", fin.Access, fin.AccessClose, lines)
++		}
++		// Nothing was charged for them: the total is the probe's alone.
++		if fin.BytesSpent != deref(d.SpentBytes) || d.Error != "" {
++			t.Fatalf("spent %d, probe %+v", fin.BytesSpent, d)
++		}
++		raw, _ := json.Marshal(fin)
++		if !strings.Contains(string(raw), `"access":null,"access_close":null`) {
++			t.Fatalf("wire %s", raw)
++		}
++	})
++	SetDirectResolve(nil)
++	t.Run("binding failed: not attempted", func(t *testing.T) {
++		SetDirectAddr(fmt.Sprintf("127.0.0.1:%d", e.srv.Port))
++		p := plat
++		p.Protect = func(string, string, uintptr) error { return errors.New("bind failed (test)") }
++		fin := scan("d-bind", req("d-bind"), "", p)
++		if fin.Access != nil || fin.AccessClose != nil || !logged("bind") {
++			t.Fatalf("attempts %+v %+v", fin.Access, fin.AccessClose)
++		}
++	})
++	t.Run("no route on the bound interface: not attempted", func(t *testing.T) {
++		en0, err := net.InterfaceByName("en0")
++		if err != nil {
++			t.Skip("no en0")
++		}
++		// Loopback bound to the uplink: the kernel refuses at connect (EADDRNOTAVAIL), nothing leaves.
++		SetDirectAddr(fmt.Sprintf("127.0.0.1:%d", e.srv.Port))
++		fin := scan("d-route", KitRequest("d-route", e.srv.Base(), nil, 15000), fmt.Sprintf(`{"bind_interface_index":%d}`, en0.Index), plat)
++		if fin.Access != nil || fin.AccessClose != nil || !logged("no_route") {
++			t.Fatalf("attempts %+v %+v", fin.Access, fin.AccessClose)
++		}
++	})
++	t.Run("refused or silent after the connect: attempted, not answered", func(t *testing.T) {
++		SetDirectAddr(fmt.Sprintf("127.0.0.1:%d", FreePort(t))) // RST
++		fin := scan("d-rst", KitRequest("d-rst", e.srv.Base(), nil, 15000), "", plat)
++		if a := fin.Access; a == nil || !a.Attempted || a.HTTPAnswered || fin.AccessClose == nil || fin.AccessClose.HTTPAnswered {
++			t.Fatalf("refused: %+v %+v", fin.Access, fin.AccessClose)
++		}
++		ln, err := net.Listen("tcp4", "127.0.0.1:0") // accepts, never speaks TLS
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer ln.Close()
++		go func() {
++			for {
++				c, err := ln.Accept()
++				if err != nil {
++					return
++				}
++				defer c.Close()
++			}
++		}()
++		SetDirectAddr(ln.Addr().String())
++		fin = scan("d-silent", KitRequest("d-silent", e.srv.Base(), map[string]any{"stage1_timeout_ms": 300}, 15000), "", plat)
++		if a := fin.Access; a == nil || !a.Attempted || a.HTTPAnswered {
++			t.Fatalf("silent: %+v", fin.Access)
++		}
++	})
 +}
 diff --git a/tribescan/dns.go b/tribescan/dns.go
 new file mode 100644
@@ -1278,10 +1569,10 @@ index 0000000..b968f79
 +}
 diff --git a/tribescan/engine.go b/tribescan/engine.go
 new file mode 100644
-index 0000000..e3347e7
+index 0000000..3edfb71
 --- /dev/null
 +++ b/tribescan/engine.go
-@@ -0,0 +1,1078 @@
+@@ -0,0 +1,1105 @@
 +// Package tribescan is the probe engine of the Tribe VPN Scanner: the host side of the app's
 +// tribe-scan-v1 contract (ScanHostContract.h, wire.go).
 +//
@@ -1310,6 +1601,7 @@ index 0000000..e3347e7
 +	"errors"
 +	"math"
 +	"net"
++	"net/netip"
 +	"net/url"
 +	"runtime/debug"
 +	"strconv"
@@ -1376,6 +1668,9 @@ index 0000000..e3347e7
 +	// peer; an awg_mini candidate for that node is refused (config).
 +	AwgLivePeerRaw json.RawMessage `json:"awg_live_peer"`
 +	AwgLivePeer    *livePeer       `json:"-"`
++	// probe_base_ips: IP literals of probe.base's host the host resolved itself (e.g. over the
++	// physical interface); the direct access attempts dial them instead of resolving the name.
++	ProbeBaseIPs []string `json:"probe_base_ips"`
 +}
 +
 +func parseHostOptions(raw string) (HostOptions, bool) {
@@ -1390,6 +1685,14 @@ index 0000000..e3347e7
 +		return o, false
 +	}
 +	o.AwgLivePeer = lp
++	if len(o.ProbeBaseIPs) > 8 {
++		return o, false
++	}
++	for _, a := range o.ProbeBaseIPs {
++		if _, err := netip.ParseAddr(a); err != nil {
++			return o, false
++		}
++	}
 +	if o.BindInterface != "" && (len(o.BindInterface) > 15 || !headerSafe(o.BindInterface)) {
 +		return o, false
 +	}
@@ -1765,11 +2068,26 @@ index 0000000..e3347e7
 +	}
 +	gen := s.gen
 +	s.mu.Unlock()
++	which := "opening"
++	if closing {
++		which = "closing"
++	}
 +	if !admitted {
-+		return // max_bytes could not cover it: attempted false (null on the wire)
++		s.logAccess(which, "budget") // max_bytes could not cover it: attempted false (null on the wire)
++		return
 +	}
 +	at := s.sinceStart(time.Now())
 +	r := s.directCheck(s.directTimeout())
++	if r.notAttempted != "" {
++		// Nothing left on the physical interface (no address, no binding, no route): not an
++		// attempt, so it can never support the proof by exclusion (null on the wire).
++		s.mu.Lock()
++		s.gate.Finish(id, 0)
++		s.signalLocked()
++		s.mu.Unlock()
++		s.logAccess(which, r.notAttempted)
++		return
++	}
 +	a := &Attempt{Attempted: true, HTTPAnswered: r.answered, AtMs: at, Gen: gen}
 +	if r.answered {
 +		if r.asn > 0 {
@@ -4542,10 +4860,10 @@ index 0000000..5ec30fd
 +func ProcessRSSMB() float64 { return -1 }
 diff --git a/tribescan/privacy.go b/tribescan/privacy.go
 new file mode 100644
-index 0000000..03c0c95
+index 0000000..9d1fd1e
 --- /dev/null
 +++ b/tribescan/privacy.go
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,258 @@
 +package tribescan
 +
 +// Probe log privacy. A probe instance lives in the tunnel's process, and the process log (the
@@ -4762,6 +5080,16 @@ index 0000000..03c0c95
 +	line := fmt.Sprintf("tribescan: scan=%s probe=%s kind=%s error=%s reach_ms=%s ttfb_ms=%s duration_ms=%s bytes=%s spent=%s retries=%d",
 +		safeID(s.req.ScanID, 0), safeID(e.c.ID, e.index), e.c.Kind, code, msField(e.reachMs), msField(ttfb),
 +		msField(dur), msField(bytes), msField(spent), retries)
++	if s.plat.Log != nil && s.plat.Log(line) {
++		return
++	}
++	clog.Record(&clog.GeneralMessage{Severity: clog.Severity_Info, Content: line})
++}
++
++// logAccess writes the line of an access attempt that was not made (code: budget, dns, bind,
++// no_route).
++func (s *Scan) logAccess(which, code string) {
++	line := "tribescan: scan=" + safeID(s.req.ScanID, 0) + " access=" + which + " attempted=false code=" + code
 +	if s.plat.Log != nil && s.plat.Log(line) {
 +		return
 +	}
@@ -5183,12 +5511,282 @@ index 0000000..558cc22
 +	v := binary.NativeEndian.Uint32(be[:])
 +	return syscall.Setsockopt(syscall.Handle(fd), syscall.IPPROTO_IP, ipUnicastIf, (*byte)(unsafe.Pointer(&v)), 4)
 +}
+diff --git a/tribescan/protocols_test.go b/tribescan/protocols_test.go
+new file mode 100644
+index 0000000..290dc74
+--- /dev/null
++++ b/tribescan/protocols_test.go
+@@ -0,0 +1,264 @@
++//go:build tribescan_testkit
++
++package tribescan
++
++// Protocol coverage of full probes against local servers from the same core: VLESS + REALITY +
++// Vision, XHTTP, gRPC, Hysteria2 (QUIC), and a chain (sockopt.dialerProxy through a second VLESS
++// server). Every case: the probe passes, its sockets run only the probe's own protector (never the
++// process-wide controllers), and after the scan no connection of the probe is left open at the
++// server (core 0011 closes the transports' pools with the instance).
++
++import (
++	"crypto/ecdh"
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/x509"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"encoding/pem"
++	"fmt"
++	"io"
++	"net"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/transport/internet"
++)
++
++// kitProxy counts the TCP connections it forwards to target (open now).
++type kitProxy struct {
++	ln   *net.TCPListener
++	live atomic.Int64
++	all  atomic.Int64
++}
++
++func newKitProxy(t *testing.T, target int) *kitProxy {
++	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	p := &kitProxy{ln: ln}
++	var mu sync.Mutex
++	var conns []net.Conn
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			s, err := net.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", target))
++			if err != nil {
++				c.Close()
++				continue
++			}
++			p.live.Add(1)
++			p.all.Add(1)
++			mu.Lock()
++			conns = append(conns, c, s)
++			mu.Unlock()
++			var once sync.Once
++			end := func() { once.Do(func() { c.Close(); s.Close(); p.live.Add(-1) }) }
++			go func() { io.Copy(s, c); end() }()
++			go func() { io.Copy(c, s); end() }()
++		}
++	}()
++	t.Cleanup(func() {
++		ln.Close()
++		mu.Lock()
++		for _, c := range conns {
++			c.Close()
++		}
++		mu.Unlock()
++	})
++	return p
++}
++
++func (p *kitProxy) port() int { return p.ln.Addr().(*net.TCPAddr).Port }
++
++func kitServerOutbound() []any {
++	return []any{map[string]any{"protocol": "freedom", "settings": map[string]any{"domainStrategy": "UseIPv4",
++		"finalRules": []any{map[string]any{"action": "allow"}}}}}
++}
++
++func kitServerDNS() map[string]any {
++	return map[string]any{"hosts": map[string]any{"example.com": "127.0.0.1", "example.net": "127.0.0.1"}}
++}
++
++func kitVlessUser(flow string) []any {
++	u := map[string]any{"id": KitUUID, "encryption": "none"}
++	if flow != "" {
++		u["flow"] = flow
++	}
++	return []any{u}
++}
++
++func kitVlessClients(flow string) []any {
++	u := map[string]any{"id": KitUUID}
++	if flow != "" {
++		u["flow"] = flow
++	}
++	return []any{u}
++}
++
++func kitFullWith(id string, outbounds ...any) map[string]any {
++	cfg := map[string]any{"outbounds": outbounds,
++		"routing":  map[string]any{"rules": []any{map[string]any{"type": "field", "inboundTag": []any{"socks-in"}, "outboundTag": "proxy"}}},
++		"inbounds": []any{map[string]any{"tag": "socks-in", "listen": "127.0.0.1", "port": 10808, "protocol": "socks"}}}
++	raw, _ := json.Marshal(cfg)
++	c := KitFullCandidate(id, 0)
++	c["config"] = string(raw)
++	return c
++}
++
++// kitCert is a self-signed certificate for example.com (QUIC needs TLS on the server).
++func kitCert(t *testing.T, srv *ProbeServer) (certPEM, keyPEM []string, sha string) {
++	cert := srv.Srv.TLS.Certificates[0]
++	der := cert.Certificate[0]
++	sum := sha256.Sum256(der)
++	cp := strings.Split(strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))), "\n")
++	key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	kp := strings.Split(strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))), "\n")
++	return cp, kp, hex.EncodeToString(sum[:])
++}
++
++func TestTribeScanProtocols(t *testing.T) {
++	e := newKitEnv(t)
++	var processCalls, protectCalls atomic.Int64
++	watched := sync.Map{}
++	internet.RegisterDialerController(func(network, address string, c syscall.RawConn) error {
++		if _, ok := watched.Load(address); ok {
++			processCalls.Add(1)
++		}
++		return nil
++	})
++	plat := e.plat
++	plat.Protect = func(network, address string, fd uintptr) error {
++		if _, ok := watched.Load(address); ok {
++			protectCalls.Add(1)
++		}
++		return nil
++	}
++	watch := func(port int) int { watched.Store(fmt.Sprintf("127.0.0.1:%d", port), true); return port }
++
++	type kase struct {
++		name  string
++		build func(t *testing.T) (map[string]any, *kitProxy) // candidate, the proxy in front of its server (nil: UDP)
++	}
++	cases := []kase{
++		{"vless+reality+vision", func(t *testing.T) (map[string]any, *kitProxy) {
++			priv, _ := ecdh.X25519().GenerateKey(rand.Reader)
++			port := FreePort(t)
++			StartServerCore(t, map[string]any{"dns": kitServerDNS(), "outbounds": kitServerOutbound(),
++				"inbounds": []any{map[string]any{"listen": "127.0.0.1", "port": port, "protocol": "vless",
++					"settings": map[string]any{"clients": kitVlessClients("xtls-rprx-vision"), "decryption": "none"},
++					"streamSettings": map[string]any{"network": "tcp", "security": "reality", "realitySettings": map[string]any{
++						"dest": fmt.Sprintf("127.0.0.1:%d", e.srv.Port), "serverNames": []any{"example.com"},
++						"privateKey": base64.RawURLEncoding.EncodeToString(priv.Bytes()), "shortIds": []any{"a1b2c3d4"}}}}}})
++			px := newKitProxy(t, port)
++			return kitFullWith("reality", map[string]any{"tag": "proxy", "protocol": "vless", "settings": map[string]any{
++				"vnext": []any{map[string]any{"address": "127.0.0.1", "port": watch(px.port()), "users": kitVlessUser("xtls-rprx-vision")}}},
++				"streamSettings": map[string]any{"network": "tcp", "security": "reality", "realitySettings": map[string]any{
++					"serverName": "example.com", "fingerprint": "chrome", "shortId": "a1b2c3d4",
++					"publicKey": base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())}}}), px
++		}},
++		{"vless+xhttp", func(t *testing.T) (map[string]any, *kitProxy) {
++			port := FreePort(t)
++			ss := map[string]any{"network": "xhttp", "xhttpSettings": map[string]any{"path": "/tribe-xhttp"}}
++			StartServerCore(t, map[string]any{"dns": kitServerDNS(), "outbounds": kitServerOutbound(),
++				"inbounds": []any{map[string]any{"listen": "127.0.0.1", "port": port, "protocol": "vless",
++					"settings": map[string]any{"clients": kitVlessClients(""), "decryption": "none"}, "streamSettings": ss}}})
++			px := newKitProxy(t, port)
++			ob := VlessOutbound("proxy", watch(px.port()))
++			ob["streamSettings"] = ss
++			return kitFullWith("xhttp", ob), px
++		}},
++		{"vless+grpc", func(t *testing.T) (map[string]any, *kitProxy) {
++			port := FreePort(t)
++			ss := map[string]any{"network": "grpc", "grpcSettings": map[string]any{"serviceName": "tribe-grpc"}}
++			StartServerCore(t, map[string]any{"dns": kitServerDNS(), "outbounds": kitServerOutbound(),
++				"inbounds": []any{map[string]any{"listen": "127.0.0.1", "port": port, "protocol": "vless",
++					"settings": map[string]any{"clients": kitVlessClients(""), "decryption": "none"}, "streamSettings": ss}}})
++			px := newKitProxy(t, port)
++			ob := VlessOutbound("proxy", watch(px.port()))
++			ob["streamSettings"] = ss
++			return kitFullWith("grpc", ob), px
++		}},
++		{"hysteria2", func(t *testing.T) (map[string]any, *kitProxy) {
++			port := FreePort(t)
++			cp, kp, sha := kitCert(t, e.srv)
++			StartServerCore(t, map[string]any{"dns": kitServerDNS(), "outbounds": kitServerOutbound(),
++				"inbounds": []any{map[string]any{"listen": "127.0.0.1", "port": port, "protocol": "hysteria",
++					"settings": map[string]any{"version": 2, "clients": []any{map[string]any{"auth": "tribe-hy2-pass"}}},
++					"streamSettings": map[string]any{"network": "hysteria", "security": "tls",
++						"tlsSettings":      map[string]any{"certificates": []any{map[string]any{"certificate": cp, "key": kp}}},
++						"hysteriaSettings": map[string]any{"version": 2, "auth": "tribe-hy2-pass"}}}}})
++			watch(port)
++			return kitFullWith("hysteria2", map[string]any{"tag": "proxy", "protocol": "hysteria",
++				"settings": map[string]any{"version": 2, "address": "127.0.0.1", "port": port},
++				"streamSettings": map[string]any{"network": "hysteria", "security": "tls",
++					"tlsSettings":      map[string]any{"serverName": "example.com", "pinnedPeerCertSha256": sha},
++					"hysteriaSettings": map[string]any{"version": 2, "auth": "tribe-hy2-pass"}}}), nil
++		}},
++		{"chain (dialerProxy)", func(t *testing.T) (map[string]any, *kitProxy) {
++			hop := StartVlessServer(t, e.srv.Port) // the hop's freedom dials the last server
++			px := newKitProxy(t, e.vless)
++			ob := VlessOutbound("proxy", watch(px.port()))
++			ob["streamSettings"] = map[string]any{"sockopt": map[string]any{"dialerProxy": "hop"}}
++			return kitFullWith("chain", ob, VlessOutbound("hop", watch(hop))), px
++		}},
++	}
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			cand, px := c.build(t)
++			before, pBefore := processCalls.Load(), protectCalls.Load()
++			r := KitRun(t, KitRequest("proto-"+strings.Fields(c.name)[0], e.srv.Base(), nil, 20000, cand), "", plat, 30*time.Second)
++			d := r.Data()[0]
++			raw, _ := json.Marshal(d)
++			if d.Error != "" || !deref(d.ShaOK) || deref(d.Bytes) != 65536 {
++				t.Fatalf("probe: %s", raw)
++			}
++			if processCalls.Load() != before || protectCalls.Load() == pBefore {
++				t.Fatalf("protector calls %d, process-wide controller calls %d", protectCalls.Load()-pBefore, processCalls.Load()-before)
++			}
++			if px != nil {
++				// A chain's inner connection ends with the hop server's own uplink / downlink timers
++				// (policy 1 s + 1 s): 5 s is the bound, everything else closes at once.
++				t0 := time.Now()
++				for end := time.Now().Add(5 * time.Second); px.live.Load() > 0 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
++				}
++				t.Logf("server connections closed %v after the scan", time.Since(t0))
++				if px.live.Load() != 0 {
++					t.Fatalf("%d connections of the probe still open at the server after its instance closed", px.live.Load())
++				}
++			}
++			t.Logf("ok: ttfb1 %d ms, rtt %d ms, t64 %d ms; protector calls %d; server connections %v",
++				deref(d.Ttfb1Ms), deref(d.RttMs), deref(d.T64Ms), protectCalls.Load()-pBefore, px != nil)
++		})
++	}
++	assertNoInstances(t)
++}
++
++// A probe config never creates a kernel TUN (WireGuard outbound) or dials DNS past the protector
++// (quic+local).
++func TestTribeScanSanitizeProcessState(t *testing.T) {
++	m := map[string]any{
++		"dns": map[string]any{"servers": []any{"quic+local://dns.example", map[string]any{"address": "QUIC+LOCAL://x.example"}, "1.1.1.1"}},
++		"outbounds": []any{map[string]any{"tag": "wg", "protocol": "WireGuard", "settings": map[string]any{"noKernelTun": false}},
++			map[string]any{"tag": "d", "protocol": "freedom"}},
++	}
++	sanitizeProcessState(m)
++	if s := m["dns"].(map[string]any)["servers"].([]any); len(s) != 1 || s[0] != "1.1.1.1" {
++		t.Fatalf("dns servers %v", s)
++	}
++	if v := m["outbounds"].([]any)[0].(map[string]any)["settings"].(map[string]any)["noKernelTun"]; v != true {
++		t.Fatalf("noKernelTun %v", v)
++	}
++}
 diff --git a/tribescan/testkit.go b/tribescan/testkit.go
 new file mode 100644
-index 0000000..48a46ce
+index 0000000..deaa1ae
 --- /dev/null
 +++ b/tribescan/testkit.go
-@@ -0,0 +1,793 @@
+@@ -0,0 +1,803 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -5212,6 +5810,7 @@ index 0000000..48a46ce
 +	"net"
 +	"net/http"
 +	"net/http/httptest"
++	"net/netip"
 +	"os"
 +	"regexp"
 +	"runtime"
@@ -5333,6 +5932,15 @@ index 0000000..48a46ce
 +// SetDirectAddr points the host's direct access check at addr (the kit's server, or a closed port
 +// to play an access network that cannot reach the probe host).
 +func SetDirectAddr(addr string) { directDialOverride.Store(&addr) }
++
++// SetDirectResolve replaces the system resolver of the direct access attempts (nil: the system's).
++func SetDirectResolve(f func(ctx context.Context, host string) ([]netip.Addr, error)) {
++	if f == nil {
++		directResolve.Store(nil)
++		return
++	}
++	directResolve.Store(&f)
++}
 +
 +// NetinfoCalls counts /v1/netinfo requests (the direct checks).
 +func (p *ProbeServer) NetinfoCalls() int32 { return p.netinfo.Load() }
@@ -6261,10 +6869,10 @@ index 0000000..f17d23e
 +}
 diff --git a/tribescan/wire.go b/tribescan/wire.go
 new file mode 100644
-index 0000000..c0a1dae
+index 0000000..03dddc4
 --- /dev/null
 +++ b/tribescan/wire.go
-@@ -0,0 +1,705 @@
+@@ -0,0 +1,719 @@
 +package tribescan
 +
 +// Wire format of the probe host contract tribe-scan-v1. The contract's owner is the app's pure scan core
@@ -6285,6 +6893,7 @@ index 0000000..c0a1dae
 +	"bytes"
 +	"encoding/json"
 +	"math"
++	"net/netip"
 +	"net/url"
 +	"strconv"
 +	"strings"
@@ -6394,8 +7003,9 @@ index 0000000..c0a1dae
 +	Limits         Limits
 +	ProbeBase      string
 +	ProbePath      string
-+	NetinfoPath    string // probe.netinfo_path (default /v1/netinfo): the access attempts
-+	Token          string // SECRET
++	NetinfoPath    string   // probe.netinfo_path (default /v1/netinfo): the access attempts
++	BaseIPs        []string // probe.base_ips (host addition): IP literals of probe.base's host
++	Token          string   // SECRET
 +	WarmBytes      int64
 +	Bytes          int64
 +	AccessAsn      int64 // 0 = unknown
@@ -6672,6 +7282,18 @@ index 0000000..c0a1dae
 +		s.NetinfoPath = "/v1/netinfo"
 +	} else if !strings.HasPrefix(s.NetinfoPath, "/") {
 +		return nil, badRequest("probe.netinfo_path")
++	}
++	if raw, ok := p.has("base_ips"); ok && !isNull(raw) {
++		var ips []string
++		if json.Unmarshal(raw, &ips) != nil || len(ips) > 8 {
++			return nil, badRequest("probe.base_ips")
++		}
++		for _, a := range ips {
++			if _, err := netip.ParseAddr(a); err != nil {
++				return nil, badRequest("probe.base_ips")
++			}
++		}
++		s.BaseIPs = ips
 +	}
 +	if s.Token, ok = p.strField("token", 4096, true, false); !ok || s.Token == "" {
 +		return nil, badRequest("probe.token")
