@@ -374,22 +374,19 @@ void TribeScanner::notifyNetwork()
     dispatch(m_m.networkChanged(n, cachedFor(n), m_engine->appInFront(), now()));
 }
 
-// The host's element of the strict tuple (plan §2.11a): adopted at open(); afterwards any change of it, or
-// its disappearance, is a network change. An element seen for the first time (from scan_progress.gen or
-// generation()) waits for the next open(), so it never cancels the scan that revealed it and never turns
-// a finished result into "network changed".
+// The host's element of the strict tuple (plan §2.11a). It joins the tuple only at open(), from
+// IScanHost::generation() (the host's own answer outside a scan). Once in, any change of it (generation() or
+// scan_progress.gen) or its disappearance is a network change. A host that reports its element only inside
+// scan_progress never joins: inside that scan the machine's own guard (the opening attempt's gen against
+// every later gen, noteAttempts / scanExclusionWhy) already voids access and exclusion on a change; folding
+// it later would turn every reopen inside the cooldown into a new scan (S6).
 void TribeScanner::foldHostGen(const ScanNetSource &g, bool fromProgress)
 {
     Q_UNUSED(fromProgress);
-    if (m_hostGenFolded) {
-        if (g == m_hostGen)
-            return;
-        m_hostGen = g;
-        notifyNetwork();
+    if (!m_hostGenFolded || g == m_hostGen)
         return;
-    }
-    m_hostGenPending = true;
-    m_hostGenPendingValue = g;
+    m_hostGen = g;
+    notifyNetwork();
 }
 
 void TribeScanner::hostAvailabilityChanged()
@@ -401,7 +398,6 @@ void TribeScanner::hostAvailabilityChanged()
         hostGenerationChanged();
         return;
     }
-    m_hostGenPending = false;
     if (m_hostGenFolded) { // the source vanished
         m_hostGenFolded = false;
         notifyNetwork();
@@ -411,10 +407,10 @@ void TribeScanner::hostAvailabilityChanged()
 void TribeScanner::hostGenerationChanged()
 {
     ScanNetSource g;
-    if (m_host && m_host->availability() == ScanHostAvailability::Available && m_host->generation(g)) {
+    if (m_host && m_host->availability() == ScanHostAvailability::Available && m_host->generation(g))
         foldHostGen(g, false);
-    } else if (m_hostGenFolded) {
-        m_hostGenFolded = false;
+    else if (m_hostGenFolded) {
+        m_hostGenFolded = false; // the source vanished
         notifyNetwork();
     }
 }
@@ -857,10 +853,10 @@ void TribeScanner::open(bool withCheck)
         emitLog(QStringLiteral("open ignored: scanner switch off"));
         return;
     }
-    if (m_hostGenPending) {
-        m_hostGenPending = false;
-        m_hostGenFolded = true;
-        m_hostGen = m_hostGenPendingValue;
+    ScanNetSource g;
+    if (!m_hostGenFolded && m_host && m_host->availability() == ScanHostAvailability::Available && m_host->generation(g)) {
+        m_hostGenFolded = true; // the host's element joins the tuple here, before anything is measured
+        m_hostGen = g;
     }
     ScanOpen o;
     o.network = buildNetwork();

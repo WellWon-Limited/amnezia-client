@@ -24,9 +24,10 @@
 //  - Access evidence: only the host's attempts of the CURRENT host scan, started with THIS scan's token, reach
 //    the machine; ScanManifestInput.access stays empty; progress of an older host scan is delivered for its
 //    byte settlement with access / access_close stripped.
-//  - Network: the strict tuple = the engine's app source(s) + the host's element (IScanHost::generation()
-//    or scan_progress.gen); a change or a vanished element is a networkChanged; an element first seen INSIDE
-//    a running scan is folded in at the next open().
+//  - Network: the strict tuple = the engine's app source(s) + the host's element, which joins at open()
+//    from IScanHost::generation(); afterwards a change of it (generation() or scan_progress.gen) or its
+//    disappearance is a networkChanged. A host element seen only inside scan_progress never joins (the
+//    machine's own host-gen guard covers that scan; joining later would break the S6 cooldown).
 //  - Persistence (IScanStore): ledger "avpn/scanBudget" (restored at construction), cached results per
 //    network key + weak fingerprint under "avpn/scanCache/<16 hex>" (index "avpn/scanCacheIndex", <= 8), the
 //    stored manifests (ScanApiClient).
@@ -291,8 +292,6 @@ private:
     ScanNetwork m_lastNet;
     bool m_hostGenFolded = false;
     ScanNetSource m_hostGen;
-    bool m_hostGenPending = false;
-    ScanNetSource m_hostGenPendingValue;
     bool m_capsInFlight = false;
     QList<std::function<void()>> m_capsWaiters;
 
