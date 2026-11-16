@@ -364,10 +364,10 @@ index 0000000..25ec6de
 +}
 diff --git a/Sources/WireGuardKitGo/tribeawg/session_test.go b/Sources/WireGuardKitGo/tribeawg/session_test.go
 new file mode 100644
-index 0000000..447d493
+index 0000000..80604af
 --- /dev/null
 +++ b/Sources/WireGuardKitGo/tribeawg/session_test.go
-@@ -0,0 +1,670 @@
+@@ -0,0 +1,735 @@
 +//go:build tribescan_testkit
 +
 +package tribeawg
@@ -465,6 +465,7 @@ index 0000000..447d493
 +type node struct {
 +	key   key
 +	port  int
++	psk   string // hex, "" = none
 +	dev   *device.Device
 +	close func()
 +}
@@ -478,16 +479,21 @@ index 0000000..447d493
 +	return c.LocalAddr().(*net.UDPAddr).Port
 +}
 +
-+func startNode(t testing.TB, p params, clientPub string, handler http.Handler, tlsConf *tls.Config) *node {
++func startNode(t testing.TB, p params, clientPub string, handler http.Handler, tlsConf *tls.Config, psk ...string) *node {
 +	t.Helper()
 +	n := &node{key: newKey(), port: freeUDPPort(t)}
++	pskLine := ""
++	if len(psk) > 0 && psk[0] != "" {
++		n.psk = psk[0]
++		pskLine = "preshared_key=" + n.psk + "\n"
++	}
 +	tdev, tnet, err := netstack.CreateNetTUN([]netip.Addr{echoIP, apiIP}, nil, 1280)
 +	if err != nil {
 +		t.Fatal(err)
 +	}
 +	n.dev = device.NewDevice(tdev, conn.NewStdNetBind(), silentLog)
-+	cfg := fmt.Sprintf("private_key=%s\nlisten_port=%d\n%spublic_key=%s\nallowed_ip=%s/32\n", n.key.priv, n.port, p.lines(),
-+		clientPub, clientIP)
++	cfg := fmt.Sprintf("private_key=%s\nlisten_port=%d\n%spublic_key=%s\n%sallowed_ip=%s/32\n", n.key.priv, n.port, p.lines(),
++		clientPub, pskLine, clientIP)
 +	if err := n.dev.IpcSet(cfg); err != nil {
 +		t.Fatal(err)
 +	}
@@ -527,9 +533,16 @@ index 0000000..447d493
 +	return ""
 +}
 +
++// clientUAPI is the UAPI text exactly as the app's scanAwgMiniConfig builds it (ScanHostContract.h):
++// interface lines, the obfuscation lines, then replace_peers, the peer, an optional preshared key,
++// the endpoint, replace_allowed_ips and the allowed IPs.
 +func clientUAPI(client key, p params, n *node) string {
-+	return fmt.Sprintf("private_key=%s\nlisten_port=0\nreplace_peers=true\n%spublic_key=%s\nendpoint=127.0.0.1:%d\n"+
-+		"allowed_ip=%s/32\nallowed_ip=%s/32\n", client.priv, p.lines(), n.key.pub, n.port, apiIP, echoIP)
++	psk := ""
++	if n.psk != "" {
++		psk = "preshared_key=" + n.psk + "\n"
++	}
++	return fmt.Sprintf("private_key=%s\nlisten_port=0\n%sreplace_peers=true\npublic_key=%s\n%sendpoint=127.0.0.1:%d\n"+
++		"replace_allowed_ips=true\nallowed_ip=%s/32\nallowed_ip=%s/32\n", client.priv, p.lines(), n.key.pub, psk, n.port, apiIP, echoIP)
 +}
 +
 +func awgCandidate(id string, client key, p params, n *node, echo bool) map[string]any {
@@ -614,6 +627,17 @@ index 0000000..447d493
 +			}
 +		}
 +		waitLive(t, 0, time.Second)
++	})
++
++	t.Run("a preshared key on the peer line", func(t *testing.T) {
++		var b [32]byte
++		rand.Read(b[:])
++		withPSK := startNode(t, p, h.client.pub, h.srv.Srv.Config.Handler, h.srv.Srv.TLS, hex.EncodeToString(b[:]))
++		h.nodes = append(h.nodes, withPSK)
++		r := h.scan(t, "awg-psk", nil, "", awgCandidate("psk", h.client, p, withPSK, true))
++		if d, _ := r.DataByID("psk"); d.Error != "" || !deref(d.ShaOK) || !deref(d.HandshakeOK) {
++			t.Fatalf("preshared key: %+v", d)
++		}
 +	})
 +
 +	t.Run("unknown key and wrong H1: no handshake", func(t *testing.T) {
@@ -1037,4 +1061,45 @@ index 0000000..447d493
 +		}
 +	}
 +	_ = set.ServerPort
++}
++
++// The app's own fixture (ScanHostContract.h scanAwgMiniConfig of tests/scan_world.h testAwgInput(),
++// as recorded in the host vector start_awg_mini_typed_config_and_base_ips): the device takes every
++// line of it as it is - listen_port=0, the obfuscation keys incl. i1, replace_peers,
++// replace_allowed_ips, both allowed IPs - and a preshared key line too. Nothing is dropped.
++const contractUAPI = "private_key=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\nlisten_port=0\njc=4\njmin=40\n" +
++	"jmax=70\ns1=50\ns2=100\nh1=1234\nh2=5678\nh3=91011\nh4=121314\ni1=<b 0xf6ab3267fa>\nreplace_peers=true\n" +
++	"public_key=2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40\nendpoint=203.0.113.5:51820\n" +
++	"replace_allowed_ips=true\nallowed_ip=198.51.100.7/32\nallowed_ip=10.8.1.1/32\n"
++
++func TestTribeAwgContractConfig(t *testing.T) {
++	psk := strings.Repeat("ab", 32)
++	for _, uapi := range []string{contractUAPI, strings.Replace(contractUAPI, "\nendpoint=", "\npreshared_key="+psk+"\nendpoint=", 1)} {
++		tdev, _, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("100.64.0.250")}, nil, 1280)
++		if err != nil {
++			t.Fatal(err)
++		}
++		dev := device.NewDevice(tdev, conn.NewStdNetBind(), silentLog)
++		if err := dev.IpcSet(withoutKeepalive(uapi)); err != nil {
++			dev.Close()
++			t.Fatalf("the device refused the contract's UAPI: %v", err)
++		}
++		got, _ := dev.IpcGet()
++		dev.Close()
++		// listen_port=0 is taken (a random port at Up); IpcGet leaves a zero port out.
++		want := []string{"jc=4", "jmin=40", "jmax=70", "s1=50", "s2=100", "h1=1234", "h2=5678", "h3=91011",
++			"h4=121314", "i1=<b 0xf6ab3267fa>", "public_key=2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
++			"endpoint=203.0.113.5:51820", "allowed_ip=198.51.100.7/32", "allowed_ip=10.8.1.1/32"}
++		if strings.Contains(uapi, "preshared_key") {
++			want = append(want, "preshared_key="+psk)
++		}
++		for _, w := range want {
++			if !strings.Contains("\n"+got, "\n"+w+"\n") {
++				t.Fatalf("the device ignored %q:\n%s", w, got)
++			}
++		}
++		if strings.Count(got, "allowed_ip=") != 2 {
++			t.Fatalf("allowed IPs: %s", got)
++		}
++	}
 +}

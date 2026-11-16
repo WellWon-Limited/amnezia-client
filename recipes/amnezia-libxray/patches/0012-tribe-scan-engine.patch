@@ -1,9 +1,9 @@
 diff --git a/tribescan/awg.go b/tribescan/awg.go
 new file mode 100644
-index 0000000..d166df0
+index 0000000..3d31454
 --- /dev/null
 +++ b/tribescan/awg.go
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,309 @@
 +package tribescan
 +
 +// awg_mini (awg-probe-plan.md §3, contract "One awg_mini session"): the engine schedules the
@@ -30,7 +30,7 @@ index 0000000..d166df0
 +// AwgJob is what the runner needs for one session. UAPI is SECRET.
 +type AwgJob struct {
 +	UAPI      string         // interface + peer lines (listen_port=0, no keepalive), the device's own key
-+	Addresses []netip.Prefix // the device's tunnel address(es) inside the node (host addition "address")
++	Addresses []netip.Prefix // the device's tunnel address(es) inside the node (config "address")
 +	MTU       int            // 0 = 1280
 +	// Prime echoes (diagnostic): Echoes ICMP echoes to EchoTarget after the handshake, 150 ms each.
 +	EchoTarget netip.Addr
@@ -76,8 +76,7 @@ index 0000000..d166df0
 +	} `json:"probe"`
 +	PrimeEchoTarget *string `json:"prime_echo_target"`
 +	BoundIf         *int    `json:"bound_if"`
-+	// Host additions (not in the contract yet; the runner needs them): the device's tunnel
-+	// address(es) and the node's MTU.
++	// The device's tunnel address ("100.64.0.250/32"; a list is accepted too) and the node's MTU.
 +	Address json.RawMessage `json:"address"`
 +	MTU     int             `json:"mtu"`
 +}
@@ -316,10 +315,10 @@ index 0000000..d166df0
 +}
 diff --git a/tribescan/awg_test.go b/tribescan/awg_test.go
 new file mode 100644
-index 0000000..5165ea8
+index 0000000..5b0060f
 --- /dev/null
 +++ b/tribescan/awg_test.go
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,331 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -332,6 +331,7 @@ index 0000000..5165ea8
 +	"fmt"
 +	"net"
 +	"net/netip"
++	"strings"
 +	"sync"
 +	"sync/atomic"
 +	"syscall"
@@ -590,6 +590,65 @@ index 0000000..5165ea8
 +		}
 +	})
 +	assertNoInstances(t)
++}
++
++// The app's own awg_mini config (ScanHostContract.h scanAwgMiniConfig of testAwgInput(), as in the
++// host vector start_awg_mini_typed_config_and_base_ips) parses whole; prime_echo_target null means no
++// echo, bound_if null leaves the interface to the host option.
++const contractAwgConfig = `{"address":"100.64.0.250/32","bound_if":4,"mtu":1280,"prime_echo_target":"10.8.1.1",` +
++	`"probe":{"host":"api.tribe.example","ip":"198.51.100.7","port":443},"uapi":"private_key=0102030405060708090a0b0c0d0e0f1011121314` +
++	`15161718191a1b1c1d1e1f20\nlisten_port=0\njc=4\njmin=40\njmax=70\ns1=50\ns2=100\nh1=1234\nh2=5678\nh3=91011\nh4=121314\n` +
++	`i1=<b 0xf6ab3267fa>\nreplace_peers=true\npublic_key=2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40\n` +
++	`endpoint=203.0.113.5:51820\nreplace_allowed_ips=true\nallowed_ip=198.51.100.7/32\nallowed_ip=10.8.1.1/32\n"}`
++
++func TestTribeScanAwgContractFixture(t *testing.T) {
++	l := Limits{AwgHandshakeMs: 1500, AwgPrimeEchoes: 1, AwgSpacingMs: 50}
++	p, ok := parseAwg(&Candidate{Config: contractAwgConfig}, l)
++	if !ok {
++		t.Fatal("the contract's awg_mini config was refused")
++	}
++	var cfg struct {
++		UAPI string `json:"uapi"`
++	}
++	json.Unmarshal([]byte(contractAwgConfig), &cfg)
++	j := p.job
++	if j.UAPI != cfg.UAPI || len(j.Addresses) != 1 || j.Addresses[0].String() != "100.64.0.250/32" || j.MTU != 1280 ||
++		j.EchoTarget.String() != "10.8.1.1" || j.Echoes != 1 || j.BoundIf != 4 || j.Handshake != 1500*time.Millisecond ||
++		j.PeerKey != "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" || p.endpoint != "203.0.113.5:51820" ||
++		p.host != "api.tribe.example" || p.addr.String() != "198.51.100.7:443" {
++		t.Fatalf("parsed %+v / %+v", j, p)
++	}
++	// With a preshared key line, no echo target and no bound_if.
++	var m map[string]any
++	json.Unmarshal([]byte(contractAwgConfig), &m)
++	m["uapi"] = strings.Replace(m["uapi"].(string), "\nendpoint=", "\npreshared_key="+strings.Repeat("ab", 32)+"\nendpoint=", 1)
++	m["prime_echo_target"], m["bound_if"] = nil, nil
++	raw, _ := json.Marshal(m)
++	p, ok = parseAwg(&Candidate{Config: string(raw)}, l)
++	if !ok || p.job.EchoTarget.IsValid() || p.job.Echoes != 0 || p.job.BoundIf != 0 || !strings.Contains(p.job.UAPI, "preshared_key=") {
++		t.Fatalf("variant: ok %v %+v", ok, p)
++	}
++	// bound_if null: the session takes the host option's interface; a candidate's own bound_if wins.
++	e := newKitEnv(t)
++	for _, c := range []struct {
++		boundIf any
++		want    int
++	}{{nil, 7}, {4, 4}} {
++		f := &fakeAwg{}
++		plat := e.plat
++		plat.Awg, plat.MaxAwg = f.Open, 1
++		cand := kitAwgCandidate("b", 1, e.srv.Port)
++		var cm map[string]any
++		json.Unmarshal([]byte(cand["config"].(string)), &cm)
++		cm["bound_if"] = c.boundIf
++		cr, _ := json.Marshal(cm)
++		cand["config"] = string(cr)
++		KitRun(t, KitRequest(fmt.Sprintf("s-awg-bif-%v", c.boundIf), e.srv.Base(), map[string]any{"awg_concurrency": 1}, 20000, cand),
++			`{"bind_interface_index":7}`, plat, 20*time.Second)
++		if len(f.jobs) != 1 || f.jobs[0].BoundIf != c.want {
++			t.Fatalf("bound_if %v: jobs %+v", c.boundIf, f.jobs)
++		}
++	}
 +}
 diff --git a/tribescan/body.go b/tribescan/body.go
 new file mode 100644
@@ -1002,10 +1061,10 @@ index 0000000..968414b
 +}
 diff --git a/tribescan/direct.go b/tribescan/direct.go
 new file mode 100644
-index 0000000..3c0c5b3
+index 0000000..56ccc77
 --- /dev/null
 +++ b/tribescan/direct.go
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,210 @@
 +package tribescan
 +
 +// The host's DIRECT access attempts (plan §2.2c, "proof by exclusion"): one HTTPS GET of
@@ -1021,8 +1080,8 @@ index 0000000..3c0c5b3
 +//   - "dns": the probe host's name did not resolve. The name never goes through Xray's DNS: the
 +//     system resolver answers it (darwin/iOS libSystem, Android netd, Windows GetAddrInfo, Linux
 +//     /etc/resolv.conf), and with a tunnel up that resolver usually sits inside the tunnel - a DNS
-+//     failure says nothing about the access network. probe.base_ips / host option probe_base_ips
-+//     (IP literals) are dialled instead of resolving, with the name as the TLS name;
++//     failure says nothing about the access network. probe.base_ips (or, without it, the host
++//     option probe_base_ips) are dialled instead of resolving, with the name as the TLS name;
 +//   - "bind": the probe's own socket protection failed (interface binding, the host's protector);
 +//   - "no_route": the bound interface has no route (ENETUNREACH, EHOSTUNREACH, EADDRNOTAVAIL,
 +//     ENETDOWN at connect).
@@ -1082,12 +1141,15 @@ index 0000000..3c0c5b3
 +	if ip, err := netip.ParseAddr(strings.Trim(s.host, "[]")); err == nil {
 +		return []netip.Addr{ip}, true
 +	}
++	// One source: the contract's probe.base_ips; the host option probe_base_ips only without it.
++	list := s.req.BaseIPs
++	if len(list) == 0 {
++		list = s.opts.ProbeBaseIPs
++	}
 +	var out []netip.Addr
-+	for _, list := range [][]string{s.req.BaseIPs, s.opts.ProbeBaseIPs} {
-+		for _, a := range list {
-+			if ip, err := netip.ParseAddr(a); err == nil {
-+				out = append(out, ip.Unmap())
-+			}
++	for _, a := range list {
++		if ip, err := netip.ParseAddr(a); err == nil {
++			out = append(out, ip.Unmap())
 +		}
 +	}
 +	if len(out) > 0 {
@@ -1569,7 +1631,7 @@ index 0000000..b968f79
 +}
 diff --git a/tribescan/engine.go b/tribescan/engine.go
 new file mode 100644
-index 0000000..3edfb71
+index 0000000..fb18adf
 --- /dev/null
 +++ b/tribescan/engine.go
 @@ -0,0 +1,1105 @@
@@ -1668,8 +1730,8 @@ index 0000000..3edfb71
 +	// peer; an awg_mini candidate for that node is refused (config).
 +	AwgLivePeerRaw json.RawMessage `json:"awg_live_peer"`
 +	AwgLivePeer    *livePeer       `json:"-"`
-+	// probe_base_ips: IP literals of probe.base's host the host resolved itself (e.g. over the
-+	// physical interface); the direct access attempts dial them instead of resolving the name.
++	// probe_base_ips: IP literals of probe.base's host the host resolved itself; a FALLBACK for the
++	// direct access attempts when scan_start has no probe.base_ips (that one always wins).
 +	ProbeBaseIPs []string `json:"probe_base_ips"`
 +}
 +
@@ -6592,10 +6654,10 @@ index 0000000..deaa1ae
 +}
 diff --git a/tribescan/vectors_test.go b/tribescan/vectors_test.go
 new file mode 100644
-index 0000000..f17d23e
+index 0000000..9e20492
 --- /dev/null
 +++ b/tribescan/vectors_test.go
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,282 @@
 +package tribescan
 +
 +// Replays the app's shared vectors (client/core/serviceEngine/tests/vectors/scan_host_vectors.json,
@@ -6679,9 +6741,17 @@ index 0000000..f17d23e
 +	if c.EntryIP != "" {
 +		entry = fmt.Sprintf("%s:%d", c.EntryIP, c.EntryPort)
 +	}
-+	return map[string]any{"config_len": utf16Len(c.Config), "cost_bytes": c.CostBytes, "dns_plan": c.DNSPlan,
++	out := map[string]any{"config_len": utf16Len(c.Config), "cost_bytes": c.CostBytes, "dns_plan": c.DNSPlan,
 +		"early_retry": c.EarlyRetry, "entry": entry, "id": c.ID, "kind": c.Kind, "profile_id": c.ProfileID,
 +		"reach_at_ms": c.ReachAtMs}
++	// The later optional fields join the summary only when set (as the app's vectors record them).
++	if c.Bytes > 0 {
++		out["bytes"] = c.Bytes
++	}
++	if c.TotalMs > 0 {
++		out["total_ms"] = c.TotalMs
++	}
++	return out
 +}
 +
 +func requestSummary(r *Request) map[string]any {
@@ -6713,6 +6783,9 @@ index 0000000..f17d23e
 +		out["probe"] = map[string]any{"access_asn": s.AccessAsn, "access_net_token_len": utf16Len(s.AccessNetToken),
 +			"base": s.ProbeBase, "bytes": s.Bytes, "path": s.ProbePath, "netinfo_path": s.NetinfoPath,
 +			"token_len": utf16Len(s.Token), "warm_bytes": s.WarmBytes}
++		if len(s.BaseIPs) > 0 {
++			out["probe_base_ips"] = s.BaseIPs
++		}
 +	}
 +	return out
 +}
@@ -6869,10 +6942,10 @@ index 0000000..f17d23e
 +}
 diff --git a/tribescan/wire.go b/tribescan/wire.go
 new file mode 100644
-index 0000000..03dddc4
+index 0000000..62c4969
 --- /dev/null
 +++ b/tribescan/wire.go
-@@ -0,0 +1,719 @@
+@@ -0,0 +1,720 @@
 +package tribescan
 +
 +// Wire format of the probe host contract tribe-scan-v1. The contract's owner is the app's pure scan core
@@ -6884,10 +6957,11 @@ index 0000000..03dddc4
 +//	requests  {"action":"scan_caps"} | scan_start | scan_add | scan_poll | scan_freeze | scan_cancel
 +//	replies   scan_caps | scan_ack | scan_freeze_ack | scan_progress | {"error":...}
 +//
-+// Host additions (optional, ignored by the app's decoder): candidate "bytes" / "total_ms" (per-job
-+// size and budget, e.g. a 24 KiB race probe); data items "dns" (per-resolver detail behind
-+// dns_exercised). Host-local settings (interface binding, memory thresholds) are a separate host
-+// options object set by the platform wrapper, never by the app.
++// Contract fields (ScanHostContract.h @ 174e99e83, first added here): candidate "bytes" / "total_ms"
++// (per-job size and limit, e.g. a 24 KiB race probe), probe "base_ips", data items "dns"
++// (per-resolver detail behind dns_exercised), item error "bind_failed". Host-local settings
++// (interface binding, memory thresholds, gen) are a separate host options object set by the
++// platform wrapper, never by the app.
 +
 +import (
 +	"bytes"
@@ -6934,8 +7008,8 @@ index 0000000..03dddc4
 +	ErrDeadline     = "deadline"
 +	ErrConfig       = "config"
 +	ErrInternal     = "internal"
-+	// Host addition (not yet in the app's ScanProbeError; it decodes as "internal" = no verdict): the
-+	// probe's OWN socket protection failed (interface binding / probe protector). Never the tunnel's.
++	// The probe's OWN socket protection failed (interface binding / probe protector): that probe
++	// only, no verdict; never the tunnel's.
 +	ErrBindFailed = "bind_failed"
 +)
 +
@@ -6990,7 +7064,7 @@ index 0000000..03dddc4
 +	EarlyRetry bool
 +	DNSPlan    bool
 +	CostBytes  int64
-+	// Host additions: per-job overrides (0 = the scan's values).
++	// Per-job overrides (contract "bytes" / "total_ms"; 0 = the scan's values).
 +	Bytes   int64
 +	TotalMs int64
 +}
@@ -7004,7 +7078,7 @@ index 0000000..03dddc4
 +	ProbeBase      string
 +	ProbePath      string
 +	NetinfoPath    string   // probe.netinfo_path (default /v1/netinfo): the access attempts
-+	BaseIPs        []string // probe.base_ips (host addition): IP literals of probe.base's host
++	BaseIPs        []string // probe.base_ips (1..8 IP literals of probe.base's host; wins over the host option)
 +	Token          string   // SECRET
 +	WarmBytes      int64
 +	Bytes          int64
@@ -7148,12 +7222,12 @@ index 0000000..03dddc4
 +	if c.CostBytes, ok = o.intField("cost_bytes", 0, 1<<32, 0, false, false); !ok {
 +		return nil, false
 +	}
-+	// Host additions: a bad value is ignored (the app's decoder ignores these keys too).
-+	if v, ok := o.intField("bytes", 1024, 4*1024*1024, 0, false, false); ok {
-+		c.Bytes = v
++	// Per-job overrides (optional; out of range = a bad candidate, as the app's decoder decides).
++	if c.Bytes, ok = o.intField("bytes", 1024, 4*1024*1024, 0, false, false); !ok {
++		return nil, false
 +	}
-+	if v, ok := o.intField("total_ms", 1000, 30000, 0, false, false); ok {
-+		c.TotalMs = v
++	if c.TotalMs, ok = o.intField("total_ms", 1000, 30000, 0, false, false); !ok {
++		return nil, false
 +	}
 +	return c, true
 +}
@@ -7285,7 +7359,7 @@ index 0000000..03dddc4
 +	}
 +	if raw, ok := p.has("base_ips"); ok && !isNull(raw) {
 +		var ips []string
-+		if json.Unmarshal(raw, &ips) != nil || len(ips) > 8 {
++		if json.Unmarshal(raw, &ips) != nil || len(ips) == 0 || len(ips) > 8 {
 +			return nil, badRequest("probe.base_ips")
 +		}
 +		for _, a := range ips {
@@ -7452,7 +7526,7 @@ index 0000000..03dddc4
 +	SpentBytes     *int64      `json:"spent_bytes,omitempty"`
 +	Retries        *int        `json:"retries,omitempty"`
 +	DNSExercised   bool        `json:"dns_exercised,omitempty"`
-+	DNS            []DNSResult `json:"dns,omitempty"` // host addition
++	DNS            []DNSResult `json:"dns,omitempty"` // per-resolver detail behind dns_exercised
 +	// The probe's first dial and last byte, ms after scan_start (the attempts' at_ms clock).
 +	StartMs *int64 `json:"start_ms,omitempty"`
 +	EndMs   *int64 `json:"end_ms,omitempty"`
@@ -7553,7 +7627,7 @@ index 0000000..03dddc4
 +	return json.Marshal(d)
 +}
 +
-+// DNSResult is one resolver of a leg's DNS plan (host addition behind dns_exercised): one A query
++// DNSResult is one resolver of a leg's DNS plan (the item's "dns" detail behind dns_exercised): one A query
 +// for the probe host's name through the leg. ok = an answer with our id (any rcode).
 +type DNSResult struct {
 +	Address   string `json:"address"`
