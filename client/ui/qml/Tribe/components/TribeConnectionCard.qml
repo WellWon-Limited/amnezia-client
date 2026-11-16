@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Shapes
 import Qt5Compat.GraphicalEffects as Fx
 
 import ".."   // Theme, ScanTexts, Haptic
@@ -84,12 +85,16 @@ Rectangle {
                 NumberAnimation { from: 0.35; to: 1.0; duration: 600; easing.type: Easing.InOutSine }
             }
         }
-        TribeStrokeIcon {
+        Shape {       // ok: the Doctor sheet's check (14 grid)
             anchors.centerIn: parent
             width: 14; height: 14
             visible: si.kind === "ok"
-            icon: "check"
-            tint: Theme.color.connected
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                strokeColor: Theme.color.connected; fillColor: "transparent"; strokeWidth: 2
+                capStyle: ShapePath.RoundCap; joinStyle: ShapePath.RoundJoin
+                PathSvg { path: "M2 8 L6 12 L13 3" }
+            }
         }
         Rectangle {
             anchors.centerIn: parent

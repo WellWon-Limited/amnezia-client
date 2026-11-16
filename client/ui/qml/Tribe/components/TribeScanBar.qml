@@ -111,8 +111,8 @@ Item {
 
             TribeButton {
                 id: actionButton
-                // the label plus this bar's 16 px side padding (implicitWidth carries TribeButton's own 24)
-                readonly property real textNeed: Math.ceil(implicitWidth - 2 * Theme.space.xl + 2 * Theme.space.lg)
+                // the label plus 12 px a side (implicitWidth carries TribeButton's own 24 a side)
+                readonly property real textNeed: Math.ceil(implicitWidth - 2 * Theme.space.xl + 2 * Theme.space.md)
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
                 Layout.preferredHeight: Theme.scan.barHeight

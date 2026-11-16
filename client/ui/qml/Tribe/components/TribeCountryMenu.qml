@@ -189,7 +189,7 @@ Item {
                                     anchors.centerIn: parent
                                     width: 12; height: 12
                                     visible: mrow.on
-                                    icon: "check"
+                                    icon: "check-mark"
                                     tint: Theme.color.bg800
                                     weight: 2.6
                                 }
