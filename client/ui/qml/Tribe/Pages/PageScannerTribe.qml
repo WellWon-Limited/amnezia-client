@@ -1,0 +1,611 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Layouts
+
+import ".."              // Theme, ScanTexts, ScanSwitches, Haptic
+import "../components"
+import "../../Controls2" // PageType
+
+// AVPN: the Scanner («Сканер») — ONE screen (owner, artboard design/systems/tribe-backend/lab/vpn-scanner @ 9ac7ccff,
+// plan scanner-client-plan.md §1, §4): header «Сканер» (+ the 18 px mark after the scan and the network), the
+// caption «Проверено …», the rings with one status line and a thin bar while scanning (they collapse into the mark
+// in 360 ms), then the list - card «Ваше подключение», rows by speed, the crowd legend - and the pinned bar (country
+// menu left of «Повторить» / «Остановить»). The empty result and the «Скан сейчас невозможен» reasons are drawn from
+// the same kit parts. The screen only DRAWS the view: TribeScanner.view = ScanView JSON (ScanMachine.h
+// scanViewToJson); every decision (order, filter, stop, cooldown, budget, card, shades) is the pure machine's.
+// Non-tab page (goToTabBarPageUrl); back returns to where it was opened from. After a row tap the user STAYS here.
+PageType {
+    id: root
+
+    signal back()
+    signal requestServerPicker()
+
+    property string origin: "home"        // "home" | "servers" | "chat"
+    property bool withCheck: false        // chat run_diag: open with the full check (L1 scenario chat_run_diag)
+
+    readonly property real safeTop: Math.max(PageController.safeAreaTopMargin, SafeArea.margins.top)
+    readonly property bool hasScanner: typeof TribeScanner !== "undefined"
+    readonly property var view: (hasScanner && TribeScanner.view) ? TribeScanner.view : ({ phase: "idle" })
+    readonly property string phase: view.phase || "idle"
+    readonly property bool scanning: phase === "preparing" || phase === "connecting" || phase === "reach"
+                                     || phase === "data" || phase === "self"
+    readonly property bool hero: view.hero === true
+    readonly property var card: view.card || ({ mode: "hidden" })
+    readonly property var barView: view.bar || ({})
+    readonly property var emptyView: view.empty || ({})
+    readonly property string reason: emptyView.reason || ""
+    readonly property bool noScan: phase === "no_scan"
+    // «Скан сейчас невозможен» (figures 21-24): one reason, at most one action, the last result below; no bar
+    readonly property string blockKind: !noScan ? ""
+        : reason === "cooldown" ? "pause"
+        : reason === "budget" ? "limit"
+        : reason === "host_service" ? "service"
+        : (reason.indexOf("host_") === 0 || reason === "service_off") ? "engine"
+        : ""
+    readonly property bool emptyResult: phase === "empty"
+    readonly property bool showBar: phase !== "idle" && blockKind === "" && !emptyResult
+    readonly property bool showMark: phase === "done" || phase === "empty"
+    property bool allCache: false         // every shown row is a cached one (set by syncRows)
+    readonly property bool lastResult: !scanning && rowsModel.count > 0 && (blockKind !== "" || allCache)
+    property bool anyCrowd: false
+    property string liveLabel: ""
+    property string liveCc: ""
+    property bool leaving: false
+    property string tappedId: ""
+
+    // ── navigation ──
+    function goBack() {
+        if (leaving) return
+        leaving = true
+        if (origin === "servers") root.requestServerPicker()
+        else root.back()
+    }
+    function systemBack() { goBack() }     // PageStart.onEscapePressed (Android Back / Escape)
+
+    Component.onCompleted: {
+        syncRows()
+        if (hasScanner) TribeScanner.screenOpened(root.withCheck)
+    }
+    // leaving the screen = closed(): a running scan stops, a pending connect the scan started is cancelled (S19)
+    Component.onDestruction: if (hasScanner) TribeScanner.screenClosed()
+
+    Connections {
+        target: root.hasScanner ? TribeScanner : null
+        ignoreUnknownSignals: true
+        function onCloseScreen() { root.goBack() }
+        function onViewChanged() { root.syncRows() }
+    }
+
+    // scanner_return_home (server switch, default off): after the tapped row reached «Подключено», home in 1 s
+    Timer {
+        id: returnHomeTimer
+        interval: 1000
+        onTriggered: root.goBack()
+    }
+
+    // ── rows: diff the view into a ListModel so delegates, scroll and arrive animations survive updates ──
+    ListModel { id: rowsModel }
+    function flagSet(r) {
+        const f = {}
+        const list = r.flags || []
+        for (let i = 0; i < list.length; ++i) f[list[i]] = true
+        return f
+    }
+    function versionMap() {
+        const m = {}
+        const pool = (typeof TribeEngine !== "undefined" && TribeEngine.nodePool) ? TribeEngine.nodePool : []
+        for (let i = 0; i < pool.length; ++i)
+            if (pool[i] && pool[i].nodeId !== undefined) m[String(pool[i].nodeId)] = String(pool[i].protoVersion || "")
+        return m
+    }
+    function toItem(r, vmap) {
+        const f = flagSet(r)
+        return {
+            rid: String(r.id || ""), label: String(r.label || ""), cc: String(r.cc || ""),
+            transport: String(r.transport || "xray"),
+            version: r.version !== undefined ? String(r.version) : (r.transport === "awg" ? (vmap[String(r.id)] || "") : ""),
+            rstate: String(r.state || "works"), speed: String(r.speed || "none"),
+            bars: Number(r.bars || 0), ms: r.ms === undefined ? -1 : Number(r.ms),
+            cache: f.cache === true, dimmed: f.dimmed === true, tappable: f.not_tappable !== true,
+            verifying: f.verifying === true, current: f.current === true,
+            unverified: f.unverified === true, liveUnverified: f.live_unverified === true, crowd: f.crowd === true
+        }
+    }
+    function syncRows() {
+        const src = view.rows || []
+        const vmap = src.some(r => r.transport === "awg" && r.version === undefined) ? versionMap() : {}
+        let cacheAll = src.length > 0, crowd = false, liveL = "", liveC = ""
+        for (let i = 0; i < src.length; ++i) {
+            const it = toItem(src[i], vmap)
+            cacheAll = cacheAll && it.cache
+            crowd = crowd || it.crowd
+            if (it.current && liveL === "") { liveL = it.label; liveC = it.cc }
+            let at = -1
+            for (let j = i; j < rowsModel.count; ++j)
+                if (rowsModel.get(j).rid === it.rid) { at = j; break }
+            if (at < 0) rowsModel.insert(i, it)
+            else {
+                if (at !== i) rowsModel.move(at, i, 1)
+                rowsModel.set(i, it)
+            }
+            if (it.rid === root.tappedId && it.current && it.rstate === "connected" && !it.liveUnverified
+                    && ScanSwitches.returnHome && !returnHomeTimer.running)
+                returnHomeTimer.start()
+        }
+        if (rowsModel.count > src.length)
+            rowsModel.remove(src.length, rowsModel.count - src.length)
+        allCache = cacheAll
+        anyCrowd = crowd
+        liveLabel = liveL
+        liveCc = liveC
+    }
+
+    // ── rings collapse (360 ms) into the header mark ──
+    property real collapseH: 0
+    onHeroChanged: if (!hero) collapseAnim.restart()
+    NumberAnimation {
+        id: collapseAnim
+        target: root; property: "collapseH"
+        from: Theme.scan.hero; to: 0
+        duration: Theme.motion.reduceMotion ? 0 : Theme.motion.slow
+        easing.type: Easing.OutCubic
+    }
+    readonly property real heroFrac: hero ? 1 : collapseH / Theme.scan.hero
+
+    Rectangle { anchors.fill: parent; color: Theme.color.bg800 }
+    TribeEdgeBack { onTriggered: root.goBack() }
+
+    // a tap outside the open country menu closes it
+    MouseArea {
+        anchors.fill: parent
+        z: 5
+        visible: bar.menuOpen
+        onClicked: bar.closeMenu()
+    }
+
+    // ── header ──
+    TribeHeader {
+        id: header
+        anchors.top: parent.top
+        anchors.topMargin: root.safeTop
+        anchors.left: parent.left
+        anchors.right: parent.right
+        title: ScanTexts.title
+        showBack: true
+        onBackClicked: root.goBack()
+        rightItem: Row {
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 6
+            SignalRing {
+                anchors.verticalCenter: parent.verticalCenter
+                compact: true
+                visible: opacity > 0
+                opacity: root.showMark ? 1 : 0
+                Behavior on opacity { NumberAnimation { duration: Theme.motion.reduceMotion ? 0 : Theme.motion.slow } }
+                Accessible.role: Accessible.Graphic
+                Accessible.name: ScanTexts.markName
+            }
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: ScanTexts.netCaption(root.view.net || "")
+                textFormat: Text.PlainText
+                color: Theme.color.text3
+                font.family: Theme.font.body
+                font.pixelSize: Theme.font.caption
+                font.weight: Theme.font.wSemibold
+            }
+        }
+    }
+
+    // «Проверено только что» / «Проверено N мин назад»
+    Text {
+        id: subCaption
+        anchors.top: header.bottom
+        anchors.topMargin: -6
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: 16
+        horizontalAlignment: Text.AlignHCenter
+        verticalAlignment: Text.AlignVCenter
+        text: ScanTexts.checked(Number(root.view.checked_ago_min ?? -1))
+        textFormat: Text.PlainText
+        color: Theme.color.text3
+        font.family: Theme.font.body
+        font.pixelSize: Theme.font.caption
+    }
+
+    // ── rings + one status line + a thin bar ──
+    Item {
+        id: heroBox
+        anchors.top: subCaption.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: root.hero ? Theme.scan.hero : root.collapseH
+        clip: true
+        visible: height > 0
+        SignalRing {
+            anchors.centerIn: parent
+            ringState: "scanning"
+            visible: root.heroFrac > 0
+            opacity: root.heroFrac
+            scale: 0.07 + 0.93 * root.heroFrac
+            transform: Translate { x: (1 - root.heroFrac) * 150; y: -(1 - root.heroFrac) * 150 }
+        }
+    }
+
+    ColumnLayout {
+        id: status
+        anchors.top: heroBox.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.leftMargin: Theme.space.xl
+        anchors.rightMargin: Theme.space.xl
+        visible: root.hero
+        height: visible ? implicitHeight : 0
+        spacing: Theme.space.sm
+        Text {
+            Layout.fillWidth: true
+            horizontalAlignment: Text.AlignHCenter
+            elide: Text.ElideRight
+            text: {
+                const v = root.view
+                switch (v.stage) {
+                case "connecting": return ScanTexts.stageConnecting
+                case "reach": return ScanTexts.stageReach.arg(v.stage_count || 0).arg(v.stage_total || 0)
+                case "data": return ScanTexts.stageData.arg(v.stage_count || 0).arg(v.stage_total || 0)
+                case "self": return ScanTexts.stageSelf
+                }
+                return ScanTexts.stageReachShort
+            }
+            textFormat: Text.PlainText
+            color: Theme.color.text2
+            font.family: Theme.font.body
+            font.pixelSize: Theme.font.monoData
+            font.weight: Theme.font.wMedium
+            lineHeight: 17
+            lineHeightMode: Text.FixedHeight
+        }
+        TribeProgressBar {
+            Layout.fillWidth: true
+            percent: (root.view.stage === "connecting" || root.view.stage === "preparing" || Number(root.view.progress) < 0)
+                     ? -1 : Math.round(100 * Number(root.view.progress || 0))
+        }
+    }
+
+    // ── the list: card, rows, wait line, legend (all inside the scroll) ──
+    Item {
+        id: listArea
+        visible: !root.emptyResult
+        anchors.top: root.hero ? status.bottom : heroBox.bottom
+        anchors.bottom: root.showBar ? bar.top : parent.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.leftMargin: Theme.space.xl
+        anchors.rightMargin: Theme.space.xl
+
+        // a Flickable + Column (the list holds <= 12 rows + 2 «Не проверено»): the card, the caption and the rows
+        // scroll together; rows keep their delegates across view updates (ListModel diff) and animate in once
+        Flickable {
+            id: list
+            anchors.fill: parent
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            readonly property real padTop: root.hero ? Theme.space.lg : Theme.space.sm
+            readonly property real padBottom: Theme.space.lg
+            contentWidth: width
+            contentHeight: content.height + padTop + padBottom
+
+            Column {
+                id: content
+                y: list.padTop
+                width: list.width
+                spacing: Theme.space.sm
+
+                // «Скан сейчас невозможен»: the empty-state pattern (amber icon, title, text, one action)
+                Column {
+                    visible: root.blockKind !== ""
+                    width: parent.width
+                    topPadding: Theme.space.lg
+                    bottomPadding: Theme.space.sm + Theme.space.xs   // + the button's 4 px shift below
+                    spacing: Theme.space.md
+                    readonly property string icon: root.blockKind === "pause" ? "clock"
+                        : root.blockKind === "limit" ? "wifi"
+                        : root.blockKind === "service" ? "shield-x" : "alert-circle"
+                    TribeStrokeIcon {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: 40; height: 40
+                        icon: parent.icon
+                        tint: Theme.color.warning
+                        weight: 1.8
+                    }
+                    Text {
+                        x: Theme.space.lg
+                        width: parent.width - 2 * Theme.space.lg
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        text: root.blockKind === "pause" ? ScanTexts.pauseTitle
+                              : root.blockKind === "limit" ? ScanTexts.limitTitle
+                              : root.blockKind === "service" ? ScanTexts.serviceTitle : ScanTexts.engineTitle
+                        textFormat: Text.PlainText
+                        color: Theme.color.text1
+                        font.family: Theme.font.display
+                        font.pixelSize: Theme.font.h3
+                        font.weight: Theme.font.wBold
+                        lineHeight: 24
+                        lineHeightMode: Text.FixedHeight
+                    }
+                    Text {
+                        x: Theme.space.lg
+                        width: parent.width - 2 * Theme.space.lg
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        text: root.blockKind === "pause" ? ScanTexts.pauseText
+                              : root.blockKind === "limit" ? ScanTexts.emptyCellText
+                              : root.blockKind === "service" ? ScanTexts.serviceText : ScanTexts.engineText
+                        textFormat: Text.PlainText
+                        color: Theme.color.text2
+                        font.family: Theme.font.body
+                        font.pixelSize: Theme.font.bodyS
+                        lineHeight: 20
+                        lineHeightMode: Text.FixedHeight
+                    }
+                    TribeButton {
+                        x: Theme.space.lg
+                        width: parent.width - 2 * Theme.space.lg
+                        // .blocked .t-btn margin-top 4 over the column gap 12
+                        transform: Translate { y: Theme.space.xs }
+                        variant: root.blockKind === "pause" ? "glass" : "primary"
+                        text: root.blockKind === "limit" ? ScanTexts.emptyCellOk : bar.retryText
+                        enabled: root.blockKind === "limit" ? true : bar.retryEnabled
+                        onClicked: {
+                            Haptic.play("light")
+                            if (root.blockKind === "limit") {
+                                if (root.hasScanner) TribeScanner.gotItTapped()
+                                root.goBack()
+                            } else if (root.hasScanner) {
+                                TribeScanner.retryTapped()
+                            }
+                        }
+                    }
+                }
+
+                TribeConnectionCard {
+                    visible: root.blockKind === "" && (root.card.mode || "hidden") !== "hidden"
+                    width: parent.width
+                    card: root.card
+                    serverLabel: root.card.server_label || root.liveLabel
+                                 || ((typeof TribeEngine !== "undefined" && TribeEngine.currentNode) ? (TribeEngine.currentNode.name || "") : "")
+                    serverCc: root.card.server_cc || root.liveCc
+                              || ((typeof TribeEngine !== "undefined" && TribeEngine.currentNode) ? (TribeEngine.currentNode.countryCode || "") : "")
+                    // a full report queue answers with the shade «Отчёты ждут связи: N…» (the machine, plan §3.1)
+                    onCheckTapped: if (root.hasScanner) TribeScanner.checkTapped()
+                }
+
+                Text {
+                    id: sectionLabel
+                    visible: rowsModel.count > 0
+                    // .sec-label.in-list margin-top 4, none as the list's first child
+                    topPadding: (root.blockKind !== "" || (root.card.mode || "hidden") !== "hidden") ? Theme.space.xs : 0
+                    text: root.lastResult ? ScanTexts.sectionLast : ScanTexts.sectionNow
+                    textFormat: Text.PlainText
+                    color: Theme.color.text3
+                    font.family: Theme.font.body
+                    font.pixelSize: Theme.font.caption
+                    font.weight: Theme.font.wSemibold
+                    font.letterSpacing: Theme.font.trackCaption * Theme.font.caption
+                    lineHeight: 15
+                    lineHeightMode: Text.FixedHeight
+                }
+                Repeater {
+                    model: rowsModel
+                    delegate: TribeScanRow {
+                        id: rowItem
+                        required property var model
+                        width: content.width
+                        label: model.label
+                        countryCode: model.cc
+                        transport: model.transport
+                        version: model.version
+                        rowState: model.rstate
+                        speed: model.speed
+                        bars: model.bars
+                        ms: model.ms
+                        cached: model.cache && root.lastResult
+                        dimmed: model.dimmed
+                        tappable: model.tappable
+                        verifying: model.verifying
+                        liveUnverified: model.liveUnverified
+                        unverified: model.unverified
+                        crowd: model.crowd
+                        fallbackFlag: globeTile
+                        onTapped: {
+                            root.tappedId = model.rid
+                            if (root.hasScanner) TribeScanner.rowTapped(model.rid)
+                        }
+                    }
+                }
+
+                // «Рабочие ноды появятся здесь» / «Ищем ещё… до N с»; alone in the list it sits in the middle
+                Text {
+                    readonly property string w: root.view.wait || "none"
+                    visible: w !== "none" && root.blockKind === ""
+                    width: parent.width
+                    // alone in the list it sits in the middle (artboard .list.empty: centred with its 32 margin)
+                    topPadding: (rowsModel.count === 0 && (root.card.mode || "hidden") === "hidden")
+                                ? Math.max(Theme.space.xxl, (list.height - list.padTop - list.padBottom - 20 + Theme.space.xxl) / 2)
+                                : Theme.space.xxl - content.spacing
+                    horizontalAlignment: Text.AlignHCenter
+                    text: w === "rows_appear_here" ? ScanTexts.waitRows : ScanTexts.waitMore.arg(root.view.wait_s || 0)
+                    textFormat: Text.PlainText
+                    color: Theme.color.text3
+                    font.family: Theme.font.body
+                    font.pixelSize: Theme.font.bodyS
+                    lineHeight: 20
+                    lineHeightMode: Text.FixedHeight
+                }
+                // the people mark's one-line legend, only while a visible row carries it
+                Row {
+                    visible: root.anyCrowd && root.blockKind === ""
+                    topPadding: 2   // .legend padding 2 4 0, after the 8 gap
+                    leftPadding: Theme.space.xs
+                    rightPadding: Theme.space.xs
+                    spacing: 6
+                    width: parent.width
+                    TribeStrokeIcon {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 12; height: 12
+                        icon: "users"
+                        tint: Theme.color.accent
+                    }
+                    Text {
+                        width: parent.width - 12 - 6 - 2 * Theme.space.xs
+                        text: ScanTexts.legend
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WordWrap
+                        color: Theme.color.text3
+                        font.family: Theme.font.body
+                        font.pixelSize: Theme.badge.text
+                        lineHeight: 13
+                        lineHeightMode: Text.FixedHeight
+                    }
+                }
+
+                add: Transition {
+                    enabled: !Theme.motion.reduceMotion
+                    NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.motion.normal; easing.type: Easing.OutCubic }
+                    NumberAnimation { property: "y"; from: ViewTransition.destination.y + 8; duration: Theme.motion.normal; easing.type: Easing.OutCubic }
+                }
+                move: Transition {
+                    enabled: !Theme.motion.reduceMotion
+                    NumberAnimation { property: "y"; duration: Theme.motion.normal; easing.type: Easing.OutCubic }
+                }
+            }
+        }
+    }
+
+    // ── empty result: advice, «Понял…», «Повторить», the report link ──
+    ColumnLayout {
+        id: emptyBlock
+        visible: root.emptyResult
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.leftMargin: Theme.space.xxl
+        anchors.rightMargin: Theme.space.xxl
+        y: subCaption.y + subCaption.height + (root.height - subCaption.y - subCaption.height - implicitHeight) / 2
+        spacing: Theme.space.lg
+        readonly property bool cell: (root.view.net || "") === "cellular"
+        TribeStrokeIcon {
+            Layout.alignment: Qt.AlignHCenter
+            Layout.preferredWidth: 48; Layout.preferredHeight: 48
+            icon: "wifi-off"
+            tint: Theme.color.warning
+            weight: 1.8
+        }
+        Text {
+            Layout.fillWidth: true
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WordWrap
+            text: emptyBlock.cell ? ScanTexts.emptyCellTitle : ScanTexts.emptyWifiTitle
+            textFormat: Text.PlainText
+            color: Theme.color.text1
+            font.family: Theme.font.display
+            font.pixelSize: Theme.font.h3
+            font.weight: Theme.font.wBold
+            lineHeight: 24
+            lineHeightMode: Text.FixedHeight
+        }
+        Text {
+            Layout.fillWidth: true
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WordWrap
+            text: emptyBlock.cell ? ScanTexts.emptyCellText : ScanTexts.emptyWifiText
+            textFormat: Text.PlainText
+            color: Theme.color.text2
+            font.family: Theme.font.body
+            font.pixelSize: Theme.font.bodyS
+            lineHeight: 20
+            lineHeightMode: Text.FixedHeight
+        }
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.topMargin: Theme.space.sm
+            spacing: Theme.space.md
+            TribeButton {
+                Layout.fillWidth: true
+                variant: "primary"
+                text: emptyBlock.cell ? ScanTexts.emptyCellOk : ScanTexts.emptyWifiOk
+                onClicked: {
+                    Haptic.play("light")
+                    if (root.hasScanner) TribeScanner.gotItTapped()
+                    root.goBack()
+                }
+            }
+            TribeButton {
+                Layout.fillWidth: true
+                variant: "glass"
+                text: bar.retryText
+                enabled: bar.retryEnabled
+                onClicked: { Haptic.play("light"); if (root.hasScanner) TribeScanner.retryTapped() }
+            }
+        }
+        Text {
+            id: reportLink
+            Layout.alignment: Qt.AlignHCenter
+            Layout.topMargin: Theme.space.xs
+            readonly property bool sending: root.emptyView.report_sending === true
+            text: sending ? ScanTexts.reportSending : ScanTexts.report
+            textFormat: Text.PlainText
+            color: Theme.color.text2
+            font.family: Theme.font.body
+            font.pixelSize: Theme.font.monoData
+            font.weight: Theme.font.wMedium
+            font.underline: true
+            Accessible.role: Accessible.Link
+            Accessible.name: text
+            MouseArea {
+                anchors.fill: parent
+                anchors.margins: -Theme.space.sm
+                enabled: !reportLink.sending
+                cursorShape: Qt.PointingHandCursor
+                onClicked: { Haptic.play("light"); if (root.hasScanner) TribeScanner.reportLinkTapped() }
+            }
+        }
+    }
+
+    // ── pinned bar ──
+    TribeScanBar {
+        id: bar
+        z: 10
+        visible: root.showBar
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        bar: root.barView
+        onStopTapped: {
+            if (root.hasScanner) TribeScanner.stopTapped()
+            root.goBack()
+        }
+        onRetryTapped: if (root.hasScanner) TribeScanner.retryTapped()
+        onConnectAndScanTapped: if (root.hasScanner) TribeScanner.connectAndScanTapped()
+        onCountryChosen: (cc) => { if (root.hasScanner) TribeScanner.filterChosen(cc) }
+    }
+
+    // a provider row without a country: the servers page's globe tile
+    Component {
+        id: globeTile
+        Rectangle {
+            radius: width / 2
+            color: Theme.color.surface3
+            border.width: 1
+            border.color: Theme.color.border
+            TribeStrokeIcon {
+                anchors.centerIn: parent
+                width: parent.width * 0.5
+                height: parent.height * 0.5
+                icon: "globe"
+                tint: Theme.color.text3
+            }
+        }
+    }
+}
