@@ -1,9 +1,9 @@
 diff --git a/tribescan/awg.go b/tribescan/awg.go
 new file mode 100644
-index 0000000..35db2e5
+index 0000000..d166df0
 --- /dev/null
 +++ b/tribescan/awg.go
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,310 @@
 +package tribescan
 +
 +// awg_mini (awg-probe-plan.md §3, contract "One awg_mini session"): the engine schedules the
@@ -225,6 +225,12 @@ index 0000000..35db2e5
 +	job := p.job
 +	if job.BoundIf == 0 {
 +		job.BoundIf = s.opts.BindInterfaceIndex
++	}
++	if job.BoundIf == 0 && s.opts.BindInterface != "" {
++		// A runner in another process binds by index (amneziawg-go probe).
++		if ifc, err := net.InterfaceByName(s.opts.BindInterface); err == nil {
++			job.BoundIf = ifc.Index
++		}
 +	}
 +	boundIf := job.BoundIf
 +	job.Protect = func(network string, fd uintptr) error { return s.protectFd(network, "", fd, boundIf) }
@@ -4790,10 +4796,10 @@ index 0000000..03c0c95
 +}
 diff --git a/tribescan/privacy_test.go b/tribescan/privacy_test.go
 new file mode 100644
-index 0000000..b1acc71
+index 0000000..0d8de45
 --- /dev/null
 +++ b/tribescan/privacy_test.go
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,298 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -4833,6 +4839,12 @@ index 0000000..b1acc71
 +// captureFDs points file descriptors 1 and 2 at a file until the returned function runs, which
 +// gives back everything written there (Go's os.Stdout / os.Stderr and C code alike).
 +func captureFDs(t *testing.T) func() string {
++	restore, _ := captureFDsPeek(t)
++	return restore
++}
++
++// captureFDsPeek is captureFDs that can also read what was written so far.
++func captureFDsPeek(t *testing.T) (func() string, func() string) {
 +	t.Helper()
 +	f, err := os.CreateTemp(t.TempDir(), "fds")
 +	if err != nil {
@@ -4868,7 +4880,11 @@ index 0000000..b1acc71
 +			t.Logf("captured fds 1 and 2:\n%s", got)
 +		}
 +	})
-+	return restore
++	peek := func() string {
++		b, _ := os.ReadFile(f.Name())
++		return string(b)
++	}
++	return restore, peek
 +}
 +
 +// privacyCandidates: a full profile reaching the kit server through a provider host only its own
@@ -4976,9 +4992,16 @@ index 0000000..b1acc71
 +
 +	// 1. No tunnel instance: Xray's default handler prints every level to stdout.
 +	clog.RegisterHandler(clog.NewLogger(clog.CreateStdoutLogWriter()))
-+	restore := captureFDs(t)
++	restore, peek := captureFDsPeek(t)
 +	run("privacy")
-+	time.Sleep(300 * time.Millisecond) // the default handler writes from its own goroutine
++	// The default handler writes from its own goroutine: wait for the last probe's line.
++	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
++		if txt := peek(); strings.Contains(txt, "probe=leg-reality") && strings.Contains(txt, "probe=full-bad") &&
++			strings.Contains(txt, "probe=full-ok") && strings.Contains(txt, "grpc line names") {
++			break
++		}
++	}
++	time.Sleep(100 * time.Millisecond)
 +	out := restore()
 +	privacyCheck(t, "stdout/stderr (default handler)", out, false)
 +	if !strings.Contains(out, "grpc line names "+clog.RedactedMark) {
@@ -5040,6 +5063,25 @@ index 0000000..b1acc71
 +	run("privacy")
 +	close(stop)
 +	n := <-traffic
++	// The file loggers write from their own goroutine: wait (while the tunnel runs) until the last
++	// probe's line is there, then read once more after the close.
++	read := func() string {
++		var b strings.Builder
++		for _, p := range []string{errPath, accessPath} {
++			raw, err := os.ReadFile(p)
++			if err != nil {
++				t.Fatal(err)
++			}
++			b.Write(raw)
++		}
++		return b.String()
++	}
++	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
++		if txt := read(); strings.Contains(txt, "probe=leg-reality") && strings.Contains(txt, "probe=full-bad") &&
++			strings.Contains(txt, "probe=full-ok") {
++			break
++		}
++	}
 +	tunnel.Close()
 +	tunnelOpen = false
 +	out = restore()
@@ -5047,13 +5089,7 @@ index 0000000..b1acc71
 +		t.Fatal("no tunnel traffic during the scan")
 +	}
 +	var logs strings.Builder
-+	for _, p := range []string{errPath, accessPath} {
-+		b, err := os.ReadFile(p)
-+		if err != nil {
-+			t.Fatal(err)
-+		}
-+		logs.Write(b)
-+	}
++	logs.WriteString(read())
 +	privacyCheck(t, "the tunnel's log", logs.String(), true)
 +	if low := strings.ToLower(out); strings.Contains(low, "tribe-secret") || strings.Contains(low, "reality localaddr") {
 +		t.Fatalf("stdout/stderr next to the tunnel:\n%s", out)
