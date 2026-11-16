@@ -1,3 +1,590 @@
+diff --git a/tribescan/awg.go b/tribescan/awg.go
+new file mode 100644
+index 0000000..35db2e5
+--- /dev/null
++++ b/tribescan/awg.go
+@@ -0,0 +1,304 @@
++package tribescan
++
++// awg_mini (awg-probe-plan.md §3, contract "One awg_mini session"): the engine schedules the
++// session like any probe - its own pool, the shared byte gate, queue order, the memory guard - and
++// asks the host's runner (Platform.Awg) for a userspace AmneziaWG device on an in-memory netstack with
++// the device's OWN key. Over that session it runs the same data probe as for Xray (one TLS connection
++// to probe.ip:port with probe.host as the TLS name and Host, warm-up then the sized GET, digest
++// checked here). Rules kept here, before the runner is asked: at most one session per node in a scan,
++// never the live tunnel's peer (host option awg_live_peer), initiations at least awg_spacing_ms
++// apart. The session is closed on every path.
++
++import (
++	"context"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"net"
++	"net/netip"
++	"strings"
++	"time"
++)
++
++// AwgJob is what the runner needs for one session. UAPI is SECRET.
++type AwgJob struct {
++	UAPI      string         // interface + peer lines (listen_port=0, no keepalive), the device's own key
++	Addresses []netip.Prefix // the device's tunnel address(es) inside the node (host addition "address")
++	MTU       int            // 0 = 1280
++	// Prime echoes (diagnostic): Echoes ICMP echoes to EchoTarget after the handshake, 150 ms each.
++	EchoTarget netip.Addr
++	Echoes     int
++	Handshake  time.Duration // awg_handshake_ms: no handshake within it = handshake_ok false
++	Spacing    time.Duration // awg_spacing_ms: the runner keeps its initiations at least this far apart
++	PeerKey    string        // the node's public key (hex), the runner's registry key
++	// BoundIf is the physical interface index for the session's UDP socket (0 = Protect only).
++	BoundIf int
++	// Protect runs on every UDP socket of the session before its first packet: the probe's own
++	// protection (interface binding, the host's probe protector). An error fails this probe only
++	// (bind_failed), never the tunnel.
++	Protect func(network string, fd uintptr) error
++}
++
++// AwgSession is one open session. Open returns it once the handshake succeeded or timed out.
++type AwgSession interface {
++	HandshakeOK() bool
++	HandshakeMs() int64 // -1 = none
++	Echoes() (sent, replies int, wireBytes int64)
++	// DialTCP opens the probe's TCP connection inside the tunnel (no DNS inside the session).
++	DialTCP(ctx context.Context, addr netip.AddrPort) (net.Conn, error)
++	Close() error
++}
++
++// AwgOpener opens a session or fails with ErrAwgConfig / ErrAwgBind / another error (internal).
++// It must return promptly when ctx ends.
++type AwgOpener func(ctx context.Context, job AwgJob) (AwgSession, error)
++
++var (
++	ErrAwgConfig = errors.New("awg: bad config")
++	ErrAwgBind   = errors.New("awg: socket protection failed")
++	ErrAwgBusy   = errors.New("awg: a session to this node is open")
++)
++
++// awgConfig is the candidate's config.
++type awgConfig struct {
++	UAPI  string `json:"uapi"`
++	Probe struct {
++		Host string `json:"host"`
++		IP   string `json:"ip"`
++		Port int    `json:"port"`
++	} `json:"probe"`
++	PrimeEchoTarget *string `json:"prime_echo_target"`
++	BoundIf         *int    `json:"bound_if"`
++	// Host additions (not in the contract yet; the runner needs them): the device's tunnel
++	// address(es) and the node's MTU.
++	Address json.RawMessage `json:"address"`
++	MTU     int             `json:"mtu"`
++}
++
++type awgPlan struct {
++	job      AwgJob
++	host     string // TLS name and Host
++	addr     netip.AddrPort
++	endpoint string
++}
++
++// parseAwg validates an awg_mini config; the node identity is the first peer's public key.
++func parseAwg(c *Candidate, l Limits) (*awgPlan, bool) {
++	var cfg awgConfig
++	if json.Unmarshal([]byte(c.Config), &cfg) != nil || cfg.UAPI == "" || len(cfg.UAPI) > 64*1024 {
++		return nil, false
++	}
++	p := &awgPlan{host: cfg.Probe.Host}
++	ip, err := netip.ParseAddr(cfg.Probe.IP)
++	if err != nil || cfg.Probe.Port < 1 || cfg.Probe.Port > 65535 || !hostnameOK(cfg.Probe.Host) {
++		return nil, false
++	}
++	p.addr = netip.AddrPortFrom(ip.Unmap(), uint16(cfg.Probe.Port))
++	for _, line := range strings.Split(cfg.UAPI, "\n") {
++		k, v, _ := strings.Cut(strings.TrimSpace(line), "=")
++		switch k {
++		case "public_key":
++			if p.job.PeerKey == "" {
++				p.job.PeerKey = strings.ToLower(v)
++			}
++		case "endpoint":
++			if p.endpoint == "" {
++				p.endpoint = v
++			}
++		}
++	}
++	if len(p.job.PeerKey) != 64 || p.endpoint == "" {
++		return nil, false
++	}
++	var addrs []string
++	if len(cfg.Address) > 0 {
++		var one string
++		if json.Unmarshal(cfg.Address, &one) == nil {
++			addrs = strings.Split(one, ",")
++		} else if json.Unmarshal(cfg.Address, &addrs) != nil {
++			return nil, false
++		}
++	}
++	for _, a := range addrs {
++		a = strings.TrimSpace(a)
++		if a == "" {
++			continue
++		}
++		pfx, err := netip.ParsePrefix(a)
++		if err != nil {
++			ad, aerr := netip.ParseAddr(a)
++			if aerr != nil {
++				return nil, false
++			}
++			pfx = netip.PrefixFrom(ad, ad.BitLen())
++		}
++		p.job.Addresses = append(p.job.Addresses, pfx)
++	}
++	if len(p.job.Addresses) == 0 {
++		return nil, false // without the device's tunnel address the node drops every packet
++	}
++	if cfg.MTU != 0 && (cfg.MTU < 576 || cfg.MTU > 9000) {
++		return nil, false
++	}
++	p.job.UAPI, p.job.MTU = cfg.UAPI, cfg.MTU
++	if cfg.PrimeEchoTarget != nil && *cfg.PrimeEchoTarget != "" {
++		t, err := netip.ParseAddr(*cfg.PrimeEchoTarget)
++		if err != nil {
++			return nil, false
++		}
++		p.job.EchoTarget = t
++		p.job.Echoes = l.AwgPrimeEchoes
++	}
++	if cfg.BoundIf != nil && *cfg.BoundIf > 0 {
++		p.job.BoundIf = *cfg.BoundIf
++	}
++	p.job.Handshake = time.Duration(l.AwgHandshakeMs) * time.Millisecond
++	p.job.Spacing = time.Duration(max(l.AwgSpacingMs, 50)) * time.Millisecond
++	return p, true
++}
++
++func hostnameOK(h string) bool {
++	if h == "" || len(h) > 253 || strings.ContainsAny(h, " /:?#@[]\r\n") {
++		return false
++	}
++	return headerSafe(h)
++}
++
++// livePeer is the host option awg_live_peer: the live tunnel's peer, never probed.
++type livePeer struct {
++	PublicKey string `json:"public_key"` // hex or base64
++	Endpoint  string `json:"endpoint"`
++}
++
++func (lp *livePeer) keyHex() string {
++	k := strings.TrimSpace(lp.PublicKey)
++	if len(k) == 64 {
++		if _, err := hex.DecodeString(k); err == nil {
++			return strings.ToLower(k)
++		}
++	}
++	if b, err := base64.StdEncoding.DecodeString(k); err == nil && len(b) == 32 {
++		return hex.EncodeToString(b)
++	}
++	return ""
++}
++
++func sameEndpoint(a, b string) bool {
++	if a == "" || b == "" {
++		return false
++	}
++	pa, ea := netip.ParseAddrPort(a)
++	pb, eb := netip.ParseAddrPort(b)
++	if ea == nil && eb == nil {
++		return pa.Addr().Unmap() == pb.Addr().Unmap() && pa.Port() == pb.Port()
++	}
++	return strings.EqualFold(a, b)
++}
++
++// awgRefusedLocked decides the scan-level rules before a session is admitted.
++func (s *Scan) awgRefusedLocked(p *awgPlan) bool {
++	if lp := s.opts.AwgLivePeer; lp != nil {
++		if k := lp.keyHex(); (k != "" && k == p.job.PeerKey) || sameEndpoint(lp.Endpoint, p.endpoint) {
++			return true // the live tunnel's node: probing it would move its endpoint
++		}
++	}
++	if s.awgNodes[p.job.PeerKey] {
++		return true // one session per node in a scan
++	}
++	return false
++}
++
++func (s *Scan) runAwg(e *entry) (it Item) {
++	c := e.c
++	size := s.bodyBytes(c)
++	p := e.awg
++	if p == nil {
++		return *dataItem(c, size, ErrConfig)
++	}
++	job := p.job
++	if job.BoundIf == 0 {
++		job.BoundIf = s.opts.BindInterfaceIndex
++	}
++	boundIf := job.BoundIf
++	job.Protect = func(network string, fd uintptr) error { return s.protectFd(network, "", fd, boundIf) }
++	t0 := time.Now()
++	total := time.Duration(s.req.Limits.TotalMs) * time.Millisecond
++	if c.TotalMs > 0 {
++		total = time.Duration(c.TotalMs) * time.Millisecond
++	}
++	end := t0.Add(total)
++	ctx, cancel := context.WithDeadline(s.pctx, end)
++	defer cancel()
++	defer func() { it.StartMs, it.EndMs = s.sinceStart(t0), s.sinceStart(time.Now()) }()
++	sess, err := s.plat.Awg(ctx, job)
++	if err != nil {
++		code := ErrInternal
++		switch {
++		case s.ctx.Err() != nil:
++			code = s.stopCode()
++		case errors.Is(err, ErrAwgConfig), errors.Is(err, ErrAwgBusy):
++			code = ErrConfig
++		case errors.Is(err, ErrAwgBind):
++			code = ErrBindFailed
++		case ctx.Err() != nil:
++			code = ErrTotal
++		}
++		it = *dataItem(c, size, code)
++		it.DurationMs = i64(time.Since(t0).Milliseconds())
++		return it
++	}
++	defer sess.Close()
++	if s.plat.JobHook != nil {
++		s.plat.JobHook(c.ID)
++	}
++	sent, replies, echoBytes := sess.Echoes()
++	hsMs := sess.HandshakeMs()
++	fill := func(it *Item, spent int64) {
++		it.HandshakeOK, it.EchoSent, it.EchoReplies = bp(sess.HandshakeOK()), ip(sent), ip(replies)
++		if hsMs >= 0 {
++			it.HandshakeMs = i64(hsMs)
++		}
++		it.SpentBytes, it.Retries, it.DurationMs = i64(spent), ip(0), i64(time.Since(t0).Milliseconds())
++	}
++	if !sess.HandshakeOK() {
++		it = *dataItem(c, size, ErrDial)
++		if s.ctx.Err() != nil {
++			it.Error = s.stopCode()
++		}
++		fill(&it, echoBytes)
++		return it
++	}
++	allowance := int64(-1)
++	if c.CostBytes > 0 {
++		if allowance = c.CostBytes - echoBytes; allowance < tlsOverhead {
++			it = *dataItem(c, size, ErrBudget)
++			fill(&it, echoBytes)
++			return it
++		}
++	}
++	base := "https://" + p.host
++	dial := func(ctx context.Context) (net.Conn, error) { return sess.DialTCP(ctx, p.addr) }
++	out := s.attempt(dial, ErrDial, p.host, base, c, end, allowance)
++	if out.notYet && out.read == 0 {
++		out.spent = reachOverhead
++	}
++	it = out.item
++	fill(&it, out.spent+echoBytes)
++	return it
++}
++
++// parseLivePeer reads the host option awg_live_peer ({"public_key","endpoint"}).
++func parseLivePeer(raw json.RawMessage) (*livePeer, bool) {
++	if len(raw) == 0 || string(raw) == "null" {
++		return nil, true
++	}
++	var lp livePeer
++	if json.Unmarshal(raw, &lp) != nil || (lp.PublicKey == "" && lp.Endpoint == "") {
++		return nil, false
++	}
++	if lp.PublicKey != "" && lp.keyHex() == "" {
++		return nil, false
++	}
++	return &lp, true
++}
+diff --git a/tribescan/awg_test.go b/tribescan/awg_test.go
+new file mode 100644
+index 0000000..5165ea8
+--- /dev/null
++++ b/tribescan/awg_test.go
+@@ -0,0 +1,271 @@
++//go:build tribescan_testkit
++
++package tribescan
++
++import (
++	"context"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"net"
++	"net/netip"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++)
++
++// fakeAwg is a runner without AmneziaWG: its "tunnel" dials the kit server directly. It records
++// what the engine asked for, so the scheduling rules can be checked without a device.
++type fakeAwg struct {
++	mu        sync.Mutex
++	opens     []time.Time
++	jobs      []AwgJob
++	open      map[string]int
++	maxOpen   int
++	closed    atomic.Int32
++	closedAt  []time.Time
++	noShake   map[string]bool
++	echoes    int
++	protectFd bool
++}
++
++type fakeSession struct {
++	f     *fakeAwg
++	job   AwgJob
++	shake bool
++	once  sync.Once
++}
++
++func (f *fakeAwg) Open(ctx context.Context, job AwgJob) (AwgSession, error) {
++	f.mu.Lock()
++	f.opens = append(f.opens, time.Now())
++	f.jobs = append(f.jobs, job)
++	if f.open == nil {
++		f.open = map[string]int{}
++	}
++	f.open[job.PeerKey]++
++	n := 0
++	for _, v := range f.open {
++		n += v
++	}
++	f.maxOpen = max(f.maxOpen, n)
++	noShake := f.noShake[job.PeerKey]
++	f.mu.Unlock()
++	if f.protectFd {
++		// The session's UDP socket goes through the probe protector before its first packet.
++		uc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++		if err != nil {
++			return nil, err
++		}
++		rc, _ := uc.SyscallConn()
++		var perr error
++		rc.Control(func(fd uintptr) { perr = job.Protect("udp4", fd) })
++		uc.Close()
++		if perr != nil {
++			f.release(job.PeerKey)
++			return nil, ErrAwgBind
++		}
++	}
++	if noShake {
++		select {
++		case <-time.After(job.Handshake):
++		case <-ctx.Done():
++		}
++	}
++	return &fakeSession{f: f, job: job, shake: !noShake}, nil
++}
++
++func (f *fakeAwg) release(key string) {
++	f.mu.Lock()
++	f.open[key]--
++	f.closedAt = append(f.closedAt, time.Now())
++	f.mu.Unlock()
++	f.closed.Add(1)
++}
++
++func (s *fakeSession) HandshakeOK() bool { return s.shake }
++func (s *fakeSession) HandshakeMs() int64 {
++	if s.shake {
++		return 3
++	}
++	return -1
++}
++func (s *fakeSession) Echoes() (int, int, int64) {
++	if !s.shake {
++		return 0, 0, 0
++	}
++	n := min(s.f.echoes, s.job.Echoes)
++	return n, n, int64(n) * 2 * 84
++}
++func (s *fakeSession) DialTCP(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
++	var d net.Dialer
++	return d.DialContext(ctx, "tcp", addr.String())
++}
++func (s *fakeSession) Close() error {
++	s.once.Do(func() { s.f.release(s.job.PeerKey) })
++	return nil
++}
++
++func awgKey(i int) string {
++	b := make([]byte, 32)
++	b[0], b[31] = byte(i), 0x5a
++	return hex.EncodeToString(b)
++}
++
++func kitAwgCandidate(id string, node int, port int) map[string]any {
++	uapi := fmt.Sprintf("private_key=%s\nlisten_port=0\nreplace_peers=true\npublic_key=%s\nendpoint=127.0.0.1:%d\n"+
++		"allowed_ip=127.0.0.1/32\nallowed_ip=10.8.0.1/32\n", awgKey(200), awgKey(node), 51000+node)
++	cfg, _ := json.Marshal(map[string]any{"uapi": uapi, "probe": map[string]any{"host": "example.com", "ip": "127.0.0.1", "port": port},
++		"prime_echo_target": "10.8.0.1", "bound_if": nil, "address": "10.8.0.2/32", "mtu": 1280})
++	return map[string]any{"id": id, "kind": KindAwgMini, "config": string(cfg), "entry": nil, "reach_at_ms": -1,
++		"profile_id": nil, "early_retry": false, "dns_plan": false, "cost_bytes": 90000}
++}
++
++func TestTribeScanAwgSessions(t *testing.T) {
++	e := newKitEnv(t)
++	t.Run("pool, spacing, data probe, close", func(t *testing.T) {
++		f := &fakeAwg{echoes: 1}
++		plat := e.plat
++		plat.Awg, plat.MaxAwg = f.Open, 2
++		e.srv.SetMode("slow_first_byte", false) // each sized body held 300 ms: sessions overlap
++		e.srv.Delay.Store(300)
++		defer func() { e.srv.Delay.Store(0); e.srv.SetMode("ok", false) }()
++		if c := plat.Caps(); c.MaxAwgConcurrent != 2 || c.Kinds[len(c.Kinds)-1] != KindAwgMini {
++			t.Fatalf("caps %+v", c)
++		}
++		var cands []map[string]any
++		for i := 1; i <= 4; i++ {
++			cands = append(cands, kitAwgCandidate(fmt.Sprintf("awg%d", i), i, e.srv.Port))
++		}
++		r := KitRun(t, KitRequest("s-awg", e.srv.Base(), map[string]any{"awg_concurrency": 2, "awg_spacing_ms": 120,
++			"awg_prime_echoes": 1}, 20000, cands...), "", plat, 20*time.Second)
++		if len(r.Data()) != 4 {
++			t.Fatalf("items %+v", r.Items)
++		}
++		for _, d := range r.Data() {
++			raw, _ := json.Marshal(d)
++			if d.Error != "" || !deref(d.ShaOK) || deref(d.Bytes) != 65536 || !deref(d.HandshakeOK) || deref(d.HandshakeMs) != 3 ||
++				deref(d.EchoSent) != 1 || deref(d.EchoReplies) != 1 || d.StartMs == nil || d.EndMs == nil {
++				t.Fatalf("item %s", raw)
++			}
++			// Echo bytes both ways are part of the probe's bytes (contract bytes_spent).
++			if low := int64(1024 + 65536 + 8192 + 168); deref(d.SpentBytes) < low || deref(d.SpentBytes) > low+4096 {
++				t.Fatalf("spent %d", deref(d.SpentBytes))
++			}
++		}
++		f.mu.Lock()
++		defer f.mu.Unlock()
++		if f.maxOpen != 2 || f.closed.Load() != 4 {
++			t.Fatalf("max open %d closed %d", f.maxOpen, f.closed.Load())
++		}
++		for i := 1; i < len(f.opens); i++ {
++			if gap := f.opens[i].Sub(f.opens[i-1]); gap < 115*time.Millisecond {
++				t.Fatalf("initiations %v apart, want >= 120 ms", gap)
++			}
++		}
++		j := f.jobs[0]
++		if j.Addresses[0].String() != "10.8.0.2/32" || j.MTU != 1280 || j.EchoTarget.String() != "10.8.0.1" || j.Echoes != 1 ||
++			j.Handshake != 1500*time.Millisecond || j.Spacing != 120*time.Millisecond || len(j.PeerKey) != 64 || j.Protect == nil {
++			t.Fatalf("job %+v", j)
++		}
++	})
++	t.Run("refusals: one per node, the live peer, a bad config", func(t *testing.T) {
++		f := &fakeAwg{}
++		plat := e.plat
++		plat.Awg, plat.MaxAwg = f.Open, 4
++		bad := kitAwgCandidate("noaddr", 7, e.srv.Port)
++		var cfg map[string]any
++		json.Unmarshal([]byte(bad["config"].(string)), &cfg)
++		delete(cfg, "address")
++		raw, _ := json.Marshal(cfg)
++		bad["config"] = string(raw)
++		keyB64 := func(i int) string { b, _ := hex.DecodeString(awgKey(i)); return base64.StdEncoding.EncodeToString(b) }
++		opts := fmt.Sprintf(`{"awg_live_peer":{"public_key":%q}}`, keyB64(3))
++		r := KitRun(t, KitRequest("s-awg-refuse", e.srv.Base(), map[string]any{"awg_concurrency": 4}, 20000,
++			kitAwgCandidate("a", 1, e.srv.Port), kitAwgCandidate("a-again", 1, e.srv.Port), kitAwgCandidate("live", 3, e.srv.Port), bad),
++			opts, plat, 20*time.Second)
++		want := map[string]string{"a": "", "a-again": ErrConfig, "live": ErrConfig, "noaddr": ErrConfig}
++		for id, code := range want {
++			if d, ok := r.DataByID(id); !ok || d.Error != code {
++				t.Fatalf("%s: %+v (want %q)", id, d, code)
++			}
++		}
++		if len(f.jobs) != 1 {
++			t.Fatalf("the runner was asked %d times, want 1", len(f.jobs))
++		}
++		// The live peer by endpoint too.
++		f2 := &fakeAwg{}
++		plat.Awg = f2.Open
++		r = KitRun(t, KitRequest("s-awg-live-ep", e.srv.Base(), map[string]any{"awg_concurrency": 4}, 20000,
++			kitAwgCandidate("live-ep", 5, e.srv.Port)), `{"awg_live_peer":{"endpoint":"127.0.0.1:51005"}}`, plat, 20*time.Second)
++		if d, _ := r.DataByID("live-ep"); d.Error != ErrConfig || len(f2.jobs) != 0 {
++			t.Fatalf("live endpoint: %+v jobs %d", d, len(f2.jobs))
++		}
++		if KitMessage(t, KitRequest("s-awg-badopt", e.srv.Base(), nil, 20000), `{"awg_live_peer":{"public_key":"short"}}`, plat, nil) !=
++			`{"error":"bad_request","detail":"host_options"}` {
++			t.Fatal("a malformed live peer must be refused")
++		}
++	})
++	t.Run("no handshake, protection failure", func(t *testing.T) {
++		f := &fakeAwg{noShake: map[string]bool{awgKey(1): true}, protectFd: true}
++		plat := e.plat
++		plat.Awg, plat.MaxAwg = f.Open, 2
++		r := KitRun(t, KitRequest("s-awg-fail", e.srv.Base(), map[string]any{"awg_concurrency": 2, "awg_handshake_ms": 300}, 20000,
++			kitAwgCandidate("silent", 1, e.srv.Port)), "", plat, 20*time.Second)
++		d, _ := r.DataByID("silent")
++		raw, _ := json.Marshal(d)
++		// Nothing of the session happened: the awg block is left out, as the app's encoder does
++		// (the decoder reads handshake_ok false).
++		if d.Error != ErrDial || deref(d.HandshakeOK) || d.HandshakeMs != nil || deref(d.SpentBytes) != 0 || f.closed.Load() != 1 {
++			t.Fatalf("no handshake: %s closed %d", raw, f.closed.Load())
++		}
++		plat.Protect = func(string, string, uintptr) error { return syscall.EPERM }
++		f2 := &fakeAwg{protectFd: true}
++		plat.Awg = f2.Open
++		r = KitRun(t, KitRequest("s-awg-bind", e.srv.Base(), map[string]any{"awg_concurrency": 2}, 20000,
++			kitAwgCandidate("unbound", 2, e.srv.Port)), "", plat, 20*time.Second)
++		if d, _ := r.DataByID("unbound"); d.Error != ErrBindFailed {
++			t.Fatalf("protection failure: %+v", d)
++		}
++	})
++	t.Run("cancel closes the session at once", func(t *testing.T) {
++		e.srv.SetMode("stall", false)
++		defer e.srv.SetMode("ok", false)
++		f := &fakeAwg{}
++		plat := e.plat
++		plat.Awg, plat.MaxAwg = f.Open, 2
++		var ack Ack
++		KitMessage(t, KitRequest("s-awg-cancel", e.srv.Base(), map[string]any{"awg_concurrency": 2, "stall_ms": 10000, "total_ms": 30000},
++			60000, kitAwgCandidate("x", 1, e.srv.Port)), "", plat, &ack)
++		time.Sleep(500 * time.Millisecond)
++		t0 := time.Now()
++		KitMessage(t, `{"action":"scan_cancel","scan_id":"s-awg-cancel"}`, "", plat, &ack)
++		p := KitPollFinal(t, "s-awg-cancel", 5*time.Second)
++		f.mu.Lock()
++		closedAt := f.closedAt
++		f.mu.Unlock()
++		if len(closedAt) != 1 || closedAt[0].Sub(t0) > 100*time.Millisecond {
++			t.Fatalf("session closed %v after the cancel", closedAt)
++		}
++		if d, _ := (&KitResult{Items: p.Items}).DataByID("x"); d.Error != ErrCancelled || deref(d.SpentBytes) < 8192+1024 {
++			t.Fatalf("cancelled item %+v", d)
++		}
++	})
++	t.Run("one byte gate with the Xray pools", func(t *testing.T) {
++		f := &fakeAwg{}
++		plat := e.plat
++		plat.Awg, plat.MaxAwg = f.Open, 2
++		// 2 x 10240 for the access attempts + 90000 for the session: the full probe (83456) no longer fits.
++		r := KitRun(t, KitRequest("s-awg-gate", e.srv.Base(), map[string]any{"awg_concurrency": 1, "max_bytes": 180000}, 20000,
++			kitAwgCandidate("w", 1, e.srv.Port), KitFullCandidate("full", e.vless)), "", plat, 20*time.Second)
++		w, _ := r.DataByID("w")
++		full, _ := r.DataByID("full")
++		if w.Error != "" || full.Error != ErrBudget {
++			t.Fatalf("awg %+v full %+v", w, full)
++		}
++	})
++	assertNoInstances(t)
++}
 diff --git a/tribescan/body.go b/tribescan/body.go
 new file mode 100644
 index 0000000..1c088e1
@@ -685,10 +1272,10 @@ index 0000000..b968f79
 +}
 diff --git a/tribescan/engine.go b/tribescan/engine.go
 new file mode 100644
-index 0000000..9466643
+index 0000000..e3347e7
 --- /dev/null
 +++ b/tribescan/engine.go
-@@ -0,0 +1,1012 @@
+@@ -0,0 +1,1078 @@
 +// Package tribescan is the probe engine of the Tribe VPN Scanner: the host side of the app's
 +// tribe-scan-v1 contract (ScanHostContract.h, wire.go).
 +//
@@ -755,6 +1342,8 @@ index 0000000..9466643
 +	// ProtectArmed reports whether Protect can be called now (nil = always).
 +	Protect      func(network, address string, fd uintptr) error
 +	ProtectArmed func() bool
++	// Awg is the host's AmneziaWG runner (awg_mini; nil = the kind is not offered), MaxAwg its pool.
++	Awg AwgOpener
 +	// AvailableMB: memory the process may still use (iOS os_proc_available_memory). nil = no guard.
 +	AvailableMB func() float64
 +	// FootprintMB: the process's footprint for mem_mb. nil = null.
@@ -777,6 +1366,10 @@ index 0000000..9466643
 +	BindInterfaceIndex int     `json:"bind_interface_index"` // index (Apple, Windows); wins over the name
 +	MemStartMinMB      float64 `json:"mem_start_min_mb"`
 +	MemRunMinMB        float64 `json:"mem_run_min_mb"`
++	// awg_live_peer {"public_key": hex|base64, "endpoint": "ip:port"}: the live AmneziaWG tunnel's
++	// peer; an awg_mini candidate for that node is refused (config).
++	AwgLivePeerRaw json.RawMessage `json:"awg_live_peer"`
++	AwgLivePeer    *livePeer       `json:"-"`
 +}
 +
 +func parseHostOptions(raw string) (HostOptions, bool) {
@@ -786,6 +1379,11 @@ index 0000000..9466643
 +			return o, false
 +		}
 +	}
++	lp, ok := parseLivePeer(o.AwgLivePeerRaw)
++	if !ok {
++		return o, false
++	}
++	o.AwgLivePeer = lp
 +	if o.BindInterface != "" && (len(o.BindInterface) > 15 || !headerSafe(o.BindInterface)) {
 +		return o, false
 +	}
@@ -834,6 +1432,7 @@ index 0000000..9466643
 +	ran       bool   // a reach or data job started (only those leave a log line)
 +	reachMs   *int64 // the reach stage's result, for the log line
 +	reachCode string
++	awg       *awgPlan // awg_mini: the parsed session (at dispatch)
 +}
 +
 +// batch is one shared leg instance and its members.
@@ -883,9 +1482,11 @@ index 0000000..9466643
 +	ipInflight      map[string]int
 +	lastOpen        map[string]time.Time
 +	lastReachLaunch time.Time
-+	gate            *ByteGate // the one shared byte cap (review F6); frozen by scan_freeze
-+	openAdmitted    bool      // the opening access attempt's reservation (netinfo_open)
-+	closeAdmitted   bool      // the closing attempt's, held from the start (netinfo_close)
++	lastAwgLaunch   time.Time       // awg_mini initiations at least awg_spacing_ms apart
++	awgNodes        map[string]bool // nodes (peer keys) with a session in this scan: one each
++	gate            *ByteGate       // the one shared byte cap (review F6); frozen by scan_freeze
++	openAdmitted    bool            // the opening access attempt's reservation (netinfo_open)
++	closeAdmitted   bool            // the closing attempt's, held from the start (netinfo_close)
 +	opening         *Attempt
 +	closing         *Attempt
 +	gen             *Gen // the host's path monitor, from the latest message's host options
@@ -911,12 +1512,15 @@ index 0000000..9466643
 +		pools: map[string]int{
 +			KindXrayFull: min(req.Limits.Concurrency, plat.MaxFull),
 +			KindXrayLeg:  min(req.Limits.LegConcurrency, plat.MaxLeg),
-+			KindAwgMini:  0, // the AmneziaWG runner is a separate patch (0014)
++			KindAwgMini:  0, // only with the host's AmneziaWG runner (Platform.Awg)
 +		},
 +		instCap: plat.MaxInstances, memStart: plat.MemStartMinMB, memRun: plat.MemRunMinMB,
 +		started: time.Now(), stopped: make(chan struct{}), drained: make(chan struct{}), wake: make(chan struct{}, 1),
 +		notify: make(chan struct{}), running: map[string]int{}, ipInflight: map[string]int{},
-+		lastOpen: map[string]time.Time{}, gate: NewByteGate(req.MaxBytes),
++		lastOpen: map[string]time.Time{}, gate: NewByteGate(req.MaxBytes), awgNodes: map[string]bool{},
++	}
++	if plat.Awg != nil {
++		s.pools[KindAwgMini] = min(req.Limits.AwgConcurrency, plat.MaxAwg)
 +	}
 +	if opts.MemStartMinMB > 0 {
 +		s.memStart = opts.MemStartMinMB
@@ -942,9 +1546,28 @@ index 0000000..9466643
 +// the host asked for, then the host's probe Protect hook. Its failure fails this socket's dial.
 +func (s *Scan) protectSocket(network, address string, c syscall.RawConn) error {
 +	var perr error
-+	err := c.Control(func(fd uintptr) {
-+		if s.opts.binds() {
-+			index, name := s.opts.BindInterfaceIndex, s.opts.BindInterface
++	err := c.Control(func(fd uintptr) { perr = s.protectFd(network, address, fd, 0) })
++	if err == nil {
++		err = perr
++	}
++	if err != nil {
++		if perr == nil {
++			s.bindFailures.Add(1)
++		}
++		return errors.New("probe socket protection failed")
++	}
++	return nil
++}
++
++// protectFd binds one probe socket (index > 0 overrides the host options' interface, e.g. an
++// awg_mini candidate's bound_if) and runs the host's probe Protect hook. Counts its failures.
++func (s *Scan) protectFd(network, address string, fd uintptr, index int) error {
++	err := func() error {
++		name := ""
++		if index <= 0 {
++			index, name = s.opts.BindInterfaceIndex, s.opts.BindInterface
++		}
++		if index > 0 || name != "" {
 +			if index == 0 || name == "" {
 +				var iface *net.Interface
 +				var lerr error
@@ -954,26 +1577,22 @@ index 0000000..9466643
 +					iface, lerr = net.InterfaceByName(name)
 +				}
 +				if lerr != nil {
-+					perr = lerr
-+					return
++					return lerr
 +				}
 +				index, name = iface.Index, iface.Name
 +			}
-+			if perr = bindSocket(network, fd, index, name); perr != nil {
-+				return
++			if err := bindSocket(network, fd, index, name); err != nil {
++				return err
 +			}
 +		}
 +		if s.plat.Protect != nil {
 +			if s.plat.ProtectArmed != nil && !s.plat.ProtectArmed() {
-+				perr = errors.New("probe protector is not armed")
-+				return
++				return errors.New("probe protector is not armed")
 +			}
-+			perr = s.plat.Protect(network, address, fd)
++			return s.plat.Protect(network, address, fd)
 +		}
-+	})
-+	if err == nil {
-+		err = perr
-+	}
++		return nil
++	}()
 +	if err != nil {
 +		s.bindFailures.Add(1)
 +		return errors.New("probe socket protection failed")
@@ -1223,7 +1842,7 @@ index 0000000..9466643
 +			continue
 +		}
 +		next := s.dispatchLocked(now)
-+		if !s.done && s.allFinalLocked() {
++		if !s.done && s.stopReason == "" && s.ctx.Err() == nil && s.allFinalLocked() {
 +			// The queue drained: done, "complete", NOT final - the scan stays open for scan_add
 +			// until the deadline or the app's freeze + cancel.
 +			s.done, s.reason = true, ReasonComplete
@@ -1364,13 +1983,40 @@ index 0000000..9466643
 +				continue
 +			}
 +		}
-+		needSlot := kind == KindXrayFull || !e.batch.slot
++		if kind == KindAwgMini {
++			if e.awg == nil {
++				p, ok := parseAwg(e.c, l)
++				if !ok || s.awgRefusedLocked(p) {
++					s.finalLocked(e, dataItem(e.c, s.bodyBytes(e.c), ErrConfig))
++					continue
++				}
++				e.awg = p
++			}
++			gap := time.Duration(max(l.AwgSpacingMs, 50)) * time.Millisecond
++			if t := s.lastAwgLaunch.Add(gap); !s.lastAwgLaunch.IsZero() && now.Before(t) {
++				next = earliest(next, t)
++				blocked[kind] = true
++				continue
++			}
++			if !s.memMayStart() {
++				s.finalLocked(e, dataItem(e.c, s.bodyBytes(e.c), ErrMemory))
++				if s.stopReason == "" {
++					s.stopReason = ReasonMemory // before the run loop can call the drained queue complete
++				}
++				go s.abort(ReasonMemory)
++				return next
++			}
++		}
++		needSlot := kind == KindXrayFull || (kind == KindXrayLeg && !e.batch.slot)
 +		if needSlot && s.instCap > 0 && s.instances >= s.instCap {
 +			blocked[kind] = true
 +			continue
 +		}
 +		if needSlot && !s.memMayStart() {
 +			s.finalLocked(e, dataItem(e.c, s.bodyBytes(e.c), ErrMemory))
++			if s.stopReason == "" {
++				s.stopReason = ReasonMemory // before the run loop can call the drained queue complete
++			}
 +			go s.abort(ReasonMemory)
 +			return next
 +		}
@@ -1384,6 +2030,10 @@ index 0000000..9466643
 +			if kind == KindXrayLeg {
 +				e.batch.slot = true
 +			}
++		}
++		if kind == KindAwgMini {
++			s.lastAwgLaunch = now
++			s.awgNodes[e.awg.job.PeerKey] = true
 +		}
 +		e.st, e.ran = stRunning, true
 +		s.running[kind]++
@@ -1454,9 +2104,12 @@ index 0000000..9466643
 +				it = *dataItem(e.c, s.bodyBytes(e.c), ErrInternal)
 +			}
 +		}()
-+		if e.c.Kind == KindXrayLeg {
++		switch e.c.Kind {
++		case KindXrayLeg:
 +			it = s.runLeg(e)
-+		} else {
++		case KindAwgMini:
++			it = s.runAwg(e)
++		default:
 +			it = s.runFull(e)
 +		}
 +	}()
@@ -1601,7 +2254,7 @@ index 0000000..9466643
 +			}
 +		}
 +		binds := s.bindFailures.Load()
-+		out := s.attempt(inst, plan, c, end, allowance)
++		out := s.attempt(s.xrayDial(inst, plan), ErrConfig, s.host, s.req.ProbeBase, c, end, allowance)
 +		if out.notYet && out.read == 0 {
 +			// Nothing came back: our TLS never got a byte (no certificate, no body); charged like a
 +			// reach socket, not like a TLS connection.
@@ -2563,10 +3216,10 @@ index 0000000..582a83f
 +}
 diff --git a/tribescan/export.go b/tribescan/export.go
 new file mode 100644
-index 0000000..85924aa
+index 0000000..a530f5b
 --- /dev/null
 +++ b/tribescan/export.go
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,218 @@
 +package tribescan
 +
 +// One entry point for every host: Message takes one tribe-scan-v1 request (the app's JSON, relayed
@@ -2601,14 +3254,21 @@ index 0000000..85924aa
 +
 +// Caps answers scan_caps for a platform.
 +func (p Platform) Caps() Caps {
++	awg := 0
++	if p.Awg != nil {
++		awg = p.MaxAwg
++	}
 +	c := Caps{Type: "scan_caps", Version: Version, MaxFullConcurrent: p.MaxFull, MaxLegConcurrent: p.MaxLeg,
-+		MaxAwgConcurrent: 0, CanVerifyComposite: p.CanVerifyComposite && p.MaxFull > 0, DNSPlan: p.MaxLeg > 0,
++		MaxAwgConcurrent: awg, CanVerifyComposite: p.CanVerifyComposite && p.MaxFull > 0, DNSPlan: p.MaxLeg > 0,
 +		ReachStage: true, NeedsVPN: p.NeedsVPN, Kinds: []string{}, MemMB: memMB(p), Platform: sp(p.Name)}
 +	if p.MaxFull > 0 {
 +		c.Kinds = append(c.Kinds, KindXrayFull)
 +	}
 +	if p.MaxLeg > 0 {
 +		c.Kinds = append(c.Kinds, KindXrayLeg)
++	}
++	if awg > 0 {
++		c.Kinds = append(c.Kinds, KindAwgMini)
 +	}
 +	return c
 +}
@@ -2780,10 +3440,10 @@ index 0000000..85924aa
 +}
 diff --git a/tribescan/fetch.go b/tribescan/fetch.go
 new file mode 100644
-index 0000000..130bd5d
+index 0000000..03aee78
 --- /dev/null
 +++ b/tribescan/fetch.go
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,452 @@
 +package tribescan
 +
 +// One probe attempt: a stream dialled into the probe instance (core.Dial, no socket of our own),
@@ -2802,6 +3462,7 @@ index 0000000..130bd5d
 +	"encoding/hex"
 +	"errors"
 +	"io"
++	"net"
 +	"net/http"
 +	"net/url"
 +	"strconv"
@@ -3123,22 +3784,35 @@ index 0000000..130bd5d
 +	read   int64 // plaintext bytes read
 +}
 +
-+func (s *Scan) attempt(inst *core.Instance, plan *probePlan, c *Candidate, end time.Time, allowance int64) (out attemptOut) {
++// xrayDial is the stream of an Xray probe: core.Dial into the instance (forced tag / inbound tag).
++func (s *Scan) xrayDial(inst *core.Instance, plan *probePlan) func(context.Context) (net.Conn, error) {
++	return func(ctx context.Context) (net.Conn, error) {
++		if plan.inboundTag != "" {
++			ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: plan.inboundTag})
++		}
++		if plan.forcedTag != "" {
++			ctx = session.SetForcedOutboundTagToContext(ctx, plan.forcedTag)
++		}
++		return core.Dial(ctx, inst, xnet.TCPDestination(xnet.ParseAddress(s.host), xnet.Port(s.port)))
++	}
++}
++
++// attempt runs one probe attempt over the stream dial gives (dialErr: the item error when it
++// fails): TLS with tlsName, the warm-up and the sized GET of base + probe.path.
++func (s *Scan) attempt(dial func(context.Context) (net.Conn, error), dialErr, tlsName, base string, c *Candidate,
++	end time.Time, allowance int64) (out attemptOut) {
 +	size := s.bodyBytes(c)
 +	out.item = *dataItem(c, size, "")
 +	ctx, cancel := context.WithCancel(s.pctx)
 +	defer cancel()
-+	dctx := ctx
-+	if plan.inboundTag != "" {
-+		dctx = session.ContextWithInbound(dctx, &session.Inbound{Tag: plan.inboundTag})
-+	}
-+	if plan.forcedTag != "" {
-+		dctx = session.SetForcedOutboundTagToContext(dctx, plan.forcedTag)
-+	}
 +	t0 := time.Now()
-+	conn, err := core.Dial(dctx, inst, xnet.TCPDestination(xnet.ParseAddress(s.host), xnet.Port(s.port)))
++	// The dial's context lives as long as the attempt: an Xray stream (core.Dial) ends with it.
++	dctx, dcancel := context.WithDeadline(ctx, end)
++	defer dcancel()
++	conn, err := dial(dctx)
 +	if err != nil {
-+		out.item.Error = ErrConfig
++		out.item.Error = dialErr
++		out.notYet = dialErr == ErrDial
 +		return out
 +	}
 +	out.spent = tlsOverhead
@@ -3156,7 +3830,7 @@ index 0000000..130bd5d
 +	defer func() { out.read = w.total(); out.spent = tlsOverhead + out.read }() // wire bytes read (headers + bodies, cut ones too)
 +
 +	tconn := tls.Client(conn, &tls.Config{
-+		ServerName: s.host,
++		ServerName: tlsName,
 +		NextProtos: []string{"http/1.1"},
 +		MinVersion: tls.VersionTLS12,
 +		RootCAs:    s.plat.RootCAs, // nil in production: the platform verifier with system roots
@@ -3173,7 +3847,7 @@ index 0000000..130bd5d
 +	}
 +	br := bufio.NewReaderSize(&meterReader{r: tconn, w: w}, 32<<10)
 +	warmNonce, bodyNonce := newNonce(), newNonce()
-+	ex1 := exchange(tconn, br, w, probeURL(s.req.ProbeBase, s.req.ProbePath, c.ProfileID, s.req.WarmBytes, warmNonce),
++	ex1 := exchange(tconn, br, w, probeURL(base, s.req.ProbePath, c.ProfileID, s.req.WarmBytes, warmNonce),
 +		s.req, warmNonce, s.req.WarmBytes)
 +	*out.item.HTTPStatus = ex1.status
 +	if ex1.answered {
@@ -3187,7 +3861,7 @@ index 0000000..130bd5d
 +	*out.item.HTTPStatus = 0 // from here the item describes the sized request
 +	t2 := time.Now()
 +	w.armFirst(t2)
-+	ex2 := exchange(tconn, br, w, probeURL(s.req.ProbeBase, s.req.ProbePath, c.ProfileID, size, bodyNonce), s.req, bodyNonce, size)
++	ex2 := exchange(tconn, br, w, probeURL(base, s.req.ProbePath, c.ProfileID, size, bodyNonce), s.req, bodyNonce, size)
 +	*out.item.Bytes = ex2.body
 +	if ex2.answered {
 +		*out.item.HTTPStatus = ex2.status
