@@ -107,6 +107,21 @@ for s in SCEN:
         tot_front += i + o
         print(f"  {k:8} in={i} out={o} total={i + o} conns={n}")
     print("  edge total:", tot_front)
+    # The access front also serves the REALITY servers' own dest handshakes (server side, never on the device's
+    # link): a connection is the engine's direct netinfo attempt when a /v1/netinfo request on that front completed
+    # right before it closed.
+    netinfo_bytes, last_netinfo = 0, None
+    from datetime import datetime
+    def ts(e):
+        return datetime.strptime(e["t"], "%H:%M:%S.%f")
+    for e in w:
+        if e.get("ev") == "req" and e.get("front") == "access" and e.get("path") == "/v1/netinfo":
+            last_netinfo = ts(e)
+        elif e.get("ev") == "conn_close" and e.get("front") == "access" and last_netinfo is not None:
+            if (ts(e) - last_netinfo).total_seconds() < 0.25 and e["wire_in"] + e["wire_out"] > 0:
+                netinfo_bytes += e["wire_in"] + e["wire_out"]
+                last_netinfo = None
+    print("  of which the engine's direct netinfo attempts:", netinfo_bytes)
     print("edge requests (front, path): req_body / resp_body / count")
     for k, (i, o, n) in sorted(front_req.items()):
         print(f"  {k} {i} {o} {n}")
@@ -117,7 +132,10 @@ for s in SCEN:
     except FileNotFoundError:
         pass
     engine_final = finals[-1].get("bytes_spent") if finals else None
-    print(f"THREE NUMBERS: app ledger={ledger_sum}  engine bytes_spent={engine_final}  backend probe bytes charged="
-          f"{redis_delta(s).get('tok_bytes')}  | access link={tot_link}  edge wire={tot_front}")
+    device_side = tot_link + netinfo_bytes
+    print(f"THREE NUMBERS: app ledger={ledger_sum} (app requests {app_sum} + host charge)  engine bytes_spent={engine_final}  "
+          f"backend probe bytes charged={redis_delta(s).get('tok_bytes')}  | device-side probe bytes measured={device_side} "
+          f"(access link {tot_link} + netinfo {netinfo_bytes})"
+          + (f"  engine vs measured {100.0 * (engine_final - device_side) / device_side:+.1f}%" if engine_final and device_side else ""))
 print("\noutcomes in the DB:\n" + open(f"{L}/runs/outcomes.txt").read())
 print("bench reports in the DB:\n" + open(f"{L}/runs/bench.txt").read())
