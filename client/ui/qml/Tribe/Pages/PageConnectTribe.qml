@@ -1324,25 +1324,25 @@ PageType {
             id: scannerBtn
             visible: ScanSwitches.replacesDoctor
             width: visible ? Math.round((parent.width - Theme.space.md) * 0.38) : 0
-            height: 49; radius: 16
-            color: scannerMa.containsMouse ? Qt.rgba(0x1E/255,0x29/255,0x3B/255,0.5) : "transparent"
+            height: 49; radius: Theme.radius.lg   // the row's height (Doctor / «Заменить сервер»)
+            color: scannerMa.containsMouse ? Theme.color.sceneButtonHover : "transparent"
             border.width: 1
-            border.color: scannerMa.containsMouse ? Qt.rgba(0x3E/255,0x80/255,0xED/255,0.5) : Qt.rgba(0x33/255,0x41/255,0x55/255,0.8)
-            Behavior on color { ColorAnimation { duration: 160 } }
+            border.color: scannerMa.containsMouse ? Theme.color.sceneButtonBorderHover : Theme.color.sceneButtonBorder
+            Behavior on color { ColorAnimation { duration: Theme.motion.fast } }
             Accessible.role: Accessible.Button
             Accessible.name: ScanTexts.homeButton
             Row {
-                anchors.centerIn: parent; spacing: 8
+                anchors.centerIn: parent; spacing: Theme.space.sm
                 TribeStrokeIcon {
                     width: 20; height: 20; anchors.verticalCenter: parent.verticalCenter
                     icon: "radar"
-                    tint: root.blueAccent
+                    tint: Theme.color.accent
                     weight: 1.8
                 }
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
                     text: ScanTexts.homeButton
-                    color: "#DBEAFE"; font.family: Theme.font.body
+                    color: Theme.color.sceneButtonText; font.family: Theme.font.body
                     font.pixelSize: Theme.font.bodyS; font.weight: Theme.font.wMedium
                 }
             }

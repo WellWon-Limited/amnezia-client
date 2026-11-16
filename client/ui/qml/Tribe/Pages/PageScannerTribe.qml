@@ -37,19 +37,36 @@ PageType {
     readonly property var emptyView: view.empty || ({})
     readonly property string reason: emptyView.reason || ""
     readonly property bool noScan: phase === "no_scan"
-    // «Скан сейчас невозможен» (figures 21-24): one reason, at most one action, the last result below; no bar
-    readonly property string blockKind: !noScan ? ""
-        : reason === "cooldown" ? "pause"
-        : reason === "budget" ? "limit"
-        : (reason === "service_off" || reason === "host_unavailable" || reason === "host_service") ? "service"
-        : (reason.indexOf("host_") === 0 || reason === "service_old" || reason === "service_mismatch"
-           || reason.indexOf("manifest_") === 0 || reason === "not_entitled" || reason === "over_quota") ? "engine"
-        : ""
+    // NoScan: every reason of the coordinator's vocabulary is mapped in ScanTexts.noScan() (one table): "list" = the
+    // last result + the bar with the view's buttons; "blocked" = «Скан сейчас невозможен» (figures 21-26): icon,
+    // title, text, one action, the last result below, no bar
+    readonly property var block: noScan ? ScanTexts.noScan(reason) : ({ layout: "list" })
+    readonly property bool blocked: block.layout === "blocked"
+    // desktop service states (24, 25): the engine's existing service install / start flow (TribeEngine.
+    // scannerEnsureService(), result scannerEnsureServiceFinished(ok, detail)); without it - «Повторить» as the view says
+    readonly property bool hasEnsure: typeof TribeEngine !== "undefined" && typeof TribeEngine.scannerEnsureService === "function"
+    property bool ensureRunning: false
+    readonly property bool serviceBusy: ensureRunning || (typeof TribeEngine !== "undefined" && TribeEngine.svcInstalling === true)
+    function ensureService() {
+        if (!hasEnsure || serviceBusy) return
+        ensureRunning = true
+        TribeEngine.scannerEnsureService()
+    }
+    Connections {
+        target: typeof TribeEngine !== "undefined" ? TribeEngine : null
+        ignoreUnknownSignals: true
+        function onScannerEnsureServiceFinished(ok, detail) {
+            root.ensureRunning = false
+            if (!root.hasScanner) return
+            if (ok) TribeScanner.retry()     // the service is up: the scan starts by itself
+            else TribeScanner.showShade("warning", "service_failed", [])
+        }
+    }
     readonly property bool emptyResult: phase === "empty"
-    readonly property bool showBar: phase !== "idle" && blockKind === "" && !emptyResult
+    readonly property bool showBar: phase !== "idle" && !blocked && !emptyResult
     readonly property bool showMark: phase === "done" || phase === "empty"
     property bool allCache: false         // every shown row is a cached one (set by syncRows)
-    readonly property bool lastResult: !scanning && rowsModel.count > 0 && (blockKind !== "" || allCache)
+    readonly property bool lastResult: !scanning && rowsModel.count > 0 && (blocked || allCache)
     property bool anyCrowd: false
     property string liveLabel: ""
     property string liveCc: ""
@@ -307,27 +324,23 @@ PageType {
 
                 // «Скан сейчас невозможен»: the empty-state pattern (amber icon, title, text, one action)
                 Column {
-                    visible: root.blockKind !== ""
+                    visible: root.blocked
                     width: parent.width
                     topPadding: Theme.space.lg
                     bottomPadding: Theme.space.sm + Theme.space.xs   // + the button's 4 px shift below
                     spacing: Theme.space.md
-                    readonly property string icon: root.blockKind === "pause" ? "clock"
-                        : root.blockKind === "limit" ? "wifi"
-                        : root.blockKind === "service" ? "shield-x" : "alert-circle"
+                    readonly property bool ensure: root.block.action === "ensureService" && root.hasEnsure
                     TribeStrokeIcon {
                         anchors.horizontalCenter: parent.horizontalCenter
                         width: 40; height: 40
-                        icon: parent.icon
+                        icon: root.block.icon || "alert-circle"
                         tint: Theme.color.warning
                         weight: 1.8
                     }
                     Heading {
                         maxWidth: parent.width - 2 * Theme.space.lg
                         x: (parent.width - width) / 2
-                        text: root.blockKind === "pause" ? ScanTexts.pauseTitle
-                              : root.blockKind === "limit" ? ScanTexts.limitTitle
-                              : root.blockKind === "service" ? ScanTexts.serviceTitle : ScanTexts.engineTitle
+                        text: root.block.title || ""
                         textFormat: Text.PlainText
                         color: Theme.color.text1
                         font.family: Theme.font.display
@@ -337,13 +350,12 @@ PageType {
                         lineHeightMode: Text.FixedHeight
                     }
                     Text {
+                        visible: text !== ""
                         x: Theme.space.lg
                         width: parent.width - 2 * Theme.space.lg
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.WordWrap
-                        text: root.blockKind === "pause" ? ScanTexts.pauseText
-                              : root.blockKind === "limit" ? ScanTexts.emptyCellText
-                              : root.blockKind === "service" ? ScanTexts.serviceText : ScanTexts.engineText
+                        text: root.block.text || ""
                         textFormat: Text.PlainText
                         color: Theme.color.text2
                         font.family: Theme.font.body
@@ -356,14 +368,20 @@ PageType {
                         width: parent.width - 2 * Theme.space.lg
                         // .blocked .t-btn margin-top 4 over the column gap 12
                         transform: Translate { y: Theme.space.xs }
-                        variant: root.blockKind === "pause" ? "glass" : "primary"
-                        text: root.blockKind === "limit" ? ScanTexts.emptyCellOk : bar.retryText
-                        enabled: root.blockKind === "limit" ? true : bar.retryEnabled
+                        variant: root.block.primary === false ? "glass" : "primary"
+                        // gotIt / ensureService: the state's own button; retry: the view's button (no countdown of its own)
+                        // the service flow running: the button says so and waits (the artboard's busy pattern, «Проверяем…»)
+                        text: root.block.action === "gotIt" ? (root.block.actionText || "")
+                              : parent.ensure ? (root.serviceBusy ? (root.block.busyText || "") : (root.block.actionText || ""))
+                              : bar.retryText
+                        enabled: root.block.action === "gotIt" ? true : (parent.ensure ? !root.serviceBusy : bar.retryEnabled)
                         onClicked: {
                             Haptic.play("light")
-                            if (root.blockKind === "limit") {
+                            if (root.block.action === "gotIt") {
                                 if (root.hasScanner) TribeScanner.gotIt()
                                 root.goBack()
+                            } else if (parent.ensure) {
+                                root.ensureService()
                             } else if (root.hasScanner) {
                                 TribeScanner.retry()
                             }
@@ -372,7 +390,7 @@ PageType {
                 }
 
                 TribeConnectionCard {
-                    visible: root.blockKind === "" && (root.card.mode || "hidden") !== "hidden"
+                    visible: !root.blocked && (root.card.mode || "hidden") !== "hidden"
                     width: parent.width
                     card: root.card
                     serverLabel: root.card.server_label || root.liveLabel
@@ -387,7 +405,7 @@ PageType {
                     id: sectionLabel
                     visible: rowsModel.count > 0
                     // .sec-label.in-list margin-top 4, none as the list's first child
-                    topPadding: (root.blockKind !== "" || (root.card.mode || "hidden") !== "hidden") ? Theme.space.xs : 0
+                    topPadding: (root.blocked || (root.card.mode || "hidden") !== "hidden") ? Theme.space.xs : 0
                     text: root.lastResult ? ScanTexts.sectionLast : ScanTexts.sectionNow
                     textFormat: Text.PlainText
                     color: Theme.color.text3
@@ -437,7 +455,7 @@ PageType {
                 // «Рабочие ноды появятся здесь» / «Ищем ещё… до N с»; alone in the list it sits in the middle
                 Text {
                     readonly property string w: root.view.wait || "none"
-                    visible: w !== "none" && root.blockKind === ""
+                    visible: w !== "none" && !root.blocked
                     width: parent.width
                     // alone in the list it sits in the middle (artboard .list.empty: centred with its 32 margin)
                     topPadding: (rowsModel.count === 0 && (root.card.mode || "hidden") === "hidden")
@@ -454,7 +472,7 @@ PageType {
                 }
                 // the people mark's one-line legend, only while a visible row carries it
                 Row {
-                    visible: root.anyCrowd && root.blockKind === ""
+                    visible: root.anyCrowd && !root.blocked
                     topPadding: 2   // .legend padding 2 4 0, after the 8 gap
                     leftPadding: Theme.space.xs
                     rightPadding: Theme.space.xs
