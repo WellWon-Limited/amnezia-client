@@ -1883,7 +1883,7 @@ You can attach a photo or video.</translation>
         <translation>The app log and connection state will be sent to the chat — no keys or personal data.</translation>
     </message>
     <message>
-        <location line="+10"/>
+        <location line="+24"/>
         <source>Запустить</source>
         <translation>Run</translation>
     </message>
@@ -2302,7 +2302,37 @@ You can attach a photo or video.</translation>
         <translation>The report cannot be sent right now</translation>
     </message>
     <message>
-        <location line="-9"/>
+        <location line="+1"/>
+        <source>Не удалось сохранить отчёт — освободите место на устройстве</source>
+        <translation>Could not save the report — free up space on the device</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сервер не принял отчёт. Он сохранён и уйдёт после обновления приложения</source>
+        <translation>The server did not accept the report. It is saved and will be sent after an app update</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>VPN сейчас переключается — проверим через несколько секунд</source>
+        <translation>The VPN is switching right now — we will check in a few seconds</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сканер временно недоступен</source>
+        <translation>The Scanner is temporarily unavailable</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Мы выключили его на время работ. Подключение к VPN работает как обычно.</source>
+        <translation>We turned it off for maintenance. Connecting to the VPN works as usual.</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Есть неотправленные отчёты: %1 — отправятся вместе с логами</source>
+        <translation>Unsent reports: %1 — they will go with the logs</translation>
+    </message>
+    <message>
+        <location line="-15"/>
         <source>Запустить службу</source>
         <translation>Start the service</translation>
     </message>
@@ -2943,7 +2973,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+3556"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+3559"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Label «%1» — measurement WITHOUT our tunnel. Turn off Tribe VPN first.</translation>
     </message>
@@ -3073,8 +3103,8 @@ You can attach a photo or video.</translation>
         <translation>Downloading and checking the signature…</translation>
     </message>
     <message>
-        <location line="-1839"/>
-        <location line="+2245"/>
+        <location line="-1842"/>
+        <location line="+2248"/>
         <location line="+76"/>
         <source>Сервер</source>
         <translation>Server</translation>
@@ -3515,25 +3545,25 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+1"/>
-        <location line="+1021"/>
+        <location line="+1166"/>
         <source>Нет авторизации</source>
         <translation>Not authorized</translation>
     </message>
     <message>
-        <location line="-1020"/>
-        <location line="+755"/>
+        <location line="-1165"/>
+        <location line="+781"/>
         <source>Не отправлено (ошибка %1)</source>
         <translation>Not sent (error %1)</translation>
     </message>
     <message>
-        <location line="-120"/>
+        <location line="-124"/>
         <location line="+55"/>
-        <location line="+374"/>
+        <location line="+498"/>
         <source>Файл недоступен</source>
         <translation>File is unavailable</translation>
     </message>
     <message>
-        <location line="-414"/>
+        <location line="-538"/>
         <source>Формат видео не поддерживается (mp4/mov/webm)</source>
         <translation>Video format is not supported (mp4/mov/webm)</translation>
     </message>
@@ -3564,28 +3594,33 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+7"/>
-        <location line="+15"/>
+        <location line="+17"/>
         <source>Диагностика больше %1 МБ</source>
         <translation>The diagnostics exceed %1 MB</translation>
     </message>
     <message>
-        <location line="-14"/>
+        <location line="-16"/>
         <source>Диагностика больше %1 КБ</source>
         <translation>The diagnostics exceed %1 KB</translation>
     </message>
     <message>
-        <location line="+12"/>
+        <location line="+14"/>
         <source>Отчёты ждут связи: %1. Новая проверка — после отправки</source>
         <translation>Reports waiting for a connection: %1. A new check after they are sent</translation>
     </message>
     <message>
-        <location line="+219"/>
-        <location line="+156"/>
+        <location line="+4"/>
+        <source>Не удалось сохранить отчёт на устройстве — он не отправлен</source>
+        <translation>Could not save the report on the device — it was not sent</translation>
+    </message>
+    <message>
+        <location line="+336"/>
+        <location line="+157"/>
         <source>Сервер ещё не принимает диагностику — обновление скоро</source>
         <translation>The server does not accept diagnostics yet — an update is coming</translation>
     </message>
     <message>
-        <location line="-430"/>
+        <location line="-554"/>
         <source>Формат изображения не поддерживается</source>
         <translation>Image format is not supported</translation>
     </message>

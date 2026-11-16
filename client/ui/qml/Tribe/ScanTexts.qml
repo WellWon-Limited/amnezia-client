@@ -91,7 +91,7 @@ QtObject {
     readonly property string homeButton: qsTr("Сканер")
     readonly property string serversButton: qsTr("Запустить сканер")
 
-    // ── NEW TEXTS: the artboard's «Новые тексты» (17.11) + every later string - the ONE list the owner reviews.
+    // ── NEW TEXTS: the artboard's «Новые тексты» (16.11) + every later string - the ONE list the owner reviews.
     // Change wording here only. "NO FRAME" = the state has no artboard frame: the text / layout is the lane's
     // fallback until a design card exists. (index.html of the shots renders this block for the owner.)
     // NEWTEXTS-BEGIN
@@ -101,7 +101,7 @@ QtObject {
     readonly property string engineTitle: qsTr("Не удалось запустить проверку")            // title, state 23
     readonly property string engineText: qsTr("Попробуйте ещё раз через минуту.")          // text, state 23
     readonly property string serviceTitle: qsTr("Служба Tribe VPN не запущена")            // title, state 24 (Mac, Windows)
-    readonly property string sectionLast: qsTr("ПРОШЛЫЙ РЕЗУЛЬТАТ")                         // caption over the last result, 20-24
+    readonly property string sectionLast: qsTr("ПРОШЛЫЙ РЕЗУЛЬТАТ")                         // caption over the last result, 20-28
     readonly property string fallbackHint: qsTr("VPN выключен — чтобы проверить ноды, нужно подключиться") // hint over the button, state 20
     readonly property string connectAndScan: qsTr("Подключиться и проверить")              // button, state 20
     readonly property string networkChanged: qsTr("Сеть сменилась — проверяем заново")      // shade, info
@@ -129,6 +129,13 @@ QtObject {
     readonly property string serviceFailed: qsTr("Не удалось запустить службу")              // shade, warning: the installer / start failed (detail failed:*); a refused password shows nothing (NO FRAME)
     readonly property string checkBusy: qsTr("Проверка уже идёт")                           // shade, info: report_check_busy (NO FRAME)
     readonly property string checkUnavailable: qsTr("Отчёт сейчас отправить нельзя")       // shade: report_check_unavailable - reports off on the server, or rejected as too large twice (NO FRAME)
+    readonly property string checkNotSaved: qsTr("Не удалось сохранить отчёт — освободите место на устройстве") // shade, warning: report_check_not_saved - not written to the device, not confirmed as delivered (NO FRAME)
+    readonly property string checkRejected: qsTr("Сервер не принял отчёт. Он сохранён и уйдёт после обновления приложения") // shade, warning: report_check_rejected - refused by the server, kept on the device (NO FRAME)
+    readonly property string vpnSwitching: qsTr("VPN сейчас переключается — проверим через несколько секунд") // title, NoScan host_busy / host_tunnel_changed / host_stop_pending / host_teardown_pending, button «Повторить» (NO FRAME)
+    readonly property string scannerOffTitle: qsTr("Сканер временно недоступен")               // title, NoScan scanner_off (the server's switch, 404), no button (NO FRAME)
+    readonly property string scannerOffText: qsTr("Мы выключили его на время работ. Подключение к VPN работает как обычно.") // text, the same state (NO FRAME)
+    readonly property string rejectedWaiting: qsTr("Есть неотправленные отчёты: %1 — отправятся вместе с логами") // chat, the logs confirm sheet: a quiet line while the server-refused reports wait (NO FRAME)
+    // ELSEWHERE: «Не удалось сохранить отчёт на устройстве — он не отправлен» - chat toast, TribeSupportChat.cpp (queue lane)
     // NO FRAME, existing texts reused (no new wording; listed so the owner sees every fallback):
     //  - stage «preparing» (manifest requested): stageReachShort without the counts + an indeterminate bar
     //  - NoScan not_entitled / over_quota / manifest_invalid / manifest_unavailable / host_* (generic): state 23
@@ -159,14 +166,20 @@ QtObject {
         return { text: lead, button: "", busy: "", act: "retry" }   // none: installed and running per its files
     }
 
-    // NoScan reasons (ScanView empty.reason, scanner-api-note.md (b) «ONE vocabulary»), every one mapped here.
+    // NoScan reasons (ScanView empty.reason, scanner-api-note.md (b) «ONE vocabulary» + TribeScanner.h scanner_off):
+    // every reason the coordinator and the machine emit has its own case below; only a string newer than this
+    // build reaches the generic fallback at the end.
     // layout "list" = the result list + the bar with the view's own buttons; "blocked" = «Скан сейчас невозможен»:
     // icon, title, text, ONE action, the last result below, no bar. action: retry (the bar's button: «Повторить» /
-    // its countdown exactly as the view says) | gotIt | ensureService (TribeEngine.scannerEnsureService()).
+    // its countdown exactly as the view says) | retryNow («Повторить», always enabled) | gotIt | ensureService
+    // (TribeEngine.scannerEnsureService(), see serviceState()).
     function noScan(reason) {
         const engine = { layout: "blocked", icon: "alert-circle", title: t.engineTitle, text: t.engineText,
                          action: "retry", primary: true }
         switch (reason) {
+        case "scanner_off":             // NO FRAME: the server switched the Scanner off (404); no button - the page
+                                        // closes itself when the engine's scannerEnabled turns false
+            return { layout: "blocked", icon: "alert-circle", title: t.scannerOffTitle, text: t.scannerOffText, action: "none", primary: true }
         case "vpn_off":                 // state 20: last result + «Подключиться и проверить» (the bar)
         case "network_changed":         // NO FRAME: last result + «Повторить» (cooldown cleared)
             return { layout: "list" }
@@ -181,6 +194,11 @@ QtObject {
             return { layout: "blocked", icon: "refresh", title: t.serviceUpdateTitle, action: "ensureService", primary: true }
         case "host_kill_switch":        // state 26 (desktop): the kill switch could not be opened for the probes
             return { layout: "blocked", icon: "lock", title: t.killSwitchTitle, text: "", action: "retry", primary: true }
+        case "host_busy":               // NO FRAME: the host's "not now" - the tunnel is switching; «Повторить» at once
+        case "host_tunnel_changed":
+        case "host_stop_pending":
+        case "host_teardown_pending":
+            return { layout: "blocked", icon: "alert-circle", title: t.vpnSwitching, text: "", action: "retryNow", primary: true }
         case "host_no_vpn":             // the tunnel process does not answer (iOS / Android)
         case "host_rate_limited":       // the service's start rate
         case "host_queue_full":
@@ -239,6 +257,8 @@ QtObject {
         case "service_failed": return t.serviceFailed
         case "service_vpn_on": return t.serviceVpnOn
         case "report_check_unavailable": return t.checkUnavailable
+        case "report_check_not_saved": return t.checkNotSaved
+        case "report_check_rejected": return t.checkRejected
         // wifi_intent: no text (NO FRAME) - the host lets it go at once
         }
         return ""
