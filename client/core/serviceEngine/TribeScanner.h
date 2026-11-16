@@ -1,0 +1,307 @@
+// client/core/serviceEngine/TribeScanner.h
+// AVPN serviceEngine - the Scanner («Сканер») coordinator (lane L6a): the QObject facade that drives the
+// pure ScanMachine. It delivers every event (screen, engine, network, host replies, server answers, time),
+// executes every action through injected interfaces, and exposes the view and the shade queue to QML.
+// [IN-FORK BUILD: QtCore + QtNetwork]
+//
+// Plan ~/avpn-build/plans/provider-pool/scanner-client-plan.md §0, §2.2-§2.2c, §2.7-§2.12, §5.1 (L6a); API
+// note ~/avpn-build/plans/provider-pool/scanner-api-note.md (what the QML, engine and host lanes rely on).
+// Rules (each one a test in tests/scanner_facade_check.cpp):
+//  - CONNECT-INVARIANTS §32: the coordinator NEVER touches the tunnel itself. The machine's three tunnel
+//    actions go to IScanEngine unchanged: UserConnectForScan -> userConnectForScan() (the ordinary start()),
+//    CancelPendingConnect -> cancelPendingConnect() (the ordinary stop() of THAT connect), ConnectRow ->
+//    connectRow(node, order, ttl, userOrigin, forceConnect) exactly as the machine set them. No other path.
+//  - ONE scheduler timer (IScanTimer) whose due time is the earliest of: the machine's wakeAtMs (tick), the
+//    view's nextChangeAtMs (re-read), the host poll (scan_poll_ms, only while the host scan runs or the
+//    machine is draining()) and the shade queue's wake. No other timer, no watchdog, no retry loop; nothing
+//    here acts on the tunnel when it fires.
+//  - Secrets join only through scanBuildStartRequest / scanBuildHostCandidates (ScanMachine.h); the scan
+//    token, lease ids and configs live here and in ScanApiClient only; no journal line carries a token, a
+//    lease id, a config, a URL, an entry address or a provider host (counts, kinds, statuses, byte totals).
+//  - Bytes (plan §2.2b): every app-side action is executed with its costBytes as the hard cut, and its real
+//    bytes go back with appRequestDone for EVERY request id - an abandoned manifest (superseded by a network
+//    change) included; light checks report their worst case when their facts are in.
+//  - Access evidence: only the host's attempts of the CURRENT host scan, started with THIS scan's token, reach
+//    the machine; ScanManifestInput.access stays empty; progress of an older host scan is delivered for its
+//    byte settlement with access / access_close stripped.
+//  - Network: the strict tuple = the engine's app source(s) + the host's element (IScanHost::generation()
+//    or scan_progress.gen); a change or a vanished element is a networkChanged; an element first seen INSIDE
+//    a running scan is folded in at the next open().
+//  - Persistence (IScanStore): ledger "avpn/scanBudget" (restored at construction), cached results per
+//    network key + weak fingerprint under "avpn/scanCache/<16 hex>" (index "avpn/scanCacheIndex", <= 8), the
+//    stored manifests (ScanApiClient).
+// Upstream Amnezia has no counterpart.
+#pragma once
+
+#include "IScanHost.h"
+#include "ScanApiClient.h"
+#include "ScanMachine.h"
+#include "ShadeQueue.h"
+
+#include <QHash>
+#include <QJsonObject>
+#include <QObject>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+#include <QVariantMap>
+
+#include <functional>
+#include <memory>
+
+class QNetworkAccessManager;
+class QTimer;
+
+namespace avpn {
+
+// The device's network now (plan §2.11, §2.11a), from the engine lane.
+struct ScanNetFacts {
+    ScanNetKind kind = ScanNetKind::Unknown;
+    QString reportingKey = QStringLiteral("unknown"); // upstreamNetworkKey(...): the only key that leaves the device
+    QString gatewayHash;                               // optional local hash of gateway / subnet ("" = none)
+    QList<ScanNetSource> appSources;                   // the app process's path monitor element(s)
+};
+
+// What the engine lane (L6b) provides. Plain C++, GUI thread only.
+class IScanEngine
+{
+public:
+    virtual ~IScanEngine() = default;
+    virtual ScanCurrent current() const = 0;
+    virtual ScanNetFacts network() const = 0;
+    // Everything of ScanManifestInput except manifest, access, apiBytes, awgMiniEnabled, strictUnverifiable
+    // (the coordinator's): ownNodes, freshFailures, lastKnownGood, upstreamNames, restrictCountry,
+    // awgProbeIpKnown, ruSplitOn.
+    virtual void fillManifestInput(ScanManifestInput &in) const = 0;
+    // SECRET: the exact probe config of an OWN candidate per kind ("" = none).
+    virtual QString ownProbeConfig(const ScanCandidate &c) const = 0;
+    // Where the live-tunnel probe goes for this connection ("" = the manifest's tunnel_api_base).
+    virtual QString liveProbeBase(const ScanCurrent &c) const = 0;
+    virtual bool appInFront() const = 0;
+    virtual bool reportQueueFull() const = 0;
+    // The ONLY three ways to the tunnel (CONNECT-INVARIANTS §32).
+    virtual void userConnectForScan() = 0;
+    virtual void cancelPendingConnect() = 0;
+    virtual void connectRow(const QString &nodeId, const QStringList &attemptOrder, qint64 hintTtlMs, bool userOrigin,
+                            bool forceConnect) = 0;
+    virtual void startLightChecks(const QString &nodeId) = 0;
+    virtual void startReportCheck(const QString &reportId, const QJsonObject &report, bool withConnection) = 0;
+};
+
+// Wall-clock milliseconds as the core expects (ScanMachine.h "Clock"). The app's clock pairs the wall clock
+// with a monotonic one: in-process time advances monotonically; a forward wall jump (sleep, NTP) is taken,
+// a backward one is not (the machine reads an earlier value as the last one anyway).
+class IScanClock
+{
+public:
+    virtual ~IScanClock() = default;
+    virtual qint64 nowMs() = 0;
+};
+
+// The one scheduler timer.
+class IScanTimer
+{
+public:
+    virtual ~IScanTimer() = default;
+    virtual void arm(qint64 delayMs) = 0; // replaces any armed shot
+    virtual void cancel() = 0;
+    std::function<void()> onFire;
+};
+
+inline constexpr char kScannerFlag[] = "scanner";
+inline constexpr char kDoctorLegacyFlag[] = "doctor_legacy";
+inline constexpr char kScanBudgetStoreKey[] = "avpn/scanBudget";
+inline constexpr char kScanCacheStorePrefix[] = "avpn/scanCache/";
+inline constexpr char kScanCacheIndexKey[] = "avpn/scanCacheIndex";
+inline constexpr int kScanCacheMaxNetworks = 8;
+
+// Store key of a network's cached result (network key + weak fingerprint, hashed: nothing readable on disk).
+QString scanCacheStoreKey(const QString &networkKey, const QString &fingerprint);
+
+class TribeScanner : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(bool enabled READ enabled NOTIFY switchesChanged)
+    Q_PROPERTY(bool doctorLegacy READ doctorLegacy NOTIFY switchesChanged)
+    Q_PROPERTY(bool connectOnOpen READ connectOnOpen NOTIFY switchesChanged)
+    Q_PROPERTY(QVariantMap view READ view NOTIFY viewChanged)
+    Q_PROPERTY(bool screenOpen READ screenOpen NOTIFY viewChanged)
+    Q_PROPERTY(QVariantMap shade READ shade NOTIFY shadeChanged)
+public:
+    struct Deps {
+        IScanEngine *engine = nullptr;
+        IScanHost *host = nullptr;
+        IScanHttp *http = nullptr;    // null = ScanQnamHttp over the QNAM of configureApi
+        IScanStore *store = nullptr;  // null = ScanSettingsStore
+        IScanClock *clock = nullptr;  // null = the system clock pair
+        IScanTimer *timer = nullptr;  // null = one QTimer
+    };
+    explicit TribeScanner(const Deps &deps, QObject *parent = nullptr);
+    ~TribeScanner() override;
+
+    // The app's API client: QNAM + active base + /v1/config key + device token (as UpstreamLeaseClient).
+    void configureApi(QNetworkAccessManager *nam, std::function<QString()> apiBase, std::function<QString()> pubKeyHex,
+                      std::function<QString()> deviceToken);
+    ScanApiClient *api() const { return m_api; }
+
+    // --- QML ----------------------------------------------------------------------------------------------------
+    bool enabled() const { return m_enabled; }
+    bool doctorLegacy() const { return m_doctorLegacy; }
+    bool connectOnOpen() const { return m_connectOnOpen; }
+    QVariantMap view() const { return m_viewMap; }
+    bool screenOpen() const { return m_m.screenOpen(); }
+    QVariantMap shade() const { return m_shadeMap; }
+
+    Q_INVOKABLE void open(bool withCheck = false);
+    Q_INVOKABLE void close();
+    Q_INVOKABLE void stop();
+    Q_INVOKABLE void retry();
+    Q_INVOKABLE void connectAndScan();
+    Q_INVOKABLE void gotIt();
+    Q_INVOKABLE void chooseCountry(const QString &cc);
+    Q_INVOKABLE void tapRow(const QString &id);
+    Q_INVOKABLE void tapCheck();
+    Q_INVOKABLE void tapReportLink();
+    Q_INVOKABLE void tapShade();
+    Q_INVOKABLE void showShade(const QString &tone, const QString &textKey, const QStringList &args = {},
+                               const QString &key = QString());
+
+    // --- the engine lane calls these (GUI thread) ----------------------------------------------------------
+    void engineStateChanged();
+    void networkChanged();
+    void appForeground();
+    void lightFact(const ScanLightFact &f);
+    void reportCheckStarted();
+    void reportCheckProgress(int step, int total);
+    void reportCheckDone(bool sent, const QString &reportId);
+    void connectFailed(const QString &nodeId);
+    void attemptEnded();
+    void reportQueueChanged();
+    void refreshSwitches();
+    void noteUpstreamRevision(qint64 revision);
+
+    // --- introspection (tests, journal) --------------------------------------------------------------------
+    const ScanMachine &machine() const { return m_m; }
+    ScanNetwork lastNetwork() const { return m_lastNet; }
+    int pollsActive() const;
+    // Journal sink: one line per event / action kind (never secrets or hosts). Default qInfo "[scanner]".
+    std::function<void(const QString &)> log;
+
+    // The timer fired (the IScanTimer's onFire; public for the tests' fake timer).
+    void timerFired();
+
+signals:
+    void viewChanged();
+    void shadeChanged();
+    void openScreenRequested();
+    void closeScreenRequested();
+    void switchesChanged();
+
+private:
+    struct HostScan {
+        QString token;        // SECRET: the token its scan_start carried
+        qint64 since = 0;     // the last item seq seen
+        bool finalSeen = false;
+        bool pollInFlight = false;
+        bool started = false; // scan_start acknowledged or sent
+    };
+    struct Lease {
+        QString leaseId; // SECRET
+        QString config;  // SECRET
+    };
+    struct Active {         // what the last delivered manifest gave the current scan
+        QString requestId;
+        QString token;      // SECRET
+        QString tunnelBase;
+        QString directBase;
+        QJsonObject body;   // the verified manifest (provider projections)
+    };
+    struct PendingManifest {
+        QString requestId;
+        bool manifestDone = false;
+        bool capsDone = false;
+        ScanApiClient::Manifest result;
+    };
+
+    qint64 now();
+    void dispatch(const ScanStep &s);
+    void execute(const ScanAction &a);
+    void afterStep();
+    void reschedule();
+    void refreshView();
+    void emitLog(const QString &line) const;
+
+    ScanNetwork buildNetwork() const;
+    ScanCachedResult cachedFor(const ScanNetwork &n) const;
+    void persistCache(const ScanCachedResult &c);
+    void notifyNetwork();
+    void foldHostGen(const ScanNetSource &g, bool fromProgress);
+    void hostAvailabilityChanged();
+    void hostGenerationChanged();
+    void queryCaps(std::function<void()> then);
+
+    void doRequestManifest(const ScanAction &a);
+    void manifestComplete(const QString &requestId);
+    QString configOf(const ScanCandidate &c) const;
+    void doStartHost(const ScanAction &a);
+    void doAddHost(const ScanAction &a);
+    void doFreeze(const ScanAction &a);
+    void doCancel(const ScanAction &a);
+    void doProbeBatch(const ScanAction &a);
+    void doRelease(const ScanAction &a);
+    void doOutcomes(const ScanAction &a);
+    void doLiveProbe(const ScanAction &a);
+    void doLight(const ScanAction &a);
+    void doShade(const ShadeRequest &r);
+    void applyShadeStep(const ShadeStep &s);
+    void pollHost();
+    void onPollReply(const QString &scanId, const QByteArray &reply);
+    void deliverProgress(ScanHostProgress p, const QString &startToken);
+    void sendHost(const QByteArray &request, IScanHost::ReplyFn reply);
+    ScanHostError hostUnavailableError() const;
+
+    IScanEngine *m_engine = nullptr;
+    IScanHost *m_host = nullptr;
+    IScanHttp *m_http = nullptr;
+    IScanStore *m_store = nullptr;
+    IScanClock *m_clock = nullptr;
+    IScanTimer *m_timer = nullptr;
+    std::unique_ptr<IScanHttp> m_ownHttp;
+    std::unique_ptr<IScanStore> m_ownStore;
+    std::unique_ptr<IScanClock> m_ownClock;
+    std::unique_ptr<IScanTimer> m_ownTimer;
+    ScanApiClient *m_api = nullptr;
+
+    ScanMachine m_m;
+    ShadeQueue m_shade;
+    QList<ScanAction> m_queue;
+    bool m_dispatching = false;
+    qint64 m_machineWake = -1;
+    qint64 m_viewWake = -1;
+    qint64 m_shadeWake = -1;
+    qint64 m_nextPollAt = -1;
+    QJsonObject m_viewJson;
+    QVariantMap m_viewMap;
+    QVariantMap m_shadeMap;
+
+    bool m_enabled = false;
+    bool m_doctorLegacy = false;
+    bool m_connectOnOpen = true;
+
+    ScanNetwork m_lastNet;
+    bool m_hostGenFolded = false;
+    ScanNetSource m_hostGen;
+    bool m_hostGenPending = false;
+    ScanNetSource m_hostGenPendingValue;
+    bool m_capsInFlight = false;
+    QList<std::function<void()>> m_capsWaiters;
+
+    QString m_manifestReqId;                 // the machine's current RequestManifest
+    QHash<QString, PendingManifest> m_manifests;
+    Active m_active;
+    QHash<QString, HostScan> m_hostScans;    // host scan id -> its state
+    QHash<QString, Lease> m_leases;          // candidate id -> its probe lease
+    QString m_lightReqId;
+};
+
+} // namespace avpn
