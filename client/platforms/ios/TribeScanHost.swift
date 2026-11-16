@@ -377,7 +377,9 @@ struct TribeScanEngine {
 
     /// The host-only stop through the message channel (engine >= 462177993): the engine remembers `epoch` first
     /// (a later scan_start / scan_add with a lower host_epoch is refused stale_epoch), ends every scan and waits up
-    /// to waitMs until nothing of it is alive: {"stopped":bool}. An engine that does not know the action (an older
+    /// to waitMs until nothing of it is alive: {"stopped":true}, or {"stopped":false} with the live counts as flat
+    /// top-level numbers (instances, jobs, closers, attempts, awg, children; read: only "stopped"). An engine that
+    /// does not know the action (an older
     /// package: unknown_action) gets the plain LibXrayTribeScanStopAll instead.
     func stopAll(waitMs: Int64, epoch: UInt64) -> [UInt8] {
         let reply = message(Array("{\"action\":\"scan_stop_all\",\"wait_ms\":\(max(0, waitMs))}".utf8),

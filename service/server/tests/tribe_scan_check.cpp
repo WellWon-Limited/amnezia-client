@@ -1187,6 +1187,10 @@ static void childKill()
         const TribeScanStopResult b = tribeScanParseStopReply(R"({"stopped":false,"jobs":2,"instances":1,"note":"x"})");
         CHECK(!b.stopped && b.live == QStringLiteral("instances=1 jobs=2")); // numbers only, sorted
         CHECK(!tribeScanParseStopReply("garbage").stopped);
+        // The engine's real "not stopped" shape (amnezia-libxray 0012 StopAllJSON): flat top-level counts.
+        const TribeScanStopResult c = tribeScanParseStopReply(
+            R"({"stopped":false,"instances":1,"jobs":2,"closers":1,"attempts":3,"awg":4,"children":5})");
+        CHECK(!c.stopped && c.live == QStringLiteral("attempts=3 awg=4 children=5 closers=1 instances=1 jobs=2"));
     }
     // argv of a KERN_PROCARGS2 buffer, and which children are probe children.
     QByteArray buf;

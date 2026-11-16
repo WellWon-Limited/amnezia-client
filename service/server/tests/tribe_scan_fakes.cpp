@@ -127,8 +127,8 @@ char *amnezia_xray_scan_message(char *cMessage, char *cHostOptions)
     const QByteArray options = cHostOptions ? QByteArray(cHostOptions) : QByteArray();
     const QJsonObject mo = QJsonDocument::fromJson(message).object();
     if (mo.value(QLatin1String("action")).toString() == QLatin1String("scan_stop_all")) {
-        // The host-only epoch stop: as the engine, {"stopped":bool} - never held by the gate (a stop does
-        // not wait for a probe message).
+        // The host-only epoch stop: as the engine, {"stopped":true} or {"stopped":false,...flat counts} - never
+        // held by the gate (a stop does not wait for a probe message).
         const qint64 wait = qint64(mo.value(QLatin1String("wait_ms")).toDouble(-1));
         const qint64 epoch = qint64(QJsonDocument::fromJson(options).object().value(QLatin1String("host_epoch")).toDouble(-1));
         bool ok = true;

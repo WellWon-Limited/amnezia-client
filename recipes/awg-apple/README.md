@@ -374,7 +374,7 @@ extern char *LibXrayTribeScanStopAll(int64_t waitMs);
   the tunnel core stops, restarts or changes peer. Its epoch variant goes through the message
   channel, no new export: `LibXrayTribeScanMessage("{\"action\":\"scan_stop_all\",\"wait_ms\":n}",
   "{\"host_epoch\":E}")` (host-only, never from the app) remembers E (the highest wins) and answers
-  the same `{"stopped":bool}`. Every message may carry `"host_epoch"` in its host options; a
+  the same reply (`{"stopped":true}`, or `false` with the flat counts above). Every message may carry `"host_epoch"` in its host options; a
   `scan_start` / `scan_add` whose `host_epoch` is lower than the last stop's is refused with
   `{"error":"stale_epoch","detail":"host_epoch"}` and opens nothing (no epoch = no check). A
   `scan_start` that replaces a running scan tears it down the same way and waits up to 3 s for it

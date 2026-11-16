@@ -223,7 +223,10 @@ class ScanHostCoreTest {
 
     @Test
     fun anUnconfirmedStopAllKeepsTheHostClosed() {
-        val engine = StubEngine().apply { stopReply = "{\"stopped\":false}" }
+        // The engine's real "not stopped" shape: flat top-level live counts (amnezia-libxray 0012 StopAllJSON).
+        val engine = StubEngine().apply {
+            stopReply = "{\"stopped\":false,\"instances\":1,\"jobs\":2,\"closers\":1,\"attempts\":3,\"awg\":4,\"children\":5}"
+        }
         val c = core(engine)
         assertFalse(c.stopAll("app"))
         assertFalse(c.isOpen())

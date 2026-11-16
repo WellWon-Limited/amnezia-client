@@ -245,7 +245,9 @@ int tribeScanAwaitDeath(const QList<qint64> &pids, int waitMs, const std::functi
                         const std::function<qint64()> &clockMs, const std::function<void()> &pause);
 
 // The engine's answer to the epoch stop: stopped, and what it reports still live (every numeric field of the
-// reply besides "stopped", "k=v ..." sorted; "" = it reports none - today's engine answers {"stopped":bool}).
+// reply besides "stopped", "k=v ..." sorted; "" = it reports none). The engine answers {"stopped":true} exactly, or
+// {"stopped":false,"instances":n,"jobs":n,"closers":n,"attempts":n,"awg":n,"children":n} - flat top-level
+// numbers, no nested object (amnezia-libxray 0012 StopAllJSON).
 struct TribeScanStopResult {
     bool stopped = false;
     QString live;

@@ -326,8 +326,8 @@ private func testStopAllOrdering() {
     expect(f.host.stopAll(reason: "core_stop") && Stub.snapshot().last?.kind == "stop_all_plain" && Stub.snapshot().last?.waitMs == 2000,
            "an engine without the scan_stop_all message: the plain LibXrayTribeScanStopAll")
     Stub.oldEngine = false
-    Stub.stopReply = bytes(#"{"stopped":false}"#)
-    expect(!f.host.stopAll(reason: "core_stop"), "stopped:false reaches the caller")
+    Stub.stopReply = bytes(#"{"stopped":false,"instances":1,"jobs":2,"closers":1,"attempts":3,"awg":4,"children":5}"#)
+    expect(!f.host.stopAll(reason: "core_stop"), "stopped:false (the engine's flat live counts) reaches the caller")
     expect(f.logs.contains { $0.hasPrefix("Tribe scan: stop-all reason=core_stop stopped=false") }, "stop-all is logged with its reason")
 
     // 3. The gate is held (a tunnel core stop in progress elsewhere): stop-all waits for it.
