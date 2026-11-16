@@ -101,6 +101,27 @@ inline QByteArray iosAppPathSignature(bool satisfied, QStringList interfaces, QS
     return QCryptographicHash::hash(in, QCryptographicHash::Sha256);
 }
 
+// The physical network kind of the app's path from the interface types it uses ("wifi", "cellular", "wired" as
+// iosAppPathSignature's interface entries name them, or bare type names): wired > wifi > cellular when several are
+// listed; "" when none is physical (no path, only other/loopback). Wire names: "ethernet" | "wifi" | "cellular".
+inline QString iosAppPathKind(const QStringList &interfaceTypes)
+{
+    bool wired = false, wifi = false, cellular = false;
+    for (const QString &entry : interfaceTypes) {
+        const QString t = entry.section(QLatin1Char(':'), 0, 0);
+        wired = wired || t == QLatin1String("wired");
+        wifi = wifi || t == QLatin1String("wifi");
+        cellular = cellular || t == QLatin1String("cellular");
+    }
+    if (wired)
+        return QStringLiteral("ethernet");
+    if (wifi)
+        return QStringLiteral("wifi");
+    if (cellular)
+        return QStringLiteral("cellular");
+    return QString();
+}
+
 // The "app" source of the strict tuple: a random epoch per monitor start, the counter grows on every change of
 // the signature (the first one is the baseline) and never goes back. Not thread-safe (IosScanHost.mm locks it).
 class IosAppNetGeneration
@@ -160,6 +181,9 @@ public:
     // (or with the first IosScanHost). onChanged runs on the GUI thread after every change.
     static bool appGeneration(ScanNetSource &out);
     static void setAppGenerationChanged(std::function<void()> onChanged);
+    // The physical network kind of the same monitor's last path (iosAppPathKind): "ethernet" | "wifi" | "cellular",
+    // "" before the first path or when the path names no physical interface. Thread-safe; no extra monitor.
+    static QString appPathKind();
 
     struct State;
 
