@@ -624,7 +624,7 @@ bool reportPath(TribeScanner &scanner, LabEngine &engine, const QString &when)
     const bool started = viaCheck || waitFor([&]() { return engine.reportIds.size() > before; }, 2000);
     const QString phase = scanner.view().value(QStringLiteral("phase")).toString();
     if (!started) {
-        out(QStringLiteral("REPORT: no report path %1 (phase %2; card needs a live connection, the link exists in empty/no_scan only)").arg(when, phase));
+        out(QStringLiteral("REPORT: no report path %1 (phase %2; the card needs a live connection, the link exists in empty / no_scan / done without one)").arg(when, phase));
         evt(QStringLiteral("report_path"), {{QStringLiteral("when"), when}, {QStringLiteral("phase"), phase}, {QStringLiteral("started"), false}});
         return false;
     }
@@ -730,8 +730,8 @@ int doScan(QNetworkAccessManager &nam, const QString &scenario)
         spin(3000); // outcomes, release, final totals
         out(QStringLiteral("final view: ") + lastView);
         result.insert(QStringLiteral("final_view"), QJsonObject::fromVariantMap(scanner.view()));
-        // The full check («Проверить и отправить отчёт») needs the card (a live connection); the report link
-        // exists in Empty / NoScan only. Desktop with the VPN off and working rows: neither (recorded, not a failure).
+        // The full check («Проверить и отправить отчёт») needs the card (a live connection); without one the report
+        // link is offered in Empty, NoScan and Done (lab seam S7): desktop with the VPN off sends through the link.
         reportPath(scanner, engine, QStringLiteral("after the scan"));
         if (scenario == QLatin1String("A")) {
             // A second scan on the same network after the manual cooldown: the stored manifest is revalidated

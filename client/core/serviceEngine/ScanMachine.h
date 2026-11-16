@@ -3434,7 +3434,7 @@ private:
             // The summary of the finished scan gets the proven rows (its other figures stay as they were).
             if (!m_summary.isEmpty() && m_exclusionRows > 0) {
                 const QJsonObject fresh = buildSummary(displayRows(now), m_finishedAt);
-                for (const char *k : {"counts", "top", "not_verified_reasons"})
+                for (const char *k : {"candidates", "counts", "top", "not_verified_reasons"}) // one bucket per candidate
                     m_summary.insert(QLatin1String(k), fresh.value(QLatin1String(k)));
             }
         }
