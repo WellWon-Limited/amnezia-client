@@ -14,9 +14,19 @@
 // service pushes {"open":bool,"gen":{...}} (ServiceEvent.SCAN_HOST_STATE) on every change and after STATUS:
 // availability and generation() come from it (the element is known outside a scan).
 //
+// The probe process (android-scan-process-plan.md v3 + amendments A-1, A-2; shared names android-scan-process-wire.md):
+// with features.scanner_android_probe_process on and Xray offered on Android (process mode) probes run in the
+// probe-only process :tribeScan instead (org.amnezia.vpn.TribeScanService), reached by direct JNI through
+// org.amnezia.vpn.TribeScanServiceClient: message(id, request, ownTunnel), setWanted(on), scanInTunnelHost(on). Then
+// the host needs no VPN (known caps needs_vpn false), is bound only while the coordinator wants it
+// (IScanHost::setWanted), is Available only with open:true and a generation of source "scan_service", reports its
+// pin's kind (pathKind) and its reason while it cannot probe (vpn_blocked, tunnel_changed, connecting, network_bind,
+// no_network, scan_process). A mode change runs the AndroidScanModeSwitch order (at most one host relays). States of
+// both hosts arrive through the same native (onScanHostState) and are told apart by their source.
 // Upstream Amnezia has no counterpart.
 #pragma once
 
+#include "AndroidScanModeSwitch.h"
 #include "IScanHost.h"
 #include "ScanNetworkGeneration.h"
 #include "ScanTypes.h"
@@ -36,8 +46,9 @@ namespace avpn {
 
 // What the Android host can do before the service answered scan_caps: the engine's Android platform (libxray
 // 0013: 1 full, 4 legs, no AmneziaWG runner in this release - plan §2.5), lowered later by the service's memory
-// headroom in its scan_caps. needsVpn: probes run inside the Xray tunnel process.
-inline ScanHostCaps androidScanKnownCaps()
+// headroom in its scan_caps. needsVpn: probes run inside the Xray tunnel process (release 140) - not in process mode,
+// where the probe process probes beside any tunnel and with the VPN off (android-scan-process-plan.md §3.1).
+inline ScanHostCaps androidScanKnownCaps(bool processMode = false)
 {
     ScanHostCaps c;
     c.maxFullConcurrent = 1;
@@ -46,7 +57,7 @@ inline ScanHostCaps androidScanKnownCaps()
     c.dnsPlan = true;
     c.maxAwgConcurrent = 0;
     c.reachStage = true;
-    c.needsVpn = true;
+    c.needsVpn = !processMode;
     c.platform = QStringLiteral("android");
     return c;
 }
@@ -67,6 +78,9 @@ inline int androidScanReplyTimeoutMs(const QByteArray &request)
 }
 
 inline QByteArray androidScanNoVpnReply() { return QByteArrayLiteral("{\"error\":\"no_vpn\"}"); }
+// Process mode: the scan process is not bound (TribeScanServiceClient.message returned false, or no host relays now):
+// the host's own answer (android-scan-process-wire.md §2).
+inline QByteArray androidScanNoHostReply() { return QByteArrayLiteral("{\"error\":\"no_host\"}"); }
 
 // The host-local stop of every scan (the service's ScanHostCore: engine stop-all under its gate); not a contract
 // action, the engine never sees it.
@@ -89,6 +103,74 @@ inline bool androidScanStateDecode(const QByteArray &json, bool &open, bool &has
     if (hasGen)
         gen = s;
     return true;
+}
+
+// --- states of both hosts (android-scan-process-wire.md §1) -----------------------------------------------------------
+// The scan process's element source; the in-tunnel host keeps "xray_service".
+inline constexpr char kAndroidScanProcessSource[] = "scan_service";
+
+// One SCAN_HOST_STATE, from either host. Told apart by what only one of them sends: `in_tunnel` = a tunnel service
+// (its acknowledgement of SCAN_IN_TUNNEL_HOST, next to its usual open / gen); gen.source "scan_service", or `reason` /
+// `kind` without a generation = the scan process; anything else = the in-tunnel host of release 140.
+struct AndroidScanState {
+    enum class From { TunnelService, ScanProcess };
+    From from = From::TunnelService;
+    bool open = false;
+    bool hasGen = false;
+    ScanNetSource gen;
+    ScanNetKind kind = ScanNetKind::Unknown; // scan process: the kind of its pinned physical network
+    QString reason;                          // scan process: "" when open, else one of androidScanProcessReason's
+    bool hasInTunnel = false;                // tunnel service: it acknowledged the in-tunnel wish
+    bool inTunnel = false;                   //   ... and its in-tunnel host is open
+};
+
+// The scan process's reasons (wire §1); any other value is the generic scan_process (the coordinator: host_internal).
+inline QString androidScanProcessReason(const QString &raw)
+{
+    static const char *const known[] = {"vpn_blocked", "tunnel_changed", "connecting", "network_bind", "no_network", "scan_process"};
+    for (const char *k : known)
+        if (raw == QLatin1String(k))
+            return raw;
+    return QStringLiteral("scan_process");
+}
+
+// false when malformed (not an object, no boolean "open").
+inline bool androidScanStateRead(const QByteArray &json, AndroidScanState &out)
+{
+    QJsonParseError err;
+    const QJsonDocument doc = QJsonDocument::fromJson(json, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject())
+        return false;
+    const QJsonObject o = doc.object();
+    if (!o.value(QLatin1String("open")).isBool())
+        return false;
+    AndroidScanState st;
+    st.open = o.value(QLatin1String("open")).toBool();
+    ScanNetSource g;
+    st.hasGen = scanNetSourceFromJson(o.value(QLatin1String("gen")), g);
+    if (st.hasGen)
+        st.gen = g;
+    const QJsonValue it = o.value(QLatin1String("in_tunnel"));
+    st.hasInTunnel = it.isBool();
+    st.inTunnel = it.toBool(false);
+    const bool processGen = st.hasGen && st.gen.source == QLatin1String(kAndroidScanProcessSource);
+    const bool processKeys = !st.hasGen && (o.contains(QLatin1String("reason")) || o.contains(QLatin1String("kind")));
+    st.from = !st.hasInTunnel && (processGen || processKeys) ? AndroidScanState::From::ScanProcess
+                                                              : AndroidScanState::From::TunnelService;
+    if (st.from == AndroidScanState::From::ScanProcess) {
+        st.kind = scanNetKindFrom(o.value(QLatin1String("kind")).toString());
+        const QString r = o.value(QLatin1String("reason")).toString();
+        st.reason = st.open && r.isEmpty() ? QString() : androidScanProcessReason(r.isEmpty() ? QStringLiteral("scan_process") : r);
+    }
+    out = st;
+    return true;
+}
+
+// The scan process can take scans: open, with a generation of its own source (plan §3.4 point 1).
+inline bool androidScanProcessOpen(const AndroidScanState &s)
+{
+    return s.from == AndroidScanState::From::ScanProcess && s.open && s.hasGen
+           && s.gen.source == QLatin1String(kAndroidScanProcessSource) && s.reason.isEmpty();
 }
 
 // The `gen` element of a scan_caps / scan_progress reply; false when absent, null or malformed. Read only: the reply
@@ -175,20 +257,31 @@ public:
     AndroidScanHost();
     ~AndroidScanHost() override;
 
-    ScanHostCaps knownCaps() const override { return androidScanKnownCaps(); }
+    ScanHostCaps knownCaps() const override;
     ScanHostAvailability availability() const override;
-    QString unavailableReason() const override
-    {
-        return availability() == ScanHostAvailability::Available ? QString() : QStringLiteral("no_vpn");
-    }
+    QString unavailableReason() const override;
     void sendMessage(const QByteArray &request, ReplyFn reply) override;
     bool generation(ScanNetSource &out) const override;
     void stopAll() override;
+    // Process mode: bind / unbind :tribeScan (and start / stop the app's ScanAppNetwork) as the coordinator needs it.
+    void setWanted(bool wanted) override;
+    ScanNetKind pathKind() const override;
 
     // The app process's element (source "app") and the physical kind of its underlying network
     // (NetworkState.kt ScanAppNetwork): for ScanNetFacts on Android (the engine lane's IScanEngine::network()).
-    // false / "" before its monitor saw a network.
-    static bool appGeneration(ScanNetSource &out, QString *kind = nullptr);
+    // false / "" before its monitor saw a network. Process mode: read without starting the monitor
+    // (ScanAppNetwork.elementIfRunning; started by setWanted); defaultKind = its "default_kind" (the system default
+    // physical network: the app path). Legacy: element() as in release 140 (starts on first read).
+    static bool appGeneration(ScanNetSource &out, QString *kind = nullptr, QString *defaultKind = nullptr);
+
+    // Process mode wanted by the switches now (features.scanner, features.scanner_android_probe_process, Xray offered
+    // on Android: NodeRotation.h::xrayClientSupported) - a pure read.
+    static bool processModeWanted();
+    // Apply it: the AndroidScanModeSwitch order between the two hosts (JNI to TribeScanServiceClient). Returns the
+    // mode. Called by TribeScanner::refreshSwitches (every config apply); idempotent.
+    static bool refreshMode();
+    // The mode in force (the last refreshMode()).
+    static bool processMode();
 
     struct State;
 

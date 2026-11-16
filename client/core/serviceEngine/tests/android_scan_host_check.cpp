@@ -115,6 +115,244 @@ static void testPending()
     EXPECT(d > c, "ids grow");
 }
 
+
+// --- the probe process (android-scan-process-plan.md v3 + amendment A-1; android-scan-process-wire.md) -------------
+
+static void testModeDecision()
+{
+    EXPECT(androidScanProcessMode(true, true, true), "process mode: scanner + switch + Xray offered");
+    EXPECT(!androidScanProcessMode(false, true, true), "no scanner: no process mode");
+    EXPECT(!androidScanProcessMode(true, false, true), "switch off: the public behaviour");
+    EXPECT(!androidScanProcessMode(true, true, false), "Xray not offered on Android: nothing to probe, no process mode");
+    EXPECT(QLatin1String(kScannerAndroidProbeProcessFlag) == QLatin1String("scanner_android_probe_process"), "switch name (wire §3)");
+    const ScanHostCaps legacy = androidScanKnownCaps(), process = androidScanKnownCaps(true);
+    EXPECT(legacy.needsVpn && !process.needsVpn, "known caps: needs_vpn only in the tunnel process (140)");
+    EXPECT(process.maxFullConcurrent == legacy.maxFullConcurrent && process.maxLegConcurrent == legacy.maxLegConcurrent
+               && process.maxAwgConcurrent == 0 && process.dnsPlan && process.platform == QLatin1String("android"),
+           "known caps: the same engine otherwise");
+    EXPECT(QByteArray(androidOwnTunnelName(androidOwnTunnelOf(true, false))) == "up", "own tunnel: connected = up");
+    EXPECT(QByteArray(androidOwnTunnelName(androidOwnTunnelOf(false, true))) == "changing", "own tunnel: on the way = changing");
+    EXPECT(QByteArray(androidOwnTunnelName(androidOwnTunnelOf(false, false))) == "down", "own tunnel: down");
+    EXPECT(androidScanNoHostReply() == "{\"error\":\"no_host\"}", "no_host reply (wire §2)");
+}
+
+static void testStateRead()
+{
+    AndroidScanState st;
+    // the scan process, open: its generation, its pin's kind
+    EXPECT(androidScanStateRead(R"({"open":true,"gen":{"source":"scan_service","epoch":"5c5c5c5c5c5c5c5c","counter":1},"kind":"wifi","reason":""})", st),
+           "process state decodes");
+    EXPECT(st.from == AndroidScanState::From::ScanProcess && st.open && st.hasGen && st.kind == ScanNetKind::Wifi && st.reason.isEmpty()
+               && androidScanProcessOpen(st),
+           "process state: open with its generation = available");
+    // open without a generation is not available (plan §3.4 point 1)
+    EXPECT(androidScanStateRead(R"({"open":true,"kind":"cellular"})", st) && st.from == AndroidScanState::From::ScanProcess
+               && !androidScanProcessOpen(st),
+           "process state: open without gen is not available");
+    // closed with a reason, no generation: still the scan process (only it sends reason / kind)
+    EXPECT(androidScanStateRead(R"({"open":false,"reason":"vpn_blocked","kind":"wifi"})", st) && st.from == AndroidScanState::From::ScanProcess
+               && !st.open && st.reason == QLatin1String("vpn_blocked") && !androidScanProcessOpen(st),
+           "process state: blocked by another VPN");
+    for (const char *r : {"vpn_blocked", "tunnel_changed", "connecting", "network_bind", "no_network", "scan_process"})
+        EXPECT(androidScanProcessReason(QLatin1String(r)) == QLatin1String(r), "process reasons of the wire kept");
+    EXPECT(androidScanProcessReason(QStringLiteral("something_new")) == QLatin1String("scan_process"), "an unknown reason: scan_process");
+    EXPECT(androidScanStateRead(R"({"open":false,"reason":"what"})", st) && st.reason == QLatin1String("scan_process"), "unknown reason mapped");
+    EXPECT(androidScanStateRead(R"({"open":false,"kind":"wifi"})", st) && st.reason == QLatin1String("scan_process"),
+           "closed without a reason: scan_process");
+    // a process gen with a wrong source is not the process's (the in-tunnel host's element)
+    EXPECT(androidScanStateRead(R"({"open":true,"gen":{"source":"xray_service","epoch":"5eed5eed5eed5eed","counter":3}})", st)
+               && st.from == AndroidScanState::From::TunnelService && st.open && st.hasGen,
+           "in-tunnel host state (release 140) stays the tunnel service's");
+    // the tunnel service's acknowledgement of SCAN_IN_TUNNEL_HOST
+    EXPECT(androidScanStateRead(R"({"open":false,"in_tunnel":false})", st) && st.from == AndroidScanState::From::TunnelService
+               && st.hasInTunnel && !st.inTunnel,
+           "in_tunnel ack: closed");
+    EXPECT(androidScanStateRead(R"({"open":true,"gen":{"source":"xray_service","epoch":"5eed5eed5eed5eed","counter":4},"in_tunnel":true})", st)
+               && st.from == AndroidScanState::From::TunnelService && st.hasInTunnel && st.inTunnel && st.open,
+           "in_tunnel ack: open, with the in-tunnel host's state");
+    // a state carrying in_tunnel is never the scan process's, even with its keys
+    EXPECT(androidScanStateRead(R"({"open":false,"in_tunnel":false,"reason":"vpn_blocked"})", st)
+               && st.from == AndroidScanState::From::TunnelService,
+           "in_tunnel = a tunnel service");
+    // the legacy decoder still reads the same payloads (release 140 path)
+    bool open = false, hasGen = false;
+    ScanNetSource g;
+    EXPECT(androidScanStateDecode(R"({"open":true,"gen":{"source":"scan_service","epoch":"5c5c5c5c5c5c5c5c","counter":1},"kind":"wifi"})", open, hasGen, g)
+               && open && hasGen,
+           "legacy decoder unchanged");
+    EXPECT(!androidScanStateRead("nope", st) && !androidScanStateRead(R"({"reason":"vpn_blocked"})", st), "malformed states");
+}
+
+using Cmd = AndroidScanModeSwitch::Cmd;
+using Relay = AndroidScanModeSwitch::Relay;
+
+static void testModeSwitchOrders()
+{
+    // release 140 at start: the in-tunnel host relays, nothing is sent
+    {
+        AndroidScanModeSwitch sw;
+        EXPECT(sw.relay() == Relay::InTunnel && !sw.processTarget() && !sw.switching(), "start: the in-tunnel host (140)");
+        EXPECT(sw.setProcess(false, 0).isEmpty(), "the same mode: no message (never on in this install = nothing new)");
+    }
+    // ON: in-tunnel off, the bind only after its acknowledgement
+    {
+        AndroidScanModeSwitch sw;
+        QList<Cmd> c = sw.setProcess(true, 1000);
+        EXPECT(c == QList<Cmd>{Cmd::InTunnelOff} && sw.relay() == Relay::None && !sw.processBindAllowed(), "ON: in-tunnel off first");
+        EXPECT(sw.inTunnelState(false, 1050).isEmpty() && sw.relay() == Relay::None,
+               "ON: a 'closed' state before the wish was delivered is not its acknowledgement");
+        EXPECT(sw.inTunnelDelivered(true, 1100).isEmpty() && sw.relay() == Relay::None, "ON: delivered to a running service: wait");
+        EXPECT(sw.inTunnelState(true, 1200).isEmpty() && sw.relay() == Relay::None, "ON: a late 'open' state is not the ack");
+        EXPECT(sw.tick(1000 + kAndroidScanModeAckMs - 1).isEmpty() && !sw.failed(), "ON: within the bound");
+        c = sw.inTunnelState(false, 1300);
+        EXPECT(c == QList<Cmd>{Cmd::ProcessBindAllowed} && sw.relay() == Relay::Process && sw.processBindAllowed(), "ON: acked -> bind");
+    }
+    // ON with no tunnel service running: completes at once (the wish rides the next bind / CONNECT)
+    {
+        AndroidScanModeSwitch sw;
+        sw.setProcess(true, 0);
+        EXPECT(sw.inTunnelDelivered(false, 10) == QList<Cmd>{Cmd::ProcessBindAllowed} && sw.relay() == Relay::Process,
+               "ON: no running tunnel service = complete");
+    }
+    // A-1: only "not running" or an explicit acknowledgement completes; a timeout fails closed; the next need retries
+    {
+        AndroidScanModeSwitch sw;
+        sw.setProcess(true, 0);
+        sw.inTunnelDelivered(true, 5);
+        EXPECT(sw.tick(kAndroidScanModeAckMs).isEmpty() && sw.failed() && sw.relay() == Relay::None && !sw.processBindAllowed(),
+               "A-1: no acknowledgement within 6 s = fail closed, no host");
+        EXPECT(sw.inTunnelState(false, kAndroidScanModeAckMs + 10).isEmpty() && sw.relay() == Relay::None,
+               "A-1: a late ack after the failure does not bind by itself");
+        EXPECT(sw.retry(kAndroidScanModeAckMs + 20) == QList<Cmd>{Cmd::InTunnelOff} && !sw.failed(), "retry: off again, bounded again");
+        sw.inTunnelDelivered(true, kAndroidScanModeAckMs + 25);
+        EXPECT(sw.inTunnelState(false, kAndroidScanModeAckMs + 30) == QList<Cmd>{Cmd::ProcessBindAllowed}, "retry: acked -> bind");
+    }
+    // OFF: stop-all answered -> unbind -> only then in-tunnel on
+    {
+        AndroidScanModeSwitch sw;
+        sw.setProcess(true, 0);
+        sw.inTunnelDelivered(false, 1);
+        QList<Cmd> c = sw.setProcess(false, 100);
+        EXPECT(c == QList<Cmd>{Cmd::ProcessStopAll} && sw.relay() == Relay::None, "OFF: the process's stop-all first, nobody relays");
+        EXPECT(sw.inTunnelState(true, 150).isEmpty(), "OFF: an in-tunnel state before the stop is nothing");
+        c = sw.processStopped(200);
+        EXPECT(c == (QList<Cmd>{Cmd::ProcessUnbind, Cmd::InTunnelOn}) && sw.relay() == Relay::None, "OFF: unbind, then in-tunnel on");
+        EXPECT(sw.inTunnelDelivered(true, 210).isEmpty(), "OFF: wait for the acknowledgement");
+        EXPECT(sw.inTunnelState(false, 220).isEmpty() && sw.relay() == Relay::InTunnel,
+               "OFF: any acknowledgement (an AmneziaWG service stores it: in_tunnel false) - the 140 relay is back");
+    }
+    // OFF timeout: fail closed as well
+    {
+        AndroidScanModeSwitch sw;
+        sw.setProcess(true, 0);
+        sw.inTunnelDelivered(false, 1);
+        sw.setProcess(false, 100);
+        sw.processStopped(200);
+        sw.inTunnelDelivered(true, 210);
+        sw.tick(210 + kAndroidScanModeAckMs);
+        EXPECT(sw.failed() && sw.relay() == Relay::None, "OFF: no acknowledgement = no host");
+    }
+    // the mode flips back while a step waits: the step completes, then the new target
+    {
+        AndroidScanModeSwitch sw;
+        sw.setProcess(true, 0);
+        sw.inTunnelDelivered(true, 1);
+        EXPECT(sw.setProcess(false, 2).isEmpty(), "flip back while waiting: nothing new yet");
+        EXPECT(sw.inTunnelState(false, 3) == QList<Cmd>{Cmd::InTunnelOn}, "then straight back on (the process was never bound)");
+        EXPECT(sw.inTunnelDelivered(false, 4).isEmpty() && sw.relay() == Relay::InTunnel, "back to 140");
+    }
+    // property: random events (a faithful model of the tunnel service) never let both hosts relay or be enabled at once
+    {
+        quint64 seed = 0x9e3779b97f4a7c15ULL;
+        const auto next = [&seed]() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            return seed;
+        };
+        int violations = 0, binds = 0, offs = 0;
+        for (int run = 0; run < 400; ++run) {
+            AndroidScanModeSwitch sw;
+            // The world: the last in-tunnel wish sent (0 none = 140's "on", 1 off, 2 on), whether a service runs,
+            // whether the in-tunnel host may be open (true until an "off" is CONFIRMED), whether :tribeScan is bound.
+            int wish = 0;
+            bool serviceRunning = next() % 2;
+            bool maybeOpen = true;
+            bool bound = false;
+            bool deliveryDue = false, stopDue = false, offDelivered = false;
+            qint64 t = 0;
+            const auto apply = [&](const QList<Cmd> &cmds) {
+                for (const Cmd c : cmds) {
+                    switch (c) {
+                    case Cmd::InTunnelOff: wish = 1; deliveryDue = true; offDelivered = false; ++offs; break;
+                    case Cmd::InTunnelOn:
+                        if (bound)
+                            ++violations; // "on" while the scan process is still bound
+                        wish = 2;
+                        maybeOpen = true;
+                        deliveryDue = true;
+                        offDelivered = false;
+                        break;
+                    case Cmd::ProcessStopAll: stopDue = true; break;
+                    case Cmd::ProcessUnbind: bound = false; break;
+                    case Cmd::ProcessBindAllowed:
+                        ++binds;
+                        if (maybeOpen)
+                            ++violations; // a bind before "off acknowledged / no service running"
+                        bound = true;
+                        break;
+                    }
+                }
+            };
+            for (int step = 0; step < 40; ++step) {
+                t += qint64(next() % 2500);
+                switch (next() % 7) {
+                case 0: apply(sw.setProcess(next() % 2, t)); break;
+                case 1: // the JNI call of the last wish returns (only after one was sent)
+                    if (deliveryDue) {
+                        deliveryDue = false;
+                        if (!serviceRunning && wish == 1)
+                            maybeOpen = false; // nothing runs: nothing open, and the "off" rides the next start
+                        offDelivered = serviceRunning && wish == 1;
+                        apply(sw.inTunnelDelivered(serviceRunning, t));
+                    }
+                    break;
+                case 2: { // a tunnel service's state with in_tunnel: true only while it may be open
+                    if (!serviceRunning)
+                        break;
+                    // closed once it applied a delivered "off"; before that it may say either
+                    const bool open = maybeOpen ? bool(next() % 2) : false;
+                    if (!open && wish == 1 && offDelivered)
+                        maybeOpen = false; // a "closed" answering the delivered off
+                    apply(sw.inTunnelState(open, t));
+                    break;
+                }
+                case 3:
+                    if (stopDue) {
+                        stopDue = false;
+                        apply(sw.processStopped(t));
+                    }
+                    break;
+                case 4: apply(sw.tick(t)); break;
+                case 5: apply(sw.retry(t)); break;
+                default: // a tunnel service starts or stops (it starts with the stored wish)
+                    serviceRunning = !serviceRunning;
+                    if (serviceRunning && wish != 1)
+                        maybeOpen = true;
+                    break;
+                }
+                if (sw.relay() == Relay::Process && maybeOpen)
+                    ++violations;
+                if (sw.relay() == Relay::InTunnel && bound)
+                    ++violations;
+            }
+        }
+        EXPECT(violations == 0, "property: never two hosts at once; a bind only after a confirmed off");
+        EXPECT(offs > 50, "property: the runs reach the off");
+        EXPECT(binds > 50, "property: the runs reach the bind");
+    }
+}
+
 int main(int argc, char **argv)
 {
     const QString dir = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QStringLiteral("vectors");
@@ -122,6 +360,9 @@ int main(int argc, char **argv)
     testState();
     testVectorsGen(dir);
     testPending();
+    testModeDecision();
+    testStateRead();
+    testModeSwitchOrders();
     std::printf("android_scan_host_check: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
