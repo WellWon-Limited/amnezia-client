@@ -220,6 +220,8 @@ inline void checkStepInvariants(const Recorded &r, const QString &prevPhase, con
                 providerAdded = providerAdded || c.needsLease;
     if (providerAdded && r.cap >= 0)
         f.check(r.spent + r.reserved <= r.cap, where + QStringLiteral(": provider probes past the byte cap"));
+    // F7: a scan still settling its host bytes always has a wake (draining terminates)
+    f.check(!r.draining || r.step.wakeAtMs >= 0, where + QStringLiteral(": draining without a wake"));
     // F6: the scan's one allowance is never passed - app reservations + the host's grant <= A at every step
     if (r.allowance >= 0)
         f.check(r.allowanceUsed <= r.allowance, where + QStringLiteral(": the allowance passed"));
@@ -1218,6 +1220,49 @@ inline QList<Scenario> scenarios()
                       return w;
                   },
                   exclNot};
+
+    // 34-35. The probe host fails (coordinator finding 16.11): a refused scan_start settles at once with no
+    // host charge; a host gone mid-scan goes through the bounded draining rule. Both end in NoScan host_<error>.
+    l << Scenario{QStringLiteral("host_start_refused"),
+                  {QStringLiteral("refused start: no host charge, settled at once"), QStringLiteral("NoScan host reason")},
+                  [] {
+                      World w = baseWorld("host_start_refused", hostMac(), ScanNetKind::Cellular);
+                      w.nodes = ownOnly(w.nodes);
+                      w.hostRefusesStart = QStringLiteral("memory");
+                      w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
+                      w.runMs = 5000;
+                      return w;
+                  },
+                  [](const Driver &d, Fail &f) {
+                      const QJsonObject v = lastView(d);
+                      f.check(phaseOf(v) == QLatin1String("no_scan") && v.value(QLatin1String("empty")).toObject().value(QLatin1String("reason")).toString()
+                                  == QLatin1String("host_memory"), QStringLiteral("no scan, host reason"));
+                      f.check(countActions(d, ScanActionKind::FreezeHostScan) == 0 && countActions(d, ScanActionKind::PersistBudget) == 1,
+                              QStringLiteral("no freeze, one ledger entry"));
+                      f.check(!d.m.draining() && d.m.ledger().spentInHour(d.now, true) == 20480, QStringLiteral("app actual only"));
+                  }};
+    l << Scenario{QStringLiteral("host_died_mid_scan"),
+                  {QStringLiteral("host gone after the start: freeze unanswered, whole grant"), QStringLiteral("bounded, NoScan host reason")},
+                  [] {
+                      World w = baseWorld("host_died_mid_scan", hostMac(), ScanNetKind::Cellular);
+                      w.nodes = ownOnly(w.nodes);
+                      for (auto it = w.out.begin(); it != w.out.end(); ++it)
+                          it.value().durMs = 4000;
+                      w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
+                      w.script << qMakePair(qint64(1200), at("host_failed", {{QStringLiteral("scan_id"), QStringLiteral("scan-%1-1").arg(kT0)},
+                                                                             {QStringLiteral("error"), QStringLiteral("unknown_scan")}}));
+                      w.runMs = 5000;
+                      return w;
+                  },
+                  [](const Driver &d, Fail &f) {
+                      const QJsonObject v = lastView(d);
+                      f.check(phaseOf(v) == QLatin1String("no_scan") && v.value(QLatin1String("empty")).toObject().value(QLatin1String("reason")).toString()
+                                  == QLatin1String("host_unknown_scan"), QStringLiteral("no scan, host reason"));
+                      f.check(countActions(d, ScanActionKind::FreezeHostScan) == 1 && countActions(d, ScanActionKind::StopHostScan) == 1
+                                  && countActions(d, ScanActionKind::PersistBudget) == 1, QStringLiteral("freeze, cancel, one ledger entry"));
+                      const qint64 grant = actionsOf(d, ScanActionKind::StartHostScan).value(0).maxBytes;
+                      f.check(!d.m.draining() && d.m.ledger().spentInHour(d.now, true) == 20480 + grant, QStringLiteral("whole grant"));
+                  }};
 
     return l;
 }

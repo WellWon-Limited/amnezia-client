@@ -2348,6 +2348,165 @@ static void planV22()
     }
 }
 
+// --- host failures: refused start, host gone mid-scan (coordinator finding 16.11) ----------------------------
+
+static void hostFailures()
+{
+    World w = baseWorld("hostfail", hostMac(), ScanNetKind::Cellular);
+    w.nodes = ownOnly(w.nodes);
+    ScanCachedResult cached; // a result of this network 2 minutes old: the no-scan view keeps it
+    cached.networkKey = w.net.key;
+    cached.fingerprint = w.net.fingerprint;
+    cached.savedAtMs = kT0 - 120000;
+    ScanCachedRow row;
+    row.id = QStringLiteral("4:xray");
+    row.speed = ScanSpeed::Fast;
+    row.ms = 40;
+    cached.rows << row;
+    const auto start = [&](ScanMachine &m, const World &x) {
+        ScanOpen o = openOf(x, QString(), false);
+        o.cached = cached;
+        m.opened(o, kT0);
+        return m.manifestReady(manifestInputFrom(manifestArgs(x)), kT0 + 50);
+    };
+    // (1) refused before the host took the start: settled at once, app actual + host 0, NoScan host_<error>
+    {
+        ScanMachine m(w.caps);
+        start(m, w);
+        CHECK(m.draining());
+        const ScanStep s = m.hostFailed(m.scanId(), ScanHostError::Internal, kT0 + 70, false);
+        CHECK(!m.draining() && !s.has(ScanActionKind::FreezeHostScan) && !s.has(ScanActionKind::StopHostScan));
+        CHECK(s.count(ScanActionKind::PersistBudget) == 1 && m.ledger().entries().size() == 1
+              && m.ledger().spentInHour(kT0 + 70, true) == 20480); // the manifest + token only
+        const ScanView v = m.view(kT0 + 70);
+        CHECK(v.phase == ScanPhase::NoScan && v.empty.reason == QLatin1String("host_internal") && v.rows.size() == 1
+              && v.rows.at(0).fromCache && v.checkedAgoMin == 2);
+        // ... then reopened at once: the cooldown holds (no new scan, no second entry); after it a scan runs
+        m.closed(kT0 + 100);
+        ScanOpen o = openOf(w, QString(), false);
+        o.cached = cached;
+        const ScanStep re = m.opened(o, kT0 + 200);
+        CHECK(!re.has(ScanActionKind::RequestManifest) && m.phase() == ScanPhase::NoScan && m.view(kT0 + 200).empty.reason == QLatin1String("cooldown")
+              && m.view(kT0 + 200).bar.button == ScanBarButton::RetryInSeconds && m.ledger().entries().size() == 1 && !m.draining());
+        CHECK(m.view(kT0 + 200).rows.size() == 1);
+        const ScanStep later = m.retryTapped(kT0 + 30000);
+        CHECK(later.has(ScanActionKind::RequestManifest) && m.ledger().entries().size() == 1);
+        ScanMachine q(w.caps); // nothing was deferred: a minute later nothing more is written
+        start(q, w);
+        q.hostFailed(q.scanId(), ScanHostError::Internal, kT0 + 70, false);
+        CHECK(q.tick(kT0 + 60000).actions.isEmpty() && q.ledger().entries().size() == 1);
+        // with providers: the batch that went out counts at its worst case (never reported)
+        World wp = baseWorld("hostfail_p", hostMac(), ScanNetKind::Cellular);
+        ScanMachine p(wp.caps);
+        p.opened(openOf(wp, QString(), false), kT0);
+        p.manifestReady(manifestInputFrom(manifestArgs(wp)), kT0 + 50);
+        p.hostFailed(p.scanId(), ScanHostError::Memory, kT0 + 70, false);
+        CHECK(!p.draining() && p.ledger().spentInHour(kT0 + 70, true) == 20480 + 12288 && p.view(kT0 + 70).empty.reason == QLatin1String("host_memory"));
+    }
+    // (2) the host took the start and then failed: the draining rule, bounded, with a wake
+    {
+        // no answer at all: the whole grant after scan_freeze_ack_ms
+        ScanMachine m(w.caps);
+        start(m, w);
+        const qint64 grant = m.hostGrant();
+        m.hostProgress(progressOf(m, {}, 40000, 83968), kT0 + 400); // the host was running
+        ScanStep s = m.hostFailed(m.scanId(), ScanHostError::UnknownScan, kT0 + 500, false); // "refused" but it had answered
+        CHECK(s.has(ScanActionKind::FreezeHostScan) && m.draining() && s.wakeAtMs == kT0 + 500 + 1000);
+        CHECK(m.view(kT0 + 500).phase == ScanPhase::NoScan && m.view(kT0 + 500).empty.reason == QLatin1String("host_unknown_scan"));
+        CHECK(!m.tick(kT0 + 1499).has(ScanActionKind::PersistBudget));
+        s = m.tick(kT0 + 1500);
+        CHECK(s.has(ScanActionKind::StopHostScan) && s.has(ScanActionKind::PersistBudget) && !m.draining()
+              && m.ledger().spentInHour(kT0 + 1500, true) == 20480 + grant);
+        // default (accepted) without any answer before: the same bounded rule
+        ScanMachine d(w.caps);
+        start(d, w);
+        s = d.hostFailed(d.scanId(), ScanHostError::Internal, kT0 + 70);
+        CHECK(s.has(ScanActionKind::FreezeHostScan) && s.wakeAtMs == kT0 + 70 + 1000);
+        d.tick(kT0 + 1070);
+        CHECK(!d.draining() && d.ledger().entries().size() == 1);
+        // the host still answers the freeze: its ack, then (no final) after scan_drain_ms
+        ScanMachine a(w.caps);
+        start(a, w);
+        a.hostProgress(progressOf(a, {}, 40000, 83968), kT0 + 400);
+        a.hostFailed(a.scanId(), ScanHostError::Internal, kT0 + 500);
+        s = a.hostFreezeAck(a.scanId(), 50000, 30000, kT0 + 530);
+        CHECK(s.has(ScanActionKind::StopHostScan) && s.wakeAtMs == kT0 + 530 + 2000);
+        a.tick(kT0 + 2530);
+        CHECK(!a.draining() && a.ledger().spentInHour(kT0 + 2530, true) == 20480 + 80000);
+        // with fresh results the scan keeps them (Done), and still settles
+        ScanMachine r(w.caps);
+        start(r, w);
+        ScanProbeFacts f = goodData();
+        f.id = QStringLiteral("2:xray");
+        f.egressNode = QStringLiteral("2");
+        f.seq = 1;
+        r.hostProgress(progressOf(r, {f}, 83000, 0), kT0 + 900);
+        s = r.hostFailed(r.scanId(), ScanHostError::Internal, kT0 + 1000);
+        CHECK(s.has(ScanActionKind::FreezeHostScan) && r.phase() == ScanPhase::Done && r.view(kT0 + 1000).verifiedCount == 1);
+        r.tick(kT0 + 2000);
+        CHECK(!r.draining() && r.ledger().entries().size() == 1);
+    }
+    // iPhone: the tunnel (the host's process) goes away mid-scan - bounded the same way
+    {
+        World wi = baseWorld("hostfail_ios", hostIosFull(), ScanNetKind::Cellular);
+        wi.nodes = ownOnly(wi.nodes);
+        ScanMachine m(wi.caps);
+        m.opened(openOf(wi, QStringLiteral("2:xray"), true), kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(wi)), kT0 + 50);
+        const ScanStep s = m.vpnState(ScanCurrent(), kT0 + 600);
+        CHECK(s.has(ScanActionKind::FreezeHostScan) && s.wakeAtMs >= 0);
+        m.tick(kT0 + 1600);
+        CHECK(!m.draining() && m.ledger().entries().size() == 1);
+    }
+    // a host that ends by itself (done, a reason) but never sends its final: frozen, bounded
+    {
+        ScanMachine m(w.caps);
+        start(m, w);
+        ScanHostProgress p = progressOf(m, {}, 60000, 0, true); // done, reason deadline, no final
+        const ScanStep s = m.hostProgress(p, kT0 + 3000);
+        CHECK(s.has(ScanActionKind::FreezeHostScan) && s.wakeAtMs >= 0);
+        m.tick(kT0 + 4000);
+        CHECK(!m.draining());
+    }
+    // contract tolerance of the host lanes' extra fields (no contract change): caps gen / mem_available_mb,
+    // candidate bytes / total_ms, item dns detail and error bind_failed (an unknown item error = internal ->
+    // «Не проверено»), host error codes outside the set -> other
+    {
+        QJsonObject caps = scanEncodeCapsReply(hostIosFull(), {QStringLiteral("xray_full"), QStringLiteral("xray_leg"), QStringLiteral("awg_mini")});
+        caps.insert(QStringLiteral("gen"), QJsonObject{{QStringLiteral("source"), QStringLiteral("ne")}, {QStringLiteral("epoch"), QStringLiteral("00000000000000aa")},
+                                                      {QStringLiteral("counter"), 3}});
+        caps.insert(QStringLiteral("mem_available_mb"), 21);
+        const ScanHostReply rc = scanDecodeReply(scanCompact(caps));
+        CHECK(rc.kind == ScanHostReplyKind::Caps && rc.caps.maxLegConcurrent == 4 && rc.caps.needsVpn);
+        QJsonObject start2 = scanEncodeStart(sampleStart());
+        QJsonArray cs = start2.value(QStringLiteral("candidates")).toArray();
+        QJsonObject c0 = cs.at(0).toObject();
+        c0.insert(QStringLiteral("bytes"), 16384);
+        c0.insert(QStringLiteral("total_ms"), 3000);
+        cs[0] = c0;
+        start2.insert(QStringLiteral("candidates"), cs);
+        ScanHostRequest d;
+        CHECK(scanDecodeRequest(scanCompact(start2), d) == ScanHostError::None && d.start.candidates.size() == 3);
+        ScanProbeFacts f = goodData();
+        f.id = QStringLiteral("4:xray");
+        f.seq = 1;
+        QJsonObject item = scanProbeFactsToJson(f);
+        item.insert(QStringLiteral("dns"), QJsonArray{QJsonObject{{QStringLiteral("resolver"), QStringLiteral("1.1.1.1")}, {QStringLiteral("ok"), true}}});
+        item.insert(QStringLiteral("error"), QStringLiteral("bind_failed"));
+        ScanHostProgress p;
+        p.scanId = QStringLiteral("s");
+        p.phase = QStringLiteral("data");
+        QJsonObject pj = scanEncodeProgress(p);
+        pj.insert(QStringLiteral("items"), QJsonArray{item});
+        const ScanHostReply rp = scanDecodeReply(scanCompact(pj));
+        CHECK(rp.kind == ScanHostReplyKind::Progress && rp.progress.items.size() == 1 && rp.progress.items.at(0).error == ScanProbeError::Internal);
+        ScanClassifyInput in = ownIn(rp.progress.items.at(0));
+        CHECK(scanClassify(in, ScanTunables()).cls == ScanClass::NotVerified);
+        CHECK(scanDecodeReply(QByteArrayLiteral("{\"error\":\"bind_failed\"}")).error == ScanHostError::Other);
+        CHECK(scanDecodeRequest(QByteArrayLiteral("{\"action\":\"scan_stop_all\"}"), d) == ScanHostError::UnknownAction); // host-local only
+    }
+}
+
 // --- properties --------------------------------------------------------------------------------------------
 
 // Random worlds and random user/env events on top of the Driver: every invariant of every step holds.
@@ -2409,7 +2568,8 @@ static World randomWorld(std::mt19937 &rng, int k)
         const ScanNetwork other = rng() % 2 ? scanNet(ScanNetKind::Wifi, QStringLiteral("wifi:asn:64999"))
                                             : scanNet(ScanNetKind::Cellular, QStringLiteral("cell:250-01:5g"));
         const World snapshot = w;
-        w.script << qMakePair(t, std::function<QJsonObject(qint64)>([e, target, other, snapshot](qint64 at) {
+        const bool accepted = rng() % 2;
+        w.script << qMakePair(t, std::function<QJsonObject(qint64)>([e, target, other, snapshot, accepted](qint64 at) {
             if (e == QLatin1String("row_tapped") || e == QLatin1String("connect_failed"))
                 return ev(e.toUtf8().constData(), at, {{QStringLiteral("node_id"), target}});
             if (e == QLatin1String("filter"))
@@ -2419,8 +2579,9 @@ static World randomWorld(std::mt19937 &rng, int k)
                                                   {QStringLiteral("app_in_front"), true}});
             if (e == QLatin1String("opened"))
                 return ev("opened", at, openArgs(snapshot, snapshot.current, !snapshot.current.isEmpty()));
-            if (e == QLatin1String("host_failed"))
-                return ev("host_failed", at, {{QStringLiteral("scan_id"), QStringLiteral("scan-x")}, {QStringLiteral("error"), QStringLiteral("memory")}});
+            if (e == QLatin1String("host_failed")) // the first scan's id (opened at kT0); later scans ignore it
+                return ev("host_failed", at, {{QStringLiteral("scan_id"), QStringLiteral("scan-%1-1").arg(kT0)}, {QStringLiteral("error"), QStringLiteral("memory")},
+                                              {QStringLiteral("start_accepted"), accepted}});
             if (e == QLatin1String("lease_refused"))
                 return ev("lease_refused", at, {{QStringLiteral("node_id"), target}, {QStringLiteral("code"), QStringLiteral("no_seat")}});
             return ev(e.toUtf8().constData(), at);
@@ -2447,6 +2608,13 @@ static void properties()
         d.run();
         Fail f;
         checkAllSteps(d, f, w.name);
+        {
+            // nothing drains forever: after the bounded waits every scan's host bytes are settled
+            ScanMachine &m = d.m;
+            m.tick(d.now + 60000);
+            m.tick(d.now + 70000);
+            checkMsg(!m.draining(), w.name + QStringLiteral(": draining forever"));
+        }
         // tier admission: a shown non-forced row of tier T means every working row of a tier below T is shown
         // (checked on the machine's final state)
         const qint64 end = d.now;
@@ -2585,12 +2753,14 @@ static void properties()
                 args = {{QStringLiteral("network"), netJson(rng() % 2 ? w.net : scanNet(ScanNetKind::Wifi, QStringLiteral("wifi")))},
                         {QStringLiteral("app_in_front"), bool(rng() % 2)}};
             else if (e == QLatin1String("host_failed"))
-                args = {{QStringLiteral("scan_id"), m.scanId()}, {QStringLiteral("error"), QStringLiteral("internal")}};
+                args = {{QStringLiteral("scan_id"), m.scanId()}, {QStringLiteral("error"), QStringLiteral("internal")},
+                        {QStringLiteral("start_accepted"), bool(rng() % 2)}};
             else if (e == QLatin1String("filter"))
                 args = {{QStringLiteral("cc"), rng() % 2 ? QStringLiteral("DE") : QStringLiteral("ZZ")}};
             const QJsonObject event = ev(e.toUtf8().constData(), now, args);
             const ScanStep s = applyScanEvent(m, event);
-            Recorded r{event, s, scanViewToJson(m.view(now)), m.spentBytes(), m.leaseReservedBytes(), m.capBytes()};
+            Recorded r{event, s, scanViewToJson(m.view(now)), m.spentBytes(), m.leaseReservedBytes(), m.capBytes(), m.allowanceBytes(),
+                       m.allowanceUsed(), m.draining()};
             Fail f;
             checkStepInvariants(r, prevPhase, m, QString(), f, QStringLiteral("fuzz"));
             // the current-node check needs the real current: done by checkAllSteps on driven runs
@@ -2599,7 +2769,10 @@ static void properties()
                     checkMsg(false, x);
             prevPhase = phaseOf(r.view);
         }
-        checkMsg(true, QString());
+        // whatever happened, a scan's host bytes settle within the bounded waits: nothing drains forever
+        m.tick(now + 60000);
+        m.tick(now + 70000);
+        checkMsg(!m.draining(), QStringLiteral("fuzz: draining forever"));
     }
 }
 
@@ -2621,6 +2794,7 @@ int main(int argc, char **argv)
     extras();
     reviewFixes();
     planV22();
+    hostFailures();
     properties();
     if (g_fail) {
         std::printf("scan_core_check: %d of %d FAILED\n", g_fail, g_total);

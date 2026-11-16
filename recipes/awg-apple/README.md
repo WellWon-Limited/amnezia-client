@@ -8,7 +8,7 @@ and macOS Network Extension targets compile.
 
 | Version | Patches | Notes |
 |---|---|---|
-| `3.1.4-tribe.12` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 + 0010 + 0011 + 0013 (+ before vendoring: engine 0012-tribe-scan-engine; vendored: core 0004-261101 + 0008-261101 + 0011-261101, libxray 0005 + 0006 + 0007) | current, unreleased; Xray core v1.261101.0 on Go 1.27.4, 0010 = `LibXrayTribeHTTP`, 0011 = `LibXrayTribeOutboundStats` (libxray 0007, core 0008), 0013 = the Scanner's probe engine (`LibXrayTribeScanMessage` / `LibXrayTribeScanStopAll`, core 0011), libxray 0005 = FreeOSMemory loop once per process, libxray 0006 = StopXray restores the Go memory settings. Slot 0012 is the data watch branch's (its `3.1.4-tribe.13`); rebased onto it this version becomes `3.1.4-tribe.14` |
+| `3.1.4-tribe.12` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 + 0010 + 0011 + 0013 + 0014 (+ before vendoring: engine 0012-tribe-scan-engine; vendored: core 0004-261101 + 0008-261101 + 0011-261101, libxray 0005 + 0006 + 0007) | current, unreleased; Xray core v1.261101.0 on Go 1.27.4, 0010 = `LibXrayTribeHTTP`, 0011 = `LibXrayTribeOutboundStats` (libxray 0007, core 0008), 0013 = the Scanner's probe engine (`LibXrayTribeScanMessage` / `LibXrayTribeScanStopAll`, core 0011), 0014 = its AmneziaWG mini-session runner (`awg_mini`, no new export), libxray 0005 = FreeOSMemory loop once per process, libxray 0006 = StopXray restores the Go memory settings. Slot 0012 is the data watch branch's (its `3.1.4-tribe.13`); rebased onto it this version becomes `3.1.4-tribe.14` |
 | `3.1.4-tribe.11` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 | shipped (5.1.109 / 139); 0009 = userspace direct split (`directsplit.go`), off unless the app configures it |
 | `3.1.4-tribe.10` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 | shipped (iOS 5.1.98-5.1.99); 0008 = immortal logger context (NE crash), real-loss gate, no stale flag |
 | `3.1.4-tribe.9` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 | built for iOS 5.1.97 (127, not released to users); 0007 = fresh port on a returning path, ladder fresh port -> soft restart |
@@ -348,19 +348,22 @@ extern char *LibXrayTribeScanStopAll(int64_t waitMs);
   `scan_freeze`, `scan_cancel`) relayed AS IS from the `{"action":...}` channel; returns the reply (`scan_caps`,
   `scan_ack`, `scan_progress` or `{"error":...}`, including `unknown_action` for any action this host
   does not know). Malloc'd JSON, never NULL; the caller frees it with `free()`.
-  `hostOptionsJSON` is read by `scan_start` only (NULL = none):
+  `hostOptionsJSON` (NULL = none): `scan_start` reads
   `{"bind_interface_index": <the physical interface's index>}` - required (`bad_request` /
   `host_options.bind_interface` without it); `"bind_interface": "en0"` is accepted too; optional
-  `"mem_start_min_mb"` / `"mem_run_min_mb"` override the 12 / 8 MB guard.
+  `"mem_start_min_mb"` / `"mem_run_min_mb"` override the 12 / 8 MB guard. EVERY message may carry
+  `"gen": {"source": "ne", "epoch": "<16 lower-case hex>", "counter": n}` - the host's own path
+  monitor element (`ScanNetworkGeneration.h`); the engine passes the latest one through as the
+  progress `gen` and stamps it on each access attempt when the attempt starts (a malformed `gen`
+  is ignored; send it with `scan_start`, every poll and `scan_cancel`).
 - `LibXrayTribeScanStopAll(waitMs)`: ends the running scan with reason `tunnel_stopped` and waits up
   to `waitMs` (max 10000) until every probe instance is closed; `{"stopped":bool}`. Call it under
   `xrayNativeLifecycleGate` before the tunnel core stops, restarts or changes peer.
 - Threading: every function is safe from any thread, concurrently with itself, with
   `LibXrayRunXray` / `LibXrayStopXray` / `LibXraySetSockCallback` and with a running tunnel. Nothing
-  blocks on the network: `scan_poll` / `scan_add` / `scan_caps` / `scan_freeze` return at once;
-  `scan_cancel` waits up to 1.5 s (inside the app's `kScanDrainMs` of 2 s) for the drain that makes
-  its ack carry the final byte total; a `scan_start` that replaces a running scan waits up to 3 s for
-  the old scan's instances. Call it from the provider's message
+  blocks on the network: `scan_poll` / `scan_add` / `scan_caps` / `scan_freeze` / `scan_cancel`
+  return at once; a `scan_start` that replaces a running scan waits up to 3 s for the old scan's
+  instances. Call it from the provider's message
   handler queue as is; poll every 300 ms with `since` = the last seen `seq`.
 - Example (`scan_start` with one leg, values shortened): request
   `{"action":"scan_start","version":"tribe-scan-v1","scan_id":"scan-1","deadline_ms":9000,
@@ -378,8 +381,10 @@ extern char *LibXrayTribeScanStopAll(int64_t waitMs);
   "t64_ms":180,"duration_ms":760,"bytes_requested":65536,"bytes":65536,"sha_ok":true,"egress_class":
   "other","egress_node":null,"egress_asn":64600,"net_token":"…","error":"","spent_bytes":75708,
   "retries":0,"dns_exercised":true,"dns":[{"address":"1.1.1.1","transport":"udp","ok":true,"ms":41,
-  "rcode":0,"answers":1,"error":""}]}],"bytes_spent":76220,"mem_mb":34,"done":true,"reason":
-  "complete","access":null}`.
+  "rcode":0,"answers":1,"error":""}],"start_ms":96,"end_ms":860}],"bytes_spent":84910,
+  "bytes_reserved":10240,"mem_mb":34,"done":true,"reason":"complete","access":{"attempted":true,
+  "http_answered":true,"asn":64500,"net_token":"…","at_ms":0,"gen":{…}},"access_close":null,"gen":{…}}`
+  (complete, not final: the closing attempt's 10240 stay reserved until the stop).
 
 **Socket protection (review F3).** Probe sockets are the probe's own, never the tunnel's: every
 socket of a probe instance (each outbound, its DNS, its observatory) and every reach dial runs only
@@ -393,8 +398,9 @@ no verdict). The tunnel's callback may be armed, rejecting or cleared: probes do
 (gate `TestTribeScanExportOwnProtection`). The Swift host implements no socket callback for probes.
 
 **What one scan does.** Per-kind pools (`limits.concurrency` for `xray_full`, capped by this host at
-1 on iOS / 2 on the macOS NE; `limits.leg_concurrency` for `xray_leg`, capped at 6; `awg_mini` is not
-offered here - a separate patch 0014 - and ends as `config`), at most ONE probe core instance alive at
+1 on iOS / 2 on the macOS NE; `limits.leg_concurrency` for `xray_leg`, capped at 6; `limits.awg_concurrency` for `awg_mini`, capped
+at 2 on iOS / 4 on the macOS NE, offered only with patch 0014 - see "awg_mini" below), at most ONE
+probe core instance alive at
 once on iOS (a full probe, or one leg instance with up to 24 legs), in queue order. `xray_full`: the
 whole sanitized profile with its inbounds, `api`, `stats`, `metrics` and `log` removed, dialled with
 `core.Dial` carrying the removed inbound's tag (routing rules on `inboundTag` still match): no
@@ -429,23 +435,36 @@ and the scan ends with reason `memory`; at `scan_start` the reply is `{"error":"
 `deadline`, `config`, `internal`, `bind_failed`. Every goroutine recovers a panic (`internal`); a
 panic inside xray-core's own goroutines cannot be caught (plan R3).
 
-Stop (review v2.1 F7) is two-step: `scan_freeze` stops admission at once and answers
-`{"type":"scan_freeze_ack","scan_id":S,"bytes_spent":n,"bytes_reserved":n}` while probes in flight
-keep draining; `scan_cancel` stops them, drains (bounded, 1.5 s) and answers
-`{"type":"scan_ack",...,"accepted":0,"final":true,"bytes_spent":n}` with the FINAL total (if the
-drain ever timed out, the still-open reservations are included: pessimistic); a later poll answers
-`done` with the same total and the closing access attempt.
+Stop (review v2.1 F7, contract `tribe-scan-v1` final) is two-step: `scan_freeze` freezes the byte
+gate at once (nothing admitted or charged afterwards) and answers
+`{"type":"scan_freeze_ack","scan_id":S,"spent":n,"reserved":n}` while probes in flight keep
+draining; `scan_cancel` stops them and answers at once `{"type":"scan_ack",...,"accepted":0,
+"mem_mb":n}` (with `"final":true,"bytes_spent":n` only when the scan is already over); the host then
+makes the closing access attempt and the last progress carries `"done":true,"final":true`, the
+final `bytes_spent`, `bytes_reserved` 0 and `access_close`; every later poll answers the same. A
+scan that ends by itself (deadline, budget, memory, tunnel stop, internal) also ends with `final`;
+`complete` (queue drained) is NOT final - the scan stays open for `scan_add` until `deadline_ms`
+(a drained scan reaching its deadline ends with reason `deadline`).
 
-Direct access check (plan v2.2, proof by exclusion): before the first probe ("opening") and after the
-last one ("closing", in the final progress), one HTTPS `GET <probe.base>/v1/netinfo` with the scan
-token on a socket that runs the probe protector (bound to the physical interface), reported as
-`access.opening` / `access.closing` = `{"attempted":true,"result":"answered"|"network_error"}`
-(`answered` = any HTTP answer); a 200 also fills `access.asn` / `access.net_token`. Its timeout is
-`stage1_timeout_ms`; it is not charged to `bytes_spent`.
+Access attempts (plan §2.2c, proof by exclusion): the opening attempt is admitted by the byte gate
+first (`netinfo_cost_bytes`, id `netinfo_open`), before any probe; the closing attempt's reservation
+(`netinfo_close`) is held from the start, so a frozen scan can still make it during the stop. Each
+is one HTTPS `GET <probe.base><probe.netinfo_path>` (default `/v1/netinfo`) with the scan token on a
+socket that runs the probe protector (bound to the physical interface), timeout
+`stage1_timeout_ms`, charged what it used (8192 for the TLS connection + the plaintext read, or 512
+when TLS never came up). Reported as `access` (opening, repeated once made) / `access_close`
+(closing, in the final progress) = `{"attempted":true,"http_answered":bool,"asn":n|null,
+"net_token":s|null,"at_ms":n,"gen":GEN|null}`; `http_answered` = an HTTP answer of any status (a
+DNS, TCP or TLS failure or a timeout is false); a 200 of our server fills `asn` / `net_token`;
+`at_ms` = the attempt's start on the scan's clock. An attempt the grant cannot cover is not made
+(`null`). Data items carry `start_ms` / `end_ms` (the probe's first attempt and last byte, ms after
+`scan_start`, the same monotonic clock); items never started (e.g. `budget`) have them `null`.
 
-Host additions to `tribe-scan-v1` (the app's decoder ignores them; listed for the contract owner):
-candidate `bytes` / `total_ms` (per-job size and budget, e.g. a 24 KiB race probe), data item `dns`
-(per-resolver detail) and the item error `bind_failed`.
+Host additions to `tribe-scan-v1` (not in the final `ScanHostContract.h` @ `3c1f55a5e`; the app's
+decoder ignores the fields and reads an unknown error as `internal`): candidate `bytes` / `total_ms`
+(per-job size and budget, e.g. a 24 KiB race probe), data item `dns` (per-resolver detail) and the
+item error `bind_failed`. The engine replays the final vectors (19 requests, 19 replies, 5
+`byte_gate` cases incl. `freeze_then_drain_with_closing_attempt`).
 
 **Log privacy.** The tunnel's Xray log (`xray-core.log` at info, whose tail the status reply
 carries into diagnostics) or, without a tunnel core, Xray's default stdout handler never sees what a
@@ -495,6 +514,39 @@ per-job bytes, log privacy), and the export test (`api-tribescan_test.go`, tags 
 tribescan_testkit`: libXray's tunnel core restarted while probes run, probes with the tunnel callback
 rejecting or cleared, StopAll).
 
+**awg_mini (patch 0014, package `tribeawg`).** The engine schedules the session (its pool, the shared
+byte gate, queue order, the memory guard before each session, initiations at least
+`awg_spacing_ms` apart, ONE session per node in a scan - a second candidate for the same peer key is
+`config` - and never the live tunnel's peer); `tribeawg.Open` runs it: a userspace AmneziaWG device
+(`device.NewDevice` on `tun/netstack.CreateNetTUN`, `conn.NewStdNetBind`) with its own locked
+registry (not `tunnelHandles`), its own silent logger (not the extension's C logger: nothing of a
+session reaches a log) and no dnsfwd / directsplit wrapper; the candidate's UAPI lines (the device's
+OWN key; keepalive lines dropped) are set, the device comes up, and its UDP sockets
+(`PeekLookAtSocketFd4/6`) run the probe's protector (`bind_interface_index` / the candidate's
+`bound_if` -> `IP_BOUND_IF`) BEFORE the first packet; one persistent keepalive triggers the
+handshake, awaited up to `awg_handshake_ms` (none -> `"error":"dial"`, `handshake_ok` false; the
+awg block is then left out like the app's encoder does); `awg_prime_echoes` ICMP echoes to
+`prime_echo_target`, 150 ms each; then the engine's normal data probe over TCP inside the tunnel to
+`probe.ip:port` with `probe.host` as the TLS name and Host (no DNS in the session). `spent_bytes` =
+the probe's bytes + the echoes' IP bytes both ways. The device closes on every path (done, cancel,
+deadline, memory, `LibXrayTribeScanStopAll` under the lifecycle gate). The runner itself also refuses
+a second open session to one node (`ErrAwgBusy`) and spaces the identity's initiations
+process-wide. Candidate config: the contract's `{"uapi","probe":{"host","ip","port"},
+"prime_echo_target","bound_if"}` plus two HOST ADDITIONS the runner needs: `"address"` (the device's
+tunnel address, e.g. `"10.8.0.2/32"`, REQUIRED - UAPI carries none and the node drops packets from any
+other source) and `"mtu"` (default 1280). Host option `"awg_live_peer": {"public_key": hex|base64,
+"endpoint": "ip:port"}` (scan_start): the live AmneziaWG tunnel's peer; a candidate for it is refused
+(`config`). Measured on this Mac (18 cores; sessions in the test process, nodes in another; each
+session: handshake + 1 echo + 1 KiB + 64 KiB HTTPS, held open; a fresh process per count): RSS +5.1-5.5
+MB with 1 session, +6.9-7.2 MB with 2, +10.2-10.3 MB with 4 (Go heap +2.3-2.8 / +3.7-3.8 / +5.8-5.9 MB;
+82 goroutines per session: amneziawg-go runs 3 workers per CPU, an iPhone has 6). Loopback: handshake
+5-6 ms, a whole probe 11-12 ms; S4=4 without a prime echo: ttfb1 ~2 s (the first packets after the
+handshake are lost), with one echo 1-2 ms. Archive: `libwg-go.a` (iOS arm64, `-ldflags=-w`) 45,358,704
+-> 45,592,392 bytes (+233,688; gVisor was already linked by 0009, netstack adds its own package and
+gVisor's ICMP transport). Gate: `go test -tags tribescan_testkit ./tribeawg` (not `-race`:
+amneziawg-go's peer timer writes `duration` outside its lock, `device/timers.go:41`, and the detector
+reports it under load - an upstream data race that can drop a timer re-armed while it fires).
+
 Files the extension build already compiles from this package: none new outside `libwg-go.a`; the
 Swift host adds its own `PacketTunnelProvider+Scan.swift` (lane L4).
 
@@ -509,7 +561,9 @@ Go symbol is shared. 0012 adds `tribeprobe.go`, `tribeprobe_engine.go`, `tribepr
 `probe*`, `itoa`, `readOne`, `wantState`, `writeBatch`). Textual conflicts, mechanical: the comment
 above `version`, `_xray_pins` (tribe.14 = the tribe.12 pins incl. `engine_patches` and core 0011),
 the gate block in `build()` and `package_info()` of `conanfile.py`, the version blocks of
-`conandata.yml` (tribe.14 = 0001-0011 + 0012 + 0013), and the version table of this README.
+`conandata.yml` (tribe.14 = 0001-0011 + 0012 + 0013 + 0014), and the version table of this README.
+0014 adds only `api-tribescan-awg.go` and `tribeawg/` (identifiers `tribeScanAwgOpen`, package
+`tribeawg`): no conflict with 0012.
 
 ## Tests
 

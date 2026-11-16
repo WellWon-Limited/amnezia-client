@@ -31,15 +31,18 @@ char *amnezia_xray_scan_stop_all(int64_t waitMs);                     /* free wi
 - `amnezia_xray_scan_message`: one app message of the `tribe-scan-v1` contract
   (`client/core/serviceEngine/ScanHostContract.h`: `scan_caps`, `scan_start`, `scan_add`,
   `scan_poll`, `scan_freeze`, `scan_cancel`) passed AS IS from the QtRO slot, and its reply JSON.
-  `host_options` is read by `scan_start` (NULL = none): `{"bind_interface": "en0"}` or
+  `host_options` (NULL = none): `scan_start` reads `{"bind_interface": "en0"}` or
   `{"bind_interface_index": n}` - the physical uplink; REQUIRED on macOS (`bad_request` /
-  `host_options.bind_interface` without it), optional on Windows / Linux.
+  `host_options.bind_interface` without it), optional on Windows / Linux. Every message may carry
+  `"gen": {"source", "epoch": 16 hex, "counter"}` (the service's path monitor), passed through as
+  the progress `gen` and the access attempts' `gen`.
 - `amnezia_xray_scan_stop_all(waitMs)`: ends the running scan (reason `tunnel_stopped`) and waits up
   to `waitMs` (max 10000) until every probe instance is closed; `{"stopped":bool}`. Call it before
   the service stops or reconfigures its tunnel.
 - Threading: safe from any thread, concurrently with `amnezia_xray_configure/start/stop`. Nothing
-  blocks on the network: `scan_poll` / `scan_add` / `scan_caps` / `scan_freeze` answer at once,
-  `scan_cancel` waits up to 1.5 s for the final byte total, a replacing `scan_start` up to 3 s.
+  blocks on the network: `scan_poll` / `scan_add` / `scan_caps` / `scan_freeze` / `scan_cancel`
+  answer at once (the final byte total arrives in the final `scan_progress`), a replacing
+  `scan_start` waits up to 3 s.
 - Caps: `platform` `macos` / `windows` / `linux`, 2 full probes at once (composites verified), 6
   legs at once on one shared instance, no `awg_mini` (a separate runner), `needs_vpn` false.
 - A probe instance is a SECOND core in the service's Go runtime, independent of the singleton

@@ -792,13 +792,30 @@ public:
     }
 
     // --- probe host ---------------------------------------------------------------------------------------------
-    ScanStep hostFailed(const QString &scanId, ScanHostError e, qint64 now)
+    // The host failed (an error reply, or no host / a broken channel). startAccepted = false ONLY when the
+    // host never took the start: the error IS the reply to scan_start, or the start never reached a host -
+    // nothing was admitted, the host's charge is 0 and the scan settles at once. Otherwise (default, and
+    // whenever this scan's host already answered a poll, a freeze or a cancel) bytes may have moved
+    // unreported: the draining rule of the stop applies - the freeze, then the freeze ack's or the final's
+    // numbers, else the whole grant after scan_freeze_ack_ms - bounded, with a wake. Either way the ledger
+    // entry is written when the scan settles. A scan with nothing measured ends in NoScan host_<error> (any
+    // cached rows stay); one with fresh results keeps them (Done).
+    ScanStep hostFailed(const QString &scanId, ScanHostError e, qint64 now, bool startAccepted = true)
     {
         now = clock(now);
         ScanStep s;
+        if (Settle *st = settleOf(scanId)) {
+            const bool accepted = startAccepted || st->hostSeen;
+            if (st->hostStarted && st->stage != HostStage::Settled) {
+                if (!accepted)
+                    settleHost(*st, 0, now, s); // the start was refused: nothing was admitted
+                else if (st->stage == HostStage::Running)
+                    freezeHost(*st, now, s);    // bytes may have moved: the draining rule
+            }
+        }
         if (scanId == m_scanId && (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data)) {
             m_hostDone = true;
-            if (m_lastSeq == 0 && freshWorkingCount() == 0) {
+            if (freshWorkingCount() == 0) { // nothing proven: the host's failure is the result, not «nothing works»
                 releaseLeases(s);
                 recordScanEnd(now, s);
                 toNoScan(QStringLiteral("host_") + QLatin1String(scanHostErrorName(e)), now, s);
@@ -815,6 +832,7 @@ public:
         now = clock(now);
         ScanStep s;
         if (Settle *st = settleOf(p.scanId)) {
+            st->hostSeen = true;
             st->lastSpent = qMax(st->lastSpent, p.bytesSpent);
             st->lastReserved = qMax<qint64>(0, p.bytesReserved);
             if (st == &m_cur)
@@ -870,8 +888,7 @@ public:
         // the other reasons end the host's side of the scan.
         const bool hostEnded = p.done && !p.reason.isEmpty() && p.reason != QLatin1String("complete");
         if (hostEnded) {
-            m_hostDone = true;
-            stopStage2(now, p.reason, s);
+            stopStage2(now, p.reason, s); // freezes a host that ended without its final totals
         } else {
             pumpProviders(now, s);
             checkStop(now, s);
@@ -887,9 +904,11 @@ public:
     {
         now = clock(now);
         ScanStep s;
-        if (Settle *st = settleOf(scanId))
+        if (Settle *st = settleOf(scanId)) {
+            st->hostSeen = true;
             if (st->stage == HostStage::AwaitFinal || st->stage == HostStage::AwaitFreeze)
                 settleHost(*st, bytesSpent, now, s); // the final total after every probe stopped
+        }
         finishStep(s, now);
         return s;
     }
@@ -900,6 +919,8 @@ public:
         now = clock(now);
         ScanStep s;
         Settle *st = settleOf(scanId);
+        if (st)
+            st->hostSeen = true;
         if (st && st->stage == HostStage::AwaitFreeze) {
             st->freezeSpent = qMax<qint64>(0, bytesSpent);
             st->freezeReserved = qMax<qint64>(0, bytesReserved);
@@ -1178,8 +1199,7 @@ public:
             if (m_phase == ScanPhase::Connecting)
                 m_startedVpn = false; // the user's tap owns the tunnel now
             if (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data) {
-                if (!m_hostDone)
-                    freezeHost(now, s);
+                freezeHost(now, s);
                 m_hostDone = true;
                 releaseLeases(s);
             }
@@ -1508,6 +1528,7 @@ private:
         qint64 freezeReserved = 0;
         qint64 hostCharge = 0;
         bool scanEnded = false;
+        bool hostSeen = false;       // the host answered for this scan (a poll, a freeze, a cancel): it took the start
     };
 
     struct Cand {
@@ -1836,7 +1857,8 @@ private:
                 finish(now, s);
             }
         } else if ((m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data) && m_caps.needsVpn && !c.live) {
-            m_hostDone = true; // the host lives in the tunnel: it is gone
+            // The host lives in the tunnel: it is gone, maybe with bytes it never reported - the draining
+            // rule (the freeze goes unanswered: the whole grant after scan_freeze_ack_ms).
             stopStage2(now, QStringLiteral("tunnel_stopped"), s);
         }
         // The card follows the live connection.
@@ -2689,8 +2711,7 @@ private:
     {
         if (m_phase != ScanPhase::Reach && m_phase != ScanPhase::Data)
             return;
-        if (m_hostStarted && !m_hostDone)
-            freezeHost(now, s);
+        freezeHost(now, s);
         m_hostDone = true;
         releaseLeases(s);
         m_stopReason = reason;
@@ -2781,14 +2802,18 @@ private:
     }
 
     // Stop admitting host probes (F7): the freeze first, the cancel after its ack.
-    void freezeHost(qint64 now, ScanStep &s)
+    // Idempotent: only a started host still Running is frozen; every path that ends the host's part of a scan
+    // calls it, so no scan stays in Running without a wake (draining always terminates).
+    void freezeHost(qint64 now, ScanStep &s) { freezeHost(m_cur, now, s); }
+
+    void freezeHost(Settle &st, qint64 now, ScanStep &s)
     {
-        if (!m_cur.open || !m_cur.hostStarted || m_cur.stage != HostStage::Running)
+        if (!st.open || !st.hostStarted || st.stage != HostStage::Running)
             return;
-        m_cur.stage = HostStage::AwaitFreeze;
-        m_cur.deadline = now + m_t.freezeAckMs;
+        st.stage = HostStage::AwaitFreeze;
+        st.deadline = now + m_t.freezeAckMs;
         ScanAction a = act(ScanActionKind::FreezeHostScan);
-        a.scanId = m_cur.scanId;
+        a.scanId = st.scanId;
         s.actions << a;
     }
 
@@ -2888,6 +2913,7 @@ private:
         m_finishedAt = now;
         m_completed = true;
         m_startedVpn = false;
+        freezeHost(now, s);
         m_hostDone = true;
         const QList<ScanRowView> rows = displayRows(now);
         m_phase = rows.isEmpty() ? ScanPhase::Empty : ScanPhase::Done;
@@ -3163,8 +3189,7 @@ private:
 
     void cancelScan(qint64 now, ScanStep &s)
     {
-        if ((m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data) && m_hostStarted && !m_hostDone)
-            freezeHost(now, s);
+        freezeHost(now, s);
         m_hostDone = true;
         releaseLeases(s);
         if (m_phase == ScanPhase::Connecting && m_startedVpn)
@@ -3190,6 +3215,7 @@ private:
 
     void toNoScan(const QString &reason, qint64 now, ScanStep &s)
     {
+        freezeHost(now, s);
         if (m_cur.open && !m_cur.scanEnded && m_cur.scanId == m_scanId)
             closeScanBudget(now, s);
         m_phase = ScanPhase::NoScan;

@@ -122,7 +122,7 @@ TribeScanner::TribeScanner(const Deps &d, QObject *parent)
                 self->hostGenerationChanged();
         };
         ScanNetSource g;
-        if (m_host->availability() == ScanHostAvailability::Available && m_host->generation(g)) {
+        if (hostGenerationNow(g)) {
             m_hostGenFolded = true;
             m_hostGen = g;
         }
@@ -398,16 +398,36 @@ void TribeScanner::hostAvailabilityChanged()
         hostGenerationChanged();
         return;
     }
+    m_capsGenKnown = false;
+    // The host went away while its scan ran (the service died, the channel broke): it took the start, so bytes
+    // may have moved unreported - the machine freezes (unanswered here) and settles with the whole grant
+    // after scan_freeze_ack_ms, bounded.
+    const QString sid = m_m.scanId();
+    if (m_hostScans.contains(sid) && (m_m.phase() == ScanPhase::Reach || m_m.phase() == ScanPhase::Data))
+        dispatch(m_m.hostFailed(sid, hostUnavailableError(), now()));
     if (m_hostGenFolded) { // the source vanished
         m_hostGenFolded = false;
         notifyNetwork();
     }
 }
 
+bool TribeScanner::hostGenerationNow(ScanNetSource &out) const
+{
+    if (!m_host || m_host->availability() != ScanHostAvailability::Available)
+        return false;
+    if (m_host->generation(out))
+        return true;
+    if (m_capsGenKnown) { // outside a scan the iOS extension reports its element in the scan_caps reply
+        out = m_capsGen;
+        return true;
+    }
+    return false;
+}
+
 void TribeScanner::hostGenerationChanged()
 {
     ScanNetSource g;
-    if (m_host && m_host->availability() == ScanHostAvailability::Available && m_host->generation(g))
+    if (hostGenerationNow(g))
         foldHostGen(g, false);
     else if (m_hostGenFolded) {
         m_hostGenFolded = false; // the source vanished
@@ -436,6 +456,14 @@ void TribeScanner::queryCaps(std::function<void()> then)
         self->m_capsInFlight = false;
         const ScanHostReply r = scanDecodeReply(reply);
         if (r.kind == ScanHostReplyKind::Caps) {
+            // The host's path element outside a scan rides in the caps reply ("gen", iOS extension).
+            const QJsonValue g = QJsonDocument::fromJson(reply).object().value(QLatin1String("gen"));
+            ScanNetSource gs;
+            if (!g.isUndefined() && !g.isNull() && scanNetSourceFromJson(g, gs)) {
+                self->m_capsGenKnown = true;
+                self->m_capsGen = gs;
+                self->foldHostGen(gs, false); // a change of a joined element; a new one joins at open()
+            }
             self->m_m.setCaps(r.caps); // the machine is built from the host's own answer
             self->emitLog(QStringLiteral("host caps full=%1 legs=%2 awg=%3 needs_vpn=%4")
                               .arg(r.caps.maxFullConcurrent)
@@ -557,7 +585,8 @@ void TribeScanner::doStartHost(const ScanAction &a)
     if (!m_host || m_host->availability() != ScanHostAvailability::Available) {
         emitLog(QStringLiteral("action start_host_scan refused host=%1")
                     .arg(QLatin1String(scanHostAvailabilityName(m_host ? m_host->availability() : ScanHostAvailability::Unavailable))));
-        dispatch(m_m.hostFailed(a.scanId, hostUnavailableError(), t));
+        // The start never reached a host: nothing was admitted, the scan settles at once (host charge 0).
+        dispatch(m_m.hostFailed(a.scanId, hostUnavailableError(), t, /*startAccepted=*/false));
         return;
     }
     HostScan hs;
@@ -583,7 +612,8 @@ void TribeScanner::doStartHost(const ScanAction &a)
         auto it = self->m_hostScans.find(scanId);
         if (it != self->m_hostScans.end())
             self->m_hostScans.erase(it); // refused: nothing to poll
-        self->dispatch(self->m_m.hostFailed(scanId, r.error, self->now()));
+        // The error IS the reply to scan_start: the host never took it (host charge 0, settled at once).
+        self->dispatch(self->m_m.hostFailed(scanId, r.error, self->now(), /*startAccepted=*/false));
     });
     if (m_nextPollAt < 0)
         m_nextPollAt = t + m_m.tunables().pollMs;
@@ -653,6 +683,7 @@ void TribeScanner::pollHost()
     bool any = false;
     QStringList drop;
     const bool running = m_m.phase() == ScanPhase::Reach || m_m.phase() == ScanPhase::Data;
+    const bool hostUp = m_host && m_host->availability() == ScanHostAvailability::Available;
     for (auto it = m_hostScans.begin(); it != m_hostScans.end(); ++it) {
         if (it->finalSeen) {
             drop << it.key();
@@ -664,8 +695,8 @@ void TribeScanner::pollHost()
             continue;
         }
         any = true;
-        if (it->pollInFlight)
-            continue;
+        if (it->pollInFlight || !hostUp)
+            continue; // a host that cannot answer is not asked; the machine's bounded settle covers it
         it->pollInFlight = true;
         const QString scanId = it.key();
         QPointer<TribeScanner> self(this);
@@ -702,10 +733,11 @@ void TribeScanner::onPollReply(const QString &scanId, const QByteArray &reply)
     if (r.kind == ScanHostReplyKind::Error) {
         emitLog(QStringLiteral("host poll error=%1").arg(QLatin1String(scanHostErrorName(r.error))));
         m_hostScans.erase(it);
-        if (r.error != ScanHostError::UnknownScan)
-            dispatch(m_m.hostFailed(scanId, r.error, now()));
+        const bool running = scanId == m_m.scanId() && (m_m.phase() == ScanPhase::Reach || m_m.phase() == ScanPhase::Data);
+        if (r.error != ScanHostError::UnknownScan || running)
+            dispatch(m_m.hostFailed(scanId, r.error, now())); // the host took the start: the draining rule, bounded
         else
-            afterStep();
+            afterStep(); // an older scan the host already dropped: the machine's own timeout settles it
         return;
     }
     reschedule();
@@ -854,7 +886,7 @@ void TribeScanner::open(bool withCheck)
         return;
     }
     ScanNetSource g;
-    if (!m_hostGenFolded && m_host && m_host->availability() == ScanHostAvailability::Available && m_host->generation(g)) {
+    if (!m_hostGenFolded && hostGenerationNow(g)) {
         m_hostGenFolded = true; // the host's element joins the tuple here, before anything is measured
         m_hostGen = g;
     }

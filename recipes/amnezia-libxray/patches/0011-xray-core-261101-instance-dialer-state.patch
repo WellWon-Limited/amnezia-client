@@ -951,10 +951,10 @@ index 0000000..f92ae5b
 +}
 diff --git a/transport/internet/tribe_log_scope_test.go b/transport/internet/tribe_log_scope_test.go
 new file mode 100644
-index 0000000..09e75f8
+index 0000000..8860369
 --- /dev/null
 +++ b/transport/internet/tribe_log_scope_test.go
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,199 @@
 +package internet_test
 +
 +// Tribe (0011): a core instance created with a scoped context logs into its scope only. The
@@ -1066,17 +1066,32 @@ index 0000000..09e75f8
 +	}
 +	errors.LogWarning(context.Background(), "a line without a context names ", secret)
 +	probe.Close()
++
++	// The file loggers write from their own goroutine: read while the tunnel still runs, until its
++	// own lines and the masked line are there (or 3 s).
++	var logs strings.Builder
++	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
++		logs.Reset()
++		for _, p := range []string{errPath, accessPath} {
++			b, err := os.ReadFile(p)
++			if err != nil {
++				t.Fatal(err)
++			}
++			logs.Write(b)
++		}
++		low := strings.ToLower(logs.String())
++		if (strings.Contains(low, own) && strings.Contains(low, clog.RedactedMark)) || time.Now().After(deadline) {
++			break
++		}
++	}
 +	tunnel.Close()
 +	tunnelOpen = false
-+
-+	var logs strings.Builder
-+	for _, p := range []string{errPath, accessPath} {
-+		b, err := os.ReadFile(p)
-+		if err != nil {
-+			t.Fatal(err)
++	for _, p := range []string{errPath, accessPath} { // whatever the loggers still wrote
++		if b, err := os.ReadFile(p); err == nil {
++			logs.Write(b)
 +		}
-+		logs.Write(b)
 +	}
++
 +	text := strings.ToLower(logs.String())
 +	if strings.Contains(text, secret) {
 +		t.Fatalf("the tunnel's log names the scoped instance's host:\n%s", logs.String())

@@ -1,0 +1,260 @@
+// service/server/tribe_scan.h
+// AVPN (Scanner) - the desktop probe host inside the root service (macOS first; the same code serves
+// Windows). Plan ~/avpn-build/plans/provider-pool/scanner-client-plan.md §2.2-§2.2c, §2.4, §2.6, §2.11a,
+// risk R6; contract client/core/serviceEngine/ScanHostContract.h (tribe-scan-v1).
+//
+// What it does:
+//  - Relays the six tribe-scan-v1 actions (scan_caps, scan_start, scan_add, scan_poll, scan_freeze,
+//    scan_cancel) to the Go engine of the bindings (amnezia_xray_scan_message, ABI
+//    libxray-tribe-scan-v1, recipes/amnezia-xray-bindings/README.md) on ONE worker thread: the QtRO slot
+//    only queues (ipc/ipc_scan_interface.rep scanSubmit), the reply goes back through the scanReply
+//    signal. Request bytes reach the engine unchanged and reply bytes come back unchanged (caps, items,
+//    byte totals and the final flag included); the service answers by itself only what never reaches
+//    the engine: a message that is not a JSON object (bad_request/json), an action outside the six
+//    (unknown_action), a scan_start over its rate (rate_limited) or without a physical uplink.
+//  - Passes the physical uplink in host_options (bind_interface_index + bind_interface): every probe
+//    socket is bound in Go to that interface and never passes the tunnel's socket callback
+//    (amnezia_xray_setsockcallback, service/server/xray.cpp) - this file never calls it. No physical
+//    uplink (none, or a virtual interface such as a foreign VPN's utun owns the default route) = the
+//    contract's refusal {"error":"bad_request","detail":"host_options.bind_interface"} without asking
+//    the engine.
+//  - Owns the service's element of the Scanner's strict generation tuple (ScanNetworkGeneration.h,
+//    source "service"): a random 64-bit epoch per service start and a counter bumped when the physical
+//    uplink changes (index, name, default gateway, address set - a local hash, never logged or sent) or
+//    is interrupted. Fed by a read-only PF_ROUTE listener on macOS, by the service's NetworkWatcher and
+//    by a fresh sample at every scan_start / scan_poll (both platforms). Published as the QtRO property
+//    scanGeneration, and passed to the engine as host_options.gen with EVERY message: the engine stamps
+//    it into the progress "gen" and into each access attempt's "gen" (README of the bindings), so the
+//    reply bytes stay the engine's own.
+//  - Ends every scan (amnezia_xray_scan_stop_all, reason tunnel_stopped) before any tunnel start / stop /
+//    kill-switch change the service performs (ipc/ipcserver.cpp, client/daemon/daemon.cpp through
+//    tribeScanBeforeTunnelChange) and on service shutdown.
+//  - macOS kill switch (R6): while a scan runs and the service's pf root anchor is loaded, a
+//    group-scoped pass for the service's own sockets on the uplink (MacOSFirewall::scanExemptionRules,
+//    anchor tribe/160.allowScan): user applications never match it (they do not run with the service's
+//    group). Removed when the scan ends (final reply, stop-all, deadline + grace, shutdown) and at service
+//    start (crash recovery). Fail-closed: when the kill switch is ours but the exemption cannot be
+//    loaded, scan_start is refused ({"error":"internal","detail":"kill_switch_exemption"}).
+//
+// What it never does: start, stop or reconfigure a tunnel; register a socket callback; log a request, a
+// reply, a config, a token, a host, an address or an interface name (only ids, codes and sizes); retry.
+//
+// Security (no new capability): the IPC socket and its peer policy are the existing ones
+// (service/server/localserver.cpp: world-accessible, no peer validation - exactly like xrayStart, which
+// already runs any Xray JSON as root). A scan message cannot give a local process a data path (probe
+// instances have no inbound) and is bounded: size, rate, queue, known actions only.
+//
+// AmneziaWG probe runner (lane L3, not here yet): see the extension point in tribe_scan.cpp.
+//
+// Upstream Amnezia has no counterpart. Tests: service/server/tests/build_tribe_scan.sh.
+#pragma once
+
+#include <QByteArray>
+#include <QList>
+#include <QMutex>
+#include <QString>
+#include <QStringList>
+
+#include <atomic>
+#include <functional>
+
+#include "core/serviceEngine/ScanNetworkGeneration.h"
+#include "rep_ipc_scan_interface_source.h"
+
+class QObject;
+class QSocketNotifier;
+class QThread;
+
+namespace avpn {
+
+// --- limits -------------------------------------------------------------------------------------------------
+
+inline constexpr int kTribeScanIpcVersion = 1;
+// One message: a scan_start with every own node (tens of KiB each) or a scan_add with up to 12 provider
+// profiles (<= 256 KiB each, spec D3) stays far below this.
+inline constexpr qsizetype kTribeScanMaxMessageBytes = 8 * 1024 * 1024;
+inline constexpr int kTribeScanMaxPending = 16;           // queued + in the engine
+inline constexpr qint64 kTribeScanRateWindowMs = 1000;    // every message (poll period >= 100 ms)
+inline constexpr int kTribeScanRateMax = 40;
+inline constexpr qint64 kTribeScanStartWindowMs = 10000;  // scan_start (each builds new probe cores)
+inline constexpr int kTribeScanStartMax = 6;
+inline constexpr int kTribeScanStopBeforeTunnelMs = 1000; // stop-all wait before a tunnel change
+inline constexpr int kTribeScanStopOnQuitMs = 2000;
+inline constexpr int kTribeScanStopForAppMs = 500;        // scanStopAll from the app
+inline constexpr qint64 kTribeScanDisarmGraceMs = 5000;   // pf exemption outlives deadline_ms by this
+
+// IPC answers of scanSubmit (ipc_scan_interface.rep).
+enum class TribeScanSubmit : int { Accepted = 0, TooLarge = 1, RateLimited = 2, QueueFull = 3, ShuttingDown = 4 };
+
+// --- pure parts (unit-tested) ---------------------------------------------------------------------------------
+
+// Sliding window over a monotonic clock in ms: admit() records the event when it is admitted.
+class TribeScanRateWindow
+{
+public:
+    TribeScanRateWindow(qint64 windowMs, int max) : m_windowMs(windowMs), m_max(max) {}
+    bool admit(qint64 nowMs);
+
+private:
+    qint64 m_windowMs;
+    int m_max;
+    QList<qint64> m_events;
+};
+
+// The default-route interface as the service sees it now.
+struct TribeScanUplink {
+    QString name;
+    int index = 0;
+    QString gateway;
+    QStringList addresses; // the interface's IP addresses
+    bool up = false;       // IsUp and IsRunning
+    bool loopback = false;
+    bool virtualType = false; // QNetworkInterface::Virtual (wintun, wireguard-nt, utun where Qt says so)
+};
+
+// utun / ipsec / ppp / gif / stf / bridge / awdl / llw (the list of macosroutemonitor.cpp isVirtualIfname).
+bool tribeScanIsVirtualIfname(const QString &name);
+// A physical uplink probes may bind to.
+bool tribeScanUplinkUsable(const TribeScanUplink &u);
+// Local hash of the path facts (index, name, gateway, sorted addresses); "" when not usable.
+QByteArray tribeScanUplinkFingerprint(const TribeScanUplink &u);
+// The element as the wire carries it (the scanGeneration property; host_options.gen).
+QByteArray tribeScanGenerationJson(const ScanNetSource &g);
+
+// host_options of one message: "gen" always; for scan_start also the uplink to bind to,
+// {"bind_interface_index":n} plus "bind_interface" when the name is a plain BSD name
+// ([A-Za-z0-9]{1,15}; a Windows friendly name is not - the index alone is used there).
+QByteArray tribeScanHostOptions(const ScanNetSource &gen, const TribeScanUplink *bindTo = nullptr);
+
+// The service's element of the strict generation tuple.
+class TribeScanGeneration
+{
+public:
+    explicit TribeScanGeneration(quint64 epoch) : m_epoch(epoch) {}
+    // One sample of the uplink fingerprint ("" = no usable uplink, itself a path state). The first
+    // sample sets the baseline; later the counter grows when the fingerprint differs or `loss` is set
+    // (the monitor saw the path interrupted). true = the counter moved.
+    bool observe(const QByteArray &fingerprint, bool loss);
+    ScanNetSource now() const;
+
+private:
+    quint64 m_epoch;
+    qint64 m_counter = 0;
+    bool m_haveBaseline = false;
+    QByteArray m_fingerprint;
+};
+
+// The few request facts the service acts on (it never trusts more than this).
+struct TribeScanRequestInfo {
+    bool object = false; // a JSON object
+    QString action;
+    QString scanId;
+    qint64 deadlineMs = -1;
+};
+TribeScanRequestInfo tribeScanInspectRequest(const QByteArray &message);
+bool tribeScanKnownAction(const QString &action);
+
+struct TribeScanReplyInfo {
+    QString type;  // scan_caps | scan_ack | scan_progress | scan_freeze_ack | "" (error or not JSON)
+    QString error; // the error code of an error reply
+    QString scanId;
+    bool finalTotals = false; // "final": true
+};
+TribeScanReplyInfo tribeScanInspectReply(const QByteArray &reply);
+
+// One PF_ROUTE message (macOS): `resample` = worth a fresh uplink sample; `loss` = the current uplink
+// (index) lost its default route, an address or its link. Cloned and host routes are ignored.
+struct TribeScanRouteEvent {
+    bool resample = false;
+    bool loss = false;
+};
+TribeScanRouteEvent tribeScanRouteEvent(const char *msg, qsizetype len, int uplinkIndex);
+
+// --- what the host runs on ---------------------------------------------------------------------------------------
+
+struct TribeScanDeps {
+    // The engine (amnezia_xray_scan_message / amnezia_xray_scan_stop_all in production).
+    std::function<QByteArray(const QByteArray &message, const QByteArray &hostOptions)> message;
+    std::function<bool(int waitMs)> stopAll;
+    std::function<TribeScanUplink()> uplink;
+    // The scan-lifetime kill-switch exemption (macOS pf; no-ops elsewhere). arm: 1 = armed, 0 = not
+    // needed (no kill switch of ours), -1 = needed but failed - the scan is then refused, because probes
+    // into a blocking kill switch would read as unreachable nodes and, for the direct access attempts, as
+    // "the access network cannot reach the probe host" (false exclusion evidence, plan §2.2c, §2.8).
+    std::function<int(const QString &ifname)> armFirewall;
+    std::function<void()> disarmFirewall;
+    bool routeMonitor = true; // the macOS PF_ROUTE listener
+};
+
+// Production dependencies: the bindings, NetworkUtilities::getGatewayAndIface, MacOSFirewall.
+TribeScanDeps tribeScanServiceDeps();
+
+// The QtRO source of IpcScanInterface; lives on the service's main thread.
+class TribeScanHost : public IpcScanInterfaceSimpleSource
+{
+public:
+    explicit TribeScanHost(TribeScanDeps deps, QObject *parent = nullptr);
+    ~TribeScanHost() override;
+
+    int scanSubmit(quint64 requestId, const QString &message) override;
+    int scanStopAll() override;
+
+    // Ends every scan before the service changes a tunnel (blocks up to kTribeScanStopBeforeTunnelMs only
+    // while a scan runs; instant otherwise). `reason` is a short code for the log.
+    void stopAllBeforeTunnelChange(const char *reason);
+    // aboutToQuit: no more messages, stop-all, exemption removed, worker joined.
+    void shutdown();
+
+    // A path event from outside (the service's NetworkWatcher: networkChanged, or wakeup = `loss`: the
+    // path was down during the sleep).
+    void notePathEvent(bool loss);
+
+    // Test seam: the ms clock (monotonic in production).
+    void setClockForTest(std::function<qint64()> clock) { m_clock = std::move(clock); }
+
+private:
+    struct Active {
+        QString scanId;
+        quint64 serial = 0;
+        bool armed = false;
+    };
+
+    QByteArray process(const QByteArray &message);                // worker thread
+    void sample(const TribeScanUplink &up, bool loss);             // any thread
+    void publishGeneration(const ScanNetSource &g);                // any thread -> main
+    // The active scan ends ("" = whichever is active); its exemption is removed. Any thread.
+    void endActive(const QString &scanId, const char *why);
+    void scheduleDisarm(quint64 serial, qint64 afterMs);           // any thread -> main
+    void readRouteSocket();                                        // main thread (macOS)
+    qint64 nowMs() const;
+
+    TribeScanDeps m_deps;
+    std::function<qint64()> m_clock;
+    QThread *m_thread = nullptr;
+    QObject *m_workerContext = nullptr; // lives in m_thread
+    std::atomic<int> m_pending{0};
+    std::atomic<bool> m_shuttingDown{false};
+    std::atomic<bool> m_everStarted{false};
+    TribeScanRateWindow m_rate{kTribeScanRateWindowMs, kTribeScanRateMax};             // main thread
+    TribeScanRateWindow m_startRate{kTribeScanStartWindowMs, kTribeScanStartMax};      // worker thread
+
+    // m_fwMutex serializes every exemption change with the active-scan record it belongs to (taken
+    // before m_mutex); m_mutex guards m_gen, m_active, m_serial, m_lastUplinkIndex, m_published.
+    QMutex m_fwMutex;
+    mutable QMutex m_mutex;
+    TribeScanGeneration m_gen;
+    Active m_active;
+    quint64 m_serial = 0;
+    int m_lastUplinkIndex = 0;
+    ScanNetSource m_published;
+    bool m_havePublished = false;
+
+    int m_routeSocket = -1;
+    QSocketNotifier *m_routeNotifier = nullptr;
+};
+
+// For code outside the IPC server that changes a tunnel (client/daemon/daemon.cpp): ends every scan of
+// the service's host, if one exists. Main thread.
+void tribeScanBeforeTunnelChange(const char *reason);
+
+} // namespace avpn
