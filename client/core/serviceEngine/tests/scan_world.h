@@ -9,7 +9,7 @@
 //   filter {cc}   network_changed {network, cached, app_in_front}   app_foreground {}
 //   vpn_state {current}   manifest_ready {manifest (server body), own_nodes, fresh_failures, last_known_good,
 //   access, strict_unverifiable, upstream_names}   manifest_unavailable {reason}
-//   host_failed {scan_id, error}   host_progress {reply (the host's scan_progress JSON, decoded by
+//   host_failed {scan_id, error, start_accepted (default true)}   host_progress {reply (the host's scan_progress JSON, decoded by
 //   ScanHostContract.h)}   lease_granted {node_id, access}   lease_refused {node_id, code}
 //   light_fact {kind, state, chips, ok, bars, word, needs_button}   row_tapped {node_id}
 //   connect_failed {node_id}   attempt_ended {}   check_tapped {}   report_link_tapped {}
@@ -264,7 +264,8 @@ inline ScanStep applyScanEvent(ScanMachine &m, const QJsonObject &ev, bool *know
     if (e == QLatin1String("manifest_ready")) return m.manifestReady(manifestInputFrom(a), now);
     if (e == QLatin1String("manifest_unavailable")) return m.manifestUnavailable(a.value(QLatin1String("reason")).toString(), now);
     if (e == QLatin1String("host_failed"))
-        return m.hostFailed(a.value(QLatin1String("scan_id")).toString(), scanHostErrorFrom(a.value(QLatin1String("error")).toString()), now);
+        return m.hostFailed(a.value(QLatin1String("scan_id")).toString(), scanHostErrorFrom(a.value(QLatin1String("error")).toString()), now,
+                            a.value(QLatin1String("start_accepted")).toBool(true));
     if (e == QLatin1String("host_progress")) {
         const ScanHostReply r = scanDecodeReply(QJsonDocument(a.value(QLatin1String("reply")).toObject()).toJson(QJsonDocument::Compact));
         if (r.kind != ScanHostReplyKind::Progress)
@@ -385,6 +386,7 @@ struct World {
     QString cutApp;
     bool ruSplitOn = true;
     bool strict = false;        // features.upstream_unverifiable_strict
+    QString hostRefusesStart;   // the host answers scan_start with this error (e.g. "memory"): nothing admitted
     int manifestBytes = 20480;  // what the manifest + token really cost (a 304 + the token; a full 200 ~ 270000)
     // scripted events: time offset -> event builder (gets the driver to read state)
     QList<QPair<qint64, std::function<QJsonObject(qint64)>>> script;
@@ -504,6 +506,7 @@ struct Recorded {
     qint64 cap = -1;
     qint64 allowance = -1;     // the scan's one allowance (F6) and what of it is spent or reserved
     qint64 allowanceUsed = 0;
+    bool draining = false;     // a scan still settling its host bytes (must always have a wake)
 };
 
 // The driver: the coordinator + host + engine stand-in, all on the fake clock.
@@ -554,6 +557,7 @@ public:
     bool hostEnded = false;
     bool frozen = false;
     bool finalSent = false;
+    bool hostDead = false;
     bool closingReserved = false;
     ScanAccessAttempt opening, closing;
     QString hostReason;
@@ -568,8 +572,14 @@ public:
     ScanStep apply(const QJsonObject &e)
     {
         now = qint64(e.value(QLatin1String("now_ms")).toDouble());
+        if (e.value(QLatin1String("event")).toString() == QLatin1String("host_failed")
+            && !e.value(QLatin1String("args")).toObject().value(QLatin1String("host_alive")).toBool()) {
+            hostActive = false; // the host is gone: no poll, no freeze ack, no final
+            hostDead = true;
+        }
         const ScanStep s = applyScanEvent(m, e);
-        Recorded r{e, s, scanViewToJson(m.view(now)), m.spentBytes(), m.leaseReservedBytes(), m.capBytes(), m.allowanceBytes(), m.allowanceUsed()};
+        Recorded r{e, s, scanViewToJson(m.view(now)), m.spentBytes(), m.leaseReservedBytes(), m.capBytes(), m.allowanceBytes(), m.allowanceUsed(),
+                   m.draining()};
         steps << r;
         react(s);
         return s;
@@ -659,6 +669,12 @@ public:
                     schedule(now + 80, ev("manifest_ready", now + 80, manifestArgs(w)));
                 break;
             case ScanActionKind::StartHostScan:
+                if (!w.hostRefusesStart.isEmpty()) {
+                    const qint64 at = now + 20; // the error reply to scan_start
+                    schedule(at, ev("host_failed", at, {{QStringLiteral("scan_id"), a.scanId}, {QStringLiteral("error"), w.hostRefusesStart},
+                                                        {QStringLiteral("start_accepted"), false}}));
+                    break;
+                }
                 hostStart(a);
                 break;
             case ScanActionKind::AddHostCandidates:
@@ -869,6 +885,7 @@ public:
         hostEnded = false;
         frozen = false;
         finalSent = false;
+        hostDead = false;
         hostReason.clear();
         simAt = now;
         nextPoll = now + 300;
@@ -883,7 +900,7 @@ public:
     // scan_freeze: no admission from now on; the ack carries spent + reserved (unless this host never acks).
     void hostFreeze(const QString &scanId)
     {
-        if (scanId != hostId)
+        if (scanId != hostId || hostDead)
             return;
         frozen = true;
         gate.freeze();
@@ -921,7 +938,7 @@ public:
     // scan_cancel: everything stops; the totals come in the final progress or in the cancel ack.
     void hostCancel(const QString &scanId)
     {
-        if (scanId != hostId || finalSent)
+        if (scanId != hostId || finalSent || hostDead)
             return;
         hostEnd(QStringLiteral("cancelled"));
         hostActive = false;
