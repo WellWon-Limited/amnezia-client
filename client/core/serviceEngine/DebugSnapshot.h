@@ -1205,15 +1205,40 @@ inline QString physicalUplinkKind(const QList<PhysicalIface> &ifaces)
         return QStringLiteral("cellular");
     return QString();
 }
-// The network kind the Scanner uses: the path monitor's physical kind first, then the interface list, then the
-// platform's medium (doctorNetType) - which under the device's own VPN is the tunnel's and so last.
+// The network kind the Scanner uses, one order on every platform: the path monitor's physical kind first
+// (macOS UplinkMonitor::pathKind - the route table's physical default route under the VPN; iOS
+// IosScanHost::appPathKind), then the interface list (desktop only; iOS passes ""), then the platform's medium
+// (doctorNetType) - which under the device's own VPN is the tunnel's and so last. The monitor and the interface
+// list can differ (an Ethernet link with an address but no default route): the monitor wins and `disagree` asks
+// the caller to journal it once. The reporting key is built from `kind` (upstreamNetworkKey).
+struct ScanKindPick {
+    QString kind;
+    QString source; // "path" | "interfaces" | "platform" | "" (nothing known)
+    bool disagree = false;
+};
+inline ScanKindPick scanNetworkKindPick(const QString &pathKind, const QString &interfacesKind, const QString &platformMedium)
+{
+    ScanKindPick p;
+    if (!pathKind.isEmpty()) {
+        p.kind = pathKind;
+        p.source = QStringLiteral("path");
+        p.disagree = !interfacesKind.isEmpty() && interfacesKind != pathKind;
+        return p;
+    }
+    if (!interfacesKind.isEmpty()) {
+        p.kind = interfacesKind;
+        p.source = QStringLiteral("interfaces");
+        return p;
+    }
+    if (!platformMedium.isEmpty()) {
+        p.kind = platformMedium;
+        p.source = QStringLiteral("platform");
+    }
+    return p;
+}
 inline QString scanNetworkKindName(const QString &pathKind, const QString &interfacesKind, const QString &platformMedium)
 {
-    if (!pathKind.isEmpty())
-        return pathKind;
-    if (!interfacesKind.isEmpty())
-        return interfacesKind;
-    return platformMedium;
+    return scanNetworkKindPick(pathKind, interfacesKind, platformMedium).kind;
 }
 
 // Item 4 (TribeScanner::reportCheckRefused): why a full check could not start or submit, as the machine's shade

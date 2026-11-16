@@ -925,6 +925,29 @@ static void scannerPhysicalNetworkKind()
     // Only a tunnel, a link-local or a down interface: nothing physical known.
     CHECK(physicalUplinkKind({ifc("utun4", 1, true, {"10.8.0.2"}), ifc("en0", 1, true, {"169.254.3.4"}),
                               ifc("en5", 2, false, {"10.0.0.7"})}).isEmpty());
+    // One order on both platforms (scanNetworkKindPick), the reporting key from the same kind.
+    // macOS under its VPN: the monitor now names the route table's physical uplink; it wins over the list.
+    ScanKindPick mac = scanNetworkKindPick(QStringLiteral("wifi"), QStringLiteral("wifi"), QString());
+    CHECK(mac.kind == QLatin1String("wifi") && mac.source == QLatin1String("path") && !mac.disagree);
+    // An Ethernet link with an address but no default route: the list says ethernet, the monitor wifi -> the
+    // monitor's kind, the disagreement flagged for the journal.
+    mac = scanNetworkKindPick(QStringLiteral("wifi"), QStringLiteral("ethernet"), QString());
+    CHECK(mac.kind == QLatin1String("wifi") && mac.disagree);
+    CHECK(upstreamNetworkKey(mac.kind, QString(), QString(), 0) == QLatin1String("wifi"));
+    // The monitor without a kind (no route seen yet): the list, then the platform medium.
+    mac = scanNetworkKindPick(QString(), QStringLiteral("ethernet"), QStringLiteral("wifi"));
+    CHECK(mac.kind == QLatin1String("ethernet") && mac.source == QLatin1String("interfaces") && !mac.disagree);
+    CHECK(scanNetworkKindPick(QString(), QString(), QString()).source.isEmpty());
+    // iOS (no interface list): the app's own path monitor first - an iPhone on Wi-Fi with a SIM stays Wi-Fi
+    // although CoreTelephony makes the platform medium "cellular".
+    ScanKindPick ios = scanNetworkKindPick(QStringLiteral("wifi"), QString(), QStringLiteral("cellular"));
+    CHECK(ios.kind == QLatin1String("wifi") && ios.source == QLatin1String("path"));
+    CHECK(upstreamNetworkKey(ios.kind, QStringLiteral("250-02"), QStringLiteral("lte"), 0) == QLatin1String("wifi"));
+    ios = scanNetworkKindPick(QString(), QString(), QStringLiteral("cellular")); // the monitor knows nothing yet
+    CHECK(ios.kind == QLatin1String("cellular") && ios.source == QLatin1String("platform"));
+    CHECK(upstreamNetworkKey(ios.kind, QStringLiteral("250-02"), QStringLiteral("lte"), 0).startsWith(QLatin1String("cell:250-02:")));
+    ios = scanNetworkKindPick(QStringLiteral("cellular"), QString(), QStringLiteral("wifi"));
+    CHECK(ios.kind == QLatin1String("cellular"));
     // The reporting key from the physical kind: never "unknown" for a Mac on Wi-Fi under its VPN.
     CHECK(upstreamNetworkKey(QStringLiteral("wifi"), QString(), QString(), 0) == QLatin1String("wifi"));
     CHECK(upstreamNetworkKey(QString(), QString(), QString(), 0) == QLatin1String("unknown"));
