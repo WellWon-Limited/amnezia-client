@@ -1,0 +1,266 @@
+diff --git a/tribescan.go b/tribescan.go
+new file mode 100644
+index 0000000..4f66d4f
+--- /dev/null
++++ b/tribescan.go
+@@ -0,0 +1,67 @@
++package main
++
++// AVPN (amnezia-xray-bindings 1.4.0-tribe.1, patch 0001): C exports of the tribe-scan-v1 probe
++// engine (package tribescan, shared engine patch ../amnezia-libxray/patches/0012-tribe-scan-engine.patch)
++// for the desktop service. A probe instance is a SECOND core in the service's Go runtime, next to
++// and independent of the amnezia_xray_configure/start singleton; it never touches `server`.
++//
++// Socket protection is the probe's OWN: the service passes host_options.bind_interface[_index]
++// (required on macOS) and every probe socket - each outbound's, DNS, the reach dial - is bound to that
++// interface in Go (IP_BOUND_IF / IPV6_BOUND_IF, SO_BINDTODEVICE on Linux, IP_UNICAST_IF on Windows)
++// instead of passing the callback registered with amnezia_xray_setsockcallback (core 0011,
++// ContextWithSocketProtector). A probe never enters a tunnel that owns the default route; a failed
++// bind is the probe's error "bind_failed".
++// HTTPS is Go's own crypto/tls with the system roots: the service needs no TLS stack.
++
++/*
++#include <stdint.h>
++#include <stdlib.h>
++*/
++import "C"
++
++import (
++	"crypto/x509"
++	"runtime"
++
++	"xray_binding/tribescan"
++)
++
++var tribeScanTestRootCAs *x509.CertPool // test seam; nil in production (system roots)
++
++func tribeScanPlatform() tribescan.Platform {
++	name := map[string]string{"darwin": "macos", "windows": "windows", "linux": "linux"}[runtime.GOOS]
++	return tribescan.Platform{
++		Name:    name,
++		MaxFull: 2, // plan §2.4: composites two at a time
++		MaxLeg:  6, // legs share one instance per batch of 24
++		// macOS: the service must bind probe sockets to the uplink (a live AWG/Xray tunnel owns the
++		// default route); Windows/Linux may.
++		RequireBindInterface: runtime.GOOS == "darwin",
++		CanVerifyComposite:   true,
++		FootprintMB:          tribeScanFootprintMB,
++		RootCAs:              tribeScanTestRootCAs,
++	}
++}
++
++func tribeScanMessageJSON(messageJSON, hostOptionsJSON string) string {
++	return tribescan.Message(messageJSON, hostOptionsJSON, tribeScanPlatform())
++}
++
++// amnezia_xray_scan_message: one tribe-scan-v1 message (scan_caps / scan_start / scan_add /
++// scan_poll / scan_cancel) and its reply; host options (read by scan_start, NULL = none):
++// {"bind_interface": "en0"} or {"bind_interface_index": n} - required on macOS. Returns JSON (free
++// with amnezia_xray_free). Never blocks on the network; scan_cancel waits up to 2 s for the final
++// byte total, a scan_start that replaces a running scan up to 3 s.
++//
++//export amnezia_xray_scan_message
++func amnezia_xray_scan_message(cMessage *C.char, cHostOptions *C.char) *C.char {
++	return C.CString(tribeScanMessageJSON(C.GoString(cMessage), C.GoString(cHostOptions)))
++}
++
++// amnezia_xray_scan_stop_all: end the running scan (reason tunnel_stopped) and wait up to waitMs
++// (max 10000) until every probe instance is closed. {"stopped":bool}.
++//
++//export amnezia_xray_scan_stop_all
++func amnezia_xray_scan_stop_all(waitMs C.int64_t) *C.char {
++	return C.CString(tribescan.StopAllJSON(int64(waitMs)))
++}
+diff --git a/tribescan_darwin.go b/tribescan_darwin.go
+new file mode 100644
+index 0000000..800b958
+--- /dev/null
++++ b/tribescan_darwin.go
+@@ -0,0 +1,21 @@
++//go:build darwin
++
++package main
++
++// AVPN (patch 0001): the service's physical footprint for progress.mem_mb.
++
++/*
++#include <mach/mach.h>
++
++static double amnezia_xray_scan_footprint_mb(void) {
++	task_vm_info_data_t info;
++	mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
++	if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) {
++		return -1;
++	}
++	return (double)info.phys_footprint / (1024.0 * 1024.0);
++}
++*/
++import "C"
++
++func tribeScanFootprintMB() float64 { return float64(C.amnezia_xray_scan_footprint_mb()) }
+diff --git a/tribescan_other.go b/tribescan_other.go
+new file mode 100644
+index 0000000..5b1211b
+--- /dev/null
++++ b/tribescan_other.go
+@@ -0,0 +1,8 @@
++//go:build !darwin
++
++package main
++
++import "xray_binding/tribescan"
++
++// AVPN (patch 0001): resident set on Linux, -1 (unknown) on Windows.
++func tribeScanFootprintMB() float64 { return tribescan.ProcessRSSMB() }
+diff --git a/tribescan_test.go b/tribescan_test.go
+new file mode 100644
+index 0000000..dec1090
+--- /dev/null
++++ b/tribescan_test.go
+@@ -0,0 +1,146 @@
++//go:build tribescan_testkit
++
++package main
++
++// Gate of the bindings scan export (patch 0001), -race: probes run while the service's singleton
++// core (amnezia_xray_configure/start/stop: core.LoadConfig("json") + core.New + Start + Close) is
++// restarted, with a process-wide dialer controller registered the way amnezia_xray_setsockcallback
++// does it, and every probe socket bound to the loopback interface by host_options.bind_interface.
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"runtime"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++
++	clog "github.com/xtls/xray-core/common/log"
++	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/transport/internet"
++
++	"xray_binding/tribescan"
++)
++
++type tribeScanQuiet struct{}
++
++func (tribeScanQuiet) Handle(clog.Message) {}
++
++var tribeScanControllerOnce sync.Once
++var tribeScanControllerCalls atomic.Int64
++
++func tribeScanLoopback() string {
++	if runtime.GOOS == "linux" {
++		return "lo"
++	}
++	return "lo0"
++}
++
++func tribeScanRunExport(t *testing.T, req, opts string) *tribescan.KitResult {
++	t.Helper()
++	r := &tribescan.KitResult{}
++	raw := tribeScanMessageJSON(req, opts)
++	if json.Unmarshal([]byte(raw), &r.Ack); r.Ack.Type != "scan_ack" {
++		json.Unmarshal([]byte(raw), &r.Err)
++		r.Final = tribescan.Progress{Done: true, Reason: r.Err.Error}
++		return r
++	}
++	r.ScanID = r.Ack.ScanID
++	return tribescan.KitPoll(t, r, 30*time.Second, time.Now())
++}
++
++func TestTribeScanBindingsExport(t *testing.T) {
++	clog.RegisterHandler(tribeScanQuiet{})
++	srv := tribescan.NewProbeServer(t)
++	vless := tribescan.StartVlessServer(t, srv.Port)
++	tribeScanTestRootCAs = srv.Pool
++	t.Cleanup(func() { tribescan.StopAll(5 * time.Second); tribeScanTestRootCAs = nil })
++	tribeScanControllerOnce.Do(func() { // as amnezia_xray_setsockcallback (append-only, process-wide)
++		internet.RegisterDialerController(func(network, address string, c syscall.RawConn) error {
++			if address == fmt.Sprintf("127.0.0.1:%d", vless) {
++				tribeScanControllerCalls.Add(1)
++			}
++			return nil
++		})
++	})
++	opts := fmt.Sprintf(`{"bind_interface":%q}`, tribeScanLoopback())
++	var cands []map[string]any
++	for i := 0; i < 3; i++ {
++		cands = append(cands, tribescan.KitFullCandidate(fmt.Sprintf("full%d", i), vless))
++		cands = append(cands, tribescan.KitLegCandidate(fmt.Sprintf("leg%d", i), tribescan.VlessOutbound("proxy", vless), nil, nil))
++	}
++	req := func(id string) string { return tribescan.KitRequest(id, srv.Base(), nil, 30000, cands...) }
++
++	if runtime.GOOS == "darwin" {
++		if r := tribeScanRunExport(t, req("no-bind"), ""); r.Err.Error != "bad_request" {
++			t.Fatalf("macOS without bind_interface: %+v", r.Err)
++		}
++	}
++	var caps tribescan.Caps
++	json.Unmarshal([]byte(tribeScanMessageJSON(`{"action":"scan_caps"}`, "")), &caps)
++	if caps.MaxFullConcurrent != 2 || caps.MaxLegConcurrent != 6 || !caps.CanVerifyComposite || caps.NeedsVPN {
++		t.Fatalf("caps %+v", caps)
++	}
++	before := tribeScanControllerCalls.Load()
++	r := tribeScanRunExport(t, req("steady"), opts)
++	if r.Final.Reason != tribescan.ReasonComplete || len(r.Data()) != 6 {
++		t.Fatalf("steady %+v %+v", r.Final, r.Err)
++	}
++	// The service's own callback (amnezia_xray_setsockcallback) is bypassed: probe sockets are bound
++	// by the probe's protector (review F3).
++	if tribeScanControllerCalls.Load() != before {
++		t.Fatalf("%d probe sockets passed the service's process-wide callback", tribeScanControllerCalls.Load()-before)
++	}
++
++	// The service's singleton tunnel core restarts while probes run.
++	raw, _ := json.Marshal(tribescan.TunnelConfig(vless, tribescan.FreePort(t)))
++	srv.SetMode("slow_first_byte", false)
++	srv.Delay.Store(150)
++	var restarts atomic.Int32
++	stop := make(chan struct{})
++	var wg sync.WaitGroup
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		for {
++			select {
++			case <-stop:
++				return
++			default:
++			}
++			cfg, err := core.LoadConfig("json", bytes.NewReader(raw))
++			if err != nil {
++				t.Error(err)
++				return
++			}
++			inst, err := core.New(cfg)
++			if err != nil || inst.Start() != nil {
++				t.Error("tunnel core did not start")
++				return
++			}
++			time.Sleep(15 * time.Millisecond)
++			inst.Close()
++			restarts.Add(1)
++		}
++	}()
++	for i := 0; i < 3; i++ {
++		r := tribeScanRunExport(t, req(fmt.Sprintf("churn%d", i)), opts)
++		for _, d := range r.Data() {
++			if d.Error != "" || d.ShaOK == nil || !*d.ShaOK {
++				t.Fatalf("scan %d during tunnel restarts: %+v", i, d)
++			}
++		}
++	}
++	close(stop)
++	wg.Wait()
++	t.Logf("tunnel restarts during 3 scans: %d; controller calls %d", restarts.Load(), tribeScanControllerCalls.Load())
++	if restarts.Load() < 10 || tribescan.LiveInstances() != 0 {
++		t.Fatalf("restarts %d live %d", restarts.Load(), tribescan.LiveInstances())
++	}
++	if mb := tribeScanFootprintMB(); runtime.GOOS == "darwin" && mb <= 0 {
++		t.Fatalf("footprint %v", mb)
++	}
++}

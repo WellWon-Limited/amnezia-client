@@ -31,7 +31,14 @@ class AmneziaLibxray(ConanFile):
     # reserved place for the scanner exports) and 0010 (no geo data in the AAR: the core never
     # reads APK assets, the app ships the cut tribe-xray-geo pair on disk). package() refuses an
     # artifact whose sha256 differs from the lock recorded in _pins_by_version.
-    version = "1.0.3-tribe.2"
+    # tribe.3: tribe.2 (all unchanged) + the Scanner's probe engine: shared core 0011 (per-instance
+    # dialer state and the probe's own socket protector), shared engine 0012 (package tribescan, the
+    # same file as awg-apple's and amnezia-xray-bindings') and 0013 (root gomobile exports
+    # TribeScanMessage / TribeScanStopAll / TribeScanSetProtector + const TribeScanABI, in the place
+    # 0009 reserved). NOT LOCKED YET: package() refuses it until two clean builds (JDK 17, NDK
+    # 27.0.11718014) give the same sha256 and it is recorded below; the app keeps tribe.2 until then.
+    # Rebuilding tribe.2 from this recipe: set `version` back to it (its pins are unchanged).
+    version = "1.0.3-tribe.3"
     settings = "os", "arch", "compiler"
 
     # Core + Go per version (absent = tribe.1: the upstream go.mod pin v1.260728.0, Go 1.26.0).
@@ -48,6 +55,7 @@ class AmneziaLibxray(ConanFile):
         "javac": 21,
         "embedded_geo": True,
         "tribe_stats": False,
+        "tribe_scan": False,
         "artifact_sha256": "3bc7786bc21db0a5af66a268ab9ab34ad1158ad0fbd8cc63d2b9513eabf4984c",
     }
     _pins_by_version = {
@@ -60,9 +68,24 @@ class AmneziaLibxray(ConanFile):
             "javac": 17,
             "embedded_geo": False,
             "tribe_stats": True,
+            "tribe_scan": False,
             # Clean Conan homes at different paths, built in parallel, JDK 17 and NDK
             # 27.0.11718014, gave these bytes three times (2026-11-16).
             "artifact_sha256": "df35c00cb5fa4478cbcc323b153dc31b0c1af68b1ab62b6c4c1a6310c4478deb",
+        },
+        "1.0.3-tribe.3": {
+            "go": "1.27.4",
+            "core": "1.261101.0",
+            "core_patches": ("0004-xray-core-261101-controller-errors.patch",
+                             "0008-xray-core-261101-counted-buffered-flush.patch",
+                             "0011-xray-core-261101-instance-dialer-state.patch"),
+            "ndk": "27.0.11718014",
+            "javac": 17,
+            "embedded_geo": False,
+            "tribe_stats": True,
+            "tribe_scan": True,
+            # Pending: two clean builds with the same bytes, then record their sha256 here.
+            "artifact_sha256": None,
         },
     }
     # Every ABI gomobile emits; the app's deploy/build.sh ships the same four.
@@ -85,6 +108,11 @@ class AmneziaLibxray(ConanFile):
 
     def export_sources(self):
         export_conandata_patches(self)
+        # The app's shared tribe-scan-v1 vectors (client/core/serviceEngine/tests/vectors), replayed by
+        # tribescan's TestTribeScanSharedVectors; absent in a tree without them (the test then skips).
+        copy(self, "scan_host_vectors.json",
+             src=os.path.join(self.recipe_folder, "..", "..", "client", "core", "serviceEngine", "tests", "vectors"),
+             dst=os.path.join(self.export_sources_folder, "vectors"))
         for core_patch in self._pins["core_patches"]:
             copy(
                 self,
@@ -265,6 +293,18 @@ class AmneziaLibxray(ConanFile):
                 # tribe.2 (0009): the root export Kotlin calls reads the instance the root
                 # RunXray started, with the protect callback armed; idle/stopped JSON frozen.
                 self.run("go test -count=1 -run '^TestTribeRootExports$' .")
+            if self._pins["tribe_scan"]:
+                # tribe.3 (core 0011 + engine 0012 + 0013): a second core instance no longer changes
+                # how the first one dials, probe sockets run only their own protector; full and leg
+                # probes through real core instances (and the app's vectors when present); the root
+                # exports: probe protector required, the tunnel's protect slot never called.
+                copy(self, "scan_host_vectors.json", src=os.path.join(self.source_folder, "vectors"),
+                     dst=os.path.join(self.source_folder, "tribescan", "testdata"))
+                self.run("go test -race -count=1 "
+                         "-run '^(TestTribeDialerStatePerInstance|TestTribeSocketProtectorReplacesControllers)$' "
+                         "github.com/xtls/xray-core/transport/internet")
+                self.run("go test -race -count=1 -tags tribescan_testkit ./tribescan")
+                self.run("go test -race -count=1 -tags tribescan_testkit -run '^TestTribeScanAndroidExport$' .")
             self.run(
                 "go test -count=1 -run '^TestTribeExternalControllerErrorsArePropagated$' "
                 "github.com/xtls/xray-core/transport/internet"
@@ -314,6 +354,9 @@ class AmneziaLibxray(ConanFile):
         expected = [b"runXray", b"stopXray", b"registerSocketControllers", b"clearSocketControllers"]
         if self._pins["tribe_stats"]:
             expected += [b"tribeOutboundStatsJSON", b"TribeStatsABI", b"libxray-tribe-stats-v1"]
+        if self._pins.get("tribe_scan"):
+            expected += [b"tribeScanMessage", b"tribeScanStopAll", b"tribeScanSetProtector", b"TribeScanABI",
+                         b"libxray-tribe-scan-v1"]
         absent = [name.decode() for name in expected if name not in bound]
         if absent:
             raise ConanException(f"LibXray.class does not bind {absent}")
@@ -352,6 +395,9 @@ class AmneziaLibxray(ConanFile):
             # tribe.2+: LibXray.tribeOutboundStatsJSON() present (0009); "" = absent.
             "AMNEZIA_LIBXRAY_TRIBE_STATS_ABI":
                 "libxray-tribe-stats-v1" if self._pins["tribe_stats"] else "",
+            # tribe.3+: TribeScanMessage / TribeScanStopAll / TribeScanSetProtector (0013); "" = absent.
+            "AMNEZIA_LIBXRAY_TRIBE_SCAN_ABI":
+                "libxray-tribe-scan-v1" if self._pins.get("tribe_scan") else "",
             # "0" (tribe.2+): no assets/geo in the AAR; the app must ship tribe-xray-geo.
             "AMNEZIA_LIBXRAY_GEO_EMBEDDED": "1" if self._pins["embedded_geo"] else "0",
         })

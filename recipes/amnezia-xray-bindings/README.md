@@ -1,0 +1,67 @@
+# amnezia-xray-bindings (Tribe recipe)
+
+Upstream `amnezia-xray-bindings` v1.4.0 (the desktop service's Xray: `amnezia_xray_configure`,
+`_start`, `_stop`, `_setsockcallback`, `_setloghandler`) with the Xray core moved to
+`amnezia-xray-core` v1.261101.0 (Go 1.27.4) and, in `1.4.0-tribe.1` (unreleased), the Scanner's
+probe engine.
+
+## Build
+
+`build()` applies `patches/0001-tribe-scan-probe.patch` (conandata) and the shared engine
+`../amnezia-libxray/patches/0012-tribe-scan-engine.patch` (package `tribescan/`, the same file as
+awg-apple's and the Android AAR's) to the source tree, pins the core with `go mod edit -replace`
++ `go get .`, then copies the pinned core out of the module cache into `tribe-xray-core/`, applies
+`../amnezia-libxray/patches/0011-xray-core-261101-instance-dialer-state.patch` to that copy and
+replaces the module with it (module mode, no vendor tree); the build fails unless `go list -m`
+resolves `github.com/xtls/xray-core` to `./tribe-xray-core`. Host builds run the gates (all
+`-race`): core `TestTribeDialerStatePerInstance` + `TestTribeSocketProtectorReplacesControllers`,
+`go test -tags tribescan_testkit ./tribescan`, and `TestTribeScanBindingsExport` (probes while the
+service's singleton core restarts, the service's own socket callback never reached by a probe
+socket). `AMNEZIA_XRAY_BINDINGS_TRIBE_SCAN_ABI` = `libxray-tribe-scan-v1`.
+
+## Scanner C API (ABI `libxray-tribe-scan-v1`, for the service lane)
+
+```c
+char *amnezia_xray_scan_message(char *message, char *host_options);  /* free with amnezia_xray_free */
+char *amnezia_xray_scan_stop_all(int64_t waitMs);                     /* free with amnezia_xray_free */
+```
+
+(cgo writes them into `amnezia_xray.h`; the arguments are `char *` there.)
+
+- `amnezia_xray_scan_message`: one app message of the `tribe-scan-v1` contract
+  (`client/core/serviceEngine/ScanHostContract.h`: `scan_caps`, `scan_start`, `scan_add`,
+  `scan_poll`, `scan_freeze`, `scan_cancel`) passed AS IS from the QtRO slot, and its reply JSON.
+  `host_options` is read by `scan_start` (NULL = none): `{"bind_interface": "en0"}` or
+  `{"bind_interface_index": n}` - the physical uplink; REQUIRED on macOS (`bad_request` /
+  `host_options.bind_interface` without it), optional on Windows / Linux.
+- `amnezia_xray_scan_stop_all(waitMs)`: ends the running scan (reason `tunnel_stopped`) and waits up
+  to `waitMs` (max 10000) until every probe instance is closed; `{"stopped":bool}`. Call it before
+  the service stops or reconfigures its tunnel.
+- Threading: safe from any thread, concurrently with `amnezia_xray_configure/start/stop`. Nothing
+  blocks on the network: `scan_poll` / `scan_add` / `scan_caps` / `scan_freeze` answer at once,
+  `scan_cancel` waits up to 1.5 s for the final byte total, a replacing `scan_start` up to 3 s.
+- Caps: `platform` `macos` / `windows` / `linux`, 2 full probes at once (composites verified), 6
+  legs at once on one shared instance, no `awg_mini` (a separate runner), `needs_vpn` false.
+- A probe instance is a SECOND core in the service's Go runtime, independent of the singleton
+  (`server` is never touched). Its sockets - every outbound, DNS, the reach dial and the direct
+  access check - are bound to `bind_interface` in Go (`IP_BOUND_IF` / `IPV6_BOUND_IF` on macOS,
+  `SO_BINDTODEVICE` on Linux, `IP_UNICAST_IF` on Windows) and do NOT pass the callback registered
+  with `amnezia_xray_setsockcallback` (core 0011); a probe therefore never enters a tunnel that owns
+  the default route (a live AWG `amneziawg-go` or Xray utun), and a failed bind is the probe's
+  error `bind_failed`. HTTPS is Go's own `crypto/tls` with the system roots: the service needs no TLS
+  stack (no Qt TLS plugin).
+- Known limits: the macOS kill switch's pf anchors may drop probe traffic to node IPs (plan R6, not
+  checked here); in a service process where no tunnel Xray ever started, xray-core's default log
+  handler prints every level to stdout (`/tmp/tribe-daemon.log`), probe instances included - the
+  service may install a quiet handler while no tunnel runs.
+
+Message formats, items, errors, byte gate, freeze / cancel: `recipes/awg-apple/README.md`
+("tribe-scan"), the same engine.
+
+Build lists: no new file for the service's CMake (the exports live in `libamnezia_xray.a` and its
+header); the service lane adds its own `service/server/tribe_scan.{h,cpp}` to
+`service/server/CMakeLists.txt` and the QtRO slots in `ipc/ipc_interface.rep` / `ipc/ipcserver.*`.
+
+Checked on this Mac: macOS arm64 build and gates; Windows amd64 (`c-shared` DLL) and Linux amd64 /
+arm64 (`c-shared` .so) cross-builds of the patched tree link with `zig cc` (the Linux c-archive needs
+a Linux `ar`); no Windows or Linux run.

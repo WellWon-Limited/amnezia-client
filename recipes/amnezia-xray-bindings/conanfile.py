@@ -1,5 +1,14 @@
 from conan import ConanFile
-from conan.tools.files import get, copy, collect_libs, chdir, rename
+from conan.tools.files import (
+    apply_conandata_patches,
+    chdir,
+    collect_libs,
+    copy,
+    export_conandata_patches,
+    get,
+    patch,
+    rename,
+)
 from conan.tools.layout import basic_layout
 from conan.errors import ConanException, ConanInvalidConfiguration
 from conan.tools.gnu import Autotools, AutotoolsToolchain
@@ -10,6 +19,8 @@ from conan.tools.env import Environment
 import io
 import os
 import shlex
+import shutil
+import stat
 
 
 class AmneziaXrayBindings(ConanFile):
@@ -18,12 +29,21 @@ class AmneziaXrayBindings(ConanFile):
     # (amnezia-xray-core v1.260728.0) to v1.261101.0 by a `go mod edit -replace` in build(); no
     # source patch. Built with Go 1.27.4 (the new core declares `go 1.27`). Upstream v1.5.0 still
     # pins 260728, so there is no upstream tag to move to.
+    # tribe.1 (unreleased) also carries the Scanner's probe engine: 0001 (C exports
+    # amnezia_xray_scan_start/poll/cancel, ABI libxray-tribe-scan-v1), the shared engine
+    # ../amnezia-libxray/patches/0012-tribe-scan-engine.patch (package tribescan) and core 0011
+    # (per-instance dialer state and the probe's own socket protector, applied to a local copy of the
+    # pinned core that replaces it).
     version = "1.4.0-tribe.1"
     settings = "os", "arch", "compiler"
 
     _upstream_version = "1.4.0"
     _xray_core_version = "1.261101.0"
     _go_version = "1.27.4"
+    # Shared with awg-apple / amnezia-libxray (../amnezia-libxray/patches).
+    _core_patches = ("0011-xray-core-261101-instance-dialer-state.patch",)
+    _engine_patches = ("0012-tribe-scan-engine.patch",)
+    _local_core = "tribe-xray-core"
 
     _arch_map = {
         "x86": "386",
@@ -51,6 +71,17 @@ class AmneziaXrayBindings(ConanFile):
     @property
     def _is_windows(self):
         return str(self.settings.os).startswith("Windows")
+
+    def export_sources(self):
+        export_conandata_patches(self)
+        # The app's shared tribe-scan-v1 vectors (client/core/serviceEngine/tests/vectors), replayed by
+        # tribescan's TestTribeScanSharedVectors; absent in a tree without them (the test then skips).
+        copy(self, "scan_host_vectors.json",
+             src=os.path.join(self.recipe_folder, "..", "..", "client", "core", "serviceEngine", "tests", "vectors"),
+             dst=os.path.join(self.export_sources_folder, "vectors"))
+        for shared in self._core_patches + self._engine_patches:
+            copy(self, shared, src=os.path.join(self.recipe_folder, "..", "amnezia-libxray", "patches"),
+                 dst=os.path.join(self.export_sources_folder, "patches"))
 
     def config_options(self):
         self.package_type = "shared-library" if self._is_windows else "static-library"
@@ -120,9 +151,60 @@ class AmneziaXrayBindings(ConanFile):
             raise ConanException(
                 f"xray-core resolves to {resolved.getvalue().strip()!r}, expected {expected!r}")
 
+    def _patch_core_locally(self):
+        """Copy the pinned core out of the module cache, apply the core patches to the copy and
+        replace the module with it (module mode; no vendor tree)."""
+        env = Environment()
+        env.define("GOFLAGS", "")
+        env.define("GOTOOLCHAIN", "local")
+        with env.vars(self).apply():
+            pinned = io.StringIO()
+            self.run("go list -m -f '{{.Dir}}' github.com/xtls/xray-core", stdout=pinned)
+            local = os.path.join(self.source_folder, self._local_core)
+            if os.path.exists(local):
+                shutil.rmtree(local)
+            shutil.copytree(pinned.getvalue().strip(), local)
+            for root, dirs, files in os.walk(local):
+                for name in dirs + files:
+                    path = os.path.join(root, name)
+                    os.chmod(path, os.stat(path).st_mode | stat.S_IWUSR)
+            for core_patch in self._core_patches:
+                patch(self, base_path=local, patch_file=os.path.join(self.source_folder, "patches", core_patch))
+            self.run(f"go mod edit -replace=github.com/xtls/xray-core=./{self._local_core}")
+            self.run("go get .")
+            resolved = io.StringIO()
+            self.run("go list -m -f '{{.Replace.Path}}' github.com/xtls/xray-core", stdout=resolved)
+        if resolved.getvalue().strip() != f"./{self._local_core}":
+            raise ConanException(f"xray-core is not the patched local copy: {resolved.getvalue().strip()!r}")
+
+    def _gates(self):
+        env = Environment()
+        env.define("GOFLAGS", "")
+        env.define("GOTOOLCHAIN", "local")
+        env.define("GOOS", "")  # host tests
+        env.define("CGO_ENABLED", "1")
+        with env.vars(self).apply():
+            # core 0011: a second core instance no longer changes how the first one dials, and probe
+            # sockets run only their own protector.
+            self.run("go test -race -count=1 "
+                     "-run '^(TestTribeDialerStatePerInstance|TestTribeSocketProtectorReplacesControllers)$' "
+                     "github.com/xtls/xray-core/transport/internet")
+            # engine 0012 and the exports of 0001 next to a restarting singleton core.
+            self.run("go test -race -count=1 -tags tribescan_testkit ./tribescan")
+            self.run("go test -race -count=1 -tags tribescan_testkit -run '^TestTribeScanBindingsExport$' .")
+
     def build(self):
         with chdir(self, self.source_folder):
+            apply_conandata_patches(self)
+            for engine_patch in self._engine_patches:
+                patch(self, base_path=self.source_folder,
+                      patch_file=os.path.join(self.source_folder, "patches", engine_patch))
+            copy(self, "scan_host_vectors.json", src=os.path.join(self.source_folder, "vectors"),
+                 dst=os.path.join(self.source_folder, "tribescan", "testdata"))
             self._pin_core()
+            self._patch_core_locally()
+            if not self._is_windows and str(self.settings.os) == str(self._host_os()):
+                self._gates()
             for arch in self._archs:
                 build_dir = os.path.join(self.build_folder, arch) if self._is_multiarch else self.build_folder
                 goarch = self._arch_map.get(arch)
@@ -156,6 +238,10 @@ class AmneziaXrayBindings(ConanFile):
 
                 copy(self, "*.h", os.path.join(self.build_folder, self._archs[0]), self.build_folder)
 
+    def _host_os(self):
+        import platform
+        return {"Darwin": "Macos", "Linux": "Linux", "Windows": "Windows"}.get(platform.system(), "")
+
     def _rename_header(self):
         if not self._is_windows:
             rename(self,
@@ -173,6 +259,8 @@ class AmneziaXrayBindings(ConanFile):
     def package_info(self):
         self.cpp_info.set_property("cmake_target_name", "amnezia::xray-bindings")
         self.cpp_info.set_property("cmake_extra_variables", {
+            # amnezia_xray_scan_start/poll/cancel (patch 0001, recipes/amnezia-xray-bindings/README.md).
+            "AMNEZIA_XRAY_BINDINGS_TRIBE_SCAN_ABI": "libxray-tribe-scan-v1",
             "AMNEZIA_XRAY_BINDINGS_UPSTREAM_VERSION": self._upstream_version,
             "AMNEZIA_XRAY_BINDINGS_CORE_VERSION": self._xray_core_version,
             "AMNEZIA_XRAY_BINDINGS_GO_VERSION": self._go_version,
