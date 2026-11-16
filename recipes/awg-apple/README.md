@@ -447,9 +447,30 @@ Host additions to `tribe-scan-v1` (the app's decoder ignores them; listed for th
 candidate `bytes` / `total_ms` (per-job size and budget, e.g. a 24 KiB race probe), data item `dns`
 (per-resolver detail) and the item error `bind_failed`.
 
+**Log privacy.** The tunnel's Xray log (`xray-core.log` at info, whose tail the status reply
+carries into diagnostics) or, without a tunnel core, Xray's default stdout handler never sees what a
+probe dials. Core 0011 adds log scopes: every probe instance is created, and every probe dial made,
+under a scope (`log.ContextWithScope`) whose handler drops all of Xray's messages before they are
+built; `errors.LogX`, the access log, the DNS log and the WireGuard outbound's logger honour it.
+Lines Xray writes without a context still reach the process log, so the hosts, addresses,
+credentials, paths and keys of every queued candidate (and its entry IP) are registered as terms
+(`log.RedactTerms`) until 30 s after the scan stops; such a line keeps its place, type and severity
+with each term replaced by `[redacted]` (REALITY `serverName` and the profile's DNS servers are not
+terms: public names the tunnel's own lines carry too). gRPC's own stderr logger gets the same masking
+(set once at package init, same env levels as gRPC's default). REALITY `show` (stdout prints of the
+session id, which holds the shortId) is removed from every probe config. A probe leaves exactly one
+line: `tribescan: scan=<id> probe=<id> kind=<kind> error=<code|ok> reach_ms= ttfb_ms= duration_ms=
+bytes= spent= retries=` (an id that is unsafe or names a term becomes `#<n>`), written to the
+extension's WireGuard logger when one is set (`api-tribescan-log.go`), else to the process Xray log at
+info. Gates: core `TestTribeLogScopePerInstance` + `TestTribeLogScopeAndRedaction`, engine
+`TestTribeScanLogPrivacy` (stdout, stderr and the tunnel's error/access/DNS log captured during a scan
+with recognisable fake provider hosts and a REALITY `show` profile, with Xray's default handler and
+then next to a tunnel instance logging its own traffic at debug: no host, no REALITY print, the
+tunnel's own lines present, a context-free line masked not dropped, one line per probe).
+
 **Untouched process state.** A probe instance never calls `RunXray` / `InitEnv`, never touches
 libXray's `coreServer`, never registers a log handler (Xray's handler is process-wide; the log app is
-removed from every probe config) and enables no stats (the tunnel's meter never counts a probe byte,
+removed from every probe config; its messages go to its scope, above) and enables no stats (the tunnel's meter never counts a probe byte,
 gate). Core patch 0011 (`../amnezia-libxray/patches/0011-xray-core-261101-instance-dialer-state.patch`) also fixes a real cross-instance bug of xray-core 26.10.31: every `core.New`
 replaced the process-wide DNS client (`domainStrategy` lookups) and outbound manager (`dialerProxy`
 hops) with its own, so a second instance made the tunnel resolve with the probe's DNS and look its
@@ -464,13 +485,13 @@ MB). Wall time against local servers holding each sized body 300 ms: full probe 
 The NE adds the tunnel core, hev and Swift (lane-memory §2); the iPhone number is device-only.
 
 Gates (all `-race`): `TestTribeDialerStatePerInstance` + `TestTribeSocketProtectorReplacesControllers`
-(vendored core), `go test -tags tribescan_testkit ./tribescan` (full and leg probes through real core
++ `TestTribeLogScopePerInstance` + `TestTribeLogScopeAndRedaction` (vendored core), `go test -tags tribescan_testkit ./tribescan` (full and leg probes through real core
 instances against a local VLESS server core and an HTTPS `/v1/probe`: success timings and same
 connection, every failure class, early retry, cancel / replace / StopAll, deadline, pools and
 instance caps, queue order with one slot, leaks of goroutines and fds, panic, memory guard at start /
 launch / run, reach pacing, budget, `scan_add`, messages, own protection with a live core, interface
 binding, the tunnel's log handler and counters untouched, leg batches, leg config shapes, DNS plan,
-per-job bytes), and the export test (`api-tribescan_test.go`, tags `tribe_callback_test
+per-job bytes, log privacy), and the export test (`api-tribescan_test.go`, tags `tribe_callback_test
 tribescan_testkit`: libXray's tunnel core restarted while probes run, probes with the tunnel callback
 rejecting or cleared, StopAll).
 
@@ -481,6 +502,7 @@ Rebase onto the data watch branch (patch 0012, `3.1.4-tribe.13` based on tribe.1
 Go symbol is shared. 0012 adds `tribeprobe.go`, `tribeprobe_engine.go`, `tribeprobe_test.go`, edits
 `api-apple.go` (`wgTurnOn`), `WireGuardAdapter.swift` and appends `wgSetTribeProbe` /
 `wgTribeProbeStart` / `wgTribeProbeResult` at the end of `wireguard.h`; 0013 adds `api-tribescan.go`,
+`api-tribescan-log.go` (reads `loggerFunc` / `CLogger` of `api-apple.go`, which 0012 keeps),
 `api-tribescan_test.go`, `tribescan_ios.go`, `tribescan_other.go` and inserts its declarations after
 `LibXrayTribeOutboundStats` (0011) - both apply in either order. Its package-main identifiers
 (`tribeScan*`, `tribeXray*`, `LibXrayTribeScan*`, `tribeTunnelStats`) do not meet 0012's (`tribeProbe*`,

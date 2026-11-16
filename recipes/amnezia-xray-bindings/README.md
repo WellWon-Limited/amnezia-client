@@ -50,10 +50,15 @@ char *amnezia_xray_scan_stop_all(int64_t waitMs);                     /* free wi
   the default route (a live AWG `amneziawg-go` or Xray utun), and a failed bind is the probe's
   error `bind_failed`. HTTPS is Go's own `crypto/tls` with the system roots: the service needs no TLS
   stack (no Qt TLS plugin).
+- Logs: probe instances log into their own scope (core 0011), never into the handler that
+  `amnezia_xray_setloghandler` feeds or, when no tunnel Xray ever started, xray-core's default
+  stdout handler (`/tmp/tribe-daemon.log`); context-free Xray lines and gRPC's stderr lines reach
+  them with every queued candidate's hosts, addresses and credentials masked (`[redacted]`). Each
+  probe leaves one line `tribescan: scan=... probe=... kind=... error=... reach_ms=... ...` in the
+  process Xray log at info (the tunnel's handler shows it at its level; the default handler always).
+  Details: `recipes/awg-apple/README.md` ("Log privacy").
 - Known limits: the macOS kill switch's pf anchors may drop probe traffic to node IPs (plan R6, not
-  checked here); in a service process where no tunnel Xray ever started, xray-core's default log
-  handler prints every level to stdout (`/tmp/tribe-daemon.log`), probe instances included - the
-  service may install a quiet handler while no tunnel runs.
+  checked here).
 
 Message formats, items, errors, byte gate, freeze / cancel: `recipes/awg-apple/README.md`
 ("tribe-scan"), the same engine.

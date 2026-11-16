@@ -295,12 +295,15 @@ class AwgApple(ConanFile):
             if self._pins.get("tribe_scan"):
                 # tribe.12 (core 0011): a second core instance no longer changes how the first one
                 # resolves (domainStrategy) or finds its dialerProxy hop (failed before the patch), and
-                # a dial with its own socket protector never runs the process-wide controllers.
+                # a dial with its own socket protector never runs the process-wide controllers; a
+                # scoped instance logs into its scope only, context-free lines get the terms masked.
                 self.run(
                     "go test -race -count=1 "
-                    "-run '^(TestTribeDialerStatePerInstance|TestTribeSocketProtectorReplacesControllers)$' "
+                    "-run '^(TestTribeDialerStatePerInstance|TestTribeSocketProtectorReplacesControllers|TestTribeLogScopePerInstance)$' "
                     "github.com/xtls/xray-core/transport/internet"
                 )
+                self.run("go test -race -count=1 -run '^TestTribeLogScopeAndRedaction$' "
+                         "github.com/xtls/xray-core/common/log")
                 # (engine 0012): full and leg probes through real core instances against local
                 # VLESS + HTTPS /v1/probe servers: every failure class, retry, cancel, deadlines,
                 # memory guard, panics, leaks, DNS plan, the probe's own socket protection, the

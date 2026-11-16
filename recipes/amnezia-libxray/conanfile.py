@@ -295,14 +295,17 @@ class AmneziaLibxray(ConanFile):
                 self.run("go test -count=1 -run '^TestTribeRootExports$' .")
             if self._pins["tribe_scan"]:
                 # tribe.3 (core 0011 + engine 0012 + 0013): a second core instance no longer changes
-                # how the first one dials, probe sockets run only their own protector; full and leg
+                # how the first one dials, probe sockets run only their own protector, probe instances
+                # log into their own scope (context-free lines masked); full and leg
                 # probes through real core instances (and the app's vectors when present); the root
                 # exports: probe protector required, the tunnel's protect slot never called.
                 copy(self, "scan_host_vectors.json", src=os.path.join(self.source_folder, "vectors"),
                      dst=os.path.join(self.source_folder, "tribescan", "testdata"))
                 self.run("go test -race -count=1 "
-                         "-run '^(TestTribeDialerStatePerInstance|TestTribeSocketProtectorReplacesControllers)$' "
+                         "-run '^(TestTribeDialerStatePerInstance|TestTribeSocketProtectorReplacesControllers|TestTribeLogScopePerInstance)$' "
                          "github.com/xtls/xray-core/transport/internet")
+                self.run("go test -race -count=1 -run '^TestTribeLogScopeAndRedaction$' "
+                         "github.com/xtls/xray-core/common/log")
                 self.run("go test -race -count=1 -tags tribescan_testkit ./tribescan")
                 self.run("go test -race -count=1 -tags tribescan_testkit -run '^TestTribeScanAndroidExport$' .")
             self.run(

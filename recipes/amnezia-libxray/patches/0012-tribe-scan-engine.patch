@@ -202,10 +202,10 @@ index 0000000..bd3e6ec
 +}
 diff --git a/tribescan/config.go b/tribescan/config.go
 new file mode 100644
-index 0000000..d345c4a
+index 0000000..60b67e8
 --- /dev/null
 +++ b/tribescan/config.go
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,155 @@
 +package tribescan
 +
 +// The core config of one temporary probe instance.
@@ -310,6 +310,7 @@ index 0000000..d345c4a
 +}
 +
 +func loadCore(m map[string]any) (*core.Config, error) {
++	sanitizeLogging(m)
 +	raw, err := json.Marshal(m)
 +	if err != nil {
 +		return nil, err
@@ -675,10 +676,10 @@ index 0000000..b968f79
 +}
 diff --git a/tribescan/engine.go b/tribescan/engine.go
 new file mode 100644
-index 0000000..ebcd946
+index 0000000..8d96387
 --- /dev/null
 +++ b/tribescan/engine.go
-@@ -0,0 +1,967 @@
+@@ -0,0 +1,981 @@
 +// Package tribescan is the probe engine of the Tribe VPN Scanner: the host side of the app's
 +// tribe-scan-v1 contract (ScanHostContract.h, wire.go).
 +//
@@ -716,6 +717,7 @@ index 0000000..ebcd946
 +	"syscall"
 +	"time"
 +
++	clog "github.com/xtls/xray-core/common/log"
 +	xnet "github.com/xtls/xray-core/common/net"
 +	"github.com/xtls/xray-core/core"
 +	"github.com/xtls/xray-core/transport/internet"
@@ -755,6 +757,9 @@ index 0000000..ebcd946
 +	// data job once its instance is up.
 +	RootCAs *x509.CertPool
 +	JobHook func(candidateID string)
++	// Log takes the one redacted line a finished probe leaves (ids, error code, timings, bytes);
++	// false or nil: the line goes to the process Xray log at Info.
++	Log func(line string) bool
 +}
 +
 +// HostOptions are set by the platform wrapper, never by the app.
@@ -813,9 +818,13 @@ index 0000000..ebcd946
 +)
 +
 +type entry struct {
-+	c     *Candidate
-+	st    int
-+	batch *batch
++	c         *Candidate
++	st        int
++	batch     *batch
++	index     int    // 1-based position in the scan (the log line's id when the id is unsafe)
++	ran       bool   // a reach or data job started (only those leave a log line)
++	reachMs   *int64 // the reach stage's result, for the log line
++	reachCode string
 +}
 +
 +// batch is one shared leg instance and its members.
@@ -875,6 +884,7 @@ index 0000000..ebcd946
 +	closed          bool // past the deadline or stopped: scan_add accepts nothing
 +	reason          string
 +	stopReason      string
++	redactRelease   []func() // the queued candidates' log redaction terms (privacy.go)
 +}
 +
 +func newScan(req *StartRequest, opts HostOptions, plat Platform) *Scan {
@@ -906,7 +916,8 @@ index 0000000..ebcd946
 +	}
 +	s.deadline = s.started.Add(time.Duration(req.DeadlineMs) * time.Millisecond)
 +	s.ctx, s.cancel = context.WithCancelCause(context.Background())
-+	s.pctx = internet.ContextWithSocketProtector(s.ctx, s.protectSocket)
++	// Every probe instance and dial: the probe's own socket protector and log scope (core 0011).
++	s.pctx = clog.ContextWithScope(internet.ContextWithSocketProtector(s.ctx, s.protectSocket), scopeHandler{})
 +	s.enqueueLocked(req.Candidates)
 +	return s
 +}
@@ -971,9 +982,10 @@ index 0000000..ebcd946
 +// enqueueLocked appends candidates; consecutive legs of one message share instances of at most
 +// MaxLegsPerInstance legs.
 +func (s *Scan) enqueueLocked(cands []*Candidate) {
++	s.registerTermsLocked(cands)
 +	var b *batch
 +	for _, c := range cands {
-+		e := &entry{c: c}
++		e := &entry{c: c, index: len(s.entries) + 1}
 +		if c.EntryIP == "" || c.ReachAtMs < 0 {
 +			e.st = stReady
 +		}
@@ -1007,6 +1019,7 @@ index 0000000..ebcd946
 +	if it != nil {
 +		s.addItemLocked(*it)
 +	}
++	s.logProbeLocked(e, it)
 +	if b := e.batch; b != nil {
 +		b.open--
 +		if b.open == 0 {
@@ -1132,6 +1145,7 @@ index 0000000..ebcd946
 +			s.recordAccess(s.directCheck(s.directTimeout()), true)
 +		}
 +		s.drain()
++		s.releaseTerms()
 +	}()
 +	s.recordAccess(s.directCheck(s.directTimeout()), false)
 +	timer := time.NewTimer(time.Hour)
@@ -1275,7 +1289,7 @@ index 0000000..ebcd946
 +			s.finalLocked(e, &Item{ID: e.c.ID, Stage: "reach", OK: bp(false), Error: ErrBudget})
 +			continue
 +		}
-+		e.st = stReaching
++		e.st, e.ran = stReaching, true
 +		s.reachInflight++
 +		s.ipInflight[e.c.EntryIP]++
 +		s.lastOpen[e.c.EntryIP] = now
@@ -1326,7 +1340,7 @@ index 0000000..ebcd946
 +				e.batch.slot = true
 +			}
 +		}
-+		e.st = stRunning
++		e.st, e.ran = stRunning, true
 +		s.running[kind]++
 +		if e.c.EntryIP != "" {
 +			s.lastOpen[e.c.EntryIP] = now
@@ -1375,6 +1389,7 @@ index 0000000..ebcd946
 +	}
 +	if s.ctx.Err() == nil {
 +		s.addItemLocked(Item{ID: e.c.ID, Stage: "reach", OK: bp(ok), Ms: optMs(ms), Error: code})
++		e.reachMs, e.reachCode = optMs(ms), code
 +		if ok {
 +			e.st = stReady
 +		} else {
@@ -3748,6 +3763,528 @@ index 0000000..5ec30fd
 +
 +// ProcessRSSMB: not available on this OS (Apple hosts report phys_footprint through cgo instead).
 +func ProcessRSSMB() float64 { return -1 }
+diff --git a/tribescan/privacy.go b/tribescan/privacy.go
+new file mode 100644
+index 0000000..83262d7
+--- /dev/null
++++ b/tribescan/privacy.go
+@@ -0,0 +1,246 @@
++package tribescan
++
++// Probe log privacy. A probe instance lives in the tunnel's process, and the process log (the
++// tunnel's xray log file, the app's log callback, or without either the default stdout handler)
++// goes into diagnostics and bug reports. Nothing a probe dials may reach it:
++//   - every probe instance and dial runs under a log scope (core 0011 log.ContextWithScope) whose
++//     handler drops all of Xray's messages (counted in ScopeMessages);
++//   - context-free Xray lines (and gRPC's own logger) still reach the process log, so the hosts,
++//     addresses and credentials of every queued candidate are registered as redaction terms
++//     (core 0011 log.RedactTerms) until 30 s after the scan stops: such a line keeps its place with
++//     the term masked;
++//   - REALITY "show" (fmt.Printf to stdout of the session id, which holds the shortId) is removed
++//     from every probe config;
++//   - the only line a probe writes is the redacted summary below (ids, error code, timings, bytes).
++
++import (
++	"encoding/json"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	clog "github.com/xtls/xray-core/common/log"
++	"google.golang.org/grpc/grpclog"
++)
++
++// scopeHandler is the log scope of every probe instance and dial.
++type scopeHandler struct{}
++
++var (
++	scopeMessages atomic.Int64
++	scopeLevel    atomic.Int32 // clog.Severity_Unknown: every message is skipped before it is built
++)
++
++func (scopeHandler) Handle(clog.Message)     { scopeMessages.Add(1) }
++func (scopeHandler) Severity() clog.Severity { return clog.Severity(scopeLevel.Load()) }
++
++var _ clog.SeverityLogger = scopeHandler{}
++
++// ScopeMessages is the number of Xray messages the probe scope took (only counted when a test
++// raised the scope's level).
++func ScopeMessages() int64 { return scopeMessages.Load() }
++
++// redactGrace keeps a stopped scan's terms registered for goroutines that log after their
++// instance closed.
++var redactGrace = 30 * time.Second
++
++// Keys whose string values name a provider's server or credential (lower case).
++var termKeys = map[string]int{
++	"address": 4, "server": 4, "endpoint": 4, "host": 4, "authority": 4, "servername": 4,
++	"sni": 4, "id": 4, "password": 4, "pass": 4, "user": 4, "email": 4, "publickey": 4,
++	"shortid": 6, "path": 8, "servicename": 6, "seed": 6, "secretkey": 8, "presharedkey": 8,
++}
++
++// Sections a probe config may hold that name no provider server (resolvers, routing).
++var termSkip = map[string]bool{"dns": true, "routing": true, "policy": true, "fakedns": true,
++	"observatory": true, "burstobservatory": true}
++
++// candidateTerms returns the strings of c that must never reach the process log.
++func candidateTerms(c *Candidate) []string {
++	var terms []string
++	add := func(s string) {
++		s = strings.TrimSpace(s)
++		if s == "" || strings.EqualFold(s, "localhost") {
++			return
++		}
++		host := s
++		if h, _, err := net.SplitHostPort(s); err == nil {
++			terms = append(terms, s)
++			host = h
++		}
++		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
++			if ip.IsLoopback() || ip.IsUnspecified() {
++				return
++			}
++			terms = append(terms, ip.String())
++		}
++		terms = append(terms, host)
++	}
++	if c.EntryIP != "" {
++		add(c.EntryIP)
++	}
++	var root any
++	if json.Unmarshal([]byte(c.Config), &root) != nil {
++		return terms
++	}
++	var walk func(v any, key string, inReality bool)
++	walk = func(v any, key string, inReality bool) {
++		switch t := v.(type) {
++		case map[string]any:
++			for k, x := range t {
++				lk := strings.ToLower(k)
++				if termSkip[lk] {
++					continue
++				}
++				walk(x, lk, inReality || lk == "realitysettings")
++			}
++		case []any:
++			for _, x := range t {
++				walk(x, key, inReality)
++			}
++		case string:
++			min, ok := termKeys[key]
++			if !ok || len(t) < min {
++				return
++			}
++			// REALITY's serverName is a public decoy site, often the tunnel's own too.
++			if inReality && key == "servername" {
++				return
++			}
++			add(t)
++		}
++	}
++	walk(root, "", false)
++	return terms
++}
++
++// registerTermsLocked registers the terms of newly queued candidates for this scan.
++func (s *Scan) registerTermsLocked(cands []*Candidate) {
++	var terms []string
++	for _, c := range cands {
++		terms = append(terms, candidateTerms(c)...)
++	}
++	if len(terms) > 0 {
++		s.redactRelease = append(s.redactRelease, clog.RedactTerms(terms...))
++	}
++}
++
++// releaseTerms drops the scan's terms redactGrace after it stopped.
++func (s *Scan) releaseTerms() {
++	s.mu.Lock()
++	rel := s.redactRelease
++	s.redactRelease = nil
++	s.mu.Unlock()
++	if len(rel) == 0 {
++		return
++	}
++	time.AfterFunc(redactGrace, func() {
++		for _, r := range rel {
++			r()
++		}
++	})
++}
++
++// sanitizeLogging removes what makes a probe config print by itself: REALITY "show".
++func sanitizeLogging(v any) {
++	switch t := v.(type) {
++	case map[string]any:
++		for k, x := range t {
++			if strings.EqualFold(k, "realitySettings") {
++				if m, ok := x.(map[string]any); ok {
++					deleteFold(m, "show")
++				}
++			}
++			sanitizeLogging(x)
++		}
++	case []any:
++		for _, x := range t {
++			sanitizeLogging(x)
++		}
++	}
++}
++
++// safeID keeps an id printable and short, and never lets it carry a registered term.
++func safeID(id string, index int) string {
++	if len(id) > 64 {
++		id = id[:64]
++	}
++	b := []byte(id)
++	for i, c := range b {
++		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("._:-", c) >= 0) {
++			b[i] = '_'
++		}
++	}
++	out := string(b)
++	if _, hit := clog.RedactString(out); hit || out == "" {
++		return "#" + strconv.Itoa(index)
++	}
++	return out
++}
++
++func msField(p *int64) string {
++	if p == nil {
++		return "-"
++	}
++	return strconv.FormatInt(*p, 10)
++}
++
++// logProbeLocked writes the one line a finished probe leaves in the process log.
++func (s *Scan) logProbeLocked(e *entry, it *Item) {
++	if !e.ran {
++		return
++	}
++	code := "ok"
++	var ttfb, dur, bytes, spent *int64
++	retries := 0
++	if it != nil {
++		if it.Error != "" {
++			code = it.Error
++		}
++		ttfb, dur, bytes, spent = it.Ttfb1Ms, it.DurationMs, it.Bytes, it.SpentBytes
++		if it.Retries != nil {
++			retries = *it.Retries
++		}
++	} else if e.reachCode != "" {
++		code = e.reachCode
++	}
++	line := fmt.Sprintf("tribescan: scan=%s probe=%s kind=%s error=%s reach_ms=%s ttfb_ms=%s duration_ms=%s bytes=%s spent=%s retries=%d",
++		safeID(s.req.ScanID, 0), safeID(e.c.ID, e.index), e.c.Kind, code, msField(e.reachMs), msField(ttfb),
++		msField(dur), msField(bytes), msField(spent), retries)
++	if s.plat.Log != nil && s.plat.Log(line) {
++		return
++	}
++	clog.Record(&clog.GeneralMessage{Severity: clog.Severity_Info, Content: line})
++}
++
++// gRPC's own logger writes errors to stderr; the tunnel keeps that, with the terms masked.
++type redactWriter struct{ w io.Writer }
++
++func (r redactWriter) Write(p []byte) (int, error) {
++	if s, hit := clog.RedactString(string(p)); hit {
++		_, err := io.WriteString(r.w, s)
++		return len(p), err
++	}
++	return r.w.Write(p)
++}
++
++func init() {
++	// grpclog's default (env GRPC_GO_LOG_SEVERITY_LEVEL / _VERBOSITY_LEVEL), with masked writers.
++	// SetLoggerV2 must run before any gRPC use: package init is the only safe place.
++	info, warning, errw := io.Writer(io.Discard), io.Writer(io.Discard), io.Writer(io.Discard)
++	switch os.Getenv("GRPC_GO_LOG_SEVERITY_LEVEL") {
++	case "", "ERROR", "error":
++		errw = os.Stderr
++	case "WARNING", "warning":
++		warning = os.Stderr
++	case "INFO", "info":
++		info = os.Stderr
++	}
++	v, _ := strconv.Atoi(os.Getenv("GRPC_GO_LOG_VERBOSITY_LEVEL"))
++	grpclog.SetLoggerV2(grpclog.NewLoggerV2WithVerbosity(redactWriter{info}, redactWriter{warning}, redactWriter{errw}, v))
++}
+diff --git a/tribescan/privacy_test.go b/tribescan/privacy_test.go
+new file mode 100644
+index 0000000..a43bf88
+--- /dev/null
++++ b/tribescan/privacy_test.go
+@@ -0,0 +1,264 @@
++//go:build tribescan_testkit
++
++package tribescan
++
++import (
++	"bytes"
++	"context"
++	"crypto/ecdh"
++	"crypto/rand"
++	"encoding/base64"
++	"encoding/json"
++	"net"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"golang.org/x/sys/unix"
++	"google.golang.org/grpc/grpclog"
++
++	"github.com/xtls/xray-core/common/errors"
++	clog "github.com/xtls/xray-core/common/log"
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/core"
++	confserial "github.com/xtls/xray-core/infra/conf/serial"
++)
++
++const (
++	privSecretHost  = "tribe-secret-provider.test"
++	privRefusedHost = "tribe-secret-refused.test"
++	privOwnHost     = "tribe-own-node.test"
++)
++
++// captureFDs points file descriptors 1 and 2 at a file until the returned function runs, which
++// gives back everything written there (Go's os.Stdout / os.Stderr and C code alike).
++func captureFDs(t *testing.T) func() string {
++	t.Helper()
++	f, err := os.CreateTemp(t.TempDir(), "fds")
++	if err != nil {
++		t.Fatal(err)
++	}
++	saved := [2]int{}
++	for i, fd := range []int{1, 2} {
++		if saved[i], err = unix.Dup(fd); err != nil {
++			t.Fatal(err)
++		}
++		if err := unix.Dup2(int(f.Fd()), fd); err != nil {
++			t.Fatal(err)
++		}
++	}
++	var once sync.Once
++	var out string
++	restore := func() string {
++		once.Do(func() {
++			for i, fd := range []int{1, 2} {
++				unix.Dup2(saved[i], fd)
++				unix.Close(saved[i])
++			}
++			b, _ := os.ReadFile(f.Name())
++			f.Close()
++			out = string(b)
++		})
++		return out
++	}
++	// A failing check stops the test early: the descriptors come back before its report.
++	t.Cleanup(func() { restore() })
++	return restore
++}
++
++// privacyCandidates: a full profile reaching the kit server through a provider host only its own
++// DNS knows, one whose provider host refuses, and a REALITY leg with "show" on (Xray would print
++// its session id to stdout) against a listener that hangs up.
++func privacyCandidates(t *testing.T, vless int) []map[string]any {
++	refused := FreePort(t)
++	full := func(id, host string, port int) map[string]any {
++		cfg := TunnelConfig(vless, FreePort(t))
++		delete(cfg, "inbounds")
++		ob := VlessOutbound("proxy", port)
++		ob["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)["address"] = host
++		ob["streamSettings"] = map[string]any{"sockopt": map[string]any{"domainStrategy": "UseIPv4"}}
++		cfg["outbounds"] = []any{ob}
++		cfg["dns"] = map[string]any{"hosts": map[string]any{host: "127.0.0.1"}}
++		raw, _ := json.Marshal(cfg)
++		c := KitFullCandidate(id, vless)
++		c["config"] = string(raw)
++		c["early_retry"] = false
++		return c
++	}
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { ln.Close() })
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			c.Close()
++		}
++	}()
++	key, _ := ecdh.X25519().GenerateKey(rand.Reader)
++	reality := VlessOutbound("proxy", ln.Addr().(*net.TCPAddr).Port)
++	reality["streamSettings"] = map[string]any{"network": "tcp", "security": "reality", "realitySettings": map[string]any{
++		"show": true, "serverName": "www.example.org", "fingerprint": "chrome", "shortId": "a1b2c3d4",
++		"publicKey": base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes())}}
++	leg := KitLegCandidate("leg-reality", reality, nil, nil)
++	leg["early_retry"] = false
++	return []map[string]any{full("full-ok", privSecretHost, vless), full("full-bad", privRefusedHost, refused), leg}
++}
++
++func privacyCheck(t *testing.T, where, text string, wantOwn bool) {
++	t.Helper()
++	low := strings.ToLower(text)
++	for _, bad := range []string{"tribe-secret", "reality localaddr", "a1b2c3d4"} {
++		if strings.Contains(low, bad) {
++			t.Fatalf("%s names %q:\n%s", where, bad, text)
++		}
++	}
++	for _, want := range []string{
++		"tribescan: scan=privacy probe=full-ok kind=xray_full error=ok",
++		"tribescan: scan=privacy probe=full-bad kind=xray_full error=",
++		"tribescan: scan=privacy probe=leg-reality kind=xray_leg error=",
++		"context-free line names " + clog.RedactedMark,
++	} {
++		if !strings.Contains(text, want) {
++			t.Fatalf("%s lacks %q:\n%s", where, want, text)
++		}
++	}
++	if strings.Contains(text, "probe=full-bad kind=xray_full error=ok") || strings.Contains(text, "probe=leg-reality kind=xray_leg error=ok") {
++		t.Fatalf("%s: a failing probe logged ok:\n%s", where, text)
++	}
++	if wantOwn && !strings.Contains(low, privOwnHost) {
++		t.Fatalf("%s lost the tunnel's own lines:\n%s", where, text)
++	}
++}
++
++// Probe instances never write a provider's host, address or REALITY session to stdout, stderr or
++// the process log - whether that is Xray's default stdout handler or the tunnel's own log in the
++// same process, which keeps logging its own traffic. Each probe leaves one redacted line.
++func TestTribeScanLogPrivacy(t *testing.T) {
++	e := newKitEnv(t)
++	defer clog.RegisterHandler(&kitLogHandler{})
++	scopeLevel.Store(int32(clog.Severity_Debug)) // count what the scope takes
++	defer scopeLevel.Store(int32(clog.Severity_Unknown))
++	grace := redactGrace
++	redactGrace = 0
++	defer func() { redactGrace = grace }()
++
++	plat := e.plat
++	plat.JobHook = func(string) {
++		errors.LogWarning(context.Background(), "context-free line names ", privSecretHost)
++		grpclog.Errorf("grpc line names %s", privSecretHost)
++	}
++	run := func(scanID string) *KitResult {
++		before := ScopeMessages()
++		r := KitRun(t, KitRequest(scanID, e.srv.Base(), map[string]any{"concurrency": 2}, 20000,
++			privacyCandidates(t, e.vless)...), "", plat, 30*time.Second)
++		if d, ok := r.DataByID("full-ok"); !ok || d.Error != "" {
++			t.Fatalf("full-ok: %+v", r.Items)
++		}
++		for _, id := range []string{"full-bad", "leg-reality"} {
++			if d, ok := r.DataByID(id); !ok || d.Error == "" {
++				t.Fatalf("%s did not fail: %+v", id, r.Items)
++			}
++		}
++		if ScopeMessages() == before {
++			t.Fatal("the probe scope took no message: probe logs are not scoped")
++		}
++		return r
++	}
++
++	// 1. No tunnel instance: Xray's default handler prints every level to stdout.
++	clog.RegisterHandler(clog.NewLogger(clog.CreateStdoutLogWriter()))
++	restore := captureFDs(t)
++	run("privacy")
++	time.Sleep(300 * time.Millisecond) // the default handler writes from its own goroutine
++	out := restore()
++	privacyCheck(t, "stdout/stderr (default handler)", out, false)
++	if !strings.Contains(out, "grpc line names "+clog.RedactedMark) {
++		t.Fatalf("gRPC's line was dropped instead of masked:\n%s", out)
++	}
++
++	// 2. The tunnel's instance logs at debug into files (DNS log on) and carries traffic to its own
++	// node while the scan runs.
++	dir := t.TempDir()
++	errPath, accessPath := filepath.Join(dir, "error.log"), filepath.Join(dir, "access.log")
++	cfg := TunnelConfig(e.vless, FreePort(t))
++	ob := VlessOutbound("proxy", e.vless)
++	ob["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)["address"] = privOwnHost
++	ob["streamSettings"] = map[string]any{"sockopt": map[string]any{"domainStrategy": "UseIPv4"}}
++	cfg["outbounds"] = []any{ob}
++	cfg["dns"] = map[string]any{"hosts": map[string]any{privOwnHost: "127.0.0.1"}}
++	cfg["log"] = map[string]any{"loglevel": "debug", "error": errPath, "access": accessPath, "dnsLog": true}
++	raw, _ := json.Marshal(cfg)
++	c, err := confserial.LoadJSONConfig(bytes.NewReader(raw))
++	if err != nil {
++		t.Fatal(err)
++	}
++	tunnel, err := core.New(c)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := tunnel.Start(); err != nil {
++		t.Fatal(err)
++	}
++	tunnelOpen := true
++	defer func() {
++		if tunnelOpen {
++			tunnel.Close()
++		}
++	}()
++	stop := make(chan struct{})
++	traffic := make(chan int)
++	go func() {
++		n := 0
++		defer func() { traffic <- n }()
++		for {
++			select {
++			case <-stop:
++				return
++			default:
++			}
++			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++			dest := xnet.TCPDestination(xnet.ParseAddress("example.com"), xnet.Port(e.srv.Port))
++			if conn, err := core.Dial(session.SetForcedOutboundTagToContext(ctx, "proxy"), tunnel, dest); err == nil {
++				conn.Write([]byte{0x16})
++				conn.Close()
++				n++
++			}
++			cancel()
++			time.Sleep(50 * time.Millisecond)
++		}
++	}()
++	restore = captureFDs(t)
++	run("privacy")
++	close(stop)
++	n := <-traffic
++	tunnel.Close()
++	tunnelOpen = false
++	out = restore()
++	if n == 0 {
++		t.Fatal("no tunnel traffic during the scan")
++	}
++	var logs strings.Builder
++	for _, p := range []string{errPath, accessPath} {
++		b, err := os.ReadFile(p)
++		if err != nil {
++			t.Fatal(err)
++		}
++		logs.Write(b)
++	}
++	privacyCheck(t, "the tunnel's log", logs.String(), true)
++	if low := strings.ToLower(out); strings.Contains(low, "tribe-secret") || strings.Contains(low, "reality localaddr") {
++		t.Fatalf("stdout/stderr next to the tunnel:\n%s", out)
++	}
++	t.Logf("tunnel streams during the scan %d, masked process lines %d, scope messages %d",
++		n, clog.RedactedLines(), ScopeMessages())
++	assertNoInstances(t)
++}
 diff --git a/tribescan/protect_darwin.go b/tribescan/protect_darwin.go
 new file mode 100644
 index 0000000..ffb7067

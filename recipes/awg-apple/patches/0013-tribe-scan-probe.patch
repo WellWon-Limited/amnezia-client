@@ -1,9 +1,31 @@
+diff --git a/Sources/WireGuardKitGo/api-tribescan-log.go b/Sources/WireGuardKitGo/api-tribescan-log.go
+new file mode 100644
+index 0000000..35dd3a7
+--- /dev/null
++++ b/Sources/WireGuardKitGo/api-tribescan-log.go
+@@ -0,0 +1,16 @@
++package main
++
++// AVPN (awg-apple, patch 0013): a probe's redacted summary line goes to the extension's own log
++// (the WireGuard logger callback, when the adapter set one), not into the Xray core log whose tail
++// the tunnel's status reply carries. Kept apart from api-tribescan.go so the export tests build
++// without api-apple.go.
++
++func init() {
++	tribeScanLogSink = func(line string) bool {
++		if uintptr(loggerFunc) == 0 {
++			return false
++		}
++		CLogger(0).Printf("%s", line)
++		return true
++	}
++}
 diff --git a/Sources/WireGuardKitGo/api-tribescan.go b/Sources/WireGuardKitGo/api-tribescan.go
 new file mode 100644
-index 0000000..bcb74d3
+index 0000000..22a96bf
 --- /dev/null
 +++ b/Sources/WireGuardKitGo/api-tribescan.go
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,89 @@
 +package main
 +
 +// AVPN (awg-apple, patch 0013): C exports of the Scanner's probe engine (package tribescan, shared
@@ -45,6 +67,10 @@ index 0000000..bcb74d3
 +	tribeScanTestJobHook func(string)
 +)
 +
++// tribeScanLogSink takes a probe's one redacted log line (api-tribescan-log.go: the extension's
++// WireGuard logger when one is set). nil or false: the engine writes it to the process Xray log.
++var tribeScanLogSink func(line string) bool
++
 +func tribeScanPlatform() tribescan.Platform {
 +	p := tribescan.Platform{
 +		RequireBindInterface: true,
@@ -55,6 +81,12 @@ index 0000000..bcb74d3
 +		MemRunMinMB:          8,
 +		RootCAs:              tribeScanTestRootCAs,
 +		JobHook:              tribeScanTestJobHook,
++		Log: func(line string) bool {
++			if sink := tribeScanLogSink; sink != nil {
++				return sink(line)
++			}
++			return false
++		},
 +	}
 +	tribeScanPlatformOS(&p)
 +	return p
