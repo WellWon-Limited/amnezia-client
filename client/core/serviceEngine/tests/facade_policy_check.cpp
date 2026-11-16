@@ -957,7 +957,7 @@ static void scannerPhysicalNetworkKind()
 static void scannerKnownHostIps()
 {
     const QHash<QString, QStringList> byHost{{QStringLiteral("api.tribevpn.com"), {"201.34.134.103"}},
-                                             {QStringLiteral("vpn.wellwon.hk"), {"77.42.92.181", "2a01:4f8::1"}}};
+                                             {QStringLiteral("vpn.wellwon.hk"), {"198.51.100.20", "2a01:4f8::1"}}};
     CHECK(knownIpsForHost(byHost, QStringLiteral("api.tribevpn.com")) == QStringList{"201.34.134.103"});
     CHECK(knownIpsForHost(byHost, QStringLiteral("API.TribeVPN.com.")) == QStringList{"201.34.134.103"});
     CHECK(knownIpsForHost(byHost, QStringLiteral("vpn.wellwon.hk:443")).size() == 2);
