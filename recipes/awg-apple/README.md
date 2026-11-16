@@ -485,9 +485,14 @@ until its final item and is then replaced by what it used, never more: a probe t
 if it fits (else its reach item says `budget`). Used bytes = plaintext bytes read (headers and
 bodies, cut ones included) + 8192 per TLS connection; an attempt that got nothing back (no
 certificate, no body) costs 512. `scan_progress` carries `bytes_reserved`.
-Memory guard: `os_proc_available_memory()` >= 12 MB before an instance (else the item gets `memory`
+Memory guard: `os_proc_available_memory()` >= 12 MB before an instance or an AmneziaWG session (else the item gets `memory`
 and the scan ends with reason `memory`; at `scan_start` the reply is `{"error":"memory",...}`) and
->= 8 MB while it runs (checked every 250 ms). Item errors: `dial`, `tls`, `ttfb_timeout`, `stalled`,
+>= 8 MB while it runs (checked every 250 ms). An admission never measures while an instance of the
+scan is still closing (review followup 2, F4: on iOS a session is admitted next to the single leg
+instance closing in the background - that memory is about to come back): it waits for the close, at
+most 3 s, then measures; the running probes' 8 MB watchdog keeps measuring during a close (gate
+`TestTribeScanMemoryGuardWaitsForClose`: cap 1, a session active through a slow leg close, another
+admitted during it). Item errors: `dial`, `tls`, `ttfb_timeout`, `stalled`,
 `total_timeout`, `http` (with `http_status`: anything but a 200 of our server, i.e. without
 `X-Tribe-Api: 1`, a redirect, 401/404/429), `short`, `digest`, `memory`, `budget`, `cancelled`,
 `deadline`, `config`, `internal`, `bind_failed`. A stream that the job's `total_ms` or the scan's

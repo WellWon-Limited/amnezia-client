@@ -315,10 +315,10 @@ index 0000000..3d31454
 +}
 diff --git a/tribescan/awg_test.go b/tribescan/awg_test.go
 new file mode 100644
-index 0000000..54d1290
+index 0000000..19e8a52
 --- /dev/null
 +++ b/tribescan/awg_test.go
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,434 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -331,6 +331,7 @@ index 0000000..54d1290
 +	"fmt"
 +	"net"
 +	"net/netip"
++	"runtime"
 +	"strings"
 +	"sync"
 +	"sync/atomic"
@@ -649,6 +650,108 @@ index 0000000..54d1290
 +			t.Fatalf("bound_if %v: jobs %+v", c.boundIf, f.jobs)
 +		}
 +	}
++}
++
++// Review F4 (followup 2): on iOS an AmneziaWG session runs next to the single Xray leg instance (cap 1),
++// which closes in the background after its last leg. Admitting new work (memMayStart: an instance or a
++// session) must not measure while an instance is still closing - its memory is about to come back, so a
++// refusal then would be a false one: the admission waits for the close, then measures. The running
++// session's watchdog (memRunOK) keeps measuring during the close: a low reading then is real.
++// A1's session opens only once the leg instance is closing (active during the close); A2 is added from
++// inside the slow close, so its admission falls in it.
++func TestTribeScanMemoryGuardWaitsForClose(t *testing.T) {
++	e := newKitEnv(t)
++	e.srv.SetMode("slow_first_byte", false) // every sized body held 400 ms: A1 runs through the close
++	e.srv.Delay.Store(400)
++	defer func() { e.srv.Delay.Store(0); e.srv.SetMode("ok", false) }()
++	f := &fakeAwg{echoes: 1}
++	closing := make(chan struct{})
++	var closingOnce sync.Once
++	plat := e.plat
++	plat.MaxInstances = 1
++	plat.MaxAwg = 2
++	plat.Awg = func(ctx context.Context, job AwgJob) (AwgSession, error) {
++		if job.PeerKey == awgKey(1) {
++			select {
++			case <-closing:
++			case <-ctx.Done():
++			}
++		}
++		return f.Open(ctx, job)
++	}
++	plat.MemStartMinMB, plat.MemRunMinMB = 12, 8
++	var admissions, admissionsInClose, watchInClose atomic.Int64
++	var inClose atomic.Bool // inside the slow close
++	plat.AvailableMB = func() float64 {
++		pcs := make([]uintptr, 16)
++		frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
++		admission := false
++		for {
++			fr, more := frames.Next()
++			admission = admission || strings.HasSuffix(fr.Function, ".memMayStart")
++			if !more {
++				break
++			}
++		}
++		closing := inClose.Load()
++		switch {
++		case admission:
++			admissions.Add(1)
++			if closing {
++				admissionsInClose.Add(1)
++			}
++		case closing:
++			watchInClose.Add(1)
++		}
++		return 64
++	}
++	added := make(chan string, 1)
++	SetCloseInstanceHook(func() {
++		inClose.Store(true)
++		defer inClose.Store(false)
++		closingOnce.Do(func() {
++			close(closing) // A1's session opens now: it is active during the close
++			added <- Message(fmt.Sprintf(`{"action":"scan_add","scan_id":"s-mem-close","candidates":[%s]}`,
++				mustJSON(kitAwgCandidate("A2", 2, e.srv.Port))), "", plat)
++		})
++		time.Sleep(250 * time.Millisecond) // a slow close
++	})
++	defer SetCloseInstanceHook(nil)
++	var ack Ack
++	KitMessage(t, KitRequest("s-mem-close", e.srv.Base(), map[string]any{"leg_concurrency": 1, "awg_concurrency": 2,
++		"concurrency": 0}, 30000, KitLegCandidate("L1", VlessOutbound("p", e.vless), nil, nil), kitAwgCandidate("A1", 1, e.srv.Port)),
++		"", plat, &ack)
++	if ack.Type != "scan_ack" {
++		t.Fatalf("start: %+v", ack)
++	}
++	p := KitPollUntil(t, "s-mem-close", "three data items", 20*time.Second, func(p Progress) bool {
++		n := 0
++		for _, it := range p.Items {
++			if it.Stage == "data" {
++				n++
++			}
++		}
++		return n == 3 || p.Done && p.Reason != ReasonComplete
++	})
++	if raw := <-added; !strings.Contains(raw, `"accepted":1`) {
++		t.Fatalf("scan_add during the close: %s", raw)
++	}
++	for _, it := range p.Items {
++		if it.Stage == "data" && (it.Error != "" || !deref(it.ShaOK)) {
++			t.Fatalf("item %+v (final %+v)", it, p)
++		}
++	}
++	// The admissions (L1's instance, A1, A2) never measured inside the close; A1's watchdog did, and the
++	// scan ended normally all the same.
++	if p.Reason == ReasonMemory || admissionsInClose.Load() != 0 || admissions.Load() < 3 || watchInClose.Load() == 0 {
++		t.Fatalf("reason %q; admission readings %d, during the close %d; watchdog readings during the close %d",
++			p.Reason, admissions.Load(), admissionsInClose.Load(), watchInClose.Load())
++	}
++	t.Logf("admission readings %d (none during the close), watchdog readings during the close %d", admissions.Load(), watchInClose.Load())
++	if !StopAllWait(5 * time.Second) {
++		t.Fatal("stop")
++	}
++	assertNoInstances(t)
 +}
 diff --git a/tribescan/body.go b/tribescan/body.go
 new file mode 100644
@@ -1633,10 +1736,10 @@ index 0000000..b968f79
 +}
 diff --git a/tribescan/engine.go b/tribescan/engine.go
 new file mode 100644
-index 0000000..f53bb73
+index 0000000..57b9192
 --- /dev/null
 +++ b/tribescan/engine.go
-@@ -0,0 +1,1202 @@
+@@ -0,0 +1,1248 @@
 +// Package tribescan is the probe engine of the Tribe VPN Scanner: the host side of the app's
 +// tribe-scan-v1 contract (ScanHostContract.h, wire.go).
 +//
@@ -1873,7 +1976,9 @@ index 0000000..f53bb73
 +	stopReason      string
 +	redactRelease   []func() // the queued candidates' log redaction terms (privacy.go)
 +
-+	hostEpoch *int64 // the host_epoch of its scan_start (nil = none): which stops end it
++	hostEpoch   *int64       // the host_epoch of its scan_start (nil = none): which stops end it
++	instClosing atomic.Int64 // instances of this scan closing now (closeInstance)
++	memWaitFrom time.Time    // admission waits for a close since (memAdmitLocked)
 +}
 +
 +func newScan(req *StartRequest, opts HostOptions, plat Platform) *Scan {
@@ -2161,6 +2266,29 @@ index 0000000..f53bb73
 +	}
 +	av := s.plat.AvailableMB()
 +	return av < 0 || av >= s.memStart
++}
++
++// closeWaitBound bounds how long an admission waits for an instance still closing before it measures
++// anyway (the bound a replacing scan_start already waits for the old scan's instances).
++const closeWaitBound = replaceWait
++
++// memAdmitLocked is the memory guard of new work - a probe instance or an AmneziaWG session (s.mu held).
++// It never measures while an instance of the scan is still closing: that memory is about to come back,
++// so a refusal then would be a false one (on iOS an AmneziaWG session is admitted next to the single leg
++// instance closing in the background). It waits for the close - the close wakes the dispatcher - at most
++// closeWaitBound, then measures. wait != zero: not yet, ask again then. The running probes' watchdog
++// (memRunOK) keeps measuring during a close: a low reading while work runs is real.
++func (s *Scan) memAdmitLocked(now time.Time) (ok bool, wait time.Time) {
++	if s.plat.AvailableMB != nil && s.instClosing.Load() > 0 {
++		if s.memWaitFrom.IsZero() {
++			s.memWaitFrom = now
++		}
++		if until := s.memWaitFrom.Add(closeWaitBound); now.Before(until) {
++			return false, until
++		}
++	}
++	s.memWaitFrom = time.Time{}
++	return s.memMayStart(), time.Time{}
 +}
 +
 +func (s *Scan) memRunOK() bool {
@@ -2474,7 +2602,13 @@ index 0000000..f53bb73
 +				blocked[kind] = true
 +				continue
 +			}
-+			if !s.memMayStart() {
++			memOK, memWait := s.memAdmitLocked(now)
++			if !memWait.IsZero() { // an instance is closing: measure after it
++				next = earliest(next, memWait)
++				blocked[kind] = true
++				continue
++			}
++			if !memOK {
 +				s.finalLocked(e, dataItem(e.c, s.bodyBytes(e.c), ErrMemory))
 +				if s.stopReason == "" {
 +					s.stopReason = ReasonMemory // before the run loop can call the drained queue complete
@@ -2488,7 +2622,17 @@ index 0000000..f53bb73
 +			blocked[kind] = true
 +			continue
 +		}
-+		if needSlot && !s.memMayStart() {
++		memOK := true
++		if needSlot {
++			ok, memWait := s.memAdmitLocked(now)
++			if !memWait.IsZero() { // an instance is closing: measure after it
++				next = earliest(next, memWait)
++				blocked[kind] = true
++				continue
++			}
++			memOK = ok
++		}
++		if !memOK {
 +			s.finalLocked(e, dataItem(e.c, s.bodyBytes(e.c), ErrMemory))
 +			if s.stopReason == "" {
 +				s.stopReason = ReasonMemory // before the run loop can call the drained queue complete
@@ -2706,6 +2850,11 @@ index 0000000..f53bb73
 +var closeInstanceHook atomic.Pointer[func()]
 +
 +func (s *Scan) closeInstance(inst *core.Instance) {
++	s.instClosing.Add(1)
++	defer func() {
++		s.instClosing.Add(-1) // its memory is back: an admission waiting for it measures now
++		s.kick()
++	}()
 +	if h := closeInstanceHook.Load(); h != nil {
 +		(*h)()
 +	}
