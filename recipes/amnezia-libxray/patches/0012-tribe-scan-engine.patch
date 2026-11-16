@@ -1061,10 +1061,10 @@ index 0000000..968414b
 +}
 diff --git a/tribescan/direct.go b/tribescan/direct.go
 new file mode 100644
-index 0000000..56ccc77
+index 0000000..8505799
 --- /dev/null
 +++ b/tribescan/direct.go
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,212 @@
 +package tribescan
 +
 +// The host's DIRECT access attempts (plan §2.2c, "proof by exclusion"): one HTTPS GET of
@@ -1187,9 +1187,11 @@ index 0000000..56ccc77
 +			s.panics.Add(1)
 +		}
 +	}()
-+	// Its own context (the closing attempt runs after a cancel stopped the probes), with the probe
-+	// protector and the probe log scope.
-+	base := clog.ContextWithScope(internet.ContextWithSocketProtector(context.Background(), s.protectSocket), scopeHandler{})
++	// The scan's life context (the closing attempt runs after a cancel stopped the probes; a
++	// teardown cancels it too), with the probe protector and the probe log scope.
++	liveWork.access.Add(1)
++	defer liveWork.access.Add(-1)
++	base := clog.ContextWithScope(internet.ContextWithSocketProtector(s.life, s.protectSocket), scopeHandler{})
 +	ctx, cancel := context.WithTimeout(base, timeout)
 +	defer cancel()
 +	var dests []xnet.Destination
@@ -1631,10 +1633,10 @@ index 0000000..b968f79
 +}
 diff --git a/tribescan/engine.go b/tribescan/engine.go
 new file mode 100644
-index 0000000..fb18adf
+index 0000000..e226b0a
 --- /dev/null
 +++ b/tribescan/engine.go
-@@ -0,0 +1,1105 @@
+@@ -0,0 +1,1161 @@
 +// Package tribescan is the probe engine of the Tribe VPN Scanner: the host side of the app's
 +// tribe-scan-v1 contract (ScanHostContract.h, wire.go).
 +//
@@ -1834,11 +1836,14 @@ index 0000000..fb18adf
 +	started  time.Time
 +	deadline time.Time
 +
-+	ctx          context.Context
++	ctx          context.Context // the probes: cancelled by every stop (cancel, deadline, teardown)
 +	cancel       context.CancelCauseFunc
-+	pctx         context.Context // ctx + the probe socket protector: every probe dial and instance
-+	drained      chan struct{}   // closed once no probe runs any more (the cancel ack waits for it)
-+	stopped      chan struct{}   // closed after the closing access check and the final state
++	life         context.Context    // everything else of the scan (the access attempts): cancelled only
++	lifeCancel   context.CancelFunc // by a teardown (StopAll, a replacing scan_start)
++	closers      sync.WaitGroup     // leg instances closing in the background (drain waits for them)
++	pctx         context.Context    // ctx + the probe socket protector: every probe dial and instance
++	drained      chan struct{}      // closed once no probe runs any more (the cancel ack waits for it)
++	stopped      chan struct{}      // closed after the closing access check and the final state
 +	wake         chan struct{}
 +	panics       atomic.Int64
 +	bindFailures atomic.Int64
@@ -1905,6 +1910,7 @@ index 0000000..fb18adf
 +	s.openAdmitted = s.gate.Admit(netinfoOpenID, int64(req.Limits.NetinfoCostBytes))
 +	s.closeAdmitted = s.gate.Admit(netinfoCloseID, int64(req.Limits.NetinfoCostBytes))
 +	s.ctx, s.cancel = context.WithCancelCause(context.Background())
++	s.life, s.lifeCancel = context.WithCancel(context.Background())
 +	// Every probe instance and dial: the probe's own socket protector and log scope (core 0011).
 +	s.pctx = clog.ContextWithScope(internet.ContextWithSocketProtector(s.ctx, s.protectSocket), scopeHandler{})
 +	s.enqueueLocked(req.Candidates)
@@ -2037,7 +2043,12 @@ index 0000000..fb18adf
 +		if b.inst != nil {
 +			inst := b.inst
 +			b.inst = nil
-+			go s.closeInstance(inst)
++			s.closers.Add(1)
++			liveWork.closers.Add(1)
++			go func() {
++				defer func() { s.closers.Done(); liveWork.closers.Add(-1) }()
++				s.closeInstance(inst)
++			}()
 +		}
 +		if b.slot {
 +			b.slot = false
@@ -2054,11 +2065,38 @@ index 0000000..fb18adf
 +	s.mu.Unlock()
 +}
 +
-+// abort stops the scan: probes in flight end with the matching error.
++// abort stops the scan: probes in flight end with the matching error. The closing access attempt
++// still runs (scan_cancel, deadline, memory).
 +func (s *Scan) abort(reason string) {
 +	s.setStop(reason)
 +	s.cancel(stopError{reason})
 +	s.kick()
++}
++
++// teardown is abort plus the end of everything else: the access attempts are cancelled too (then
++// not attempted). StopAll and a replacing scan_start use it.
++func (s *Scan) teardown(reason string) {
++	s.abort(reason)
++	s.lifeCancel()
++}
++
++// Live work of every scan, for the hosts' and the tests' "nothing is alive" checks.
++var liveWork struct {
++	jobs, access, closers atomic.Int64
++}
++
++// Work counts what of the scans is alive now.
++type Work struct {
++	Instances int64 // probe core instances (full and leg)
++	Jobs      int64 // reach and data jobs (an AmneziaWG session is inside its data job)
++	Access    int64 // direct access attempts in flight
++	Closers   int64 // leg instances closing in the background
++}
++
++// LiveWork returns the live counts (all zero once StopAll returned true).
++func LiveWork() Work {
++	return Work{Instances: liveInstances.Load(), Jobs: liveWork.jobs.Load(), Access: liveWork.access.Load(),
++		Closers: liveWork.closers.Load()}
 +}
 +
 +func (s *Scan) stopCode() string {
@@ -2140,6 +2178,9 @@ index 0000000..fb18adf
 +	}
 +	at := s.sinceStart(time.Now())
 +	r := s.directCheck(s.directTimeout())
++	if s.life.Err() != nil {
++		r.notAttempted = "stopped" // a teardown cancelled it: no evidence either way
++	}
 +	if r.notAttempted != "" {
 +		// Nothing left on the physical interface (no address, no binding, no route): not an
 +		// attempt, so it can never support the proof by exclusion (null on the wire).
@@ -2192,11 +2233,12 @@ index 0000000..fb18adf
 +			s.panics.Add(1)
 +			s.abort(ReasonInternal)
 +		}
-+		close(s.drained)
-+		// The stop: the closing attempt after the last probe ended, then the final totals.
++		// The stop: the closing attempt after the last probe ended (a teardown cancels it: then it
++		// is not attempted), every instance closed, then the final totals; only then drained.
 +		s.accessAttempt(true)
 +		s.drain()
 +		s.releaseTerms()
++		close(s.drained)
 +	}()
 +	s.accessAttempt(false)
 +	timer := time.NewTimer(time.Hour)
@@ -2219,7 +2261,10 @@ index 0000000..fb18adf
 +			continue
 +		}
 +		if s.ctx.Err() != nil {
-+			busy := s.reachInflight > 0 || s.running[KindXrayFull] > 0 || s.running[KindXrayLeg] > 0
++			busy := s.reachInflight > 0
++			for _, n := range s.running { // every pool: full, leg, awg_mini
++				busy = busy || n > 0
++			}
 +			s.mu.Unlock()
 +			if !busy {
 +				return
@@ -2257,12 +2302,15 @@ index 0000000..fb18adf
 +// drain runs after the dispatcher stopped: no job runs any more; every open batch closes.
 +func (s *Scan) drain() {
 +	s.mu.Lock()
-+	defer s.mu.Unlock()
 +	for _, e := range s.entries {
 +		if e.batch != nil {
 +			s.closeBatchLocked(e.batch)
 +		}
 +	}
++	s.mu.Unlock()
++	s.closers.Wait() // every leg instance is closed before the scan says drained
++	s.mu.Lock()
++	defer s.mu.Unlock()
 +	if !s.done || s.stopReason != "" {
 +		s.done = true
 +		if s.stopReason != "" {
@@ -2344,6 +2392,7 @@ index 0000000..fb18adf
 +		s.ipInflight[e.c.EntryIP]++
 +		s.lastOpen[e.c.EntryIP] = now
 +		s.lastReachLaunch = now
++		liveWork.jobs.Add(1)
 +		go s.reachJob(e)
 +	}
 +	// Stage 2: per pool, in queue order.
@@ -2426,6 +2475,7 @@ index 0000000..fb18adf
 +		if e.c.EntryIP != "" {
 +			s.lastOpen[e.c.EntryIP] = now
 +		}
++		liveWork.jobs.Add(1)
 +		go s.dataJob(e)
 +	}
 +	return next
@@ -2435,6 +2485,7 @@ index 0000000..fb18adf
 +// same process-wide dialer controller as the tunnel's sockets and, when the host asked for it, is
 +// bound to the physical interface (sockopt.interface).
 +func (s *Scan) reachJob(e *entry) {
++	defer liveWork.jobs.Add(-1)
 +	ok, ms, code := false, int64(-1), ErrInternal
 +	func() {
 +		defer func() {
@@ -2482,6 +2533,7 @@ index 0000000..fb18adf
 +}
 +
 +func (s *Scan) dataJob(e *entry) {
++	defer liveWork.jobs.Add(-1)
 +	var it Item
 +	func() {
 +		defer func() {
@@ -2609,7 +2661,13 @@ index 0000000..fb18adf
 +	return inst, nil
 +}
 +
++// closeInstanceHook is a test seam (the kit's SetCloseInstanceHook): runs before every instance close.
++var closeInstanceHook atomic.Pointer[func()]
++
 +func (s *Scan) closeInstance(inst *core.Instance) {
++	if h := closeInstanceHook.Load(); h != nil {
++		(*h)()
++	}
 +	func() {
 +		defer func() { recover() }() //nolint:errcheck // Close of a broken instance must not take the host down
 +		inst.Close()
@@ -3602,10 +3660,10 @@ index 0000000..582a83f
 +}
 diff --git a/tribescan/export.go b/tribescan/export.go
 new file mode 100644
-index 0000000..a530f5b
+index 0000000..80770cc
 --- /dev/null
 +++ b/tribescan/export.go
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,312 @@
 +package tribescan
 +
 +// One entry point for every host: Message takes one tribe-scan-v1 request (the app's JSON, relayed
@@ -3617,6 +3675,7 @@ index 0000000..a530f5b
 +import (
 +	"encoding/json"
 +	"sync"
++	"sync/atomic"
 +	"time"
 +)
 +
@@ -3627,8 +3686,72 @@ index 0000000..a530f5b
 +
 +var current = struct {
 +	sync.Mutex
-+	scan *Scan
++	scan    *Scan
++	tearing []*Scan // torn down, not stopped yet: no scan_start until they are
 +}{}
++
++// stopEpoch is the highest host_epoch a scan_stop_all was called for: older starts are refused.
++var stopEpoch atomic.Int64
++
++// teardownLocked tears s down and remembers it until it has stopped.
++func teardownLocked(s *Scan, reason string) {
++	s.teardown(reason)
++	current.tearing = append(current.tearing, s)
++}
++
++// stillTearingLocked prunes the stopped scans and returns the ones still tearing down.
++func stillTearingLocked() []*Scan {
++	live := current.tearing[:0]
++	for _, s := range current.tearing {
++		select {
++		case <-s.stopped:
++		default:
++			live = append(live, s)
++		}
++	}
++	current.tearing = live
++	return append([]*Scan(nil), live...)
++}
++
++// waitStopped waits until every scan in list has stopped, or the deadline.
++func waitStopped(list []*Scan, wait time.Duration) bool {
++	t := time.NewTimer(max(wait, 0))
++	defer t.Stop()
++	for _, s := range list {
++		select {
++		case <-s.stopped:
++		case <-t.C:
++			return false
++		}
++	}
++	return true
++}
++
++// parseHostEpoch reads "host_epoch" (an integer) from host options; nil when absent.
++func parseHostEpoch(raw string) *int64 {
++	if raw == "" {
++		return nil
++	}
++	var o struct {
++		Epoch *json.Number `json:"host_epoch"`
++	}
++	if json.Unmarshal([]byte(raw), &o) != nil || o.Epoch == nil {
++		return nil
++	}
++	n, err := o.Epoch.Int64()
++	if err != nil {
++		return nil
++	}
++	return &n
++}
++
++func peekAction(raw string) string {
++	var o struct {
++		Action string `json:"action"`
++	}
++	_ = json.Unmarshal([]byte(raw), &o)
++	return o.Action
++}
 +
 +func encode(v any) string {
 +	raw, err := json.Marshal(v)
@@ -3687,6 +3810,20 @@ index 0000000..a530f5b
 +// binding / memory options; every message may carry "gen" (the host's path monitor), kept for the
 +// progress and the next access attempt.
 +func Message(requestJSON, hostOptionsJSON string, plat Platform) string {
++	// Host-only: {"action":"scan_stop_all","wait_ms":n} with host options {"host_epoch":n} - the
++	// host's lifecycle gate (never sent by the app). The epoch is remembered first, so a scan_start
++	// or scan_add of an older epoch queued behind the stop is refused (stale_epoch).
++	if peekAction(requestJSON) == "scan_stop_all" {
++		var o struct {
++			WaitMs int64 `json:"wait_ms"`
++		}
++		_ = json.Unmarshal([]byte(requestJSON), &o)
++		if e := parseHostEpoch(hostOptionsJSON); e != nil {
++			for cur := stopEpoch.Load(); *e > cur && !stopEpoch.CompareAndSwap(cur, *e); cur = stopEpoch.Load() {
++			}
++		}
++		return StopAllJSON(o.WaitMs)
++	}
 +	req, werr := DecodeRequest([]byte(requestJSON))
 +	if werr != nil {
 +		r := ErrorReply{Error: werr.Code, Detail: werr.Detail}
@@ -3694,6 +3831,11 @@ index 0000000..a530f5b
 +			r.Supported = []string{Version}
 +		}
 +		return encode(r)
++	}
++	if req.Action == "scan_start" || req.Action == "scan_add" {
++		if e := parseHostEpoch(hostOptionsJSON); e != nil && *e < stopEpoch.Load() {
++			return encode(ErrorReply{Error: "stale_epoch", Detail: "host_epoch"}) // nothing opened
++		}
 +	}
 +	switch req.Action {
 +	case "scan_caps":
@@ -3770,22 +3912,28 @@ index 0000000..a530f5b
 +			return encode(r)
 +		}
 +	}
++	// One scan at a time, and never next to a teardown still running: the old scan stops first
++	// (bounded), else this start is refused and the host may try again.
 +	current.Lock()
 +	old := current.scan
-+	current.scan = nil
-+	current.Unlock()
 +	if old != nil {
-+		old.abort(ReasonCancelled)
-+		select {
-+		case <-old.drained:
-+		case <-time.After(replaceWait):
-+		}
++		teardownLocked(old, ReasonCancelled)
++	}
++	pending := stillTearingLocked()
++	current.Unlock()
++	if !waitStopped(pending, replaceWait) {
++		return encode(ErrorReply{Error: "internal", Detail: "stopping"})
 +	}
 +	s := newScan(req, opts, plat)
 +	s.gen = parseHostGen(hostOptionsJSON)
 +	current.Lock()
-+	if current.scan != nil { // a concurrent scan_start won
-+		current.scan.abort(ReasonCancelled)
++	if current.scan != old { // a concurrent scan_start won: this one opened nothing yet
++		current.Unlock()
++		s.teardown(ReasonCancelled)
++		s.releaseTerms()
++		close(s.drained)
++		close(s.stopped)
++		return encode(ErrorReply{Error: "internal", Detail: "stopping"})
 +	}
 +	current.scan = s
 +	current.Unlock()
@@ -3793,27 +3941,31 @@ index 0000000..a530f5b
 +	return encode(Ack{Type: "scan_ack", ScanID: req.ScanID, Accepted: len(req.Candidates), MemMB: memMB(plat)})
 +}
 +
-+// StopAll ends the scan with reason tunnel_stopped and waits up to wait (max 10 s) until every probe
-+// instance of it is closed. The items stay pollable. Returns whether everything stopped in time.
++func isStopped(s *Scan) bool {
++	select {
++	case <-s.stopped:
++		return true
++	default:
++		return false
++	}
++}
++
++// StopAll tears the scan down (reason tunnel_stopped: probes, AmneziaWG sessions and their child
++// processes end, the closing access attempt is cancelled = not attempted) and waits up to wait
++// (max 10 s). true = NOTHING of any scan is alive any more (no instance, job, session, child, access
++// attempt, closing goroutine). false = the teardown goes on in the background; scan_start is refused
++// until it has finished, and a later StopAll waits for it again. The items stay pollable.
 +func StopAll(wait time.Duration) bool {
 +	current.Lock()
-+	s := current.scan
-+	current.Unlock()
-+	if s == nil {
-+		return true
++	if s := current.scan; s != nil && !isStopped(s) {
++		teardownLocked(s, ReasonTunnelStopped)
 +	}
-+	s.abort(ReasonTunnelStopped)
++	pending := stillTearingLocked()
++	current.Unlock()
 +	if wait > maxStopWait {
 +		wait = maxStopWait
 +	}
-+	t := time.NewTimer(max(wait, 0))
-+	defer t.Stop()
-+	select {
-+	case <-s.drained: // every probe instance is closed (the closing direct check may still run)
-+		return true
-+	case <-t.C:
-+		return false
-+	}
++	return waitStopped(pending, wait)
 +}
 +
 +// StopAllJSON is StopAll for the C exports: {"stopped":bool}.
@@ -5843,12 +5995,201 @@ index 0000000..290dc74
 +		t.Fatalf("noKernelTun %v", v)
 +	}
 +}
+diff --git a/tribescan/stop_test.go b/tribescan/stop_test.go
+new file mode 100644
+index 0000000..aaccddf
+--- /dev/null
++++ b/tribescan/stop_test.go
+@@ -0,0 +1,183 @@
++//go:build tribescan_testkit
++
++package tribescan
++
++import (
++	"encoding/json"
++	"fmt"
++	"net"
++	"runtime"
++	"strings"
++	"testing"
++	"time"
++)
++
++func assertNothingAlive(t *testing.T, what string, extra ...func() int64) {
++	t.Helper()
++	if w := LiveWork(); w != (Work{}) {
++		t.Fatalf("%s: StopAll returned true with %+v alive", what, w)
++	}
++	for i, f := range extra {
++		if n := f(); n != 0 {
++			t.Fatalf("%s: %d still open (check %d)", what, n, i)
++		}
++	}
++}
++
++// After StopAll returns true nothing of the scan is alive: no instance, job, session, closing
++// leg instance or access attempt (counted, not slept for). On a timeout it returns false, the
++// teardown goes on, and scan_start is refused until it has finished.
++func TestTribeScanStopAllNothingAlive(t *testing.T) {
++	e := newKitEnv(t)
++	goBefore := runtime.NumGoroutine() // the kit servers are up already
++	stalled := func() { e.srv.SetMode("stall", false) }
++	defer e.srv.SetMode("ok", false)
++	limits := map[string]any{"stall_ms": 10000, "total_ms": 30000, "ttfb_ms": 15000, "concurrency": 1, "leg_concurrency": 3,
++		"awg_concurrency": 2}
++	waitFor := func(what string, cond func() bool) {
++		t.Helper()
++		for end := time.Now().Add(5 * time.Second); !cond(); time.Sleep(5 * time.Millisecond) {
++			if time.Now().After(end) {
++				t.Fatalf("waiting for %s", what)
++			}
++		}
++	}
++
++	t.Run("during an AmneziaWG session", func(t *testing.T) {
++		stalled()
++		f := &fakeAwg{}
++		plat := e.plat
++		plat.Awg, plat.MaxAwg = f.Open, 2
++		var ack Ack
++		KitMessage(t, KitRequest("stop-awg", e.srv.Base(), limits, 60000, kitAwgCandidate("w1", 1, e.srv.Port),
++			kitAwgCandidate("w2", 2, e.srv.Port)), "", plat, &ack)
++		waitFor("two sessions mid-transfer", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.opens) == 2 && len(e.srv.Seen()) >= 2 })
++		if !StopAll(5 * time.Second) {
++			t.Fatal("StopAll timed out")
++		}
++		f.mu.Lock()
++		open := len(f.opens) - int(f.closed.Load())
++		f.mu.Unlock()
++		assertNothingAlive(t, "awg", func() int64 { return int64(open) })
++	})
++	t.Run("during leg cleanup", func(t *testing.T) {
++		stalled()
++		SetCloseInstanceHook(func() { time.Sleep(300 * time.Millisecond) }) // a slow instance close
++		defer SetCloseInstanceHook(nil)
++		var ack Ack
++		KitMessage(t, KitRequest("stop-legs", e.srv.Base(), limits, 60000, KitLegCandidate("l1", VlessOutbound("p", e.vless), nil, nil),
++			KitLegCandidate("l2", VlessOutbound("p", e.vless), nil, nil)), "", e.plat, &ack)
++		waitFor("the leg instance up", func() bool { return LiveInstances() == 1 && len(e.srv.Seen()) >= 2 })
++		if !StopAll(5 * time.Second) {
++			t.Fatal("StopAll timed out")
++		}
++		assertNothingAlive(t, "legs")
++	})
++	t.Run("during the closing access attempt (black hole)", func(t *testing.T) {
++		e.srv.SetMode("ok", false)
++		r := KitRun(t, KitRequest("stop-close", e.srv.Base(), map[string]any{"stage1_timeout_ms": 10000}, 60000, KitFullCandidate("a", e.vless)),
++			"", e.plat, 20*time.Second)
++		if r.Final.Access == nil || !r.Final.Access.HTTPAnswered {
++			t.Fatalf("opening: %+v", r.Final.Access)
++		}
++		hole, err := net.Listen("tcp4", "127.0.0.1:0") // accepts, never answers TLS
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer hole.Close()
++		go func() {
++			for {
++				c, err := hole.Accept()
++				if err != nil {
++					return
++				}
++				defer c.Close()
++			}
++		}()
++		SetDirectAddr(hole.Addr().String())
++		defer SetDirectAddr(fmt.Sprintf("127.0.0.1:%d", e.srv.Port))
++		var ack Ack
++		KitMessage(t, `{"action":"scan_cancel","scan_id":"stop-close"}`, "", e.plat, &ack)
++		waitFor("the closing attempt in flight", func() bool { return LiveWork().Access == 1 })
++		t0 := time.Now()
++		if !StopAll(3 * time.Second) {
++			t.Fatal("StopAll timed out")
++		}
++		assertNothingAlive(t, "closing attempt")
++		if time.Since(t0) > time.Second {
++			t.Fatalf("the stop waited %v for the black hole", time.Since(t0))
++		}
++		fin := KitPollFinal(t, "stop-close", time.Second)
++		if fin.AccessClose != nil || fin.Access == nil {
++			t.Fatalf("a cancelled closing attempt is not an attempt: %+v", fin.AccessClose)
++		}
++	})
++	t.Run("timeout: false, teardown goes on, starts refused until it is done", func(t *testing.T) {
++		stalled()
++		// Longer than a scan_start waits for a teardown (3 s): that start is refused.
++		SetCloseInstanceHook(func() { time.Sleep(3500 * time.Millisecond) })
++		defer SetCloseInstanceHook(nil)
++		var ack Ack
++		KitMessage(t, KitRequest("stop-slow", e.srv.Base(), limits, 60000, KitLegCandidate("l", VlessOutbound("p", e.vless), nil, nil)), "", e.plat, &ack)
++		waitFor("the leg instance up", func() bool { return LiveInstances() == 1 && len(e.srv.Seen()) >= 1 })
++		if StopAll(200 * time.Millisecond) {
++			t.Fatal("StopAll returned true while an instance was still closing")
++		}
++		raw := KitMessage(t, KitRequest("stop-next", e.srv.Base(), nil, 10000, KitFullCandidate("n", e.vless)), "", e.plat, nil)
++		if raw != `{"error":"internal","detail":"stopping"}` {
++			t.Fatalf("a start during the teardown: %s", raw)
++		}
++		if LiveWork() == (Work{}) {
++			t.Fatal("the teardown was not going on")
++		}
++		if !StopAll(5 * time.Second) {
++			t.Fatal("the second StopAll timed out")
++		}
++		assertNothingAlive(t, "after the slow teardown")
++		e.srv.SetMode("ok", false)
++		SetCloseInstanceHook(nil)
++		r := KitRun(t, KitRequest("stop-after", e.srv.Base(), nil, 10000, KitFullCandidate("n", e.vless)), "", e.plat, 20*time.Second)
++		if d, _ := r.DataByID("n"); d.Error != "" {
++			t.Fatalf("a start after the teardown: %+v %+v", d, r.Err)
++		}
++	})
++	t.Run("host_epoch: starts and adds of an older epoch are refused", func(t *testing.T) {
++		e.srv.SetMode("ok", false)
++		if raw := Message(`{"action":"scan_stop_all","wait_ms":3000}`, `{"host_epoch":5}`, e.plat); raw != `{"stopped":true}` {
++			t.Fatalf("stop_all: %s", raw)
++		}
++		live := LiveWork()
++		raw := KitMessage(t, KitRequest("ep-old", e.srv.Base(), nil, 10000, KitFullCandidate("a", e.vless)), `{"host_epoch":4}`, e.plat, nil)
++		if raw != `{"error":"stale_epoch","detail":"host_epoch"}` || LiveWork() != live {
++			t.Fatalf("an older epoch: %s", raw)
++		}
++		var ack Ack
++		KitMessage(t, KitRequest("ep-now", e.srv.Base(), nil, 10000), `{"host_epoch":5}`, e.plat, &ack)
++		if ack.Type != "scan_ack" {
++			t.Fatalf("the current epoch: %+v", ack)
++		}
++		raw = KitMessage(t, fmt.Sprintf(`{"action":"scan_add","scan_id":"ep-now","candidates":[%s]}`, mustJSON(KitFullCandidate("b", e.vless))),
++			`{"host_epoch":3}`, e.plat, nil)
++		if !strings.Contains(raw, `"stale_epoch"`) {
++			t.Fatalf("an add of an older epoch: %s", raw)
++		}
++		KitMessage(t, KitRequest("ep-none", e.srv.Base(), nil, 10000), "", e.plat, &ack) // no epoch: no check
++		if ack.Type != "scan_ack" {
++			t.Fatalf("without an epoch: %+v", ack)
++		}
++		StopAll(5 * time.Second)
++	})
++	if !StopAll(5 * time.Second) {
++		t.Fatal("final StopAll")
++	}
++	e.srv.Srv.CloseClientConnections()
++	if n := Settle(goBefore+8, 5*time.Second); n > goBefore+8 {
++		buf := make([]byte, 1<<20)
++		t.Fatalf("goroutines %d after, %d before:\n%s", n, goBefore, buf[:runtime.Stack(buf, true)])
++	}
++}
++
++func mustJSON(v any) string {
++	raw, _ := json.Marshal(v)
++	return string(raw)
++}
 diff --git a/tribescan/testkit.go b/tribescan/testkit.go
 new file mode 100644
-index 0000000..deaa1ae
+index 0000000..58f8d86
 --- /dev/null
 +++ b/tribescan/testkit.go
-@@ -0,0 +1,803 @@
+@@ -0,0 +1,812 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -5994,6 +6335,15 @@ index 0000000..deaa1ae
 +// SetDirectAddr points the host's direct access check at addr (the kit's server, or a closed port
 +// to play an access network that cannot reach the probe host).
 +func SetDirectAddr(addr string) { directDialOverride.Store(&addr) }
++
++// SetCloseInstanceHook runs h before every probe instance close (nil: none) - a slow close.
++func SetCloseInstanceHook(h func()) {
++	if h == nil {
++		closeInstanceHook.Store(nil)
++		return
++	}
++	closeInstanceHook.Store(&h)
++}
 +
 +// SetDirectResolve replaces the system resolver of the direct access attempts (nil: the system's).
 +func SetDirectResolve(f func(ctx context.Context, host string) ([]netip.Addr, error)) {

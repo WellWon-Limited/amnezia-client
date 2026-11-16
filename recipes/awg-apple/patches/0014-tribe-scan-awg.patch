@@ -364,10 +364,10 @@ index 0000000..25ec6de
 +}
 diff --git a/Sources/WireGuardKitGo/tribeawg/session_test.go b/Sources/WireGuardKitGo/tribeawg/session_test.go
 new file mode 100644
-index 0000000..80604af
+index 0000000..2a3d765
 --- /dev/null
 +++ b/Sources/WireGuardKitGo/tribeawg/session_test.go
-@@ -0,0 +1,735 @@
+@@ -0,0 +1,755 @@
 +//go:build tribescan_testkit
 +
 +package tribeawg
@@ -823,6 +823,26 @@ index 0000000..80604af
 +		fin := tribescan.KitPollFinal(t, "awg-cancel", 5*time.Second)
 +		if d, _ := (&tribescan.KitResult{Items: fin.Items}).DataByID("A"); d.Error != tribescan.ErrCancelled {
 +			t.Fatalf("item %+v", d)
++		}
++	})
++
++	t.Run("StopAll during a session: device closed when it returns", func(t *testing.T) {
++		h.srv.SetMode("stall", false)
++		defer h.srv.SetMode("ok", false)
++		var ack tribescan.Ack
++		tribescan.KitMessage(t, tribescan.KitRequest("awg-stopall", h.srv.Base(), map[string]any{"awg_concurrency": 2, "concurrency": 0,
++			"stall_ms": 10000, "total_ms": 30000, "ttfb_ms": 15000, "awg_handshake_ms": 5000}, 60000,
++			awgCandidate("A", h.client, p, a, true), awgCandidate("B", h.client, p, b, true)), "", h.plat, &ack)
++		for end := time.Now().Add(20 * time.Second); Live() != 2 || len(h.srv.Seen()) < 2; time.Sleep(10 * time.Millisecond) {
++			if time.Now().After(end) {
++				t.Fatal("sessions not up")
++			}
++		}
++		if !tribescan.StopAll(5 * time.Second) {
++			t.Fatal("StopAll timed out")
++		}
++		if Live() != 0 || tribescan.LiveWork() != (tribescan.Work{}) {
++			t.Fatalf("StopAll returned true with %d sessions, %+v alive", Live(), tribescan.LiveWork())
 +		}
 +	})
 +
