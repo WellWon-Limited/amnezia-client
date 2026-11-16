@@ -33,7 +33,10 @@ char *amnezia_xray_scan_stop_all(int64_t waitMs);                     /* free wi
   `scan_poll`, `scan_freeze`, `scan_cancel`) passed AS IS from the QtRO slot, and its reply JSON.
   `host_options` (NULL = none): `scan_start` reads `{"bind_interface": "en0"}` or
   `{"bind_interface_index": n}` - the physical uplink; REQUIRED on macOS (`bad_request` /
-  `host_options.bind_interface` without it), optional on Windows / Linux. Every message may carry
+  `host_options.bind_interface` without it), optional on Windows / Linux; `"probe_base_ips":
+  ["ip", ...]` (the probe host's addresses for the access attempts, so a DNS failure inside the
+  tunnel never counts as "the network cannot reach it"); `"awg_live_peer"`; `"awg_probe_binary"`
+  (also read by scan_caps). Every message may carry
   `"gen": {"source", "epoch": 16 hex, "counter"}` (the service's path monitor), passed through as
   the progress `gen` and the access attempts' `gen`.
 - `amnezia_xray_scan_stop_all(waitMs)`: ends the running scan (reason `tunnel_stopped`) and waits up

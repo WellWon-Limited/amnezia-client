@@ -456,8 +456,19 @@ when TLS never came up). Reported as `access` (opening, repeated once made) / `a
 (closing, in the final progress) = `{"attempted":true,"http_answered":bool,"asn":n|null,
 "net_token":s|null,"at_ms":n,"gen":GEN|null}`; `http_answered` = an HTTP answer of any status (a
 DNS, TCP or TLS failure or a timeout is false); a 200 of our server fills `asn` / `net_token`;
-`at_ms` = the attempt's start on the scan's clock. An attempt the grant cannot cover is not made
-(`null`). Data items carry `start_ms` / `end_ms` (the probe's first attempt and last byte, ms after
+`at_ms` = the attempt's start on the scan's clock. Only a failure AFTER packets left on the physical
+interface is an attempt (`http_answered` false: refused, reset, timeout, TLS or HTTP failure). Not
+an attempt (`null`, released from the gate at 0 bytes, one log line `tribescan: scan=<id>
+access=<opening|closing> attempted=false code=<code>`): `budget` (the grant cannot cover it), `dns`
+(the probe host's name did not resolve), `bind` (the probe's socket protection failed), `no_route`
+(ENETUNREACH / EHOSTUNREACH / EADDRNOTAVAIL / ENETDOWN at connect on the bound interface). The name
+never goes through Xray's DNS: Go's system resolver answers it (darwin / iOS: libSystem, i.e. the
+system DNS configuration - with a tunnel up usually the tunnel's resolver; Android: bionic / netd;
+Windows: GetAddrInfo; Linux: /etc/resolv.conf), so a DNS failure says nothing about the access
+network. To make the attempts independent of DNS, give the probe host's addresses: `probe.base_ips`
+in `scan_start` (host addition, proposed for the contract: up to 8 IP literals) or the host option
+`"probe_base_ips": ["ip", ...]` (scan_start); they are dialled in order with the name as the TLS
+name and Host; an IP-literal `probe.base` needs neither. Data items carry `start_ms` / `end_ms` (the probe's first attempt and last byte, ms after
 `scan_start`, the same monotonic clock); items never started (e.g. `budget`) have them `null`.
 
 Host additions to `tribe-scan-v1` (not in the final `ScanHostContract.h` @ `3c1f55a5e`; the app's
