@@ -28,6 +28,9 @@
 //    internal/kill_switch_exemption shows "host_kill_switch" (the core's hostFailed detail). A poll refused by the service's IPC bounds
 //    (ipc_refused too_large / rate_limited / queue_full, rate_limited) is a skipped round; ipc_refused
 //    shutting_down and every other error are host failures.
+//  - A 404 of /v1/scan/manifest or /v1/scan/token = the server's switch is off: NoScan "scanner_off" (never
+//    the desktop service's text), and open / retry / connect-and-scan request nothing until refreshSwitches()
+//    sees the switches change.
 //  - Bytes (plan §2.2b): every app-side action is executed with its costBytes as the hard cut, and its real
 //    bytes go back with appRequestDone for EVERY request id - an abandoned manifest (superseded by a network
 //    change) included; light checks report their worst case when their facts are in.
@@ -376,6 +379,7 @@ private:
     bool m_doctorLegacy = false;
     bool m_connectOnOpen = true;
     bool m_returnHome = false;
+    bool m_serverOff = false;   // a scan endpoint answered 404 (the server's switch): nothing requested until the switches change
 
     ScanNetwork m_lastNet;
     bool m_hostGenFolded = false;

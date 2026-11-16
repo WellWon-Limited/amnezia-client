@@ -466,7 +466,7 @@ void ScanApiClient::manifestGet(std::shared_ptr<ManifestRun> run, bool condition
             return;
         }
         if (r.status == 404)
-            run->result.reason = QStringLiteral("service_off");
+            run->result.reason = QStringLiteral("scanner_off"); // the SERVER switch: no Scanner for this account now
         else if (r.status == 403)
             run->result.reason = QStringLiteral("not_entitled");
         else if (r.status == 410)
@@ -508,7 +508,7 @@ void ScanApiClient::manifestToken(std::shared_ptr<ManifestRun> run)
             run->result.ok = false;
             run->result.reason = r.status == 403 ? QStringLiteral("not_entitled")
                                  : r.status == 410 ? QStringLiteral("over_quota")
-                                 : r.status == 404 ? QStringLiteral("service_off")
+                                 : r.status == 404 ? QStringLiteral("scanner_off")
                                                    : QStringLiteral("manifest_unavailable");
             self->manifestFinish(run);
             return;
