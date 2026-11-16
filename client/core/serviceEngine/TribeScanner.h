@@ -34,8 +34,9 @@
 //  - Every asynchronous reply fed into the machine is bound to the scan that asked (scan id + scan token +
 //    network generation at request time): a stale live-probe result or light fact is dropped (its bytes still
 //    accounted); a stale probe-batch reply never touches the current scan - its grants are released at once.
-//  - A transient "not now" of the host (tunnel_changed, internal/stop_pending = teardown_pending, stale_epoch) to scan_start or
-//    scan_add is not a failure: sent ONCE more by the coordinator after the tunnel settled (tunnel_changed: the
+//  - A transient "not now" of the host (tunnel_changed, stale_epoch; internal/stop_pending = internal/stopping =
+//    teardown_pending) to scan_start or
+//    scan_add is not a failure: sent ONCE more by the coordinator after the tunnel settled (tunnel_changed and stale_epoch: the
 //    next vpnState, at most scan_drain_ms; the others: after scan_drain_ms); a second refusal ends the start as
 //    refused (startAccepted = false, no host charge) with NoScan host_busy, an add's candidates «Не проверено».
 //  - Bytes (plan §2.2b): every app-side action is executed with its costBytes as the hard cut, and its real
@@ -194,6 +195,11 @@ public:
 inline constexpr char kScannerFlag[] = "scanner";
 inline constexpr char kDoctorLegacyFlag[] = "doctor_legacy";
 inline constexpr char kScannerReturnHomeFlag[] = "scanner_return_home";
+// The scan_caps field (host-only, desktop service, feat/scan-mac-host 49d708502) saying AmneziaWG probes are not
+// offered for this scan, its value the reason: "awg_unavailable":"awg_live_peer_unknown" (the probe binary
+// exists, the live peer cannot be determined; the kind awg_mini is then absent). The AWG rows end «Не проверено»
+// with that reason - the same one the iOS refusal gives.
+inline constexpr char kScanCapsAwgWithheldField[] = "awg_unavailable";
 inline constexpr char kScanBudgetStoreKey[] = "avpn/scanBudget";
 inline constexpr char kScanCacheStorePrefix[] = "avpn/scanCache/";
 inline constexpr char kScanCacheIndexKey[] = "avpn/scanCacheIndex";
@@ -261,6 +267,9 @@ public:
     // A light fact of the check startLightChecksFor(node, askId) asked for: dropped unless it is the latest ask
     // and its scan, network and live node are still current.
     void lightFactFor(quint64 askId, const ScanLightFact &f);
+    // A card fact of the button's FULL check (StartReportCheck): delivered only while that report is the
+    // machine's current check AND no new scan started (nor the network changed) since it began.
+    void lightFactForReport(const QString &reportId, const ScanLightFact &f);
     void reportCheckStarted();
     void reportCheckProgress(int step, int total);
     void reportCheckDone(bool sent, const QString &reportId);
@@ -308,6 +317,8 @@ private:
     ScanBinding m_lightAsked;
     QString m_lightNode;
     quint64 m_lightAskId = 0;
+    QString m_checkReportId;    // the full check the machine started last (StartReportCheck)
+    ScanBinding m_checkAsked;   // the scan / network it started in
 
     struct HostScan {
         QString token;        // SECRET: the token its scan_start carried
@@ -367,6 +378,9 @@ private:
     void doStartHost(const ScanAction &a);
     void doAddHost(const ScanAction &a);
     void retryStartWithoutAwg(const QString &scanId, const ScanStartRequest &req);
+    ScanAction withoutWithheldAwg(const ScanAction &a, QList<QPair<QString, QString>> *refused) const;
+    bool m_awgWithheld = false; // the last scan_caps reply withheld AWG probes for this scan
+    QString m_awgWithheldReason; // its reason (the field's value)
     struct HeldRetry {
         QString scanId;
         bool isStart = true;

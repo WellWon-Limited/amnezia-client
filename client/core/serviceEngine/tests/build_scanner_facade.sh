@@ -66,7 +66,7 @@ if [ "${1:-}" = "--mutate" ]; then
     "token-of-abandoned-manifest@@TribeScanner.cpp@@    if (id != m_manifestReqId) {@@    if (r.ok) m_active.token = r.scanToken;\n    if (id != m_manifestReqId) {"
     "sticky-access-from-older-scan@@TribeScanner.cpp@@        in.access = ScanAccess(); // the host's own attempt@@        in.access = g_stickyAccess; // the host's own attempt%%void TribeScanner::deliverProgress(ScanHostProgress p, const QString &startToken)\n{@@void TribeScanner::deliverProgress(ScanHostProgress p, const QString &startToken)\n{\n    if (p.access.hasFacts()) g_stickyAccess = p.access.facts;%%QString scanCacheStoreKey(@@static ScanAccess g_stickyAccess;\nQString scanCacheStoreKey("
     "tick-not-delivered@@TribeScanner.cpp@@        dispatch(m_m.tick(t)); // a wake-up@@        afterStep(); // a wake-up"
-    "caps-not-applied@@TribeScanner.cpp@@            self->m_m.setCaps(r.caps); // the machine is built@@            ; // the machine is built"
+    "caps-not-applied@@TribeScanner.cpp@@            self->m_m.setCaps(caps); // the machine is built@@            ; // the machine is built"
     "view-wake-ignored@@TribeScanner.cpp@@    for (qint64 t : {m_machineWake, m_viewWake, m_shadeWake, m_nextPollAt, m_heldUntil, m_resolveUntil})@@    for (qint64 t : {m_machineWake, m_shadeWake, m_nextPollAt, m_heldUntil, m_resolveUntil})"
     "host-start-on-unavailable@@TribeScanner.cpp@@    if (!m_host || m_host->availability() != ScanHostAvailability::Available) {\n        emitLog(QStringLiteral(\"action start_host_scan refused@@    if (!m_host) {\n        emitLog(QStringLiteral(\"action start_host_scan refused"
     "url-logged@@ScanApiClient.cpp@@    rq.maxBytes = run->left();\n    QPointer<ScanApiClient> self(this);\n    m_http->send(rq, [self, run](const IScanHttp::Response &r) {\n        if (!self)\n            return;\n        run->spent += r.bytes;\n        run->result.statusManifest@@    rq.maxBytes = run->left();\n    emitLog(rq.url);\n    QPointer<ScanApiClient> self(this);\n    m_http->send(rq, [self, run](const IScanHttp::Response &r) {\n        if (!self)\n            return;\n        run->spent += r.bytes;\n        run->result.statusManifest"
@@ -83,7 +83,7 @@ if [ "${1:-}" = "--mutate" ]; then
     "unreached-start-as-accepted@@TribeScanner.cpp@@m_m.hostFailed(a.scanId, hostUnavailableError(), t, /*startAccepted=*/false)@@m_m.hostFailed(a.scanId, hostUnavailableError(), t)"
     "host-death-not-reported@@TribeScanner.cpp@@        dispatch(m_m.hostFailed(sid, hostUnavailableError(), now()));@@        ;"
     "lost-scan-ignored@@TribeScanner.cpp@@if (r.error != ScanHostError::UnknownScan || running)@@if (r.error != ScanHostError::UnknownScan)"
-    "dead-host-polled@@TribeScanner.cpp@@if (it->pollInFlight || !hostUp)@@if (it->pollInFlight)"
+    "dead-host-polled@@TribeScanner.cpp@@if (it->pollInFlight || !hostUp || m_notNow.contains(it.key()))@@if (it->pollInFlight || m_notNow.contains(it.key()))"
     "caps-gen-ignored@@TribeScanner.cpp@@                self->m_capsGenKnown = true;@@                ;"
     "unavailable-host-started@@TribeScanner.cpp@@    if (r.ok && m_host && m_host->availability() == ScanHostAvailability::Unavailable) {@@    if (false) {"
     "version-reason-collapsed@@TribeScanner.cpp@@        return hostReason;\n    return QStringLiteral(\"service_off\");@@        return QStringLiteral(\"service_off\");\n    return QStringLiteral(\"service_off\");"
@@ -134,12 +134,19 @@ if [ "${1:-}" = "--mutate" ]; then
     "not-now-stop-freezes-host@@TribeScanner.cpp@@    if (m_notNow.contains(a.scanId)) {\n        // The machine stops a scan@@    if (false) {\n        // The machine stops a scan"
     "teardown-pending-unknown@@TribeScanner.cpp@@               || r.errorCode == QLatin1String(\"teardown_pending\"));@@               || false);"
     "not-now-add-refused-at-once@@TribeScanner.cpp@@            self->holdAdd(scanId, cands, r);@@            { for (const ScanHostCandidate &c : cands) self->dispatch(self->m_m.candidateRefused(c.id, QStringLiteral(\"host_busy\"), self->now())); }"
+    "engine-stopping-unknown@@TribeScanner.cpp@@               || r.detail == QLatin1String(\"stopping\")              // the engine@@               || false              // the engine"
+    "stale-epoch-on-a-timer@@TribeScanner.cpp@@    return r.errorCode == QLatin1String(\"tunnel_changed\") || r.errorCode == QLatin1String(\"stale_epoch\");@@    return r.errorCode == QLatin1String(\"tunnel_changed\");"
+    "awg-withheld-ignored@@TribeScanner.cpp@@            self->m_awgWithheld = (w.isBool() && w.toBool()) || (w.isString() && !w.toString().isEmpty());@@            self->m_awgWithheld = false;"
+    "report-fact-unbound@@TribeScanner.cpp@@    if (reportId.isEmpty() || reportId != m_checkReportId || !bindingCurrent(m_checkAsked)) {@@    if (false) {"
+    "report-fact-new-scan-kept@@TribeScanner.cpp@@    if (reportId.isEmpty() || reportId != m_checkReportId || !bindingCurrent(m_checkAsked)) {@@    if (reportId.isEmpty() || reportId != m_checkReportId) {"
+    "awg-withheld-reason-lost@@TribeScanner.cpp@@            *refused << qMakePair(scanProbeIdOf(c), m_awgWithheldReason);@@            *refused << qMakePair(scanProbeIdOf(c), QStringLiteral(\"config\"));"
     "live-probe-digest-trusted@@ScanApiClient.cpp@@                      && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(data.nonce, data.bytes);@@;"
   )
   caught=0; missed=0; broken=0
   printf '%-38s %s\n' "mutation" "result"
   for m in "${MUTATIONS[@]}"; do
     name="${m%%@@*}"; rest="${m#*@@}"; file="${rest%%@@*}"; sites="${rest#*@@}"
+    if [ -n "${MUT_ONLY:-}" ] && [ "$name" != "$MUT_ONLY" ]; then continue; fi
     dir="$WORK/m-$name"; mkdir -p "$dir"
     cp "$SE/TribeScanner.cpp" "$SE/ScanApiClient.cpp" "$SE/UpstreamLeaseClient.cpp" "$dir/"
     if ! SITES="$sites" python3 -I - "$dir/$file" <<'PY'

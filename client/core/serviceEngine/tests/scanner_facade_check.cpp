@@ -412,6 +412,7 @@ struct FakeHost : IScanHost {
     QString refuseDetail;
     QString reason = QStringLiteral("service_off"); // unavailableReason() while not Available
     QByteArray pollReplyOnce;     // non-empty: the next poll is answered with exactly this
+    bool awgWithheld = false;     // the caps reply withholds AWG for this scan (desktop: live peer unknown)
     QList<QByteArray> startNotNow; // the next scan_start messages are answered with these (one each)
     QList<QByteArray> addNotNow;   // the same for scan_add
     qint64 loseScansAt = -1;      // the host forgets every scan from this clock time on (unknown_scan)
@@ -631,6 +632,8 @@ struct FakeHost : IScanHost {
             if (real.maxLegConcurrent > 0) kinds << QStringLiteral("xray_leg");
             if (real.maxAwgConcurrent > 0) kinds << QStringLiteral("awg_mini");
             QJsonObject cr = scanEncodeCapsReply(real, kinds);
+            if (awgWithheld)
+                cr.insert(QLatin1String(kScanCapsAwgWithheldField), QStringLiteral("awg_live_peer_unknown"));
             if (capsGen)
                 cr.insert(QStringLiteral("gen"), scanNetSourceToJson(gen));
             return scanCompact(cr);
@@ -1962,6 +1965,19 @@ static void caseAwgMini()
     CHECK(r->rowFlag(QStringLiteral("20"), "unverified"));
     CHECK_EQ(r->phase(), QStringLiteral("done"));
 
+    g_case = QStringLiteral("awg_mini_withheld_by_caps");
+    std::unique_ptr<World> h(awgWorld(true));
+    h->host.real.maxAwgConcurrent = 0; // the desktop service offers no awg_mini kind for this scan ...
+    h->host.awgWithheld = true;        // ... and says why
+    h->liveOn(QStringLiteral("4:xray"));
+    h->start();
+    h->s->open();
+    h->run(20000);
+    CHECK(candidateIn(h->host.lastRequest("scan_start"), "20").isEmpty());
+    CHECK(h->rowFlag(QStringLiteral("20"), "unverified")); // «Не проверено», not absent
+    CHECK_EQ(h->phase(), QStringLiteral("done"));
+    CHECK_EQ(h->s->machine().lastSummary().value("not_verified_reasons").toObject().value("awg_live_peer_unknown").toInt(), 1);
+
     g_case = QStringLiteral("awg_mini_no_address");
     std::unique_ptr<World> a(awgWorld(true, false));
     a->liveOn(QStringLiteral("4:xray"));
@@ -2068,6 +2084,64 @@ static void caseReportRefused()
         CHECK_EQ(w.s->shade().value("text_key").toString(), rc.second);
         CHECK(w.s->view().value("card").toMap().value("mode").toString() != QStringLiteral("checking"));
     }
+}
+
+// The full check's card facts are bound to their report: a fact of report A after a new scan started, or after
+// report B started, never fills the current card.
+static void caseReportBoundFacts()
+{
+    const auto speedFact = []() {
+        ScanLightFact f;
+        f.kind = ScanFactKind::Speed;
+        f.state = ScanFactState::Done;
+        f.bars = 5;
+        f.word = QStringLiteral("comfortable");
+        return f;
+    };
+    const auto cardSpeed = [](World &w) { return w.s->view().value("card").toMap().value("speed").toMap().value("state").toString(); };
+
+    g_case = QStringLiteral("report_fact_current");
+    World w;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(20000);
+    w.s->tapCheck();
+    const QString a = w.engine.lastReportId;
+    CHECK(!a.isEmpty());
+    w.s->lightFactForReport(a, speedFact());
+    CHECK_EQ(cardSpeed(w), QStringLiteral("done")); // the check's own fact fills the card
+
+    g_case = QStringLiteral("report_fact_after_report_b");
+    w.s->reportCheckDone(true, a);
+    w.run(2000);
+    w.s->tapCheck();                                   // report B
+    const QString b = w.engine.lastReportId;
+    CHECK(!b.isEmpty() && b != a);
+    w.s->lightFactForReport(a, speedFact());           // a late fact of A
+    CHECK(cardSpeed(w) != QStringLiteral("done"));
+    w.s->lightFactForReport(b, speedFact());
+    CHECK_EQ(cardSpeed(w), QStringLiteral("done"));
+
+    g_case = QStringLiteral("report_fact_after_new_scan");
+    World n;
+    n.liveOn(QStringLiteral("4:xray"));
+    n.start();
+    n.s->open();
+    n.run(20000);
+    n.s->tapCheck();                                   // report A runs ...
+    const QString ra = n.engine.lastReportId;
+    n.lightAnswers = 0;                                // ... the new scan's own light checks never answer
+    n.run(31000);
+    n.s->retry();                                      // a new scan while A still runs
+    n.run(500);
+    CHECK(n.host.count("scan_start") == 2);
+    ScanLightFact sites;
+    sites.kind = ScanFactKind::Sites;
+    sites.state = ScanFactState::Done;
+    sites.ok = true;
+    n.s->lightFactForReport(ra, sites);                // a late fact of A
+    CHECK(n.s->view().value("card").toMap().value("sites").toMap().value("state").toString() != QStringLiteral("done"));
 }
 
 // The Doctor's speed sample: one sized /v1/probe through the live tunnel with the scan's token, its digest
@@ -2237,7 +2311,8 @@ static void caseScannerOff()
 
 static const QByteArray kTunnelChanged = "{\"error\":\"tunnel_changed\"}";
 static const QByteArray kStopPending = "{\"error\":\"internal\",\"detail\":\"stop_pending\"}";
-static const QByteArray kStaleEpoch = "{\"error\":\"stale_epoch\"}";
+static const QByteArray kStaleEpoch = "{\"error\":\"stale_epoch\",\"detail\":\"host_epoch\"}";
+static const QByteArray kStopping = "{\"error\":\"internal\",\"detail\":\"stopping\"}";
 
 static void caseHostNotNow()
 {
@@ -2293,6 +2368,8 @@ static void caseHostNotNow()
     e.host.startNotNow = {kStaleEpoch, kStaleEpoch};
     e.start(); // no live tunnel: nothing was probed, the cooldown is not armed
     e.s->open();
+    e.run(300);
+    e.s->engineStateChanged(); // stale_epoch waits for the tunnel's state like tunnel_changed
     e.run(5000);
     CHECK_EQ(e.host.count("scan_start"), 2);
     CHECK_EQ(e.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_busy"));
@@ -2354,6 +2431,34 @@ static void caseHostNotNow()
     CHECK_EQ(d.host.count("scan_start"), 2);
     d.run(20000);
     CHECK_EQ(d.phase(), QStringLiteral("done"));
+
+    g_case = QStringLiteral("not_now_engine_stopping");
+    World g; // the engine's name: internal + stopping (a teardown still running) = stop_pending
+    g.host.startNotNow = {kStopping};
+    g.liveOn(QStringLiteral("4:xray"));
+    g.start();
+    g.s->open();
+    g.run(1500);
+    CHECK_EQ(g.host.count("scan_start"), 1);
+    g.run(800);
+    CHECK_EQ(g.host.count("scan_start"), 2);
+    g.run(20000);
+    CHECK_EQ(g.phase(), QStringLiteral("done"));
+
+    g_case = QStringLiteral("not_now_stale_epoch_waits_for_tunnel");
+    World q;
+    q.host.startNotNow = {kStaleEpoch};
+    q.liveOn(QStringLiteral("4:xray"));
+    q.start();
+    q.s->open();
+    q.run(1000);
+    CHECK_EQ(q.host.count("scan_start"), 1); // not on a timer: on the tunnel's report
+    q.s->engineStateChanged();
+    q.run(100);
+    CHECK_EQ(q.host.count("scan_start"), 2);  // at once on that report
+    q.run(20000);
+    CHECK_EQ(q.host.count("scan_start"), 2);
+    CHECK_EQ(q.phase(), QStringLiteral("done"));
 
     g_case = QStringLiteral("not_now_with_live_row");
     World l; // refused twice with a live connection: its proven row is the result (Done), no third start
@@ -2647,6 +2752,7 @@ int main(int argc, char **argv)
     caseBaseIps();
     caseReportRefused();
     caseSpeedSample();
+    caseReportBoundFacts();
     caseScreenFields();
     caseQnamCut();
     if (g_fail) {

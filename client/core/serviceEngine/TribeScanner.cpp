@@ -114,7 +114,15 @@ bool scanHostNotNow(const ScanHostReply &r)
     return r.kind == ScanHostReplyKind::Error
            && (r.errorCode == QLatin1String("tunnel_changed") || r.errorCode == QLatin1String("stale_epoch")
                || r.detail == QLatin1String("stop_pending")          // iOS: internal + stop_pending
+               || r.detail == QLatin1String("stopping")              // the engine: internal + stopping
                || r.errorCode == QLatin1String("teardown_pending")); // the desktop service's name of the same
+}
+
+// Waits for the tunnel to report its state (vpnState) rather than for scan_drain_ms: the tunnel was changing
+// (tunnel_changed) or the start predates the last stop (stale_epoch).
+bool scanHostNotNowWaitsForTunnel(const ScanHostReply &r)
+{
+    return r.errorCode == QLatin1String("tunnel_changed") || r.errorCode == QLatin1String("stale_epoch");
 }
 
 bool scanHasAwg(const QList<ScanHostCandidate> &cands)
@@ -307,6 +315,8 @@ void TribeScanner::execute(const ScanAction &a)
         break;
     case ScanActionKind::StartReportCheck:
         emitLog(QStringLiteral("action start_report_check with_connection=%1").arg(a.withConnection));
+        m_checkReportId = a.reportId;
+        m_checkAsked = bindingNow();
         m_engine->startReportCheck(a.reportId, a.report, a.withConnection);
         break;
     case ScanActionKind::ShowShade:
@@ -588,6 +598,15 @@ void TribeScanner::queryCaps(std::function<void()> then)
         self->m_capsInFlight = false;
         const ScanHostReply r = scanDecodeReply(reply);
         if (r.kind == ScanHostReplyKind::Caps) {
+            // The host withholds AmneziaWG probes for this scan (the desktop service: the live peer is unknown):
+            // the AWG rows are still planned and end «Не проверено» awg_live_peer_unknown, never sent.
+            const QJsonValue w = QJsonDocument::fromJson(reply).object().value(QLatin1String(kScanCapsAwgWithheldField));
+            self->m_awgWithheld = (w.isBool() && w.toBool()) || (w.isString() && !w.toString().isEmpty());
+            self->m_awgWithheldReason = w.isString() && !w.toString().isEmpty() ? scanReasonKey(w.toString())
+                                                                                : QStringLiteral("awg_live_peer_unknown");
+            ScanHostCaps caps = r.caps;
+            if (self->m_awgWithheld && self->m_host)
+                caps.maxAwgConcurrent = qMax(caps.maxAwgConcurrent, self->m_host->knownCaps().maxAwgConcurrent);
             // The host's path element outside a scan rides in the caps reply ("gen", iOS extension).
             const QJsonValue g = QJsonDocument::fromJson(reply).object().value(QLatin1String("gen"));
             ScanNetSource gs;
@@ -596,7 +615,7 @@ void TribeScanner::queryCaps(std::function<void()> then)
                 self->m_capsGen = gs;
                 self->foldHostGen(gs, false); // a change of a joined element; a new one joins at open()
             }
-            self->m_m.setCaps(r.caps); // the machine is built from the host's own answer
+            self->m_m.setCaps(caps); // the machine is built from the host's own answer
             self->emitLog(QStringLiteral("host caps full=%1 legs=%2 awg=%3 needs_vpn=%4")
                               .arg(r.caps.maxFullConcurrent)
                               .arg(r.caps.maxLegConcurrent)
@@ -819,6 +838,23 @@ QString TribeScanner::configOf(const ScanCandidate &c) const
     return scanProviderLegConfig(m_active.body, c.profileId);
 }
 
+// The candidates of a start / add without the AWG sessions the host withholds for this scan (caps field
+// kScanCapsAwgWithheldField): those go to `refused` with the field's value as the reason.
+ScanAction TribeScanner::withoutWithheldAwg(const ScanAction &a, QList<QPair<QString, QString>> *refused) const
+{
+    if (!m_awgWithheld)
+        return a;
+    ScanAction out = a;
+    out.candidates.clear();
+    for (const ScanCandidate &c : a.candidates) {
+        if (c.kind == ScanProbeKind::AwgMini)
+            *refused << qMakePair(scanProbeIdOf(c), m_awgWithheldReason);
+        else
+            out.candidates << c;
+    }
+    return out;
+}
+
 // The AWG session input: the engine's node data (the device's own key and config) + the probe base's host and
 // one of its IPs (the session dials the API without DNS) + the echo target the builder takes from the
 // candidate. An unknown node gives an empty input: the builder refuses it (awg_no_address).
@@ -859,8 +895,9 @@ void TribeScanner::doStartHost(const ScanAction &a)
     hs.started = true;
     m_hostScans.insert(a.scanId, hs);
     QList<QPair<QString, QString>> refused;
+    const ScanAction sa = withoutWithheldAwg(a, &refused);
     const ScanStartRequest req = scanBuildStartRequest(
-        a, m_active.token, m_active.tunnelBase, ScanAccess(), [this](const ScanCandidate &c) { return configOf(c); },
+        sa, m_active.token, m_active.tunnelBase, ScanAccess(), [this](const ScanCandidate &c) { return configOf(c); },
         [this](const ScanCandidate &c) { return awgInputOf(c); }, &refused);
     emitLog(QStringLiteral("action start_host_scan candidates=%1 max_bytes=%2").arg(req.candidates.size()).arg(req.maxBytes));
     const QString scanId = a.scanId;
@@ -931,7 +968,7 @@ void TribeScanner::doAddHost(const ScanAction &a)
         return; // the host scan is gone; its candidates end with the machine's deadline
     QList<QPair<QString, QString>> refused;
     const QList<ScanHostCandidate> cands = scanBuildHostCandidates(
-        a.candidates, [this](const ScanCandidate &c) { return configOf(c); },
+        withoutWithheldAwg(a, &refused).candidates, [this](const ScanCandidate &c) { return configOf(c); },
         [this](const ScanCandidate &c) { return awgInputOf(c); }, &refused);
     for (const auto &x : refused)
         dispatch(m_m.candidateRefused(x.first, x.second, now()));
@@ -980,7 +1017,7 @@ void TribeScanner::holdStart(const QString &scanId, const ScanStartRequest &req,
     h.scanId = scanId;
     h.start = req;
     h.isStart = true;
-    h.waitVpn = r.errorCode == QLatin1String("tunnel_changed");
+    h.waitVpn = scanHostNotNowWaitsForTunnel(r);
     h.dueAt = now() + m_m.tunables().drainMs;
     m_notNow.insert(scanId, h);
     emitLog(QStringLiteral("host start not now (%1): once more %2").arg(r.errorCode, h.waitVpn ? QStringLiteral("after the tunnel settles") : QStringLiteral("after scan_drain_ms")));
@@ -994,7 +1031,7 @@ void TribeScanner::holdAdd(const QString &scanId, const QList<ScanHostCandidate>
     h.scanId = scanId;
     h.add = cands;
     h.isStart = false;
-    h.waitVpn = r.errorCode == QLatin1String("tunnel_changed");
+    h.waitVpn = scanHostNotNowWaitsForTunnel(r);
     h.dueAt = now() + m_m.tunables().drainMs;
     m_notNow.insert(key, h);
     reschedule();
@@ -1456,6 +1493,15 @@ void TribeScanner::lightFact(const ScanLightFact &f)
     if (!checking && !m_lightAsked.scanId.isEmpty()
         && (!bindingCurrent(m_lightAsked) || m_engine->current().nodeId != m_lightNode)) {
         emitLog(QStringLiteral("stale light fact dropped"));
+        return;
+    }
+    dispatch(m_m.lightFact(f, now()));
+}
+
+void TribeScanner::lightFactForReport(const QString &reportId, const ScanLightFact &f)
+{
+    if (reportId.isEmpty() || reportId != m_checkReportId || !bindingCurrent(m_checkAsked)) {
+        emitLog(QStringLiteral("card fact of another check dropped"));
         return;
     }
     dispatch(m_m.lightFact(f, now()));
