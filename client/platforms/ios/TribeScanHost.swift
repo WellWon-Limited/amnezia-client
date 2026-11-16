@@ -16,7 +16,11 @@ import Foundation
 //    since scan_start, and of scan_caps (a host addition: the app learns the element before its first scan);
 //  - the pools of scan_caps lowered to the memory headroom of this moment (os_proc_available_memory; the
 //    awg_mini pool too: no headroom for one session = pool 0 and no awg_mini kind);
-//  - stop-all under the lifecycle gate before the tunnel core stops, restarts or changes peer.
+//  - stop-all under the lifecycle gate before the tunnel core stops, restarts or changes peer, with the provider's
+//    tunnel-change epoch (TribeScanLifecycle, review F1): every stop bumps it, a start carries the epoch of its
+//    receipt and is refused ("tunnel_changed") when it moved before the engine call, the host is closed ("no_vpn")
+//    from stopTunnel until the next successful startTunnel, and a stop the engine did not finish ("stopped":false)
+//    keeps new scans out until a later stop check says stopped (review F3). Every message carries host_epoch.
 // Reply bytes stay the engine's bytes: an addition is a splice into the top-level JSON object (or into an
 // access attempt object), nothing else changes. No logging of configs, hosts or tokens: action names, scan ids,
 // sizes and codes only.
@@ -385,6 +389,47 @@ struct TribeScanEngine {
     }
 }
 
+// MARK: - the provider's tunnel lifecycle as the scan host sees it (review F1, F3)
+
+/// The tunnel-change epoch, the closed state and the "not stopped" state, owned by the provider (one per provider,
+/// made before any host). Thread-safe. Every stop-all hook bumps the epoch under the lifecycle gate; a start
+/// compares the epoch of its receipt under the gate right before the engine call.
+final class TribeScanLifecycle {
+    private let lock = NSLock()
+    private var epochStorage: UInt64 = 1
+    private var closedStorage = false
+    private var uncleanStorage = false
+
+    var epoch: UInt64 { lock.lock(); defer { lock.unlock() }; return epochStorage }
+    /// From stopTunnel until the next successful startTunnel: every start is refused (no_vpn).
+    var closed: Bool { lock.lock(); defer { lock.unlock() }; return closedStorage }
+    /// The engine's last stop-all said "stopped":false: no new scan until a stop check says stopped.
+    var unclean: Bool { lock.lock(); defer { lock.unlock() }; return uncleanStorage }
+
+    /// A tunnel change: every start received before it is stale. close = stopTunnel.
+    @discardableResult
+    func bump(close: Bool) -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        epochStorage &+= 1
+        if close { closedStorage = true }
+        return epochStorage
+    }
+
+    /// The tunnel is up again (a successful startTunnel).
+    func reopen() {
+        lock.lock()
+        closedStorage = false
+        lock.unlock()
+    }
+
+    func setUnclean(_ unclean: Bool) {
+        lock.lock()
+        uncleanStorage = unclean
+        lock.unlock()
+    }
+}
+
 // MARK: - the relay
 
 /// What the provider knows about its path when a scan starts.
@@ -411,6 +456,14 @@ final class TribeScanHost {
     /// A start or add with awg_mini candidates on an AmneziaWG tunnel whose live peer could not be read: never
     /// relayed (the runner could not refuse the live node). Contract pattern: internal + a detail naming the cause.
     static let livePeerUnknownReply = Data(#"{"error":"internal","detail":"awg_live_peer_unknown"}"#.utf8)
+    /// The tunnel stopped, restarted or changed peer after this start (or add) was received: never relayed.
+    static let tunnelChangedReply = Data(#"{"error":"tunnel_changed"}"#.utf8)
+    /// The host is closed: stopTunnel ran and no startTunnel succeeded since.
+    static let noVpnReply = Data(#"{"error":"no_vpn"}"#.utf8)
+    /// The engine's last stop-all did not finish and a stop check still says not stopped: no new scan yet.
+    static let stopPendingReply = Data(#"{"error":"internal","detail":"stop_pending"}"#.utf8)
+    /// The wait of the stop check before a start after an unfinished stop-all.
+    static let stopCheckWaitMs: Int64 = 300
 
     /// The live tunnel as the AWG runner must know it.
     enum LivePeer: Equatable {
@@ -425,17 +478,20 @@ final class TribeScanHost {
     private let availableMB: () -> Double?
     private let liveAwgPeer: () -> LivePeer
     private let log: (String) -> Void
+    let lifecycle: TribeScanLifecycle
 
     private let lock = NSLock()
     private var startedAny = false
     private var startElements: [(scanId: String, element: TribeScanNetElement)] = []
     private var livePeerUnknownScans: [String] = [] // scans started on AmneziaWG without a known live peer
+    private var startEpochs: [(scanId: String, epoch: UInt64)] = [] // the epoch each relayed start was received in
 
     /// liveAwgPeer: the live tunnel's AmneziaWG peer; asked once per scan_start, before the lifecycle gate (it may
     /// wait for the WireGuard adapter).
-    init(engine: TribeScanEngine, gate: XrayNativeLifecycleGate, path: @escaping () -> TribeScanPathInfo,
-         availableMB: @escaping () -> Double?, liveAwgPeer: @escaping () -> LivePeer = { .notAmneziaWG },
-         log: @escaping (String) -> Void) {
+    init(engine: TribeScanEngine, gate: XrayNativeLifecycleGate, lifecycle: TribeScanLifecycle = TribeScanLifecycle(),
+         path: @escaping () -> TribeScanPathInfo, availableMB: @escaping () -> Double?,
+         liveAwgPeer: @escaping () -> LivePeer = { .notAmneziaWG }, log: @escaping (String) -> Void) {
+        self.lifecycle = lifecycle
         self.engine = engine
         self.gate = gate
         self.path = path
@@ -444,11 +500,13 @@ final class TribeScanHost {
         self.log = log
     }
 
-    /// Host options of one relayed message: `gen` always, the start-only fields when given.
-    static func hostOptions(element: TribeScanNetElement, bindIndex: UInt32? = nil, awgLivePeer: String? = nil) -> String {
+    /// Host options of one relayed message: `gen` and `host_epoch` always, the start-only fields when given.
+    static func hostOptions(element: TribeScanNetElement, epoch: UInt64, bindIndex: UInt32? = nil,
+                            awgLivePeer: String? = nil) -> String {
         var parts: [String] = []
         if let bindIndex { parts.append("\"bind_interface_index\":\(bindIndex)") }
         parts.append("\"gen\":\(element.json)")
+        parts.append("\"host_epoch\":\(epoch)")
         if let awgLivePeer { parts.append("\"awg_live_peer\":\(awgLivePeer)") }
         return "{" + parts.joined(separator: ",") + "}"
     }
@@ -499,8 +557,10 @@ final class TribeScanHost {
         return false
     }
 
-    /// One scan message, answered synchronously (the provider runs it off its message handler).
-    func handle(_ request: [UInt8], action: String) -> Data {
+    /// One scan message, answered synchronously (the provider runs it off its message handler). receivedEpoch = the
+    /// lifecycle epoch when the provider received it (nil = now).
+    func handle(_ request: [UInt8], action: String, receivedEpoch: UInt64? = nil) -> Data {
+        let received = receivedEpoch ?? lifecycle.epoch
         if action == Self.stopAllAction {
             let stopped = stopAll(reason: "app")
             return Data("{\"type\":\"scan_stop_all_ack\",\"stopped\":\(stopped)}".utf8)
@@ -512,20 +572,29 @@ final class TribeScanHost {
         guard !request.contains(0) else { return Self.badJSONReply }
         switch action {
         case "scan_start":
-            return start(request)
+            return start(request, received: received)
         case "scan_add":
-            if let scanId = Self.requestScanId(request), livePeerUnknown(scanId), Self.hasAwgMini(request) {
+            let scanId = Self.requestScanId(request)
+            if let scanId, livePeerUnknown(scanId), Self.hasAwgMini(request) {
                 log("Tribe scan: add scan=\(Self.safeToken(scanId)) refused: awg_mini without the live AmneziaWG peer")
                 return Self.livePeerUnknownReply
             }
-            // May launch probe instances: never inside a stop sequence.
-            let reply = gate.withExclusive {
-                engine.message(request, hostOptions: Self.hostOptions(element: path().element))
+            // May launch probe instances: never inside a stop sequence, never into a scan of another tunnel state.
+            let reply: [UInt8]? = gate.withExclusive {
+                if lifecycle.closed || lifecycle.unclean { return nil }
+                let epochNow = lifecycle.epoch
+                if let scanId, let started = startEpoch(of: scanId), started != epochNow { return nil }
+                if received != epochNow { return nil }
+                return engine.message(request, hostOptions: Self.hostOptions(element: path().element, epoch: epochNow))
+            }
+            guard let reply else {
+                log("Tribe scan: add scan=\(Self.safeToken(scanId ?? "")) refused: the tunnel changed or the host is closed")
+                return lifecycle.closed ? Self.noVpnReply : Self.tunnelChangedReply
             }
             log("Tribe scan: add request_bytes=\(request.count) reply=\(Self.replyKind(reply))")
             return Data(decorate(reply))
         default:
-            let reply = engine.message(request, hostOptions: Self.hostOptions(element: path().element))
+            let reply = engine.message(request, hostOptions: Self.hostOptions(element: path().element, epoch: lifecycle.epoch))
             if action != "scan_poll" {
                 log("Tribe scan: \(action) reply=\(Self.replyKind(reply))")
             }
@@ -533,8 +602,12 @@ final class TribeScanHost {
         }
     }
 
-    private func start(_ request: [UInt8]) -> Data {
+    private enum StartRefusal { case closed, changed, stopPending, noPath }
+
+    private func start(_ request: [UInt8], received: UInt64) -> Data {
         let scanId = Self.requestScanId(request)
+        if lifecycle.closed { return refuse(scanId, .closed) }
+        if lifecycle.epoch != received { return refuse(scanId, .changed) }
         let live = liveAwgPeer() // before the gate: it may wait for the WireGuard adapter's queue
         if live == .unknown && Self.hasAwgMini(request) {
             log("Tribe scan: start scan=\(Self.safeToken(scanId ?? "")) refused: awg_mini without the live AmneziaWG peer")
@@ -542,10 +615,21 @@ final class TribeScanHost {
         }
         var livePeer: String?
         if case .known(let peer) = live { livePeer = peer }
-        // Under the gate: a start never interleaves with a stop sequence of the tunnel core.
-        let outcome: (reply: [UInt8], bindIndex: UInt32)? = gate.withExclusive {
+        // Under the gate: a start never interleaves with a stop sequence of the tunnel core, and a stop that came
+        // while it waited (for the peer read or for the gate) makes it stale.
+        let result: Result<(reply: [UInt8], bindIndex: UInt32), StartRefusalError> = gate.withExclusive {
+            if lifecycle.closed { return .failure(StartRefusalError(.closed)) }
+            if lifecycle.epoch != received { return .failure(StartRefusalError(.changed)) }
+            if lifecycle.unclean {
+                // A stop check: the last stop-all did not finish; only a "stopped" answer lets a new scan in.
+                guard Self.stopped(engine.stopAll(waitMs: Self.stopCheckWaitMs)) else {
+                    return .failure(StartRefusalError(.stopPending))
+                }
+                lifecycle.setUnclean(false)
+                log("Tribe scan: stop check stopped=true; new scans allowed again")
+            }
             let info = path()
-            guard info.satisfied, info.bindIndex > 0 else { return nil }
+            guard info.satisfied, info.bindIndex > 0 else { return .failure(StartRefusalError(.noPath)) }
             lock.lock()
             startedAny = true
             if let scanId {
@@ -555,36 +639,81 @@ final class TribeScanHost {
                 livePeerUnknownScans.removeAll { $0 == scanId }
                 if live == .unknown { livePeerUnknownScans.append(scanId) }
                 if livePeerUnknownScans.count > 4 { livePeerUnknownScans.removeFirst(livePeerUnknownScans.count - 4) }
+                startEpochs.removeAll { $0.scanId == scanId }
+                startEpochs.append((scanId, received))
+                if startEpochs.count > 4 { startEpochs.removeFirst(startEpochs.count - 4) }
             }
             lock.unlock()
-            let options = Self.hostOptions(element: info.element, bindIndex: info.bindIndex, awgLivePeer: livePeer)
-            return (engine.message(request, hostOptions: options), info.bindIndex)
+            let options = Self.hostOptions(element: info.element, epoch: received, bindIndex: info.bindIndex,
+                                           awgLivePeer: livePeer)
+            return .success((engine.message(request, hostOptions: options), info.bindIndex))
         }
-        guard let outcome else {
-            log("Tribe scan: start scan=\(Self.safeToken(scanId ?? "")) refused: no physical path")
-            return Self.noPathReply
+        let outcome: (reply: [UInt8], bindIndex: UInt32)
+        switch result {
+        case .failure(let refusal): return refuse(scanId, refusal.kind)
+        case .success(let value): outcome = value
         }
         log("Tribe scan: start scan=\(Self.safeToken(scanId ?? "")) request_bytes=\(request.count) "
             + "bind_if=\(outcome.bindIndex) awg_live_peer=\(livePeer != nil) reply=\(Self.replyKind(outcome.reply))")
         return Data(decorate(outcome.reply))
     }
 
-    /// Ends every running scan (engine reason tunnel_stopped) and waits up to 2 s for its probe instances, under
-    /// the lifecycle gate. Called before the tunnel core stops, restarts or changes peer. Nothing to do (and no
-    /// engine call) while no scan was ever started in this process.
-    @discardableResult
-    func stopAll(reason: String) -> Bool {
-        lock.lock()
-        let started = startedAny
-        lock.unlock()
-        guard started else { return true }
-        let reply = gate.withExclusive { engine.stopAll(waitMs: Self.stopAllWaitMs) }
-        var stopped = false
-        if let o = TribeScanJSON.topLevel(reply), let r = o.value("stopped") {
-            stopped = TribeScanJSON.isLiteral(reply, r, "true")
+    private struct StartRefusalError: Error {
+        let kind: StartRefusal
+        init(_ kind: StartRefusal) { self.kind = kind }
+    }
+
+    private func refuse(_ scanId: String?, _ why: StartRefusal) -> Data {
+        let id = Self.safeToken(scanId ?? "")
+        switch why {
+        case .closed:
+            log("Tribe scan: start scan=\(id) refused: the tunnel is stopped (host closed)")
+            return Self.noVpnReply
+        case .changed:
+            log("Tribe scan: start scan=\(id) refused: the tunnel changed after it was received")
+            return Self.tunnelChangedReply
+        case .stopPending:
+            log("Tribe scan: start scan=\(id) refused: the last stop-all has not finished")
+            return Self.stopPendingReply
+        case .noPath:
+            log("Tribe scan: start scan=\(id) refused: no physical path")
+            return Self.noPathReply
         }
-        log("Tribe scan: stop-all reason=\(Self.safeToken(reason)) stopped=\(stopped)")
+    }
+
+    static func stopped(_ reply: [UInt8]) -> Bool {
+        guard let o = TribeScanJSON.topLevel(reply), let r = o.value("stopped") else { return false }
+        return TribeScanJSON.isLiteral(reply, r, "true")
+    }
+
+    /// Ends every running scan (engine reason tunnel_stopped) and waits up to 2 s for its probe instances, under
+    /// the lifecycle gate, after bumping the tunnel-change epoch there (every start received before is stale;
+    /// close = stopTunnel: no start until the next successful startTunnel). Called before the tunnel core stops,
+    /// restarts or changes peer. The engine is asked only when a start ever reached it (read under the gate, so a
+    /// start inside the engine at this moment is covered). "stopped":false = teardown goes on in the engine: the
+    /// host refuses new scans until a later stop check says stopped; the tunnel change is never held past the
+    /// 2 s bound.
+    @discardableResult
+    func stopAll(reason: String, close: Bool = false) -> Bool {
+        let stopped: Bool = gate.withExclusive {
+            lifecycle.bump(close: close)
+            lock.lock()
+            let started = startedAny
+            lock.unlock()
+            guard started else { return true }
+            return Self.stopped(engine.stopAll(waitMs: Self.stopAllWaitMs))
+        }
+        lifecycle.setUnclean(!stopped)
+        log("Tribe scan: stop-all reason=\(Self.safeToken(reason)) stopped=\(stopped)"
+            + (stopped ? "" : "; teardown continues in the engine, new scans refused until a stop check says stopped"))
         return stopped
+    }
+
+    /// The non-blocking stop for callers that must not wait (the WireGuard adapter's own backend restarts, on
+    /// its work queue): the epoch moves at once (no gate taken here), the stop-all itself runs on `queue`.
+    func requestStopAll(reason: String, on queue: DispatchQueue) {
+        lifecycle.bump(close: false)
+        queue.async { [weak self] in self?.stopAll(reason: reason) }
     }
 
     // MARK: reply additions
@@ -652,6 +781,12 @@ final class TribeScanHost {
             edits += TribeScanJSON.setMembers(attempt, [("gen", element.json)])
         }
         return edits
+    }
+
+    private func startEpoch(of scanId: String) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return startEpochs.last { $0.scanId == scanId }?.epoch
     }
 
     private func livePeerUnknown(_ scanId: String) -> Bool {

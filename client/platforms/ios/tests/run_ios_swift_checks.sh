@@ -101,6 +101,15 @@ for rr in d.values():
     grep -q LibXrayTribeHTTP "$AWG/include/wireguard.h" || { echo "СТОП: $AWG без LibXrayTribeHTTP" >&2; exit 1; }
     grep -q LibXrayTribeOutboundStats "$AWG/include/wireguard.h" || { echo "СТОП: $AWG без LibXrayTribeOutboundStats" >&2; exit 1; }
     grep -q LibXrayTribeScanMessage "$AWG/include/wireguard.h" || { echo "СТОП: $AWG без LibXrayTribeScanMessage (патч 0013)" >&2; exit 1; }
+    # AVPN (Scanner, review F2): WireGuardAdapter conforms to TribeBackendRestartObservable exactly when the package's
+    # adapter has the backend-restart callback (otherwise the conformance does not compile, or the callback is left unset).
+    CONFORMS=0; grep -q '^extension WireGuardAdapter: TribeBackendRestartObservable' "$IOS_DIR/PacketTunnelProvider+Scan.swift" && CONFORMS=1
+    HAS_CB=0; grep -q 'tribeBackendWillRestart' "$AWG/src/Sources/WireGuardKit/WireGuardAdapter.swift" && HAS_CB=1
+    if [[ "$CONFORMS" != "$HAS_CB" ]]; then
+        echo "СТОП: адаптер пакета tribeBackendWillRestart=$HAS_CB, а conformance в PacketTunnelProvider+Scan.swift=$CONFORMS" >&2
+        exit 1
+    fi
+    echo "backend-restart callback: package=$HAS_CB conformance=$CONFORMS"
     sed 's/@BUILD_IOS_GROUP_IDENTIFIER@/group.typecheck/' "$IOS_DIR/GroupIdentifier.swift.in" > "$WORK_DIR/GroupIdentifier.swift"
     SDK=$(xcrun --sdk iphoneos --show-sdk-path)
     xcrun --sdk iphoneos swiftc -typecheck -target arm64-apple-ios16.0 -sdk "$SDK" -swift-version 5 \

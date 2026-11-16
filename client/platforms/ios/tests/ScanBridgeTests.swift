@@ -141,17 +141,25 @@ private final class Fixture {
     var availableMB: Double?
     var live: TribeScanHost.LivePeer = .notAmneziaWG
     var livePeerAsked = 0
+    var peerReadDelayUs: UInt32 = 0
+    let peerReadStarted = DispatchSemaphore(value: 0)
     let generation = TribeScanPathGeneration(epoch: 0x5eed_0000_0000_00ab)
     let gate = XrayNativeLifecycleGate()
     var logs: [String] = []
     let logLock = NSLock()
+    let lifecycle = TribeScanLifecycle()
     lazy var host = TribeScanHost(
-        engine: stubEngine, gate: gate,
+        engine: stubEngine, gate: gate, lifecycle: lifecycle,
         path: { [unowned self] in
             TribeScanPathInfo(bindIndex: self.bindIndex, satisfied: self.satisfied, element: self.generation.element)
         },
         availableMB: { [unowned self] in self.availableMB },
-        liveAwgPeer: { [unowned self] in self.livePeerAsked += 1; return self.live },
+        liveAwgPeer: { [unowned self] in
+            self.livePeerAsked += 1
+            self.peerReadStarted.signal()
+            if self.peerReadDelayUs > 0 { usleep(self.peerReadDelayUs) }
+            return self.live
+        },
         log: { [unowned self] line in self.logLock.lock(); self.logs.append(line); self.logLock.unlock() })
 
     init() {
@@ -161,9 +169,15 @@ private final class Fixture {
 
     func send(_ json: String) -> String { send(bytes(json)) }
 
-    func send(_ b: [UInt8]) -> String {
+    func send(_ b: [UInt8], receivedEpoch: UInt64? = nil) -> String {
         guard let m = TribeScanHost.scanMessage(of: Data(b)) else { return "<not a scan message>" }
-        return text(host.handle(m.bytes, action: m.action))
+        return text(host.handle(m.bytes, action: m.action, receivedEpoch: receivedEpoch))
+    }
+
+    /// The host options the relay must pass now.
+    func options(start: Bool = false, peer: String? = nil, epoch: UInt64? = nil) -> String {
+        TribeScanHost.hostOptions(element: generation.element, epoch: epoch ?? lifecycle.epoch, bindIndex: start ? bindIndex : nil,
+                                  awgLivePeer: peer)
     }
 }
 
@@ -187,15 +201,15 @@ private func testRelayRoundTrip() {
     let caps = f.send(capsRequest)
     var calls = Stub.snapshot()
     expect(calls.count == 1 && calls[0].request == capsRequest, "caps: the engine got the request bytes unchanged")
-    let genOption = "{\"gen\":\(element)}"
-    expect(calls.first?.options == genOption, "caps: host options carry only gen, got \(calls.first?.options ?? "nil")")
+    let genOption = "{\"gen\":\(element),\"host_epoch\":1}"
+    expect(calls.first?.options == genOption, "caps: host options carry gen and host_epoch, got \(calls.first?.options ?? "nil")")
     expect(caps == text(insertingAtClose(Stub.reply, ",\"gen\":\(element)")), "caps: engine bytes + gen only, got \(caps)")
 
     Stub.reply = bytes(#"{"type":"scan_ack","scan_id":"s1","accepted":1,"mem_mb":31}"#)
     let start = f.send(startJSON)
     calls = Stub.snapshot()
     expect(calls.count == 2 && calls[1].request == bytes(startJSON), "start: request bytes unchanged (token and config included)")
-    expect(calls.last?.options == "{\"bind_interface_index\":7,\"gen\":\(element)}",
+    expect(calls.last?.options == "{\"bind_interface_index\":7,\"gen\":\(element),\"host_epoch\":1}",
            "start: host options carry the physical interface index and gen, got \(calls.last?.options ?? "nil")")
     expect(f.livePeerAsked == 1, "start: the live AWG peer asked once")
     expect(start == #"{"type":"scan_ack","scan_id":"s1","accepted":1,"mem_mb":31}"#, "start: the ack comes back unchanged")
@@ -292,7 +306,7 @@ private func testStopAllOrdering() {
     expect(calls.last?.kind == "stop_all" && calls.last?.waitMs == 2000, "stop-all waits up to 2000 ms in the engine")
     Stub.stopReply = bytes(#"{"stopped":false}"#)
     expect(!f.host.stopAll(reason: "core_stop"), "stopped:false reaches the caller")
-    expect(f.logs.contains { $0 == "Tribe scan: stop-all reason=core_stop stopped=false" }, "stop-all is logged with its reason")
+    expect(f.logs.contains { $0.hasPrefix("Tribe scan: stop-all reason=core_stop stopped=false") }, "stop-all is logged with its reason")
 
     // 3. The gate is held (a tunnel core stop in progress elsewhere): stop-all waits for it.
     f = Fixture()
@@ -512,10 +526,10 @@ private func testLivePeerAndCancel() {
     f.live = .known(keyOnly ?? "")
     let element = f.generation.element.json
     _ = f.send(startJSON)
-    expect(Stub.snapshot().last?.options == "{\"bind_interface_index\":7,\"gen\":\(element),\"awg_live_peer\":\(keyOnly ?? "")}",
+    expect(Stub.snapshot().last?.options == f.options(start: true, peer: keyOnly),
            "start on an AWG tunnel: awg_live_peer, got \(Stub.snapshot().last?.options ?? "nil")")
     _ = f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#)
-    expect(Stub.snapshot().last?.options == "{\"gen\":\(element)}", "a poll never carries the live peer")
+    expect(Stub.snapshot().last?.options == f.options(), "a poll never carries the live peer")
     expect(f.livePeerAsked == 1, "the live peer is read for scan_start only")
     expect(!f.logs.joined().contains("ffff"), "the live peer's key is never logged")
 
@@ -585,6 +599,102 @@ private func testLivePeerUnknown() {
     expect(Stub.snapshot().count == 1 && !(Stub.snapshot().last?.options ?? "").contains("awg_live_peer"), "Xray tunnel: awg_mini relayed")
 }
 
+// Review F1: the tunnel-change epoch, the closed host, a start waiting for the peer read; F3: an unfinished stop.
+private func testTunnelLifecycle() {
+    // A start received before a stop and run after it (queued): refused, never in the engine.
+    var f = Fixture()
+    let e0 = f.lifecycle.epoch
+    expect(f.host.stopAll(reason: "core_restart") && f.lifecycle.epoch == e0 + 1, "every stop-all moves the epoch (also with no scan ever started)")
+    expect(f.send(bytes(startJSON), receivedEpoch: e0) == #"{"error":"tunnel_changed"}"#, "a start received before the stop: tunnel_changed")
+    expect(Stub.snapshot().isEmpty, "the stale start never reaches the engine")
+    _ = f.send(startJSON)
+    expect(Stub.snapshot().last?.options == f.options(start: true), "a start of the current epoch carries it as host_epoch")
+
+    // A start waiting for the live-peer read when the tunnel stops: refused after the read.
+    f = Fixture()
+    f.live = .known(#"{"public_key":"00"}"#)
+    f.peerReadDelayUs = 300_000
+    let done = DispatchSemaphore(value: 0)
+    var answer = ""
+    let received = f.lifecycle.epoch
+    DispatchQueue.global().async {
+        answer = f.send(bytes(startJSON), receivedEpoch: received)
+        done.signal()
+    }
+    f.peerReadStarted.wait()
+    f.host.stopAll(reason: "tunnel_stop", close: true)
+    done.wait()
+    expect(answer == #"{"error":"no_vpn"}"# || answer == #"{"error":"tunnel_changed"}"#, "the start that waited for the peer read is refused: \(answer)")
+    expect(Stub.snapshot().filter { $0.kind == "message" }.isEmpty, "it never reached the engine")
+
+    // Closed from stopTunnel until a successful startTunnel; everything but a start still relays.
+    expect(f.lifecycle.closed, "stopTunnel closed the host")
+    f.peerReadDelayUs = 0
+    expect(f.send(startJSON) == #"{"error":"no_vpn"}"#, "closed: a new start is refused no_vpn")
+    Stub.reply = bytes(#"{"type":"scan_progress","scan_id":"s1","seq":1,"phase":"done","items":[],"bytes_spent":0,"done":true,"final":true,"reason":"tunnel_stopped","gen":null}"#)
+    expect(f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#).contains("\"final\":true"), "closed: polls still settle the old scan")
+    f.lifecycle.reopen()
+    Stub.reply = bytes(#"{"type":"scan_ack","scan_id":"s1","accepted":1,"mem_mb":null}"#)
+    expect(f.send(startJSON) == #"{"type":"scan_ack","scan_id":"s1","accepted":1,"mem_mb":null}"#, "reopened: the start goes through")
+
+    // An add for a scan of an older epoch: refused; of the current one: relayed.
+    let add = #"{"action":"scan_add","scan_id":"s1","candidates":[{"id":"8:xray","kind":"xray_full","config":"{}","entry":null}]}"#
+    let before = Stub.snapshot().count
+    _ = f.send(add)
+    expect(Stub.snapshot().count == before + 1 && Stub.snapshot().last?.options == f.options(), "an add of the current epoch: relayed with host_epoch")
+    f.host.stopAll(reason: "peer_change")
+    let afterStop = Stub.snapshot().count
+    expect(f.send(add) == #"{"error":"tunnel_changed"}"# && Stub.snapshot().count == afterStop, "an add for a scan started before the stop: refused")
+
+    // A stop-all while a start is inside the engine: the stop reads "started" under the gate and stops it.
+    f = Fixture()
+    Stub.messageDelayMs = 250
+    let startDone = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async { _ = f.send(startJSON); startDone.signal() }
+    usleep(60_000)
+    f.host.stopAll(reason: "tunnel_stop", close: true)
+    startDone.wait()
+    Stub.messageDelayMs = 0
+    expect(Stub.snapshot().map(\.kind) == ["message", "stop_all"], "the first scan, still inside the engine, is stopped (\(Stub.snapshot().map(\.kind)))")
+
+    // F3: "stopped":false keeps new scans out until a stop check says stopped; the tunnel change is not held.
+    f = Fixture()
+    _ = f.send(startJSON)
+    Stub.stopReply = bytes(#"{"stopped":false}"#)
+    let t0 = now()
+    expect(!f.host.stopAll(reason: "core_restart") && now() - t0 < 1, "an unfinished stop is reported at once, not waited for here")
+    expect(f.lifecycle.unclean && f.logs.contains { $0.contains("stopped=false; teardown continues") }, "journalled, host refuses new scans")
+    var calls = Stub.snapshot().count
+    expect(f.send(startJSON) == #"{"error":"internal","detail":"stop_pending"}"#, "a start while the engine still tears down: stop_pending")
+    expect(Stub.snapshot().count == calls + 1 && Stub.snapshot().last?.kind == "stop_all" && Stub.snapshot().last?.waitMs == 300,
+           "the refusal came from a stop check (StopAll 300 ms), not a start")
+    Stub.stopReply = bytes(#"{"stopped":true}"#)
+    calls = Stub.snapshot().count
+    _ = f.send(startJSON)
+    expect(Stub.snapshot().dropFirst(calls).map(\.kind) == ["stop_all", "message"] && !f.lifecycle.unclean,
+           "the stop check says stopped: the start goes through")
+}
+
+// Review F2: the adapter's backend-restart callback must not block its queue.
+private func testNonBlockingStop() {
+    let f = Fixture()
+    _ = f.send(startJSON)
+    let queue = DispatchQueue(label: "scan-test")
+    let held = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async { f.gate.withExclusive { held.signal(); release.wait() } }
+    held.wait()
+    let e0 = f.lifecycle.epoch
+    let t0 = now()
+    f.host.requestStopAll(reason: "backend_restart", on: queue)
+    let took = now() - t0
+    expect(took < 0.05 && f.lifecycle.epoch == e0 + 1, "the request returns at once with the gate held and moves the epoch (\(took) s)")
+    expect(f.send(bytes(startJSON), receivedEpoch: e0) == #"{"error":"tunnel_changed"}"#, "a start of the old epoch is stale at once")
+    release.signal()
+    queue.sync {}
+    expect(Stub.snapshot().last?.kind == "stop_all", "the stop-all ran on the scan queue once the gate was free")
+}
+
 private func testJSONSpans() {
     let b = bytes(#" { "a" : 1 , "s":"x}\"{", "o":{"k":[1,{"z":"]"}],"n":null}, "t":true, "neg":-12, "f":1.5 } "#)
     guard let o = TribeScanJSON.topLevel(b) else {
@@ -645,10 +755,8 @@ private func replayVectors(_ dir: String) {
         if TribeScanHost.relayedActions.contains(m.action) {
             relayed += 1
             expect(calls.count == 1 && calls[0].request == input, "request \(name): the engine got the vector bytes unchanged")
-            let gen = "\"gen\":\(f.generation.element.json)"
             let opts = calls.first?.options ?? ""
-            expect(m.action == "scan_start" ? opts == "{\"bind_interface_index\":7,\(gen)}" : opts == "{\(gen)}",
-                   "request \(name): host options \(opts)")
+            expect(opts == f.options(start: m.action == "scan_start"), "request \(name): host options \(opts)")
             expect(out == #"{"type":"scan_ack","scan_id":"v","accepted":0,"mem_mb":null}"#, "request \(name): the engine's answer unchanged")
         } else {
             local += 1
@@ -733,6 +841,8 @@ struct ScanBridgeTests {
         testCapsByHeadroom()
         testLivePeerAndCancel()
         testLivePeerUnknown()
+        testTunnelLifecycle()
+        testNonBlockingStop()
         testJSONSpans()
         replayVectors(args[1])
         if failures > 0 {
