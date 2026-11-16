@@ -311,6 +311,7 @@ public:
 
 private:
     AvpnEngineQml *m_e;
+    mutable QString m_kindDisagreement; // the last journalled monitor / interface-list disagreement
 };
 
 ScanCurrent ScanEngineAdapter::current() const
@@ -373,22 +374,23 @@ ScanNetFacts ScanEngineAdapter::network() const
 {
     ScanNetFacts f;
     const QString platformMedium = m_e->doctorNetType();
-    QString pathKind;
-    f.reportingKey = m_e->upstreamNetworkKeyNow();
     if (!m_e->m_scanSwitches.scanner) {
         f.kind = scanNetKindFrom(platformMedium);
+        f.reportingKey = m_e->upstreamNetworkKeyNow();
         return f; // the Scanner does not exist: no path monitor is touched for it
     }
+    QString pathKind, interfacesKind;
 #if defined(Q_OS_IOS)
     ScanNetSource app;
     if (IosScanHost::appGeneration(app))
         f.appSources << app;
-    // iOS: the platform medium stays the source (CoreTelephony marks cellular); see the lane report for the
-    // physical kind under the VPN (IosScanHost's monitor records it but does not expose it yet).
-    const QString kind = platformMedium;
+    // The app's own path monitor (virtual interfaces prohibited): the physical kind under the VPN. The platform
+    // medium is the fallback only - CoreTelephony makes it "cellular" whenever a radio is known, Wi-Fi or not.
+    pathKind = IosScanHost::appPathKind();
 #else
-    // macOS desktop: the authoritative nw_path_monitor (utun/ipsec/ppp excluded); the QNetworkInformation
-    // fallback of the other platforms has no source (epoch 0) - their element comes from their own lane.
+    // macOS desktop: the authoritative nw_path_monitor (utun/ipsec/ppp excluded; under the Mac's own VPN its kind
+    // comes from the route table's physical default route); the QNetworkInformation fallback of the other
+    // platforms has no source (epoch 0) - their element comes from their own lane.
     const UplinkMonitor *m = UplinkMonitor::instance();
     if (m->pathEpoch() != 0) {
         ScanNetSource app;
@@ -399,21 +401,22 @@ ScanNetFacts ScanEngineAdapter::network() const
         f.gatewayHash = m->pathGatewayHash();
         pathKind = m->pathKind();
     }
-    // With the device's own VPN up the monitor's path (other prohibited) is unsatisfied and names no
-    // interface, and the platform medium is the tunnel's: the interface list under it decides (item 7).
 #if defined(Q_OS_MACOS) || defined(Q_OS_WIN) || defined(Q_OS_LINUX)
-    const QString kind = scanNetworkKindName(pathKind, physicalKindFromInterfaces(), platformMedium);
-#else
-    const QString kind = scanNetworkKindName(pathKind, QString(), platformMedium);
+    interfacesKind = physicalKindFromInterfaces();
 #endif
 #endif
-    f.kind = scanNetKindFrom(kind);
-    // The reporting key from the same physical kind (upstreamNetworkKeyNow() falls back to the last standby
-    // fetch's key with the tunnel up - "unknown" when there was none).
-    const QString keyNow = avpn::upstreamNetworkKey(kind, m_e->diagCarrierAuto(), avpn::cellularGeneration(),
-                                                    m_e->m_accessAsnByNet.value(avpn::networkMemoryKey(kind, m_e->diagCarrier())));
-    if (keyNow != QLatin1String("unknown") || f.reportingKey.isEmpty())
-        f.reportingKey = keyNow;
+    const ScanKindPick pick = scanNetworkKindPick(pathKind, interfacesKind, platformMedium);
+    if (pick.disagree) {
+        const QString pair = pathKind + QLatin1Char('/') + interfacesKind;
+        if (pair != m_kindDisagreement) { // once per distinct pair; the monitor's kind is used
+            m_kindDisagreement = pair;
+            m_e->reliabilityEvent(QStringLiteral("scan_network_kind_disagree path=%1 interfaces=%2 used=path").arg(pathKind, interfacesKind));
+        }
+    }
+    f.kind = scanNetKindFrom(pick.kind);
+    // The reporting key from the same kind (never the tunnel's medium, never the last standby fetch's key).
+    f.reportingKey = avpn::upstreamNetworkKey(pick.kind, m_e->diagCarrierAuto(), avpn::cellularGeneration(),
+                                              m_e->m_accessAsnByNet.value(avpn::networkMemoryKey(pick.kind, m_e->diagCarrier())));
     return f;
 }
 
