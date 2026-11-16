@@ -685,6 +685,7 @@ struct World {
     QStringList logs;
     QList<UpstreamLeaseClient::ProbeRequest> liveProbes;
     bool liveWorks = true;
+    bool liveBadDigest = false; // the body arrives in full but is not the one the nonce defines
     int lightDelayMs = 300;
 
     explicit World(const ScanHostCaps &caps = capsMac(), ScanNetKind kind = ScanNetKind::Wifi, int ownNodes = 8)
@@ -768,7 +769,7 @@ struct World {
             f.nonce = r.nonce;
             f.httpStatus = liveWorks ? 200 : 502;
             f.bytesReceived = liveWorks ? r.bytes : 0;
-            f.bodySha256Hex = liveWorks ? tribeProbeExpectedSha256Hex(r.nonce, r.bytes) : QByteArray();
+            f.bodySha256Hex = liveWorks ? tribeProbeExpectedSha256Hex(liveBadDigest ? QByteArray("other-nonce") : r.nonce, r.bytes) : QByteArray();
             f.ttfbMs = 90;
             f.elapsedMs = 160;
             f.maxStallMs = 0;
@@ -918,6 +919,22 @@ static void caseFullScan()
     live = qMin<qint64>(live, w.s->machine().tunables().costTunnelProbeBytes);
     CHECK_EQ(w.ledgerLast(), w.http.totalBytes + hostFinal + lightWorst + live);
     CHECK(w.logsClean());
+}
+
+// The live row is proven only by the digest the device computes itself: a full body with another digest
+// leaves it «Подключено», unproven, not counted.
+static void caseLiveDigest()
+{
+    g_case = QStringLiteral("live_bad_digest");
+    World w;
+    w.liveBadDigest = true;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(20000);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+    CHECK_EQ(w.liveProbes.size(), 2);
+    CHECK(w.rowFlag(QStringLiteral("4:xray"), "live_unverified"));
 }
 
 // 304: the stored copy is revalidated with its exact ETag; the scan uses the token of POST /v1/scan/token.
@@ -1460,6 +1477,7 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     caseFullScan();
+    caseLiveDigest();
     caseManifest304();
     caseManifestSignature();
     caseBatchPartial();

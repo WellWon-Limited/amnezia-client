@@ -59,7 +59,7 @@ if [ "${1:-}" = "--mutate" ]; then
     "user-connect-for-scan-dropped@@TribeScanner.cpp@@        m_engine->userConnectForScan();\n@@"
     "freeze-ack-not-delivered@@TribeScanner.cpp@@            self->dispatch(self->m_m.hostFreezeAck(scanId, r.bytesSpent, r.bytesReserved, self->now()));@@            ;"
     "cancel-ack-final-not-delivered@@TribeScanner.cpp@@            self->dispatch(self->m_m.hostCancelAck(scanId, r.bytesSpent, self->now()));\n            return;@@            return;"
-    "host-gen-change-not-folded@@TribeScanner.cpp@@        m_hostGen = g;\n        notifyNetwork();\n        return;@@        return;"
+    "host-gen-change-not-folded@@TribeScanner.cpp@@    m_hostGen = g;\n    notifyNetwork();\n}@@}"
     "refusal-code-lost@@TribeScanner.cpp@@self->m_m.probeLeaseRefused(cand, it.code, self->now())@@self->m_m.probeLeaseRefused(cand, QString(), self->now())"
     "release-without-lease-ids@@TribeScanner.cpp@@            leaseIds << it->leaseId;\n@@"
     "token-of-abandoned-manifest@@TribeScanner.cpp@@    if (id != m_manifestReqId) {@@    if (r.ok) m_active.token = r.scanToken;\n    if (id != m_manifestReqId) {"
@@ -75,6 +75,9 @@ if [ "${1:-}" = "--mutate" ]; then
     "batch-signature-not-checked@@ScanApiClient.cpp@@            if (!sigOk || o.value@@            if (o.value"
     "batch-cut-missing@@ScanApiClient.cpp@@    rq.body = QJsonDocument(QJsonObject{{QStringLiteral(\"profile_ids\"), arr}, {QStringLiteral(\"include_config\"), includeConfig}})\n                  .toJson(QJsonDocument::Compact);\n    rq.maxBytes = costBytes;@@    rq.body = QJsonDocument(QJsonObject{{QStringLiteral(\"profile_ids\"), arr}, {QStringLiteral(\"include_config\"), includeConfig}})\n                  .toJson(QJsonDocument::Compact);"
     "revision-refetch-skipped@@ScanApiClient.cpp@@        if (rev > run->stored.revision && !run->refetched) {@@        if (false) {"
+    "release-bytes-not-reported@@TribeScanner.cpp@@[self, reqId](qint64 bytes) {\n        if (self)\n            self->dispatch(self->m_m.appRequestDone(reqId, bytes, self->now()));@@[self, reqId](qint64 bytes) {\n        if (self)\n            ;"
+    "outcomes-bytes-not-reported@@TribeScanner.cpp@@[self, reqId](int, qint64 bytes) {\n        if (self)\n            self->dispatch(self->m_m.appRequestDone(reqId, bytes, self->now()));@@[self, reqId](int, qint64 bytes) {\n        if (self)\n            ;"
+    "batch-bytes-not-reported@@TribeScanner.cpp@@        self->dispatch(self->m_m.appRequestDone(reqId, b.bytes, self->now()));@@        ;"
     "live-probe-digest-trusted@@ScanApiClient.cpp@@                      && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(data.nonce, data.bytes);@@;"
   )
   caught=0; missed=0; broken=0
