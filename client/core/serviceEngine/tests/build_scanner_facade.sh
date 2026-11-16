@@ -137,6 +137,8 @@ if [ "${1:-}" = "--mutate" ]; then
     "engine-stopping-unknown@@TribeScanner.cpp@@               || r.detail == QLatin1String(\"stopping\")              // the engine@@               || false              // the engine"
     "stale-epoch-on-a-timer@@TribeScanner.cpp@@    return r.errorCode == QLatin1String(\"tunnel_changed\") || r.errorCode == QLatin1String(\"stale_epoch\");@@    return r.errorCode == QLatin1String(\"tunnel_changed\");"
     "awg-withheld-ignored@@TribeScanner.cpp@@            self->m_awgWithheld = (w.isBool() && w.toBool()) || (w.isString() && !w.toString().isEmpty());@@            self->m_awgWithheld = false;"
+    "report-fact-unbound@@TribeScanner.cpp@@    if (reportId.isEmpty() || reportId != m_checkReportId || !bindingCurrent(m_checkAsked)) {@@    if (false) {"
+    "report-fact-new-scan-kept@@TribeScanner.cpp@@    if (reportId.isEmpty() || reportId != m_checkReportId || !bindingCurrent(m_checkAsked)) {@@    if (reportId.isEmpty() || reportId != m_checkReportId) {"
     "live-probe-digest-trusted@@ScanApiClient.cpp@@                      && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(data.nonce, data.bytes);@@;"
   )
   caught=0; missed=0; broken=0

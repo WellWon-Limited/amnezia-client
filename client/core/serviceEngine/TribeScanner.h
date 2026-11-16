@@ -265,6 +265,9 @@ public:
     // A light fact of the check startLightChecksFor(node, askId) asked for: dropped unless it is the latest ask
     // and its scan, network and live node are still current.
     void lightFactFor(quint64 askId, const ScanLightFact &f);
+    // A card fact of the button's FULL check (StartReportCheck): delivered only while that report is the
+    // machine's current check AND no new scan started (nor the network changed) since it began.
+    void lightFactForReport(const QString &reportId, const ScanLightFact &f);
     void reportCheckStarted();
     void reportCheckProgress(int step, int total);
     void reportCheckDone(bool sent, const QString &reportId);
@@ -312,6 +315,8 @@ private:
     ScanBinding m_lightAsked;
     QString m_lightNode;
     quint64 m_lightAskId = 0;
+    QString m_checkReportId;    // the full check the machine started last (StartReportCheck)
+    ScanBinding m_checkAsked;   // the scan / network it started in
 
     struct HostScan {
         QString token;        // SECRET: the token its scan_start carried

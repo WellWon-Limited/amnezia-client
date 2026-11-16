@@ -2085,6 +2085,64 @@ static void caseReportRefused()
     }
 }
 
+// The full check's card facts are bound to their report: a fact of report A after a new scan started, or after
+// report B started, never fills the current card.
+static void caseReportBoundFacts()
+{
+    const auto speedFact = []() {
+        ScanLightFact f;
+        f.kind = ScanFactKind::Speed;
+        f.state = ScanFactState::Done;
+        f.bars = 5;
+        f.word = QStringLiteral("comfortable");
+        return f;
+    };
+    const auto cardSpeed = [](World &w) { return w.s->view().value("card").toMap().value("speed").toMap().value("state").toString(); };
+
+    g_case = QStringLiteral("report_fact_current");
+    World w;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(20000);
+    w.s->tapCheck();
+    const QString a = w.engine.lastReportId;
+    CHECK(!a.isEmpty());
+    w.s->lightFactForReport(a, speedFact());
+    CHECK_EQ(cardSpeed(w), QStringLiteral("done")); // the check's own fact fills the card
+
+    g_case = QStringLiteral("report_fact_after_report_b");
+    w.s->reportCheckDone(true, a);
+    w.run(2000);
+    w.s->tapCheck();                                   // report B
+    const QString b = w.engine.lastReportId;
+    CHECK(!b.isEmpty() && b != a);
+    w.s->lightFactForReport(a, speedFact());           // a late fact of A
+    CHECK(cardSpeed(w) != QStringLiteral("done"));
+    w.s->lightFactForReport(b, speedFact());
+    CHECK_EQ(cardSpeed(w), QStringLiteral("done"));
+
+    g_case = QStringLiteral("report_fact_after_new_scan");
+    World n;
+    n.liveOn(QStringLiteral("4:xray"));
+    n.start();
+    n.s->open();
+    n.run(20000);
+    n.s->tapCheck();                                   // report A runs ...
+    const QString ra = n.engine.lastReportId;
+    n.lightAnswers = 0;                                // ... the new scan's own light checks never answer
+    n.run(31000);
+    n.s->retry();                                      // a new scan while A still runs
+    n.run(500);
+    CHECK(n.host.count("scan_start") == 2);
+    ScanLightFact sites;
+    sites.kind = ScanFactKind::Sites;
+    sites.state = ScanFactState::Done;
+    sites.ok = true;
+    n.s->lightFactForReport(ra, sites);                // a late fact of A
+    CHECK(n.s->view().value("card").toMap().value("sites").toMap().value("state").toString() != QStringLiteral("done"));
+}
+
 // The Doctor's speed sample: one sized /v1/probe through the live tunnel with the scan's token, its digest
 // verified here, charged to the hour at its worst case, refused when the hour cannot cover it; without a
 // scan token a token of its own (never the scan's context).
@@ -2693,6 +2751,7 @@ int main(int argc, char **argv)
     caseBaseIps();
     caseReportRefused();
     caseSpeedSample();
+    caseReportBoundFacts();
     caseScreenFields();
     caseQnamCut();
     if (g_fail) {

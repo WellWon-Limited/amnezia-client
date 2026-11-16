@@ -7360,7 +7360,8 @@ void AvpnEngineQml::scanCheckStageDone(const doctor::StageResult &r)
     } else {
         return;
     }
-    m_scanner->lightFact(f);
+    // AVPN Scanner: bound to THIS check's report (a fact of an older check never fills a newer card).
+    m_scanner->lightFactForReport(m_scanCheck.machineReportId, f);
 }
 
 // docFinish of the check: the schema-5 report (the machine's summary as `scan`), validated by the server's

@@ -315,6 +315,8 @@ void TribeScanner::execute(const ScanAction &a)
         break;
     case ScanActionKind::StartReportCheck:
         emitLog(QStringLiteral("action start_report_check with_connection=%1").arg(a.withConnection));
+        m_checkReportId = a.reportId;
+        m_checkAsked = bindingNow();
         m_engine->startReportCheck(a.reportId, a.report, a.withConnection);
         break;
     case ScanActionKind::ShowShade:
@@ -1489,6 +1491,15 @@ void TribeScanner::lightFact(const ScanLightFact &f)
     if (!checking && !m_lightAsked.scanId.isEmpty()
         && (!bindingCurrent(m_lightAsked) || m_engine->current().nodeId != m_lightNode)) {
         emitLog(QStringLiteral("stale light fact dropped"));
+        return;
+    }
+    dispatch(m_m.lightFact(f, now()));
+}
+
+void TribeScanner::lightFactForReport(const QString &reportId, const ScanLightFact &f)
+{
+    if (reportId.isEmpty() || reportId != m_checkReportId || !bindingCurrent(m_checkAsked)) {
+        emitLog(QStringLiteral("card fact of another check dropped"));
         return;
     }
     dispatch(m_m.lightFact(f, now()));
