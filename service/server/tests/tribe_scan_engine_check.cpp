@@ -140,22 +140,6 @@ int main(int argc, char **argv)
                        && (d.errorCode == QStringLiteral("bad_request") || d.errorCode == QStringLiteral("version")
                            || d.errorCode == QStringLiteral("unknown_action")));
             const QString name = vec.value(QLatin1String("name")).toString();
-            // A known disagreement between the app's contract (ScanHostContract.h refuses a candidate total_ms
-            // outside 1000..30000: bad_request/candidates) and the engine (tribescan ignores a bad host
-            // addition), reported to the engine lane on 16.11. Self-expiring: once the engine agrees, the
-            // waiver itself fails so it gets removed.
-            const bool waived = name == QLatin1String("job_total_ms_out_of_range");
-            if (waived) {
-                if (ok) {
-                    std::fprintf(stderr, "FAIL waiver for %s is no longer needed: remove it\n", qPrintable(name));
-                    ++g_failed;
-                } else {
-                    std::printf("KNOWN CROSS-LANE MISMATCH (waived): vector %s - engine answers %s/%s, contract wants %s/%s\n",
-                                qPrintable(name), qPrintable(d.errorCode), qPrintable(d.detail), qPrintable(err), qPrintable(detail));
-                }
-                ++replayed;
-                continue;
-            }
             if (!ok)
                 std::fprintf(stderr, "  engine vector %s: got %s/%s\n", qPrintable(name), qPrintable(d.errorCode), qPrintable(d.detail));
             CHECK(ok);

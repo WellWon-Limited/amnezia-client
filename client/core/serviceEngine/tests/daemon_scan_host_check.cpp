@@ -82,6 +82,16 @@ struct Got {
     QByteArray bytes;
 };
 
+static ScanStartRequest sr()
+{
+    ScanStartRequest r;
+    r.scanId = QStringLiteral("s");
+    r.deadlineMs = 5000;
+    r.probeBase = QStringLiteral("https://x.example");
+    r.token = QStringLiteral("t");
+    return r;
+}
+
 static void pure()
 {
     // The two replicas -> the transport state.
@@ -233,16 +243,39 @@ static void host()
     CHECK(waitFor([&]() { return gl.calls == 1; }));
     CHECK(gl.bytes == daemonScanRefusalReply(1) && t->subs.size() == before);
 
-    // The own bound: no reply from the service = an empty reply after kDaemonScanReplyMs, once.
+    // The own bound, without wall time: the adapter arms it through the seam with the action's bound; when it
+    // expires, the message gets its empty reply once, and a reply arriving after that is dropped.
+    struct Armed {
+        int ms;
+        std::function<void()> expire;
+    };
+    QList<Armed> armed;
+    h.setBoundTimerForTest([&](int ms, std::function<void()> expire) -> QObject * {
+        armed << Armed{ms, std::move(expire)};
+        return new QObject;
+    });
     Got gt;
-    QElapsedTimer el;
-    el.start();
     h.sendMessage(R"({"action":"scan_poll"})", [&](const QByteArray &b) { ++gt.calls, gt.bytes = b; });
-    CHECK(waitFor([&]() { return gt.calls == 1; }, kDaemonScanReplyMs + 2000));
-    CHECK(gt.bytes.isEmpty() && el.elapsed() >= kDaemonScanReplyMs - 100);
-    t->onReply(t->subs.last().id, QStringLiteral("late")); // after the bound: dropped
+    CHECK(armed.size() == 1 && armed.last().ms == kDaemonScanReplyMs);
     QCoreApplication::processEvents();
-    CHECK(gt.calls == 1);
+    CHECK(gt.calls == 0); // nothing until it expires or the service answers
+    armed.last().expire();
+    CHECK(waitFor([&]() { return gt.calls == 1; }));
+    CHECK(gt.bytes.isEmpty());
+    t->onReply(t->subs.last().id, QStringLiteral("late")); // after the bound: dropped
+    armed.last().expire();                                 // a second expiry: nothing either
+    QCoreApplication::processEvents();
+    QCoreApplication::processEvents();
+    CHECK(gt.calls == 1 && h.pendingCount() == 0);
+    Got gs;
+    h.sendMessage(scanCompact(scanEncodeStart(sr())), [&](const QByteArray &b) { ++gs.calls, gs.bytes = b; });
+    CHECK(armed.size() == 2 && armed.last().ms == kDaemonScanStartReplyMs); // a scan_start waits longer
+    t->onReply(t->subs.last().id, QStringLiteral("S"));
+    CHECK(waitFor([&]() { return gs.calls == 1; }));
+    armed.last().expire(); // answered already: the expiry does nothing
+    QCoreApplication::processEvents();
+    CHECK(gs.calls == 1 && gs.bytes == "S");
+    h.setBoundTimerForTest(nullptr);
 
     // stopAll while ready reaches the transport.
     h.stopAll();
