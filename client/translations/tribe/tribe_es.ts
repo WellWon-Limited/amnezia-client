@@ -2227,7 +2227,7 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Iniciar el escáner</translation>
     </message>
     <message>
-        <location line="+3"/>
+        <location line="+6"/>
         <source>Пауза между сканами</source>
         <translation>Pausa entre escaneos</translation>
     </message>
@@ -2252,12 +2252,107 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>El servicio de Tribe VPN no está en ejecución</translation>
     </message>
     <message>
-        <location line="+1"/>
-        <source>Проверка идёт через службу приложения. Нажмите «Повторить» — приложение запустит её снова.</source>
-        <translation>La comprobación se hace a través del servicio de la aplicación. Pulse «Reintentar»: la aplicación lo iniciará de nuevo.</translation>
+        <location line="+10"/>
+        <source>Сканер проверяет ноды через службу приложения, а она сейчас не запущена.</source>
+        <translation>El escáner comprueba los nodos a través del servicio de la aplicación, que ahora no está en ejecución.</translation>
     </message>
     <message>
         <location line="+1"/>
+        <source>Сканер проверяет ноды через службу приложения, а она не установлена.</source>
+        <translation>El escáner comprueba los nodos a través del servicio de la aplicación, que no está instalado.</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сканер проверяет ноды через службу приложения, а она остановлена.</source>
+        <translation>El escáner comprueba los nodos a través del servicio de la aplicación, que está detenido.</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сканер проверяет ноды через службу приложения, а она устарела.</source>
+        <translation>El escáner comprueba los nodos a través del servicio de la aplicación, que está desactualizado.</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Подключаться к VPN можно как обычно, а Сканеру нужна обновлённая служба.</source>
+        <translation>Puede conectarse a la VPN como siempre, pero el escáner necesita el servicio actualizado.</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Система спросит пароль администратора.</source>
+        <translation>El sistema pedirá la contraseña de administrador.</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Переустановите приложение его установщиком — служба установится вместе с ним.</source>
+        <translation>Reinstale la aplicación con su instalador: el servicio se instalará con ella.</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Обновите приложение его установщиком — служба обновится вместе с ним.</source>
+        <translation>Actualice la aplicación con su instalador: el servicio se actualizará con ella.</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Установить службу</source>
+        <translation>Instalar el servicio</translation>
+    </message>
+    <message>
+        <location line="+10"/>
+        <source>Отчёт сейчас отправить нельзя</source>
+        <translation>Ahora no se puede enviar el informe</translation>
+    </message>
+    <message>
+        <location line="-9"/>
+        <source>Запустить службу</source>
+        <translation>Iniciar el servicio</translation>
+    </message>
+    <message>
+        <location line="-12"/>
+        <source>Службу Tribe VPN нужно обновить</source>
+        <translation>Hay que actualizar el servicio de Tribe VPN</translation>
+    </message>
+    <message>
+        <location line="+13"/>
+        <source>Обновить службу</source>
+        <translation>Actualizar el servicio</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Устанавливаем службу…</source>
+        <translation>Instalando el servicio…</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Запускаем службу…</source>
+        <translation>Iniciando el servicio…</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Обновляем службу…</source>
+        <translation>Actualizando el servicio…</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Отключите VPN, чтобы обновить службу: при обновлении соединение прервётся</source>
+        <translation>Desactive la VPN para actualizar el servicio: la conexión se interrumpirá durante la actualización</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Защита от утечек не дала запустить проверку</source>
+        <translation>La protección contra fugas no dejó iniciar la comprobación</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Не удалось запустить службу</source>
+        <translation>No se pudo iniciar el servicio</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Проверка уже идёт</source>
+        <translation>Ya hay una comprobación en curso</translation>
+    </message>
+    <message>
+        <location line="-26"/>
         <source>ПРОШЛЫЙ РЕЗУЛЬТАТ</source>
         <translation>RESULTADO ANTERIOR</translation>
     </message>
@@ -2848,7 +2943,7 @@ Puedes adjuntar una foto o un video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+3190"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+3556"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Etiqueta «%1»: medición SIN nuestro túnel. Primero apaga Tribe VPN.</translation>
     </message>
@@ -2948,7 +3043,7 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Reporte enviado al desarrollador ✓</translation>
     </message>
     <message>
-        <location line="-2439"/>
+        <location line="-2446"/>
         <source>Предыдущей версии для возврата нет</source>
         <translation>No hay una versión anterior a la que volver</translation>
     </message>
@@ -2978,7 +3073,8 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Descargando y verificando la firma…</translation>
     </message>
     <message>
-        <location line="+399"/>
+        <location line="-1839"/>
+        <location line="+2245"/>
         <location line="+76"/>
         <source>Сервер</source>
         <translation>Servidor</translation>
@@ -3095,12 +3191,12 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>baseline y amnezia ven el mismo egress (%1): parece que la VPN no estaba apagada durante la medición baseline</translation>
     </message>
     <message>
-        <location line="+1079"/>
+        <location line="+1097"/>
         <source>Установка службы VPN отменена</source>
         <translation>Instalación del servicio VPN cancelada</translation>
     </message>
     <message>
-        <location line="+139"/>
+        <location line="+147"/>
         <source>Не удалось установить службу VPN</source>
         <translation>No se pudo instalar el servicio VPN</translation>
     </message>
@@ -3120,7 +3216,7 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>No se pudo cambiar de servidor. Vuelve a conectarte.</translation>
     </message>
     <message>
-        <location line="+55"/>
+        <location line="+56"/>
         <location line="+31"/>
         <source>Сервер недоступен в этой версии приложения — обновите приложение</source>
         <translation>Este servidor no está disponible en esta versión de la app: actualízala</translation>
@@ -3152,23 +3248,23 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Este servidor no está disponible ahora: conectando otro</translation>
     </message>
     <message>
-        <location line="+122"/>
+        <location line="+128"/>
         <source>Недостаточно живых серверов для переключения</source>
         <translation>No hay suficientes servidores activos para cambiar</translation>
     </message>
     <message>
-        <location line="+48"/>
+        <location line="+729"/>
         <source>Xray недоступен в этой версии приложения</source>
         <translation>Xray no está disponible en esta versión de la app</translation>
     </message>
     <message>
         <location line="+267"/>
-        <location line="+3491"/>
+        <location line="+3554"/>
         <source>Сервер не пропускает трафик — попробуйте другой сервер</source>
         <translation>El servidor no deja pasar el tráfico: prueba con otro servidor</translation>
     </message>
     <message>
-        <location line="-3171"/>
+        <location line="-3234"/>
         <source>Трафик не проходит ни через один сервер — проверьте сеть и попробуйте снова</source>
         <translation>El tráfico no pasa por ningún servidor: revisa tu red y vuelve a intentarlo</translation>
     </message>
@@ -3274,7 +3370,7 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>No se pudo desconectar el dispositivo (HTTP %1)</translation>
     </message>
     <message>
-        <location line="+684"/>
+        <location line="+686"/>
         <source>Сначала войдите или подключитесь</source>
         <translation>Primero inicia sesión o conéctate</translation>
     </message>

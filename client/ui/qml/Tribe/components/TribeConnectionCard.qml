@@ -1,9 +1,9 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Shapes
-import Qt5Compat.GraphicalEffects as Fx
 
 import ".."   // Theme, ScanTexts, Haptic
+import "../Pages" as TribePages   // PageConnectTribe.AutoVpnIcon (the home card's RU ball)
 
 // AVPN: «Ваше подключение» — the Doctor's checks of the current connection inside the Scanner (artboard
 // vpn-scanner-kit.js connCard, kit spec: radius 16, padding 14/16, rows 26 at step 10, caption 66, chips 26,
@@ -135,46 +135,17 @@ Rectangle {
         font.weight: Theme.font.wMedium
     }
 
-    // the RU ball of the home card «Доступ к сайтам РФ» (PageConnectTribe AutoVpnIcon) at 18 px; its blue/red
-    // are the same scenic literals as there (brand motif outside the token palette)
+    // the RU ball = the home card's own component (PageConnectTribe.AutoVpnIcon: ball, ring, «RU»; `active` false
+    // = its dimmed state) at the card's 18 px slot: an item of 21 gives the 18 px ball and its 24 px ring, which
+    // overhang the slot like the artboard's box-shadow ring
     component RuMini: Item {
         id: ru
         property bool on: true
-        implicitWidth: 24; implicitHeight: 24
-        Rectangle {
+        implicitWidth: 18; implicitHeight: 18
+        TribePages.PageConnectTribe.AutoVpnIcon {
             anchors.centerIn: parent
-            width: 24; height: 24; radius: 12
-            color: "transparent"
-            border.width: 1
-            border.color: ru.on ? Qt.rgba(0x64 / 255, 0x74 / 255, 0x8B / 255, 0.55) : Theme.color.border2
-        }
-        Item {
-            id: ball
-            anchors.centerIn: parent
-            width: 18; height: 18
-            layer.enabled: true
-            layer.effect: Fx.OpacityMask {
-                maskSource: Rectangle { width: ball.width; height: ball.height; radius: width / 2 }
-            }
-            Rectangle { anchors.fill: parent; color: Theme.color.surface3; visible: !ru.on }
-            Fx.LinearGradient {
-                anchors.fill: parent
-                visible: ru.on
-                start: Qt.point(width * 0.85, 0); end: Qt.point(width * 0.15, height)
-                gradient: Gradient {
-                    GradientStop { position: 0.0;  color: "#4E7FCB" }   // scenic: RU ball blue
-                    GradientStop { position: 0.45; color: "#4E7FCB" }
-                    GradientStop { position: 1.0;  color: "#C1524E" }   // scenic: RU ball red
-                }
-            }
-            Text {
-                anchors.centerIn: parent
-                text: "RU"
-                color: ru.on ? "white" : Theme.color.text3
-                font.family: Theme.font.display
-                font.pixelSize: 7
-                font.weight: Theme.font.wBold
-            }
+            width: 21; height: 21
+            active: ru.on
         }
     }
 

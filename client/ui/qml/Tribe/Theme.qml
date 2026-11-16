@@ -66,6 +66,12 @@ QtObject {
         readonly property color shadeWarningDeep: "#6E4C14"
         readonly property color shadeSheenTop: Qt.rgba(1, 1, 1, 0.11)
         readonly property color shadeSheenBottom: Qt.rgba(0, 0, 0, 0.10)
+        // Home scene row buttons («Заменить сервер» | «Сканер» / «Доктор»): the scenic values PageConnectTribe used as
+        // literals (artboard --scene-btn-border / --scene-btn-text); new code reads these tokens
+        readonly property color sceneButtonText: "#DBEAFE"
+        readonly property color sceneButtonBorder: Qt.rgba(0x33 / 255, 0x41 / 255, 0x55 / 255, 0.8)
+        readonly property color sceneButtonBorderHover: Qt.rgba(0x3E / 255, 0x80 / 255, 0xED / 255, 0.5)
+        readonly property color sceneButtonHover: Qt.rgba(0x1E / 255, 0x29 / 255, 0x3B / 255, 0.5)
         // SignalRing core when off / scanning (was a literal pair in SignalRing.qml)
         readonly property color ringCoreTop: "#26314A"
         readonly property color ringCoreBottom: "#172033"
