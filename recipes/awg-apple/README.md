@@ -459,7 +459,11 @@ and the scan ends with reason `memory`; at `scan_start` the reply is `{"error":"
 >= 8 MB while it runs (checked every 250 ms). Item errors: `dial`, `tls`, `ttfb_timeout`, `stalled`,
 `total_timeout`, `http` (with `http_status`: anything but a 200 of our server, i.e. without
 `X-Tribe-Api: 1`, a redirect, 401/404/429), `short`, `digest`, `memory`, `budget`, `cancelled`,
-`deadline`, `config`, `internal`, `bind_failed`. Every goroutine recovers a panic (`internal`); a
+`deadline`, `config`, `internal`, `bind_failed`. A stream that the job's `total_ms` or the scan's
+stop closes is named as the watchdog names it whichever closes it first (an Xray stream ends with
+the dial's context, possibly before the watchdog's 20 ms tick): `total_timeout` (`ttfb_timeout` when
+nothing came back) or the stop code, never `short` / `http` / `dial` from the truncated read (gate
+`TestTribeScanDeadlineVerdict`). Every goroutine recovers a panic (`internal`); a
 panic inside xray-core's own goroutines cannot be caught (plan R3).
 
 Stop (review v2.1 F7, contract `tribe-scan-v1` final) is two-step: `scan_freeze` freezes the byte

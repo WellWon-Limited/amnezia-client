@@ -2800,10 +2800,10 @@ index 0000000..e226b0a
 +}
 diff --git a/tribescan/engine_test.go b/tribescan/engine_test.go
 new file mode 100644
-index 0000000..31c69af
+index 0000000..4a909f6
 --- /dev/null
 +++ b/tribescan/engine_test.go
-@@ -0,0 +1,875 @@
+@@ -0,0 +1,937 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -2814,6 +2814,7 @@ index 0000000..31c69af
 +
 +import (
 +	"bufio"
++	"context"
 +	"crypto/tls"
 +	"encoding/json"
 +	"errors"
@@ -3009,6 +3010,67 @@ index 0000000..31c69af
 +		})
 +	}
 +	e.srv.SetMode("ok", false)
++}
++
++// An Xray stream ends with the dial's context, which carries the job deadline and the scan's stop:
++// it can close the stream before the watchdog's next tick. The verdict must be the watchdog's all
++// the same: total_timeout (stalled mid-body), ttfb_timeout (nothing came back), the stop code - never
++// short / http / dial from the truncated read. The stand-in stream closes exactly when the dial's
++// context ends, i.e. (almost) always before the 20 ms watchdog tick.
++func TestTribeScanDeadlineVerdict(t *testing.T) {
++	e := newKitEnv(t)
++	defer e.srv.SetMode("ok", false)
++	defer e.srv.Release() // no handler stays parked for the server's close
++	req, werr := DecodeRequest([]byte(KitRequest("s-verdict", e.srv.Base(),
++		map[string]any{"stall_ms": 10000, "ttfb_ms": 10000, "total_ms": 30000}, 60000, KitFullCandidate("c", e.vless))))
++	if werr != nil {
++		t.Fatal(werr)
++	}
++	dial := func(ctx context.Context) (net.Conn, error) {
++		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", e.srv.Port))
++		if err == nil {
++			context.AfterFunc(ctx, func() { c.Close() }) // like core.Dial's link: ends with the dial's context
++		}
++		return c, err
++	}
++	run := func(s *Scan, budget time.Duration) attemptOut {
++		return s.attempt(dial, ErrDial, "example.com", e.srv.Base(), s.req.Candidates[0], time.Now().Add(budget), -1)
++	}
++	newTestScan := func() *Scan {
++		s := newScan(req.Start, HostOptions{}, e.plat)
++		t.Cleanup(func() { s.teardown(ReasonCancelled); s.releaseTerms() })
++		return s
++	}
++	cases := []struct {
++		name, mode string
++		all        bool
++		stop       bool
++		want       string
++		read       bool // plaintext came back before the end
++	}{
++		{name: "stalled mid-body at the deadline", mode: "stall", want: ErrTotal, read: true},
++		{name: "nothing back at the deadline", mode: "slow_first_byte", all: true, want: ErrTTFB},
++		{name: "scan stopped mid-body", mode: "stall", stop: true, want: ErrCancelled, read: true},
++	}
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			e.srv.SetMode(c.mode, c.all)
++			e.srv.Delay.Store(20000)
++			for i := 0; i < 10; i++ {
++				s := newTestScan()
++				budget := time.Duration(300+20*i) * time.Millisecond
++				if c.stop {
++					budget = 30 * time.Second
++					time.AfterFunc(time.Duration(300+20*i)*time.Millisecond, func() { s.abort(ReasonCancelled) })
++				}
++				out := run(s, budget)
++				if out.item.Error != c.want || (out.read > 0) != c.read || deref(out.item.ShaOK) {
++					t.Fatalf("run %d: want %s (read %v), got %q read=%d", i, c.want, c.read, out.item.Error, out.read)
++				}
++			}
++		})
++	}
++	assertNoInstances(t)
 +}
 +
 +func TestTribeScanEarlyRefusalRetry(t *testing.T) {
@@ -3999,10 +4061,10 @@ index 0000000..80770cc
 +}
 diff --git a/tribescan/fetch.go b/tribescan/fetch.go
 new file mode 100644
-index 0000000..03aee78
+index 0000000..08b9647
 --- /dev/null
 +++ b/tribescan/fetch.go
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,499 @@
 +package tribescan
 +
 +// One probe attempt: a stream dialled into the probe instance (core.Dial, no socket of our own),
@@ -4010,7 +4072,10 @@ index 0000000..03aee78
 +// a warm-up body (ttfb1_ms includes every handshake of the path), then the sized body (rtt_ms =
 +// its first byte after the request = one full-path round trip; t64_ms = its first to last byte).
 +// The cnc connection core.Dial returns ignores deadlines, so a watchdog closes it when a limit is
-+// hit or the scan stops; the reader then fails and the watchdog's reason is the verdict.
++// hit or the scan stops; the reader then fails and the watchdog's reason is the verdict. The stream
++// also ends with the dial's context (the job deadline, the scan's stop), which can close it before
++// the watchdog's next tick: a failed or cut-short stream is then named here the way the watchdog
++// names it (watch.settle), so the verdict does not depend on which of the two closed it first.
 +
 +import (
 +	"bufio"
@@ -4063,6 +4128,9 @@ index 0000000..03aee78
 +	fired     string
 +	closeOnce sync.Once
 +	closeFn   func()
++	ctx       context.Context // the attempt's: done = the scan stops
++	dctx      context.Context // the dial's: done at the job deadline too (it ends an Xray stream)
++	stopCode  func() string   // the scan's stop code (Scan.stopCode)
 +}
 +
 +func (w *watch) armFirst(from time.Time) {
@@ -4121,14 +4189,19 @@ index 0000000..03aee78
 +	w.closeOnce.Do(w.closeFn)
 +}
 +
++// deadlineCodeLocked names the job deadline: ttfb_timeout when nothing came back yet, else total_timeout.
++func (w *watch) deadlineCodeLocked() string {
++	if w.waiting && w.readTotal == 0 {
++		return ErrTTFB
++	}
++	return ErrTotal
++}
++
 +func (w *watch) check(now time.Time) string {
 +	w.mu.Lock()
 +	defer w.mu.Unlock()
 +	if !now.Before(w.end) {
-+		if w.waiting && w.readTotal == 0 {
-+			return ErrTTFB
-+		}
-+		return ErrTotal
++		return w.deadlineCodeLocked()
 +	}
 +	if w.waiting && now.Sub(w.waitFrom) > w.lim.ttfb {
 +		return ErrTTFB
@@ -4137,6 +4210,33 @@ index 0000000..03aee78
 +		return ErrStalled
 +	}
 +	return ""
++}
++
++// settle is the verdict of a stream that failed or ended short: the watchdog's code when it fired,
++// else what closed the stream from outside, fired here as the watchdog would name it at this
++// moment - the scan stopping (its stop code) or the job deadline (deadlineCodeLocked; the dial's
++// context carries it and ends an Xray stream at once, possibly before the watchdog's next tick).
++// "" = nothing from outside: the peer ended the stream.
++func (w *watch) settle() string {
++	if code := w.firedCode(); code != "" {
++		return code
++	}
++	switch {
++	case w.ctx != nil && w.ctx.Err() != nil:
++		code := ErrCancelled
++		if w.stopCode != nil {
++			code = w.stopCode()
++		}
++		w.fire(code)
++	case !time.Now().Before(w.end) || (w.dctx != nil && w.dctx.Err() != nil):
++		w.mu.Lock()
++		code := w.deadlineCodeLocked()
++		w.mu.Unlock()
++		w.fire(code)
++	default:
++		return ""
++	}
++	return w.firedCode()
 +}
 +
 +func (w *watch) run(ctx context.Context, s *Scan, stop <-chan struct{}) {
@@ -4250,10 +4350,11 @@ index 0000000..03aee78
 +	return err
 +}
 +
-+// failRead classifies a failed write/read: the watchdog's reason, else "nothing came back" (retried
-+// when early_retry) when the attempt has not received a single plaintext byte, else the fallback.
++// failRead classifies a failed write/read: the watchdog's reason or what closed the stream (settle),
++// else "nothing came back" (retried when early_retry) when the attempt has not received a single
++// plaintext byte, else the fallback.
 +func failRead(w *watch, fallback string) exchangeResult {
-+	if code := w.firedCode(); code != "" {
++	if code := w.settle(); code != "" {
 +		return exchangeResult{code: code, notYet: code == ErrTTFB && w.total() == 0}
 +	}
 +	if w.total() == 0 {
@@ -4321,6 +4422,14 @@ index 0000000..03aee78
 +			return r
 +		}
 +	}
++	if r.body < expected {
++		// A clean end before the announced length: the peer's, unless the scan's stop or the job
++		// deadline closed the stream (an Xray stream ends with the dial's context).
++		if code := w.settle(); code != "" {
++			r.code = code
++			return r
++		}
++	}
 +	switch {
 +	case r.body > expected:
 +		r.code = ErrDigest
@@ -4379,7 +4488,7 @@ index 0000000..03aee78
 +	l := s.req.Limits
 +	w := &watch{lim: limits{ttfb: time.Duration(l.TTFBMs) * time.Millisecond, stall: time.Duration(l.StallMs) * time.Millisecond,
 +		stallAfter: int64(l.StallAfterBytes)}, end: end, waiting: true, waitFrom: t0, closeFn: func() { conn.Close() },
-+		allowance: -1}
++		allowance: -1, ctx: ctx, dctx: dctx, stopCode: s.stopCode}
 +	if allowance >= 0 {
 +		w.allowance = allowance - tlsOverhead
 +	}
@@ -4395,7 +4504,7 @@ index 0000000..03aee78
 +		RootCAs:    s.plat.RootCAs, // nil in production: the platform verifier with system roots
 +	})
 +	if err := tconn.Handshake(); err != nil {
-+		if code := w.firedCode(); code != "" {
++		if code := w.settle(); code != "" {
 +			out.item.Error, out.notYet = code, code == ErrTTFB
 +		} else if isTLSAnswer(err) {
 +			out.item.Error = ErrTLS
