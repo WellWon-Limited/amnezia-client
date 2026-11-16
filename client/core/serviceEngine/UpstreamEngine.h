@@ -154,6 +154,7 @@ struct UpstreamProbeFacts {
     QString egressClass;        // X-Tribe-Egress-Class
     QString egressAsnHeader;    // X-Tribe-Egress-Asn: a number or "unknown"
     QString egressNetToken;     // X-Tribe-Net-Token
+    QString egressNode;         // X-Tribe-Egress-Node (our host node id, only with class tribe-node; Scanner F2)
 };
 
 // Facts + the lease's access facts -> the verdict input. The digest is ours (expected for the nonce and

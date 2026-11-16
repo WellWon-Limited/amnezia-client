@@ -294,6 +294,7 @@ void UpstreamLeaseClient::runProbe(const ProbeRequest &pr, std::function<void(co
         facts->egressClass = QString::fromLatin1(r->rawHeader(QByteArrayLiteral("X-Tribe-Egress-Class")));
         facts->egressAsnHeader = QString::fromLatin1(r->rawHeader(QByteArrayLiteral("X-Tribe-Egress-Asn")));
         facts->egressNetToken = QString::fromLatin1(r->rawHeader(QByteArrayLiteral("X-Tribe-Net-Token")));
+        facts->egressNode = QString::fromLatin1(r->rawHeader(QByteArrayLiteral("X-Tribe-Egress-Node")));
         if (done)
             done(*facts);
     });
