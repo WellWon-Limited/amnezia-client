@@ -51,6 +51,12 @@ class XrayScanHost(context: Context) {
     @Volatile
     var onStateChanged: ((String) -> Unit)? = null
 
+    // AVPN (Scanner on Android, plan android-scan-process-plan.md §3.6): the host is open through Xray.kt's
+    // InTunnelScanHostSwitch (protector armed, monitor running) - the `in_tunnel` of SCAN_HOST_STATE.
+    @Volatile
+    var opened = false
+        private set
+
     // The tunnel core runs: arm the scan protector, start the network monitor, admit scans.
     fun open(protect: (Int) -> Boolean, goLimitBytes: Long) {
         LibXray.tribeScanSetProtector(object : TribeScanProtector {
@@ -58,15 +64,18 @@ class XrayScanHost(context: Context) {
         })
         startNetMonitor()
         core.open(goLimitBytes)
+        opened = true
         notifyState()
     }
 
-    // Before the tunnel core stops: end every scan (bounded), close the host, then remove the protector.
+    // Before the tunnel core stops (or process mode closes the in-tunnel host): end every scan (bounded), close the
+    // host, then remove the protector.
     fun stopAllAndClose(reason: String) {
-        val wasOpen = core.isOpen()
+        val wasOpen = core.isOpen() || opened
         core.stopAllAndClose(reason)
         runCatching { LibXray.tribeScanSetProtector(null) }
         stopNetMonitor()
+        opened = false
         if (wasOpen) notifyState()
     }
 
@@ -86,8 +95,9 @@ class XrayScanHost(context: Context) {
         }
     }
 
-    // {"open":bool,"gen":{...}}: whether new scans are admitted, and this process's element.
-    fun stateJson(): String = "{\"open\":${core.isOpen()},\"gen\":${generation.element().json}}"
+    // {"open":bool,"gen":{...},"in_tunnel":bool}: whether new scans are admitted, this process's element, and (AVPN,
+    // additive, wire android-scan-process-wire.md §1) whether the in-tunnel host is open.
+    fun stateJson(): String = "{\"open\":${core.isOpen()},\"gen\":${generation.element().json},\"in_tunnel\":$opened}"
 
     private fun notifyState() {
         onStateChanged?.invoke(stateJson())
