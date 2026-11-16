@@ -348,19 +348,22 @@ extern char *LibXrayTribeScanStopAll(int64_t waitMs);
   `scan_freeze`, `scan_cancel`) relayed AS IS from the `{"action":...}` channel; returns the reply (`scan_caps`,
   `scan_ack`, `scan_progress` or `{"error":...}`, including `unknown_action` for any action this host
   does not know). Malloc'd JSON, never NULL; the caller frees it with `free()`.
-  `hostOptionsJSON` is read by `scan_start` only (NULL = none):
+  `hostOptionsJSON` (NULL = none): `scan_start` reads
   `{"bind_interface_index": <the physical interface's index>}` - required (`bad_request` /
   `host_options.bind_interface` without it); `"bind_interface": "en0"` is accepted too; optional
-  `"mem_start_min_mb"` / `"mem_run_min_mb"` override the 12 / 8 MB guard.
+  `"mem_start_min_mb"` / `"mem_run_min_mb"` override the 12 / 8 MB guard. EVERY message may carry
+  `"gen": {"source": "ne", "epoch": "<16 lower-case hex>", "counter": n}` - the host's own path
+  monitor element (`ScanNetworkGeneration.h`); the engine passes the latest one through as the
+  progress `gen` and stamps it on each access attempt when the attempt starts (a malformed `gen`
+  is ignored; send it with `scan_start`, every poll and `scan_cancel`).
 - `LibXrayTribeScanStopAll(waitMs)`: ends the running scan with reason `tunnel_stopped` and waits up
   to `waitMs` (max 10000) until every probe instance is closed; `{"stopped":bool}`. Call it under
   `xrayNativeLifecycleGate` before the tunnel core stops, restarts or changes peer.
 - Threading: every function is safe from any thread, concurrently with itself, with
   `LibXrayRunXray` / `LibXrayStopXray` / `LibXraySetSockCallback` and with a running tunnel. Nothing
-  blocks on the network: `scan_poll` / `scan_add` / `scan_caps` / `scan_freeze` return at once;
-  `scan_cancel` waits up to 1.5 s (inside the app's `kScanDrainMs` of 2 s) for the drain that makes
-  its ack carry the final byte total; a `scan_start` that replaces a running scan waits up to 3 s for
-  the old scan's instances. Call it from the provider's message
+  blocks on the network: `scan_poll` / `scan_add` / `scan_caps` / `scan_freeze` / `scan_cancel`
+  return at once; a `scan_start` that replaces a running scan waits up to 3 s for the old scan's
+  instances. Call it from the provider's message
   handler queue as is; poll every 300 ms with `since` = the last seen `seq`.
 - Example (`scan_start` with one leg, values shortened): request
   `{"action":"scan_start","version":"tribe-scan-v1","scan_id":"scan-1","deadline_ms":9000,
@@ -378,8 +381,10 @@ extern char *LibXrayTribeScanStopAll(int64_t waitMs);
   "t64_ms":180,"duration_ms":760,"bytes_requested":65536,"bytes":65536,"sha_ok":true,"egress_class":
   "other","egress_node":null,"egress_asn":64600,"net_token":"…","error":"","spent_bytes":75708,
   "retries":0,"dns_exercised":true,"dns":[{"address":"1.1.1.1","transport":"udp","ok":true,"ms":41,
-  "rcode":0,"answers":1,"error":""}]}],"bytes_spent":76220,"mem_mb":34,"done":true,"reason":
-  "complete","access":null}`.
+  "rcode":0,"answers":1,"error":""}],"start_ms":96,"end_ms":860}],"bytes_spent":84910,
+  "bytes_reserved":10240,"mem_mb":34,"done":true,"reason":"complete","access":{"attempted":true,
+  "http_answered":true,"asn":64500,"net_token":"…","at_ms":0,"gen":{…}},"access_close":null,"gen":{…}}`
+  (complete, not final: the closing attempt's 10240 stay reserved until the stop).
 
 **Socket protection (review F3).** Probe sockets are the probe's own, never the tunnel's: every
 socket of a probe instance (each outbound, its DNS, its observatory) and every reach dial runs only
@@ -429,23 +434,36 @@ and the scan ends with reason `memory`; at `scan_start` the reply is `{"error":"
 `deadline`, `config`, `internal`, `bind_failed`. Every goroutine recovers a panic (`internal`); a
 panic inside xray-core's own goroutines cannot be caught (plan R3).
 
-Stop (review v2.1 F7) is two-step: `scan_freeze` stops admission at once and answers
-`{"type":"scan_freeze_ack","scan_id":S,"bytes_spent":n,"bytes_reserved":n}` while probes in flight
-keep draining; `scan_cancel` stops them, drains (bounded, 1.5 s) and answers
-`{"type":"scan_ack",...,"accepted":0,"final":true,"bytes_spent":n}` with the FINAL total (if the
-drain ever timed out, the still-open reservations are included: pessimistic); a later poll answers
-`done` with the same total and the closing access attempt.
+Stop (review v2.1 F7, contract `tribe-scan-v1` final) is two-step: `scan_freeze` freezes the byte
+gate at once (nothing admitted or charged afterwards) and answers
+`{"type":"scan_freeze_ack","scan_id":S,"spent":n,"reserved":n}` while probes in flight keep
+draining; `scan_cancel` stops them and answers at once `{"type":"scan_ack",...,"accepted":0,
+"mem_mb":n}` (with `"final":true,"bytes_spent":n` only when the scan is already over); the host then
+makes the closing access attempt and the last progress carries `"done":true,"final":true`, the
+final `bytes_spent`, `bytes_reserved` 0 and `access_close`; every later poll answers the same. A
+scan that ends by itself (deadline, budget, memory, tunnel stop, internal) also ends with `final`;
+`complete` (queue drained) is NOT final - the scan stays open for `scan_add` until `deadline_ms`
+(a drained scan reaching its deadline ends with reason `deadline`).
 
-Direct access check (plan v2.2, proof by exclusion): before the first probe ("opening") and after the
-last one ("closing", in the final progress), one HTTPS `GET <probe.base>/v1/netinfo` with the scan
-token on a socket that runs the probe protector (bound to the physical interface), reported as
-`access.opening` / `access.closing` = `{"attempted":true,"result":"answered"|"network_error"}`
-(`answered` = any HTTP answer); a 200 also fills `access.asn` / `access.net_token`. Its timeout is
-`stage1_timeout_ms`; it is not charged to `bytes_spent`.
+Access attempts (plan §2.2c, proof by exclusion): the opening attempt is admitted by the byte gate
+first (`netinfo_cost_bytes`, id `netinfo_open`), before any probe; the closing attempt's reservation
+(`netinfo_close`) is held from the start, so a frozen scan can still make it during the stop. Each
+is one HTTPS `GET <probe.base><probe.netinfo_path>` (default `/v1/netinfo`) with the scan token on a
+socket that runs the probe protector (bound to the physical interface), timeout
+`stage1_timeout_ms`, charged what it used (8192 for the TLS connection + the plaintext read, or 512
+when TLS never came up). Reported as `access` (opening, repeated once made) / `access_close`
+(closing, in the final progress) = `{"attempted":true,"http_answered":bool,"asn":n|null,
+"net_token":s|null,"at_ms":n,"gen":GEN|null}`; `http_answered` = an HTTP answer of any status (a
+DNS, TCP or TLS failure or a timeout is false); a 200 of our server fills `asn` / `net_token`;
+`at_ms` = the attempt's start on the scan's clock. An attempt the grant cannot cover is not made
+(`null`). Data items carry `start_ms` / `end_ms` (the probe's first attempt and last byte, ms after
+`scan_start`, the same monotonic clock); items never started (e.g. `budget`) have them `null`.
 
-Host additions to `tribe-scan-v1` (the app's decoder ignores them; listed for the contract owner):
-candidate `bytes` / `total_ms` (per-job size and budget, e.g. a 24 KiB race probe), data item `dns`
-(per-resolver detail) and the item error `bind_failed`.
+Host additions to `tribe-scan-v1` (not in the final `ScanHostContract.h` @ `3c1f55a5e`; the app's
+decoder ignores the fields and reads an unknown error as `internal`): candidate `bytes` / `total_ms`
+(per-job size and budget, e.g. a 24 KiB race probe), data item `dns` (per-resolver detail) and the
+item error `bind_failed`. The engine replays the final vectors (19 requests, 19 replies, 5
+`byte_gate` cases incl. `freeze_then_drain_with_closing_attempt`).
 
 **Log privacy.** The tunnel's Xray log (`xray-core.log` at info, whose tail the status reply
 carries into diagnostics) or, without a tunnel core, Xray's default stdout handler never sees what a

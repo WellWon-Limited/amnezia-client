@@ -177,7 +177,7 @@ index 0000000..dec1090
 +	srv := tribescan.NewProbeServer(t)
 +	vless := tribescan.StartVlessServer(t, srv.Port)
 +	tribeScanTestRootCAs = srv.Pool
-+	t.Cleanup(func() { tribescan.StopAll(5 * time.Second); tribeScanTestRootCAs = nil })
++	t.Cleanup(func() { tribescan.StopAllWait(5 * time.Second); tribeScanTestRootCAs = nil })
 +	tribeScanControllerOnce.Do(func() { // as amnezia_xray_setsockcallback (append-only, process-wide)
 +		internet.RegisterDialerController(func(network, address string, c syscall.RawConn) error {
 +			if address == fmt.Sprintf("127.0.0.1:%d", vless) {
