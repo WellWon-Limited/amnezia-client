@@ -102,6 +102,15 @@ public:
     // quits). Never touches the tunnel.
     virtual void stopAll() = 0;
 
+    // AVPN android probe process (android-scan-process-plan.md §3.5): the coordinator says whether it needs the host
+    // now (the screen open and the app in front, or host work not settled yet) - called only under the policy flag
+    // lateHostJoin, only on a change. A host that runs on demand (the Android scan process) binds / unbinds by it;
+    // every other host ignores it (default). Never touches the tunnel.
+    virtual void setWanted(bool wanted) { Q_UNUSED(wanted); }
+    // The physical network the host's probe sockets are pinned to while Available (splitPathBudget: what its bytes
+    // are charged to); Unknown = not said (every host but the Android scan process): the app path's rule applies.
+    virtual ScanNetKind pathKind() const { return ScanNetKind::Unknown; }
+
     // Set by the coordinator; the host calls them on the GUI thread when availability() or generation()
     // changed (a missing callback is never called).
     std::function<void()> onAvailabilityChanged;
