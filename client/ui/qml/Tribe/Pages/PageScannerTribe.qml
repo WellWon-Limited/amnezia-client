@@ -535,6 +535,16 @@ PageType {
                         lineHeightMode: Text.FixedHeight
                     }
                 }
+                // a finished scan WITH rows and no live connection (desktop with the VPN off: the card says «VPN не
+                // подключён», no button) still sends its results to support - the empty state's link, the view's
+                // empty.report_link (ScanMachine reportLinkOffered; lab seam S7, no artboard frame)
+                ReportLink {
+                    visible: root.phase === "done" && root.emptyView.report_link === true
+                    x: (parent.width - width) / 2
+                    topPadding: Theme.space.md   // 12 + the column's 8 = the empty state's 16 + 4
+                    sending: root.emptyView.report_sending === true
+                    onTapped: if (root.hasScanner) TribeScanner.tapReportLink()
+                }
 
                 add: Transition {
                     enabled: !Theme.motion.reduceMotion
@@ -614,27 +624,12 @@ PageType {
                 onClicked: { Haptic.play("light"); if (root.hasScanner) TribeScanner.retry() }
             }
         }
-        Text {
+        ReportLink {
             id: reportLink
             Layout.alignment: Qt.AlignHCenter
             Layout.topMargin: Theme.space.xs
-            readonly property bool sending: root.emptyView.report_sending === true
-            text: sending ? ScanTexts.reportSending : ScanTexts.report
-            textFormat: Text.PlainText
-            color: Theme.color.text2
-            font.family: Theme.font.body
-            font.pixelSize: Theme.font.monoData
-            font.weight: Theme.font.wMedium
-            font.underline: true
-            Accessible.role: Accessible.Link
-            Accessible.name: text
-            MouseArea {
-                anchors.fill: parent
-                anchors.margins: -Theme.space.sm
-                enabled: !reportLink.sending
-                cursorShape: Qt.PointingHandCursor
-                onClicked: { Haptic.play("light"); if (root.hasScanner) TribeScanner.tapReportLink() }
-            }
+            sending: root.emptyView.report_sending === true
+            onTapped: if (root.hasScanner) TribeScanner.tapReportLink()
         }
     }
 
@@ -688,6 +683,30 @@ PageType {
         width: balanced(text, maxWidth)
         horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.WordWrap
+    }
+
+    // «Отправить отчёт в поддержку» → «Отправляем отчёт…» (artboard figs 14-15): the empty result's link, also under
+    // the list of a finished scan without a live connection. One definition for both places.
+    component ReportLink: Text {
+        id: link
+        property bool sending: false
+        signal tapped()
+        text: sending ? ScanTexts.reportSending : ScanTexts.report
+        textFormat: Text.PlainText
+        color: Theme.color.text2
+        font.family: Theme.font.body
+        font.pixelSize: Theme.font.monoData
+        font.weight: Theme.font.wMedium
+        font.underline: true
+        Accessible.role: Accessible.Link
+        Accessible.name: text
+        MouseArea {
+            anchors.fill: parent
+            anchors.margins: -Theme.space.sm
+            enabled: !link.sending
+            cursorShape: Qt.PointingHandCursor
+            onClicked: { Haptic.play("light"); link.tapped() }
+        }
     }
 
     // a provider row without a country: the servers page's globe tile
