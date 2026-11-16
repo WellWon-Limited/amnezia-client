@@ -6,7 +6,7 @@ import ".."   // Theme, ScanTexts, Haptic
 // AVPN: the Scanner's pinned bottom bar (artboard vpn-scanner-kit.js scanFoot, plan §1.2/§1.3): the hint line,
 // then the country menu LEFT of the action button. `bar` is the ScanView bar JSON (ScanMachine.h): menu_visible,
 // menu_enabled, selected, countries, total, button stop | retry | retry_in_s | retry_in_min | connect_and_scan,
-// button_enabled, button_value, hint none | cellular_cost | cellular_budget_hour, hint_bytes.
+// button_enabled, button_value, hint none | cellular_cost | cellular_budget_hour | device_budget_hour (Android), hint_bytes.
 // The countdown lives INSIDE the button: a 1 s Timer rewrites only the button text from the end time
 // (the view's cooldown_ends_at_ms against its now_ms; minutes and a view without them: now + button_value at
 // arrival), so the screen is not rebuilt every second; at zero the button turns into «Повторить» (the machine
@@ -27,6 +27,7 @@ Item {
     readonly property string hintText: fallback ? ScanTexts.fallbackHint
         : bar.hint === "cellular_cost" ? ScanTexts.hintCost.arg(ScanTexts.megabytes(Number(bar.hint_bytes || 1572864)))
         : bar.hint === "cellular_budget_hour" ? ScanTexts.hourLimit
+        : bar.hint === "device_budget_hour" ? ScanTexts.deviceHourLimit
         : ""
     readonly property bool showMenu: !fallback && bar.menu_visible === true
 

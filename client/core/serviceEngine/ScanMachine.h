@@ -373,7 +373,7 @@ enum class ScanRowState { Works, Slow, NotVerified, Connecting, Connected, Faile
 enum class ScanCardMode { Hidden, Off, Filling, Filled, Checking, Checked };
 enum class ScanCardButton { Hidden, Ready, Disabled, Busy };
 enum class ScanBarButton { Stop, Retry, RetryInSeconds, RetryInMinutes, ConnectAndScan };
-enum class ScanHint { None, CellularCost, CellularBudgetHour };
+enum class ScanHint { None, CellularCost, CellularBudgetHour, DeviceBudgetHour };
 enum class ScanEmptyVariant { None, Cellular, Wifi, NoScan };
 
 inline const char *scanStageKeyName(ScanStageKey k)
@@ -443,6 +443,7 @@ inline const char *scanHintName(ScanHint h)
     switch (h) {
     case ScanHint::CellularCost: return "cellular_cost";
     case ScanHint::CellularBudgetHour: return "cellular_budget_hour";
+    case ScanHint::DeviceBudgetHour: return "device_budget_hour";
     case ScanHint::None: break;
     }
     return "none";
@@ -1721,7 +1722,9 @@ public:
                 v.bar.button = ScanBarButton::RetryInMinutes;
                 v.bar.buttonEnabled = false;
                 v.bar.buttonValue = scanRetryMinutes(b.retryInMs);
-                v.bar.hint = ScanHint::CellularBudgetHour;
+                // Q2 (splitPathBudget): the true reason - only the device's hour (on any path) or the cellular hour.
+                v.bar.hint = m_policy.splitPathBudget && !b.cellularHour ? ScanHint::DeviceBudgetHour
+                                                                         : ScanHint::CellularBudgetHour;
             } else if (m_phase == ScanPhase::NoScan && m_noScanReason == QLatin1String("vpn_off") && m_caps.needsVpn
                        && !m_current.working() && now >= m_cooldownUntil) {
                 v.bar.button = ScanBarButton::ConnectAndScan; // REQ S3 (b) with the switch off
@@ -1857,6 +1860,7 @@ private:
         qint64 appCellBytes = 0;      // real (or worst-case) bytes of the cellular app requests so far
         qint64 appOtherBytes = 0;     // the same for the others
         bool hostCellular = false;    // the host charge's path (its pin, stamped at the host start)
+        bool hostKindKnown = false;   // splitPathBudget: the pin's kind was known when the grant was made (Q2)
 
         // An app request's reservation is replaced by `used` bytes (gate + the per-path sums).
         void finishApp(const QString &id, qint64 used)
@@ -2508,8 +2512,11 @@ private:
         in.ownNodes = m_manifest.ownNodes;
         in.current = m_current;
         in.caps = m_caps;
-        // The scan's admission kind (the network's kind unless splitPathBudget: cellular when either path is).
-        const ScanNetKind admitKind = admissionKind(m_scanNet, now);
+        // The scan's admission kind (the network's kind unless splitPathBudget: cellular when either path is). Q2: under
+        // splitPathBudget a host pin whose kind is not known counts as cellular - admitted (and later charged) so.
+        ScanNetKind admitKind = admissionKind(m_scanNet, now);
+        if (m_policy.splitPathBudget && m_scanNet.hostKind == ScanNetKind::Unknown)
+            admitKind = ScanNetKind::Cellular;
         m_scanAdmitCellular = admitKind == ScanNetKind::Cellular;
         in.net = admitKind;
         in.tunables = m_t;
@@ -2631,7 +2638,13 @@ private:
         a.deadlineMs = m_t.stopMs + kScanHostDeadlineGraceMs;
         if (grant >= 0)
             m_cur.gate.admit(QStringLiteral("host"), grant);
-        m_cur.hostCellular = hostPathCellular(now); // splitPathBudget: the host's bytes go by its pin
+        if (m_policy.splitPathBudget) {
+            // Q2: the host's bytes go by its pin's kind fixed now, with the grant; a kind never known counts as cellular.
+            m_cur.hostKindKnown = m_scanNet.hostKind != ScanNetKind::Unknown;
+            m_cur.hostCellular = !m_cur.hostKindKnown || m_scanNet.hostKind == ScanNetKind::Cellular;
+        } else {
+            m_cur.hostCellular = hostPathCellular(now);
+        }
         m_cur.hostStarted = true;
         m_cur.hostGrant = grant;
         a.maxBytes = grant;
@@ -3253,6 +3266,17 @@ private:
         s.actions << a;
     }
 
+    // The charge of a host that never answered its freeze: the whole grant (without a cap: the last seen spent +
+    // reserved). Q2, splitPathBudget: on a pin whose kind was KNOWN to be non-cellular when the grant was made, the last
+    // seen spent + reserved - the device hour there is enforced by the server's own probe counters, and the whole grant
+    // (what was left of the device hour) locked the Scanner for an hour after a lost process. A cellular pin, or one
+    // whose kind was never known, keeps the whole (cellular-sized) grant.
+    qint64 unansweredHostCharge(const Settle &st) const
+    {
+        const bool lastSeen = st.hostGrant < 0 || (m_policy.splitPathBudget && st.hostKindKnown && !st.hostCellular);
+        return lastSeen ? st.lastSpent + st.lastReserved : st.hostGrant;
+    }
+
     // The timeout rules of F7, also used when a newer scan forces the old one to settle.
     void settleOnTimeout(Settle &st, qint64 now, ScanStep &s)
     {
@@ -3260,12 +3284,11 @@ private:
             ScanAction c = act(ScanActionKind::StopHostScan);
             c.scanId = st.scanId;
             s.actions << c;
-            // No freeze ack: the whole host grant (without a cap: the last seen spent + reserved).
-            settleHost(st, st.hostGrant >= 0 ? st.hostGrant : st.lastSpent + st.lastReserved, now, s);
+            settleHost(st, unansweredHostCharge(st), now, s); // no freeze ack
         } else if (st.stage == HostStage::AwaitFinal) {
             settleHost(st, st.freezeSpent + st.freezeReserved, now, s);
         } else if (st.stage == HostStage::Running && st.hostStarted) {
-            settleHost(st, st.hostGrant >= 0 ? st.hostGrant : st.lastSpent + st.lastReserved, now, s);
+            settleHost(st, unansweredHostCharge(st), now, s);
         }
     }
 

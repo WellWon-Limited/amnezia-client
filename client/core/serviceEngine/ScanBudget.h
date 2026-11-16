@@ -153,6 +153,7 @@ struct ScanBudgetDecision {
     qint64 capBytes = -1;     // most this scan may spend; -1 = no cap
     qint64 retryInMs = 0;     // blocked: when the scan can start (-1 = not within an hour)
     bool hourly = false;      // blocked by an hourly budget (the «через N мин» button)
+    bool cellularHour = false; // ... and the cellular hour is one of them (else only the device hour blocks)
 };
 
 // projectedBytes = the schedule's projection (ScanPlan). deviceBytesPerHour = manifest device budget
@@ -181,6 +182,7 @@ inline ScanBudgetDecision decideScanBudget(const ScanBudgetLedger &ledger, qint6
         if (need > 0 && left < need) {
             const qint64 wait = ledger.msUntilLeft(nowMs, hourCap, need, true);
             block(wait < 0 ? kScanHourMs : wait);
+            d.cellularHour = true;
         }
     }
     if (deviceBytesPerHour > 0) {

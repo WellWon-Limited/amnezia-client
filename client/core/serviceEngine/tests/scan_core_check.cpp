@@ -3854,6 +3854,115 @@ static void appSideOnlyWhenOpen()
     }
 }
 
+// Q2 (lead 16.11): the probe host lost mid-scan (`:tribeScan` killed: the freeze is never answered). The host charge
+// goes by the pinned network's kind fixed when the grant was made. On a known non-cellular pin it is what the host
+// last reported (spent + reserved): the device hour on Wi-Fi is enforced by the server's own probe counters, and
+// charging the whole grant there (the whole remaining device hour, ~256 MiB) locked the Scanner for an hour. On a
+// cellular pin, or a pin whose kind was never known (counted as cellular: admitted and charged under the cellular
+// rules), the whole - cellular-sized - grant is charged as before. Policy off: release 140's rule, unchanged.
+static void hostLostChargeByPin()
+{
+    const qint64 deviceHour = 256LL * 1024 * 1024;
+    const auto lose = [](ScanMachine &m, qint64 at) {
+        m.hostProgress(progressOf(m, {}, 40000, 83968), at); // the host was running and reported
+        m.hostFailed(m.scanId(), ScanHostError::Internal, at + 100); // gone: the freeze is never answered
+        m.tick(at + 100 + 5000);                                     // past scan_freeze_ack_ms
+    };
+    for (const bool on : {true, false}) {
+        World w = baseWorld("lost_wifi", hostAndroidProcess(), ScanNetKind::Wifi);
+        w.nodes = ownOnly(w.nodes);
+        w.deviceBytesPerHour = deviceHour;
+        ScanMachine m(w.caps);
+        m.setPolicy(ScanProcessPolicy::all(on));
+        ScanOpen o;
+        o.network = withHost(w.net, ScanNetKind::Wifi);
+        m.opened(o, kT0);
+        const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        CHECK(s.has(ScanActionKind::StartHostScan));
+        const qint64 grant = m.hostGrant();
+        CHECK(grant > 100LL * 1024 * 1024); // the Wi-Fi grant: what is left of the device hour
+        lose(m, kT0 + 400);
+        CHECK(!m.draining() && ledgerOf(m, kT0 + 6000, 1) == 0); // the cellular hour is never touched on a Wi-Fi pin
+        const qint64 after = kT0 + 400 + qint64(m.tunables().manualCooldownS) * 1000 + 1000; // the ordinary cooldown
+        const ScanStep again = m.retryTapped(after);
+        if (on) {
+            CHECK(ledgerOf(m, after, -1) < 1024 * 1024); // the last report, not the whole grant
+            CHECK(again.has(ScanActionKind::RequestManifest) && m.view(after).bar.button != ScanBarButton::RetryInMinutes);
+        } else {
+            CHECK(ledgerOf(m, after, -1) >= grant); // release 140: the whole grant (the shipped lockout, reported apart)
+            CHECK(!again.has(ScanActionKind::RequestManifest) && m.view(after).bar.button == ScanBarButton::RetryInMinutes);
+        }
+    }
+    // a cellular pin (the app path Wi-Fi): the cellular-sized grant is charged whole, as cellular
+    {
+        World w = baseWorld("lost_cell", hostAndroidProcess(), ScanNetKind::Wifi);
+        w.nodes = ownOnly(w.nodes);
+        w.deviceBytesPerHour = deviceHour;
+        ScanMachine m(w.caps);
+        m.setPolicy(ScanProcessPolicy::all(true));
+        ScanOpen o;
+        o.network = withHost(w.net, ScanNetKind::Cellular);
+        m.opened(o, kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        const qint64 grant = m.hostGrant();
+        CHECK(m.allowanceBytes() == 1572864 && grant > 0 && grant <= 1572864);
+        lose(m, kT0 + 400);
+        CHECK(!m.draining() && ledgerOf(m, kT0 + 6000, 1) == grant);
+    }
+    // a pin whose kind was never known: counted as cellular - admitted under the cellular rules, charged whole as cellular
+    {
+        World w = baseWorld("lost_unknown", hostAndroidProcess(), ScanNetKind::Wifi);
+        w.nodes = ownOnly(w.nodes);
+        w.deviceBytesPerHour = deviceHour;
+        ScanMachine m(w.caps);
+        m.setPolicy(ScanProcessPolicy::all(true));
+        ScanOpen o;
+        o.network = withHost(w.net, ScanNetKind::Unknown);
+        m.opened(o, kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        const qint64 grant = m.hostGrant();
+        CHECK(m.allowanceBytes() == 1572864 && grant > 0 && grant <= 1572864);
+        lose(m, kT0 + 400);
+        CHECK(!m.draining() && ledgerOf(m, kT0 + 6000, 1) == grant);
+    }
+    // the screen's reason for a budget wait: the device hour (any network) is not the cellular hour; policy off keeps
+    // release 140's one hint
+    for (const bool on : {true, false}) {
+        World w = baseWorld("hour_hint", hostAndroidProcess(), ScanNetKind::Wifi);
+        w.nodes = ownOnly(w.nodes);
+        w.deviceBytesPerHour = deviceHour;
+        QJsonArray used;
+        used << QJsonObject{{QStringLiteral("at_ms"), double(kT0 - 10 * 60000)}, {QStringLiteral("bytes"), double(deviceHour)},
+                            {QStringLiteral("cellular"), false}};
+        ScanMachine m(w.caps);
+        m.setPolicy(ScanProcessPolicy::all(on));
+        m.restoreBudget(used);
+        ScanOpen o;
+        o.network = withHost(w.net, ScanNetKind::Wifi);
+        m.opened(o, kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        const ScanView v = m.view(kT0 + 100);
+        CHECK(v.phase == ScanPhase::NoScan && v.empty.reason == QLatin1String("budget") && v.bar.button == ScanBarButton::RetryInMinutes);
+        CHECK(v.bar.hint == (on ? ScanHint::DeviceBudgetHour : ScanHint::CellularBudgetHour));
+    }
+    {
+        World w = baseWorld("hour_hint_cell", hostAndroidProcess(), ScanNetKind::Cellular);
+        w.nodes = ownOnly(w.nodes);
+        QJsonArray used;
+        used << QJsonObject{{QStringLiteral("at_ms"), double(kT0 - 10 * 60000)}, {QStringLiteral("bytes"), double(5242880)},
+                            {QStringLiteral("cellular"), true}};
+        ScanMachine m(w.caps);
+        m.setPolicy(ScanProcessPolicy::all(true));
+        m.restoreBudget(used);
+        ScanOpen o;
+        o.network = withHost(w.net, ScanNetKind::Cellular);
+        m.opened(o, kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        const ScanView v = m.view(kT0 + 100);
+        CHECK(v.bar.button == ScanBarButton::RetryInMinutes && v.bar.hint == ScanHint::CellularBudgetHour);
+    }
+}
+
 // splitPathBudget + cellularLinger (§3.7) and the tunnel's outer path (amendment A-2).
 static void splitPathBudget()
 {
@@ -4085,6 +4194,7 @@ int main(int argc, char **argv)
     cooldownSameIdentity();
     appSideOnlyWhenOpen();
     splitPathBudget();
+    hostLostChargeByPin();
     appPathKind();
     properties();
     if (g_fail) {

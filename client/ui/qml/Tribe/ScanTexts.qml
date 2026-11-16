@@ -140,6 +140,7 @@ QtObject {
     readonly property string otherVpnText: qsTr("Другой VPN не пускает проверку мимо себя. Подключение к Tribe работает как обычно.") // text, the same state
     readonly property string nothingTitle: qsTr("Здесь пока нечего проверить")               // title, NoScan nothing_to_check: nothing this device can probe; the card «Ваше подключение» stays, no button
     readonly property string nothingText: qsTr("Сканер проверяет серверы Xray и провайдеров — для этого устройства их пока нет. Подключение работает как обычно.") // text, the same state
+    readonly property string deviceHourLimit: qsTr("Лимит сканов на этот час исчерпан")        // hint over the button / the blocked text, bar hint device_budget_hour: the device's hourly allowance on any network (Android), the button «Повторить через N мин»
     // ELSEWHERE: «Не удалось сохранить отчёт на устройстве — он не отправлен» - chat toast, TribeSupportChat.cpp (queue lane)
     // NO FRAME, existing texts reused (no new wording; listed so the owner sees every fallback):
     //  - stage «preparing» (manifest requested): stageReachShort without the counts + an indeterminate bar
@@ -178,7 +179,22 @@ QtObject {
     // icon, title, text, ONE action, the last result below, no bar. action: retry (the bar's button: «Повторить» /
     // its countdown exactly as the view says) | retryNow («Повторить», always enabled) | gotIt | ensureService
     // (TribeEngine.scannerEnsureService(), see serviceState()).
-    function noScan(reason) {
+    // Android probe process (lead 16.11, Q2): a budget wait is told as one - the blocked text names the hour that
+    // blocks (the device's on any network, or the cellular one), the button counts the minutes; never «try again in a
+    // minute» next to «Повторить через 60 мин». `bar` = the view's bar (hint, button); other platforms: as before.
+    function noScan(reason, bar) {
+        const r = noScanState(reason)
+        if (Qt.platform.os !== "android" || !bar || bar.button !== "retry_in_min")
+            return r
+        const why = bar.hint === "device_budget_hour" ? t.deviceHourLimit : t.hourLimit
+        if (reason === "budget")
+            return { layout: r.layout, icon: r.icon, title: why, text: bar.hint === "device_budget_hour" ? "" : r.text,
+                     action: r.action, actionText: r.actionText, primary: r.primary }
+        if (r.layout === "blocked" && r.action === "retry")
+            return { layout: r.layout, icon: "clock", title: r.title, text: why, action: r.action, primary: r.primary }
+        return r
+    }
+    function noScanState(reason) {
         const engine = { layout: "blocked", icon: "alert-circle", title: t.engineTitle, text: t.engineText,
                          action: "retry", primary: true }
         switch (reason) {
