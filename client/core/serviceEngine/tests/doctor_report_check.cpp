@@ -344,7 +344,7 @@ int main()
             QJsonObject o = good; o.insert("scan", sc);
             return o;
         };
-        bad(withTop(QJsonObject{{"kind", "node"}, {"id", "185.250.44.223"}, {"class", "works"}}), "check: an address-like node id rejected");
+        bad(withTop(QJsonObject{{"kind", "node"}, {"id", "203.0.113.7"}, {"class", "works"}}), "check: an address-like node id rejected");
         bad(withTop(QJsonObject{{"kind", "upstream"}, {"id", "up:0123456789abcdef"}, {"class", "works"}}), "check: an engine id up:... rejected");
         bad(withTop(QJsonObject{{"kind", "upstream"}, {"id", "10.0.0.1"}, {"class", "works"}}), "check: an address as a profile id rejected");
         // contract 1.7.0: the row's evidence (direct | exclusion) and the summary's seats_requested (0..48)

@@ -138,7 +138,7 @@ int main(int argc, char **argv)
     CHECK(!awgProbeInputFrom(sub, noPeer, QLatin1String(kPriv), 1376, x));
     // A host name endpoint: input given, endpoint empty -> the coordinator refuses awg_no_endpoint (no DNS).
     SubscriptionNode named = node;
-    named.endpoint = QStringLiteral("ee1.tribevpn.com:585");
+    named.endpoint = QStringLiteral("ee1.example.net:585");
     ScanAwgMiniInput y;
     CHECK(awgProbeInputFrom(sub, named, QLatin1String(kPriv), 1376, y) && y.endpoint.isEmpty());
     y.probeHost = in.probeHost;

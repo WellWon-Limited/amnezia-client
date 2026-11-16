@@ -126,7 +126,7 @@ static QByteArray subJson3(int rev)
         "pool_revision": )") + QByteArray::number(rev) + R"(,
         "nodes": [)" + awgNodeJson("9", 9, "EE", "38.180.164.134:585") + ","
         + awgNodeJson("10", 10, "US", "149.33.7.203:585") + ","
-        + awgNodeJson("11", 11, "FI", "95.216.1.2:585") + "] }";
+        + awgNodeJson("11", 11, "FI", "203.0.113.11:585") + "] }";
 }
 
 // The facade's row tap on the engine (AvpnEngineQml::connectToNode): the user-start bookkeeping when the
