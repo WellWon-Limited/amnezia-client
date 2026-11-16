@@ -26,25 +26,26 @@ LINK=(-F"$QT/lib" -framework QtCore -framework QtNetwork -L"$SSL/lib" -lcrypto -
 "$QT/libexec/moc" -f"TribeScanner.h" "$SE/TribeScanner.h" -o "$WORK/moc_TribeScanner.cpp"
 "$QT/libexec/moc" -f"ScanApiClient.h" "$SE/ScanApiClient.h" -o "$WORK/moc_ScanApiClient.cpp"
 "$QT/libexec/moc" -f"UpstreamLeaseClient.h" "$SE/UpstreamLeaseClient.h" -o "$WORK/moc_UpstreamLeaseClient.cpp"
-for src in "$SE/UpstreamLeaseClient.cpp" "$SE/Ed25519Verify.cpp" "$WORK/moc_TribeScanner.cpp" "$WORK/moc_ScanApiClient.cpp" \
+for src in "$SE/Ed25519Verify.cpp" "$WORK/moc_TribeScanner.cpp" "$WORK/moc_ScanApiClient.cpp" \
            "$WORK/moc_UpstreamLeaseClient.cpp" "$HERE/scanner_facade_check.cpp"; do
   clang++ "${FLAGS[@]}" -c "$src" -o "$WORK/$(basename "${src%.cpp}").o" &
 done
 wait
-FIXED=("$WORK/UpstreamLeaseClient.o" "$WORK/Ed25519Verify.o" "$WORK/moc_TribeScanner.o" "$WORK/moc_ScanApiClient.o"
+FIXED=("$WORK/Ed25519Verify.o" "$WORK/moc_TribeScanner.o" "$WORK/moc_ScanApiClient.o"
   "$WORK/moc_UpstreamLeaseClient.o" "$WORK/scanner_facade_check.o")
 
-# $1 = directory with TribeScanner.cpp + ScanApiClient.cpp, $2 = output binary.
+# $1 = directory with TribeScanner.cpp + ScanApiClient.cpp + UpstreamLeaseClient.cpp, $2 = output binary.
 build_with() {
   clang++ "${FLAGS[@]}" -c "$1/TribeScanner.cpp" -o "$1/TribeScanner.o" &
   clang++ "${FLAGS[@]}" -c "$1/ScanApiClient.cpp" -o "$1/ScanApiClient.o" &
+  clang++ "${FLAGS[@]}" -c "$1/UpstreamLeaseClient.cpp" -o "$1/UpstreamLeaseClient.o" &
   wait
-  clang++ "${FIXED[@]}" "$1/TribeScanner.o" "$1/ScanApiClient.o" "${LINK[@]}" -o "$2"
+  clang++ "${FIXED[@]}" "$1/TribeScanner.o" "$1/ScanApiClient.o" "$1/UpstreamLeaseClient.o" "${LINK[@]}" -o "$2"
 }
 
 if [ "${1:-}" = "--mutate" ]; then
   mkdir -p "$WORK/base"
-  cp "$SE/TribeScanner.cpp" "$SE/ScanApiClient.cpp" "$WORK/base/"
+  cp "$SE/TribeScanner.cpp" "$SE/ScanApiClient.cpp" "$SE/UpstreamLeaseClient.cpp" "$WORK/base/"
   build_with "$WORK/base" "$WORK/base/check"
   QT_PLUGIN_PATH="$QT/plugins" "$WORK/base/check" >/dev/null 2>&1 || { echo "baseline checks fail - fix them before mutating"; exit 1; }
   # name@@file@@from@@to   (literal text of the file; "\n" = newline; each "from" must occur exactly once;
@@ -117,6 +118,14 @@ if [ "${1:-}" = "--mutate" ]; then
     "token-404-as-unavailable@@ScanApiClient.cpp@@                                 : r.status == 404 ? QStringLiteral(\"scanner_off\")@@                                 : r.status == 404 ? QStringLiteral(\"manifest_unavailable\")"
     "server-off-not-sticky@@TribeScanner.cpp@@            m_serverOff = true;@@            ;"
     "server-off-never-cleared@@TribeScanner.cpp@@    m_serverOff = false; // the switches changed@@    ; // the switches changed"
+    "stale-live-probe-delivered@@TribeScanner.cpp@@                         if (self->bindingCurrent(asked))\n                             self->dispatch(self->m_m.liveProbeResult@@                         if (true)\n                             self->dispatch(self->m_m.liveProbeResult"
+    "stale-batch-applied@@TribeScanner.cpp@@        if (!self->bindingCurrent(asked)) {\n            // A reply of an older scan@@        if (false) {\n            // A reply of an older scan"
+    "stale-seats-kept@@TribeScanner.cpp@@            self->releaseStaleLeases(stale);@@            ;"
+    "light-ask-id-ignored@@TribeScanner.cpp@@    if (askId != m_lightAskId) {@@    if (false) {"
+    "wire-cap-ignored@@UpstreamLeaseClient.cpp@@        if (wireCap >= 0 && facts->wireBytes > wireCap) {@@        if (false) {"
+    "headers-not-counted@@UpstreamLeaseClient.cpp@@        facts->wireBytes += h;@@        ;"
+    "live-spent-clamped@@ScanApiClient.cpp@@            f.spentBytes = base + w.wireBytes; // what really came@@            f.spentBytes = qMin(costBytes, base + w.wireBytes); // what really came"
+    "live-allowance-not-passed@@ScanApiClient.cpp@@    warm.maxWireBytes = wireLeft;@@    ;"
     "live-probe-digest-trusted@@ScanApiClient.cpp@@                      && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(data.nonce, data.bytes);@@;"
   )
   caught=0; missed=0; broken=0
@@ -124,7 +133,7 @@ if [ "${1:-}" = "--mutate" ]; then
   for m in "${MUTATIONS[@]}"; do
     name="${m%%@@*}"; rest="${m#*@@}"; file="${rest%%@@*}"; sites="${rest#*@@}"
     dir="$WORK/m-$name"; mkdir -p "$dir"
-    cp "$SE/TribeScanner.cpp" "$SE/ScanApiClient.cpp" "$dir/"
+    cp "$SE/TribeScanner.cpp" "$SE/ScanApiClient.cpp" "$SE/UpstreamLeaseClient.cpp" "$dir/"
     if ! SITES="$sites" python3 -I - "$dir/$file" <<'PY'
 import os, sys
 path = sys.argv[1]
@@ -159,7 +168,7 @@ PY
 fi
 
 mkdir -p "$WORK/main"
-cp "$SE/TribeScanner.cpp" "$SE/ScanApiClient.cpp" "$WORK/main/"
+cp "$SE/TribeScanner.cpp" "$SE/ScanApiClient.cpp" "$SE/UpstreamLeaseClient.cpp" "$WORK/main/"
 build_with "$WORK/main" "$WORK/scanner_facade_check"
 echo ">>> build ok"
 QT_PLUGIN_PATH="$QT/plugins" "$WORK/scanner_facade_check"

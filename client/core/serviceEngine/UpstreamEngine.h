@@ -155,6 +155,8 @@ struct UpstreamProbeFacts {
     QString egressAsnHeader;    // X-Tribe-Egress-Asn: a number or "unknown"
     QString egressNetToken;     // X-Tribe-Net-Token
     QString egressNode;         // X-Tribe-Egress-Node (our host node id, only with class tribe-node; Scanner F2)
+    qint64 wireBytes = 0;       // response headers + body bytes as read (the Scanner's ledger; never clamped)
+    bool cutAtCap = false;      // aborted because ProbeRequest::maxWireBytes would have been passed
 };
 
 // Facts + the lease's access facts -> the verdict input. The digest is ours (expected for the nonce and

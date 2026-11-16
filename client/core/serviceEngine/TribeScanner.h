@@ -31,6 +31,9 @@
 //  - A 404 of /v1/scan/manifest or /v1/scan/token = the server's switch is off: NoScan "scanner_off" (never
 //    the desktop service's text), and open / retry / connect-and-scan request nothing until refreshSwitches()
 //    sees the switches change.
+//  - Every asynchronous reply fed into the machine is bound to the scan that asked (scan id + scan token +
+//    network generation at request time): a stale live-probe result or light fact is dropped (its bytes still
+//    accounted); a stale probe-batch reply never touches the current scan - its grants are released at once.
 //  - Bytes (plan §2.2b): every app-side action is executed with its costBytes as the hard cut, and its real
 //    bytes go back with appRequestDone for EVERY request id - an abandoned manifest (superseded by a network
 //    change) included; light checks report their worst case when their facts are in.
@@ -135,6 +138,14 @@ public:
     virtual void connectRow(const QString &nodeId, const QStringList &attemptOrder, qint64 hintTtlMs, bool userOrigin,
                             bool forceConnect) = 0;
     virtual void startLightChecks(const QString &nodeId) = 0;
+    // The same with an ask id the engine hands back with each fact (TribeScanner::lightFactFor): binds a fact to
+    // exactly the check that asked (review F1). The default forwards to startLightChecks (facts then come
+    // through lightFact and are bound by scan, network and live node only).
+    virtual void startLightChecksFor(const QString &nodeId, quint64 askId)
+    {
+        Q_UNUSED(askId);
+        startLightChecks(nodeId);
+    }
     virtual void startReportCheck(const QString &reportId, const QJsonObject &report, bool withConnection) = 0;
 };
 
@@ -243,6 +254,9 @@ public:
     void networkChanged();
     void appForeground();
     void lightFact(const ScanLightFact &f);
+    // A light fact of the check startLightChecksFor(node, askId) asked for: dropped unless it is the latest ask
+    // and its scan, network and live node are still current.
+    void lightFactFor(quint64 askId, const ScanLightFact &f);
     void reportCheckStarted();
     void reportCheckProgress(int step, int total);
     void reportCheckDone(bool sent, const QString &reportId);
@@ -278,6 +292,19 @@ signals:
     void switchesChanged();
 
 private:
+    // The scan an asynchronous reply belongs to (review F1/F5): captured at request time, compared at reply time.
+    struct ScanBinding {
+        QString scanId;
+        QString token;      // SECRET
+        QString generation; // the strict tuple's hash
+    };
+    ScanBinding bindingNow() const;
+    bool bindingCurrent(const ScanBinding &b) const;
+    void releaseStaleLeases(const QStringList &leaseIds);
+    ScanBinding m_lightAsked;
+    QString m_lightNode;
+    quint64 m_lightAskId = 0;
+
     struct HostScan {
         QString token;        // SECRET: the token its scan_start carried
         qint64 since = 0;     // the last item seq seen

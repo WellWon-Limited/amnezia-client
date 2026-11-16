@@ -420,6 +420,8 @@ struct World {
     // whose answer passes its reservation (cut there; for the batch the grants then fail with transport)
     int appActualPct = 50;
     QString cutApp;
+    int appOverrunBytes = 0;    // the cut reply still passed its reservation by this much (one chunk late, <= kScanAppOvershootMaxBytes)
+    int liveOverrunBytes = 0;   // the live probe read this much past its reservation before the cut
     bool ruSplitOn = true;
     bool strict = false;        // features.upstream_unverifiable_strict
     QString hostRefusesStart;   // the host answers scan_start with this error (e.g. "memory"): nothing admitted
@@ -557,6 +559,7 @@ struct Recorded {
     qint64 allowance = -1;     // the scan's one allowance (F6) and what of it is spent or reserved
     qint64 allowanceUsed = 0;
     bool draining = false;     // a scan still settling its host bytes (must always have a wake)
+    qint64 overrunBound = 0;   // what the reports so far may have put past the allowance (overruns x one chunk)
 };
 
 // The driver: the coordinator + host + engine stand-in, all on the fake clock.
@@ -629,7 +632,7 @@ public:
         }
         const ScanStep s = applyScanEvent(m, e);
         Recorded r{e, s, scanViewToJson(m.view(now)), m.spentBytes(), m.leaseReservedBytes(), m.capBytes(), m.allowanceBytes(), m.allowanceUsed(),
-                   m.draining()};
+                   m.draining(), overruns * kScanAppOvershootMaxBytes};
         steps << r;
         react(s);
         return s;
@@ -715,8 +718,12 @@ public:
             case ScanActionKind::RequestManifest:
                 if (w.manifestUnavailable)
                     schedule(now + 80, ev("manifest_unavailable", now + 80, {{QStringLiteral("reason"), QStringLiteral("service_off")}}));
-                else
+                else {
                     schedule(now + 80, ev("manifest_ready", now + 80, manifestArgs(w)));
+                    appBytesReported += w.manifestBytes;
+                    if (w.manifestBytes > a.costBytes)
+                        ++overruns;
+                }
                 break;
             case ScanActionKind::StartHostScan:
                 if (!w.hostRefusesStart.isEmpty()) {
@@ -742,6 +749,10 @@ public:
                 break;
             case ScanActionKind::ProbeLiveTunnel: {
                 const qint64 at = now + 600;
+                const ScanProbeFacts lf = liveFacts(a.nodeId);
+                appBytesReported += lf.spentBytes;
+                if (lf.spentBytes > a.costBytes)
+                    ++overruns;
                 schedule(at, ev("live_probe_result", at, {{QStringLiteral("node_id"), a.nodeId}, {QStringLiteral("facts"), scanProbeFactsToJson(liveFacts(a.nodeId))}}));
                 break;
             }
@@ -830,12 +841,15 @@ public:
             return;
         const QString what = a.requestId.section(QLatin1Char('/'), 1).section(QLatin1Char('#'), 0, 0);
         const bool cut = !w.cutApp.isEmpty() && what == w.cutApp;
-        const qint64 bytes = cut ? a.costBytes : a.costBytes * w.appActualPct / 100;
+        const qint64 bytes = cut ? a.costBytes + w.appOverrunBytes : a.costBytes * w.appActualPct / 100;
+        if (bytes > a.costBytes)
+            ++overruns;
         appBytesReported += bytes;
         const qint64 at = now + (a.kind == ScanActionKind::StartLightChecks ? 900 : a.kind == ScanActionKind::RequestProbeBatch ? w.leaseDelayMs : 60);
         schedule(at, ev("app_request_done", at, {{QStringLiteral("request_id"), a.requestId}, {QStringLiteral("bytes"), double(bytes)}}));
     }
-    qint64 appBytesReported = 0;
+    qint64 appBytesReported = 0; // real bytes of the app requests the coordinator reported (incl. manifest, live)
+    int overruns = 0;            // reports above their reservation
 
     ScanProbeFacts liveFacts(const QString &id) const
     {
@@ -866,7 +880,7 @@ public:
             f.egressClass = QStringLiteral("tribe-node");
             f.egressNode = scanHostPartOf(id);
         }
-        f.spentBytes = 1024 + 65536 + 8192;
+        f.spentBytes = w.liveOverrunBytes > 0 ? 82944 + w.liveOverrunBytes : 1024 + 65536 + 8192;
         return f;
     }
 

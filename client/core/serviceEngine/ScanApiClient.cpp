@@ -838,6 +838,10 @@ void ScanApiClient::liveProbe(const QString &probeBase, const QString &scanToken
     warm.nonce = scanProbeNonce();
     warm.profileId = profileIdValid(profileId) ? profileId : QString();
     warm.timeoutMs = timeoutMs;
+    // The allowance is enforced on the wire (review F2): one TLS estimate, then the warm request may use the
+    // rest, the data request what the warm one left; what is reported is what was read, never clamped.
+    const qint64 wireLeft = costBytes < 0 ? -1 : qMax<qint64>(0, costBytes - kScanTlsOverheadBytes);
+    warm.maxWireBytes = wireLeft;
     UpstreamLeaseClient::ProbeRequest data = warm;
     data.bytes = bytes;
     data.nonce = scanProbeNonce();
@@ -848,11 +852,13 @@ void ScanApiClient::liveProbe(const QString &probeBase, const QString &scanToken
         f.stage = ScanStage::Data;
         f.bytesRequested = data.bytes;
         f.ttfb1Ms = w.ttfbMs >= 0 ? int(w.ttfbMs) : -1;
-        const qint64 base = kScanTlsOverheadBytes + 1024; // one TLS handshake + two requests' headers
-        if (w.httpStatus != 200 || w.bytesReceived != w.bytesRequested) {
-            f.httpStatus = w.httpStatus;
+        const qint64 base = kScanTlsOverheadBytes; // one TLS handshake; headers and bodies are counted as read
+        if (w.httpStatus != 200 || w.bytesReceived != w.bytesRequested || w.cutAtCap) {
+            f.httpStatus = w.cutAtCap ? 0 : w.httpStatus;
             f.durationMs = w.elapsedMs >= 0 ? int(w.elapsedMs) : -1;
-            f.spentBytes = costBytes >= 0 ? qMin(costBytes, base + w.bytesReceived) : base + w.bytesReceived;
+            f.spentBytes = base + w.wireBytes; // what really came, an overrun of the last chunk included
+            if (w.cutAtCap)
+                f.error = ScanProbeError::Budget; // cut at the allowance: no verdict
             if (w.httpStatus == 0)
                 f.error = ScanProbeError::Dial;
             if (self)
@@ -861,7 +867,10 @@ void ScanApiClient::liveProbe(const QString &probeBase, const QString &scanToken
                 done(f);
             return;
         }
-        runner(data, [self, w, data, f, costBytes, done](const UpstreamProbeFacts &d) mutable {
+        UpstreamLeaseClient::ProbeRequest second = data;
+        if (data.maxWireBytes >= 0)
+            second.maxWireBytes = qMax<qint64>(0, data.maxWireBytes - w.wireBytes);
+        runner(second, [self, w, data, f, costBytes, done](const UpstreamProbeFacts &d) mutable {
             f.httpStatus = d.httpStatus;
             f.rttMs = d.ttfbMs >= 0 ? int(d.ttfbMs) : -1;
             f.t64Ms = (d.elapsedMs >= 0 && d.ttfbMs >= 0) ? int(d.elapsedMs - d.ttfbMs) : -1;
@@ -875,12 +884,18 @@ void ScanApiClient::liveProbe(const QString &probeBase, const QString &scanToken
             const qint64 asn = d.egressAsnHeader.trimmed().toLongLong(&ok);
             f.egressAsn = ok && asn > 0 && asn <= 4294967295LL ? asn : 0;
             f.egressNetToken = d.egressNetToken.left(64);
-            if (d.httpStatus == 0)
+            if (d.cutAtCap) {
+                f.httpStatus = 0;           // cut at the allowance: no complete answer
+                f.bytesReceived = 0;
+                f.shaOk = false;
+                f.error = ScanProbeError::Budget;
+            } else if (d.httpStatus == 0) {
                 f.error = ScanProbeError::Dial;
-            else if (d.maxStallMs >= 0 && d.bytesReceived < data.bytes && d.httpStatus == 200)
+            } else if (d.maxStallMs >= 0 && d.bytesReceived < data.bytes && d.httpStatus == 200) {
                 f.error = ScanProbeError::Short;
-            const qint64 spent = base + w.bytesReceived + d.bytesReceived;
-            f.spentBytes = costBytes >= 0 ? qMin(costBytes, spent) : spent;
+            }
+            Q_UNUSED(costBytes);
+            f.spentBytes = base + w.wireBytes + d.wireBytes; // what really came (never clamped to the allowance)
             if (self)
                 self->emitLog(QStringLiteral("live_probe status=%1 digest=%2 bytes=%3")
                                   .arg(d.httpStatus)
@@ -910,10 +925,12 @@ void ScanApiClient::speedProbe(const QString &probeBase, const QString &scanToke
     rq.nonce = scanProbeNonce();
     rq.profileId = profileIdValid(profileId) ? profileId : QString();
     rq.timeoutMs = timeoutMs;
+    rq.maxWireBytes = bytes + 2048; // the body and its headers: the sample's own allowance (review F2)
     QPointer<ScanApiClient> self(this);
     m_probe(rq, [self, rq, done](const UpstreamProbeFacts &d) {
         SpeedFacts f;
-        f.httpStatus = d.httpStatus;
+        f.httpStatus = d.cutAtCap ? 0 : d.httpStatus;
+        f.wireBytes = d.wireBytes;
         f.bytes = d.httpStatus == 200 ? d.bytesReceived : 0;
         f.ms = d.elapsedMs;
         f.digestOk = d.httpStatus == 200 && d.bytesReceived == rq.bytes

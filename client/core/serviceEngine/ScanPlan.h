@@ -82,8 +82,12 @@ struct ScanPlanInput {
 
 inline constexpr char kScannerAwgMiniFlag[] = "scanner_awg_mini";
 
-// The client switch of awg_mini probes, compiled default OFF (absent = off). Keeping it off from a config
-// loaded from the cache (like node_scan) is the config service's job.
+// The client switch of awg_mini probes, compiled default OFF (absent = off). The config service does NOT
+// force it off for a config loaded from the cache (ConfigService.cpp forces only node_scan off there), so with
+// a cached config the switch may be on. Safety does not rest on the switch: a session also needs the node's
+// awg_probe flag and scan_awg_concurrency > 0, both from the signature-checked scan manifest this scan fetched
+// or revalidated (the server sets awg_probe only where the device's peer is on the node), plus the device's
+// own tunnel address.
 inline bool scanAwgMiniFlag() { return TuningStore::flag(QLatin1String(kScannerAwgMiniFlag), false); }
 
 struct ScanPlanExclusion {
