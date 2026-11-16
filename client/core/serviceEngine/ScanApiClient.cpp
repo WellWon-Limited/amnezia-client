@@ -458,6 +458,7 @@ void ScanApiClient::manifestGet(std::shared_ptr<ManifestRun> run, bool condition
             run->result.body = s.obj;
             run->result.fromStore = false;
             run->result.scanToken = s.obj.value(QLatin1String("scan_token")).toObject().value(QLatin1String("token")).toString();
+            run->result.tokenExpiresAtMs = s.tokenExpiresAtMs;
             run->result.ok = !run->result.scanToken.isEmpty();
             if (!run->result.ok)
                 run->result.reason = QStringLiteral("manifest_invalid");
@@ -481,6 +482,7 @@ void ScanApiClient::manifestGet(std::shared_ptr<ManifestRun> run, bool condition
             run->result.body = run->stored.obj;
             run->result.scanToken = run->stored.obj.value(QLatin1String("scan_token")).toObject().value(QLatin1String("token")).toString();
             run->result.fromStore = true;
+            run->result.tokenExpiresAtMs = run->stored.tokenExpiresAtMs;
             run->result.ok = !run->result.scanToken.isEmpty();
             run->result.reason.clear();
         }
@@ -521,6 +523,7 @@ void ScanApiClient::manifestToken(std::shared_ptr<ManifestRun> run)
             return;
         }
         run->result.scanToken = token;
+        run->result.tokenExpiresAtMs = run->now + qint64(g.value(QLatin1String("expires_in_s")).toDouble(600)) * 1000;
         run->result.ok = true;
         self->manifestFinish(run);
     });
@@ -549,6 +552,41 @@ void ScanApiClient::manifestFinish(std::shared_ptr<ManifestRun> run)
                 .arg(m.ok ? QStringLiteral("nodes=%1 upstream=%2").arg(m.view.nodes.size()).arg(m.view.upstream.size()) : QString()));
     if (run->done)
         run->done(m);
+}
+
+void ScanApiClient::fetchToken(qint64 costBytes, qint64 nowMs, std::function<void(const QString &, qint64, qint64)> done)
+{
+    const QString b = base();
+    const QString dt = m_deviceToken ? m_deviceToken() : QString();
+    if (!configured() || b.isEmpty() || dt.isEmpty()) {
+        QTimer::singleShot(0, this, [done]() {
+            if (done)
+                done(QString(), 0, 0);
+        });
+        return;
+    }
+    IScanHttp::Request rq;
+    rq.method = QByteArrayLiteral("POST");
+    rq.url = b + QStringLiteral("/v1/scan/token");
+    rq.headers << qMakePair(QByteArrayLiteral("Authorization"), bearer(dt));
+    rq.maxBytes = costBytes;
+    QPointer<ScanApiClient> self(this);
+    m_http->send(rq, [self, nowMs, done](const IScanHttp::Response &r) {
+        const QJsonObject g = QJsonDocument::fromJson(r.body).object();
+        const QString token = r.status == 200 && g.value(QLatin1String("type")).toString() == QLatin1String("scan_token")
+                                  ? g.value(QLatin1String("scan_token")).toString()
+                                  : QString();
+        if (self)
+            self->emitLog(QStringLiteral("token status=%1 bytes=%2").arg(r.status).arg(r.bytes));
+        if (done)
+            done(token, token.isEmpty() ? 0 : nowMs + qint64(g.value(QLatin1String("expires_in_s")).toDouble(600)) * 1000, r.bytes);
+    });
+}
+
+QString ScanApiClient::storedTunnelBase(const QString &networkKey) const
+{
+    const Stored st = loadStored(networkKey);
+    return st.ok ? trimBase(st.obj.value(QLatin1String("tunnel_api_base")).toString()) : QString();
 }
 
 // --- probe-batch -----------------------------------------------------------------------------------------------
@@ -851,6 +889,42 @@ void ScanApiClient::liveProbe(const QString &probeBase, const QString &scanToken
             if (done)
                 done(f);
         });
+    });
+}
+
+void ScanApiClient::speedProbe(const QString &probeBase, const QString &scanToken, const QString &profileId, qint64 bytes,
+                               int timeoutMs, std::function<void(const SpeedFacts &)> done)
+{
+    const QString b = trimBase(probeBase);
+    if (b.isEmpty() || scanToken.isEmpty() || !m_probe || bytes <= 0) {
+        QTimer::singleShot(0, this, [done]() {
+            if (done)
+                done(SpeedFacts());
+        });
+        return;
+    }
+    UpstreamLeaseClient::ProbeRequest rq;
+    rq.base = b;
+    rq.scanToken = scanToken;
+    rq.bytes = bytes;
+    rq.nonce = scanProbeNonce();
+    rq.profileId = profileIdValid(profileId) ? profileId : QString();
+    rq.timeoutMs = timeoutMs;
+    QPointer<ScanApiClient> self(this);
+    m_probe(rq, [self, rq, done](const UpstreamProbeFacts &d) {
+        SpeedFacts f;
+        f.httpStatus = d.httpStatus;
+        f.bytes = d.httpStatus == 200 ? d.bytesReceived : 0;
+        f.ms = d.elapsedMs;
+        f.digestOk = d.httpStatus == 200 && d.bytesReceived == rq.bytes
+                     && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(rq.nonce, rq.bytes);
+        if (self)
+            self->emitLog(QStringLiteral("speed_probe status=%1 digest=%2 bytes=%3")
+                              .arg(d.httpStatus)
+                              .arg(f.digestOk ? QStringLiteral("ok") : QStringLiteral("bad"))
+                              .arg(f.bytes));
+        if (done)
+            done(f);
     });
 }
 

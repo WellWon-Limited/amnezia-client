@@ -157,9 +157,14 @@ public:
         qint64 bytes = 0;          // what the manifest + token requests really transferred
         int statusManifest = 0;    // 200, 304, ... (0 = none / stored copy used offline)
         bool fromStore = false;    // the stored copy was used (304, or offline with an unexpired token)
+        qint64 tokenExpiresAtMs = 0; // wall clock; 0 = unknown
     };
     // costBytes = the machine's reservation for the manifest + token pair (the cut of BOTH requests together).
     void fetchManifest(const QString &networkKey, qint64 costBytes, qint64 nowMs, std::function<void(const Manifest &)> done);
+    // POST /v1/scan/token alone (the Doctor's speed sample without a scan): token "" = refused / failed.
+    void fetchToken(qint64 costBytes, qint64 nowMs, std::function<void(const QString &token, qint64 expiresAtMs, qint64 bytes)> done);
+    // The tunnel_api_base of the stored manifest of a network key ("" = none / not verified).
+    QString storedTunnelBase(const QString &networkKey) const;
     // Stored copies older than a newer upstream_revision of a subscription / renewal answer are dropped.
     void dropManifestsBelowRevision(qint64 revision);
 
@@ -195,6 +200,15 @@ public:
     // (ScanProbeFacts) whatever happened: no base / token / runner = error "config" (no verdict).
     void liveProbe(const QString &base, const QString &scanToken, const QString &profileId, int warmBytes, int bytes,
                    qint64 costBytes, int timeoutMs, std::function<void(const ScanProbeFacts &)> done);
+    // ONE sized GET /v1/probe through the live tunnel (the Doctor's speed sample): the digest computed here.
+    struct SpeedFacts {
+        int httpStatus = 0;
+        qint64 bytes = 0;      // body bytes received (0 unless 200)
+        qint64 ms = -1;        // first request byte -> last body byte
+        bool digestOk = false; // the full body with the digest the nonce defines
+    };
+    void speedProbe(const QString &base, const QString &scanToken, const QString &profileId, qint64 bytes, int timeoutMs,
+                    std::function<void(const SpeedFacts &)> done);
 
     // Journal sink (statuses, counts, byte totals; never secrets or hosts). Default qInfo.
     std::function<void(const QString &)> log;
