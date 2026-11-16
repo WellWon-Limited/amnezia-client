@@ -1768,6 +1768,10 @@ private:
     void noteUserStart();        // the user-start bookkeeping shared by start() and connectToNode()
     void noteIntentChange();     // every action on the intent moves m_intentSerial (start/stop/pin/auto/rotate)
     void scanApplySwitches(const char *why);
+    static ScannerSwitches scanSwitchesNow(); // AVPN: the client switches; Android: only in probe-process mode
+#if defined(Q_OS_ANDROID)
+    bool scanDefaultNetworkCellularOrUnknown() const; // AVPN android probe process: amendment A-2's fact
+#endif
     void scanSyncState();        // live status -> coordinator, the row tap's chain, the own connect latch
     void scanNotifyNetwork();
     void scanStartLightChecks(const QString &nodeId, quint64 askId, bool bound);
@@ -1780,7 +1784,9 @@ private:
     void scanJournal(const QString &line, const QJsonObject &fields); // reliability ring + testing journal
     // The RU corpus (lists.rusplit_watch) through the current path, the Doctor's request semantics (GET cut
     // after the headers, any HTTP answer < 500 = reachable), each request bounded by transferTimeoutMs.
-    void probeRuSites(int transferTimeoutMs, std::function<void(const QStringList &, const QList<bool> &)> done);
+    // nam: the requests' network manager (nullptr = the app's; Android probe process: the scan's own, plan §3.7).
+    void probeRuSites(int transferTimeoutMs, std::function<void(const QStringList &, const QList<bool> &)> done,
+                      QNetworkAccessManager *nam = nullptr);
     void docBeginRun(bool full, bool nodeScan); // the run state of startDoctor, shared with the Scanner's check
     bool                         m_scanNetHooked = false;     // iOS: the app path monitor's change hook is set
     bool                         m_scanSvcBusy = false;       // the Scanner's service step runs (item 6)
