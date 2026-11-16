@@ -496,6 +496,36 @@ hops) with its own, so a second instance made the tunnel resolve with the probe'
 chain hops up in the probe's outbounds (and in a closed instance's after the probe). The instance in
 the dial's context is used now; the global pair (atomic) remains the fallback.
 
+**Transport pools (core 0011).** Two transports keep connections across dials in process-wide maps
+keyed by (destination, stream settings): XHTTP (`XmuxManager` and its HTTP clients) and gRPC
+(`grpc.ClientConn`). Unpatched, neither entry ever left the map, so a probe instance's pooled
+connections outlived it (in the gate, 2 XHTTP connections were still open 23 s after the probe
+instance closed; HTTP/2 ones keep pinging up to the 300 s idle timeout), and gRPC dialled from its
+own context, dropping the probe's: its socket ran the process-wide controllers - the tunnel's
+protect callback - not the probe's protector. Not shared across instances (the stream settings
+pointer differs), but leaked. Core 0011 keys both pools by the instance in the dial's context too,
+closes an instance's entries in `Instance.Close` (XHTTP: every connection it dialled, idle or in
+use, and its HTTP/3 transport; gRPC: the ClientConn), and gives gRPC's dialer the first dial's
+context values (protector, log scope, instance). The tunnel's pools are untouched by a probe's
+close (and the tunnel no longer leaks its old entries on a restart). Hysteria already tracks its
+instance and closes a stopped instance's QUIC client within 1 s. Gate
+`TestTribePoolsPerInstance` (fails before the fix on both counts). Process-wide but not a
+connection pool: `tls` keeps one client session cache (only with `enableSessionResumption`), so a
+probe's and the tunnel's session tickets share it.
+
+**Protocol coverage (engine, local servers from the same core).** `TestTribeScanProtocols`: VLESS +
+REALITY + Vision, VLESS + XHTTP (HTTP/1.1 packet-up, no TLS), VLESS + gRPC (no TLS), Hysteria2 (QUIC
+with TLS, pinned certificate), and a chain (`sockopt.dialerProxy` through a second VLESS server):
+each probe passes with a verified digest, its sockets run only the probe's protector, and no
+connection of the probe stays open at the server after its instance closed (a chain's inner
+connection ends with the hop server's own 1 s + 1 s policy timers). Not set up locally: XHTTP over
+HTTP/2 and HTTP/3 (need TLS / QUIC on the XHTTP server: the HTTP/2 path is the same `tribeCloseAll`
+code, HTTP/3 uses the transport's own Close), REALITY with XHTTP, WebSocket / HTTPUpgrade / mKCP
+(no pool in those transports), UDP accounting of Hysteria (its server connections are not counted).
+Probe configs are also cleaned of what would touch the system: a WireGuard outbound gets
+`noKernelTun` (on Linux as root it would create an interface and routes), a `quic+local` DNS server
+is dropped (quic-go dials it on a raw socket past the probe's protector).
+
 **Memory (this Mac, probe-only process, servers in another, footprint = `phys_footprint`).** Warm
 runtime 9.7-10.2 MB; a full single-outbound probe instance +0.2-0.4 MB at its peak; one leg instance
 +3.4 MB with 12 legs and +5.0 MB with 24 legs in flight (6 at once; GOGC=10 + 30 MiB limit: +2.4 / +2.6-3.3
@@ -504,13 +534,15 @@ MB). Wall time against local servers holding each sized body 300 ms: full probe 
 The NE adds the tunnel core, hev and Swift (lane-memory §2); the iPhone number is device-only.
 
 Gates (all `-race`): `TestTribeDialerStatePerInstance` + `TestTribeSocketProtectorReplacesControllers`
-+ `TestTribeLogScopePerInstance` + `TestTribeLogScopeAndRedaction` (vendored core), `go test -tags tribescan_testkit ./tribescan` (full and leg probes through real core
++ `TestTribeLogScopePerInstance` + `TestTribeLogScopeAndRedaction` + `TestTribePoolsPerInstance`
+(vendored core), `go test -tags tribescan_testkit ./tribescan` (full and leg probes through real core
 instances against a local VLESS server core and an HTTPS `/v1/probe`: success timings and same
 connection, every failure class, early retry, cancel / replace / StopAll, deadline, pools and
 instance caps, queue order with one slot, leaks of goroutines and fds, panic, memory guard at start /
 launch / run, reach pacing, budget, `scan_add`, messages, own protection with a live core, interface
 binding, the tunnel's log handler and counters untouched, leg batches, leg config shapes, DNS plan,
-per-job bytes, log privacy), and the export test (`api-tribescan_test.go`, tags `tribe_callback_test
+per-job bytes, log privacy, awg_mini scheduling with a stand-in runner, the protocol matrix, probe
+config cleaning), and the export test (`api-tribescan_test.go`, tags `tribe_callback_test
 tribescan_testkit`: libXray's tunnel core restarted while probes run, probes with the tunnel callback
 rejecting or cleared, StopAll).
 

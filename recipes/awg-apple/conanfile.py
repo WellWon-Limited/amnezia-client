@@ -300,7 +300,7 @@ class AwgApple(ConanFile):
                 # scoped instance logs into its scope only, context-free lines get the terms masked.
                 self.run(
                     "go test -race -count=1 "
-                    "-run '^(TestTribeDialerStatePerInstance|TestTribeSocketProtectorReplacesControllers|TestTribeLogScopePerInstance)$' "
+                    "-run '^(TestTribeDialerStatePerInstance|TestTribeSocketProtectorReplacesControllers|TestTribeLogScopePerInstance|TestTribePoolsPerInstance)$' "
                     "github.com/xtls/xray-core/transport/internet"
                 )
                 self.run("go test -race -count=1 -run '^TestTribeLogScopeAndRedaction$' "

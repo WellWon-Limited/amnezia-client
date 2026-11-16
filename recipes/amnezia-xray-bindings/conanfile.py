@@ -187,7 +187,7 @@ class AmneziaXrayBindings(ConanFile):
             # core 0011: a second core instance no longer changes how the first one dials, and probe
             # sockets run only their own protector.
             self.run("go test -race -count=1 "
-                     "-run '^(TestTribeDialerStatePerInstance|TestTribeSocketProtectorReplacesControllers|TestTribeLogScopePerInstance)$' "
+                     "-run '^(TestTribeDialerStatePerInstance|TestTribeSocketProtectorReplacesControllers|TestTribeLogScopePerInstance|TestTribePoolsPerInstance)$' "
                      "github.com/xtls/xray-core/transport/internet")
             # core 0011: a scoped instance logs into its scope only; context-free lines are masked.
             self.run("go test -race -count=1 -run '^TestTribeLogScopeAndRedaction$' "

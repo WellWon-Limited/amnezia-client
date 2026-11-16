@@ -471,10 +471,10 @@ index 0000000..68d4b30
 +	}
 +}
 diff --git a/core/context.go b/core/context.go
-index 5042796..5bb9711 100644
+index 5042796..d47798c 100644
 --- a/core/context.go
 +++ b/core/context.go
-@@ -2,8 +2,25 @@ package core
+@@ -2,8 +2,32 @@ package core
  
  import (
  	"context"
@@ -495,11 +495,31 @@ index 5042796..5bb9711 100644
 +		om, _ := v.GetFeature(outbound.ManagerType()).(outbound.Manager)
 +		return dc, om
 +	})
++	// Transport pools are per instance and closed with it (Instance.Close).
++	internet.RegisterInstanceKey(func(ctx context.Context) any {
++		if v := FromContext(ctx); v != nil {
++			return v
++		}
++		return nil
++	})
 +}
 +
  // XrayKey is the key type of Instance in Context, exported for test.
  type XrayKey int
  
+diff --git a/core/xray.go b/core/xray.go
+index 794ce8f..aa54980 100644
+--- a/core/xray.go
++++ b/core/xray.go
+@@ -272,6 +272,8 @@ func (s *Instance) Close() error {
+ 			errs = append(errs, err)
+ 		}
+ 	}
++	// Tribe (0011): the transports' pooled connections of this instance go with it.
++	internet.CloseInstanceResources(s)
+ 	if len(errs) > 0 {
+ 		return errors.New("failed to close all features").Base(errors.New(serial.Concat(errs...)))
+ 	}
 diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
 index e83c66a..7cc7279 100644
 --- a/proxy/freedom/freedom.go
@@ -652,6 +672,255 @@ index 6d7b905..49bbb0a 100644
 -	obm = om
 +	globalDialerState.Store(&dialerState{dns: dc, obm: om})
  }
+diff --git a/transport/internet/grpc/dial.go b/transport/internet/grpc/dial.go
+index bb65041..b392a0d 100644
+--- a/transport/internet/grpc/dial.go
++++ b/transport/internet/grpc/dial.go
+@@ -41,6 +41,26 @@ func init() {
+ type dialerConf struct {
+ 	net.Destination
+ 	*internet.MemoryStreamConfig
++	instance any // Tribe (0011): the core instance the ClientConn belongs to
++}
++
++// Tribe (0011): instances whose ClientConns are closed with them.
++var globalDialerInstances = map[any]bool{}
++
++func tribeCloseInstance(instance any) {
++	globalDialerAccess.Lock()
++	var conns []*grpc.ClientConn
++	for k, c := range globalDialerMap {
++		if k.instance == instance {
++			conns = append(conns, c)
++			delete(globalDialerMap, k)
++		}
++	}
++	delete(globalDialerInstances, instance)
++	globalDialerAccess.Unlock()
++	for _, c := range conns {
++		c.Close()
++	}
+ }
+ 
+ var (
+@@ -85,7 +105,12 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
+ 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
+ 	grpcSettings := streamSettings.ProtocolSettings.(*Config)
+ 
+-	if client, found := globalDialerMap[dialerConf{dest, streamSettings}]; found && client.GetState() != connectivity.Shutdown {
++	instance := internet.InstanceKeyFromContext(ctx)
++	if instance != nil && !globalDialerInstances[instance] {
++		globalDialerInstances[instance] = true
++		internet.OnInstanceClose(instance, func() { tribeCloseInstance(instance) })
++	}
++	if client, found := globalDialerMap[dialerConf{dest, streamSettings, instance}]; found && client.GetState() != connectivity.Shutdown {
+ 		return client, nil
+ 	}
+ 
+@@ -122,6 +147,9 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
+ 			gctx = c.ContextWithID(gctx, c.IDFromContext(ctx))
+ 			gctx = session.ContextWithOutbounds(gctx, session.OutboundsFromContext(ctx))
+ 			gctx = session.ContextWithTimeoutOnly(gctx, true)
++			// Tribe (0011): gRPC dials from its own context; keep the first dial's values (its socket
++			// protector, log scope and instance) so the connection is the instance's, not the process's.
++			gctx = internet.ContextWithValuesOf(gctx, ctx)
+ 
+ 			var c net.Conn
+ 			if streamSettings.FinalMask != nil {
+@@ -197,7 +225,7 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
+ 		setUserAgent(conn, userAgent)
+ 		conn.Connect()
+ 	}
+-	globalDialerMap[dialerConf{dest, streamSettings}] = conn
++	globalDialerMap[dialerConf{dest, streamSettings, instance}] = conn
+ 	return conn, err
+ }
+ 
+diff --git a/transport/internet/splithttp/client.go b/transport/internet/splithttp/client.go
+index a2b5f75..25fc27e 100644
+--- a/transport/internet/splithttp/client.go
++++ b/transport/internet/splithttp/client.go
+@@ -38,6 +38,54 @@ type DefaultDialerClient struct {
+ 	// pool of net.Conn, created using dialUploadConn
+ 	uploadRawPool  *sync.Pool
+ 	dialUploadConn func(ctxInner context.Context) (net.Conn, error)
++	tribeConns     *tribeConnSet // Tribe (0011): every connection it dialled, for tribeCloseAll
++}
++
++// tribeConnSet tracks open connections (removed again when they close).
++type tribeConnSet struct {
++	mu sync.Mutex
++	m  map[*tribeTrackedConn]struct{}
++}
++
++type tribeTrackedConn struct {
++	net.Conn
++	set  *tribeConnSet
++	once sync.Once
++}
++
++func (c *tribeTrackedConn) Close() error {
++	c.once.Do(func() {
++		c.set.mu.Lock()
++		delete(c.set.m, c)
++		c.set.mu.Unlock()
++	})
++	return c.Conn.Close()
++}
++
++func (s *tribeConnSet) add(c net.Conn) net.Conn {
++	t := &tribeTrackedConn{Conn: c, set: s}
++	s.mu.Lock()
++	if s.m == nil {
++		s.m = map[*tribeTrackedConn]struct{}{}
++	}
++	s.m[t] = struct{}{}
++	s.mu.Unlock()
++	return t
++}
++
++func (s *tribeConnSet) closeAll() {
++	if s == nil {
++		return
++	}
++	s.mu.Lock()
++	conns := make([]*tribeTrackedConn, 0, len(s.m))
++	for c := range s.m {
++		conns = append(conns, c)
++	}
++	s.mu.Unlock()
++	for _, c := range conns {
++		c.Close()
++	}
+ }
+ 
+ func (c *DefaultDialerClient) IsClosed() bool {
+@@ -178,6 +226,24 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
+ 	return nil
+ }
+ 
++// tribeCloseAll closes the client's idle connections (HTTP/1.1, HTTP/2), its pooled raw upload
++// connections and its HTTP/3 transport (Tribe 0011: the instance that owns it closed).
++func (c *DefaultDialerClient) tribeCloseAll() {
++	c.closed.Store(true)
++	c.client.CloseIdleConnections()
++	c.tribeConns.closeAll()
++	for {
++		v := c.uploadRawPool.Get()
++		if v == nil {
++			break
++		}
++		if conn, ok := v.(net.Conn); ok {
++			conn.Close()
++		}
++	}
++	c.Close()
++}
++
+ // HTTP/1.1 and HTTP/2 will close itself, we only handle HTTP/3 here
+ func (c *DefaultDialerClient) Close() error {
+ 	transport := c.client.Transport
+diff --git a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
+index b52f5a7..7a70572 100644
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -37,13 +37,33 @@ import (
+ type dialerConf struct {
+ 	net.Destination
+ 	*internet.MemoryStreamConfig
++	instance any // Tribe (0011): the core instance the pool belongs to
+ }
+ 
+ var (
+ 	globalDialerMap    map[dialerConf]*XmuxManager
+ 	globalDialerAccess sync.Mutex
++	// Tribe (0011): instances whose pools are closed with them.
++	globalDialerInstances = map[any]bool{}
+ )
+ 
++// tribeCloseInstance drops an instance's pools and closes their connections.
++func tribeCloseInstance(instance any) {
++	globalDialerAccess.Lock()
++	var managers []*XmuxManager
++	for k, m := range globalDialerMap {
++		if k.instance == instance {
++			managers = append(managers, m)
++			delete(globalDialerMap, k)
++		}
++	}
++	delete(globalDialerInstances, instance)
++	globalDialerAccess.Unlock()
++	for _, m := range managers {
++		m.tribeCloseAll()
++	}
++}
++
+ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (DialerClient, *XmuxClient) {
+ 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
+ 
+@@ -58,7 +78,12 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
+ 		globalDialerMap = make(map[dialerConf]*XmuxManager)
+ 	}
+ 
+-	key := dialerConf{dest, streamSettings}
++	instance := internet.InstanceKeyFromContext(ctx)
++	key := dialerConf{dest, streamSettings, instance}
++	if instance != nil && !globalDialerInstances[instance] {
++		globalDialerInstances[instance] = true
++		internet.OnInstanceClose(instance, func() { tribeCloseInstance(instance) })
++	}
+ 
+ 	xmuxManager, found := globalDialerMap[key]
+ 
+@@ -144,6 +169,17 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 
+ 		return conn, nil
+ 	}
++	// Tribe (0011): every connection of this client is tracked, so the instance's close ends the
++	// ones in use too (a download stream, an HTTP/2 connection kept alive by its pings).
++	tracked := &tribeConnSet{}
++	rawDial := dialContext
++	dialContext = func(ctxInner context.Context) (net.Conn, error) {
++		conn, err := rawDial(ctxInner)
++		if err != nil {
++			return nil, err
++		}
++		return tracked.add(conn), nil
++	}
+ 
+ 	var keepAlivePeriod time.Duration
+ 	if streamSettings.ProtocolSettings.(*Config).Xmux != nil {
+@@ -281,6 +317,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 		httpVersion:    httpVersion,
+ 		uploadRawPool:  &sync.Pool{},
+ 		dialUploadConn: dialContext,
++		tribeConns:     tracked,
+ 	}
+ 
+ 	return client
+diff --git a/transport/internet/splithttp/mux.go b/transport/internet/splithttp/mux.go
+index 1945224..57611e8 100644
+--- a/transport/internet/splithttp/mux.go
++++ b/transport/internet/splithttp/mux.go
+@@ -59,6 +59,18 @@ func NewXmuxManager(xmuxConfig XmuxConfig, newConnFunc func() XmuxConn) *XmuxMan
+ 	}
+ }
+ 
++// tribeCloseAll closes every connection of the manager's clients (Tribe 0011: its instance closed).
++func (m *XmuxManager) tribeCloseAll() {
++	for _, c := range m.xmuxClients {
++		if dc, ok := c.XmuxConn.(*DefaultDialerClient); ok {
++			dc.tribeCloseAll()
++		} else {
++			common.Close(c.XmuxConn)
++		}
++	}
++	m.xmuxClients = nil
++}
++
+ func (m *XmuxManager) newXmuxClient() *XmuxClient {
+ 	xmuxClient := &XmuxClient{
+ 		XmuxConn:  m.newConnFunc(),
 diff --git a/transport/internet/system_dialer.go b/transport/internet/system_dialer.go
 index f881a20..ae49785 100644
 --- a/transport/internet/system_dialer.go
@@ -949,12 +1218,95 @@ index 0000000..f92ae5b
 +		t.Fatalf("live dial after the probes: %q, global calls %d", got, globalCalls.Load())
 +	}
 +}
+diff --git a/transport/internet/tribe_instance.go b/transport/internet/tribe_instance.go
+new file mode 100644
+index 0000000..7871d12
+--- /dev/null
++++ b/transport/internet/tribe_instance.go
+@@ -0,0 +1,77 @@
++package internet
++
++// Tribe (core 0011): per-instance transport resources. Transports that pool connections across
++// dials (XHTTP's XmuxManager, gRPC's ClientConn) key their pools by the core instance in the dial's
++// context too, and register a closer here; core.Instance.Close runs them, so a short-lived second
++// instance (the Scanner's probe) never leaves pooled connections behind, never shares one with the
++// tunnel's instance, and the tunnel's pools are untouched by a probe's close.
++
++import (
++	"context"
++	"sync"
++	"sync/atomic"
++)
++
++var instanceKeyFn atomic.Pointer[func(context.Context) any]
++
++// RegisterInstanceKey is called by core: fn returns an opaque key of the instance in ctx, or nil.
++func RegisterInstanceKey(fn func(context.Context) any) { instanceKeyFn.Store(&fn) }
++
++// InstanceKeyFromContext returns the key of the core instance a dial belongs to (nil: none).
++func InstanceKeyFromContext(ctx context.Context) any {
++	if ctx == nil {
++		return nil
++	}
++	if p := instanceKeyFn.Load(); p != nil {
++		return (*p)(ctx)
++	}
++	return nil
++}
++
++var instanceClosers = struct {
++	sync.Mutex
++	m map[any][]func()
++}{m: map[any][]func(){}}
++
++// OnInstanceClose runs fn when the instance with this key closes (a nil key: never).
++func OnInstanceClose(key any, fn func()) {
++	if key == nil {
++		return
++	}
++	instanceClosers.Lock()
++	instanceClosers.m[key] = append(instanceClosers.m[key], fn)
++	instanceClosers.Unlock()
++}
++
++// CloseInstanceResources runs the closers of an instance; core.Instance.Close calls it.
++func CloseInstanceResources(key any) {
++	instanceClosers.Lock()
++	fns := instanceClosers.m[key]
++	delete(instanceClosers.m, key)
++	instanceClosers.Unlock()
++	for _, fn := range fns {
++		fn()
++	}
++}
++
++// ContextWithValuesOf returns ctx (its deadline and cancellation) whose values fall back to those of
++// values: a transport that dials from its own context (gRPC) keeps the dial's socket protector,
++// log scope and instance.
++func ContextWithValuesOf(ctx, values context.Context) context.Context {
++	if values == nil {
++		return ctx
++	}
++	return valuesOf{Context: ctx, values: values}
++}
++
++type valuesOf struct {
++	context.Context
++	values context.Context
++}
++
++func (v valuesOf) Value(key any) any {
++	if x := v.Context.Value(key); x != nil {
++		return x
++	}
++	return v.values.Value(key)
++}
 diff --git a/transport/internet/tribe_log_scope_test.go b/transport/internet/tribe_log_scope_test.go
 new file mode 100644
-index 0000000..8860369
+index 0000000..b65c683
 --- /dev/null
 +++ b/transport/internet/tribe_log_scope_test.go
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,203 @@
 +package internet_test
 +
 +// Tribe (0011): a core instance created with a scoped context logs into its scope only. The
@@ -1143,7 +1495,11 @@ index 0000000..8860369
 +}
 +
 +func tribeScopedFetch(ctx context.Context, inst *core.Instance, dest xnet.Destination) (string, error) {
-+	conn, err := core.Dial(session.SetForcedOutboundTagToContext(ctx, "direct"), inst, dest)
++	return tribeScopedFetchVia(ctx, inst, "direct", dest)
++}
++
++func tribeScopedFetchVia(ctx context.Context, inst *core.Instance, tag string, dest xnet.Destination) (string, error) {
++	conn, err := core.Dial(session.SetForcedOutboundTagToContext(ctx, tag), inst, dest)
 +	if err != nil {
 +		return "", err
 +	}
@@ -1153,4 +1509,213 @@ index 0000000..8860369
 +	conn.Write([]byte("?"))
 +	b, err := io.ReadAll(io.LimitReader(conn, 16))
 +	return string(b), err
++}
+diff --git a/transport/internet/tribe_pool_scope_test.go b/transport/internet/tribe_pool_scope_test.go
+new file mode 100644
+index 0000000..f02e1ff
+--- /dev/null
++++ b/transport/internet/tribe_pool_scope_test.go
+@@ -0,0 +1,203 @@
++package internet_test
++
++// Tribe (0011): connection pools of a transport (XHTTP's XmuxManager, gRPC's ClientConn) belong
++// to the core instance that dialled them. A probe instance next to the tunnel's: its pooled
++// connections dial with the probe's own socket protector (never the process-wide controllers), are
++// never reused by the tunnel (or the reverse), and are closed when the probe instance closes, while
++// the tunnel's stay up and keep working.
++
++import (
++	"context"
++	"io"
++	"net"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++
++	clog "github.com/xtls/xray-core/common/log"
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/transport/internet"
++)
++
++const tribePoolUUID = "3b1f2e4d-5c6a-4b7e-8f90-a1b2c3d4e5f6"
++
++// tribeCountingProxy forwards to target and counts the connections it carries (open now, total).
++type tribeCountingProxy struct {
++	ln          *net.TCPListener
++	live, total atomic.Int64
++	mu          sync.Mutex
++	conns       []net.Conn
++}
++
++func newTribeCountingProxy(t *testing.T, target int) *tribeCountingProxy {
++	t.Helper()
++	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	p := &tribeCountingProxy{ln: ln}
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			s, err := net.Dial("tcp4", net.JoinHostPort("127.0.0.1", itoa(target)))
++			if err != nil {
++				c.Close()
++				continue
++			}
++			p.live.Add(1)
++			p.total.Add(1)
++			p.mu.Lock()
++			p.conns = append(p.conns, c, s)
++			p.mu.Unlock()
++			var once sync.Once
++			end := func() { once.Do(func() { c.Close(); s.Close(); p.live.Add(-1) }) }
++			go func() { io.Copy(s, c); end() }()
++			go func() { io.Copy(c, s); end() }()
++		}
++	}()
++	t.Cleanup(func() {
++		ln.Close()
++		p.mu.Lock()
++		for _, c := range p.conns {
++			c.Close()
++		}
++		p.mu.Unlock()
++	})
++	return p
++}
++
++func (p *tribeCountingProxy) port() int { return p.ln.Addr().(*net.TCPAddr).Port }
++
++func itoa(n int) string { return strconv.Itoa(n) }
++
++func tribeFreePort(t *testing.T) int {
++	l, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer l.Close()
++	return l.Addr().(*net.TCPAddr).Port
++}
++
++func tribePoolClient(xPort, gPort int) map[string]any {
++	user := []any{map[string]any{"id": tribePoolUUID, "encryption": "none"}}
++	vnext := func(port int) map[string]any {
++		return map[string]any{"vnext": []any{map[string]any{"address": "127.0.0.1", "port": port, "users": user}}}
++	}
++	return map[string]any{
++		"outbounds": []any{
++			map[string]any{"tag": "x", "protocol": "vless", "settings": vnext(xPort),
++				"streamSettings": map[string]any{"network": "xhttp", "xhttpSettings": map[string]any{"path": "/tribe-x"}}},
++			map[string]any{"tag": "g", "protocol": "vless", "settings": vnext(gPort),
++				"streamSettings": map[string]any{"network": "grpc", "grpcSettings": map[string]any{"serviceName": "tribe-g"}}},
++		},
++	}
++}
++
++func TestTribePoolsPerInstance(t *testing.T) {
++	clog.RegisterHandler(tribeQuietLog{})
++	echo := tribeEchoListener(t)
++	defer echo.Close()
++	dest := xnet.TCPDestination(xnet.ParseAddress("127.0.0.1"), xnet.Port(echo.Addr().(*net.TCPAddr).Port))
++	sx, sg := tribeFreePort(t), tribeFreePort(t)
++	clients := []any{map[string]any{"id": tribePoolUUID}}
++	server := tribeScopedInstance(t, clog.ContextWithScope(context.Background(), tribeQuietLog{}), map[string]any{
++		"inbounds": []any{
++			map[string]any{"listen": "127.0.0.1", "port": sx, "protocol": "vless", "settings": map[string]any{"clients": clients, "decryption": "none"},
++				"streamSettings": map[string]any{"network": "xhttp", "xhttpSettings": map[string]any{"path": "/tribe-x"}}},
++			map[string]any{"listen": "127.0.0.1", "port": sg, "protocol": "vless", "settings": map[string]any{"clients": clients, "decryption": "none"},
++				"streamSettings": map[string]any{"network": "grpc", "grpcSettings": map[string]any{"serviceName": "tribe-g"}}},
++		},
++		"outbounds": []any{map[string]any{"protocol": "freedom", "settings": map[string]any{"finalRules": []any{map[string]any{"action": "allow"}}}}},
++	})
++	defer server.Close()
++	px, pg := newTribeCountingProxy(t, sx), newTribeCountingProxy(t, sg)
++	ports := map[string]bool{"127.0.0.1:" + itoa(px.port()): true, "127.0.0.1:" + itoa(pg.port()): true}
++
++	// The tunnel's process-wide controller (amnezia_xray_setsockcallback / LibXraySetSockCallback).
++	var processCalls atomic.Int64
++	internet.RegisterDialerController(func(network, address string, c syscall.RawConn) error {
++		if ports[address] {
++			processCalls.Add(1)
++		}
++		return nil
++	})
++	fetch := func(inst *core.Instance, tag string) {
++		t.Helper()
++		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++		defer cancel()
++		got, err := tribeScopedFetchTag(ctx, inst, tag, dest)
++		if err != nil || got != "ok" {
++			t.Fatalf("%s: %q %v", tag, got, err)
++		}
++	}
++	tunnel := tribeScopedInstance(t, context.Background(), tribePoolClient(px.port(), pg.port()))
++	defer tunnel.Close()
++	for _, tag := range []string{"x", "g"} {
++		fetch(tunnel, tag)
++	}
++	time.Sleep(200 * time.Millisecond)
++	tunnelLive := px.live.Load() + pg.live.Load()
++	tunnelTotal := px.total.Load() + pg.total.Load()
++	tunnelProcess := processCalls.Load()
++	if tunnelLive == 0 || tunnelProcess == 0 {
++		t.Fatalf("the tunnel's pools: live %d, controller calls %d", tunnelLive, tunnelProcess)
++	}
++
++	var protectCalls atomic.Int64
++	protect := func(network, address string, c syscall.RawConn) error {
++		if ports[address] {
++			protectCalls.Add(1)
++		}
++		return nil
++	}
++	probeCtx := internet.ContextWithSocketProtector(clog.ContextWithScope(context.Background(), tribeQuietLog{}), protect)
++	probe := tribeScopedInstance(t, probeCtx, tribePoolClient(px.port(), pg.port()))
++	for _, tag := range []string{"x", "g"} {
++		ctx, cancel := context.WithTimeout(probeCtx, 5*time.Second)
++		got, err := tribeScopedFetchTag(ctx, probe, tag, dest)
++		cancel()
++		if err != nil || got != "ok" {
++			t.Fatalf("probe %s: %q %v", tag, got, err)
++		}
++	}
++	time.Sleep(200 * time.Millisecond)
++	if processCalls.Load() != tunnelProcess {
++		t.Errorf("probe sockets ran the process-wide controller (%d calls, %d before)", processCalls.Load(), tunnelProcess)
++	}
++	if protectCalls.Load() < 2 {
++		t.Errorf("probe sockets ran their own protector %d times, want one per transport", protectCalls.Load())
++	}
++	if px.total.Load()+pg.total.Load() < tunnelTotal+2 {
++		t.Errorf("the probe reused the tunnel's pooled connections (total %d, tunnel's %d)", px.total.Load()+pg.total.Load(), tunnelTotal)
++	}
++	probe.Close()
++	deadline := time.Now().Add(3 * time.Second)
++	for px.live.Load()+pg.live.Load() > tunnelLive && time.Now().Before(deadline) {
++		time.Sleep(20 * time.Millisecond)
++	}
++	if live := px.live.Load() + pg.live.Load(); live > tunnelLive {
++		t.Errorf("the probe's pooled connections outlived it: %d live, the tunnel holds %d", live, tunnelLive)
++	}
++	// The tunnel's pools are untouched by the probe's close.
++	for _, tag := range []string{"x", "g"} {
++		fetch(tunnel, tag)
++	}
++	t.Logf("tunnel: %d live / %d connections; after the probe closed: %d live; protector calls %d, controller calls %d",
++		tunnelLive, tunnelTotal, px.live.Load()+pg.live.Load(), protectCalls.Load(), processCalls.Load())
++}
++
++type tribeQuietLog struct{}
++
++func (tribeQuietLog) Handle(clog.Message) {}
++
++func tribeScopedFetchTag(ctx context.Context, inst *core.Instance, tag string, dest xnet.Destination) (string, error) {
++	return tribeScopedFetchVia(ctx, inst, tag, dest)
 +}

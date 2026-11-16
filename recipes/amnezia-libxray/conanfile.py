@@ -302,7 +302,7 @@ class AmneziaLibxray(ConanFile):
                 copy(self, "scan_host_vectors.json", src=os.path.join(self.source_folder, "vectors"),
                      dst=os.path.join(self.source_folder, "tribescan", "testdata"))
                 self.run("go test -race -count=1 "
-                         "-run '^(TestTribeDialerStatePerInstance|TestTribeSocketProtectorReplacesControllers|TestTribeLogScopePerInstance)$' "
+                         "-run '^(TestTribeDialerStatePerInstance|TestTribeSocketProtectorReplacesControllers|TestTribeLogScopePerInstance|TestTribePoolsPerInstance)$' "
                          "github.com/xtls/xray-core/transport/internet")
                 self.run("go test -race -count=1 -run '^TestTribeLogScopeAndRedaction$' "
                          "github.com/xtls/xray-core/common/log")
