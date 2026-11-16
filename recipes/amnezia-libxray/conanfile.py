@@ -83,9 +83,11 @@ class AmneziaLibxray(ConanFile):
             "embedded_geo": False,
             "tribe_stats": True,
             "tribe_scan": True,
-            # Two clean Conan homes at different paths, JDK 17 and NDK 27.0.11718014, gave these
-            # bytes (2026-11-16, engine 0012 with the stop guarantees of feat/scan-probe 462177993).
-            "artifact_sha256": "36f36f7c4fd1d21f5c11f8bc6b019b891dbb1459bedd0e41932c98c4724daa42",
+            # Two clean Conan homes at different paths, built one after the other, JDK 17 and NDK
+            # 27.0.11718014, gave these bytes (2026-11-16, engine 0012 of feat/scan-probe 4e6bef5cb:
+            # deadline verdict, leg slot after close, stop-vs-start epoch, stop reply counts, fake
+            # fixtures).
+            "artifact_sha256": "c287c1f77ab86323cb174f6d4308584fbdfac6b70615f4678aea7e102442a0a9",
         },
     }
     # Every ABI gomobile emits; the app's deploy/build.sh ships the same four.
