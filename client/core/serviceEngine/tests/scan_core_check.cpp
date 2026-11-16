@@ -2390,16 +2390,15 @@ static void hostFailures()
         const ScanView v = m.view(kT0 + 70);
         CHECK(v.phase == ScanPhase::NoScan && v.empty.reason == QLatin1String("host_internal") && v.rows.size() == 1
               && v.rows.at(0).fromCache && v.checkedAgoMin == 2);
-        // ... then reopened at once: the cooldown holds (no new scan, no second entry); after it a scan runs
+        // nothing was probed: no cooldown - «Повторить» at once (macOS run of 16.11: no «через 25 с»)
+        CHECK(v.bar.button == ScanBarButton::Retry && v.bar.buttonEnabled && m.cooldownUntil() <= kT0);
+        // ... then reopened at once: a new scan (its own manifest request), the first scan's one ledger entry
         m.closed(kT0 + 100);
         ScanOpen o = openOf(w, QString(), false);
         o.cached = cached;
         const ScanStep re = m.opened(o, kT0 + 200);
-        CHECK(!re.has(ScanActionKind::RequestManifest) && m.phase() == ScanPhase::NoScan && m.view(kT0 + 200).empty.reason == QLatin1String("cooldown")
-              && m.view(kT0 + 200).bar.button == ScanBarButton::RetryInSeconds && m.ledger().entries().size() == 1 && !m.draining());
+        CHECK(re.has(ScanActionKind::RequestManifest) && m.phase() == ScanPhase::Preparing && m.ledger().entries().size() == 1 && !m.draining());
         CHECK(m.view(kT0 + 200).rows.size() == 1);
-        const ScanStep later = m.retryTapped(kT0 + 30000);
-        CHECK(later.has(ScanActionKind::RequestManifest) && m.ledger().entries().size() == 1);
         ScanMachine q(w.caps); // nothing was deferred: a minute later nothing more is written
         start(q, w);
         q.hostFailed(q.scanId(), ScanHostError::Internal, kT0 + 70, false);
@@ -2854,6 +2853,116 @@ static void contractV23()
     }
 }
 
+// --- the manual cooldown only after a scan that reached a host (macOS run of 16.11) --------------------------
+
+static void cooldownRule()
+{
+    World w = baseWorld("cool", hostMac(), ScanNetKind::Cellular);
+    w.nodes = ownOnly(w.nodes);
+    // the desktop service is not running: NoScan service_off, retry enabled at once, no countdown
+    {
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QString(), false), kT0);
+        m.manifestUnavailable(QStringLiteral("service_off"), kT0 + 80, 20480);
+        ScanView v = m.view(kT0 + 80);
+        CHECK(v.phase == ScanPhase::NoScan && v.empty.reason == QLatin1String("service_off") && v.bar.button == ScanBarButton::Retry
+              && v.bar.buttonEnabled && v.bar.buttonValue == 0 && v.nextChangeAtMs < 0);
+        CHECK(m.ledger().spentInHour(kT0 + 80, true) == 20480); // the manifest's real bytes, not its worst case
+        // the fixed back-off: a press within kScanManifestBackoffMs of the last request does nothing (and the
+        // button does not count it down); after it, the press scans
+        CHECK(m.retryTapped(kT0 + 500).actions.isEmpty() && m.view(kT0 + 500).bar.button == ScanBarButton::Retry);
+        CHECK(m.retryTapped(kT0 + 1000).has(ScanActionKind::RequestManifest) && m.phase() == ScanPhase::Preparing);
+        // the same for the S1b button
+        World wi = baseWorld("cool_ios", hostIosFull(), ScanNetKind::Cellular);
+        ScanMachine b(wi.caps);
+        ScanOpen o = openOf(wi, QString(), false);
+        o.connectOnOpen = false;
+        b.opened(o, kT0);
+        b.connectAndScanTapped(kT0 + 10);
+        b.manifestUnavailable(QStringLiteral("service_off"), kT0 + 80);
+        CHECK(b.connectAndScanTapped(kT0 + 600).actions.isEmpty());
+    }
+    // a refused start (and no host at all): at once; a host that accepted the start and then failed: the cooldown
+    {
+        ScanMachine r(w.caps);
+        r.opened(openOf(w, QString(), false), kT0);
+        r.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        CHECK(r.cooldownUntil() == kT0 + 30000); // armed by the host start ...
+        r.hostFailed(r.scanId(), ScanHostError::NoVpn, kT0 + 70, false);
+        CHECK(r.cooldownUntil() <= kT0 && r.view(kT0 + 70).bar.button == ScanBarButton::Retry); // ... disarmed by the refusal
+        CHECK(r.view(kT0 + 70).empty.reason == QLatin1String("host_no_vpn") && r.retryTapped(kT0 + 1100).has(ScanActionKind::RequestManifest));
+        ScanMachine a(w.caps);
+        a.opened(openOf(w, QString(), false), kT0);
+        a.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        a.hostProgress(progressOf(a, {}, 1000, 0), kT0 + 400); // it answered: it took the start
+        a.hostFailed(a.scanId(), ScanHostError::Internal, kT0 + 500, false);
+        a.tick(kT0 + 1500);
+        CHECK(a.cooldownUntil() == kT0 + 30000 && a.view(kT0 + 1500).bar.button == ScanBarButton::RetryInSeconds
+              && a.retryTapped(kT0 + 2000).actions.isEmpty());
+        // a refused start while the live probe went through the tunnel: bytes moved, the cooldown holds
+        ScanMachine l(w.caps);
+        l.opened(openOf(w, QStringLiteral("2:xray"), true), kT0);
+        const ScanStep ls = l.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        CHECK(ls.has(ScanActionKind::ProbeLiveTunnel));
+        l.hostFailed(l.scanId(), ScanHostError::Internal, kT0 + 70, false);
+        CHECK(l.cooldownUntil() == kT0 + 30000);
+        // the host never started but the app-side scan sent the live probe (grant below one probe): the cooldown
+        World ws = baseWorld("cool_app_side", hostMac(), ScanNetKind::Cellular);
+        ws.manifestBytes = 270336;
+        ws.numbers.insert(QStringLiteral("scan_budget_scan_bytes"), 420000);
+        ScanMachine as(ws.caps);
+        as.opened(openOf(ws, QStringLiteral("1"), true), kT0);
+        const ScanStep ss = as.manifestReady(manifestInputFrom(manifestArgs(ws)), kT0 + 50);
+        CHECK(!ss.has(ScanActionKind::StartHostScan) && ss.has(ScanActionKind::ProbeLiveTunnel) && as.cooldownUntil() == kT0 + 30000);
+        // budget / switch-off no-scans arm nothing
+        ScanMachine n(w.caps);
+        QJsonArray ledger;
+        ledger << QJsonObject{{QStringLiteral("at_ms"), double(kT0 - 20 * 60000)}, {QStringLiteral("bytes"), 4.95 * 1024 * 1024}, {QStringLiteral("cellular"), true}};
+        n.restoreBudget(ledger);
+        n.opened(openOf(w, QString(), false), kT0);
+        CHECK(n.phase() == ScanPhase::NoScan && n.cooldownUntil() == 0);
+        World wo = baseWorld("cool_off", hostIosFull(), ScanNetKind::Wifi);
+        ScanMachine off(wo.caps);
+        ScanOpen oo = openOf(wo, QString(), false);
+        oo.connectOnOpen = false;
+        off.opened(oo, kT0);
+        CHECK(off.view(kT0).empty.reason == QLatin1String("vpn_off") && off.cooldownUntil() == 0
+              && off.view(kT0).bar.button == ScanBarButton::ConnectAndScan);
+    }
+    // ten instant retries on cellular with the service down: each scans, all inside the hourly budget
+    {
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QString(), false), kT0);
+        qint64 t = kT0;
+        int scans = 0;
+        for (int k = 0; k < 10; ++k) {
+            m.manifestUnavailable(QStringLiteral("service_off"), t + 80, 20480);
+            CHECK(m.view(t + 80).bar.button == ScanBarButton::Retry && m.view(t + 80).bar.buttonEnabled);
+            t += 1100; // the user presses again a second later
+            if (k < 9)
+                scans += m.retryTapped(t).has(ScanActionKind::RequestManifest) ? 1 : 0;
+        }
+        CHECK(scans == 9 && m.ledger().entries().size() == 10 && m.ledger().spentInHour(t, true) == 10 * 20480
+              && m.ledger().spentInHour(t, true) <= m.tunables().budgetCellularBytesPerHour);
+        // the hour is the bound: requests that never report their bytes are charged at the worst case, and
+        // the button turns into «через N мин» before the cellular hour is passed
+        ScanMachine h(w.caps);
+        h.opened(openOf(w, QString(), false), kT0);
+        qint64 u = kT0;
+        int ok = 0;
+        for (int k = 0; k < 40; ++k) {
+            h.manifestUnavailable(QStringLiteral("service_off"), u + 80); // bytes unknown: 280576 each
+            u += 1100;
+            const ScanStep r = h.retryTapped(u);
+            if (!r.has(ScanActionKind::RequestManifest))
+                break;
+            ++ok;
+        }
+        CHECK(ok < 40 && h.view(u).bar.button == ScanBarButton::RetryInMinutes
+              && h.ledger().spentInHour(u, true) <= h.tunables().budgetCellularBytesPerHour);
+    }
+}
+
 // --- properties --------------------------------------------------------------------------------------------
 
 // Random worlds and random user/env events on top of the Driver: every invariant of every step holds.
@@ -3143,6 +3252,7 @@ int main(int argc, char **argv)
     planV22();
     hostFailures();
     contractV23();
+    cooldownRule();
     properties();
     if (g_fail) {
         std::printf("scan_core_check: %d of %d FAILED\n", g_fail, g_total);
