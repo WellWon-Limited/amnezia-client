@@ -347,8 +347,27 @@ int main()
         bad(withTop(QJsonObject{{"kind", "node"}, {"id", "185.250.44.223"}, {"class", "works"}}), "check: an address-like node id rejected");
         bad(withTop(QJsonObject{{"kind", "upstream"}, {"id", "up:0123456789abcdef"}, {"class", "works"}}), "check: an engine id up:... rejected");
         bad(withTop(QJsonObject{{"kind", "upstream"}, {"id", "10.0.0.1"}, {"class", "works"}}), "check: an address as a profile id rejected");
-        bad(withTop(QJsonObject{{"kind", "node"}, {"id", "9"}, {"class", "works"}, {"evidence", "direct"}}),
-            "check: a row key the server does not accept yet (evidence) rejected");
+        // contract 1.7.0: the row's evidence (direct | exclusion) and the summary's seats_requested (0..48)
+        for (const char *e : {"direct", "exclusion"})
+            CHECK(checkReportValid(withTop(QJsonObject{{"kind", "upstream"}, {"id", "0123456789abcdef"}, {"class", "works"}, {"evidence", e}})),
+                  "check: a row with evidence direct / exclusion passes (1.7.0)");
+        bad(withTop(QJsonObject{{"kind", "node"}, {"id", "9"}, {"class", "works"}, {"evidence", "guess"}}), "check: an unknown evidence rejected");
+        bad(withTop(QJsonObject{{"kind", "node"}, {"id", "9"}, {"class", "works"}, {"evidence", 1}}), "check: a non-string evidence rejected");
+        for (int n : {0, 12, 48}) {
+            QJsonObject sc = scan; sc.insert("seats_requested", n);
+            QJsonObject o = good; o.insert("scan", sc);
+            CHECK(checkReportValid(o), "check: seats_requested 0..48 passes (1.7.0)");
+        }
+        for (const QJsonValue &v : {QJsonValue(49), QJsonValue(-1), QJsonValue(2.5), QJsonValue("3")}) {
+            QJsonObject sc = scan; sc.insert("seats_requested", v);
+            QJsonObject o = good; o.insert("scan", sc);
+            bad(o, "check: seats_requested out of 0..48 or not an integer rejected");
+        }
+        for (const char *k : {"wifi:asn:064500", "cell:asn:0123:4g"}) {
+            QJsonObject sc = scan; sc.insert("network_key", k);
+            QJsonObject o = good; o.insert("scan", sc);
+            bad(o, "check: an ASN with a leading zero rejected (as the server's pattern)");
+        }
         bad(withTop(QJsonObject{{"kind", "node"}, {"id", "9"}, {"class", "fast"}}), "check: an unknown class rejected");
         bad(withTop(QJsonObject{{"kind", "node"}, {"id", "9"}, {"class", "works"}, {"ms", -1}}), "check: negative ms rejected");
         { QJsonObject sc = scan; sc.insert("leg", "vless://x"); QJsonObject o = good; o.insert("scan", sc); bad(o, "check: an unknown scan key rejected"); }

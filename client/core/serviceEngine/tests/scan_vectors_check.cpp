@@ -244,8 +244,12 @@ static ScanStartRequest startSample(const ScanHostCaps &caps)
     acc.asn = 64500;
     acc.netToken = QStringLiteral("net-access");
     const ScanAction *a = s.find(ScanActionKind::StartHostScan);
-    return scanBuildStartRequest(*a, QStringLiteral("tsc1.TEST-NOT-A-TOKEN"), QStringLiteral("https://api.example.test"), acc,
-                                 [](const ScanCandidate &c) { return QStringLiteral("{\"test-config-for\":\"%1\"}").arg(c.id); });
+    ScanStartRequest r = scanBuildStartRequest(*a, QStringLiteral("tsc1.TEST-NOT-A-TOKEN"), QStringLiteral("https://api.example.test"), acc,
+                                               [](const ScanCandidate &c) { return QStringLiteral("{\"test-config-for\":\"%1\"}").arg(c.id); });
+    // An explicit fixture value since the compiled default became 4096 (lab seam S2): the host vectors are exported
+    // into the Go engine's package (recipes/), so they keep the number they were recorded with, byte for byte.
+    r.limits.stallAfterBytes = 16384;
+    return r;
 }
 
 static QJsonObject hostVectors()

@@ -118,6 +118,11 @@
 //    cooldown cleared).
 //  - Outcomes (ScanOutcomes.h): one batch per scan (also for a cancelled one: what was measured is true),
 //    one per tap's connect chain. Budget actuals go to the ledger at every scan end (PersistBudget).
+//  - Doctor summary (lab seam S4, 16.11): every planned candidate ends in exactly one bucket - works, slow, a
+//    failure class, or not_verified with its reason (order-only, no_seat, budget, ..., and "cancelled" for a
+//    probe the stop cut in flight, "lease_pending" / "not_started" for one the scan never reached) - so the
+//    counts sum to `candidates` (+1 for the live row) and the reasons to counts.not_verified. Those without a
+//    verdict are «Не проверено» rows under scan_unverified_rows_max; never an outcome (unknown is not a failure).
 //
 // Clock: `now` = wall-clock milliseconds (QDateTime::currentMSecsSinceEpoch) - the cached results and the
 // budget ledger are persisted across launches. A value earlier than the last one is read as the last one.
@@ -520,6 +525,8 @@ struct ScanEmptyView {
                                      // host_<error|detail> (host_no_vpn, host_memory, host_kill_switch, ...);
                                      // Empty: connect_failed (the scan's own connect failed) or ""
     bool reportSending = false;      // «Отправляем отчёт…»
+    bool reportLink = false;         // «Отправить отчёт в поддержку» is offered (reportLinkTapped acts): Empty, NoScan,
+                                     // and Done with no live connection - no card button then (lab seam S7)
 };
 
 struct ScanView {
@@ -917,6 +924,7 @@ public:
             m_hostDone = true;
             if (freshWorkingCount() == 0) { // nothing proven: the host's failure is the result, not «nothing works»
                 releaseLeases(s);
+                settleUnjudged(false);
                 m_stopReason = why;
                 recordSummary(displayRows(now), now); // the report says why this scan had no result
                 recordScanEnd(now, s);
@@ -951,8 +959,7 @@ public:
             c.finalDone = true;
             const QString r = reason.isEmpty() ? QStringLiteral("config") : reason;
             addUnverified(c.c, r);
-            m_verdicts.insert(c.c.id, ScanClass::NotVerified);
-            m_nvReasons[scanReasonKey(r)] += 1;
+            judge(c.c.id, ScanClass::NotVerified, r);
             pumpProviders(now, s);
             if (allFinal() && !hasLeasePending())
                 stopStage2(now, QStringLiteral("complete"), s);
@@ -1128,8 +1135,9 @@ public:
             r.liveVerified = true;
             r.base = v.cls;
             r.speed = v.cls == ScanClass::Slow ? ScanSpeed::Slow : v.speed;
+            m_liveReasons.remove(nodeId);
         } else {
-            m_nvReasons[scanReasonKey(QStringLiteral("live_") + v.reason)] += 1;
+            m_liveReasons.insert(nodeId, scanReasonKey(QStringLiteral("live_") + v.reason));
         }
         ScanOutcomeItem o;
         const bool up = nodeId.startsWith(QLatin1String("up:"));
@@ -1201,13 +1209,12 @@ public:
                                   || code == QLatin1String("over_quota") || code == QLatin1String("lease_gone");
             const QString reason = code.isEmpty() ? QStringLiteral("lease_failed") : code;
             if (terminal) {
-                c.dropped = true;
+                c.dropped = true; // no row; still one candidate of the summary (not verified, its code)
                 removeUnverified(c.c.id);
             } else {
                 addUnverified(c.c, reason);
-                m_verdicts.insert(c.c.id, ScanClass::NotVerified);
-                m_nvReasons[scanReasonKey(reason)] += 1;
             }
+            judge(c.c.id, ScanClass::NotVerified, reason);
             if (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data) {
                 pumpProviders(now, s);
                 if (allFinal() && !hasLeasePending())
@@ -1251,13 +1258,19 @@ public:
         return s;
     }
 
+    // The link «Отправить отчёт в поддержку» (reportLinkOffered): the scan's summary goes to support through the
+    // same report flow as the card's button (StartReportCheck without a connection; the queue's reservation and
+    // backpressure apply) - also after a scan WITH rows when there is no live connection, so no card button
+    // (desktop with the VPN off, lab seam S7: scan results can always reach support).
     ScanStep reportLinkTapped(qint64 now)
     {
         now = clock(now);
         ScanStep s;
-        if (m_reportQueueFull && !m_reportSending && !m_checking) {
+        if (!reportLinkOffered()) {
+            // nothing: the card's button is the way (a live connection), or a scan runs
+        } else if (m_reportQueueFull && !m_reportSending && !m_checking) {
             s.actions << shade(ShadeTone::Warning, QStringLiteral("report_queue_full"));
-        } else if (!m_reportSending && !m_checking && (m_phase == ScanPhase::Empty || m_phase == ScanPhase::NoScan)) {
+        } else if (!m_reportSending && !m_checking) {
             m_reportSending = true;
             ScanAction a = act(ScanActionKind::StartReportCheck);
             a.withConnection = false;
@@ -1594,6 +1607,7 @@ public:
             v.empty.variant = ScanEmptyVariant::NoScan;
         v.empty.reason = m_phase == ScanPhase::NoScan ? m_noScanReason : m_emptyReason;
         v.empty.reportSending = m_reportSending;
+        v.empty.reportLink = reportLinkOffered();
         v.nextChangeAtMs = nextChange(now, v);
         return v;
     }
@@ -1646,8 +1660,9 @@ public:
             ids << c.c.id;
         return ids;
     }
-    // DoctorScanSummary (openapi 1.5.0) of the last finished scan: the `scan` object of the connection check
-    // report. Empty before any finished scan.
+    // DoctorScanSummary (openapi 1.7.0) of the last finished scan: the `scan` object of the connection check
+    // report. Empty before any finished scan. Checked by the app's own validator (DoctorReport.h scanSummaryValid)
+    // in tests/scan_summary_contract_check.cpp.
     QJsonObject lastSummary() const { return m_summary; }
 
     // Working rows that could be shown now (before the cap): id, tier, cached, forced (live / connecting / failed).
@@ -1996,8 +2011,7 @@ private:
                 x.finalDone = true;
                 x.probeDone = true;
                 x.inHost = false;
-                m_verdicts.insert(x.c.id, ScanClass::NotVerified);
-                m_nvReasons[QStringLiteral("awg_live")] += 1;
+                judge(x.c.id, ScanClass::NotVerified, QStringLiteral("awg_live"));
             }
         // The tap's chain: the engine moved to another node of the hint.
         if (!m_connectingId.isEmpty()) {
@@ -2064,7 +2078,7 @@ private:
         a.bytes = m_t.stage2Bytes;
         if (!sendApp(QStringLiteral("live"), m_t.costTunnelProbeBytes, m_last, s, a)) {
             m_liveProbeDone = true; // no room in the allowance: the row stays «Подключено», unproven
-            m_nvReasons[QStringLiteral("live_budget")] += 1;
+            m_liveReasons.insert(m_current.nodeId, QStringLiteral("live_budget"));
             return;
         }
         m_liveReqId = a.requestId;
@@ -2243,7 +2257,8 @@ private:
         m_noScanReason.clear();
         m_failuresThisScan.clear();
         m_verdicts.clear();
-        m_nvReasons.clear();
+        m_nvReasonOf.clear();
+        m_liveReasons.clear();
         m_batches = 0;
         m_batchConfig = false;
         m_planCandidates = 0;
@@ -2470,8 +2485,42 @@ private:
     {
         c.finalDone = c.probeDone = true;
         addUnverified(c.c, QLatin1String(why));
-        m_verdicts.insert(c.c.id, ScanClass::NotVerified);
-        m_nvReasons[QLatin1String(why)] += 1;
+        judge(c.c.id, ScanClass::NotVerified, QLatin1String(why));
+    }
+
+    // The candidate's bucket in the Doctor summary (the last word wins: a follow-up, a proof by exclusion).
+    void judge(const QString &id, ScanClass cls, const QString &reason = QString())
+    {
+        m_verdicts.insert(id, cls);
+        if (cls == ScanClass::NotVerified)
+            m_nvReasonOf.insert(id, scanReasonKey(reason));
+        else
+            m_nvReasonOf.remove(id);
+    }
+
+    // Lab seam S4 (16.11): when the probing of a scan ends (its stop, its finish, a host failure), EVERY planned
+    // candidate is in exactly one bucket of the summary, so its counts always sum to its candidates. One without
+    // a verdict yet: its «Не проверено» reason when it has one (order-only, a leg waiting for its follow-up, a
+    // probe the budget held back); a probe the stop cut in the host "cancelled"; a seat still being asked
+    // "lease_pending"; one never handed to the host "not_started" - each eligible for a «Не проверено» row under
+    // scan_unverified_rows_max (asRows; not when the scan ends in NoScan: a host that failed before proving
+    // anything shows the last result, not the candidates it never judged). No outcome for any of them: unknown is
+    // not a failure. Their late host items are ignored (finalDone).
+    void settleUnjudged(bool asRows = true)
+    {
+        for (const Unverified &u : m_unverified)
+            if (!m_verdicts.contains(u.c.id))
+                judge(u.c.id, ScanClass::NotVerified, u.reason);
+        for (Cand &c : m_cands) {
+            if (m_verdicts.contains(c.c.id))
+                continue;
+            const char *why = c.busy() ? "cancelled" : c.lease == Lease::Requested ? "lease_pending" : "not_started";
+            c.finalDone = true;
+            c.inHost = false;
+            if (asRows)
+                addUnverified(c.c, QLatin1String(why));
+            judge(c.c.id, ScanClass::NotVerified, QLatin1String(why));
+        }
     }
 
     struct BatchPick {
@@ -2660,13 +2709,13 @@ private:
             c.pendingVerdict = v;
             c.pendingFacts = f;
             addUnverified(isFollowUp ? c.fu : c.c, QStringLiteral("unverifiable"));
-        } else if (f.error == ScanProbeError::Memory || f.error == ScanProbeError::Budget || f.error == ScanProbeError::BindFailed) {
-            // the host could not run the probe (memory, budget, its own socket binding): «Не проверено»
+        } else if (f.error == ScanProbeError::Memory || f.error == ScanProbeError::Budget || f.error == ScanProbeError::BindFailed
+                   || f.error == ScanProbeError::Cancelled || f.error == ScanProbeError::Deadline) {
+            // the host could not run the probe (memory, budget, its own socket binding) or cut it before its
+            // verdict (cancelled, deadline): «Не проверено» (unknown is not a failure: no outcome is sent)
             addUnverified(c.c, QLatin1String(scanProbeErrorName(f.error)));
         }
-        m_verdicts.insert(c.c.id, v.cls);
-        if (v.cls == ScanClass::NotVerified)
-            m_nvReasons[scanReasonKey(v.reason)] += 1;
+        judge(c.c.id, v.cls, v.reason);
         ScanOutcomeItem o;
         o.kind = c.c.outcomeKind();
         o.id = c.c.outcomeId();
@@ -2844,8 +2893,10 @@ private:
                 c.lease = Lease::Done;
                 if (c.followUp == FollowUp::Waiting)
                     c.followUp = FollowUp::Done;
-                if (!keepUnverified)
+                if (!keepUnverified) {
                     removeUnverified(c.c.id);
+                    judge(c.c.id, ScanClass::NotVerified, QStringLiteral("list_full")); // no row; one of the summary
+                }
                 release << c.c.id;
             };
             if (follow && m_deadline >= 0 && m_deadline - now < m_t.followUpMinLeftMs) {
@@ -2901,6 +2952,7 @@ private:
         freezeHost(now, s);
         m_hostDone = true;
         releaseLeases(s);
+        settleUnjudged(); // what the stop cut in flight is «Не проверено» (cancelled), never a failure
         m_stopReason = reason;
         if (m_current.working() && (!m_lightActive || m_lightNode != m_current.nodeId))
             startLight(now, s);
@@ -3115,6 +3167,7 @@ private:
         m_startedVpn = false;
         freezeHost(now, s);
         m_hostDone = true;
+        settleUnjudged(); // a tap's stop, a failed connect: every candidate in its bucket before the rows are read
         const QList<ScanRowView> rows = displayRows(now);
         m_phase = rows.isEmpty() ? ScanPhase::Empty : ScanPhase::Done;
         int working = 0;
@@ -3177,23 +3230,39 @@ private:
 
     // openapi DoctorScanSummary: aggregates only - candidate ids, classes, ms, probe kinds; never an address,
     // a leg, a token or a net token; the FULL network key (a bare class is refused by the server).
+    // One bucket per candidate (settleUnjudged): the counts sum to `candidates`, the reasons to counts.not_verified.
+    // `candidates` = the planned ones + the live connection when it is a row of its own (it is never planned - the
+    // live tunnel judges it - but it is one of the rows the counts describe).
     QJsonObject buildSummary(const QList<ScanRowView> &rows, qint64 now) const
     {
         QJsonObject o;
         o.insert(QStringLiteral("schema"), 1);
         o.insert(QStringLiteral("network_key"), scanNetworkKeyValid(m_scanNet.key) ? m_scanNet.key : QStringLiteral("unknown"));
         o.insert(QStringLiteral("manifest_revision"), double(qMax<qint64>(0, m_manifestRevision)));
-        o.insert(QStringLiteral("candidates"), qMin(1024, m_planCandidates));
+        int candidates = m_planCandidates;
         QMap<QString, int> counts;
-        for (auto it = m_verdicts.constBegin(); it != m_verdicts.constEnd(); ++it)
+        QMap<QString, int> nvReasons;
+        for (auto it = m_verdicts.constBegin(); it != m_verdicts.constEnd(); ++it) {
             counts[QLatin1String(scanClassName(it.value()))] += 1;
-        if (m_current.working() && !m_verdicts.contains(m_current.nodeId)) {
-            const int ci = rowIndex(m_current.nodeId);
-            counts[ci >= 0 && rowVerified(m_rows.at(ci)) ? QStringLiteral("works") : QStringLiteral("not_verified")] += 1;
+            if (it.value() == ScanClass::NotVerified)
+                nvReasons[m_nvReasonOf.value(it.key(), QStringLiteral("other"))] += 1;
         }
-        for (const Unverified &u : m_unverified)
-            if (!m_verdicts.contains(u.c.id))
+        for (const Unverified &u : m_unverified) // not settled yet (never at a scan's end): as it is shown
+            if (!m_verdicts.contains(u.c.id)) {
                 counts[QStringLiteral("not_verified")] += 1;
+                nvReasons[scanReasonKey(u.reason)] += 1;
+            }
+        if (m_current.working() && !m_verdicts.contains(m_current.nodeId)) {
+            ++candidates;
+            const int ci = rowIndex(m_current.nodeId);
+            if (ci >= 0 && rowVerified(m_rows.at(ci))) {
+                counts[m_rows.at(ci).base == ScanClass::Slow ? QStringLiteral("slow") : QStringLiteral("works")] += 1;
+            } else {
+                counts[QStringLiteral("not_verified")] += 1;
+                nvReasons[m_liveReasons.value(m_current.nodeId, QStringLiteral("live_pending"))] += 1;
+            }
+        }
+        o.insert(QStringLiteral("candidates"), qMin(1024, candidates));
         QJsonObject c;
         for (auto it = counts.constBegin(); it != counts.constEnd(); ++it)
             c.insert(it.key(), qMin(1024, it.value()));
@@ -3221,12 +3290,26 @@ private:
             top << t;
         }
         o.insert(QStringLiteral("top"), top);
+        // At most 16 keys (the schema): past that the smallest reasons merge into "other", so the sum stays.
+        if (nvReasons.size() > 16) {
+            QList<QPair<int, QString>> byCount;
+            for (auto it = nvReasons.constBegin(); it != nvReasons.constEnd(); ++it)
+                if (it.key() != QLatin1String("other"))
+                    byCount << qMakePair(-it.value(), it.key());
+            std::sort(byCount.begin(), byCount.end());
+            int other = nvReasons.value(QStringLiteral("other"));
+            nvReasons.clear();
+            for (int i = 0; i < byCount.size(); ++i) {
+                if (i < 15)
+                    nvReasons.insert(byCount.at(i).second, -byCount.at(i).first);
+                else
+                    other += -byCount.at(i).first;
+            }
+            nvReasons.insert(QStringLiteral("other"), other);
+        }
         QJsonObject reasons;
-        for (auto it = m_nvReasons.constBegin(); it != m_nvReasons.constEnd() && reasons.size() < 16; ++it)
+        for (auto it = nvReasons.constBegin(); it != nvReasons.constEnd(); ++it)
             reasons.insert(it.key(), qMin(1024, it.value()));
-        for (const Unverified &u : m_unverified)
-            if (!m_verdicts.contains(u.c.id) && reasons.size() < 16)
-                reasons.insert(scanReasonKey(u.reason), reasons.value(scanReasonKey(u.reason)).toInt() + 1);
         o.insert(QStringLiteral("not_verified_reasons"), reasons);
         o.insert(QStringLiteral("stop_reason"), scanReasonKey(m_stopReason.isEmpty() ? QStringLiteral("works") : m_stopReason));
         o.insert(QStringLiteral("duration_ms"), double(qBound(qint64(0), now - m_scanStartAt, qint64(600000))));
@@ -3313,12 +3396,7 @@ private:
             else
                 m_rows << r;
             removeUnverified(c.c.id);
-            m_verdicts.insert(c.c.id, v.exclusionClass);
-            // counted under works, not under not_verified_reasons (plan §2.8)
-            if (m_nvReasons.value(QStringLiteral("unverifiable")) > 1)
-                m_nvReasons[QStringLiteral("unverifiable")] -= 1;
-            else
-                m_nvReasons.remove(QStringLiteral("unverifiable"));
+            judge(c.c.id, v.exclusionClass); // counted under works, not under not_verified_reasons (plan §2.8)
             ++m_exclusionRows;
             ScanOutcomeItem o;
             o.kind = c.c.outcomeKind();
@@ -3356,7 +3434,7 @@ private:
             // The summary of the finished scan gets the proven rows (its other figures stay as they were).
             if (!m_summary.isEmpty() && m_exclusionRows > 0) {
                 const QJsonObject fresh = buildSummary(displayRows(now), m_finishedAt);
-                for (const char *k : {"counts", "top", "not_verified_reasons"})
+                for (const char *k : {"candidates", "counts", "top", "not_verified_reasons"}) // one bucket per candidate
                     m_summary.insert(QLatin1String(k), fresh.value(QLatin1String(k)));
             }
         }
@@ -3645,6 +3723,14 @@ private:
         return out;
     }
 
+    // Where «Отправить отчёт в поддержку» is offered: the empty result, «скан невозможен», and a finished scan with
+    // rows but no live connection (its card is «VPN не подключён», no button; desktop scans with the VPN off).
+    bool reportLinkOffered() const
+    {
+        return m_phase == ScanPhase::Empty || m_phase == ScanPhase::NoScan
+               || (m_phase == ScanPhase::Done && !m_current.working());
+    }
+
     ScanCardMode cardMode() const
     {
         if (!m_current.working())
@@ -3747,8 +3833,9 @@ private:
     qint64 m_spent = 0;
     qint64 m_cap = -1;
     qint64 m_lastProjection = 0;
-    QHash<QString, ScanClass> m_verdicts;     // per candidate of this scan (the Doctor summary)
-    QMap<QString, int> m_nvReasons;
+    QHash<QString, ScanClass> m_verdicts;     // per candidate of this scan (the Doctor summary): every planned one ends here
+    QHash<QString, QString> m_nvReasonOf;     // candidate id -> reason key of its NotVerified verdict
+    QHash<QString, QString> m_liveReasons;    // node id -> why the live row stayed unproven (live_budget, live_<reason>)
     int m_planCandidates = 0;
     qint64 m_manifestRevision = 0;
     QJsonObject m_summary;                    // the last finished scan (lastSummary)
@@ -4069,6 +4156,8 @@ inline QJsonObject scanViewToJson(const ScanView &v)
         empty.insert(QStringLiteral("reason"), v.empty.reason);
     if (v.empty.reportSending)
         empty.insert(QStringLiteral("report_sending"), true);
+    if (v.empty.reportLink)
+        empty.insert(QStringLiteral("report_link"), true);
     o.insert(QStringLiteral("empty"), empty);
     o.insert(QStringLiteral("net"), QLatin1String(scanNetKindName(v.net)));
     return o;

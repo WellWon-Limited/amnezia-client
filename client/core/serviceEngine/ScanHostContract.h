@@ -225,7 +225,7 @@ struct ScanHostLimits {
     int awgConcurrency = 0;    // awg_mini pool
     int ttfbMs = 3000;
     int stallMs = 1500;
-    int stallAfterBytes = 16384;
+    int stallAfterBytes = 4096;  // ScanTunables scan_stage2_stall_after_bytes (always sent: a struct default only)
     int totalMs = 5000;
     int awgHandshakeMs = 1500;
     int awgPrimeEchoes = 1;

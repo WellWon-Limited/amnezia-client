@@ -375,12 +375,36 @@ inline QString summaryRejects(const QJsonObject &o)
     return QString();
 }
 
+// Lab seam S4 (16.11): every candidate of a finished scan is in exactly one bucket of its summary - the counts
+// sum to `candidates`, the not_verified_reasons to counts.not_verified - and the strict schema accepts it.
+// "" = holds, else why not.
+inline QString summaryBucketsWhy(const QJsonObject &sum)
+{
+    if (sum.isEmpty())
+        return QString();
+    int total = 0, reasons = 0;
+    const QJsonObject counts = sum.value(QLatin1String("counts")).toObject();
+    for (auto it = counts.constBegin(); it != counts.constEnd(); ++it)
+        total += it.value().toInt();
+    const QJsonObject nv = sum.value(QLatin1String("not_verified_reasons")).toObject();
+    for (auto it = nv.constBegin(); it != nv.constEnd(); ++it)
+        reasons += it.value().toInt();
+    if (total != sum.value(QLatin1String("candidates")).toInt())
+        return QStringLiteral("counts sum %1 != candidates %2").arg(total).arg(sum.value(QLatin1String("candidates")).toInt());
+    if (reasons != counts.value(QLatin1String("not_verified")).toInt())
+        return QStringLiteral("reasons sum %1 != not_verified %2").arg(reasons).arg(counts.value(QLatin1String("not_verified")).toInt());
+    const QString schema = summaryRejects(sum);
+    return schema.isEmpty() ? QString() : QStringLiteral("schema: ") + schema;
+}
+
 inline void checkAllSteps(const Driver &d, Fail &f, const QString &name)
 {
     QString prev = QStringLiteral("idle");
     QString currentId;
     for (int i = 0; i < d.steps.size(); ++i) {
         const Recorded &r = d.steps.at(i);
+        const QString buckets = summaryBucketsWhy(r.summary);
+        f.check(buckets.isEmpty(), name + QStringLiteral("#") + QString::number(i) + QStringLiteral(": summary ") + buckets);
         if (r.event.value(QLatin1String("event")).toString() == QLatin1String("vpn_state")) {
             const ScanCurrent c = currentFrom(r.event.value(QLatin1String("args")).toObject().value(QLatin1String("current")).toObject());
             currentId = c.working() ? c.nodeId : QString();

@@ -14,8 +14,9 @@
 //     time), published since contract 1.7.0;
 //  4. the worst-case costs of the one allowance (clamps x0.5..x4 of the default) and the freeze / drain
 //     waits (plan v2.2 §2.2b), published since contract 1.7.0.
-// Every default and clamp equals the server's (checked against config.py of 1.7.0); the compiled values are
-// the fallback for a manifest that lacks a key.
+// Every default and clamp equals the server's (checked against config.py of 1.7.0; scan_stage2_stall_after_bytes
+// 16384 -> 4096 on 16.11 on both sides, lab seam S2); the compiled values are the fallback for a manifest that
+// lacks a key.
 // scan_shade_ms also has a compiled fallback outside a manifest (ShadeQueue.h::shadeTimingFrom). The limit of a
 // racing probe (ScanAutoRace.h) is a compiled constant there: racing is not part of this release.
 // scanTunableTable() enumerates every key with its default and range (tests and the REMOTE-TUNING registry).
@@ -46,7 +47,7 @@ struct ScanTunables {
     int stage2ConcurrencyWifi = 6;
     int stage2TtfbMs = 3000;
     int stage2StallMs = 1500;
-    int stage2StallAfterBytes = 16384;
+    int stage2StallAfterBytes = 4096;
     int stage2TotalMs = 5000;
     int stopWorks = 10;
     int stopMs = 8000;
@@ -123,7 +124,11 @@ inline const QList<ScanTunableSpec> &scanTunableTable()
         {"scan_stage2_concurrency_wifi", &ScanTunables::stage2ConcurrencyWifi, 6, 1, 32, "count", 1, "Xray probes at once on Wi-Fi (per pool)"},
         {"scan_stage2_ttfb_ms", &ScanTunables::stage2TtfbMs, 3000, 500, 15000, "ms", 1, "first-byte limit of a probe request"},
         {"scan_stage2_stall_ms", &ScanTunables::stage2StallMs, 1500, 200, 10000, "ms", 1, "longest pause after stall_after_bytes"},
-        {"scan_stage2_stall_after_bytes", &ScanTunables::stage2StallAfterBytes, 16384, 1024, 262144, "bytes", 1, "the stall rule applies after this many bytes"},
+        // 4096, not 16384 (lab seam S2, 16.11): a mobile operator's freeze cuts a flow after 15-20 KB of the
+        // CONNECTION - only ~7-14 KB of the probe's body (the lab's 16 KiB freeze delivered 10674 body bytes) - so
+        // a threshold of 16 KiB of body never armed the rule: the probe waited for its total timeout and was
+        // cancelled at the scan's end with no verdict. Server default changed with it (config.py).
+        {"scan_stage2_stall_after_bytes", &ScanTunables::stage2StallAfterBytes, 4096, 1024, 262144, "bytes", 1, "the stall rule applies after this many body bytes"},
         {"scan_stage2_total_ms", &ScanTunables::stage2TotalMs, 5000, 1000, 30000, "ms", 1, "whole-probe limit"},
         {"scan_stop_works", &ScanTunables::stopWorks, 10, 1, 48, "rows", 1, "stop at this many working rows"},
         {"scan_stop_ms", &ScanTunables::stopMs, 8000, 1000, 60000, "ms", 1, "stop this long after the host start"},

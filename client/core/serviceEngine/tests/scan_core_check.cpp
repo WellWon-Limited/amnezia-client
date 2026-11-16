@@ -1314,11 +1314,28 @@ static void machineRules()
         CHECK(s.has(ScanActionKind::FreezeHostScan) && !s.has(ScanActionKind::StopHostScan) && s.has(ScanActionKind::ConnectRow)
               && m.phase() == ScanPhase::Done); // the freeze first, the cancel after its ack (F7)
         CHECK(m.rowTapped(QStringLiteral("2:xray"), kT0 + 800).actions.isEmpty());   // already connecting
+        {
+            // lab seam S4: the probes the tap's stop cut in flight are «Не проверено» («cancelled»), at most
+            // scan_unverified_rows_max of them, never gone and never a failure
+            const ScanView tv = m.view(kT0 + 800);
+            int cancelled = 0;
+            for (const ScanRowView &r : tv.rows)
+                cancelled += (!r.verified && !r.current && r.notVerifiedReason == QLatin1String("cancelled")) ? 1 : 0;
+            CHECK(cancelled >= 1 && tv.unverifiedCount <= m.tunables().unverifiedRowsMax);
+            const QJsonObject sum = m.lastSummary();
+            CHECK(sum.value(QStringLiteral("not_verified_reasons")).toObject().value(QStringLiteral("cancelled")).toInt() >= cancelled);
+        }
+        // the ladder goes on through the visible rows after the tapped one (the «Не проверено» rows included),
+        // then «… проверьте снова через минуту»
         s = m.connectFailed(QStringLiteral("2:xray"), kT0 + 2000);
         CHECK(s.has(ScanActionKind::ShowShade));
         bool later = false;
-        for (const ScanAction &a : s.actions)
-            later = later || a.shade.textKey == QLatin1String("connect_failed_later");
+        for (int k = 0; k < 12 && !later; ++k) {
+            for (const ScanAction &a : s.actions)
+                later = later || a.shade.textKey == QLatin1String("connect_failed_later");
+            if (!later)
+                s = m.connectFailed(m.connectingId(), kT0 + 2001 + k);
+        }
         CHECK(later); // nothing left in the order
         CHECK(m.rowTapped(QStringLiteral("2:xray"), kT0 + 2100).actions.isEmpty()); // failed row
         CHECK(m.attemptEnded(kT0 + 2200).actions.isEmpty());                      // chain already over
@@ -2890,6 +2907,117 @@ static void contractV23()
 
 // --- the manual cooldown only after a scan that reached a host (macOS run of 16.11) --------------------------
 
+// --- the seams of the first real end-to-end scan (lab run 3, 16.11) ------------------------------------------
+
+static void labSeams()
+{
+    // A desktop scan with the VPN off (the lab's macOS service host): own Xray nodes; 5:xray is frozen by the
+    // operator - its probe is still in flight when the scan's deadline stops it.
+    World w = baseWorld("lab_seams", hostMac(), ScanNetKind::Wifi);
+    QList<NodeSpec> xray;
+    for (const NodeSpec &n : ownOnly(w.nodes))
+        if (n.transport == ScanTransport::Xray)
+            xray << n;
+    w.nodes = xray;
+    w.out = allWork(w.nodes);
+    w.out[QStringLiteral("5:xray")].durMs = 60000;
+    w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
+    w.runMs = 14000;
+    {
+        Driver d(w);
+        d.run();
+        Fail f;
+        checkAllSteps(d, f, w.name);
+        for (const QString &x : f.list)
+            checkMsg(false, x);
+        // S4: the cut probe is one candidate of the summary - not verified, "cancelled" - and the counts sum
+        const QJsonObject sum = d.m.lastSummary();
+        const QJsonObject counts = sum.value(QStringLiteral("counts")).toObject();
+        CHECK(d.m.phase() == ScanPhase::Done && sum.value(QStringLiteral("candidates")).toInt() == xray.size()
+              && counts.value(QStringLiteral("works")).toInt() == xray.size() - 1 && counts.value(QStringLiteral("not_verified")).toInt() == 1
+              && sum.value(QStringLiteral("not_verified_reasons")).toObject() == (QJsonObject{{QStringLiteral("cancelled"), 1}})
+              && sum.value(QStringLiteral("stop_reason")).toString() == QLatin1String("deadline"));
+        CHECK(summaryBucketsWhy(sum).isEmpty());
+        // ... a «Не проверено» row (fewer than scan_list_target_works verified), never «Не работает»
+        const ScanView v = d.m.view(d.now);
+        bool row = false;
+        for (const ScanRowView &r : v.rows)
+            row = row || (r.id == QLatin1String("5:xray") && !r.verified && r.state == ScanRowState::NotVerified
+                          && r.notVerifiedReason == QLatin1String("cancelled"));
+        CHECK(row && v.unverifiedCount == 1);
+        // ... and no outcome: unknown is not a failure
+        int items = 0;
+        for (const ScanAction &a : actionsOf(d, ScanActionKind::SendOutcomes))
+            for (const ScanOutcomeItem &o : a.outcomes) {
+                ++items;
+                CHECK(o.id != QLatin1String("5:xray"));
+            }
+        CHECK(items == xray.size() - 1);
+
+        // S7: Done with rows and no live connection (the card says «VPN не подключён», no button): the report
+        // link is offered and sends the summary through the same report flow as the card's button
+        CHECK(v.card.mode == ScanCardMode::Off && v.card.button == ScanCardButton::Hidden && v.empty.reportLink
+              && scanViewToJson(v).value(QStringLiteral("empty")).toObject().value(QStringLiteral("report_link")).toBool());
+        ScanMachine &m = d.m;
+        const qint64 t = d.now + 100;
+        CHECK(m.checkTapped(t).actions.isEmpty()); // no card button without a connection
+        const ScanStep s = m.reportLinkTapped(t);
+        const ScanAction *a = s.find(ScanActionKind::StartReportCheck);
+        CHECK(a && !a->withConnection && !a->reportId.isEmpty() && a->report.value(QStringLiteral("scan")).toObject() == sum
+              && a->report.value(QStringLiteral("with_connection")).toBool() == false);
+        CHECK(m.view(t).empty.reportSending && m.view(t).empty.reportLink);
+        CHECK(m.reportLinkTapped(t + 10).actions.isEmpty()); // one report at a time
+        const ScanStep done = m.reportCheckDone(ScanReportDelivery::Sent, t + 1600, a ? a->reportId : QString());
+        bool sent = false;
+        for (const ScanAction &x : done.actions)
+            sent = sent || x.shade.textKey == QLatin1String("report_sent");
+        CHECK(sent && !m.view(t + 1600).empty.reportSending);
+        // backpressure (plan §3.1): a full queue answers with its notice, no new check
+        m.reportQueueState(true, t + 1700);
+        const ScanStep full = m.reportLinkTapped(t + 1800);
+        CHECK(!full.has(ScanActionKind::StartReportCheck) && full.has(ScanActionKind::ShowShade)
+              && full.find(ScanActionKind::ShowShade)->shade.textKey == QLatin1String("report_queue_full"));
+        m.reportQueueState(false, t + 1900);
+        // a live connection appears (a row's connect): the card's button is the way and the link goes
+        ScanCurrent live = liveOf(w, QStringLiteral("2:xray"), true);
+        m.vpnState(live, t + 2000);
+        CHECK(!m.view(t + 2000).empty.reportLink && m.reportLinkTapped(t + 2000).actions.isEmpty());
+        // while a scan runs: no link
+        m.vpnState(ScanCurrent(), t + 2100);
+        m.retryTapped(t + 60000);
+        CHECK(scanPhaseScanning(m.phase()) && !m.view(t + 60000).empty.reportLink && m.reportLinkTapped(t + 60000).actions.isEmpty());
+    }
+    // S7: Done WITH a live connection (desktop, VPN on): the card's button, never the link
+    {
+        World x = w;
+        x.out[QStringLiteral("5:xray")].durMs = 500;
+        x.current = QStringLiteral("2:xray");
+        x.script.clear();
+        x.script << qMakePair(qint64(0), at("opened", openArgs(x, x.current, true)));
+        Driver d(x);
+        d.run();
+        const ScanView v = d.m.view(d.now);
+        CHECK(d.m.phase() == ScanPhase::Done && v.card.button == ScanCardButton::Ready && !v.empty.reportLink
+              && d.m.reportLinkTapped(d.now).actions.isEmpty());
+        // S4 with the live row: it is one of the summary's rows (+1 candidate), judged by the live tunnel
+        const QJsonObject sum = d.m.lastSummary();
+        CHECK(summaryBucketsWhy(sum).isEmpty() && sum.value(QStringLiteral("candidates")).toInt() == x.nodes.size());
+    }
+    // S4: a host that failed before proving anything ends in NoScan: its candidates are counted (not verified,
+    // "cancelled"), but drawn as nothing - the last result is what the screen shows
+    {
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QString(), false), kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        m.hostFailed(m.scanId(), ScanHostError::Memory, kT0 + 400);
+        const ScanView v = m.view(kT0 + 400);
+        const QJsonObject sum = m.lastSummary();
+        CHECK(m.phase() == ScanPhase::NoScan && v.rows.isEmpty() && v.empty.reportLink && summaryBucketsWhy(sum).isEmpty()
+              && sum.value(QStringLiteral("not_verified_reasons")).toObject().value(QStringLiteral("cancelled")).toInt()
+                     == sum.value(QStringLiteral("candidates")).toInt());
+    }
+}
+
 static void cooldownRule()
 {
     World w = baseWorld("cool", hostMac(), ScanNetKind::Cellular);
@@ -3243,12 +3371,27 @@ static QString rowKey(const QJsonObject &r)
 static void properties()
 {
     std::mt19937 rng(20261115);
+    int summaries = 0, withCancelled = 0, withLive = 0;
     for (int k = 0; k < 160; ++k) {
         const World w = randomWorld(rng, k);
         Driver d(w);
         d.run();
         Fail f;
-        checkAllSteps(d, f, w.name);
+        checkAllSteps(d, f, w.name); // every step: the summary's counts sum to its candidates (lab seam S4)
+        {
+            // lab seam S4: the property must meet the case it is about - probes the stop cut in flight
+            QSet<QString> seen;
+            for (const Recorded &r : d.steps) {
+                const QByteArray key = QJsonDocument(r.summary).toJson(QJsonDocument::Compact);
+                if (r.summary.isEmpty() || seen.contains(QString::fromUtf8(key)))
+                    continue;
+                seen.insert(QString::fromUtf8(key));
+                ++summaries;
+                withCancelled += r.summary.value(QStringLiteral("not_verified_reasons")).toObject().contains(QStringLiteral("cancelled")) ? 1 : 0;
+                for (const QJsonValue &t : r.summary.value(QStringLiteral("top")).toArray())
+                    withLive += t.toObject().value(QStringLiteral("probe")).toString() == QLatin1String("tunnel") ? 1 : 0;
+            }
+        }
         {
             // nothing drains forever: after the bounded waits every scan's host bytes are settled
             ScanMachine &m = d.m;
@@ -3307,6 +3450,8 @@ static void properties()
         if (f.list.isEmpty())
             checkMsg(true, QString());
     }
+    std::printf("properties: %d summaries, %d with probes cancelled in flight, %d live rows\n", summaries, withCancelled, withLive);
+    CHECK(summaries > 100 && withCancelled > 0 && withLive > 0);
     // the schedule never contains the current node (random currents, every host)
     for (int k = 0; k < 300; ++k) {
         const ScanHostCaps hosts[] = {hostIosMinimal(), hostIosFull(), hostMac(), hostMacMinimal()};
@@ -3406,6 +3551,8 @@ static void properties()
                        m.allowanceUsed(), m.draining()};
             Fail f;
             checkStepInvariants(r, prevPhase, m, QString(), f, QStringLiteral("fuzz"));
+            const QString buckets = summaryBucketsWhy(m.lastSummary()); // lab seam S4, any event stream
+            f.check(buckets.isEmpty(), QStringLiteral("fuzz: summary ") + buckets);
             // the current-node check needs the real current: done by checkAllSteps on driven runs
             for (const QString &x : f.list)
                 if (!x.contains(QStringLiteral("current node")))
@@ -3439,6 +3586,7 @@ int main(int argc, char **argv)
     planV22();
     hostFailures();
     contractV23();
+    labSeams();
     cooldownRule();
     overruns();
     properties();
