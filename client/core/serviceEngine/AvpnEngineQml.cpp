@@ -204,6 +204,12 @@ public:
     {
         return (m_enabled && m_inner) ? m_inner->availability() : ScanHostAvailability::Unavailable;
     }
+    // The inner host's code; no host on this platform (Android until lane A3, the macOS NE build) or the
+    // switch off = "no_host" (the coordinator reads every unknown code as NoScan service_off).
+    QString unavailableReason() const override
+    {
+        return (m_enabled && m_inner) ? m_inner->unavailableReason() : QStringLiteral("no_host");
+    }
     void sendMessage(const QByteArray &request, ReplyFn reply) override
     {
         if (m_enabled && m_inner) {
@@ -262,6 +268,7 @@ public:
     QString liveProbeBase(const ScanCurrent &c) const override;
     bool appInFront() const override { return AvpnEngineQml::uiForeground(); }
     bool reportQueueFull() const override { return m_e->m_support && m_e->m_support->reportsFull(); }
+    QString uiLanguage() const override { return m_e->appLang(); }
     void userConnectForScan() override { m_e->scanUserConnect(); }
     void cancelPendingConnect() override { m_e->scanCancelPendingConnect(); }
     void connectRow(const QString &nodeId, const QStringList &attemptOrder, qint64 hintTtlMs, bool userOrigin,
