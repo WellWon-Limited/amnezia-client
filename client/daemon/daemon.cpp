@@ -18,6 +18,12 @@
 #  include "../platforms/macos/daemon/splitdnsresolverfiles.h" // AVPN (Tribe split-DNS)
 #endif
 
+// AVPN (Scanner): ends every probe scan of the service before the WireGuard/AWG tunnel changes
+// (service/server/tribe_scan.h; this file is compiled into the service only).
+namespace avpn {
+void tribeScanBeforeTunnelChange(const char* reason);
+}
+
 constexpr const char* JSON_ALLOWEDIPADDRESSRANGES = "allowedIPAddressRanges";
 constexpr int HANDSHAKE_POLL_MSEC = 250;
 
@@ -87,6 +93,7 @@ bool Daemon::activate(const InterfaceConfig& config) {
   // If the activation abort's for any reason `the `activationFailure` signal is
   // emitted.
   logger.debug() << "Activating interface";
+  avpn::tribeScanBeforeTunnelChange("awg_activate");  // AVPN (Scanner)
   auto emit_failure_guard = qScopeGuard([this] { emit activationFailure(); });
 
   if (m_connections.contains(config.m_hopType)) {
@@ -600,6 +607,7 @@ bool Daemon::parseConfig(const QJsonObject& obj, InterfaceConfig& config) {
 
 bool Daemon::deactivate(bool emitSignals) {
   Q_ASSERT(wgutils() != nullptr);
+  avpn::tribeScanBeforeTunnelChange("awg_deactivate");  // AVPN (Scanner)
   m_handshakeTimer.stop(); // AVPN (волна-3): опрос рукопожатия принадлежит уходящей сессии («Invalid name» ×5 после deactivate)
 
 #ifdef Q_OS_WIN

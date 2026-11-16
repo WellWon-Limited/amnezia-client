@@ -393,6 +393,16 @@ if(WIN32)
     )
 endif()
 
+# AVPN (Scanner, plan scanner-client-plan.md §2.4, §5.4): the desktop probe host - a relay of the
+# tribe-scan-v1 messages to the bindings' Go engine (amnezia_xray_scan_message, ABI
+# libxray-tribe-scan-v1) behind its own QtRO source IpcScanInterface, remoted next to IpcInterface.
+target_sources(${PROJECT} PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/tribe_scan.h
+    ${CMAKE_CURRENT_LIST_DIR}/tribe_scan.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/../../client/core/serviceEngine/ScanNetworkGeneration.h
+)
+qt_add_repc_sources(${PROJECT} ${CMAKE_CURRENT_LIST_DIR}/../../ipc/ipc_scan_interface.rep)
+
 add_custom_command(TARGET ${PROJECT} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${CONAN_EXECS} ${CONAN_BINS}
