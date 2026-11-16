@@ -6952,9 +6952,13 @@ void AvpnEngineQml::scanServiceDone(const QString &result, const QString &messag
 {
     scanJournal(QStringLiteral("scan_service result=%1").arg(result),
                 {{QStringLiteral("event"), QStringLiteral("service")}, {QStringLiteral("result"), result}});
-    if (m_scanHost && result == QLatin1String("ok"))
+    const bool ok = result == QLatin1String("ok");
+    if (m_scanHost && ok)
         m_scanHost->poke();
-    emit scannerServiceResult(result, message);
+    QString detail;
+    if (!ok)
+        detail = message.isEmpty() ? result : result + QLatin1Char(':') + message.left(200);
+    emit scannerEnsureServiceFinished(ok, detail);
 }
 
 QString AvpnEngineQml::scannerServiceAction() const
@@ -6993,7 +6997,7 @@ void AvpnEngineQml::scannerEnsureService()
         }
     }
     m_scanSvcBusy = true;
-    emit scannerServiceChanged();
+    emit scannerEnsureServiceRunningChanged();
     startSvcWorker(plan.needInstall, [this](bool ok, const QString &err) { finishScannerSvc(ok, err); });
 #else
     scanServiceDone(QStringLiteral("unsupported"), QString());
@@ -7009,10 +7013,10 @@ void AvpnEngineQml::finishScannerSvc(bool ok, const QString &err)
     if (ok)
         m_svcUpgradeDeclined = false; // this app's service is installed now
     emit changed();
-    emit scannerServiceChanged();
+    emit scannerEnsureServiceRunningChanged();
     const bool running = ok && avpn::macServiceRunning();
     scanServiceDone(running ? QStringLiteral("ok") : QStringLiteral("failed"),
-                    ok ? QString() : (err.isEmpty() ? tr("Не удалось установить службу VPN") : err));
+                    ok ? QStringLiteral("not_running") : (err.isEmpty() ? QStringLiteral("installer") : err));
     // A Connect tapped while the service step ran waited for it (guardedStart: m_svcInstallInFlight); the Scanner
     // itself starts nothing - reconcile is a no-op without the user's intent.
     if (m_wantConnected)

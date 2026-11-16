@@ -340,9 +340,9 @@ class AvpnEngineQml : public QObject {
     // the manifest, compiled fallback before one): {visible, leaving, id, tone: info|success|warning,
     // text_key, args}. Empty while the scanner switch is off (then the toasts of today speak).
     Q_PROPERTY(QVariantMap shade READ shade NOTIFY shadeChanged)
-    // AVPN Scanner (item 6): the Scanner's own «Запустить службу» runs (scannerEnsureService) - the button shows
-    // progress; the result comes with scannerServiceResult.
-    Q_PROPERTY(bool scannerServiceBusy READ scannerServiceBusy NOTIFY scannerServiceChanged)
+    // AVPN Scanner (item 6): the Scanner's own «Запустить службу» / «Обновить службу» runs (scannerEnsureService
+    // until scannerEnsureServiceFinished) - the button shows «Запускаем службу…» / «Обновляем службу…».
+    Q_PROPERTY(bool scannerEnsureServiceRunning READ scannerEnsureServiceRunning NOTIFY scannerEnsureServiceRunningChanged)
 public:
     // Волна-2: UI на экране (десктоп — видимость окна; мобильные — состояние приложения). Публичный:
     // им же пользуется TribeSupportChat для опроса бейджа.
@@ -875,15 +875,17 @@ public:
     // AVPN Scanner (item 6, desktop «служба не запущена»): ONLY from the user's tap on that state's button. Runs
     // the EXISTING service step of Connect (guardedStart, macOS desktop): the same confirm dialog, the same bundled
     // installer with the administrator prompt, or the same wait for launchd - never a tunnel start, nothing new
-    // privileged. Result: scannerServiceResult(result, message), result "ok" (the service runs and is this app's)
-    // | "declined" (the dialog was refused) | "failed" (message = the installer's error) | "busy" (an install
-    // already runs) | "unsupported" (Windows: the installer owns the service; iOS / Android: no service).
+    // privileged. Returns at once; the end: scannerEnsureServiceFinished(ok, detail) - ok = the service runs and
+    // is this app's (the page then calls TribeScanner.retry()); !ok detail (journal only): "declined" (the dialog
+    // was refused) | "failed:<installer error>" | "busy" (an install already runs) | "unsupported" (Windows: the
+    // installer owns the service; iOS / Android: no service). Serves service_off (install / start) and
+    // service_old / service_mismatch (update).
     Q_INVOKABLE void scannerEnsureService();
     // What that tap would do now, for an honest button text: "install" | "update" | "start" | "none" |
     // "unsupported" (DebugSnapshot.h::macServiceActionName). Reads the service files and processes: call it when
     // the state is shown, not in a binding.
     Q_INVOKABLE QString scannerServiceAction() const;
-    bool scannerServiceBusy() const { return m_scanSvcBusy; }
+    bool scannerEnsureServiceRunning() const { return m_scanSvcBusy; }
     // Wiring (coreController.cpp, // AVPN): the engine interface of the coordinator, the switch-gated probe
     // host (the platform host is created by `make` only while features.scanner is on; `caps` until then),
     // the support report queue, then the coordinator itself (owned by this engine from here on).
@@ -989,9 +991,9 @@ signals:
     // AVPN Scanner: a row tap reached «Подключено» and features.scanner_return_home is on - the Scanner page
     // goes home (plan S9: after 1 s, the page's own timer). Off (default): the user stays in the Scanner.
     void scannerReturnHomeRequested();
-    // AVPN Scanner (item 6): scannerServiceBusy changed / the result of scannerEnsureService.
-    void scannerServiceChanged();
-    void scannerServiceResult(const QString &result, const QString &message);
+    // AVPN Scanner (item 6): scannerEnsureServiceRunning changed / the end of scannerEnsureService.
+    void scannerEnsureServiceRunningChanged();
+    void scannerEnsureServiceFinished(bool ok, const QString &detail);
 
 private slots:
     void onTick();
