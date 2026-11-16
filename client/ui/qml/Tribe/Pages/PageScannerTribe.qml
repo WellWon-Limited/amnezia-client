@@ -96,7 +96,6 @@ PageType {
     property string liveLabel: ""
     property string liveCc: ""
     property bool leaving: false
-    property string tappedId: ""
 
     // ── navigation ──
     function goBack() {
@@ -124,12 +123,21 @@ PageType {
         function onViewChanged() { root.syncRows() }
     }
 
-    // scanner_return_home (server switch, default off): after the tapped row reached «Подключено», home in 1 s
+    // scanner_return_home (server switch, default off): the engine decides WHEN (scannerReturnHomeRequested: the
+    // tapped row reached «Подключено» with the switch on); the page only waits 1 s so the row's change is seen
     Timer {
         id: returnHomeTimer
         interval: 1000
         onTriggered: root.goBack()
     }
+    Connections {
+        target: typeof TribeEngine !== "undefined" ? TribeEngine : null
+        ignoreUnknownSignals: true
+        function onScannerReturnHomeRequested() { if (!returnHomeTimer.running) returnHomeTimer.start() }
+    }
+    // the server switched the Scanner off while the page is open (scanner_off, then scannerEnabled false): leave
+    readonly property bool scannerOn: ScanSwitches.scanner
+    onScannerOnChanged: if (!scannerOn) goBack()
 
     // ── rows: diff the view into a ListModel so delegates, scroll and arrive animations survive updates ──
     ListModel { id: rowsModel }
@@ -176,9 +184,6 @@ PageType {
                 if (at !== i) rowsModel.move(at, i, 1)
                 rowsModel.set(i, it)
             }
-            if (it.rid === root.tappedId && it.current && it.rstate === "connected" && !it.liveUnverified
-                    && ScanSwitches.returnHome && !returnHomeTimer.running)
-                returnHomeTimer.start()
         }
         if (rowsModel.count > src.length)
             rowsModel.remove(src.length, rowsModel.count - src.length)
@@ -404,8 +409,10 @@ PageType {
                         // the service flow running: the button says so and waits (the artboard's busy pattern, «Проверяем…»)
                         text: root.block.action === "gotIt" ? (root.block.actionText || "")
                               : parent.ensure ? (root.serviceBusy ? (root.svc.busy || "") : (root.svc.button || ""))
+                              : parent.act === "retryNow" ? ScanTexts.retry
                               : bar.retryText
-                        enabled: root.block.action === "gotIt" ? true : (parent.ensure ? !root.serviceBusy : bar.retryEnabled)
+                        enabled: (root.block.action === "gotIt" || parent.act === "retryNow") ? true
+                                 : (parent.ensure ? !root.serviceBusy : bar.retryEnabled)
                         onClicked: {
                             Haptic.play("light")
                             if (root.block.action === "gotIt") {
@@ -476,7 +483,6 @@ PageType {
                             crowd: rowWrap.model.crowd
                             fallbackFlag: globeTile
                             onTapped: {
-                                root.tappedId = rowWrap.model.rid
                                 if (root.hasScanner) TribeScanner.tapRow(rowWrap.model.rid)
                             }
                         }
