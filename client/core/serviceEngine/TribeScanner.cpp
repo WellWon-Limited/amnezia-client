@@ -209,7 +209,7 @@ TribeScanner::TribeScanner(const Deps &d, QObject *parent)
         ScanNetSource g;
         if (hostGenerationNow(g)) {
             m_hostGenFolded = true;
-            m_hostGen = g;
+            setHostGen(g);
         }
     }
     m_lastNet = buildNetwork();
@@ -528,13 +528,46 @@ void TribeScanner::notifyNetwork()
 // scan_progress never joins: inside that scan the machine's own guard (the opening attempt's gen against
 // every later gen, noteAttempts / scanExclusionWhy) already voids access and exclusion on a change; folding
 // it later would turn every reopen inside the cooldown into a new scan (S6).
+// Only ever forward: host replies come in any order (IScanHost), so an element older than the joined one (a lower
+// counter of the same monitor start, or a monitor start the tuple already left) is a late reply's past, never a
+// change - folding it would move the tuple back and cancel the scan running on the newer path.
 void TribeScanner::foldHostGen(const ScanNetSource &g, bool fromProgress)
 {
     Q_UNUSED(fromProgress);
     if (!m_hostGenFolded || g == m_hostGen)
         return;
-    m_hostGen = g;
+    if (hostGenStale(g)) {
+        emitLog(QStringLiteral("host gen older than the tuple's: ignored"));
+        return;
+    }
+    setHostGen(g);
     notifyNetwork();
+}
+
+// ScanNetworkGeneration.h: a monitor's counter only grows within one start (source + epoch), and the epoch is random
+// per start - one the tuple moved away from never comes back. So `g` is older than the joined element when it is the
+// same start with a lower counter, or a start already left.
+bool TribeScanner::hostGenStale(const ScanNetSource &g) const
+{
+    if (!m_hostGenFolded || g == m_hostGen)
+        return false;
+    if (g.source == m_hostGen.source && g.epoch == m_hostGen.epoch)
+        return g.counter < m_hostGen.counter;
+    for (const ScanNetSource &x : m_hostGenLeft)
+        if (x.source == g.source && x.epoch == g.epoch)
+            return true;
+    return false;
+}
+
+// The host element becomes `g` (joined at open(), or folded): the monitor start it leaves is remembered (bounded).
+void TribeScanner::setHostGen(const ScanNetSource &g)
+{
+    if (!m_hostGen.source.isEmpty() && (m_hostGen.source != g.source || m_hostGen.epoch != g.epoch)) {
+        m_hostGenLeft << m_hostGen;
+        while (m_hostGenLeft.size() > 8)
+            m_hostGenLeft.removeFirst();
+    }
+    m_hostGen = g;
 }
 
 void TribeScanner::hostAvailabilityChanged()
@@ -624,7 +657,8 @@ void TribeScanner::queryCaps(std::function<void()> then)
             ScanHostCaps caps = r.caps;
             if (self->m_awgWithheld && self->m_host)
                 caps.maxAwgConcurrent = qMax(caps.maxAwgConcurrent, self->m_host->knownCaps().maxAwgConcurrent);
-            // The host's path element outside a scan rides in the caps reply ("gen", iOS extension).
+            // The host's path element outside a scan rides in the caps reply ("gen", iOS extension). A late caps
+            // answer may carry an element older than the joined one: foldHostGen never moves the tuple back.
             const QJsonValue g = QJsonDocument::fromJson(reply).object().value(QLatin1String("gen"));
             ScanNetSource gs;
             if (!g.isUndefined() && !g.isNull() && scanNetSourceFromJson(g, gs)) {
@@ -1605,7 +1639,7 @@ void TribeScanner::onPollReply(const HostAsk &ask, const QByteArray &reply)
         if (r.progress.finalTotals)
             m_hostScans.erase(it);
         noteTaken(scanId);
-        deliverProgress(r.progress, token);
+        deliverProgress(r.progress, ask, token);
         return;
     }
     const bool refusedRound = r.kind == ScanHostReplyKind::Error
@@ -1631,13 +1665,20 @@ void TribeScanner::onPollReply(const HostAsk &ask, const QByteArray &reply)
     reschedule();
 }
 
-void TribeScanner::deliverProgress(ScanHostProgress p, const QString &startToken)
+// `ask` = the poll's context captured when it was SENT (its host scan's start binding). Ownership is decided before
+// anything is folded: only a progress of the CURRENT scan (its id, token and network generation as when its start
+// went out) moves the host element of the tuple. A late answer of an older scan (still polled while draining)
+// carries the path of ITS time: folding it would restore an older generation and cancel the newer scan.
+void TribeScanner::deliverProgress(ScanHostProgress p, const HostAsk &ask, const QString &startToken)
 {
-    if (p.hasGen)
+    const bool owned = bindingCurrent(ask.binding) && p.scanId == m_m.scanId() && !m_active.token.isEmpty()
+                       && startToken == m_active.token;
+    if (p.hasGen && owned)
         foldHostGen(p.gen, true);
     // Access facts only from the host scan of THIS scan, started with THIS scan's token (review F5): a progress
-    // of an older host scan still settles its bytes, but its attempts never reach the machine.
-    const bool current = p.scanId == m_m.scanId() && !m_active.token.isEmpty() && startToken == m_active.token;
+    // of an older host scan still settles its bytes, but its attempts never reach the machine. Read again after
+    // the fold: a changed element restarted the scan, and this progress is then an older scan's.
+    const bool current = owned && p.scanId == m_m.scanId() && bindingCurrent(ask.binding);
     if (!current) {
         p.access = ScanAccessAttempt();
         p.accessClose = ScanAccessAttempt();
@@ -1804,7 +1845,7 @@ void TribeScanner::open(bool withCheck)
     ScanNetSource g;
     if (!m_hostGenFolded && hostGenerationNow(g)) {
         m_hostGenFolded = true; // the host's element joins the tuple here, before anything is measured
-        m_hostGen = g;
+        setHostGen(g);
     }
     ScanOpen o;
     o.network = buildNetwork();

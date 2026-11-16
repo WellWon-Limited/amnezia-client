@@ -60,11 +60,11 @@ if [ "${1:-}" = "--mutate" ]; then
     "user-connect-for-scan-dropped@@TribeScanner.cpp@@        m_engine->userConnectForScan();\n@@"
     "freeze-ack-not-delivered@@TribeScanner.cpp@@            self->hostEvent(\"host_freeze_ack\", scanId, self->m_m.hostFreezeAck(scanId, r.bytesSpent, r.bytesReserved, self->now()));@@            ;"
     "cancel-ack-final-not-delivered@@TribeScanner.cpp@@            self->hostEvent(\"host_cancel_ack\", scanId, self->m_m.hostCancelAck(scanId, r.bytesSpent, self->now()));\n            return;@@            return;"
-    "host-gen-change-not-folded@@TribeScanner.cpp@@    m_hostGen = g;\n    notifyNetwork();\n}@@}"
+    "host-gen-change-not-folded@@TribeScanner.cpp@@    setHostGen(g);\n    notifyNetwork();\n}@@}"
     "refusal-code-lost@@TribeScanner.cpp@@self->m_m.probeLeaseRefused(cand, it.code, self->now())@@self->m_m.probeLeaseRefused(cand, QString(), self->now())"
     "release-without-lease-ids@@TribeScanner.cpp@@            leaseIds << it->leaseId;\n@@"
     "token-of-abandoned-manifest@@TribeScanner.cpp@@    if (id != m_manifestReqId) {@@    if (r.ok) m_active.token = r.scanToken;\n    if (id != m_manifestReqId) {"
-    "sticky-access-from-older-scan@@TribeScanner.cpp@@        in.access = ScanAccess(); // the host's own attempt@@        in.access = g_stickyAccess; // the host's own attempt%%void TribeScanner::deliverProgress(ScanHostProgress p, const QString &startToken)\n{@@void TribeScanner::deliverProgress(ScanHostProgress p, const QString &startToken)\n{\n    if (p.access.hasFacts()) g_stickyAccess = p.access.facts;%%QString scanCacheStoreKey(@@static ScanAccess g_stickyAccess;\nQString scanCacheStoreKey("
+    "sticky-access-from-older-scan@@TribeScanner.cpp@@        in.access = ScanAccess(); // the host's own attempt@@        in.access = g_stickyAccess; // the host's own attempt%%void TribeScanner::deliverProgress(ScanHostProgress p, const HostAsk &ask, const QString &startToken)\n{@@void TribeScanner::deliverProgress(ScanHostProgress p, const HostAsk &ask, const QString &startToken)\n{\n    if (p.access.hasFacts()) g_stickyAccess = p.access.facts;%%QString scanCacheStoreKey(@@static ScanAccess g_stickyAccess;\nQString scanCacheStoreKey("
     "tick-not-delivered@@TribeScanner.cpp@@        dispatch(m_m.tick(t)); // a wake-up@@        afterStep(); // a wake-up"
     "caps-not-applied@@TribeScanner.cpp@@            self->m_m.setCaps(caps); // the machine is built@@            ; // the machine is built"
     "view-wake-ignored@@TribeScanner.cpp@@    for (qint64 t : {m_machineWake, m_viewWake, m_shadeWake, m_nextPollAt, m_heldUntil, m_resolveUntil})@@    for (qint64 t : {m_machineWake, m_shadeWake, m_nextPollAt, m_heldUntil, m_resolveUntil})"
@@ -155,6 +155,9 @@ if [ "${1:-}" = "--mutate" ]; then
     "later-start-ignored@@TribeScanner.cpp@@    if (it->state == HostStart::Accepted || it->laterStart)@@    if (it->state == HostStart::Accepted)"
     "tombstone-never-expires@@TribeScanner.cpp@@        if ((done && it->pending == 0) || (it->dropAt >= 0 && t >= it->dropAt))@@        if (done && it->pending == 0)"
     "record-deadline-ignored@@TribeScanner.cpp@@        if (it->deadline >= 0 && t >= it->deadline) {\n            settleRecord(id, HostCharge::Conservative);@@        if (false) {\n            settleRecord(id, HostCharge::Conservative);"
+    "progress-gen-folded-before-ownership@@TribeScanner.cpp@@    if (p.hasGen && owned)\n        foldHostGen(p.gen, true);@@    if (p.hasGen)\n        foldHostGen(p.gen, true);"
+    "host-gen-moved-back@@TribeScanner.cpp@@    if (hostGenStale(g)) {@@    if (false) {"
+    "left-epoch-forgotten@@TribeScanner.cpp@@        m_hostGenLeft << m_hostGen;\n@@"
     "held-start-stopped-kept-held@@TribeScanner.cpp@@        it->state = HostStart::Refused; // the held retry is never sent now\n@@"
   )
   caught=0; missed=0; broken=0
