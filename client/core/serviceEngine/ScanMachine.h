@@ -240,6 +240,7 @@ struct ScanAction {
     QString requestId;                // app-side requests: the id appRequestDone reports with its real bytes
     qint64 costBytes = 0;             // app-side requests: the worst case reserved in the scan's allowance
     QStringList ids;                  // ConnectRow: the attempt order; RequestProbeBatch / ReleaseProbeLeases: candidate ids
+    QStringList baseIps;              // StartHostScan: probe.base_ips (IP literals, <= 8; empty = the host resolves)
     qint64 hintTtlMs = 0;
     QList<ScanCandidate> candidates;  // StartHostScan / AddHostCandidates
     ScanHostLimits limits;
@@ -310,6 +311,8 @@ struct ScanManifestInput {
     QString restrictCountry;
     bool awgMiniEnabled = false;          // features.scanner_awg_mini (ScanPlan.h::scanAwgMiniFlag), default off
     bool awgProbeIpKnown = false;         // the API's IP is known (awg_mini dials it without DNS)
+    bool awgAddressKnown = true;          // the device's own tunnel address is known (awg_mini's source)
+    QStringList probeBaseIps;             // IP literals of the probe base's host (scan_start probe.base_ips)
     bool strictUnverifiable = false;      // features.upstream_unverifiable_strict: true = no proof by exclusion
     qint64 apiBytes = -1;                 // what the manifest / token requests really transferred (-1 unknown)
     bool ruSplitOn = true;                // the RU split is on: the light checks open RU sites (else they cost 0)
@@ -556,6 +559,20 @@ inline QString scanReasonKey(const QString &reason)
     return k.isEmpty() ? QStringLiteral("other") : k;
 }
 
+// The reason a probe host's failure gives the screen (NoScan) and the Doctor summary (stop_reason):
+// host_<detail> when the host named a cause in its error's "detail" (the desktop service's
+// "kill_switch_exemption" -> host_kill_switch), else host_<error>. At most 32 characters.
+inline constexpr char kScanHostDetailKillSwitch[] = "kill_switch_exemption";
+
+inline QString scanHostFailureReason(ScanHostError e, const QString &detail = QString())
+{
+    if (detail == QLatin1String(kScanHostDetailKillSwitch) || detail == QLatin1String("kill_switch"))
+        return QStringLiteral("host_kill_switch");
+    if (!detail.trimmed().isEmpty())
+        return (QStringLiteral("host_") + scanReasonKey(detail)).left(32);
+    return QStringLiteral("host_") + QLatin1String(scanHostErrorName(e));
+}
+
 // --- the machine -----------------------------------------------------------------------------------------------
 
 class ScanMachine
@@ -654,7 +671,9 @@ public:
     {
         now = clock(now);
         ScanStep s;
-        if (m_phase == ScanPhase::Empty) {
+        // The empty result, and «no scan: budget» (the cellular hour is used up) behave the same: close, and
+        // on cellular arm the Wi-Fi intent.
+        if (m_phase == ScanPhase::Empty || (m_phase == ScanPhase::NoScan && m_noScanReason == QLatin1String("budget"))) {
             if (m_net.kind == ScanNetKind::Cellular) {
                 m_wifiIntentUntil = now + qint64(m_t.wifiRescanWindowS) * 1000;
                 s.actions << shade(ShadeTone::Info, QStringLiteral("wifi_intent"));
@@ -800,10 +819,14 @@ public:
     // numbers, else the whole grant after scan_freeze_ack_ms - bounded, with a wake. Either way the ledger
     // entry is written when the scan settles. A scan with nothing measured ends in NoScan host_<error> (any
     // cached rows stay); one with fresh results keeps them (Done).
-    ScanStep hostFailed(const QString &scanId, ScanHostError e, qint64 now, bool startAccepted = true)
+    // detail = the host error's "detail" when it names a cause (scanHostFailureReason): the screen and the
+    // Doctor summary say host_<detail> (host_kill_switch), else host_<error>.
+    ScanStep hostFailed(const QString &scanId, ScanHostError e, qint64 now, bool startAccepted = true,
+                        const QString &detail = QString())
     {
         now = clock(now);
         ScanStep s;
+        const QString why = scanHostFailureReason(e, detail);
         if (Settle *st = settleOf(scanId)) {
             const bool accepted = startAccepted || st->hostSeen;
             if (st->hostStarted && st->stage != HostStage::Settled) {
@@ -817,11 +840,45 @@ public:
             m_hostDone = true;
             if (freshWorkingCount() == 0) { // nothing proven: the host's failure is the result, not «nothing works»
                 releaseLeases(s);
+                m_stopReason = why;
+                recordSummary(displayRows(now), now); // the report says why this scan had no result
                 recordScanEnd(now, s);
-                toNoScan(QStringLiteral("host_") + QLatin1String(scanHostErrorName(e)), now, s);
+                toNoScan(why, now, s);
             } else {
-                stopStage2(now, QStringLiteral("host_error"), s);
+                stopStage2(now, why, s);
             }
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    // The coordinator could not build this probe's host config (scanBuildHostCandidates refused it, e.g. an
+    // awg_mini session without the device's tunnel address): it never reached the host. «Не проверено» with
+    // the builder's reason, its seat goes back, the scan goes on.
+    ScanStep candidateRefused(const QString &probeId, const QString &reason, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        bool isFollowUp = false;
+        const int i = candIndexForProbe(probeId, &isFollowUp);
+        if (i >= 0 && !m_cands.at(i).finalDone && (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data)) {
+            Cand &c = m_cands[i];
+            c.inHost = false;
+            c.probeDone = true;
+            if (c.followUp != FollowUp::None)
+                c.followUp = FollowUp::Done;
+            if (c.lease == Lease::Granted) {
+                releaseIds({c.c.id}, s);
+                c.lease = Lease::Done;
+            }
+            c.finalDone = true;
+            const QString r = reason.isEmpty() ? QStringLiteral("config") : reason;
+            addUnverified(c.c, r);
+            m_verdicts.insert(c.c.id, ScanClass::NotVerified);
+            m_nvReasons[scanReasonKey(r)] += 1;
+            pumpProviders(now, s);
+            if (allFinal() && !hasLeasePending())
+                stopStage2(now, QStringLiteral("complete"), s);
         }
         finishStep(s, now);
         return s;
@@ -1150,6 +1207,30 @@ public:
         if (m_checking) {
             m_checkTotal = qMax(1, total);
             m_checkStep = qBound(0, step, m_checkTotal);
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    // The engine could not start or submit the full check (the queue filled up in a race, another diagnostic
+    // runs): no report exists, so no «sent» / «will be sent» text - a notice instead (reason "queue_full" or
+    // empty: report_queue_full; otherwise report_check_<reason>, e.g. report_check_busy); the card goes back
+    // to what it showed before the check; the queue state (reportQueueState) is not touched.
+    ScanStep reportCheckRefused(const QString &reportId, const QString &reason, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if ((m_checking || m_reportSending) && (reportId.isEmpty() || reportId == m_reportId)) {
+            if (m_checking) {
+                m_checking = false;
+                for (int k = 0; k < 4; ++k)
+                    m_facts[k] = m_factsBeforeCheck[k];
+                m_checked = m_checkedBeforeCheck;
+            }
+            m_reportSending = false;
+            const bool full = reason.isEmpty() || reason == QLatin1String("queue_full");
+            s.actions << shade(ShadeTone::Warning, full ? QStringLiteral("report_queue_full")
+                                                        : QStringLiteral("report_check_") + scanReasonKey(reason).left(18));
         }
         finishStep(s, now);
         return s;
@@ -1954,6 +2035,9 @@ private:
 
     void beginChecking()
     {
+        for (int k = 0; k < 4; ++k)
+            m_factsBeforeCheck[k] = m_facts[k];
+        m_checkedBeforeCheck = m_checked;
         m_checking = true;
         m_checked = false;
         m_checkStep = 0;
@@ -2142,6 +2226,7 @@ private:
         in.lastKnownGood = m_manifest.lastKnownGood;
         in.awgMiniEnabled = m_manifest.awgMiniEnabled;
         in.awgProbeIpKnown = m_manifest.awgProbeIpKnown;
+        in.awgAddressKnown = m_manifest.awgAddressKnown;
         const ScanPlan plan = buildScanPlan(in);
         m_planCandidates = plan.probe.size() + plan.orderOnly.size();
         m_manifestRevision = m_manifest.manifest.upstreamRevision;
@@ -2248,6 +2333,9 @@ private:
         m_cur.hostStarted = true;
         m_cur.hostGrant = grant;
         a.maxBytes = grant;
+        for (const QString &ip : m_manifest.probeBaseIps)
+            if (scanIsIpLiteral(ip) && !a.baseIps.contains(ip) && a.baseIps.size() < kScanProbeBaseIpsMax)
+                a.baseIps << ip;
         a.warmBytes = m_t.warmBytes;
         a.bytes = int(qMin<qint64>(m_t.stage2Bytes, m_manifest.manifest.probeMaxBytes > 0 ? m_manifest.manifest.probeMaxBytes : m_t.stage2Bytes));
         s.actions << a;
@@ -2474,7 +2562,8 @@ private:
             c.pendingVerdict = v;
             c.pendingFacts = f;
             addUnverified(isFollowUp ? c.fu : c.c, QStringLiteral("unverifiable"));
-        } else if (f.error == ScanProbeError::Memory || f.error == ScanProbeError::Budget) {
+        } else if (f.error == ScanProbeError::Memory || f.error == ScanProbeError::Budget || f.error == ScanProbeError::BindFailed) {
+            // the host could not run the probe (memory, budget, its own socket binding): «Не проверено»
             addUnverified(c.c, QLatin1String(scanProbeErrorName(f.error)));
         }
         m_verdicts.insert(c.c.id, v.cls);
@@ -2946,17 +3035,8 @@ private:
                 cache.rows << cr;
             }
         cache.failures = m_failuresThisScan;
-        if (!connectStep) {
-            m_summary = buildSummary(rows, now);
-            m_stats = QJsonObject{{QStringLiteral("seats_requested"), m_seatsRequested},
-                                  {QStringLiteral("exclusion_rows"), m_exclusionRows},
-                                  {QStringLiteral("allowance_bytes"), double(m_cur.gate.maxBytes())},
-                                  {QStringLiteral("host_grant_bytes"), double(m_cur.hostGrant)},
-                                  {QStringLiteral("app_worst_case_bytes"), double(appWorstCase())},
-                                  {QStringLiteral("app_side_only"), m_appSideOnly}};
-            if (!m_exclusionWhy.isEmpty())
-                m_stats.insert(QStringLiteral("exclusion_why"), m_exclusionWhy);
-        }
+        if (!connectStep)
+            recordSummary(rows, now);
         if (!connectStep) {
             ScanAction p = act(ScanActionKind::PersistResults, cache.networkKey);
             p.cached = cache;
@@ -2967,6 +3047,21 @@ private:
             s.actions << shade(ShadeTone::Info, QStringLiteral("scan_found"), {QString::number(working)});
         if (m_checkAfterScan)
             startReportCheck(s);
+    }
+
+    // The Doctor summary and the report's scan_stats of the scan that just ended (Done / Empty, or NoScan
+    // after a host failure).
+    void recordSummary(const QList<ScanRowView> &rows, qint64 now)
+    {
+        m_summary = buildSummary(rows, now);
+        m_stats = QJsonObject{{QStringLiteral("seats_requested"), m_seatsRequested},
+                              {QStringLiteral("exclusion_rows"), m_exclusionRows},
+                              {QStringLiteral("allowance_bytes"), double(m_cur.gate.maxBytes())},
+                              {QStringLiteral("host_grant_bytes"), double(m_cur.hostGrant)},
+                              {QStringLiteral("app_worst_case_bytes"), double(appWorstCase())},
+                              {QStringLiteral("app_side_only"), m_appSideOnly}};
+        if (!m_exclusionWhy.isEmpty())
+            m_stats.insert(QStringLiteral("exclusion_why"), m_exclusionWhy);
     }
 
     // openapi DoctorScanSummary: aggregates only - candidate ids, classes, ms, probe kinds; never an address,
@@ -3592,6 +3687,8 @@ private:
     bool m_chainLaterShown = false;
     // card
     Fact m_facts[4];
+    Fact m_factsBeforeCheck[4];       // restored when the engine refuses the check
+    bool m_checkedBeforeCheck = false;
     bool m_lightActive = false;
     QString m_lightNode;
     qint64 m_lightDeadline = -1;
@@ -3660,6 +3757,12 @@ inline QJsonObject scanActionToJson(const ScanAction &a)
             o.insert(QStringLiteral("max_bytes"), double(a.maxBytes));
             o.insert(QStringLiteral("warm_bytes"), a.warmBytes);
             o.insert(QStringLiteral("bytes"), a.bytes);
+            if (!a.baseIps.isEmpty()) {
+                QJsonArray ips;
+                for (const QString &ip : a.baseIps)
+                    ips << ip;
+                o.insert(QStringLiteral("base_ips"), ips);
+            }
         }
         break;
     }
@@ -3851,36 +3954,71 @@ inline QJsonObject scanViewToJson(const ScanView &v)
 
 // --- the coordinator's encoding of the host actions (secrets join here, never inside the machine) ---------
 
-// configOf(candidate) = the exact config of a probe (own Xray: XrayConfigBuilder::coreConfig, or its single
-// outbound for a leg; provider full: the probe lease's sanitized config; provider leg: the projection's leg
-// outbound + DNS plan; awg_mini: the awg-probe-plan.md config - the node's UAPI with the device's own key, the
-// API host + IP, the echo target, the bound interface); token = the manifest's scan token; probeBase =
-// tunnel_api_base. Host ids are probe ids (scanProbeIdOf: "<id>#full" for a follow-up).
+// configOf(candidate) = the exact config of an Xray probe (own Xray: XrayConfigBuilder::coreConfig, or its
+// single outbound for a leg; provider full: the probe lease's sanitized config; provider leg: the
+// projection's leg outbound + DNS plan); token = the manifest's scan token; probeBase = tunnel_api_base. Host
+// ids are probe ids (scanProbeIdOf: "<id>#full" for a follow-up).
+inline ScanHostCandidate scanHostCandidateOf(const ScanCandidate &c, const QString &config)
+{
+    ScanHostCandidate h;
+    h.id = scanProbeIdOf(c);
+    h.kind = c.kind;
+    h.config = config;
+    h.entryIp = c.entryIp;
+    h.entryPort = c.entryPort;
+    h.reachAtMs = c.hasReach() ? c.reachAtMs : -1;
+    h.profileId = c.profileId;
+    h.earlyRetry = c.origin == ScanOrigin::Upstream;
+    h.dnsPlan = c.kind == ScanProbeKind::XrayLeg && c.origin == ScanOrigin::Upstream && c.dnsThroughLeg
+                && c.dnsResolvers > 0;
+    h.costBytes = c.costBytes;
+    return h;
+}
+
+// Every candidate's config from configOf as given (the form of 3c1f55a5e; an awg_mini config is passed
+// through unchecked - use the typed overload below for AmneziaWG sessions).
 template <typename ConfigOf>
 inline QList<ScanHostCandidate> scanBuildHostCandidates(const QList<ScanCandidate> &cands, ConfigOf configOf)
 {
     QList<ScanHostCandidate> out;
+    for (const ScanCandidate &c : cands)
+        out << scanHostCandidateOf(c, configOf(c));
+    return out;
+}
+
+// The typed form: Xray probes from configOf; an awg_mini session from awgOf(candidate) -> ScanAwgMiniInput
+// through scanAwgMiniConfig (the contract's exact config; the candidate's echo target fills an empty one).
+// A candidate whose config cannot be built (an awg_mini without the device's address, a bad key, an empty
+// Xray config) is NOT emitted: its probe id and reason go to *refused - report each with
+// ScanMachine::candidateRefused so the row ends «Не проверено».
+template <typename ConfigOf, typename AwgOf>
+inline QList<ScanHostCandidate> scanBuildHostCandidates(const QList<ScanCandidate> &cands, ConfigOf configOf, AwgOf awgOf,
+                                                        QList<QPair<QString, QString>> *refused)
+{
+    QList<ScanHostCandidate> out;
     for (const ScanCandidate &c : cands) {
-        ScanHostCandidate h;
-        h.id = scanProbeIdOf(c);
-        h.kind = c.kind;
-        h.config = configOf(c);
-        h.entryIp = c.entryIp;
-        h.entryPort = c.entryPort;
-        h.reachAtMs = c.hasReach() ? c.reachAtMs : -1;
-        h.profileId = c.profileId;
-        h.earlyRetry = c.origin == ScanOrigin::Upstream;
-        h.dnsPlan = c.kind == ScanProbeKind::XrayLeg && c.origin == ScanOrigin::Upstream && c.dnsThroughLeg
-                    && c.dnsResolvers > 0;
-        h.costBytes = c.costBytes;
-        out << h;
+        QString config;
+        QString why = QStringLiteral("config");
+        if (c.kind == ScanProbeKind::AwgMini) {
+            ScanAwgMiniInput in = awgOf(c);
+            if (in.echoTarget.isEmpty())
+                in.echoTarget = c.awgEchoTarget;
+            config = scanAwgMiniConfig(in, &why);
+        } else {
+            config = configOf(c);
+        }
+        if (config.isEmpty()) {
+            if (refused)
+                *refused << qMakePair(scanProbeIdOf(c), why);
+            continue;
+        }
+        out << scanHostCandidateOf(c, config);
     }
     return out;
 }
 
-template <typename ConfigOf>
-inline ScanStartRequest scanBuildStartRequest(const ScanAction &a, const QString &token, const QString &probeBase,
-                                              const ScanAccess &access, ConfigOf configOf)
+inline ScanStartRequest scanStartRequestOf(const ScanAction &a, const QString &token, const QString &probeBase, const ScanAccess &access,
+                                           const QList<ScanHostCandidate> &cands)
 {
     ScanStartRequest r;
     r.scanId = a.scanId;
@@ -3892,8 +4030,24 @@ inline ScanStartRequest scanBuildStartRequest(const ScanAction &a, const QString
     r.warmBytes = a.warmBytes;
     r.bytes = a.bytes;
     r.access = access;
-    r.candidates = scanBuildHostCandidates(a.candidates, configOf);
+    r.probeBaseIps = a.baseIps;
+    r.candidates = cands;
     return r;
+}
+
+template <typename ConfigOf>
+inline ScanStartRequest scanBuildStartRequest(const ScanAction &a, const QString &token, const QString &probeBase,
+                                              const ScanAccess &access, ConfigOf configOf)
+{
+    return scanStartRequestOf(a, token, probeBase, access, scanBuildHostCandidates(a.candidates, configOf));
+}
+
+template <typename ConfigOf, typename AwgOf>
+inline ScanStartRequest scanBuildStartRequest(const ScanAction &a, const QString &token, const QString &probeBase,
+                                              const ScanAccess &access, ConfigOf configOf, AwgOf awgOf,
+                                              QList<QPair<QString, QString>> *refused)
+{
+    return scanStartRequestOf(a, token, probeBase, access, scanBuildHostCandidates(a.candidates, configOf, awgOf, refused));
 }
 
 } // namespace avpn

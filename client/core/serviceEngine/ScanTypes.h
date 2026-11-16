@@ -163,6 +163,7 @@ inline int scanSpeedRank(ScanSpeed s)
 enum class ScanProbeError {
     None, ReachTimeout, ReachRefused, Dial, Tls, TtfbTimeout, Stalled, TotalTimeout, Http, Short, Digest,
     Memory, Budget, Cancelled, Deadline, Config, Internal,
+    BindFailed, // the probe's own socket protection failed (a probe-local failure: no verdict, never a tunnel event)
 };
 
 inline const char *scanProbeErrorName(ScanProbeError e)
@@ -184,6 +185,7 @@ inline const char *scanProbeErrorName(ScanProbeError e)
     case ScanProbeError::Cancelled: return "cancelled";
     case ScanProbeError::Deadline: return "deadline";
     case ScanProbeError::Config: return "config";
+    case ScanProbeError::BindFailed: return "bind_failed";
     case ScanProbeError::Internal: break;
     }
     return "internal";
@@ -208,6 +210,7 @@ inline ScanProbeError scanProbeErrorFrom(const QString &s)
         {QStringLiteral("cancelled"), ScanProbeError::Cancelled},
         {QStringLiteral("deadline"), ScanProbeError::Deadline},
         {QStringLiteral("config"), ScanProbeError::Config},
+        {QStringLiteral("bind_failed"), ScanProbeError::BindFailed},
     };
     return m.value(s, ScanProbeError::Internal);
 }
@@ -216,7 +219,8 @@ inline ScanProbeError scanProbeErrorFrom(const QString &s)
 inline bool scanProbeErrorNoVerdict(ScanProbeError e)
 {
     return e == ScanProbeError::Memory || e == ScanProbeError::Budget || e == ScanProbeError::Cancelled
-           || e == ScanProbeError::Deadline || e == ScanProbeError::Config || e == ScanProbeError::Internal;
+           || e == ScanProbeError::Deadline || e == ScanProbeError::Config || e == ScanProbeError::Internal
+           || e == ScanProbeError::BindFailed;
 }
 
 // --- host capabilities ------------------------------------------------------------------------------------

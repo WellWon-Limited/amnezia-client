@@ -77,6 +77,17 @@ static QJsonObject candSummary(const ScanHostCandidate &c)
                        {QStringLiteral("cost_bytes"), double(c.costBytes)}};
 }
 
+// The later optional fields join the summary only when set: the recorded expectations of earlier vectors stay.
+static QJsonObject candSummaryV23(const ScanHostCandidate &c)
+{
+    QJsonObject o = candSummary(c);
+    if (c.bytes > 0)
+        o.insert(QStringLiteral("bytes"), c.bytes);
+    if (c.totalMs > 0)
+        o.insert(QStringLiteral("total_ms"), c.totalMs);
+    return o;
+}
+
 static QJsonObject requestSummary(const ScanHostRequest &r)
 {
     static const char *names[] = {"scan_caps", "scan_start", "scan_add", "scan_poll", "scan_freeze", "scan_cancel"};
@@ -89,7 +100,7 @@ static QJsonObject requestSummary(const ScanHostRequest &r)
     if (r.action == ScanHostAction::Add) {
         QJsonArray cs;
         for (const ScanHostCandidate &c : r.candidates)
-            cs << candSummary(c);
+            cs << candSummaryV23(c);
         o.insert(QStringLiteral("candidates"), cs);
     }
     if (r.action == ScanHostAction::Start) {
@@ -104,8 +115,10 @@ static QJsonObject requestSummary(const ScanHostRequest &r)
                                                       {QStringLiteral("access_net_token_len"), r.start.access.netToken.size()}});
         QJsonArray cs;
         for (const ScanHostCandidate &c : r.start.candidates)
-            cs << candSummary(c);
+            cs << candSummaryV23(c);
         o.insert(QStringLiteral("candidates"), cs);
+        if (!r.start.probeBaseIps.isEmpty())
+            o.insert(QStringLiteral("probe_base_ips"), QJsonArray::fromStringList(r.start.probeBaseIps));
     }
     return o;
 }
@@ -298,6 +311,46 @@ static QJsonObject hostVectors()
     reqs << reqVector("not_json", QJsonValue(QStringLiteral("{nope")), "bad_request", "json");
     reqs << reqVector("poll_negative_since", QJsonObject{{QStringLiteral("action"), QStringLiteral("scan_poll")}, {QStringLiteral("scan_id"), QStringLiteral("s")},
                                                          {QStringLiteral("since"), -1}}, "bad_request", "since");
+    // contract pass of 16.11 (new cases only, appended): probe.base_ips, the typed awg_mini config, per-job
+    // bytes / total_ms
+    {
+        ScanStartRequest awgStart = startSample(hostMac());
+        ScanCandidate awg;
+        awg.id = QStringLiteral("2");
+        awg.kind = ScanProbeKind::AwgMini;
+        awg.awgEchoTarget = QStringLiteral("10.8.1.1");
+        awg.costBytes = 85292;
+        QList<QPair<QString, QString>> refused;
+        awgStart.candidates = scanBuildHostCandidates(QList<ScanCandidate>{awg}, [](const ScanCandidate &) { return QString(); },
+                                                      [](const ScanCandidate &) { return testAwgInput(); }, &refused);
+        check(awgStart.candidates.size() == 1 && refused.isEmpty(), QStringLiteral("typed awg candidate built"));
+        awgStart.probeBaseIps = {QStringLiteral("198.51.100.7"), QStringLiteral("2001:db8::7")};
+        const QJsonObject awgJson = scanEncodeStart(awgStart);
+        reqs << reqVector("start_awg_mini_typed_config_and_base_ips", awgJson);
+        ScanStartRequest job = startSample(hostMac());
+        job.candidates[0].bytes = 24576;
+        job.candidates[0].totalMs = 3000;
+        const QJsonObject jobJson = scanEncodeStart(job);
+        reqs << reqVector("start_candidate_job_bytes_total_ms", jobJson);
+        QJsonObject host = awgJson;
+        QJsonObject pr = host.value(QStringLiteral("probe")).toObject();
+        pr.insert(QStringLiteral("base_ips"), QJsonArray{QStringLiteral("api.tribe.example")});
+        host.insert(QStringLiteral("probe"), pr);
+        reqs << reqVector("base_ips_with_a_host_name", host, "bad_request", "probe.base_ips");
+        QJsonArray nine;
+        for (int i = 1; i <= 9; ++i)
+            nine << QStringLiteral("198.51.100.%1").arg(i);
+        pr.insert(QStringLiteral("base_ips"), nine);
+        host.insert(QStringLiteral("probe"), pr);
+        reqs << reqVector("base_ips_more_than_eight", host, "bad_request", "probe.base_ips");
+        QJsonObject jb = jobJson;
+        QJsonArray jcs = jb.value(QStringLiteral("candidates")).toArray();
+        QJsonObject j0 = jcs.at(0).toObject();
+        j0.insert(QStringLiteral("total_ms"), 60000);
+        jcs[0] = j0;
+        jb.insert(QStringLiteral("candidates"), jcs);
+        reqs << reqVector("job_total_ms_out_of_range", jb, "bad_request", "candidates");
+    }
     QJsonArray outReqs;
     for (const QJsonValue &x : reqs) {
         QJsonObject o = x.toObject();
@@ -515,6 +568,41 @@ static QJsonObject hostVectors()
     rep("error_open_set", QJsonObject{{QStringLiteral("error"), QStringLiteral("thermal_throttle")}}, "error", "other");
     rep("raw_not_json", QJsonValue(QStringLiteral("<html>captive portal</html>")), "error", "malformed");
     rep("raw_empty", QJsonValue(QString()), "error", "malformed");
+    // contract pass of 16.11 (new cases only, appended): item bind_failed + dns detail, host error bind_failed,
+    // an opening attempt that never left the interface (null) next to a failed closing one
+    {
+        ScanHostProgress bp;
+        bp.scanId = QStringLiteral("scan-1789000000000-1");
+        bp.seq = 2;
+        bp.phase = QStringLiteral("data");
+        ScanProbeFacts bf;
+        bf.id = up(1);
+        bf.seq = 1;
+        bf.bytesRequested = 65536;
+        bf.error = ScanProbeError::BindFailed;
+        bf.spentBytes = 0;
+        ScanProbeFacts dl = d1;
+        dl.seq = 2;
+        bp.items << bf << dl;
+        bp.bytesSpent = 75708;
+        QJsonObject bj = scanEncodeProgress(bp);
+        QJsonArray its = bj.value(QStringLiteral("items")).toArray();
+        QJsonObject di = its.at(1).toObject();
+        di.insert(QStringLiteral("dns"), QJsonArray{QJsonObject{{QStringLiteral("address"), QStringLiteral("1.1.1.1")}, {QStringLiteral("transport"), QStringLiteral("udp")},
+                                                                {QStringLiteral("ok"), true}, {QStringLiteral("ms"), 41}, {QStringLiteral("rcode"), 0},
+                                                                {QStringLiteral("answers"), 1}, {QStringLiteral("error"), QString()}}});
+        its[1] = di;
+        bj.insert(QStringLiteral("items"), its);
+        rep("progress_item_bind_failed_and_dns_detail", bj, "progress");
+        rep("error_bind_failed", QJsonObject{{QStringLiteral("error"), QStringLiteral("bind_failed")}}, "error", "bind_failed");
+        rep("error_internal_kill_switch_detail", QJsonObject{{QStringLiteral("error"), QStringLiteral("internal")}, {QStringLiteral("detail"), QStringLiteral("kill_switch_exemption")}},
+            "error", "internal");
+        ScanHostProgress na = fin;
+        na.access = ScanAccessAttempt(); // the opening could not leave the interface: not an attempt
+        na.accessClose.httpAnswered = false;
+        na.accessClose.facts = ScanAccess();
+        rep("progress_final_opening_not_attempted_closing_failed", scanEncodeProgress(na), "progress");
+    }
     QJsonArray outReps;
     for (const QJsonValue &x : reps) {
         QJsonObject o = x.toObject();

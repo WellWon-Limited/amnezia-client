@@ -454,6 +454,15 @@ static void plan()
         a.awgProbeIpKnown = false;
         CHECK(excluded(buildScanPlan(a), QStringLiteral("2"), "awg_no_api_ip"));
         a.awgProbeIpKnown = true;
+        a.awgAddressKnown = false; // the device's own tunnel address unknown: «Не проверено», not absent
+        {
+            const ScanPlan na = buildScanPlan(a);
+            const ScanCandidate *o = findC(na.orderOnly, QStringLiteral("2"));
+            CHECK(!findC(na.probe, QStringLiteral("2")) && o && o->notVerifiedReason == QLatin1String("awg_no_address")
+                  && !excluded(na, QStringLiteral("2"), "awg_no_address"));
+            CHECK(excluded(na, QStringLiteral("3"), "awg_no_peer")); // the other rules come first
+        }
+        a.awgAddressKnown = true;
         a.caps.maxAwgConcurrent = 1;
         CHECK(buildScanPlan(a).awgConcurrency == 1);
         a.caps.maxAwgConcurrent = 0;
@@ -2499,11 +2508,349 @@ static void hostFailures()
         QJsonObject pj = scanEncodeProgress(p);
         pj.insert(QStringLiteral("items"), QJsonArray{item});
         const ScanHostReply rp = scanDecodeReply(scanCompact(pj));
-        CHECK(rp.kind == ScanHostReplyKind::Progress && rp.progress.items.size() == 1 && rp.progress.items.at(0).error == ScanProbeError::Internal);
+        CHECK(rp.kind == ScanHostReplyKind::Progress && rp.progress.items.size() == 1 && rp.progress.items.at(0).error == ScanProbeError::BindFailed);
         ScanClassifyInput in = ownIn(rp.progress.items.at(0));
         CHECK(scanClassify(in, ScanTunables()).cls == ScanClass::NotVerified);
-        CHECK(scanDecodeReply(QByteArrayLiteral("{\"error\":\"bind_failed\"}")).error == ScanHostError::Other);
+        CHECK(scanDecodeReply(QByteArrayLiteral("{\"error\":\"bind_failed\"}")).error == ScanHostError::BindFailed);
+        CHECK(scanDecodeReply(QByteArrayLiteral("{\"error\":\"thermal\"}")).error == ScanHostError::Other);
         CHECK(scanDecodeRequest(QByteArrayLiteral("{\"action\":\"scan_stop_all\"}"), d) == ScanHostError::UnknownAction); // host-local only
+    }
+}
+
+// --- contract v2.3 pass: awg_mini config, base_ips, per-job fields, bind_failed, machine events ----------------
+
+static void contractV23()
+{
+    // 1. the awg_mini config: exactly the contract's shape from the typed input
+    {
+        QString why;
+        const QString cfg = scanAwgMiniConfig(testAwgInput(), &why);
+        const QString uapi = QStringLiteral(
+            "private_key=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\n"
+            "listen_port=0\n"
+            "jc=4\njmin=40\njmax=70\ns1=50\ns2=100\nh1=1234\nh2=5678\nh3=91011\nh4=121314\ni1=<b 0xf6ab3267fa>\n"
+            "replace_peers=true\n"
+            "public_key=2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40\n"
+            "endpoint=203.0.113.5:51820\n"
+            "replace_allowed_ips=true\n"
+            "allowed_ip=198.51.100.7/32\n"
+            "allowed_ip=10.8.1.1/32\n");
+        const QJsonObject o = QJsonDocument::fromJson(cfg.toUtf8()).object();
+        CHECK(why.isEmpty() && o.value(QStringLiteral("uapi")).toString() == uapi);
+        CHECK(o.value(QStringLiteral("address")).toString() == QLatin1String("100.64.0.250/32") && o.value(QStringLiteral("mtu")).toInt() == 1280
+              && o.value(QStringLiteral("prime_echo_target")).toString() == QLatin1String("10.8.1.1") && o.value(QStringLiteral("bound_if")).toInt() == 4);
+        CHECK(o.value(QStringLiteral("probe")).toObject() == QJsonObject({{QStringLiteral("host"), QStringLiteral("api.tribe.example")},
+                                                                          {QStringLiteral("ip"), QStringLiteral("198.51.100.7")},
+                                                                          {QStringLiteral("port"), 443}}));
+        CHECK(o.keys() == QStringList({QStringLiteral("address"), QStringLiteral("bound_if"), QStringLiteral("mtu"), QStringLiteral("prime_echo_target"),
+                                       QStringLiteral("probe"), QStringLiteral("uapi")}));
+        CHECK(!uapi.contains(QStringLiteral("keepalive")) && !uapi.startsWith(QStringLiteral("set=")));
+        // the same keys in the other encodings, IPv6, a pre-shared key, no echo, no mtu, unknown interface
+        ScanAwgMiniInput v6 = testAwgInput();
+        v6.privateKey = QStringLiteral("0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F20");
+        v6.address = QStringLiteral("fd00::fa/128");
+        v6.endpoint = QStringLiteral("[2001:db8::5]:51820");
+        v6.probeIp = QStringLiteral("2001:db8::7");
+        v6.presharedKey = QString::fromLatin1(QByteArray(32, 'k').toBase64());
+        v6.echoTarget.clear();
+        v6.mtu = 0;
+        v6.boundIf = -1;
+        const QJsonObject o6 = QJsonDocument::fromJson(scanAwgMiniConfig(v6).toUtf8()).object();
+        const QString u6 = o6.value(QStringLiteral("uapi")).toString();
+        CHECK(u6.contains(QStringLiteral("private_key=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\n"))
+              && u6.contains(QStringLiteral("preshared_key=") + QString::fromLatin1(QByteArray(32, 'k').toHex()) + QStringLiteral("\n"))
+              && u6.contains(QStringLiteral("endpoint=[2001:db8::5]:51820\n")) && u6.endsWith(QStringLiteral("allowed_ip=2001:db8::7/128\n")));
+        CHECK(o6.value(QStringLiteral("address")).toString() == QLatin1String("fd00::fa/128") && !o6.contains(QStringLiteral("mtu"))
+              && o6.value(QStringLiteral("prime_echo_target")).isNull() && o6.value(QStringLiteral("bound_if")).isNull());
+        // refusals: never a session without what it needs
+        const auto refused = [](void (*edit)(ScanAwgMiniInput &)) {
+            ScanAwgMiniInput in = testAwgInput();
+            edit(in);
+            QString why;
+            const QString c = scanAwgMiniConfig(in, &why);
+            return c.isEmpty() ? why : QString();
+        };
+        CHECK(refused([](ScanAwgMiniInput &i) { i.address.clear(); }) == QLatin1String("awg_no_address"));
+        CHECK(refused([](ScanAwgMiniInput &i) { i.address = QStringLiteral("100.64.0.250/33"); }) == QLatin1String("awg_no_address"));
+        CHECK(refused([](ScanAwgMiniInput &i) { i.address = QStringLiteral("tunnel.local/32"); }) == QLatin1String("awg_no_address"));
+        CHECK(refused([](ScanAwgMiniInput &i) { i.privateKey = QStringLiteral("short"); }) == QLatin1String("awg_no_key"));
+        CHECK(refused([](ScanAwgMiniInput &i) { i.peerPublicKey.clear(); }) == QLatin1String("awg_no_peer_key"));
+        CHECK(refused([](ScanAwgMiniInput &i) { i.presharedKey = QStringLiteral("nope"); }) == QLatin1String("awg_no_peer_key"));
+        CHECK(refused([](ScanAwgMiniInput &i) { i.endpoint = QStringLiteral("node.example:51820"); }) == QLatin1String("awg_no_endpoint"));
+        CHECK(refused([](ScanAwgMiniInput &i) { i.endpoint = QStringLiteral("203.0.113.5"); }) == QLatin1String("awg_no_endpoint"));
+        CHECK(refused([](ScanAwgMiniInput &i) { i.probeIp = QStringLiteral("api.tribe.example"); }) == QLatin1String("awg_no_api_ip"));
+        CHECK(refused([](ScanAwgMiniInput &i) { i.probeHost.clear(); }) == QLatin1String("awg_no_api_ip"));
+        CHECK(refused([](ScanAwgMiniInput &i) { i.obfuscation << qMakePair(QStringLiteral("endpoint"), QStringLiteral("1.2.3.4:1")); })
+              == QLatin1String("awg_bad_param")); // a param may not smuggle a structural line
+        CHECK(refused([](ScanAwgMiniInput &i) { i.obfuscation << qMakePair(QStringLiteral("jc"), QStringLiteral("4\npublic_key=00")); })
+              == QLatin1String("awg_bad_param"));
+        CHECK(refused([](ScanAwgMiniInput &i) { i.obfuscation << qMakePair(QStringLiteral("j c"), QStringLiteral("4")); }) == QLatin1String("awg_bad_param"));
+        CHECK(refused([](ScanAwgMiniInput &i) { i.echoTarget = QStringLiteral("echo.example"); }) == QLatin1String("awg_bad_param"));
+        CHECK(refused([](ScanAwgMiniInput &i) { i.mtu = 9000; }) == QLatin1String("awg_bad_mtu"));
+        // the typed builder: an awg_mini without the address is never emitted, its id + reason come back
+        ScanCandidate awg;
+        awg.id = QStringLiteral("2");
+        awg.kind = ScanProbeKind::AwgMini;
+        awg.origin = ScanOrigin::Own;
+        awg.awgEchoTarget = QStringLiteral("10.8.0.9");
+        awg.costBytes = 85292;
+        ScanCandidate awg3 = awg;
+        awg3.id = QStringLiteral("3");
+        ScanCandidate leg;
+        leg.id = QStringLiteral("4:xray");
+        leg.kind = ScanProbeKind::XrayLeg;
+        leg.entryIp = QStringLiteral("10.0.0.1");
+        leg.entryPort = 443;
+        leg.reachAtMs = 0;
+        ScanCandidate emptyCfg = leg;
+        emptyCfg.id = QStringLiteral("5:xray");
+        QList<QPair<QString, QString>> ref;
+        const QList<ScanHostCandidate> built = scanBuildHostCandidates(
+            QList<ScanCandidate>{awg, awg3, leg, emptyCfg},
+            [](const ScanCandidate &c) { return c.id == QLatin1String("5:xray") ? QString() : QStringLiteral("{\"outbound\":{}}"); },
+            [](const ScanCandidate &c) {
+                ScanAwgMiniInput in = testAwgInput();
+                in.echoTarget.clear(); // the candidate's echo target fills it
+                if (c.id == QLatin1String("3"))
+                    in.address.clear();
+                return in;
+            },
+            &ref);
+        CHECK(built.size() == 2 && built.at(0).id == QLatin1String("2") && built.at(1).id == QLatin1String("4:xray"));
+        CHECK(QJsonDocument::fromJson(built.at(0).config.toUtf8()).object().value(QStringLiteral("prime_echo_target")).toString() == QLatin1String("10.8.0.9"));
+        CHECK(ref.size() == 2 && ref.at(0) == qMakePair(QStringLiteral("3"), QStringLiteral("awg_no_address"))
+              && ref.at(1) == qMakePair(QStringLiteral("5:xray"), QStringLiteral("config")));
+        // the redaction covers the config's secret fields wherever a parsed config shows up
+        const QByteArray red = scanCompact(scanRedactForLog(QJsonDocument::fromJson(built.at(0).config.toUtf8()).object()).toObject());
+        CHECK(!red.contains("private_key=") && !red.contains("100.64.0.250") && red.contains("api.tribe.example") && red.contains("<redacted>"));
+        // and the start request through the typed builder keeps every other field
+        ScanAction a;
+        a.kind = ScanActionKind::StartHostScan;
+        a.scanId = QStringLiteral("scan-1");
+        a.candidates = {awg, awg3, leg};
+        a.baseIps = {QStringLiteral("198.51.100.7"), QStringLiteral("2001:db8::7")};
+        a.deadlineMs = 9000;
+        QList<QPair<QString, QString>> ref2;
+        const ScanStartRequest r = scanBuildStartRequest(a, QStringLiteral("tsc1.TEST"), QStringLiteral("https://api.tribe.example"), ScanAccess(),
+                                                         [](const ScanCandidate &) { return QStringLiteral("{}"); },
+                                                         [](const ScanCandidate &c) {
+                                                             ScanAwgMiniInput in = testAwgInput();
+                                                             if (c.id == QLatin1String("3"))
+                                                                 in.address.clear();
+                                                             return in;
+                                                         },
+                                                         &ref2);
+        CHECK(r.candidates.size() == 2 && ref2.size() == 1 && r.probeBaseIps == a.baseIps && r.deadlineMs == 9000);
+        // the 3c1f55a5e builder keeps its behaviour (every config as given)
+        CHECK(scanBuildHostCandidates(QList<ScanCandidate>{awg, emptyCfg}, [](const ScanCandidate &) { return QString(); }).size() == 2);
+    }
+    // 2. probe.base_ips: optional, 1..8 IP literals; the machine passes the coordinator's (filtered)
+    {
+        ScanStartRequest r = sampleStart();
+        CHECK(!scanEncodeStart(r).value(QStringLiteral("probe")).toObject().contains(QStringLiteral("base_ips"))); // absent when none
+        r.probeBaseIps = {QStringLiteral("198.51.100.7"), QStringLiteral("2001:db8::7")};
+        const QJsonObject j = scanEncodeStart(r);
+        ScanHostRequest d;
+        CHECK(scanDecodeRequest(scanCompact(j), d) == ScanHostError::None && d.start.probeBaseIps == r.probeBaseIps);
+        QString detail;
+        CHECK(scanDecodeRequest(withField(j, QStringLiteral("probe.base_ips"), QJsonArray{QStringLiteral("api.example")}), d, &detail)
+                  == ScanHostError::BadRequest && detail == QLatin1String("probe.base_ips"));
+        QJsonArray nine;
+        for (int i = 1; i <= 9; ++i)
+            nine << QStringLiteral("198.51.100.%1").arg(i);
+        CHECK(scanDecodeRequest(withField(j, QStringLiteral("probe.base_ips"), nine), d) == ScanHostError::BadRequest);
+        CHECK(scanDecodeRequest(withField(j, QStringLiteral("probe.base_ips"), QJsonArray()), d) == ScanHostError::BadRequest);
+        CHECK(scanDecodeRequest(withField(j, QStringLiteral("probe.base_ips"), QJsonValue::Null), d) == ScanHostError::None && d.start.probeBaseIps.isEmpty());
+        World w = baseWorld("baseips", hostMac(), ScanNetKind::Wifi);
+        w.probeBaseIps = {QStringLiteral("198.51.100.7"), QStringLiteral("api.tribe.example"), QStringLiteral("198.51.100.7")};
+        for (int i = 1; i <= 9; ++i)
+            w.probeBaseIps << QStringLiteral("203.0.113.%1").arg(i);
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QStringLiteral("1"), true), kT0);
+        const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        const ScanAction *start = s.find(ScanActionKind::StartHostScan);
+        CHECK(start && start->baseIps.size() == kScanProbeBaseIpsMax && start->baseIps.first() == QLatin1String("198.51.100.7")
+              && !start->baseIps.contains(QStringLiteral("api.tribe.example")));
+        CHECK(scanActionToJson(*start).value(QStringLiteral("base_ips")).toArray().size() == kScanProbeBaseIpsMax);
+        ScanMachine none(w.caps);
+        none.opened(openOf(baseWorld("baseips0", hostMac(), ScanNetKind::Wifi), QStringLiteral("1"), true), kT0);
+        const ScanStep s0 = none.manifestReady(manifestInputFrom(manifestArgs(baseWorld("baseips0", hostMac(), ScanNetKind::Wifi))), kT0 + 50);
+        CHECK(s0.find(ScanActionKind::StartHostScan) && !scanActionToJson(*s0.find(ScanActionKind::StartHostScan)).contains(QStringLiteral("base_ips")));
+    }
+    // 4. named extras: candidate bytes / total_ms (per job), item dns detail, bind_failed
+    {
+        ScanStartRequest r = sampleStart();
+        r.candidates[0].bytes = 24576;
+        r.candidates[0].totalMs = 3000;
+        const QJsonObject j = scanEncodeStart(r);
+        ScanHostRequest d;
+        CHECK(scanDecodeRequest(scanCompact(j), d) == ScanHostError::None && d.start.candidates.at(0).bytes == 24576
+              && d.start.candidates.at(0).totalMs == 3000 && d.start.candidates.at(1).bytes == 0);
+        CHECK(!scanEncodeStart(sampleStart()).value(QStringLiteral("candidates")).toArray().at(0).toObject().contains(QStringLiteral("bytes")));
+        QJsonArray cs = j.value(QStringLiteral("candidates")).toArray();
+        QJsonObject c0 = cs.at(0).toObject();
+        c0.insert(QStringLiteral("bytes"), 100); // below 1024
+        cs[0] = c0;
+        QJsonObject bad = j;
+        bad.insert(QStringLiteral("candidates"), cs);
+        CHECK(scanDecodeRequest(scanCompact(bad), d) == ScanHostError::BadRequest);
+        c0.insert(QStringLiteral("bytes"), 24576);
+        c0.insert(QStringLiteral("total_ms"), 99999);
+        cs[0] = c0;
+        bad.insert(QStringLiteral("candidates"), cs);
+        CHECK(scanDecodeRequest(scanCompact(bad), d) == ScanHostError::BadRequest);
+        // bind_failed: the item is «Не проверено» (reason bind_failed), no tunnel action; the host error too
+        ScanProbeFacts f = goodData();
+        f.error = ScanProbeError::BindFailed;
+        f.httpStatus = 0;
+        f.bytesReceived = 0;
+        CHECK(scanClassify(ownIn(f), ScanTunables()).cls == ScanClass::NotVerified
+              && scanClassify(ownIn(f), ScanTunables()).reason == QLatin1String("bind_failed"));
+        CHECK(QLatin1String(scanProbeErrorName(ScanProbeError::BindFailed)) == QLatin1String("bind_failed")
+              && scanProbeErrorFrom(QStringLiteral("bind_failed")) == ScanProbeError::BindFailed);
+        World w = baseWorld("bind", hostMac(), ScanNetKind::Wifi);
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QStringLiteral("1"), true), kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        ScanProbeFacts b;
+        b.id = QStringLiteral("4:xray");
+        b.seq = 1;
+        b.bytesRequested = 65536;
+        b.error = ScanProbeError::BindFailed;
+        const ScanStep sb = m.hostProgress(progressOf(m, {b}), kT0 + 400);
+        for (const ScanAction &a : sb.actions)
+            CHECK(!scanActionTouchesTunnel(a.kind));
+        bool nv = false;
+        for (const ScanRowView &r2 : m.view(kT0 + 400).rows)
+            nv = nv || (r2.id == QLatin1String("4:xray") && !r2.verified && r2.notVerifiedReason == QLatin1String("bind_failed"));
+        CHECK(nv); // «Не проверено», reason bind_failed
+        CHECK(scanHostFailureReason(ScanHostError::BindFailed) == QLatin1String("host_bind_failed"));
+    }
+    // 5a. reportCheckRefused: a notice, no «sent» / «will be sent», the card as before, the queue state kept
+    {
+        World w = baseWorld("refused", hostMac(), ScanNetKind::Wifi);
+        w.current = QStringLiteral("1");
+        w.reportRefuse = QStringLiteral("queue_full");
+        w.script << qMakePair(qint64(0), at("opened", openArgs(w, w.current, true)));
+        w.script << qMakePair(qint64(9000), at("check_tapped"));
+        w.runMs = 12000;
+        Driver d(w);
+        d.run();
+        CHECK(countActions(d, ScanActionKind::StartReportCheck) == 1 && shadeCount(d, "report_queue_full") == 1
+              && !hasShade(d, "report_sent") && !hasShade(d, "report_queued"));
+        const QJsonObject card = lastView(d).value(QStringLiteral("card")).toObject();
+        CHECK(card.value(QStringLiteral("mode")).toString() == QLatin1String("filled") && card.value(QStringLiteral("button")).toString() == QLatin1String("ready")
+              && !card.contains(QStringLiteral("report_queue_full")));
+        CHECK(viewAt(d, 9100).value(QStringLiteral("card")).toObject().value(QStringLiteral("mode")).toString() == QLatin1String("checking"));
+        // another diagnostic runs: its own notice; a refusal for another report changes nothing
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QStringLiteral("1"), true), kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        m.reportQueueState(false, kT0 + 60);
+        const ScanStep st = m.reportLinkTapped(kT0 + 70); // not in the empty state: nothing
+        CHECK(st.actions.isEmpty());
+        m.tick(kT0 + 50 + 8000);
+        m.lightFact(ScanLightFact{ScanFactKind::Services, ScanFactState::Done, {2, 2, 2, 2}}, kT0 + 8100);
+        m.lightFact(ScanLightFact{ScanFactKind::Sites, ScanFactState::Done, {}, true}, kT0 + 8100);
+        const ScanStep ck = m.checkTapped(kT0 + 8200);
+        const ScanAction *rc = ck.find(ScanActionKind::StartReportCheck);
+        CHECK(rc && m.reportCheckRefused(QStringLiteral("report-other"), QStringLiteral("busy"), kT0 + 8300).actions.isEmpty());
+        const ScanStep busy = m.reportCheckRefused(rc->reportId, QStringLiteral("busy"), kT0 + 8400);
+        CHECK(busy.find(ScanActionKind::ShowShade) && busy.find(ScanActionKind::ShowShade)->shade.textKey == QLatin1String("report_check_busy"));
+        CHECK(m.view(kT0 + 8400).card.mode == ScanCardMode::Filled && !m.view(kT0 + 8400).card.reportQueueFull);
+        CHECK(m.view(kT0 + 8400).card.sites.state == ScanFactState::Done && m.view(kT0 + 8400).card.sites.ok); // restored
+        CHECK(m.checkTapped(kT0 + 8500).has(ScanActionKind::StartReportCheck)); // a new try is possible
+    }
+    // 5b. «Понял» in the no-scan budget state: close + the Wi-Fi intent, as for the empty result
+    {
+        World w = baseWorld("gotit_budget", hostMac(), ScanNetKind::Cellular);
+        QJsonArray ledger;
+        ledger << QJsonObject{{QStringLiteral("at_ms"), double(kT0 - 20 * 60000)}, {QStringLiteral("bytes"), 4.95 * 1024 * 1024}, {QStringLiteral("cellular"), true}};
+        ScanMachine m(w.caps);
+        m.restoreBudget(ledger);
+        m.opened(openOf(w, QString(), false), kT0);
+        CHECK(m.phase() == ScanPhase::NoScan && m.view(kT0).empty.reason == QLatin1String("budget"));
+        const ScanStep g = m.gotItTapped(kT0 + 100);
+        CHECK(g.has(ScanActionKind::CloseScreen) && m.wifiIntentUntil() == kT0 + 100 + 1800000 && !m.screenOpen());
+        bool intent = false;
+        for (const ScanAction &a : g.actions)
+            intent = intent || a.shade.textKey == QLatin1String("wifi_intent");
+        CHECK(intent);
+        // another no-scan reason: «Понял» does nothing there
+        ScanMachine o(w.caps);
+        o.opened(openOf(w, QString(), false), kT0);
+        o.manifestUnavailable(QStringLiteral("service_off"), kT0 + 50);
+        CHECK(o.gotItTapped(kT0 + 100).actions.isEmpty() && o.wifiIntentUntil() == 0);
+    }
+    // 5c. hostFailed with the host's detail: host_kill_switch on the screen and in the Doctor summary
+    {
+        CHECK(scanHostFailureReason(ScanHostError::Internal, QStringLiteral("kill_switch_exemption")) == QLatin1String("host_kill_switch"));
+        CHECK(scanHostFailureReason(ScanHostError::Internal) == QLatin1String("host_internal"));
+        CHECK(scanHostFailureReason(ScanHostError::Internal, QStringLiteral("Pool Exhausted")) == QLatin1String("host_pool_exhausted"));
+        CHECK(scanHostFailureReason(ScanHostError::Internal, QString(64, QLatin1Char('x'))).size() == 32);
+        World w = baseWorld("killswitch", hostMac(), ScanNetKind::Wifi);
+        w.nodes = ownOnly(w.nodes);
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QString(), false), kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        m.hostFailed(m.scanId(), ScanHostError::Internal, kT0 + 70, false, QStringLiteral("kill_switch_exemption"));
+        CHECK(m.view(kT0 + 70).empty.reason == QLatin1String("host_kill_switch") && !m.draining());
+        const QJsonObject sum = m.lastSummary();
+        CHECK(sum.value(QStringLiteral("stop_reason")).toString() == QLatin1String("host_kill_switch") && sum.value(QStringLiteral("schema")).toInt() == 1);
+        for (const QString &k : sum.keys())
+            CHECK((QStringList{QStringLiteral("schema"), QStringLiteral("network_key"), QStringLiteral("manifest_revision"), QStringLiteral("candidates"),
+                               QStringLiteral("counts"), QStringLiteral("top"), QStringLiteral("not_verified_reasons"), QStringLiteral("stop_reason"),
+                               QStringLiteral("duration_ms"), QStringLiteral("bytes_spent"), QStringLiteral("caps")}).contains(k));
+        // with fresh results the stop reason is the host's too
+        ScanMachine r(w.caps);
+        r.opened(openOf(w, QString(), false), kT0);
+        r.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        ScanProbeFacts f = goodData();
+        f.id = QStringLiteral("2:xray");
+        f.egressNode = QStringLiteral("2");
+        f.seq = 1;
+        r.hostProgress(progressOf(r, {f}, 83000, 0), kT0 + 900);
+        r.hostFailed(r.scanId(), ScanHostError::Internal, kT0 + 1000, true, QStringLiteral("kill_switch_exemption"));
+        CHECK(r.phase() == ScanPhase::Done && r.lastSummary().value(QStringLiteral("stop_reason")).toString() == QLatin1String("host_kill_switch"));
+    }
+    // candidateRefused: the builder could not make the probe - «Не проверено» with its reason, the scan goes on
+    {
+        World w = baseWorld("cand_refused", hostMac(), ScanNetKind::Wifi);
+        w.awgMini = true;
+        w.numbers.insert(QStringLiteral("scan_awg_concurrency"), 2);
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QStringLiteral("4:xray"), true), kT0);
+        const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        bool awgInHost = false;
+        for (const ScanCandidate &c : s.find(ScanActionKind::StartHostScan)->candidates)
+            awgInHost = awgInHost || (c.id == QLatin1String("2") && c.kind == ScanProbeKind::AwgMini);
+        CHECK(awgInHost);
+        m.candidateRefused(QStringLiteral("2"), QStringLiteral("awg_no_address"), kT0 + 60);
+        bool shown = false;
+        for (const ScanRowView &r : m.view(kT0 + 60).rows)
+            shown = shown || (r.id == QLatin1String("2") && r.state == ScanRowState::NotVerified && r.notVerifiedReason == QLatin1String("awg_no_address"));
+        CHECK(shown && m.phase() == ScanPhase::Reach);
+        ScanProbeFacts late = goodData(); // a late item for it is ignored
+        late.id = QStringLiteral("2");
+        late.seq = 1;
+        late.handshakeOk = true;
+        late.egressNode = QStringLiteral("2");
+        m.hostProgress(progressOf(m, {late}), kT0 + 500);
+        for (const ScanRowView &r : m.view(kT0 + 500).rows)
+            CHECK(r.id != QLatin1String("2") || !r.verified);
+        CHECK(m.candidateRefused(QStringLiteral("nope"), QStringLiteral("x"), kT0 + 600).actions.isEmpty());
+    }
+    // 3. an opening attempt that never left the interface (null) + a failed closing one: no exclusion
+    {
+        const ScanNetSource ne{QStringLiteral("ne"), 0xe2ULL, 1};
+        const QString st = QStringLiteral("g|s");
+        CHECK(scanExclusionWhy(false, ScanAccessAttempt(), st, attemptOf(false, 7000, ne), st, st, {}, 200, 900) == QLatin1String("attempt_missing"));
+        ScanHostProgress p;
+        p.scanId = QStringLiteral("s");
+        p.phase = QStringLiteral("data");
+        QJsonObject pj = scanEncodeProgress(p);
+        pj.insert(QStringLiteral("access"), QJsonObject{{QStringLiteral("attempted"), false}});
+        CHECK(!scanDecodeReply(scanCompact(pj)).progress.access.attempted);
     }
 }
 
@@ -2795,6 +3142,7 @@ int main(int argc, char **argv)
     reviewFixes();
     planV22();
     hostFailures();
+    contractV23();
     properties();
     if (g_fail) {
         std::printf("scan_core_check: %d of %d FAILED\n", g_fail, g_total);

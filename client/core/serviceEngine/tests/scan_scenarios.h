@@ -1264,6 +1264,114 @@ inline QList<Scenario> scenarios()
                       f.check(!d.m.draining() && d.m.ledger().spentInHour(d.now, true) == 20480 + grant, QStringLiteral("whole grant"));
                   }};
 
+    // 36-41. Contract pass of 16.11 (the engine's additions made explicit).
+    // An opening access attempt that never left the interface (dns / bind / no_route: null) and a closing
+    // one that failed after packets left: not a bracket - no exclusion.
+    l << Scenario{QStringLiteral("exclusion_opening_not_attempted"),
+                  {QStringLiteral("opening not attempted + closing failed -> no exclusion")},
+                  [exclWorld] {
+                      World w = exclWorld("exclusion_opening_not_attempted");
+                      w.openingSkipped = true;
+                      w.manifestAccess = false; // the window: the app's own netinfo got nothing either
+                      return w;
+                  },
+                  exclNot};
+    // The desktop service cannot open its kill switch for probes: the start is refused with that detail.
+    l << Scenario{QStringLiteral("host_kill_switch"),
+                  {QStringLiteral("refused start with a detail -> host_kill_switch on the screen and in the summary")},
+                  [] {
+                      World w = baseWorld("host_kill_switch", hostMac(), ScanNetKind::Wifi);
+                      w.nodes = ownOnly(w.nodes);
+                      w.hostRefusesStart = QStringLiteral("internal");
+                      w.hostRefusesDetail = QStringLiteral("kill_switch_exemption");
+                      w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
+                      w.runMs = 4000;
+                      return w;
+                  },
+                  [](const Driver &d, Fail &f) {
+                      const QJsonObject v = lastView(d);
+                      f.check(phaseOf(v) == QLatin1String("no_scan") && v.value(QLatin1String("empty")).toObject().value(QLatin1String("reason")).toString()
+                                  == QLatin1String("host_kill_switch"), QStringLiteral("host_kill_switch"));
+                      f.check(d.m.lastSummary().value(QLatin1String("stop_reason")).toString() == QLatin1String("host_kill_switch"), QStringLiteral("summary"));
+                      f.check(!d.m.draining() && countActions(d, ScanActionKind::FreezeHostScan) == 0, QStringLiteral("settled at once"));
+                  }};
+    // The engine refuses the full check (the queue filled in a race): a notice, never «sent» / «will be sent».
+    l << Scenario{QStringLiteral("report_check_refused"),
+                  {QStringLiteral("refused check -> report_queue_full, card back to filled")},
+                  [] {
+                      World w = baseWorld("report_check_refused", hostMac(), ScanNetKind::Wifi);
+                      w.current = QStringLiteral("1");
+                      w.reportRefuse = QStringLiteral("queue_full");
+                      w.script << qMakePair(qint64(0), at("opened", openArgs(w, w.current, true)));
+                      w.script << qMakePair(qint64(9000), at("check_tapped"));
+                      w.runMs = 11000;
+                      return w;
+                  },
+                  [](const Driver &d, Fail &f) {
+                      f.check(shadeCount(d, "report_queue_full") == 1 && !hasShade(d, "report_sent") && !hasShade(d, "report_queued"),
+                              QStringLiteral("notice only"));
+                      f.check(lastView(d).value(QLatin1String("card")).toObject().value(QLatin1String("mode")).toString() == QLatin1String("filled"),
+                              QStringLiteral("card filled again"));
+                  }};
+    // «Понял» on «no scan: budget» (the cellular hour used up): close and arm the Wi-Fi intent.
+    l << Scenario{QStringLiteral("got_it_budget_no_scan"),
+                  {QStringLiteral("budget no-scan: got it closes and arms the Wi-Fi intent")},
+                  [] {
+                      World w = baseWorld("got_it_budget_no_scan", hostMac(), ScanNetKind::Cellular);
+                      QJsonArray ledger;
+                      ledger << QJsonObject{{QStringLiteral("at_ms"), double(kT0 - 20 * 60000)}, {QStringLiteral("bytes"), 4.95 * 1024 * 1024},
+                                            {QStringLiteral("cellular"), true}};
+                      w.ledger = ledger;
+                      w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
+                      w.script << qMakePair(qint64(2000), at("got_it"));
+                      w.runMs = 3000;
+                      return w;
+                  },
+                  [](const Driver &d, Fail &f) {
+                      f.check(phaseOf(viewAt(d, 1000)) == QLatin1String("no_scan") && countActions(d, ScanActionKind::RequestManifest) == 0,
+                              QStringLiteral("budget no-scan"));
+                      f.check(d.closes.size() == 1 && hasShade(d, "wifi_intent") && d.m.wifiIntentUntil() > 0, QStringLiteral("closed, intent armed"));
+                  }};
+    // awg_mini with the device's own tunnel address unknown: «Не проверено» awg_no_address, never probed.
+    l << Scenario{QStringLiteral("awg_no_address"),
+                  {QStringLiteral("no device address -> awg_mini not verified")},
+                  [] {
+                      World w = baseWorld("awg_no_address", hostMac(), ScanNetKind::Wifi);
+                      w.awgMini = true;
+                      w.awgAddressKnown = false;
+                      w.numbers.insert(QStringLiteral("scan_awg_concurrency"), 2);
+                      for (const NodeSpec &n : w.nodes)
+                          if (n.transport == ScanTransport::Xray)
+                              w.out[n.id].reachOk = false; // nothing else works: the «Не проверено» rows show
+                      w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
+                      w.runMs = 12000;
+                      return w;
+                  },
+                  [](const Driver &d, Fail &f) {
+                      bool awgProbed = false;
+                      for (const ScanAction &a : actionsOf(d, ScanActionKind::StartHostScan))
+                          for (const ScanCandidate &c : a.candidates)
+                              awgProbed = awgProbed || c.kind == ScanProbeKind::AwgMini;
+                      f.check(!awgProbed, QStringLiteral("no awg_mini scheduled"));
+                      f.check(d.m.lastSummary().value(QLatin1String("not_verified_reasons")).toObject().value(QLatin1String("awg_no_address")).toInt() >= 1,
+                              QStringLiteral("reason awg_no_address"));
+                  }};
+    // probe.base_ips from the coordinator reach the host's start (filtered, at most 8).
+    l << Scenario{QStringLiteral("probe_base_ips"),
+                  {QStringLiteral("base IPs passed to scan_start")},
+                  [] {
+                      World w = baseWorld("probe_base_ips", hostMac(), ScanNetKind::Wifi);
+                      w.nodes = ownOnly(w.nodes);
+                      w.probeBaseIps = {QStringLiteral("198.51.100.7"), QStringLiteral("2001:db8::7"), QStringLiteral("api.example")};
+                      w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
+                      w.runMs = 10000;
+                      return w;
+                  },
+                  [](const Driver &d, Fail &f) {
+                      const ScanAction a = actionsOf(d, ScanActionKind::StartHostScan).value(0);
+                      f.check(a.baseIps == QStringList({QStringLiteral("198.51.100.7"), QStringLiteral("2001:db8::7")}), QStringLiteral("base_ips"));
+                  }};
+
     return l;
 }
 
