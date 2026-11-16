@@ -772,6 +772,10 @@ void TribeScanner::doRequestManifest(const ScanAction &a)
     m_manifests.insert(a.requestId, pm);
     const QString id = a.requestId;
     QPointer<TribeScanner> self(this);
+    if (m_policy.ownNamPerScan) // review R4: closing the screen stops the chain's next step
+        m_manifestCancel = std::make_shared<bool>(false);
+    else
+        m_manifestCancel.reset();
     m_api->fetchManifest(a.networkKey, a.costBytes, now(), [self, id](const ScanApiClient::Manifest &r) {
         if (!self)
             return;
@@ -781,7 +785,7 @@ void TribeScanner::doRequestManifest(const ScanAction &a)
         it->result = r;
         it->manifestDone = true;
         self->manifestComplete(id);
-    });
+    }, m_manifestCancel);
     // The host's caps of this scan (iOS reports the composite capability per scan): asked beside the manifest.
     queryCaps([self, id]() {
         if (!self)
@@ -801,6 +805,11 @@ void TribeScanner::manifestComplete(const QString &id)
         return;
     const ScanApiClient::Manifest r = it->result;
     m_manifests.erase(it);
+    if (r.reason == QLatin1String("cancelled")) {
+        // review R4: the screen closed during the chain - nothing more of it; only its real bytes are reported.
+        dispatch(m_m.appRequestDone(id, r.bytes, now()));
+        return;
+    }
     if (id == m_manifestReqId && !r.ok && m_policy.forwardHostReason && r.reason == QLatin1String("manifest_unavailable")
         && m_host && m_host->availability() == ScanHostAvailability::Unavailable
         && m_host->unavailableReason() == QLatin1String("connecting")) {
@@ -1965,8 +1974,14 @@ void TribeScanner::closeScreen()
     if (m_policy.appSideOnlyWhenOpen && m_liveCancel)
         *m_liveCancel = true;
     // ownNamPerScan: the scan's app side is over - what close just sent (seats, outcomes) finishes on it, then it goes.
-    if (m_scanNam)
+    // Review R4: the manifest chain in flight starts no next step; requests that must still go out (a seat release
+    // after a late batch answer) use the closing manager while it lives - none is made for the closed screen.
+    if (m_manifestCancel)
+        *m_manifestCancel = true;
+    if (m_scanNam) {
+        m_closingNam = m_scanNam;
         retireScanNam(false, "closed");
+    }
 }
 void TribeScanner::stop() { dispatch(m_m.stopTapped(now())); }
 void TribeScanner::retry()
@@ -2266,6 +2281,23 @@ QNetworkAccessManager *TribeScanner::scanNetworkManager()
 {
     if (!m_policy.ownNamPerScan || !m_namFactory)
         return nullptr; // the app's manager, as before
+    if (!m_m.screenOpen() && !m_opening) {
+        // Review R4: the screen is closed - its survivors (seat release, outcomes) go on the manager retired at close;
+        // gone already (nothing ran on it any more): one for this request, retired as soon as it is idle. While close
+        // itself runs (the release and outcomes it sends), the scan's manager is not retired yet: that one.
+        if (m_scanNam)
+            return m_scanNam.data();
+        if (m_closingNam)
+            return m_closingNam.data();
+        QNetworkAccessManager *survivor = m_namFactory(this);
+        ++m_namsMade;
+        emitLog(QStringLiteral("scan network manager %1 (closed screen: one request)").arg(m_namsMade));
+        if (onNetworkManager)
+            onNetworkManager(survivor);
+        m_closingNam = survivor;
+        scanRetireNetworkManagerWhenIdle(survivor);
+        return survivor;
+    }
     const QString binding = scanNamBinding();
     if (m_scanNam && binding == m_scanNamBinding)
         return m_scanNam.data();

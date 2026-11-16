@@ -90,6 +90,8 @@ QNetworkAccessManager *scanNetworkManagerLike(const QNetworkAccessManager *engin
 // already sent (the release of seats, the outcomes) finish, it is deleted once idle (each reply is bounded by its
 // own timeout).
 void scanRetireNetworkManager(QNetworkAccessManager *nam, bool abortNow);
+// A manager made for one request after the screen closed (review R4): retired as soon as nothing runs on it.
+void scanRetireNetworkManagerWhenIdle(QNetworkAccessManager *nam);
 
 // The production layer: the app's QNAM (its edge / connection-cache handling covers these requests), the
 // request bound by armTimeout, the answer counted as it arrives and aborted the moment the count would pass
@@ -180,7 +182,10 @@ public:
         qint64 tokenExpiresAtMs = 0; // wall clock; 0 = unknown
     };
     // costBytes = the machine's reservation for the manifest + token pair (the cut of BOTH requests together).
-    void fetchManifest(const QString &networkKey, qint64 costBytes, qint64 nowMs, std::function<void(const Manifest &)> done);
+    // `cancel` (review R4): set once the screen closed - no further step of the chain starts (the token after a 304,
+    // the refetch after a newer revision); the run then ends with reason "cancelled" and its real bytes.
+    void fetchManifest(const QString &networkKey, qint64 costBytes, qint64 nowMs, std::function<void(const Manifest &)> done,
+                       std::shared_ptr<bool> cancel = nullptr);
     // POST /v1/scan/token alone (the Doctor's speed sample without a scan): token "" = refused / failed.
     void fetchToken(qint64 costBytes, qint64 nowMs, std::function<void(const QString &token, qint64 expiresAtMs, qint64 bytes)> done);
     // The tunnel_api_base of the stored manifest of a network key ("" = none / not verified).

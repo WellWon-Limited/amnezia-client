@@ -119,10 +119,25 @@ void scanRetireNetworkManager(QNetworkAccessManager *nam, bool abortNow)
         nam->deleteLater();
         return;
     }
+    // Re-checked queued (review R4): a request a finished reply's owner sends at once on this manager (a seat release
+    // after a late batch answer) is running by then, and keeps it.
     QObject::connect(nam, &QNetworkAccessManager::finished, nam, [nam, running]() {
-        if (!running())
-            nam->deleteLater();
+        QMetaObject::invokeMethod(
+            nam,
+            [nam, running]() {
+                if (!running())
+                    nam->deleteLater();
+            },
+            Qt::QueuedConnection);
     });
+}
+
+void scanRetireNetworkManagerWhenIdle(QNetworkAccessManager *nam)
+{
+    if (!nam)
+        return;
+    // Queued: the request it was made for is created right after (the caller's send), and keeps it.
+    QMetaObject::invokeMethod(nam, [nam]() { scanRetireNetworkManager(nam, false); }, Qt::QueuedConnection);
 }
 
 ScanQnamHttp::ScanQnamHttp(QNetworkAccessManager *nam, QObject *parent) : QObject(parent), m_nam(nam) {}
@@ -444,15 +459,19 @@ struct ScanApiClient::ManifestRun {
     Stored stored;
     Manifest result;
     bool refetched = false;
+    std::shared_ptr<bool> cancel; // review R4: the screen closed - no next step
     std::function<void(const Manifest &)> done;
+
+    bool cancelled() const { return cancel && *cancel; }
 
     qint64 left() const { return cost < 0 ? -1 : qMax<qint64>(0, cost - spent); }
 };
 
 void ScanApiClient::fetchManifest(const QString &networkKey, qint64 costBytes, qint64 nowMs,
-                                  std::function<void(const Manifest &)> done)
+                                  std::function<void(const Manifest &)> done, std::shared_ptr<bool> cancel)
 {
     auto run = std::make_shared<ManifestRun>();
+    run->cancel = std::move(cancel);
     run->networkKey = networkKey;
     run->cost = costBytes;
     run->now = nowMs;
@@ -493,6 +512,11 @@ void ScanApiClient::manifestGet(std::shared_ptr<ManifestRun> run, bool condition
         if (r.status == 304 && run->stored.ok) {
             run->result.fromStore = true;
             run->result.body = run->stored.obj;
+            if (run->cancelled()) { // review R4: closed meanwhile - no token request
+                run->result.reason = QStringLiteral("cancelled");
+                self->manifestFinish(run);
+                return;
+            }
             self->manifestToken(run);
             return;
         }
@@ -565,6 +589,12 @@ void ScanApiClient::manifestToken(std::shared_ptr<ManifestRun> run)
             return;
         }
         const qint64 rev = qint64(g.value(QLatin1String("upstream_revision")).toDouble(0));
+        if (rev > run->stored.revision && !run->refetched && run->cancelled()) {
+            run->result.ok = false; // review R4: closed meanwhile - no refetch
+            run->result.reason = QStringLiteral("cancelled");
+            self->manifestFinish(run);
+            return;
+        }
         if (rev > run->stored.revision && !run->refetched) {
             // A newer revision: the stored copy is dropped and the manifest refetched without If-None-Match.
             run->refetched = true;

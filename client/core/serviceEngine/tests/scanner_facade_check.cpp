@@ -4178,6 +4178,136 @@ static void caseProcessPinKindMove()
     }
 }
 
+// Review R4: the screen closes while the manifest chain runs - between the conditional request and its 304, or
+// between the token request and a grant with a newer revision. No next step goes out (no token, no refetch), no
+// manager is made for the closed screen, and none is alive once the chain ended.
+static void caseProcessCloseDuringManifestChain()
+{
+    for (const bool atToken : {false, true}) {
+        g_case = atToken ? QStringLiteral("process_close_before_refetch") : QStringLiteral("process_close_before_304");
+        World w(capsAndroidProcess());
+        w.host.gen = kScanServiceGen;
+        w.host.genKnown = true;
+        w.start();
+        QList<QPointer<QNetworkAccessManager>> made;
+        w.s->onNetworkManager = [&made](QNetworkAccessManager *n) { made << QPointer<QNetworkAccessManager>(n); };
+        w.s->setNetworkManagerFactory([](QObject *parent) { return new QNetworkAccessManager(parent); });
+        w.s->setPolicy(ScanProcessPolicy::all(true));
+        w.s->open();
+        w.run(20000); // a whole scan: the manifest is stored with its ETag
+        CHECK_EQ(w.phase(), QStringLiteral("done"));
+        w.s->close();
+        w.run(31000);
+        flushDeletes();
+        const int tokens = w.http.count("/v1/scan/token");
+        const int manifests = w.http.count("/v1/scan/manifest");
+        if (atToken) {
+            w.server.tokenRevision = 9; // the grant names a newer revision: today the chain would refetch
+            w.server.revision = 9;
+        } else {
+            w.server.manifestLatency = 300;
+        }
+        w.s->open();
+        w.run(atToken ? 60 : 100); // the 304 arrived and the token went out / the conditional request is in flight
+        CHECK_EQ(w.http.count("/v1/scan/manifest"), manifests + 1);
+        CHECK_EQ(w.http.count("/v1/scan/token"), atToken ? tokens + 1 : tokens);
+        const int madeAtClose = int(made.size());
+        w.s->close();
+        w.run(3000);
+        flushDeletes();
+        w.run(10);
+        flushDeletes();
+        CHECK_EQ(w.http.count("/v1/scan/token"), atToken ? tokens + 1 : tokens); // no token after close
+        CHECK_EQ(w.http.count("/v1/scan/manifest"), manifests + 1);              // no refetch after close
+        CHECK_EQ(int(made.size()), madeAtClose);                                  // no manager for the closed screen
+        int alive = 0;
+        for (const auto &n : made)
+            alive += n.isNull() ? 0 : 1;
+        CHECK_EQ(alive, 0);
+    }
+    // a survivor after close: the probe-batch answer comes after the screen closed, its seats are released - the
+    // release goes out, and no manager is alive afterwards (release 140 kept a new one until the next open)
+    {
+        g_case = QStringLiteral("process_close_late_batch");
+        World w(capsAndroidProcess());
+        w.host.gen = kScanServiceGen;
+        w.host.genKnown = true;
+        w.server.batchLatency = 1500;
+        w.start();
+        QList<QPointer<QNetworkAccessManager>> made;
+        w.s->onNetworkManager = [&made](QNetworkAccessManager *n) { made << QPointer<QNetworkAccessManager>(n); };
+        w.s->setNetworkManagerFactory([](QObject *parent) { return new QNetworkAccessManager(parent); });
+        w.s->setPolicy(ScanProcessPolicy::all(true));
+        w.s->open();
+        for (int i = 0; i < 200 && w.http.count("/v1/upstream/lease/probe-batch") == 0; ++i)
+            w.run(10);
+        CHECK_EQ(w.http.count("/v1/upstream/lease/probe-batch"), 1);
+        const int releases = w.http.count("/v1/upstream/lease/probe-batch/release");
+        w.s->close();
+        w.run(4000);
+        flushDeletes();
+        w.run(10);
+        flushDeletes();
+        CHECK(w.http.count("/v1/upstream/lease/probe-batch/release") > releases); // the late seats were released
+        int alive = 0;
+        for (const auto &n : made)
+            alive += n.isNull() ? 0 : 1;
+        CHECK_EQ(alive, 0);
+    }
+}
+
+// Review R4: a retired manager whose last reply's owner sends one more request on it at once (a seat release after a
+// late batch answer) keeps it until that one ended too - never deleted under a running reply; then it goes.
+static void caseRetiredNamKeepsItsSurvivor()
+{
+    g_case = QStringLiteral("retired_nam_survivor");
+    QTcpServer srv;
+    CHECK(srv.listen(QHostAddress::LocalHost, 0));
+    QObject::connect(&srv, &QTcpServer::newConnection, [&srv]() {
+        QTcpSocket *c = srv.nextPendingConnection();
+        QObject::connect(c, &QTcpSocket::readyRead, c, [c]() {
+            c->readAll();
+            c->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            c->disconnectFromHost();
+        });
+    });
+    QObject owner;
+    QPointer<QNetworkAccessManager> nam(new QNetworkAccessManager(&owner));
+    ScanQnamHttp http(nullptr);
+    IScanHttp::Request rq;
+    rq.nam = nam.data();
+    rq.url = QStringLiteral("http://127.0.0.1:%1/v1/upstream/lease/probe-batch").arg(srv.serverPort());
+    rq.maxBytes = 100000;
+    rq.timeoutMs = 5000;
+    bool first = false, second = false;
+    IScanHttp::Response got2;
+    http.send(rq, [&](const IScanHttp::Response &) {
+        first = true;
+        if (!nam)
+            return;
+        IScanHttp::Request r2 = rq; // the survivor, sent at once from the answer
+        r2.nam = nam.data();
+        r2.url = QStringLiteral("http://127.0.0.1:%1/v1/upstream/lease/probe-batch/release").arg(srv.serverPort());
+        http.send(r2, [&](const IScanHttp::Response &r) {
+            got2 = r;
+            second = true;
+        });
+    });
+    scanRetireNetworkManager(nam.data(), false); // retired while the first runs
+    QElapsedTimer t;
+    t.start();
+    while (!second && t.elapsed() < 5000)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    CHECK(first && second);
+    CHECK_EQ(got2.status, 200); // not aborted by a deletion under it
+    t.restart();
+    while (nam && t.elapsed() < 2000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+    CHECK(nam.isNull()); // then it went
+}
+
 // The scan's manager copies the app manager's settings (never its connections); retiring it.
 static void caseScanNamSettings()
 {
@@ -4362,6 +4492,8 @@ int main(int argc, char **argv)
     caseScanNamSettings();
     caseProcessRecordByPin();
     caseProcessPinKindMove();
+    caseProcessCloseDuringManifestChain();
+    caseRetiredNamKeepsItsSurvivor();
     caseProcessAppPath();
     caseProcessRenewAfterLoss();
     caseProcessNeverConnects();

@@ -187,6 +187,9 @@ if [ "${1:-}" = "--mutate" ]; then
     "process-manifest-failure-reason-generic@@TribeScanner.cpp@@            reason = QStringLiteral(\"host_vpn_blocked\");@@            ;"
     "process-pin-kind-not-told@@TribeScanner.cpp@@        m_m.hostPinKind(m_host->pathKind());@@        ;"
     "process-pin-kind-move-not-a-change@@TribeScanner.cpp@@            notifyNetwork(); // the same element, another pin kind@@            ; // the same element, another pin kind"
+    "process-manifest-chain-after-close@@TribeScanner.cpp@@    if (m_manifestCancel)\n        *m_manifestCancel = true;@@"
+    "process-nam-made-after-close@@TribeScanner.cpp@@    if (!m_m.screenOpen() && !m_opening) {\n        // Review R4@@    if (false) {\n        // Review R4"
+    "process-retire-deletes-under-survivor@@ScanApiClient.cpp@@        QMetaObject::invokeMethod(\n            nam,\n            [nam, running]() {\n                if (!running())\n                    nam->deleteLater();\n            },\n            Qt::QueuedConnection);@@        if (!running())\n            nam->deleteLater();"
   )
   caught=0; missed=0; broken=0
   printf '%-38s %s\n' "mutation" "result"

@@ -643,6 +643,8 @@ private:
     bool m_processMode = false;              // Android: features.scanner_android_probe_process and Xray offered
     NetworkManagerFactory m_namFactory;
     QPointer<QNetworkAccessManager> m_scanNam; // ownNamPerScan: the current scan's manager
+    QPointer<QNetworkAccessManager> m_closingNam; // review R4: the manager retired at close (its survivors run on it)
+    std::shared_ptr<bool> m_manifestCancel;    // review R4: the open manifest chain's cancel flag (set at close)
     QString m_scanNamBinding;                // scan id | network generation | tunnel epoch it was made for
     quint64 m_tunnelEpoch = 0;
     int m_namsMade = 0;
