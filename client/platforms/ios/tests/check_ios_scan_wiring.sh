@@ -13,6 +13,9 @@
 #     stopXray (inside the lifecycle gate, before hev and the core stop), the terminal lease answer (inside
 #     the gate, before the core stop), the WireGuard soft restart and configuration switch.
 #  4. Both new Swift files are in the NE build list and in the --ne-typecheck list.
+#  5. The tunnel lifecycle (review F1, F2): stopTunnel closes the host, a successful startTunnel reopens it, the
+#     dispatch takes the epoch of its receipt before going async, the WireGuard adapter gets the backend-restart
+#     callback when it is made (before it starts), and that callback never takes the lifecycle gate or waits.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "$HERE/.." && pwd)"
@@ -91,6 +94,11 @@ for b in branches:
 # 3. stop-all first
 stop_tunnel = body(provider, "override func stopTunnel(") or ""
 before(stop_tunnel, "tribeScanStopAllIfUsed(", "switch protoType", "stopTunnel: stop-all before the core stops")
+check(re.search(r"tribeScanStopAllIfUsed\(reason: \"[a-z_]+\", close: true\)", stop_tunnel) is not None,
+      "stopTunnel: the stop-all closes the host")
+start_tunnel = body(provider, "override func startTunnel(") or ""
+before(start_tunnel, "let completionHandler = tribeScanReopenOnSuccess(completionHandler)", "switch protoType",
+       "startTunnel: a successful start reopens the host (its completion wrapped before any start path)")
 xray = code(read(f"{ios}/PacketTunnelProvider+Xray.swift"))
 stop_xray = body(xray, "func stopXray(") or ""
 gate = body(stop_xray, "xrayNativeLifecycleGate.withExclusive") or ""
@@ -107,6 +115,18 @@ soft = body(wg, "func handleSoftRestartAppMessage(") or ""
 before(soft, "tribeScanStopAllIfUsed(", "softRestartBackendResult", "soft restart: stop-all before the backend restarts")
 switch = body(wg, "func handleWireguardAppMessage(") or ""
 before(switch, "tribeScanStopAllIfUsed(", ".update(tunnelConfiguration", "configuration switch: stop-all before the peer changes")
+start_wg = body(wg, "func startWireguard(") or ""
+before(start_wg, "WireGuardAdapter(with:", "tribeScanAttachAdapter(adapter)", "startWireguard: the backend-restart callback once the adapter exists")
+before(start_wg, "tribeScanAttachAdapter(adapter)", ".start(tunnelConfiguration", "startWireguard: the callback is set before the adapter starts")
+restart_cb = body(scan_glue, "func tribeScanBackendWillRestart(") or ""
+check(restart_cb != "" and "withExclusive" not in restart_cb and ".stopAll(" not in restart_cb and "wait(" not in restart_cb
+      and "requestStopAll(" in restart_cb, "the adapter's callback only requests a stop (no gate, no wait on its queue)")
+check(re.search(r"case \.rebind:\s*return", restart_cb) is not None and re.search(r"case \.stop, \.pause, \.restart:", restart_cb) is not None,
+      "the adapter's callback: stop / pause / restart request a stop, rebind keeps the scans")
+check("extension WireGuardAdapter: TribeBackendRestartObservable {}" in scan_glue, "the adapter's callback is active (conformance)")
+dispatch = body(scan_glue, "func tribeHandleScanMessageIfScan(") or ""
+before(dispatch, "lifecycle.epoch", ".async", "the dispatch takes the epoch of its receipt before going async")
+check("receivedEpoch: received" in dispatch, "the dispatch passes the epoch of its receipt to the host")
 check("override func sleep(" in scan_glue and "tribeScanStopAllIfUsed(" in (body(scan_glue, "override func sleep(") or ""),
       "sleep: stop-all")
 

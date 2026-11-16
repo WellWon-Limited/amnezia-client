@@ -94,13 +94,25 @@ for rr in d.values():
         [[ -n "$id" ]] || { echo "СТОП: нет пакета $ref для iOS в кеше conan" >&2; exit 1; }
         conan cache path "$ref#$id" 2>/dev/null
     }
-    AWG="${AWG_APPLE_PACKAGE_DIR:-$(pkg awg-apple/3.1.4-tribe.12 "s.get('os') == 'iOS'")}"
+    # AVPN (Scanner, L4): the awg-apple package of THIS tree's recipe (find_awg_apple_package.py), not merely the
+    # newest revision (re-exporting an older recipe makes it the newest again).
+    AWG="${AWG_APPLE_PACKAGE_DIR:-$(python3 -I "$SCRIPT_DIR/find_awg_apple_package.py" "$REPO_ROOT" iOS || true)}"
+    [[ -n "$AWG" ]] || AWG="$(pkg awg-apple/3.1.4-tribe.12 "s.get('os') == 'iOS'")"
     HEVP="${HEV_PACKAGE_DIR:-$(pkg hev-socks5-tunnel/2.15.0 "s.get('os') == 'iOS' and o.get('as_framework') == 'True'")}"
     OVPN="${OPENVPNADAPTER_PACKAGE_DIR:-$(pkg openvpnadapter/1.0.0 "s.get('os') == 'iOS'")}"
     WGS="$AWG/src/Sources"
     grep -q LibXrayTribeHTTP "$AWG/include/wireguard.h" || { echo "СТОП: $AWG без LibXrayTribeHTTP" >&2; exit 1; }
     grep -q LibXrayTribeOutboundStats "$AWG/include/wireguard.h" || { echo "СТОП: $AWG без LibXrayTribeOutboundStats" >&2; exit 1; }
     grep -q LibXrayTribeScanMessage "$AWG/include/wireguard.h" || { echo "СТОП: $AWG без LibXrayTribeScanMessage (патч 0013)" >&2; exit 1; }
+    # AVPN (Scanner, review F2): WireGuardAdapter conforms to TribeBackendRestartObservable exactly when the package's
+    # adapter has the backend-restart callback (otherwise the conformance does not compile, or the callback is left unset).
+    CONFORMS=0; grep -q '^extension WireGuardAdapter: TribeBackendRestartObservable' "$IOS_DIR/PacketTunnelProvider+Scan.swift" && CONFORMS=1
+    HAS_CB=0; grep -q 'tribeBackendWillRestart' "$AWG/src/Sources/WireGuardKit/WireGuardAdapter.swift" && HAS_CB=1
+    if [[ "$CONFORMS" != "$HAS_CB" ]]; then
+        echo "СТОП: адаптер пакета tribeBackendWillRestart=$HAS_CB, а conformance в PacketTunnelProvider+Scan.swift=$CONFORMS" >&2
+        exit 1
+    fi
+    echo "backend-restart callback: package=$HAS_CB conformance=$CONFORMS"
     sed 's/@BUILD_IOS_GROUP_IDENTIFIER@/group.typecheck/' "$IOS_DIR/GroupIdentifier.swift.in" > "$WORK_DIR/GroupIdentifier.swift"
     SDK=$(xcrun --sdk iphoneos --show-sdk-path)
     xcrun --sdk iphoneos swiftc -typecheck -target arm64-apple-ios16.0 -sdk "$SDK" -swift-version 5 \

@@ -315,6 +315,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func startTunnel(options: [String : NSObject]? = nil,
                               completionHandler: @escaping ((any Error)?) -> Void) {
+        let completionHandler = tribeScanReopenOnSuccess(completionHandler) // AVPN (Scanner, review F1): a started tunnel reopens the scan host
         tribeRuntimeGeneration = UUID().uuidString
         let metadata = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["tribeSessionMetadata"] as? [String: Any] ?? [:]
         // Кто поднял туннель: приложение и наши команды передают tribeStartSource, iOS (Настройки,
@@ -397,7 +398,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             store.record(source: "ne", event: "stop", fields: stop)
         }
 
-        tribeScanStopAllIfUsed(reason: "tunnel_stop") // AVPN (Scanner §2.3): probes end before any core stops
+        tribeScanStopAllIfUsed(reason: "tunnel_stop", close: true) // AVPN (Scanner §2.3): probes end before any core stops; host closed
         cancelPendingOpenVPNReconnect()
         cancelPendingNetworkChangeHandling()
 

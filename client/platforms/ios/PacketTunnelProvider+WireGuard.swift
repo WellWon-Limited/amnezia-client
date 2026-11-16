@@ -112,6 +112,7 @@ extension PacketTunnelProvider {
             }
             adapterBox.adapter = adapter
             wgAdapter = adapter
+            tribeScanAttachAdapter(adapter) // AVPN (Scanner, review F2): the adapter's own backend restarts end scans first
 
             // AVPN seamless roaming: политика ДО start() (адаптер читает её на своей очереди).
             let roaming = wgConfig.roamingPolicy
