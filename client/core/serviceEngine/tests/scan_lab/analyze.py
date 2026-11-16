@@ -131,9 +131,15 @@ for s in SCEN:
         print("leases 61 s later:", open(f"{L}/runs/{s}.leases-after-61s.json").read().strip())
     except FileNotFoundError:
         pass
-    engine_final = finals[-1].get("bytes_spent") if finals else None
+    # One final total per host scan (scenario A runs two scans): the engine's bytes are their sum, the same span
+    # the access-link and edge counters cover.
+    per_scan = {}
+    for i, f in enumerate(finals):
+        per_scan[f.get("scan_id") or f"#{i}"] = f.get("bytes_spent") or 0
+    engine_final = sum(per_scan.values()) if per_scan else None
     device_side = tot_link + netinfo_bytes
-    print(f"THREE NUMBERS: app ledger={ledger_sum} (app requests {app_sum} + host charge)  engine bytes_spent={engine_final}  "
+    print(f"THREE NUMBERS: app ledger={ledger_sum} (app requests {app_sum} + host charge)  engine bytes_spent={engine_final}"
+          f"{f' (sum of {len(per_scan)} scans)' if len(per_scan) > 1 else ''}  "
           f"backend probe bytes charged={redis_delta(s).get('tok_bytes')}  | device-side probe bytes measured={device_side} "
           f"(access link {tot_link} + netinfo {netinfo_bytes})"
           + (f"  engine vs measured {100.0 * (engine_final - device_side) / device_side:+.1f}%" if engine_final and device_side else ""))
