@@ -779,8 +779,9 @@ inline bool fail(QString *why, const QString &w)
         *why = w;
     return false;
 }
+// As the server's scan.py _NETWORK_KEY_RE: an ASN never starts with 0.
 inline const char *kNetworkKeyPattern =
-    "cell:[0-9]{3}-[0-9]{2,3}:(2g|3g|4g|5g|unknown)|cell:asn:[0-9]{1,10}:(2g|3g|4g|5g|unknown)|wifi:asn:[0-9]{1,10}|wifi|unknown";
+    "cell:[0-9]{3}-[0-9]{2,3}:(2g|3g|4g|5g|unknown)|cell:asn:[1-9][0-9]{0,9}:(2g|3g|4g|5g|unknown)|wifi:asn:[1-9][0-9]{0,9}|wifi|unknown";
 inline const char *kCodePattern = "[a-z][a-z0-9_]{0,31}";
 } // namespace detail
 
@@ -800,19 +801,25 @@ inline bool checkNetworkKeyValid(const QString &k)
 }
 
 // openapi DoctorScanSummary (additionalProperties false at every level): aggregates and candidate ids only.
+// Contract 1.7.0 added `seats_requested` (0..48) and the row's `evidence` (direct | exclusion); ScanMachine.h
+// buildSummary writes both, so the key lists here must follow the server's schema exactly - a key missing here
+// costs every report its `scan` block (scanCheckSubmit drops a summary this validator refuses). The contract
+// between the two files is tests/scan_summary_contract_check.cpp (the real machine's summaries through this).
 inline bool scanSummaryValid(const QJsonObject &s, QString *why = nullptr)
 {
     using namespace detail;
     static const QSet<QString> keys{QStringLiteral("schema"), QStringLiteral("network_key"), QStringLiteral("manifest_revision"),
                                     QStringLiteral("candidates"), QStringLiteral("counts"), QStringLiteral("top"),
                                     QStringLiteral("not_verified_reasons"), QStringLiteral("stop_reason"),
-                                    QStringLiteral("duration_ms"), QStringLiteral("bytes_spent"), QStringLiteral("caps")};
+                                    QStringLiteral("duration_ms"), QStringLiteral("bytes_spent"), QStringLiteral("caps"),
+                                    QStringLiteral("seats_requested")};
     static const QSet<QString> classes{QStringLiteral("works"), QStringLiteral("slow"), QStringLiteral("no_data"),
                                        QStringLiteral("unreachable"), QStringLiteral("leak"), QStringLiteral("not_verified")};
     static const QSet<QString> rowKeys{QStringLiteral("kind"), QStringLiteral("id"), QStringLiteral("class"),
-                                       QStringLiteral("ms"), QStringLiteral("probe")};
+                                       QStringLiteral("ms"), QStringLiteral("probe"), QStringLiteral("evidence")};
     static const QSet<QString> probes{QStringLiteral("tunnel"), QStringLiteral("full"), QStringLiteral("leg"),
                                       QStringLiteral("awg_mini")};
+    static const QSet<QString> evidences{QStringLiteral("direct"), QStringLiteral("exclusion")};
     for (auto it = s.constBegin(); it != s.constEnd(); ++it)
         if (!keys.contains(it.key()))
             return fail(why, QStringLiteral("scan.unknown_key:") + it.key().left(32));
@@ -854,8 +861,12 @@ inline bool scanSummaryValid(const QJsonObject &s, QString *why = nullptr)
                 return fail(why, QStringLiteral("scan.top.class"));
             if (r.contains(QStringLiteral("ms")) && !jsonIntIn(r.value(QStringLiteral("ms")), 0, 600000))
                 return fail(why, QStringLiteral("scan.top.ms"));
-            if (r.contains(QStringLiteral("probe")) && !probes.contains(r.value(QStringLiteral("probe")).toString()))
+            if (r.contains(QStringLiteral("probe"))
+                && (!r.value(QStringLiteral("probe")).isString() || !probes.contains(r.value(QStringLiteral("probe")).toString())))
                 return fail(why, QStringLiteral("scan.top.probe"));
+            if (r.contains(QStringLiteral("evidence"))
+                && (!r.value(QStringLiteral("evidence")).isString() || !evidences.contains(r.value(QStringLiteral("evidence")).toString())))
+                return fail(why, QStringLiteral("scan.top.evidence"));
         }
     }
     if (s.contains(QStringLiteral("not_verified_reasons"))) {
@@ -876,6 +887,8 @@ inline bool scanSummaryValid(const QJsonObject &s, QString *why = nullptr)
         return fail(why, QStringLiteral("scan.duration_ms"));
     if (s.contains(QStringLiteral("bytes_spent")) && !jsonIntIn(s.value(QStringLiteral("bytes_spent")), 0, 1073741824.0))
         return fail(why, QStringLiteral("scan.bytes_spent"));
+    if (s.contains(QStringLiteral("seats_requested")) && !jsonIntIn(s.value(QStringLiteral("seats_requested")), 0, 48))
+        return fail(why, QStringLiteral("scan.seats_requested"));
     if (s.contains(QStringLiteral("caps"))) {
         if (!s.value(QStringLiteral("caps")).isObject())
             return fail(why, QStringLiteral("scan.caps"));
