@@ -47,8 +47,10 @@ char *amnezia_xray_scan_stop_all(int64_t waitMs);                     /* free wi
   (`children` = probe children, registered by `tribescan_awg.go`). With an epoch: `amnezia_xray_scan_message(
   "{\"action\":\"scan_stop_all\",\"wait_ms\":n}", "{\"host_epoch\":E}")`; a later `scan_start` /
   `scan_add` with a lower `host_epoch` is refused (`stale_epoch`), also a start that was already
-  waiting for the old scan's teardown when the stop came (a stop cancels a waiting start: no scan
-  starts after `{"stopped":true}`). Same guarantees as the NE export
+  waiting for the old scan's teardown when the stop came (a stop cancels a waiting start of its epoch
+  or older: no such scan starts after `{"stopped":true}`). A stop with epoch E ends the work of E and
+  older only - never a scan started in a newer epoch - and E equal to the running scan's epoch ends it
+  (the service's app stop and teardown check carry the current epoch). Same guarantees as the NE export
   (`recipes/awg-apple/README.md`). Call it before the service stops or reconfigures its tunnel.
 - Threading: safe from any thread, concurrently with `amnezia_xray_configure/start/stop`. Nothing
   blocks on the network: `scan_poll` / `scan_add` / `scan_caps` / `scan_freeze` / `scan_cancel`
