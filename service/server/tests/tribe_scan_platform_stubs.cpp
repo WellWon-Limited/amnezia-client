@@ -12,6 +12,14 @@
     #include "platforms/macos/daemon/macosfirewall.h"
 #endif
 
+namespace avpn {
+int tribeScanDaemonLivePeer(QString *, QString *)
+{
+    std::fprintf(stderr, "FATAL: the production daemon live peer was reached in a test\n");
+    std::abort();
+}
+} // namespace avpn
+
 QPair<QString, QNetworkInterface> NetworkUtilities::getGatewayAndIface()
 {
     std::fprintf(stderr, "FATAL: the production uplink reader was reached in a test\n");

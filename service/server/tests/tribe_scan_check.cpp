@@ -12,16 +12,20 @@
 #include <QCoreApplication>
 #include <QHash>
 #include <QElapsedTimer>
+#include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMutex>
+#include <QTemporaryDir>
 #include <QThread>
 
 #include <algorithm>
 #include <cstdio>
 #include <memory>
+#include <thread>
+#include <unistd.h>
 #include <utility>
 
 #ifdef Q_OS_MACOS
@@ -103,6 +107,12 @@ struct Harness {
     QHash<quint64, QByteArray> replies;
     TribeScanUplink uplink = phys();
     QMutex uplinkMutex;
+    QString awgBinary; // guarded by uplinkMutex (read on the worker)
+    TribeScanAwgLive awgLive = [] {
+        TribeScanAwgLive l;
+        l.state = 0;
+        return l;
+    }();
     std::unique_ptr<TribeScanHost> host;
     quint64 nextId = 1;
 
@@ -118,6 +128,11 @@ struct Harness {
             return armResult.load();
         };
         d.disarmFirewall = []() { fake::engine().note(QStringLiteral("disarm")); };
+        d.awgProbeBinary = [this]() {
+            QMutexLocker l(&uplinkMutex);
+            return awgBinary;
+        };
+        d.awgLive = [this]() { return awgLive; }; // main thread, like the daemon
         d.routeMonitor = false;
         host = std::make_unique<TribeScanHost>(d);
         host->setClockForTest([this]() { return clock; });
@@ -674,6 +689,202 @@ static void generation()
     CHECK(waitFor([&]() { return changed == 2; }));
 }
 
+// --- awg_mini host options --------------------------------------------------------------------------------------
+
+static QString script(const QString &dir, const QString &name, const QByteArray &body, bool exec = true)
+{
+    const QString path = QDir(dir).filePath(name);
+    QFile f(path);
+    f.open(QIODevice::WriteOnly);
+    f.write(body);
+    f.close();
+    f.setPermissions(exec ? (QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner) : (QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+    return path;
+}
+
+static void awgParts()
+{
+    const QString bin = QStringLiteral("/svc/amneziawg-go");
+    TribeScanAwgLive none;
+    none.state = 0;
+    TribeScanAwgLive unknown; // -1: no daemon object
+    TribeScanAwgLive up;
+    up.state = 1;
+    up.publicKey = QStringLiteral("cHVibGljLWtleS1vZi10aGUtbGl2ZS1wZWVyMDEyMzQ=");
+    up.endpoint = QStringLiteral("198.51.100.20:51820");
+    TribeScanAwgLive upNoPeer;
+    upNoPeer.state = 1;
+    TribeScanAwgLive upKeyOnly = up;
+    upKeyOnly.endpoint.clear();
+
+    TribeScanAwgOptions o = tribeScanAwgDecide(bin, none, false);
+    CHECK(o.binary == bin && !o.livePeer);
+    o = tribeScanAwgDecide(bin, up, false);
+    CHECK(o.binary == bin && o.livePeer && o.livePeerKey == up.publicKey && o.livePeerEndpoint == up.endpoint);
+    o = tribeScanAwgDecide(bin, upKeyOnly, false);
+    CHECK(o.binary == bin && o.livePeer && o.livePeerEndpoint.isEmpty()); // either field is enough
+    CHECK(tribeScanAwgDecide(bin, upNoPeer, false).binary.isEmpty());     // tunnel up, peer unknown: no awg_mini
+    CHECK(tribeScanAwgDecide(bin, unknown, false).binary.isEmpty());      // daemon state unknown: no awg_mini
+    CHECK(tribeScanAwgDecide(bin, none, true).binary.isEmpty());          // a tunnel change meanwhile
+    CHECK(tribeScanAwgDecide(QString(), up, false).binary.isEmpty());
+
+    TribeScanGeneration g(1);
+    const TribeScanUplink u = phys();
+    const TribeScanAwgOptions withPeer = tribeScanAwgDecide(bin, up, false);
+    const QJsonObject start = obj(tribeScanHostOptions(g.now(), &u, &withPeer));
+    CHECK(start.value(QLatin1String("awg_probe_binary")).toString() == bin);
+    const QJsonObject peer = start.value(QLatin1String("awg_live_peer")).toObject();
+    CHECK(peer.value(QLatin1String("public_key")).toString() == up.publicKey && peer.value(QLatin1String("endpoint")).toString() == up.endpoint);
+    CHECK(!start.contains(QLatin1String("live_awg_peer")) && !start.contains(QLatin1String("awg_runner")));
+    const TribeScanAwgOptions keyOnly = tribeScanAwgDecide(bin, upKeyOnly, false);
+    CHECK(obj(tribeScanHostOptions(g.now(), &u, &keyOnly)).value(QLatin1String("awg_live_peer")).toObject().keys()
+          == QStringList{QStringLiteral("public_key")});
+    const QJsonObject caps = obj(tribeScanHostOptions(g.now(), nullptr, &withPeer)); // scan_caps: the binary only
+    CHECK(caps.value(QLatin1String("awg_probe_binary")).toString() == bin && !caps.contains(QLatin1String("awg_live_peer")));
+    const TribeScanAwgOptions off = tribeScanAwgDecide(bin, upNoPeer, false);
+    const QJsonObject startOff = obj(tribeScanHostOptions(g.now(), &u, &off));
+    CHECK(!startOff.contains(QLatin1String("awg_probe_binary")) && !startOff.contains(QLatin1String("awg_live_peer")));
+
+    // The binary check: only a binary that answers `probe --abi` with the ABI passes.
+    QTemporaryDir tmp;
+    const QString good = script(tmp.path(), QStringLiteral("good"),
+                                "#!/bin/sh\nif [ \"$1\" = probe ] && [ \"$2\" = --abi ]; then echo tribe-awg-probe-v1; exit 0; fi\nexit 3\n");
+    const QString old = script(tmp.path(), QStringLiteral("old"), "#!/bin/sh\necho \"Usage: $0 [-f/--foreground] INTERFACE-NAME\"\n");
+    const QString badExit = script(tmp.path(), QStringLiteral("badexit"), "#!/bin/sh\necho tribe-awg-probe-v1\nexit 1\n");
+    const QString hang = script(tmp.path(), QStringLiteral("hang"), "#!/bin/sh\nsleep 5\necho tribe-awg-probe-v1\n");
+    const QString noExec = script(tmp.path(), QStringLiteral("noexec"), "#!/bin/sh\necho tribe-awg-probe-v1\n", false);
+    const QString link = QDir(tmp.path()).filePath(QStringLiteral("link"));
+    QFile::link(good, link);
+    CHECK(tribeScanCheckAwgProbeBinary(good, false) == good);
+    CHECK(tribeScanCheckAwgProbeBinary(old, false).isEmpty());
+    CHECK(tribeScanCheckAwgProbeBinary(badExit, false).isEmpty());
+    QElapsedTimer t;
+    t.start();
+    CHECK(tribeScanCheckAwgProbeBinary(hang, false, 300).isEmpty());
+    CHECK(t.elapsed() < 2500);
+    CHECK(tribeScanCheckAwgProbeBinary(noExec, false).isEmpty());
+    CHECK(tribeScanCheckAwgProbeBinary(link, false).isEmpty());
+    CHECK(tribeScanCheckAwgProbeBinary(QStringLiteral("relative/amneziawg-go"), false).isEmpty());
+    CHECK(tribeScanCheckAwgProbeBinary(QDir(tmp.path()).filePath(QStringLiteral("missing")), false).isEmpty());
+    if (::getuid() != 0)
+        CHECK(tribeScanCheckAwgProbeBinary(good, true).isEmpty()); // the service runs only a root-owned binary
+    // The real binaries from the awg-go packages (build_tribe_scan.sh finds them): the probe-capable one
+    // passes, the shipped daemon of today (no tribe_probe) prints its usage and does not.
+    const QString realProbe = qEnvironmentVariable("TRIBE_AWG_PROBE_BIN");
+    const QString realPlain = qEnvironmentVariable("TRIBE_AWG_PLAIN_BIN");
+    if (!realProbe.isEmpty())
+        CHECK(tribeScanCheckAwgProbeBinary(realProbe, false) == realProbe);
+    if (!realPlain.isEmpty())
+        CHECK(tribeScanCheckAwgProbeBinary(realPlain, false).isEmpty());
+    std::printf("awg binary check: real probe binary %s, real plain binary %s\n", realProbe.isEmpty() ? "not found" : "checked",
+                realPlain.isEmpty() ? "not found" : "checked");
+}
+
+static void awgHost()
+{
+    fake::engine().reset();
+    Harness h;
+    fake::engine().reply = [](const QByteArray &msg, const QByteArray &) -> QByteArray {
+        const QJsonObject o = obj(msg);
+        if (o.value(QLatin1String("action")).toString() == QLatin1String("scan_caps"))
+            return R"({"type":"scan_caps","version":"tribe-scan-v1","max_full_concurrent":2,"kinds":["xray_full"],"can_verify_composite":true,"needs_vpn":false})";
+        return QStringLiteral("{\"type\":\"scan_ack\",\"scan_id\":\"%1\",\"accepted\":1,\"mem_mb\":9}")
+            .arg(o.value(QLatin1String("scan_id")).toString())
+            .toUtf8();
+    };
+    auto lastOptions = []() { return obj(fake::engine().snapshot().last().options); };
+    const QString bin = QStringLiteral("/svc/amneziawg-go");
+    {
+        QMutexLocker l(&h.uplinkMutex);
+        h.awgBinary = bin;
+    }
+    // No AmneziaWG tunnel: caps and start name the binary, no live peer.
+    QByteArray r;
+    CHECK_EQ(h.send(R"({"action":"scan_caps"})", &r), 0);
+    CHECK(lastOptions().value(QLatin1String("awg_probe_binary")).toString() == bin);
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("a1")), &r), 0);
+    CHECK(lastOptions().value(QLatin1String("awg_probe_binary")).toString() == bin && !lastOptions().contains(QLatin1String("awg_live_peer")));
+    // A live tunnel with a known peer: the start carries it, so the engine refuses that node.
+    h.awgLive.state = 1;
+    h.awgLive.publicKey = QStringLiteral("cHVibGljLWtleS1vZi10aGUtbGl2ZS1wZWVyMDEyMzQ=");
+    h.awgLive.endpoint = QStringLiteral("198.51.100.20:51820");
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("a2")), &r), 0);
+    const QJsonObject peer = lastOptions().value(QLatin1String("awg_live_peer")).toObject();
+    CHECK(lastOptions().value(QLatin1String("awg_probe_binary")).toString() == bin);
+    CHECK(peer.value(QLatin1String("public_key")).toString() == h.awgLive.publicKey
+          && peer.value(QLatin1String("endpoint")).toString() == h.awgLive.endpoint);
+    CHECK_EQ(h.send(R"({"action":"scan_caps"})", &r), 0);
+    CHECK(lastOptions().contains(QLatin1String("awg_probe_binary")) && !lastOptions().contains(QLatin1String("awg_live_peer")));
+    // A live tunnel whose peer is unknown, or a daemon whose state cannot be told: no binary at all.
+    h.awgLive.publicKey.clear();
+    h.awgLive.endpoint.clear();
+    CHECK_EQ(h.send(R"({"action":"scan_caps"})", &r), 0);
+    CHECK(!lastOptions().contains(QLatin1String("awg_probe_binary")));
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("a3")), &r), 0);
+    CHECK(!lastOptions().contains(QLatin1String("awg_probe_binary")) && !lastOptions().contains(QLatin1String("awg_live_peer")));
+    h.awgLive = TribeScanAwgLive(); // state -1
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("a4")), &r), 0);
+    CHECK(!lastOptions().contains(QLatin1String("awg_probe_binary")));
+    // No probe-capable binary: nothing either, whatever the tunnel.
+    h.awgLive.state = 0;
+    {
+        QMutexLocker l(&h.uplinkMutex);
+        h.awgBinary.clear();
+    }
+    CHECK_EQ(h.send(R"({"action":"scan_caps"})", &r), 0);
+    CHECK(!lastOptions().contains(QLatin1String("awg_probe_binary")));
+    {
+        QMutexLocker l(&h.uplinkMutex);
+        h.awgBinary = bin;
+    }
+
+    // A tunnel change between the app's message and the engine call: that start gets no binary (its view of
+    // the live peer is from before the change).
+    fake::engine().closeGate();
+    const quint64 idPoll = 7001, idStart = 7002;
+    h.clock += 2000;
+    CHECK_EQ(h.host->scanSubmit(idPoll, QStringLiteral("{\"action\":\"scan_poll\",\"scan_id\":\"a4\",\"since\":0}")), 0);
+    CHECK_EQ(h.host->scanSubmit(idStart, QString::fromUtf8(startRequest(QStringLiteral("a5")))), 0);
+    h.host->stopAllBeforeTunnelChange("awg_activate"); // the worker sits in the poll; the start is queued
+    fake::engine().openGate();
+    CHECK(waitFor([&]() { return h.replies.contains(idStart); }));
+    CHECK(!lastOptions().contains(QLatin1String("awg_probe_binary")));
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("a6")), &r), 0); // the next message has a fresh view
+    CHECK(lastOptions().value(QLatin1String("awg_probe_binary")).toString() == bin);
+
+    // A scan_start inside the engine and a tunnel change: the change waits for the start (so the new scan
+    // exists when every scan is stopped), then stops it.
+    fake::engine().reset();
+    fake::engine().reply = [](const QByteArray &, const QByteArray &) { return QByteArray(R"({"type":"scan_ack","scan_id":"a7","accepted":1,"mem_mb":9})"); };
+    fake::engine().closeGate();
+    const quint64 idA7 = 7003;
+    h.clock += 2000;
+    CHECK_EQ(h.host->scanSubmit(idA7, QString::fromUtf8(startRequest(QStringLiteral("a7")))), 0);
+    QThread::msleep(150); // the worker is inside the engine call now (blocked at the gate)
+    std::thread opener([]() {
+        QThread::msleep(300);
+        fake::engine().openGate();
+    });
+    QElapsedTimer t;
+    t.start();
+    h.host->stopAllBeforeTunnelChange("awg_activate");
+    const qint64 waited = t.elapsed();
+    opener.join();
+    CHECK(waited >= 200);
+    const QList<QString> order = fake::engine().orderSnapshot();
+    const int iStart = order.indexOf(QStringLiteral("scan_message:scan_start"));
+    const int iStop = order.indexOf(QStringLiteral("stop_all:1000"));
+    if (!(iStart >= 0 && iStop > iStart))
+        std::fprintf(stderr, "  order: %s\n", qPrintable(order.join(QLatin1Char(' '))));
+    CHECK(iStart >= 0 && iStop > iStart);
+    CHECK(waitFor([&]() { return h.replies.contains(idA7); }));
+}
+
 static void logInjection()
 {
     fake::engine().reset();
@@ -740,11 +951,13 @@ int main(int argc, char **argv)
     const QString vectors = argc > 1 ? QString::fromLocal8Bit(argv[1])
                                      : qEnvironmentVariable("TRIBE_SCAN_VECTORS");
     pureParts();
+    awgParts();
     relayRoundTrip();
     vectorReplay(vectors);
     startPath();
     bounds();
     generation();
+    awgHost();
     logInjection();
     logPrivacy(vectors);
     qInstallMessageHandler(nullptr);

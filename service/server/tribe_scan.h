@@ -44,7 +44,15 @@
 // already runs any Xray JSON as root). A scan message cannot give a local process a data path (probe
 // instances have no inbound) and is bounded: size, rate, queue, known actions only.
 //
-// AmneziaWG probe runner (lane L3, not here yet): see the extension point in tribe_scan.cpp.
+// AmneziaWG mini-probes (awg_mini): the engine spawns `<service dir>/amneziawg-go probe` per session
+// (protocol tribe-awg-probe-v1) when host_options name the binary (awg_probe_binary, read by scan_caps
+// and scan_start). The service names it only when (1) the file next to the service is a regular,
+// root-owned, not group/world-writable executable and answers `probe --abi` with tribe-awg-probe-v1, and
+// (2) the live AmneziaWG tunnel's peer is known: with a tunnel up its peer goes along as awg_live_peer
+// {public_key, endpoint} so the engine refuses that node; a tunnel up with an unknown peer, an unknown
+// daemon state, or a tunnel change between the app's message and the engine call = no binary (no
+// awg_mini rather than a probe that might hit the live node). The child inherits the service's group,
+// so the pf exemption covers its UDP too.
 //
 // Upstream Amnezia has no counterpart. Tests: service/server/tests/build_tribe_scan.sh.
 #pragma once
@@ -121,10 +129,39 @@ QByteArray tribeScanUplinkFingerprint(const TribeScanUplink &u);
 // The element as the wire carries it (the scanGeneration property; host_options.gen).
 QByteArray tribeScanGenerationJson(const ScanNetSource &g);
 
+inline constexpr char kTribeAwgProbeAbi[] = "tribe-awg-probe-v1";
+inline constexpr int kTribeAwgProbeCheckMs = 2000;
+
+// The live AmneziaWG tunnel of the service's daemon, as seen on the main thread when the app's message
+// arrived. state: -1 = cannot be told (no daemon object), 0 = no tunnel, 1 = a tunnel is up.
+struct TribeScanAwgLive {
+    int state = -1;
+    QString publicKey; // base64 or hex
+    QString endpoint;  // "ip:port"
+};
+
+// What a message may carry for awg_mini: the binary and, with a live tunnel, its peer. `binary` = the
+// checked probe binary ("" = none); `stale` = a tunnel change happened after `live` was taken.
+struct TribeScanAwgOptions {
+    QString binary;      // "" = no awg_probe_binary
+    QString livePeerKey; // with a live tunnel: at least one of the two
+    QString livePeerEndpoint;
+    bool livePeer = false;
+};
+TribeScanAwgOptions tribeScanAwgDecide(const QString &binary, const TribeScanAwgLive &live, bool stale);
+
+// The probe binary check: `path` is a regular executable file (not a symlink), owned by root and not
+// writable by group or others when `requireRootOwned`, and `path probe --abi` prints
+// tribe-awg-probe-v1 within `timeoutMs`. Returns `path`, or "" (an older binary prints its usage).
+QString tribeScanCheckAwgProbeBinary(const QString &path, bool requireRootOwned, int timeoutMs = kTribeAwgProbeCheckMs);
+
 // host_options of one message: "gen" always; for scan_start also the uplink to bind to,
 // {"bind_interface_index":n} plus "bind_interface" when the name is a plain BSD name
-// ([A-Za-z0-9]{1,15}; a Windows friendly name is not - the index alone is used there).
-QByteArray tribeScanHostOptions(const ScanNetSource &gen, const TribeScanUplink *bindTo = nullptr);
+// ([A-Za-z0-9]{1,15}; a Windows friendly name is not - the index alone is used there); for scan_caps and
+// scan_start the awg_mini options (`awg`, may be null): "awg_probe_binary", and on scan_start
+// "awg_live_peer" {"public_key", "endpoint"} (present fields only).
+QByteArray tribeScanHostOptions(const ScanNetSource &gen, const TribeScanUplink *bindTo = nullptr,
+                                const TribeScanAwgOptions *awg = nullptr);
 
 // The service's element of the strict generation tuple.
 class TribeScanGeneration
@@ -183,8 +220,15 @@ struct TribeScanDeps {
     // "the access network cannot reach the probe host" (false exclusion evidence, plan §2.2c, §2.8).
     std::function<int(const QString &ifname)> armFirewall;
     std::function<void()> disarmFirewall;
+    // awg_mini: the checked probe binary ("" = none; worker thread) and the live AmneziaWG tunnel (main
+    // thread, at the arrival of each message).
+    std::function<QString()> awgProbeBinary;
+    std::function<TribeScanAwgLive()> awgLive;
     bool routeMonitor = true; // the macOS PF_ROUTE listener
 };
+
+// The daemon's live tunnel (client/daemon/daemon.cpp): -1 = no daemon object, 0 = no tunnel, 1 = up.
+int tribeScanDaemonLivePeer(QString *publicKey, QString *endpoint);
 
 // Production dependencies: the bindings, NetworkUtilities::getGatewayAndIface, MacOSFirewall.
 TribeScanDeps tribeScanServiceDeps();
@@ -219,7 +263,8 @@ private:
         bool armed = false;
     };
 
-    QByteArray process(const QByteArray &message);                // worker thread
+    // worker thread; `live` / `tunnelChanges` as they were when the message arrived (main thread)
+    QByteArray process(const QByteArray &message, const TribeScanAwgLive &live, quint64 tunnelChanges);
     void sample(const TribeScanUplink &up, bool loss);             // any thread
     void publishGeneration(const ScanNetSource &g);                // any thread -> main
     // The active scan ends ("" = whichever is active); its exemption is removed. Any thread.
@@ -235,6 +280,10 @@ private:
     std::atomic<int> m_pending{0};
     std::atomic<bool> m_shuttingDown{false};
     std::atomic<bool> m_everStarted{false};
+    // Tunnel changes seen by stopAllBeforeTunnelChange; m_startMutex makes "no change since the message
+    // arrived" and the engine's scan_start one step against a concurrent change.
+    QMutex m_startMutex;
+    std::atomic<quint64> m_tunnelChanges{0};
     TribeScanRateWindow m_rate{kTribeScanRateWindowMs, kTribeScanRateMax};             // main thread
     TribeScanRateWindow m_startRate{kTribeScanStartWindowMs, kTribeScanStartMax};      // worker thread
 

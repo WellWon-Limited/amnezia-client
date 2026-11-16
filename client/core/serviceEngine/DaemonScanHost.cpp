@@ -187,26 +187,31 @@ DaemonScanHost::~DaemonScanHost()
     m_t.reset();
 }
 
-ScanHostCaps DaemonScanHost::knownCaps() const
+ScanHostCaps DaemonScanHost::compiledCaps()
 {
-    // What the service's engine answers (bindings 0001: 2 full probes, composites verified, 6 legs on one
-    // instance, DNS plans; no awg_mini until the AmneziaWG runner exists; probes with the VPN off).
     ScanHostCaps c;
     c.maxFullConcurrent = 2;
     c.canVerifyComposite = true;
     c.maxLegConcurrent = 6;
     c.dnsPlan = true;
-    c.maxAwgConcurrent = 0;
     c.reachStage = true;
     c.needsVpn = false;
 #if defined(Q_OS_WIN)
+    c.maxAwgConcurrent = 0; // no AmneziaWG probe runner on Windows
     c.platform = QStringLiteral("windows");
 #elif defined(Q_OS_MACOS)
+    c.maxAwgConcurrent = 4; // the payload's amneziawg-go is built with tribe_probe (root conanfile.py)
     c.platform = QStringLiteral("macos");
 #else
+    c.maxAwgConcurrent = 0;
     c.platform = QStringLiteral("linux");
 #endif
     return c;
+}
+
+ScanHostCaps DaemonScanHost::knownCaps() const
+{
+    return compiledCaps();
 }
 
 ScanHostAvailability DaemonScanHost::availability() const
