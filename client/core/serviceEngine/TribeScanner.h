@@ -34,8 +34,9 @@
 //  - Every asynchronous reply fed into the machine is bound to the scan that asked (scan id + scan token +
 //    network generation at request time): a stale live-probe result or light fact is dropped (its bytes still
 //    accounted); a stale probe-batch reply never touches the current scan - its grants are released at once.
-//  - A transient "not now" of the host (tunnel_changed, internal/stop_pending = teardown_pending, stale_epoch) to scan_start or
-//    scan_add is not a failure: sent ONCE more by the coordinator after the tunnel settled (tunnel_changed: the
+//  - A transient "not now" of the host (tunnel_changed, stale_epoch; internal/stop_pending = internal/stopping =
+//    teardown_pending) to scan_start or
+//    scan_add is not a failure: sent ONCE more by the coordinator after the tunnel settled (tunnel_changed and stale_epoch: the
 //    next vpnState, at most scan_drain_ms; the others: after scan_drain_ms); a second refusal ends the start as
 //    refused (startAccepted = false, no host charge) with NoScan host_busy, an add's candidates «Не проверено».
 //  - Bytes (plan §2.2b): every app-side action is executed with its costBytes as the hard cut, and its real
@@ -194,6 +195,9 @@ public:
 inline constexpr char kScannerFlag[] = "scanner";
 inline constexpr char kDoctorLegacyFlag[] = "doctor_legacy";
 inline constexpr char kScannerReturnHomeFlag[] = "scanner_return_home";
+// The scan_caps field (host-only, desktop service) saying AmneziaWG probes are withheld for this scan (the live
+// peer is unknown): true or a non-empty reason string. PROVISIONAL NAME until the desktop lane names it.
+inline constexpr char kScanCapsAwgWithheldField[] = "awg_withheld";
 inline constexpr char kScanBudgetStoreKey[] = "avpn/scanBudget";
 inline constexpr char kScanCacheStorePrefix[] = "avpn/scanCache/";
 inline constexpr char kScanCacheIndexKey[] = "avpn/scanCacheIndex";
@@ -367,6 +371,8 @@ private:
     void doStartHost(const ScanAction &a);
     void doAddHost(const ScanAction &a);
     void retryStartWithoutAwg(const QString &scanId, const ScanStartRequest &req);
+    ScanAction withoutWithheldAwg(const ScanAction &a, QList<QPair<QString, QString>> *refused) const;
+    bool m_awgWithheld = false; // the last scan_caps reply withheld AWG probes for this scan
     struct HeldRetry {
         QString scanId;
         bool isStart = true;

@@ -134,6 +134,9 @@ if [ "${1:-}" = "--mutate" ]; then
     "not-now-stop-freezes-host@@TribeScanner.cpp@@    if (m_notNow.contains(a.scanId)) {\n        // The machine stops a scan@@    if (false) {\n        // The machine stops a scan"
     "teardown-pending-unknown@@TribeScanner.cpp@@               || r.errorCode == QLatin1String(\"teardown_pending\"));@@               || false);"
     "not-now-add-refused-at-once@@TribeScanner.cpp@@            self->holdAdd(scanId, cands, r);@@            { for (const ScanHostCandidate &c : cands) self->dispatch(self->m_m.candidateRefused(c.id, QStringLiteral(\"host_busy\"), self->now())); }"
+    "engine-stopping-unknown@@TribeScanner.cpp@@               || r.detail == QLatin1String(\"stopping\")              // the engine@@               || false              // the engine"
+    "stale-epoch-on-a-timer@@TribeScanner.cpp@@    return r.errorCode == QLatin1String(\"tunnel_changed\") || r.errorCode == QLatin1String(\"stale_epoch\");@@    return r.errorCode == QLatin1String(\"tunnel_changed\");"
+    "awg-withheld-ignored@@TribeScanner.cpp@@            self->m_awgWithheld = (w.isBool() && w.toBool()) || (w.isString() && !w.toString().isEmpty());@@            self->m_awgWithheld = false;"
     "live-probe-digest-trusted@@ScanApiClient.cpp@@                      && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(data.nonce, data.bytes);@@;"
   )
   caught=0; missed=0; broken=0
