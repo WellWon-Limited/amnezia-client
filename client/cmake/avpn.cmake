@@ -235,6 +235,11 @@ if(IOS)
     # AVPN (Доктор D-3): поколение сотовой — CoreTelephony (авто-линк clang-модулем).
     list(APPEND SOURCES ${CMAKE_CURRENT_LIST_DIR}/../platforms/ios/TribeNetInfoIos.mm)
     list(APPEND AVPN_ENGINE_SRC ${CMAKE_CURRENT_LIST_DIR}/../platforms/ios/TribeNetInfoIos.mm)
+    # AVPN Scanner (lane L4, plan scanner-client-plan.md §5.4): the probe host over the tunnel extension
+    # (IScanHost) + the app process's network generation source.
+    list(APPEND HEADERS ${AVPN_SE}/IosScanHost.h)
+    list(APPEND SOURCES ${AVPN_SE}/IosScanHost.mm)
+    list(APPEND AVPN_ENGINE_SRC ${AVPN_SE}/IosScanHost.mm)
 endif()
 
 # AVPN (аудит N3, 2026-07-02): «нет return в non-void функции» = UB — в НАШИХ исходниках это
