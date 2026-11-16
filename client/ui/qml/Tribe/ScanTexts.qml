@@ -101,22 +101,34 @@ QtObject {
     readonly property string engineTitle: qsTr("Не удалось запустить проверку")            // title, state 23
     readonly property string engineText: qsTr("Попробуйте ещё раз через минуту.")          // text, state 23
     readonly property string serviceTitle: qsTr("Служба Tribe VPN не запущена")            // title, state 24 (Mac, Windows)
-    readonly property string serviceText: qsTr("Сканер проверяет ноды через службу приложения, а она сейчас не запущена. При запуске система может спросить пароль администратора.") // text, state 24 (reworded 16.11: the button now starts the service)
     readonly property string sectionLast: qsTr("ПРОШЛЫЙ РЕЗУЛЬТАТ")                         // caption over the last result, 20-24
     readonly property string fallbackHint: qsTr("VPN выключен — чтобы проверить ноды, нужно подключиться") // hint over the button, state 20
     readonly property string connectAndScan: qsTr("Подключиться и проверить")              // button, state 20
     readonly property string networkChanged: qsTr("Сеть сменилась — проверяем заново")      // shade, info
     readonly property string queueFull: qsTr("Отчёты ждут связи: %1. Новая проверка — после отправки") // shade, warning
     readonly property string liveChecking: qsTr("проверяем загрузку…")                     // the «Подключено» row before its own check
-    readonly property string serviceStart: qsTr("Запустить службу")                         // button, state 24 (16.11)
     readonly property string serviceUpdateTitle: qsTr("Службу Tribe VPN нужно обновить")    // title, state 25 service_old / service_mismatch (16.11)
-    readonly property string serviceUpdateText: qsTr("Подключаться к VPN можно как обычно, а Сканеру нужна обновлённая служба. При обновлении система может спросить пароль администратора.") // text, state 25 (16.11)
-    readonly property string serviceUpdate: qsTr("Обновить службу")                         // button, state 25 (16.11)
-    readonly property string serviceStarting: qsTr("Запускаем службу…")                    // the same button while it runs (disabled, like «Проверяем…» of the card), state 24 (16.11)
-    readonly property string serviceUpdating: qsTr("Обновляем службу…")                    // the same, state 25 (16.11)
+    // states 24 / 25: the body = the reason's lead + the action's sentence; the button = what the tap really does
+    // (TribeEngine.scannerServiceAction(): install | start | update | none | unsupported), 16.11
+    readonly property string serviceLeadOff: qsTr("Сканер проверяет ноды через службу приложения, а она сейчас не запущена.") // text, state 24: action none / unsupported / unknown
+    readonly property string serviceLeadMissing: qsTr("Сканер проверяет ноды через службу приложения, а она не установлена.") // text, state 24: action install
+    readonly property string serviceLeadStopped: qsTr("Сканер проверяет ноды через службу приложения, а она остановлена.") // text, state 24: action start
+    readonly property string serviceLeadOutdated: qsTr("Сканер проверяет ноды через службу приложения, а она устарела.") // text, state 24: action update
+    readonly property string serviceLeadOld: qsTr("Подключаться к VPN можно как обычно, а Сканеру нужна обновлённая служба.") // text, state 25 (every action)
+    readonly property string servicePassword: qsTr("Система спросит пароль администратора.")  // added after the lead: actions install / update only
+    readonly property string serviceReinstall: qsTr("Переустановите приложение его установщиком — служба установится вместе с ним.") // added after the lead: state 24, action unsupported (Windows), no button
+    readonly property string serviceReinstallUpdate: qsTr("Обновите приложение его установщиком — служба обновится вместе с ним.") // added after the lead: state 25, action unsupported (Windows), no button
+    readonly property string serviceInstall: qsTr("Установить службу")                       // button, action install
+    readonly property string serviceStart: qsTr("Запустить службу")                         // button, action start
+    readonly property string serviceUpdate: qsTr("Обновить службу")                         // button, action update (state 24 or 25)
+    readonly property string serviceInstalling: qsTr("Устанавливаем службу…")               // the same button while it runs (disabled, like «Проверяем…» of the card)
+    readonly property string serviceStarting: qsTr("Запускаем службу…")                    // the same, action start
+    readonly property string serviceUpdating: qsTr("Обновляем службу…")                    // the same, action update
+    readonly property string serviceVpnOn: qsTr("Отключите VPN, чтобы обновить службу: при обновлении соединение прервётся") // shade, warning: install / update refused while the VPN is on (16.11)
     readonly property string killSwitchTitle: qsTr("Защита от утечек не дала запустить проверку") // title, state 26 host_kill_switch (16.11), button «Повторить»
-    readonly property string serviceFailed: qsTr("Не удалось запустить службу")              // shade, warning: the service start / update failed or was cancelled (NO FRAME)
+    readonly property string serviceFailed: qsTr("Не удалось запустить службу")              // shade, warning: the installer / start failed (detail failed:*); a refused password shows nothing (NO FRAME)
     readonly property string checkBusy: qsTr("Проверка уже идёт")                           // shade, info: report_check_busy (NO FRAME)
+    readonly property string checkUnavailable: qsTr("Отчёт сейчас отправить нельзя")       // shade: report_check_unavailable - reports off on the server, or rejected as too large twice (NO FRAME)
     // NO FRAME, existing texts reused (no new wording; listed so the owner sees every fallback):
     //  - stage «preparing» (manifest requested): stageReachShort without the counts + an indeterminate bar
     //  - NoScan not_entitled / over_quota / manifest_invalid / manifest_unavailable / host_* (generic): state 23
@@ -125,6 +137,27 @@ QtObject {
     //  - shade scan_budget: hourLimit; shade wifi_intent: none (dismissed at once)
     //  - network caption for ethernet / unknown: empty
     // NEWTEXTS-END
+
+    // States 24 / 25 by what the button really does (TribeEngine.scannerServiceAction(), read when the state is
+    // shown): text, button text, its busy text, and act = ensure (TribeEngine.scannerEnsureService()) | retry
+    // (the view's «Повторить») | none (no button). The password sentence only where the system will ask for it.
+    // action "" = an engine without scannerServiceAction(): start for service_off, update for service_old.
+    function serviceState(reason, action) {
+        const old = reason === "service_old" || reason === "service_mismatch"
+        const a = action !== "" ? action : (old ? "update" : "start")
+        const lead = old ? t.serviceLeadOld
+                   : a === "install" ? t.serviceLeadMissing
+                   : a === "start" ? t.serviceLeadStopped
+                   : a === "update" ? t.serviceLeadOutdated
+                   : t.serviceLeadOff
+        switch (a) {
+        case "install": return { text: lead + " " + t.servicePassword, button: t.serviceInstall, busy: t.serviceInstalling, act: "ensure" }
+        case "start": return { text: lead, button: t.serviceStart, busy: t.serviceStarting, act: "ensure" }
+        case "update": return { text: lead + " " + t.servicePassword, button: t.serviceUpdate, busy: t.serviceUpdating, act: "ensure" }
+        case "unsupported": return { text: lead + " " + (old ? t.serviceReinstallUpdate : t.serviceReinstall), button: "", busy: "", act: "none" }
+        }
+        return { text: lead, button: "", busy: "", act: "retry" }   // none: installed and running per its files
+    }
 
     // NoScan reasons (ScanView empty.reason, scanner-api-note.md (b) «ONE vocabulary»), every one mapped here.
     // layout "list" = the result list + the bar with the view's own buttons; "blocked" = «Скан сейчас невозможен»:
@@ -142,10 +175,10 @@ QtObject {
         case "budget":                  // state 22
             return { layout: "blocked", icon: "wifi", title: t.limitTitle, text: t.emptyCellText, action: "gotIt", actionText: t.emptyCellOk, primary: true }
         case "service_off":             // state 24 (desktop)
-            return { layout: "blocked", icon: "shield-x", title: t.serviceTitle, text: t.serviceText, action: "ensureService", actionText: t.serviceStart, busyText: t.serviceStarting, primary: true }
+            return { layout: "blocked", icon: "shield-x", title: t.serviceTitle, action: "ensureService", primary: true }
         case "service_old":             // state 25 (desktop): the installed service is of another version
         case "service_mismatch":
-            return { layout: "blocked", icon: "refresh", title: t.serviceUpdateTitle, text: t.serviceUpdateText, action: "ensureService", actionText: t.serviceUpdate, busyText: t.serviceUpdating, primary: true }
+            return { layout: "blocked", icon: "refresh", title: t.serviceUpdateTitle, action: "ensureService", primary: true }
         case "host_kill_switch":        // state 26 (desktop): the kill switch could not be opened for the probes
             return { layout: "blocked", icon: "lock", title: t.killSwitchTitle, text: "", action: "retry", primary: true }
         case "host_no_vpn":             // the tunnel process does not answer (iOS / Android)
@@ -204,6 +237,8 @@ QtObject {
         case "scan_budget": return t.hourLimit
         case "report_check_busy": return t.checkBusy
         case "service_failed": return t.serviceFailed
+        case "service_vpn_on": return t.serviceVpnOn
+        case "report_check_unavailable": return t.checkUnavailable
         // wifi_intent: no text (NO FRAME) - the host lets it go at once
         }
         return ""

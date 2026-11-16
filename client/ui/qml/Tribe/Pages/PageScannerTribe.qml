@@ -42,11 +42,25 @@ PageType {
     // title, text, one action, the last result below, no bar
     readonly property var block: noScan ? ScanTexts.noScan(reason) : ({ layout: "list" })
     readonly property bool blocked: block.layout === "blocked"
-    // desktop service states (24, 25): the engine's existing service install / start flow (TribeEngine.
-    // scannerEnsureService(), result scannerEnsureServiceFinished(ok, detail)); without it - «Повторить» as the view says
+    // desktop service states (24, 25): the engine's existing service step (TribeEngine.scannerEnsureService(), the end
+    // scannerEnsureServiceFinished(ok, detail)); the button says what the tap really does - TribeEngine.
+    // scannerServiceAction() (install | start | update | none | unsupported), read when the state is shown (it reads
+    // files and processes: never in a binding). Without the API: «Повторить» as the view says.
+    readonly property bool isServiceReason: reason === "service_off" || reason === "service_old" || reason === "service_mismatch"
     readonly property bool hasEnsure: typeof TribeEngine !== "undefined" && typeof TribeEngine.scannerEnsureService === "function"
+    property string serviceAction: ""
+    function refreshServiceAction() {
+        if (!noScan || !isServiceReason) return
+        serviceAction = (typeof TribeEngine !== "undefined" && typeof TribeEngine.scannerServiceAction === "function")
+                        ? String(TribeEngine.scannerServiceAction()) : ""
+    }
+    property bool completed: false              // one read on show (onCompleted), then only on a real change
+    onReasonChanged: if (completed) refreshServiceAction()
+    onNoScanChanged: if (completed) refreshServiceAction()
+    readonly property var svc: (blocked && block.action === "ensureService") ? ScanTexts.serviceState(reason, serviceAction) : ({})
     property bool ensureRunning: false
-    readonly property bool serviceBusy: ensureRunning || (typeof TribeEngine !== "undefined" && TribeEngine.svcInstalling === true)
+    readonly property bool serviceBusy: ensureRunning
+        || (typeof TribeEngine !== "undefined" && (TribeEngine.scannerEnsureServiceRunning === true || TribeEngine.svcInstalling === true))
     function ensureService() {
         if (!hasEnsure || serviceBusy) return
         ensureRunning = true
@@ -57,9 +71,20 @@ PageType {
         ignoreUnknownSignals: true
         function onScannerEnsureServiceFinished(ok, detail) {
             root.ensureRunning = false
-            if (!root.hasScanner) return
-            if (ok) TribeScanner.retry()     // the service is up: the scan starts by itself
-            else TribeScanner.showShade("warning", "service_failed", [])
+            const d = String(detail || "")
+            if (ok) {                                   // the service runs: the scan starts by itself
+                if (root.hasScanner) TribeScanner.retry()
+                return
+            }
+            if (d.indexOf("unsupported") === 0) {        // Windows: the installer owns the service
+                root.serviceAction = "unsupported"
+                return
+            }
+            root.refreshServiceAction()
+            if (d.indexOf("declined") === 0 || d.indexOf("busy") === 0)   // cancelled by the person / already running
+                return
+            if (root.hasScanner)
+                TribeScanner.showShade("warning", d.indexOf("vpn_on") === 0 ? "service_vpn_on" : "service_failed", [])
         }
     }
     readonly property bool emptyResult: phase === "empty"
@@ -85,6 +110,8 @@ PageType {
 
     Component.onCompleted: {
         syncRows()
+        completed = true
+        refreshServiceAction()
         if (hasScanner) TribeScanner.open(root.withCheck)
     }
     // leaving the screen = closed(): a running scan stops, a pending connect the scan started is cancelled (S19)
@@ -329,7 +356,10 @@ PageType {
                     topPadding: Theme.space.lg
                     bottomPadding: Theme.space.sm + Theme.space.xs   // + the button's 4 px shift below
                     spacing: Theme.space.md
-                    readonly property bool ensure: root.block.action === "ensureService" && root.hasEnsure
+                    // service states: the per-action act (ensure / retry / none); others: the table's action
+                    readonly property string act: root.block.action !== "ensureService" ? (root.block.action || "")
+                        : (root.svc.act === "ensure" && !root.hasEnsure ? "retry" : (root.svc.act || ""))
+                    readonly property bool ensure: act === "ensure"
                     TribeStrokeIcon {
                         anchors.horizontalCenter: parent.horizontalCenter
                         width: 40; height: 40
@@ -355,7 +385,7 @@ PageType {
                         width: parent.width - 2 * Theme.space.lg
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.WordWrap
-                        text: root.block.text || ""
+                        text: root.block.action === "ensureService" ? (root.svc.text || "") : (root.block.text || "")
                         textFormat: Text.PlainText
                         color: Theme.color.text2
                         font.family: Theme.font.body
@@ -364,6 +394,7 @@ PageType {
                         lineHeightMode: Text.FixedHeight
                     }
                     TribeButton {
+                        visible: parent.act !== "none"
                         x: Theme.space.lg
                         width: parent.width - 2 * Theme.space.lg
                         // .blocked .t-btn margin-top 4 over the column gap 12
@@ -372,7 +403,7 @@ PageType {
                         // gotIt / ensureService: the state's own button; retry: the view's button (no countdown of its own)
                         // the service flow running: the button says so and waits (the artboard's busy pattern, «Проверяем…»)
                         text: root.block.action === "gotIt" ? (root.block.actionText || "")
-                              : parent.ensure ? (root.serviceBusy ? (root.block.busyText || "") : (root.block.actionText || ""))
+                              : parent.ensure ? (root.serviceBusy ? (root.svc.busy || "") : (root.svc.button || ""))
                               : bar.retryText
                         enabled: root.block.action === "gotIt" ? true : (parent.ensure ? !root.serviceBusy : bar.retryEnabled)
                         onClicked: {
