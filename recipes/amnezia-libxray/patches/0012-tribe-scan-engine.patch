@@ -315,7 +315,7 @@ index 0000000..3d31454
 +}
 diff --git a/tribescan/awg_test.go b/tribescan/awg_test.go
 new file mode 100644
-index 0000000..5b0060f
+index 0000000..fc321a5
 --- /dev/null
 +++ b/tribescan/awg_test.go
 @@ -0,0 +1,331 @@
@@ -562,7 +562,7 @@ index 0000000..5b0060f
 +		var ack Ack
 +		KitMessage(t, KitRequest("s-awg-cancel", e.srv.Base(), map[string]any{"awg_concurrency": 2, "stall_ms": 10000, "total_ms": 30000},
 +			60000, kitAwgCandidate("x", 1, e.srv.Port)), "", plat, &ack)
-+		time.Sleep(500 * time.Millisecond)
++		KitWaitFor(t, "the session's body stalled", 10*time.Second, func() bool { return e.srv.Stalled() >= 1 })
 +		t0 := time.Now()
 +		KitMessage(t, `{"action":"scan_cancel","scan_id":"s-awg-cancel"}`, "", plat, &ack)
 +		p := KitPollFinal(t, "s-awg-cancel", 5*time.Second)
@@ -2800,10 +2800,10 @@ index 0000000..e226b0a
 +}
 diff --git a/tribescan/engine_test.go b/tribescan/engine_test.go
 new file mode 100644
-index 0000000..582a83f
+index 0000000..31c69af
 --- /dev/null
 +++ b/tribescan/engine_test.go
-@@ -0,0 +1,854 @@
+@@ -0,0 +1,875 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -2842,7 +2842,23 @@ index 0000000..582a83f
 +func TestMain(m *testing.M) {
 +	// Xray's default handler prints every level to stdout until an app/log instance replaces it.
 +	clog.RegisterHandler(&kitLogHandler{})
++	// The process-wide dialer controller (the tunnel's protect slot) is registered once, before any
++	// test runs: registering it later races with the dials of an earlier test still unwinding.
++	internet.RegisterDialerController(func(network, address string, c syscall.RawConn) error {
++		if f := kitProcessController.Load(); f != nil {
++			(*f)(address)
++		}
++		return nil
++	})
 +	os.Exit(m.Run())
++}
++
++// kitProcessController sees every dial that passes the process-wide controllers (nil: none).
++var kitProcessController atomic.Pointer[func(address string)]
++
++func setProcessController(t *testing.T, f func(address string)) {
++	kitProcessController.Store(&f)
++	t.Cleanup(func() { kitProcessController.Store(nil) })
 +}
 +
 +type kitEnv struct {
@@ -3048,7 +3064,8 @@ index 0000000..582a83f
 +	t.Run("cancel", func(t *testing.T) {
 +		var ack Ack
 +		KitMessage(t, KitRequest("s-cancel", e.srv.Base(), limits, 60000, KitFullCandidate("a", e.vless), KitFullCandidate("b", e.vless)), "", e.plat, &ack)
-+		time.Sleep(500 * time.Millisecond)
++		stalls := e.srv.Stalled()
++		KitWaitFor(t, "the first job's body stalled", 10*time.Second, func() bool { return e.srv.Stalled() > stalls })
 +		if LiveInstances() != 1 {
 +			t.Fatalf("expected the first job running, live=%d", LiveInstances())
 +		}
@@ -3062,7 +3079,8 @@ index 0000000..582a83f
 +		// delivered plus one TLS connection, and both access attempts (review F7, plan §2.2c).
 +		p := KitPollFinal(t, "s-cancel", 5*time.Second)
 +		assertNoInstances(t)
-+		if p.Reason != ReasonCancelled || p.BytesSpent < 8192+1024+32768+2*8192 || p.Access == nil || p.AccessClose == nil ||
++		// (the stalled body counts as far as it was read; the warm-up and both TLS connections at least)
++		if p.Reason != ReasonCancelled || p.BytesSpent <= 8192+1024+2*8192 || p.Access == nil || p.AccessClose == nil ||
 +			time.Since(t0) > 2*time.Second {
 +			t.Fatalf("final after cancel: %+v after %v", p, time.Since(t0))
 +		}
@@ -3075,7 +3093,8 @@ index 0000000..582a83f
 +	t.Run("freeze, then cancel", func(t *testing.T) {
 +		var ack Ack
 +		KitMessage(t, KitRequest("s-freeze", e.srv.Base(), limits, 60000, KitFullCandidate("a", e.vless), KitFullCandidate("b", e.vless)), "", e.plat, &ack)
-+		time.Sleep(500 * time.Millisecond)
++		stalls := e.srv.Stalled()
++		KitWaitFor(t, "the first job's body stalled", 10*time.Second, func() bool { return e.srv.Stalled() > stalls })
 +		t0 := time.Now()
 +		var fa FreezeAck
 +		KitMessage(t, `{"action":"scan_freeze","scan_id":"s-freeze"}`, "", e.plat, &fa)
@@ -3084,7 +3103,7 @@ index 0000000..582a83f
 +		if fa.Type != "scan_freeze_ack" || fa.ScanID != "s-freeze" || fa.Reserved != 83456+10240 || time.Since(t0) > 100*time.Millisecond {
 +			t.Fatalf("freeze ack %+v after %v", fa, time.Since(t0))
 +		}
-+		time.Sleep(300 * time.Millisecond)
++		time.Sleep(300 * time.Millisecond) // a negative check: nothing may start in this time
 +		var p Progress
 +		KitMessage(t, `{"action":"scan_poll","scan_id":"s-freeze","since":0}`, "", e.plat, &p)
 +		if p.Done || len(p.Items) != 0 || LiveInstances() != 1 {
@@ -3101,7 +3120,8 @@ index 0000000..582a83f
 +	t.Run("a new start ends the running scan", func(t *testing.T) {
 +		var ack Ack
 +		KitMessage(t, KitRequest("s-old", e.srv.Base(), limits, 60000, KitFullCandidate("a", e.vless)), "", e.plat, &ack)
-+		time.Sleep(400 * time.Millisecond)
++		stalls := e.srv.Stalled()
++		KitWaitFor(t, "the old scan's body stalled", 10*time.Second, func() bool { return e.srv.Stalled() > stalls })
 +		e.srv.SetMode("ok", false)
 +		r := KitRun(t, KitRequest("s-new", e.srv.Base(), nil, 10000, KitFullCandidate("n", e.vless)), "", e.plat, 20*time.Second)
 +		if d, _ := r.DataByID("n"); d.Error != "" || r.Final.Reason != ReasonComplete {
@@ -3117,7 +3137,8 @@ index 0000000..582a83f
 +	t.Run("StopAll waits and keeps the items", func(t *testing.T) {
 +		var ack Ack
 +		KitMessage(t, KitRequest("s-stop", e.srv.Base(), limits, 60000, KitFullCandidate("a", e.vless)), "", e.plat, &ack)
-+		time.Sleep(400 * time.Millisecond)
++		stalls := e.srv.Stalled()
++		KitWaitFor(t, "the job's body stalled", 10*time.Second, func() bool { return e.srv.Stalled() > stalls })
 +		t0 := time.Now()
 +		if !StopAll(3*time.Second) || LiveInstances() != 0 || time.Since(t0) > 2*time.Second {
 +			t.Fatalf("StopAll: live %d after %v", LiveInstances(), time.Since(t0))
@@ -3217,8 +3238,9 @@ index 0000000..582a83f
 +	}
 +	e.srv.SetMode("stall", false)
 +	var ack Ack
++	stalls := e.srv.Stalled()
 +	KitMessage(t, KitRequest("s-leak-cancel", e.srv.Base(), map[string]any{"stall_ms": 10000}, 30000, KitFullCandidate("x", e.vless)), "", e.plat, &ack)
-+	time.Sleep(400 * time.Millisecond)
++	KitWaitFor(t, "the job's body stalled", 10*time.Second, func() bool { return e.srv.Stalled() > stalls })
 +	StopAll(3 * time.Second)
 +	e.srv.SetMode("ok", false)
 +	e.srv.Release()
@@ -3388,11 +3410,10 @@ index 0000000..582a83f
 +	})
 +	t.Run("scan_add", func(t *testing.T) {
 +		var ack Ack
-+		KitMessage(t, KitRequest("s-add", e.srv.Base(), nil, 3000, KitFullCandidate("first", e.vless)), "", e.plat, &ack)
-+		time.Sleep(300 * time.Millisecond) // the first one is done: the scan is complete but open
-+		var p Progress
-+		KitMessage(t, `{"action":"scan_poll","scan_id":"s-add","since":0}`, "", e.plat, &p)
-+		if !p.Done || p.Reason != ReasonComplete {
++		KitMessage(t, KitRequest("s-add", e.srv.Base(), nil, 8000, KitFullCandidate("first", e.vless)), "", e.plat, &ack)
++		// The first one is done: the scan is complete but open.
++		p := KitPollUntil(t, "s-add", "the first probe done", 7*time.Second, func(p Progress) bool { return p.Done })
++		if p.Reason != ReasonComplete || p.Final {
 +			t.Fatalf("before add: %+v", p)
 +		}
 +		add, _ := json.Marshal(map[string]any{"action": "scan_add", "scan_id": "s-add",
@@ -3405,7 +3426,8 @@ index 0000000..582a83f
 +		if len(r.Data()) != 3 || r.Final.Reason != ReasonComplete {
 +			t.Fatalf("after add: %+v", r.Items)
 +		}
-+		time.Sleep(3 * time.Second) // past the deadline: closed
++		// Past the deadline the scan is over (final) and takes nothing more.
++		KitPollUntil(t, "s-add", "the deadline", 15*time.Second, func(p Progress) bool { return p.Final })
 +		KitMessage(t, string(add), "", e.plat, &ack)
 +		if ack.Accepted != 0 {
 +			t.Fatalf("add after the deadline accepted %d", ack.Accepted)
@@ -3469,11 +3491,10 @@ index 0000000..582a83f
 +	e := newKitEnv(t)
 +	var liveCalls atomic.Int32
 +	vlessAddr := fmt.Sprintf("127.0.0.1:%d", e.vless)
-+	internet.RegisterDialerController(func(network, address string, c syscall.RawConn) error {
++	setProcessController(t, func(address string) {
 +		if address == vlessAddr { // a dial towards the VLESS server: the live tunnel's, or a leaked probe's
 +			liveCalls.Add(1)
 +		}
-+		return nil
 +	})
 +	socksPort := FreePort(t)
 +	StartCore(t, TunnelConfig(e.vless, socksPort)) // the live core
@@ -4768,10 +4789,10 @@ index 0000000..36cbc04
 +}
 diff --git a/tribescan/legs_test.go b/tribescan/legs_test.go
 new file mode 100644
-index 0000000..8fa8a99
+index 0000000..eb3874a
 --- /dev/null
 +++ b/tribescan/legs_test.go
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,256 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -4962,10 +4983,11 @@ index 0000000..8fa8a99
 +		var ack Ack
 +		KitMessage(t, KitRequest("s-leg-cancel", e.srv.Base(), map[string]any{"stall_ms": 10000, "total_ms": 30000, "leg_concurrency": 3},
 +			60000, cands...), "", e.plat, &ack)
-+		time.Sleep(600 * time.Millisecond)
++		stalls := e.srv.Stalled()
++		KitWaitFor(t, "three legs' bodies stalled", 10*time.Second, func() bool { return e.srv.Stalled() >= stalls+3 })
 +		KitMessage(t, `{"action":"scan_cancel","scan_id":"s-leg-cancel"}`, "", e.plat, &ack)
-+		// Three legs were in flight, each had read its warm-up and 32 KiB of the stalled body.
-+		if p := KitPollFinal(t, "s-leg-cancel", 5*time.Second); p.BytesSpent < 3*(8192+1024+32768) {
++		// Three legs were in flight, each had read its warm-up (and its stalled body as far as it got).
++		if p := KitPollFinal(t, "s-leg-cancel", 5*time.Second); p.BytesSpent <= 3*(8192+1024) {
 +			t.Fatalf("final %+v", p)
 +		}
 +		assertNoInstances(t)
@@ -5727,10 +5749,10 @@ index 0000000..558cc22
 +}
 diff --git a/tribescan/protocols_test.go b/tribescan/protocols_test.go
 new file mode 100644
-index 0000000..290dc74
+index 0000000..77969e6
 --- /dev/null
 +++ b/tribescan/protocols_test.go
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,260 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -5756,11 +5778,8 @@ index 0000000..290dc74
 +	"strings"
 +	"sync"
 +	"sync/atomic"
-+	"syscall"
 +	"testing"
 +	"time"
-+
-+	"github.com/xtls/xray-core/transport/internet"
 +)
 +
 +// kitProxy counts the TCP connections it forwards to target (open now).
@@ -5866,11 +5885,10 @@ index 0000000..290dc74
 +	e := newKitEnv(t)
 +	var processCalls, protectCalls atomic.Int64
 +	watched := sync.Map{}
-+	internet.RegisterDialerController(func(network, address string, c syscall.RawConn) error {
++	setProcessController(t, func(address string) {
 +		if _, ok := watched.Load(address); ok {
 +			processCalls.Add(1)
 +		}
-+		return nil
 +	})
 +	plat := e.plat
 +	plat.Protect = func(network, address string, fd uintptr) error {
@@ -6186,10 +6204,10 @@ index 0000000..aaccddf
 +}
 diff --git a/tribescan/testkit.go b/tribescan/testkit.go
 new file mode 100644
-index 0000000..58f8d86
+index 0000000..d35bdfc
 --- /dev/null
 +++ b/tribescan/testkit.go
-@@ -0,0 +1,812 @@
+@@ -0,0 +1,851 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -6275,10 +6293,11 @@ index 0000000..58f8d86
 +// ProbeServer implements GET /v1/probe like the backend (scan.py / routers/scan.py) plus failure
 +// modes for the sized request.
 +type ProbeServer struct {
-+	Srv   *httptest.Server
-+	Port  int
-+	Pool  *x509.CertPool
-+	Delay atomic.Int64 // ms before the headers in mode slow_first_byte
++	Srv     *httptest.Server
++	Port    int
++	Pool    *x509.CertPool
++	Delay   atomic.Int64 // ms before the headers in mode slow_first_byte
++	stalled atomic.Int32
 +
 +	mu          sync.Mutex
 +	mode        string
@@ -6310,6 +6329,43 @@ index 0000000..58f8d86
 +	_, port, _ := net.SplitHostPort(p.Srv.Listener.Addr().String())
 +	p.Port, _ = strconv.Atoi(port)
 +	SetDirectAddr(fmt.Sprintf("127.0.0.1:%d", p.Port)) // the direct check never leaves this machine
++	return p
++}
++
++// Stalled counts the sized bodies held in mode "stall" after their first 32 KiB were sent.
++func (p *ProbeServer) Stalled() int32 { return p.stalled.Load() }
++
++// Sized counts the sized requests (bytes above the warm-up's 1024) the server has seen.
++func (p *ProbeServer) Sized() int {
++	n := 0
++	for _, s := range p.Seen() {
++		if s.Bytes > 1024 {
++			n++
++		}
++	}
++	return n
++}
++
++// KitWaitFor polls cond every 5 ms until it holds; past timeout the test fails (no fixed sleeps:
++// a loaded machine only makes it slower, never wrong).
++func KitWaitFor(t testing.TB, what string, timeout time.Duration, cond func() bool) {
++	t.Helper()
++	for end := time.Now().Add(timeout); !cond(); time.Sleep(5 * time.Millisecond) {
++		if time.Now().After(end) {
++			t.Fatalf("waited %v for %s", timeout, what)
++		}
++	}
++}
++
++// KitPollUntil polls a scan (since 0) until cond holds for its progress, and returns it.
++func KitPollUntil(t testing.TB, scanID, what string, timeout time.Duration, cond func(Progress) bool) Progress {
++	t.Helper()
++	var p Progress
++	KitWaitFor(t, what, timeout, func() bool {
++		p = Progress{}
++		KitMessage(t, fmt.Sprintf(`{"action":"scan_poll","scan_id":%q,"since":0}`, scanID), "", Platform{}, &p)
++		return cond(p)
++	})
 +	return p
 +}
 +
@@ -6484,6 +6540,7 @@ index 0000000..58f8d86
 +		set(size)
 +		w.Write(body[:32<<10])
 +		w.(http.Flusher).Flush()
++		p.stalled.Add(1)
 +		select {
 +		case <-release:
 +		case <-time.After(20 * time.Second):

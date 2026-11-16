@@ -30,7 +30,7 @@ class AmneziaXrayBindings(ConanFile):
     # source patch. Built with Go 1.27.4 (the new core declares `go 1.27`). Upstream v1.5.0 still
     # pins 260728, so there is no upstream tag to move to.
     # tribe.1 (unreleased) also carries the Scanner's probe engine: 0001 (C exports
-    # amnezia_xray_scan_start/poll/cancel, ABI libxray-tribe-scan-v1), the shared engine
+    # amnezia_xray_scan_message / amnezia_xray_scan_stop_all, ABI libxray-tribe-scan-v1), the shared engine
     # ../amnezia-libxray/patches/0012-tribe-scan-engine.patch (package tribescan) and core 0011
     # (per-instance dialer state and the probe's own socket protector, applied to a local copy of the
     # pinned core that replaces it).
@@ -262,7 +262,7 @@ class AmneziaXrayBindings(ConanFile):
     def package_info(self):
         self.cpp_info.set_property("cmake_target_name", "amnezia::xray-bindings")
         self.cpp_info.set_property("cmake_extra_variables", {
-            # amnezia_xray_scan_start/poll/cancel (patch 0001, recipes/amnezia-xray-bindings/README.md).
+            # amnezia_xray_scan_message / amnezia_xray_scan_stop_all (patch 0001, recipes/amnezia-xray-bindings/README.md).
             "AMNEZIA_XRAY_BINDINGS_TRIBE_SCAN_ABI": "libxray-tribe-scan-v1",
             "AMNEZIA_XRAY_BINDINGS_UPSTREAM_VERSION": self._upstream_version,
             "AMNEZIA_XRAY_BINDINGS_CORE_VERSION": self._xray_core_version,
