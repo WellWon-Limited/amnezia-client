@@ -81,10 +81,10 @@ index 0000000..e280890
 +}
 diff --git a/tribescan_awg.go b/tribescan_awg.go
 new file mode 100644
-index 0000000..894c758
+index 0000000..4fd04ae
 --- /dev/null
 +++ b/tribescan_awg.go
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,175 @@
 +//go:build darwin || linux
 +
 +package main
@@ -131,6 +131,9 @@ index 0000000..894c758
 +
 +// awgExecChildren counts the probe children alive (started and not yet reaped).
 +var awgExecChildren atomic.Int64
++
++// The engine's LiveWork and stop reply ("children") count them.
++func init() { tribescan.SetRunnerLive(nil, awgExecChildren.Load) }
 +
 +type awgExecSession struct {
 +	cmd  *exec.Cmd
@@ -451,10 +454,10 @@ index 0000000..5b1211b
 +func tribeScanFootprintMB() float64 { return tribescan.ProcessRSSMB() }
 diff --git a/tribescan_stop_test.go b/tribescan_stop_test.go
 new file mode 100644
-index 0000000..271b8a0
+index 0000000..3faffca
 --- /dev/null
 +++ b/tribescan_stop_test.go
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,61 @@
 +//go:build tribescan_testkit && (darwin || linux)
 +
 +package main
@@ -503,6 +506,9 @@ index 0000000..271b8a0
 +		if time.Now().After(end) {
 +			t.Fatalf("child not started: %+v", ack)
 +		}
++	}
++	if w := tribescan.LiveWork(); w.Children != 1 { // the runner's count reaches LiveWork and the stop reply
++		t.Fatalf("LiveWork with one child: %+v", w)
 +	}
 +	t0 := time.Now()
 +	if !tribescan.StopAll(3 * time.Second) {

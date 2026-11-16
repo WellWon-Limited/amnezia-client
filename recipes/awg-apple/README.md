@@ -361,9 +361,16 @@ extern char *LibXrayTribeScanStopAll(int64_t waitMs);
   instance (full or leg, the background leg closes included), no reach / data job, no AmneziaWG
   device, no desktop probe child (killed with SIGKILL and reaped), no access attempt (a stop
   cancels the closing attempt: it is then not attempted, log code `stopped`), no goroutine that can
-  still open a socket. `{"stopped":false}` = the wait ran out: the teardown goes on in the
+  still open a socket. `{"stopped":false,...}` = the wait ran out: the teardown goes on in the
   background, every `scan_start` is refused with `{"error":"internal","detail":"stopping"}` until it
-  has finished, and a later StopAll waits for it again. Call it under `xrayNativeLifecycleGate` before
+  has finished, and a later StopAll waits for it again. The false reply names what is still alive at
+  that moment, top-level numbers in a fixed order (`LiveWork()`):
+  `{"stopped":false,"instances":1,"jobs":0,"closers":1,"attempts":0,"awg":0,"children":0}` -
+  `instances` probe core instances (a leg instance still closing included, also counted in
+  `closers`), `jobs` reach / data jobs, `attempts` direct access attempts, `awg` the runner's
+  AmneziaWG devices (tribeawg, registered by 0014), `children` the desktop service's probe children;
+  `{"stopped":true}` stays exactly that. Hosts read only `stopped`; the service journals the rest
+  (`tribeScanParseStopReply`: every top-level number). Call it under `xrayNativeLifecycleGate` before
   the tunnel core stops, restarts or changes peer. Its epoch variant goes through the message
   channel, no new export: `LibXrayTribeScanMessage("{\"action\":\"scan_stop_all\",\"wait_ms\":n}",
   "{\"host_epoch\":E}")` (host-only, never from the app) remembers E (the highest wins) and answers

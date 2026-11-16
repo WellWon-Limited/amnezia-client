@@ -1633,10 +1633,10 @@ index 0000000..b968f79
 +}
 diff --git a/tribescan/engine.go b/tribescan/engine.go
 new file mode 100644
-index 0000000..f9c6c7c
+index 0000000..74816f5
 --- /dev/null
 +++ b/tribescan/engine.go
-@@ -0,0 +1,1173 @@
+@@ -0,0 +1,1200 @@
 +// Package tribescan is the probe engine of the Tribe VPN Scanner: the host side of the app's
 +// tribe-scan-v1 contract (ScanHostContract.h, wire.go).
 +//
@@ -2099,16 +2099,43 @@ index 0000000..f9c6c7c
 +
 +// Work counts what of the scans is alive now.
 +type Work struct {
-+	Instances int64 // probe core instances (full and leg)
++	Instances int64 // probe core instances (full and leg; a leg instance still closing too)
 +	Jobs      int64 // reach and data jobs (an AmneziaWG session is inside its data job)
 +	Access    int64 // direct access attempts in flight
 +	Closers   int64 // leg instances closing in the background
++	Awg       int64 // AmneziaWG devices of the host's in-process runner (SetRunnerLive)
++	Children  int64 // probe child processes of the host's out-of-process runner (SetRunnerLive)
++}
++
++// The host runner's own live counts (SetRunnerLive).
++var runnerLive struct{ awg, children atomic.Pointer[func() int64] }
++
++// SetRunnerLive registers the AmneziaWG runner's own live counts (nil = none): awg = the devices it
++// holds in this process (awg-apple's tribeawg), children = its probe child processes (the desktop
++// service's amneziawg-go probe). LiveWork and the stop reply carry them.
++func SetRunnerLive(awg, children func() int64) {
++	store := func(p *atomic.Pointer[func() int64], f func() int64) {
++		if f == nil {
++			p.Store(nil)
++		} else {
++			p.Store(&f)
++		}
++	}
++	store(&runnerLive.awg, awg)
++	store(&runnerLive.children, children)
++}
++
++func runnerCount(p *atomic.Pointer[func() int64]) int64 {
++	if f := p.Load(); f != nil {
++		return (*f)()
++	}
++	return 0
 +}
 +
 +// LiveWork returns the live counts (all zero once StopAll returned true).
 +func LiveWork() Work {
 +	return Work{Instances: liveInstances.Load(), Jobs: liveWork.jobs.Load(), Access: liveWork.access.Load(),
-+		Closers: liveWork.closers.Load()}
++		Closers: liveWork.closers.Load(), Awg: runnerCount(&runnerLive.awg), Children: runnerCount(&runnerLive.children)}
 +}
 +
 +func (s *Scan) stopCode() string {
@@ -3755,10 +3782,10 @@ index 0000000..4a909f6
 +}
 diff --git a/tribescan/export.go b/tribescan/export.go
 new file mode 100644
-index 0000000..0387be8
+index 0000000..5c70deb
 --- /dev/null
 +++ b/tribescan/export.go
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,382 @@
 +package tribescan
 +
 +// One entry point for every host: Message takes one tribe-scan-v1 request (the app's JSON, relayed
@@ -4113,7 +4140,12 @@ index 0000000..0387be8
 +	return waitStopped(pending, wait, nil)
 +}
 +
-+// StopAllJSON is StopAll for the C exports: {"stopped":bool}.
++// StopAllJSON is StopAll for the C exports: {"stopped":true}, or {"stopped":false} with what is
++// still alive at that moment (LiveWork, top-level numbers, the field order fixed):
++// {"stopped":false,"instances":n,"jobs":n,"closers":n,"attempts":n,"awg":n,"children":n}.
++// instances = probe core instances (a leg instance still closing included, also in closers), jobs =
++// reach and data jobs, attempts = direct access attempts, awg = the runner's AmneziaWG devices,
++// children = its probe child processes. "stopped" is the only field a host has to read.
 +func StopAllJSON(waitMs int64) string {
 +	return stopAllJSON(time.Duration(waitMs)*time.Millisecond, nil)
 +}
@@ -4122,7 +4154,19 @@ index 0000000..0387be8
 +	if stopAll(wait, epoch) {
 +		return `{"stopped":true}`
 +	}
-+	return `{"stopped":false}`
++	return stopReplyFalse(LiveWork())
++}
++
++func stopReplyFalse(w Work) string {
++	return encode(struct {
++		Stopped   bool  `json:"stopped"`
++		Instances int64 `json:"instances"`
++		Jobs      int64 `json:"jobs"`
++		Closers   int64 `json:"closers"`
++		Attempts  int64 `json:"attempts"`
++		Awg       int64 `json:"awg"`
++		Children  int64 `json:"children"`
++	}{false, w.Instances, w.Jobs, w.Closers, w.Access, w.Awg, w.Children})
 +}
 diff --git a/tribescan/fetch.go b/tribescan/fetch.go
 new file mode 100644
@@ -6250,10 +6294,10 @@ index 0000000..77969e6
 +}
 diff --git a/tribescan/stop_test.go b/tribescan/stop_test.go
 new file mode 100644
-index 0000000..0086278
+index 0000000..f3b3c53
 --- /dev/null
 +++ b/tribescan/stop_test.go
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,320 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -6377,8 +6421,20 @@ index 0000000..0086278
 +		var ack Ack
 +		KitMessage(t, KitRequest("stop-slow", e.srv.Base(), limits, 60000, KitLegCandidate("l", VlessOutbound("p", e.vless), nil, nil)), "", e.plat, &ack)
 +		waitFor("the leg instance up", func() bool { return LiveInstances() == 1 && len(e.srv.Seen()) >= 1 })
-+		if StopAll(200 * time.Millisecond) {
-+			t.Fatal("StopAll returned true while an instance was still closing")
++		// The reply names what is still alive: the leg instance, closing in the background.
++		stop := StopAllJSON(200)
++		var got map[string]any
++		if json.Unmarshal([]byte(stop), &got) != nil || got["stopped"] != false || got["instances"] != float64(1) ||
++			len(got) != 7 || !strings.HasPrefix(stop, `{"stopped":false,"instances":1,"jobs":`) {
++			t.Fatalf("StopAll during a slow close: %s", stop)
++		}
++		for _, k := range []string{"jobs", "closers", "attempts", "awg", "children"} {
++			if _, ok := got[k].(float64); !ok {
++				t.Fatalf("stop reply without %s: %s", k, stop)
++			}
++		}
++		if got["awg"] != float64(0) || got["children"] != float64(0) || got["attempts"] != float64(0) {
++			t.Fatalf("stop reply counts what is not there: %s", stop)
 +		}
 +		raw := KitMessage(t, KitRequest("stop-next", e.srv.Base(), nil, 10000, KitFullCandidate("n", e.vless)), "", e.plat, nil)
 +		if raw != `{"error":"internal","detail":"stopping"}` {
@@ -6537,6 +6593,24 @@ index 0000000..0086278
 +	r := KitRun(t, KitRequest("f2-after", e.srv.Base(), nil, 10000, KitFullCandidate("n", e.vless)), opts(base+3), e.plat, 20*time.Second)
 +	if d, _ := r.DataByID("n"); d.Error != "" {
 +		t.Fatalf("a start after the stops: %+v %+v", d, r.Err)
++	}
++}
++
++// The stop reply's shape: {"stopped":true} exactly, or false with the live counts as top-level
++// numbers in a fixed order; the runner's own counts (SetRunnerLive) are part of LiveWork.
++func TestTribeScanStopReplyShape(t *testing.T) {
++	if raw := stopReplyFalse(Work{Instances: 1, Jobs: 2, Closers: 1, Access: 3, Awg: 4, Children: 5}); raw !=
++		`{"stopped":false,"instances":1,"jobs":2,"closers":1,"attempts":3,"awg":4,"children":5}` {
++		t.Fatalf("false reply: %s", raw)
++	}
++	if raw := StopAllJSON(1000); raw != `{"stopped":true}` { // nothing running
++		t.Fatalf("true reply: %s", raw)
++	}
++	SetRunnerLive(func() int64 { return 2 }, func() int64 { return 3 })
++	w := LiveWork()
++	SetRunnerLive(nil, nil)
++	if w.Awg != 2 || w.Children != 3 || LiveWork() != (Work{}) {
++		t.Fatalf("runner counts: %+v, after unregistering %+v", w, LiveWork())
 +	}
 +}
 +

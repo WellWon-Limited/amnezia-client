@@ -1,9 +1,9 @@
 diff --git a/Sources/WireGuardKitGo/api-tribescan-awg.go b/Sources/WireGuardKitGo/api-tribescan-awg.go
 new file mode 100644
-index 0000000..51fe2fb
+index 0000000..75362bb
 --- /dev/null
 +++ b/Sources/WireGuardKitGo/api-tribescan-awg.go
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,16 @@
 +package main
 +
 +// AVPN (awg-apple, patch 0014): the Scanner's AmneziaWG mini-session runner (package tribeawg) for
@@ -11,9 +11,15 @@ index 0000000..51fe2fb
 +// its own registry and logger and its UDP socket bound to the physical interface by the probe's
 +// protector. scan_caps offers awg_mini (2 at once on iOS, 4 on the macOS NE) only with this file.
 +
-+import "github.com/amnezia-vpn/amneziawg-apple/tribeawg"
++import (
++	"github.com/amnezia-vpn/amneziawg-apple/tribeawg"
++	"github.com/amnezia-vpn/amneziawg-apple/tribescan"
++)
 +
-+func init() { tribeScanAwgOpen = tribeawg.Open }
++func init() {
++	tribeScanAwgOpen = tribeawg.Open
++	tribescan.SetRunnerLive(tribeawg.Live, nil) // the devices count in LiveWork and the stop reply ("awg")
++}
 diff --git a/Sources/WireGuardKitGo/tribeawg/race_off_test.go b/Sources/WireGuardKitGo/tribeawg/race_off_test.go
 new file mode 100644
 index 0000000..b0c1f93
@@ -364,10 +370,10 @@ index 0000000..25ec6de
 +}
 diff --git a/Sources/WireGuardKitGo/tribeawg/session_test.go b/Sources/WireGuardKitGo/tribeawg/session_test.go
 new file mode 100644
-index 0000000..2a3d765
+index 0000000..0d04422
 --- /dev/null
 +++ b/Sources/WireGuardKitGo/tribeawg/session_test.go
-@@ -0,0 +1,755 @@
+@@ -0,0 +1,760 @@
 +//go:build tribescan_testkit
 +
 +package tribeawg
@@ -837,6 +843,11 @@ index 0000000..2a3d765
 +			if time.Now().After(end) {
 +				t.Fatal("sessions not up")
 +			}
++		}
++		tribescan.SetRunnerLive(Live, nil) // as the extension registers it (api-tribescan-awg.go)
++		defer tribescan.SetRunnerLive(nil, nil)
++		if w := tribescan.LiveWork(); w.Awg != 2 {
++			t.Fatalf("LiveWork with two devices: %+v", w)
 +		}
 +		if !tribescan.StopAll(5 * time.Second) {
 +			t.Fatal("StopAll timed out")

@@ -42,7 +42,9 @@ char *amnezia_xray_scan_stop_all(int64_t waitMs);                     /* free wi
 - `amnezia_xray_scan_stop_all(waitMs)`: tears the scan down and waits up to `waitMs` (max 10000);
   `{"stopped":true}` = nothing of any scan is alive (instances, jobs, probe children - killed and
   reaped -, access attempts); `false` = the teardown goes on and `scan_start` is refused
-  (`internal` / `stopping`) until it is done. With an epoch: `amnezia_xray_scan_message(
+  (`internal` / `stopping`) until it is done; the false reply carries what is still alive, e.g.
+  `{"stopped":false,"instances":0,"jobs":1,"closers":0,"attempts":0,"awg":0,"children":1}`
+  (`children` = probe children, registered by `tribescan_awg.go`). With an epoch: `amnezia_xray_scan_message(
   "{\"action\":\"scan_stop_all\",\"wait_ms\":n}", "{\"host_epoch\":E}")`; a later `scan_start` /
   `scan_add` with a lower `host_epoch` is refused (`stale_epoch`), also a start that was already
   waiting for the old scan's teardown when the stop came (a stop cancels a waiting start: no scan
