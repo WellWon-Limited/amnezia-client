@@ -5149,10 +5149,10 @@ index 0000000..558cc22
 +}
 diff --git a/tribescan/testkit.go b/tribescan/testkit.go
 new file mode 100644
-index 0000000..8ac16ff
+index 0000000..48a46ce
 --- /dev/null
 +++ b/tribescan/testkit.go
-@@ -0,0 +1,771 @@
+@@ -0,0 +1,793 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -5170,6 +5170,7 @@ index 0000000..8ac16ff
 +	"encoding/binary"
 +	"encoding/hex"
 +	"encoding/json"
++	"encoding/pem"
 +	"fmt"
 +	"io"
 +	"net"
@@ -5256,20 +5257,41 @@ index 0000000..8ac16ff
 +
 +// NewProbeServer starts the server (closed by t.Cleanup).
 +func NewProbeServer(t testing.TB) *ProbeServer {
++	p := NewProbeServerStandalone()
++	t.Cleanup(p.Close)
++	return p
++}
++
++// NewProbeServerStandalone is NewProbeServer outside a test (a helper process); Close ends it.
++func NewProbeServerStandalone() *ProbeServer {
 +	p := &ProbeServer{mode: "ok", release: make(chan struct{})}
 +	p.Srv = httptest.NewUnstartedServer(http.HandlerFunc(p.handle))
 +	p.Srv.StartTLS()
-+	t.Cleanup(func() {
-+		p.Release()
-+		p.Srv.CloseClientConnections()
-+		p.Srv.Close()
-+	})
 +	p.Pool = x509.NewCertPool()
 +	p.Pool.AddCert(p.Srv.Certificate())
 +	_, port, _ := net.SplitHostPort(p.Srv.Listener.Addr().String())
 +	p.Port, _ = strconv.Atoi(port)
 +	SetDirectAddr(fmt.Sprintf("127.0.0.1:%d", p.Port)) // the direct check never leaves this machine
 +	return p
++}
++
++// Close ends the server and its connections.
++func (p *ProbeServer) Close() {
++	p.Release()
++	p.Srv.CloseClientConnections()
++	p.Srv.Close()
++}
++
++// CertPEM is the server's certificate (for a pool in another process: PoolFromPEM).
++func (p *ProbeServer) CertPEM() string {
++	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.Srv.Certificate().Raw}))
++}
++
++// PoolFromPEM is a root pool holding the certificates in text.
++func PoolFromPEM(text string) *x509.CertPool {
++	pool := x509.NewCertPool()
++	pool.AppendCertsFromPEM([]byte(text))
++	return pool
 +}
 +
 +// SetDirectAddr points the host's direct access check at addr (the kit's server, or a closed port

@@ -22,10 +22,10 @@ index 0000000..35dd3a7
 +}
 diff --git a/Sources/WireGuardKitGo/api-tribescan.go b/Sources/WireGuardKitGo/api-tribescan.go
 new file mode 100644
-index 0000000..22a96bf
+index 0000000..e324994
 --- /dev/null
 +++ b/Sources/WireGuardKitGo/api-tribescan.go
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,94 @@
 +package main
 +
 +// AVPN (awg-apple, patch 0013): C exports of the Scanner's probe engine (package tribescan, shared
@@ -67,6 +67,10 @@ index 0000000..22a96bf
 +	tribeScanTestJobHook func(string)
 +)
 +
++// tribeScanAwgOpen is the AmneziaWG mini-session runner (patch 0014, api-tribescan-awg.go); nil
++// without it, and then scan_caps offers no awg_mini.
++var tribeScanAwgOpen tribescan.AwgOpener
++
 +// tribeScanLogSink takes a probe's one redacted log line (api-tribescan-log.go: the extension's
 +// WireGuard logger when one is set). nil or false: the engine writes it to the process Xray log.
 +var tribeScanLogSink func(line string) bool
@@ -81,6 +85,7 @@ index 0000000..22a96bf
 +		MemRunMinMB:          8,
 +		RootCAs:              tribeScanTestRootCAs,
 +		JobHook:              tribeScanTestJobHook,
++		Awg:                  tribeScanAwgOpen,
 +		Log: func(line string) bool {
 +			if sink := tribeScanLogSink; sink != nil {
 +				return sink(line)
@@ -315,10 +320,10 @@ index 0000000..12b2450
 +}
 diff --git a/Sources/WireGuardKitGo/tribescan_ios.go b/Sources/WireGuardKitGo/tribescan_ios.go
 new file mode 100644
-index 0000000..dc30050
+index 0000000..437cc22
 --- /dev/null
 +++ b/Sources/WireGuardKitGo/tribescan_ios.go
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,23 @@
 +//go:build ios
 +
 +package main
@@ -337,16 +342,17 @@ index 0000000..dc30050
 +func tribeScanPlatformOS(p *tribescan.Platform) {
 +	p.Name = "ios"
 +	p.MaxFull, p.MaxLeg, p.MaxInstances = 1, 6, 1
++	p.MaxAwg = 2 // AmneziaWG sessions (with patch 0014): ~2-3 MB each on a 6-core phone [est]
 +	p.CanVerifyComposite = false
 +	p.NeedsVPN = true
 +	p.AvailableMB = func() float64 { return float64(C.os_proc_available_memory()) / (1024 * 1024) }
 +}
 diff --git a/Sources/WireGuardKitGo/tribescan_other.go b/Sources/WireGuardKitGo/tribescan_other.go
 new file mode 100644
-index 0000000..e7451e4
+index 0000000..f75b0a5
 --- /dev/null
 +++ b/Sources/WireGuardKitGo/tribescan_other.go
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,17 @@
 +//go:build !ios
 +
 +package main
@@ -360,6 +366,7 @@ index 0000000..e7451e4
 +func tribeScanPlatformOS(p *tribescan.Platform) {
 +	p.Name = "macos-ne"
 +	p.MaxFull, p.MaxLeg, p.MaxInstances = 2, 6, 2
++	p.MaxAwg = 4 // AmneziaWG sessions (with patch 0014)
 +	p.CanVerifyComposite = true
 +	p.NeedsVPN = true
 +}

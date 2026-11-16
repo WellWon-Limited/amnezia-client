@@ -8,7 +8,7 @@ and macOS Network Extension targets compile.
 
 | Version | Patches | Notes |
 |---|---|---|
-| `3.1.4-tribe.12` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 + 0010 + 0011 + 0013 (+ before vendoring: engine 0012-tribe-scan-engine; vendored: core 0004-261101 + 0008-261101 + 0011-261101, libxray 0005 + 0006 + 0007) | current, unreleased; Xray core v1.261101.0 on Go 1.27.4, 0010 = `LibXrayTribeHTTP`, 0011 = `LibXrayTribeOutboundStats` (libxray 0007, core 0008), 0013 = the Scanner's probe engine (`LibXrayTribeScanMessage` / `LibXrayTribeScanStopAll`, core 0011), libxray 0005 = FreeOSMemory loop once per process, libxray 0006 = StopXray restores the Go memory settings. Slot 0012 is the data watch branch's (its `3.1.4-tribe.13`); rebased onto it this version becomes `3.1.4-tribe.14` |
+| `3.1.4-tribe.12` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 + 0010 + 0011 + 0013 + 0014 (+ before vendoring: engine 0012-tribe-scan-engine; vendored: core 0004-261101 + 0008-261101 + 0011-261101, libxray 0005 + 0006 + 0007) | current, unreleased; Xray core v1.261101.0 on Go 1.27.4, 0010 = `LibXrayTribeHTTP`, 0011 = `LibXrayTribeOutboundStats` (libxray 0007, core 0008), 0013 = the Scanner's probe engine (`LibXrayTribeScanMessage` / `LibXrayTribeScanStopAll`, core 0011), 0014 = its AmneziaWG mini-session runner (`awg_mini`, no new export), libxray 0005 = FreeOSMemory loop once per process, libxray 0006 = StopXray restores the Go memory settings. Slot 0012 is the data watch branch's (its `3.1.4-tribe.13`); rebased onto it this version becomes `3.1.4-tribe.14` |
 | `3.1.4-tribe.11` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 + 0009 | shipped (5.1.109 / 139); 0009 = userspace direct split (`directsplit.go`), off unless the app configures it |
 | `3.1.4-tribe.10` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 + 0008 | shipped (iOS 5.1.98-5.1.99); 0008 = immortal logger context (NE crash), real-loss gate, no stale flag |
 | `3.1.4-tribe.9` | 0001 + 0002 + 0003 + 0005 + 0006 + 0007 | built for iOS 5.1.97 (127, not released to users); 0007 = fresh port on a returning path, ladder fresh port -> soft restart |
@@ -398,8 +398,9 @@ no verdict). The tunnel's callback may be armed, rejecting or cleared: probes do
 (gate `TestTribeScanExportOwnProtection`). The Swift host implements no socket callback for probes.
 
 **What one scan does.** Per-kind pools (`limits.concurrency` for `xray_full`, capped by this host at
-1 on iOS / 2 on the macOS NE; `limits.leg_concurrency` for `xray_leg`, capped at 6; `awg_mini` is not
-offered here - a separate patch 0014 - and ends as `config`), at most ONE probe core instance alive at
+1 on iOS / 2 on the macOS NE; `limits.leg_concurrency` for `xray_leg`, capped at 6; `limits.awg_concurrency` for `awg_mini`, capped
+at 2 on iOS / 4 on the macOS NE, offered only with patch 0014 - see "awg_mini" below), at most ONE
+probe core instance alive at
 once on iOS (a full probe, or one leg instance with up to 24 legs), in queue order. `xray_full`: the
 whole sanitized profile with its inbounds, `api`, `stats`, `metrics` and `log` removed, dialled with
 `core.Dial` carrying the removed inbound's tag (routing rules on `inboundTag` still match): no
@@ -513,6 +514,39 @@ per-job bytes, log privacy), and the export test (`api-tribescan_test.go`, tags 
 tribescan_testkit`: libXray's tunnel core restarted while probes run, probes with the tunnel callback
 rejecting or cleared, StopAll).
 
+**awg_mini (patch 0014, package `tribeawg`).** The engine schedules the session (its pool, the shared
+byte gate, queue order, the memory guard before each session, initiations at least
+`awg_spacing_ms` apart, ONE session per node in a scan - a second candidate for the same peer key is
+`config` - and never the live tunnel's peer); `tribeawg.Open` runs it: a userspace AmneziaWG device
+(`device.NewDevice` on `tun/netstack.CreateNetTUN`, `conn.NewStdNetBind`) with its own locked
+registry (not `tunnelHandles`), its own silent logger (not the extension's C logger: nothing of a
+session reaches a log) and no dnsfwd / directsplit wrapper; the candidate's UAPI lines (the device's
+OWN key; keepalive lines dropped) are set, the device comes up, and its UDP sockets
+(`PeekLookAtSocketFd4/6`) run the probe's protector (`bind_interface_index` / the candidate's
+`bound_if` -> `IP_BOUND_IF`) BEFORE the first packet; one persistent keepalive triggers the
+handshake, awaited up to `awg_handshake_ms` (none -> `"error":"dial"`, `handshake_ok` false; the
+awg block is then left out like the app's encoder does); `awg_prime_echoes` ICMP echoes to
+`prime_echo_target`, 150 ms each; then the engine's normal data probe over TCP inside the tunnel to
+`probe.ip:port` with `probe.host` as the TLS name and Host (no DNS in the session). `spent_bytes` =
+the probe's bytes + the echoes' IP bytes both ways. The device closes on every path (done, cancel,
+deadline, memory, `LibXrayTribeScanStopAll` under the lifecycle gate). The runner itself also refuses
+a second open session to one node (`ErrAwgBusy`) and spaces the identity's initiations
+process-wide. Candidate config: the contract's `{"uapi","probe":{"host","ip","port"},
+"prime_echo_target","bound_if"}` plus two HOST ADDITIONS the runner needs: `"address"` (the device's
+tunnel address, e.g. `"10.8.0.2/32"`, REQUIRED - UAPI carries none and the node drops packets from any
+other source) and `"mtu"` (default 1280). Host option `"awg_live_peer": {"public_key": hex|base64,
+"endpoint": "ip:port"}` (scan_start): the live AmneziaWG tunnel's peer; a candidate for it is refused
+(`config`). Measured on this Mac (18 cores; sessions in the test process, nodes in another; each
+session: handshake + 1 echo + 1 KiB + 64 KiB HTTPS, held open; a fresh process per count): RSS +5.1-5.5
+MB with 1 session, +6.9-7.2 MB with 2, +10.2-10.3 MB with 4 (Go heap +2.3-2.8 / +3.7-3.8 / +5.8-5.9 MB;
+82 goroutines per session: amneziawg-go runs 3 workers per CPU, an iPhone has 6). Loopback: handshake
+5-6 ms, a whole probe 11-12 ms; S4=4 without a prime echo: ttfb1 ~2 s (the first packets after the
+handshake are lost), with one echo 1-2 ms. Archive: `libwg-go.a` (iOS arm64, `-ldflags=-w`) 45,358,704
+-> 45,592,392 bytes (+233,688; gVisor was already linked by 0009, netstack adds its own package and
+gVisor's ICMP transport). Gate: `go test -tags tribescan_testkit ./tribeawg` (not `-race`:
+amneziawg-go's peer timer writes `duration` outside its lock, `device/timers.go:41`, and the detector
+reports it under load - an upstream data race that can drop a timer re-armed while it fires).
+
 Files the extension build already compiles from this package: none new outside `libwg-go.a`; the
 Swift host adds its own `PacketTunnelProvider+Scan.swift` (lane L4).
 
@@ -527,7 +561,9 @@ Go symbol is shared. 0012 adds `tribeprobe.go`, `tribeprobe_engine.go`, `tribepr
 `probe*`, `itoa`, `readOne`, `wantState`, `writeBatch`). Textual conflicts, mechanical: the comment
 above `version`, `_xray_pins` (tribe.14 = the tribe.12 pins incl. `engine_patches` and core 0011),
 the gate block in `build()` and `package_info()` of `conanfile.py`, the version blocks of
-`conandata.yml` (tribe.14 = 0001-0011 + 0012 + 0013), and the version table of this README.
+`conandata.yml` (tribe.14 = 0001-0011 + 0012 + 0013 + 0014), and the version table of this README.
+0014 adds only `api-tribescan-awg.go` and `tribeawg/` (identifiers `tribeScanAwgOpen`, package
+`tribeawg`): no conflict with 0012.
 
 ## Tests
 
