@@ -10,10 +10,10 @@ import Foundation
 // index, so the engine decodes it and then refuses it for that reason alone); the live scans below bind every
 // socket to lo0 and point everything at 127.0.0.1 (access checks to :9, AmneziaWG peers to a closed UDP port).
 //
-// Known difference engine vs contract, asserted as it is so that a change on either side shows here:
-// job_total_ms_out_of_range - the app's decoder refuses a per-job total_ms outside 1000..30000
-// (bad_request/candidates); the engine ignores a bad value of that host addition (0012 decodeCandidate) and
-// decodes the request. The app's encoder never emits one.
+// Known differences engine vs contract, asserted as they are so that a change on either side shows here: none
+// since the engine's contract pass (d5fb64138, 0012 decodeCandidate refuses a per-job total_ms outside
+// 1000..30000 as bad_request/candidates, like the app's decoder); job_total_ms_out_of_range is checked against
+// its vector's own expectation.
 
 private var failures = 0
 private var checks = 0
@@ -72,9 +72,7 @@ private func replayRequests(_ dir: String, _ f: Fixture) {
         expect(false, "scan_host_vectors.json readable at \(path)")
         return
     }
-    let knownDifferences: [String: (code: String, detail: String)] = [
-        "job_total_ms_out_of_range": ("bad_request", "host_options.bind_interface"),
-    ]
+    let knownDifferences: [String: (code: String, detail: String)] = [:]
     var replayed = 0, differences = 0
     for v in requests {
         let name = v["name"] as? String ?? "?"
@@ -110,7 +108,7 @@ private func replayRequests(_ dir: String, _ f: Fixture) {
         }
     }
     expect(replayed >= 16, "request vectors replayed against the real engine: \(replayed)")
-    print("real engine: \(replayed) request vectors replayed through the relay (\(differences) known engine difference: job_total_ms_out_of_range)")
+    print("real engine: \(replayed) request vectors replayed through the relay (\(differences) known engine differences)")
 }
 
 private func testCaps(_ f: Fixture) {
