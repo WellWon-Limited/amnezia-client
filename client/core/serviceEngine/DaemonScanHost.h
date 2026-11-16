@@ -97,6 +97,12 @@ public:
     QString unavailableReason() const override;
     int pendingCount() const { return m_pending.size(); }
 
+    // Test seam: how a message's own bound is armed (default: a precise single-shot timer on the GUI
+    // thread). Gets the bound in ms and `expire` (answers that message with no reply); returns an object
+    // deleted when the message is answered.
+    using BoundTimer = std::function<QObject *(int boundMs, std::function<void()> expire)>;
+    void setBoundTimerForTest(BoundTimer t) { m_boundTimer = std::move(t); }
+
 private:
     void finish(quint64 id, const QByteArray &reply);
     void stateChanged();
@@ -108,6 +114,7 @@ private:
     QObject m_ctx; // parent of the bound timers; context of every queued delivery
     QHash<quint64, Pending> m_pending;
     quint64 m_nextId = 0;
+    BoundTimer m_boundTimer;
     DaemonScanTransport::State m_state = DaemonScanTransport::State::Connecting;
     std::unique_ptr<DaemonScanTransport> m_t; // declared last: destroyed first (its callbacks capture this)
 };

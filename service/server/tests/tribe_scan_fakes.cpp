@@ -124,7 +124,9 @@ char *amnezia_xray_scan_message(char *cMessage, char *cHostOptions)
     fake::Engine &e = fake::engine();
     {
         std::unique_lock<std::mutex> g(e.gateMutex);
+        ++e.gateWaiters;
         e.gateCv.wait(g, [&e] { return e.gateOpen; });
+        --e.gateWaiters;
     }
     const QByteArray message(cMessage);
     const QByteArray options = cHostOptions ? QByteArray(cHostOptions) : QByteArray();

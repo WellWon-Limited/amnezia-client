@@ -255,6 +255,10 @@ public:
 
     // Test seam: the ms clock (monotonic in production).
     void setClockForTest(std::function<qint64()> clock) { m_clock = std::move(clock); }
+    // Test seam: how the exemption's deadline is armed (default: a precise single-shot timer on the main
+    // thread); `fire` removes that scan's exemption if it is still the active one. Main thread.
+    using DisarmTimer = std::function<void(qint64 afterMs, std::function<void()> fire)>;
+    void setDisarmTimerForTest(DisarmTimer t) { m_disarmTimer = std::move(t); }
 
 private:
     struct Active {
@@ -275,6 +279,7 @@ private:
 
     TribeScanDeps m_deps;
     std::function<qint64()> m_clock;
+    DisarmTimer m_disarmTimer; // main thread
     QThread *m_thread = nullptr;
     QObject *m_workerContext = nullptr; // lives in m_thread
     std::atomic<int> m_pending{0};
