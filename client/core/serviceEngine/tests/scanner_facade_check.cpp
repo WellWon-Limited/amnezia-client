@@ -633,7 +633,7 @@ struct FakeHost : IScanHost {
             if (real.maxAwgConcurrent > 0) kinds << QStringLiteral("awg_mini");
             QJsonObject cr = scanEncodeCapsReply(real, kinds);
             if (awgWithheld)
-                cr.insert(QLatin1String(kScanCapsAwgWithheldField), QStringLiteral("live_peer_unknown"));
+                cr.insert(QLatin1String(kScanCapsAwgWithheldField), QStringLiteral("awg_live_peer_unknown"));
             if (capsGen)
                 cr.insert(QStringLiteral("gen"), scanNetSourceToJson(gen));
             return scanCompact(cr);
@@ -1976,6 +1976,7 @@ static void caseAwgMini()
     CHECK(candidateIn(h->host.lastRequest("scan_start"), "20").isEmpty());
     CHECK(h->rowFlag(QStringLiteral("20"), "unverified")); // «Не проверено», not absent
     CHECK_EQ(h->phase(), QStringLiteral("done"));
+    CHECK_EQ(h->s->machine().lastSummary().value("not_verified_reasons").toObject().value("awg_live_peer_unknown").toInt(), 1);
 
     g_case = QStringLiteral("awg_mini_no_address");
     std::unique_ptr<World> a(awgWorld(true, false));

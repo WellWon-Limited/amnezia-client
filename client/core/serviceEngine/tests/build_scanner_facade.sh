@@ -139,6 +139,7 @@ if [ "${1:-}" = "--mutate" ]; then
     "awg-withheld-ignored@@TribeScanner.cpp@@            self->m_awgWithheld = (w.isBool() && w.toBool()) || (w.isString() && !w.toString().isEmpty());@@            self->m_awgWithheld = false;"
     "report-fact-unbound@@TribeScanner.cpp@@    if (reportId.isEmpty() || reportId != m_checkReportId || !bindingCurrent(m_checkAsked)) {@@    if (false) {"
     "report-fact-new-scan-kept@@TribeScanner.cpp@@    if (reportId.isEmpty() || reportId != m_checkReportId || !bindingCurrent(m_checkAsked)) {@@    if (reportId.isEmpty() || reportId != m_checkReportId) {"
+    "awg-withheld-reason-lost@@TribeScanner.cpp@@            *refused << qMakePair(scanProbeIdOf(c), m_awgWithheldReason);@@            *refused << qMakePair(scanProbeIdOf(c), QStringLiteral(\"config\"));"
     "live-probe-digest-trusted@@ScanApiClient.cpp@@                      && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(data.nonce, data.bytes);@@;"
   )
   caught=0; missed=0; broken=0

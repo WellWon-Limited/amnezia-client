@@ -195,9 +195,11 @@ public:
 inline constexpr char kScannerFlag[] = "scanner";
 inline constexpr char kDoctorLegacyFlag[] = "doctor_legacy";
 inline constexpr char kScannerReturnHomeFlag[] = "scanner_return_home";
-// The scan_caps field (host-only, desktop service) saying AmneziaWG probes are withheld for this scan (the live
-// peer is unknown): true or a non-empty reason string. PROVISIONAL NAME until the desktop lane names it.
-inline constexpr char kScanCapsAwgWithheldField[] = "awg_withheld";
+// The scan_caps field (host-only, desktop service, feat/scan-mac-host 49d708502) saying AmneziaWG probes are not
+// offered for this scan, its value the reason: "awg_unavailable":"awg_live_peer_unknown" (the probe binary
+// exists, the live peer cannot be determined; the kind awg_mini is then absent). The AWG rows end «Не проверено»
+// with that reason - the same one the iOS refusal gives.
+inline constexpr char kScanCapsAwgWithheldField[] = "awg_unavailable";
 inline constexpr char kScanBudgetStoreKey[] = "avpn/scanBudget";
 inline constexpr char kScanCacheStorePrefix[] = "avpn/scanCache/";
 inline constexpr char kScanCacheIndexKey[] = "avpn/scanCacheIndex";
@@ -378,6 +380,7 @@ private:
     void retryStartWithoutAwg(const QString &scanId, const ScanStartRequest &req);
     ScanAction withoutWithheldAwg(const ScanAction &a, QList<QPair<QString, QString>> *refused) const;
     bool m_awgWithheld = false; // the last scan_caps reply withheld AWG probes for this scan
+    QString m_awgWithheldReason; // its reason (the field's value)
     struct HeldRetry {
         QString scanId;
         bool isStart = true;

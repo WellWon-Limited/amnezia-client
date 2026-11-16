@@ -602,6 +602,8 @@ void TribeScanner::queryCaps(std::function<void()> then)
             // the AWG rows are still planned and end «Не проверено» awg_live_peer_unknown, never sent.
             const QJsonValue w = QJsonDocument::fromJson(reply).object().value(QLatin1String(kScanCapsAwgWithheldField));
             self->m_awgWithheld = (w.isBool() && w.toBool()) || (w.isString() && !w.toString().isEmpty());
+            self->m_awgWithheldReason = w.isString() && !w.toString().isEmpty() ? scanReasonKey(w.toString())
+                                                                                : QStringLiteral("awg_live_peer_unknown");
             ScanHostCaps caps = r.caps;
             if (self->m_awgWithheld && self->m_host)
                 caps.maxAwgConcurrent = qMax(caps.maxAwgConcurrent, self->m_host->knownCaps().maxAwgConcurrent);
@@ -837,7 +839,7 @@ QString TribeScanner::configOf(const ScanCandidate &c) const
 }
 
 // The candidates of a start / add without the AWG sessions the host withholds for this scan (caps field
-// kScanCapsAwgWithheldField): those go to `refused` as awg_live_peer_unknown.
+// kScanCapsAwgWithheldField): those go to `refused` with the field's value as the reason.
 ScanAction TribeScanner::withoutWithheldAwg(const ScanAction &a, QList<QPair<QString, QString>> *refused) const
 {
     if (!m_awgWithheld)
@@ -846,7 +848,7 @@ ScanAction TribeScanner::withoutWithheldAwg(const ScanAction &a, QList<QPair<QSt
     out.candidates.clear();
     for (const ScanCandidate &c : a.candidates) {
         if (c.kind == ScanProbeKind::AwgMini)
-            *refused << qMakePair(scanProbeIdOf(c), QStringLiteral("awg_live_peer_unknown"));
+            *refused << qMakePair(scanProbeIdOf(c), m_awgWithheldReason);
         else
             out.candidates << c;
     }
