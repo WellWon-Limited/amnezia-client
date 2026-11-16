@@ -378,11 +378,19 @@ extern char *LibXrayTribeScanStopAll(int64_t waitMs);
   `scan_start` / `scan_add` whose `host_epoch` is lower than the last stop's is refused with
   `{"error":"stale_epoch","detail":"host_epoch"}` and opens nothing (no epoch = no check). A
   `scan_start` that replaces a running scan tears it down the same way and waits up to 3 s for it
-  (else `internal` / `stopping`). A stop wins over a start in flight (review followup 2, F2): the
+  (else `internal` / `stopping`). A stop with epoch E ends the scan work of epoch E and older -
+  never a scan the host started in a newer epoch (review followup 2, F3: a stop delayed on its way
+  to the engine, e.g. the adapter's backend-restart stop on its own thread, must not end the scan
+  the host started after a later stop); its reply is about its own epoch (nothing of E or older
+  alive -> `{"stopped":true}`, without waiting for newer work). Equal is covered: the desktop
+  service's app stop and its teardown check carry the current, unbumped epoch of the scan they end;
+  the iOS and Android hosts bump their epoch before every stop (Android stops carry none). A stop
+  without an epoch ends everything. A stop wins over a start in flight (F2): the
   stop records its epoch under the lock every start and add check it with, and a start checks it
-  again at the moment it installs its scan, after any wait; a stop that comes while a start waits
-  for a teardown cancels that start at once - `stale_epoch` when its epoch is now older, else
-  `internal` / `stopping` - so no scan starts after a stop that returned `{"stopped":true}`. An add
+  again at the moment it installs its scan, after any wait; a stop of the start's epoch or newer that
+  comes while it waits for a teardown cancels it at once - `stale_epoch` when its epoch is now older,
+  else `internal` / `stopping` - so no scan of a covered epoch starts after a stop that returned
+  `{"stopped":true}`; an older stop leaves it waiting. An add
   checks the epoch and enqueues under that same lock (before, an older add racing a stop could get
   `scan_ack` with `accepted` 0 instead of `stale_epoch`; it never opened anything: the stop's
   teardown ends the scan it would add to). Gates: `TestTribeScanStopAllNothingAlive` (stop during AmneziaWG
@@ -390,7 +398,10 @@ extern char *LibXrayTribeScanStopAll(int64_t waitMs);
   timeout path; `host_epoch`; zero `LiveWork()` counted at the moment StopAll returns, a goroutine
   leak check), `TestTribeScanStopRacesStart` (a start waiting for the old scan's teardown, the old
   instance's close held by a hook, then a stop with a newer epoch / without one: the start is
-  refused and opens nothing; the stop first, then the older start), the runner's `StopAll during a
+  refused and opens nothing; the stop first, then the older start), `TestTribeScanStaleStop` (a
+  stale stop after a newer scan is installed and while a newer start waits: nothing touched, the
+  stop answers true at once; an equal-epoch stop ends the scan and cancels a waiting start; a stop
+  without an epoch ends a newer-epoch scan), the runner's `StopAll during a
   session` (device count 0), the service's `TestTribeScanStopAllHungChild` (a child that never
   answers is killed and reaped).
 - iOS adapter restarts (patch 0015): `WireGuardAdapter.tribeBackendWillRestart:
