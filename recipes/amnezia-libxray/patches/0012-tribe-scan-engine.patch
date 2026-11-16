@@ -315,7 +315,7 @@ index 0000000..3d31454
 +}
 diff --git a/tribescan/awg_test.go b/tribescan/awg_test.go
 new file mode 100644
-index 0000000..fc321a5
+index 0000000..54d1290
 --- /dev/null
 +++ b/tribescan/awg_test.go
 @@ -0,0 +1,331 @@
@@ -596,9 +596,9 @@ index 0000000..fc321a5
 +// host vector start_awg_mini_typed_config_and_base_ips) parses whole; prime_echo_target null means no
 +// echo, bound_if null leaves the interface to the host option.
 +const contractAwgConfig = `{"address":"100.64.0.250/32","bound_if":4,"mtu":1280,"prime_echo_target":"10.8.1.1",` +
-+	`"probe":{"host":"api.tribe.example","ip":"198.51.100.7","port":443},"uapi":"private_key=0102030405060708090a0b0c0d0e0f1011121314` +
-+	`15161718191a1b1c1d1e1f20\nlisten_port=0\njc=4\njmin=40\njmax=70\ns1=50\ns2=100\nh1=1234\nh2=5678\nh3=91011\nh4=121314\n` +
-+	`i1=<b 0xf6ab3267fa>\nreplace_peers=true\npublic_key=2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40\n` +
++	`"probe":{"host":"api.tribe.example","ip":"198.51.100.7","port":443},"uapi":"private_key=11111111111111111111111111111111` +
++	`11111111111111111111111111111111\nlisten_port=0\njc=4\njmin=40\njmax=70\ns1=50\ns2=100\nh1=1234\nh2=5678\nh3=91011\nh4=121314\n` +
++	`i1=<b 0xf6ab3267fa>\nreplace_peers=true\npublic_key=2222222222222222222222222222222222222222222222222222222222222222\n` +
 +	`endpoint=203.0.113.5:51820\nreplace_allowed_ips=true\nallowed_ip=198.51.100.7/32\nallowed_ip=10.8.1.1/32\n"}`
 +
 +func TestTribeScanAwgContractFixture(t *testing.T) {
@@ -614,7 +614,7 @@ index 0000000..fc321a5
 +	j := p.job
 +	if j.UAPI != cfg.UAPI || len(j.Addresses) != 1 || j.Addresses[0].String() != "100.64.0.250/32" || j.MTU != 1280 ||
 +		j.EchoTarget.String() != "10.8.1.1" || j.Echoes != 1 || j.BoundIf != 4 || j.Handshake != 1500*time.Millisecond ||
-+		j.PeerKey != "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" || p.endpoint != "203.0.113.5:51820" ||
++		j.PeerKey != "2222222222222222222222222222222222222222222222222222222222222222" || p.endpoint != "203.0.113.5:51820" ||
 +		p.host != "api.tribe.example" || p.addr.String() != "198.51.100.7:443" {
 +		t.Fatalf("parsed %+v / %+v", j, p)
 +	}
@@ -6028,7 +6028,7 @@ index 0000000..558cc22
 +}
 diff --git a/tribescan/protocols_test.go b/tribescan/protocols_test.go
 new file mode 100644
-index 0000000..77969e6
+index 0000000..503043a
 --- /dev/null
 +++ b/tribescan/protocols_test.go
 @@ -0,0 +1,260 @@
@@ -6226,16 +6226,16 @@ index 0000000..77969e6
 +			cp, kp, sha := kitCert(t, e.srv)
 +			StartServerCore(t, map[string]any{"dns": kitServerDNS(), "outbounds": kitServerOutbound(),
 +				"inbounds": []any{map[string]any{"listen": "127.0.0.1", "port": port, "protocol": "hysteria",
-+					"settings": map[string]any{"version": 2, "clients": []any{map[string]any{"auth": "tribe-hy2-pass"}}},
++					"settings": map[string]any{"version": 2, "clients": []any{map[string]any{"auth": "test-auth-1"}}},
 +					"streamSettings": map[string]any{"network": "hysteria", "security": "tls",
 +						"tlsSettings":      map[string]any{"certificates": []any{map[string]any{"certificate": cp, "key": kp}}},
-+						"hysteriaSettings": map[string]any{"version": 2, "auth": "tribe-hy2-pass"}}}}})
++						"hysteriaSettings": map[string]any{"version": 2, "auth": "test-auth-1"}}}}})
 +			watch(port)
 +			return kitFullWith("hysteria2", map[string]any{"tag": "proxy", "protocol": "hysteria",
 +				"settings": map[string]any{"version": 2, "address": "127.0.0.1", "port": port},
 +				"streamSettings": map[string]any{"network": "hysteria", "security": "tls",
 +					"tlsSettings":      map[string]any{"serverName": "example.com", "pinnedPeerCertSha256": sha},
-+					"hysteriaSettings": map[string]any{"version": 2, "auth": "tribe-hy2-pass"}}}), nil
++					"hysteriaSettings": map[string]any{"version": 2, "auth": "test-auth-1"}}}), nil
 +		}},
 +		{"chain (dialerProxy)", func(t *testing.T) (map[string]any, *kitProxy) {
 +			hop := StartVlessServer(t, e.srv.Port) // the hop's freedom dials the last server

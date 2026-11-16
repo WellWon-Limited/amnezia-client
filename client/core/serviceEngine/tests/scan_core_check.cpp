@@ -2563,11 +2563,11 @@ static void contractV23()
         QString why;
         const QString cfg = scanAwgMiniConfig(testAwgInput(), &why);
         const QString uapi = QStringLiteral(
-            "private_key=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\n"
+            "private_key=1111111111111111111111111111111111111111111111111111111111111111\n"
             "listen_port=0\n"
             "jc=4\njmin=40\njmax=70\ns1=50\ns2=100\nh1=1234\nh2=5678\nh3=91011\nh4=121314\ni1=<b 0xf6ab3267fa>\n"
             "replace_peers=true\n"
-            "public_key=2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40\n"
+            "public_key=2222222222222222222222222222222222222222222222222222222222222222\n"
             "endpoint=203.0.113.5:51820\n"
             "replace_allowed_ips=true\n"
             "allowed_ip=198.51.100.7/32\n"
@@ -2584,7 +2584,7 @@ static void contractV23()
         CHECK(!uapi.contains(QStringLiteral("keepalive")) && !uapi.startsWith(QStringLiteral("set=")));
         // the same keys in the other encodings, IPv6, a pre-shared key, no echo, no mtu, unknown interface
         ScanAwgMiniInput v6 = testAwgInput();
-        v6.privateKey = QStringLiteral("0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F20");
+        v6.privateKey = QStringLiteral("ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB"); // upper-case hex
         v6.address = QStringLiteral("fd00::fa/128");
         v6.endpoint = QStringLiteral("[2001:db8::5]:51820");
         v6.probeIp = QStringLiteral("2001:db8::7");
@@ -2594,7 +2594,7 @@ static void contractV23()
         v6.boundIf = -1;
         const QJsonObject o6 = QJsonDocument::fromJson(scanAwgMiniConfig(v6).toUtf8()).object();
         const QString u6 = o6.value(QStringLiteral("uapi")).toString();
-        CHECK(u6.contains(QStringLiteral("private_key=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\n"))
+        CHECK(u6.contains(QStringLiteral("private_key=abababababababababababababababababababababababababababababababab\n"))
               && u6.contains(QStringLiteral("preshared_key=") + QString::fromLatin1(QByteArray(32, 'k').toHex()) + QStringLiteral("\n"))
               && u6.contains(QStringLiteral("endpoint=[2001:db8::5]:51820\n")) && u6.endsWith(QStringLiteral("allowed_ip=2001:db8::7/128\n")));
         CHECK(o6.value(QStringLiteral("address")).toString() == QLatin1String("fd00::fa/128") && !o6.contains(QStringLiteral("mtu"))
