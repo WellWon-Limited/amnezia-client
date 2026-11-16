@@ -4,8 +4,32 @@
 // с системным промптом администратора (как auto-update в Amnezia, см. mac_installer.sh).
 // Реализация — MacServiceInstaller.mm (компилируется только под macOS-desktop, НЕ NE/iOS).
 #include <QString>
+#include <QStringList>
 
 namespace avpn {
+
+// The service's own amneziawg-go of the LIVE tunnel (wireguardutilsmacos.cpp: `<dir>/amneziawg-go -f utun`), as one
+// line of `pgrep -fl <path>` ("PID argv0 args..."). The Scanner's AmneziaWG mini-probe runs the same binary as
+// `amneziawg-go probe ...` (service/server/tribe_scan.cpp): it is not our tunnel, so it never hides another VPN
+// from the warning before connecting. Pure (tests/build_mac_service_match.sh).
+inline bool macOwnTunnelProcessLine(const QString &pgrepLine, const QString &binaryPath)
+{
+    const QStringList t = pgrepLine.trimmed().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    if (t.size() < 2 || t.at(1) != binaryPath)
+        return false;
+    bool pid = false;
+    t.at(0).toLongLong(&pid);
+    if (!pid)
+        return false;
+    return t.size() == 2 || t.at(2) != QLatin1String("probe");
+}
+inline bool macOwnTunnelRunning(const QString &pgrepOutput, const QString &binaryPath)
+{
+    for (const QString &line : pgrepOutput.split(QLatin1Char('\n')))
+        if (macOwnTunnelProcessLine(line, binaryPath))
+            return true;
+    return false;
+}
 
 // Демон установлен? (существует /Library/LaunchDaemons/Tribe-service.plist)
 bool macServiceInstalled();

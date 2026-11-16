@@ -437,6 +437,37 @@ int main()
         CHECK(!fresh, "chips: only stale ones = «проверим по кнопке»");
     }
 
+    // ==== AVPN Scanner, second pass: the check's speed = one /v1/probe sample (TribeScanner::sampleSpeed) ====
+    {
+        const StageResult ok = speedStageFromSample(true, 1048576, 800, true, QString());
+        CHECK(ok.id == "speed" && ok.status == Ok, "speed sample: 1 MiB in 0.8 s -> ok");
+        CHECK(qAbs(ok.data.value("down_mbit").toDouble() - 10.48576) < 0.001, "speed sample: Mbit/s = bytes*8/ms/1000");
+        CHECK(ok.data.value("method").toString() == "probe", "speed sample: the method is in the report");
+        CHECK(speedCardFact(ok.data.value("down_mbit").toDouble(), ok.status).word == "comfortable", "speed sample: card comfortable");
+        const StageResult slow = speedStageFromSample(true, 262144, 1500, true, QString());
+        CHECK(slow.status == Warn, "speed sample: 1.4 Mbit/s -> warn");
+        const StageResult bad = speedStageFromSample(true, 1048576, 800, /*digestOk=*/false, QString());
+        CHECK(bad.status == Warn && bad.data.value("error").toString() == "digest", "speed sample: a failed digest is not a speed");
+        CHECK(speedStageFromSample(false, 0, -1, false, "no_tunnel").data.value("skipped").toString() == "no_connection",
+              "speed sample: no tunnel -> skipped, no connection");
+        for (const char *e : {"busy", "no_base", "no_token", "budget"}) {
+            const StageResult r = speedStageFromSample(false, 0, -1, false, e);
+            CHECK(r.status == Skip && r.data.value("skipped").toString() == e, "speed sample: a refusal -> skipped with its code");
+        }
+        const StageResult tr = speedStageFromSample(false, 0, -1, false, "transport");
+        CHECK(tr.status == Warn && tr.data.value("error").toString() == "transport", "speed sample: no 200 -> warn");
+        CHECK(speedStageFromSample(false, 0, -1, false, "weird").data.value("skipped").toString() == "other",
+              "speed sample: an unknown error code -> skipped other");
+        // Every sample result is a stage the server accepts.
+        QList<StageResult> st;
+        st << networkStage(0, "wifi", QString(), -1, -1, -1);
+        for (const StageResult &r : {ok, slow, bad, tr, speedStageFromSample(false, 0, -1, false, "budget")}) {
+            QList<StageResult> one = st;
+            one << r;
+            CHECK(checkReportValid(buildCheckReport(one, {}, {})), "speed sample: the stage passes schema 5");
+        }
+    }
+
     if (g_fail) { std::printf(">>> ПРОВАЛОВ: %d\n", g_fail); return 1; }
     std::printf(">>> doctor_report_check: все проверки зелёные\n");
     return 0;

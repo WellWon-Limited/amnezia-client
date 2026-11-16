@@ -6,6 +6,7 @@
 #include "../DoctorReport.h"
 #include "../ReportDelivery.h"
 #include "../UplinkMonitor.h"
+#include "../UpstreamEngine.h" // upstreamNetworkKey (Scanner item 7)
 
 #include <QByteArray>
 #include <QJsonArray>
@@ -897,6 +898,96 @@ static void scannerLiveView()
     CHECK(v.failed && !v.connecting && v.attemptNodeId == QLatin1String("12"));
 }
 
+// ── AVPN Scanner, second pass ────────────────────────────────────────────────────────────────────────────
+
+// Item 7: the network kind under the device's own VPN comes from the physical uplink, not the tunnel's medium.
+static void scannerPhysicalNetworkKind()
+{
+    auto ifc = [](const char *n, int type, bool up, QStringList v4) {
+        PhysicalIface i;
+        i.name = QLatin1String(n);
+        i.type = type;
+        i.up = up;
+        i.ipv4 = v4;
+        return i;
+    };
+    // This Mac with a VPN up (seen on the integration run): utun4 holds an IPv4, en0 is Wi-Fi.
+    const QList<PhysicalIface> vpnOnWifi{ifc("lo0", 0, true, {"127.0.0.1"}), ifc("utun4", 0, true, {"10.8.0.2"}),
+                                         ifc("en0", 1, true, {"192.168.1.23"}), ifc("awdl0", 1, true, {}),
+                                         ifc("bridge0", 0, true, {}), ifc("en3", 2, true, {})};
+    CHECK(physicalUplinkKind(vpnOnWifi) == QLatin1String("wifi"));
+    // The monitor's path (other prohibited) names nothing under the VPN; the platform medium is the tunnel's.
+    CHECK(scanNetworkKindName(QString(), physicalUplinkKind(vpnOnWifi), QString()) == QLatin1String("wifi"));
+    CHECK(scanNetworkKindName(QStringLiteral("ethernet"), QStringLiteral("wifi"), QString()) == QLatin1String("ethernet"));
+    CHECK(scanNetworkKindName(QString(), QString(), QStringLiteral("cellular")) == QLatin1String("cellular"));
+    // Wired and Wi-Fi both up: the wired service (macOS default order).
+    CHECK(physicalUplinkKind({ifc("en0", 1, true, {"192.168.1.23"}), ifc("en5", 2, true, {"10.0.0.7"})}) == QLatin1String("ethernet"));
+    // Only a tunnel, a link-local or a down interface: nothing physical known.
+    CHECK(physicalUplinkKind({ifc("utun4", 1, true, {"10.8.0.2"}), ifc("en0", 1, true, {"169.254.3.4"}),
+                              ifc("en5", 2, false, {"10.0.0.7"})}).isEmpty());
+    // The reporting key from the physical kind: never "unknown" for a Mac on Wi-Fi under its VPN.
+    CHECK(upstreamNetworkKey(QStringLiteral("wifi"), QString(), QString(), 0) == QLatin1String("wifi"));
+    CHECK(upstreamNetworkKey(QString(), QString(), QString(), 0) == QLatin1String("unknown"));
+}
+
+// Item 2: the IPs the engine resolved for exactly the probe base's host.
+static void scannerKnownHostIps()
+{
+    const QHash<QString, QStringList> byHost{{QStringLiteral("api.tribevpn.com"), {"201.34.134.103"}},
+                                             {QStringLiteral("vpn.wellwon.hk"), {"77.42.92.181", "2a01:4f8::1"}}};
+    CHECK(knownIpsForHost(byHost, QStringLiteral("api.tribevpn.com")) == QStringList{"201.34.134.103"});
+    CHECK(knownIpsForHost(byHost, QStringLiteral("API.TribeVPN.com.")) == QStringList{"201.34.134.103"});
+    CHECK(knownIpsForHost(byHost, QStringLiteral("vpn.wellwon.hk:443")).size() == 2);
+    CHECK(knownIpsForHost(byHost, QStringLiteral("tribevpn.com")).isEmpty()); // exactly that host, not a parent
+    CHECK(knownIpsForHost(byHost, QString()).isEmpty());
+}
+
+// Item 4: why a check could not start or submit, as the machine's shade keys know it.
+static void scannerCheckRefusal()
+{
+    CHECK(scanCheckRefusalReason(QStringLiteral("queue_full")) == QLatin1String("queue_full"));
+    CHECK(scanCheckRefusalReason(QStringLiteral("full")) == QLatin1String("queue_full"));
+    CHECK(scanCheckRefusalReason(QStringLiteral("busy")) == QLatin1String("busy"));
+    CHECK(scanCheckRefusalReason(QStringLiteral("submit_failed")) == QLatin1String("unavailable"));
+    CHECK(scanCheckRefusalReason(QStringLiteral("switch_off")) == QLatin1String("unavailable"));
+}
+
+// Item 6: the service step of Connect as a decision; the Scanner's tap runs the same one (upgradeDeclined false).
+static void scannerServicePlan()
+{
+    // Parity with the inline rule guardedStart had before (AvpnEngineQml.cpp, wave 3, 2026-09-28).
+    for (int m = 0; m < 16; ++m) {
+        const bool installed = m & 1, running = m & 2, outdated = m & 4, declined = m & 8;
+        const bool outdatedOnly = installed && running && outdated;
+        const bool needInstall = !installed || (outdated && !(outdatedOnly && declined));
+        const MacServicePlan p = macServicePlan(installed, running, outdated, declined);
+        CHECK(p.outdatedOnly == outdatedOnly);
+        CHECK(p.needInstall == needInstall);
+        CHECK(p.act == (!running || needInstall));
+    }
+    // No service: install (confirm dialog + administrator password + bundled tarball).
+    CHECK(macServicePlan(false, false, true, false).needInstall);
+    CHECK(QLatin1String(macServiceActionName(false, false, true)) == QLatin1String("install"));
+    // Installed, current, stopped: only wait for launchd.
+    const MacServicePlan stopped = macServicePlan(true, false, false, false);
+    CHECK(stopped.act && !stopped.needInstall);
+    CHECK(QLatin1String(macServiceActionName(true, false, false)) == QLatin1String("start"));
+    // Installed and running but another version (service_old / service_mismatch): the same installer replaces it.
+    const MacServicePlan old = macServicePlan(true, true, true, false);
+    CHECK(old.act && old.needInstall && old.outdatedOnly);
+    CHECK(QLatin1String(macServiceActionName(true, true, true)) == QLatin1String("update"));
+    // Connect after a refusal in this session: keeps the old service; the Scanner's tap passes false and asks again.
+    CHECK(!macServicePlan(true, true, true, true).act);
+    // The Scanner's tap never restarts the service under a live tunnel: install / update only with the VPN off.
+    CHECK(!macServiceTapAllowed(old, /*vpnOnOrComing=*/true));
+    CHECK(macServiceTapAllowed(old, false));
+    CHECK(macServiceTapAllowed(stopped, true)); // starting a stopped service cannot cost a tunnel
+    CHECK(!macServiceTapAllowed(macServicePlan(false, false, true, false), true));
+    // Running and current: nothing.
+    CHECK(!macServicePlan(true, true, false, false).act);
+    CHECK(QLatin1String(macServiceActionName(true, true, false)) == QLatin1String("none"));
+}
+
 int main()
 {
     a1ErrorDoesNotLatchAdoption();
@@ -926,6 +1017,10 @@ int main()
     scannerCancelPendingConnect();
     scannerRowChain();
     scannerLiveView();
+    scannerPhysicalNetworkKind();
+    scannerKnownHostIps();
+    scannerCheckRefusal();
+    scannerServicePlan();
     if (g_fail) {
         std::printf("facade_policy_check: %d FAILED\n", g_fail);
         return 1;
