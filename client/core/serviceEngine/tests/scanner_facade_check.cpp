@@ -426,6 +426,29 @@ struct FakeHost : IScanHost {
     int stopAlls = 0;
     QList<QJsonObject> requests; // decoded (raw JSON objects, for assertions)
     QStringList actions;
+    // Scripted ORDER (review R1-R3): for a message this returns true for, the host takes it after `processAfter` ms and
+    // its answer comes `replyAfter` ms later - empty when `lose` (the host's reply lost: IScanHost's "no answer").
+    std::function<bool(const QJsonObject &req, int &processAfter, int &replyAfter, bool &lose)> script;
+    bool replaceForgets = false;               // a new scan_start drops the running scan (the engine: unknown_scan after)
+    QString replyingFor;                       // the scan id of the message whose answer is being delivered right now
+    QSet<QString> taken;                       // every scan id the host ever started
+    QHash<QString, QList<qint64>> finals;      // scan id -> every final total it reported (progress or cancel ack)
+    QHash<QString, QList<qint64>> freezeBounds; // scan id -> spent + reserved of every freeze ack it gave
+    QHash<QString, qint64> endSpent;           // scan id -> its bytes when it was dropped by a new start
+
+    void deliver(const ReplyFn &reply, const QByteArray &answer, const QString &scan)
+    {
+        replyingFor = scan;
+        reply(answer);
+        replyingFor.clear();
+    }
+    // What the scan really spent so far (the engine's gate), for the "never below" checks.
+    qint64 spentOf(const QString &scan) const
+    {
+        if (endSpent.contains(scan))
+            return endSpent.value(scan);
+        return scans.contains(scan) ? scans.value(scan).gate.spent() : 0;
+    }
 
     struct Probe {
         ScanHostCandidate c;
@@ -473,8 +496,18 @@ struct FakeHost : IScanHost {
         const QJsonObject o = QJsonDocument::fromJson(request).object();
         requests << o;
         actions << o.value("action").toString();
+        const QString sid = o.value("scan_id").toString();
         if (avail == ScanHostAvailability::Unavailable) { // gone: no answer within the host's bound
-            ev->at(2000, [reply]() { reply(QByteArray()); });
+            ev->at(2000, [this, reply, sid]() { deliver(reply, QByteArray(), sid); });
+            return;
+        }
+        int proc = 0, after = 0;
+        bool lose = false;
+        if (script && script(o, proc, after, lose)) {
+            ev->at(proc, [this, request, reply, after, lose, sid]() {
+                const QByteArray answer = avail == ScanHostAvailability::Available ? handle(request) : QByteArray();
+                ev->at(after, [this, reply, answer, lose, sid]() { deliver(reply, lose ? QByteArray() : answer, sid); });
+            });
             return;
         }
         if (o.value("action").toString() == QLatin1String("scan_start")) {
@@ -482,19 +515,19 @@ struct FakeHost : IScanHost {
             const int lag = startReplyLag.isEmpty() ? 0 : startReplyLag.takeFirst();
             if (lag > 0) {
                 const QByteArray answer = handle(request); // taken now, answered later
-                ev->at(lag, [reply, answer]() { reply(answer); });
+                ev->at(lag, [this, reply, answer, sid]() { deliver(reply, answer, sid); });
                 return;
             }
             if (lat != latency && avail == ScanHostAvailability::Available) {
-                ev->at(lat, [this, request, reply]() { reply(handle(request)); });
+                ev->at(lat, [this, request, reply, sid]() { deliver(reply, handle(request), sid); });
                 return;
             }
         }
         if (avail == ScanHostAvailability::NeedsVpn) { // the extension is not running (the iOS host's answer)
-            ev->at(latency, [reply]() { reply(QByteArrayLiteral("{\"error\":\"no_vpn\"}")); });
+            ev->at(latency, [this, reply, sid]() { deliver(reply, QByteArrayLiteral("{\"error\":\"no_vpn\"}"), sid); });
             return;
         }
-        ev->at(latency, [this, request, reply]() { reply(handle(request)); });
+        ev->at(latency, [this, request, reply, sid]() { deliver(reply, handle(request), sid); });
     }
 
     void launch(Scan &s, qint64 now)
@@ -616,6 +649,7 @@ struct FakeHost : IScanHost {
             p.accessClose = s.close;
             p.bytesReserved = 0;
             s.ended = true;
+            finals[s.id] << p.bytesSpent;
         } else if (allDone && !s.probes.isEmpty()) {
             p.done = true;
             p.reason = QStringLiteral("complete");
@@ -679,8 +713,18 @@ struct FakeHost : IScanHost {
             s.gate.admit(QStringLiteral("netinfo_close"), r.start.limits.netinfoCostBytes);
             for (const ScanHostCandidate &c : r.start.candidates)
                 s.probes << Probe{c};
-            if (!current.isEmpty() && scans.contains(current))
-                scans[current].cancelled = true;
+            if (!current.isEmpty() && scans.contains(current)) {
+                if (replaceForgets) { // the engine: the running scan ends as cancelled and is no longer known
+                    Scan &old = scans[current];
+                    advance(old, now);
+                    closeScan(old, now);
+                    endSpent.insert(old.id, old.gate.spent());
+                    scans.remove(current);
+                } else {
+                    scans[current].cancelled = true;
+                }
+            }
+            taken.insert(s.id);
             current = s.id;
             scans.insert(s.id, s);
             launch(scans[s.id], now);
@@ -725,6 +769,7 @@ struct FakeHost : IScanHost {
             Scan &s = scans[r.start.scanId];
             advance(s, now);
             s.gate.freeze();
+            freezeBounds[s.id] << s.gate.spent() + s.gate.reserved();
             return scanCompact(scanEncodeFreezeAck(s.id, s.gate.spent(), s.gate.reserved()));
         }
         case ScanHostAction::Cancel: {
@@ -736,6 +781,7 @@ struct FakeHost : IScanHost {
             if (cancel == Cancel::FinalInAck) {
                 closeScan(s, now);
                 s.ended = true;
+                finals[s.id] << s.gate.spent();
                 return scanCompact(scanEncodeCancelAck(s.id, s.gate.spent(), 30));
             }
             return scanCompact(scanEncodeAck(s.id, 0, 30));
@@ -816,6 +862,9 @@ struct World {
     QList<QPair<int, bool>> liveScript; // per runner call (warm, data, ...): {delay ms, bad digest}; empty = 120 ms, liveBadDigest
     int lightAnswers = -1;              // -1 = every light check is answered; n = only the first n
     int lightDelayMs = 300;
+    QList<QPair<QString, qint64>> charges; // the coordinator's own host charges (onHostCharge): host scan id, bytes
+    int crossEvents = 0;                // machine events a host answer caused for ANOTHER scan than its own (must stay 0)
+    QStringList hostEvents;             // "event scan" of every machine event caused by a host answer / held message
 
     explicit World(const ScanHostCaps &caps = capsMac(), ScanNetKind kind = ScanNetKind::Wifi, int ownNodes = 8)
     {
@@ -899,6 +948,14 @@ struct World {
         d.timer = &timer;
         s = std::make_unique<TribeScanner>(d);
         s->log = [this](const QString &l) { logs << l; };
+        s->onHostCharge = [this](const QString &id, qint64 bytes) { charges << qMakePair(id, bytes); };
+        s->onHostEvent = [this](const char *event, const QString &scan) {
+            hostEvents << QString::fromLatin1(event) + QLatin1Char(' ') + scan;
+            if (!host.replyingFor.isEmpty() && scan != host.replyingFor) {
+                ++crossEvents; // (a): an answer of one scan moved another scan's state
+                std::fprintf(stderr, "CROSS %s: answer of %s acted on %s\n", event, qPrintable(host.replyingFor), qPrintable(scan));
+            }
+        };
         s->api()->log = [this](const QString &l) { logs << QStringLiteral("api ") + l; };
         s->configureApi(nullptr, []() { return QString::fromLatin1(kApiBase); }, [this]() { return server.key.pubHex(); },
                         []() { return QString::fromLatin1(kDeviceToken); });
@@ -990,6 +1047,45 @@ struct World {
         return e.isEmpty() ? 0 : e.last().bytes;
     }
     int ledgerCount() const { return s->machine().ledger().entries().size(); }
+    int ledgerEntriesOf(qint64 bytes) const
+    {
+        int n = 0;
+        for (const ScanLedgerEntry &e : s->machine().ledger().entries())
+            n += e.bytes == bytes ? 1 : 0;
+        return n;
+    }
+    qint64 ledgerSum(int cellular = -1) const // -1 = all; 0 / 1 = only Wi-Fi / cellular entries
+    {
+        qint64 n = 0;
+        for (const ScanLedgerEntry &e : s->machine().ledger().entries())
+            if (cellular < 0 || e.cellular == (cellular == 1))
+                n += e.bytes;
+        return n;
+    }
+    // The coordinator's own charges of one host scan (settleRecord), in order.
+    QList<qint64> chargesOf(const QString &scan) const
+    {
+        QList<qint64> out;
+        for (const auto &c : charges)
+            if (c.first == scan)
+                out << c.second;
+        return out;
+    }
+    qint64 grantOf(const QString &scan) const
+    {
+        for (int i = host.requests.size() - 1; i >= 0; --i)
+            if (host.requests.at(i).value("action").toString() == QLatin1String("scan_start")
+                && host.requests.at(i).value("scan_id").toString() == scan)
+                return qint64(host.requests.at(i).value("max_bytes").toDouble(-1));
+        return -1;
+    }
+    int sentFor(const char *action, const QString &scan) const
+    {
+        int n = 0;
+        for (const QJsonObject &r : host.requests)
+            n += r.value("action").toString() == QLatin1String(action) && r.value("scan_id").toString() == scan ? 1 : 0;
+        return n;
+    }
     bool logsClean() const
     {
         for (const QString &l : logs)
@@ -2522,70 +2618,517 @@ static void caseHeldAddOfOlderScan()
     CHECK_EQ(QSet<QString>(w.server.releasedLeases.begin(), w.server.releasedLeases.end()).size(), 6);
 }
 
-// Review R2: a stop while the RETRIED start awaits its answer - the host took it: the normal freeze / cancel
-// path (its bytes counted); the host never took it: settled as zero; the host takes it only after the freeze
-// found nothing: that host scan is cancelled and charged then.
-static void caseStopDuringRetriedStart()
+// --- review R1-R3: the "not now" retry path, by class --------------------------------------------------------------
+// Invariant 1: a host answer acts only through the context captured when its message was SENT. Invariant 2: one
+// settlement per host scan id - a stop while a scan_start is UNANSWERED hands that host scan to the coordinator
+// (the machine's share zero): cancelled, polled to its final total, else the whole grant; charged once.
+
+// Scripts the host by message: for scan `scan`, the n-th (0-based) message of `action` is taken after `proc` ms and
+// answered `after` ms later (lost when `lose`). Unlisted messages go the ordinary way.
+struct HostPlan {
+    struct Step {
+        QString action;
+        int nth = 0;
+        int proc = 0;
+        int after = 0;
+        bool lose = false;
+    };
+    QString scan;
+    QList<Step> steps;
+    bool loseRest = false; // every other message of `scan` (after its first scan_start) is answered with nothing
+    QHash<QString, int> seen;
+    bool apply(const QJsonObject &o, int &proc, int &after, bool &lose)
+    {
+        if (scan.isEmpty() || o.value("scan_id").toString() != scan)
+            return false;
+        const QString action = o.value("action").toString();
+        const int n = seen.value(action, 0);
+        seen[action] = n + 1;
+        for (const Step &s : steps)
+            if (s.action == action && s.nth == n) {
+                proc = s.proc;
+                after = s.after;
+                lose = s.lose;
+                return true;
+            }
+        if (loseRest && !(action == QLatin1String("scan_start") && n == 0)) {
+            proc = 0;
+            after = 0;
+            lose = true;
+            return true;
+        }
+        return false;
+    }
+};
+
+// A cellular world whose first scan_start is refused "not now" (stop_pending): the retry goes at ~2.05 s.
+static void retriedStartWorld(World &w, HostPlan *plan)
 {
-    g_case = QStringLiteral("stop_retried_start_taken");
-    World w(capsMac(), ScanNetKind::Cellular, 6);
     w.server.latency = 2;
-    w.host.startNotNow = {kStopPending};
-    w.host.startReplyLag = {0, 800};               // the retry is TAKEN at once, its answer comes 800 ms later
+    if (w.host.startNotNow.isEmpty())
+        w.host.startNotNow = {kStopPending};
     for (int i = 0; i < 6; ++i)
         w.host.outcomes[QStringLiteral("%1:xray").arg(4 + i)].durMs = 3000;
     w.liveOn(QStringLiteral("4:xray"));
     w.start();
+    w.host.script = [plan](const QJsonObject &o, int &proc, int &after, bool &lose) { return plan->apply(o, proc, after, lose); };
     w.s->open();
-    w.run(2200);                                   // the retry went at ~2.05 s
-    CHECK_EQ(w.host.count("scan_start"), 2);
+    w.run(50);
+    plan->scan = w.s->machine().scanId();
+    plan->seen.insert(QStringLiteral("scan_start"), 1); // the first (refused) start is behind us
+}
+
+static void caseStopDuringRetriedStart()
+{
+    g_case = QStringLiteral("stop_retried_start_taken");
+    World w(capsMac(), ScanNetKind::Cellular, 6);
+    HostPlan wp;
+    wp.steps = {{QStringLiteral("scan_start"), 1, 0, 800, false}}; // the retry is TAKEN at once, its answer 800 ms later
+    retriedStartWorld(w, &wp);
+    const QString a = wp.scan;
+    w.run(2150);                                   // the retry went at ~2.05 s
+    CHECK_EQ(w.sentFor("scan_start", a), 2);
     w.s->stop();                                   // before its answer
     w.run(6000);
-    CHECK(w.host.count("scan_freeze") >= 1);
-    CHECK(w.host.count("scan_cancel") >= 1);
+    CHECK_EQ(w.sentFor("scan_freeze", a), 0);      // no freeze to a start not answered yet (it could overtake it)
+    CHECK(w.sentFor("scan_cancel", a) >= 1);
     CHECK(!w.s->machine().draining());
-    qint64 hostSpent = 0;
-    for (const FakeHost::Scan &sc : w.host.scans)
-        hostSpent += sc.gate.spent();
-    CHECK(hostSpent > 0);
-    CHECK(w.ledgerCount() >= 1 && w.s->machine().ledger().entries().first().bytes >= hostSpent); // counted
+    const QList<qint64> wf = w.host.finals.value(a);
+    CHECK(!wf.isEmpty() && wf.last() > 0);
+    CHECK_EQ(w.chargesOf(a).size(), 1);            // its final total, once, by the coordinator
+    CHECK_EQ(w.chargesOf(a).value(0, -1), wf.value(0, -2));
+    CHECK_EQ(w.ledgerEntriesOf(wf.value(0, -2)), 1);
+    CHECK_EQ(w.s->hostRecords(), 0);
+    CHECK_EQ(w.crossEvents, 0);
 
     g_case = QStringLiteral("stop_retried_start_never_taken");
     World n(capsMac(), ScanNetKind::Cellular, 6);
-    n.server.latency = 2;
     n.host.startNotNow = {kStopPending, kStopPending};
-    n.host.startReplyLag = {0, 800};               // the retry is refused at once, the refusal comes late
-    n.liveOn(QStringLiteral("4:xray"));
-    n.start();
-    n.s->open();
-    n.run(2200);
+    HostPlan np;
+    np.steps = {{QStringLiteral("scan_start"), 1, 0, 800, false}}; // the retry is refused at once, the refusal comes late
+    retriedStartWorld(n, &np);
+    n.run(2150);
     n.s->stop();
     n.run(6000);
     CHECK(!n.s->machine().draining());
-    const QJsonObject *nst = n.host.lastRequest("scan_start");
-    const qint64 ngrant = nst ? qint64(nst->value("max_bytes").toDouble(-1)) : -1;
+    const qint64 ngrant = n.grantOf(np.scan);
     for (const ScanLedgerEntry &x : n.s->machine().ledger().entries())
-        CHECK(x.bytes < ngrant);                    // settled as zero for the host
+        CHECK(x.bytes < ngrant);                   // never taken: zero for the host
+    CHECK(n.chargesOf(np.scan).isEmpty());
+    CHECK_EQ(n.s->hostRecords(), 0);
 
     g_case = QStringLiteral("stop_retried_start_taken_late");
     World l(capsMac(), ScanNetKind::Cellular, 6);
-    l.server.latency = 2;
-    l.host.startNotNow = {kStopPending};
-    l.host.startLatency = {5, 800};                // the retry reaches the host only after the freeze
-    l.liveOn(QStringLiteral("4:xray"));
-    l.start();
-    l.s->open();
-    l.run(2200);
-    l.s->stop();                                   // freeze -> unknown_scan -> settled as zero
-    const int cancelsBefore = l.host.count("scan_cancel");
-    l.run(6000);                                   // then the host takes the start after all
-    CHECK(l.host.count("scan_cancel") > cancelsBefore); // that host scan is ended
-    const QJsonObject *lst = l.host.lastRequest("scan_start");
-    const qint64 lgrant = lst ? qint64(lst->value("max_bytes").toDouble(-1)) : -1;
-    bool charged = false;
-    for (const ScanLedgerEntry &x : l.s->machine().ledger().entries())
-        charged = charged || x.bytes == lgrant;     // and charged (no final total in its ack: its grant)
-    CHECK(charged);
+    HostPlan lp;
+    lp.steps = {{QStringLiteral("scan_start"), 1, 800, 0, false}}; // the retry reaches the host only after the stop
+    retriedStartWorld(l, &lp);
+    l.run(2150);
+    l.s->stop();                                   // a cancel now: unknown_scan (it overtook the start) - proves nothing
+    l.run(6000);                                   // then the host takes the start: cancelled again, polled to its final
+    const QList<qint64> lf = l.host.finals.value(lp.scan);
+    CHECK(l.sentFor("scan_cancel", lp.scan) >= 2);
+    CHECK(!lf.isEmpty());
+    CHECK_EQ(l.chargesOf(lp.scan).size(), 1);
+    CHECK_EQ(l.chargesOf(lp.scan).value(0, -1), lf.value(0, -2)); // what it really used, not zero, not the grant
+    CHECK_EQ(l.ledgerEntriesOf(l.grantOf(lp.scan)), 0);
+    CHECK_EQ(l.s->hostRecords(), 0);
+}
+
+// R2 exactly: a stop overtakes the retried start (unknown_scan), the host then takes the start but its acceptance
+// is LOST (an empty answer). The coordinator cancels and polls that host scan: its final total is charged once.
+// Without any further answer: the whole grant, once.
+static void caseLostAcceptance()
+{
+    g_case = QStringLiteral("r2_lost_acceptance_final_via_poll");
+    World w(capsMac(), ScanNetKind::Cellular, 6);
+    HostPlan wp;
+    wp.steps = {{QStringLiteral("scan_start"), 1, 800, 0, true}}; // taken 800 ms later, the "accepted" lost
+    retriedStartWorld(w, &wp);
+    const QString a = wp.scan;
+    w.run(2150);
+    w.s->stop();
+    w.run(8000);
+    CHECK(w.host.taken.contains(a));
+    const QList<qint64> wf = w.host.finals.value(a);
+    CHECK(!wf.isEmpty());
+    CHECK_EQ(w.chargesOf(a).size(), 1);
+    CHECK_EQ(w.chargesOf(a).value(0, -1), wf.value(0, -2)); // the final total that came with a poll
+    CHECK(w.chargesOf(a).value(0, -1) >= w.host.spentOf(a));
+    CHECK_EQ(w.ledgerEntriesOf(w.grantOf(a)), 0);
+    CHECK_EQ(w.s->hostRecords(), 0);
+    CHECK(!w.s->machine().draining());
+
+    g_case = QStringLiteral("r2_lost_acceptance_no_answer");
+    World n(capsMac(), ScanNetKind::Cellular, 6);
+    HostPlan np;
+    np.steps = {{QStringLiteral("scan_start"), 1, 800, 0, true}};
+    np.loseRest = true;                            // and nothing about it is ever answered again
+    retriedStartWorld(n, &np);
+    n.run(2150);
+    n.s->stop();
+    n.run(12000);
+    const qint64 g = n.grantOf(np.scan);
+    CHECK(g > 0);
+    CHECK_EQ(n.chargesOf(np.scan).size(), 1);
+    CHECK_EQ(n.chargesOf(np.scan).value(0, -1), g); // never zero by default: the whole grant
+    CHECK_EQ(n.ledgerEntriesOf(g), 1);              // once
+    CHECK(n.sentFor("scan_poll", np.scan) >= 1);    // it was asked (bounded)
+    n.run(30000);
+    CHECK_EQ(n.ledgerEntriesOf(g), 1);
+    CHECK_EQ(n.s->hostRecords(), 0);
+    CHECK(n.s->pollsActive() == 0 && !n.s->machine().draining());
+
+    // Its acceptance not answered within the start's bound (scan_stop_ms): the whole grant; the "accepted" that comes
+    // after is told to stop (one cancel) and adds nothing.
+    g_case = QStringLiteral("late_ack_after_conservative");
+    World c(capsMac(), ScanNetKind::Cellular, 6);
+    HostPlan cp;
+    cp.steps = {{QStringLiteral("scan_start"), 1, 0, 9000, false}, // taken at once, answered 9 s later
+                {QStringLiteral("scan_cancel"), 0, 0, 0, true}};   // the first cancel's answer lost
+    retriedStartWorld(c, &cp);
+    c.run(2150);
+    c.s->stop();
+    c.run(8500);                                   // 10.7 s: the bound passed
+    const qint64 cg = c.grantOf(cp.scan);
+    CHECK_EQ(c.chargesOf(cp.scan).size(), 1);
+    CHECK_EQ(c.chargesOf(cp.scan).value(0, -1), cg);
+    const int cc = c.sentFor("scan_cancel", cp.scan);
+    c.run(3000);                                   // the late "accepted" at ~11 s
+    CHECK_EQ(c.sentFor("scan_cancel", cp.scan), cc + 1);
+    CHECK_EQ(c.chargesOf(cp.scan).size(), 1);
+    CHECK_EQ(c.ledgerEntriesOf(cg), 1);
+    c.run(10000);
+    CHECK_EQ(c.s->hostRecords(), 0);
+
+    // The retried start refused, that refusal LOST: unknown_scan to a cancel sent after the (empty) answer proves it
+    // never ran - zero, not the grant.
+    g_case = QStringLiteral("lost_refusal_unknown_is_zero");
+    World z(capsMac(), ScanNetKind::Cellular, 6);
+    z.host.startNotNow = {kStopPending, kStopPending};
+    HostPlan zp;
+    zp.steps = {{QStringLiteral("scan_start"), 1, 0, 800, true}};
+    retriedStartWorld(z, &zp);
+    z.run(2150);
+    z.s->stop();
+    z.run(6000);
+    CHECK(!z.host.taken.contains(zp.scan));
+    CHECK(z.sentFor("scan_cancel", zp.scan) >= 2);
+    CHECK(z.chargesOf(zp.scan).isEmpty());
+    CHECK_EQ(z.ledgerEntriesOf(z.grantOf(zp.scan)), 0);
+    CHECK_EQ(z.s->hostRecords(), 0);
+}
+
+// R3: the retried start was taken, its acknowledgement is late; the stop settles it (its final, charged), the network
+// changes, then the late acknowledgement comes: no second cancel, no second charge.
+static void caseLateAckAfterSettled()
+{
+    g_case = QStringLiteral("r3_late_ack_after_settled");
+    World w(capsMac(), ScanNetKind::Cellular, 6);
+    w.host.cancel = FakeHost::Cancel::FinalInAck;  // the engine: the final total in the cancel ack, and the SAME again
+    HostPlan wp;
+    wp.steps = {{QStringLiteral("scan_start"), 1, 0, 3000, false}};
+    retriedStartWorld(w, &wp);
+    const QString a = wp.scan;
+    w.run(2150);
+    w.s->stop();
+    w.run(700);
+    const QList<qint64> wf = w.host.finals.value(a);
+    CHECK(!wf.isEmpty());
+    CHECK_EQ(w.chargesOf(a).size(), 1);
+    w.engine.net.appSources[0].counter = 9;        // the network changes before the late acknowledgement
+    w.s->networkChanged();
+    const int cancels = w.sentFor("scan_cancel", a);
+    w.run(10000);                                  // the late "accepted" arrives at ~5 s
+    CHECK_EQ(w.sentFor("scan_cancel", a), cancels);
+    CHECK_EQ(w.chargesOf(a).size(), 1);
+    CHECK_EQ(w.chargesOf(a).value(0, -1), wf.value(0, -2));
+    CHECK_EQ(w.ledgerEntriesOf(wf.value(0, -2)), 1);
+    CHECK_EQ(w.s->hostRecords(), 0);
+
+    g_case = QStringLiteral("r3_machine_settled_no_second_charge");
+    World m(capsMac(), ScanNetKind::Cellular, 6);
+    m.host.cancel = FakeHost::Cancel::FinalInAck;
+    m.host.freeze = FakeHost::Freeze::NoAck;       // the machine settles by its own rule: the whole grant
+    HostPlan mp;
+    retriedStartWorld(m, &mp);
+    m.run(2150);                                   // the retry answered at once: the machine owns it
+    m.s->stop();
+    m.run(3000);
+    const qint64 mg = m.grantOf(mp.scan);
+    CHECK(mg > 0);
+    CHECK_EQ(m.ledgerEntriesOf(mg), 0);            // the grant only inside the machine's one entry (with the app side)
+    CHECK(m.chargesOf(mp.scan).isEmpty());         // the machine charged it; nothing here
+    m.run(10000);
+    CHECK(m.chargesOf(mp.scan).isEmpty());
+    CHECK_EQ(m.s->hostRecords(), 0);
+}
+
+// An unknown_scan that overtook a start still in flight proves nothing: the start is taken later - its final total
+// is charged, never zero.
+static void caseUnknownOvertakesStart()
+{
+    g_case = QStringLiteral("unknown_scan_overtakes_start");
+    World w(capsMac(), ScanNetKind::Cellular, 6);
+    HostPlan wp;
+    wp.steps = {{QStringLiteral("scan_start"), 1, 800, 0, false}, {QStringLiteral("scan_cancel"), 0, 0, 0, false}};
+    retriedStartWorld(w, &wp);
+    const QString a = wp.scan;
+    w.run(2150);
+    w.s->stop();
+    w.run(300);
+    CHECK(w.chargesOf(a).isEmpty());               // the first cancel's unknown_scan settled nothing
+    w.run(8000);
+    const QList<qint64> wf = w.host.finals.value(a);
+    CHECK(!wf.isEmpty() && wf.value(0) > 0);
+    CHECK_EQ(w.chargesOf(a).size(), 1);
+    CHECK_EQ(w.chargesOf(a).value(0, -1), wf.value(0, -2));
+    CHECK_EQ(w.s->hostRecords(), 0);
+}
+
+// Duplicate final totals (a cancel ack with its final, a poll's final, the engine's repeated cancel) in any order: the
+// host scan is charged once, at that total.
+static void caseDuplicateFinals()
+{
+    struct Order {
+        const char *name;
+        QList<HostPlan::Step> steps;
+    };
+    const QList<Order> orders = {
+        // the poll's final first, the first cancel's ack (with the same final) after it
+        {"poll_then_cancel_ack", {{QStringLiteral("scan_start"), 1, 0, 600, false}, {QStringLiteral("scan_cancel"), 0, 0, 1500, false}}},
+        // the cancel ack's final first, a poll in flight brings it again
+        {"cancel_ack_then_poll", {{QStringLiteral("scan_start"), 1, 0, 600, false}, {QStringLiteral("scan_cancel"), 0, 0, 1200, false},
+                                  {QStringLiteral("scan_poll"), 0, 0, 1000, false}}},
+        // the first cancel's answer lost: a second cancel (the engine answers the same final again) and the polls
+        {"repeated_cancel", {{QStringLiteral("scan_start"), 1, 0, 600, false}, {QStringLiteral("scan_cancel"), 0, 0, 50, true},
+                             {QStringLiteral("scan_poll"), 0, 0, 700, false}}},
+    };
+    for (const Order &o : orders) {
+        g_case = QStringLiteral("duplicate_finals_%1").arg(QLatin1String(o.name));
+        World w(capsMac(), ScanNetKind::Cellular, 6);
+        w.host.cancel = FakeHost::Cancel::FinalInAck;
+        HostPlan p;
+        p.steps = o.steps;
+        retriedStartWorld(w, &p);
+        w.run(2150);
+        w.s->stop();
+        w.run(8000);
+        const QList<qint64> f = w.host.finals.value(p.scan);
+        CHECK(f.size() >= 2);                      // the host did report it more than once
+        for (qint64 x : f)
+            CHECK_EQ(x, f.value(0));               // the same total each time (the engine's rule)
+        CHECK_EQ(w.chargesOf(p.scan).size(), 1);
+        CHECK_EQ(w.chargesOf(p.scan).value(0, -1), f.value(0, -2));
+        CHECK_EQ(w.ledgerEntriesOf(f.value(0, -2)), 1);
+        CHECK_EQ(w.s->hostRecords(), 0);
+    }
+}
+
+// The settlement record's bound: a host that never answers one message (against IScanHost's rule) - the record is
+// forgotten scan_stop_ms after it settled; the very late answer then changes nothing.
+static void caseRecordBound()
+{
+    g_case = QStringLiteral("record_forgotten_at_bound");
+    World w(capsMac(), ScanNetKind::Cellular, 6);
+    HostPlan p;
+    p.steps = {{QStringLiteral("scan_start"), 1, 0, 300, false}, {QStringLiteral("scan_cancel"), 0, 0, 600000, false}};
+    retriedStartWorld(w, &p);
+    w.run(2150);
+    w.s->stop();
+    w.run(4000);
+    CHECK_EQ(w.chargesOf(p.scan).size(), 1);       // settled by a poll's final; the first cancel still unanswered
+    CHECK_EQ(w.s->hostRecords(), 1);
+    w.run(10000);
+    CHECK_EQ(w.s->hostRecords(), 0);               // forgotten within scan_stop_ms of settling
+    w.run(600000);                                 // the cancel's answer finally comes
+    CHECK_EQ(w.chargesOf(p.scan).size(), 1);
+    CHECK_EQ(w.s->hostRecords(), 0);
+}
+
+// R1 exactly: scan A's scan_add is refused "not now", but that answer arrives only after a network change started
+// scan B with the SAME provider profiles. B is never touched; A's add is not sent again; every seat released once.
+static void caseLateAddRefusal()
+{
+    g_case = QStringLiteral("r1_add_refusal_after_network_change");
+    World w(capsMac(), ScanNetKind::Wifi, 4);
+    w.host.addNotNow = {kStopPending};
+    for (const QString &pid : kPids)               // B's provider probes still run when A's refusal arrives
+        w.host.outcomes[QStringLiteral("up:") + pid].durMs = 4000;
+    HostPlan p;
+    p.steps = {{QStringLiteral("scan_add"), 0, 0, 1500, false}}; // A's first add: refused at once, the answer 1.5 s later
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.host.script = [&p](const QJsonObject &o, int &proc, int &after, bool &lose) { return p.apply(o, proc, after, lose); };
+    p.scan = QStringLiteral("-"); // set below, before the first add
+    w.s->open();
+    w.run(20);
+    p.scan = w.s->machine().scanId();
+    const QString a = p.scan;
+    w.run(380);
+    const int aAdds = w.sentFor("scan_add", a);
+    CHECK(aAdds >= 1);                             // A's first add is out, its answer not in yet
+    w.engine.net.appSources[0].counter = 7;        // the network changes: scan B, the same profiles
+    w.s->networkChanged();
+    w.run(20000);
+    CHECK(w.s->machine().scanId() != a);
+    CHECK_EQ(w.sentFor("scan_add", a), aAdds);     // A's refused add never sent again
+    for (int i = 0; i < kPids.size(); ++i)         // and never refused B's candidates
+        CHECK_EQ(w.row(QStringLiteral("up:") + kPids.at(i)).value("state").toString(), QStringLiteral("works"));
+    for (const QString &e : w.hostEvents)
+        CHECK(!e.startsWith(QLatin1String("candidate_refused")));
+    CHECK_EQ(w.server.releasedLeases.size(), 6);   // A's three and B's three, each once
+    CHECK_EQ(QSet<QString>(w.server.releasedLeases.begin(), w.server.releasedLeases.end()).size(), 6);
+    CHECK_EQ(w.crossEvents, 0);
+}
+
+// --- property: random answer ORDERS for one start / "not now" retry / stop / network change sequence ---------------
+struct Rng {
+    quint64 s;
+    explicit Rng(quint64 seed) : s(seed * 0x9E3779B97F4A7C15ULL + 0x2545F4914F6CDD1DULL) {}
+    quint64 next()
+    {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return s;
+    }
+    int in(int lo, int hi) { return lo + int(next() % quint64(hi - lo + 1)); }
+    bool chance(int pct) { return in(0, 99) < pct; }
+};
+
+static const QList<QByteArray> kNotNowAll = {kStopPending, kTunnelChanged, kStaleEpoch, kStopping};
+
+// Every message of scan A (after its first, refused start) is taken at a random moment, answered at a random moment
+// later, or its answer lost; a "not now" retry, a stop and a network change land at random moments.
+struct RandomRun {
+    QString a;
+    bool viaStop = false;
+    int httpAtChange = -1;
+};
+
+static void randomSequence(World &w, Rng &rng, RandomRun &run, bool cellularFirst)
+{
+    w.host.replaceForgets = true;
+    w.host.cancel = rng.chance(50) ? FakeHost::Cancel::FinalInAck : FakeHost::Cancel::FinalInPoll;
+    w.host.startNotNow = {kNotNowAll.at(rng.in(0, kNotNowAll.size() - 1))};
+    w.start();
+    w.host.script = [&w, &rng, &run](const QJsonObject &o, int &proc, int &after, bool &lose) {
+        if (run.a.isEmpty() || o.value("scan_id").toString() != run.a)
+            return false;
+        proc = rng.in(0, 2500);
+        after = rng.in(0, 2500);
+        lose = rng.chance(25);
+        Q_UNUSED(w);
+        return true;
+    };
+    w.s->open();
+    w.run(200); // A's first scan_start went out (~80 ms) and was refused "not now"
+    run.a = w.s->machine().scanId();
+    const auto change = [&w, &run, cellularFirst]() {
+        run.httpAtChange = w.http.sent.size();
+        if (cellularFirst) {
+            w.engine.net.kind = ScanNetKind::Wifi;
+            w.engine.net.reportingKey = QStringLiteral("wifi");
+        }
+        w.engine.net.appSources[0].counter += 1;
+        w.s->networkChanged();
+    };
+    if (rng.chance(80)) // the tunnel's report (tunnel_changed / stale_epoch wait for it; sometimes it never comes)
+        w.ev.at(rng.in(0, 2400), [&w]() { w.s->engineStateChanged(); });
+    const int tEnd = rng.in(0, 6000);
+    run.viaStop = rng.chance(50);
+    if (run.viaStop) {
+        w.ev.at(tEnd, [&w]() { w.s->stop(); });
+        const int tNet = tEnd + rng.in(0, 3000);
+        w.ev.at(tNet, change);
+        w.ev.at(tNet + rng.in(1100, 2500), [&w]() { w.s->open(); });
+    } else {
+        w.ev.at(tEnd, change);
+        w.ev.at(tEnd + rng.in(1100, 2500), [&w]() { w.s->open(); }); // a no-op while B scans
+    }
+    w.run(45000);
+}
+
+// (a) no machine event of scan B caused by an answer of scan A; (b) per host scan id the ledger got its host charge
+// exactly once and never below what the engine reported or spent; settlement records all forgotten.
+static void propertyBytes()
+{
+    int withB = 0, coordinatorSettled = 0;
+    for (int seed = 1; seed <= 200; ++seed) {
+        g_case = QStringLiteral("property_bytes_seed_%1").arg(seed);
+        Rng rng{quint64(seed)};
+        RandomRun run;
+        World w(capsMac(), ScanNetKind::Cellular, 2);
+        w.server.upstream = QJsonArray(); // no seats here: every cellular byte is A's manifest or A's host scan
+        for (int i = 0; i < 2; ++i)
+            w.host.outcomes[QStringLiteral("%1:xray").arg(4 + i)].durMs = 60000;
+        randomSequence(w, rng, run, true);
+        const QString a = run.a;
+        withB += w.s->machine().scanId() != a ? 1 : 0;
+        coordinatorSettled += w.chargesOf(a).isEmpty() ? 0 : 1;
+        // A ran on cellular, everything after the change on Wi-Fi: the cellular entries are A's alone.
+        qint64 appA = 0;
+        for (int i = 0; i < run.httpAtChange && i < w.http.sent.size(); ++i)
+            appA += w.http.sent.at(i).resp.bytes;
+        const qint64 hostA = w.ledgerSum(1) - appA;
+        const qint64 g = w.grantOf(a);
+        QSet<qint64> allowed{g};
+        for (qint64 f : w.host.finals.value(a))
+            allowed << f;
+        for (qint64 b : w.host.freezeBounds.value(a))
+            allowed << b;
+        if (!w.host.taken.contains(a))
+            allowed << 0;
+        qint64 floor = w.host.spentOf(a);
+        for (qint64 f : w.host.finals.value(a))
+            floor = qMax(floor, f);
+        const bool once = allowed.contains(hostA);
+        CHECK(once);                               // exactly one of its legitimate charges - never two of them
+        CHECK(hostA >= floor);                     // never below its final total / what it spent
+        if (!once || hostA < floor)
+            std::fprintf(stderr, "  seed %d: host charge %lld (grant %lld, floor %lld, taken %d, finals %d, coordinator %d)\n",
+                         seed, (long long)hostA, (long long)g, (long long)floor, int(w.host.taken.contains(a)),
+                         int(w.host.finals.value(a).size()), int(w.chargesOf(a).size()));
+        CHECK(w.chargesOf(a).size() <= 1);
+        CHECK_EQ(w.crossEvents, 0);
+        CHECK_EQ(w.s->hostRecords(), 0);
+        CHECK(!w.s->machine().draining());
+    }
+    g_case = QStringLiteral("property_bytes_coverage");
+    CHECK(withB >= 50);                            // the sequence did start scan B in many runs
+    CHECK(coordinatorSettled >= 20);               // and handed unanswered starts to the coordinator in many
+    std::printf("property_bytes: 200 runs, scan B in %d, coordinator-settled in %d\n", withB, coordinatorSettled);
+}
+
+// (a) and (c) with seats: every lease id granted is released, once.
+static void propertySeats()
+{
+    int withB = 0;
+    for (int seed = 1; seed <= 120; ++seed) {
+        g_case = QStringLiteral("property_seats_seed_%1").arg(seed);
+        Rng rng{quint64(seed) + 1000};
+        RandomRun run;
+        World w(capsMac(), ScanNetKind::Wifi, 2);
+        for (int i = 0; i < 2; ++i)
+            w.host.outcomes[QStringLiteral("%1:xray").arg(4 + i)].durMs = 60000;
+        for (const QString &pid : kPids)
+            w.host.outcomes[QStringLiteral("up:") + pid].durMs = rng.chance(50) ? 60000 : 1500;
+        if (rng.chance(50))
+            w.host.addNotNow = {kNotNowAll.at(rng.in(0, kNotNowAll.size() - 1))};
+        randomSequence(w, rng, run, false);
+        withB += w.s->machine().scanId() != run.a ? 1 : 0;
+        QSet<QString> released;
+        for (const QString &l : w.server.releasedLeases)
+            released << l;
+        CHECK_EQ(released.size(), w.server.releasedLeases.size()); // no seat released twice
+        for (int i = 1; i <= w.server.leaseSerial; ++i)
+            CHECK(released.contains(QStringLiteral("LEASEIDLEASEIDLEASEIDLEASEID%1").arg(i, 4, 10, QLatin1Char('0'))));
+        CHECK_EQ(w.crossEvents, 0);
+        CHECK_EQ(w.s->hostRecords(), 0);
+    }
+    g_case = QStringLiteral("property_seats_coverage");
+    CHECK(withB >= 30);
+    std::printf("property_seats: 120 runs, scan B in %d\n", withB);
 }
 
 // --- review F1 / F5 / F2: replies bound to their scan, the wire allowance of a probe ------------------------
@@ -2882,6 +3425,14 @@ int main(int argc, char **argv)
     caseHostNotNow();
     caseHeldAddOfOlderScan();
     caseStopDuringRetriedStart();
+    caseLostAcceptance();
+    caseLateAckAfterSettled();
+    caseUnknownOvertakesStart();
+    caseDuplicateFinals();
+    caseRecordBound();
+    caseLateAddRefusal();
+    propertyBytes();
+    propertySeats();
     caseStaleBatch();
     caseStaleLightFacts();
     caseWireCap();

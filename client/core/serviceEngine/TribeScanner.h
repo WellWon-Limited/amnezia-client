@@ -39,6 +39,18 @@
 //    scan_add is not a failure: sent ONCE more by the coordinator after the tunnel settled (tunnel_changed and stale_epoch: the
 //    next vpnState, at most scan_drain_ms; the others: after scan_drain_ms); a second refusal ends the start as
 //    refused (startAccepted = false, no host charge) with NoScan host_busy, an add's candidates «Не проверено».
+//  - Host replies (review R1-R3), two invariants held by structure:
+//    1. Capture at SEND time: every host message (start, add, their retries, freeze, cancel, poll) goes out through
+//       sendFor() with a HostAsk captured then (host scan id, the scan binding, its probes and lease ids); its reply
+//       handler, the held-retry entry and the retry timer read only that. A reply of a scan that is no longer
+//       current may account bytes of ITS host scan, release ITS seats or cancel ITS host scan - never refuse,
+//       grant or fail anything of another scan.
+//    2. Exactly-once settlement per host scan id (HostRecord, created when its scan_start is sent): the machine's
+//       draining path owns the host charge, except that the machine's share is settled at zero ONLY through
+//       machineStartNotTaken() - and a start that may have been taken (its answer not in) is then handed to the
+//       coordinator, which charges it once through settleRecord() (its final total, else the whole grant; a second
+//       final adjusts to the maximum, never adds). The record is forgotten when every message sent for it is
+//       answered, at the latest scan_stop_ms after it settled.
 //  - Bytes (plan §2.2b): every app-side action is executed with its costBytes as the hard cut, and its real
 //    bytes go back with appRequestDone for EVERY request id - an abandoned manifest (superseded by a network
 //    change) included; light checks report their worst case when their facts are in.
@@ -291,8 +303,15 @@ public:
     const ScanMachine &machine() const { return m_m; }
     ScanNetwork lastNetwork() const { return m_lastNet; }
     int pollsActive() const;
+    // Settlement records still kept (invariant 2): 0 once every host scan is settled and every message for it answered.
+    int hostRecords() const { return int(m_records.size()); }
     // Journal sink: one line per event / action kind (never secrets or hosts). Default qInfo "[scanner]".
     std::function<void(const QString &)> log;
+    // Taps (tests): every machine event a host reply or a held host message caused, with the scan it acts on (its
+    // scan id argument; the current scan for an event keyed by candidate); every byte charge of a host scan made
+    // here outside the machine (settleRecord), keyed by host scan id.
+    std::function<void(const char *event, const QString &scanId)> onHostEvent;
+    std::function<void(const QString &hostScanId, qint64 bytes)> onHostCharge;
 
     // The timer fired (the IScanTimer's onFire; public for the tests' fake timer).
     void timerFired();
@@ -321,12 +340,11 @@ private:
     QString m_checkReportId;    // the full check the machine started last (StartReportCheck)
     ScanBinding m_checkAsked;   // the scan / network it started in
 
-    struct HostScan {
+    struct HostScan {         // the machine's live tracking of a host scan it owns (polled for the machine)
         QString token;        // SECRET: the token its scan_start carried
         qint64 since = 0;     // the last item seq seen
         bool finalSeen = false;
         bool pollInFlight = false;
-        bool started = false; // scan_start acknowledged or sent
     };
     struct Lease {
         QString leaseId; // SECRET
@@ -378,31 +396,92 @@ private:
     QString configOf(const ScanCandidate &c) const;
     void doStartHost(const ScanAction &a);
     void doAddHost(const ScanAction &a);
-    void retryStartWithoutAwg(const QString &scanId, const ScanStartRequest &req);
     ScanAction withoutWithheldAwg(const ScanAction &a, QList<QPair<QString, QString>> *refused) const;
     bool m_awgWithheld = false; // the last scan_caps reply withheld AWG probes for this scan
     QString m_awgWithheldReason; // its reason (the field's value)
+
+    // --- host exchanges (TribeScanner.h rules "Host replies", review R1-R3) ---------------------------------------
+    // Invariant 1: the context of ONE host message, captured when it is SENT. Its reply handler, a held retry and
+    // the retry timer read only this to decide whose state the reply may touch.
+    struct HostAsk {
+        QString hostScanId;             // the scan id on the wire
+        ScanBinding binding;            // the scan that sent it: scan id + scan token + network generation
+        QStringList probeIds;           // start / add: the probes it carries
+        QHash<QString, QString> leases; // add: candidate id -> its probe lease id when sent (SECRET)
+        bool afterStartReply = false;   // sent after its host scan's scan_start was answered: an unknown_scan to it
+                                        // can no longer have overtaken that start
+    };
+    enum class HostAttempt { First, WithoutAwg, NotNowRetry };
+    // Invariant 2: what is known about ONE host scan id - created when its scan_start is sent, forgotten when every
+    // message sent for it is answered (IScanHost: exactly one reply each), at the latest scan_stop_ms after it is
+    // done (settled here, or no longer tracked by the machine).
+    enum class HostStart {
+        InFlight,   // a scan_start for it is out, not answered: possibly taken
+        Held,       // refused with a transient "not now", the one retry not sent yet: not taken
+        Accepted,   // acknowledged, or the host answered a freeze / cancel / poll for it
+        Unanswered, // its scan_start got no answer: possibly taken (the polls tell)
+        Refused,    // the host refused its last scan_start and nothing else is out: not taken
+    };
+    enum class HostCharge { Final, NotTaken, Conservative };
+    struct HostRecord {
+        HostAsk start;              // the start's context
+        qint64 grant = -1;          // its max_bytes: the whole host grant (-1 = no cap)
+        bool cellular = false;      // the network it went out on: where its bytes are charged
+        HostStart state = HostStart::InFlight;
+        bool ours = false;          // the coordinator charges it (the machine's share was settled at zero while the
+                                    // start was possibly taken); else the machine's draining path does
+        bool laterStart = false;    // another scan_start went out after it: the engine may have replaced its scan, so
+                                    // an unknown_scan no longer proves it never ran
+        bool settled = false;       // ours: charged, or proven never taken
+        qint64 charged = -1;        // ours: what the ledger got for it here (-1 = nothing yet)
+        int pending = 0;            // messages for it sent and not answered yet
+        bool cancelInFlight = false;
+        bool cancelAcked = false;
+        bool cancelAfterReply = false; // ours: a cancel went out after its start was answered
+        bool pollInFlight = false;
+        qint64 since = 0;
+        qint64 lastSpent = 0;
+        qint64 lastReserved = 0;
+        qint64 deadline = -1;       // ours, not settled: the whole grant is charged then
+        qint64 nextPollAt = -1;
+        qint64 dropAt = -1;         // done: forgotten at the latest here
+    };
+    QHash<QString, HostRecord> m_records; // host scan id -> its record
     struct HeldRetry {
-        QString scanId;
+        HostAsk ask;                   // the context of the refused message (captured when it was sent)
         bool isStart = true;
         ScanStartRequest start;        // SECRET (token, configs): never logged
         QList<ScanHostCandidate> add;  // SECRET
         bool waitVpn = false;          // tunnel_changed: on the next vpnState event (bounded by dueAt)
         qint64 dueAt = -1;
-        bool fired = false;            // the retry was sent (a start is then possibly accepted)
-        ScanBinding asked;             // the scan that held it (review R1)
-        QHash<QString, QString> leases; // add: candidate id -> its lease id at hold time (SECRET)
     };
-    void cancelLateStart(const QString &scanId, qint64 grant);
-    QHash<QString, qint64> m_unconfirmed; // retried starts sent, not answered yet -> their grant (max_bytes)
-    QHash<QString, qint64> m_zeroSettled; // retried starts settled as zero (freeze: unknown_scan) -> their grant
-    void holdStart(const QString &scanId, const ScanStartRequest &req, const ScanHostReply &r);
-    void holdAdd(const QString &scanId, const QList<ScanHostCandidate> &cands, const ScanHostReply &r);
-    void fireNotNow(bool byVpn);
-    void finishHeldStart(const QString &key, bool running, const ScanHostReply *second = nullptr);
-    void refuseHeldAdd(const QString &key);
-    QHash<QString, HeldRetry> m_notNow; // a start (key = scan id) or an add refused with a transient "not now"
+    QHash<QString, HeldRetry> m_notNow; // a start (key = host scan id) or an add refused with a transient "not now"
     quint64 m_notNowSerial = 0;
+    HostAsk askNow(const QString &hostScanId) const;
+    HostAsk askOf(const QString &hostScanId) const;
+    void sendFor(const HostAsk &ask, const QByteArray &request, std::function<void(const HostAsk &, const QByteArray &)> handler);
+    void hostEvent(const char *what, const QString &target, const ScanStep &step);
+    bool scanRunning(const ScanBinding &b) const;
+    void sendStart(const HostAsk &ask, const ScanStartRequest &req, HostAttempt attempt);
+    void onStartReply(const HostAsk &ask, const ScanStartRequest &req, HostAttempt attempt, const QByteArray &reply);
+    void retryStartWithoutAwg(const HostAsk &ask, const ScanStartRequest &req);
+    void sendAdd(const HostAsk &ask, const QList<ScanHostCandidate> &cands, HostAttempt attempt);
+    void onAddReply(const HostAsk &ask, const QList<ScanHostCandidate> &cands, HostAttempt attempt, const QByteArray &reply);
+    void refuseAdd(const HostAsk &ask, const QString &reason);
+    void holdStart(const HostAsk &ask, const ScanStartRequest &req, const ScanHostReply &r);
+    void holdAdd(const HostAsk &ask, const QList<ScanHostCandidate> &cands, const ScanHostReply &r);
+    void fireNotNow(bool byVpn);
+    void finishHeldStart(const QString &hostScanId, const ScanHostReply *second);
+    void machineStartNotTaken(const QString &hostScanId, ScanHostError e, const QString &detail);
+    bool startUnanswered(const QString &hostScanId) const;
+    void noteTaken(const QString &hostScanId);
+    void settleRecord(const QString &hostScanId, HostCharge kind, qint64 bytes = 0);
+    void recordUnknown(const HostAsk &ask);
+    void sendRecordCancel(const QString &hostScanId);
+    void onRecordCancelReply(const HostAsk &ask, const QByteArray &reply);
+    void sendRecordPoll(const QString &hostScanId);
+    void onRecordPollReply(const HostAsk &ask, const QByteArray &reply);
+    void driveRecords();
     void doFreeze(const ScanAction &a);
     void doCancel(const ScanAction &a);
     void doProbeBatch(const ScanAction &a);
@@ -413,7 +492,7 @@ private:
     void doShade(const ShadeRequest &r);
     void applyShadeStep(const ShadeStep &s);
     void pollHost();
-    void onPollReply(const QString &scanId, const QByteArray &reply);
+    void onPollReply(const HostAsk &ask, const QByteArray &reply);
     void deliverProgress(ScanHostProgress p, const QString &startToken);
     void sendHost(const QByteArray &request, IScanHost::ReplyFn reply);
     ScanHostError hostUnavailableError() const;
