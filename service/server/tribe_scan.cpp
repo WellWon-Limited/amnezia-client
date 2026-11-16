@@ -119,13 +119,12 @@ QByteArray engineMessage(const QByteArray &message, const QByteArray &hostOption
     return reply;
 }
 
-bool engineStopAll(int waitMs, qint64 hostEpoch)
+TribeScanStopResult engineStopAll(int waitMs, qint64 hostEpoch)
 {
     // Host-only: never relayed from the app (not one of the six actions).
     const QByteArray msg = QByteArrayLiteral("{\"action\":\"scan_stop_all\",\"wait_ms\":") + QByteArray::number(qMax(0, waitMs)) + "}";
     const QByteArray opts = QByteArrayLiteral("{\"host_epoch\":") + QByteArray::number(qMax<qint64>(0, hostEpoch)) + "}";
-    const QJsonObject o = QJsonDocument::fromJson(engineMessage(msg, opts)).object();
-    return o.value(QLatin1String("stopped")).toBool();
+    return tribeScanParseStopReply(engineMessage(msg, opts));
 }
 
 TribeScanUplink readUplink()
@@ -169,12 +168,12 @@ QString checkedServiceAwgProbeBinary()
 }
 #endif
 
-int killServiceProbeChildren()
+TribeScanKillResult killServiceProbeChildren()
 {
 #ifdef Q_OS_MACOS
     return tribeScanKillProbeChildren(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("amneziawg-go")));
 #else
-    return 0; // no AmneziaWG probe children outside macOS
+    return TribeScanKillResult(); // no AmneziaWG probe children outside macOS
 #endif
 }
 
@@ -505,40 +504,62 @@ QList<qint64> tribeScanProbeChildPids(const QString &binaryPath)
     return out;
 }
 
-int tribeScanKillProbeChildren(const QString &binaryPath, int deathWaitMs)
+int tribeScanAwaitDeath(const QList<qint64> &pids, int waitMs, const std::function<bool(qint64)> &dead,
+                        const std::function<qint64()> &clockMs, const std::function<void()> &pause)
 {
+    const qint64 start = clockMs();
+    QList<qint64> left = pids;
+    for (;;) {
+        for (int i = int(left.size()) - 1; i >= 0; --i)
+            if (dead(left.at(i)))
+                left.removeAt(i);
+        if (left.isEmpty() || clockMs() - start >= waitMs)
+            return int(left.size());
+        pause();
+    }
+}
+
+TribeScanStopResult tribeScanParseStopReply(const QByteArray &reply)
+{
+    TribeScanStopResult r;
+    const QJsonObject o = QJsonDocument::fromJson(reply).object();
+    r.stopped = o.value(QLatin1String("stopped")).toBool();
+    QStringList live;
+    for (auto it = o.constBegin(); it != o.constEnd(); ++it) // QJsonObject keys are sorted
+        if (it.key() != QLatin1String("stopped") && it.value().isDouble() && it.key().size() <= 32)
+            live << QStringLiteral("%1=%2").arg(it.key()).arg(qint64(it.value().toDouble()));
+    r.live = live.join(QLatin1Char(' '));
+    return r;
+}
+
+TribeScanKillResult tribeScanKillProbeChildren(const QString &binaryPath, int deathWaitMs)
+{
+    TribeScanKillResult res;
 #ifdef Q_OS_MACOS
-    QList<pid_t> killed;
+    QList<qint64> killed;
     for (const qint64 p : tribeScanProbeChildPids(binaryPath))
         if (::kill(pid_t(p), SIGKILL) == 0)
-            killed << pid_t(p);
+            killed << p;
+    res.killed = int(killed.size());
     // Dead = gone or a zombie (no fd, no packet). The engine's exec.Cmd reaps it (see the header).
+    const auto dead = [](qint64 p) {
+        const pid_t pid = pid_t(p);
+        if (::kill(pid, 0) != 0 && errno == ESRCH)
+            return true; // gone (reaped)
+        // A zombie still answers kill(pid, 0); proc_pidinfo fails for it, KERN_PROC_PID reports SZOMB.
+        struct kinfo_proc kp;
+        size_t kpLen = sizeof(kp);
+        int kpMib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+        return ::sysctl(kpMib, 4, &kp, &kpLen, nullptr, 0) == 0 && kpLen == sizeof(kp) && kp.kp_proc.p_stat == SZOMB;
+    };
     QElapsedTimer t;
     t.start();
-    for (;;) {
-        bool allDead = true;
-        for (pid_t pid : std::as_const(killed)) {
-            if (::kill(pid, 0) != 0 && errno == ESRCH)
-                continue; // gone (reaped)
-            // A zombie still answers kill(pid, 0); proc_pidinfo fails for it, KERN_PROC_PID reports SZOMB.
-            struct kinfo_proc kp;
-            size_t kpLen = sizeof(kp);
-            int kpMib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
-            if (::sysctl(kpMib, 4, &kp, &kpLen, nullptr, 0) == 0 && kpLen == sizeof(kp) && kp.kp_proc.p_stat == SZOMB)
-                continue;
-            allDead = false;
-        }
-        if (allDead)
-            return int(killed.size());
-        if (t.elapsed() >= deathWaitMs)
-            return -1;
-        QThread::msleep(2);
-    }
+    res.alive = tribeScanAwaitDeath(killed, deathWaitMs, dead, [&t]() { return t.elapsed(); }, []() { QThread::msleep(2); });
 #else
     Q_UNUSED(binaryPath)
     Q_UNUSED(deathWaitMs)
-    return 0;
 #endif
+    return res;
 }
 
 TribeScanDeps tribeScanServiceDeps()
@@ -741,7 +762,7 @@ QByteArray TribeScanHost::process(const QByteArray &message, const TribeScanAwgL
     }
     if (m_teardownPending) {
         // The last stop was not confirmed: nothing new until the engine says nothing of it is alive.
-        if (m_deps.stopAll && m_deps.stopAll(0, qint64(m_tunnelChanges.load()))) { // the engine's truth
+        if (m_deps.stopAll && m_deps.stopAll(0, qint64(m_tunnelChanges.load())).stopped) { // the engine's truth
             m_teardownPending = false;
             qInfo() << "[tribescan] teardown complete";
         } else {
@@ -828,21 +849,23 @@ void TribeScanHost::publishGeneration(const ScanNetSource &g)
     QMetaObject::invokeMethod(this, [this, json]() { setScanGeneration(json); }, Qt::QueuedConnection);
 }
 
-void TribeScanHost::endActive(const QString &scanId, const char *why)
+bool TribeScanHost::endActive(const QString &scanId, const char *why)
 {
     QMutexLocker fw(&m_fwMutex);
     bool armed = false;
     {
         QMutexLocker l(&m_mutex);
         if (m_active.serial == 0 || (!scanId.isEmpty() && m_active.scanId != scanId))
-            return;
+            return false;
         armed = m_active.armed;
         m_active = Active();
     }
     if (armed && m_deps.disarmFirewall) {
         m_deps.disarmFirewall();
         qInfo() << "[tribescan] exemption removed:" << why;
+        return true;
     }
+    return false;
 }
 
 void TribeScanHost::scheduleDisarm(quint64 serial, qint64 afterMs)
@@ -884,22 +907,32 @@ void TribeScanHost::stopAllBeforeTunnelChange(const char *reason)
 bool TribeScanHost::teardown(const char *reason, int waitMs)
 {
     // The epoch of the stop: the engine refuses every later start / add of a lower epoch (stale_epoch).
-    const bool stopped = m_deps.stopAll ? m_deps.stopAll(waitMs, qint64(m_tunnelChanges.load())) : true;
+    const TribeScanStopResult stop =
+        m_deps.stopAll ? m_deps.stopAll(waitMs, qint64(m_tunnelChanges.load())) : TribeScanStopResult{true, QString()};
     // "stopped" = the engine killed and reaped its probe children itself. Only after a stop it did not
     // confirm does the service kill the `amneziawg-go probe` children (the belt; never the live tunnel's
-    // amneziawg-go). The two cannot double-signal a reused pid: the engine's exec.Cmd is the only reaper, the
-    // service never reaps, so a pid this kill sees is not free; a pid the engine reaps between this listing
-    // and kill(2) is handed out again only after the pid counter wraps (99999 new processes in between).
-    const int killed = !stopped && m_deps.killProbeChildren ? m_deps.killProbeChildren() : 0;
-    endActive(QString(), reason); // the pf exemption
-    if (!stopped || killed < 0)
+    // amneziawg-go) and wait until each is dead. The two cannot double-signal a reused pid: the engine's
+    // exec.Cmd is the only reaper, the service never reaps, so a pid this kill sees is not free; a pid the
+    // engine reaps between this listing and kill(2) is handed out again only after the pid counter wraps (99999
+    // new processes in between).
+    const TribeScanKillResult kill = !stop.stopped && m_deps.killProbeChildren ? m_deps.killProbeChildren() : TribeScanKillResult();
+    const bool exemptionRemoved = endActive(QString(), reason); // the pf exemption
+    if (!stop.stopped || kill.alive > 0)
         m_teardownPending = true;
-    if (!stopped || killed != 0)
-        qWarning() << "[tribescan] stop-all reason=" << reason << "stopped=" << stopped << "probe_children_killed=" << killed
-                   << (m_teardownPending ? "new scans refused until the engine confirms the teardown" : "");
-    else
-        qInfo() << "[tribescan] stop-all reason=" << reason << "stopped=" << stopped;
-    return stopped && killed >= 0;
+    if (!stop.stopped || kill.alive > 0) {
+        // One line, for a field report to show whether this path ever happens and what it left.
+        qWarning().noquote() << QStringLiteral("[tribescan] stop-all reason=%1 stopped=%2 engine_live=%3 probe_children_killed=%4 "
+                                               "probe_children_alive=%5 exemption_removed=%6; new scans refused until the engine "
+                                               "confirms the teardown")
+                                    .arg(QLatin1String(reason), stop.stopped ? QStringLiteral("true") : QStringLiteral("false"),
+                                         stop.live.isEmpty() ? QStringLiteral("not_reported") : QString(stop.live).replace(QLatin1Char(' '), QLatin1Char(',')))
+                                    .arg(kill.killed)
+                                    .arg(kill.alive)
+                                    .arg(exemptionRemoved ? QStringLiteral("yes") : QStringLiteral("none_armed"));
+    } else {
+        qInfo() << "[tribescan] stop-all reason=" << reason << "stopped= true";
+    }
+    return stop.stopped && kill.alive == 0;
 }
 
 void TribeScanHost::notePathEvent(bool loss)

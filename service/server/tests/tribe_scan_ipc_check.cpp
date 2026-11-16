@@ -108,7 +108,7 @@ static TribeScanDeps testDeps()
         l.state = 0;
         return l;
     };
-    d.killProbeChildren = []() { return 0; };
+    d.killProbeChildren = []() { return TribeScanKillResult(); };
     d.routeMonitor = false;
     return d;
 }

@@ -90,8 +90,8 @@ inline constexpr int kTribeScanStartMax = 6;
 // and waited for (kTribeScanChildDeathMs); the hook's own bound is their sum (kTribeScanTunnelHookCapMs) plus a
 // pf flush, and at most one in-flight scan_start in front of it (a replacing start waits up to 3 s).
 inline constexpr int kTribeScanStopBeforeTunnelMs = 2000;
-inline constexpr int kTribeScanChildDeathMs = 500;
-inline constexpr int kTribeScanTunnelHookCapMs = kTribeScanStopBeforeTunnelMs + kTribeScanChildDeathMs;
+inline constexpr int kTribeScanChildDeathMs = 2000; // after SIGKILL, per teardown (all children together)
+inline constexpr int kTribeScanTunnelHookCapMs = kTribeScanStopBeforeTunnelMs + kTribeScanChildDeathMs; // 4 s
 inline constexpr int kTribeScanStopOnQuitMs = 2000;
 inline constexpr int kTribeScanStopForAppMs = 500;        // scanStopAll from the app
 inline constexpr qint64 kTribeScanDisarmGraceMs = 5000;   // pf exemption outlives deadline_ms by this
@@ -234,7 +234,23 @@ TribeScanRouteEvent tribeScanRouteEvent(const char *msg, qsizetype len, int upli
 QStringList tribeScanParseProcArgs(const QByteArray &procargs2);
 bool tribeScanIsProbeChild(const QString &exePath, const QStringList &argv, const QString &binaryPath);
 QList<qint64> tribeScanProbeChildPids(const QString &binaryPath); // alive or zombie: `<binaryPath> probe` children
-int tribeScanKillProbeChildren(const QString &binaryPath, int deathWaitMs = kTribeScanChildDeathMs);
+struct TribeScanKillResult {
+    int killed = 0; // SIGKILL sent
+    int alive = 0;  // of those, not dead (gone or zombie) when the wait ended - cannot normally happen
+};
+TribeScanKillResult tribeScanKillProbeChildren(const QString &binaryPath, int deathWaitMs = kTribeScanChildDeathMs);
+// The wait of tribeScanKillProbeChildren (pure: the clock, the death test and the pause are given): returns
+// how many of `pids` are still not dead once all are or `waitMs` passed on `clockMs`.
+int tribeScanAwaitDeath(const QList<qint64> &pids, int waitMs, const std::function<bool(qint64 pid)> &dead,
+                        const std::function<qint64()> &clockMs, const std::function<void()> &pause);
+
+// The engine's answer to the epoch stop: stopped, and what it reports still live (every numeric field of the
+// reply besides "stopped", "k=v ..." sorted; "" = it reports none - today's engine answers {"stopped":bool}).
+struct TribeScanStopResult {
+    bool stopped = false;
+    QString live;
+};
+TribeScanStopResult tribeScanParseStopReply(const QByteArray &reply);
 
 // --- what the host runs on ---------------------------------------------------------------------------------------
 
@@ -244,7 +260,7 @@ struct TribeScanDeps {
     // (instances, jobs, probe children killed and reaped, access attempts); the engine refuses starts / adds
     // with a lower host_epoch afterwards (stale_epoch).
     std::function<QByteArray(const QByteArray &message, const QByteArray &hostOptions)> message;
-    std::function<bool(int waitMs, qint64 hostEpoch)> stopAll;
+    std::function<TribeScanStopResult(int waitMs, qint64 hostEpoch)> stopAll;
     std::function<TribeScanUplink()> uplink;
     // The scan-lifetime kill-switch exemption (macOS pf; no-ops elsewhere). arm: 1 = armed, 0 = not
     // needed (no kill switch of ours), -1 = needed but failed - the scan is then refused, because probes
@@ -257,9 +273,9 @@ struct TribeScanDeps {
     std::function<QString()> awgProbeBinary;
     std::function<TribeScanAwgLive()> awgLive;
     // The belt after a stop the engine did not confirm: kills the engine's probe children
-    // (tribeScanKillProbeChildren on the service's amneziawg-go); returns the number killed, -1 = some did not
-    // die in time. Never called after a confirmed stop (the engine killed and reaped them itself). Any thread.
-    std::function<int()> killProbeChildren;
+    // (tribeScanKillProbeChildren on the service's amneziawg-go) and waits for their death. Never called after
+    // a confirmed stop (the engine killed and reaped them itself). Any thread.
+    std::function<TribeScanKillResult()> killProbeChildren;
     bool routeMonitor = true; // the macOS PF_ROUTE listener
 };
 
@@ -279,6 +295,20 @@ public:
     int scanSubmit(quint64 requestId, const QString &message) override;
     int scanStopAll() override;
 
+    // Decision (coordinator, 16.11): connecting has priority - a tunnel change is never held by the Scanner
+    // beyond this hook's bound. Within the bound the engine's epoch stop gets kTribeScanStopBeforeTunnelMs; if
+    // it does not confirm, the AmneziaWG probe children (the only thing that talks to a node's AWG peer) are
+    // SIGKILLed and the hook waits until each one is confirmed dead (gone or zombie, kTribeScanChildDeathMs).
+    // On return - confirmed or not - the probe children are dead (a child still alive after SIGKILL and the
+    // whole wait cannot normally happen: it is journaled and the hook still returns), the pf exemption is gone,
+    // and the engine refuses new starts (internal/stopping while its teardown runs, stale_epoch for anything
+    // queued before). What may remain for milliseconds are closing in-process Xray probe instances: separate
+    // core instances bound to the physical uplink, sharing nothing with the tunnel core, never passing its
+    // socket callback. A timed-out stop leaves one journal line with what was left (engine live counts as far
+    // as the engine reports them, children killed / alive, exemption removed) and refuses new scans
+    // (teardown_pending) until the engine confirms. Hard cap: kTribeScanTunnelHookCapMs (4 s) plus a pf flush,
+    // after at most one in-flight scan_start (a replacing start waits up to 3 s).
+    //
     // Ends every scan before the service changes a tunnel, and returns only when nothing of it can send:
     // under the start mutex (no scan_start / scan_add in between) the tunnel-change count moves - so every
     // start or add queued before is answered tunnel_changed and never reaches the engine - the engine stops
@@ -312,7 +342,7 @@ private:
     void sample(const TribeScanUplink &up, bool loss);             // any thread
     void publishGeneration(const ScanNetSource &g);                // any thread -> main
     // The active scan ends ("" = whichever is active); its exemption is removed. Any thread.
-    void endActive(const QString &scanId, const char *why);
+    bool endActive(const QString &scanId, const char *why); // true = an exemption was removed
     void scheduleDisarm(quint64 serial, qint64 afterMs);           // any thread -> main
     void readRouteSocket();                                        // main thread (macOS)
     // The engine stops (waitMs), probe children die, the exemption goes; a stop the engine does not confirm

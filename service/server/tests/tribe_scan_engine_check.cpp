@@ -186,7 +186,7 @@ static void stopProofs(const TribeScanDeps &deps, const ScanNetSource &gen, cons
         ++epoch; // a tunnel change
         QElapsedTimer t;
         t.start();
-        const bool ok = deps.stopAll(waitMs, epoch);
+        const bool ok = deps.stopAll(waitMs, epoch).stopped;
         *elapsed = t.elapsed();
         return ok;
     };
@@ -439,7 +439,7 @@ int main(int argc, char **argv)
     if (stop)
         amnezia_xray_free(stop);
     qint64 epoch = 1;
-    CHECK(deps.stopAll(500, epoch));
+    CHECK(deps.stopAll(500, epoch).stopped);
     stopProofs(deps, gen, lo, epoch);
     CHECK(g_tunnelCallback.load() == 0);
     std::printf("tribe_scan_engine_check: %d checks, %d failed\n", g_checks, g_failed);

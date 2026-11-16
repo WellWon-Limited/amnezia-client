@@ -110,7 +110,8 @@ static QJsonObject obj(const QByteArray &b)
 struct Harness {
     qint64 clock = 100000;
     std::atomic<int> armResult{1};
-    std::atomic<int> killResult{0};
+    std::atomic<int> killKilled{0}; // what the fake belt kill reports
+    std::atomic<int> killAlive{0};
     QHash<quint64, QByteArray> replies;
     TribeScanUplink uplink = phys();
     QMutex uplinkMutex;
@@ -137,7 +138,10 @@ struct Harness {
         d.disarmFirewall = []() { fake::engine().note(QStringLiteral("disarm")); };
         d.killProbeChildren = [this]() {
             fake::engine().note(QStringLiteral("kill"));
-            return killResult.load();
+            TribeScanKillResult k;
+            k.killed = killKilled.load();
+            k.alive = killAlive.load();
+            return k;
         };
         d.awgProbeBinary = [this]() {
             QMutexLocker l(&uplinkMutex);
@@ -1005,15 +1009,28 @@ static void teardownTests()
         QMutexLocker l(&g_logMutex);
         g_log.clear();
     }
+    h.killKilled = 2;
+    fake::engine().stopAllReply = R"({"stopped":false,"instances":1,"jobs":2})"; // an engine that reports counts
     h.host->stopAllBeforeTunnelChange("xray_start");
+    fake::engine().stopAllReply.clear();
+    h.killKilled = 0;
     CHECK_EQ(fake::engine().orderSnapshot(),
              (QList<QString>{QStringLiteral("stop_all:2000"), QStringLiteral("kill"), QStringLiteral("disarm")}));
     {
+        // One line with what was left: the engine's live counts as it reports them, children killed / still
+        // alive, whether an exemption was removed.
         QMutexLocker l(&g_logMutex);
-        int journal = 0;
+        QStringList journal;
         for (const QString &line : std::as_const(g_log))
-            journal += line.contains(QStringLiteral("stopped= false")) && line.contains(QStringLiteral("new scans refused")) ? 1 : 0;
-        CHECK_EQ(journal, 1); // one line
+            if (line.contains(QStringLiteral("stopped=false")))
+                journal << line;
+        CHECK_EQ(journal.size(), 1);
+        const QString j = journal.value(0);
+        CHECK(j.contains(QStringLiteral("reason=xray_start")) && j.contains(QStringLiteral("engine_live=instances=1,jobs=2"))
+              && j.contains(QStringLiteral("probe_children_killed=2")) && j.contains(QStringLiteral("probe_children_alive=0"))
+              && j.contains(QStringLiteral("exemption_removed=yes")) && j.contains(QStringLiteral("new scans refused")));
+        if (journal.size() == 1)
+            std::printf("journal: %s\n", qPrintable(j));
     }
     CHECK_EQ(h.send(R"({"action":"scan_poll","scan_id":"t1","since":0})", &r), 0);
     CHECK(obj(fake::engine().snapshot().last().options).value(QLatin1String("host_epoch")).toDouble() == epoch0 + 1);
@@ -1058,14 +1075,31 @@ static void teardownTests()
         CHECK(stopEpoch == epoch0 + 2);
         CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("kill")), 0); // confirmed: no belt
     }
-    // A stop the engine does not confirm and a child that does not die in time: refused as well.
+    // A stop the engine does not confirm and a child that is still not dead after the whole wait (cannot
+    // normally happen after SIGKILL): journaled with its count, the hook still returns, new scans refused.
     fake::engine().reset();
     fake::engine().reply = ack;
-    h.killResult = -1;
+    h.killKilled = 1;
+    h.killAlive = 1;
     fake::engine().stopAllResult = false;
+    {
+        QMutexLocker l(&g_logMutex);
+        g_log.clear();
+    }
     h.host->stopAllBeforeTunnelChange("awg_deactivate");
     CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("kill")), 1);
-    h.killResult = 0;
+    {
+        QMutexLocker l(&g_logMutex);
+        int n = 0;
+        for (const QString &line : std::as_const(g_log))
+            n += line.contains(QStringLiteral("probe_children_alive=1")) && line.contains(QStringLiteral("engine_live=not_reported"))
+                         && line.contains(QStringLiteral("exemption_removed=none_armed"))
+                     ? 1
+                     : 0;
+        CHECK_EQ(n, 1);
+    }
+    h.killKilled = 0;
+    h.killAlive = 0;
     fake::engine().stopAllResult = false;
     h.clock += 2000;
     CHECK_EQ(h.send(startRequest(QStringLiteral("t4")), &r), 0);
@@ -1129,6 +1163,31 @@ static bool aliveNotZombie(pid_t pid)
 
 static void childKill()
 {
+    // The death wait after SIGKILL, on a given clock (no wall time): a child dead at 1500 ms is waited for
+    // (the bound is 2000 ms, not 500); one never dead is given up at exactly the bound and counted.
+    {
+        qint64 now = 0;
+        const auto clock = [&now]() { return now; };
+        const auto pause = [&now]() { now += 10; };
+        const auto deadAt = [&now](qint64 pid) { return pid == 1 ? now >= 1500 : pid == 2 ? now >= 0 : false; };
+        CHECK_EQ(kTribeScanChildDeathMs, 2000);
+        CHECK_EQ(tribeScanAwaitDeath({1, 2}, kTribeScanChildDeathMs, deadAt, clock, pause), 0);
+        CHECK(now >= 1500 && now < 2000);
+        now = 0;
+        CHECK_EQ(tribeScanAwaitDeath({1, 3}, kTribeScanChildDeathMs, deadAt, clock, pause), 1); // pid 3 never dies
+        CHECK(now == kTribeScanChildDeathMs); // given up at the bound, not before
+        now = 0;
+        CHECK_EQ(tribeScanAwaitDeath({}, kTribeScanChildDeathMs, deadAt, clock, pause), 0);
+        CHECK(now == 0); // nothing to wait for
+        CHECK_EQ(kTribeScanTunnelHookCapMs, 4000);
+    }
+    {
+        const TribeScanStopResult a = tribeScanParseStopReply(R"({"stopped":true})");
+        CHECK(a.stopped && a.live.isEmpty());
+        const TribeScanStopResult b = tribeScanParseStopReply(R"({"stopped":false,"jobs":2,"instances":1,"note":"x"})");
+        CHECK(!b.stopped && b.live == QStringLiteral("instances=1 jobs=2")); // numbers only, sorted
+        CHECK(!tribeScanParseStopReply("garbage").stopped);
+    }
     // argv of a KERN_PROCARGS2 buffer, and which children are probe children.
     QByteArray buf;
     const int argc = 2;
@@ -1167,14 +1226,15 @@ static void childKill()
     const pid_t extra = spawnChild(bin, {QStringLiteral("probe"), QStringLiteral("x")});
     const pid_t otherProbe = spawnChild(other, {QStringLiteral("probe")});
     CHECK(probe > 0 && probe2 > 0 && tunnel > 0 && extra > 0 && otherProbe > 0);
-    CHECK_EQ(tribeScanKillProbeChildren(bin), 2);
+    const TribeScanKillResult kr = tribeScanKillProbeChildren(bin);
+    CHECK(kr.killed == 2 && kr.alive == 0);
     for (pid_t p : {probe, probe2}) {
         int st = 0;
         CHECK(::waitpid(p, &st, 0) == p && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL); // its spawner reaps it
     }
     CHECK(aliveNotZombie(tunnel) && aliveNotZombie(extra) && aliveNotZombie(otherProbe));
-    CHECK_EQ(tribeScanKillProbeChildren(bin), 0);
-    CHECK_EQ(tribeScanKillProbeChildren(QString()), 0);
+    CHECK(tribeScanKillProbeChildren(bin).killed == 0);
+    CHECK(tribeScanKillProbeChildren(QString()).killed == 0);
     for (pid_t p : {tunnel, extra, otherProbe}) {
         ::kill(p, SIGKILL);
         int st = 0;
