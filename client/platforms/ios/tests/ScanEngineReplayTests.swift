@@ -41,8 +41,10 @@ private final class Fixture {
     let gate = XrayNativeLifecycleGate()
     let loopback = UInt32(if_nametoindex("lo0"))
     var live: TribeScanHost.LivePeer = .notAmneziaWG
+    // One lifecycle for the process, as in the extension: the engine's stop epoch is process-wide.
+    static let lifecycle = TribeScanLifecycle()
     lazy var host = TribeScanHost(
-        engine: engine, gate: gate,
+        engine: engine, gate: gate, lifecycle: Fixture.lifecycle,
         path: { [unowned self] in TribeScanPathInfo(bindIndex: self.loopback, satisfied: true, element: self.generation.element) },
         availableMB: { nil }, liveAwgPeer: { [unowned self] in self.live }, log: { _ in })
 
@@ -294,21 +296,8 @@ private func liveStartRequest(scanId: String, candidates: [[String: Any]], awgHa
 /// probe ended (its instance cleanup), on loopback. When StopAll says stopped, nothing of the scan may be alive:
 /// asserted here through the process's sockets at the moment of the answer (the engine's own LiveInstances counter
 /// is asserted by the engine's Go tests, it is not a C export).
-private var engineStopDefects = 0
-
-/// The engine's StopAll answered stopped with something of the scan still open (review F3). Strict (a failure) with
-/// SCAN_ENGINE_STRICT_STOP=1; otherwise a loud KNOWN ENGINE DEFECT line - the engine fix is pending in its lane.
-private func expectNothingLeft(_ ok: Bool, _ message: String) {
-    if ProcessInfo.processInfo.environment["SCAN_ENGINE_STRICT_STOP"] == "1" {
-        expect(ok, message)
-        return
-    }
-    checks += 1
-    if !ok {
-        engineStopDefects += 1
-        print("KNOWN ENGINE DEFECT (review F3, fix pending in the engine lane): \(message)")
-    }
-}
+/// StopAll answered stopped: nothing of the scan may be open at that moment (review F3; strict).
+private func expectNothingLeft(_ ok: Bool, _ message: String) { expect(ok, message) }
 
 private func testStopAllLeavesNothing() {
     let base = socketCounts()
@@ -359,9 +348,20 @@ private func testStopAllLeavesNothing() {
     expect(stoppedLeg, "StopAll during the leg cleanup: stopped")
     expectNothingLeft(!stoppedLeg || (afterLeg.udp <= base.udp && afterLeg.tcp <= base.tcp),
                       "StopAll said stopped with leg sockets open (udp \(base.udp) -> \(afterLeg.udp), tcp \(base.tcp) -> \(afterLeg.tcp))")
-    // A stop check right after (the host's own wait, 300 ms: with 0 the engine's timer and its drained signal race)
-    // says stopped.
-    expect(TribeScanHost.stopped(engine.stopAll(waitMs: TribeScanHost.stopCheckWaitMs)), "a stop check after a finished stop says stopped")
+    // The host's stop check (wait 0) after a finished stop: always stopped, every time (no timer race).
+    var checksStopped = 0
+    for _ in 0..<200 where TribeScanHost.stopped(engine.stopAll(waitMs: TribeScanHost.stopCheckWaitMs, epoch: f.host.lifecycle.epoch)) {
+        checksStopped += 1
+    }
+    expect(checksStopped == 200, "200 stop checks with wait 0 after a finished stop: all stopped (\(checksStopped))")
+
+    // A start older than the last stop: the engine itself refuses it (its own safety net, stale_epoch).
+    let staleEpoch = f.host.lifecycle.epoch - 1
+    let stale = object(engine.message(liveStartRequest(scanId: "stale", candidates: [], awgHandshakeMs: 1500),
+                                      hostOptions: TribeScanHost.hostOptions(element: f.generation.element, epoch: staleEpoch,
+                                                                             bindIndex: f.loopback)))
+    expect(stale?["error"] as? String == "stale_epoch" && stale?["detail"] as? String == "host_epoch",
+           "the engine refuses a start older than the last stop: \(stale ?? [:])")
 }
 
 private func closedUDPPort() -> Int {
@@ -394,7 +394,6 @@ struct ScanEngineReplayTests {
             fputs("Scan engine replay: \(failures) of \(checks) checks FAILED\n", stderr)
             exit(1)
         }
-        print("Scan engine replay passed (\(checks) checks, real engine; StopAll answered stopped with probe sockets open: "
-              + "\(engineStopDefects) time(s) - review F3)")
+        print("Scan engine replay passed (\(checks) checks, real engine)")
     }
 }

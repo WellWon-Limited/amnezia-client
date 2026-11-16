@@ -375,8 +375,18 @@ struct TribeScanEngine {
         return take(raw)
     }
 
-    func stopAll(waitMs: Int64) -> [UInt8] {
-        take(stopAllFn(waitMs))
+    /// The host-only stop through the message channel (engine >= 462177993): the engine remembers `epoch` first
+    /// (a later scan_start / scan_add with a lower host_epoch is refused stale_epoch), ends every scan and waits up
+    /// to waitMs until nothing of it is alive: {"stopped":bool}. An engine that does not know the action (an older
+    /// package: unknown_action) gets the plain LibXrayTribeScanStopAll instead.
+    func stopAll(waitMs: Int64, epoch: UInt64) -> [UInt8] {
+        let reply = message(Array("{\"action\":\"scan_stop_all\",\"wait_ms\":\(max(0, waitMs))}".utf8),
+                            hostOptions: "{\"host_epoch\":\(epoch)}")
+        if let o = TribeScanJSON.topLevel(reply), let er = o.value("error"),
+           TribeScanJSON.string(reply, er) == "unknown_action" {
+            return take(stopAllFn(waitMs))
+        }
+        return reply
     }
 
     private func take(_ raw: UnsafeMutablePointer<CChar>?) -> [UInt8] {
@@ -462,8 +472,9 @@ final class TribeScanHost {
     static let noVpnReply = Data(#"{"error":"no_vpn"}"#.utf8)
     /// The engine's last stop-all did not finish and a stop check still says not stopped: no new scan yet.
     static let stopPendingReply = Data(#"{"error":"internal","detail":"stop_pending"}"#.utf8)
-    /// The wait of the stop check before a start after an unfinished stop-all.
-    static let stopCheckWaitMs: Int64 = 300
+    /// The wait of the stop check before a start after an unfinished stop-all: 0 - the engine answers at once and
+    /// deterministically (a finished teardown is pruned before its wait; nothing to race with).
+    static let stopCheckWaitMs: Int64 = 0
 
     /// The live tunnel as the AWG runner must know it.
     enum LivePeer: Equatable {
@@ -485,6 +496,7 @@ final class TribeScanHost {
     private var startElements: [(scanId: String, element: TribeScanNetElement)] = []
     private var livePeerUnknownScans: [String] = [] // scans started on AmneziaWG without a known live peer
     private var startEpochs: [(scanId: String, epoch: UInt64)] = [] // the epoch each relayed start was received in
+    private var stopRequestQueued = false
 
     /// liveAwgPeer: the live tunnel's AmneziaWG peer; asked once per scan_start, before the lifecycle gate (it may
     /// wait for the WireGuard adapter).
@@ -622,7 +634,7 @@ final class TribeScanHost {
             if lifecycle.epoch != received { return .failure(StartRefusalError(.changed)) }
             if lifecycle.unclean {
                 // A stop check: the last stop-all did not finish; only a "stopped" answer lets a new scan in.
-                guard Self.stopped(engine.stopAll(waitMs: Self.stopCheckWaitMs)) else {
+                guard Self.stopped(engine.stopAll(waitMs: Self.stopCheckWaitMs, epoch: lifecycle.epoch)) else {
                     return .failure(StartRefusalError(.stopPending))
                 }
                 lifecycle.setUnclean(false)
@@ -701,7 +713,7 @@ final class TribeScanHost {
             let started = startedAny
             lock.unlock()
             guard started else { return true }
-            return Self.stopped(engine.stopAll(waitMs: Self.stopAllWaitMs))
+            return Self.stopped(engine.stopAll(waitMs: Self.stopAllWaitMs, epoch: lifecycle.epoch))
         }
         lifecycle.setUnclean(!stopped)
         log("Tribe scan: stop-all reason=\(Self.safeToken(reason)) stopped=\(stopped)"
@@ -711,9 +723,21 @@ final class TribeScanHost {
 
     /// The non-blocking stop for callers that must not wait (the WireGuard adapter's own backend restarts, on
     /// its work queue): the epoch moves at once (no gate taken here), the stop-all itself runs on `queue`.
+    /// Repeated requests while one is queued are folded into it (the adapter may call several times per step).
     func requestStopAll(reason: String, on queue: DispatchQueue) {
         lifecycle.bump(close: false)
-        queue.async { [weak self] in self?.stopAll(reason: reason) }
+        lock.lock()
+        let queued = stopRequestQueued
+        stopRequestQueued = true
+        lock.unlock()
+        guard !queued else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.stopRequestQueued = false
+            self.lock.unlock()
+            self.stopAll(reason: reason)
+        }
     }
 
     // MARK: reply additions

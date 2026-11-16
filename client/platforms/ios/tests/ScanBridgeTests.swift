@@ -58,6 +58,7 @@ private enum Stub {
     static var stopReply: [UInt8] = bytes(#"{"stopped":true}"#)
     static var messageDelayMs: UInt32 = 0
     static var returnNull = false
+    static var oldEngine = false // an engine without the scan_stop_all message (answers unknown_action)
     static var handedOut = Set<UInt>()
     static var releasedTwice = 0
 
@@ -68,6 +69,7 @@ private enum Stub {
         stopReply = bytes(#"{"stopped":true}"#)
         messageDelayMs = 0
         returnNull = false
+        oldEngine = false
         lock.unlock()
     }
 
@@ -117,6 +119,17 @@ private let stubMessage: TribeScanEngine.MessageFn = { request, options in
     let reply = Stub.reply
     let null = Stub.returnNull
     Stub.lock.unlock()
+    // The host-only stop through the message channel: {"action":"scan_stop_all","wait_ms":n} + {"host_epoch":E}.
+    if text(req).hasPrefix(#"{"action":"scan_stop_all""#) {
+        Stub.lock.lock()
+        let old = Stub.oldEngine
+        let stopReply = Stub.stopReply
+        Stub.lock.unlock()
+        if old { return Stub.handOut(bytes(#"{"error":"unknown_action"}"#)) }
+        let o = (try? JSONSerialization.jsonObject(with: Data(req))) as? [String: Any]
+        Stub.record(EngineCall(kind: "stop_all", request: req, options: opts, waitMs: Int64((o?["wait_ms"] as? Int) ?? -1), at: now()))
+        return Stub.handOut(stopReply)
+    }
     let started = now()
     if delay > 0 { usleep(delay * 1000) }
     Stub.record(EngineCall(kind: "message", request: req, options: opts, waitMs: 0, at: started))
@@ -127,7 +140,7 @@ private let stubStopAll: TribeScanEngine.StopAllFn = { waitMs in
     Stub.lock.lock()
     let reply = Stub.stopReply
     Stub.lock.unlock()
-    Stub.record(EngineCall(kind: "stop_all", request: [], options: nil, waitMs: waitMs, at: now()))
+    Stub.record(EngineCall(kind: "stop_all_plain", request: [], options: nil, waitMs: waitMs, at: now()))
     return Stub.handOut(reply)
 }
 
@@ -304,6 +317,11 @@ private func testStopAllOrdering() {
     expect(f.host.stopAll(reason: "core_stop"), "stop-all after a start")
     var calls = Stub.snapshot()
     expect(calls.last?.kind == "stop_all" && calls.last?.waitMs == 2000, "stop-all waits up to 2000 ms in the engine")
+    expect(calls.last?.options == "{\"host_epoch\":\(f.lifecycle.epoch)}", "the stop carries the epoch it moved to (\(calls.last?.options ?? "nil"))")
+    Stub.oldEngine = true
+    expect(f.host.stopAll(reason: "core_stop") && Stub.snapshot().last?.kind == "stop_all_plain" && Stub.snapshot().last?.waitMs == 2000,
+           "an engine without the scan_stop_all message: the plain LibXrayTribeScanStopAll")
+    Stub.oldEngine = false
     Stub.stopReply = bytes(#"{"stopped":false}"#)
     expect(!f.host.stopAll(reason: "core_stop"), "stopped:false reaches the caller")
     expect(f.logs.contains { $0.hasPrefix("Tribe scan: stop-all reason=core_stop stopped=false") }, "stop-all is logged with its reason")
@@ -666,8 +684,8 @@ private func testTunnelLifecycle() {
     expect(f.lifecycle.unclean && f.logs.contains { $0.contains("stopped=false; teardown continues") }, "journalled, host refuses new scans")
     var calls = Stub.snapshot().count
     expect(f.send(startJSON) == #"{"error":"internal","detail":"stop_pending"}"#, "a start while the engine still tears down: stop_pending")
-    expect(Stub.snapshot().count == calls + 1 && Stub.snapshot().last?.kind == "stop_all" && Stub.snapshot().last?.waitMs == 300,
-           "the refusal came from a stop check (StopAll 300 ms), not a start")
+    expect(Stub.snapshot().count == calls + 1 && Stub.snapshot().last?.kind == "stop_all" && Stub.snapshot().last?.waitMs == 0,
+           "the refusal came from a stop check (scan_stop_all wait 0), not a start")
     Stub.stopReply = bytes(#"{"stopped":true}"#)
     calls = Stub.snapshot().count
     _ = f.send(startJSON)
@@ -687,12 +705,14 @@ private func testNonBlockingStop() {
     let e0 = f.lifecycle.epoch
     let t0 = now()
     f.host.requestStopAll(reason: "backend_restart", on: queue)
+    f.host.requestStopAll(reason: "backend_restart", on: queue) // the adapter may call several times per step
     let took = now() - t0
-    expect(took < 0.05 && f.lifecycle.epoch == e0 + 1, "the request returns at once with the gate held and moves the epoch (\(took) s)")
+    expect(took < 0.05 && f.lifecycle.epoch == e0 + 2, "the requests return at once with the gate held and move the epoch (\(took) s)")
     expect(f.send(bytes(startJSON), receivedEpoch: e0) == #"{"error":"tunnel_changed"}"#, "a start of the old epoch is stale at once")
     release.signal()
     queue.sync {}
     expect(Stub.snapshot().last?.kind == "stop_all", "the stop-all ran on the scan queue once the gate was free")
+    expect(Stub.snapshot().filter { $0.kind == "stop_all" }.count == 1, "two requests while one was queued: one stop-all")
 }
 
 private func testJSONSpans() {

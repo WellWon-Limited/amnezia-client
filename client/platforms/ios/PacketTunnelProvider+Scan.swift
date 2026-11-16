@@ -27,17 +27,19 @@ import os
 // when that peer cannot be read, and stops every scan before a peer change of the live tunnel. Its pool is
 // offered (lowered by memory headroom); the app gates it. Build 140's in-place peer switch must call
 // tribeScanStopAllIfUsed first (PacketTunnelProvider+DataWatch.swift tribeSwitchConfiguration). The adapter's own
-// backend restarts (TribeRoaming pause, in-place soft restart, roam rebind; review F2: probe sessions alive while
-// the backend is replaced cost memory in a 50 MB extension) end every scan through the adapter's
-// tribeBackendWillRestart callback (tribeScanAttachAdapter) - a non-blocking request, see tribeScanBackendWillRestart.
+// backend stops, pauses and replacements (review F2: probe sessions alive while the backend is replaced cost memory
+// in a 50 MB extension) end every scan through the adapter's tribeBackendWillRestart callback (awg-apple patch 0015,
+// tribeScanAttachAdapter) - a non-blocking request, see tribeScanBackendWillRestart. A socket rebind keeps scans.
 
-/// The adapter's backend-restart callback (awg-apple recipe: called synchronously on the adapter's work queue right
-/// before each backend stop or replacement; nil = no callback). Declared here so this file compiles before and after
-/// the recipe has it: WireGuardAdapter conforms once the recipe declares the property (the conformance line below;
-/// run_ios_swift_checks.sh --ne-typecheck requires it exactly when the package's adapter has the property).
+/// The adapter's backend-restart callback (awg-apple patch 0015: `tribeBackendWillRestart`, called synchronously on
+/// the adapter's work queue right before stop / pause / restart / rebind; nil = no callback). Reached through this
+/// protocol so the wiring stays one conformance line; run_ios_swift_checks.sh --ne-typecheck requires the
+/// conformance exactly when the package's adapter has the property.
 protocol TribeBackendRestartObservable: AnyObject {
-    var tribeBackendWillRestart: (() -> Void)? { get set }
+    var tribeBackendWillRestart: ((TribeBackendRestart) -> Void)? { get set }
 }
+
+extension WireGuardAdapter: TribeBackendRestartObservable {}
 
 /// Per provider: the tunnel lifecycle record, the host (made on the first scan message) and the scan's own path
 /// monitor ("ne" source).
@@ -237,17 +239,27 @@ extension PacketTunnelProvider {
     /// When the WireGuard adapter is made: its own backend restarts end every scan first (review F2).
     func tribeScanAttachAdapter(_ adapter: WireGuardAdapter) {
         guard let observable = (adapter as AnyObject) as? TribeBackendRestartObservable else { return } // recipe without the callback
-        observable.tribeBackendWillRestart = { [weak self] in self?.tribeScanBackendWillRestart() }
+        observable.tribeBackendWillRestart = { [weak self] reason in self?.tribeScanBackendWillRestart(reason) }
     }
 
-    /// Called on the adapter's work queue right before it stops or replaces its backend. Never blocks there: the
-    /// epoch moves at once (a lock, not the lifecycle gate) and the stop-all runs on the scan queue. Taking the gate
-    /// here could hold the tunnel's own recovery behind a scan start (up to 3 s in the engine) or a stop-all (2 s),
-    /// and an engine teardown that logs through the adapter's logger while waiting could need this very queue.
-    func tribeScanBackendWillRestart() {
+    /// Called on the adapter's work queue right before it stops, pauses, replaces or rebinds its backend; may come
+    /// several times per recovery step, so the reaction is idempotent (an epoch bump and one queued stop-all).
+    /// Never blocks there: the epoch moves at once (a lock, not the lifecycle gate) and the stop-all runs on the
+    /// scan queue. Taking the gate here could hold the tunnel's own recovery behind a scan start (up to 3 s in the
+    /// engine) or a stop-all (2 s), and an engine teardown that logs through the adapter's logger while waiting
+    /// could need this very queue.
+    /// .rebind (wgBumpSockets, endpoints re-set, listen_port=0): the device, its peer and its memory stay, only the
+    /// tunnel's own UDP socket is recreated - probes keep running (the same decision as on desktop).
+    func tribeScanBackendWillRestart(_ reason: TribeBackendRestart) {
+        switch reason {
+        case .rebind:
+            return
+        case .stop, .pause, .restart:
+            break
+        }
         guard let state = tribeScanStateIfMade else { return } // no scan message ever: nothing to stop
         if let host = state.host {
-            host.requestStopAll(reason: "backend_restart", on: state.messageQueue)
+            host.requestStopAll(reason: "backend_\(reason.rawValue)", on: state.messageQueue)
         } else {
             state.lifecycle.bump(close: false)
         }

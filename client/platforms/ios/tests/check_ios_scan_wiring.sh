@@ -121,6 +121,9 @@ before(start_wg, "tribeScanAttachAdapter(adapter)", ".start(tunnelConfiguration"
 restart_cb = body(scan_glue, "func tribeScanBackendWillRestart(") or ""
 check(restart_cb != "" and "withExclusive" not in restart_cb and ".stopAll(" not in restart_cb and "wait(" not in restart_cb
       and "requestStopAll(" in restart_cb, "the adapter's callback only requests a stop (no gate, no wait on its queue)")
+check(re.search(r"case \.rebind:\s*return", restart_cb) is not None and re.search(r"case \.stop, \.pause, \.restart:", restart_cb) is not None,
+      "the adapter's callback: stop / pause / restart request a stop, rebind keeps the scans")
+check("extension WireGuardAdapter: TribeBackendRestartObservable {}" in scan_glue, "the adapter's callback is active (conformance)")
 dispatch = body(scan_glue, "func tribeHandleScanMessageIfScan(") or ""
 before(dispatch, "lifecycle.epoch", ".async", "the dispatch takes the epoch of its receipt before going async")
 check("receivedEpoch: received" in dispatch, "the dispatch passes the epoch of its receipt to the host")
