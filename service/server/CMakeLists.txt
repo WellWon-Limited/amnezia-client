@@ -376,6 +376,22 @@ if(APPLE)
             "$<TARGET_FILE_DIR:${PROJECT}>/tribe-xray-geo.sha256"
     )
 endif()
+if(WIN32)
+    # AVPN (upstream nodes): the same companion next to Tribe-service.exe on Windows, in the build
+    # tree and in the installer payload (CPack IFW packs the install rules of component AmneziaVPN;
+    # the pair itself is installed with CONAN_BINS below). The app verifies the installed pair
+    # against it (the Windows twin of MacUpstreamGeo.h); the installer smoke test checks it too.
+    add_custom_command(TARGET ${PROJECT} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${TRIBE_XRAY_GEO_SHA256SUMS_PATH}"
+            "$<TARGET_FILE_DIR:${PROJECT}>/tribe-xray-geo.sha256"
+    )
+    install(FILES "${TRIBE_XRAY_GEO_SHA256SUMS_PATH}"
+        DESTINATION ${CMAKE_INSTALL_BINDIR}
+        RENAME tribe-xray-geo.sha256
+        COMPONENT AmneziaVPN
+    )
+endif()
 
 add_custom_command(TARGET ${PROJECT} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
