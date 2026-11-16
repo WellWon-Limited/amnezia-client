@@ -780,6 +780,272 @@ inline void appendReliabilityEvent(ReliabilityRing &ring, const QString &stamp, 
 }
 
 
+// ── AVPN Scanner (CONNECT-INVARIANTS §32; plan ~/avpn-build/plans/provider-pool/scanner-client-plan.md
+// v2.2 §2.12, §3, §4.4) — the engine's half of the ONLY three ways the Scanner reaches the tunnel, the
+// client switches, the live status the coordinator reads. Pure; tests/facade_policy_check.cpp
+// (scanner*), tests/facade_engine_check.cpp (row connect against the real ServiceEngine).
+//
+// Before the picker's tap and the Scanner's row tap share it: what pinAndReconnectImpl does with the intent.
+// selectOnly — features.picker_instant_reconnect off and no explicit connect: the old switchToNode (target only).
+inline bool pinReconnectSelectOnly(bool forceConnect, bool instantReconnectOn)
+{
+    return !forceConnect && !instantReconnectOn;
+}
+// Up (or coming up): intent on, restart through reconcile (stop -> Disconnected -> start, §4 update 2026-07-10).
+// Down: only an explicit connect (forceConnect: the Doctor's restore, the Scanner's row) turns the intent on;
+// the picker's tap stores the target (cold connect by the orb). Review F4: the Scanner's row must connect.
+struct PinReconnectIntent {
+    bool wantConnected = false;
+    bool needsRestart = false;
+};
+inline PinReconnectIntent pinReconnectIntent(bool tunnelUp, bool forceConnect)
+{
+    if (tunnelUp || forceConnect)
+        return {true, tunnelUp};
+    return {false, false};
+}
+
+// Client switches (REMOTE-TUNING §1; the server publishes them only while its switch v1_scanner is on and
+// ABSENT otherwise). Absent `scanner` = the Scanner does not exist: no entry point acts, every other
+// switch reads off and the old Doctor sheet stays where it is today.
+inline constexpr char kScannerSwitchKey[] = "scanner";
+inline constexpr char kScannerReturnHomeKey[] = "scanner_return_home";
+inline constexpr char kScannerDoctorLegacyKey[] = "doctor_legacy";
+inline constexpr char kScannerConnectOnOpenKey[] = "scanner_connect_on_open";
+inline constexpr char kScannerAwgMiniKey[] = "scanner_awg_mini";
+struct ScannerSwitches {
+    bool scanner = false;
+    bool returnHome = false;     // after «Подключено» from a row: home (false = stay in the Scanner, owner 15.11)
+    bool doctorLegacy = false;   // the old Doctor sheet for one more release
+    bool connectOnOpen = false;  // REQ S3 (b): iPhone/Android open with the VPN off connects (compiled default on)
+    bool awgMini = false;        // own AmneziaWG mini-probe
+    bool doctorSheet = true;     // the old Doctor sheet is reachable (today: always)
+    bool operator==(const ScannerSwitches &o) const
+    {
+        return scanner == o.scanner && returnHome == o.returnHome && doctorLegacy == o.doctorLegacy
+            && connectOnOpen == o.connectOnOpen && awgMini == o.awgMini && doctorSheet == o.doctorSheet;
+    }
+    bool operator!=(const ScannerSwitches &o) const { return !(*this == o); }
+};
+// flag(key, compiledDefault) -> bool: TuningStore::flag in the app, a map in the tests.
+template <typename Flag>
+inline ScannerSwitches scannerSwitchesFrom(Flag flag)
+{
+    ScannerSwitches s;
+    s.scanner = flag(QLatin1String(kScannerSwitchKey), false);
+    if (!s.scanner)
+        return s;
+    s.returnHome = flag(QLatin1String(kScannerReturnHomeKey), false);
+    s.doctorLegacy = flag(QLatin1String(kScannerDoctorLegacyKey), false);
+    s.connectOnOpen = flag(QLatin1String(kScannerConnectOnOpenKey), true);
+    s.awgMini = flag(QLatin1String(kScannerAwgMiniKey), false);
+    s.doctorSheet = s.doctorLegacy;
+    return s;
+}
+
+// Path (a) ConnectRow: the ordinary user connect, forced (review F4) — when the tunnel is down, first the
+// user-start bookkeeping of start(); then pinAndReconnectImpl(force, StartOrigin::User). Up: the ordinary
+// move through reconcile (pinReconnectIntent -> needsRestart).
+struct ScannerRowConnect {
+    bool userStartBookkeeping = false;
+    bool forceConnect = true;
+    bool userOrigin = true;
+};
+inline ScannerRowConnect scannerRowConnect(bool tunnelUpOrComingUp)
+{
+    ScannerRowConnect r;
+    r.userStartBookkeeping = !tunnelUpOrComingUp;
+    return r;
+}
+// The engine part of a row tap that the facade and tests/facade_engine_check.cpp share: the one-attempt order
+// hint (head = the tapped row) for ServiceEngine::nextCandidate / connect() / onDead step 3.
+template <typename Engine>
+inline void facadeScanRowHint(Engine &engine, const QStringList &order, qint64 ttlMs)
+{
+    engine.setAttemptOrder(order, ttlMs);
+}
+enum class ScanRowGate { Connect, IgnoreSwitchOff, IgnoreNoNode };
+inline ScanRowGate decideScanRowConnect(bool scannerOn, const QString &nodeId)
+{
+    if (!scannerOn)
+        return ScanRowGate::IgnoreSwitchOff;
+    if (nodeId.trimmed().isEmpty())
+        return ScanRowGate::IgnoreNoNode;
+    return ScanRowGate::Connect;
+}
+
+// Path (b) UserConnectForScan: the ordinary start() (StartOrigin::User), only from VPN off. A start the
+// user already made (intent on, a tunnel up or coming up) is not doubled and is not the Scanner's to cancel.
+// hostNeedsVpn = the platform's probe host lives in the tunnel process (iPhone, Android); a host that probes
+// with the VPN off (macOS, Windows) never connects for a scan.
+enum class ScanOpenConnect { Start, IgnoreSwitchOff, IgnoreNoVpnNeeded, IgnoreAlreadyOn };
+inline const char *scanOpenConnectName(ScanOpenConnect d)
+{
+    switch (d) {
+    case ScanOpenConnect::Start: return "start";
+    case ScanOpenConnect::IgnoreSwitchOff: return "switch_off";
+    case ScanOpenConnect::IgnoreNoVpnNeeded: return "no_vpn_needed";
+    case ScanOpenConnect::IgnoreAlreadyOn: return "already_on";
+    }
+    return "unknown";
+}
+inline ScanOpenConnect decideScanOpenConnect(bool scannerOn, bool hostNeedsVpn, bool wantConnected, bool tunnelUpOrComingUp)
+{
+    if (!scannerOn)
+        return ScanOpenConnect::IgnoreSwitchOff;
+    if (!hostNeedsVpn)
+        return ScanOpenConnect::IgnoreNoVpnNeeded;
+    if (wantConnected || tunnelUpOrComingUp)
+        return ScanOpenConnect::IgnoreAlreadyOn;
+    return ScanOpenConnect::Start;
+}
+
+// The connect the Scanner itself started (path b), as the engine keeps it — in memory only, keyed by
+// the attempt: its id, the process that made it and the intent serial right after its start(). Any other
+// action on the intent (orb, stop, picker, row tap, Doctor) moves the serial: the attempt is no longer
+// the Scanner's.
+struct ScanOwnConnect {
+    quint64 id = 0;               // 0 = none
+    quint64 processEpoch = 0;     // random per process
+    quint64 intentSerial = 0;
+    bool reachedConnected = false; // «Подключено» (dataFlowing) seen once: latched, never undone
+    bool active() const { return id != 0; }
+};
+inline void noteScanOwnConnectProgress(ScanOwnConnect &a, bool dataFlowingNow)
+{
+    if (a.active() && dataFlowingNow)
+        a.reachedConnected = true;
+}
+// Path (c) CancelPendingConnect: the ordinary stop() ONLY for that connect and only before «Подключено».
+// After an app relaunch the record belongs to another process (or does not exist): nothing to cancel.
+enum class ScanCancel { Stop, IgnoreNoAttempt, IgnoreOtherProcess, IgnoreAfterConnected, IgnoreSuperseded, IgnoreNotPending };
+inline const char *scanCancelName(ScanCancel d)
+{
+    switch (d) {
+    case ScanCancel::Stop: return "stop";
+    case ScanCancel::IgnoreNoAttempt: return "no_attempt";
+    case ScanCancel::IgnoreOtherProcess: return "other_process";
+    case ScanCancel::IgnoreAfterConnected: return "after_connected";
+    case ScanCancel::IgnoreSuperseded: return "superseded";
+    case ScanCancel::IgnoreNotPending: return "not_pending";
+    }
+    return "unknown";
+}
+inline ScanCancel decideScanCancel(const ScanOwnConnect &a, quint64 processEpoch, quint64 intentSerial,
+                                   bool wantConnected, bool dataFlowingNow)
+{
+    if (!a.active())
+        return ScanCancel::IgnoreNoAttempt;
+    if (a.processEpoch != processEpoch)
+        return ScanCancel::IgnoreOtherProcess;
+    if (a.reachedConnected || dataFlowingNow)
+        return ScanCancel::IgnoreAfterConnected;
+    if (a.intentSerial != intentSerial)
+        return ScanCancel::IgnoreSuperseded;
+    if (!wantConnected)
+        return ScanCancel::IgnoreNotPending;
+    return ScanCancel::Stop;
+}
+
+// A row tap's connect chain as the coordinator needs it: the node the ladder left (connectFailed), the end
+// of the chain without data (attemptEnded), «Подключено» (dataFlowing on a node). Observed from engine
+// state on every change; no timer.
+struct ScanRowAttempt {
+    bool active = false;
+    QString tapped;
+    QString lastNode;
+    quint64 intentSerial = 0;
+    QStringList reported;
+};
+struct ScanRowStep {
+    QStringList failed;
+    bool connected = false;
+    QString connectedNode;
+    bool ended = false;
+};
+inline void scanRowAttemptBegin(ScanRowAttempt &a, const QString &nodeId, quint64 intentSerial)
+{
+    a = ScanRowAttempt();
+    a.active = true;
+    a.tapped = nodeId;
+    a.lastNode = nodeId;
+    a.intentSerial = intentSerial;
+}
+// engineNode = the node the engine raises or carries now ("" = none); gaveUp = the chain cannot go on by
+// itself (intent off, the start backoff began, data-plane cap reached).
+inline ScanRowStep scanRowAttemptObserve(ScanRowAttempt &a, quint64 intentSerial, const QString &engineNode,
+                                         bool dataFlowing, bool gaveUp)
+{
+    ScanRowStep st;
+    if (!a.active)
+        return st;
+    if (intentSerial != a.intentSerial) { // another action took the tunnel: not this chain any more
+        a.active = false;
+        return st;
+    }
+    auto fail = [&a, &st](const QString &n) {
+        if (!n.isEmpty() && !a.reported.contains(n)) {
+            a.reported << n;
+            st.failed << n;
+        }
+    };
+    if (dataFlowing && !engineNode.isEmpty()) {
+        if (engineNode != a.lastNode)
+            fail(a.lastNode);
+        a.active = false;
+        st.connected = true;
+        st.connectedNode = engineNode;
+        return st;
+    }
+    if (!engineNode.isEmpty() && engineNode != a.lastNode) {
+        fail(a.lastNode);
+        a.lastNode = engineNode;
+    }
+    if (gaveUp) {
+        fail(a.lastNode);
+        a.active = false;
+        st.ended = true;
+    }
+    return st;
+}
+
+// The live status the coordinator reads (ScanCurrent): which node the live tunnel is on and which node an
+// attempt in progress raises (never probed with its key, §32 п. 3). state = DebugSnapshot::state;
+// nativeUp = the platform reports the old runtime still up (Connected / Reconnecting / Disconnecting);
+// next = ServiceEngine::nextCandidate() (what the next connect() raises).
+struct ScanLiveView {
+    bool live = false;
+    bool connecting = false;
+    bool failed = false;
+    QString nodeId;
+    QString attemptNodeId;
+};
+inline ScanLiveView scanLiveView(const QString &state, bool nativeUp, const QString &current, const QString &pendingSwitch,
+                                 const QString &pinned, const QString &next, bool wantConnected, bool restartPending,
+                                 bool dataFlowing)
+{
+    ScanLiveView v;
+    const bool up = state == QLatin1String("connected") || state == QLatin1String("verifying");
+    const bool switching = state == QLatin1String("switching");
+    v.live = up || (switching && nativeUp && !pendingSwitch.isEmpty());
+    v.nodeId = v.live ? current : QString();
+    v.failed = state == QLatin1String("error");
+    v.connecting = wantConnected && !dataFlowing && !v.failed;
+    if (!wantConnected)
+        return v;
+    QString target;
+    if (switching)
+        target = pendingSwitch.isEmpty() ? current : pendingSwitch;
+    else if (state == QLatin1String("connecting") || state == QLatin1String("selecting"))
+        target = current.isEmpty() ? next : current;
+    else if (restartPending)
+        target = pinned.isEmpty() ? next : pinned;
+    else if (!up)
+        target = next;
+    v.attemptNodeId = target == v.nodeId ? QString() : target;
+    return v;
+}
+
 struct AppliedIntentState {
     bool paused;
     bool resumeAfterPause;
