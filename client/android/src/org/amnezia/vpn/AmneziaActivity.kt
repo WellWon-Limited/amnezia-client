@@ -179,6 +179,9 @@ class AmneziaActivity : QtActivity() {
                 if (isWaitingStatus) {
                     vpnServiceMessenger.send(Action.REQUEST_STATUS, replyTo = activityMessenger)
                 }
+                // AVPN (Scanner on Android, plan §3.6): the stored in-tunnel host wish at every bind, so a tunnel
+                // service with a stale value is corrected (nothing while it was never set).
+                TribeScanServiceClient.inTunnelWish?.let { sendScanInTunnelHost(it) }
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
@@ -227,7 +230,24 @@ class AmneziaActivity : QtActivity() {
         intent?.let(::processIntent)
         runBlocking { vpnProto = proto.await() }
         billingRepository = BillingPaymentRepository(applicationContext)
+        TribeScanServiceClient.attach(applicationContext, scanTunnelChannel) // AVPN (Scanner on Android)
     }
+
+    // AVPN (Scanner on Android; plan android-scan-process-plan.md v3 §3.6, amendment A-1): the activity's tunnel
+    // binding as TribeScanServiceClient sees it - which tunnel service is connected, and Action.SCAN_IN_TUNNEL_HOST
+    // through it (the acknowledgement SCAN_HOST_STATE comes back to activityMessenger and goes to C++ as before).
+    private val scanTunnelChannel = object : TribeScanServiceClient.TunnelChannel {
+        override fun connectedService(): Class<*>? = if (isServiceConnected) vpnProto?.serviceClass else null
+
+        override fun sendInTunnelHost(on: Boolean): Boolean = isServiceConnected && sendScanInTunnelHost(on)
+    }
+
+    // AVPN (Scanner on Android): Action.SCAN_IN_TUNNEL_HOST to the bound tunnel service; true = handed over.
+    private fun sendScanInTunnelHost(on: Boolean): Boolean =
+        vpnServiceMessenger.send(
+            Action.SCAN_IN_TUNNEL_HOST.packToMessage { putBoolean(MSG_SCAN_IN_TUNNEL_HOST, on) },
+            replyTo = activityMessenger
+        ) != null
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
@@ -288,6 +308,7 @@ class AmneziaActivity : QtActivity() {
     override fun onStart() {
         super.onStart()
         Log.d(TAG, "Start Amnezia activity")
+        TribeScanServiceClient.setForeground(true) // AVPN (Scanner on Android): cancels the scan process backstop
         mainScope.launch {
             qtInitialized.await()
             vpnProto?.let { proto ->
@@ -305,6 +326,7 @@ class AmneziaActivity : QtActivity() {
         resumeHandler.removeCallbacksAndMessages(null)
         openFileDeliveryScheduled = false
         Log.d(TAG, "Stop Amnezia activity")
+        TribeScanServiceClient.setForeground(false) // AVPN (Scanner on Android): scan process unbound within 5 s
         doUnbindService()
         // AVPN: НЕ шлём Qt фейковый onServiceDisconnected при штатном уходе в фон — туннель жив,
         // и «забывание» состояния давало белую вспышку/перепробы при каждом возврате (выглядело как
@@ -508,6 +530,7 @@ class AmneziaActivity : QtActivity() {
         Log.d(TAG, "Destroy Amnezia activity")
         unregisterBroadcastReceiver(notificationStateReceiver)
         notificationStateReceiver = null
+        TribeScanServiceClient.detach(scanTunnelChannel) // AVPN (Scanner on Android)
         mainScope.cancel()
         super.onDestroy()
     }
@@ -688,6 +711,8 @@ class AmneziaActivity : QtActivity() {
                     putString(TribeConfigFile.MSG_VPN_CONFIG_FILE, TribeConfigFile.write(this@AmneziaActivity, vpnConfig))
                 else
                     putString(MSG_VPN_CONFIG, vpnConfig)
+                // AVPN (Scanner on Android, plan §3.6): the in-tunnel host wish, once set
+                TribeScanServiceClient.inTunnelWish?.let { putBoolean(MSG_SCAN_IN_TUNNEL_HOST, it) }
             }
         }
     }
@@ -700,6 +725,8 @@ class AmneziaActivity : QtActivity() {
                 putExtra(TribeConfigFile.MSG_VPN_CONFIG_FILE, TribeConfigFile.write(this@AmneziaActivity, vpnConfig))
             else
                 putExtra(MSG_VPN_CONFIG, vpnConfig)
+            // AVPN (Scanner on Android, plan §3.6): the in-tunnel host wish, once set
+            TribeScanServiceClient.inTunnelWish?.let { putExtra(MSG_SCAN_IN_TUNNEL_HOST, it) }
         }.also {
             try {
                 ContextCompat.startForegroundService(this, it)

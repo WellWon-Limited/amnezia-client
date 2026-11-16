@@ -22,6 +22,7 @@ import androidx.annotation.MainThread
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
+import java.io.File
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.LazyThreadSafetyMode.NONE
@@ -54,6 +55,8 @@ import org.amnezia.vpn.protocol.putStatistics
 import org.amnezia.vpn.protocol.putStatus
 import org.amnezia.vpn.protocol.xray.UpstreamStatusChange
 import org.amnezia.vpn.protocol.xray.Xray
+import org.amnezia.vpn.protocol.xray.scan.InTunnelScanHostFlagFile
+import org.amnezia.vpn.protocol.xray.scan.InTunnelScanHostSwitch
 import org.amnezia.vpn.util.LoadLibraryException
 import org.amnezia.vpn.util.Log
 import org.amnezia.vpn.util.Prefs
@@ -169,6 +172,9 @@ open class AmneziaVpnService : VpnService() {
                     }
 
                     Action.CONNECT -> {
+                        // AVPN (Scanner on Android, plan §3.6): the in-tunnel host wish rides on CONNECT once the
+                        // app set it; stored before the connection starts.
+                        storeInTunnelScanHost(msg.data?.let { if (it.containsKey(MSG_SCAN_IN_TUNNEL_HOST)) it.getBoolean(MSG_SCAN_IN_TUNNEL_HOST) else null })
                         // AVPN: конфиг мог приехать файлом (binder-лимит) — см. TribeConfigFile
                         connect(
                             msg.data.getString(MSG_VPN_CONFIG)
@@ -221,6 +227,14 @@ open class AmneziaVpnService : VpnService() {
                     Action.SET_SAVE_LOGS -> {
                         Log.saveLogs = msg.data.getBoolean(MSG_SAVE_LOGS)
                     }
+
+                    Action.SCAN_IN_TUNNEL_HOST -> {
+                        // AVPN (Scanner on Android, plan §3.6, amendment A-1): stored, applied without touching the
+                        // tunnel, always answered with SCAN_HOST_STATE (+ "in_tunnel") to replyTo.
+                        val on = msg.data?.let { if (it.containsKey(MSG_SCAN_IN_TUNNEL_HOST)) it.getBoolean(MSG_SCAN_IN_TUNNEL_HOST) else null }
+                        val replyTo = msg.replyTo?.let { clientMessengers[it] ?: IpcMessenger(it, "ScanInTunnelReply") }
+                        applyInTunnelScanHost(on, replyTo)
+                    }
                 }
             }
         }
@@ -268,6 +282,8 @@ open class AmneziaVpnService : VpnService() {
             connect()
         } else {
             Log.d(TAG, "Start service")
+            // AVPN (Scanner on Android, plan §3.6): the in-tunnel host wish on the start intent, stored first.
+            storeInTunnelScanHost(intent?.let { if (it.hasExtra(MSG_SCAN_IN_TUNNEL_HOST)) it.getBooleanExtra(MSG_SCAN_IN_TUNNEL_HOST, true) else null })
             // AVPN: конфиг мог приехать файлом (binder-лимит) — см. TribeConfigFile
             connect(
                 intent?.getStringExtra(MSG_VPN_CONFIG)
@@ -630,14 +646,49 @@ open class AmneziaVpnService : VpnService() {
             return
         }
 
+        // AVPN (Scanner on Android, plan §3.6): the stored wish (CONNECT key, start intent, an earlier
+        // SCAN_IN_TUNNEL_HOST, or "on" when never set) goes to the Xray protocol before its core starts: the in-tunnel
+        // host opens with the core only when it is wanted. Applied on the connection scope (never the main thread).
+        val xray = xrayProtocol
+        val inTunnelWanted = inTunnelScanHostFlag.load()
+
         connectionJob = connectionScope.launch {
             disconnectionJob?.join()
             disconnectionJob = null
 
             vpnProto?.protocol?.let { protocol ->
                 protocol.initialize(applicationContext, protocolState, ::onError)
+                xray?.setInTunnelScanHost(inTunnelWanted)
                 protocol.startVpn(config, Builder(), ::protect)
             }
+        }
+    }
+
+    // AVPN (Scanner on Android; plan android-scan-process-plan.md v3 §3.6, wire android-scan-process-wire.md §1): the
+    // service's own store of the flag "in-tunnel scan host wanted" (covers starts by the system: Always-on, boot).
+    private val inTunnelScanHostFlag by lazy(NONE) {
+        InTunnelScanHostFlagFile(File(File(filesDir, "tribe"), "scan_in_tunnel_host"))
+    }
+
+    private fun storeInTunnelScanHost(on: Boolean?) {
+        if (on != null && !inTunnelScanHostFlag.store(on)) Log.w(TAG, "In-tunnel scan host flag not stored")
+    }
+
+    // Action.SCAN_IN_TUNNEL_HOST: stored; on an Xray session the in-tunnel host opens or closes off the main thread
+    // without touching the tunnel; AmneziaWG / OpenVPN / no session: stored only. The acknowledgement
+    // SCAN_HOST_STATE {"open","gen","in_tunnel"} goes to replyTo (every client when there is none) after the change.
+    @MainThread
+    private fun applyInTunnelScanHost(on: Boolean?, replyTo: IpcMessenger?) {
+        storeInTunnelScanHost(on)
+        val xray = xrayProtocol
+        mainScope.launch {
+            val state = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (on != null) xray?.setInTunnelScanHost(on)
+                    xray?.scanHostStateJson()
+                }.getOrNull()
+            } ?: InTunnelScanHostSwitch.NO_HOST_STATE
+            sendScanHostState(state, replyTo)
         }
     }
 

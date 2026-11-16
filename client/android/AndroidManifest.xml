@@ -225,6 +225,14 @@
             </intent-filter>
         </service>
 
+        <!-- AVPN (Scanner on Android, plan android-scan-process-plan.md v3 §3.2): the probe-only process. Bound by the
+             app only while the Scanner needs it (TribeScanServiceClient); not exported, no foreground type, no VPN
+             permission; loads only the probe engine (one Go runtime). In the main manifest: every flavour gets it. -->
+        <service
+            android:name=".TribeScanService"
+            android:process=":tribeScan"
+            android:exported="false" />
+
         <!-- AVPN: иконка QS-тайла → фирменные бары Tribe (ic_tribe_status) -->
         <service
             android:name=".AmneziaTileService"

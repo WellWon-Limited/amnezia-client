@@ -30,23 +30,26 @@ interface ScanEngine {
 }
 
 // This process's element of the strict network generation tuple (ScanNetworkGeneration.h): a random 64-bit epoch
-// per monitor start, a counter of the underlying network's changes.
-data class ScanNetElement(val epoch: Long, val counter: Long) {
+// per monitor start, a counter of the underlying network's changes. The source names the host: "xray_service" for
+// the in-tunnel host of :amneziaXrayService, "scan_service" for the probe-only process :tribeScan (plan
+// android-scan-process-plan.md §3.2; the C++ host tells the two apart by it).
+data class ScanNetElement(val epoch: Long, val counter: Long, val source: String = SOURCE) {
     val epochHex: String
         get() = java.lang.Long.toHexString(epoch).padStart(16, '0')
 
     // Wire form (ScanNetworkGeneration.h::scanNetSourceToJson): the epoch is a 16-hex string.
     val json: String
-        get() = "{\"source\":\"$SOURCE\",\"epoch\":\"$epochHex\",\"counter\":${maxOf(0L, counter)}}"
+        get() = "{\"source\":\"$source\",\"epoch\":\"$epochHex\",\"counter\":${maxOf(0L, counter)}}"
 
     companion object {
         const val SOURCE = "xray_service"
+        const val SCAN_SERVICE_SOURCE = "scan_service"
     }
 }
 
 // The counter grows on every change of the underlying network's signature (the first one is the baseline) and
 // never goes back. Thread-safe.
-class ScanPathGeneration(val epoch: Long) {
+class ScanPathGeneration(val epoch: Long, val source: String = ScanNetElement.SOURCE) {
     private var counter = 0L
     private var last: String? = null
 
@@ -60,7 +63,7 @@ class ScanPathGeneration(val epoch: Long) {
     }
 
     @Synchronized
-    fun element(): ScanNetElement = ScanNetElement(epoch, counter)
+    fun element(): ScanNetElement = ScanNetElement(epoch, counter, source)
 }
 
 // The pools this process can afford now. Probes run in the TUNNEL's Go runtime, whose soft limit is the session's
@@ -80,11 +83,12 @@ object ScanCapsPolicy {
     data class Pools(val full: Int = 0, val leg: Int = 0)
 
     // null headroom and null limit (not measurable, e.g. the JVM test) = the engine's pools as they are.
-    fun pools(engine: Pools, deviceSpareMb: Double?, goLimitMb: Double?): Pools {
+    // `tunnelShareMb`: what a tunnel core in the same Go runtime keeps; 0 in the probe-only process (no tunnel there).
+    fun pools(engine: Pools, deviceSpareMb: Double?, goLimitMb: Double?, tunnelShareMb: Double = GO_TUNNEL_MB): Pools {
         if (deviceSpareMb == null && goLimitMb == null) return engine
         if (deviceSpareMb != null && (!deviceSpareMb.isFinite() || deviceSpareMb < START_FLOOR_MB)) return Pools()
         val fromDevice = deviceSpareMb?.let { it - RUN_FLOOR_MB } ?: Double.MAX_VALUE
-        val fromGo = goLimitMb?.let { it - GO_TUNNEL_MB } ?: Double.MAX_VALUE
+        val fromGo = goLimitMb?.let { it - tunnelShareMb } ?: Double.MAX_VALUE
         val budget = minOf(fromDevice, fromGo)
         val legs = if (budget >= LEG_INSTANCE_MB + PER_LEG_MB) {
             minOf(engine.leg, ((budget - LEG_INSTANCE_MB) / PER_LEG_MB).toInt())
@@ -98,13 +102,33 @@ object ScanCapsPolicy {
         deviceSpareMb == null || (deviceSpareMb.isFinite() && deviceSpareMb >= START_FLOOR_MB)
 }
 
+// The answer of a host's pre-start check (StandaloneScanHostCore): refuse the message with `refusal`, or call the
+// engine with `extraHostOptions` appended to the host options (",\"key\":value...", "" = none).
+class ScanPreStart private constructor(val refusal: String?, val extraHostOptions: String) {
+    companion object {
+        val PROCEED = ScanPreStart(null, "")
+        fun proceed(extraHostOptions: String) = ScanPreStart(null, extraHostOptions)
+        fun refuse(reply: String) = ScanPreStart(reply, "")
+    }
+}
+
+// mode IN_TUNNEL: the in-tunnel host of :amneziaXrayService (release 140 behaviour, unchanged).
+// mode STANDALONE (plan android-scan-process-plan.md §3.2): the probe-only process :tribeScan - caps carry
+// needs_vpn:false and pools are sized without a tunnel's share of the Go runtime; a stop-all does not close the host
+// (there is no tunnel whose change it guards; the epoch still refuses older starts); `preStart` runs inside the gate,
+// after the open / epoch checks, before every scan_start and scan_add reaches the engine, and the epoch is checked
+// again after it.
 class ScanHostCore(
     private val engine: ScanEngine,
     private val element: () -> ScanNetElement,
     private val deviceSpareMb: () -> Double?,
     private val log: (String) -> Unit = {},
     private val gateWaitMs: Long = GATE_WAIT_MS,
+    private val mode: Mode = Mode.IN_TUNNEL,
+    private val preStart: ((action: String, request: String) -> ScanPreStart)? = null,
 ) {
+    enum class Mode { IN_TUNNEL, STANDALONE }
+
     companion object {
         val RELAYED = setOf("scan_caps", "scan_start", "scan_add", "scan_poll", "scan_freeze", "scan_cancel")
 
@@ -124,6 +148,8 @@ class ScanHostCore(
         const val QUEUE_FULL = "{\"error\":\"ipc_refused\",\"detail\":\"queue_full\"}"
         const val TUNNEL_CHANGED = "{\"error\":\"tunnel_changed\"}"
         const val MEMORY = "{\"error\":\"memory\",\"detail\":\"device_headroom\"}"
+        // STANDALONE before open(): the scan process is not ready (the in-tunnel host answers NO_VPN).
+        const val SCAN_PROCESS_CLOSED = "{\"error\":\"internal\",\"detail\":\"scan_process\"}"
 
         // The reply bound of one relayed message on the app side (AndroidScanHost.h keeps the same table).
         fun replyBoundMs(action: String): Long = when (action) {
@@ -165,8 +191,12 @@ class ScanHostCore(
     // The epoch a request belongs to: read on receipt, before it waits in the worker queue.
     fun receive(): Long = synchronized(state) { epoch }
 
-    // The host options of one relayed message.
-    fun hostOptions(receivedEpoch: Long): String = "{\"gen\":${element().json},\"host_epoch\":$receivedEpoch}"
+    // The host options of one relayed message (`extra`: members appended by the pre-start check).
+    fun hostOptions(receivedEpoch: Long, extra: String = ""): String =
+        "{\"gen\":${element().json},\"host_epoch\":$receivedEpoch$extra}"
+
+    private val closedReply: String
+        get() = if (mode == Mode.STANDALONE) SCAN_PROCESS_CLOSED else NO_VPN
 
     // One message, on the host's single worker thread (XrayScanHost).
     fun handle(request: String, receivedEpoch: Long): String {
@@ -209,15 +239,20 @@ class ScanHostCore(
         try {
             synchronized(state) {
                 if (!open) {
-                    log("Tribe scan: start scan=${safeToken(scanId)} refused: no_vpn")
-                    return NO_VPN
+                    log("Tribe scan: start scan=${safeToken(scanId)} refused: closed")
+                    return closedReply
                 }
                 if (epoch != receivedEpoch) {
                     log("Tribe scan: start scan=${safeToken(scanId)} refused: tunnel changed since receipt")
                     return TUNNEL_CHANGED
                 }
             }
-            val reply = engine.message(request, hostOptions(receivedEpoch))
+            val pre = checkPreStart("scan_start", request, receivedEpoch) ?: return TUNNEL_CHANGED
+            pre.refusal?.let {
+                log("Tribe scan: start scan=${safeToken(scanId)} refused by the host: ${replyKind(it)}")
+                return it
+            }
+            val reply = engine.message(request, hostOptions(receivedEpoch, pre.extraHostOptions))
             log("Tribe scan: start scan=${safeToken(scanId)} request_chars=${request.length} reply=${replyKind(reply)}")
             return decorate(reply)
         } finally {
@@ -230,15 +265,29 @@ class ScanHostCore(
         if (!gate.tryLock(gateWaitMs, TimeUnit.MILLISECONDS)) return TUNNEL_CHANGED
         try {
             synchronized(state) {
-                if (!open) return NO_VPN
+                if (!open) return closedReply
                 if (epoch != receivedEpoch) return TUNNEL_CHANGED
             }
-            val reply = engine.message(request, hostOptions(receivedEpoch))
+            val pre = checkPreStart("scan_add", request, receivedEpoch) ?: return TUNNEL_CHANGED
+            pre.refusal?.let {
+                log("Tribe scan: add refused by the host: ${replyKind(it)}")
+                return it
+            }
+            val reply = engine.message(request, hostOptions(receivedEpoch, pre.extraHostOptions))
             log("Tribe scan: add request_chars=${request.length} reply=${replyKind(reply)}")
             return decorate(reply)
         } finally {
             gate.unlock()
         }
+    }
+
+    // The host's pre-start check (none in IN_TUNNEL mode); null = a stop-all moved the epoch while it ran.
+    private fun checkPreStart(action: String, request: String, receivedEpoch: Long): ScanPreStart? {
+        val hook = preStart ?: return ScanPreStart.PROCEED
+        val pre = hook(action, request)
+        if (pre.refusal != null) return pre
+        synchronized(state) { if (epoch != receivedEpoch || !open) return null }
+        return pre
     }
 
     // Ends every running scan (engine reason tunnel_stopped) and waits (bounded) for its probe instances. The epoch
@@ -255,7 +304,7 @@ class ScanHostCore(
         }
         val o = ScanJson.topLevel(reply)
         val stopped = o?.value("stopped")?.let { ScanJson.isLiteral(reply, it, "true") } ?: false
-        if (!stopped) synchronized(state) { open = false }
+        if (!stopped && mode == Mode.IN_TUNNEL) synchronized(state) { open = false }
         log("Tribe scan: stop-all reason=${safeToken(reason)} stopped=$stopped gate=$locked")
         return stopped
     }
@@ -288,8 +337,13 @@ class ScanHostCore(
         val engineAwg = pool("max_awg_concurrent")
         val headroom = deviceSpareMb()
         val limit = synchronized(state) { goLimitMb }
-        val now = ScanCapsPolicy.pools(engine, headroom, limit)
+        val standalone = mode == Mode.STANDALONE
+        val now = ScanCapsPolicy.pools(engine, headroom, limit, if (standalone) 0.0 else ScanCapsPolicy.GO_TUNNEL_MB)
         val pairs = ArrayList<Pair<String, String>>()
+        // The probe-only process needs no VPN: whatever the engine says, the scan runs on the pinned physical network.
+        if (standalone && o.value("needs_vpn")?.let { ScanJson.isLiteral(b, it, "false") } != true) {
+            pairs += "needs_vpn" to "false"
+        }
         // Android offers no awg_mini (plan §2.5: no AmneziaWG runner in this process): the pool is 0 whatever the
         // engine says.
         if (now != engine || engineAwg != 0) {

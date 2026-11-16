@@ -28,6 +28,7 @@ import org.amnezia.vpn.protocol.xray.upstream.UpstreamEnvelopeException
 import org.amnezia.vpn.protocol.xray.upstream.UpstreamLeaseSession
 import org.amnezia.vpn.protocol.xray.upstream.UpstreamMeter
 import org.amnezia.vpn.protocol.xray.upstream.UpstreamMeterScope
+import org.amnezia.vpn.protocol.xray.scan.InTunnelScanHostSwitch
 import org.amnezia.vpn.protocol.xray.scan.XrayScanHost
 import org.amnezia.vpn.util.Log
 import org.amnezia.vpn.util.net.InetNetwork
@@ -192,10 +193,12 @@ class Xray : Protocol() {
 
         session?.start()
         // AVPN (Scanner, lane A3): probes are admitted only while this core runs (decision A-7); the scan's own
-        // protector is VpnService.protect, the Go soft limit bounds its pools (ScanCapsPolicy).
-        runCatching { scanHost?.open(protect, goLimitBytes) }.onFailure {
-            Log.w(TAG, "Scan host not opened: ${it.javaClass.simpleName}")
-        }
+        // protector is VpnService.protect, the Go soft limit bounds its pools (ScanCapsPolicy). AVPN (Scanner on
+        // Android, plan android-scan-process-plan.md §3.6): only while the service's flag "in-tunnel host wanted"
+        // is on (process mode turns it off; then the probes run in :tribeScan).
+        scanProtect = protect
+        scanGoLimitBytes = goLimitBytes
+        scanSwitch.onCoreStarted()
         state.value = CONNECTED
         isRunning = true
     }
@@ -593,11 +596,42 @@ class Xray : Protocol() {
             }
         }
 
+    // AVPN (Scanner on Android, plan android-scan-process-plan.md §3.6): the protector and Go limit of the running
+    // core, kept from startVpn for a live open; the switch opens / closes the in-tunnel host without touching the
+    // tunnel (its only hooks are XrayScanHost.open and XrayScanHost.stopAllAndClose).
+    @Volatile
+    private var scanProtect: ((Int) -> Boolean)? = null
+
+    @Volatile
+    private var scanGoLimitBytes = 0L
+
+    private val scanSwitch = InTunnelScanHostSwitch(
+        open = {
+            val protect = scanProtect
+            if (protect == null) false else runCatching {
+                val host = scanHost ?: return@runCatching false
+                host.open(protect, scanGoLimitBytes)
+                true
+            }.onFailure { Log.w(TAG, "Scan host not opened: ${it.javaClass.simpleName}") }.getOrDefault(false)
+        },
+        close = { reason ->
+            val host = scanHostOrNull
+            if (host != null) runCatching { host.stopAllAndClose(reason) }.onFailure {
+                Log.w(TAG, "Scan stop-all failed: ${it.javaClass.simpleName}")
+            }
+        },
+    )
+
+    // Action.SCAN_IN_TUNNEL_HOST (and the service's stored value before a start): while the core runs, on opens the
+    // in-tunnel host and off closes it; the tunnel is not touched. Blocks while a close waits for running probes
+    // (bounded): call it off the main thread.
+    fun setInTunnelScanHost(on: Boolean) = scanSwitch.set(on)
+
+    // SCAN_HOST_STATE of this protocol's in-tunnel host ({"open","gen","in_tunnel"}); null before initialization.
+    fun scanHostStateJson(): String? = scanHost?.stateJson()
+
     private fun stopScans(reason: String) {
-        val host = scanHostOrNull ?: return
-        runCatching { host.stopAllAndClose(reason) }.onFailure {
-            Log.w(TAG, "Scan stop-all failed: ${it.javaClass.simpleName}")
-        }
+        scanSwitch.onCoreStopping(reason)
     }
 
     companion object {
