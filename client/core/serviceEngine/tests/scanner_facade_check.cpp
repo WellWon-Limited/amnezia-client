@@ -210,6 +210,8 @@ struct Server {
     QJsonArray upstream;  // ScanManifestUpstream objects
     QHash<QString, QString> refuse; // profile id -> refusal code
     QJsonObject numbers;  // manifest numbers
+    int manifestStatus = 0; // non-zero: /v1/scan/manifest answers this status (no body)
+    int tokenStatus = 0;    // non-zero: /v1/scan/token answers this status
     int batchPad = 0;     // extra bytes in the probe-batch answer (to pass its reservation)
     int manifestLatency = 40;
     int latency = 40;
@@ -256,6 +258,16 @@ struct Server {
         };
         if (auth() != QByteArray("Bearer ") + kDeviceToken) {
             out.status = 401;
+            return out;
+        }
+        if (path == QLatin1String("/v1/scan/manifest") && manifestStatus) {
+            out.status = manifestStatus;
+            out.body = R"({"error":"x"})";
+            return out;
+        }
+        if (path == QLatin1String("/v1/scan/token") && tokenStatus) {
+            out.status = tokenStatus;
+            out.body = R"({"error":"x"})";
             return out;
         }
         if (path == QLatin1String("/v1/scan/manifest")) {
@@ -2103,6 +2115,95 @@ static void caseSpeedSample()
     CHECK(!ns.ok && ns.error == QStringLiteral("no_tunnel"));
 }
 
+// A failing manifest charges its REAL bytes: ten instant retries on cellular (a scan that never reached a host
+// arms no cooldown) never spend the manifest's 280 KiB worst case each.
+static void caseManifestFailureBytes()
+{
+    g_case = QStringLiteral("manifest_failure_bytes");
+    World w(capsMac(), ScanNetKind::Cellular, 6);
+    w.server.manifestStatus = 503;
+    w.start(); // no live tunnel: nothing else is sent around the manifest
+    w.s->open();
+    w.run(200);
+    CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("manifest_unavailable"));
+    for (int i = 0; i < 10; ++i) { // instant taps: the core's 1 s manifest backoff sends none of them
+        w.s->retry();
+        w.run(20);
+    }
+    CHECK_EQ(w.http.count("/v1/scan/manifest"), 1);
+    for (int i = 0; i < 10; ++i) { // ten retries the backoff lets through
+        w.run(1000);
+        w.s->retry();
+        w.run(200);
+    }
+    CHECK_EQ(w.http.count("/v1/scan/manifest"), 11);
+    CHECK_EQ(w.ledgerCount(), 11);
+    qint64 real = 0;
+    for (const FakeHttp::Sent &x : w.http.sent)
+        real += x.resp.bytes;
+    qint64 charged = 0;
+    for (const ScanLedgerEntry &e : w.s->machine().ledger().entries())
+        charged += e.bytes;
+    CHECK_EQ(charged, real);
+    CHECK(charged < w.s->machine().tunables().costManifestBytes);
+}
+
+// A 404 of the scan endpoints = the server's switch is off: NoScan scanner_off (never the service text), and
+// nothing more is requested until the switches change.
+static void caseScannerOff()
+{
+    g_case = QStringLiteral("scanner_off_manifest");
+    World w;
+    w.server.manifestStatus = 404;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(500);
+    CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
+    CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("scanner_off"));
+    for (int i = 0; i < 3; ++i) {
+        w.s->retry();
+        w.run(200);
+    }
+    w.s->close();
+    w.run(1000);
+    w.s->open();
+    w.s->connectAndScan();
+    w.run(1000);
+    CHECK_EQ(w.http.count("/v1/scan/manifest"), 1);
+    CHECK_EQ(w.host.count("scan_start"), 0);
+    CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("scanner_off"));
+    // the switches changed (a /v1/config apply): the Scanner may exist again
+    w.server.manifestStatus = 0;
+    TuningStore::set({}, {{QStringLiteral("scanner"), true}, {QStringLiteral("doctor_legacy"), true}});
+    w.s->refreshSwitches();
+    w.s->close();
+    w.run(31000); // the core's manual cooldown of that attempt (the live tunnel was checked meanwhile)
+    w.s->open();
+    w.run(20000);
+    CHECK_EQ(w.http.count("/v1/scan/manifest"), 2);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+    TuningStore::set({}, {{QStringLiteral("scanner"), true}});
+
+    g_case = QStringLiteral("scanner_off_token");
+    World t;
+    t.liveOn(QStringLiteral("4:xray"));
+    t.start();
+    t.s->open();
+    t.run(20000); // a stored manifest with its ETag
+    t.s->close();
+    t.run(31000);
+    t.server.tokenStatus = 404;
+    t.s->open();
+    t.run(500); // 304, then the token's 404
+    CHECK_EQ(t.http.count("/v1/scan/token"), 1);
+    CHECK_EQ(t.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("scanner_off"));
+    t.s->retry();
+    t.run(500);
+    CHECK_EQ(t.http.count("/v1/scan/manifest"), 2);
+    CHECK_EQ(t.http.count("/v1/scan/token"), 1);
+}
+
 // The shade queue surface: a machine shade shows, hides after its hold, frees the slot.
 static void caseShade()
 {
@@ -2194,6 +2295,8 @@ int main(int argc, char **argv)
     caseCapsGen();
     caseCapsFromHost();
     caseShade();
+    caseManifestFailureBytes();
+    caseScannerOff();
     caseAwgMini();
     caseAwgLivePeerUnknown();
     caseBaseIps();

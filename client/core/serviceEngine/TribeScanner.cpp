@@ -734,7 +734,7 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
         // A desktop host that cannot take the scan: no start is sent; the screen says why.
         const QString reason = scanUnavailableNoScanReason(m_host->unavailableReason());
         emitLog(QStringLiteral("host unavailable: %1").arg(reason));
-        dispatch(m_m.manifestUnavailable(reason, t));
+        dispatch(m_m.manifestUnavailable(reason, t, r.bytes));
     } else if (r.ok) {
         ScanManifestInput in;
         in.manifest = r.view;
@@ -766,7 +766,13 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
             m_shade = ShadeQueue(shadeTimingFrom(r.view.numbers));
         dispatch(m_m.manifestReady(in, t));
     } else {
-        dispatch(m_m.manifestUnavailable(r.reason, t));
+        if (r.reason == QLatin1String("scanner_off")) {
+            // A 404 of the scan endpoints = the server's switch is off: no Scanner for this account now. No
+            // more requests until the switches change (refreshSwitches); the engine's switch hides the entries.
+            m_serverOff = true;
+            emitLog(QStringLiteral("scanner switched off by the server: no requests until the switches change"));
+        }
+        dispatch(m_m.manifestUnavailable(r.reason, t, r.bytes)); // the request's real bytes (never its worst case)
     }
     dispatch(m_m.appRequestDone(id, r.bytes, now())); // idempotent after manifestReady; the real bytes otherwise
 }
@@ -1197,6 +1203,13 @@ void TribeScanner::open(bool withCheck)
         emitLog(QStringLiteral("open ignored: scanner switch off"));
         return;
     }
+    if (m_serverOff) {
+        // The last scan endpoint answered 404 (the server's switch): the screen keeps NoScan scanner_off and
+        // nothing is requested until the switches change.
+        emitLog(QStringLiteral("open: scanner off on the server, nothing requested"));
+        afterStep();
+        return;
+    }
     ScanNetSource g;
     if (!m_hostGenFolded && hostGenerationNow(g)) {
         m_hostGenFolded = true; // the host's element joins the tuple here, before anything is measured
@@ -1216,8 +1229,19 @@ void TribeScanner::open(bool withCheck)
 
 void TribeScanner::close() { dispatch(m_m.closed(now())); }
 void TribeScanner::stop() { dispatch(m_m.stopTapped(now())); }
-void TribeScanner::retry() { dispatch(m_m.retryTapped(now())); }
-void TribeScanner::connectAndScan() { dispatch(m_m.connectAndScanTapped(now())); }
+void TribeScanner::retry()
+{
+    if (m_serverOff)
+        return; // the server's switch is off: no retry loop of requests
+    dispatch(m_m.retryTapped(now()));
+}
+
+void TribeScanner::connectAndScan()
+{
+    if (m_serverOff)
+        return;
+    dispatch(m_m.connectAndScanTapped(now()));
+}
 void TribeScanner::gotIt() { dispatch(m_m.gotItTapped(now())); }
 void TribeScanner::chooseCountry(const QString &cc) { dispatch(m_m.filterChosen(cc, now())); }
 void TribeScanner::tapRow(const QString &id) { dispatch(m_m.rowTapped(id, now())); }
@@ -1372,6 +1396,7 @@ void TribeScanner::refreshSwitches()
     if (en == m_enabled && legacy == m_doctorLegacy && coo == m_connectOnOpen && home == m_returnHome)
         return;
     const bool switchedOff = m_enabled && !en;
+    m_serverOff = false; // the switches changed: the server may serve the Scanner again
     m_enabled = en;
     m_doctorLegacy = legacy;
     m_connectOnOpen = coo;
