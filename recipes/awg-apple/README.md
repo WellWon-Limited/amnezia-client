@@ -393,8 +393,8 @@ the scan's protector, which binds it to `bind_interface_index` here in Go (`IP_B
 `core.NewWithContext` and every `core.Dial` of the probe) makes those sockets skip the process-wide
 controllers, so a probe socket never reaches the `LibXraySetSockCallback` slot and its Swift
 `protectXraySocket` -> `xraySocketProtectionFailed` path (which cancels the tunnel). A failed probe
-bind fails that probe only (`"error":"bind_failed"`, a host addition the app decodes as `internal` =
-no verdict). The tunnel's callback may be armed, rejecting or cleared: probes do not depend on it
+bind fails that probe only (`"error":"bind_failed"`, a named item error of the contract: that probe
+only, no verdict). The tunnel's callback may be armed, rejecting or cleared: probes do not depend on it
 (gate `TestTribeScanExportOwnProtection`). The Swift host implements no socket callback for probes.
 
 **What one scan does.** Per-kind pools (`limits.concurrency` for `xray_full`, capped by this host at
@@ -465,17 +465,19 @@ access=<opening|closing> attempted=false code=<code>`): `budget` (the grant cann
 never goes through Xray's DNS: Go's system resolver answers it (darwin / iOS: libSystem, i.e. the
 system DNS configuration - with a tunnel up usually the tunnel's resolver; Android: bionic / netd;
 Windows: GetAddrInfo; Linux: /etc/resolv.conf), so a DNS failure says nothing about the access
-network. To make the attempts independent of DNS, give the probe host's addresses: `probe.base_ips`
-in `scan_start` (host addition, proposed for the contract: up to 8 IP literals) or the host option
-`"probe_base_ips": ["ip", ...]` (scan_start); they are dialled in order with the name as the TLS
-name and Host; an IP-literal `probe.base` needs neither. Data items carry `start_ms` / `end_ms` (the probe's first attempt and last byte, ms after
+network. To make the attempts independent of DNS the app sends the probe host's addresses in
+`scan_start` `probe.base_ips` (contract field, 1-8 IP literals; an empty list, more than 8 or a name
+is `bad_request` / `probe.base_ips`); they are dialled in order with the name as the TLS name and
+Host. ONE source: `probe.base_ips` always wins; the host option `"probe_base_ips": ["ip", ...]`
+(scan_start) is only a fallback for a request without it; an IP-literal `probe.base` needs neither. Data items carry `start_ms` / `end_ms` (the probe's first attempt and last byte, ms after
 `scan_start`, the same monotonic clock); items never started (e.g. `budget`) have them `null`.
 
-Host additions to `tribe-scan-v1` (not in the final `ScanHostContract.h` @ `3c1f55a5e`; the app's
-decoder ignores the fields and reads an unknown error as `internal`): candidate `bytes` / `total_ms`
-(per-job size and budget, e.g. a 24 KiB race probe), data item `dns` (per-resolver detail) and the
-item error `bind_failed`. The engine replays the final vectors (19 requests, 19 replies, 5
-`byte_gate` cases incl. `freeze_then_drain_with_closing_attempt`).
+Fields this host added first are contract fields since `ScanHostContract.h` @ `174e99e83`:
+candidate `bytes` (1024-4194304) / `total_ms` (1000-30000) - per-job size and limit, e.g. a 24 KiB
+race probe; out of range is `bad_request` / `candidates` -, `probe.base_ips`, the awg_mini config's
+`address` / `mtu`, data item `dns` (per-resolver detail) and the item error `bind_failed`. The
+engine replays the app's vectors (24 requests, the 23 replies the host can send - the other 11 are
+malformed on purpose and test the app's decoder - and 5 `byte_gate` cases).
 
 **Log privacy.** The tunnel's Xray log (`xray-core.log` at info, whose tail the status reply
 carries into diagnostics) or, without a tunnel core, Xray's default stdout handler never sees what a
@@ -574,10 +576,17 @@ awg block is then left out like the app's encoder does); `awg_prime_echoes` ICMP
 the probe's bytes + the echoes' IP bytes both ways. The device closes on every path (done, cancel,
 deadline, memory, `LibXrayTribeScanStopAll` under the lifecycle gate). The runner itself also refuses
 a second open session to one node (`ErrAwgBusy`) and spaces the identity's initiations
-process-wide. Candidate config: the contract's `{"uapi","probe":{"host","ip","port"},
-"prime_echo_target","bound_if"}` plus two HOST ADDITIONS the runner needs: `"address"` (the device's
-tunnel address, e.g. `"10.8.0.2/32"`, REQUIRED - UAPI carries none and the node drops packets from any
-other source) and `"mtu"` (default 1280). Host option `"awg_live_peer": {"public_key": hex|base64,
+process-wide. Candidate config: the contract's `{"uapi","address","mtu","probe":{"host","ip","port"},
+"prime_echo_target","bound_if"}` as the app's `scanAwgMiniConfig` builds it: UAPI `private_key`,
+`listen_port=0`, the obfuscation lines (`jc`... `h4`, `i1`-`i5`), `replace_peers=true`, the peer's
+`public_key`, an optional `preshared_key`, `endpoint`, `replace_allowed_ips=true`, `allowed_ip` = the
+probe IP /32 (+ the echo target /32); no `set=1`, no keepalive (a keepalive line would be dropped).
+`address` (the device's tunnel address) is required - UAPI carries none and the node drops packets
+from any other source -, `mtu` defaults to 1280. `prime_echo_target` null = no echo; `bound_if` null =
+the host option's interface, a candidate's own `bound_if` wins. The handshake wait
+(`awg_handshake_ms`) and the echo count (`awg_prime_echoes`) are scan-wide `limits`. Gates
+`TestTribeScanAwgContractFixture` and `TestTribeAwgContractConfig` feed the app's own fixture
+(`testAwgInput()`, the vector `start_awg_mini_typed_config_and_base_ips`); every line is taken. Host option `"awg_live_peer": {"public_key": hex|base64,
 "endpoint": "ip:port"}` (scan_start): the live AmneziaWG tunnel's peer; a candidate for it is refused
 (`config`). Measured on this Mac (18 cores; sessions in the test process, nodes in another; each
 session: handshake + 1 echo + 1 KiB + 64 KiB HTTPS, held open; a fresh process per count): RSS +5.1-5.5
