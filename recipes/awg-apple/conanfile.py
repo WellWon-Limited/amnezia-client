@@ -90,6 +90,7 @@ class AwgApple(ConanFile):
             "tribe_stats": True,
             "tribe_scan": True,
             "tribe_awg": True,
+            "tribe_backend_hook": True,
         },
     }
 
@@ -201,6 +202,13 @@ class AwgApple(ConanFile):
                  f'"{roaming_swift}" "{roaming_test}"')
         copy(self, "TribeRoaming.swift", src=os.path.dirname(roaming_swift),
              dst=os.path.join(self.source_folder, "Sources", "WireGuardKit"), keep_path=False)
+        if self._pins.get("tribe_backend_hook"):
+            # tribe.12 (0015): every backend stop / pause / replace / rebind of the adapter runs the
+            # optional tribeBackendWillRestart first (structure check), and the patched WireGuardKit
+            # Swift typechecks for macOS and iOS against the package's own C headers.
+            adapter = os.path.join(self.source_folder, "Sources", "WireGuardKit", "WireGuardAdapter.swift")
+            self.run(f'sh "{os.path.join(self.source_folder, "tests", "check_backend_hook.sh")}" "{adapter}"')
+            self.run(f'sh "{os.path.join(self.source_folder, "tests", "typecheck_adapter.sh")}" "{self.source_folder}"')
         # tribe.12 (0013): the shared probe engine (new package tribescan/) must exist before
         # `go mod tidy/vendor`, which vendor its imports; 0013's api-tribescan.go imports it.
         for engine_patch in self._pins.get("engine_patches", ()):

@@ -356,9 +356,36 @@ extern char *LibXrayTribeScanStopAll(int64_t waitMs);
   monitor element (`ScanNetworkGeneration.h`); the engine passes the latest one through as the
   progress `gen` and stamps it on each access attempt when the attempt starts (a malformed `gen`
   is ignored; send it with `scan_start`, every poll and `scan_cancel`).
-- `LibXrayTribeScanStopAll(waitMs)`: ends the running scan with reason `tunnel_stopped` and waits up
-  to `waitMs` (max 10000) until every probe instance is closed; `{"stopped":bool}`. Call it under
-  `xrayNativeLifecycleGate` before the tunnel core stops, restarts or changes peer.
+- `LibXrayTribeScanStopAll(waitMs)`: tears the scan down (reason `tunnel_stopped`) and waits up to
+  `waitMs` (max 10000); `{"stopped":true}` = NOTHING of any scan is alive any more: no probe
+  instance (full or leg, the background leg closes included), no reach / data job, no AmneziaWG
+  device, no desktop probe child (killed with SIGKILL and reaped), no access attempt (a stop
+  cancels the closing attempt: it is then not attempted, log code `stopped`), no goroutine that can
+  still open a socket. `{"stopped":false}` = the wait ran out: the teardown goes on in the
+  background, every `scan_start` is refused with `{"error":"internal","detail":"stopping"}` until it
+  has finished, and a later StopAll waits for it again. Call it under `xrayNativeLifecycleGate` before
+  the tunnel core stops, restarts or changes peer. Its epoch variant goes through the message
+  channel, no new export: `LibXrayTribeScanMessage("{\"action\":\"scan_stop_all\",\"wait_ms\":n}",
+  "{\"host_epoch\":E}")` (host-only, never from the app) remembers E (the highest wins) and answers
+  the same `{"stopped":bool}`. Every message may carry `"host_epoch"` in its host options; a
+  `scan_start` / `scan_add` whose `host_epoch` is lower than the last stop's is refused with
+  `{"error":"stale_epoch","detail":"host_epoch"}` and opens nothing (no epoch = no check). A
+  `scan_start` that replaces a running scan tears it down the same way and waits up to 3 s for it
+  (else `internal` / `stopping`). Gates: `TestTribeScanStopAllNothingAlive` (stop during AmneziaWG
+  sessions, during a slow leg-instance close, during the closing attempt against a black hole; the
+  timeout path; `host_epoch`; zero `LiveWork()` counted at the moment StopAll returns, a goroutine
+  leak check), the runner's `StopAll during a session` (device count 0), the service's
+  `TestTribeScanStopAllHungChild` (a child that never answers is killed and reaped).
+- iOS adapter restarts (patch 0015): `WireGuardAdapter.tribeBackendWillRestart:
+  ((TribeBackendRestart) -> Void)?` runs synchronously on the adapter's work queue right before it
+  stops (`.stop`), pauses (`.pause`, pauseBackend), replaces (`.restart`, restartBackendInPlace: soft
+  restart and stall watchdog) or rebinds (`.rebind`: roam endpoint re-set, fresh listen port, socket
+  bump) its backend; nil (default) = no call, today's behaviour. It may fire more than once per
+  recovery step: the provider's reaction (StopAll of the probes) must be idempotent. Gates:
+  `tests/check_backend_hook.sh` (every such call site goes through `TribeBackendHook.before`, only
+  deinit calls `wgTurnOff` bare), `tests/typecheck_adapter.sh` (the patched WireGuardKit Swift
+  typechecks for macOS and iOS) and `TribeRoamingTests` (the callback runs before the operation, a
+  nil callback changes nothing).
 - Threading: every function is safe from any thread, concurrently with itself, with
   `LibXrayRunXray` / `LibXrayStopXray` / `LibXraySetSockCallback` and with a running tunnel. Nothing
   blocks on the network: `scan_poll` / `scan_add` / `scan_caps` / `scan_freeze` / `scan_cancel`

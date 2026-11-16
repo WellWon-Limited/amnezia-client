@@ -81,10 +81,10 @@ index 0000000..e280890
 +}
 diff --git a/tribescan_awg.go b/tribescan_awg.go
 new file mode 100644
-index 0000000..21d0aff
+index 0000000..894c758
 --- /dev/null
 +++ b/tribescan_awg.go
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,172 @@
 +//go:build darwin || linux
 +
 +package main
@@ -109,6 +109,7 @@ index 0000000..21d0aff
 +	"os/exec"
 +	"strings"
 +	"sync"
++	"sync/atomic"
 +	"time"
 +
 +	"xray_binding/tribescan"
@@ -128,11 +129,13 @@ index 0000000..21d0aff
 +	return o.Binary
 +}
 +
++// awgExecChildren counts the probe children alive (started and not yet reaped).
++var awgExecChildren atomic.Int64
++
 +type awgExecSession struct {
 +	cmd  *exec.Cmd
 +	in   io.WriteCloser
 +	out  *bufio.Reader
-+	stop func() bool
 +	once sync.Once
 +	st   struct {
 +		HandshakeOK bool   `json:"handshake_ok"`
@@ -159,8 +162,11 @@ index 0000000..21d0aff
 +		if err := cmd.Start(); err != nil {
 +			return nil, err
 +		}
++		awgExecChildren.Add(1)
 +		s := &awgExecSession{cmd: cmd, in: in, out: bufio.NewReader(out)}
-+		s.stop = context.AfterFunc(ctx, func() { s.Close() }) // the probe's deadline or a cancel
++		// The probe's deadline, a cancel or a stop kills the child (the job's context ends when the
++		// session's job returns, so the registration never outlives it).
++		context.AfterFunc(ctx, func() { s.Close() })
 +		var addrs []string
 +		for _, p := range job.Addresses {
 +			addrs = append(addrs, p.String())
@@ -226,17 +232,16 @@ index 0000000..21d0aff
 +	return &awgExecConn{s: s}, nil
 +}
 +
-+// Close kills the child (if still running) and reaps it.
++// Close kills the child at once (SIGKILL: a hung child cannot delay a stop) and reaps it; a
++// concurrent Close waits until it is reaped, so a session is gone when its job ends.
 +func (s *awgExecSession) Close() error {
 +	s.once.Do(func() {
-+		if s.stop != nil {
-+			s.stop()
-+		}
 +		s.in.Close()
 +		if s.cmd.Process != nil {
 +			s.cmd.Process.Kill()
 +		}
 +		s.cmd.Wait()
++		awgExecChildren.Add(-1)
 +	})
 +	return nil
 +}
@@ -444,6 +449,70 @@ index 0000000..5b1211b
 +
 +// AVPN (patch 0001): resident set on Linux, -1 (unknown) on Windows.
 +func tribeScanFootprintMB() float64 { return tribescan.ProcessRSSMB() }
+diff --git a/tribescan_stop_test.go b/tribescan_stop_test.go
+new file mode 100644
+index 0000000..271b8a0
+--- /dev/null
++++ b/tribescan_stop_test.go
+@@ -0,0 +1,58 @@
++//go:build tribescan_testkit && (darwin || linux)
++
++package main
++
++// The service's probe child that hangs (never answers, ignores its stdin) cannot hold a stop:
++// StopAll kills it and reaps it before it returns true.
++
++import (
++	"bufio"
++	"encoding/json"
++	"fmt"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	"xray_binding/tribescan"
++)
++
++func init() {
++	if os.Getenv("TRIBESCAN_HUNG_AWG_CHILD") == "1" && len(os.Args) > 1 && os.Args[1] == "probe" {
++		bufio.NewReader(os.Stdin).ReadBytes('\n')
++		select {} // hung: no status, ever
++	}
++}
++
++func TestTribeScanStopAllHungChild(t *testing.T) {
++	srv := tribescan.NewProbeServer(t)
++	t.Cleanup(func() { tribescan.StopAllWait(5 * time.Second) })
++	t.Setenv("TRIBESCAN_HUNG_AWG_CHILD", "1")
++	self, err := os.Executable()
++	if err != nil {
++		t.Fatal(err)
++	}
++	plat := tribescan.Platform{Name: "test", MaxAwg: 4, Awg: awgExecOpener(self), RootCAs: srv.Pool}
++	uapi := fmt.Sprintf("private_key=%s\nlisten_port=0\nreplace_peers=true\npublic_key=%s\nendpoint=127.0.0.1:51820\nreplace_allowed_ips=true\nallowed_ip=127.0.0.1/32\n",
++		strings.Repeat("11", 32), strings.Repeat("22", 32))
++	cfg, _ := json.Marshal(map[string]any{"uapi": uapi, "address": "10.8.0.2/32", "probe": map[string]any{"host": "example.com", "ip": "127.0.0.1", "port": srv.Port},
++		"prime_echo_target": nil, "bound_if": nil})
++	cand := map[string]any{"id": "hung", "kind": tribescan.KindAwgMini, "config": string(cfg), "entry": nil, "reach_at_ms": -1,
++		"profile_id": nil, "early_retry": false, "dns_plan": false, "cost_bytes": 90000}
++	var ack tribescan.Ack
++	tribescan.KitMessage(t, tribescan.KitRequest("hung-child", srv.Base(), map[string]any{"awg_concurrency": 2, "concurrency": 0,
++		"awg_handshake_ms": 5000, "total_ms": 30000}, 60000, cand), "", plat, &ack)
++	for end := time.Now().Add(5 * time.Second); awgExecChildren.Load() != 1; time.Sleep(5 * time.Millisecond) {
++		if time.Now().After(end) {
++			t.Fatalf("child not started: %+v", ack)
++		}
++	}
++	t0 := time.Now()
++	if !tribescan.StopAll(3 * time.Second) {
++		t.Fatal("StopAll timed out on a hung child")
++	}
++	if n := awgExecChildren.Load(); n != 0 || tribescan.LiveWork() != (tribescan.Work{}) {
++		t.Fatalf("StopAll returned true with %d children, %+v alive", n, tribescan.LiveWork())
++	}
++	t.Logf("hung child killed and reaped %v after the stop", time.Since(t0))
++}
 diff --git a/tribescan_test.go b/tribescan_test.go
 new file mode 100644
 index 0000000..42c6949
