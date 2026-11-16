@@ -206,6 +206,7 @@ public:
         qint64 bytes = 0;      // body bytes received (0 unless 200)
         qint64 ms = -1;        // first request byte -> last body byte
         bool digestOk = false; // the full body with the digest the nonce defines
+        qint64 wireBytes = 0;  // headers + body as read (the ledger's real bytes)
     };
     void speedProbe(const QString &base, const QString &scanToken, const QString &profileId, qint64 bytes, int timeoutMs,
                     std::function<void(const SpeedFacts &)> done);

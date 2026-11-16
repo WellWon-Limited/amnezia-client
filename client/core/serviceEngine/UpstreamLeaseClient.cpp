@@ -262,25 +262,64 @@ void UpstreamLeaseClient::runProbe(const ProbeRequest &pr, std::function<void(co
         QCryptographicHash hash{QCryptographicHash::Sha256};
         QElapsedTimer clock;
         qint64 lastChunkMs = -1;
+        bool headersCounted = false;
     };
     auto live = std::make_shared<Live>();
     live->clock.start();
     const qint64 cap = pr.bytes;
-    auto drain = [r, facts, live, cap]() {
-        const QByteArray chunk = r->readAll();
-        if (chunk.isEmpty())
-            return;
-        const qint64 t = live->clock.elapsed();
-        if (facts->ttfbMs < 0)
-            facts->ttfbMs = t;
-        if (live->lastChunkMs >= 0)
-            facts->maxStallMs = qMax(facts->maxStallMs, t - live->lastChunkMs);
-        live->lastChunkMs = t;
-        facts->bytesReceived += chunk.size();
-        live->hash.addData(chunk);
-        if (facts->bytesReceived > cap && r->isRunning())
-            r->abort(); // oversize: not the body we asked for - stop downloading it
+    // AVPN Scanner (review F2): the wire allowance of a scan probe - headers + body as read, in bounded chunks,
+    // aborted the moment the count would pass it; -1 = not set (the upstream session's check, unchanged).
+    const qint64 wireCap = pr.maxWireBytes;
+    constexpr qint64 kChunk = 16384;
+    if (wireCap >= 0)
+        r->setReadBufferSize(kChunk); // Qt buffers at most one chunk ahead of us
+    auto overWire = [r, facts, wireCap]() {
+        if (wireCap >= 0 && facts->wireBytes > wireCap) {
+            facts->cutAtCap = true;
+            if (r->isRunning())
+                r->abort();
+            return true;
+        }
+        return false;
     };
+    auto countHeaders = [r, facts, live, overWire]() {
+        if (live->headersCounted || !r->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid())
+            return;
+        live->headersCounted = true;
+        qint64 h = 16; // the status line
+        for (const auto &p : r->rawHeaderPairs())
+            h += p.first.size() + p.second.size() + 4;
+        facts->wireBytes += h;
+        overWire();
+    };
+    auto drain = [r, facts, live, cap, wireCap, countHeaders, overWire]() {
+        countHeaders();
+        for (;;) {
+            if (facts->cutAtCap)
+                return;
+            const QByteArray chunk = wireCap >= 0 ? r->read(kChunk) : r->readAll();
+            if (chunk.isEmpty())
+                return;
+            const qint64 t = live->clock.elapsed();
+            if (facts->ttfbMs < 0)
+                facts->ttfbMs = t;
+            if (live->lastChunkMs >= 0)
+                facts->maxStallMs = qMax(facts->maxStallMs, t - live->lastChunkMs);
+            live->lastChunkMs = t;
+            facts->bytesReceived += chunk.size();
+            facts->wireBytes += chunk.size();
+            live->hash.addData(chunk);
+            if (facts->bytesReceived > cap && r->isRunning()) {
+                r->abort(); // oversize: not the body we asked for - stop downloading it
+                return;
+            }
+            if (overWire())
+                return;
+            if (wireCap < 0)
+                return; // readAll took everything there was
+        }
+    };
+    connect(r, &QNetworkReply::metaDataChanged, r, countHeaders);
     connect(r, &QNetworkReply::readyRead, r, drain);
     connect(r, &QNetworkReply::finished, this, [r, facts, live, drain, done]() {
         r->deleteLater();

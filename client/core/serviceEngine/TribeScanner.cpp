@@ -1087,11 +1087,23 @@ void TribeScanner::doProbeBatch(const ScanAction &a)
     }
     emitLog(QStringLiteral("action request_probe_batch n=%1 include_config=%2 cost=%3").arg(pids.size()).arg(a.includeConfig).arg(a.costBytes));
     const QString reqId = a.requestId;
+    const ScanBinding asked = bindingNow();
     QPointer<TribeScanner> self(this);
-    m_api->probeBatch(pids, a.includeConfig, a.costBytes, [self, reqId, candOf](const ScanApiClient::Batch &b) {
+    m_api->probeBatch(pids, a.includeConfig, a.costBytes, [self, reqId, candOf, asked](const ScanApiClient::Batch &b) {
         if (!self)
             return;
-        self->dispatch(self->m_m.appRequestDone(reqId, b.bytes, self->now()));
+        self->dispatch(self->m_m.appRequestDone(reqId, b.bytes, self->now())); // the bytes were spent either way
+        if (!self->bindingCurrent(asked)) {
+            // A reply of an older scan or network (review F5): it never touches the current scan's leases or
+            // candidates; its grants are real seats at the providers - released at once, the bytes accounted.
+            QStringList stale;
+            for (const ScanApiClient::BatchItem &it : b.items)
+                if (it.granted)
+                    stale << it.leaseId;
+            self->emitLog(QStringLiteral("stale probe_batch: %1 seats released, refusals dropped").arg(stale.size()));
+            self->releaseStaleLeases(stale);
+            return;
+        }
         // Every lease is known before any grant reaches the machine (a late grant is released at once).
         for (const ScanApiClient::BatchItem &it : b.items)
             if (it.granted && candOf.contains(it.profileId))
@@ -1150,12 +1162,18 @@ void TribeScanner::doLiveProbe(const ScanAction &a)
     emitLog(QStringLiteral("action probe_live_tunnel bytes=%1").arg(a.bytes));
     const QString nodeId = a.nodeId;
     const QString reqId = a.requestId;
+    const ScanBinding asked = bindingNow();
     QPointer<TribeScanner> self(this);
     m_api->liveProbe(base, m_active.token, profileId, a.warmBytes, a.bytes, a.costBytes, m_m.tunables().stage2TotalMs,
-                     [self, nodeId, reqId](const ScanProbeFacts &f) {
+                     [self, nodeId, reqId, asked](const ScanProbeFacts &f) {
                          if (!self)
                              return;
-                         self->dispatch(self->m_m.liveProbeResult(nodeId, f, self->now()));
+                         // Only the scan (and network, and token) that asked may be proven by it (review F1); a
+                         // stale result is accounted (its bytes went) and otherwise dropped.
+                         if (self->bindingCurrent(asked))
+                             self->dispatch(self->m_m.liveProbeResult(nodeId, f, self->now()));
+                         else
+                             self->emitLog(QStringLiteral("stale live probe dropped"));
                          self->dispatch(self->m_m.appRequestDone(reqId, f.spentBytes > 0 ? f.spentBytes : -1, self->now()));
                      });
 }
@@ -1163,7 +1181,10 @@ void TribeScanner::doLiveProbe(const ScanAction &a)
 void TribeScanner::doLight(const ScanAction &a)
 {
     emitLog(QStringLiteral("action start_light_checks"));
-    m_engine->startLightChecks(a.nodeId);
+    m_lightAsked = bindingNow();
+    m_lightNode = a.nodeId;
+    ++m_lightAskId;
+    m_engine->startLightChecksFor(a.nodeId, m_lightAskId);
     // The checks run in the engine and report no byte count: their worst case is their charge, reported at
     // once so the request id never waits for the allowance to close.
     if (!a.requestId.isEmpty())
@@ -1265,7 +1286,54 @@ void TribeScanner::showShade(const QString &tone, const QString &textKey, const 
 void TribeScanner::engineStateChanged() { dispatch(m_m.vpnState(m_engine->current(), now())); }
 void TribeScanner::networkChanged() { notifyNetwork(); }
 void TribeScanner::appForeground() { dispatch(m_m.appForeground(now())); }
-void TribeScanner::lightFact(const ScanLightFact &f) { dispatch(m_m.lightFact(f, now())); }
+void TribeScanner::lightFact(const ScanLightFact &f)
+{
+    // The facts of the light checks the machine asked for (StartLightChecks) belong to that scan, network and
+    // live node: a late fact after any of them changed is dropped (the new check's facts follow). Facts of the
+    // button's full check (the card is Checking) are bound by its report id instead and always delivered.
+    const bool checking = m_m.view(now()).card.mode == ScanCardMode::Checking;
+    if (!checking && !m_lightAsked.scanId.isEmpty()
+        && (!bindingCurrent(m_lightAsked) || m_engine->current().nodeId != m_lightNode)) {
+        emitLog(QStringLiteral("stale light fact dropped"));
+        return;
+    }
+    dispatch(m_m.lightFact(f, now()));
+}
+
+void TribeScanner::lightFactFor(quint64 askId, const ScanLightFact &f)
+{
+    if (askId != m_lightAskId) {
+        emitLog(QStringLiteral("light fact of an older check dropped"));
+        return;
+    }
+    lightFact(f);
+}
+
+// The binding of an asynchronous reply to the scan that asked (review F1/F5).
+TribeScanner::ScanBinding TribeScanner::bindingNow() const
+{
+    return ScanBinding{m_m.scanId(), m_active.token, m_lastNet.generation()};
+}
+
+bool TribeScanner::bindingCurrent(const ScanBinding &b) const
+{
+    return b.scanId == m_m.scanId() && b.token == m_active.token && b.generation == m_lastNet.generation();
+}
+
+// Seats a stale probe-batch reply granted: released at once (bounded: one request of <= 12 per call), their
+// bytes charged outside any scan at what they really cost.
+void TribeScanner::releaseStaleLeases(const QStringList &leaseIds)
+{
+    for (int k = 0; k < leaseIds.size(); k += kScanProbeBatchMax) {
+        const QStringList part = leaseIds.mid(k, kScanProbeBatchMax);
+        QPointer<TribeScanner> self(this);
+        const bool cellular = m_lastNet.kind == ScanNetKind::Cellular;
+        m_api->releaseLeases(part, m_m.tunables().costApiBytes, [self, cellular](qint64 bytes) {
+            if (self && bytes > 0)
+                self->chargeOutsideScan(bytes, cellular);
+        });
+    }
+}
 void TribeScanner::reportCheckStarted() { dispatch(m_m.reportCheckStarted(now())); }
 void TribeScanner::reportCheckProgress(int step, int total) { dispatch(m_m.reportCheckProgress(step, total, now())); }
 
@@ -1347,9 +1415,13 @@ void TribeScanner::sampleSpeed(qint64 bytes, int timeoutMs, std::function<void(c
         if (!self)
             return;
         self->chargeOutsideScan(cost, cellular);
-        self->m_api->speedProbe(base, token, profileId, size, timeoutMs, [self, done](const ScanApiClient::SpeedFacts &f) {
-            if (self)
+        self->m_api->speedProbe(base, token, profileId, size, timeoutMs, [self, done, cost, cellular](const ScanApiClient::SpeedFacts &f) {
+            if (self) {
                 self->m_speedBusy = false;
+                const qint64 real = f.wireBytes + kScanTlsOverheadBytes;
+                if (real > cost)
+                    self->chargeOutsideScan(real - cost, cellular); // never below what really came (review F2)
+            }
             ScanSpeedSample s;
             s.ok = f.httpStatus == 200;
             s.bytes = f.bytes;
