@@ -3755,10 +3755,10 @@ index 0000000..4a909f6
 +}
 diff --git a/tribescan/export.go b/tribescan/export.go
 new file mode 100644
-index 0000000..80770cc
+index 0000000..0387be8
 --- /dev/null
 +++ b/tribescan/export.go
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,365 @@
 +package tribescan
 +
 +// One entry point for every host: Message takes one tribe-scan-v1 request (the app's JSON, relayed
@@ -3783,10 +3783,21 @@ index 0000000..80770cc
 +	sync.Mutex
 +	scan    *Scan
 +	tearing []*Scan // torn down, not stopped yet: no scan_start until they are
-+}{}
++	// epoch is the highest host_epoch a scan_stop_all was called for: a scan_start / scan_add of an
++	// older one is refused. Recorded and checked under this lock only, so a start that waited for a
++	// teardown checks it again at the moment it installs its scan.
++	epoch int64
++	// stops counts the stops (StopAll, scan_stop_all); stopped is closed and replaced by each one. A
++	// scan_start waiting for the old scan's teardown when a stop comes is cancelled: it installs nothing.
++	stops   uint64
++	stopped chan struct{}
++}{stopped: make(chan struct{})}
 +
-+// stopEpoch is the highest host_epoch a scan_stop_all was called for: older starts are refused.
-+var stopEpoch atomic.Int64
++// staleLocked: e is older than the last stop's host_epoch (no epoch = no check).
++func staleLocked(e *int64) bool { return e != nil && *e < current.epoch }
++
++// startWaitHook is a test seam: runs when a replacing scan_start begins to wait for the teardown.
++var startWaitHook atomic.Pointer[func()]
 +
 +// teardownLocked tears s down and remembers it until it has stopped.
 +func teardownLocked(s *Scan, reason string) {
@@ -3808,14 +3819,16 @@ index 0000000..80770cc
 +	return append([]*Scan(nil), live...)
 +}
 +
-+// waitStopped waits until every scan in list has stopped, or the deadline.
-+func waitStopped(list []*Scan, wait time.Duration) bool {
++// waitStopped waits until every scan in list has stopped (true), or the deadline or cancel (false).
++func waitStopped(list []*Scan, wait time.Duration, cancel <-chan struct{}) bool {
 +	t := time.NewTimer(max(wait, 0))
 +	defer t.Stop()
 +	for _, s := range list {
 +		select {
 +		case <-s.stopped:
 +		case <-t.C:
++			return false
++		case <-cancel:
 +			return false
 +		}
 +	}
@@ -3906,18 +3919,15 @@ index 0000000..80770cc
 +// progress and the next access attempt.
 +func Message(requestJSON, hostOptionsJSON string, plat Platform) string {
 +	// Host-only: {"action":"scan_stop_all","wait_ms":n} with host options {"host_epoch":n} - the
-+	// host's lifecycle gate (never sent by the app). The epoch is remembered first, so a scan_start
-+	// or scan_add of an older epoch queued behind the stop is refused (stale_epoch).
++	// host's lifecycle gate (never sent by the app). The epoch is remembered with the teardown, under
++	// the lock every start and add checks it with: a scan_start or scan_add of an older epoch is
++	// refused (stale_epoch), also one that was already waiting for a teardown.
 +	if peekAction(requestJSON) == "scan_stop_all" {
 +		var o struct {
 +			WaitMs int64 `json:"wait_ms"`
 +		}
 +		_ = json.Unmarshal([]byte(requestJSON), &o)
-+		if e := parseHostEpoch(hostOptionsJSON); e != nil {
-+			for cur := stopEpoch.Load(); *e > cur && !stopEpoch.CompareAndSwap(cur, *e); cur = stopEpoch.Load() {
-+			}
-+		}
-+		return StopAllJSON(o.WaitMs)
++		return stopAllJSON(time.Duration(o.WaitMs)*time.Millisecond, parseHostEpoch(hostOptionsJSON))
 +	}
 +	req, werr := DecodeRequest([]byte(requestJSON))
 +	if werr != nil {
@@ -3927,22 +3937,37 @@ index 0000000..80770cc
 +		}
 +		return encode(r)
 +	}
-+	if req.Action == "scan_start" || req.Action == "scan_add" {
-+		if e := parseHostEpoch(hostOptionsJSON); e != nil && *e < stopEpoch.Load() {
-+			return encode(ErrorReply{Error: "stale_epoch", Detail: "host_epoch"}) // nothing opened
-+		}
-+	}
++	epoch := parseHostEpoch(hostOptionsJSON)
 +	switch req.Action {
 +	case "scan_caps":
 +		return encode(plat.Caps())
 +	case "scan_start":
-+		return start(req.Start, hostOptionsJSON, plat)
++		return start(req.Start, hostOptionsJSON, epoch, plat)
 +	}
 +	current.Lock()
++	if req.Action == "scan_add" && staleLocked(epoch) {
++		current.Unlock()
++		return encode(staleEpochReply) // nothing opened
++	}
 +	s := current.scan
 +	if s == nil || s.req.ScanID != req.ScanID {
 +		current.Unlock()
 +		return encode(ErrorReply{Error: "unknown_scan", ScanID: req.ScanID})
++	}
++	if req.Action == "scan_add" {
++		// Under the lock a stop records its epoch with: an add is either before the stop (whose
++		// teardown then ends what it queued) or refused after it.
++		s.setGen(parseHostGen(hostOptionsJSON))
++		s.mu.Lock()
++		accepted := 0
++		if !s.closed && s.ctx.Err() == nil {
++			s.enqueueLocked(req.Candidates)
++			accepted = len(req.Candidates)
++		}
++		s.mu.Unlock()
++		current.Unlock()
++		s.kick()
++		return encode(Ack{Type: "scan_ack", ScanID: s.req.ScanID, Accepted: accepted, MemMB: memMB(plat)})
 +	}
 +	current.Unlock()
 +	s.setGen(parseHostGen(hostOptionsJSON))
@@ -3970,20 +3995,22 @@ index 0000000..80770cc
 +		}
 +		s.mu.Unlock()
 +		return encode(ack)
-+	default: // scan_add
-+		s.mu.Lock()
-+		accepted := 0
-+		if !s.closed && s.ctx.Err() == nil {
-+			s.enqueueLocked(req.Candidates)
-+			accepted = len(req.Candidates)
-+		}
-+		s.mu.Unlock()
-+		s.kick()
-+		return encode(Ack{Type: "scan_ack", ScanID: s.req.ScanID, Accepted: accepted, MemMB: memMB(plat)})
 +	}
++	return encode(ErrorReply{Error: "unknown_action"}) // not reached: DecodeRequest knows the actions
 +}
 +
-+func start(req *StartRequest, hostOptionsJSON string, plat Platform) string {
++var (
++	staleEpochReply = ErrorReply{Error: "stale_epoch", Detail: "host_epoch"}
++	stoppingReply   = ErrorReply{Error: "internal", Detail: "stopping"}
++)
++
++func start(req *StartRequest, hostOptionsJSON string, epoch *int64, plat Platform) string {
++	current.Lock()
++	stale := staleLocked(epoch)
++	current.Unlock()
++	if stale {
++		return encode(staleEpochReply) // nothing opened
++	}
 +	opts, ok := parseHostOptions(hostOptionsJSON)
 +	if !ok {
 +		return encode(ErrorReply{Error: "bad_request", Detail: "host_options"})
@@ -4010,26 +4037,39 @@ index 0000000..80770cc
 +	// One scan at a time, and never next to a teardown still running: the old scan stops first
 +	// (bounded), else this start is refused and the host may try again.
 +	current.Lock()
++	if staleLocked(epoch) {
++		current.Unlock()
++		return encode(staleEpochReply)
++	}
++	stops, stopSignal := current.stops, current.stopped
 +	old := current.scan
 +	if old != nil {
 +		teardownLocked(old, ReasonCancelled)
 +	}
 +	pending := stillTearingLocked()
 +	current.Unlock()
-+	if !waitStopped(pending, replaceWait) {
-+		return encode(ErrorReply{Error: "internal", Detail: "stopping"})
++	if len(pending) > 0 {
++		if h := startWaitHook.Load(); h != nil {
++			(*h)()
++		}
++	}
++	waited := waitStopped(pending, replaceWait, stopSignal)
++	// The install, under the lock a stop records its epoch and count with: a stop that came while
++	// this start waited (or before it got here) wins - this start opens nothing.
++	current.Lock()
++	var refuse *ErrorReply
++	switch {
++	case staleLocked(epoch):
++		refuse = &staleEpochReply
++	case current.stops != stops, !waited, current.scan != old: // a stop, the teardown still going on, a concurrent start
++		refuse = &stoppingReply
++	}
++	if refuse != nil {
++		current.Unlock()
++		return encode(*refuse)
 +	}
 +	s := newScan(req, opts, plat)
 +	s.gen = parseHostGen(hostOptionsJSON)
-+	current.Lock()
-+	if current.scan != old { // a concurrent scan_start won: this one opened nothing yet
-+		current.Unlock()
-+		s.teardown(ReasonCancelled)
-+		s.releaseTerms()
-+		close(s.drained)
-+		close(s.stopped)
-+		return encode(ErrorReply{Error: "internal", Detail: "stopping"})
-+	}
 +	current.scan = s
 +	current.Unlock()
 +	go s.run()
@@ -4050,8 +4090,18 @@ index 0000000..80770cc
 +// (max 10 s). true = NOTHING of any scan is alive any more (no instance, job, session, child, access
 +// attempt, closing goroutine). false = the teardown goes on in the background; scan_start is refused
 +// until it has finished, and a later StopAll waits for it again. The items stay pollable.
-+func StopAll(wait time.Duration) bool {
++func StopAll(wait time.Duration) bool { return stopAll(wait, nil) }
++
++// stopAll is StopAll that also records a host_epoch (scan_stop_all): with the teardown, under the
++// lock every start and add checks it with; a start waiting for a teardown is cancelled.
++func stopAll(wait time.Duration, epoch *int64) bool {
 +	current.Lock()
++	if epoch != nil && *epoch > current.epoch {
++		current.epoch = *epoch
++	}
++	current.stops++
++	close(current.stopped)
++	current.stopped = make(chan struct{})
 +	if s := current.scan; s != nil && !isStopped(s) {
 +		teardownLocked(s, ReasonTunnelStopped)
 +	}
@@ -4060,13 +4110,16 @@ index 0000000..80770cc
 +	if wait > maxStopWait {
 +		wait = maxStopWait
 +	}
-+	return waitStopped(pending, wait)
++	return waitStopped(pending, wait, nil)
 +}
 +
 +// StopAllJSON is StopAll for the C exports: {"stopped":bool}.
 +func StopAllJSON(waitMs int64) string {
-+	ok := StopAll(time.Duration(waitMs) * time.Millisecond)
-+	if ok {
++	return stopAllJSON(time.Duration(waitMs)*time.Millisecond, nil)
++}
++
++func stopAllJSON(wait time.Duration, epoch *int64) string {
++	if stopAll(wait, epoch) {
 +		return `{"stopped":true}`
 +	}
 +	return `{"stopped":false}`
@@ -6197,10 +6250,10 @@ index 0000000..77969e6
 +}
 diff --git a/tribescan/stop_test.go b/tribescan/stop_test.go
 new file mode 100644
-index 0000000..aaccddf
+index 0000000..0086278
 --- /dev/null
 +++ b/tribescan/stop_test.go
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,290 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -6211,6 +6264,7 @@ index 0000000..aaccddf
 +	"net"
 +	"runtime"
 +	"strings"
++	"sync"
 +	"testing"
 +	"time"
 +)
@@ -6346,21 +6400,25 @@ index 0000000..aaccddf
 +	})
 +	t.Run("host_epoch: starts and adds of an older epoch are refused", func(t *testing.T) {
 +		e.srv.SetMode("ok", false)
-+		if raw := Message(`{"action":"scan_stop_all","wait_ms":3000}`, `{"host_epoch":5}`, e.plat); raw != `{"stopped":true}` {
++		current.Lock()
++		base := current.epoch // process-wide: another test (or -count) may have raised it
++		current.Unlock()
++		ep := func(n int64) string { return fmt.Sprintf(`{"host_epoch":%d}`, base+n) }
++		if raw := Message(`{"action":"scan_stop_all","wait_ms":3000}`, ep(5), e.plat); raw != `{"stopped":true}` {
 +			t.Fatalf("stop_all: %s", raw)
 +		}
 +		live := LiveWork()
-+		raw := KitMessage(t, KitRequest("ep-old", e.srv.Base(), nil, 10000, KitFullCandidate("a", e.vless)), `{"host_epoch":4}`, e.plat, nil)
++		raw := KitMessage(t, KitRequest("ep-old", e.srv.Base(), nil, 10000, KitFullCandidate("a", e.vless)), ep(4), e.plat, nil)
 +		if raw != `{"error":"stale_epoch","detail":"host_epoch"}` || LiveWork() != live {
 +			t.Fatalf("an older epoch: %s", raw)
 +		}
 +		var ack Ack
-+		KitMessage(t, KitRequest("ep-now", e.srv.Base(), nil, 10000), `{"host_epoch":5}`, e.plat, &ack)
++		KitMessage(t, KitRequest("ep-now", e.srv.Base(), nil, 10000), ep(5), e.plat, &ack)
 +		if ack.Type != "scan_ack" {
 +			t.Fatalf("the current epoch: %+v", ack)
 +		}
 +		raw = KitMessage(t, fmt.Sprintf(`{"action":"scan_add","scan_id":"ep-now","candidates":[%s]}`, mustJSON(KitFullCandidate("b", e.vless))),
-+			`{"host_epoch":3}`, e.plat, nil)
++			ep(3), e.plat, nil)
 +		if !strings.Contains(raw, `"stale_epoch"`) {
 +			t.Fatalf("an add of an older epoch: %s", raw)
 +		}
@@ -6377,6 +6435,108 @@ index 0000000..aaccddf
 +	if n := Settle(goBefore+8, 5*time.Second); n > goBefore+8 {
 +		buf := make([]byte, 1<<20)
 +		t.Fatalf("goroutines %d after, %d before:\n%s", n, goBefore, buf[:runtime.Stack(buf, true)])
++	}
++}
++
++// Review F2 (followup 2): a host stop with a newer host_epoch (the iOS adapter's backend-restart hook,
++// which does not take the host's lifecycle gate) while a replacing scan_start waits for the old
++// scan's teardown. Before the fix the stop returned true, the waiting start then found the old scan
++// still current and installed its own - a scan right after the stop meant to forbid it. The start
++// must install nothing: stale_epoch for an older epoch, internal/stopping for a stop without one.
++// Ordered by hooks (the old scan's instance close held, the start's wait signalled), not sleeps.
++func TestTribeScanStopRacesStart(t *testing.T) {
++	e := newKitEnv(t)
++	e.srv.SetMode("stall", false)
++	defer e.srv.SetMode("ok", false)
++	limits := map[string]any{"stall_ms": 10000, "total_ms": 30000, "ttfb_ms": 15000, "concurrency": 1}
++	current.Lock()
++	base := current.epoch // process-wide: earlier tests may have raised it
++	current.Unlock()
++	opts := func(ep int64) string { return fmt.Sprintf(`{"host_epoch":%d}`, ep) }
++	epochNow := func() int64 { current.Lock(); defer current.Unlock(); return current.epoch }
++	unknown := func(id string) bool {
++		return strings.Contains(Message(fmt.Sprintf(`{"action":"scan_poll","scan_id":%q,"since":0}`, id), "", e.plat), `"unknown_scan"`)
++	}
++	// race runs: scan A (epoch ep) with a live instance and a stalled probe; its instance close held;
++	// start B (epoch epB, opts) replaces it and waits; then stop() runs; A's close is let go.
++	race := func(t *testing.T, aID, bID string, ep int64, bOpts string, stop func() string, stopRecorded func() bool) (b, st string) {
++		t.Helper()
++		var ack Ack
++		stalled := e.srv.Stalled()
++		KitMessage(t, KitRequest(aID, e.srv.Base(), limits, 60000, KitFullCandidate("a", e.vless)), opts(ep), e.plat, &ack)
++		if ack.Type != "scan_ack" {
++			t.Fatalf("scan A: %+v", ack)
++		}
++		KitWaitFor(t, "A's probe stalled on its instance", 5*time.Second, func() bool { return LiveInstances() == 1 && e.srv.Stalled() > stalled })
++		release := make(chan struct{})
++		var closing sync.Once
++		closingCh := make(chan struct{})
++		SetCloseInstanceHook(func() { closing.Do(func() { close(closingCh) }); <-release })
++		defer SetCloseInstanceHook(nil)
++		var waiting sync.Once
++		waitingCh := make(chan struct{})
++		hook := func() { waiting.Do(func() { close(waitingCh) }) }
++		startWaitHook.Store(&hook)
++		defer startWaitHook.Store(nil)
++		bReply := make(chan string, 1)
++		go func() {
++			bReply <- Message(KitRequest(bID, e.srv.Base(), limits, 60000, KitFullCandidate("b", e.vless)), bOpts, e.plat)
++		}()
++		<-waitingCh // B tore A down and waits for it
++		<-closingCh // A's instance close is held
++		stopReply := make(chan string, 1)
++		go func() { stopReply <- stop() }()
++		KitWaitFor(t, "the stop recorded", 5*time.Second, stopRecorded)
++		close(release)
++		return <-bReply, <-stopReply
++	}
++
++	t.Run("stop with a newer epoch while the start waits", func(t *testing.T) {
++		b, st := race(t, "f2-a", "f2-b", base+1, opts(base+1),
++			func() string { return Message(`{"action":"scan_stop_all","wait_ms":5000}`, opts(base+2), e.plat) },
++			func() bool { return epochNow() == base+2 })
++		if b != `{"error":"stale_epoch","detail":"host_epoch"}` || st != `{"stopped":true}` {
++			t.Fatalf("start B: %s, stop: %s", b, st)
++		}
++		assertNothingAlive(t, "after the stop")
++		if !unknown("f2-b") {
++			t.Fatal("B installed a scan")
++		}
++		if LiveWork() != (Work{}) {
++			t.Fatalf("B opened %+v", LiveWork())
++		}
++	})
++	t.Run("the stop first, then the older start", func(t *testing.T) {
++		if raw := Message(`{"action":"scan_stop_all","wait_ms":5000}`, opts(base+3), e.plat); raw != `{"stopped":true}` {
++			t.Fatalf("stop: %s", raw)
++		}
++		raw := Message(KitRequest("f2-c", e.srv.Base(), limits, 60000, KitFullCandidate("c", e.vless)), opts(base+2), e.plat)
++		if raw != `{"error":"stale_epoch","detail":"host_epoch"}` || !unknown("f2-c") {
++			t.Fatalf("start C after the stop: %s", raw)
++		}
++		assertNothingAlive(t, "after the refused start")
++	})
++	t.Run("stop without an epoch while the start waits", func(t *testing.T) {
++		var stops uint64
++		current.Lock()
++		stops = current.stops
++		current.Unlock()
++		b, st := race(t, "f2-d", "f2-e", base+3, opts(base+3),
++			func() string { return StopAllJSON(5000) },
++			func() bool { current.Lock(); defer current.Unlock(); return current.stops > stops })
++		if b != `{"error":"internal","detail":"stopping"}` || st != `{"stopped":true}` {
++			t.Fatalf("start E: %s, stop: %s", b, st)
++		}
++		assertNothingAlive(t, "after the plain stop")
++		if !unknown("f2-e") {
++			t.Fatal("E installed a scan")
++		}
++	})
++	// A start of the current epoch after the stops works.
++	e.srv.SetMode("ok", false)
++	r := KitRun(t, KitRequest("f2-after", e.srv.Base(), nil, 10000, KitFullCandidate("n", e.vless)), opts(base+3), e.plat, 20*time.Second)
++	if d, _ := r.DataByID("n"); d.Error != "" {
++		t.Fatalf("a start after the stops: %+v %+v", d, r.Err)
 +	}
 +}
 +

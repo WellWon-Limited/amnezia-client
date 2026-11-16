@@ -371,11 +371,21 @@ extern char *LibXrayTribeScanStopAll(int64_t waitMs);
   `scan_start` / `scan_add` whose `host_epoch` is lower than the last stop's is refused with
   `{"error":"stale_epoch","detail":"host_epoch"}` and opens nothing (no epoch = no check). A
   `scan_start` that replaces a running scan tears it down the same way and waits up to 3 s for it
-  (else `internal` / `stopping`). Gates: `TestTribeScanStopAllNothingAlive` (stop during AmneziaWG
+  (else `internal` / `stopping`). A stop wins over a start in flight (review followup 2, F2): the
+  stop records its epoch under the lock every start and add check it with, and a start checks it
+  again at the moment it installs its scan, after any wait; a stop that comes while a start waits
+  for a teardown cancels that start at once - `stale_epoch` when its epoch is now older, else
+  `internal` / `stopping` - so no scan starts after a stop that returned `{"stopped":true}`. An add
+  checks the epoch and enqueues under that same lock (before, an older add racing a stop could get
+  `scan_ack` with `accepted` 0 instead of `stale_epoch`; it never opened anything: the stop's
+  teardown ends the scan it would add to). Gates: `TestTribeScanStopAllNothingAlive` (stop during AmneziaWG
   sessions, during a slow leg-instance close, during the closing attempt against a black hole; the
   timeout path; `host_epoch`; zero `LiveWork()` counted at the moment StopAll returns, a goroutine
-  leak check), the runner's `StopAll during a session` (device count 0), the service's
-  `TestTribeScanStopAllHungChild` (a child that never answers is killed and reaped).
+  leak check), `TestTribeScanStopRacesStart` (a start waiting for the old scan's teardown, the old
+  instance's close held by a hook, then a stop with a newer epoch / without one: the start is
+  refused and opens nothing; the stop first, then the older start), the runner's `StopAll during a
+  session` (device count 0), the service's `TestTribeScanStopAllHungChild` (a child that never
+  answers is killed and reaped).
 - iOS adapter restarts (patch 0015): `WireGuardAdapter.tribeBackendWillRestart:
   ((TribeBackendRestart) -> Void)?` runs synchronously on the adapter's work queue right before it
   stops (`.stop`), pauses (`.pause`, pauseBackend), replaces (`.restart`, restartBackendInPlace: soft

@@ -44,7 +44,9 @@ char *amnezia_xray_scan_stop_all(int64_t waitMs);                     /* free wi
   reaped -, access attempts); `false` = the teardown goes on and `scan_start` is refused
   (`internal` / `stopping`) until it is done. With an epoch: `amnezia_xray_scan_message(
   "{\"action\":\"scan_stop_all\",\"wait_ms\":n}", "{\"host_epoch\":E}")`; a later `scan_start` /
-  `scan_add` with a lower `host_epoch` is refused (`stale_epoch`). Same guarantees as the NE export
+  `scan_add` with a lower `host_epoch` is refused (`stale_epoch`), also a start that was already
+  waiting for the old scan's teardown when the stop came (a stop cancels a waiting start: no scan
+  starts after `{"stopped":true}`). Same guarantees as the NE export
   (`recipes/awg-apple/README.md`). Call it before the service stops or reconfigures its tunnel.
 - Threading: safe from any thread, concurrently with `amnezia_xray_configure/start/stop`. Nothing
   blocks on the network: `scan_poll` / `scan_add` / `scan_caps` / `scan_freeze` / `scan_cancel`
