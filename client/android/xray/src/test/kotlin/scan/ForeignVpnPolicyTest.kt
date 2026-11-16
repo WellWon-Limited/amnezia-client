@@ -30,6 +30,22 @@ class ForeignVpnPolicyTest {
         }
     }
 
+    // Integration seam: C++ sends "changing" while it does not know the own tunnel yet. With no tunnel service process
+    // at all the app knows Tribe has no VPN: relayed as "down", so another VPN reads vpn_blocked (not "VPN is
+    // switching" forever on a cold start without a tunnel). A live tunnel process keeps "changing"; up / down pass.
+    @Test
+    fun changingWithoutAnyTunnelProcessIsRelayedAsDown() {
+        assertEquals("down", OwnTunnel.relayed("changing") { false })
+        assertEquals("changing", OwnTunnel.relayed("changing") { true })
+        assertEquals("changing", OwnTunnel.relayed("changing") { null }, "unreadable: unchanged")
+        var asked = 0
+        assertEquals("up", OwnTunnel.relayed("up") { asked++; false })
+        assertEquals("down", OwnTunnel.relayed("down") { asked++; true })
+        assertEquals(0, asked, "the process list is read only for changing")
+        val relayed = OwnTunnel.parse(OwnTunnel.relayed("changing") { false })
+        assertEquals("vpn_blocked", verdict(29, known(vpn = true), relayed), "another VPN on a cold start without a tunnel")
+    }
+
     @Test
     fun api30AndAboveUseTheOwnerUid() {
         for (api in listOf(30, 31, 34, 35)) {

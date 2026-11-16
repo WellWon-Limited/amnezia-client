@@ -78,6 +78,14 @@ enum class OwnTunnel(val wire: String) {
 
     companion object {
         fun parse(value: String?): OwnTunnel? = entries.firstOrNull { it.wire == value }
+
+        // The value the app process relays to :tribeScan (TribeScanServiceClient.message). C++ sends "changing" also
+        // while it does not know the state yet (no connection-state fact since the app started - on a cold start with
+        // no tunnel none ever comes). With no tunnel service process at all Tribe has no VPN (its VpnService lives in
+        // that process), so the app does know: "down". `tunnelProcess` is asked only for "changing"; null = could not
+        // be read: unchanged (fail closed: tunnel_changed, never a guess of "up").
+        fun relayed(fromHost: String, tunnelProcess: () -> Boolean?): String =
+            if (fromHost == CHANGING.wire && tunnelProcess() == false) DOWN.wire else fromHost
     }
 }
 

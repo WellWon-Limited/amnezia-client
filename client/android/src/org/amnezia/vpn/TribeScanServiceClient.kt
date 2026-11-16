@@ -1,5 +1,6 @@
 package org.amnezia.vpn
 
+import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.os.Message
 import android.os.Messenger
 import org.amnezia.vpn.protocol.xray.scan.InTunnelAck
 import org.amnezia.vpn.protocol.xray.scan.InTunnelDelivery
+import org.amnezia.vpn.protocol.xray.scan.OwnTunnel
 import org.amnezia.vpn.protocol.xray.scan.ScanCancellable
 import org.amnezia.vpn.protocol.xray.scan.ScanNetElement
 import org.amnezia.vpn.protocol.xray.scan.ScanScheduler
@@ -161,7 +163,7 @@ object TribeScanServiceClient {
         val msg = Action.SCAN_MESSAGE.packToMessage {
             putLong(MSG_SCAN_ID, id.toLong())
             putString(MSG_SCAN_REQUEST, requestJson)
-            putString(MSG_SCAN_OWN_TUNNEL, ownTunnel)
+            putString(MSG_SCAN_OWN_TUNNEL, OwnTunnel.relayed(ownTunnel, ::tunnelProcessExists))
         }.apply { replyTo = replyMessenger }
         return runCatching { m.send(msg) }.isSuccess
     }
@@ -233,6 +235,16 @@ object TribeScanServiceClient {
         val gen = lastGen
             ?: "{\"source\":\"${ScanNetElement.SCAN_SERVICE_SOURCE}\",\"epoch\":\"0000000000000000\",\"counter\":0}"
         return "{\"open\":false,\"gen\":$gen,\"kind\":\"unknown\",\"reason\":\"scan_process\"}"
+    }
+
+    // Whether any tunnel service process exists (any state): none = Tribe has no VPN (OwnTunnel.relayed); null =
+    // unreadable.
+    private fun tunnelProcessExists(): Boolean? {
+        val c = app ?: return null
+        val names = VpnProto.entries.map { "${c.packageName}:${it.processName.substringAfter(':')}" }.toSet()
+        return runCatching {
+            c.getSystemService(ActivityManager::class.java)?.runningAppProcesses.orEmpty().any { it.processName in names }
+        }.getOrNull()
     }
 
     // The tunnel services whose process runs a started service now (AmneziaVpnService.isRunning: foreground service).
