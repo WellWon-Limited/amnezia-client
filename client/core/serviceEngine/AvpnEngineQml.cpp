@@ -181,8 +181,11 @@ public:
     {
         m_caps = caps;
         m_make = std::move(make);
-        if (m_enabled)
+        if (m_enabled && !m_inner) {
             ensure();
+            if (m_inner && onAvailabilityChanged)
+                onAvailabilityChanged();
+        }
     }
     void setEnabled(bool on)
     {

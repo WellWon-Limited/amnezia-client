@@ -256,6 +256,23 @@ int main(int argc, char **argv)
         eng.setMeasuredRtt({{QStringLiteral("9"), 40}, {QStringLiteral("10"), 150}, {QStringLiteral("11"), 60}});
         facadeScanRowHint(eng, {QStringLiteral("10"), QStringLiteral("11")}, 120000);
         CHECK(eng.nextCandidate() && eng.nextCandidate()->nodeId == QLatin1String("10"));
+        {
+            // connect() raises the hint's head (the tapped row) before the pin's location pick: the pin is a
+            // location, its best transport may be another row than the one the scan verified.
+            ServiceEngine e2;
+            FakeTunnel t2;
+            e2.setTunnel(&t2);
+            CHECK(e2.loadSubscription(subJson3(7), err));
+            CHECK(e2.setPinnedNode(QStringLiteral("9"), err));
+            facadeScanRowHint(e2, {QStringLiteral("11")}, 120000);
+            CHECK(e2.connect(err));
+            CHECK(t2.lastUpNodeId == QLatin1String("11"));
+            e2.clearAttemptOrder();
+            facadeEngineStop(e2, false);
+            e2.onTunnelDisconnected();
+            CHECK(e2.connect(err));
+            CHECK(t2.lastUpNodeId == QLatin1String("9")); // no hint: the pin as before
+        }
         clk += 121'000; // past scan_attempt_hint_ttl_s
         eng.setMeasuredRtt({{QStringLiteral("9"), 40}, {QStringLiteral("10"), 150}, {QStringLiteral("11"), 60}}); // a fresh round
         CHECK(eng.attemptOrder().isEmpty());
