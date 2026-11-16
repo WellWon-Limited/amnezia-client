@@ -804,6 +804,7 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
             // more requests until the switches change (refreshSwitches); the engine's switch hides the entries.
             m_serverOff = true;
             emitLog(QStringLiteral("scanner switched off by the server: no requests until the switches change"));
+            emit serverSwitchedOff();
         }
         dispatch(m_m.manifestUnavailable(r.reason, t, r.bytes)); // the request's real bytes (never its worst case)
     }

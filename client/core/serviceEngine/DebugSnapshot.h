@@ -1266,6 +1266,21 @@ inline bool scanDeliverLightFact(Scanner &scanner, const ScanLightAsk &ask, quin
     return true;
 }
 
+// The server's kill switch, immediate: a 404 of the scan endpoints (TribeScanner::serverSwitchedOff) asks for a
+// fresh /v1/config at once through the existing refresh (ConfigService::refreshIfStale, the foreground path; no
+// new timer), at most once per kScannerOffRefreshMs - ten 404s in a minute are one request. The refreshed
+// switches then turn scannerEnabled off and the page leaves; the reverse waits for the periodic fetch.
+inline constexpr qint64 kScannerOffRefreshMs = 60000;
+template <typename Config>
+inline bool facadeScannerOffRefresh(Config &config, qint64 &lastAskMs, qint64 nowMs)
+{
+    if (lastAskMs > 0 && nowMs - lastAskMs < kScannerOffRefreshMs)
+        return false;
+    lastAskMs = nowMs;
+    config.refreshIfStale(kScannerOffRefreshMs);
+    return true;
+}
+
 // Queue lane F3/F4: "not_saved" (report_check_not_saved: not written to disk, not confirmed) and "rejected"
 // (report_check_rejected: the server refused it; kept and retried after an app update) pass through.
 inline QString scanCheckRefusalReason(const QString &why)

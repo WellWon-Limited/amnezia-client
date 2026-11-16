@@ -209,6 +209,12 @@ M = [
     ("M59 late light fact of an older ask delivered", "DebugSnapshot.h",
      "    if (ask.epoch != epochNow)\n        return false;\n    if (ask.bound)", "    if (ask.bound)",
      ["build_facade_policy.sh"]),
+    ("M60 every 404 asks for a config refresh", "DebugSnapshot.h",
+     "    if (lastAskMs > 0 && nowMs - lastAskMs < kScannerOffRefreshMs)\n        return false;\n", "",
+     ["build_facade_policy.sh"]),
+    ("M61 scanner_off asks for no refresh", "DebugSnapshot.h",
+     "    lastAskMs = nowMs;\n    config.refreshIfStale(kScannerOffRefreshMs);", "    lastAskMs = nowMs;",
+     ["build_facade_policy.sh"]),
 ]
 
 

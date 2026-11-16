@@ -977,6 +977,38 @@ static void scannerCheckRefusal()
     CHECK(scanCheckRefusalReason(QStringLiteral("rejected")) == QLatin1String("rejected"));
 }
 
+// The server's kill switch, immediate: 404 (scanner_off) -> one /v1/config refresh -> the refreshed switches turn
+// the Scanner off; ten 404s in a minute ask once.
+struct FakeConfigService {
+    int asks = 0;
+    qint64 lastMaxAge = -1;
+    QMap<QString, bool> features{{QStringLiteral("scanner"), true}};
+    void refreshIfStale(qint64 maxAgeMs)
+    {
+        ++asks;
+        lastMaxAge = maxAgeMs;
+        features.remove(QStringLiteral("scanner")); // the refreshed config: v1_scanner off = the switches absent
+    }
+};
+static void scannerKillSwitchImmediate()
+{
+    FakeConfigService cfg;
+    auto switches = [&cfg]() {
+        return scannerSwitchesFrom([&cfg](const QString &k, bool d) { return cfg.features.contains(k) ? cfg.features.value(k) : d; });
+    };
+    CHECK(switches().scanner);
+    qint64 last = 0;
+    const qint64 t0 = 1'700'000'000'000;
+    CHECK(facadeScannerOffRefresh(cfg, last, t0)); // the first 404
+    CHECK(cfg.asks == 1 && cfg.lastMaxAge == kScannerOffRefreshMs);
+    CHECK(!switches().scanner);                    // scannerEnabled false -> the page leaves, the entries go
+    for (int i = 1; i < 10; ++i)                   // nine more 404s within the minute
+        CHECK(!facadeScannerOffRefresh(cfg, last, t0 + i * 5000));
+    CHECK(cfg.asks == 1);
+    CHECK(facadeScannerOffRefresh(cfg, last, t0 + kScannerOffRefreshMs)); // a minute later: once more
+    CHECK(cfg.asks == 2);
+}
+
 // Review F1: a light fact goes back with the ask it answers; a fact of an older ask is dropped.
 struct FakeLightScanner {
     QList<QPair<quint64, int>> bound;
@@ -1067,6 +1099,7 @@ int main()
     scannerKnownHostIps();
     scannerCheckRefusal();
     scannerLightFactsBoundToAsk();
+    scannerKillSwitchImmediate();
     scannerServicePlan();
     if (g_fail) {
         std::printf("facade_policy_check: %d FAILED\n", g_fail);

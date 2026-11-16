@@ -6874,6 +6874,14 @@ void AvpnEngineQml::attachScanner(TribeScanner *scanner)
     scanner->configureApi(m_nam, [this]() { return m_baseUrl; }, [this]() { return m_configPubKeyHex; },
                           [this]() { return authToken(); });
     connect(scanner, &TribeScanner::shadeChanged, this, &AvpnEngineQml::shadeChanged);
+    // The server switched the Scanner off (404 of a scan endpoint): fetch /v1/config now (at most once a minute) so
+    // the entry points and the page go away with the refreshed switches, not 15 minutes later.
+    connect(scanner, &TribeScanner::serverSwitchedOff, this, [this]() {
+        if (!m_configSvc)
+            return;
+        if (facadeScannerOffRefresh(*m_configSvc, m_scannerOffRefreshAskMs, QDateTime::currentMSecsSinceEpoch()))
+            reliabilityEvent(QStringLiteral("scanner_off: config refresh asked"));
+    });
     scanApplySwitches("attach");
     QTimer::singleShot(0, this, [this]() {
         if (!m_scanner)
