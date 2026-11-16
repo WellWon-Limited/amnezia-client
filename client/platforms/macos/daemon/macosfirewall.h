@@ -117,9 +117,10 @@ public:
         return {QStringLiteral("pass out quick on %1 proto { tcp, udp } %2 flags any no state")
                     .arg(uplinkIfname, scanExemptionIdentity())};
     }
-    // Loads the rules when our root anchor is installed (the kill switch owns pf now); false = nothing
-    // armed (no kill switch, or an unsafe name). Always flushes the sub-anchor first.
-    static bool setScanExemption(const QString &uplinkIfname);
+    // Loads the rules when our root anchor is installed (the kill switch owns pf now). Always flushes the
+    // sub-anchor first. 1 = armed, 0 = not needed (pf is not ours: nothing of ours blocks the probes),
+    // -1 = needed but not loaded (an unsafe name, a pfctl failure): the caller must not probe then.
+    static int setScanExemption(const QString &uplinkIfname);
     // Flushes the sub-anchor; safe in every pf state (also when pf is not ours or off).
     static void clearScanExemption();
 };

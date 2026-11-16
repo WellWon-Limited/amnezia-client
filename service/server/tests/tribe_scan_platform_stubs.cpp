@@ -19,7 +19,7 @@ QPair<QString, QNetworkInterface> NetworkUtilities::getGatewayAndIface()
 }
 
 #ifdef Q_OS_MACOS
-bool MacOSFirewall::setScanExemption(const QString &)
+int MacOSFirewall::setScanExemption(const QString &)
 {
     std::fprintf(stderr, "FATAL: the production pf exemption was reached in a test\n");
     std::abort();

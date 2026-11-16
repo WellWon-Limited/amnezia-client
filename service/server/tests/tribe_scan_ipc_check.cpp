@@ -100,7 +100,7 @@ static TribeScanDeps testDeps()
         u.up = true;
         return u;
     };
-    d.armFirewall = [](const QString &) { return false; };
+    d.armFirewall = [](const QString &) { return 0; };
     d.disarmFirewall = []() {};
     d.routeMonitor = false;
     return d;

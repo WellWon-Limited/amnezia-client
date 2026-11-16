@@ -33,7 +33,8 @@
 //    group-scoped pass for the service's own sockets on the uplink (MacOSFirewall::scanExemptionRules,
 //    anchor tribe/160.allowScan): user applications never match it (they do not run with the service's
 //    group). Removed when the scan ends (final reply, stop-all, deadline + grace, shutdown) and at service
-//    start (crash recovery).
+//    start (crash recovery). Fail-closed: when the kill switch is ours but the exemption cannot be
+//    loaded, scan_start is refused ({"error":"internal","detail":"kill_switch_exemption"}).
 //
 // What it never does: start, stop or reconfigure a tunnel; register a socket callback; log a request, a
 // reply, a config, a token, a host, an address or an interface name (only ids, codes and sizes); retry.
@@ -176,8 +177,11 @@ struct TribeScanDeps {
     std::function<QByteArray(const QByteArray &message, const QByteArray &hostOptions)> message;
     std::function<bool(int waitMs)> stopAll;
     std::function<TribeScanUplink()> uplink;
-    // The scan-lifetime kill-switch exemption (macOS pf; no-ops elsewhere). arm: true = armed.
-    std::function<bool(const QString &ifname)> armFirewall;
+    // The scan-lifetime kill-switch exemption (macOS pf; no-ops elsewhere). arm: 1 = armed, 0 = not
+    // needed (no kill switch of ours), -1 = needed but failed - the scan is then refused, because probes
+    // into a blocking kill switch would read as unreachable nodes and, for the direct access attempts, as
+    // "the access network cannot reach the probe host" (false exclusion evidence, plan §2.2c, §2.8).
+    std::function<int(const QString &ifname)> armFirewall;
     std::function<void()> disarmFirewall;
     bool routeMonitor = true; // the macOS PF_ROUTE listener
 };

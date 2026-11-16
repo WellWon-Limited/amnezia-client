@@ -215,14 +215,16 @@ void MacOSFirewall::setAnchorWithRules(const QString& anchor, bool enabled, cons
 // AVPN (Scanner, plan R6): the scan-lifetime exemption of the service's probe sockets (macosfirewall.h).
 static const QString kScanAnchor = QStringLiteral("160.allowScan");
 
-bool MacOSFirewall::setScanExemption(const QString& uplinkIfname)
+int MacOSFirewall::setScanExemption(const QString& uplinkIfname)
 {
     clearScanExemption();
+    if (!isInstalled())
+        return 0;
     const QStringList rules = scanExemptionRules(uplinkIfname);
-    if (rules.isEmpty() || !isInstalled())
-        return false;
+    if (rules.isEmpty())
+        return -1;
     setAnchorWithRules(kScanAnchor, true, rules);
-    return isAnchorEnabled(kScanAnchor);
+    return isAnchorEnabled(kScanAnchor) ? 1 : -1;
 }
 
 void MacOSFirewall::clearScanExemption()

@@ -99,6 +99,7 @@ static QJsonObject obj(const QByteArray &b)
 
 struct Harness {
     qint64 clock = 100000;
+    std::atomic<int> armResult{1};
     QHash<quint64, QByteArray> replies;
     TribeScanUplink uplink = phys();
     QMutex uplinkMutex;
@@ -112,9 +113,9 @@ struct Harness {
             QMutexLocker l(&uplinkMutex);
             return uplink;
         };
-        d.armFirewall = [](const QString &ifname) {
+        d.armFirewall = [this](const QString &ifname) {
             fake::engine().note(QStringLiteral("arm:") + ifname);
-            return true;
+            return armResult.load();
         };
         d.disarmFirewall = []() { fake::engine().note(QStringLiteral("disarm")); };
         d.routeMonitor = false;
@@ -520,6 +521,25 @@ static void startPath()
     CHECK_EQ(r, QByteArray(R"({"error":"bad_request","detail":"probe.token"})"));
     order = fake::engine().orderSnapshot();
     CHECK(order == (QList<QString>{QStringLiteral("arm:en7"), QStringLiteral("scan_message:scan_start"), QStringLiteral("disarm")}));
+
+    // The kill switch is ours but its exemption does not load: the scan is refused (fail closed), the
+    // engine never sees it; "not needed" (no kill switch of ours) starts normally without an exemption.
+    fake::engine().reset();
+    fake::engine().reply = ackStart;
+    h.armResult = -1;
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("s-fw")), &r), 0);
+    CHECK_EQ(r, QByteArray(R"({"error":"internal","detail":"kill_switch_exemption"})"));
+    CHECK(scanDecodeReply(r).error == ScanHostError::Internal);
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("scan_message:")), 0);
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("stop_all:500")), 1); // the older scan ends too
+    h.armResult = 0;
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("s-nofw")), &r), 0);
+    CHECK(scanDecodeReply(r).kind == ScanHostReplyKind::Ack);
+    tribeScanBeforeTunnelChange("xray_stop");
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("disarm")), 0); // nothing was armed
+    h.armResult = 1;
 
     // A scan the app never closes: the exemption ends at deadline + grace by itself.
     fake::engine().reset();

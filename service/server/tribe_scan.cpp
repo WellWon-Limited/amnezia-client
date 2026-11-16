@@ -44,6 +44,7 @@ const char kErrUnknownAction[] = R"({"error":"unknown_action"})";
 const char kErrNoUplink[] = R"({"error":"bad_request","detail":"host_options.bind_interface"})";
 const char kErrStartRate[] = R"({"error":"rate_limited","detail":"scan_start"})";
 const char kErrInternal[] = R"({"error":"internal"})";
+const char kErrExemption[] = R"({"error":"internal","detail":"kill_switch_exemption"})";
 
 bool plainIfname(const QString &name)
 {
@@ -320,7 +321,7 @@ TribeScanDeps tribeScanServiceDeps()
 #else
     // Windows: the WFP kill switch already permits the service executable (IPv4 and IPv6 ALE layers,
     // client/platforms/windows/daemon/windowsfirewall.cpp), probes included. Linux: not a Scanner target.
-    d.armFirewall = [](const QString &) { return false; };
+    d.armFirewall = [](const QString &) { return 0; };
     d.disarmFirewall = [] {};
 #endif
     return d;
@@ -471,14 +472,28 @@ QByteArray TribeScanHost::process(const QByteArray &message)
     // Until then the engine's caps offer no awg_mini and none is ever scheduled here.
 
     quint64 serial = 0;
+    bool exemptionFailed = false;
     {
         QMutexLocker fw(&m_fwMutex);
-        const bool armed = m_deps.armFirewall ? m_deps.armFirewall(up.name) : false;
+        const int arm = m_deps.armFirewall ? m_deps.armFirewall(up.name) : 0;
         QMutexLocker l(&m_mutex);
-        m_active.scanId = req.scanId;
-        m_active.serial = ++m_serial;
-        m_active.armed = armed;
-        serial = m_active.serial;
+        if (arm < 0) {
+            exemptionFailed = true;
+            m_active = Active(); // the attempt flushed a previous scan's rule too
+        } else {
+            m_active.scanId = req.scanId;
+            m_active.serial = ++m_serial;
+            m_active.armed = arm > 0;
+            serial = m_active.serial;
+        }
+    }
+    if (exemptionFailed) {
+        // The kill switch is ours and blocks the uplink, and its exemption did not load: fail closed. A scan
+        // still running in the engine lost its rule as well, so it ends too.
+        if (m_everStarted.load() && m_deps.stopAll)
+            m_deps.stopAll(kTribeScanStopForAppMs);
+        qInfo() << "[tribescan] scan_start refused kill_switch_exemption";
+        return QByteArray(kErrExemption);
     }
     m_everStarted.store(true);
     const QByteArray reply = m_deps.message ? m_deps.message(message, tribeScanHostOptions(gen, &up)) : QByteArray(kErrInternal);
