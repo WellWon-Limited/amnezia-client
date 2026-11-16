@@ -25,8 +25,8 @@
     #if defined(Q_OS_IOS)
         #include "core/serviceEngine/IosScanHost.h" // AVPN Scanner (lane L4): the probe host in the tunnel extension
     #endif
-    #if defined(AVPN_SCAN_DAEMON_HOST) && AVPN_SCAN_DAEMON_HOST // AVPN Scanner (lanes L5/W3): set by the integration
-        #include "core/serviceEngine/DaemonScanHost.h"
+    #if !defined(Q_OS_IOS) && !defined(Q_OS_ANDROID) && !defined(MACOS_NE) // AVPN Scanner (lanes L5/W3)
+        #include "core/serviceEngine/DaemonScanHost.h" // the probe host in the root service (avpn.cmake: the same condition)
     #endif
 #endif
 
@@ -43,15 +43,20 @@
 #ifdef AVPN_ENGINE_ENABLED // AVPN Scanner (lane L6b)
 namespace {
 // AVPN: the platform probe host of the Scanner, created by the engine only while features.scanner is on.
-// iOS: IosScanHost (lane L4, in avpn.cmake if(IOS)). macOS desktop / Windows: DaemonScanHost (lanes L5/W3) -
-// the integration defines AVPN_SCAN_DAEMON_HOST=1 next to its sources in avpn.cmake. Elsewhere (Android until
-// lane A3, the macOS NE build) no host: the Scanner shows NoScan host_internal.
+// iOS: IosScanHost (lane L4, avpn.cmake if(IOS)). macOS desktop / Windows (and the Linux desktop build):
+// DaemonScanHost over the root service (lanes L5/W3, avpn.cmake NOT IOS AND NOT ANDROID AND NOT MACOS_NE).
+// Elsewhere (Android until lane A3, the macOS NE build) no host: the Scanner shows NoScan.
+// `caps` = what the coordinator's machine starts from before the host answers its first scan_caps.
 void installScanHost(avpn::AvpnEngineQml *engine) // AVPN
 {
 #if defined(Q_OS_IOS)
     engine->setScanHostFactory(avpn::iosScanKnownCaps(), []() -> avpn::IScanHost * { return new avpn::IosScanHost(); });
-#elif defined(AVPN_SCAN_DAEMON_HOST) && AVPN_SCAN_DAEMON_HOST && !defined(MACOS_NE)
-    engine->setScanHostFactory(avpn::daemonScanKnownCaps(), []() -> avpn::IScanHost * { return new avpn::DaemonScanHost(); });
+#elif !defined(Q_OS_ANDROID) && !defined(MACOS_NE)
+    avpn::ScanHostCaps desktop; // probes with the VPN off; the rest comes with the service's scan_caps
+    desktop.needsVpn = false;
+    engine->setScanHostFactory(desktop, []() -> avpn::IScanHost * {
+        return new avpn::DaemonScanHost(avpn::DaemonScanHost::serviceTransport());
+    });
 #else
     engine->setScanHostFactory(avpn::ScanHostCaps(), nullptr);
 #endif
