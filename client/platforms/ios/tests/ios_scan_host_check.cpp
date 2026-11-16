@@ -49,7 +49,10 @@ static void testKnownCaps()
               && c.dnsPlan == fixture.dnsPlan && c.canVerifyComposite == fixture.canVerifyComposite
               && c.needsVpn && c.platform == QLatin1String("ios"),
           "known caps = the hostIosFull fixture (full 1, legs 4, DNS plan, no composite, needs the VPN)");
-    check(c.maxAwgConcurrent == 0 && !c.awgMini(), "known caps: no awg_mini until the runner (patch 0014) is in the extension");
+    const ScanHostReply refused = scanDecodeReply(QByteArrayLiteral("{\"error\":\"internal\",\"detail\":\"awg_live_peer_unknown\"}"));
+    check(refused.error == ScanHostError::Internal && refused.detail == QLatin1String("awg_live_peer_unknown"),
+          "the awg_mini refusal without the live peer decodes as internal with its detail");
+    check(c.maxAwgConcurrent == fixture.maxAwgConcurrent && c.awgMini(), "known caps: awg_mini as the fixture (2 sessions)");
 }
 
 static void testBounds()

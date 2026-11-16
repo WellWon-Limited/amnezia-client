@@ -12,7 +12,7 @@ import Foundation
 //
 // Covered: the relay round trip (request bytes unchanged; host option `gen` with every message, the
 // interface index and the live AWG peer only with scan_start), the live-peer parse, cancel then polls until
-// "final", the masked awg_mini pool, unknown scan
+// "final", the awg_mini pool by headroom, the refusal of awg_mini without the live AmneziaWG peer, unknown scan
 // actions, the refusal without a physical path, stop-all ordering under the lifecycle gate, the generation
 // element, `gen` of progress / caps / access attempts, caps lowered by memory headroom, the JSON splice, and the
 // byte-for-byte replay of every request and reply of scan_host_vectors.json through the relay. Not covered
@@ -139,7 +139,7 @@ private final class Fixture {
     var bindIndex: UInt32 = 7
     var satisfied = true
     var availableMB: Double?
-    var livePeer: String?
+    var live: TribeScanHost.LivePeer = .notAmneziaWG
     var livePeerAsked = 0
     let generation = TribeScanPathGeneration(epoch: 0x5eed_0000_0000_00ab)
     let gate = XrayNativeLifecycleGate()
@@ -151,7 +151,7 @@ private final class Fixture {
             TribeScanPathInfo(bindIndex: self.bindIndex, satisfied: self.satisfied, element: self.generation.element)
         },
         availableMB: { [unowned self] in self.availableMB },
-        liveAwgPeer: { [unowned self] in self.livePeerAsked += 1; return self.livePeer },
+        liveAwgPeer: { [unowned self] in self.livePeerAsked += 1; return self.live },
         log: { [unowned self] line in self.logLock.lock(); self.logs.append(line); self.logLock.unlock() })
 
     init() {
@@ -456,9 +456,11 @@ private func testCapsByHeadroom() {
     expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: nil) == engine, "unknown headroom: the engine's pools")
     expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 11.9) == P(), "below the start guard: no pool")
     expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 0) == P(), "0 MB: no pool")
-    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 12) == P(full: 1, leg: 0, awg: 1), "12 MB: a full probe, no leg instance")
-    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 13.5) == P(full: 1, leg: 2, awg: 1), "13.5 MB: 2 legs")
-    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 16) == P(full: 1, leg: 4, awg: 2), "16 MB: 4 legs")
+    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 12) == P(full: 1, leg: 0, awg: 0), "12 MB: a full probe only")
+    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 13.4) == P(full: 1, leg: 1, awg: 0), "13.4 MB: no room for an AWG session")
+    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 13.5) == P(full: 1, leg: 2, awg: 1), "13.5 MB: 2 legs, 1 AWG session")
+    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 15.4) == P(full: 1, leg: 3, awg: 1), "15.4 MB: 1 AWG session")
+    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 16) == P(full: 1, leg: 4, awg: 2), "16 MB: 4 legs, 2 AWG sessions")
     expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 40) == engine, "plenty: the engine's pools")
     expect(TribeScanCapsPolicy.pools(engine: P(full: 1, leg: 6, awg: 0), availableMB: 40).awg == 0, "never more than the engine offers")
 
@@ -507,7 +509,7 @@ private func testLivePeerAndCancel() {
 
     // scan_start on an AWG tunnel carries it; nothing else does.
     let f = Fixture()
-    f.livePeer = keyOnly
+    f.live = .known(keyOnly ?? "")
     let element = f.generation.element.json
     _ = f.send(startJSON)
     expect(Stub.snapshot().last?.options == "{\"bind_interface_index\":7,\"gen\":\(element),\"awg_live_peer\":\(keyOnly ?? "")}",
@@ -528,16 +530,59 @@ private func testLivePeerAndCancel() {
         expect(f.send(#"{"action":"scan_poll","scan_id":"s1","since":3}"#) == progress, "poll after cancel (final \(final)) relayed unchanged")
     }
 
-    // The engine's awg_mini pool stays closed on iOS.
-    expect(!TribeScanHost.awgMiniOffered, "awg_mini is not offered by this build")
+    // The engine's awg_mini pool passes through, lowered by headroom; no headroom for one session = no kind.
+    expect(TribeScanHost.awgMiniOffered, "awg_mini is offered by this build")
     let caps = #"{"type":"scan_caps","version":"tribe-scan-v1","max_full_concurrent":1,"max_leg_concurrent":6,"max_awg_concurrent":2,"can_verify_composite":false,"dns_plan":true,"reach_stage":true,"needs_vpn":true,"kinds":["xray_full","xray_leg","awg_mini"],"mem_mb":12,"platform":"ios"}"#
     Stub.reply = bytes(caps)
     f.availableMB = 40
-    let out = jsonObject(bytes(f.send(#"{"action":"scan_caps"}"#)))
+    expect(f.send(#"{"action":"scan_caps"}"#) == text(insertingAtClose(bytes(caps), ",\"gen\":\(element)")),
+           "plenty of headroom: the engine's awg_mini pool as it is")
+    f.availableMB = 14
+    var out = jsonObject(bytes(f.send(#"{"action":"scan_caps"}"#)))
+    expect((out?["max_awg_concurrent"] as? Int) == 1 && ((out?["kinds"] as? [String]) ?? []).contains("awg_mini"),
+           "14 MB: one AWG session (\(out ?? [:]))")
+    f.availableMB = 13
+    out = jsonObject(bytes(f.send(#"{"action":"scan_caps"}"#)))
     expect((out?["max_awg_concurrent"] as? Int) == 0 && (out?["kinds"] as? [String]) == ["xray_full", "xray_leg"],
-           "the awg_mini pool and kind are masked")
-    expect((out?["max_leg_concurrent"] as? Int) == 6 && (out?["max_full_concurrent"] as? Int) == 1 && out?["mem_available_mb"] == nil,
-           "masking alone changes no other pool and says no headroom")
+           "13 MB: no AWG session, the kind is gone")
+}
+
+private func testLivePeerUnknown() {
+    let awgStart = startJSON.replacingOccurrences(of: #""kind":"xray_full""#, with: #""kind":"awg_mini""#)
+    expect(TribeScanHost.hasAwgMini(bytes(awgStart)) && !TribeScanHost.hasAwgMini(bytes(startJSON)), "awg_mini candidates detected")
+    expect(!TribeScanHost.hasAwgMini(bytes(#"{"action":"scan_add","scan_id":"s","candidates":[{"id":"x","kind":"xray_leg","config":"{\"kind\":\"awg_mini\"}"}]}"#)),
+           "an awg_mini text inside a config is not a candidate kind")
+    let refusal = #"{"error":"internal","detail":"awg_live_peer_unknown"}"#
+
+    // AmneziaWG tunnel, peer not readable: a start with awg_mini candidates is refused before the engine.
+    var f = Fixture()
+    f.live = .unknown
+    expect(f.send(awgStart) == refusal, "awg_mini start without the live peer refused")
+    expect(Stub.snapshot().isEmpty, "the refused start never reaches the engine")
+    expect(f.logs.contains { $0.contains("refused: awg_mini without the live AmneziaWG peer") }, "the refusal is logged")
+
+    // The same scan without awg_mini goes through (no live peer in the options); a later add with awg_mini is
+    // refused, an add without it relayed.
+    _ = f.send(startJSON)
+    expect(Stub.snapshot().count == 1 && !(Stub.snapshot().last?.options ?? "").contains("awg_live_peer"), "start without awg_mini relayed")
+    let awgAdd = #"{"action":"scan_add","scan_id":"s1","candidates":[{"id":"9","kind":"awg_mini","config":"{}","entry":null}]}"#
+    expect(f.send(awgAdd) == refusal && Stub.snapshot().count == 1, "awg_mini add for that scan refused")
+    _ = f.send(#"{"action":"scan_add","scan_id":"s1","candidates":[{"id":"8:xray","kind":"xray_full","config":"{}","entry":null}]}"#)
+    expect(Stub.snapshot().count == 2, "an add without awg_mini relayed")
+
+    // Known peer: the awg_mini start carries it, the add is relayed.
+    f = Fixture()
+    f.live = .known(#"{"public_key":"00"}"#)
+    _ = f.send(awgStart)
+    expect((Stub.snapshot().last?.options ?? "").contains(#""awg_live_peer":{"public_key":"00"}"#), "awg_mini start with the live peer")
+    _ = f.send(awgAdd)
+    expect(Stub.snapshot().count == 2, "awg_mini add relayed once the scan carries the live peer")
+
+    // Not an AmneziaWG tunnel: nothing to protect, awg_mini relayed without the option.
+    f = Fixture()
+    f.live = .notAmneziaWG
+    _ = f.send(awgStart)
+    expect(Stub.snapshot().count == 1 && !(Stub.snapshot().last?.options ?? "").contains("awg_live_peer"), "Xray tunnel: awg_mini relayed")
 }
 
 private func testJSONSpans() {
@@ -633,7 +678,8 @@ private func replayVectors(_ dir: String) {
             continue
         }
         spliced += 1
-        let awgOffered = type == "scan_caps" && ((o.value("max_awg_concurrent").flatMap { TribeScanJSON.int(input, $0) } ?? 0) > 0)
+        let awgOffered = !TribeScanHost.awgMiniOffered && type == "scan_caps"
+            && ((o.value("max_awg_concurrent").flatMap { TribeScanJSON.int(input, $0) } ?? 0) > 0)
         if o.value("gen") == nil && !awgOffered {
             expect(out == insertingAtClose(input, ",\"gen\":\(element.json)"), "reply \(name): exactly the engine's bytes + gen")
         }
@@ -686,6 +732,7 @@ struct ScanBridgeTests {
         testProgressGen()
         testCapsByHeadroom()
         testLivePeerAndCancel()
+        testLivePeerUnknown()
         testJSONSpans()
         replayVectors(args[1])
         if failures > 0 {
