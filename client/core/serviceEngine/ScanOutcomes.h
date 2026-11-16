@@ -17,6 +17,9 @@
 //    `rtt_ms` (one full-path round trip: the probe's second-request first byte, the live ms for a connect) is
 //    sent for works / slow only.
 //  - Batches of at most kScanOutcomesMaxBatch items (SCAN_OUTCOMES_MAX_BATCH default 32).
+//  - `evidence` ("direct" | "exclusion", plan §2.8) is kept on the item but NOT sent while the contract's
+//    PathOutcomeItem is closed (additionalProperties false; plan §6 gap 9): kScanOutcomeEvidenceAccepted stays
+//    false until the server accepts the field, so an exclusion row is reported as plain works.
 // Nothing device-identifying goes in: no address, token, config or net token.
 //
 // Upstream Amnezia has no counterpart.
@@ -34,6 +37,8 @@
 namespace avpn {
 
 inline constexpr int kScanOutcomesMaxBatch = 32;
+// PathOutcomeItem.evidence / DoctorScanRow.evidence (plan §6 gap 9): off until the server schema has it.
+inline constexpr bool kScanOutcomeEvidenceAccepted = false;
 
 enum class ScanOutcomeStage { Cache, Reach, Data, Connect };
 
@@ -68,6 +73,7 @@ struct ScanOutcomeItem {
     qint64 durationMs = -1;
     QString probe;         // "tunnel" | "full" | "leg" | "awg_mini" ("" = not sent)
     int rttMs = -1;
+    QString evidence;      // "exclusion" for a row proven by exclusion ("" = direct); sent only when accepted
 
     QJsonObject toJson(const QString &networkKey) const
     {
@@ -88,6 +94,8 @@ struct ScanOutcomeItem {
             o.insert(QStringLiteral("probe"), probe);
         if (rttMs >= 0 && scanClassWorking(outcome))
             o.insert(QStringLiteral("rtt_ms"), qMin(rttMs, 600000));
+        if (kScanOutcomeEvidenceAccepted && scanClassWorking(outcome))
+            o.insert(QStringLiteral("evidence"), evidence.isEmpty() ? QStringLiteral("direct") : evidence);
         return o;
     }
 };

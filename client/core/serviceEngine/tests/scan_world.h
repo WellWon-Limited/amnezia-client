@@ -15,10 +15,12 @@
 //   connect_failed {node_id}   attempt_ended {}   check_tapped {}   report_link_tapped {}
 //   report_check_started {}   report_check_progress {step, total}   report_check_done {delivery, report_id}
 //   connect_and_scan_tapped {}   live_probe_result {node_id, facts (a data ITEM of ScanHostContract.h)}
-//   host_cancel_ack {scan_id, bytes_spent}   tick {}
-//   opened also takes connect_on_open (default true); network = {kind, key, generation}
-//   network = {kind, key}; current = {node_id, live, connecting, data_flowing, failed, live_rtt_ms, origin,
-//   label, cc, transport, version, tier}; cached = ScanTypes.h scanCachedResultToJson.
+//   host_cancel_ack {scan_id, bytes_spent}   host_freeze_ack {scan_id, spent, reserved}
+//   app_request_done {request_id, bytes}   report_queue_state {full}   tick {}
+//   opened also takes connect_on_open (default true); manifest_ready also api_bytes, ru_split_on
+//   network = {kind, key, fingerprint, sources: [{source, epoch (16 hex), counter}]}; current = {node_id, live,
+//   connecting, data_flowing, failed, live_rtt_ms, origin, label, cc, transport, version, tier};
+//   cached = ScanTypes.h scanCachedResultToJson.
 #pragma once
 
 #include "../ScanAutoRace.h"
@@ -43,10 +45,27 @@ inline constexpr qint64 kT0 = 1789000000000LL; // fake wall clock origin
 
 // --- JSON of inputs --------------------------------------------------------------------------------------------
 
+inline constexpr quint64 kAppEpoch = 0xa1a1a1a1a1a1a1a1ULL; // the app monitor's epoch in this process
+inline constexpr quint64 kNeEpoch = 0x0e0e0e0e0e0e0e0eULL;  // the probe host's monitor epoch
+
+// A test network: the app's path monitor at `counter`, the weak fingerprint of kind + key (+ a gateway hash).
+inline ScanNetwork scanNet(ScanNetKind kind, const QString &key, qint64 counter = 1, const QString &gateway = QString())
+{
+    ScanNetwork n;
+    n.kind = kind;
+    n.key = key;
+    n.sources = {ScanNetSource{QStringLiteral("app"), kAppEpoch, counter}};
+    n.fingerprint = scanNetFingerprint(QLatin1String(scanNetKindName(kind)), key, gateway);
+    return n;
+}
+
 inline QJsonObject netJson(const ScanNetwork &n)
 {
+    QJsonArray src;
+    for (const ScanNetSource &x : n.sources)
+        src << scanNetSourceToJson(x);
     return QJsonObject{{QStringLiteral("kind"), QLatin1String(scanNetKindName(n.kind))}, {QStringLiteral("key"), n.key},
-                       {QStringLiteral("generation"), double(n.generation)}};
+                       {QStringLiteral("fingerprint"), n.fingerprint}, {QStringLiteral("sources"), src}};
 }
 
 inline ScanNetwork netFrom(const QJsonObject &o)
@@ -54,7 +73,12 @@ inline ScanNetwork netFrom(const QJsonObject &o)
     ScanNetwork n;
     n.kind = scanNetKindFrom(o.value(QLatin1String("kind")).toString());
     n.key = o.value(QLatin1String("key")).toString(QStringLiteral("unknown"));
-    n.generation = qint64(o.value(QLatin1String("generation")).toDouble(0));
+    n.fingerprint = o.value(QLatin1String("fingerprint")).toString();
+    for (const QJsonValue &v : o.value(QLatin1String("sources")).toArray()) {
+        ScanNetSource x;
+        if (scanNetSourceFromJson(v, x))
+            n.sources << x;
+    }
     return n;
 }
 
@@ -183,6 +207,9 @@ inline ScanManifestInput manifestInputFrom(const QJsonObject &a)
     in.restrictCountry = a.value(QLatin1String("restrict_country")).toString();
     in.awgMiniEnabled = a.value(QLatin1String("awg_mini_enabled")).toBool();
     in.awgProbeIpKnown = a.value(QLatin1String("awg_probe_ip_known")).toBool();
+    in.strictUnverifiable = a.value(QLatin1String("strict_unverifiable")).toBool();
+    in.apiBytes = qint64(a.value(QLatin1String("api_bytes")).toDouble(-1));
+    in.ruSplitOn = a.value(QLatin1String("ru_split_on")).toBool(true);
     return in;
 }
 
@@ -217,6 +244,12 @@ inline ScanStep applyScanEvent(ScanMachine &m, const QJsonObject &ev, bool *know
         return m.liveProbeResult(a.value(QLatin1String("node_id")).toString(), factsFrom(a.value(QLatin1String("facts")).toObject()), now);
     if (e == QLatin1String("host_cancel_ack"))
         return m.hostCancelAck(a.value(QLatin1String("scan_id")).toString(), qint64(a.value(QLatin1String("bytes_spent")).toDouble()), now);
+    if (e == QLatin1String("host_freeze_ack"))
+        return m.hostFreezeAck(a.value(QLatin1String("scan_id")).toString(), qint64(a.value(QLatin1String("spent")).toDouble()),
+                               qint64(a.value(QLatin1String("reserved")).toDouble()), now);
+    if (e == QLatin1String("app_request_done"))
+        return m.appRequestDone(a.value(QLatin1String("request_id")).toString(), qint64(a.value(QLatin1String("bytes")).toDouble(-1)), now);
+    if (e == QLatin1String("report_queue_state")) return m.reportQueueState(a.value(QLatin1String("full")).toBool(), now);
     if (e == QLatin1String("closed")) return m.closed(now);
     if (e == QLatin1String("stop")) return m.stopTapped(now);
     if (e == QLatin1String("retry")) return m.retryTapped(now);
@@ -315,7 +348,7 @@ struct World {
     QString name;
     QStringList rules;
     ScanHostCaps caps;
-    ScanNetwork net{ScanNetKind::Wifi, QStringLiteral("wifi:asn:64500")};
+    ScanNetwork net = scanNet(ScanNetKind::Wifi, QStringLiteral("wifi:asn:64500"));
     QList<NodeSpec> nodes;
     QMap<QString, Outcome> out;
     QString current;           // live connection at open
@@ -338,6 +371,21 @@ struct World {
     bool awgMini = false;      // features.scanner_awg_mini
     bool awgIpKnown = true;
     bool liveProbeWorks = true; // the sized check through the live tunnel
+    // the probe host on a stop (plan §2.2b step 5)
+    enum class Stop { Final, CancelAckTotal, AckNoFinal, NoAck };
+    Stop stop = Stop::Final;
+    // the host's direct access attempts (plan §2.2c): "answered" (200 with facts), "http_error" (an HTTP error
+    // status), "network_error" (no HTTP answer), "none" (the host makes none); close "" = as open
+    QString accessOpen = QStringLiteral("answered");
+    QString accessClose;
+    int hostGenBumpAtMs = -1;   // the host's path monitor counts a change at this offset after the host start
+    // the coordinator's app requests: actual bytes = this percent of the reservation; cutApp = the request
+    // whose answer passes its reservation (cut there; for the batch the grants then fail with transport)
+    int appActualPct = 50;
+    QString cutApp;
+    bool ruSplitOn = true;
+    bool strict = false;        // features.upstream_unverifiable_strict
+    int manifestBytes = 20480;  // what the manifest + token really cost (a 304 + the token; a full 200 ~ 270000)
     // scripted events: time offset -> event builder (gets the driver to read state)
     QList<QPair<qint64, std::function<QJsonObject(qint64)>>> script;
     qint64 runMs = 20000;
@@ -419,7 +467,9 @@ inline QJsonObject manifestArgs(const World &w)
     return QJsonObject{{QStringLiteral("manifest"), manifestBody(w)}, {QStringLiteral("own_nodes"), own},
                        {QStringLiteral("fresh_failures"), QJsonArray()}, {QStringLiteral("last_known_good"), w.lastKnownGood},
                        {QStringLiteral("access"), QJsonObject{{QStringLiteral("asn"), 64500}, {QStringLiteral("net_token"), QStringLiteral("net-access")}}},
-                       {QStringLiteral("awg_mini_enabled"), w.awgMini}, {QStringLiteral("awg_probe_ip_known"), w.awgIpKnown}};
+                       {QStringLiteral("awg_mini_enabled"), w.awgMini}, {QStringLiteral("awg_probe_ip_known"), w.awgIpKnown},
+                       {QStringLiteral("api_bytes"), w.manifestBytes}, {QStringLiteral("ru_split_on"), w.ruSplitOn},
+                       {QStringLiteral("strict_unverifiable"), w.strict}};
 }
 
 inline ScanCurrent liveOf(const World &w, const QString &id, bool working)
@@ -452,6 +502,8 @@ struct Recorded {
     qint64 spent = 0;
     qint64 reserved = 0;
     qint64 cap = -1;
+    qint64 allowance = -1;     // the scan's one allowance (F6) and what of it is spent or reserved
+    qint64 allowanceUsed = 0;
 };
 
 // The driver: the coordinator + host + engine stand-in, all on the fake clock.
@@ -500,6 +552,10 @@ public:
     ScanHostByteGate gate;
     bool hostActive = false;
     bool hostEnded = false;
+    bool frozen = false;
+    bool finalSent = false;
+    bool closingReserved = false;
+    ScanAccessAttempt opening, closing;
     QString hostReason;
     qint64 polledSeq = 0;
     qint64 nextPoll = -1;
@@ -513,7 +569,7 @@ public:
     {
         now = qint64(e.value(QLatin1String("now_ms")).toDouble());
         const ScanStep s = applyScanEvent(m, e);
-        Recorded r{e, s, scanViewToJson(m.view(now)), m.spentBytes(), m.leaseReservedBytes(), m.capBytes()};
+        Recorded r{e, s, scanViewToJson(m.view(now)), m.spentBytes(), m.leaseReservedBytes(), m.capBytes(), m.allowanceBytes(), m.allowanceUsed()};
         steps << r;
         react(s);
         return s;
@@ -536,7 +592,7 @@ public:
                 take(pending.firstKey());
             for (const auto &p : scriptAt)
                 take(p.first);
-            if (hostActive && !hostEnded)
+            if (hostActive && !finalSent)
                 take(nextPoll);
             take(lastWake);
             if (t < 0 || t > until)
@@ -566,7 +622,7 @@ public:
                 }
                 continue;
             }
-            if (hostActive && !hostEnded && nextPoll == t) {
+            if (hostActive && !finalSent && nextPoll == t) {
                 poll(t);
                 continue;
             }
@@ -594,6 +650,7 @@ public:
     void react(const ScanStep &s)
     {
         for (const ScanAction &a : s.actions) {
+            appDone(a);
             switch (a.kind) {
             case ScanActionKind::RequestManifest:
                 if (w.manifestUnavailable)
@@ -608,13 +665,12 @@ public:
                 for (const ScanCandidate &c : a.candidates)
                     hostAdd(c, now);
                 break;
-            case ScanActionKind::StopHostScan: {
-                hostActive = false;
-                // the host stops every probe and acknowledges with the final total (F7)
-                const qint64 at = now + 120;
-                schedule(at, ev("host_cancel_ack", at, {{QStringLiteral("scan_id"), a.scanId}, {QStringLiteral("bytes_spent"), double(gate.spent() + 4096)}}));
+            case ScanActionKind::FreezeHostScan:
+                hostFreeze(a.scanId);
                 break;
-            }
+            case ScanActionKind::StopHostScan:
+                hostCancel(a.scanId);
+                break;
             case ScanActionKind::ProbeLiveTunnel: {
                 const qint64 at = now + 600;
                 schedule(at, ev("live_probe_result", at, {{QStringLiteral("node_id"), a.nodeId}, {QStringLiteral("facts"), scanProbeFactsToJson(liveFacts(a.nodeId))}}));
@@ -625,7 +681,9 @@ public:
                 const qint64 at = now + w.leaseDelayMs; // one signed answer; the coordinator reports each item
                 for (const QString &id : a.ids) {
                     leasesAsked << id;
-                    if (w.leaseRefuse.contains(id))
+                    if (w.cutApp == QLatin1String("batch")) // the answer passed its reservation: cut, no grants
+                        schedule(at, ev("lease_refused", at, {{QStringLiteral("node_id"), id}, {QStringLiteral("code"), QStringLiteral("transport")}}));
+                    else if (w.leaseRefuse.contains(id))
                         schedule(at, ev("lease_refused", at, {{QStringLiteral("node_id"), id}, {QStringLiteral("code"), w.leaseRefuse.value(id)}}));
                     else
                         schedule(at, ev("lease_granted", at, {{QStringLiteral("node_id"), id},
@@ -690,6 +748,21 @@ public:
         }
     }
 
+    // The coordinator reports the real bytes of every app request it made (the manifest's come with
+    // manifest_ready, the live probe's with its result): a share of the reservation, or all of it when cut.
+    void appDone(const ScanAction &a)
+    {
+        if (a.requestId.isEmpty() || a.kind == ScanActionKind::RequestManifest || a.kind == ScanActionKind::ProbeLiveTunnel)
+            return;
+        const QString what = a.requestId.section(QLatin1Char('/'), 1).section(QLatin1Char('#'), 0, 0);
+        const bool cut = !w.cutApp.isEmpty() && what == w.cutApp;
+        const qint64 bytes = cut ? a.costBytes : a.costBytes * w.appActualPct / 100;
+        appBytesReported += bytes;
+        const qint64 at = now + (a.kind == ScanActionKind::StartLightChecks ? 900 : a.kind == ScanActionKind::RequestProbeBatch ? w.leaseDelayMs : 60);
+        schedule(at, ev("app_request_done", at, {{QStringLiteral("request_id"), a.requestId}, {QStringLiteral("bytes"), double(bytes)}}));
+    }
+    qint64 appBytesReported = 0;
+
     ScanProbeFacts liveFacts(const QString &id) const
     {
         const NodeSpec *n = specOf(w, id);
@@ -753,6 +826,32 @@ public:
     QSet<QString> triedFail;
 
     // --- fake host --------------------------------------------------------------------------------------
+    ScanNetSource hostGen() const
+    {
+        const bool bumped = w.hostGenBumpAtMs >= 0 && now >= hostT0 + w.hostGenBumpAtMs;
+        return ScanNetSource{QStringLiteral("ne"), kNeEpoch, bumped ? 2 : 1};
+    }
+
+    // One direct access attempt (plan §2.2c) admitted by the gate under `id`; mode as World::accessOpen.
+    ScanAccessAttempt attempt(const QString &mode, const QString &id, bool reserved)
+    {
+        ScanAccessAttempt x;
+        if (mode == QLatin1String("none") || (!reserved && !gate.admit(id, limits.netinfoCostBytes)))
+            return x;
+        x.attempted = true;
+        x.atMs = now - hostT0;
+        x.hasGen = true;
+        x.gen = hostGen();
+        x.httpAnswered = mode != QLatin1String("network_error");
+        if (mode == QLatin1String("answered")) {
+            x.facts.asn = 64500;
+            x.facts.netToken = QStringLiteral("net-access");
+        }
+        gate.finish(id, x.httpAnswered ? 3000 : 1200);
+        spent = gate.spent();
+        return x;
+    }
+
     void hostStart(const ScanAction &a)
     {
         hostId = a.scanId;
@@ -768,11 +867,100 @@ public:
         polledSeq = 0;
         hostActive = true;
         hostEnded = false;
+        frozen = false;
+        finalSent = false;
         hostReason.clear();
         simAt = now;
         nextPoll = now + 300;
+        // the opening attempt first, then the closing attempt's reservation for the whole scan
+        opening = attempt(w.accessOpen, QStringLiteral("netinfo_open"), false);
+        closingReserved = w.accessOpen != QLatin1String("none") && gate.admit(QStringLiteral("netinfo_close"), limits.netinfoCostBytes);
+        closing = ScanAccessAttempt();
         for (const ScanCandidate &c : a.candidates)
             hostAdd(c, now);
+    }
+
+    // scan_freeze: no admission from now on; the ack carries spent + reserved (unless this host never acks).
+    void hostFreeze(const QString &scanId)
+    {
+        if (scanId != hostId)
+            return;
+        frozen = true;
+        gate.freeze();
+        if (w.stop == World::Stop::NoAck)
+            return;
+        const qint64 at = now + 30;
+        schedule(at, ev("host_freeze_ack", at, {{QStringLiteral("scan_id"), scanId}, {QStringLiteral("spent"), double(gate.spent())},
+                                                {QStringLiteral("reserved"), double(gate.reserved())}}));
+    }
+
+    // The host ends its scan (cancel, deadline): probes in flight stop, then the closing attempt.
+    void hostEnd(const QString &reason)
+    {
+        for (HC &h : hq)
+            if (!h.done && h.startAt >= 0) {
+                ScanProbeFacts f;
+                f.id = h.probeId;
+                f.stage = ScanStage::Data;
+                f.seq = ++seq;
+                f.error = reason == QLatin1String("deadline") ? ScanProbeError::Deadline : ScanProbeError::Cancelled;
+                f.spentBytes = qMin<qint64>(h.c.costBytes, 9000);
+                gate.finish(h.probeId, f.spentBytes);
+                items << f;
+                h.done = true;
+            } else if (!h.done) {
+                h.done = true;
+            }
+        if (closingReserved && !closing.attempted)
+            closing = attempt(w.accessClose.isEmpty() ? w.accessOpen : w.accessClose, QStringLiteral("netinfo_close"), true);
+        spent = gate.spent();
+        hostEnded = true;
+        hostReason = reason;
+    }
+
+    // scan_cancel: everything stops; the totals come in the final progress or in the cancel ack.
+    void hostCancel(const QString &scanId)
+    {
+        if (scanId != hostId || finalSent)
+            return;
+        hostEnd(QStringLiteral("cancelled"));
+        hostActive = false;
+        if (w.stop == World::Stop::AckNoFinal || w.stop == World::Stop::NoAck)
+            return;
+        finalSent = true;
+        const qint64 at = now + 120;
+        if (w.stop == World::Stop::CancelAckTotal)
+            schedule(at, ev("host_cancel_ack", at, {{QStringLiteral("scan_id"), scanId}, {QStringLiteral("bytes_spent"), double(gate.spent())}}));
+        else
+            schedule(at, ev("host_progress", at, {{QStringLiteral("reply"), scanEncodeProgress(progressNow(true))}}));
+    }
+
+    ScanHostProgress progressNow(bool finalTotals)
+    {
+        ScanHostProgress p;
+        p.scanId = hostId;
+        p.seq = seq;
+        bool reachLeft = false;
+        bool allDone = true;
+        for (const HC &h : hq) {
+            reachLeft = reachLeft || (h.reachAt >= 0 && !h.reachEmitted);
+            allDone = allDone && h.done;
+        }
+        p.phase = hostEnded ? QStringLiteral("done") : reachLeft ? QStringLiteral("reach") : QStringLiteral("data");
+        for (const ScanProbeFacts &f : items)
+            if (f.seq > polledSeq)
+                p.items << f;
+        polledSeq = seq;
+        p.bytesSpent = spent;
+        p.done = hostEnded || allDone;
+        p.finalTotals = finalTotals;
+        p.bytesReserved = finalTotals ? 0 : gate.reserved();
+        p.reason = hostEnded ? hostReason : allDone ? QStringLiteral("complete") : QString();
+        p.access = opening;
+        p.accessClose = closing;
+        p.hasGen = true;
+        p.gen = hostGen();
+        return p;
     }
 
     void hostAdd(const ScanCandidate &c, qint64 at)
@@ -860,6 +1048,8 @@ public:
             }
             f.spentBytes = qMin<qint64>(h.c.costBytes, 1024 + f.bytesReceived + 16384);
         }
+        f.startMs = h.startAt - hostT0;
+        f.endMs = t - hostT0;
         gate.finish(h.probeId, f.spentBytes);
         spent = gate.spent();
         items << f;
@@ -873,8 +1063,10 @@ public:
             return;
         for (qint64 x = simAt; x <= t; x += 10) {
             if (x >= hostDeadline) {
-                hostEnded = true;
-                hostReason = QStringLiteral("deadline");
+                const qint64 keep = now;
+                now = x;
+                hostEnd(QStringLiteral("deadline"));
+                now = keep;
                 break;
             }
             for (HC &h : hq) {
@@ -901,7 +1093,7 @@ public:
                     emitData(h, x);
             }
             for (HC &h : hq) {
-                if (h.done || h.startAt >= 0 || h.readyAt < 0 || x < h.readyAt)
+                if (frozen || h.done || h.startAt >= 0 || h.readyAt < 0 || x < h.readyAt)
                     continue;
                 int busy = 0;
                 for (const HC &o : hq)
@@ -928,24 +1120,11 @@ public:
 
     void poll(qint64 t)
     {
-        ScanHostProgress p;
-        p.scanId = hostId;
-        p.seq = seq;
-        bool reachLeft = false;
-        bool allDone = true;
-        for (const HC &h : hq) {
-            reachLeft = reachLeft || (h.reachAt >= 0 && !h.reachEmitted);
-            allDone = allDone && h.done;
-        }
-        p.phase = hostEnded ? QStringLiteral("done") : reachLeft ? QStringLiteral("reach") : QStringLiteral("data");
-        for (const ScanProbeFacts &f : items)
-            if (f.seq > polledSeq)
-                p.items << f;
-        polledSeq = seq;
-        p.bytesSpent = spent;
-        p.bytesReserved = gate.reserved();
-        p.done = hostEnded || allDone;
-        p.reason = hostEnded ? hostReason : allDone ? QStringLiteral("complete") : QString();
+        // A host that ended by itself (deadline) sends its final progress once; polls stop after it.
+        const bool fin = hostEnded && !finalSent;
+        if (fin)
+            finalSent = true;
+        const ScanHostProgress p = progressNow(fin);
         nextPoll = t + 300;
         stepAndWake(ev("host_progress", t, {{QStringLiteral("reply"), scanEncodeProgress(p)}}));
     }

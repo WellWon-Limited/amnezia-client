@@ -6,12 +6,13 @@
 // key that is absent uses the compiled default, a value outside the range is clamped, a non-finite one
 // falls back to the default; the clamp lives here, in code, so an operator typo cannot switch a rule off.
 //
-// Three groups of keys:
+// Four groups of keys:
 //  1. published by the server (contract 1.5.0, upstream-scan/src/tribe_backend/config.py SCAN_CLIENT_NUMBERS,
 //     incl. the plan's G5 numbers): defaults and ranges copied from the server's own clamps;
 //  2. being added with the AWG probe (awg-probe-plan.md §6.1, contract 1.6.0): read by those exact names;
-//  3. proposed by this lane (not published): read by these names - listed in the lane report so the backend
-//     lane can add them.
+//  3. not published yet (plan v2.2 §6 gap 1): compiled constants until the server adds these exact names;
+//  4. not published yet (plan v2.2 §2.2b, §6 gap 7): the worst-case costs of the one allowance (clamps
+//     x0.5..x4 of the default) and the freeze / drain waits - the same: compiled until published.
 // scan_shade_ms also has a compiled fallback outside a manifest (ShadeQueue.h::shadeTimingFrom). The limit of a
 // racing probe (ScanAutoRace.h) is a compiled constant there: racing is not part of this release.
 // scanTunableTable() enumerates every key with its default and range (tests and the REMOTE-TUNING registry).
@@ -65,13 +66,25 @@ struct ScanTunables {
     int awgConcurrency = 0;
     int awgHandshakeMs = 1500;
     int awgPrimeEchoes = 1;
-    // 3. to be added by the server lane with exactly these names (plan v2 §6 gap 1)
+    // 3. to be added by the server lane with exactly these names (plan v2.2 §6 gap 1)
     int slowTtfbMs = 1500;
     int slowT64Ms = 3000;
     int entryIpSpacingMs = 300;
     int lightTimeoutMs = 7000;
     int attemptHintTtlS = 120;
     int followUpMinLeftMs = 3000;
+    // 4. to be added by the server lane with exactly these names (plan v2.2 §2.2b, §6 gap 7): the worst-case
+    //    costs reserved inside the scan's ONE allowance, and the freeze / drain waits of a stopping scan
+    int costApiBytes = 10240;
+    int costManifestBytes = 270336;
+    int costBatchBytes = 12288;
+    int costConfigBytes = 262144;
+    int costTunnelProbeBytes = 82944;
+    int costLightBytes = 40960;
+    int costOutcomesBytes = 16384;
+    int costNetinfoBytes = 10240;
+    int freezeAckMs = 1000;
+    int drainMs = 2000;
 
     static ScanTunables fromNumbers(const QMap<QString, double> &numbers);
     static ScanTunables fromJson(const QJsonObject &numbers);
@@ -80,7 +93,7 @@ struct ScanTunables {
 // The single authoritative table of the Scanner's numbers: key, field, default, min, max, unit, group, meaning.
 // The default is the compiled fallback for an absent key (and the value the server should publish); min..max
 // is the clamp applied here whatever the server sends. Groups: 1 published (1.5.0), 2 being added with the
-// AWG probe (1.6.0), 3 to be added by the server lane with these names.
+// AWG probe (1.6.0), 3 and 4 to be added by the server lane with these names (plan v2.2 §6 gaps 1 and 7).
 struct ScanTunableSpec {
     const char *key;
     int ScanTunables::*field;
@@ -135,6 +148,16 @@ inline const QList<ScanTunableSpec> &scanTunableTable()
         {"scan_light_timeout_ms", &ScanTunables::lightTimeoutMs, 7000, 2000, 20000, "ms", 3, "bound of the card's light checks (stage «Проверяем ваше подключение»)"},
         {"scan_attempt_hint_ttl_s", &ScanTunables::attemptHintTtlS, 120, 10, 600, "s", 3, "life of a tap's attempt order hint in the engine"},
         {"scan_followup_min_left_ms", &ScanTunables::followUpMinLeftMs, 3000, 1000, 30000, "ms", 3, "a full follow-up of a provider leg starts only with this much scan time left"},
+        {"scan_cost_api_bytes", &ScanTunables::costApiBytes, 10240, 5120, 40960, "bytes", 4, "worst case of one small API request (scan token, batch release, a 304 manifest revalidation): 8 KiB TLS + 2 KiB"},
+        {"scan_cost_manifest_bytes", &ScanTunables::costManifestBytes, 270336, 135168, 1081344, "bytes", 4, "worst case of a full manifest answer (signed manifest cap 256 KiB + TLS)"},
+        {"scan_cost_batch_bytes", &ScanTunables::costBatchBytes, 12288, 6144, 49152, "bytes", 4, "worst case of the probe-batch answer without configs (<= 12 items + signature + TLS)"},
+        {"scan_cost_config_bytes", &ScanTunables::costConfigBytes, 262144, 131072, 1048576, "bytes", 4, "worst case of one included config (Wi-Fi only; profile cap 256 KiB)"},
+        {"scan_cost_tunnel_probe_bytes", &ScanTunables::costTunnelProbeBytes, 82944, 41472, 331776, "bytes", 4, "worst case of the sized check through the live tunnel (warm + body + 2 x 8 KiB TLS); never below that sum"},
+        {"scan_cost_light_bytes", &ScanTunables::costLightBytes, 40960, 20480, 163840, "bytes", 4, "worst case of the card's light checks (4 RU sites x 10 KiB; 0 with the RU split off)"},
+        {"scan_cost_outcomes_bytes", &ScanTunables::costOutcomesBytes, 16384, 8192, 65536, "bytes", 4, "worst case of one outcomes POST (<= 32 items + TLS)"},
+        {"scan_cost_netinfo_bytes", &ScanTunables::costNetinfoBytes, 10240, 5120, 40960, "bytes", 4, "worst case of one direct access attempt of the probe host (reserved by the host inside its grant)"},
+        {"scan_freeze_ack_ms", &ScanTunables::freezeAckMs, 1000, 200, 5000, "ms", 4, "wait for the host's freeze ack; none -> the whole host grant is charged"},
+        {"scan_drain_ms", &ScanTunables::drainMs, 2000, 500, 10000, "ms", 4, "wait for the final totals after the freeze ack; none -> the ack's spent + reserved are charged"},
     };
     return t;
 }
@@ -157,9 +180,11 @@ inline ScanTunables ScanTunables::fromNumbers(const QMap<QString, double> &numbe
         const auto it = numbers.constFind(QLatin1String(s.key));
         t.*(s.field) = it == numbers.constEnd() ? s.def : scanClampNumber(it.value(), s.def, s.lo, s.hi);
     }
-    // Cross rules: the "slow" boundary is never below the "fast" one.
+    // Cross rules: the "slow" boundary is never below the "fast" one; the live probe's reservation covers its
+    // warm-up, body and TLS.
     if (t.classSlowMs < t.classFastMs)
         t.classSlowMs = t.classFastMs;
+    t.costTunnelProbeBytes = qMax(t.costTunnelProbeBytes, t.warmBytes + t.stage2Bytes + 16384);
     return t;
 }
 

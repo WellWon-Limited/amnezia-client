@@ -10,6 +10,8 @@
 // Upstream Amnezia has no counterpart. Tests: tests/scan_core_check.cpp (build_scan_core.sh).
 #pragma once
 
+#include "ScanNetworkGeneration.h"
+
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
@@ -253,16 +255,29 @@ struct ScanHostCaps {
 
 // --- network facts -----------------------------------------------------------------------------------------
 
-// The network of the device. `key` is the anonymous operator-level REPORTING key (outcomes, the Doctor
-// summary); it is the same for every Wi-Fi of one ISP, so it never identifies a network locally. `generation`
-// is the LOCAL identity: an integer the platform bumps on any path change (interface, SSID/BSSID where
-// available, gateway). It never leaves the device (not in outcomes, summaries or any request); results and
-// access evidence of another generation are never used as current (review F10). 0 = the platform gives none.
+// The network of the device. Three identities with three jobs (ScanNetworkGeneration.h, plan §2.11a):
+//  - `key`: the anonymous operator-level REPORTING key (outcomes, the Doctor summary). The same for every Wi-Fi
+//    of one ISP: it never identifies a network locally.
+//  - `sources`: the STRICT local generation tuple, one {source, epoch, counter} per path monitor. It changes
+//    when ANY component of ANY source changes (a new epoch = a monitor restart, a higher counter, a source that
+//    appears or vanishes) - never a max() of counters. CURRENT evidence (fresh rows, access facts, the
+//    live-tunnel proof, the exclusion bracket) is stamped with generation() and dies on any other value.
+//  - `fingerprint`: the WEAK local fingerprint (scanNetFingerprint: interface kind + operator key + a gateway /
+//    subnet hash where available; an opaque string here). It keys CACHED rows only - always drawn as cache
+//    with their age, never counted as verified - which may survive a relaunch within scan_cache_works_ttl_s.
+//    "" = none (no cached row ever matches).
+// None of them leaves the device except `key`.
 struct ScanNetwork {
     ScanNetKind kind = ScanNetKind::Unknown;
     QString key = QStringLiteral("unknown"); // openapi NetworkKey (UpstreamEngine.h::upstreamNetworkKey)
-    qint64 generation = 0;
-    bool operator==(const ScanNetwork &o) const { return kind == o.kind && key == o.key && generation == o.generation; }
+    QList<ScanNetSource> sources;
+    QString fingerprint;
+
+    QString generation() const { return scanNetGeneration(sources); }
+    bool operator==(const ScanNetwork &o) const
+    {
+        return kind == o.kind && key == o.key && fingerprint == o.fingerprint && generation() == o.generation();
+    }
     bool operator!=(const ScanNetwork &o) const { return !(*this == o); }
 };
 
@@ -293,6 +308,24 @@ inline bool scanIsIpLiteralLoose(const QString &s)
 struct ScanAccess {
     qint64 asn = 0;   // 0 = unknown
     QString netToken; // empty = unknown (secret-ish: never logged)
+};
+
+// One direct access check of the probe host (plan §2.2c): GET <probe base>/v1/netinfo with THIS scan's token on a
+// socket bound to the physical interface - the opening one before the first probe, the closing one after the
+// last probe ended. httpAnswered false = no HTTP answer at all (DNS, TCP or TLS failure, timeout): a
+// network-level failure; ANY HTTP status (an error too) = true. asn / netToken: the netinfo facts when it
+// answered 200. atMs: when the attempt STARTED, ms after the host received scan_start (the same monotonic base
+// as the items' start_ms / end_ms). gen: the host's own path monitor element at that moment.
+struct ScanAccessAttempt {
+    bool attempted = false;
+    bool httpAnswered = false;
+    ScanAccess facts;
+    qint64 atMs = -1;
+    bool hasGen = false;
+    ScanNetSource gen;
+
+    bool hasFacts() const { return attempted && httpAnswered && (facts.asn > 0 || !facts.netToken.isEmpty()); }
+    bool networkFailed() const { return attempted && !httpAnswered; }
 };
 
 // --- the manifest view (signature, type, TTL and revision checks are the manifest client's job) ---------
@@ -622,6 +655,8 @@ struct ScanProbeFacts {
     ScanProbeError error = ScanProbeError::None;
     qint64 spentBytes = 0;
     int retries = 0;
+    qint64 startMs = -1;      // data item: the probe's start / end, ms after the host received scan_start
+    qint64 endMs = -1;        // (monotonic; the base of the access attempts' at_ms); -1 = not reported
 };
 
 // --- cached result of one network (persisted by the coordinator) -------------------------------------------
@@ -650,7 +685,7 @@ struct ScanCachedFailure {
 
 struct ScanCachedResult {
     QString networkKey;
-    qint64 generation = 0;    // local network generation of that scan (stored on the device only)
+    QString fingerprint;      // the weak local fingerprint of that scan's network (stored on the device only)
     qint64 savedAtMs = 0;     // wall clock of the end of that scan
     QList<ScanCachedRow> rows;
     QList<ScanCachedFailure> failures;
@@ -705,7 +740,7 @@ inline QJsonObject scanCachedResultToJson(const ScanCachedResult &c)
 {
     QJsonObject o;
     o.insert(QStringLiteral("network_key"), c.networkKey);
-    o.insert(QStringLiteral("generation"), double(c.generation));
+    o.insert(QStringLiteral("fingerprint"), c.fingerprint);
     o.insert(QStringLiteral("saved_at_ms"), double(c.savedAtMs));
     QJsonArray rows, fails;
     for (const ScanCachedRow &r : c.rows)
@@ -726,7 +761,7 @@ inline ScanCachedResult scanCachedResultFromJson(const QJsonObject &o)
 {
     ScanCachedResult c;
     c.networkKey = o.value(QLatin1String("network_key")).toString();
-    c.generation = qint64(o.value(QLatin1String("generation")).toDouble(0));
+    c.fingerprint = o.value(QLatin1String("fingerprint")).toString();
     c.savedAtMs = qint64(o.value(QLatin1String("saved_at_ms")).toDouble(0));
     for (const QJsonValue &v : o.value(QLatin1String("rows")).toArray()) {
         ScanCachedRow r;

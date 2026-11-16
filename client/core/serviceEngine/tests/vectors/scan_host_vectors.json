@@ -203,6 +203,122 @@
                     "op": "finish"
                 }
             ]
+        },
+        {
+            "max_bytes": 300000,
+            "name": "freeze_then_drain_with_closing_attempt",
+            "ops": [
+                {
+                    "bytes": 10240,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 10240,
+                        "spent": 0
+                    },
+                    "id": "netinfo_open",
+                    "op": "admit"
+                },
+                {
+                    "bytes": 10240,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 20480,
+                        "spent": 0
+                    },
+                    "id": "netinfo_close",
+                    "op": "admit"
+                },
+                {
+                    "bytes": 3100,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 10240,
+                        "spent": 3100
+                    },
+                    "id": "netinfo_open",
+                    "op": "finish"
+                },
+                {
+                    "bytes": 83968,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 94208,
+                        "spent": 3100
+                    },
+                    "id": "4:xray",
+                    "op": "admit"
+                },
+                {
+                    "bytes": 83968,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 178176,
+                        "spent": 3100
+                    },
+                    "id": "up:00000000000000a1",
+                    "op": "admit"
+                },
+                {
+                    "bytes": 0,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 178176,
+                        "spent": 3100
+                    },
+                    "id": "",
+                    "op": "freeze"
+                },
+                {
+                    "bytes": 83968,
+                    "expect": {
+                        "ok": false,
+                        "reserved": 178176,
+                        "spent": 3100
+                    },
+                    "id": "5:xray",
+                    "op": "admit"
+                },
+                {
+                    "bytes": 512,
+                    "expect": {
+                        "ok": false,
+                        "reserved": 178176,
+                        "spent": 3100
+                    },
+                    "id": "",
+                    "op": "charge"
+                },
+                {
+                    "bytes": 83968,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 94208,
+                        "spent": 87068
+                    },
+                    "id": "4:xray",
+                    "op": "finish"
+                },
+                {
+                    "bytes": 20000,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 10240,
+                        "spent": 107068
+                    },
+                    "id": "up:00000000000000a1",
+                    "op": "finish"
+                },
+                {
+                    "bytes": 1200,
+                    "expect": {
+                        "ok": true,
+                        "reserved": 0,
+                        "spent": 108268
+                    },
+                    "id": "netinfo_close",
+                    "op": "finish"
+                }
+            ]
         }
     ],
     "replies": [
@@ -421,10 +537,70 @@
         {
             "expect": {
                 "decoded": {
-                    "access_asn": 64500,
-                    "bytes_reserved": 83968,
+                    "reserved": 165888,
+                    "scan_id": "scan-1789000000000-1",
+                    "spent": 182528
+                },
+                "error": "",
+                "kind": "freeze_ack"
+            },
+            "json": {
+                "reserved": 165888,
+                "scan_id": "scan-1789000000000-1",
+                "spent": 182528,
+                "type": "scan_freeze_ack"
+            },
+            "name": "freeze_ack"
+        },
+        {
+            "expect": {
+                "decoded": {
+                    "code": "",
+                    "mem_mb": -1,
+                    "need_mb": -1
+                },
+                "error": "malformed",
+                "kind": "error"
+            },
+            "json": {
+                "scan_id": "scan-1789000000000-1",
+                "spent": 182528,
+                "type": "scan_freeze_ack"
+            },
+            "name": "malformed_freeze_ack_without_reserved"
+        },
+        {
+            "expect": {
+                "decoded": {
+                    "access": {
+                        "asn": 64500,
+                        "at_ms": 0,
+                        "attempted": true,
+                        "gen": {
+                            "counter": 3,
+                            "epoch": "5eed5eed5eed5eed",
+                            "source": "ne"
+                        },
+                        "http_answered": true,
+                        "net_token_len": 10
+                    },
+                    "access_close": {
+                        "asn": 0,
+                        "at_ms": -1,
+                        "attempted": false,
+                        "gen": null,
+                        "http_answered": false,
+                        "net_token_len": 0
+                    },
+                    "bytes_reserved": 94208,
                     "bytes_spent": 265984,
                     "done": false,
+                    "final": false,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
                     "items": [
                         {
                             "error": "",
@@ -450,6 +626,7 @@
                             "egress_asn": 64600,
                             "egress_class": "other",
                             "egress_node": null,
+                            "end_ms": 1010,
                             "error": "",
                             "http_status": 200,
                             "id": "up:00000000000000a1",
@@ -460,6 +637,7 @@
                             "sha_ok": true,
                             "spent_bytes": 83456,
                             "stage": "data",
+                            "start_ms": 250,
                             "t64_ms": 180,
                             "ttfb1_ms": 410
                         },
@@ -472,6 +650,7 @@
                             "egress_asn": null,
                             "egress_class": "tribe-node",
                             "egress_node": "2",
+                            "end_ms": 950,
                             "error": "",
                             "handshake_ms": 70,
                             "handshake_ok": true,
@@ -484,6 +663,7 @@
                             "sha_ok": true,
                             "spent_bytes": 85292,
                             "stage": "data",
+                            "start_ms": 300,
                             "t64_ms": 230,
                             "ttfb1_ms": 390
                         },
@@ -494,6 +674,7 @@
                             "egress_asn": null,
                             "egress_class": "tribe-node",
                             "egress_node": "4",
+                            "end_ms": 870,
                             "error": "",
                             "http_status": 200,
                             "id": "4:xray",
@@ -504,6 +685,7 @@
                             "sha_ok": true,
                             "spent_bytes": 83456,
                             "stage": "data",
+                            "start_ms": 350,
                             "t64_ms": 150,
                             "ttfb1_ms": 300
                         }
@@ -519,11 +701,25 @@
             "json": {
                 "access": {
                     "asn": 64500,
+                    "at_ms": 0,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": true,
                     "net_token": "net-access"
                 },
-                "bytes_reserved": 83968,
+                "access_close": null,
+                "bytes_reserved": 94208,
                 "bytes_spent": 265984,
                 "done": false,
+                "gen": {
+                    "counter": 3,
+                    "epoch": "5eed5eed5eed5eed",
+                    "source": "ne"
+                },
                 "items": [
                     {
                         "error": "",
@@ -549,6 +745,7 @@
                         "egress_asn": 64600,
                         "egress_class": "other",
                         "egress_node": null,
+                        "end_ms": 1010,
                         "error": "",
                         "http_status": 200,
                         "id": "up:00000000000000a1",
@@ -559,6 +756,7 @@
                         "sha_ok": true,
                         "spent_bytes": 83456,
                         "stage": "data",
+                        "start_ms": 250,
                         "t64_ms": 180,
                         "ttfb1_ms": 410
                     },
@@ -571,6 +769,7 @@
                         "egress_asn": null,
                         "egress_class": "tribe-node",
                         "egress_node": "2",
+                        "end_ms": 950,
                         "error": "",
                         "handshake_ms": 70,
                         "handshake_ok": true,
@@ -583,6 +782,7 @@
                         "sha_ok": true,
                         "spent_bytes": 85292,
                         "stage": "data",
+                        "start_ms": 300,
                         "t64_ms": 230,
                         "ttfb1_ms": 390
                     },
@@ -593,6 +793,7 @@
                         "egress_asn": null,
                         "egress_class": "tribe-node",
                         "egress_node": "4",
+                        "end_ms": 870,
                         "error": "",
                         "http_status": 200,
                         "id": "4:xray",
@@ -603,6 +804,7 @@
                         "sha_ok": true,
                         "spent_bytes": 83456,
                         "stage": "data",
+                        "start_ms": 350,
                         "t64_ms": 150,
                         "ttfb1_ms": 300
                     }
@@ -619,10 +821,27 @@
         {
             "expect": {
                 "decoded": {
-                    "access_asn": 0,
+                    "access": {
+                        "asn": 0,
+                        "at_ms": -1,
+                        "attempted": false,
+                        "gen": null,
+                        "http_answered": false,
+                        "net_token_len": 0
+                    },
+                    "access_close": {
+                        "asn": 0,
+                        "at_ms": -1,
+                        "attempted": false,
+                        "gen": null,
+                        "http_answered": false,
+                        "net_token_len": 0
+                    },
                     "bytes_reserved": 0,
                     "bytes_spent": 182528,
                     "done": true,
+                    "final": false,
+                    "gen": null,
                     "items": [
                     ],
                     "phase": "done",
@@ -635,9 +854,11 @@
             },
             "json": {
                 "access": null,
+                "access_close": null,
                 "bytes_reserved": 0,
                 "bytes_spent": 182528,
                 "done": true,
+                "gen": null,
                 "items": [
                 ],
                 "mem_mb": null,
@@ -652,10 +873,365 @@
         {
             "expect": {
                 "decoded": {
-                    "access_asn": 0,
+                    "access": {
+                        "asn": 64500,
+                        "at_ms": 0,
+                        "attempted": true,
+                        "gen": {
+                            "counter": 3,
+                            "epoch": "5eed5eed5eed5eed",
+                            "source": "ne"
+                        },
+                        "http_answered": true,
+                        "net_token_len": 10
+                    },
+                    "access_close": {
+                        "asn": 64500,
+                        "at_ms": 7400,
+                        "attempted": true,
+                        "gen": {
+                            "counter": 3,
+                            "epoch": "5eed5eed5eed5eed",
+                            "source": "ne"
+                        },
+                        "http_answered": true,
+                        "net_token_len": 10
+                    },
+                    "bytes_reserved": 0,
+                    "bytes_spent": 271360,
+                    "done": true,
+                    "final": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "items": [
+                    ],
+                    "phase": "done",
+                    "reason": "cancelled",
+                    "scan_id": "scan-1789000000000-1",
+                    "seq": 4
+                },
+                "error": "",
+                "kind": "progress"
+            },
+            "json": {
+                "access": {
+                    "asn": 64500,
+                    "at_ms": 0,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": true,
+                    "net_token": "net-access"
+                },
+                "access_close": {
+                    "asn": 64500,
+                    "at_ms": 7400,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": true,
+                    "net_token": "net-access"
+                },
+                "bytes_reserved": 0,
+                "bytes_spent": 271360,
+                "done": true,
+                "final": true,
+                "gen": {
+                    "counter": 3,
+                    "epoch": "5eed5eed5eed5eed",
+                    "source": "ne"
+                },
+                "items": [
+                ],
+                "mem_mb": null,
+                "phase": "done",
+                "reason": "cancelled",
+                "scan_id": "scan-1789000000000-1",
+                "seq": 4,
+                "type": "scan_progress"
+            },
+            "name": "progress_final_after_cancel"
+        },
+        {
+            "expect": {
+                "decoded": {
+                    "access": {
+                        "asn": 0,
+                        "at_ms": 0,
+                        "attempted": true,
+                        "gen": {
+                            "counter": 3,
+                            "epoch": "5eed5eed5eed5eed",
+                            "source": "ne"
+                        },
+                        "http_answered": false,
+                        "net_token_len": 0
+                    },
+                    "access_close": {
+                        "asn": 0,
+                        "at_ms": 7400,
+                        "attempted": true,
+                        "gen": {
+                            "counter": 3,
+                            "epoch": "5eed5eed5eed5eed",
+                            "source": "ne"
+                        },
+                        "http_answered": false,
+                        "net_token_len": 0
+                    },
+                    "bytes_reserved": 0,
+                    "bytes_spent": 271360,
+                    "done": true,
+                    "final": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "items": [
+                    ],
+                    "phase": "done",
+                    "reason": "cancelled",
+                    "scan_id": "scan-1789000000000-1",
+                    "seq": 4
+                },
+                "error": "",
+                "kind": "progress"
+            },
+            "json": {
+                "access": {
+                    "asn": null,
+                    "at_ms": 0,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": false,
+                    "net_token": null
+                },
+                "access_close": {
+                    "asn": null,
+                    "at_ms": 7400,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": false,
+                    "net_token": null
+                },
+                "bytes_reserved": 0,
+                "bytes_spent": 271360,
+                "done": true,
+                "final": true,
+                "gen": {
+                    "counter": 3,
+                    "epoch": "5eed5eed5eed5eed",
+                    "source": "ne"
+                },
+                "items": [
+                ],
+                "mem_mb": null,
+                "phase": "done",
+                "reason": "cancelled",
+                "scan_id": "scan-1789000000000-1",
+                "seq": 4,
+                "type": "scan_progress"
+            },
+            "name": "progress_final_attempts_network_error"
+        },
+        {
+            "expect": {
+                "decoded": {
+                    "code": "",
+                    "mem_mb": -1,
+                    "need_mb": -1
+                },
+                "error": "malformed",
+                "kind": "error"
+            },
+            "json": {
+                "access": {
+                    "asn": 64500,
+                    "at_ms": 0,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": true,
+                    "net_token": "net-access"
+                },
+                "access_close": {
+                    "asn": 64500,
+                    "at_ms": 7400,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": true,
+                    "net_token": "net-access"
+                },
+                "bytes_reserved": 0,
+                "bytes_spent": 271360,
+                "done": false,
+                "final": true,
+                "gen": {
+                    "counter": 3,
+                    "epoch": "5eed5eed5eed5eed",
+                    "source": "ne"
+                },
+                "items": [
+                ],
+                "mem_mb": null,
+                "phase": "done",
+                "reason": "cancelled",
+                "scan_id": "scan-1789000000000-1",
+                "seq": 4,
+                "type": "scan_progress"
+            },
+            "name": "malformed_final_without_done"
+        },
+        {
+            "expect": {
+                "decoded": {
+                    "code": "",
+                    "mem_mb": -1,
+                    "need_mb": -1
+                },
+                "error": "malformed",
+                "kind": "error"
+            },
+            "json": {
+                "access": {
+                    "attempted": true
+                },
+                "access_close": {
+                    "asn": 64500,
+                    "at_ms": 7400,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": true,
+                    "net_token": "net-access"
+                },
+                "bytes_reserved": 0,
+                "bytes_spent": 271360,
+                "done": true,
+                "final": true,
+                "gen": {
+                    "counter": 3,
+                    "epoch": "5eed5eed5eed5eed",
+                    "source": "ne"
+                },
+                "items": [
+                ],
+                "mem_mb": null,
+                "phase": "done",
+                "reason": "cancelled",
+                "scan_id": "scan-1789000000000-1",
+                "seq": 4,
+                "type": "scan_progress"
+            },
+            "name": "malformed_attempt_without_http_answered"
+        },
+        {
+            "expect": {
+                "decoded": {
+                    "code": "",
+                    "mem_mb": -1,
+                    "need_mb": -1
+                },
+                "error": "malformed",
+                "kind": "error"
+            },
+            "json": {
+                "access": {
+                    "asn": 64500,
+                    "at_ms": 0,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": true,
+                    "net_token": "net-access"
+                },
+                "access_close": {
+                    "asn": 64500,
+                    "at_ms": 7400,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": true,
+                    "net_token": "net-access"
+                },
+                "bytes_reserved": 0,
+                "bytes_spent": 271360,
+                "done": true,
+                "final": true,
+                "gen": {
+                    "counter": 3,
+                    "epoch": 12345,
+                    "source": "ne"
+                },
+                "items": [
+                ],
+                "mem_mb": null,
+                "phase": "done",
+                "reason": "cancelled",
+                "scan_id": "scan-1789000000000-1",
+                "seq": 4,
+                "type": "scan_progress"
+            },
+            "name": "malformed_gen_epoch_as_number"
+        },
+        {
+            "expect": {
+                "decoded": {
+                    "access": {
+                        "asn": 0,
+                        "at_ms": -1,
+                        "attempted": false,
+                        "gen": null,
+                        "http_answered": false,
+                        "net_token_len": 0
+                    },
+                    "access_close": {
+                        "asn": 0,
+                        "at_ms": -1,
+                        "attempted": false,
+                        "gen": null,
+                        "http_answered": false,
+                        "net_token_len": 0
+                    },
                     "bytes_reserved": 0,
                     "bytes_spent": 182528,
                     "done": true,
+                    "final": false,
+                    "gen": null,
                     "items": [
                         {
                             "bytes": 0,
@@ -664,6 +1240,7 @@
                             "egress_asn": null,
                             "egress_class": null,
                             "egress_node": null,
+                            "end_ms": null,
                             "error": "budget",
                             "http_status": 0,
                             "id": "10:xray",
@@ -674,6 +1251,7 @@
                             "sha_ok": false,
                             "spent_bytes": 0,
                             "stage": "data",
+                            "start_ms": null,
                             "t64_ms": null,
                             "ttfb1_ms": null
                         }
@@ -688,9 +1266,11 @@
             },
             "json": {
                 "access": null,
+                "access_close": null,
                 "bytes_reserved": 0,
                 "bytes_spent": 182528,
                 "done": true,
+                "gen": null,
                 "items": [
                     {
                         "bytes": 0,
@@ -699,6 +1279,7 @@
                         "egress_asn": null,
                         "egress_class": null,
                         "egress_node": null,
+                        "end_ms": null,
                         "error": "budget",
                         "http_status": 0,
                         "id": "10:xray",
@@ -709,6 +1290,7 @@
                         "sha_ok": false,
                         "spent_bytes": 0,
                         "stage": "data",
+                        "start_ms": null,
                         "t64_ms": null,
                         "ttfb1_ms": null
                     }
@@ -735,11 +1317,25 @@
             "json": {
                 "access": {
                     "asn": 64500,
+                    "at_ms": 0,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": true,
                     "net_token": "net-access"
                 },
-                "bytes_reserved": 83968,
+                "access_close": null,
+                "bytes_reserved": 94208,
                 "bytes_spent": 265984,
                 "done": false,
+                "gen": {
+                    "counter": 3,
+                    "epoch": "5eed5eed5eed5eed",
+                    "source": "ne"
+                },
                 "items": [
                     {
                         "error": "",
@@ -765,6 +1361,7 @@
                         "egress_asn": 64600,
                         "egress_class": "other",
                         "egress_node": null,
+                        "end_ms": 1010,
                         "error": "",
                         "http_status": 200,
                         "id": "up:00000000000000a1",
@@ -775,6 +1372,7 @@
                         "sha_ok": true,
                         "spent_bytes": 83456,
                         "stage": "data",
+                        "start_ms": 250,
                         "t64_ms": 180,
                         "ttfb1_ms": 410
                     },
@@ -787,6 +1385,7 @@
                         "egress_asn": null,
                         "egress_class": "tribe-node",
                         "egress_node": "2",
+                        "end_ms": 950,
                         "error": "",
                         "handshake_ms": 70,
                         "handshake_ok": true,
@@ -799,6 +1398,7 @@
                         "sha_ok": true,
                         "spent_bytes": 85292,
                         "stage": "data",
+                        "start_ms": 300,
                         "t64_ms": 230,
                         "ttfb1_ms": 390
                     },
@@ -809,6 +1409,7 @@
                         "egress_asn": null,
                         "egress_class": "tribe-node",
                         "egress_node": "4",
+                        "end_ms": 870,
                         "error": "",
                         "http_status": 200,
                         "id": "4:xray",
@@ -819,6 +1420,7 @@
                         "sha_ok": true,
                         "spent_bytes": 83456,
                         "stage": "data",
+                        "start_ms": 350,
                         "t64_ms": 150,
                         "ttfb1_ms": 300
                     }
@@ -845,11 +1447,25 @@
             "json": {
                 "access": {
                     "asn": 64500,
+                    "at_ms": 0,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": true,
                     "net_token": "net-access"
                 },
-                "bytes_reserved": 83968,
+                "access_close": null,
+                "bytes_reserved": 94208,
                 "bytes_spent": 265984,
                 "done": false,
+                "gen": {
+                    "counter": 3,
+                    "epoch": "5eed5eed5eed5eed",
+                    "source": "ne"
+                },
                 "items": [
                     {
                         "error": "",
@@ -875,6 +1491,7 @@
                         "egress_asn": 64600,
                         "egress_class": "other",
                         "egress_node": null,
+                        "end_ms": 1010,
                         "error": "",
                         "http_status": 200,
                         "id": "up:00000000000000a1",
@@ -885,6 +1502,7 @@
                         "sha_ok": true,
                         "spent_bytes": 83456,
                         "stage": "data",
+                        "start_ms": 250,
                         "t64_ms": 180,
                         "ttfb1_ms": 410
                     },
@@ -897,6 +1515,7 @@
                         "egress_asn": null,
                         "egress_class": "tribe-node",
                         "egress_node": "2",
+                        "end_ms": 950,
                         "error": "",
                         "handshake_ms": 70,
                         "handshake_ok": true,
@@ -909,6 +1528,7 @@
                         "sha_ok": true,
                         "spent_bytes": 85292,
                         "stage": "data",
+                        "start_ms": 300,
                         "t64_ms": 230,
                         "ttfb1_ms": 390
                     },
@@ -919,6 +1539,7 @@
                         "egress_asn": null,
                         "egress_class": "tribe-node",
                         "egress_node": "4",
+                        "end_ms": 870,
                         "error": "",
                         "http_status": 200,
                         "id": "4:xray",
@@ -929,6 +1550,7 @@
                         "sha_ok": true,
                         "spent_bytes": 83456,
                         "stage": "data",
+                        "start_ms": 350,
                         "t64_ms": 150,
                         "ttfb1_ms": 300
                     }
@@ -955,10 +1577,24 @@
             "json": {
                 "access": {
                     "asn": 64500,
+                    "at_ms": 0,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": true,
                     "net_token": "net-access"
                 },
-                "bytes_reserved": 83968,
+                "access_close": null,
+                "bytes_reserved": 94208,
                 "bytes_spent": 265984,
+                "gen": {
+                    "counter": 3,
+                    "epoch": "5eed5eed5eed5eed",
+                    "source": "ne"
+                },
                 "items": [
                     {
                         "error": "",
@@ -984,6 +1620,7 @@
                         "egress_asn": 64600,
                         "egress_class": "other",
                         "egress_node": null,
+                        "end_ms": 1010,
                         "error": "",
                         "http_status": 200,
                         "id": "up:00000000000000a1",
@@ -994,6 +1631,7 @@
                         "sha_ok": true,
                         "spent_bytes": 83456,
                         "stage": "data",
+                        "start_ms": 250,
                         "t64_ms": 180,
                         "ttfb1_ms": 410
                     },
@@ -1006,6 +1644,7 @@
                         "egress_asn": null,
                         "egress_class": "tribe-node",
                         "egress_node": "2",
+                        "end_ms": 950,
                         "error": "",
                         "handshake_ms": 70,
                         "handshake_ok": true,
@@ -1018,6 +1657,7 @@
                         "sha_ok": true,
                         "spent_bytes": 85292,
                         "stage": "data",
+                        "start_ms": 300,
                         "t64_ms": 230,
                         "ttfb1_ms": 390
                     },
@@ -1028,6 +1668,7 @@
                         "egress_asn": null,
                         "egress_class": "tribe-node",
                         "egress_node": "4",
+                        "end_ms": 870,
                         "error": "",
                         "http_status": 200,
                         "id": "4:xray",
@@ -1038,6 +1679,7 @@
                         "sha_ok": true,
                         "spent_bytes": 83456,
                         "stage": "data",
+                        "start_ms": 350,
                         "t64_ms": 150,
                         "ttfb1_ms": 300
                     }
@@ -1064,11 +1706,25 @@
             "json": {
                 "access": {
                     "asn": 64500,
+                    "at_ms": 0,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": true,
                     "net_token": "net-access"
                 },
-                "bytes_reserved": 83968,
+                "access_close": null,
+                "bytes_reserved": 94208,
                 "bytes_spent": 265984,
                 "done": false,
+                "gen": {
+                    "counter": 3,
+                    "epoch": "5eed5eed5eed5eed",
+                    "source": "ne"
+                },
                 "items": [
                     {
                         "error": "",
@@ -1093,6 +1749,7 @@
                         "egress_asn": 64600,
                         "egress_class": "other",
                         "egress_node": null,
+                        "end_ms": 1010,
                         "error": "",
                         "http_status": 200,
                         "id": "up:00000000000000a1",
@@ -1103,6 +1760,7 @@
                         "sha_ok": true,
                         "spent_bytes": 83456,
                         "stage": "data",
+                        "start_ms": 250,
                         "t64_ms": 180,
                         "ttfb1_ms": 410
                     },
@@ -1115,6 +1773,7 @@
                         "egress_asn": null,
                         "egress_class": "tribe-node",
                         "egress_node": "2",
+                        "end_ms": 950,
                         "error": "",
                         "handshake_ms": 70,
                         "handshake_ok": true,
@@ -1127,6 +1786,7 @@
                         "sha_ok": true,
                         "spent_bytes": 85292,
                         "stage": "data",
+                        "start_ms": 300,
                         "t64_ms": 230,
                         "ttfb1_ms": 390
                     },
@@ -1137,6 +1797,7 @@
                         "egress_asn": null,
                         "egress_class": "tribe-node",
                         "egress_node": "4",
+                        "end_ms": 870,
                         "error": "",
                         "http_status": 200,
                         "id": "4:xray",
@@ -1147,6 +1808,7 @@
                         "sha_ok": true,
                         "spent_bytes": 83456,
                         "stage": "data",
+                        "start_ms": 350,
                         "t64_ms": 150,
                         "ttfb1_ms": 300
                     }
@@ -1163,10 +1825,35 @@
         {
             "expect": {
                 "decoded": {
-                    "access_asn": 64500,
-                    "bytes_reserved": 83968,
+                    "access": {
+                        "asn": 64500,
+                        "at_ms": 0,
+                        "attempted": true,
+                        "gen": {
+                            "counter": 3,
+                            "epoch": "5eed5eed5eed5eed",
+                            "source": "ne"
+                        },
+                        "http_answered": true,
+                        "net_token_len": 10
+                    },
+                    "access_close": {
+                        "asn": 0,
+                        "at_ms": -1,
+                        "attempted": false,
+                        "gen": null,
+                        "http_answered": false,
+                        "net_token_len": 0
+                    },
+                    "bytes_reserved": 94208,
                     "bytes_spent": 265984,
                     "done": false,
+                    "final": false,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
                     "items": [
                         {
                             "error": "",
@@ -1192,6 +1879,7 @@
                             "egress_asn": 64600,
                             "egress_class": "other",
                             "egress_node": null,
+                            "end_ms": 1010,
                             "error": "",
                             "http_status": 200,
                             "id": "up:00000000000000a1",
@@ -1202,6 +1890,7 @@
                             "sha_ok": true,
                             "spent_bytes": 83456,
                             "stage": "data",
+                            "start_ms": 250,
                             "t64_ms": 180,
                             "ttfb1_ms": 410
                         },
@@ -1214,6 +1903,7 @@
                             "egress_asn": null,
                             "egress_class": "tribe-node",
                             "egress_node": "2",
+                            "end_ms": 950,
                             "error": "",
                             "handshake_ms": 70,
                             "handshake_ok": true,
@@ -1226,6 +1916,7 @@
                             "sha_ok": true,
                             "spent_bytes": 85292,
                             "stage": "data",
+                            "start_ms": 300,
                             "t64_ms": 230,
                             "ttfb1_ms": 390
                         },
@@ -1236,6 +1927,7 @@
                             "egress_asn": null,
                             "egress_class": "tribe-node",
                             "egress_node": "4",
+                            "end_ms": 870,
                             "error": "",
                             "http_status": 200,
                             "id": "4:xray",
@@ -1246,6 +1938,7 @@
                             "sha_ok": true,
                             "spent_bytes": 83456,
                             "stage": "data",
+                            "start_ms": 350,
                             "t64_ms": 150,
                             "ttfb1_ms": 300
                         }
@@ -1261,11 +1954,25 @@
             "json": {
                 "access": {
                     "asn": 64500,
+                    "at_ms": 0,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": true,
                     "net_token": "net-access"
                 },
-                "bytes_reserved": 83968,
+                "access_close": null,
+                "bytes_reserved": 94208,
                 "bytes_spent": 265984,
                 "done": false,
+                "gen": {
+                    "counter": 3,
+                    "epoch": "5eed5eed5eed5eed",
+                    "source": "ne"
+                },
                 "items": [
                     {
                         "error": "",
@@ -1291,6 +1998,7 @@
                         "egress_asn": 64600,
                         "egress_class": "other",
                         "egress_node": null,
+                        "end_ms": 1010,
                         "error": "",
                         "http_status": 200,
                         "id": "up:00000000000000a1",
@@ -1301,6 +2009,7 @@
                         "sha_ok": true,
                         "spent_bytes": 83456,
                         "stage": "data",
+                        "start_ms": 250,
                         "t64_ms": 180,
                         "ttfb1_ms": 410
                     },
@@ -1313,6 +2022,7 @@
                         "egress_asn": null,
                         "egress_class": "tribe-node",
                         "egress_node": "2",
+                        "end_ms": 950,
                         "error": "",
                         "handshake_ms": 70,
                         "handshake_ok": true,
@@ -1325,6 +2035,7 @@
                         "sha_ok": true,
                         "spent_bytes": 85292,
                         "stage": "data",
+                        "start_ms": 300,
                         "t64_ms": 230,
                         "ttfb1_ms": 390
                     },
@@ -1335,6 +2046,7 @@
                         "egress_asn": null,
                         "egress_class": "tribe-node",
                         "egress_node": "4",
+                        "end_ms": 870,
                         "error": "",
                         "http_status": 200,
                         "id": "4:xray",
@@ -1345,6 +2057,7 @@
                         "sha_ok": true,
                         "spent_bytes": 83456,
                         "stage": "data",
+                        "start_ms": 350,
                         "t64_ms": 150,
                         "ttfb1_ms": 300
                     }
@@ -1571,6 +2284,7 @@
                         "concurrency": 1,
                         "entry_ip_spacing_ms": 300,
                         "leg_concurrency": 0,
+                        "netinfo_cost_bytes": 10240,
                         "per_entry_ip": 2,
                         "stage1_sockets": 16,
                         "stage1_stagger_ms": 50,
@@ -1586,6 +2300,7 @@
                         "access_net_token_len": 10,
                         "base": "https://api.example.test",
                         "bytes": 65536,
+                        "netinfo_path": "/v1/netinfo",
                         "path": "/v1/probe",
                         "token_len": 21,
                         "warm_bytes": 1024
@@ -1705,6 +2420,7 @@
                     "concurrency": 1,
                     "entry_ip_spacing_ms": 300,
                     "leg_concurrency": 0,
+                    "netinfo_cost_bytes": 10240,
                     "per_entry_ip": 2,
                     "stage1_sockets": 16,
                     "stage1_stagger_ms": 50,
@@ -1720,6 +2436,7 @@
                     "access_net_token": "net-access",
                     "base": "https://api.example.test",
                     "bytes": 65536,
+                    "netinfo_path": "/v1/netinfo",
                     "path": "/v1/probe",
                     "token": "tsc1.TEST-NOT-A-TOKEN",
                     "warm_bytes": 1024
@@ -1821,6 +2538,7 @@
                         "concurrency": 2,
                         "entry_ip_spacing_ms": 300,
                         "leg_concurrency": 6,
+                        "netinfo_cost_bytes": 10240,
                         "per_entry_ip": 2,
                         "stage1_sockets": 16,
                         "stage1_stagger_ms": 50,
@@ -1836,6 +2554,7 @@
                         "access_net_token_len": 10,
                         "base": "https://api.example.test",
                         "bytes": 65536,
+                        "netinfo_path": "/v1/netinfo",
                         "path": "/v1/probe",
                         "token_len": 21,
                         "warm_bytes": 1024
@@ -1955,6 +2674,7 @@
                     "concurrency": 2,
                     "entry_ip_spacing_ms": 300,
                     "leg_concurrency": 6,
+                    "netinfo_cost_bytes": 10240,
                     "per_entry_ip": 2,
                     "stage1_sockets": 16,
                     "stage1_stagger_ms": 50,
@@ -1970,6 +2690,7 @@
                     "access_net_token": "net-access",
                     "base": "https://api.example.test",
                     "bytes": 65536,
+                    "netinfo_path": "/v1/netinfo",
                     "path": "/v1/probe",
                     "token": "tsc1.TEST-NOT-A-TOKEN",
                     "warm_bytes": 1024
@@ -2038,6 +2759,20 @@
         {
             "expect": {
                 "decoded": {
+                    "action": "scan_freeze",
+                    "scan_id": "scan-1789000000000-1"
+                },
+                "error": ""
+            },
+            "json": {
+                "action": "scan_freeze",
+                "scan_id": "scan-1789000000000-1"
+            },
+            "name": "freeze"
+        },
+        {
+            "expect": {
+                "decoded": {
                     "action": "scan_cancel",
                     "scan_id": "scan-1789000000000-1"
                 },
@@ -2048,6 +2783,149 @@
                 "scan_id": "scan-1789000000000-1"
             },
             "name": "cancel"
+        },
+        {
+            "expect": {
+                "decoded": null,
+                "detail": "probe.netinfo_path",
+                "error": "bad_request"
+            },
+            "json": {
+                "action": "scan_start",
+                "candidates": [
+                    {
+                        "config": "{\"test-config-for\":\"2:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.1",
+                            "port": 443
+                        },
+                        "id": "2:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 0
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"4:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.1",
+                            "port": 443
+                        },
+                        "id": "4:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 300
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"5:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.2",
+                            "port": 443
+                        },
+                        "id": "5:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 100
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"7:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.1",
+                            "port": 8443
+                        },
+                        "id": "7:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 600
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"8:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.3",
+                            "port": 443
+                        },
+                        "id": "8:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 200
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"9:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.2",
+                            "port": 8443
+                        },
+                        "id": "9:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 400
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"10:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.4",
+                            "port": 443
+                        },
+                        "id": "10:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 300
+                    }
+                ],
+                "deadline_ms": 9000,
+                "limits": {
+                    "awg_concurrency": 0,
+                    "awg_handshake_ms": 1500,
+                    "awg_prime_echoes": 1,
+                    "awg_spacing_ms": 50,
+                    "concurrency": 2,
+                    "entry_ip_spacing_ms": 300,
+                    "leg_concurrency": 6,
+                    "netinfo_cost_bytes": 10240,
+                    "per_entry_ip": 2,
+                    "stage1_sockets": 16,
+                    "stage1_stagger_ms": 50,
+                    "stage1_timeout_ms": 1500,
+                    "stall_after_bytes": 16384,
+                    "stall_ms": 1500,
+                    "total_ms": 5000,
+                    "ttfb_ms": 3000
+                },
+                "max_bytes": null,
+                "probe": {
+                    "access_asn": 64500,
+                    "access_net_token": "net-access",
+                    "base": "https://api.example.test",
+                    "bytes": 65536,
+                    "netinfo_path": "v1/netinfo",
+                    "path": "/v1/probe",
+                    "token": "tsc1.TEST-NOT-A-TOKEN",
+                    "warm_bytes": 1024
+                },
+                "scan_id": "scan-1789000000000-1",
+                "version": "tribe-scan-v1"
+            },
+            "name": "relative_netinfo_path"
         },
         {
             "expect": {
@@ -2185,6 +3063,7 @@
                     "concurrency": 2,
                     "entry_ip_spacing_ms": 300,
                     "leg_concurrency": 6,
+                    "netinfo_cost_bytes": 10240,
                     "per_entry_ip": 2,
                     "stage1_sockets": 16,
                     "stage1_stagger_ms": 50,
@@ -2200,6 +3079,7 @@
                     "access_net_token": "net-access",
                     "base": "https://api.example.test",
                     "bytes": 65536,
+                    "netinfo_path": "/v1/netinfo",
                     "path": "/v1/probe",
                     "token": "tsc1.TEST-NOT-A-TOKEN",
                     "warm_bytes": 1024
@@ -2326,6 +3206,7 @@
                     "concurrency": 2,
                     "entry_ip_spacing_ms": 300,
                     "leg_concurrency": 6,
+                    "netinfo_cost_bytes": 10240,
                     "per_entry_ip": 2,
                     "stage1_sockets": 16,
                     "stage1_stagger_ms": 50,
@@ -2341,6 +3222,7 @@
                     "access_net_token": "net-access",
                     "base": "https://api.example.test",
                     "bytes": 65536,
+                    "netinfo_path": "/v1/netinfo",
                     "path": "/v1/probe",
                     "warm_bytes": 1024
                 },
@@ -2466,6 +3348,7 @@
                     "concurrency": 2,
                     "entry_ip_spacing_ms": 300,
                     "leg_concurrency": 6,
+                    "netinfo_cost_bytes": 10240,
                     "per_entry_ip": 2,
                     "stage1_sockets": 16,
                     "stage1_stagger_ms": 50,
@@ -2481,6 +3364,7 @@
                     "access_net_token": "net-access",
                     "base": "http://plain.example",
                     "bytes": 65536,
+                    "netinfo_path": "/v1/netinfo",
                     "path": "/v1/probe",
                     "token": "tsc1.TEST-NOT-A-TOKEN",
                     "warm_bytes": 1024
@@ -2606,6 +3490,7 @@
                     "concurrency": 2,
                     "entry_ip_spacing_ms": 300,
                     "leg_concurrency": 6,
+                    "netinfo_cost_bytes": 10240,
                     "per_entry_ip": 2,
                     "stage1_sockets": 16,
                     "stage1_stagger_ms": 50,
@@ -2621,6 +3506,7 @@
                     "access_net_token": "net-access",
                     "base": "https://api.example.test",
                     "bytes": 65536,
+                    "netinfo_path": "/v1/netinfo",
                     "path": "/v1/probe",
                     "token": "tsc1.TEST-NOT-A-TOKEN",
                     "warm_bytes": 1024
@@ -2747,6 +3633,7 @@
                     "concurrency": 999,
                     "entry_ip_spacing_ms": 300,
                     "leg_concurrency": 6,
+                    "netinfo_cost_bytes": 10240,
                     "per_entry_ip": 2,
                     "stage1_sockets": 16,
                     "stage1_stagger_ms": 50,
@@ -2762,6 +3649,7 @@
                     "access_net_token": "net-access",
                     "base": "https://api.example.test",
                     "bytes": 65536,
+                    "netinfo_path": "/v1/netinfo",
                     "path": "/v1/probe",
                     "token": "tsc1.TEST-NOT-A-TOKEN",
                     "warm_bytes": 1024
@@ -2863,6 +3751,7 @@
                         "concurrency": 1,
                         "entry_ip_spacing_ms": 300,
                         "leg_concurrency": 0,
+                        "netinfo_cost_bytes": 10240,
                         "per_entry_ip": 2,
                         "stage1_sockets": 16,
                         "stage1_stagger_ms": 50,
@@ -2878,6 +3767,7 @@
                         "access_net_token_len": 10,
                         "base": "https://api.example.test",
                         "bytes": 65536,
+                        "netinfo_path": "/v1/netinfo",
                         "path": "/v1/probe",
                         "token_len": 21,
                         "warm_bytes": 1024
@@ -3007,6 +3897,7 @@
                     "access_net_token": "net-access",
                     "base": "https://api.example.test",
                     "bytes": 65536,
+                    "netinfo_path": "/v1/netinfo",
                     "path": "/v1/probe",
                     "token": "tsc1.TEST-NOT-A-TOKEN",
                     "warm_bytes": 1024
@@ -3108,6 +3999,7 @@
                         "concurrency": 2,
                         "entry_ip_spacing_ms": 300,
                         "leg_concurrency": 6,
+                        "netinfo_cost_bytes": 10240,
                         "per_entry_ip": 2,
                         "stage1_sockets": 16,
                         "stage1_stagger_ms": 50,
@@ -3123,6 +4015,7 @@
                         "access_net_token_len": 10,
                         "base": "https://api.example.test",
                         "bytes": 65536,
+                        "netinfo_path": "/v1/netinfo",
                         "path": "/v1/probe",
                         "token_len": 21,
                         "warm_bytes": 1024
@@ -3245,6 +4138,7 @@
                     "concurrency": 2,
                     "entry_ip_spacing_ms": 300,
                     "leg_concurrency": 6,
+                    "netinfo_cost_bytes": 10240,
                     "per_entry_ip": 2,
                     "stage1_sockets": 16,
                     "stage1_stagger_ms": 50,
@@ -3260,6 +4154,7 @@
                     "access_net_token": "net-access",
                     "base": "https://api.example.test",
                     "bytes": 65536,
+                    "netinfo_path": "/v1/netinfo",
                     "path": "/v1/probe",
                     "token": "tsc1.TEST-NOT-A-TOKEN",
                     "warm_bytes": 1024

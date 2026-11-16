@@ -16,14 +16,15 @@
 //   "limits":{"stage1_sockets", "stage1_stagger_ms", "per_entry_ip", "entry_ip_spacing_ms", "stage1_timeout_ms",
 //             "concurrency" (xray_full), "leg_concurrency" (xray_leg), "awg_concurrency" (awg_mini),
 //             "ttfb_ms", "stall_ms", "stall_after_bytes", "total_ms", "awg_handshake_ms", "awg_prime_echoes",
-//             "awg_spacing_ms"} (all int; a pool the host does not have gets 0),
-//   "probe":{"base":url, "path":"/v1/probe", "token":SECRET, "warm_bytes":int, "bytes":int,
-//            "access_asn":int|null, "access_net_token":str|null},
+//             "awg_spacing_ms", "netinfo_cost_bytes"} (all int; a pool the host does not have gets 0),
+//   "probe":{"base":url, "path":"/v1/probe", "netinfo_path":"/v1/netinfo", "token":SECRET, "warm_bytes":int,
+//            "bytes":int, "access_asn":int|null, "access_net_token":str|null},
 //   "candidates":[CAND]}                                          (candidates may be empty: scan_add follows)
 //  {"action":"scan_add", "scan_id":S, "candidates":[CAND]}        (provider candidates once their probe lease
 //                                                                 arrived, full follow-ups; appended to the queue)
 //  {"action":"scan_poll", "scan_id":S, "since":int}               (items with seq > since)
-//  {"action":"scan_cancel", "scan_id":S}
+//  {"action":"scan_freeze", "scan_id":S}                          (stop ADMITTING probes; answered at once)
+//  {"action":"scan_cancel", "scan_id":S}                          (stop every probe; sent after the freeze ack)
 //  CAND = {"id":str<=64 (probe id, opaque to the host), "kind":"xray_full"|"xray_leg"|"awg_mini",
 //          "config":SECRET str, "entry":{"ip","port"}|null, "reach_at_ms":int (-1 = no reach stage),
 //          "profile_id":hex16|null, "early_retry":bool, "dns_plan":bool, "cost_bytes":int}
@@ -48,18 +49,41 @@
 //   "needs_vpn":bool, "kinds":[str], "mem_mb":int|null, "platform":str|null (informational)}
 //   (absent fields = 0 / false, reach_stage absent = true: a minimal host that only sends the first fields stays valid)
 //  {"type":"scan_ack", "scan_id":S, "accepted":int, "mem_mb":int|null}        (start, add)
-//  {"type":"scan_ack", "scan_id":S, "accepted":0, "mem_mb":int|null, "final":true, "bytes_spent":int}
-//                                                                 (cancel: the scan's FINAL byte total, after every
-//                                                                 probe in flight stopped - review F7)
+//  {"type":"scan_freeze_ack", "scan_id":S, "spent":int, "reserved":int}
+//                                                                 (the answer to scan_freeze, at once: from it on
+//                                                                 no probe or attempt is admitted; spent + reserved
+//                                                                 bound everything this scan can still transfer -
+//                                                                 plan §2.2b step 5)
+//  {"type":"scan_ack", "scan_id":S, "accepted":0, "mem_mb":int|null}          (cancel; a host with nothing in
+//                                                                 flight at that moment MAY add "final":true,
+//                                                                 "bytes_spent":int - the same totals as the final
+//                                                                 progress)
 //  {"type":"scan_progress", "scan_id":S, "seq":int, "phase":"reach"|"data"|"done", "items":[ITEM],
-//   "bytes_spent":int, "bytes_reserved":int (absent = 0), "mem_mb":int|null, "done":bool, "reason":str,
-//   "access":{"asn":int|null, "net_token":str|null}|null}
+//   "bytes_spent":int, "bytes_reserved":int (absent = 0), "mem_mb":int|null, "done":bool, "final":bool (absent =
+//   false), "reason":str, "access":ATTEMPT|null, "access_close":ATTEMPT|null, "gen":GEN|null}
+//   final = the host scan is OVER: nothing in flight, nothing reserved, nothing admitted any more; bytes_spent
+//   is then the scan's final total. Sent after a cancel (also after a freeze + cancel), and when the host ends
+//   by itself (deadline, budget, memory, tunnel stop). "complete" (queue drained) is NOT final: the scan stays
+//   open for scan_add until deadline_ms.
+//  ATTEMPT = {"attempted":bool, "http_answered":bool, "asn":int|null, "net_token":str|null, "at_ms":int|null,
+//   "gen":GEN|null} - one direct access check of the host (plan §2.2c): GET probe.base + probe.netinfo_path
+//   with probe.token on a socket bound to the physical interface. "access" = the OPENING attempt (made before
+//   the first probe; repeated in every progress once made, null before), "access_close" = the CLOSING attempt
+//   (made after the last probe ended, during the stop, before the final totals; in the final progress).
+//   http_answered false = no HTTP answer at all (DNS, TCP or TLS failure, timeout); any HTTP status, an error
+//   status too, = true. asn / net_token = the netinfo facts of a 200. at_ms = the attempt's START, ms after the
+//   host received scan_start (monotonic; the base of the items' start_ms / end_ms). Both attempts are admitted
+//   by the byte gate like probes (netinfo_cost_bytes each).
+//  GEN = {"source":str<=16, "epoch":hex16, "counter":int} - the host's own path monitor (ScanNetworkGeneration.h):
+//   "gen" of the progress = its state now (the coordinator folds it into the strict tuple), ATTEMPT.gen = its
+//   state when that attempt started.
 //  ITEM reach = {"seq":int>=1, "id":str, "stage":"reach", "ok":bool, "ms":int|null, "error":str}
 //  ITEM data  = {"seq", "id", "stage":"data", "http_status":int, "ttfb1_ms", "rtt_ms", "t64_ms",
 //                "duration_ms" (int|null each), "bytes_requested":int, "bytes":int, "sha_ok":bool,
 //                "egress_class":str|null, "egress_asn":int|null, "net_token":str|null, "error":str,
 //                "spent_bytes":int, "retries":int, "dns_exercised":bool (legs; absent = false),
 //                "egress_node":str|null (X-Tribe-Egress-Node: our host node id, sent with class tribe-node),
+//                "start_ms":int|null, "end_ms":int|null (the probe's first dial and last byte, the at_ms base),
 //                awg_mini also: "handshake_ok":bool, "handshake_ms":int|null, "echo_sent":int,
 //                "echo_replies":int (the prime echoes: diagnostic only; the data fields are the
 //                normal ones of the sized download through the node)}
@@ -113,10 +137,20 @@
 //    bytes it really used. cost_bytes is the probe's hard limit: the host cuts a probe (error "budget") before
 //    it passes it, so spent + reserved <= max_bytes holds at every moment. bytes_reserved in each
 //    scan_progress = the reservations still open.
-//  - Cancel (review F7): scan_cancel stops every probe and is acknowledged with the final bytes_spent once
-//    nothing is in flight (at most total_ms later); a poll of a cancelled scan answers done with the same
-//    total. The app charges its ledger with that total, or - if no total arrives within kScanDrainMs - with
-//    the last bytes_spent + bytes_reserved it saw (pessimistic).
+//  - Stop (plan §2.2b step 5, review v2.1 F7): the app first sends scan_freeze; under the gate's lock the host
+//    sets `frozen` (no admission after it) and answers scan_freeze_ack {spent, reserved} at once. Then the app
+//    sends scan_cancel: probes in flight end, the host makes its closing access attempt (reserved before the
+//    freeze, see below) and its last scan_progress carries done: true, final: true, bytes_spent, access_close.
+//    The app charges its one allowance with that final total; with the freeze ack but no final within
+//    scan_drain_ms: the ack's spent + reserved; with no freeze ack within scan_freeze_ack_ms: the WHOLE host
+//    grant (max_bytes). A poll of a finished scan answers the same final progress.
+//  - Access attempts (plan §2.2c): the opening attempt is admitted first, before any probe; the host keeps a
+//    reservation of netinfo_cost_bytes for the closing attempt from the start (it is released into spent by the
+//    attempt), so a frozen scan can still make it. No attempt when max_bytes cannot cover it (attempted false).
+//  - Proof by exclusion (plan §2.8): the two attempts bracket the probes; when both failed at the network
+//    level on one host path state (same gen), the access network could not reach the probe host at all, so a
+//    probe that started after the opening and ended before the closing with a verified digest did not leave
+//    through it (ScanClass.h::scanExclusionHolds decides on the app side).
 //  - seq starts at 1 and grows by 1 per item; items stay pollable until the next scan_start or scan_cancel.
 //  - done = every queued candidate has a final item (reason "complete"), or deadline/cancel/budget/memory/
 //    tunnel stop.
@@ -151,8 +185,6 @@ inline constexpr qint64 kScanHostDeadlineGraceMs = 1000;
 // Two AmneziaWG initiations of one identity closer than this lose handshakes (awg-probe-plan.md §1.2:
 // 10 of 20 without spacing, 0 of 20 with 50 ms).
 inline constexpr int kScanAwgSpacingMs = 50;
-// How long the app waits for a cancelled scan's final byte total before it charges the pessimistic one.
-inline constexpr qint64 kScanDrainMs = 2000;
 
 struct ScanHostLimits {
     int stage1Sockets = 16;
@@ -170,6 +202,7 @@ struct ScanHostLimits {
     int awgHandshakeMs = 1500;
     int awgPrimeEchoes = 1;
     int awgSpacingMs = 50;
+    int netinfoCostBytes = 10240; // one direct access attempt, admitted by the byte gate like a probe
 
     bool operator==(const ScanHostLimits &o) const
     {
@@ -178,7 +211,8 @@ struct ScanHostLimits {
                && concurrency == o.concurrency && legConcurrency == o.legConcurrency
                && awgConcurrency == o.awgConcurrency && ttfbMs == o.ttfbMs && stallMs == o.stallMs
                && stallAfterBytes == o.stallAfterBytes && totalMs == o.totalMs && awgHandshakeMs == o.awgHandshakeMs
-               && awgPrimeEchoes == o.awgPrimeEchoes && awgSpacingMs == o.awgSpacingMs;
+               && awgPrimeEchoes == o.awgPrimeEchoes && awgSpacingMs == o.awgSpacingMs
+               && netinfoCostBytes == o.netinfoCostBytes;
     }
 };
 
@@ -201,6 +235,7 @@ inline ScanHostLimits scanHostLimitsFrom(const ScanTunables &t, int concurrency,
     l.stallMs = t.stage2StallMs;
     l.stallAfterBytes = t.stage2StallAfterBytes;
     l.totalMs = t.stage2TotalMs;
+    l.netinfoCostBytes = t.costNetinfoBytes;
     return l;
 }
 
@@ -224,6 +259,7 @@ struct ScanStartRequest {
     ScanHostLimits limits;
     QString probeBase;
     QString probePath = QStringLiteral("/v1/probe");
+    QString netinfoPath = QStringLiteral("/v1/netinfo");
     QString token;             // SECRET
     int warmBytes = 1024;
     int bytes = 65536;
@@ -231,7 +267,7 @@ struct ScanStartRequest {
     QList<ScanHostCandidate> candidates;
 };
 
-enum class ScanHostAction { Caps, Start, Add, Poll, Cancel };
+enum class ScanHostAction { Caps, Start, Add, Poll, Freeze, Cancel };
 
 struct ScanHostRequest {
     ScanHostAction action = ScanHostAction::Caps;
@@ -249,9 +285,12 @@ struct ScanHostProgress {
     qint64 bytesReserved = 0;  // admitted probes not final yet (the shared byte gate)
     int memMb = -1;
     bool done = false;
+    bool finalTotals = false;  // "final": the host scan is over; bytesSpent is its final total
     QString reason;
-    bool accessKnown = false;
-    ScanAccess access;
+    ScanAccessAttempt access;      // the opening attempt (attempted false = none yet)
+    ScanAccessAttempt accessClose; // the closing attempt
+    bool hasGen = false;           // the host's path monitor now
+    ScanNetSource gen;
 };
 
 enum class ScanHostError { None, Malformed, UnknownAction, BadRequest, Version, UnknownScan, Memory, NoVpn, Internal, Other };
@@ -285,7 +324,7 @@ inline ScanHostError scanHostErrorFrom(const QString &s)
     return ScanHostError::Other;
 }
 
-enum class ScanHostReplyKind { Caps, Ack, Progress, Error };
+enum class ScanHostReplyKind { Caps, Ack, Progress, FreezeAck, Error };
 
 struct ScanHostReply {
     ScanHostReplyKind kind = ScanHostReplyKind::Error;
@@ -297,7 +336,8 @@ struct ScanHostReply {
     int accepted = 0;
     int memMb = -1;
     bool finalTotals = false;  // the cancel ack: bytesSpent is the scan's final total
-    qint64 bytesSpent = -1;
+    qint64 bytesSpent = -1;    // the cancel ack's final total; the freeze ack's "spent"
+    qint64 bytesReserved = -1; // the freeze ack's "reserved"
     // Progress
     ScanHostProgress progress;
     // Error
@@ -409,6 +449,7 @@ inline QJsonObject scanHostLimitsToJson(const ScanHostLimits &l)
     o.insert(QStringLiteral("awg_handshake_ms"), l.awgHandshakeMs);
     o.insert(QStringLiteral("awg_prime_echoes"), l.awgPrimeEchoes);
     o.insert(QStringLiteral("awg_spacing_ms"), l.awgSpacingMs);
+    o.insert(QStringLiteral("netinfo_cost_bytes"), l.netinfoCostBytes);
     return o;
 }
 
@@ -424,6 +465,7 @@ inline QJsonObject scanEncodeStart(const ScanStartRequest &r)
     QJsonObject p;
     p.insert(QStringLiteral("base"), r.probeBase);
     p.insert(QStringLiteral("path"), r.probePath);
+    p.insert(QStringLiteral("netinfo_path"), r.netinfoPath);
     p.insert(QStringLiteral("token"), r.token);
     p.insert(QStringLiteral("warm_bytes"), r.warmBytes);
     p.insert(QStringLiteral("bytes"), r.bytes);
@@ -452,6 +494,18 @@ inline QJsonObject scanEncodePoll(const QString &scanId, qint64 since)
     return QJsonObject{{QStringLiteral("action"), QStringLiteral("scan_poll")},
                        {QStringLiteral("scan_id"), scanId},
                        {QStringLiteral("since"), double(qMax<qint64>(0, since))}};
+}
+
+inline QJsonObject scanEncodeFreeze(const QString &scanId)
+{
+    return QJsonObject{{QStringLiteral("action"), QStringLiteral("scan_freeze")}, {QStringLiteral("scan_id"), scanId}};
+}
+
+inline QJsonObject scanEncodeFreezeAck(const QString &scanId, qint64 spent, qint64 reserved)
+{
+    return QJsonObject{{QStringLiteral("type"), QStringLiteral("scan_freeze_ack")}, {QStringLiteral("scan_id"), scanId},
+                       {QStringLiteral("spent"), double(qMax<qint64>(0, spent))},
+                       {QStringLiteral("reserved"), double(qMax<qint64>(0, reserved))}};
 }
 
 inline QJsonObject scanEncodeCancel(const QString &scanId)
@@ -569,7 +623,8 @@ inline ScanHostError scanDecodeRequest(const QByteArray &bytes, ScanHostRequest 
     }
     QString scanId;
     const bool known = action == QLatin1String("scan_start") || action == QLatin1String("scan_add")
-                       || action == QLatin1String("scan_poll") || action == QLatin1String("scan_cancel");
+                       || action == QLatin1String("scan_poll") || action == QLatin1String("scan_cancel")
+                       || action == QLatin1String("scan_freeze");
     if (!known)
         return ScanHostError::UnknownAction;
     if (!strField(o, "scan_id", 64, true, false, scanId) || scanId.isEmpty())
@@ -577,6 +632,10 @@ inline ScanHostError scanDecodeRequest(const QByteArray &bytes, ScanHostRequest 
     out.start.scanId = scanId;
     if (action == QLatin1String("scan_cancel")) {
         out.action = ScanHostAction::Cancel;
+        return ScanHostError::None;
+    }
+    if (action == QLatin1String("scan_freeze")) {
+        out.action = ScanHostAction::Freeze;
         return ScanHostError::None;
     }
     if (action == QLatin1String("scan_poll")) {
@@ -630,6 +689,7 @@ inline ScanHostError scanDecodeRequest(const QByteArray &bytes, ScanHostRequest 
         {"awg_handshake_ms", &ScanHostLimits::awgHandshakeMs, 300, 5000},
         {"awg_prime_echoes", &ScanHostLimits::awgPrimeEchoes, 0, 3},
         {"awg_spacing_ms", &ScanHostLimits::awgSpacingMs, 50, 1000},
+        {"netinfo_cost_bytes", &ScanHostLimits::netinfoCostBytes, 1024, 1048576},
     };
     for (const LimitField &f : optional) {
         qint64 v = 0;
@@ -643,6 +703,12 @@ inline ScanHostError scanDecodeRequest(const QByteArray &bytes, ScanHostRequest 
         return bad("probe.base");
     if (!strField(p, "path", 128, true, false, r.probePath) || !r.probePath.startsWith(QLatin1Char('/')))
         return bad("probe.path");
+    if (!strField(p, "netinfo_path", 128, false, false, r.netinfoPath))
+        return bad("probe.netinfo_path");
+    if (r.netinfoPath.isEmpty())
+        r.netinfoPath = QStringLiteral("/v1/netinfo");
+    else if (!r.netinfoPath.startsWith(QLatin1Char('/')))
+        return bad("probe.netinfo_path");
     if (!strField(p, "token", 4096, true, false, r.token) || r.token.isEmpty())
         return bad("probe.token");
     if (!intField(p, "warm_bytes", 1024, 65536, 0, true, false, warm))
@@ -694,6 +760,8 @@ inline QJsonObject scanProbeFactsToJson(const ScanProbeFacts &f)
     o.insert(QStringLiteral("retries"), f.retries);
     if (f.dnsExercised)
         o.insert(QStringLiteral("dns_exercised"), true);
+    o.insert(QStringLiteral("start_ms"), intOrNull(f.startMs));
+    o.insert(QStringLiteral("end_ms"), intOrNull(f.endMs));
     if (f.handshakeOk || f.echoSent > 0 || f.handshakeMs >= 0) {
         o.insert(QStringLiteral("handshake_ok"), f.handshakeOk);
         o.insert(QStringLiteral("handshake_ms"), intOrNull(f.handshakeMs));
@@ -701,6 +769,20 @@ inline QJsonObject scanProbeFactsToJson(const ScanProbeFacts &f)
         o.insert(QStringLiteral("echo_replies"), f.echoReplies);
     }
     return o;
+}
+
+// An attempt that was not made is null on the wire.
+inline QJsonValue scanAccessAttemptToJson(const ScanAccessAttempt &a)
+{
+    using namespace scanwire;
+    if (!a.attempted)
+        return QJsonValue(QJsonValue::Null);
+    return QJsonObject{{QStringLiteral("attempted"), true},
+                       {QStringLiteral("http_answered"), a.httpAnswered},
+                       {QStringLiteral("asn"), a.facts.asn > 0 ? QJsonValue(double(a.facts.asn)) : QJsonValue(QJsonValue::Null)},
+                       {QStringLiteral("net_token"), strOrNull(a.facts.netToken)},
+                       {QStringLiteral("at_ms"), intOrNull(a.atMs)},
+                       {QStringLiteral("gen"), a.hasGen ? QJsonValue(scanNetSourceToJson(a.gen)) : QJsonValue(QJsonValue::Null)}};
 }
 
 inline QJsonObject scanEncodeProgress(const ScanHostProgress &p)
@@ -718,13 +800,12 @@ inline QJsonObject scanEncodeProgress(const ScanHostProgress &p)
     o.insert(QStringLiteral("bytes_reserved"), double(qMax<qint64>(0, p.bytesReserved)));
     o.insert(QStringLiteral("mem_mb"), scanwire::intOrNull(p.memMb));
     o.insert(QStringLiteral("done"), p.done);
+    if (p.finalTotals)
+        o.insert(QStringLiteral("final"), true);
     o.insert(QStringLiteral("reason"), p.reason);
-    if (p.accessKnown)
-        o.insert(QStringLiteral("access"),
-                 QJsonObject{{QStringLiteral("asn"), p.access.asn > 0 ? QJsonValue(double(p.access.asn)) : QJsonValue(QJsonValue::Null)},
-                             {QStringLiteral("net_token"), scanwire::strOrNull(p.access.netToken)}});
-    else
-        o.insert(QStringLiteral("access"), QJsonValue(QJsonValue::Null));
+    o.insert(QStringLiteral("access"), scanAccessAttemptToJson(p.access));
+    o.insert(QStringLiteral("access_close"), scanAccessAttemptToJson(p.accessClose));
+    o.insert(QStringLiteral("gen"), p.hasGen ? QJsonValue(scanNetSourceToJson(p.gen)) : QJsonValue(QJsonValue::Null));
     return o;
 }
 
@@ -771,12 +852,13 @@ class ScanHostByteGate
 public:
     explicit ScanHostByteGate(qint64 maxBytes = -1) : m_max(maxBytes) {}
 
-    // Atomic admission: true and the cost reserved, or false and nothing changes.
+    // Atomic admission: true and the cost reserved, or false and nothing changes. Nothing is admitted after
+    // freeze().
     bool admit(const QString &probeId, qint64 costBytes)
     {
         const qint64 cost = qMax<qint64>(0, costBytes);
-        if (m_open.contains(probeId))
-            return false; // one reservation per probe
+        if (m_frozen || m_open.contains(probeId))
+            return false; // frozen, or one reservation per probe
         if (m_max >= 0 && m_spent + m_reserved + cost > m_max)
             return false;
         m_open.insert(probeId, cost);
@@ -798,15 +880,25 @@ public:
         m_spent += qBound<qint64>(0, usedBytes, cost);
     }
 
-    // Bytes outside a reservation (e.g. a reach socket): charged only if they fit; false = refused.
+    // Bytes outside a reservation (e.g. a reach socket): charged only if they fit and the gate is not frozen;
+    // false = refused.
     bool charge(qint64 bytes)
     {
         const qint64 b = qMax<qint64>(0, bytes);
-        if (m_max >= 0 && m_spent + m_reserved + b > m_max)
+        if (m_frozen || (m_max >= 0 && m_spent + m_reserved + b > m_max))
             return false;
         m_spent += b;
         return true;
     }
+
+    // scan_freeze (plan §2.2b step 5): from now on nothing is admitted; open reservations still finish, so
+    // spent + reserved at this moment bound everything the scan can still transfer (the freeze ack's numbers).
+    void freeze() { m_frozen = true; }
+    bool frozen() const { return m_frozen; }
+
+    // The app's allowance is cut again when the manifest's numbers arrive (scan_budget_scan_bytes); what was
+    // already spent or reserved stays (a smaller cap only blocks what comes next).
+    void setMaxBytes(qint64 maxBytes) { m_max = maxBytes; }
 
     qint64 spent() const { return m_spent; }
     qint64 reserved() const { return m_reserved; }
@@ -817,6 +909,7 @@ private:
     qint64 m_max = -1;
     qint64 m_spent = 0;
     qint64 m_reserved = 0;
+    bool m_frozen = false;
     QHash<QString, qint64> m_open;
 };
 
@@ -900,6 +993,41 @@ inline bool scanDecodeItem(const QJsonValue &v, ScanProbeFacts &f)
     if (!intField(o, "echo_replies", 0, 100000, 0, false, false, n) || n > f.echoSent)
         return false;
     f.echoReplies = int(n);
+    if (!intField(o, "start_ms", 0, 600000, -1, false, true, f.startMs)
+        || !intField(o, "end_ms", 0, 600000, -1, false, true, f.endMs))
+        return false;
+    if (f.startMs >= 0 && f.endMs >= 0 && f.endMs < f.startMs)
+        return false;
+    return true;
+}
+
+// ATTEMPT of a scan_progress: null / absent = not made; an object needs "attempted"; the rest is optional.
+inline bool scanDecodeAccessAttempt(const QJsonValue &v, ScanAccessAttempt &a)
+{
+    using namespace scanwire;
+    a = ScanAccessAttempt();
+    if (v.isNull() || v.isUndefined())
+        return true;
+    if (!v.isObject())
+        return false;
+    const QJsonObject o = v.toObject();
+    qint64 asn = 0;
+    if (!boolField(o, "attempted", false, true, a.attempted) || !boolField(o, "http_answered", false, a.attempted, a.httpAnswered)
+        || !intField(o, "asn", 1, 4294967295LL, 0, false, true, asn) || !strField(o, "net_token", 64, false, true, a.facts.netToken)
+        || !intField(o, "at_ms", 0, 600000, -1, false, true, a.atMs))
+        return false;
+    a.facts.asn = asn;
+    const QJsonValue g = o.value(QLatin1String("gen"));
+    if (!g.isNull() && !g.isUndefined()) {
+        if (!scanNetSourceFromJson(g, a.gen))
+            return false;
+        a.hasGen = true;
+    }
+    if (!a.attempted) {
+        a = ScanAccessAttempt(); // "not made" carries nothing
+    } else if (!a.httpAnswered) {
+        a.facts = ScanAccess(); // no HTTP answer: no facts, whatever was sent
+    }
     return true;
 }
 
@@ -999,6 +1127,15 @@ inline ScanHostReply scanDecodeReply(const QByteArray &bytes)
             return malformed("bytes_spent"); // required with final
         return r;
     }
+    if (type == QLatin1String("scan_freeze_ack")) {
+        r.kind = ScanHostReplyKind::FreezeAck;
+        if (!strField(o, "scan_id", 64, true, false, r.scanId) || r.scanId.isEmpty())
+            return malformed("scan_id");
+        if (!intField(o, "spent", 0, qint64(1) << 36, 0, true, false, r.bytesSpent)
+            || !intField(o, "reserved", 0, qint64(1) << 36, 0, true, false, r.bytesReserved))
+            return malformed("freeze_totals"); // both required
+        return r;
+    }
     if (type == QLatin1String("scan_progress")) {
         r.kind = ScanHostReplyKind::Progress;
         ScanHostProgress &p = r.progress;
@@ -1027,18 +1164,19 @@ inline ScanHostReply scanDecodeReply(const QByteArray &bytes)
         p.memMb = int(n);
         if (!boolField(o, "done", false, true, p.done))
             return malformed("done");
+        if (!boolField(o, "final", false, false, p.finalTotals) || (p.finalTotals && !p.done))
+            return malformed("final"); // final implies done
         if (!strField(o, "reason", 32, false, true, p.reason))
             return malformed("reason");
-        const QJsonValue av = o.value(QLatin1String("access"));
-        if (av.isObject()) {
-            qint64 asn = 0;
-            if (!intField(av.toObject(), "asn", 1, 4294967295LL, 0, false, true, asn)
-                || !strField(av.toObject(), "net_token", 64, false, true, p.access.netToken))
-                return malformed("access");
-            p.access.asn = asn;
-            p.accessKnown = asn > 0 || !p.access.netToken.isEmpty();
-        } else if (!av.isNull() && !av.isUndefined()) {
+        if (!scanDecodeAccessAttempt(o.value(QLatin1String("access")), p.access))
             return malformed("access");
+        if (!scanDecodeAccessAttempt(o.value(QLatin1String("access_close")), p.accessClose))
+            return malformed("access_close");
+        const QJsonValue g = o.value(QLatin1String("gen"));
+        if (!g.isNull() && !g.isUndefined()) {
+            if (!scanNetSourceFromJson(g, p.gen))
+                return malformed("gen");
+            p.hasGen = true;
         }
         return r;
     }

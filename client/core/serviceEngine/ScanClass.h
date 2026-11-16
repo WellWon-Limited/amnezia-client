@@ -27,8 +27,17 @@
 //       entry/exit node) -> NotVerified (egress_unmapped); no class -> NotVerified (egress_unknown). Never shown.
 //     provider: the D7 path rules of UpstreamVerdict.h::judgeUpstreamCheck (egress tribe-node, equal net
 //       token, equal ASN -> Leak; upstream-known / different tokens / different ASNs -> verified); nothing
-//       comparable (Unverifiable) -> NotVerified ALWAYS in the Scanner (plan v2 C1). The connect gate keeps its
-//       own rule (features.upstream_unverifiable_strict, UpstreamVerdict.h).
+//       comparable (Unverifiable) -> NotVerified "unverifiable" in the Scanner (plan C1), marked
+//       exclusionCandidate (egress class not tribe-node) with the class and speed it would have; the machine
+//       promotes it (evidence "exclusion") only when scanExclusionHolds below says so. Own nodes never use
+//       exclusion (they have the egress-node proof). The connect gate keeps its own rule (UpstreamVerdict.h).
+//  4a. Proof by exclusion (plan §2.8, lead decision 16.11; scanExclusionHolds): all of - the switch
+//     features.upstream_unverifiable_strict off; the host's OPENING and CLOSING access attempts (§2.2c) both
+//     made, both without any HTTP answer (a network-level failure), on one host path state (the same gen,
+//     equal to that source's element of the current tuple when the tuple has it), received under the same
+//     strict generation and scan token as now; the probe started at or after the opening attempt's start and
+//     ended at or before the closing attempt's start (one clock: ms after scan_start). Any HTTP answer, a
+//     missing attempt or time, another gen / generation / token -> no (the row stays «Не проверено»).
 //  5. Slow: works, but ttfb1 > scan_slow_ttfb_ms or t64 > scan_slow_t64_ms.
 //  6. Speed: Slow class -> speed Slow; Works -> q = rtt + 0.5 * t64 (rtt missing -> ttfb1):
 //     q <= scan_class_fast_ms fast, <= scan_class_slow_ms medium, else slow.
@@ -51,6 +60,8 @@ struct ScanVerdict {
     ScanSpeed speed = ScanSpeed::None;
     int ms = -1;           // what the row shows (-1 = none)
     QString reason;        // stable code of the decisive rule (journal, report)
+    bool exclusionCandidate = false; // NotVerified only for lack of comparable access facts (see rule 4)
+    ScanClass exclusionClass = ScanClass::NotVerified; // what it is if the exclusion proof holds
 };
 
 inline ScanSpeed scanSpeedOfScore(double q, const ScanTunables &t)
@@ -84,6 +95,38 @@ struct ScanClassifyInput {
     ScanProbeFacts data;       // the data item (stage Data); ignored when reachFailed
     ScanAccess access;
 };
+
+// Why an exclusion proof failed (tests, journal); "" = it holds.
+inline QString scanExclusionWhy(bool strict, const ScanAccessAttempt &opening, const QString &openingStamp,
+                                const ScanAccessAttempt &closing, const QString &closingStamp, const QString &currentStamp,
+                                const QList<ScanNetSource> &tuple, qint64 probeStartMs, qint64 probeEndMs)
+{
+    if (strict)
+        return QStringLiteral("strict");
+    if (!opening.attempted || !closing.attempted)
+        return QStringLiteral("attempt_missing");
+    if (opening.httpAnswered || closing.httpAnswered)
+        return QStringLiteral("http_answered");
+    if (openingStamp.isEmpty() || openingStamp != closingStamp || closingStamp != currentStamp)
+        return QStringLiteral("generation");
+    if (!opening.hasGen || !closing.hasGen || opening.gen != closing.gen)
+        return QStringLiteral("host_gen");
+    if (const ScanNetSource *t = scanNetSourceOf(tuple, opening.gen.source))
+        if (*t != opening.gen)
+            return QStringLiteral("host_gen");
+    if (opening.atMs < 0 || closing.atMs < 0 || probeStartMs < 0 || probeEndMs < 0)
+        return QStringLiteral("window");
+    if (probeStartMs < opening.atMs || probeEndMs < probeStartMs || probeEndMs > closing.atMs)
+        return QStringLiteral("window");
+    return QString();
+}
+
+inline bool scanExclusionHolds(bool strict, const ScanAccessAttempt &opening, const QString &openingStamp,
+                               const ScanAccessAttempt &closing, const QString &closingStamp, const QString &currentStamp,
+                               const QList<ScanNetSource> &tuple, qint64 probeStartMs, qint64 probeEndMs)
+{
+    return scanExclusionWhy(strict, opening, openingStamp, closing, closingStamp, currentStamp, tuple, probeStartMs, probeEndMs).isEmpty();
+}
 
 inline ScanVerdict scanClassify(const ScanClassifyInput &in, const ScanTunables &t)
 {
@@ -127,6 +170,7 @@ inline ScanVerdict scanClassify(const ScanClassifyInput &in, const ScanTunables 
         return out(ScanClass::NoData, scanProbeErrorName(f.error));
 
     // Path.
+    bool unverifiable = false;
     if (in.origin == ScanOrigin::Own) {
         const UpstreamEgressClass cls = upstreamEgressClassFrom(f.egressClass);
         if (!f.egressNetToken.isEmpty() && !in.access.netToken.isEmpty() && f.egressNetToken == in.access.netToken)
@@ -158,8 +202,7 @@ inline ScanVerdict scanClassify(const ScanClassifyInput &in, const ScanTunables 
         const bool dnsProven = in.dnsThroughLeg && (in.dnsResolvers == 0 || f.dnsExercised);
         if (in.kind == ScanProbeKind::XrayLeg && (in.trimmed || in.composite || !dnsProven))
             return out(ScanClass::NotVerified, in.trimmed ? "leg_trimmed" : in.composite ? "leg_composite" : "leg_dns");
-        if (r.verdict == UpstreamVerdict::Unverifiable)
-            return out(ScanClass::NotVerified, "unverifiable");
+        unverifiable = r.verdict == UpstreamVerdict::Unverifiable;
         v.reason = r.pathReason;
     }
 
@@ -170,11 +213,17 @@ inline ScanVerdict scanClassify(const ScanClassifyInput &in, const ScanTunables 
     if (slow) {
         v.cls = ScanClass::Slow;
         v.speed = ScanSpeed::Slow;
-        return v;
+    } else {
+        v.cls = ScanClass::Works;
+        const double q = (warm >= 0 ? warm : 0) + 0.5 * qMax(0, f.t64Ms);
+        v.speed = warm < 0 && f.t64Ms < 0 ? ScanSpeed::Medium : scanSpeedOfScore(q, t);
     }
-    v.cls = ScanClass::Works;
-    const double q = (warm >= 0 ? warm : 0) + 0.5 * qMax(0, f.t64Ms);
-    v.speed = warm < 0 && f.t64Ms < 0 ? ScanSpeed::Medium : scanSpeedOfScore(q, t);
+    if (unverifiable) {
+        v.exclusionCandidate = upstreamEgressClassFrom(f.egressClass) != UpstreamEgressClass::TribeNode;
+        v.exclusionClass = v.cls;
+        v.cls = ScanClass::NotVerified;
+        v.reason = QStringLiteral("unverifiable");
+    }
     return v;
 }
 

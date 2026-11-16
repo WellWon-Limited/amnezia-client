@@ -79,7 +79,7 @@ static QJsonObject candSummary(const ScanHostCandidate &c)
 
 static QJsonObject requestSummary(const ScanHostRequest &r)
 {
-    static const char *names[] = {"scan_caps", "scan_start", "scan_add", "scan_poll", "scan_cancel"};
+    static const char *names[] = {"scan_caps", "scan_start", "scan_add", "scan_poll", "scan_freeze", "scan_cancel"};
     QJsonObject o{{QStringLiteral("action"), QLatin1String(names[int(r.action)])}};
     if (r.action == ScanHostAction::Caps)
         return o;
@@ -97,6 +97,7 @@ static QJsonObject requestSummary(const ScanHostRequest &r)
         o.insert(QStringLiteral("max_bytes"), double(r.start.maxBytes));
         o.insert(QStringLiteral("limits"), scanHostLimitsToJson(r.start.limits));
         o.insert(QStringLiteral("probe"), QJsonObject{{QStringLiteral("base"), r.start.probeBase}, {QStringLiteral("path"), r.start.probePath},
+                                                      {QStringLiteral("netinfo_path"), r.start.netinfoPath},
                                                       {QStringLiteral("token_len"), r.start.token.size()},
                                                       {QStringLiteral("warm_bytes"), r.start.warmBytes}, {QStringLiteral("bytes"), r.start.bytes},
                                                       {QStringLiteral("access_asn"), double(r.start.access.asn)},
@@ -131,6 +132,11 @@ static QJsonObject replySummary(const ScanHostReply &r)
         o.insert(QStringLiteral("final"), r.finalTotals);
         o.insert(QStringLiteral("bytes_spent"), double(r.bytesSpent));
         break;
+    case ScanHostReplyKind::FreezeAck:
+        o.insert(QStringLiteral("scan_id"), r.scanId);
+        o.insert(QStringLiteral("spent"), double(r.bytesSpent));
+        o.insert(QStringLiteral("reserved"), double(r.bytesReserved));
+        break;
     case ScanHostReplyKind::Progress: {
         const ScanHostProgress &p = r.progress;
         o.insert(QStringLiteral("scan_id"), p.scanId);
@@ -139,8 +145,17 @@ static QJsonObject replySummary(const ScanHostReply &r)
         o.insert(QStringLiteral("bytes_spent"), double(p.bytesSpent));
         o.insert(QStringLiteral("bytes_reserved"), double(p.bytesReserved));
         o.insert(QStringLiteral("done"), p.done);
+        o.insert(QStringLiteral("final"), p.finalTotals);
         o.insert(QStringLiteral("reason"), p.reason);
-        o.insert(QStringLiteral("access_asn"), double(p.access.asn));
+        const auto att = [](const ScanAccessAttempt &a) {
+            return QJsonObject{{QStringLiteral("attempted"), a.attempted}, {QStringLiteral("http_answered"), a.httpAnswered},
+                               {QStringLiteral("asn"), double(a.facts.asn)}, {QStringLiteral("net_token_len"), a.facts.netToken.size()},
+                               {QStringLiteral("at_ms"), double(a.atMs)},
+                               {QStringLiteral("gen"), a.hasGen ? QJsonValue(scanNetSourceToJson(a.gen)) : QJsonValue(QJsonValue::Null)}};
+        };
+        o.insert(QStringLiteral("access"), att(p.access));
+        o.insert(QStringLiteral("access_close"), att(p.accessClose));
+        o.insert(QStringLiteral("gen"), p.hasGen ? QJsonValue(scanNetSourceToJson(p.gen)) : QJsonValue(QJsonValue::Null));
         QJsonArray items;
         for (const ScanProbeFacts &f : p.items)
             items << scanProbeFactsToJson(f);
@@ -162,6 +177,7 @@ static const char *replyKindName(ScanHostReplyKind k)
     case ScanHostReplyKind::Caps: return "caps";
     case ScanHostReplyKind::Ack: return "ack";
     case ScanHostReplyKind::Progress: return "progress";
+    case ScanHostReplyKind::FreezeAck: return "freeze_ack";
     case ScanHostReplyKind::Error: break;
     }
     return "error";
@@ -236,14 +252,20 @@ static QJsonObject hostVectors()
     fu.costBytes = 82944;
     reqs << reqVector("add_follow_up", scanEncodeAdd(QStringLiteral("scan-1789000000000-1"), {fu}));
     reqs << reqVector("poll", scanEncodePoll(QStringLiteral("scan-1789000000000-1"), 12));
+    reqs << reqVector("freeze", scanEncodeFreeze(QStringLiteral("scan-1789000000000-1")));
     reqs << reqVector("cancel", scanEncodeCancel(QStringLiteral("scan-1789000000000-1")));
+    QJsonObject np = full;
+    QJsonObject probe = np.value(QStringLiteral("probe")).toObject();
+    probe.insert(QStringLiteral("netinfo_path"), QStringLiteral("v1/netinfo"));
+    np.insert(QStringLiteral("probe"), probe);
+    reqs << reqVector("relative_netinfo_path", np, "bad_request", "probe.netinfo_path");
     reqs << reqVector("unknown_action", QJsonObject{{QStringLiteral("action"), QStringLiteral("scan_teleport")}}, "unknown_action");
     reqs << reqVector("other_channel_action", QJsonObject{{QStringLiteral("action"), QStringLiteral("status")}}, "unknown_action");
     QJsonObject v = full;
     v.insert(QStringLiteral("version"), QStringLiteral("tribe-scan-v2"));
     reqs << reqVector("version_mismatch", v, "version");
     QJsonObject nt = full;
-    QJsonObject probe = nt.value(QStringLiteral("probe")).toObject();
+    probe = nt.value(QStringLiteral("probe")).toObject();
     probe.remove(QStringLiteral("token"));
     nt.insert(QStringLiteral("probe"), probe);
     reqs << reqVector("missing_token", nt, "bad_request", "probe.token");
@@ -266,7 +288,7 @@ static QJsonObject hostVectors()
     reqs << reqVector("limit_out_of_range", lim, "bad_request", "concurrency");
     QJsonObject old = minimal;
     l = old.value(QStringLiteral("limits")).toObject();
-    for (const char *k : {"leg_concurrency", "awg_concurrency", "awg_handshake_ms", "awg_prime_echoes", "awg_spacing_ms"})
+    for (const char *k : {"leg_concurrency", "awg_concurrency", "awg_handshake_ms", "awg_prime_echoes", "awg_spacing_ms", "netinfo_cost_bytes"})
         l.remove(QLatin1String(k));
     old.insert(QStringLiteral("limits"), l);
     reqs << reqVector("app_without_pool_fields", old);
@@ -316,6 +338,10 @@ static QJsonObject hostVectors()
     QJsonObject noTotal = scanEncodeAck(QStringLiteral("scan-1789000000000-1"), 0, 36);
     noTotal.insert(QStringLiteral("final"), true);
     rep("malformed_final_ack_without_total", noTotal, "error", "malformed");
+    rep("freeze_ack", scanEncodeFreezeAck(QStringLiteral("scan-1789000000000-1"), 182528, 165888), "freeze_ack");
+    rep("malformed_freeze_ack_without_reserved", QJsonObject{{QStringLiteral("type"), QStringLiteral("scan_freeze_ack")},
+                                                             {QStringLiteral("scan_id"), QStringLiteral("scan-1789000000000-1")},
+                                                             {QStringLiteral("spent"), 182528}}, "error", "malformed");
     ScanHostProgress p;
     p.scanId = QStringLiteral("scan-1789000000000-1");
     p.seq = 4;
@@ -381,11 +407,24 @@ static QJsonObject hostVectors()
     p.items << x1;
     p.seq = 5;
     p.bytesSpent = 182528 + 83456;
-    p.bytesReserved = 83968; // one leg still running
+    p.bytesReserved = 83968 + 10240; // one leg still running + the closing attempt's reservation
     p.memMb = 34;
-    p.accessKnown = true;
-    p.access.asn = 64500;
-    p.access.netToken = QStringLiteral("net-access");
+    const ScanNetSource ne{QStringLiteral("ne"), 0x5eed5eed5eed5eedULL, 3};
+    p.access.attempted = true; // the opening attempt answered 200
+    p.access.httpAnswered = true;
+    p.access.facts.asn = 64500;
+    p.access.facts.netToken = QStringLiteral("net-access");
+    p.access.atMs = 0;
+    p.access.hasGen = true;
+    p.access.gen = ne;
+    p.hasGen = true;
+    p.gen = ne;
+    for (ScanProbeFacts *f : {&d1, &a1, &x1}) {
+        f->startMs = 100 + 50 * int(f->seq);
+        f->endMs = f->startMs + f->durationMs;
+    }
+    p.items.clear();
+    p.items << r1 << r2 << d1 << a1 << x1;
     const QJsonObject pj = scanEncodeProgress(p);
     rep("progress_reach_data_awg", pj, "progress");
     ScanHostProgress done;
@@ -396,6 +435,40 @@ static QJsonObject hostVectors()
     done.done = true;
     done.reason = QStringLiteral("deadline");
     rep("progress_done_deadline", scanEncodeProgress(done), "progress");
+    // the final progress after freeze + cancel: totals and the closing attempt (plan §2.2b, §2.2c)
+    ScanHostProgress fin = done;
+    fin.reason = QStringLiteral("cancelled");
+    fin.finalTotals = true;
+    fin.bytesSpent = 271360;
+    fin.access = p.access;
+    fin.accessClose.attempted = true;
+    fin.accessClose.httpAnswered = true;
+    fin.accessClose.facts = p.access.facts;
+    fin.accessClose.atMs = 7400;
+    fin.accessClose.hasGen = true;
+    fin.accessClose.gen = ne;
+    fin.hasGen = true;
+    fin.gen = ne;
+    rep("progress_final_after_cancel", scanEncodeProgress(fin), "progress");
+    // a whitelist window: both attempts without any HTTP answer (the exclusion proof's input)
+    ScanHostProgress wl = fin;
+    wl.access = ScanAccessAttempt();
+    wl.access.attempted = true;
+    wl.access.atMs = 0;
+    wl.access.hasGen = true;
+    wl.access.gen = ne;
+    wl.accessClose.httpAnswered = false;
+    wl.accessClose.facts = ScanAccess();
+    rep("progress_final_attempts_network_error", scanEncodeProgress(wl), "progress");
+    QJsonObject fnd = scanEncodeProgress(fin);
+    fnd.insert(QStringLiteral("done"), false);
+    rep("malformed_final_without_done", fnd, "error", "malformed");
+    QJsonObject att = scanEncodeProgress(fin);
+    att.insert(QStringLiteral("access"), QJsonObject{{QStringLiteral("attempted"), true}});
+    rep("malformed_attempt_without_http_answered", att, "error", "malformed");
+    QJsonObject gbad = scanEncodeProgress(fin);
+    gbad.insert(QStringLiteral("gen"), QJsonObject{{QStringLiteral("source"), QStringLiteral("ne")}, {QStringLiteral("epoch"), 12345}, {QStringLiteral("counter"), 3}});
+    rep("malformed_gen_epoch_as_number", gbad, "error", "malformed");
     ScanHostProgress budget = done;
     budget.reason = QStringLiteral("complete");
     budget.phase = QStringLiteral("data");
@@ -470,6 +543,8 @@ static QJsonObject hostVectors()
                 ok = g.admit(QLatin1String(o.id), o.bytes);
             else if (op == QLatin1String("charge"))
                 ok = g.charge(o.bytes);
+            else if (op == QLatin1String("freeze"))
+                g.freeze();
             else
                 g.finish(QLatin1String(o.id), o.bytes);
             check(g.maxBytes() < 0 || g.spent() + g.reserved() <= g.maxBytes(), QStringLiteral("gate vector ") + QLatin1String(name));
@@ -488,6 +563,14 @@ static QJsonObject hostVectors()
                       {{"admit", "up:00000000000000a1", 83456}, {"admit", "up:00000000000000a1", 83456}, {"finish", "up:00000000000000a1", 99999}});
     gates << gateCase("reach_bytes_charged_only_if_they_fit", 1000, {{"charge", "", 512}, {"charge", "", 512}, {"admit", "x", 400}, {"charge", "", 100}});
     gates << gateCase("no_cap", -1, {{"admit", "a", 1 << 20}, {"admit", "b", 1 << 20}, {"finish", "a", 5}, {"finish", "unknown", 7}});
+    // plan §2.2b step 5 + §2.2c: the opening attempt first, the closing attempt reserved from the start; after
+    // the freeze nothing is admitted (no probe, no retry, no reach byte) but open reservations finish - the
+    // closing attempt too - so the ack's spent + reserved bound the rest
+    gates << gateCase("freeze_then_drain_with_closing_attempt", 300000,
+                      {{"admit", "netinfo_open", 10240}, {"admit", "netinfo_close", 10240}, {"finish", "netinfo_open", 3100},
+                       {"admit", "4:xray", 83968}, {"admit", "up:00000000000000a1", 83968}, {"freeze", "", 0},
+                       {"admit", "5:xray", 83968}, {"charge", "", 512}, {"finish", "4:xray", 83968},
+                       {"finish", "up:00000000000000a1", 20000}, {"finish", "netinfo_close", 1200}});
     return QJsonObject{{QStringLiteral("schema"), 1}, {QStringLiteral("version"), QLatin1String(kScanHostVersion)},
                        {QStringLiteral("requests"), outReqs}, {QStringLiteral("replies"), outReps}, {QStringLiteral("byte_gate"), gates}};
 }
@@ -519,6 +602,8 @@ static void replayHost(const QJsonObject &f)
                 ok = g.admit(id, b);
             else if (op == QLatin1String("charge"))
                 ok = g.charge(b);
+            else if (op == QLatin1String("freeze"))
+                g.freeze();
             else
                 g.finish(id, b);
             const QJsonObject e = o.value(QStringLiteral("expect")).toObject();

@@ -34,24 +34,40 @@
 // Plan ~/avpn-build/plans/provider-pool/scanner-client-plan.md §1 (states S0-S11, timers, filters, the reality
 // table 1.4), §2.1, §2.5-§2.10, §4.4; artboard vpn-scanner.js (demo logic). Behaviour, each a test:
 //  - Open (S0): a cached result of this network shows at once (rows marked fromCache, caption «Проверено
-//    N мин назад», shown up to kScanCacheShowMaxMs while a fresh scan runs; dropped when the scan finishes
-//    unless re-verified). Inside the cooldown after a COMPLETED scan of the same network: the last result
-//    and no new scan (S6). A scan that was stopped or interrupted leaves no result: the next open scans.
+//    N мин назад»; only rows of the same weak fingerprint, never counted as verified; up to kScanCacheShowMaxMs
+//    old while the fresh scan runs, within scan_cache_works_ttl_s as the result when no scan can run;
+//    dropped when the scan finishes unless re-verified). Inside the cooldown after a COMPLETED
+//    scan of the same network: the last result and no new scan (S6). A scan that was stopped or interrupted
+//    leaves no result: the next open scans.
 //  - Cooldown scan_manual_cooldown_s from the scan START, held by this machine (lives in the coordinator,
 //    survives leaving the page), whether that scan completed or was left (review F8: reopening a left scan
 //    inside the cooldown shows NoScan "cooldown", never a new scan).
-//  - Local network identity (F10): ScanNetwork::generation (bumped by the platform on any path change) decides
-//    what is current; the operator key is only for reports. A bump cancels the running scan and allows one
-//    rescan without the cooldown; rows of another generation never show as results.
-//  - Access evidence (F5) - the ASN / net token the D7 path rules compare against - belongs to this network
-//    and this scan token: cleared at every scan start and network change, set only from this scan's manifest
-//    or host; without it a provider path stays «Не проверено».
+//  - Local network identity (F10, ScanNetworkGeneration.h): the strict generation tuple decides what is
+//    CURRENT (fresh rows, access facts, the live proof, the exclusion bracket - stamped with its hash); the weak
+//    fingerprint keys CACHED rows only (they survive a relaunch, are drawn as cache with their age and never
+//    count); the operator key is only for reports. Any change of the tuple cancels the running scan and allows
+//    one rescan without the cooldown; fresh rows of another tuple become cache rows of their fingerprint.
+//  - Access evidence (F5) - the ASN / net token the D7 path rules compare against - belongs to this tuple and
+//    this scan token: cleared at every scan start and network change; set from this scan's manifest input or
+//    the host's OPENING access attempt (which replaces it: facts when it answered 200, nothing otherwise);
+//    cleared when the host reports another state of its path monitor than at that attempt. Without it a
+//    provider path stays «Не проверено» - unless proven by exclusion (ScanClass.h rule 4a: the opening and
+//    the closing attempt both failed at the network level around the probe; off with
+//    features.upstream_unverifiable_strict). An exclusion row counts as works (reason / stats "exclusion";
+//    the outcome's evidence field waits for the server, kScanOutcomeEvidenceAccepted).
 //  - The live connection (F2) is a row «Подключено» at once, but «works» (counted, cached, in the summary)
 //    only after ProbeLiveTunnel - the sized, digest-checked /v1/probe through the live tunnel - says so, once
 //    per scan; the light checks (S8) also run again with every scan (F9).
-//  - Bytes (F6/F7): the host admits probes through one shared byte gate (ScanHostContract.h); a stopped scan
-//    drains - its ledger entry waits for the host's final total (cancel ack or a final poll) or, after
-//    kScanDrainMs, charges spent + reserved.
+//  - Bytes (plan §2.2b, F6/F7): ONE allowance per scan A = min(scan_budget_scan_bytes, the rolling cellular
+//    hour) on cellular, the server device budget where named, else unlimited. The app side is reserved FIRST
+//    at its worst cases (scan_cost_*: manifest + token before the host; then probe-batch (+ configs on Wi-Fi),
+//    one batch release, the live-tunnel probe, the light checks, the outcome batch); every app request is
+//    admitted against that slice with the atomic rule and its reservation is replaced by the real bytes
+//    (appRequestDone). The host gets the rest as max_bytes; below the cheapest probe the host is not started
+//    (app side only, shade "scan_budget"). Stop: FreezeHostScan, then StopHostScan after the freeze ack; the
+//    host share is the final total (final progress or cancel ack), else the ack's spent + reserved after
+//    scan_drain_ms, else the whole grant after scan_freeze_ack_ms. The ledger gets app actual + host charge
+//    once, when both are known (PersistBudget).
 //  - Cellular budget (ScanBudget.h): a scan starts only when the rolling hour covers its projection; the
 //    button becomes «Повторить через N мин» (hint «Лимит сканов в мобильной сети на этот час»).
 //  - Flow: Preparing (manifest requested) -> [Connecting (S1, VPN-required host, VPN off)] -> Reach (S2) ->
@@ -61,18 +77,21 @@
 //    network changed while showing results): cached rows within scan_cache_works_ttl_s are the result.
 //  - Stop at scan_stop_works working rows (works + slow, the live connection included) or scan_stop_ms
 //    after the host start (S1 not counted).
-//  - Seats (plan v2 §2.10): ONE `POST /v1/upstream/lease/probe-batch` per scan (RequestProbeBatch, at most
-//    kScanProbeBatchMax = 12 provider candidates in schedule order, within the byte cap), `include_config`
-//    decided up front: true when a candidate may need a full probe on this host (a full-kind provider, or a
-//    leg whose DNS plan is not through the leg while the host can run full probes), so a follow-up reuses the
-//    same grant and never asks again (30 probe seats per device per minute: two scans a minute fit). A
-//    granted candidate enters the host only when its pool has a slot (own candidates queued in the pool count
-//    as busy; free slots warm lower tiers up, D9), never for a tier whose lower tiers already have
-//    scan_list_target_works working rows, never past the byte cap; its seat is released right after its
-//    last probe (ReleaseProbeLeases, at most 12 per call: the batch release), on every stop and at once when
-//    a grant comes after the stop. Refused / beyond the batch: no_seat / rate_limited / transport / budget /
-//    batch_cap -> «Не проверено» (never «Не работает»); disabled / not_entitled / over_quota / lease_gone ->
-//    the candidate is dropped.
+//  - Seats (plan §2.10, lead decision 2): ONE `POST /v1/upstream/lease/probe-batch` per scan
+//    (RequestProbeBatch) sized to the first provider wave: at most the slots of the pools the providers use
+//    (leg pool, full pool), never above kScanProbeBatchMax = 12, and only what fits the host grant together
+//    with the own candidates; the rest is «Не проверено» (batch_cap / budget), never a second batch.
+//    `include_config` decided up front, Wi-Fi only: true when a candidate may need a full probe on this host
+//    (a full-kind provider, or a leg whose DNS plan is not through the leg while the host can run full
+//    probes), so a follow-up reuses the grant; on cellular never (a provider full probe there is «Не
+//    проверено» config_cellular). A granted candidate enters the host only when its pool has a slot (own
+//    candidates queued in the pool count as busy; free slots warm lower tiers up, D9), never for a tier whose
+//    lower tiers already have scan_list_target_works working rows, never past the byte cap; its seat is
+//    released right after its last probe (ReleaseProbeLeases, at most 12 per call), on every stop and at once
+//    when a grant comes after the stop; a release the allowance cannot admit waits for the final release of
+//    the scan, which has its reservation. Refused: no_seat / rate_limited / transport -> «Не проверено»
+//    (never «Не работает»); disabled / not_entitled / over_quota / lease_gone -> dropped. Seats asked go to
+//    lastStats() (seats_requested; the Doctor summary gets it once the server accepts it, plan §6 gap 8).
 //  - Rows: at most scan_list_target_works verified rows (the live connection, the connecting row and rows
 //    whose connect failed always kept; the rest admitted by tier first, fresh before cached, then speed),
 //    shown by speed class (fast, medium, slow), then ms, then tier, rank, id - a total order, so a row moves
@@ -127,7 +146,6 @@
 
 namespace avpn {
 
-inline constexpr qint64 kScanCacheShowMaxMs = 24LL * 3600 * 1000; // cached rows older than this are never shown
 
 // --- phases --------------------------------------------------------------------------------------------------
 
@@ -161,7 +179,8 @@ enum class ScanActionKind {
     RequestManifest,    // networkKey: answer with manifestReady / manifestUnavailable
     StartHostScan,      // scanId, candidates (no secrets), limits, deadlineMs, maxBytes, warmBytes, bytes
     AddHostCandidates,  // scanId, candidates (provider candidates whose probe lease arrived)
-    StopHostScan,       // scanId: scan_cancel
+    FreezeHostScan,     // scanId: scan_freeze (stop admitting probes), answer with hostFreezeAck
+    StopHostScan,       // scanId: scan_cancel (after the freeze ack, or when it did not come)
     RequestProbeBatch,  // ids + candidates (profile ids), includeConfig: POST /v1/upstream/lease/probe-batch (once per scan)
     ReleaseProbeLeases, // ids (<= 12): POST /v1/upstream/lease/probe-batch/release with their lease ids
     StartLightChecks,   // nodeId: server + chips state + RU sites, answer with lightFact events
@@ -186,6 +205,7 @@ inline const char *scanActionName(ScanActionKind k)
     case ScanActionKind::RequestManifest: return "request_manifest";
     case ScanActionKind::StartHostScan: return "start_host_scan";
     case ScanActionKind::AddHostCandidates: return "add_host_candidates";
+    case ScanActionKind::FreezeHostScan: return "freeze_host_scan";
     case ScanActionKind::StopHostScan: return "stop_host_scan";
     case ScanActionKind::RequestProbeBatch: return "request_probe_batch";
     case ScanActionKind::ReleaseProbeLeases: return "release_probe_leases";
@@ -217,6 +237,8 @@ struct ScanAction {
     QString nodeId;
     QString profileId;
     bool includeConfig = false;       // RequestProbeBatch: ask the configs (a full probe may follow)
+    QString requestId;                // app-side requests: the id appRequestDone reports with its real bytes
+    qint64 costBytes = 0;             // app-side requests: the worst case reserved in the scan's allowance
     QStringList ids;                  // ConnectRow: the attempt order; RequestProbeBatch / ReleaseProbeLeases: candidate ids
     qint64 hintTtlMs = 0;
     QList<ScanCandidate> candidates;  // StartHostScan / AddHostCandidates
@@ -260,6 +282,8 @@ struct ScanStep {
 
 // Server cap of one probe-batch and one batch release (UPSTREAM_PROBE_BATCH_MAX, default 12).
 inline constexpr int kScanProbeBatchMax = 12;
+// Cached rows older than this are never shown, not even as history while a scan runs (plan §1.2).
+inline constexpr qint64 kScanCacheShowMaxMs = 24LL * 3600 * 1000;
 
 // --- inputs ----------------------------------------------------------------------------------------------------
 
@@ -286,6 +310,9 @@ struct ScanManifestInput {
     QString restrictCountry;
     bool awgMiniEnabled = false;          // features.scanner_awg_mini (ScanPlan.h::scanAwgMiniFlag), default off
     bool awgProbeIpKnown = false;         // the API's IP is known (awg_mini dials it without DNS)
+    bool strictUnverifiable = false;      // features.upstream_unverifiable_strict: true = no proof by exclusion
+    qint64 apiBytes = -1;                 // what the manifest / token requests really transferred (-1 unknown)
+    bool ruSplitOn = true;                // the RU split is on: the light checks open RU sites (else they cost 0)
 };
 
 enum class ScanFactKind { Server, Services, Sites, Speed };
@@ -454,6 +481,7 @@ struct ScanCardView {
     int serverMs = -1;
     ScanFactView server, services, sites, speed;
     bool speedVisible = false;       // the fourth row appears with the button's check only
+    bool reportQueueFull = false;    // the support queue is full: the button shows the backpressure notice (F12)
 };
 
 struct ScanCountryView {
@@ -492,7 +520,7 @@ struct ScanView {
     int waitSeconds = 0;
     int checkedAgoMin = -1;          // caption «Проверено N мин назад» (0 = «только что»); -1 none
     QList<ScanRowView> rows;         // display order, filter applied
-    int verifiedCount = 0;           // before the filter
+    int verifiedCount = 0;           // fresh verified rows, before the filter (cached rows never count)
     int unverifiedCount = 0;
     ScanCardView card;
     ScanBarView bar;
@@ -545,8 +573,12 @@ public:
         ScanStep s;
         m_screenOpen = true;
         m_connectOnOpen = o.connectOnOpen;
-        if (o.network != m_net || m_rowsKey != o.network.key)
-            adoptNetwork(o.network, o.cached, now);
+        if (o.network != m_net || m_rowsKey != o.network.key) {
+            if (scanPhaseScanning(m_phase))
+                applyNetworkChange(o.network, o.cached, now, s); // reopened on another network mid-scan
+            else
+                adoptNetwork(o.network, o.cached, now);
+        }
         setCurrent(o.current, now, s);
         if (o.withCheck)
             m_checkAfterScan = true;
@@ -654,29 +686,8 @@ public:
     {
         now = clock(now);
         ScanStep s;
-        const bool changed = n != m_net;
-        if (changed) {
-            if (m_phase == ScanPhase::Connecting || m_phase == ScanPhase::Preparing) {
-                // Nothing measured yet: the scan simply targets the new network.
-                m_net = n;
-                m_scanNet = n;
-                m_rowsKey = n.key;
-                loadCached(cached, now);
-                m_outcomes.begin(n.key);
-                s.actions << act(ScanActionKind::RequestManifest, n.key);
-            } else if (scanPhaseScanning(m_phase)) {
-                cancelScan(now, s);
-                adoptNetwork(n, cached, now);
-                materializeCurrent();
-                if (m_screenOpen)
-                    beginScan(now, s);
-            } else {
-                adoptNetwork(n, cached, now);
-                materializeCurrent();
-                if (m_screenOpen && m_phase != ScanPhase::Idle)
-                    toNoScan(QStringLiteral("network_changed"), now, s);
-            }
-        }
+        if (n != m_net)
+            applyNetworkChange(n, cached, now, s);
         if (appInFront)
             maybeFireWifiIntent(now, s);
         finishStep(s, now);
@@ -701,6 +712,44 @@ public:
         return s;
     }
 
+private:
+    // Another strict tuple, kind or key: before anything was measured the scan just targets it; a running
+    // scan is cancelled and restarted there; shown results become cache rows of their fingerprint.
+    void applyNetworkChange(const ScanNetwork &n, const ScanCachedResult &cached, qint64 now, ScanStep &s)
+    {
+        if (m_phase == ScanPhase::Connecting || m_phase == ScanPhase::Preparing) {
+            // Nothing measured yet: the scan simply targets the new network.
+            m_net = n;
+            m_scanNet = n;
+            m_rowsKey = n.key;
+            loadCached(cached, now);
+            m_outcomes.begin(n.key);
+            m_cur.cellular = n.kind == ScanNetKind::Cellular;
+            // A new request inside the same allowance; the old one's real bytes still come back
+            // (appRequestDone), else it is charged at its worst case.
+            ScanAction mr = act(ScanActionKind::RequestManifest, n.key);
+            if (sendApp(QStringLiteral("manifest"), qint64(m_t.costManifestBytes) + m_t.costApiBytes, now, s, mr)) {
+                m_manifestReqId = mr.requestId;
+                s.actions << mr;
+            } else {
+                m_startedVpn = false;
+                toNoScan(QStringLiteral("budget"), now, s);
+            }
+        } else if (scanPhaseScanning(m_phase)) {
+            cancelScan(now, s);
+            adoptNetwork(n, cached, now);
+            materializeCurrent();
+            if (m_screenOpen)
+                beginScan(now, s);
+        } else {
+            adoptNetwork(n, cached, now);
+            materializeCurrent();
+            if (m_screenOpen && m_phase != ScanPhase::Idle)
+                toNoScan(QStringLiteral("network_changed"), now, s);
+        }
+    }
+
+public:
     // --- manifest -----------------------------------------------------------------------------------------------
     ScanStep manifestReady(const ScanManifestInput &m, qint64 now)
     {
@@ -711,8 +760,16 @@ public:
         m_t = ScanTunables::fromNumbers(m.manifest.numbers);
         // Access evidence belongs to this network AND this scan token (net tokens are salted per token, F5):
         // the manifest's facts replace the old ones, also when there are none.
-        if (m_phase == ScanPhase::Preparing || m_phase == ScanPhase::Connecting)
+        if (!m_manifestReqId.isEmpty()) {
+            const QString id = m_manifestReqId;
+            m_manifestReqId.clear();
+            const ScanStep d = appRequestDone(id, m.apiBytes, now);
+            s.actions << d.actions;
+        }
+        if (m_phase == ScanPhase::Preparing || m_phase == ScanPhase::Connecting) {
             m_access = m.access;
+            m_accessStamp = currentStamp();
+        }
         if (m_phase == ScanPhase::Preparing || m_phase == ScanPhase::Connecting)
             m_haveManifestForScan = true;
         if (m_phase == ScanPhase::Preparing)
@@ -727,6 +784,7 @@ public:
         ScanStep s;
         if (m_phase == ScanPhase::Preparing || m_phase == ScanPhase::Connecting) {
             m_startedVpn = false; // the connect (if any) goes on: the VPN stays on
+            m_manifestReqId.clear(); // charged at its worst case when the allowance closes
             toNoScan(reason.isEmpty() ? QStringLiteral("service_off") : reason, now, s);
         }
         finishStep(s, now);
@@ -756,24 +814,24 @@ public:
     {
         now = clock(now);
         ScanStep s;
-        if (m_drain.active && p.scanId == m_drain.scanId) {
-            // A stopped scan still reports its last bytes (F7): the ledger waits for the final total.
-            m_drain.spent = qMax(m_drain.spent, p.bytesSpent);
-            m_drain.reserved = qMax<qint64>(0, p.bytesReserved);
-            if (p.done && p.bytesReserved == 0)
-                commitDrain(now, false, s);
-            finishStep(s, now);
-            return s;
+        if (Settle *st = settleOf(p.scanId)) {
+            st->lastSpent = qMax(st->lastSpent, p.bytesSpent);
+            st->lastReserved = qMax<qint64>(0, p.bytesReserved);
+            if (st == &m_cur)
+                noteAttempts(p, now, s);
+            // "final": the host scan is over - nothing in flight, nothing reserved; bytes_spent is its total.
+            if (p.finalTotals)
+                settleHost(*st, p.bytesSpent, now, s);
+            if (st == &m_prev) {
+                finishStep(s, now);
+                return s;
+            }
         }
         if (p.scanId != m_scanId || (m_phase != ScanPhase::Reach && m_phase != ScanPhase::Data)) {
             finishStep(s, now);
             return s;
         }
         m_spent = qMax(m_spent, p.bytesSpent);
-        m_hostReserved = qMax<qint64>(0, p.bytesReserved);
-        m_hostFinal = p.done && p.bytesReserved == 0;
-        if (p.accessKnown)
-            m_access = p.access;
         QList<ScanProbeFacts> items = p.items;
         std::stable_sort(items.begin(), items.end(), [](const ScanProbeFacts &a, const ScanProbeFacts &b) { return a.seq < b.seq; });
         bool data = p.phase == QLatin1String("data") || p.phase == QLatin1String("done");
@@ -829,11 +887,57 @@ public:
     {
         now = clock(now);
         ScanStep s;
-        if (m_drain.active && scanId == m_drain.scanId) {
-            m_drain.spent = qMax(m_drain.spent, bytesSpent);
-            m_drain.reserved = 0;
-            commitDrain(now, false, s);
+        if (Settle *st = settleOf(scanId))
+            if (st->stage == HostStage::AwaitFinal || st->stage == HostStage::AwaitFreeze)
+                settleHost(*st, bytesSpent, now, s); // the final total after every probe stopped
+        finishStep(s, now);
+        return s;
+    }
+
+    // The freeze ack (F7): from now on no probe starts; spent + reserved bound what is still to come.
+    ScanStep hostFreezeAck(const QString &scanId, qint64 bytesSpent, qint64 bytesReserved, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        Settle *st = settleOf(scanId);
+        if (st && st->stage == HostStage::AwaitFreeze) {
+            st->freezeSpent = qMax<qint64>(0, bytesSpent);
+            st->freezeReserved = qMax<qint64>(0, bytesReserved);
+            st->stage = HostStage::AwaitFinal;
+            st->deadline = now + m_t.drainMs;
+            ScanAction c = act(ScanActionKind::StopHostScan);
+            c.scanId = scanId;
+            s.actions << c;
         }
+        finishStep(s, now);
+        return s;
+    }
+
+    // The real bytes of an app-side request (its reservation is replaced; never more than the worst case).
+    ScanStep appRequestDone(const QString &requestId, qint64 bytes, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        const QString scanId = requestId.section(QLatin1Char('/'), 0, 0);
+        if (Settle *st = settleOf(scanId)) {
+            const auto it = st->app.constFind(requestId);
+            if (it != st->app.constEnd()) { // until the ledger entry is written
+                st->gate.finish(requestId, bytes < 0 ? it.value() : bytes);
+                st->app.remove(requestId);
+                st->emitted.remove(requestId);
+            }
+        }
+        finishStep(s, now);
+        return s;
+    }
+
+    // The support report queue says whether it can take another report (F12): when full no new full check
+    // starts; a backpressure notice shows instead; light checks and the scan go on.
+    ScanStep reportQueueState(bool full, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        m_reportQueueFull = full;
         finishStep(s, now);
         return s;
     }
@@ -857,7 +961,7 @@ public:
         in.candidateId = nodeId;
         in.hasReach = true;
         in.data = f;
-        in.access = m_access;
+        in.access = currentAccess();
         const ScanVerdict v = scanClassify(in, m_t);
         if (scanClassWorking(v.cls)) {
             r.liveVerified = true;
@@ -877,10 +981,13 @@ public:
         o.bytes = f.bytesReceived;
         o.durationMs = f.durationMs;
         o.rttMs = v.ms;
-        const qint64 bytes = f.spentBytes > 0 ? f.spentBytes : scanProbeCostBytes(ScanProbeKind::XrayFull, false, m_t);
+        if (!m_liveReqId.isEmpty()) {
+            const ScanStep d = appRequestDone(m_liveReqId, f.spentBytes > 0 ? f.spentBytes : -1, now);
+            s.actions << d.actions;
+            m_liveReqId.clear();
+        }
         if (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data || m_phase == ScanPhase::Self) {
             m_outcomes.add(o);
-            m_spent += bytes;
             checkStop(now, s);
         } else {
             ScanOutcomeCollector one;
@@ -888,16 +995,18 @@ public:
             if (one.add(o)) {
                 ScanAction a = act(ScanActionKind::SendOutcomes, one.networkKey());
                 a.outcomes = one.items();
-                s.actions << a;
+                if (sendApp(QStringLiteral("outcomes"), m_t.costOutcomesBytes, now, s, a))
+                    s.actions << a;
             }
-            commitBytes(now, bytes, m_net.kind == ScanNetKind::Cellular, s);
         }
         finishStep(s, now);
         return s;
     }
 
     // One answer item of the scan's probe-batch (the coordinator verifies the signed batch and reports each
-    // profile): a grant (its lease id and config stay with the coordinator) or a refusal code.
+    // profile): a grant (its lease id and config stay with the coordinator) or a refusal code. The grant's own
+    // `probe` access facts are NOT evidence here (plan §2.11): they belong to a lease-bound token, whose net
+    // tokens are salted differently from this scan token's - `access` is accepted and ignored.
     ScanStep probeLeaseGranted(const QString &id, const ScanAccess &access, qint64 now)
     {
         now = clock(now);
@@ -905,16 +1014,12 @@ public:
         const int i = candIndex(id);
         const bool live = m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data;
         if (i < 0 || !live || m_cands.at(i).lease != Lease::Requested || m_cands.at(i).finalDone) {
-            releaseIds({id}, s); // a late or unknown grant: the seat goes back at once
+            releaseIds({id}, s, !live); // a late or unknown grant: the seat goes back at once
             if (i >= 0 && m_cands.at(i).lease == Lease::Requested)
                 m_cands[i].lease = Lease::Done;
         } else {
-            Cand &c = m_cands[i];
-            c.lease = Lease::Granted;
-            if (access.asn > 0 || !access.netToken.isEmpty()) {
-                c.access = access;
-                c.accessSet = true;
-            }
+            Q_UNUSED(access);
+            m_cands[i].lease = Lease::Granted;
             pumpProviders(now, s);
         }
         finishStep(s, now);
@@ -989,7 +1094,9 @@ public:
     {
         now = clock(now);
         ScanStep s;
-        if (!m_reportSending && !m_checking && (m_phase == ScanPhase::Empty || m_phase == ScanPhase::NoScan)) {
+        if (m_reportQueueFull && !m_reportSending && !m_checking) {
+            s.actions << shade(ShadeTone::Warning, QStringLiteral("report_queue_full"));
+        } else if (!m_reportSending && !m_checking && (m_phase == ScanPhase::Empty || m_phase == ScanPhase::NoScan)) {
             m_reportSending = true;
             ScanAction a = act(ScanActionKind::StartReportCheck);
             a.withConnection = false;
@@ -1072,7 +1179,7 @@ public:
                 m_startedVpn = false; // the user's tap owns the tunnel now
             if (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data) {
                 if (!m_hostDone)
-                    s.actions << stopHost();
+                    freezeHost(now, s);
                 m_hostDone = true;
                 releaseLeases(s);
             }
@@ -1153,8 +1260,9 @@ public:
         ScanStep s;
         if ((m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data) && m_deadline >= 0 && now >= m_deadline)
             stopStage2(now, QStringLiteral("deadline"), s);
-        if (m_drain.active && now >= m_drain.deadline)
-            commitDrain(now, true, s);
+        for (Settle *st : {&m_cur, &m_prev})
+            if (st->open && st->deadline >= 0 && now >= st->deadline)
+                settleOnTimeout(*st, now, s);
         if (m_lightDeadline >= 0 && now >= m_lightDeadline) {
             for (int k = 0; k < 3; ++k)
                 if (!scanFactFinal(m_facts[k].state))
@@ -1178,9 +1286,9 @@ public:
         v.net = m_net.kind;
         const QList<ScanRowView> all = displayRows(now);
         for (const ScanRowView &r : all) {
-            if (r.verified)
-                ++v.verifiedCount;
-            else if (!r.current)
+            if (r.verified && !r.fromCache)
+                ++v.verifiedCount; // a cached row is never counted (plan §2.11a)
+            else if (!r.verified && !r.current)
                 ++v.unverifiedCount; // the unproven live row is neither (F2)
         }
         const QString filter = effectiveFilter(all);
@@ -1309,7 +1417,13 @@ public:
     // --- introspection (tests, vectors, journal) ----------------------------------------------------------
     ScanPhase phase() const { return m_phase; }
     const ScanHostCaps &caps() const { return m_caps; }
-    bool draining() const { return m_drain.active; }
+    bool draining() const { return (m_cur.open && m_cur.hostStarted && m_cur.stage != HostStage::Settled) || m_prev.open; }
+    qint64 allowanceBytes() const { return m_cur.gate.maxBytes(); }
+    qint64 allowanceUsed() const { return m_cur.gate.spent() + m_cur.gate.reserved(); }
+    qint64 hostGrant() const { return m_cur.hostGrant; }
+    // Not part of DoctorScanSummary (its schema is closed): seats asked, rows proven by exclusion, the
+    // allowance split of the last finished scan.
+    QJsonObject lastStats() const { return m_stats; }
     const ScanTunables &tunables() const { return m_t; }
     const QString &scanId() const { return m_scanId; }
     qint64 spentBytes() const { return m_spent; }
@@ -1371,6 +1485,30 @@ private:
     enum class Lease { None, Requested, Granted, Done };
 
     enum class FollowUp { None, Waiting, Active, Done };
+    enum class HostStage { Running, AwaitFreeze, AwaitFinal, Settled };
+
+    // ONE allowance for everything a scan transfers (review v2.1 F6): app-side requests are reserved in the
+    // gate at their stated worst case before they are sent, the host gets only the rest (its grant, reserved
+    // as "host"); every reservation is replaced by what really went when it ends. Nothing is accounted after
+    // the fact. The host's share settles through the freeze protocol (F7).
+    struct Settle {
+        bool open = false;
+        QString scanId;
+        bool cellular = false;
+        ScanHostByteGate gate;
+        QHash<QString, qint64> app;  // app request id -> reserved worst case, until it is done
+        QSet<QString> emitted;       // of those, the ones really sent
+        bool hostStarted = false;
+        qint64 hostGrant = -1;       // -1 = no cap
+        HostStage stage = HostStage::Running;
+        qint64 deadline = -1;
+        qint64 lastSpent = 0;
+        qint64 lastReserved = 0;
+        qint64 freezeSpent = 0;
+        qint64 freezeReserved = 0;
+        qint64 hostCharge = 0;
+        bool scanEnded = false;
+    };
 
     struct Cand {
         ScanCandidate c;          // the scheduled probe (leg, full or awg_mini)
@@ -1383,8 +1521,9 @@ private:
         Lease lease = Lease::None;
         FollowUp followUp = FollowUp::None;
         ScanCandidate fu;         // the full-profile follow-up of a provider leg (D8)
-        ScanAccess access;
-        bool accessSet = false;
+        bool exclusionPending = false; // Unverifiable for lack of access facts: may be proven by exclusion
+        ScanVerdict pendingVerdict;
+        ScanProbeFacts pendingFacts;
 
         // The pool the candidate occupies right now.
         ScanProbeKind pool() const { return followUp == FollowUp::None ? c.kind : ScanProbeKind::XrayFull; }
@@ -1417,7 +1556,9 @@ private:
         bool fromLive = false;
         bool liveVerified = false; // fromLive: the sized download through the live tunnel proved it (F2)
         bool crowdWorks = false;
-        qint64 generation = 0;     // local network generation the row belongs to (F10)
+        QString generation;        // strict local generation of a FRESH row (current evidence, F10)
+        QString fingerprint;       // weak local fingerprint of a CACHED row's network
+        QString evidence;          // "exclusion" when proven by exclusion (plan v2.2)
         quint64 arrival = 0;
     };
 
@@ -1463,12 +1604,7 @@ private:
         return a;
     }
 
-    ScanAction stopHost() const
-    {
-        ScanAction a = act(ScanActionKind::StopHostScan);
-        a.scanId = m_scanId;
-        return a;
-    }
+
 
     int candIndex(const QString &id) const
     {
@@ -1503,8 +1639,10 @@ private:
         if (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data)
             take(m_deadline);
         take(m_lightDeadline);
-        if (m_drain.active)
-            take(m_drain.deadline);
+        if (m_cur.open)
+            take(m_cur.deadline);
+        if (m_prev.open)
+            take(m_prev.deadline);
         Q_UNUSED(now);
         s.wakeAtMs = w;
     }
@@ -1513,17 +1651,23 @@ private:
     {
         if (r.id == m_connectingId || (m_current.working() && r.id == m_current.nodeId))
             return true;
-        if (r.generation != m_net.generation)
-            return false; // another local network: never current evidence (F10)
         if (!r.cached)
-            return true;
-        const qint64 age = now - r.cachedAt;
-        if (age < -60000)
-            return false; // stamped in the future: not trusted
-        if (scanPhaseScanning(m_phase))
-            return age <= kScanCacheShowMaxMs;
-        return age <= qint64(m_t.cacheWorksTtlS) * 1000;
+            return r.generation == m_net.generation(); // current evidence only on its own generation (F10)
+        return cachedVisible(r, now);
     }
+
+    // The app side of one scan at its worst cases (plan §2.2b table): manifest + token, probe-batch (without
+    // configs) + one release, the live-tunnel probe, the light checks, the outcome batch.
+    qint64 appWorstCase() const
+    {
+        return qint64(m_t.costManifestBytes) + m_t.costApiBytes + m_t.costBatchBytes + m_t.costApiBytes
+               + m_t.costTunnelProbeBytes + lightCost() + m_t.costOutcomesBytes;
+    }
+
+    qint64 lightCost() const { return m_manifest.ruSplitOn ? m_t.costLightBytes : 0; }
+
+    // The stamp of CURRENT evidence: the strict generation tuple's hash and this scan's token (the scan id).
+    QString currentStamp() const { return m_net.generation() + QLatin1Char('|') + m_scanId; }
 
     ScanBudgetDecision budgetBlocked(qint64 now) const
     {
@@ -1531,14 +1675,27 @@ private:
             ScanBudgetDecision d;
             return d;
         }
-        const qint64 projection = m_lastProjection > 0 ? m_lastProjection : 0;
+        const qint64 projection = (m_lastProjection > 0 ? m_lastProjection : 0) + appWorstCase();
         return decideScanBudget(m_ledger, now, m_net.kind, projection, m_manifest.manifest.deviceBytesPerHour, m_t);
     }
 
     void adoptNetwork(const ScanNetwork &n, const ScanCachedResult &cached, qint64 now)
     {
         m_net = n;
-        m_rows.clear();
+        // Fresh rows of the old generation are no longer current evidence: they stay only as cache rows of
+        // their own fingerprint (shown with their age if it matches); unproven live rows go.
+        for (int i = m_rows.size() - 1; i >= 0; --i) {
+            Row &r = m_rows[i];
+            if (r.fromLive && !r.liveVerified) {
+                m_rows.removeAt(i);
+                continue;
+            }
+            if (!r.cached) {
+                r.cached = true;
+                r.cachedAt = m_finishedAt > 0 ? m_finishedAt : now;
+                r.fromLive = false;
+            }
+        }
         m_unverified.clear();
         m_tapFailed.clear();
         m_filter.clear();
@@ -1575,7 +1732,7 @@ private:
             r.cached = true;
             r.cachedAt = cached.savedAtMs;
             r.crowdWorks = cr.crowdWorks;
-            r.generation = cached.generation;
+            r.fingerprint = cached.fingerprint;
             m_rows << r;
         }
     }
@@ -1611,7 +1768,8 @@ private:
                 r.liveMs = c.liveRttMs;
                 r.fromLive = true;
                 r.liveVerified = false;
-                r.generation = m_net.generation;
+                r.generation = m_net.generation();
+                r.fingerprint = m_net.fingerprint;
                 r.arrival = ++m_arrival;
                 for (const Cand &x : m_cands)
                     if (x.c.id == c.nodeId)
@@ -1626,7 +1784,8 @@ private:
                     r.liveVerified = false; // a cached verdict is not current evidence
                     r.arrival = ++m_arrival;
                 }
-                r.generation = m_net.generation;
+                r.generation = m_net.generation();
+                r.fingerprint = m_net.fingerprint;
                 if (r.fromLive) {
                     if (!r.liveVerified)
                         r.speed = scanSpeedOfLive(c.liveRttMs, m_t);
@@ -1715,6 +1874,12 @@ private:
         a.nodeId = m_current.nodeId;
         a.warmBytes = m_t.warmBytes;
         a.bytes = m_t.stage2Bytes;
+        if (!sendApp(QStringLiteral("live"), m_t.costTunnelProbeBytes, m_last, s, a)) {
+            m_liveProbeDone = true; // no room in the allowance: the row stays «Подключено», unproven
+            m_nvReasons[QStringLiteral("live_budget")] += 1;
+            return;
+        }
+        m_liveReqId = a.requestId;
         s.actions << a;
     }
 
@@ -1727,7 +1892,8 @@ private:
                                {QStringLiteral("created_at_ms"), double(now)},
                                {QStringLiteral("with_connection"), a.withConnection},
                                {QStringLiteral("network_key"), scanNetworkKeyValid(m_net.key) ? m_net.key : QStringLiteral("unknown")},
-                               {QStringLiteral("scan"), m_summary.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(m_summary)}};
+                               {QStringLiteral("scan"), m_summary.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(m_summary)},
+                               {QStringLiteral("scan_stats"), m_stats.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(m_stats)}};
     }
 
     void startLight(qint64 now, ScanStep &s)
@@ -1745,6 +1911,14 @@ private:
         m_lightDeadline = now + m_t.lightTimeoutMs;
         ScanAction a = act(ScanActionKind::StartLightChecks);
         a.nodeId = m_current.nodeId;
+        if (!sendApp(QStringLiteral("light"), lightCost(), now, s, a)) {
+            // No room in the allowance: the light facts are unknown («проверим по кнопке»).
+            m_facts[int(ScanFactKind::Services)].state = ScanFactState::Unknown;
+            m_facts[int(ScanFactKind::Services)].needsButton = true;
+            m_facts[int(ScanFactKind::Sites)].state = ScanFactState::Unknown;
+            m_lightDeadline = -1;
+            return;
+        }
         s.actions << a;
     }
 
@@ -1771,6 +1945,11 @@ private:
     void startReportCheck(ScanStep &s)
     {
         m_checkAfterScan = false;
+        if (m_reportQueueFull) {
+            // F12: the queue never drops a report; when it is full no new full check starts.
+            s.actions << shade(ShadeTone::Warning, QStringLiteral("report_queue_full"));
+            return;
+        }
         ScanAction a = act(ScanActionKind::StartReportCheck);
         a.withConnection = m_current.working();
         if (a.withConnection) {
@@ -1800,14 +1979,37 @@ private:
             toNoScan(QStringLiteral("vpn_off"), now, s);
             return;
         }
-        if (m_drain.active)
-            commitDrain(now, true, s); // a new scan replaces the old one on the host
+        // The previous scan's allowance: still settling -> it moves aside (an older one is forced now).
+        if (m_prev.open) {
+            m_prev.scanEnded = true;
+            settleOnTimeout(m_prev, now, s);
+            tryCommit(m_prev, now, s);
+            m_prev = Settle();
+        }
+        if (m_cur.open) {
+            closeScanBudget(now, s);
+            tryCommit(m_cur, now, s);
+            if (m_cur.open)
+                m_prev = m_cur;
+        }
         ++m_serial;
         m_scanId = QStringLiteral("scan-%1-%2").arg(now).arg(m_serial);
+        m_cur = Settle();
+        m_cur.open = true;
+        m_cur.scanId = m_scanId;
+        m_cur.cellular = m_net.kind == ScanNetKind::Cellular;
+        m_cur.gate = ScanHostByteGate(pre.capBytes); // the scan's ONE allowance (F6)
+        m_opening = ScanAccessAttempt();
+        m_openingStamp.clear();
+        m_accessStamp.clear();
+        m_exclusionDone = false;
+        m_exclusionWhy.clear();
+        m_seatsRequested = 0;
+        m_exclusionRows = 0;
         m_cooldownUntil = now + qint64(m_t.manualCooldownS) * 1000;
         m_access = ScanAccess();     // fresh evidence per scan token (F5)
-        m_hostReserved = 0;
-        m_hostFinal = false;
+        m_releaseDeferred.clear();
+        m_appSideOnly = false;
         m_liveProbeNode.clear();
         m_liveProbeDone = false;
         // Light checks run again with every scan, also on the same connection (S8, F9).
@@ -1874,14 +2076,33 @@ private:
         } else {
             m_phase = ScanPhase::Preparing;
         }
-        s.actions << act(ScanActionKind::RequestManifest, m_net.key);
+        // Manifest + scan token: reserved at their worst case (a full manifest and one small request); the real
+        // bytes come back with manifestReady, before the host's grant is cut (plan §2.2b step 2a).
+        ScanAction mr = act(ScanActionKind::RequestManifest, m_net.key);
+        if (!sendApp(QStringLiteral("manifest"), qint64(m_t.costManifestBytes) + m_t.costApiBytes, now, s, mr)) {
+            m_startedVpn = false;
+            toNoScan(QStringLiteral("budget"), now, s);
+            return;
+        }
+        m_manifestReqId = mr.requestId;
+        s.actions << mr;
         m_haveManifestForScan = false;
     }
 
     bool rowShownAt(const Row &r, qint64 now) const
     {
         const qint64 age = now - r.cachedAt;
-        return age >= -60000 && age <= kScanCacheShowMaxMs;
+        return !r.fingerprint.isEmpty() && r.fingerprint == m_net.fingerprint && age >= -60000 && age <= kScanCacheShowMaxMs;
+    }
+
+    // A cached row (always drawn as cache with its age, never counted as verified): only on the same weak
+    // fingerprint; while a scan runs up to kScanCacheShowMaxMs old (the history under «Подключаемся…», fig.
+    // 18), otherwise - the result when no scan can run - within scan_cache_works_ttl_s.
+    bool cachedVisible(const Row &r, qint64 now) const
+    {
+        if (!rowShownAt(r, now))
+            return false;
+        return scanPhaseScanning(m_phase) || now - r.cachedAt <= qint64(m_t.cacheWorksTtlS) * 1000;
     }
 
     void startHost(qint64 now, ScanStep &s)
@@ -1903,14 +2124,18 @@ private:
         m_planCandidates = plan.probe.size() + plan.orderOnly.size();
         m_manifestRevision = m_manifest.manifest.upstreamRevision;
         m_lastProjection = plan.projectedBytes;
-        const ScanBudgetDecision b = decideScanBudget(m_ledger, now, m_scanNet.kind, plan.projectedBytes,
+        const qint64 attempts = 2 * qint64(m_t.costNetinfoBytes); // the host's opening + closing access attempts
+        const ScanBudgetDecision b = decideScanBudget(m_ledger, now, m_scanNet.kind, plan.projectedBytes + appWorstCase() + attempts,
                                                       m_manifest.manifest.deviceBytesPerHour, m_t);
         if (!b.allowed) {
             m_startedVpn = false;
             toNoScan(QStringLiteral("budget"), now, s);
             return;
         }
-        m_cap = b.capBytes;
+        // The allowance with the manifest's numbers (plan §2.2b step 1): A = min(scan_budget_scan_bytes, the
+        // rolling hour) on cellular, the device budget where named, else none.
+        m_cur.gate.setMaxBytes(b.capBytes);
+        m_cap = -1;
         m_fullConc = plan.fullConcurrency;
         m_legConc = plan.legConcurrency;
         m_awgConc = plan.awgConcurrency;
@@ -1921,33 +2146,199 @@ private:
         }
         for (const ScanCandidate &c : plan.orderOnly)
             addUnverified(c, c.notVerifiedReason);
+        // F6 (plan §2.2b step 2b): the app side of this scan is reserved at its worst case BEFORE the host's
+        // grant is cut - the live-tunnel probe, the light checks, the outcome batch, then the probe-batch
+        // (configs only on Wi-Fi) and one release (no room: the providers stay «Не проверено»). The host gets
+        // the rest.
+        if (m_current.working()) {
+            reserveApp(QStringLiteral("live"), m_t.costTunnelProbeBytes);
+            reserveApp(QStringLiteral("light"), lightCost());
+        }
+        reserveApp(QStringLiteral("outcomes"), m_t.costOutcomesBytes);
+        const BatchPick pick = pickBatch();
+        bool batchReserved = false;
+        if (pick.seats > 0) {
+            batchReserved = reserveApp(QStringLiteral("batch"), pick.costBytes);
+            if (!batchReserved && pick.includeConfig) {
+                // No room for the configs: ask without them (full-kind providers cannot be probed then).
+                dropFromBatch([](const Cand &c) { return c.c.kind == ScanProbeKind::XrayFull; }, "budget");
+                m_batchConfig = false;
+                batchReserved = reserveApp(QStringLiteral("batch"), m_t.costBatchBytes);
+            }
+            if (batchReserved && !reserveApp(QStringLiteral("release"), m_t.costApiBytes)) {
+                unreserveApp(QStringLiteral("batch"));
+                batchReserved = false;
+            }
+            if (!batchReserved)
+                dropFromBatch([](const Cand &) { return true; }, "budget");
+        }
+        qint64 grant = hostGrantNow();
+        if (grant >= 0 && grant < cheapestCost(true) && batchReserved) {
+            // The batch's reservation leaves the host less than one probe: the own candidates go first.
+            unreserveApp(QStringLiteral("batch"));
+            unreserveApp(QStringLiteral("release"));
+            batchReserved = false;
+            dropFromBatch([](const Cand &) { return true; }, "budget");
+            grant = hostGrantNow();
+        }
+        const qint64 cheapest = cheapestCost(false);
+        m_appSideOnly = grant >= 0 && cheapest >= 0 && grant < cheapest;
+        m_cap = grant;
+        if (m_appSideOnly) {
+            // The host's share cannot carry one probe: the scan runs app side only (plan §2.2b step 3, S11).
+            for (Cand &c : m_cands)
+                if (!c.finalDone) {
+                    markNotVerified(c, "budget");
+                    c.lease = Lease::None;
+                }
+            unreserveApp(QStringLiteral("batch"));
+            unreserveApp(QStringLiteral("release"));
+            batchReserved = false;
+            s.actions << shade(ShadeTone::Warning, QStringLiteral("scan_budget"));
+        } else if (batchReserved) {
+            cutBatchByGrant(grant);
+        }
         m_s2Start = now;
         m_deadline = now + m_t.stopMs;
         m_phase = ScanPhase::Reach;
         if (m_current.working() && m_lightNode != m_current.nodeId)
             startLight(now, s);
         maybeProbeLive(s);
-        if (m_cands.isEmpty()) {
+        bool anyHost = false;
+        for (const Cand &c : m_cands)
+            anyHost = anyHost || (!c.finalDone && (!c.c.needsLease || c.lease == Lease::Requested));
+        if (!anyHost) {
             m_hostDone = true;
-            stopStage2(now, QStringLiteral("nothing_to_probe"), s);
+            stopStage2(now, m_appSideOnly ? QStringLiteral("budget") : QStringLiteral("nothing_to_probe"), s);
             return;
         }
         ScanAction a = act(ScanActionKind::StartHostScan);
         a.scanId = m_scanId;
         for (Cand &c : m_cands)
-            if (!c.c.needsLease) {
+            if (!c.c.needsLease && !c.finalDone) {
                 c.inHost = true;
                 a.candidates << c.c;
             }
         a.limits = scanHostLimitsFrom(m_t, m_fullConc, m_legConc, m_awgConc);
         a.deadlineMs = m_t.stopMs + kScanHostDeadlineGraceMs;
-        a.maxBytes = m_cap;
+        if (grant >= 0)
+            m_cur.gate.admit(QStringLiteral("host"), grant);
+        m_cur.hostStarted = true;
+        m_cur.hostGrant = grant;
+        a.maxBytes = grant;
         a.warmBytes = m_t.warmBytes;
         a.bytes = int(qMin<qint64>(m_t.stage2Bytes, m_manifest.manifest.probeMaxBytes > 0 ? m_manifest.manifest.probeMaxBytes : m_t.stage2Bytes));
         s.actions << a;
         m_hostStarted = true;
-        requestBatch(s);
+        if (batchReserved)
+            emitBatch(s);
         checkStop(now, s);
+    }
+
+    // What the host may still get: the allowance minus everything the app side spent or holds (-1 = no cap).
+    qint64 hostGrantNow() const
+    {
+        if (m_cur.gate.maxBytes() < 0)
+            return -1;
+        return qMax<qint64>(0, m_cur.gate.maxBytes() - m_cur.gate.spent() - m_cur.gate.reserved());
+    }
+
+    // The cheapest probe the host could run (own candidates only, or every candidate still in the scan).
+    qint64 cheapestCost(bool ownOnly) const
+    {
+        qint64 cheapest = -1;
+        for (const Cand &c : m_cands) {
+            if (c.finalDone || (ownOnly && c.c.needsLease))
+                continue;
+            if (c.c.needsLease && c.lease != Lease::Requested)
+                continue;
+            if (cheapest < 0 || c.c.costBytes < cheapest)
+                cheapest = c.c.costBytes;
+        }
+        return cheapest;
+    }
+
+    void markNotVerified(Cand &c, const char *why)
+    {
+        c.finalDone = c.probeDone = true;
+        addUnverified(c.c, QLatin1String(why));
+        m_verdicts.insert(c.c.id, ScanClass::NotVerified);
+        m_nvReasons[QLatin1String(why)] += 1;
+    }
+
+    struct BatchPick {
+        int seats = 0;          // provider candidates asked for
+        bool includeConfig = false;
+        qint64 costBytes = 0;   // the worst case of the answer
+    };
+
+    // The scan's one probe-batch (plan §2.10, lead decision 2): provider candidates in schedule order, as many
+    // as the first provider wave can probe - the slots of the pools they use - never above
+    // kScanProbeBatchMax. include_config only on Wi-Fi, when a candidate may need a full probe here; on
+    // cellular a full-kind provider is «Не проверено» (config_cellular): its config alone would pass the
+    // scan's allowance. The rest is «Не проверено» (batch_cap), never a second batch.
+    BatchPick pickBatch()
+    {
+        BatchPick p;
+        const bool cellular = m_scanNet.kind == ScanNetKind::Cellular;
+        const bool fullHere = m_fullConc > 0 && m_caps.fullProbe();
+        for (Cand &c : m_cands)
+            if (c.c.needsLease && cellular && c.c.kind == ScanProbeKind::XrayFull)
+                markNotVerified(c, "config_cellular");
+        bool anyLeg = false, anyFull = false;
+        for (const Cand &c : m_cands) {
+            if (!c.c.needsLease || c.finalDone)
+                continue;
+            anyLeg = anyLeg || c.c.kind == ScanProbeKind::XrayLeg;
+            anyFull = anyFull || c.c.kind == ScanProbeKind::XrayFull;
+        }
+        const int seats = qMin(kScanProbeBatchMax, (anyLeg ? m_legConc : 0) + (anyFull ? m_fullConc : 0));
+        for (Cand &c : m_cands) {
+            if (!c.c.needsLease || c.finalDone)
+                continue;
+            if (p.seats >= seats) {
+                markNotVerified(c, "batch_cap");
+                continue;
+            }
+            c.lease = Lease::Requested;
+            ++p.seats;
+            if (!cellular && (c.c.kind == ScanProbeKind::XrayFull || (c.c.kind == ScanProbeKind::XrayLeg && !c.c.dnsThroughLeg && fullHere)))
+                p.includeConfig = true;
+        }
+        m_batchConfig = p.includeConfig;
+        p.costBytes = qint64(m_t.costBatchBytes) + (p.includeConfig ? qint64(p.seats) * m_t.costConfigBytes : 0);
+        return p;
+    }
+
+    template <typename Pred>
+    void dropFromBatch(Pred pred, const char *why)
+    {
+        for (Cand &c : m_cands)
+            if (c.lease == Lease::Requested && pred(c)) {
+                c.lease = Lease::None;
+                markNotVerified(c, why);
+            }
+    }
+
+    // Providers asked for must fit the host's grant together with the own candidates' projection.
+    void cutBatchByGrant(qint64 grant)
+    {
+        if (grant < 0)
+            return;
+        qint64 committed = 0;
+        for (const Cand &c : m_cands)
+            if (!c.c.needsLease && !c.finalDone)
+                committed += c.c.costBytes;
+        for (Cand &c : m_cands) {
+            if (c.lease != Lease::Requested)
+                continue;
+            if (committed + c.c.costBytes > grant) {
+                c.lease = Lease::None;
+                markNotVerified(c, "budget");
+                continue;
+            }
+            committed += c.c.costBytes;
+        }
     }
 
     ScanClassifyInput classifyInput(const Cand &c, bool followUp) const
@@ -1962,8 +2353,14 @@ private:
         in.trimmed = x.trimmed;
         in.dnsThroughLeg = x.dnsThroughLeg;
         in.dnsResolvers = x.dnsResolvers;
-        in.access = c.accessSet ? c.access : m_access;
+        in.access = currentAccess();
         return in;
+    }
+
+    // Access facts only when they belong to this generation AND this scan's token (F5/F10).
+    ScanAccess currentAccess() const
+    {
+        return m_accessStamp == currentStamp() && m_scanNet.generation() == m_net.generation() ? m_access : ScanAccess();
     }
 
     void removeUnverified(const QString &id)
@@ -2035,7 +2432,8 @@ private:
             r.fromLive = false;
             r.liveVerified = false;
             r.crowdWorks = c.c.crowdWorks;
-            r.generation = m_scanNet.generation;
+            r.generation = m_scanNet.generation();
+            r.fingerprint = m_scanNet.fingerprint;
             if (r.cached || ri < 0)
                 r.arrival = ++m_arrival;
             r.cached = false;
@@ -2048,6 +2446,12 @@ private:
             if (ri >= 0 && m_rows.at(ri).cached && c.c.id != m_connectingId)
                 m_rows.removeAt(ri);
             m_failuresThisScan << ScanCachedFailure{c.c.id, v.cls, m_last};
+        } else if (v.exclusionCandidate) {
+            // Data proven, path not comparable: «Не проверено» unless the exclusion proof holds at the end.
+            c.exclusionPending = true;
+            c.pendingVerdict = v;
+            c.pendingFacts = f;
+            addUnverified(isFollowUp ? c.fu : c.c, QStringLiteral("unverifiable"));
         } else if (f.error == ScanProbeError::Memory || f.error == ScanProbeError::Budget) {
             addUnverified(c.c, QLatin1String(scanProbeErrorName(f.error)));
         }
@@ -2159,52 +2563,50 @@ private:
         return false;
     }
 
-    // The scan's one probe-batch: provider candidates in schedule order, at most kScanProbeBatchMax, within the
-    // byte cap together with the own candidates' projection; include_config when any of them may need a full
-    // probe here. The rest is «Не проверено» (batch_cap / budget).
-    void requestBatch(ScanStep &s)
+    // Send the scan's one probe-batch with the candidates pickBatch() kept (its reservation is in place).
+    void emitBatch(ScanStep &s)
     {
-        qint64 committed = 0;
-        for (const Cand &c : m_cands)
-            if (!c.c.needsLease)
-                committed += c.c.costBytes;
         ScanAction a = act(ScanActionKind::RequestProbeBatch);
         a.scanId = m_scanId;
-        const bool fullHere = m_fullConc > 0 && m_caps.fullProbe();
-        for (Cand &c : m_cands) {
-            if (!c.c.needsLease)
-                continue;
-            const char *why = nullptr;
-            if (a.ids.size() >= kScanProbeBatchMax)
-                why = "batch_cap";
-            else if (m_cap >= 0 && committed + c.c.costBytes > m_cap)
-                why = "budget";
-            if (why) {
-                c.finalDone = c.probeDone = true;
-                addUnverified(c.c, QLatin1String(why));
-                m_verdicts.insert(c.c.id, ScanClass::NotVerified);
-                m_nvReasons[QLatin1String(why)] += 1;
-                continue;
+        a.includeConfig = m_batchConfig;
+        for (const Cand &c : m_cands)
+            if (c.lease == Lease::Requested) {
+                a.ids << c.c.id;
+                a.candidates << c.c;
             }
-            committed += c.c.costBytes;
-            c.lease = Lease::Requested;
-            a.ids << c.c.id;
-            a.candidates << c.c;
-            if (c.c.kind == ScanProbeKind::XrayFull || (c.c.kind == ScanProbeKind::XrayLeg && !c.c.dnsThroughLeg && fullHere))
-                a.includeConfig = true;
+        if (a.ids.isEmpty()) {
+            unreserveApp(QStringLiteral("batch"));
+            unreserveApp(QStringLiteral("release"));
+            return;
         }
-        m_batchConfig = a.includeConfig;
-        if (!a.ids.isEmpty()) {
-            ++m_batches;
-            s.actions << a;
+        if (!sendApp(QStringLiteral("batch"), m_t.costBatchBytes, m_last, s, a)) {
+            dropFromBatch([](const Cand &) { return true; }, "budget"); // not reached: reserved before
+            return;
         }
+        ++m_batches;
+        m_seatsRequested += a.ids.size();
+        s.actions << a;
     }
 
-    void releaseIds(const QStringList &ids, ScanStep &s)
+    // Seats go back as soon as they are not needed (POST .../probe-batch/release, <= 12 ids, one small API
+    // request each). A release during the scan is admitted against the allowance; one it cannot admit waits for
+    // the scan's FINAL release (finalRelease = true: on every stop), which has its own reservation.
+    void releaseIds(const QStringList &ids, ScanStep &s, bool finalRelease = false)
     {
-        for (int k = 0; k < ids.size(); k += kScanProbeBatchMax) {
+        QStringList all = ids;
+        if (finalRelease) {
+            all = m_releaseDeferred + ids;
+            m_releaseDeferred.clear();
+        }
+        for (int k = 0; k < all.size(); k += kScanProbeBatchMax) {
             ScanAction r = act(ScanActionKind::ReleaseProbeLeases);
-            r.ids = ids.mid(k, kScanProbeBatchMax);
+            r.ids = all.mid(k, kScanProbeBatchMax);
+            const QString what = finalRelease && k == 0 ? QStringLiteral("release") : QStringLiteral("release_mid");
+            if (!sendApp(what, m_t.costApiBytes, m_last, s, r)) {
+                if (!finalRelease)
+                    m_releaseDeferred << r.ids;
+                continue; // after the final one: the seat lapses with its 60 s lease
+            }
             s.actions << r;
         }
     }
@@ -2280,7 +2682,7 @@ private:
                 c.lease = Lease::Done;
             }
         // Requested: a grant that arrives later is released at once (probeLeaseGranted outside a live scan).
-        releaseIds(ids, s);
+        releaseIds(ids, s, true);
     }
 
     void stopStage2(qint64 now, const QString &reason, ScanStep &s)
@@ -2288,7 +2690,7 @@ private:
         if (m_phase != ScanPhase::Reach && m_phase != ScanPhase::Data)
             return;
         if (m_hostStarted && !m_hostDone)
-            s.actions << stopHost();
+            freezeHost(now, s);
         m_hostDone = true;
         releaseLeases(s);
         m_stopReason = reason;
@@ -2303,31 +2705,37 @@ private:
         finish(now, s);
     }
 
-    // The end of a scan: its outcomes go at once; its bytes go to the ledger now when the host's total is final
-    // (it reported done with nothing reserved, or it never started), else after the drain (F7).
+    // The end of a scan: its outcomes go at once (against their reservation); the app side of the allowance
+    // closes; the ledger gets the scan's bytes once the host's share settled too (F6/F7).
     void recordScanEnd(qint64 now, ScanStep &s)
     {
         if (!m_outcomes.empty()) {
             ScanAction o = act(ScanActionKind::SendOutcomes, m_outcomes.networkKey());
             o.outcomes = m_outcomes.items();
-            s.actions << o;
+            if (sendApp(QStringLiteral("outcomes"), m_t.costOutcomesBytes, now, s, o))
+                s.actions << o;
             m_outcomes.begin(m_net.key);
         }
-        const bool cellular = m_scanNet.kind == ScanNetKind::Cellular;
-        if (m_hostStarted && !m_hostFinal) {
-            if (m_drain.active)
-                commitDrain(now, true, s);
-            m_drain.active = true;
-            m_drain.scanId = m_scanId;
-            m_drain.spent = m_spent;
-            m_drain.reserved = m_hostReserved;
-            m_drain.cellular = cellular;
-            m_drain.deadline = now + kScanDrainMs;
-        } else {
-            commitBytes(now, m_spent, cellular, s);
-        }
+        closeScanBudget(now, s);
         m_spent = 0;
-        m_hostReserved = 0;
+    }
+
+    // The scan is over for the app side: reservations never sent go back; the ones sent wait for their real
+    // bytes until the ledger entry is written (tryCommit charges an unreported one at its worst case).
+    void closeScanBudget(qint64 now, ScanStep &s)
+    {
+        if (!m_cur.open || m_cur.scanEnded)
+            return;
+        for (auto it = m_cur.app.begin(); it != m_cur.app.end();) {
+            if (m_cur.emitted.contains(it.key())) {
+                ++it;
+                continue;
+            }
+            m_cur.gate.finish(it.key(), 0);
+            it = m_cur.app.erase(it);
+        }
+        m_cur.scanEnded = true;
+        tryCommit(m_cur, now, s);
     }
 
     void commitBytes(qint64 now, qint64 bytes, bool cellular, ScanStep &s)
@@ -2341,13 +2749,121 @@ private:
         s.actions << b;
     }
 
-    // pessimistic = no final total arrived in time: the bytes still reserved are charged too.
-    void commitDrain(qint64 now, bool pessimistic, ScanStep &s)
+    // The ledger gets a scan's allowance use when its app side closed and its host share settled.
+    void tryCommit(Settle &st, qint64 now, ScanStep &s)
     {
-        if (!m_drain.active)
+        if (!st.open || !st.scanEnded || (st.hostStarted && st.stage != HostStage::Settled))
             return;
-        m_drain.active = false;
-        commitBytes(now, m_drain.spent + (pessimistic ? m_drain.reserved : 0), m_drain.cellular, s);
+        for (auto it = st.app.constBegin(); it != st.app.constEnd(); ++it)
+            st.gate.finish(it.key(), it.value()); // sent, never reported: its worst case
+        st.app.clear();
+        st.emitted.clear();
+        qint64 total = 0;
+        if (st.gate.maxBytes() >= 0) {
+            if (st.hostStarted)
+                st.gate.finish(QStringLiteral("host"), st.hostCharge); // never above the grant
+            total = st.gate.spent();
+        } else {
+            total = st.gate.spent() + (st.hostStarted ? st.hostCharge : 0);
+        }
+        st.open = false;
+        commitBytes(now, total, st.cellular, s);
+    }
+
+    void settleHost(Settle &st, qint64 charge, qint64 now, ScanStep &s)
+    {
+        if (!st.hostStarted || st.stage == HostStage::Settled)
+            return;
+        st.stage = HostStage::Settled;
+        st.hostCharge = qMax<qint64>(0, charge);
+        st.deadline = -1;
+        tryCommit(st, now, s);
+    }
+
+    // Stop admitting host probes (F7): the freeze first, the cancel after its ack.
+    void freezeHost(qint64 now, ScanStep &s)
+    {
+        if (!m_cur.open || !m_cur.hostStarted || m_cur.stage != HostStage::Running)
+            return;
+        m_cur.stage = HostStage::AwaitFreeze;
+        m_cur.deadline = now + m_t.freezeAckMs;
+        ScanAction a = act(ScanActionKind::FreezeHostScan);
+        a.scanId = m_cur.scanId;
+        s.actions << a;
+    }
+
+    // The timeout rules of F7, also used when a newer scan forces the old one to settle.
+    void settleOnTimeout(Settle &st, qint64 now, ScanStep &s)
+    {
+        if (st.stage == HostStage::AwaitFreeze) {
+            ScanAction c = act(ScanActionKind::StopHostScan);
+            c.scanId = st.scanId;
+            s.actions << c;
+            // No freeze ack: the whole host grant (without a cap: the last seen spent + reserved).
+            settleHost(st, st.hostGrant >= 0 ? st.hostGrant : st.lastSpent + st.lastReserved, now, s);
+        } else if (st.stage == HostStage::AwaitFinal) {
+            settleHost(st, st.freezeSpent + st.freezeReserved, now, s);
+        } else if (st.stage == HostStage::Running && st.hostStarted) {
+            settleHost(st, st.hostGrant >= 0 ? st.hostGrant : st.lastSpent + st.lastReserved, now, s);
+        }
+    }
+
+    Settle *settleOf(const QString &scanId)
+    {
+        if (m_cur.open && m_cur.scanId == scanId)
+            return &m_cur;
+        if (m_prev.open && m_prev.scanId == scanId)
+            return &m_prev;
+        return nullptr;
+    }
+
+    // An app-side request of this scan: sent only inside the allowance (a reservation made before, or one
+    // admitted now); after the scan, against the rolling hour, charged at its worst case at once.
+    bool sendApp(const QString &what, qint64 cost, qint64 now, ScanStep &s, ScanAction &a)
+    {
+        if (m_cur.open && !m_cur.scanEnded && m_cur.scanId == m_scanId) {
+            QString id = m_scanId + QLatin1Char('/') + what;
+            if (!m_cur.app.contains(id) || m_cur.emitted.contains(id)) {
+                if (m_cur.app.contains(id))
+                    id += QLatin1Char('#') + QString::number(++m_appSerial);
+                if (!m_cur.gate.admit(id, cost))
+                    return false;
+                m_cur.app.insert(id, cost);
+            }
+            m_cur.emitted.insert(id);
+            a.requestId = id;
+            a.costBytes = m_cur.app.value(id); // the reservation is the request's hard limit
+            return true;
+        }
+        const bool cellular = m_net.kind == ScanNetKind::Cellular;
+        if (cellular && m_ledger.leftInHour(now, m_t.budgetCellularBytesPerHour, true) < cost)
+            return false;
+        if (m_manifest.manifest.deviceBytesPerHour > 0 && m_ledger.leftInHour(now, m_manifest.manifest.deviceBytesPerHour, false) < cost)
+            return false;
+        commitBytes(now, cost, cellular, s);
+        a.requestId = QStringLiteral("post/") + QString::number(++m_appSerial);
+        a.costBytes = cost;
+        return true;
+    }
+
+    // Reserve (not send yet) a request this scan will make, before the host's grant is cut.
+    bool reserveApp(const QString &what, qint64 cost)
+    {
+        const QString id = m_scanId + QLatin1Char('/') + what;
+        if (!m_cur.open || m_cur.scanEnded || m_cur.app.contains(id) || !m_cur.gate.admit(id, cost))
+            return false;
+        m_cur.app.insert(id, cost);
+        return true;
+    }
+
+    // Give back a reservation that was never sent.
+    void unreserveApp(const QString &what)
+    {
+        const QString id = m_scanId + QLatin1Char('/') + what;
+        if (m_cur.app.contains(id) && !m_cur.emitted.contains(id)) {
+            m_cur.gate.finish(id, 0);
+            m_cur.app.remove(id);
+        }
     }
 
     void dropCachedRowsExcept(const QString &keep)
@@ -2378,7 +2894,7 @@ private:
         int working = 0;
         ScanCachedResult cache;
         cache.networkKey = m_scanNet.key;
-        cache.generation = m_scanNet.generation;
+        cache.fingerprint = m_scanNet.fingerprint;
         cache.savedAtMs = now;
         for (const ScanRowView &r : rows)
             if (r.verified) {
@@ -2404,8 +2920,17 @@ private:
                 cache.rows << cr;
             }
         cache.failures = m_failuresThisScan;
-        if (!connectStep)
+        if (!connectStep) {
             m_summary = buildSummary(rows, now);
+            m_stats = QJsonObject{{QStringLiteral("seats_requested"), m_seatsRequested},
+                                  {QStringLiteral("exclusion_rows"), m_exclusionRows},
+                                  {QStringLiteral("allowance_bytes"), double(m_cur.gate.maxBytes())},
+                                  {QStringLiteral("host_grant_bytes"), double(m_cur.hostGrant)},
+                                  {QStringLiteral("app_worst_case_bytes"), double(appWorstCase())},
+                                  {QStringLiteral("app_side_only"), m_appSideOnly}};
+            if (!m_exclusionWhy.isEmpty())
+                m_stats.insert(QStringLiteral("exclusion_why"), m_exclusionWhy);
+        }
         if (!connectStep) {
             ScanAction p = act(ScanActionKind::PersistResults, cache.networkKey);
             p.cached = cache;
@@ -2457,6 +2982,9 @@ private:
             else if (ci >= 0 && r.verified)
                 t.insert(QStringLiteral("probe"), QLatin1String(scanOutcomeProbeName(
                     m_cands.at(ci).followUp == FollowUp::Done ? ScanProbeKind::XrayFull : m_cands.at(ci).c.kind)));
+            const int ri = rowIndex(r.id);
+            if (kScanOutcomeEvidenceAccepted && r.verified && ri >= 0)
+                t.insert(QStringLiteral("evidence"), m_rows.at(ri).evidence.isEmpty() ? QStringLiteral("direct") : m_rows.at(ri).evidence);
             top << t;
         }
         o.insert(QStringLiteral("top"), top);
@@ -2478,10 +3006,165 @@ private:
         return o;
     }
 
+    // The host's access attempts of this scan (plan §2.2c): the OPENING one becomes the access evidence (its
+    // facts when it answered 200, nothing otherwise) and opens the exclusion bracket; the host's path monitor
+    // moving after it voids both; the CLOSING one decides the exclusion proof.
+    void noteAttempts(const ScanHostProgress &p, qint64 now, ScanStep &s)
+    {
+        if (p.access.attempted && !m_opening.attempted) {
+            m_opening = p.access;
+            m_openingStamp = currentStamp();
+            m_access = p.access.hasFacts() ? p.access.facts : ScanAccess();
+            m_accessStamp = m_openingStamp;
+        }
+        if (m_opening.attempted && m_opening.hasGen && p.hasGen && p.gen != m_opening.gen) {
+            m_access = ScanAccess(); // the host's path changed: those facts describe another path
+            m_accessStamp.clear();
+            m_openingStamp.clear();
+        }
+        if (p.accessClose.attempted && !m_exclusionDone)
+            evaluateExclusion(p.accessClose, now, s);
+    }
+
+    // Proof by exclusion (plan §2.8; the rule is ScanClass.h::scanExclusionWhy): the host's direct access
+    // check failed at the network level before the probe AND after it, on one path state, this tuple and this
+    // scan token: the access network could not reach the probe host at all, so a probe that came back with a
+    // device-verified digest in between did not leave through it. Off with features.upstream_unverifiable_strict.
+    void evaluateExclusion(const ScanAccessAttempt &closing, qint64 now, ScanStep &s)
+    {
+        if (m_exclusionDone)
+            return;
+        m_exclusionDone = true;
+        const QString stamp = currentStamp();
+        const bool sameNet = m_scanNet.generation() == m_net.generation();
+        ScanOutcomeCollector late;
+        late.begin(m_scanNet.key);
+        const bool scanning = m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data || m_phase == ScanPhase::Self;
+        for (Cand &c : m_cands) {
+            if (!c.exclusionPending)
+                continue;
+            c.exclusionPending = false;
+            const QString why = sameNet ? scanExclusionWhy(m_manifest.strictUnverifiable, m_opening, m_openingStamp, closing, stamp, stamp,
+                                                           m_net.sources, c.pendingFacts.startMs, c.pendingFacts.endMs)
+                                        : QStringLiteral("generation");
+            if (!why.isEmpty()) {
+                m_exclusionWhy = why;
+                continue; // stays «Не проверено» (unverifiable)
+            }
+            const ScanVerdict &v = c.pendingVerdict;
+            const int ri = rowIndex(c.c.id);
+            Row r;
+            if (ri >= 0)
+                r = m_rows.at(ri);
+            r.id = c.c.id;
+            r.origin = c.c.origin;
+            r.profileId = c.c.profileId;
+            r.label = c.c.label;
+            r.countryCode = c.c.countryCode;
+            r.transport = c.c.transport;
+            r.tier = c.c.tier;
+            r.rank = c.c.rank;
+            r.base = v.exclusionClass;
+            r.speed = v.speed;
+            r.sortMs = v.ms;
+            r.fromLive = false;
+            r.cached = false;
+            r.crowdWorks = c.c.crowdWorks;
+            r.generation = m_scanNet.generation();
+            r.fingerprint = m_scanNet.fingerprint;
+            r.evidence = QStringLiteral("exclusion");
+            r.arrival = ++m_arrival;
+            if (ri >= 0)
+                m_rows[ri] = r;
+            else
+                m_rows << r;
+            removeUnverified(c.c.id);
+            m_verdicts.insert(c.c.id, v.exclusionClass);
+            // counted under works, not under not_verified_reasons (plan §2.8)
+            if (m_nvReasons.value(QStringLiteral("unverifiable")) > 1)
+                m_nvReasons[QStringLiteral("unverifiable")] -= 1;
+            else
+                m_nvReasons.remove(QStringLiteral("unverifiable"));
+            ++m_exclusionRows;
+            ScanOutcomeItem o;
+            o.kind = c.c.outcomeKind();
+            o.id = c.c.outcomeId();
+            o.outcome = v.exclusionClass;
+            o.stage = ScanOutcomeStage::Data;
+            o.probe = QLatin1String(scanOutcomeProbeName(c.followUp == FollowUp::Done ? ScanProbeKind::XrayFull : c.c.kind));
+            o.ttfbMs = c.pendingFacts.ttfb1Ms;
+            o.bytes = c.pendingFacts.bytesReceived;
+            o.durationMs = c.pendingFacts.durationMs;
+            o.rttMs = v.ms;
+            o.evidence = QStringLiteral("exclusion");
+            if (scanning)
+                m_outcomes.add(o);
+            else
+                late.add(o);
+        }
+        m_stats.insert(QStringLiteral("exclusion_rows"), m_exclusionRows);
+        if (!m_exclusionWhy.isEmpty())
+            m_stats.insert(QStringLiteral("exclusion_why"), m_exclusionWhy);
+        if (!late.empty()) {
+            ScanAction a = act(ScanActionKind::SendOutcomes, late.networkKey());
+            a.outcomes = late.items();
+            if (sendApp(QStringLiteral("outcomes"), m_t.costOutcomesBytes, now, s, a))
+                s.actions << a;
+        }
+        if (scanning) {
+            checkStop(now, s);
+        } else if (m_phase == ScanPhase::Done || m_phase == ScanPhase::Empty) {
+            if (m_phase == ScanPhase::Empty && !displayRows(now).isEmpty())
+                m_phase = ScanPhase::Done;
+            ScanAction p = act(ScanActionKind::PersistResults, m_scanNet.key);
+            p.cached = buildCache(displayRows(now), now);
+            s.actions << p;
+            // The summary of the finished scan gets the proven rows (its other figures stay as they were).
+            if (!m_summary.isEmpty() && m_exclusionRows > 0) {
+                const QJsonObject fresh = buildSummary(displayRows(now), m_finishedAt);
+                for (const char *k : {"counts", "top", "not_verified_reasons"})
+                    m_summary.insert(QLatin1String(k), fresh.value(QLatin1String(k)));
+            }
+        }
+    }
+
+    ScanCachedResult buildCache(const QList<ScanRowView> &rows, qint64 now) const
+    {
+        ScanCachedResult cache;
+        cache.networkKey = m_scanNet.key;
+        cache.fingerprint = m_scanNet.fingerprint;
+        cache.savedAtMs = now;
+        for (const ScanRowView &r : rows) {
+            if (!r.verified)
+                continue;
+            const int ri = rowIndex(r.id);
+            if (ri < 0 || m_rows.at(ri).cached)
+                continue;
+            const Row &x = m_rows.at(ri);
+            ScanCachedRow cr;
+            cr.id = x.id;
+            cr.origin = x.origin;
+            cr.profileId = x.profileId;
+            cr.label = x.label;
+            cr.countryCode = x.countryCode;
+            cr.transport = x.transport;
+            cr.transportVersion = x.transportVersion;
+            cr.tier = x.tier;
+            cr.rank = x.rank;
+            cr.cls = x.base;
+            cr.speed = x.speed;
+            cr.ms = x.sortMs;
+            cr.crowdWorks = x.crowdWorks;
+            cache.rows << cr;
+        }
+        cache.failures = m_failuresThisScan;
+        return cache;
+    }
+
     void cancelScan(qint64 now, ScanStep &s)
     {
         if ((m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data) && m_hostStarted && !m_hostDone)
-            s.actions << stopHost();
+            freezeHost(now, s);
         m_hostDone = true;
         releaseLeases(s);
         if (m_phase == ScanPhase::Connecting && m_startedVpn)
@@ -2507,6 +3190,8 @@ private:
 
     void toNoScan(const QString &reason, qint64 now, ScanStep &s)
     {
+        if (m_cur.open && !m_cur.scanEnded && m_cur.scanId == m_scanId)
+            closeScanBudget(now, s);
         m_phase = ScanPhase::NoScan;
         m_noScanReason = reason;
         m_completed = false;
@@ -2560,7 +3245,8 @@ private:
         if (!m_chain.empty()) {
             ScanAction o = act(ScanActionKind::SendOutcomes, m_chain.networkKey());
             o.outcomes = m_chain.items();
-            s.actions << o;
+            if (sendApp(QStringLiteral("outcomes"), m_t.costOutcomesBytes, m_last, s, o))
+                s.actions << o;
         }
         m_chain.begin(m_net.key);
     }
@@ -2744,6 +3430,7 @@ private:
         Q_UNUSED(now);
         ScanCardView c;
         c.mode = cardMode();
+        c.reportQueueFull = m_reportQueueFull;
         if (c.mode == ScanCardMode::Hidden || c.mode == ScanCardMode::Off)
             return c;
         c.serverLabel = m_current.label;
@@ -2835,17 +3522,23 @@ private:
     bool m_batchConfig = false;
     int m_batches = 0;
     bool m_connectOnOpen = true;
-    qint64 m_hostReserved = 0;
-    bool m_hostFinal = false;
-    struct Drain {
-        bool active = false;
-        QString scanId;
-        qint64 spent = 0;
-        qint64 reserved = 0;
-        bool cellular = false;
-        qint64 deadline = -1;
-    } m_drain;
+    Settle m_cur;              // this scan's allowance
+    Settle m_prev;             // the previous scan, still settling its host bytes
+    quint64 m_appSerial = 0;
+    QString m_manifestReqId;
+    ScanAccessAttempt m_opening;
+    QString m_openingStamp;    // generation | scan id of the opening attempt
+    QString m_accessStamp;     // generation | scan id the access facts belong to
+    bool m_exclusionDone = false;
+    QString m_exclusionWhy;    // why the last exclusion check failed for a candidate ("" = none failed)
+    QStringList m_releaseDeferred; // seats whose release waits for the scan's final release
+    bool m_appSideOnly = false;
+    int m_seatsRequested = 0;
+    int m_exclusionRows = 0;
+    bool m_reportQueueFull = false;
+    QJsonObject m_stats;
     QString m_liveProbeNode;
+    QString m_liveReqId;
     bool m_liveProbeDone = false;
     QString m_reportId;
     quint64 m_reportSerial = 0;
@@ -2920,6 +3613,10 @@ inline QJsonObject scanActionToJson(const ScanAction &a)
 {
     QJsonObject o;
     o.insert(QStringLiteral("kind"), QLatin1String(scanActionName(a.kind)));
+    if (!a.requestId.isEmpty()) {
+        o.insert(QStringLiteral("request_id"), a.requestId);
+        o.insert(QStringLiteral("cost_bytes"), double(a.costBytes));
+    }
     switch (a.kind) {
     case ScanActionKind::RequestManifest:
         o.insert(QStringLiteral("network_key"), a.networkKey);
@@ -2940,6 +3637,7 @@ inline QJsonObject scanActionToJson(const ScanAction &a)
         }
         break;
     }
+    case ScanActionKind::FreezeHostScan:
     case ScanActionKind::StopHostScan:
         o.insert(QStringLiteral("scan_id"), a.scanId);
         break;
@@ -3085,6 +3783,8 @@ inline QJsonObject scanViewToJson(const ScanView &v)
     QJsonObject card;
     card.insert(QStringLiteral("mode"), QLatin1String(scanCardModeName(v.card.mode)));
     card.insert(QStringLiteral("button"), QLatin1String(scanCardButtonName(v.card.button)));
+    if (v.card.reportQueueFull)
+        card.insert(QStringLiteral("report_queue_full"), true);
     if (v.card.mode != ScanCardMode::Hidden && v.card.mode != ScanCardMode::Off) {
         card.insert(QStringLiteral("server"), scanFactViewToJson(v.card.server));
         card.insert(QStringLiteral("server_ms"), v.card.serverMs);

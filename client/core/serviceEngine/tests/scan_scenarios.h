@@ -220,6 +220,22 @@ inline void checkStepInvariants(const Recorded &r, const QString &prevPhase, con
                 providerAdded = providerAdded || c.needsLease;
     if (providerAdded && r.cap >= 0)
         f.check(r.spent + r.reserved <= r.cap, where + QStringLiteral(": provider probes past the byte cap"));
+    // F6: the scan's one allowance is never passed - app reservations + the host's grant <= A at every step
+    if (r.allowance >= 0)
+        f.check(r.allowanceUsed <= r.allowance, where + QStringLiteral(": the allowance passed"));
+    for (const ScanAction &a : r.step.actions) {
+        // the host's grant fits the allowance; every app request carries its reservation
+        if (a.kind == ScanActionKind::StartHostScan && r.allowance >= 0)
+            f.check(a.maxBytes >= 0 && a.maxBytes <= r.allowance, where + QStringLiteral(": host grant above the allowance"));
+        const bool app = a.kind == ScanActionKind::RequestManifest || a.kind == ScanActionKind::RequestProbeBatch
+                         || a.kind == ScanActionKind::ReleaseProbeLeases || a.kind == ScanActionKind::ProbeLiveTunnel
+                         || a.kind == ScanActionKind::StartLightChecks || a.kind == ScanActionKind::SendOutcomes;
+        if (app)
+            f.check(!a.requestId.isEmpty() && a.costBytes >= 0, where + QStringLiteral(": an app request without its reservation"));
+        if (a.kind == ScanActionKind::RequestProbeBatch)
+            f.check(!(a.includeConfig && r.view.value(QLatin1String("net")).toString() == QLatin1String("cellular")),
+                    where + QStringLiteral(": configs asked on cellular"));
+    }
     for (const ScanAction &a : r.step.actions) {
         if (a.kind == ScanActionKind::RequestProbeBatch)
             f.check(a.ids.size() >= 1 && a.ids.size() <= kScanProbeBatchMax, where + QStringLiteral(": batch size"));
@@ -324,13 +340,23 @@ struct Scenario {
     std::function<void(const Driver &, Fail &)> expect;
 };
 
+// Own nodes only (a world where the providers' seats and configs do not matter).
+inline QList<NodeSpec> ownOnly(const QList<NodeSpec> &nodes)
+{
+    QList<NodeSpec> out;
+    for (const NodeSpec &n : nodes)
+        if (!n.provider)
+            out << n;
+    return out;
+}
+
 inline World baseWorld(const char *name, const ScanHostCaps &caps, ScanNetKind kind)
 {
     World w;
     w.name = QLatin1String(name);
     w.caps = caps;
-    w.net = kind == ScanNetKind::Cellular ? ScanNetwork{ScanNetKind::Cellular, QStringLiteral("cell:250-02:4g")}
-                                          : ScanNetwork{ScanNetKind::Wifi, QStringLiteral("wifi:asn:64500")};
+    w.net = kind == ScanNetKind::Cellular ? scanNet(ScanNetKind::Cellular, QStringLiteral("cell:250-02:4g"))
+                                          : scanNet(ScanNetKind::Wifi, QStringLiteral("wifi:asn:64500"));
     w.nodes = artboardNodes();
     w.out = allWork(w.nodes);
     return w;
@@ -469,12 +495,13 @@ inline QList<Scenario> scenarios()
                   {QStringLiteral("empty state by network kind"), QStringLiteral("Wi-Fi intent fires once while in front")},
                   [] {
                       World w = baseWorld("nothing_works_cellular", hostMacMinimal(), ScanNetKind::Cellular);
+                      w.nodes = ownOnly(w.nodes); // providers: only first-wave seats, the rest «Не проверено»
                       for (auto it = w.out.begin(); it != w.out.end(); ++it)
                           it.value().reachOk = false, it.value().works = false;
                       w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
                       w.script << qMakePair(qint64(11000), at("got_it"));
                       World w2 = w;
-                      w2.net = ScanNetwork{ScanNetKind::Wifi, QStringLiteral("wifi:asn:64501")};
+                      w2.net = scanNet(ScanNetKind::Wifi, QStringLiteral("wifi:asn:64501"));
                       w.script << qMakePair(qint64(60000), at("network_changed", {{QStringLiteral("network"), netJson(w2.net)},
                                                                                 {QStringLiteral("cached"), QJsonObject()},
                                                                                 {QStringLiteral("app_in_front"), true}}));
@@ -499,6 +526,7 @@ inline QList<Scenario> scenarios()
                   {QStringLiteral("empty state wifi variant"), QStringLiteral("no intent on Wi-Fi")},
                   [] {
                       World w = baseWorld("nothing_works_wifi", hostMacMinimal(), ScanNetKind::Wifi);
+                      w.nodes = ownOnly(w.nodes); // providers: only first-wave seats, the rest «Не проверено»
                       for (auto it = w.out.begin(); it != w.out.end(); ++it)
                           it.value().reachOk = false, it.value().works = false;
                       w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
@@ -523,6 +551,7 @@ inline QList<Scenario> scenarios()
                       w.lkg = QStringLiteral("2:xray");
                       ScanCachedResult c;
                       c.networkKey = w.net.key;
+                      c.fingerprint = w.net.fingerprint;
                       c.savedAtMs = kT0 - 12 * 60000;
                       for (const char *id : {"4:xray", "5:xray", "8:xray"}) {
                           ScanCachedRow r;
@@ -733,6 +762,7 @@ inline QList<Scenario> scenarios()
                   {QStringLiteral("report without a connection"), QStringLiteral("queued -> info shade")},
                   [] {
                       World w = baseWorld("report_offline_empty", hostMacMinimal(), ScanNetKind::Cellular);
+                      w.nodes = ownOnly(w.nodes); // providers: only first-wave seats, the rest «Не проверено»
                       for (auto it = w.out.begin(); it != w.out.end(); ++it)
                           it.value().reachOk = false, it.value().works = false;
                       w.delivery = ScanReportDelivery::Queued;
@@ -892,7 +922,7 @@ inline QList<Scenario> scenarios()
                       w.current = QStringLiteral("2");
                       // a first scan fills the ledger, then the hour is full
                       QJsonArray ledger;
-                      ledger << QJsonObject{{QStringLiteral("at_ms"), double(kT0 - 20 * 60000)}, {QStringLiteral("bytes"), 4.9 * 1024 * 1024},
+                      ledger << QJsonObject{{QStringLiteral("at_ms"), double(kT0 - 20 * 60000)}, {QStringLiteral("bytes"), 4.0 * 1024 * 1024},
                                             {QStringLiteral("cellular"), true}};
                       w.ledger = ledger;
                       w.script << qMakePair(qint64(0), at("opened", openArgs(w, w.current, true)));
@@ -936,7 +966,7 @@ inline QList<Scenario> scenarios()
                           it.value().durMs = 1500;
                       w.script << qMakePair(qint64(0), at("opened", openArgs(w, w.current, true)));
                       w.script << qMakePair(qint64(1900), at("network_changed", {{QStringLiteral("network"),
-                                                                                  netJson(ScanNetwork{ScanNetKind::Cellular, QStringLiteral("cell:250-02:4g")})},
+                                                                                  netJson(scanNet(ScanNetKind::Cellular, QStringLiteral("cell:250-02:4g")))},
                                                                                  {QStringLiteral("cached"), QJsonObject()},
                                                                                  {QStringLiteral("app_in_front"), true}}));
                       w.runMs = 5000;
@@ -970,6 +1000,224 @@ inline QList<Scenario> scenarios()
                       f.check(rowOf(v, up(1)).value(QLatin1String("state")).toString() == QLatin1String("not_verified"), QStringLiteral("no_seat not verified"));
                       f.check(rowOf(v, up(3)).isEmpty(), QStringLiteral("disabled dropped"));
                   }};
+
+    // 23-26. Stopping a scan (plan §2.2b step 5): freeze -> ack {spent, reserved} -> cancel -> the final
+    // totals; without the final the ack's spent + reserved; without the ack the whole host grant. Own nodes,
+    // VPN off, probes still running at «Остановить»: the app side is the manifest + token alone (20480 real).
+    const auto drainWorld = [](const char *name, World::Stop stop) {
+        World w = baseWorld(name, hostMac(), ScanNetKind::Cellular);
+        w.nodes = ownOnly(w.nodes);
+        for (auto it = w.out.begin(); it != w.out.end(); ++it)
+            it.value().durMs = 3000;
+        w.stop = stop;
+        w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
+        w.script << qMakePair(qint64(1500), at("stop"));
+        w.runMs = 8000;
+        return w;
+    };
+    const auto ledgerOf = [](const Driver &d) { return d.m.ledger().spentInHour(d.now, true); };
+    const auto drainCommon = [](const Driver &d, Fail &f) {
+        int freezeAt = -1, stopAt = -1;
+        for (int i = 0; i < d.steps.size(); ++i)
+            for (const ScanAction &a : d.steps.at(i).step.actions) {
+                if (a.kind == ScanActionKind::FreezeHostScan && freezeAt < 0)
+                    freezeAt = i;
+                if (a.kind == ScanActionKind::StopHostScan && stopAt < 0)
+                    stopAt = i;
+            }
+        f.check(freezeAt >= 0 && stopAt > freezeAt, QStringLiteral("freeze before cancel"));
+        f.check(countActions(d, ScanActionKind::FreezeHostScan) == 1 && countActions(d, ScanActionKind::StopHostScan) == 1,
+                QStringLiteral("one freeze, one cancel"));
+        f.check(countActions(d, ScanActionKind::PersistBudget) == 1 && !d.m.draining(), QStringLiteral("one ledger entry, settled"));
+    };
+    const auto eventArg = [](const Driver &d, const char *name, const char *key) {
+        for (const Recorded &r : d.steps)
+            if (r.event.value(QLatin1String("event")).toString() == QLatin1String(name))
+                return qint64(r.event.value(QLatin1String("args")).toObject().value(QLatin1String(key)).toDouble());
+        return qint64(-1);
+    };
+    l << Scenario{QStringLiteral("drain_final"),
+                  {QStringLiteral("freeze, ack, cancel, final total"), QStringLiteral("ledger = app actual + final")},
+                  [drainWorld] { return drainWorld("drain_final", World::Stop::Final); },
+                  [drainCommon, ledgerOf](const Driver &d, Fail &f) {
+                      drainCommon(d, f);
+                      qint64 fin = -1;
+                      for (const Recorded &r : d.steps) {
+                          const QJsonObject rep = r.event.value(QLatin1String("args")).toObject().value(QLatin1String("reply")).toObject();
+                          if (rep.value(QLatin1String("final")).toBool())
+                              fin = qint64(rep.value(QLatin1String("bytes_spent")).toDouble());
+                      }
+                      f.check(fin > 0 && ledgerOf(d) == 20480 + fin, QStringLiteral("charged the final total"));
+                  }};
+    l << Scenario{QStringLiteral("drain_cancel_ack_total"),
+                  {QStringLiteral("the totals may come in the cancel ack")},
+                  [drainWorld] { return drainWorld("drain_cancel_ack_total", World::Stop::CancelAckTotal); },
+                  [drainCommon, ledgerOf, eventArg](const Driver &d, Fail &f) {
+                      drainCommon(d, f);
+                      const qint64 total = eventArg(d, "host_cancel_ack", "bytes_spent");
+                      f.check(total > 0 && ledgerOf(d) == 20480 + total, QStringLiteral("charged the cancel ack total"));
+                  }};
+    l << Scenario{QStringLiteral("drain_ack_no_final"),
+                  {QStringLiteral("no final within scan_drain_ms: the ack's spent + reserved")},
+                  [drainWorld] { return drainWorld("drain_ack_no_final", World::Stop::AckNoFinal); },
+                  [drainCommon, ledgerOf, eventArg](const Driver &d, Fail &f) {
+                      drainCommon(d, f);
+                      const qint64 spent = eventArg(d, "host_freeze_ack", "spent"), reserved = eventArg(d, "host_freeze_ack", "reserved");
+                      f.check(reserved > 0 && ledgerOf(d) == 20480 + spent + reserved, QStringLiteral("charged ack spent + reserved"));
+                      bool late = false; // the charge came scan_drain_ms after the ack, not before
+                      for (const Recorded &r : d.steps)
+                          if (r.step.has(ScanActionKind::PersistBudget))
+                              late = qint64(r.event.value(QLatin1String("now_ms")).toDouble()) >= kT0 + 1500 + 30 + 2000;
+                      f.check(late, QStringLiteral("after scan_drain_ms"));
+                  }};
+    l << Scenario{QStringLiteral("drain_no_ack"),
+                  {QStringLiteral("no freeze ack within scan_freeze_ack_ms: the whole host grant")},
+                  [drainWorld] { return drainWorld("drain_no_ack", World::Stop::NoAck); },
+                  [drainCommon, ledgerOf](const Driver &d, Fail &f) {
+                      drainCommon(d, f);
+                      const qint64 grant = actionsOf(d, ScanActionKind::StartHostScan).value(0).maxBytes;
+                      f.check(grant == 1572864 - 20480 - 16384 && ledgerOf(d) == 20480 + grant, QStringLiteral("charged the whole grant"));
+                  }};
+
+    // 27. The host's share cannot carry one probe (plan §2.2b step 3, S11): a full 200 manifest on a small
+    // allowance; the scan runs app side only - the live-tunnel check and the light checks.
+    l << Scenario{QStringLiteral("app_side_only"),
+                  {QStringLiteral("grant below one probe: no host"), QStringLiteral("budget notice"), QStringLiteral("live check still runs")},
+                  [] {
+                      World w = baseWorld("app_side_only", hostMac(), ScanNetKind::Cellular);
+                      w.current = QStringLiteral("1");
+                      w.manifestBytes = 270336;
+                      w.numbers.insert(QStringLiteral("scan_budget_scan_bytes"), 420000);
+                      w.script << qMakePair(qint64(0), at("opened", openArgs(w, w.current, true)));
+                      w.runMs = 12000;
+                      return w;
+                  },
+                  [ledgerOf](const Driver &d, Fail &f) {
+                      f.check(countActions(d, ScanActionKind::StartHostScan) == 0 && countActions(d, ScanActionKind::RequestProbeBatch) == 0,
+                              QStringLiteral("no host, no seats"));
+                      f.check(hasShade(d, "scan_budget"), QStringLiteral("budget shade"));
+                      f.check(countActions(d, ScanActionKind::ProbeLiveTunnel) == 1 && countActions(d, ScanActionKind::StartLightChecks) == 1,
+                              QStringLiteral("app side runs"));
+                      const QJsonObject v = lastView(d);
+                      f.check(phaseOf(v) == QLatin1String("done") && rowOf(v, QStringLiteral("1")).value(QLatin1String("state")).toString() == QLatin1String("connected"),
+                              QStringLiteral("the live row"));
+                      f.check(d.m.lastStats().value(QLatin1String("app_side_only")).toBool(), QStringLiteral("stats app_side_only"));
+                      f.check(ledgerOf(d) > 0 && ledgerOf(d) <= 420000, QStringLiteral("inside the allowance"));
+                  }};
+
+    // 28. An app reply that passes its reservation is cut there (plan §2.2b step 2): the batch answer.
+    l << Scenario{QStringLiteral("app_slice_abort"),
+                  {QStringLiteral("a reply is cut at its reservation"), QStringLiteral("its grants fail as transport")},
+                  [] {
+                      World w = baseWorld("app_slice_abort", hostMac(), ScanNetKind::Cellular);
+                      w.current = QStringLiteral("1");
+                      w.cutApp = QStringLiteral("batch");
+                      w.script << qMakePair(qint64(0), at("opened", openArgs(w, w.current, true)));
+                      w.runMs = 12000;
+                      return w;
+                  },
+                  [ledgerOf](const Driver &d, Fail &f) {
+                      const ScanAction b = actionsOf(d, ScanActionKind::RequestProbeBatch).value(0);
+                      f.check(b.costBytes == 12288 && !b.includeConfig, QStringLiteral("batch reserved at its worst case, no configs"));
+                      qint64 reported = -1;
+                      for (const Recorded &r : d.steps)
+                          if (r.event.value(QLatin1String("event")).toString() == QLatin1String("app_request_done")
+                              && r.event.value(QLatin1String("args")).toObject().value(QLatin1String("request_id")).toString() == b.requestId)
+                              reported = qint64(r.event.value(QLatin1String("args")).toObject().value(QLatin1String("bytes")).toDouble());
+                      f.check(reported == b.costBytes, QStringLiteral("cut at the reservation"));
+                      f.check(countActions(d, ScanActionKind::AddHostCandidates) == 0, QStringLiteral("no provider probed"));
+                      f.check(d.m.lastSummary().value(QLatin1String("not_verified_reasons")).toObject().value(QLatin1String("transport")).toInt() >= 1,
+                              QStringLiteral("transport reason"));
+                      f.check(ledgerOf(d) <= 1572864, QStringLiteral("inside the allowance"));
+                  }};
+
+    // 29-33. Proof by exclusion (plan §2.8): a whitelist window - the host's direct access check cannot reach
+    // the API (no HTTP answer) before and after the probes, own nodes are cut, a provider leg brings the
+    // verified body. Both attempts failed -> works (exclusion); any HTTP answer, a missing closing attempt,
+    // another path state of the host, or the strict switch -> «Не проверено».
+    const auto exclWorld = [](const char *name) {
+        World w = baseWorld(name, hostMac(), ScanNetKind::Cellular);
+        for (const NodeSpec &n : w.nodes)
+            if (!n.provider)
+                w.out[n.id].reachOk = false, w.out[n.id].handshake = false;
+        w.accessOpen = QStringLiteral("network_error");
+        w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
+        w.runMs = 12000;
+        return w;
+    };
+    const auto exclRow = [](const Driver &d) { return rowOf(lastView(d), up(1)); };
+    l << Scenario{QStringLiteral("exclusion_both_failed"),
+                  {QStringLiteral("both attempts failed at the network level -> works"), QStringLiteral("outcome without the evidence field")},
+                  [exclWorld] { return exclWorld("exclusion_both_failed"); },
+                  [exclRow](const Driver &d, Fail &f) {
+                      const QJsonObject r = exclRow(d);
+                      f.check(!r.isEmpty() && !r.value(QLatin1String("flags")).toArray().contains(QStringLiteral("unverified")),
+                              QStringLiteral("works by exclusion"));
+                      f.check(d.m.lastStats().value(QLatin1String("exclusion_rows")).toInt() == 1, QStringLiteral("stats"));
+                      bool sent = false, evidence = false;
+                      for (const ScanAction &a : actionsOf(d, ScanActionKind::SendOutcomes))
+                          for (const ScanOutcomeItem &it : a.outcomes)
+                              if (it.id == pidOf(up(1)) && scanClassWorking(it.outcome)) {
+                                  sent = true;
+                                  evidence = evidence || it.toJson(a.networkKey).contains(QStringLiteral("evidence"));
+                              }
+                      f.check(sent && !evidence, QStringLiteral("works outcome, no evidence field (gap 9)"));
+                      bool persisted = false;
+                      for (const ScanAction &a : actionsOf(d, ScanActionKind::PersistResults))
+                          for (const ScanCachedRow &c : a.cached.rows)
+                              persisted = persisted || c.id == up(1);
+                      f.check(persisted, QStringLiteral("cached"));
+                      const QJsonObject sum = d.m.lastSummary();
+                      f.check(sum.value(QLatin1String("counts")).toObject().value(QLatin1String("works")).toInt() >= 1
+                                  && !sum.value(QLatin1String("not_verified_reasons")).toObject().contains(QStringLiteral("unverifiable")),
+                              QStringLiteral("summary counts it as works"));
+                      bool inTop = false;
+                      for (const QJsonValue &t : sum.value(QLatin1String("top")).toArray())
+                          inTop = inTop || (t.toObject().value(QLatin1String("id")).toString() == pidOf(up(1))
+                                            && t.toObject().value(QLatin1String("class")).toString() == QLatin1String("works")
+                                            && !t.toObject().contains(QStringLiteral("evidence")));
+                      f.check(inTop, QStringLiteral("summary top row, no evidence field (gap 9)"));
+                  }};
+    const auto exclNot = [exclRow](const Driver &d, Fail &f) {
+        const QJsonObject r = exclRow(d);
+        f.check(r.isEmpty() || r.value(QLatin1String("flags")).toArray().contains(QStringLiteral("unverified")), QStringLiteral("not verified"));
+        f.check(d.m.lastStats().value(QLatin1String("exclusion_rows")).toInt() == 0, QStringLiteral("no exclusion row"));
+        f.check(d.m.lastSummary().value(QLatin1String("not_verified_reasons")).toObject().value(QLatin1String("unverifiable")).toInt() >= 1,
+                QStringLiteral("summary: unverifiable"));
+    };
+    l << Scenario{QStringLiteral("exclusion_http_answered"),
+                  {QStringLiteral("an HTTP answer to an attempt -> not verified")},
+                  [exclWorld] {
+                      World w = exclWorld("exclusion_http_answered");
+                      w.accessOpen = QStringLiteral("http_error");
+                      w.accessClose = QStringLiteral("network_error");
+                      return w;
+                  },
+                  exclNot};
+    l << Scenario{QStringLiteral("exclusion_closing_missing"),
+                  {QStringLiteral("no closing attempt -> not verified")},
+                  [exclWorld] {
+                      World w = exclWorld("exclusion_closing_missing");
+                      w.accessClose = QStringLiteral("none");
+                      return w;
+                  },
+                  exclNot};
+    l << Scenario{QStringLiteral("exclusion_host_path_changed"),
+                  {QStringLiteral("another path state between the attempts -> not verified")},
+                  [exclWorld] {
+                      World w = exclWorld("exclusion_host_path_changed");
+                      w.hostGenBumpAtMs = 500;
+                      return w;
+                  },
+                  exclNot};
+    l << Scenario{QStringLiteral("exclusion_strict"),
+                  {QStringLiteral("features.upstream_unverifiable_strict -> not verified")},
+                  [exclWorld] {
+                      World w = exclWorld("exclusion_strict");
+                      w.strict = true;
+                      return w;
+                  },
+                  exclNot};
 
     return l;
 }
