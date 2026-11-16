@@ -48,8 +48,20 @@ public:
     // fallback - fallbackPhysicalUp(). For decisions that must not act on an unknown state (§25 stop).
     bool physicalUp() const { return m_authoritative ? m_up : m_physicalUp; }
 
+    // AVPN Scanner (plan scanner-client-plan.md §2.11a): the app's element of the strict local network
+    // generation tuple ({"app", epoch, counter} of ScanNetworkGeneration.h). pathEpoch() = a random id chosen
+    // when this monitor started (0 = no source: the fallback .cpp has none); pathCounter() grows by one on
+    // every change of the physical path (status, interface set, gateway set - compared as a local hash).
+    // pathKind() "wifi" | "ethernet" | "cellular" | "" and pathGatewayHash() (16 hex, "" unknown) feed the
+    // weak fingerprint. Never sent anywhere.
+    quint64 pathEpoch() const { return m_pathEpoch; }
+    qint64 pathCounter() const { return m_pathCounter; }
+    QString pathKind() const { return m_pathKind; }
+    QString pathGatewayHash() const { return m_pathGatewayHash; }
+
 signals:
     void changed(bool up);
+    void pathChanged(); // AVPN Scanner: pathCounter() or the path facts moved
 
 private:
     explicit UplinkMonitor(QObject *parent = nullptr);
@@ -60,6 +72,13 @@ private:
     bool m_up = true;
     bool m_authoritative = false;
     bool m_physicalUp = false; // fallback only: fallbackPhysicalUp() of the last reading
+    // AVPN Scanner: the generation source (set only by the authoritative macOS monitor).
+    void setPath(const QByteArray &hash, const QString &kind, const QString &gatewayHash);
+    quint64 m_pathEpoch = 0;
+    qint64 m_pathCounter = 0;
+    QByteArray m_pathHash;
+    QString m_pathKind;
+    QString m_pathGatewayHash;
     void *m_impl = nullptr; // nw_path_monitor_t на macOS
 };
 
