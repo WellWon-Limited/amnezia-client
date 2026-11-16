@@ -16,6 +16,8 @@
 #include <QThread>
 #include <QTimer>
 
+#include <chrono>
+
 #include <amnezia_xray.h>
 
 #include "core/utils/networkUtilities.h"
@@ -530,8 +532,9 @@ void TribeScanHost::scheduleDisarm(quint64 serial, qint64 afterMs)
         this,
         [this, serial, afterMs]() {
             // A single shot that removes a firewall exemption of a scan the app never closed (it quit or
-            // crashed); it never acts on a tunnel.
-            QTimer::singleShot(int(afterMs), this, [this, serial]() {
+            // crashed); it never acts on a tunnel. Precise: a coarse timer may fire 5 % early, which for a
+            // 120 s deadline would be before the scan itself ends.
+            QTimer::singleShot(std::chrono::milliseconds(afterMs), Qt::PreciseTimer, this, [this, serial]() {
                 QString id;
                 {
                     QMutexLocker l(&m_mutex);

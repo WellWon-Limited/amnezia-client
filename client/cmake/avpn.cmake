@@ -188,6 +188,16 @@ if(APPLE AND NOT IOS AND NOT MACOS_NE)
     list(APPEND AVPN_ENGINE_SRC ${CMAKE_CURRENT_LIST_DIR}/../platforms/macos/AvpnDockBadge.mm)
 endif()
 
+# AVPN Scanner (plan scanner-client-plan.md §2.4, §2.6, §5.4; after L6a's entries): the desktop probe host
+# over the root service's QtRO source IpcScanInterface (ipc/ipc_scan_interface.rep) - macOS desktop and
+# Windows (Linux desktop compiles it too: the same service).
+if(NOT IOS AND NOT ANDROID AND NOT MACOS_NE)
+    list(APPEND HEADERS ${AVPN_SE}/DaemonScanHost.h)
+    list(APPEND SOURCES ${AVPN_SE}/DaemonScanHost.cpp)
+    list(APPEND AVPN_ENGINE_SRC ${AVPN_SE}/DaemonScanHost.cpp)
+    qt_add_repc_replicas(${PROJECT} ${CMAKE_CURRENT_LIST_DIR}/../../ipc/ipc_scan_interface.rep)
+endif()
+
 # AVPN: нативные iOS-исходники — только для iOS-таргета.
 if(IOS)
     list(APPEND SOURCES ${CMAKE_CURRENT_LIST_DIR}/../platforms/ios/AvpnSafeArea.mm)
