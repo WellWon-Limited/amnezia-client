@@ -1757,7 +1757,7 @@ private:
     void scanApplySwitches(const char *why);
     void scanSyncState();        // live status -> coordinator, the row tap's chain, the own connect latch
     void scanNotifyNetwork();
-    void scanStartLightChecks(const QString &nodeId);
+    void scanStartLightChecks(const QString &nodeId, quint64 askId, bool bound);
     void scanStartReportCheck(const QString &reportId, const QJsonObject &report, bool withConnection);
     void scanCheckStageDone(const doctor::StageResult &r);   // facts + progress of the report check
     void scanCheckSubmit();                                   // the schema-5 report into the support queue

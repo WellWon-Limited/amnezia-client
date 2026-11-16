@@ -973,6 +973,29 @@ static void scannerCheckRefusal()
     CHECK(scanCheckRefusalReason(QStringLiteral("busy")) == QLatin1String("busy"));
     CHECK(scanCheckRefusalReason(QStringLiteral("submit_failed")) == QLatin1String("unavailable"));
     CHECK(scanCheckRefusalReason(QStringLiteral("switch_off")) == QLatin1String("unavailable"));
+    CHECK(scanCheckRefusalReason(QStringLiteral("not_saved")) == QLatin1String("not_saved"));
+    CHECK(scanCheckRefusalReason(QStringLiteral("rejected")) == QLatin1String("rejected"));
+}
+
+// Review F1: a light fact goes back with the ask it answers; a fact of an older ask is dropped.
+struct FakeLightScanner {
+    QList<QPair<quint64, int>> bound;
+    QList<int> plain;
+    void lightFactFor(quint64 ask, int f) { bound.append({ask, f}); }
+    void lightFact(int f) { plain.append(f); }
+};
+static void scannerLightFactsBoundToAsk()
+{
+    FakeLightScanner sc;
+    ScanLightAsk first{41, true, 1};
+    ScanLightAsk second{42, true, 2};
+    CHECK(scanDeliverLightFact(sc, second, 2, 7));
+    CHECK(sc.bound == (QList<QPair<quint64, int>>{{42, 7}})); // its own ask id, not a "latest" one
+    CHECK(!scanDeliverLightFact(sc, first, 2, 8));             // the RU sites of the previous scan arrive late
+    CHECK(sc.bound.size() == 1 && sc.plain.isEmpty());
+    ScanLightAsk legacy{0, false, 3};
+    CHECK(scanDeliverLightFact(sc, legacy, 3, 9));             // an old-style ask answers through lightFact
+    CHECK(sc.plain == QList<int>{9} && sc.bound.size() == 1);
 }
 
 // Item 6: the service step of Connect as a decision; the Scanner's tap runs the same one (upgradeDeclined false).
@@ -1043,6 +1066,7 @@ int main()
     scannerPhysicalNetworkKind();
     scannerKnownHostIps();
     scannerCheckRefusal();
+    scannerLightFactsBoundToAsk();
     scannerServicePlan();
     if (g_fail) {
         std::printf("facade_policy_check: %d FAILED\n", g_fail);

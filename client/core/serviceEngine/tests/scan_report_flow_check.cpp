@@ -119,9 +119,14 @@ int main(int argc, char **argv)
     // Delivered reports free their slots: the backpressure lifts.
     CHECK(!q.full());
     CHECK(!q.reserve().isEmpty());
-    // A terminal refusal of a support part ends that report as not sent (no lie about the thread).
+    // A terminal refusal of a support part: while the log is pending the shade waits (at the bound: rejected);
+    // once the report is settled it is rejected - kept by the queue, never «уйдёт» (queue lane F4).
     CHECK(answerNext(q, c, srq::PartKind::Text, srq::Response::Terminal, 415));
-    CHECK(deliveryOf(q, c) == CheckDelivery::Queued);
+    CHECK(deliveryOf(q, c) == CheckDelivery::Wait);
+    CHECK(deliveryOf(q, c, /*boundPassed=*/true) == CheckDelivery::Rejected);
+    CHECK(answerNext(q, c, srq::PartKind::Log, srq::Response::Ack, 201));
+    CHECK(srq::reportStateName(q.status(c).state) == QLatin1String("rejected"));
+    CHECK(deliveryOf(q, c) == CheckDelivery::Rejected);
 
     if (g_fail) {
         std::printf("scan_report_flow_check: %d FAILED\n", g_fail);

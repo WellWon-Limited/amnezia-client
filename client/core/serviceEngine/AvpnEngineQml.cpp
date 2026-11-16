@@ -288,7 +288,8 @@ public:
     {
         m_e->connectToNode(nodeId, attemptOrder, hintTtlMs, userOrigin, forceConnect);
     }
-    void startLightChecks(const QString &nodeId) override { m_e->scanStartLightChecks(nodeId); }
+    void startLightChecks(const QString &nodeId) override { m_e->scanStartLightChecks(nodeId, 0, false); }
+    void startLightChecksFor(const QString &nodeId, quint64 askId) override { m_e->scanStartLightChecks(nodeId, askId, true); }
     void startReportCheck(const QString &reportId, const QJsonObject &report, bool withConnection) override
     {
         m_e->scanStartReportCheck(reportId, report, withConnection);
@@ -7170,18 +7171,26 @@ void AvpnEngineQml::connectToNode(const QString &nodeId, const QStringList &atte
 // checks - the server (known at once), the home chips of THIS connection (read, no new probe), the RU sites
 // (the Doctor's corpus, only with «Доступ к сайтам РФ»). Answered deferred (never inside the coordinator's
 // own action), each bounded by scan_light_timeout_ms of the manifest.
-void AvpnEngineQml::scanStartLightChecks(const QString &nodeId)
+void AvpnEngineQml::scanStartLightChecks(const QString &nodeId, quint64 askId, bool bound)
 {
-    const quint64 epoch = ++m_scanLightEpoch;
-    QTimer::singleShot(0, this, [this, epoch, nodeId]() {
-        if (!m_scanner || epoch != m_scanLightEpoch)
+    ScanLightAsk ask;
+    ask.askId = askId;
+    ask.bound = bound;
+    ask.epoch = ++m_scanLightEpoch;
+    // Every fact through scanDeliverLightFact: with its own ask id (review F1), dropped once a newer ask started.
+    auto deliver = [this, ask](const ScanLightFact &f) {
+        if (m_scanner)
+            scanDeliverLightFact(*m_scanner, ask, m_scanLightEpoch, f);
+    };
+    QTimer::singleShot(0, this, [this, ask, nodeId, deliver]() {
+        if (!m_scanner || ask.epoch != m_scanLightEpoch)
             return;
         const bool same = !nodeId.isEmpty() && nodeId == m_engine.currentNodeId() && state() == QLatin1String("connected");
-        reliabilityEvent(QStringLiteral("scan_light_checks node=%1 live=%2").arg(nodeId).arg(int(same)));
+        reliabilityEvent(QStringLiteral("scan_light_checks node=%1 live=%2 ask=%3").arg(nodeId).arg(int(same)).arg(ask.askId));
         ScanLightFact server;
         server.kind = ScanFactKind::Server;
         server.state = same ? ScanFactState::Done : ScanFactState::Unknown;
-        m_scanner->lightFact(server);
+        deliver(server);
         ScanLightFact svc;
         svc.kind = ScanFactKind::Services;
         bool fresh = false;
@@ -7194,29 +7203,27 @@ void AvpnEngineQml::scanStartLightChecks(const QString &nodeId)
         } else {
             svc.state = ScanFactState::Done;
         }
-        m_scanner->lightFact(svc);
+        deliver(svc);
         ScanLightFact sites;
         sites.kind = ScanFactKind::Sites;
         if (!QSettings().value(QStringLiteral("AvpnBypass/masterOn"), false).toBool()) {
             sites.state = ScanFactState::Off; // «Сайты РФ: выключено»
-            m_scanner->lightFact(sites);
+            deliver(sites);
             return;
         }
         if (!same) {
             sites.state = ScanFactState::Unknown;
-            m_scanner->lightFact(sites);
+            deliver(sites);
             return;
         }
-        const int bound = m_scanner->machine().tunables().lightTimeoutMs;
-        probeRuSites(qBound(1000, bound - 500, 6000), [this, epoch](const QStringList &names, const QList<bool> &oks) {
-            if (!m_scanner || epoch != m_scanLightEpoch)
-                return;
+        const int boundMs = m_scanner->machine().tunables().lightTimeoutMs;
+        probeRuSites(qBound(1000, boundMs - 500, 6000), [deliver](const QStringList &names, const QList<bool> &oks) {
             const doctor::StageResult r = doctor::ruSplitStage(names, oks);
             ScanLightFact f;
             f.kind = ScanFactKind::Sites;
             f.state = r.status == doctor::Skip ? ScanFactState::Unknown : ScanFactState::Done;
             f.ok = r.status == doctor::Ok;
-            m_scanner->lightFact(f);
+            deliver(f); // a late answer of an older ask is dropped here and by the coordinator
         });
     });
 }
@@ -7426,16 +7433,14 @@ void AvpnEngineQml::scanCheckSubmit()
                     .arg(m_docStages.size()),
                 {{QStringLiteral("event"), QStringLiteral("report_submitted")}, {QStringLiteral("result"), result},
                  {QStringLiteral("bench"), valid}, {QStringLiteral("why"), why}});
-    if (result != QLatin1String("queued")) {
-        // io_error: the text and the log went out once directly (not persisted) - "queued" is the honest shade;
-        // anything else did not reach the queue at all: the check is refused (no «sent», no «уйдёт»).
-        if (result == QLatin1String("io_error")) {
-            scanCheckFinish(false);
-        } else {
-            const QString machineId = m_scanCheck.machineReportId;
-            scanCheckFinish(false, /*notify=*/false);
-            scanRefuseReportCheck(machineId, result == QLatin1String("full") ? "queue_full" : "submit_failed");
-        }
+    // "queued" (on disk) and "unsaved_sending" (not written; ONE direct attempt runs - queue lane F3): the queue's
+    // status decides the shade. Anything else never reached the queue: the check is refused with its reason
+    // (no «sent», no «уйдёт»).
+    if (result != QLatin1String("queued") && result != QLatin1String("unsaved_sending")) {
+        const QString machineId = m_scanCheck.machineReportId;
+        scanCheckFinish(false, /*notify=*/false);
+        scanRefuseReportCheck(machineId, result == QLatin1String("full") ? "queue_full"
+                                         : result == QLatin1String("not_saved") ? "not_saved" : "submit_failed");
         return;
     }
     QTimer::singleShot(0, this, [this, e = m_docEpoch]() {
@@ -7455,6 +7460,12 @@ void AvpnEngineQml::scanCheckDelivery(bool boundPassed)
                                                           parts.value(QStringLiteral("log")).toString(), boundPassed);
     if (d == doctor::CheckDelivery::Wait)
         return;
+    if (d == doctor::CheckDelivery::NotSaved || d == doctor::CheckDelivery::Rejected) {
+        const QString machineId = m_scanCheck.machineReportId;
+        scanCheckFinish(false, /*notify=*/false);
+        scanRefuseReportCheck(machineId, d == doctor::CheckDelivery::NotSaved ? "not_saved" : "rejected");
+        return;
+    }
     scanCheckFinish(d == doctor::CheckDelivery::Sent);
 }
 
