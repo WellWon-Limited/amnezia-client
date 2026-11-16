@@ -101,6 +101,20 @@ QString scanHostFailureDetail(const ScanHostReply &r)
     return r.detail;
 }
 
+// The iOS host's refusal of awg_mini sessions while it cannot read the live AmneziaWG peer.
+bool scanAwgLivePeerUnknown(const ScanHostReply &r)
+{
+    return r.kind == ScanHostReplyKind::Error && r.detail == QLatin1String("awg_live_peer_unknown");
+}
+
+bool scanHasAwg(const QList<ScanHostCandidate> &cands)
+{
+    for (const ScanHostCandidate &c : cands)
+        if (c.kind == ScanProbeKind::AwgMini)
+            return true;
+    return false;
+}
+
 // IP literals only, unique, the contract's at most 8 (IPv4 first: the probe hosts' sockets are bound to the
 // physical interface, where IPv4 is the common case).
 QStringList scanBaseIpsOf(const QStringList &in)
@@ -831,12 +845,18 @@ void TribeScanner::doStartHost(const ScanAction &a)
     emitLog(QStringLiteral("action start_host_scan candidates=%1 max_bytes=%2").arg(req.candidates.size()).arg(req.maxBytes));
     const QString scanId = a.scanId;
     QPointer<TribeScanner> self(this);
-    sendHost(scanCompact(scanEncodeStart(req)), [self, scanId](const QByteArray &reply) {
+    sendHost(scanCompact(scanEncodeStart(req)), [self, scanId, req](const QByteArray &reply) {
         if (!self)
             return;
         const ScanHostReply r = scanDecodeReply(reply);
         if (r.kind == ScanHostReplyKind::Ack)
             return;
+        // The iOS extension cannot read the live AmneziaWG peer: it refuses a start WITH awg_mini sessions
+        // before its engine. Once (never a loop): the same start without them; they end «Не проверено».
+        if (scanAwgLivePeerUnknown(r) && scanHasAwg(req.candidates)) {
+            self->retryStartWithoutAwg(scanId, req);
+            return;
+        }
         if (reply.isEmpty()) {
             self->emitLog(QStringLiteral("host start no_answer"));
             return; // it may have started: the polls tell (unknown_scan ends them)
@@ -856,6 +876,31 @@ void TribeScanner::doStartHost(const ScanAction &a)
         dispatch(m_m.candidateRefused(x.first, x.second, now()));
 }
 
+void TribeScanner::retryStartWithoutAwg(const QString &scanId, const ScanStartRequest &req)
+{
+    ScanStartRequest again = req;
+    again.candidates.clear();
+    QStringList dropped;
+    for (const ScanHostCandidate &c : req.candidates)
+        if (c.kind == ScanProbeKind::AwgMini)
+            dropped << c.id;
+        else
+            again.candidates << c;
+    emitLog(QStringLiteral("host start: awg sessions refused (live peer unknown), again without %1").arg(dropped.size()));
+    for (const QString &id : dropped)
+        dispatch(m_m.candidateRefused(id, QStringLiteral("awg_live_peer_unknown"), now()));
+    QPointer<TribeScanner> self(this);
+    sendHost(scanCompact(scanEncodeStart(again)), [self, scanId](const QByteArray &reply) {
+        if (!self)
+            return;
+        const ScanHostReply r = scanDecodeReply(reply);
+        if (r.kind == ScanHostReplyKind::Ack || reply.isEmpty())
+            return; // no answer: the polls decide, as for the first start
+        self->m_hostScans.remove(scanId); // refused again: the start was never taken (no second retry)
+        self->dispatch(self->m_m.hostFailed(scanId, r.error, self->now(), /*startAccepted=*/false, scanHostFailureDetail(r)));
+    });
+}
+
 void TribeScanner::doAddHost(const ScanAction &a)
 {
     if (!m_host || m_host->availability() != ScanHostAvailability::Available)
@@ -870,10 +915,23 @@ void TribeScanner::doAddHost(const ScanAction &a)
         return;
     emitLog(QStringLiteral("action add_host_candidates n=%1").arg(cands.size()));
     QPointer<TribeScanner> self(this);
-    sendHost(scanCompact(scanEncodeAdd(a.scanId, cands)), [self](const QByteArray &reply) {
+    const QString scanId = a.scanId;
+    sendHost(scanCompact(scanEncodeAdd(a.scanId, cands)), [self, scanId, cands](const QByteArray &reply) {
         if (!self)
             return;
         const ScanHostReply r = scanDecodeReply(reply);
+        if (scanAwgLivePeerUnknown(r) && scanHasAwg(cands)) {
+            // Only this add's AWG sessions go (once); its Xray candidates are sent again.
+            QList<ScanHostCandidate> keep;
+            for (const ScanHostCandidate &c : cands)
+                if (c.kind != ScanProbeKind::AwgMini)
+                    keep << c;
+                else
+                    self->dispatch(self->m_m.candidateRefused(c.id, QStringLiteral("awg_live_peer_unknown"), self->now()));
+            if (!keep.isEmpty())
+                self->sendHost(scanCompact(scanEncodeAdd(scanId, keep)), [](const QByteArray &) {});
+            return;
+        }
         if (r.kind != ScanHostReplyKind::Ack)
             self->emitLog(QStringLiteral("host add error=%1").arg(reply.isEmpty() ? QStringLiteral("no_answer") : QLatin1String(scanHostErrorName(r.error))));
     });

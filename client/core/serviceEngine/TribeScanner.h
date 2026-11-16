@@ -321,6 +321,7 @@ private:
     QString configOf(const ScanCandidate &c) const;
     void doStartHost(const ScanAction &a);
     void doAddHost(const ScanAction &a);
+    void retryStartWithoutAwg(const QString &scanId, const ScanStartRequest &req);
     void doFreeze(const ScanAction &a);
     void doCancel(const ScanAction &a);
     void doProbeBatch(const ScanAction &a);

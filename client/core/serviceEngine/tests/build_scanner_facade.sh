@@ -110,6 +110,8 @@ if [ "${1:-}" = "--mutate" ]; then
     "speed-token-not-fetched@@TribeScanner.cpp@@    if (tokenOk) {\n        run(token);\n        return;\n    }@@    if (true) {\n        run(token);\n        return;\n    }"
     "speed-without-live-tunnel@@TribeScanner.cpp@@    if (!c.working())\n        return fail(\"no_tunnel\");@@"
     "speed-digest-trusted@@ScanApiClient.cpp@@                     && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(rq.nonce, rq.bytes);@@;"
+    "awg-live-peer-as-failure@@TribeScanner.cpp@@        if (scanAwgLivePeerUnknown(r) && scanHasAwg(req.candidates)) {@@        if (false) {"
+    "awg-live-peer-retry-keeps-awg@@TribeScanner.cpp@@        if (c.kind == ScanProbeKind::AwgMini)\n            dropped << c.id;\n        else\n            again.candidates << c;@@        again.candidates << c;"
     "live-probe-digest-trusted@@ScanApiClient.cpp@@                      && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(data.nonce, data.bytes);@@;"
   )
   caught=0; missed=0; broken=0

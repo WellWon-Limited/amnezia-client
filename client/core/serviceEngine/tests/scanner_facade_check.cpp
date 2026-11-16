@@ -393,6 +393,7 @@ struct FakeHost : IScanHost {
     QByteArray pollReplyOnce;     // non-empty: the next poll is answered with exactly this
     qint64 loseScansAt = -1;      // the host forgets every scan from this clock time on (unknown_scan)
     bool capsGen = false;         // the caps reply carries the host's element ("gen", as the iOS extension)
+    int awgLivePeerUnknown = 0;   // 1: starts / adds WITH awg_mini are refused (live peer unknown); 2: every start
     QHash<QString, Outcome> outcomes;
     int latency = 5;
     int stopAlls = 0;
@@ -612,6 +613,11 @@ struct FakeHost : IScanHost {
             return scanCompact(cr);
         }
         case ScanHostAction::Start: {
+            bool hasAwg = false;
+            for (const ScanHostCandidate &c : r.start.candidates)
+                hasAwg = hasAwg || c.kind == ScanProbeKind::AwgMini;
+            if ((awgLivePeerUnknown == 1 && hasAwg) || awgLivePeerUnknown == 2)
+                return QByteArrayLiteral("{\"error\":\"internal\",\"detail\":\"awg_live_peer_unknown\"}");
             if (!refuseStart.isEmpty())
                 return scanCompact(refuseDetail.isEmpty() ? QJsonObject{{"error", refuseStart}}
                                                           : QJsonObject{{"error", refuseStart}, {"detail", refuseDetail}});
@@ -639,6 +645,9 @@ struct FakeHost : IScanHost {
         case ScanHostAction::Add: {
             if (!scans.contains(r.start.scanId))
                 return scanCompact(QJsonObject{{"error", "unknown_scan"}, {"scan_id", r.start.scanId}});
+            for (const ScanHostCandidate &c : r.candidates)
+                if (awgLivePeerUnknown && c.kind == ScanProbeKind::AwgMini)
+                    return QByteArrayLiteral("{\"error\":\"internal\",\"detail\":\"awg_live_peer_unknown\"}");
             Scan &s = scans[r.start.scanId];
             for (const ScanHostCandidate &c : r.candidates)
                 s.probes << Probe{c};
@@ -1923,6 +1932,38 @@ static void caseAwgMini()
     CHECK(a->rowFlag(QStringLiteral("20"), "unverified"));
 }
 
+// The iOS extension cannot read the live AmneziaWG peer: a start with awg_mini sessions is refused before its
+// engine; the coordinator sends it once more without them (they end «Не проверено»), never a host failure,
+// never a loop.
+static void caseAwgLivePeerUnknown()
+{
+    g_case = QStringLiteral("awg_live_peer_unknown");
+    std::unique_ptr<World> w(awgWorld(true));
+    w->host.awgLivePeerUnknown = 1;
+    w->liveOn(QStringLiteral("4:xray"));
+    w->start();
+    w->s->open();
+    w->run(20000);
+    CHECK_EQ(w->host.count("scan_start"), 2);
+    CHECK(candidateIn(w->host.lastRequest("scan_start"), "20").isEmpty());
+    CHECK(!candidateIn(w->host.lastRequest("scan_start"), "5:xray").isEmpty());
+    CHECK_EQ(w->phase(), QStringLiteral("done"));
+    CHECK(w->rowFlag(QStringLiteral("20"), "unverified"));
+    CHECK_EQ(w->row(QStringLiteral("5:xray")).value("state").toString(), QStringLiteral("works"));
+    CHECK(w->logsClean());
+
+    g_case = QStringLiteral("awg_live_peer_unknown_twice");
+    std::unique_ptr<World> t(awgWorld(true));
+    t->host.awgLivePeerUnknown = 2; // refused again without awg: one retry only, then the start's failure
+    t->liveOn(QStringLiteral("4:xray"));
+    t->start();
+    t->s->open();
+    t->run(20000);
+    CHECK_EQ(t->host.count("scan_start"), 2);
+    CHECK_EQ(t->phase(), QStringLiteral("no_scan"));
+    CHECK(!t->s->machine().draining());
+}
+
 // probe.base_ips: the engine's addresses of the probe base's host, else one bounded resolution per scan,
 // else none (the host resolves itself).
 static void caseBaseIps()
@@ -2154,6 +2195,7 @@ int main(int argc, char **argv)
     caseCapsFromHost();
     caseShade();
     caseAwgMini();
+    caseAwgLivePeerUnknown();
     caseBaseIps();
     caseReportRefused();
     caseSpeedSample();
