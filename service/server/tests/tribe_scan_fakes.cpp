@@ -25,6 +25,7 @@ void Engine::reset()
     order.clear();
     reply = nullptr;
     stopAllResult = true;
+    stopAllReply.clear();
     setSockCallbackCalls = 0;
     configureCalls = 0;
     startCalls = 0;
@@ -136,6 +137,8 @@ char *amnezia_xray_scan_message(char *cMessage, char *cHostOptions)
             e.calls << fake::Call{QStringLiteral("stop_all"), message, options, wait, epoch};
             e.order << QStringLiteral("stop_all:%1").arg(wait);
             ok = e.stopAllResult;
+            if (!e.stopAllReply.isEmpty())
+                return dup(e.stopAllReply);
         }
         return dup(ok ? QByteArrayLiteral("{\"stopped\":true}") : QByteArrayLiteral("{\"stopped\":false}"));
     }

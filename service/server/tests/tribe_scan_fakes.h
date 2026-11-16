@@ -30,6 +30,7 @@ struct Engine {
     QList<QString> order; // every bindings call and every test-recorded event, in order ("arm:en7", ...)
     std::function<QByteArray(const QByteArray &message, const QByteArray &options)> reply;
     bool stopAllResult = true;
+    QByteArray stopAllReply; // non-empty: the epoch stop answers exactly this
 
     std::mutex gateMutex;
     std::condition_variable gateCv;
