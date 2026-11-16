@@ -41,7 +41,7 @@ if [ ! -d "$BE" ]; then
   (cd "$BE" && uv sync --quiet) || exit 1
 fi
 [ -f "$L/engine/lib-pkg/lib/libamnezia_xray.a" ] && [ -x "$L/bin/scanlab-world" ] \
-  || "$HERE/build-lab-bins.sh" > "$L/logs/build-lab-bins.log" 2>&1 || { echo "lab binaries failed: $L/logs/build-lab-bins.log"; exit 1; }
+  || "$HERE/make-lab-bins.sh" > "$L/logs/make-lab-bins.log" 2>&1 || { echo "lab binaries failed: $L/logs/make-lab-bins.log"; exit 1; }
 if [ ! -f "$L/backend-env.sh" ]; then
   umask 077
   cat > "$L/backend-env.sh" <<EOT
