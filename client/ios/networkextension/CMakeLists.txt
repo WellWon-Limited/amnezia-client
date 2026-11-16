@@ -113,6 +113,9 @@ target_sources(${CLIENT_IOS_NE_TARGET_NAME} PRIVATE
     ${CLIENT_ROOT_DIR}/platforms/ios/UpstreamProxyMeter.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/XrayTunables.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/PacketTunnelProvider+Upstream.swift
+    # AVPN (Scanner, lane L4): probe host relay (Foundation-only) + provider glue
+    ${CLIENT_ROOT_DIR}/platforms/ios/TribeScanHost.swift
+    ${CLIENT_ROOT_DIR}/platforms/ios/PacketTunnelProvider+Scan.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/iosglue.mm
 )
 

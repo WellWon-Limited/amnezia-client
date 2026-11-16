@@ -1,0 +1,620 @@
+import Darwin
+import Foundation
+
+// AVPN (Scanner, lane L4): host Swift test (macOS, no device) of the extension's probe host relay -
+// TribeScanHost.swift (+ XraySocketCallbackLifecycle.swift for the lifecycle gate). Run by
+// tests/run_ios_swift_checks.sh; argument 1 = the directory of the shared vectors
+// (client/core/serviceEngine/tests/vectors, scan_host_vectors.json from the C++ contract).
+//
+// The engine is a pair of stub C-ABI functions (@convention(c), the types of LibXrayTribeScanMessage /
+// LibXrayTribeScanStopAll) that record what they receive and hand out malloc'd replies; the test counts that
+// every reply is released exactly once.
+//
+// Covered: the relay round trip (request bytes unchanged, host options only on scan_start), unknown scan
+// actions, the refusal without a physical path, stop-all ordering under the lifecycle gate, the generation
+// element, `gen` of progress / caps / access attempts, caps lowered by memory headroom, the JSON splice, and the
+// byte-for-byte replay of every request and reply of scan_host_vectors.json through the relay. Not covered
+// here: the byte_gate vectors (the engine's gate, replayed by Go's TestTribeScanSharedVectors; this layer has
+// no byte gate) and the provider glue (PacketTunnelProvider+Scan.swift: typechecked by --ne-typecheck, wiring
+// checked by check_ios_scan_wiring.sh).
+
+private var failures = 0
+private var checks = 0
+
+private func expect(_ condition: @autoclosure () -> Bool, _ message: @autoclosure () -> String) {
+    checks += 1
+    if !condition() {
+        failures += 1
+        fputs("FAIL: \(message())\n", stderr)
+    }
+}
+
+private func text(_ b: [UInt8]) -> String { String(decoding: b, as: UTF8.self) }
+private func text(_ d: Data) -> String { String(decoding: d, as: UTF8.self) }
+private func bytes(_ s: String) -> [UInt8] { Array(s.utf8) }
+
+private func jsonObject(_ b: [UInt8]) -> NSDictionary? {
+    (try? JSONSerialization.jsonObject(with: Data(b))) as? NSDictionary
+}
+
+private func now() -> Double { Date().timeIntervalSince1970 }
+
+// MARK: - stub engine (C ABI)
+
+private struct EngineCall {
+    let kind: String          // "message" | "stop_all"
+    let request: [UInt8]
+    let options: String?
+    let waitMs: Int64
+    let at: Double
+}
+
+private enum Stub {
+    static let lock = NSLock()
+    static var calls: [EngineCall] = []
+    static var reply: [UInt8] = bytes(#"{"type":"scan_ack","scan_id":"s","accepted":0,"mem_mb":null}"#)
+    static var stopReply: [UInt8] = bytes(#"{"stopped":true}"#)
+    static var messageDelayMs: UInt32 = 0
+    static var returnNull = false
+    static var handedOut = Set<UInt>()
+    static var releasedTwice = 0
+
+    static func reset() {
+        lock.lock()
+        calls = []
+        reply = bytes(#"{"type":"scan_ack","scan_id":"s","accepted":0,"mem_mb":null}"#)
+        stopReply = bytes(#"{"stopped":true}"#)
+        messageDelayMs = 0
+        returnNull = false
+        lock.unlock()
+    }
+
+    static func record(_ call: EngineCall) {
+        lock.lock()
+        calls.append(call)
+        lock.unlock()
+    }
+
+    static func handOut(_ b: [UInt8]) -> UnsafeMutablePointer<CChar>? {
+        let p = UnsafeMutablePointer<CChar>.allocate(capacity: b.count + 1)
+        b.withUnsafeBufferPointer { src in
+            src.withMemoryRebound(to: CChar.self) { p.initialize(from: $0.baseAddress!, count: b.count) }
+        }
+        p[b.count] = 0
+        lock.lock()
+        handedOut.insert(UInt(bitPattern: p))
+        lock.unlock()
+        return p
+    }
+
+    static func release(_ p: UnsafeMutablePointer<CChar>) {
+        lock.lock()
+        if handedOut.remove(UInt(bitPattern: p)) == nil { releasedTwice += 1 }
+        lock.unlock()
+        p.deallocate()
+    }
+
+    static var outstanding: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return handedOut.count
+    }
+
+    static func snapshot() -> [EngineCall] {
+        lock.lock()
+        defer { lock.unlock() }
+        return calls
+    }
+}
+
+private let stubMessage: TribeScanEngine.MessageFn = { request, options in
+    let req = request.map { Array(UnsafeBufferPointer(start: UnsafeRawPointer($0).assumingMemoryBound(to: UInt8.self), count: strlen($0))) } ?? []
+    let opts = options.map { String(cString: $0) }
+    Stub.lock.lock()
+    let delay = Stub.messageDelayMs
+    let reply = Stub.reply
+    let null = Stub.returnNull
+    Stub.lock.unlock()
+    let started = now()
+    if delay > 0 { usleep(delay * 1000) }
+    Stub.record(EngineCall(kind: "message", request: req, options: opts, waitMs: 0, at: started))
+    return null ? nil : Stub.handOut(reply)
+}
+
+private let stubStopAll: TribeScanEngine.StopAllFn = { waitMs in
+    Stub.lock.lock()
+    let reply = Stub.stopReply
+    Stub.lock.unlock()
+    Stub.record(EngineCall(kind: "stop_all", request: [], options: nil, waitMs: waitMs, at: now()))
+    return Stub.handOut(reply)
+}
+
+private let stubEngine = TribeScanEngine(messageFn: stubMessage, stopAllFn: stubStopAll, release: { Stub.release($0) })
+
+// MARK: - host fixture
+
+private final class Fixture {
+    var bindIndex: UInt32 = 7
+    var satisfied = true
+    var availableMB: Double?
+    let generation = TribeScanPathGeneration(epoch: 0x5eed_0000_0000_00ab)
+    let gate = XrayNativeLifecycleGate()
+    var logs: [String] = []
+    let logLock = NSLock()
+    lazy var host = TribeScanHost(
+        engine: stubEngine, gate: gate,
+        path: { [unowned self] in
+            TribeScanPathInfo(bindIndex: self.bindIndex, satisfied: self.satisfied, element: self.generation.element)
+        },
+        availableMB: { [unowned self] in self.availableMB },
+        log: { [unowned self] line in self.logLock.lock(); self.logs.append(line); self.logLock.unlock() })
+
+    init() {
+        Stub.reset()
+        generation.observe(signature: "baseline")
+    }
+
+    func send(_ json: String) -> String { send(bytes(json)) }
+
+    func send(_ b: [UInt8]) -> String {
+        guard let m = TribeScanHost.scanMessage(of: Data(b)) else { return "<not a scan message>" }
+        return text(host.handle(m.bytes, action: m.action))
+    }
+}
+
+private let startJSON = #"{"action":"scan_start","version":"tribe-scan-v1","scan_id":"s1","deadline_ms":9000,"max_bytes":1572864,"limits":{},"probe":{"base":"https://api.example","token":"tsc1.secret-token"},"candidates":[{"id":"2:xray","kind":"xray_full","config":"{\"secret\":\"config\"}","entry":null}]}"#
+
+private func insertingAtClose(_ input: [UInt8], _ insert: String) -> [UInt8] {
+    guard let close = input.lastIndex(of: UInt8(ascii: "}")) else { return input }
+    var out = input
+    out.insert(contentsOf: bytes(insert), at: close)
+    return out
+}
+
+// MARK: - tests
+
+private func testRelayRoundTrip() {
+    let f = Fixture()
+    let element = f.generation.element.json
+
+    Stub.reply = bytes(#"{"type":"scan_caps","version":"tribe-scan-v1","max_full_concurrent":1,"max_leg_concurrent":6,"max_awg_concurrent":0,"can_verify_composite":false,"dns_plan":true,"reach_stage":true,"needs_vpn":true,"kinds":["xray_full","xray_leg"],"mem_mb":11,"platform":"ios"}"#)
+    let capsRequest = bytes(#"{"action":"scan_caps"}"#)
+    let caps = f.send(capsRequest)
+    var calls = Stub.snapshot()
+    expect(calls.count == 1 && calls[0].request == capsRequest, "caps: the engine got the request bytes unchanged")
+    expect(calls.first?.options == nil, "caps: no host options")
+    expect(caps == text(insertingAtClose(Stub.reply, ",\"gen\":\(element)")), "caps: engine bytes + gen only, got \(caps)")
+
+    Stub.reply = bytes(#"{"type":"scan_ack","scan_id":"s1","accepted":1,"mem_mb":31}"#)
+    let start = f.send(startJSON)
+    calls = Stub.snapshot()
+    expect(calls.count == 2 && calls[1].request == bytes(startJSON), "start: request bytes unchanged (token and config included)")
+    expect(calls.last?.options == #"{"bind_interface_index":7}"#, "start: host options carry the physical interface index, got \(calls.last?.options ?? "nil")")
+    expect(start == #"{"type":"scan_ack","scan_id":"s1","accepted":1,"mem_mb":31}"#, "start: the ack comes back unchanged")
+
+    Stub.reply = bytes(#"{"type":"scan_progress","scan_id":"s1","seq":0,"phase":"reach","items":[],"bytes_spent":0,"mem_mb":31,"done":false,"reason":"","access":null}"#)
+    let poll = f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#)
+    expect(poll == text(insertingAtClose(Stub.reply, ",\"gen\":\(element)")), "poll: progress gets gen, nothing else changes")
+    expect(Stub.snapshot().last?.options == nil, "poll: no host options")
+
+    for (action, reply) in [("scan_add", #"{"type":"scan_ack","scan_id":"s1","accepted":2,"mem_mb":null}"#),
+                            ("scan_freeze", #"{"type":"scan_freeze_ack","scan_id":"s1","spent":1,"reserved":2}"#),
+                            ("scan_cancel", #"{"type":"scan_ack","scan_id":"s1","accepted":0,"mem_mb":null,"final":true,"bytes_spent":9}"#)] {
+        Stub.reply = bytes(reply)
+        let request = "{\"action\":\"\(action)\",\"scan_id\":\"s1\",\"candidates\":[]}"
+        let out = f.send(request)
+        expect(out == reply, "\(action): reply unchanged, got \(out)")
+        expect(Stub.snapshot().last?.request == bytes(request), "\(action): request unchanged")
+    }
+
+    expect(Stub.outstanding == 0 && Stub.releasedTwice == 0, "every engine reply released exactly once (outstanding \(Stub.outstanding), twice \(Stub.releasedTwice))")
+
+    // Secrets never reach the log; ids, sizes and codes do.
+    let logs = f.logs.joined(separator: "\n")
+    expect(!logs.contains("secret") && !logs.contains("api.example") && !logs.contains("tsc1"), "no token, host or config in the log: \(logs)")
+    expect(logs.contains("start scan=s1") && logs.contains("bind_if=7"), "the start line names the scan id and the interface index")
+
+    // An engine that broke the ABI (NULL) is answered as internal, never crashes the relay.
+    Stub.returnNull = true
+    expect(f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#) == #"{"error":"internal"}"#, "NULL from the engine = internal")
+    Stub.returnNull = false
+
+    // A NUL inside the request never reaches the C string.
+    var withNul = bytes(#"{"action":"scan_poll","scan_id":"s1","since":0}"#)
+    withNul.insert(0, at: 5)
+    let before = Stub.snapshot().count
+    let nulReply = f.host.handle(withNul, action: "scan_poll")
+    expect(text(nulReply) == #"{"error":"bad_request","detail":"json"}"# && Stub.snapshot().count == before, "a NUL byte is refused before the engine")
+}
+
+private func testDispatch() {
+    let yes = [#"{"action":"scan_caps"}"#, #"  {"scan_id":"s","action":"scan_poll","since":1}"#,
+               #"{"action":"scan_teleport"}"#, "{\"action\":\"scan_caps\",\"x\":\"\\\"}\"}"]
+    for m in yes {
+        expect(TribeScanHost.scanMessage(of: Data(m.utf8))?.action.hasPrefix("scan_") == true, "dispatch takes \(m)")
+    }
+    let no = [#"{"action":"status","tunnelId":"t"}"#, #"{"action":"upstream_lease_set","upstream_lease":{"x":"scan_"}}"#,
+              #"{"action":"rebind"}"#, "[interface]\nPrivateKey = scan_", #"{nope "scan_caps""#, #"{"action":"scan_caps"} trailing"#,
+              #"{"action":1,"x":"scan_"}"#, ""]
+    for m in no {
+        expect(TribeScanHost.scanMessage(of: Data(m.utf8)) == nil, "dispatch leaves \(m.debugDescription) to the provider")
+    }
+    expect(TribeScanHost.scanMessage(of: Data([0])) == nil, "the WireGuard runtime-config byte is not a scan message")
+}
+
+private func testUnknownAction() {
+    let f = Fixture()
+    for action in ["scan_teleport", "scan_", "scan_caps2"] {
+        let out = f.send("{\"action\":\"\(action)\"}")
+        expect(out == #"{"error":"unknown_action"}"#, "\(action) -> unknown_action, got \(out)")
+    }
+    expect(Stub.snapshot().isEmpty, "unknown scan actions never reach the engine")
+    // The host-local stop-all of the app adapter: answered here, no engine call while nothing was started.
+    let ack = f.send(#"{"action":"scan_stop_all"}"#)
+    expect(ack == #"{"type":"scan_stop_all_ack","stopped":true}"#, "scan_stop_all answered by the host, got \(ack)")
+    expect(Stub.snapshot().isEmpty, "scan_stop_all before any scan_start: no engine call")
+}
+
+private func testNoPhysicalPath() {
+    let f = Fixture()
+    f.bindIndex = 0
+    expect(f.send(startJSON) == #"{"error":"bad_request","detail":"host_options.bind_interface"}"#, "no interface index: refused")
+    f.bindIndex = 7
+    f.satisfied = false
+    expect(f.send(startJSON) == #"{"error":"bad_request","detail":"host_options.bind_interface"}"#, "unsatisfied path: refused")
+    expect(Stub.snapshot().isEmpty, "a refused start never reaches the engine")
+    expect(f.host.stopAll(reason: "test") && Stub.snapshot().isEmpty, "a refused start does not arm stop-all")
+    f.satisfied = true
+    _ = f.send(startJSON)
+    expect(Stub.snapshot().count == 1, "with a path back, the start goes through")
+}
+
+private func testStopAllOrdering() {
+    // 1. No scan ever started: nothing to stop, no engine call.
+    var f = Fixture()
+    expect(f.host.stopAll(reason: "core_stop"), "stop-all with nothing started reports stopped")
+    expect(Stub.snapshot().isEmpty, "stop-all with nothing started does not call the engine")
+
+    // 2. After a start: StopAll(2000), its answer parsed.
+    _ = f.send(startJSON)
+    expect(f.host.stopAll(reason: "core_stop"), "stop-all after a start")
+    var calls = Stub.snapshot()
+    expect(calls.last?.kind == "stop_all" && calls.last?.waitMs == 2000, "stop-all waits up to 2000 ms in the engine")
+    Stub.stopReply = bytes(#"{"stopped":false}"#)
+    expect(!f.host.stopAll(reason: "core_stop"), "stopped:false reaches the caller")
+    expect(f.logs.contains { $0 == "Tribe scan: stop-all reason=core_stop stopped=false" }, "stop-all is logged with its reason")
+
+    // 3. The gate is held (a tunnel core stop in progress elsewhere): stop-all waits for it.
+    f = Fixture()
+    _ = f.send(startJSON)
+    let held = DispatchSemaphore(value: 0)
+    var releasedAt = 0.0
+    DispatchQueue.global().async {
+        f.gate.withExclusive {
+            held.signal()
+            usleep(200_000)
+            releasedAt = now()
+        }
+    }
+    held.wait()
+    f.host.stopAll(reason: "core_stop")
+    calls = Stub.snapshot()
+    expect(calls.last?.kind == "stop_all" && (calls.last?.at ?? 0) >= releasedAt, "stop-all runs only once the gate is free")
+
+    // 4. A scan_start inside the engine: stop-all waits until it returned, then stops it.
+    f = Fixture()
+    Stub.messageDelayMs = 300
+    let startDone = DispatchSemaphore(value: 0)
+    var startReturnedAt = 0.0
+    DispatchQueue.global().async {
+        _ = f.send(startJSON)
+        startReturnedAt = now()
+        startDone.signal()
+    }
+    usleep(60_000)
+    f.host.stopAll(reason: "core_stop")
+    startDone.wait()
+    calls = Stub.snapshot()
+    expect(calls.map(\.kind) == ["message", "stop_all"], "order: the start, then stop-all (got \(calls.map(\.kind)))")
+    expect(calls.count == 2 && calls[1].at >= calls[0].at + 0.29 && startReturnedAt > 0,
+           "stop-all called only after the start left the engine (300 ms inside it)")
+    Stub.messageDelayMs = 0
+
+    // 5. scan_add is serialized with the gate too; scan_poll is not (it never launches an instance).
+    f = Fixture()
+    _ = f.send(startJSON)
+    let gateHeld = DispatchSemaphore(value: 0)
+    let gateFree = DispatchSemaphore(value: 0)
+    var gateReleasedAt = 0.0
+    DispatchQueue.global().async {
+        f.gate.withExclusive {
+            gateHeld.signal()
+            usleep(250_000)
+            gateReleasedAt = now()
+        }
+        gateFree.signal()
+    }
+    gateHeld.wait()
+    let pollStart = now()
+    _ = f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#)
+    let pollTook = now() - pollStart
+    expect(pollTook < 0.2, "scan_poll is not held by the gate (took \(pollTook) s)")
+    _ = f.send(#"{"action":"scan_add","scan_id":"s1","candidates":[]}"#)
+    calls = Stub.snapshot()
+    gateFree.wait()
+    expect((calls.last?.at ?? 0) >= gateReleasedAt, "scan_add waits for the gate")
+
+    // 6. scan_stop_all after a start: the engine's StopAll under the gate.
+    f = Fixture()
+    _ = f.send(startJSON)
+    expect(f.send(#"{"action":"scan_stop_all"}"#) == #"{"type":"scan_stop_all_ack","stopped":true}"#, "scan_stop_all ack")
+    expect(Stub.snapshot().last?.kind == "stop_all", "scan_stop_all calls the engine's StopAll")
+    expect(Stub.outstanding == 0 && Stub.releasedTwice == 0, "stop-all replies released exactly once")
+}
+
+private func testGeneration() {
+    let g = TribeScanPathGeneration(epoch: 0xab)
+    expect(g.element == TribeScanNetElement(epoch: 0xab, counter: 0), "a new source: counter 0")
+    expect(!g.observe(signature: "A"), "the first path is the baseline")
+    expect(g.element.counter == 0, "baseline keeps counter 0")
+    expect(!g.observe(signature: "A") && g.element.counter == 0, "the same path: no change")
+    expect(g.observe(signature: "B") && g.element.counter == 1, "another path: counter 1")
+    expect(g.observe(signature: "A") && g.element.counter == 2, "back to the first path is a change too (counter 2, never back)")
+    expect(g.element.json == #"{"source":"ne","epoch":"00000000000000ab","counter":2}"#, "wire form, got \(g.element.json)")
+    let big = TribeScanNetElement(epoch: 0xfedc_ba98_7654_3210, counter: 5)
+    expect(big.epochHex == "fedcba9876543210", "epoch: 16 lowercase hex")
+    let epochs = Set((0..<8).map { _ in TribeScanPathGeneration().epoch })
+    expect(epochs.count == 8, "every monitor start picks its own random epoch")
+
+    let a = TribeScanPathFacts(satisfied: true, interfaces: ["wifi:en0:4", "cellular:pdp_ip0:2"],
+                               addresses: ["en0/192.0.2.4", "en0/fe80::1"], gateways: ["192.0.2.1"])
+    var b = a
+    b.interfaces.reverse()
+    b.addresses.reverse()
+    expect(a.signature == b.signature, "the signature ignores the order of the facts")
+    var c = a
+    c.satisfied = false
+    expect(c.signature != a.signature, "an unusable path changes the signature")
+    var d = a
+    d.addresses = ["en0/192.0.2.5"]
+    expect(d.signature != a.signature, "a new address changes the signature")
+    var e = a
+    e.gateways = ["192.0.2.254"]
+    expect(e.signature != a.signature, "a new gateway changes the signature")
+    var i = a
+    i.interfaces = ["wifi:en0:5"]
+    expect(i.signature != a.signature, "a new interface index changes the signature")
+    let loopback = TribeScanPathFacts.addresses(ofInterfaces: ["lo0"])
+    expect(loopback.contains("lo0/127.0.0.1"), "getifaddrs: addresses of the named interfaces (\(loopback))")
+    expect(TribeScanPathFacts.addresses(ofInterfaces: []).isEmpty, "no interface, no address")
+}
+
+private func testProgressGen() {
+    let f = Fixture()
+    let e1 = f.generation.element
+    let progress = { (body: String) in "{\"type\":\"scan_progress\",\"scan_id\":\"s1\",\"seq\":1,\"phase\":\"data\",\"items\":[],\"bytes_spent\":0,\"done\":false,\"reason\":\"\"\(body)}" }
+
+    // Top-level gen: absent -> appended; null -> replaced; the engine's own -> kept.
+    Stub.reply = bytes(progress(""))
+    expect(f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#) == progress(",\"gen\":\(e1.json)"), "absent gen appended")
+    Stub.reply = bytes(progress(",\"gen\":null"))
+    expect(f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#) == progress(",\"gen\":\(e1.json)"), "null gen replaced")
+    let own = ",\"gen\":{\"source\":\"ne\",\"epoch\":\"0000000000000001\",\"counter\":9}"
+    Stub.reply = bytes(progress(own))
+    expect(f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#) == progress(own), "the engine's own gen is kept")
+
+    // Access attempts of a scan started through this host, element unchanged since its scan_start.
+    Stub.reply = bytes(#"{"type":"scan_ack","scan_id":"s1","accepted":1,"mem_mb":null}"#)
+    _ = f.send(startJSON)
+    let attempts = ",\"access\":{\"attempted\":true,\"http_answered\":false,\"asn\":null,\"net_token\":null,\"at_ms\":0,\"gen\":null}"
+        + ",\"access_close\":{\"attempted\":true,\"http_answered\":true,\"asn\":64500,\"net_token\":\"n}\\\"t\",\"at_ms\":900}"
+    Stub.reply = bytes(progress(attempts))
+    let filled = f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#)
+    let expected = progress(",\"access\":{\"attempted\":true,\"http_answered\":false,\"asn\":null,\"net_token\":null,\"at_ms\":0,\"gen\":\(e1.json)}"
+        + ",\"access_close\":{\"attempted\":true,\"http_answered\":true,\"asn\":64500,\"net_token\":\"n}\\\"t\",\"at_ms\":900,\"gen\":\(e1.json)}"
+        + ",\"gen\":\(e1.json)")
+    expect(filled == expected, "both attempts get the element (unchanged since scan_start), got \(filled)")
+    expect(jsonObject(bytes(filled)) != nil, "the spliced reply is valid JSON")
+
+    // An attempt not made, and an attempt that already carries the engine's gen, stay as they are.
+    let untouched = ",\"access\":{\"attempted\":false},\"access_close\":{\"attempted\":true,\"http_answered\":false,\"gen\":{\"source\":\"x\",\"epoch\":\"0000000000000002\",\"counter\":1}}"
+    Stub.reply = bytes(progress(untouched))
+    expect(f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#) == progress(untouched + ",\"gen\":\(e1.json)"), "attempted:false and an own attempt gen untouched")
+
+    // The path moved after scan_start: the attempts' state is no longer known exactly - no attempt gen.
+    f.generation.observe(signature: "moved")
+    let e2 = f.generation.element
+    expect(e2.counter == e1.counter + 1, "path moved")
+    Stub.reply = bytes(progress(attempts))
+    expect(f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#) == progress(attempts + ",\"gen\":\(e2.json)"), "moved path: attempts untouched, progress carries the new element")
+
+    // A scan this host never started: attempts untouched.
+    let other = progress(attempts).replacingOccurrences(of: "\"scan_id\":\"s1\"", with: "\"scan_id\":\"s9\"")
+    Stub.reply = bytes(other)
+    expect(f.send(#"{"action":"scan_poll","scan_id":"s9","since":0}"#) == text(insertingAtClose(bytes(other), ",\"gen\":\(e2.json)")), "unknown scan id: attempts untouched")
+
+    // Errors, acks and freeze acks never get gen.
+    for reply in [#"{"error":"unknown_scan","scan_id":"s1"}"#, #"{"type":"scan_freeze_ack","scan_id":"s1","spent":0,"reserved":0}"#] {
+        Stub.reply = bytes(reply)
+        expect(f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#) == reply, "\(reply) unchanged")
+    }
+}
+
+private func testCapsByHeadroom() {
+    typealias P = TribeScanCapsPolicy.Pools
+    let engine = P(full: 1, leg: 6, awg: 2)
+    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: nil) == engine, "unknown headroom: the engine's pools")
+    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 11.9) == P(), "below the start guard: no pool")
+    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 0) == P(), "0 MB: no pool")
+    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 12) == P(full: 1, leg: 0, awg: 1), "12 MB: a full probe, no leg instance")
+    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 13.5) == P(full: 1, leg: 2, awg: 1), "13.5 MB: 2 legs")
+    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 16) == P(full: 1, leg: 4, awg: 2), "16 MB: 4 legs")
+    expect(TribeScanCapsPolicy.pools(engine: engine, availableMB: 40) == engine, "plenty: the engine's pools")
+    expect(TribeScanCapsPolicy.pools(engine: P(full: 1, leg: 6, awg: 0), availableMB: 40).awg == 0, "never more than the engine offers")
+
+    let caps = #"{"type":"scan_caps","version":"tribe-scan-v1","max_full_concurrent":1,"max_leg_concurrent":6,"max_awg_concurrent":0,"can_verify_composite":false,"dns_plan":true,"reach_stage":true,"needs_vpn":true,"kinds":["xray_full","xray_leg"],"mem_mb":20,"platform":"ios"}"#
+    let f = Fixture()
+    let gen = f.generation.element.json
+    Stub.reply = bytes(caps)
+    f.availableMB = 40
+    expect(f.send(#"{"action":"scan_caps"}"#) == text(insertingAtClose(bytes(caps), ",\"gen\":\(gen)")), "plenty of headroom: pools as the engine says")
+
+    f.availableMB = 16
+    let mid = f.send(#"{"action":"scan_caps"}"#)
+    let midObj = jsonObject(bytes(mid))
+    expect((midObj?["max_leg_concurrent"] as? Int) == 4 && (midObj?["max_full_concurrent"] as? Int) == 1, "16 MB: legs lowered to 4 (\(mid))")
+    expect((midObj?["kinds"] as? [String]) == ["xray_full", "xray_leg"] && (midObj?["dns_plan"] as? Bool) == true, "16 MB: both kinds kept")
+    expect((midObj?["mem_available_mb"] as? Int) == 16, "lowered caps say the headroom")
+
+    f.availableMB = 10
+    let low = f.send(#"{"action":"scan_caps"}"#)
+    let lowObj = jsonObject(bytes(low))
+    expect((lowObj?["max_full_concurrent"] as? Int) == 0 && (lowObj?["max_leg_concurrent"] as? Int) == 0, "10 MB: no pool")
+    expect((lowObj?["kinds"] as? [String]) == [], "10 MB: no kind offered")
+    expect((lowObj?["dns_plan"] as? Bool) == false && (lowObj?["can_verify_composite"] as? Bool) == false, "10 MB: no DNS plan, no composite")
+    expect((lowObj?["version"] as? String) == "tribe-scan-v1" && (lowObj?["needs_vpn"] as? Bool) == true && (lowObj?["platform"] as? String) == "ios",
+           "lowered caps keep the rest")
+    expect((lowObj?["gen"] as? NSDictionary)?["source"] as? String == "ne", "caps carry the ne element")
+}
+
+private func testJSONSpans() {
+    let b = bytes(#" { "a" : 1 , "s":"x}\"{", "o":{"k":[1,{"z":"]"}],"n":null}, "t":true, "neg":-12, "f":1.5 } "#)
+    guard let o = TribeScanJSON.topLevel(b) else {
+        expect(false, "top-level object parsed")
+        return
+    }
+    expect(o.members.map(\.key) == ["a", "s", "o", "t", "neg", "f"], "members in order: \(o.members.map(\.key))")
+    expect(TribeScanJSON.string(b, o.value("s")!) == "x}\"{", "escaped string decoded")
+    expect(TribeScanJSON.int(b, o.value("neg")!) == -12 && TribeScanJSON.int(b, o.value("f")!) == nil, "integers only")
+    expect(TribeScanJSON.isLiteral(b, o.value("t")!, "true"), "literal true")
+    let inner = TribeScanJSON.object(b, in: o.value("o")!)
+    expect(inner?.members.map(\.key) == ["k", "n"], "nested object")
+    expect(TribeScanJSON.topLevel(bytes(#"{"a":1} x"#)) == nil && TribeScanJSON.topLevel(bytes(#"{"a":1"#)) == nil
+           && TribeScanJSON.topLevel(bytes("[1]")) == nil && TribeScanJSON.topLevel(bytes(#"{"a" 1}"#)) == nil,
+           "not one object: nil (the relay then leaves the bytes alone)")
+    let empty = bytes("{}")
+    let edited = TribeScanJSON.apply(empty, TribeScanJSON.setMembers(TribeScanJSON.topLevel(empty)!, [("gen", "1"), ("x", "2")]))
+    expect(text(edited) == #"{"gen":1,"x":2}"#, "appending into an empty object, got \(text(edited))")
+    let one = bytes(#"{"gen":null,"a":3}"#)
+    let replaced = TribeScanJSON.apply(one, TribeScanJSON.setMembers(TribeScanJSON.topLevel(one)!, [("gen", "7"), ("b", "4")]))
+    expect(text(replaced) == #"{"gen":7,"a":3,"b":4}"#, "replace + append, got \(text(replaced))")
+}
+
+// MARK: - shared vectors, byte for byte
+
+private func vectorBytes(_ value: Any) -> [UInt8] {
+    if let s = value as? String { return bytes(s) }
+    guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]) else { return [] }
+    return [UInt8](data)
+}
+
+private func replayVectors(_ dir: String) {
+    let path = (dir as NSString).appendingPathComponent("scan_host_vectors.json")
+    guard let data = FileManager.default.contents(atPath: path),
+          let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let requests = root["requests"] as? [[String: Any]], let replies = root["replies"] as? [[String: Any]] else {
+        expect(false, "scan_host_vectors.json readable at \(path)")
+        return
+    }
+    expect(root["version"] as? String == "tribe-scan-v1", "vectors of tribe-scan-v1")
+
+    var relayed = 0, local = 0, provider = 0
+    for v in requests {
+        let name = v["name"] as? String ?? "?"
+        let input = vectorBytes(v["json"] as Any)
+        let expectError = (v["expect"] as? [String: Any])?["error"] as? String ?? ""
+        let f = Fixture()
+        Stub.reply = bytes(#"{"type":"scan_ack","scan_id":"v","accepted":0,"mem_mb":null}"#)
+        guard let m = TribeScanHost.scanMessage(of: Data(input)) else {
+            // Not a scan message: the provider's own dispatch answers it ("status" has its branch there, a
+            // non-JSON message is the WireGuard configuration path) - this layer must not claim it.
+            provider += 1
+            expect(name == "other_channel_action" || name == "not_json", "request \(name): only non-scan messages fall through")
+            continue
+        }
+        let out = text(f.host.handle(m.bytes, action: m.action))
+        let calls = Stub.snapshot()
+        if TribeScanHost.relayedActions.contains(m.action) {
+            relayed += 1
+            expect(calls.count == 1 && calls[0].request == input, "request \(name): the engine got the vector bytes unchanged")
+            expect((calls.first?.options != nil) == (m.action == "scan_start"), "request \(name): host options only on scan_start")
+            expect(out == #"{"type":"scan_ack","scan_id":"v","accepted":0,"mem_mb":null}"#, "request \(name): the engine's answer unchanged")
+        } else {
+            local += 1
+            expect(calls.isEmpty && out == #"{"error":"unknown_action"}"# && expectError == "unknown_action",
+                   "request \(name): an unknown scan action is answered here as the vector says (\(expectError))")
+        }
+    }
+    expect(relayed + local + provider == requests.count && relayed >= 15, "requests: \(relayed) relayed, \(local) local, \(provider) provider")
+
+    var unchanged = 0, spliced = 0
+    for v in replies {
+        let name = v["name"] as? String ?? "?"
+        let input = vectorBytes(v["json"] as Any)
+        let f = Fixture()
+        let element = f.generation.element
+        Stub.reply = input
+        let out = vectorPoll(f)
+        guard let o = TribeScanJSON.topLevel(input), o.value("error") == nil, let tr = o.value("type"),
+              let type = TribeScanJSON.string(input, tr), type == "scan_caps" || type == "scan_progress" else {
+            unchanged += 1
+            expect(out == input, "reply \(name): relayed byte for byte")
+            continue
+        }
+        if let gr = o.value("gen"), !TribeScanJSON.isLiteral(input, gr, "null") {
+            unchanged += 1
+            expect(out == input, "reply \(name): the engine's own gen kept, byte for byte")
+            continue
+        }
+        spliced += 1
+        if o.value("gen") == nil {
+            expect(out == insertingAtClose(input, ",\"gen\":\(element.json)"), "reply \(name): exactly the engine's bytes + gen")
+        }
+        if let inObj = jsonObject(input)?.mutableCopy() as? NSMutableDictionary,
+           let outObj = jsonObject(out)?.mutableCopy() as? NSMutableDictionary {
+            let gen = outObj["gen"] as? NSDictionary
+            expect(gen?["source"] as? String == "ne" && gen?["epoch"] as? String == element.epochHex
+                   && (gen?["counter"] as? Int) == Int(element.counter), "reply \(name): gen = the ne element")
+            inObj.removeObject(forKey: "gen")
+            outObj.removeObject(forKey: "gen")
+            expect(inObj == outObj, "reply \(name): nothing but gen differs")
+        } else {
+            expect(false, "reply \(name): JSON before and after")
+        }
+    }
+    expect(unchanged + spliced == replies.count && spliced >= 5, "replies: \(unchanged) byte for byte, \(spliced) + gen")
+    expect(Stub.outstanding == 0 && Stub.releasedTwice == 0, "vector replay: every engine reply released once")
+    print("scan host vectors: \(requests.count) requests (\(relayed) relayed unchanged, \(local) answered here, \(provider) left to the provider), "
+          + "\(replies.count) replies (\(unchanged) byte for byte, \(spliced) + gen); byte_gate cases are the engine's (Go)")
+}
+
+private func vectorPoll(_ f: Fixture) -> [UInt8] {
+    let request = bytes(#"{"action":"scan_poll","scan_id":"v","since":0}"#)
+    return [UInt8](f.host.handle(request, action: "scan_poll"))
+}
+
+@main
+struct ScanBridgeTests {
+    static func main() {
+        let args = CommandLine.arguments
+        guard args.count >= 2 else {
+            fputs("usage: scan_bridge_tests <vectors dir>\n", stderr)
+            exit(2)
+        }
+        testRelayRoundTrip()
+        testDispatch()
+        testUnknownAction()
+        testNoPhysicalPath()
+        testStopAllOrdering()
+        testGeneration()
+        testProgressGen()
+        testCapsByHeadroom()
+        testJSONSpans()
+        replayVectors(args[1])
+        if failures > 0 {
+            fputs("Scan bridge tests: \(failures) of \(checks) checks FAILED\n", stderr)
+            exit(1)
+        }
+        print("Scan bridge tests passed (\(checks) checks)")
+    }
+}

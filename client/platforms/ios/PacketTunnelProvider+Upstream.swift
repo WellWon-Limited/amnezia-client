@@ -254,6 +254,7 @@ extension PacketTunnelProvider {
         tribeUpstream.recordTerminal(code: code)
         tribeUpstream.coreStoppedByLease = true
         let stopped: Bool = xrayNativeLifecycleGate.withExclusive {
+            tribeScanStopAllIfUsed(reason: "core_stop") // Scanner (plan §2.3): probes end before the core stops
             let active = xrayRuntimeSession.snapshot()
             if let identity = XraySocketCallbackIdentity(generation: active.generation, sessionId: active.sessionId),
                xraySocketCallbackRegistry.value(for: identity) != nil {
