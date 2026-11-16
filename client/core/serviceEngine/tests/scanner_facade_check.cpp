@@ -66,7 +66,9 @@ static const QStringList kLeakMarkers = {QStringLiteral("leakhost.example"), QSt
                                          QStringLiteral("203.0.113.77"), QStringLiteral("198.51.100."),
                                          QStringLiteral("tsc1."), QStringLiteral("LEASEID"), QStringLiteral("DEVICE-TOKEN"),
                                          QStringLiteral("SECRET-PROVIDER-CONFIG"), QStringLiteral("OWN-CONFIG"),
-                                         QStringLiteral("net-access"), QStringLiteral("net-exit")};
+                                         QStringLiteral("net-access"), QStringLiteral("net-exit"), QStringLiteral("10.8.0.5"),
+                                         QStringLiteral("192.0.2."), QStringLiteral("2001:db8"), QStringLiteral("private_key"),
+                                         QStringLiteral("AWGPRIVKEY")};
 
 // --- test key (a public seed, never a real key) --------------------------------------------------------------
 struct TestKey {
@@ -147,6 +149,10 @@ struct FakeEngine : IScanEngine {
     QList<RowCall> rowCalls;
     int lights = 0;
     int reports = 0;
+    QString lastReportId;
+    QHash<QString, ScanAwgNodeInput> awg;
+    QHash<QString, QStringList> knownIps;
+    QString liveBase;
     bool queueFull = false;
     std::function<void(const QString &)> lightHook; // set by the world: answers the three facts
 
@@ -158,7 +164,15 @@ struct FakeEngine : IScanEngine {
         in.ruSplitOn = true;
     }
     QString ownProbeConfig(const ScanCandidate &c) const override { return QStringLiteral("OWN-CONFIG-") + c.id; }
-    QString liveProbeBase(const ScanCurrent &) const override { return QString(); }
+    QString liveProbeBase(const ScanCurrent &) const override { return liveBase; }
+    bool awgProbeInput(const QString &nodeId, ScanAwgNodeInput &out) const override
+    {
+        if (!awg.contains(nodeId))
+            return false;
+        out = awg.value(nodeId);
+        return true;
+    }
+    QStringList knownHostIps(const QString &host) const override { return knownIps.value(host); }
     bool appInFront() const override { return true; }
     bool reportQueueFull() const override { return queueFull; }
     QString uiLanguage() const override { return QStringLiteral("ru"); }
@@ -174,7 +188,11 @@ struct FakeEngine : IScanEngine {
         if (lightHook)
             lightHook(nodeId);
     }
-    void startReportCheck(const QString &, const QJsonObject &, bool) override { ++reports; }
+    void startReportCheck(const QString &id, const QJsonObject &, bool) override
+    {
+        ++reports;
+        lastReportId = id;
+    }
 };
 
 // --- the fake server (HTTP) -------------------------------------------------------------------------------------
@@ -191,6 +209,7 @@ struct Server {
     QJsonArray nodes;     // ScanManifestNode objects
     QJsonArray upstream;  // ScanManifestUpstream objects
     QHash<QString, QString> refuse; // profile id -> refusal code
+    QJsonObject numbers;  // manifest numbers
     int batchPad = 0;     // extra bytes in the probe-batch answer (to pass its reservation)
     int manifestLatency = 40;
     int latency = 40;
@@ -213,7 +232,7 @@ struct Server {
                             {"device_budget", QJsonObject{{"requests_per_hour", 2000}, {"bytes_per_hour", double(deviceBytesPerHour)}}},
                             {"probe", QJsonObject{{"path", "/v1/probe"}, {"default_bytes", 65536}, {"max_bytes", 1048576},
                                                   {"scheme", "tribe-probe-v1"}}},
-                            {"numbers", QJsonObject()}, {"nodes", nodes}, {"upstream", upstream}};
+                            {"numbers", numbers}, {"nodes", nodes}, {"upstream", upstream}};
         return QJsonDocument(o).toJson(QJsonDocument::Compact);
     }
 
@@ -374,6 +393,7 @@ struct FakeHost : IScanHost {
     QByteArray pollReplyOnce;     // non-empty: the next poll is answered with exactly this
     qint64 loseScansAt = -1;      // the host forgets every scan from this clock time on (unknown_scan)
     bool capsGen = false;         // the caps reply carries the host's element ("gen", as the iOS extension)
+    int awgLivePeerUnknown = 0;   // 1: starts / adds WITH awg_mini are refused (live peer unknown); 2: every start
     QHash<QString, Outcome> outcomes;
     int latency = 5;
     int stopAlls = 0;
@@ -462,6 +482,7 @@ struct FakeHost : IScanHost {
         f.startMs = p.launchAt - s.startAt;
         f.endMs = qMax(f.startMs, (err == ScanProbeError::None ? p.finishAt : ev->clock->t) - s.startAt);
         f.error = err;
+        f.handshakeOk = p.c.kind == ScanProbeKind::AwgMini && err == ScanProbeError::None && o.works;
         if (err == ScanProbeError::None && o.works) {
             f.httpStatus = 200;
             f.ttfb1Ms = 150;
@@ -592,6 +613,11 @@ struct FakeHost : IScanHost {
             return scanCompact(cr);
         }
         case ScanHostAction::Start: {
+            bool hasAwg = false;
+            for (const ScanHostCandidate &c : r.start.candidates)
+                hasAwg = hasAwg || c.kind == ScanProbeKind::AwgMini;
+            if ((awgLivePeerUnknown == 1 && hasAwg) || awgLivePeerUnknown == 2)
+                return QByteArrayLiteral("{\"error\":\"internal\",\"detail\":\"awg_live_peer_unknown\"}");
             if (!refuseStart.isEmpty())
                 return scanCompact(refuseDetail.isEmpty() ? QJsonObject{{"error", refuseStart}}
                                                           : QJsonObject{{"error", refuseStart}, {"detail", refuseDetail}});
@@ -619,6 +645,9 @@ struct FakeHost : IScanHost {
         case ScanHostAction::Add: {
             if (!scans.contains(r.start.scanId))
                 return scanCompact(QJsonObject{{"error", "unknown_scan"}, {"scan_id", r.start.scanId}});
+            for (const ScanHostCandidate &c : r.candidates)
+                if (awgLivePeerUnknown && c.kind == ScanProbeKind::AwgMini)
+                    return QByteArrayLiteral("{\"error\":\"internal\",\"detail\":\"awg_live_peer_unknown\"}");
             Scan &s = scans[r.start.scanId];
             for (const ScanHostCandidate &c : r.candidates)
                 s.probes << Probe{c};
@@ -707,8 +736,25 @@ static ScanHostCaps capsIos()
 
 static const QStringList kPids = {QStringLiteral("a1a1a1a1a1a1a1a1"), QStringLiteral("b2b2b2b2b2b2b2b2"), QStringLiteral("c3c3c3c3c3c3c3c3")};
 
+struct FakeResolver : IScanResolver {
+    Events *ev = nullptr;
+    QHash<QString, QStringList> answers; // absent host = never answers
+    int delayMs = 100;
+    QStringList asked;
+    void lookup(const QString &host, std::function<void(const QStringList &)> done) override
+    {
+        asked << host;
+        if (!answers.contains(host))
+            return;
+        const QStringList ips = answers.value(host);
+        ev->at(delayMs, [done, ips]() { done(ips); });
+    }
+};
+
 struct World {
     FakeClock clock;
+    FakeResolver resolver;
+    QMap<QString, bool> flags;
     FakeTimer timer;
     MemStore store;
     Events ev;
@@ -727,6 +773,9 @@ struct World {
     {
         timer.clock = &clock;
         ev.clock = &clock;
+        resolver.ev = &ev;
+        // the engine knows the probe base's address (the resolved active API base): no resolution wait
+        engine.knownIps.insert(QStringLiteral("tunnel.leakhost.example"), {QStringLiteral("192.0.2.10")});
         engine.ev = &ev;
         http.ev = &ev;
         http.server = &server;
@@ -785,8 +834,11 @@ struct World {
 
     void start()
     {
-        TuningStore::set({}, {{QStringLiteral("scanner"), true}});
+        QMap<QString, bool> f = flags;
+        f.insert(QStringLiteral("scanner"), true);
+        TuningStore::set({}, f);
         TribeScanner::Deps d;
+        d.resolver = &resolver;
         d.engine = &engine;
         d.host = &host;
         d.http = &http;
@@ -1548,7 +1600,9 @@ static void caseServiceErrors()
         w.s->open();
         w.run(500);
         CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
-        CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_other"));
+        CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), e.first == QLatin1String("rate_limited")
+                                                                                    ? QStringLiteral("host_rate_limited")
+                                                                                    : QStringLiteral("host_") + e.second);
         CHECK(!w.s->machine().draining());
     }
 
@@ -1778,6 +1832,277 @@ static void caseScreenFields()
     CHECK(!c.s->shade().value("visible").toBool());
 }
 
+
+// --- contract pass: typed builder, AWG mini input, base IPs, host error detail, report refusal, speed -------
+
+static ScanHostCaps capsAwg()
+{
+    ScanHostCaps c = capsMac();
+    c.maxAwgConcurrent = 2;
+    return c;
+}
+
+static ScanAwgNodeInput awgInput()
+{
+    ScanAwgNodeInput a;
+    a.privateKey = QString::fromLatin1(QByteArray("AWGPRIVKEY-0123456789abcdefghijk").left(32).toBase64());
+    a.address = QStringLiteral("10.8.0.5/32");
+    a.mtu = 1280;
+    a.peerPublicKey = QString::fromLatin1(QByteArray(32, 'p').toBase64());
+    a.endpoint = QStringLiteral("198.51.100.200:51820");
+    a.obfuscation = {{QStringLiteral("jc"), QStringLiteral("4")}, {QStringLiteral("h1"), QStringLiteral("1234")}};
+    return a;
+}
+
+// An own AmneziaWG node with awg_probe: the engine's input + the probe base's IP become the contract's config;
+// a node whose config cannot be built never reaches the host and ends «Не проверено».
+static World *awgWorld(bool valid, bool known = true)
+{
+    auto *w = new World(capsAwg(), ScanNetKind::Wifi, 4);
+    w->flags.insert(QStringLiteral("scanner_awg_mini"), true);
+    w->server.numbers.insert(QStringLiteral("scan_awg_concurrency"), 2);
+    ScanOwnNode n;
+    n.nodeId = QStringLiteral("20");
+    n.label = QStringLiteral("AWG 20");
+    n.countryCode = QStringLiteral("NL");
+    n.transport = ScanTransport::Awg;
+    n.transportVersion = QStringLiteral("3.1");
+    n.entryIp = QStringLiteral("198.51.100.200");
+    n.entryPort = 51820;
+    w->engine.own << n;
+    w->server.nodes << QJsonObject{{"node_id", "20"}, {"tier", 0}, {"rank", 9}, {"crowd_works", false}, {"awg_probe", true},
+                                   {"awg_echo_target", "10.8.1.1"}};
+    w->host.outcomes.insert(QStringLiteral("20"), Outcome{true, 70, 500});
+    w->engine.knownIps.insert(QStringLiteral("tunnel.leakhost.example"), {QStringLiteral("192.0.2.10")});
+    if (known) {
+        ScanAwgNodeInput a = awgInput();
+        if (!valid)
+            a.peerPublicKey.clear();
+        w->engine.awg.insert(QStringLiteral("20"), a);
+    }
+    return w;
+}
+
+static QJsonObject candidateIn(const QJsonObject *start, const char *id)
+{
+    if (start)
+        for (const QJsonValue &v : start->value("candidates").toArray())
+            if (v.toObject().value("id").toString() == QLatin1String(id))
+                return v.toObject();
+    return QJsonObject();
+}
+
+static void caseAwgMini()
+{
+    g_case = QStringLiteral("awg_mini_config");
+    std::unique_ptr<World> w(awgWorld(true));
+    w->liveOn(QStringLiteral("4:xray"));
+    w->start();
+    w->s->open();
+    w->run(20000);
+    const QJsonObject *st = w->host.lastRequest("scan_start");
+    const QJsonObject c = candidateIn(st, "20");
+    CHECK_EQ(c.value("kind").toString(), QStringLiteral("awg_mini"));
+    const QJsonObject cfg = QJsonDocument::fromJson(c.value("config").toString().toUtf8()).object();
+    CHECK_EQ(cfg.value("probe").toObject().value("ip").toString(), QStringLiteral("192.0.2.10"));
+    CHECK_EQ(cfg.value("probe").toObject().value("host").toString(), QStringLiteral("tunnel.leakhost.example"));
+    CHECK_EQ(cfg.value("prime_echo_target").toString(), QStringLiteral("10.8.1.1"));
+    CHECK(cfg.value("uapi").toString().contains(QLatin1String("endpoint=198.51.100.200:51820")));
+    CHECK_EQ(w->row(QStringLiteral("20")).value("state").toString(), QStringLiteral("works"));
+    CHECK_EQ(w->row(QStringLiteral("20")).value("version").toString(), QStringLiteral("3.1"));
+    CHECK(w->logsClean());
+
+    g_case = QStringLiteral("awg_mini_refused");
+    std::unique_ptr<World> r(awgWorld(false));
+    r->liveOn(QStringLiteral("4:xray"));
+    r->start();
+    r->s->open();
+    r->run(20000);
+    CHECK(candidateIn(r->host.lastRequest("scan_start"), "20").isEmpty());
+    CHECK(r->rowFlag(QStringLiteral("20"), "unverified"));
+    CHECK_EQ(r->phase(), QStringLiteral("done"));
+
+    g_case = QStringLiteral("awg_mini_no_address");
+    std::unique_ptr<World> a(awgWorld(true, false));
+    a->liveOn(QStringLiteral("4:xray"));
+    a->start();
+    a->s->open();
+    a->run(20000);
+    CHECK(candidateIn(a->host.lastRequest("scan_start"), "20").isEmpty());
+    CHECK(a->rowFlag(QStringLiteral("20"), "unverified"));
+}
+
+// The iOS extension cannot read the live AmneziaWG peer: a start with awg_mini sessions is refused before its
+// engine; the coordinator sends it once more without them (they end «Не проверено»), never a host failure,
+// never a loop.
+static void caseAwgLivePeerUnknown()
+{
+    g_case = QStringLiteral("awg_live_peer_unknown");
+    std::unique_ptr<World> w(awgWorld(true));
+    w->host.awgLivePeerUnknown = 1;
+    w->liveOn(QStringLiteral("4:xray"));
+    w->start();
+    w->s->open();
+    w->run(20000);
+    CHECK_EQ(w->host.count("scan_start"), 2);
+    CHECK(candidateIn(w->host.lastRequest("scan_start"), "20").isEmpty());
+    CHECK(!candidateIn(w->host.lastRequest("scan_start"), "5:xray").isEmpty());
+    CHECK_EQ(w->phase(), QStringLiteral("done"));
+    CHECK(w->rowFlag(QStringLiteral("20"), "unverified"));
+    CHECK_EQ(w->row(QStringLiteral("5:xray")).value("state").toString(), QStringLiteral("works"));
+    CHECK(w->logsClean());
+
+    g_case = QStringLiteral("awg_live_peer_unknown_twice");
+    std::unique_ptr<World> t(awgWorld(true));
+    t->host.awgLivePeerUnknown = 2; // refused again without awg: one retry only, then the start's failure
+    t->liveOn(QStringLiteral("4:xray"));
+    t->start();
+    t->s->open();
+    t->run(20000);
+    CHECK_EQ(t->host.count("scan_start"), 2);
+    CHECK_EQ(t->phase(), QStringLiteral("no_scan"));
+    CHECK(!t->s->machine().draining());
+}
+
+// probe.base_ips: the engine's addresses of the probe base's host, else one bounded resolution per scan,
+// else none (the host resolves itself).
+static void caseBaseIps()
+{
+    g_case = QStringLiteral("base_ips_engine");
+    World e;
+    e.engine.knownIps.insert(QStringLiteral("tunnel.leakhost.example"), {QStringLiteral("192.0.2.10"), QStringLiteral("not-an-ip")});
+    e.liveOn(QStringLiteral("4:xray"));
+    e.start();
+    e.s->open();
+    e.run(20000);
+    const QJsonObject *st = e.host.lastRequest("scan_start");
+    CHECK(st && st->value("probe").toObject().value("base_ips").toArray() == QJsonArray{QStringLiteral("192.0.2.10")});
+    CHECK(e.resolver.asked.isEmpty());
+
+    g_case = QStringLiteral("base_ips_resolved");
+    World r;
+    r.engine.knownIps.clear();
+    r.resolver.answers.insert(QStringLiteral("tunnel.leakhost.example"), {QStringLiteral("2001:db8::1"), QStringLiteral("192.0.2.20")});
+    r.liveOn(QStringLiteral("4:xray"));
+    r.start();
+    r.s->open();
+    r.run(20000);
+    const QJsonObject *rs = r.host.lastRequest("scan_start");
+    CHECK(rs && rs->value("probe").toObject().value("base_ips").toArray()
+                   == (QJsonArray{QStringLiteral("192.0.2.20"), QStringLiteral("2001:db8::1")}));
+    CHECK_EQ(r.resolver.asked.size(), 1);
+    CHECK(r.logsClean());
+
+    g_case = QStringLiteral("base_ips_resolution_timeout");
+    World n; // the engine knows nothing and the resolver never answers
+    n.engine.knownIps.clear();
+    n.liveOn(QStringLiteral("4:xray"));
+    n.start();
+    n.s->open();
+    n.run(1000);
+    CHECK_EQ(n.host.count("scan_start"), 0); // waiting, bounded
+    n.run(1000);                              // scan_stage1_timeout_ms (1500) passed
+    CHECK_EQ(n.host.count("scan_start"), 1);
+    const QJsonObject *ns = n.host.lastRequest("scan_start");
+    CHECK(ns && !ns->value("probe").toObject().contains("base_ips"));
+    n.run(20000);
+    CHECK_EQ(n.phase(), QStringLiteral("done"));
+}
+
+// The engine refuses the full check (another diagnostic runs, the queue filled in a race): a notice, the
+// card restored, no «sent» text.
+static void caseReportRefused()
+{
+    for (const auto &rc : QList<QPair<QString, QString>>{{QStringLiteral("busy"), QStringLiteral("report_check_busy")},
+                                                        {QStringLiteral("queue_full"), QStringLiteral("report_queue_full")}}) {
+        g_case = QStringLiteral("report_refused_") + rc.first;
+        World w;
+        w.liveOn(QStringLiteral("4:xray"));
+        w.start();
+        w.s->open();
+        w.run(20000);
+        w.s->tapCheck();
+        CHECK_EQ(w.engine.reports, 1);
+        CHECK_EQ(w.s->view().value("card").toMap().value("mode").toString(), QStringLiteral("checking"));
+        w.s->reportCheckRefused(w.engine.lastReportId, rc.first);
+        CHECK_EQ(w.s->shade().value("text_key").toString(), rc.second);
+        CHECK(w.s->view().value("card").toMap().value("mode").toString() != QStringLiteral("checking"));
+    }
+}
+
+// The Doctor's speed sample: one sized /v1/probe through the live tunnel with the scan's token, its digest
+// verified here, charged to the hour at its worst case, refused when the hour cannot cover it; without a
+// scan token a token of its own (never the scan's context).
+static void caseSpeedSample()
+{
+    const qint64 mib = 1048576;
+    const qint64 cost = mib + 8192 + 2048;
+    const auto sample = [](World &w, qint64 bytes) {
+        ScanSpeedSample got;
+        bool done = false;
+        w.s->sampleSpeed(bytes, 8000, [&](const ScanSpeedSample &s) {
+            got = s;
+            done = true;
+        });
+        w.run(1000);
+        CHECK(done);
+        return got;
+    };
+
+    g_case = QStringLiteral("speed_after_scan");
+    World w;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(20000);
+    const QString scanToken = w.host.lastRequest("scan_start")->value("probe").toObject().value("token").toString();
+    const int ledgerBefore = w.ledgerCount();
+    const ScanSpeedSample s = sample(w, mib);
+    CHECK(s.ok && s.digestOk && s.bytes == mib && s.ms >= 0);
+    CHECK_EQ(w.liveProbes.last().bytes, mib);
+    CHECK_EQ(w.liveProbes.last().scanToken, scanToken);
+    CHECK_EQ(w.ledgerCount(), ledgerBefore + 1);
+    CHECK_EQ(w.ledgerLast(), cost);
+    CHECK_EQ(w.http.count("/v1/scan/token"), 0);
+
+    g_case = QStringLiteral("speed_bad_digest");
+    w.liveBadDigest = true;
+    const ScanSpeedSample b = sample(w, mib);
+    CHECK(b.ok && !b.digestOk);
+
+    g_case = QStringLiteral("speed_budget");
+    World c(capsMac(), ScanNetKind::Cellular, 6);
+    c.engine.liveBase = QString::fromLatin1(kTunnelBase);
+    QJsonArray full; // the cellular hour almost used up (the ledger the scanner restores at its start)
+    full << QJsonObject{{"at_ms", double(c.clock.t)}, {"bytes", 5000000.0}, {"cellular", true}};
+    c.store.m.insert(QLatin1String(kScanBudgetStoreKey), QJsonDocument(full).toJson(QJsonDocument::Compact));
+    c.liveOn(QStringLiteral("4:xray"));
+    c.start();
+    const int probesBefore = c.liveProbes.size();
+    const ScanSpeedSample bb = sample(c, mib);
+    CHECK(!bb.ok && bb.error == QStringLiteral("budget"));
+    CHECK_EQ(c.liveProbes.size(), probesBefore);
+    CHECK_EQ(c.http.count("/v1/scan/token"), 0);
+
+    g_case = QStringLiteral("speed_own_token");
+    World t; // no scan ran: no scan token
+    t.engine.liveBase = QString::fromLatin1(kTunnelBase);
+    t.liveOn(QStringLiteral("4:xray"));
+    t.start();
+    const ScanSpeedSample ts = sample(t, mib);
+    CHECK(ts.ok && ts.digestOk);
+    CHECK_EQ(t.http.count("/v1/scan/token"), 1);
+    CHECK(!t.liveProbes.isEmpty() && t.liveProbes.last().scanToken.startsWith(QLatin1String("tsc1.POST-TOKEN")));
+    CHECK_EQ(t.ledgerCount(), 2); // the token request and the sample, each at its worst case
+    CHECK(t.logsClean());
+
+    g_case = QStringLiteral("speed_no_tunnel");
+    World n;
+    n.start();
+    const ScanSpeedSample ns = sample(n, mib);
+    CHECK(!ns.ok && ns.error == QStringLiteral("no_tunnel"));
+}
+
 // The shade queue surface: a machine shade shows, hides after its hold, frees the slot.
 static void caseShade()
 {
@@ -1869,6 +2194,11 @@ int main(int argc, char **argv)
     caseCapsGen();
     caseCapsFromHost();
     caseShade();
+    caseAwgMini();
+    caseAwgLivePeerUnknown();
+    caseBaseIps();
+    caseReportRefused();
+    caseSpeedSample();
     caseScreenFields();
     caseQnamCut();
     if (g_fail) {

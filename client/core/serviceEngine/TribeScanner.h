@@ -25,7 +25,7 @@
 //  - An Unavailable host never gets a start: NoScan "service_off" («Служба Tribe VPN не запущена»),
 //    "service_old" or "service_mismatch" (the service differs from the app: update it); "connecting" holds the manifest
 //    in Preparing until onAvailabilityChanged, at most scan_stop_ms. A scan_start refused with
-//    internal/kill_switch_exemption shows "host_kill_switch". A poll refused by the service's IPC bounds
+//    internal/kill_switch_exemption shows "host_kill_switch" (the core's hostFailed detail). A poll refused by the service's IPC bounds
 //    (ipc_refused too_large / rate_limited / queue_full, rate_limited) is a skipped round; ipc_refused
 //    shutting_down and every other error are host failures.
 //  - Bytes (plan §2.2b): every app-side action is executed with its costBytes as the hard cut, and its real
@@ -74,6 +74,22 @@ struct ScanNetFacts {
     QList<ScanNetSource> appSources;                   // the app process's path monitor element(s)
 };
 
+// The AmneziaWG mini-session input of ONE own AWG node, from the engine (plan awg-probe-plan.md §3): the
+// DEVICE'S OWN key and config for that node, exactly as the live tunnel would get them (AwgConfigBuilder, the
+// node's peer data). SECRET: never logged, never stored. The coordinator adds the probe host / IP / port and
+// the echo target and hands it to ScanHostContract.h::scanAwgMiniConfig (which refuses a bad one).
+struct ScanAwgNodeInput {
+    QString privateKey;                          // the device's own private key (base64 or 64 hex)
+    QString address;                             // REQUIRED: the device's tunnel address on that node, "ip" or "ip/prefix"
+    int mtu = 0;                                 // 0 = absent
+    QString peerPublicKey;                       // the node's public key
+    QString presharedKey;                        // optional
+    QString endpoint;                            // the node's "ip:port" / "[v6]:port" (an IP literal: no DNS)
+    QList<QPair<QString, QString>> obfuscation;  // AmneziaWG UAPI lines key -> value in order (jc, jmin, jmax, s1, s2,
+                                                 // h1..h4, i1.. as the live UAPI carries them)
+    int boundIf = -1;                            // the physical interface index where known, -1 = unknown
+};
+
 // What the engine lane (L6b) provides. Plain C++, GUI thread only.
 class IScanEngine
 {
@@ -93,6 +109,23 @@ public:
     virtual bool reportQueueFull() const = 0;
     // The app's UI language ("ru", "en", "es", ...: AvpnEngineQml::appLang()) for the country menu's names.
     virtual QString uiLanguage() const = 0;
+    // The AWG mini-session input of an own AWG node (nodeId as in the manifest, e.g. "9"); false = the engine has
+    // no config for that node (it is then «Не проверено»). The default (no AWG input: every AWG row «Не
+    // проверено» awg_no_address) keeps an engine that does not implement it yet building; L6b overrides it.
+    virtual bool awgProbeInput(const QString &nodeId, ScanAwgNodeInput &out) const
+    {
+        Q_UNUSED(nodeId);
+        Q_UNUSED(out);
+        return false;
+    }
+    // IP literals the engine already holds for exactly this host (the probe base's host; e.g. the resolved
+    // address of the active API base); {} = none known - the coordinator then resolves it once per scan (the
+    // default: always resolve).
+    virtual QStringList knownHostIps(const QString &host) const
+    {
+        Q_UNUSED(host);
+        return {};
+    }
     // The ONLY three ways to the tunnel (CONNECT-INVARIANTS §32).
     virtual void userConnectForScan() = 0;
     virtual void cancelPendingConnect() = 0;
@@ -110,6 +143,24 @@ class IScanClock
 public:
     virtual ~IScanClock() = default;
     virtual qint64 nowMs() = 0;
+};
+
+// Name resolution of the probe base's host (QHostInfo in the app): once per scan, bounded by the caller; an
+// empty list = failure. Never on the tunnel's decision path.
+class IScanResolver
+{
+public:
+    virtual ~IScanResolver() = default;
+    virtual void lookup(const QString &host, std::function<void(const QStringList &ips)> done) = 0;
+};
+
+// The Doctor's speed sample (TribeScanner::sampleSpeed).
+struct ScanSpeedSample {
+    bool ok = false;        // a 200 came back
+    qint64 bytes = 0;       // body bytes received
+    qint64 ms = -1;         // request -> last body byte
+    bool digestOk = false;  // the full body, the digest verified on the device
+    QString error;          // !ok: no_tunnel | budget | no_token | no_base | transport | busy
 };
 
 // The one scheduler timer.
@@ -151,6 +202,7 @@ public:
         IScanStore *store = nullptr;  // null = ScanSettingsStore
         IScanClock *clock = nullptr;  // null = the system clock pair
         IScanTimer *timer = nullptr;  // null = one QTimer
+        IScanResolver *resolver = nullptr; // null = QHostInfo
     };
     explicit TribeScanner(const Deps &deps, QObject *parent = nullptr);
     ~TribeScanner() override;
@@ -191,6 +243,14 @@ public:
     void reportCheckStarted();
     void reportCheckProgress(int step, int total);
     void reportCheckDone(bool sent, const QString &reportId);
+    // The engine could not start or submit the full check (queue full in a race, another diagnostic running):
+    // reason "queue_full" | "busy" | ... - a notice, no «sent» text, the card restored.
+    void reportCheckRefused(const QString &reportId, const QString &reason);
+    // The Doctor's speed stage: one sized GET /v1/probe of `bytes` (scan_check_speed_bytes) through the LIVE
+    // tunnel with this scan's token (POST /v1/scan/token first when there is none), cut at its cost, charged
+    // to the cellular / device hour at its worst case like any request outside a scan, refused when that hour
+    // cannot cover it. `done` exactly once.
+    void sampleSpeed(qint64 bytes, int timeoutMs, std::function<void(const ScanSpeedSample &)> done);
     void connectFailed(const QString &nodeId);
     void attemptEnded();
     void reportQueueChanged();
@@ -232,6 +292,8 @@ private:
         QString tunnelBase;
         QString directBase;
         QJsonObject body;   // the verified manifest (provider projections)
+        QStringList baseIps; // IP literals of the probe base's host (probe.base_ips, the AWG session's API IP)
+        qint64 tokenExpiresAtMs = 0;
     };
     struct PendingManifest {
         QString requestId;
@@ -260,11 +322,17 @@ private:
 
     void doRequestManifest(const ScanAction &a);
     void manifestComplete(const QString &requestId);
-    void deliverManifest(const QString &requestId, const ScanApiClient::Manifest &r);
+    void deliverManifest(const QString &requestId, const ScanApiClient::Manifest &r, const QStringList &baseIps);
+    void continueManifest(const QString &requestId, const ScanApiClient::Manifest &r, const QStringList &baseIps);
+    void finishResolve(const QStringList &ips);
+    ScanAwgMiniInput awgInputOf(const ScanCandidate &c) const;
+    bool admitOutsideScan(qint64 cost, bool *cellularOut);
+    void chargeOutsideScan(qint64 bytes, bool cellular);
     void resolveHeld(bool force);
     QString configOf(const ScanCandidate &c) const;
     void doStartHost(const ScanAction &a);
     void doAddHost(const ScanAction &a);
+    void retryStartWithoutAwg(const QString &scanId, const ScanStartRequest &req);
     void doFreeze(const ScanAction &a);
     void doCancel(const ScanAction &a);
     void doProbeBatch(const ScanAction &a);
@@ -321,8 +389,21 @@ private:
     QHash<QString, PendingManifest> m_manifests;
     Active m_active;
     PendingManifest m_held;                  // a manifest waiting for a "connecting" host (desktop)
+    QStringList m_heldIps;
     qint64 m_heldUntil = -1;
-    QPair<QString, QString> m_relabel;       // scan id -> the NoScan reason the screen shows instead of host_<error>
+    struct Resolving {
+        QString requestId;
+        ScanApiClient::Manifest result;
+        quint64 serial = 0;
+    };
+    Resolving m_resolving;                   // a manifest waiting for its probe base's addresses
+    qint64 m_resolveUntil = -1;
+    quint64 m_resolveSerial = 0;
+    IScanResolver *m_resolver = nullptr;
+    std::unique_ptr<IScanResolver> m_ownResolver;
+    bool m_speedBusy = false;
+    QString m_speedToken;                    // SECRET: a token fetched for the speed sample alone
+    qint64 m_speedTokenExpiresAtMs = 0;
     QHash<QString, HostScan> m_hostScans;    // host scan id -> its state
     QHash<QString, Lease> m_leases;          // candidate id -> its probe lease
     QString m_lightReqId;

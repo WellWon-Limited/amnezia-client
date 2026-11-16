@@ -9,6 +9,9 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QElapsedTimer>
+#include <QHostAddress>
+#include <QHostInfo>
+#include <QUrl>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QPointer>
@@ -70,6 +73,62 @@ private:
 
 QByteArray compactArray(const QJsonArray &a) { return QJsonDocument(a).toJson(QJsonDocument::Compact); }
 
+class QtScanResolver : public IScanResolver
+{
+public:
+    void lookup(const QString &host, std::function<void(const QStringList &)> done) override
+    {
+        QHostInfo::lookupHost(host, &m_ctx, [done](const QHostInfo &info) {
+            QStringList ips;
+            if (info.error() == QHostInfo::NoError)
+                for (const QHostAddress &a : info.addresses())
+                    ips << a.toString();
+            if (done)
+                done(ips);
+        });
+    }
+
+private:
+    QObject m_ctx; // late answers after the scanner is gone are dropped with it
+};
+
+// The detail a host error names its cause by (the core's host_<detail>): the error's own detail - except
+// rate_limited, whose detail names the refused action ("scan_start"), not the cause.
+QString scanHostFailureDetail(const ScanHostReply &r)
+{
+    if (r.errorCode == QLatin1String("rate_limited"))
+        return QStringLiteral("rate_limited");
+    return r.detail;
+}
+
+// The iOS host's refusal of awg_mini sessions while it cannot read the live AmneziaWG peer.
+bool scanAwgLivePeerUnknown(const ScanHostReply &r)
+{
+    return r.kind == ScanHostReplyKind::Error && r.detail == QLatin1String("awg_live_peer_unknown");
+}
+
+bool scanHasAwg(const QList<ScanHostCandidate> &cands)
+{
+    for (const ScanHostCandidate &c : cands)
+        if (c.kind == ScanProbeKind::AwgMini)
+            return true;
+    return false;
+}
+
+// IP literals only, unique, the contract's at most 8 (IPv4 first: the probe hosts' sockets are bound to the
+// physical interface, where IPv4 is the common case).
+QStringList scanBaseIpsOf(const QStringList &in)
+{
+    QStringList v4, v6;
+    for (const QString &raw : in) {
+        const QString ip = raw.trimmed();
+        if (!scanIsIpLiteral(ip) || v4.contains(ip) || v6.contains(ip))
+            continue;
+        (ip.contains(QLatin1Char(':')) ? v6 : v4) << ip;
+    }
+    return (v4 + v6).mid(0, kScanProbeBaseIpsMax);
+}
+
 } // namespace
 
 QString scanCacheStoreKey(const QString &networkKey, const QString &fingerprint)
@@ -102,6 +161,12 @@ TribeScanner::TribeScanner(const Deps &d, QObject *parent)
         m_timer = m_ownTimer.get();
     }
     m_http = d.http;
+    if (d.resolver) {
+        m_resolver = d.resolver;
+    } else {
+        m_ownResolver = std::make_unique<QtScanResolver>();
+        m_resolver = m_ownResolver.get();
+    }
     m_api = new ScanApiClient(m_http, m_store, this);
     m_api->log = [this](const QString &line) { emitLog(QStringLiteral("api ") + line); };
     QPointer<TribeScanner> self(this);
@@ -279,7 +344,7 @@ void TribeScanner::execute(const ScanAction &a)
 void TribeScanner::reschedule()
 {
     qint64 due = -1;
-    for (qint64 t : {m_machineWake, m_viewWake, m_shadeWake, m_nextPollAt, m_heldUntil})
+    for (qint64 t : {m_machineWake, m_viewWake, m_shadeWake, m_nextPollAt, m_heldUntil, m_resolveUntil})
         if (t >= 0 && (due < 0 || t < due))
             due = t;
     if (due < 0) {
@@ -300,6 +365,8 @@ void TribeScanner::timerFired()
         pollHost();
     if (m_heldUntil >= 0 && t >= m_heldUntil)
         resolveHeld(true);
+    if (m_resolveUntil >= 0 && t >= m_resolveUntil)
+        finishResolve(QStringList()); // the name did not resolve in time: the host resolves it itself
     if (m_machineWake >= 0 && t >= m_machineWake) {
         m_machineWake = -1;
         dispatch(m_m.tick(t)); // a wake-up of the machine: it stops probes / fills the card, never the tunnel
@@ -341,13 +408,6 @@ void TribeScanner::refreshView()
     j.insert(QStringLiteral("cooldown_ends_at_ms"), double(t < m_m.cooldownUntil() ? m_m.cooldownUntil() : 0));
     j.insert(QStringLiteral("next_change_at_ms"), double(v.nextChangeAtMs));
     j.insert(QStringLiteral("screen_open"), m_m.screenOpen());
-    if (!m_relabel.first.isEmpty() && m_relabel.first == m_m.scanId() && v.phase == ScanPhase::NoScan) {
-        QJsonObject e = j.value(QLatin1String("empty")).toObject();
-        if (e.value(QLatin1String("reason")).toString().startsWith(QLatin1String("host_"))) {
-            e.insert(QStringLiteral("reason"), m_relabel.second);
-            j.insert(QStringLiteral("empty"), e);
-        }
-    }
     m_viewWake = v.nextChangeAtMs;
     if (j == m_viewJson)
         return;
@@ -597,17 +657,57 @@ void TribeScanner::manifestComplete(const QString &id)
         return;
     const ScanApiClient::Manifest r = it->result;
     m_manifests.erase(it);
+    if (id != m_manifestReqId || !r.ok) {
+        deliverManifest(id, r, QStringList());
+        return;
+    }
+    // probe.base_ips (contract): IP literals of the probe base's host, so the host dials the API without DNS.
+    // The engine's known addresses first; else one bounded resolution per scan (scan_stage1_timeout_ms);
+    // empty is valid (the host resolves it itself).
+    const QString host = QUrl(r.tunnelApiBase).host();
+    QStringList ips = scanIsIpLiteral(host) ? QStringList{host} : scanBaseIpsOf(m_engine->knownHostIps(host));
+    if (!ips.isEmpty() || host.isEmpty() || !m_resolver) {
+        continueManifest(id, r, ips);
+        return;
+    }
+    m_resolving.requestId = id;
+    m_resolving.result = r;
+    m_resolving.serial = ++m_resolveSerial;
+    m_resolveUntil = now() + m_m.tunables().stage1TimeoutMs;
+    const quint64 serial = m_resolving.serial;
+    QPointer<TribeScanner> self(this);
+    m_resolver->lookup(host, [self, serial](const QStringList &found) {
+        if (self && self->m_resolving.serial == serial && !self->m_resolving.requestId.isEmpty())
+            self->finishResolve(found);
+    });
+    reschedule();
+}
+
+void TribeScanner::finishResolve(const QStringList &ips)
+{
+    if (m_resolving.requestId.isEmpty())
+        return;
+    const Resolving r = m_resolving;
+    m_resolving = Resolving();
+    m_resolveUntil = -1;
+    emitLog(QStringLiteral("probe base addresses=%1").arg(scanBaseIpsOf(ips).size()));
+    continueManifest(r.requestId, r.result, scanBaseIpsOf(ips));
+}
+
+void TribeScanner::continueManifest(const QString &id, const ScanApiClient::Manifest &r, const QStringList &baseIps)
+{
     if (id == m_manifestReqId && r.ok && m_host && m_host->availability() == ScanHostAvailability::Unavailable
         && m_host->unavailableReason() == QLatin1String("connecting")) {
         // The desktop service is still being reached (the first seconds after the app started): the scan waits
         // in Preparing for onAvailabilityChanged, at most scan_stop_ms (the scan's own bound; no deadline runs yet).
         emitLog(QStringLiteral("manifest held: host connecting"));
         m_held = PendingManifest{id, true, true, r};
+        m_heldIps = baseIps;
         m_heldUntil = now() + m_m.tunables().stopMs;
         reschedule();
         return;
     }
-    deliverManifest(id, r);
+    deliverManifest(id, r, baseIps);
 }
 
 // The NoScan reason of a host that cannot take a scan at all (no start is ever sent to it). One vocabulary
@@ -621,7 +721,7 @@ static QString scanUnavailableNoScanReason(const QString &hostReason)
     return QStringLiteral("service_off");
 }
 
-void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manifest &r)
+void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manifest &r, const QStringList &baseIps)
 {
     const qint64 t = now();
     if (id != m_manifestReqId) {
@@ -643,11 +743,25 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
         in.apiBytes = r.bytes;
         in.awgMiniEnabled = scanAwgMiniFlag();
         in.strictUnverifiable = upstreamUnverifiableStrictTuned();
+        in.probeBaseIps = baseIps;
+        in.awgProbeIpKnown = !baseIps.isEmpty(); // the AWG session dials the API by its IP, never by name
+        // The device's tunnel address is the session's source: known when the engine gives one for an AWG node.
+        bool anyAwg = false, anyAddress = false;
+        for (const ScanOwnNode &n : in.ownNodes) {
+            if (n.transport != ScanTransport::Awg)
+                continue;
+            anyAwg = true;
+            ScanAwgNodeInput ai;
+            anyAddress = anyAddress || (m_engine->awgProbeInput(n.nodeId, ai) && !ai.address.trimmed().isEmpty());
+        }
+        in.awgAddressKnown = !anyAwg || anyAddress;
         m_active.requestId = id;
         m_active.token = r.scanToken;
         m_active.tunnelBase = r.tunnelApiBase;
         m_active.directBase = r.directApiBase;
         m_active.body = r.body;
+        m_active.baseIps = baseIps;
+        m_active.tokenExpiresAtMs = r.tokenExpiresAtMs;
         if (!m_shade.visible() && m_shade.pendingCount() == 0)
             m_shade = ShadeQueue(shadeTimingFrom(r.view.numbers));
         dispatch(m_m.manifestReady(in, t));
@@ -667,9 +781,11 @@ void TribeScanner::resolveHeld(bool force)
     if (connecting && !force && m_held.requestId == m_manifestReqId)
         return;
     const PendingManifest h = m_held;
+    const QStringList ips = m_heldIps;
     m_held = PendingManifest();
+    m_heldIps.clear();
     m_heldUntil = -1;
-    deliverManifest(h.requestId, h.result); // still connecting after the bound = service_off
+    deliverManifest(h.requestId, h.result, ips); // still connecting after the bound = service_off
 }
 
 // --- the probe host --------------------------------------------------------------------------------------------------
@@ -681,6 +797,31 @@ QString TribeScanner::configOf(const ScanCandidate &c) const
     if (c.kind == ScanProbeKind::XrayFull)
         return m_leases.value(c.id).config; // the probe lease's sanitized config (include_config)
     return scanProviderLegConfig(m_active.body, c.profileId);
+}
+
+// The AWG session input: the engine's node data (the device's own key and config) + the probe base's host and
+// one of its IPs (the session dials the API without DNS) + the echo target the builder takes from the
+// candidate. An unknown node gives an empty input: the builder refuses it (awg_no_address).
+ScanAwgMiniInput TribeScanner::awgInputOf(const ScanCandidate &c) const
+{
+    ScanAwgMiniInput in;
+    ScanAwgNodeInput n;
+    if (!m_engine->awgProbeInput(c.id, n))
+        return in;
+    in.privateKey = n.privateKey;
+    in.address = n.address;
+    in.mtu = n.mtu;
+    in.peerPublicKey = n.peerPublicKey;
+    in.presharedKey = n.presharedKey;
+    in.endpoint = n.endpoint;
+    in.obfuscation = n.obfuscation;
+    in.boundIf = n.boundIf;
+    const QUrl base(m_active.tunnelBase);
+    in.probeHost = base.host();
+    in.probeIp = m_active.baseIps.isEmpty() ? QString() : m_active.baseIps.first();
+    in.probePort = base.port(443);
+    in.echoTarget = c.awgEchoTarget;
+    return in;
 }
 
 void TribeScanner::doStartHost(const ScanAction &a)
@@ -697,17 +838,25 @@ void TribeScanner::doStartHost(const ScanAction &a)
     hs.token = m_active.token;
     hs.started = true;
     m_hostScans.insert(a.scanId, hs);
-    const ScanStartRequest req = scanBuildStartRequest(a, m_active.token, m_active.tunnelBase, ScanAccess(),
-                                                       [this](const ScanCandidate &c) { return configOf(c); });
+    QList<QPair<QString, QString>> refused;
+    const ScanStartRequest req = scanBuildStartRequest(
+        a, m_active.token, m_active.tunnelBase, ScanAccess(), [this](const ScanCandidate &c) { return configOf(c); },
+        [this](const ScanCandidate &c) { return awgInputOf(c); }, &refused);
     emitLog(QStringLiteral("action start_host_scan candidates=%1 max_bytes=%2").arg(req.candidates.size()).arg(req.maxBytes));
     const QString scanId = a.scanId;
     QPointer<TribeScanner> self(this);
-    sendHost(scanCompact(scanEncodeStart(req)), [self, scanId](const QByteArray &reply) {
+    sendHost(scanCompact(scanEncodeStart(req)), [self, scanId, req](const QByteArray &reply) {
         if (!self)
             return;
         const ScanHostReply r = scanDecodeReply(reply);
         if (r.kind == ScanHostReplyKind::Ack)
             return;
+        // The iOS extension cannot read the live AmneziaWG peer: it refuses a start WITH awg_mini sessions
+        // before its engine. Once (never a loop): the same start without them; they end «Не проверено».
+        if (scanAwgLivePeerUnknown(r) && scanHasAwg(req.candidates)) {
+            self->retryStartWithoutAwg(scanId, req);
+            return;
+        }
         if (reply.isEmpty()) {
             self->emitLog(QStringLiteral("host start no_answer"));
             return; // it may have started: the polls tell (unknown_scan ends them)
@@ -716,28 +865,73 @@ void TribeScanner::doStartHost(const ScanAction &a)
         auto it = self->m_hostScans.find(scanId);
         if (it != self->m_hostScans.end())
             self->m_hostScans.erase(it); // refused: nothing to poll
-        // The error IS the reply to scan_start: the host never took it (host charge 0, settled at once). The
-        // desktop service that cannot open its kill switch for probes says why: the screen shows
-        // host_kill_switch (the machine's reason is host_<error>, relabelled in the view for that scan).
-        if (r.error == ScanHostError::Internal && r.detail == QLatin1String("kill_switch_exemption"))
-            self->m_relabel = qMakePair(scanId, QStringLiteral("host_kill_switch"));
-        self->dispatch(self->m_m.hostFailed(scanId, r.error, self->now(), /*startAccepted=*/false));
+        // The error IS the reply to scan_start: the host never took it (host charge 0, settled at once). Its
+        // detail names the cause where it has one (kill_switch_exemption -> host_kill_switch, the core's rule).
+        self->dispatch(self->m_m.hostFailed(scanId, r.error, self->now(), /*startAccepted=*/false, scanHostFailureDetail(r)));
     });
     if (m_nextPollAt < 0)
         m_nextPollAt = t + m_m.tunables().pollMs;
+    // A probe whose config could not be built never reached the host: «Не проверено» with the builder's reason.
+    for (const auto &x : refused)
+        dispatch(m_m.candidateRefused(x.first, x.second, now()));
+}
+
+void TribeScanner::retryStartWithoutAwg(const QString &scanId, const ScanStartRequest &req)
+{
+    ScanStartRequest again = req;
+    again.candidates.clear();
+    QStringList dropped;
+    for (const ScanHostCandidate &c : req.candidates)
+        if (c.kind == ScanProbeKind::AwgMini)
+            dropped << c.id;
+        else
+            again.candidates << c;
+    emitLog(QStringLiteral("host start: awg sessions refused (live peer unknown), again without %1").arg(dropped.size()));
+    for (const QString &id : dropped)
+        dispatch(m_m.candidateRefused(id, QStringLiteral("awg_live_peer_unknown"), now()));
+    QPointer<TribeScanner> self(this);
+    sendHost(scanCompact(scanEncodeStart(again)), [self, scanId](const QByteArray &reply) {
+        if (!self)
+            return;
+        const ScanHostReply r = scanDecodeReply(reply);
+        if (r.kind == ScanHostReplyKind::Ack || reply.isEmpty())
+            return; // no answer: the polls decide, as for the first start
+        self->m_hostScans.remove(scanId); // refused again: the start was never taken (no second retry)
+        self->dispatch(self->m_m.hostFailed(scanId, r.error, self->now(), /*startAccepted=*/false, scanHostFailureDetail(r)));
+    });
 }
 
 void TribeScanner::doAddHost(const ScanAction &a)
 {
     if (!m_host || m_host->availability() != ScanHostAvailability::Available)
         return; // the host scan is gone; its candidates end with the machine's deadline
-    const QList<ScanHostCandidate> cands = scanBuildHostCandidates(a.candidates, [this](const ScanCandidate &c) { return configOf(c); });
+    QList<QPair<QString, QString>> refused;
+    const QList<ScanHostCandidate> cands = scanBuildHostCandidates(
+        a.candidates, [this](const ScanCandidate &c) { return configOf(c); },
+        [this](const ScanCandidate &c) { return awgInputOf(c); }, &refused);
+    for (const auto &x : refused)
+        dispatch(m_m.candidateRefused(x.first, x.second, now()));
+    if (cands.isEmpty())
+        return;
     emitLog(QStringLiteral("action add_host_candidates n=%1").arg(cands.size()));
     QPointer<TribeScanner> self(this);
-    sendHost(scanCompact(scanEncodeAdd(a.scanId, cands)), [self](const QByteArray &reply) {
+    const QString scanId = a.scanId;
+    sendHost(scanCompact(scanEncodeAdd(a.scanId, cands)), [self, scanId, cands](const QByteArray &reply) {
         if (!self)
             return;
         const ScanHostReply r = scanDecodeReply(reply);
+        if (scanAwgLivePeerUnknown(r) && scanHasAwg(cands)) {
+            // Only this add's AWG sessions go (once); its Xray candidates are sent again.
+            QList<ScanHostCandidate> keep;
+            for (const ScanHostCandidate &c : cands)
+                if (c.kind != ScanProbeKind::AwgMini)
+                    keep << c;
+                else
+                    self->dispatch(self->m_m.candidateRefused(c.id, QStringLiteral("awg_live_peer_unknown"), self->now()));
+            if (!keep.isEmpty())
+                self->sendHost(scanCompact(scanEncodeAdd(scanId, keep)), [](const QByteArray &) {});
+            return;
+        }
         if (r.kind != ScanHostReplyKind::Ack)
             self->emitLog(QStringLiteral("host add error=%1").arg(reply.isEmpty() ? QStringLiteral("no_answer") : QLatin1String(scanHostErrorName(r.error))));
     });
@@ -853,7 +1047,7 @@ void TribeScanner::onPollReply(const QString &scanId, const QByteArray &reply)
         m_hostScans.erase(it);
         const bool running = scanId == m_m.scanId() && (m_m.phase() == ScanPhase::Reach || m_m.phase() == ScanPhase::Data);
         if (r.error != ScanHostError::UnknownScan || running)
-            dispatch(m_m.hostFailed(scanId, r.error, now())); // the host took the start: the draining rule, bounded
+            dispatch(m_m.hostFailed(scanId, r.error, now(), true, scanHostFailureDetail(r))); // the host took the start: bounded drain
         else
             afterStep(); // an older scan the host already dropped: the machine's own timeout settles it
         return;
@@ -1054,6 +1248,115 @@ void TribeScanner::reportCheckProgress(int step, int total) { dispatch(m_m.repor
 void TribeScanner::reportCheckDone(bool sent, const QString &reportId)
 {
     dispatch(m_m.reportCheckDone(sent ? ScanReportDelivery::Sent : ScanReportDelivery::Queued, now(), reportId));
+}
+
+void TribeScanner::reportCheckRefused(const QString &reportId, const QString &reason)
+{
+    dispatch(m_m.reportCheckRefused(reportId, reason, now()));
+}
+
+// Outside a scan a request is charged at its worst case at once, against the cellular hour (cellular) and
+// the device hour of the last manifest - the core's rule for a request after its scan (sendApp "post/").
+bool TribeScanner::admitOutsideScan(qint64 cost, bool *cellularOut)
+{
+    const qint64 t = now();
+    const bool cellular = m_lastNet.kind == ScanNetKind::Cellular;
+    *cellularOut = cellular;
+    const ScanBudgetLedger &l = m_m.ledger();
+    if (cellular && l.leftInHour(t, m_m.tunables().budgetCellularBytesPerHour, true) < cost)
+        return false;
+    const qint64 device = qint64(m_active.body.value(QLatin1String("device_budget")).toObject().value(QLatin1String("bytes_per_hour")).toDouble(0));
+    if (device > 0 && l.leftInHour(t, device, false) < cost)
+        return false;
+    return true;
+}
+
+void TribeScanner::chargeOutsideScan(qint64 bytes, bool cellular)
+{
+    // The machine owns the ledger; its only entry point for an outside charge is the ledger itself: the same
+    // entry list plus this charge, given back to the machine and persisted (PersistBudget's key).
+    ScanBudgetLedger l = ScanBudgetLedger::fromJson(m_m.ledger().toJson());
+    l.add(now(), bytes, cellular);
+    l.prune(now());
+    m_m.restoreBudget(l.toJson());
+    m_store->write(QLatin1String(kScanBudgetStoreKey), compactArray(l.toJson()));
+}
+
+void TribeScanner::sampleSpeed(qint64 bytes, int timeoutMs, std::function<void(const ScanSpeedSample &)> done)
+{
+    const auto fail = [done](const char *why) {
+        ScanSpeedSample s;
+        s.error = QLatin1String(why);
+        QTimer::singleShot(0, [done, s]() {
+            if (done)
+                done(s);
+        });
+    };
+    const ScanCurrent c = m_engine->current();
+    if (!c.working())
+        return fail("no_tunnel");
+    if (m_speedBusy)
+        return fail("busy");
+    const ScanTunables &t = m_m.tunables();
+    const qint64 size = qBound(qint64(1024), bytes, qint64(4 * 1024 * 1024));
+    const qint64 cost = size + kScanTlsOverheadBytes + 2048; // the body, one TLS handshake, the headers
+    QString base = m_engine->liveProbeBase(c);
+    if (base.isEmpty())
+        base = m_active.tunnelBase;
+    if (base.isEmpty())
+        base = m_api->storedTunnelBase(m_lastNet.key);
+    if (base.isEmpty())
+        return fail("no_base");
+    // This scan's token while valid; else a token fetched for the samples alone (never put into the scan's
+    // context: the scan's access facts and live proof stay scoped to the scan's own token, F5).
+    const bool scanTokenOk = !m_active.token.isEmpty() && m_active.tokenExpiresAtMs > now() + 60000;
+    const bool speedTokenOk = !m_speedToken.isEmpty() && m_speedTokenExpiresAtMs > now() + 60000;
+    const bool tokenOk = scanTokenOk || speedTokenOk;
+    const QString token = scanTokenOk ? m_active.token : m_speedToken;
+    bool cellular = false;
+    if (!admitOutsideScan(cost + (tokenOk ? 0 : qint64(t.costApiBytes)), &cellular))
+        return fail("budget");
+    m_speedBusy = true;
+    const QString profileId = c.nodeId.startsWith(QLatin1String("up:")) ? c.nodeId.mid(3) : QString();
+    QPointer<TribeScanner> self(this);
+    auto run = [self, base, profileId, size, cost, cellular, timeoutMs, done](const QString &token) {
+        if (!self)
+            return;
+        self->chargeOutsideScan(cost, cellular);
+        self->m_api->speedProbe(base, token, profileId, size, timeoutMs, [self, done](const ScanApiClient::SpeedFacts &f) {
+            if (self)
+                self->m_speedBusy = false;
+            ScanSpeedSample s;
+            s.ok = f.httpStatus == 200;
+            s.bytes = f.bytes;
+            s.ms = f.ms;
+            s.digestOk = f.digestOk;
+            if (!s.ok)
+                s.error = QStringLiteral("transport");
+            if (done)
+                done(s);
+        });
+    };
+    if (tokenOk) {
+        run(token);
+        return;
+    }
+    chargeOutsideScan(t.costApiBytes, cellular);
+    m_api->fetchToken(t.costApiBytes, now(), [self, run, done](const QString &token, qint64 expiresAt, qint64) {
+        if (!self)
+            return;
+        if (token.isEmpty()) {
+            self->m_speedBusy = false;
+            ScanSpeedSample s;
+            s.error = QStringLiteral("no_token");
+            if (done)
+                done(s);
+            return;
+        }
+        self->m_speedToken = token;
+        self->m_speedTokenExpiresAtMs = expiresAt;
+        run(token);
+    });
 }
 
 void TribeScanner::connectFailed(const QString &nodeId) { dispatch(m_m.connectFailed(nodeId, now())); }
