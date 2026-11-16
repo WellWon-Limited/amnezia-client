@@ -596,13 +596,47 @@ inline StageResult stageSkippedNoVpn(const QString &id)
     return r;
 }
 
-// Speed on a provider profile: the bench host (speed.cloudflare.com) is cut by every ZRO profile (lab D5);
-// the plan's /v1/probe sample needs the Scanner's token (coordinator) - until then no speed figure there.
-inline StageResult speedStageSkippedUpstream()
+// Speed of the check = ONE sized /v1/probe through the live tunnel (TribeScanner::sampleSpeed, scan_check_speed_bytes,
+// plan §3: the bench host is cut by provider profiles). A full body with the device-verified digest gives
+// down_mbit = bytes * 8 / ms / 1000 through speedStage (no loaded-RTT pair: no bufferbloat verdict); the sample's
+// errors become stages the schema allows (status -1..2, a note, a stable code in data):
+//  no_tunnel -> skipped (no working connection), busy / no_base / no_token -> skipped, budget -> skipped (the
+//  cellular hour cannot cover it), transport (no 200) -> Warn, a body that is short or fails its digest -> Warn.
+inline StageResult speedStageFromSample(bool ok, qint64 bytes, qint64 ms, bool digestOk, const QString &error)
 {
-    StageResult r = speedStage(-1, 0, 0);
-    r.data.insert(QStringLiteral("skipped"), QStringLiteral("upstream_profile"));
-    r.note = QStringLiteral("Скорость этого сервера не проверялась");
+    if (!ok) {
+        if (error == QLatin1String("no_tunnel"))
+            return speedStageSkippedNoConnection();
+        StageResult r = speedStage(-1, 0, 0);
+        r.data.insert(QStringLiteral("method"), QStringLiteral("probe"));
+        if (error == QLatin1String("transport")) {
+            r.status = Warn;
+            r.data.insert(QStringLiteral("error"), QStringLiteral("transport"));
+            r.note = QStringLiteral("Замер скорости не удался — сервер не ответил на загрузку");
+            return r;
+        }
+        const QString code = (error == QLatin1String("busy") || error == QLatin1String("no_base") || error == QLatin1String("no_token")
+                              || error == QLatin1String("budget"))
+                                 ? error : QStringLiteral("other");
+        r.data.insert(QStringLiteral("skipped"), code);
+        r.note = code == QLatin1String("budget") ? QStringLiteral("Скорость не проверялась — лимит трафика в мобильной сети")
+                                                 : QStringLiteral("Скорость не проверялась");
+        return r;
+    }
+    if (!digestOk || bytes <= 0 || ms <= 0) {
+        StageResult r = speedStage(-1, 0, 0);
+        r.status = Warn;
+        r.data.insert(QStringLiteral("method"), QStringLiteral("probe"));
+        r.data.insert(QStringLiteral("error"), QStringLiteral("digest"));
+        r.data.insert(QStringLiteral("bytes"), double(qMax<qint64>(0, bytes)));
+        r.note = QStringLiteral("Замер скорости прервался — данные пришли не полностью");
+        return r;
+    }
+    const double mbit = double(bytes) * 8.0 / double(ms) / 1000.0;
+    StageResult r = speedStage(mbit, 0, 0);
+    r.data.insert(QStringLiteral("method"), QStringLiteral("probe"));
+    r.data.insert(QStringLiteral("bytes"), double(bytes));
+    r.data.insert(QStringLiteral("ms"), double(ms));
     return r;
 }
 

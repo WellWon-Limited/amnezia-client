@@ -242,6 +242,8 @@ public:
     QString pendingSwitchNodeId() const { return m_pendingSwitchNodeId; }
     // Nodes whose data plane failed since the last stop (the ladder does not go round them).
     QSet<QString> failedThisSession() const { return m_failedThisSession; }
+    // The subscription in force (account fields + the device's tunnel address; nodes via candidateNodes()).
+    const Subscription &subscription() const { return m_pool.subscription(); }
     // "Own tier pre-exhausted by evidence" (UpstreamTier.h::decideFastTierOpen): the facade hands the
     // reachability evidence it has before each start; connect() decides for THIS attempt (a pin / manual
     // pick never), logs one line, and the tier gate then treats every own node as freshly failed on this

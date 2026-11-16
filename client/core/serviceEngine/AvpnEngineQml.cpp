@@ -46,6 +46,7 @@
 #include "TribeDiagReport.h" // AVPN (diag-report, Task 4 bff-3): единый диагностический отчёт для чата поддержки
 #include "logger.h" // AVPN (diag-report): Logger::userLogsFilePath() — хвост лога приложения в отчёт
 #include "TribeScanner.h"     // AVPN Scanner (lane L6b): the coordinator, IScanEngine, ScanLightFact
+#include "../utils/constants/protocolConstants.h" // AVPN Scanner: protocols::awg::defaultMtu (awg_mini as the live tunnel)
 #include "TribeSupportChat.h" // AVPN Scanner: the support report queue (reserve / submit / status)
 #include "XrayConfigBuilder.h" // AVPN Scanner: an own path's probe config (the exact tunnel config)
 #include "UpstreamNode.h"     // AVPN Scanner: upstream display names, isUpstreamNode
@@ -198,6 +199,12 @@ public:
             onAvailabilityChanged();
     }
     bool hasInner() const { return bool(m_inner); }
+    // Ask the coordinator to look at the host again (the service was just installed / started).
+    void poke()
+    {
+        if (m_enabled && onAvailabilityChanged)
+            onAvailabilityChanged();
+    }
 
     ScanHostCaps knownCaps() const override { return m_inner ? m_inner->knownCaps() : m_caps; }
     ScanHostAvailability availability() const override
@@ -269,6 +276,11 @@ public:
     bool appInFront() const override { return AvpnEngineQml::uiForeground(); }
     bool reportQueueFull() const override { return m_e->m_support && m_e->m_support->reportsFull(); }
     QString uiLanguage() const override { return m_e->appLang(); }
+    bool awgProbeInput(const QString &nodeId, ScanAwgNodeInput &out) const override;
+    QStringList knownHostIps(const QString &host) const override
+    {
+        return knownIpsForHost(m_e->m_apiHostIpsByHost, host);
+    }
     void userConnectForScan() override { m_e->scanUserConnect(); }
     void cancelPendingConnect() override { m_e->scanCancelPendingConnect(); }
     void connectRow(const QString &nodeId, const QStringList &attemptOrder, qint64 hintTtlMs, bool userOrigin,
@@ -333,20 +345,47 @@ ScanCurrent ScanEngineAdapter::current() const
     return c;
 }
 
+// The physical uplink from the interface list (QNetworkInterface types): the medium under the device's own
+// tunnel, which the platform's transport medium no longer shows (macOS: the default route is utun).
+static QString physicalKindFromInterfaces()
+{
+    QList<PhysicalIface> list;
+    for (const QNetworkInterface &i : QNetworkInterface::allInterfaces()) {
+        PhysicalIface p;
+        p.name = i.name();
+        p.up = i.flags().testFlag(QNetworkInterface::IsUp) && i.flags().testFlag(QNetworkInterface::IsRunning);
+        switch (i.type()) {
+        case QNetworkInterface::Wifi: p.type = 1; break;
+        case QNetworkInterface::Ethernet: p.type = 2; break;
+        case QNetworkInterface::Ieee80216:
+        case QNetworkInterface::Ieee1394: p.type = 0; break;
+        default: p.type = 0; break;
+        }
+        for (const QNetworkAddressEntry &e : i.addressEntries())
+            if (e.ip().protocol() == QAbstractSocket::IPv4Protocol)
+                p.ipv4 << e.ip().toString();
+        list << p;
+    }
+    return physicalUplinkKind(list);
+}
+
 ScanNetFacts ScanEngineAdapter::network() const
 {
     ScanNetFacts f;
-    const QString t = m_e->doctorNetType();
-    f.kind = t == QLatin1String("wifi") ? ScanNetKind::Wifi
-           : t == QLatin1String("cellular") ? ScanNetKind::Cellular
-           : t == QLatin1String("ethernet") ? ScanNetKind::Ethernet : ScanNetKind::Unknown;
+    const QString platformMedium = m_e->doctorNetType();
+    QString pathKind;
     f.reportingKey = m_e->upstreamNetworkKeyNow();
-    if (!m_e->m_scanSwitches.scanner)
+    if (!m_e->m_scanSwitches.scanner) {
+        f.kind = scanNetKindFrom(platformMedium);
         return f; // the Scanner does not exist: no path monitor is touched for it
+    }
 #if defined(Q_OS_IOS)
     ScanNetSource app;
     if (IosScanHost::appGeneration(app))
         f.appSources << app;
+    // iOS: the platform medium stays the source (CoreTelephony marks cellular); see the lane report for the
+    // physical kind under the VPN (IosScanHost's monitor records it but does not expose it yet).
+    const QString kind = platformMedium;
 #else
     // macOS desktop: the authoritative nw_path_monitor (utun/ipsec/ppp excluded); the QNetworkInformation
     // fallback of the other platforms has no source (epoch 0) - their element comes from their own lane.
@@ -358,16 +397,35 @@ ScanNetFacts ScanEngineAdapter::network() const
         app.counter = m->pathCounter();
         f.appSources << app;
         f.gatewayHash = m->pathGatewayHash();
-        const QString k = m->pathKind(); // the physical medium (with the VPN up the platform reports utun)
-        if (k == QLatin1String("wifi"))
-            f.kind = ScanNetKind::Wifi;
-        else if (k == QLatin1String("ethernet"))
-            f.kind = ScanNetKind::Ethernet;
-        else if (k == QLatin1String("cellular"))
-            f.kind = ScanNetKind::Cellular;
+        pathKind = m->pathKind();
     }
+    // With the device's own VPN up the monitor's path (other prohibited) is unsatisfied and names no
+    // interface, and the platform medium is the tunnel's: the interface list under it decides (item 7).
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+    const QString kind = scanNetworkKindName(pathKind, physicalKindFromInterfaces(), platformMedium);
+#else
+    const QString kind = scanNetworkKindName(pathKind, QString(), platformMedium);
 #endif
+#endif
+    f.kind = scanNetKindFrom(kind);
+    // The reporting key from the same physical kind (upstreamNetworkKeyNow() falls back to the last standby
+    // fetch's key with the tunnel up - "unknown" when there was none).
+    const QString keyNow = avpn::upstreamNetworkKey(kind, m_e->diagCarrierAuto(), avpn::cellularGeneration(),
+                                                    m_e->m_accessAsnByNet.value(avpn::networkMemoryKey(kind, m_e->diagCarrier())));
+    if (keyNow != QLatin1String("unknown") || f.reportingKey.isEmpty())
+        f.reportingKey = keyNow;
     return f;
+}
+
+bool ScanEngineAdapter::awgProbeInput(const QString &nodeId, ScanAwgNodeInput &out) const
+{
+    // SECRET: the device's own key and the node's peer data, exactly as the live tunnel gets them
+    // (DebugSnapshot.h::awgProbeInputFrom); nothing of it is logged or kept here.
+    const SubscriptionNode *n = m_e->m_engine.nodeById(nodeId);
+    if (!n)
+        return false;
+    const int defaultMtu = QString::fromLatin1(amnezia::protocols::awg::defaultMtu).toInt();
+    return awgProbeInputFrom(m_e->m_engine.subscription(), *n, m_e->m_engine.clientKeys().privateKey, defaultMtu, out);
 }
 
 void ScanEngineAdapter::fillManifestInput(ScanManifestInput &in) const
@@ -400,7 +458,10 @@ void ScanEngineAdapter::fillManifestInput(ScanManifestInput &in) const
     in.freshFailures = m_e->m_engine.failedThisSession();
     in.lastKnownGood = m_e->m_engine.networkMemoryNode();
     in.restrictCountry.clear();
-    in.awgProbeIpKnown = false; // the awg_mini config (UAPI with the device's own key) is not built here
+    // awg_mini: the device's own tunnel address and key are known (awgProbeInput); the API IP comes from the
+    // coordinator (knownHostIps / its own resolution).
+    in.awgAddressKnown = !m_e->m_engine.subscription().address.isEmpty() && !m_e->m_engine.clientKeys().privateKey.isEmpty();
+    in.awgProbeIpKnown = !knownIpsForHost(m_e->m_apiHostIpsByHost, QUrl(m_e->m_baseUrl).host()).isEmpty();
     in.ruSplitOn = QSettings().value(QStringLiteral("AvpnBypass/masterOn"), false).toBool();
 }
 
@@ -2171,14 +2232,21 @@ void AvpnEngineQml::resolveApiCarveHosts(const QStringList &hosts)
         if (!literal.isNull()) {
             if (!m_apiHostIps.contains(literal))
                 m_apiHostIps.append(literal);
+            QStringList &mine = m_apiHostIpsByHost[host.toLower()]; // AVPN Scanner: knownHostIps
+            if (!mine.contains(literal.toString()))
+                mine << literal.toString();
             continue;
         }
-        QHostInfo::lookupHost(host, this, [this](const QHostInfo &info) {
+        QHostInfo::lookupHost(host, this, [this, host](const QHostInfo &info) {
             if (info.error() != QHostInfo::NoError)
                 return;
-            for (const QHostAddress &ip : info.addresses())
+            QStringList &mine = m_apiHostIpsByHost[host.toLower()]; // AVPN Scanner: knownHostIps
+            for (const QHostAddress &ip : info.addresses()) {
                 if (!m_apiHostIps.contains(ip))
                     m_apiHostIps.append(ip);
+                if (!mine.contains(ip.toString()))
+                    mine << ip.toString();
+            }
         });
     }
 }
@@ -5730,10 +5798,12 @@ void AvpnEngineQml::guardedStart()
     // Волна-3 (2026-09-28): устаревшая, но РАБОТАЮЩАЯ служба — не повод не подключаться. Спрашиваем
     // про обновление один раз за сессию; отказ = подключаемся со старой службой (раньше отказ снимал
     // намерение, и VPN не поднимался вовсе). Неустановленную/неживую службу ставить всё равно надо.
-    const bool outdatedOnly = avpn::macServiceInstalled() && avpn::macServiceRunning() && avpn::macServiceOutdated();
-    const bool needInstall = !avpn::macServiceInstalled()
-        || (avpn::macServiceOutdated() && !(outdatedOnly && m_svcUpgradeDeclined));
-    if (!avpn::macServiceRunning() || needInstall) {
+    // DebugSnapshot.h::macServicePlan (AVPN Scanner, item 6: the same decision for the Scanner's explicit tap).
+    const avpn::MacServicePlan plan = avpn::macServicePlan(avpn::macServiceInstalled(), avpn::macServiceRunning(),
+                                                           avpn::macServiceOutdated(), m_svcUpgradeDeclined);
+    const bool outdatedOnly = plan.outdatedOnly;
+    const bool needInstall = plan.needInstall;
+    if (plan.act) {
         if (needInstall) {
             QString cerr;
             if (!avpn::macInstallServiceConfirm(&cerr)) {
@@ -5757,27 +5827,8 @@ void AvpnEngineQml::guardedStart()
             }
         }
         if (!(outdatedOnly && m_svcUpgradeDeclined)) {
-        m_svcInstallInFlight = true;
-        m_svcInstalling = true;
         m_busy = true;               // орб — спиннер; текст даёт svcInstalling
-        emit changed();
-        QThread *worker = QThread::create([this, needInstall]() {
-            QString ierr;
-            bool ok = true;
-            if (needInstall) {
-                ok = avpn::macInstallServiceRun(&ierr); // пароль + tarball + bootstrap + ожидание демона
-            } else {
-                // Демон установлен, но не бежит (рестарт/kill) — даём launchd до ~5с поднять его;
-                // старт продолжаем в любом случае (паритет с прежним поведением: up() сам упадёт
-                // честной ошибкой, если демона так и нет).
-                for (int i = 0; i < 16 && !avpn::macServiceRunning(); ++i)
-                    QThread::msleep(300);
-            }
-            QMetaObject::invokeMethod(this, [this, ok, ierr]() { finishSvcInstall(ok, ierr); },
-                                      Qt::QueuedConnection);
-        });
-        connect(worker, &QThread::finished, worker, &QObject::deleteLater);
-        worker->start();
+        startSvcWorker(needInstall, [this](bool ok, const QString &ierr) { finishSvcInstall(ok, ierr); });
         return;                       // продолжение старта — из finishSvcInstall (queued)
         }
     }
@@ -5881,6 +5932,33 @@ void AvpnEngineQml::guardedStart()
 // AVPN: опустить туннель. requestStop() гасит фазу/failover ДО down() (иначе прилетевший Disconnected
 // переподнял бы ноду); реальный Disconnected снимет op-in-flight и reconcile поднимет цель при смене.
 #if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+// AVPN (beachball-фикс): the privileged part of the service step in a background QThread (no nested
+// QEventLoop): needInstall - the bundled installer (password + tarball + bootstrap + waiting for the daemon);
+// otherwise launchd is given up to ~5 s to bring an installed daemon up. `done` on the GUI thread. Shared by
+// guardedStart (Connect) and scannerEnsureService (the Scanner's explicit tap) - one code path.
+void AvpnEngineQml::startSvcWorker(bool needInstall, std::function<void(bool, const QString &)> done)
+{
+    m_svcInstallInFlight = true;
+    m_svcInstalling = true;
+    emit changed();
+    QThread *worker = QThread::create([this, needInstall, done]() {
+        QString ierr;
+        bool ok = true;
+        if (needInstall) {
+            ok = avpn::macInstallServiceRun(&ierr); // пароль + tarball + bootstrap + ожидание демона
+        } else {
+            // Демон установлен, но не бежит (рестарт/kill) — даём launchd до ~5с поднять его;
+            // старт продолжаем в любом случае (паритет с прежним поведением: up() сам упадёт
+            // честной ошибкой, если демона так и нет).
+            for (int i = 0; i < 16 && !avpn::macServiceRunning(); ++i)
+                QThread::msleep(300);
+        }
+        QMetaObject::invokeMethod(this, [done, ok, ierr]() { done(ok, ierr); }, Qt::QueuedConnection);
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
 // AVPN (beachball-фикс): финиш фоновой установки root-демона. Главный поток (queued из worker).
 void AvpnEngineQml::finishSvcInstall(bool ok, const QString &err)
 {
@@ -6729,6 +6807,7 @@ constexpr int kScanCheckSendBoundMs = 8000;
 constexpr int kScanCheckDiagMaxBytes = 1536 * 1024;
 constexpr int kScanCheckDiagSmallBytes = 256 * 1024;
 constexpr int kScanCheckStageCount = 6; // network, connect, servers, services, rusplit, speed
+constexpr int kScanCheckSpeedTimeoutMs = 15000; // the speed sample's own bound (inside doctor_speed_guard_ms >= 20 s)
 
 QString scanCurrentKey(const ScanCurrent &c)
 {
@@ -6868,6 +6947,87 @@ void AvpnEngineQml::scanApplySwitches(const char *why)
         emit shadeChanged();
     }
 }
+
+void AvpnEngineQml::scanServiceDone(const QString &result, const QString &message)
+{
+    scanJournal(QStringLiteral("scan_service result=%1").arg(result),
+                {{QStringLiteral("event"), QStringLiteral("service")}, {QStringLiteral("result"), result}});
+    const bool ok = result == QLatin1String("ok");
+    if (m_scanHost && ok)
+        m_scanHost->poke();
+    QString detail;
+    if (!ok)
+        detail = message.isEmpty() ? result : result + QLatin1Char(':') + message.left(200);
+    emit scannerEnsureServiceFinished(ok, detail);
+}
+
+QString AvpnEngineQml::scannerServiceAction() const
+{
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    return QLatin1String(macServiceActionName(avpn::macServiceInstalled(), avpn::macServiceRunning(), avpn::macServiceOutdated()));
+#else
+    return QStringLiteral("unsupported");
+#endif
+}
+
+void AvpnEngineQml::scannerEnsureService()
+{
+    if (!m_scanSwitches.scanner)
+        return;
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    if (m_svcInstallInFlight) {
+        scanServiceDone(QStringLiteral("busy"), QString());
+        return;
+    }
+    const bool installed = avpn::macServiceInstalled(), running = avpn::macServiceRunning(), outdated = avpn::macServiceOutdated();
+    // The explicit tap asks again even when the update was declined on Connect in this session.
+    const MacServicePlan plan = macServicePlan(installed, running, outdated, /*upgradeDeclined=*/false);
+    reliabilityEvent(QStringLiteral("scan_service action=%1").arg(QLatin1String(macServiceActionName(installed, running, outdated))));
+    if (!plan.act) {
+        scanServiceDone(QStringLiteral("ok"), QString());
+        return;
+    }
+    const bool vpnOnOrComing = m_wantConnected || avpn::isTunnelUpStateName(m_engine.debugSnapshot().state);
+    if (!macServiceTapAllowed(plan, vpnOnOrComing)) {
+        scanServiceDone(QStringLiteral("vpn_on"), QString()); // the installer would restart the service under the tunnel
+        return;
+    }
+    if (plan.needInstall) {
+        QString cerr;
+        if (!avpn::macInstallServiceConfirm(&cerr)) { // the same dialog as on Connect
+            if (plan.outdatedOnly)
+                m_svcUpgradeDeclined = true; // Connect then does not ask again in this session (as its own refusal)
+            scanServiceDone(QStringLiteral("declined"), cerr);
+            return;
+        }
+    }
+    m_scanSvcBusy = true;
+    emit scannerEnsureServiceRunningChanged();
+    startSvcWorker(plan.needInstall, [this](bool ok, const QString &err) { finishScannerSvc(ok, err); });
+#else
+    scanServiceDone(QStringLiteral("unsupported"), QString());
+#endif
+}
+
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+void AvpnEngineQml::finishScannerSvc(bool ok, const QString &err)
+{
+    m_svcInstallInFlight = false;
+    m_svcInstalling = false;
+    m_scanSvcBusy = false;
+    if (ok)
+        m_svcUpgradeDeclined = false; // this app's service is installed now
+    emit changed();
+    emit scannerEnsureServiceRunningChanged();
+    const bool running = ok && avpn::macServiceRunning();
+    scanServiceDone(running ? QStringLiteral("ok") : QStringLiteral("failed"),
+                    ok ? QStringLiteral("not_running") : (err.isEmpty() ? QStringLiteral("installer") : err));
+    // A Connect tapped while the service step ran waited for it (guardedStart: m_svcInstallInFlight); the Scanner
+    // itself starts nothing - reconcile is a no-op without the user's intent.
+    if (m_wantConnected)
+        reconcile();
+}
+#endif
 
 void AvpnEngineQml::scanNotifyNetwork()
 {
@@ -7146,13 +7306,14 @@ void AvpnEngineQml::scanStartReportCheck(const QString &reportId, const QJsonObj
 // the check ends as not sent.
 void AvpnEngineQml::scanRefuseReportCheck(const QString &reportId, const char *why)
 {
-    scanJournal(QStringLiteral("scan_report_refused why=%1").arg(QLatin1String(why)),
+    const QString reason = scanCheckRefusalReason(QLatin1String(why));
+    scanJournal(QStringLiteral("scan_report_refused why=%1 reason=%2").arg(QLatin1String(why), reason),
                 {{QStringLiteral("event"), QStringLiteral("report_refused")}, {QStringLiteral("why"), QLatin1String(why)}});
-    QTimer::singleShot(0, this, [this, reportId]() {
+    QTimer::singleShot(0, this, [this, reportId, reason]() {
         if (!m_scanner)
             return;
         m_scanner->reportQueueChanged();
-        m_scanner->reportCheckDone(false, reportId);
+        m_scanner->reportCheckRefused(reportId, reason); // a notice, no «sent» text, the card restored
     });
 }
 
@@ -7263,7 +7424,15 @@ void AvpnEngineQml::scanCheckSubmit()
                 {{QStringLiteral("event"), QStringLiteral("report_submitted")}, {QStringLiteral("result"), result},
                  {QStringLiteral("bench"), valid}, {QStringLiteral("why"), why}});
     if (result != QLatin1String("queued")) {
-        scanCheckFinish(false);
+        // io_error: the text and the log went out once directly (not persisted) - "queued" is the honest shade;
+        // anything else did not reach the queue at all: the check is refused (no «sent», no «уйдёт»).
+        if (result == QLatin1String("io_error")) {
+            scanCheckFinish(false);
+        } else {
+            const QString machineId = m_scanCheck.machineReportId;
+            scanCheckFinish(false, /*notify=*/false);
+            scanRefuseReportCheck(machineId, result == QLatin1String("full") ? "queue_full" : "submit_failed");
+        }
         return;
     }
     QTimer::singleShot(0, this, [this, e = m_docEpoch]() {
@@ -7286,7 +7455,7 @@ void AvpnEngineQml::scanCheckDelivery(bool boundPassed)
     scanCheckFinish(d == doctor::CheckDelivery::Sent);
 }
 
-void AvpnEngineQml::scanCheckFinish(bool sent)
+void AvpnEngineQml::scanCheckFinish(bool sent, bool notify)
 {
     if (!m_scanCheck.active || m_scanCheck.answered)
         return;
@@ -7301,7 +7470,7 @@ void AvpnEngineQml::scanCheckFinish(bool sent)
     m_docPercent = 100;
     CrashGuard::instance().setPhase(state() == QLatin1String("connected") ? "connected" : "idle");
     emit doctorChanged(); // not doctorFinished: the old sheet would send its own copy to the thread
-    if (m_scanner)
+    if (m_scanner && notify)
         m_scanner->reportCheckDone(sent, machineId);
 }
 
@@ -10315,10 +10484,20 @@ void AvpnEngineQml::docStartSpeed()
         docStageDone(doctor::speedStage(-1, 0, 0));
         return;
     }
-    if (m_scanCheck.active && m_engine.currentNodeIsUpstream()) {
-        // AVPN Scanner: the bench host is cut by provider profiles (lab D5); the /v1/probe sample of the plan
-        // needs the coordinator's scan token (not in this build).
-        docStageDone(doctor::speedStageSkippedUpstream());
+    if (m_scanCheck.active) {
+        // AVPN Scanner (plan §3): ONE sized /v1/probe through the live tunnel (TribeScanner::sampleSpeed, size
+        // scan_check_speed_bytes of the manifest, compiled fallback 1 MiB) - own nodes and provider profiles alike;
+        // the old ~9.5 MB bench below stays with the old Doctor sheet (doctor_legacy) only.
+        if (!m_scanner) {
+            docStageDone(doctor::speedStageFromSample(false, 0, -1, false, QStringLiteral("no_base")));
+            return;
+        }
+        const qint64 bytes = m_scanner->machine().tunables().checkSpeedBytes;
+        m_scanner->sampleSpeed(bytes, kScanCheckSpeedTimeoutMs, [this, e = m_docEpoch](const ScanSpeedSample &sm) {
+            if (e != m_docEpoch || m_docPhase != DoctorPhase::Speed)
+                return;
+            docStageDone(doctor::speedStageFromSample(sm.ok, sm.bytes, sm.ms, sm.digestOk, sm.error));
+        });
         return;
     }
     m_docBenchStarted = true;

@@ -6,6 +6,8 @@
 #include "TransportModeGate.h"  // ModeTunnel - what the transport-mode gate is told about the tunnel
 #include "WhoamiVerdict.h" // timerFiredLate - the one "late timer = frozen process" rule (§29 п.5)
 #include <QHash>
+#include <QPair>
+#include <QRegularExpression>
 #include <QString>
 #include <QStringList>
 #include <QList>
@@ -1044,6 +1046,229 @@ inline ScanLiveView scanLiveView(const QString &state, bool nativeUp, const QStr
         target = next;
     v.attemptNodeId = target == v.nodeId ? QString() : target;
     return v;
+}
+
+// ── AVPN Scanner, second pass (lane L6b) ───────────────────────────────────────────────────────────────────
+
+// An endpoint "a.b.c.d:port" or "[v6]:port" whose host is an IP literal (an awg_mini session dials it without DNS).
+inline bool endpointIsIpLiteral(const QString &endpoint)
+{
+    const QString e = endpoint.trimmed();
+    static const QRegularExpression v4(QStringLiteral("^([0-9]{1,3})\\.([0-9]{1,3})\\.([0-9]{1,3})\\.([0-9]{1,3}):([0-9]{1,5})$"));
+    static const QRegularExpression v6(QStringLiteral("^\\[([0-9A-Fa-f:.]{2,45})\\]:([0-9]{1,5})$"));
+    QRegularExpressionMatch m = v4.match(e);
+    if (m.hasMatch()) {
+        for (int i = 1; i <= 4; ++i)
+            if (m.captured(i).toInt() > 255)
+                return false;
+        const int port = m.captured(5).toInt();
+        return port >= 1 && port <= 65535;
+    }
+    m = v6.match(e);
+    if (m.hasMatch()) {
+        const int port = m.captured(2).toInt();
+        return m.captured(1).contains(QLatin1Char(':')) && port >= 1 && port <= 65535;
+    }
+    return false;
+}
+
+// awg_mini (awg-probe-plan.md §3; TribeScanner.h ScanAwgNodeInput): the device's OWN AmneziaWG input for one own
+// node, exactly as the live tunnel gets it - AwgConfigBuilder (address = the subscription's, mtu = the node's or the
+// platform default, the node's peer key / PSK / endpoint) and the daemon's UAPI order of the obfuscation lines
+// (platforms/macos/daemon/wireguardutilsmacos.cpp: jc jmin jmax s1 s2 [s3] [s4] h1..h4, i1..i5, the AWG 3.0 keys,
+// header_protection_key as hex, random_trailers / disable_cookies as 1|0). false = no config for that node (not an
+// own AWG node, no private key, no tunnel address). An endpoint that is not an IP literal is left empty (the
+// coordinator then refuses awg_no_endpoint). SECRET in, SECRET out: never logged, never stored here.
+template <typename Out>
+inline bool awgProbeInputFrom(const Subscription &sub, const SubscriptionNode &node, const QString &privateKey,
+                              int defaultMtu, Out &out)
+{
+    if (node.upstream.has_value() || node.xray.has_value() || node.proto.compare(QLatin1String("awg"), Qt::CaseInsensitive) != 0)
+        return false;
+    if (privateKey.trimmed().isEmpty() || node.serverPubkey.trimmed().isEmpty())
+        return false;
+    QString address;
+    for (const QString &a : sub.address) // the probe needs one address: the IPv4 one first, else the first
+        if (!a.contains(QLatin1Char(':'))) {
+            address = a.trimmed();
+            break;
+        }
+    if (address.isEmpty() && !sub.address.isEmpty())
+        address = sub.address.first().trimmed();
+    if (address.isEmpty())
+        return false;
+    out.privateKey = privateKey.trimmed();
+    out.address = address;
+    out.mtu = node.mtu > 0 ? node.mtu : defaultMtu;
+    out.peerPublicKey = node.serverPubkey.trimmed();
+    out.presharedKey = node.presharedKey.trimmed();
+    out.endpoint = endpointIsIpLiteral(node.endpoint) ? node.endpoint.trimmed() : QString();
+    const AwgParams &a = node.awg;
+    QList<QPair<QString, QString>> ob;
+    auto num = [&ob](const char *k, int v) { ob.append({QLatin1String(k), QString::number(v)}); };
+    auto str = [&ob](const char *k, const QString &v) {
+        if (!v.trimmed().isEmpty())
+            ob.append({QLatin1String(k), v.trimmed()});
+    };
+    num("jc", a.Jc);
+    num("jmin", a.Jmin);
+    num("jmax", a.Jmax);
+    num("s1", a.S1);
+    num("s2", a.S2);
+    if (a.S3)
+        num("s3", *a.S3);
+    if (a.S4)
+        num("s4", *a.S4);
+    num("h1", a.H1);
+    num("h2", a.H2);
+    num("h3", a.H3);
+    num("h4", a.H4);
+    str("i1", a.I1);
+    str("i2", a.I2);
+    str("i3", a.I3);
+    str("i4", a.I4);
+    str("i5", a.I5);
+    if (!a.headerProtectionKey.trimmed().isEmpty())
+        ob.append({QStringLiteral("header_protection_key"),
+                   QString::fromLatin1(QByteArray::fromBase64(a.headerProtectionKey.trimmed().toLatin1()).toHex())});
+    str("content_padding_addition", a.contentPaddingAddition);
+    str("rekey_after_time", a.rekeyAfterTime);
+    str("rekey_timeout", a.rekeyTimeout);
+    str("reject_after_time", a.rejectAfterTime);
+    str("keepalive_timeout", a.keepaliveTimeout);
+    str("max_handshake_attempts", a.maxHandshakeAttempts);
+    if (a.randomTrailers.has_value())
+        ob.append({QStringLiteral("random_trailers"), *a.randomTrailers ? QStringLiteral("1") : QStringLiteral("0")});
+    if (a.disableCookies.has_value())
+        ob.append({QStringLiteral("disable_cookies"), *a.disableCookies ? QStringLiteral("1") : QStringLiteral("0")});
+    out.obfuscation = ob;
+    out.boundIf = -1;
+    return true;
+}
+
+// knownHostIps: the IP literals the engine resolved for EXACTLY this host (case-insensitive; a "host:port" or a
+// URL host as given), in resolution order, without duplicates. {} = none known.
+inline QStringList knownIpsForHost(const QHash<QString, QStringList> &byHost, const QString &host)
+{
+    QString h = host.trimmed().toLower();
+    if (h.startsWith(QLatin1Char('[')) && h.contains(QLatin1Char(']')))
+        h = h.mid(1, h.indexOf(QLatin1Char(']')) - 1);
+    else if (h.count(QLatin1Char(':')) == 1)
+        h = h.section(QLatin1Char(':'), 0, 0);
+    if (h.endsWith(QLatin1Char('.')))
+        h.chop(1);
+    return byHost.value(h);
+}
+
+// The PHYSICAL uplink under the tunnel (item 7): the device's own VPN holds the default route on utun, so the
+// platform's "transport medium" reads unknown (macOS) while the Wi-Fi / Ethernet interface still carries the
+// tunnel. type: 1 Wi-Fi, 2 Ethernet, 3 cellular, 0 anything else; only an interface that is up, not virtual by
+// name and has a routable IPv4 address counts. Wi-Fi and Ethernet both present -> "ethernet" (the order macOS
+// gives the wired service by default); nothing -> "".
+struct PhysicalIface {
+    QString name;
+    int type = 0;
+    bool up = false;
+    QStringList ipv4;
+};
+inline bool physicalIfaceNameVirtual(const QString &name)
+{
+    static const QStringList virt{QStringLiteral("utun"), QStringLiteral("ipsec"), QStringLiteral("ppp"), QStringLiteral("gif"),
+                                  QStringLiteral("stf"), QStringLiteral("bridge"), QStringLiteral("awdl"), QStringLiteral("llw"),
+                                  QStringLiteral("anpi"), QStringLiteral("ap"), QStringLiteral("lo"), QStringLiteral("vmenet"),
+                                  QStringLiteral("tun"), QStringLiteral("tap"), QStringLiteral("wg"), QStringLiteral("feth")};
+    for (const QString &v : virt)
+        if (name.startsWith(v))
+            return true;
+    return false;
+}
+inline QString physicalUplinkKind(const QList<PhysicalIface> &ifaces)
+{
+    bool wifi = false, wired = false, cell = false;
+    for (const PhysicalIface &i : ifaces) {
+        if (!i.up || physicalIfaceNameVirtual(i.name))
+            continue;
+        bool routable = false;
+        for (const QString &a : i.ipv4)
+            routable = routable || (!a.startsWith(QLatin1String("169.254.")) && !a.startsWith(QLatin1String("127.")) && !a.isEmpty());
+        if (!routable)
+            continue;
+        wifi = wifi || i.type == 1;
+        wired = wired || i.type == 2;
+        cell = cell || i.type == 3;
+    }
+    if (wired)
+        return QStringLiteral("ethernet");
+    if (wifi)
+        return QStringLiteral("wifi");
+    if (cell)
+        return QStringLiteral("cellular");
+    return QString();
+}
+// The network kind the Scanner uses: the path monitor's physical kind first, then the interface list, then the
+// platform's medium (doctorNetType) - which under the device's own VPN is the tunnel's and so last.
+inline QString scanNetworkKindName(const QString &pathKind, const QString &interfacesKind, const QString &platformMedium)
+{
+    if (!pathKind.isEmpty())
+        return pathKind;
+    if (!interfacesKind.isEmpty())
+        return interfacesKind;
+    return platformMedium;
+}
+
+// Item 4 (TribeScanner::reportCheckRefused): why a full check could not start or submit, as the machine's shade
+// keys know it - "queue_full" (report_queue_full: the queue's 20 reports / 32 MiB wait for the network), "busy"
+// (report_check_busy: another diagnostic runs), "unavailable" (report_check_unavailable: no queue, the switch off,
+// the queue refused the report for another reason - support_diag off, too large twice, unsupported log type).
+inline QString scanCheckRefusalReason(const QString &why)
+{
+    if (why == QLatin1String("queue_full") || why == QLatin1String("full"))
+        return QStringLiteral("queue_full");
+    if (why == QLatin1String("busy"))
+        return QStringLiteral("busy");
+    return QStringLiteral("unavailable");
+}
+
+// Item 6: the existing service step of guardedStart (macOS desktop) as a decision, shared with the Scanner's
+// explicit «Запустить службу». installed / running / outdated = macServiceInstalled / macServiceRunning /
+// macServiceOutdated (MacServiceInstaller.h); upgradeDeclined = the user said no to the update in this session
+// (Connect only: the Scanner's explicit tap asks again).
+//  act          - anything to do at all (not running, or an install / update is due)
+//  needInstall  - run the bundled installer (confirm dialog, administrator password, tarball, bootstrap)
+//  outdatedOnly - installed and running, only older than this app (a refusal keeps the old service working)
+struct MacServicePlan {
+    bool act = false;
+    bool needInstall = false;
+    bool outdatedOnly = false;
+};
+inline MacServicePlan macServicePlan(bool installed, bool running, bool outdated, bool upgradeDeclined)
+{
+    MacServicePlan p;
+    p.outdatedOnly = installed && running && outdated;
+    p.needInstall = !installed || (outdated && !(p.outdatedOnly && upgradeDeclined));
+    p.act = !running || p.needInstall;
+    return p;
+}
+// The Scanner's tap must never cost the user the tunnel (§32): the installer replaces and restarts the root
+// service (tribe-svc-install.sh bootstraps it again), which ends a live tunnel - so an install / update runs from the
+// Scanner only while the VPN is off and not coming up; Connect does its own update with the tunnel down anyway.
+// Starting a stopped service is always allowed (no tunnel can run without it).
+inline bool macServiceTapAllowed(const MacServicePlan &p, bool vpnOnOrComing)
+{
+    return !(p.needInstall && vpnOnOrComing);
+}
+// What the Scanner's button would do now (QML text): "install" (no service), "update" (installed, other than
+// this app's: older or newer - the app installs its own bundled one), "start" (installed, current, not running:
+// launchd is given up to ~5 s), "none" (running and current).
+inline const char *macServiceActionName(bool installed, bool running, bool outdated)
+{
+    if (!installed)
+        return "install";
+    if (outdated)
+        return "update";
+    if (!running)
+        return "start";
+    return "none";
 }
 
 struct AppliedIntentState {

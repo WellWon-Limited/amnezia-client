@@ -112,6 +112,11 @@ if [ "${1:-}" = "--mutate" ]; then
     "speed-digest-trusted@@ScanApiClient.cpp@@                     && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(rq.nonce, rq.bytes);@@;"
     "awg-live-peer-as-failure@@TribeScanner.cpp@@        if (scanAwgLivePeerUnknown(r) && scanHasAwg(req.candidates)) {@@        if (false) {"
     "awg-live-peer-retry-keeps-awg@@TribeScanner.cpp@@        if (c.kind == ScanProbeKind::AwgMini)\n            dropped << c.id;\n        else\n            again.candidates << c;@@        again.candidates << c;"
+    "manifest-failure-worst-case@@TribeScanner.cpp@@        dispatch(m_m.manifestUnavailable(r.reason, t, r.bytes));@@        dispatch(m_m.manifestUnavailable(r.reason, t));"
+    "manifest-404-as-service-off@@ScanApiClient.cpp@@            run->result.reason = QStringLiteral(\"scanner_off\");@@            run->result.reason = QStringLiteral(\"service_off\");"
+    "token-404-as-unavailable@@ScanApiClient.cpp@@                                 : r.status == 404 ? QStringLiteral(\"scanner_off\")@@                                 : r.status == 404 ? QStringLiteral(\"manifest_unavailable\")"
+    "server-off-not-sticky@@TribeScanner.cpp@@            m_serverOff = true;@@            ;"
+    "server-off-never-cleared@@TribeScanner.cpp@@    m_serverOff = false; // the switches changed@@    ; // the switches changed"
     "live-probe-digest-trusted@@ScanApiClient.cpp@@                      && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(data.nonce, data.bytes);@@;"
   )
   caught=0; missed=0; broken=0

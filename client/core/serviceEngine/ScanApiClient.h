@@ -148,7 +148,7 @@ public:
     // --- manifest + token ----------------------------------------------------------------------------------
     struct Manifest {
         bool ok = false;
-        QString reason;            // !ok: service_off | not_entitled | over_quota | manifest_invalid | manifest_unavailable
+        QString reason;            // !ok: scanner_off (404: the server switch) | not_entitled | over_quota | manifest_invalid | manifest_unavailable
         QJsonObject body;          // the verified signed body
         ScanManifestView view;
         QString scanToken;         // SECRET: this scan's token
