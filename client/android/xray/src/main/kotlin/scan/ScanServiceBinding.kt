@@ -15,7 +15,10 @@ typealias ScanScheduler = (delayMs: Long, task: () -> Unit) -> ScanCancellable
 
 // When :tribeScan is bound. Bound only while needed (§3.5):
 //  - `wanted` (C++ setWanted) and not expired in the background: setForeground(false) arms a 5 s backstop, after
-//    which the client unbinds whatever C++ wants; setForeground(true) cancels it and binds again if still wanted;
+//    which the client unbinds whatever C++ wants; setForeground(true) cancels it and binds again if still wanted.
+//    The backstop IS the mechanism in the background: Qt stops the app's event loop on Suspended, so C++'s own
+//    setWanted(false) comes only on return (TribeScanner.h suspendForBackground) - the process is gone within about
+//    6 s of going to the background (the backstop, the bounded stop-all, the exit);
 //  - no automatic rebind after the process died, the binding died or the system refused the bind: the client unbinds
 //    (so the system does not restart the service by itself) and binds again only after C++ withdrew the wish and
 //    wanted it again (a repeated setWanted(true) - C++ calls it after every step - does nothing).

@@ -353,6 +353,13 @@ public:
     void tunnelTransition(bool established, bool cellularOrUnknown);
     // The app went to the background (Hidden / Suspended, never Inactive) / came back. suspend = closed() with the
     // screen remembered as open; resume = open() again (a new scan, or the cooldown state).
+    // Android: the host freeze goes to :tribeScan at once (JNI), but Qt stops this process's event loop right after
+    // the Suspended notification (no android.app.background_running), so the steps that need the loop - the seat
+    // release request, the stop after the freeze ack, setWanted(false) - wait for the foreground. Checked on the
+    // emulator 16.11: the release issued here never reached the stand (status 0 on return); making it leave would
+    // need a nested event loop or an HTTP path off this thread, which this lane does not add. So: :tribeScan is ended
+    // by the client's 5 s backstop (ScanServiceBinding.BACKSTOP_MS) - gone within about 6 s of going to the
+    // background - and the probe seats expire on the server (60 s), by design.
     void suspendForBackground();
     void resumeFromBackground();
     bool suspended() const { return m_suspendedOpen; }
