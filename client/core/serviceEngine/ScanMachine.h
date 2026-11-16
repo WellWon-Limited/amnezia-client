@@ -41,7 +41,11 @@
 //    leaves no result: the next open scans.
 //  - Cooldown scan_manual_cooldown_s from the scan START, held by this machine (lives in the coordinator,
 //    survives leaving the page), whether that scan completed or was left (review F8: reopening a left scan
-//    inside the cooldown shows NoScan "cooldown", never a new scan).
+//    inside the cooldown shows NoScan "cooldown", never a new scan) - armed only by a scan that reached a host
+//    (its start was not refused) or sent the live-tunnel probe. A scan that ended before (host unavailable,
+//    no_vpn, a refused start, manifest unavailable / invalid / not entitled / over quota, budget) arms none:
+//    «Повторить» is enabled at once; such retries still cost a manifest request each - bounded by the
+//    cellular hour (ScanBudget.h) and by kScanManifestBackoffMs between the buttons' requests.
 //  - Local network identity (F10, ScanNetworkGeneration.h): the strict generation tuple decides what is
 //    CURRENT (fresh rows, access facts, the live proof, the exclusion bracket - stamped with its hash); the weak
 //    fingerprint keys CACHED rows only (they survive a relaunch, are drawn as cache with their age and never
@@ -283,6 +287,10 @@ struct ScanStep {
 
 // Server cap of one probe-batch and one batch release (UPSTREAM_PROBE_BATCH_MAX, default 12).
 inline constexpr int kScanProbeBatchMax = 12;
+// Two manifest requests from the scan buttons («Повторить», «Подключиться и проверить») at least this far
+// apart: a press inside it does nothing (no countdown is shown; the button stays enabled). Compiled, not a
+// server number. It only matters for scans that armed no cooldown (they never reached a host).
+inline constexpr qint64 kScanManifestBackoffMs = 1000;
 // Cached rows older than this are never shown, not even as history while a scan runs (plan §1.2).
 inline constexpr qint64 kScanCacheShowMaxMs = 24LL * 3600 * 1000;
 
@@ -649,7 +657,8 @@ public:
     {
         now = clock(now);
         ScanStep s;
-        if (!scanPhaseScanning(m_phase) && now >= m_cooldownUntil && !budgetBlocked(now).hourly)
+        if (!scanPhaseScanning(m_phase) && now >= m_cooldownUntil && now >= m_lastManifestAt + kScanManifestBackoffMs
+            && !budgetBlocked(now).hourly)
             beginScan(now, s);
         finishStep(s, now);
         return s;
@@ -661,7 +670,7 @@ public:
         now = clock(now);
         ScanStep s;
         if (!scanPhaseScanning(m_phase) && m_caps.needsVpn && !m_current.working() && now >= m_cooldownUntil
-            && !budgetBlocked(now).hourly)
+            && now >= m_lastManifestAt + kScanManifestBackoffMs && !budgetBlocked(now).hourly)
             beginScan(now, s, true);
         finishStep(s, now);
         return s;
@@ -749,6 +758,7 @@ private:
             ScanAction mr = act(ScanActionKind::RequestManifest, n.key);
             if (sendApp(QStringLiteral("manifest"), qint64(m_t.costManifestBytes) + m_t.costApiBytes, now, s, mr)) {
                 m_manifestReqId = mr.requestId;
+                m_lastManifestAt = now;
                 s.actions << mr;
             } else {
                 m_startedVpn = false;
@@ -797,13 +807,20 @@ public:
         return s;
     }
 
-    ScanStep manifestUnavailable(const QString &reason, qint64 now)
+    // apiBytes = what the manifest / token requests really transferred when known (e.g. the manifest came,
+    // but the desktop host cannot take a scan): replaces their reservation; -1 = unknown (worst case).
+    // No host was started: no cooldown is armed - «Повторить» is enabled at once.
+    ScanStep manifestUnavailable(const QString &reason, qint64 now, qint64 apiBytes = -1)
     {
         now = clock(now);
         ScanStep s;
         if (m_phase == ScanPhase::Preparing || m_phase == ScanPhase::Connecting) {
             m_startedVpn = false; // the connect (if any) goes on: the VPN stays on
-            m_manifestReqId.clear(); // charged at its worst case when the allowance closes
+            if (!m_manifestReqId.isEmpty() && apiBytes >= 0) {
+                const ScanStep d = appRequestDone(m_manifestReqId, apiBytes, now);
+                s.actions << d.actions;
+            }
+            m_manifestReqId.clear(); // unreported: charged at its worst case when the allowance closes
             toNoScan(reason.isEmpty() ? QStringLiteral("service_off") : reason, now, s);
         }
         finishStep(s, now);
@@ -830,8 +847,11 @@ public:
         if (Settle *st = settleOf(scanId)) {
             const bool accepted = startAccepted || st->hostSeen;
             if (st->hostStarted && st->stage != HostStage::Settled) {
-                if (!accepted)
+                if (!accepted) {
                     settleHost(*st, 0, now, s); // the start was refused: nothing was admitted
+                    if (st == &m_cur && !m_liveProbeSent)
+                        m_cooldownUntil = m_cooldownPrev; // nothing was probed: no cooldown (retry at once)
+                }
                 else if (st->stage == HostStage::Running)
                     freezeHost(*st, now, s);    // bytes may have moved: the draining rule
             }
@@ -1984,6 +2004,15 @@ private:
         }
         m_liveReqId = a.requestId;
         s.actions << a;
+        m_liveProbeSent = true;
+        armCooldown(); // probe bytes through the live tunnel
+    }
+
+    // The manual cooldown runs scan_manual_cooldown_s from this scan's START (plan §1.2), armed only by a scan
+    // that reached a host (StartHostScan; a refused start disarms it) or sent the live-tunnel probe.
+    void armCooldown()
+    {
+        m_cooldownUntil = qMax(m_cooldownUntil, m_scanStartAt + qint64(m_t.manualCooldownS) * 1000);
     }
 
     // The report the support queue gets: an immutable object with its own id (review F12).
@@ -2112,7 +2141,11 @@ private:
         m_exclusionWhy.clear();
         m_seatsRequested = 0;
         m_exclusionRows = 0;
-        m_cooldownUntil = now + qint64(m_t.manualCooldownS) * 1000;
+        // The manual cooldown is armed only once this scan reaches a host or sends the live probe
+        // (armCooldown); a scan that ends before (no host, refused start, manifest unavailable, budget)
+        // leaves «Повторить» enabled at once.
+        m_cooldownPrev = m_cooldownUntil;
+        m_liveProbeSent = false;
         m_access = ScanAccess();     // fresh evidence per scan token (F5)
         m_releaseDeferred.clear();
         m_appSideOnly = false;
@@ -2191,6 +2224,7 @@ private:
             return;
         }
         m_manifestReqId = mr.requestId;
+        m_lastManifestAt = now;
         s.actions << mr;
         m_haveManifestForScan = false;
     }
@@ -2340,6 +2374,7 @@ private:
         a.bytes = int(qMin<qint64>(m_t.stage2Bytes, m_manifest.manifest.probeMaxBytes > 0 ? m_manifest.manifest.probeMaxBytes : m_t.stage2Bytes));
         s.actions << a;
         m_hostStarted = true;
+        armCooldown(); // the host got a start
         if (batchReserved)
             emitBatch(s);
         checkStop(now, s);
@@ -3671,6 +3706,9 @@ private:
     qint64 m_s2Start = -1;
     qint64 m_deadline = -1;
     qint64 m_cooldownUntil = 0;
+    qint64 m_cooldownPrev = 0;        // the cooldown before this scan armed its own (a refused start restores it)
+    bool m_liveProbeSent = false;     // this scan sent the live-tunnel probe (bytes moved: the cooldown holds)
+    qint64 m_lastManifestAt = LLONG_MIN / 2; // the last manifest request (the buttons' back-off)
     qint64 m_finishedAt = 0;
     bool m_completed = false;
     bool m_screenOpen = false;
