@@ -27,6 +27,8 @@ class StandaloneScanHostCoreTest {
         var armsTheProcess = true          // bindProcessToNetwork really changes getBoundNetworkForProcess
         var bound: Long? = null
         var policyAnswer = ""
+        var violationCount = 0L
+        var lastViolationReason = ""
         var resolveAnswer: () -> List<String> = { listOf("192.0.2.10", "2001:db8::10") }
         val log = ArrayList<String>()
         val policyAsked = ArrayList<OwnTunnel?>()
@@ -54,19 +56,34 @@ class StandaloneScanHostCoreTest {
             log += "protector:${pin.id}"
             armed += pin
         }
+        override fun violations(): Long = violationCount
+        override fun lastViolation(): String = lastViolationReason
+
+        // The live check sees another VPN (or a block): the verdict now, and one more counted violation.
+        fun foreignVpnAppears(reason: String = "vpn_blocked") {
+            policyAnswer = reason
+            violationCount++
+            lastViolationReason = reason
+        }
     }
 
     private class StubEngine(val platform: FakePlatform, var reply: String = "{\"type\":\"scan_ack\",\"scan_id\":\"v\",\"accepted\":1}") : ScanEngine {
         val calls = ArrayList<Pair<String, String>>()
         val pinnedAtCall = ArrayList<Long?>()
         var stopReply = "{\"stopped\":true}"
+        var stops = 0
+        var duringCall: () -> Unit = {}
         override fun message(request: String, hostOptions: String): String {
             calls += request to hostOptions
             pinnedAtCall += platform.processPin()
             platform.log += "engine"
+            duringCall()
             return reply
         }
-        override fun stopAll(waitMs: Long): String = stopReply
+        override fun stopAll(waitMs: Long): String {
+            stops++
+            return stopReply
+        }
     }
 
     private fun host(platform: FakePlatform, engine: ScanEngine, open: Boolean = true) =
@@ -225,6 +242,54 @@ class StandaloneScanHostCoreTest {
         val h = host(p, StubEngine(p))
         h.handle(start, null, h.receive())
         assertEquals(null, p.policyAsked.last())
+    }
+
+    // Review R2: no window between the pre-start checks and the live check. Another VPN (or a block) that appears
+    // during the name lookup refuses the start before the engine; one that appears while the engine takes the start
+    // (before the scan is marked active, where the live check does not stop anything) stops the engine at once and
+    // the start is answered as refused; one that came and went during the lookup still refuses it.
+    @Test
+    fun foreignVpnDuringTheLookupRefusesTheStart() {
+        val p = FakePlatform(wifiPin)
+        p.resolveAnswer = { p.foreignVpnAppears(); listOf("192.0.2.10") }
+        val e = StubEngine(p)
+        val h = host(p, e)
+        assertEquals("{\"error\":\"internal\",\"detail\":\"vpn_blocked\"}", h.handle(start, "down", h.receive()))
+        assertTrue(e.calls.isEmpty(), "the engine is never called")
+        assertFalse(h.scanMayBeActive())
+        // came and went: the verdict is clean again at the check, the count moved
+        val q = FakePlatform(wifiPin)
+        q.resolveAnswer = { q.foreignVpnAppears(); q.policyAnswer = ""; listOf("192.0.2.10") }
+        val f = StubEngine(q)
+        val g = host(q, f)
+        assertEquals("{\"error\":\"internal\",\"detail\":\"vpn_blocked\"}", g.handle(start, "down", g.receive()))
+        assertTrue(f.calls.isEmpty())
+        // a transient VPN change (tunnel_changed) is refused as such
+        val r = FakePlatform(wifiPin)
+        r.resolveAnswer = { r.foreignVpnAppears("tunnel_changed"); r.policyAnswer = ""; emptyList() }
+        val k = host(r, StubEngine(r))
+        assertEquals("{\"error\":\"internal\",\"detail\":\"tunnel_changed\"}", k.handle(start, "up", k.receive()))
+    }
+
+    @Test
+    fun foreignVpnWhileTheEngineTakesTheStartStopsIt() {
+        for (stillThere in listOf(true, false)) {
+            val p = FakePlatform(wifiPin)
+            val e = StubEngine(p)
+            e.duringCall = { p.foreignVpnAppears(); if (!stillThere) p.policyAnswer = "" }
+            val h = host(p, e)
+            assertEquals("{\"error\":\"internal\",\"detail\":\"vpn_blocked\"}", h.handle(start, "down", h.receive()))
+            assertEquals(1, e.calls.size, "the engine took it")
+            assertEquals(1, e.stops, "and was stopped at once")
+            assertFalse(h.scanMayBeActive())
+        }
+        // nothing happened: the start stands, the engine keeps it
+        val p = FakePlatform(wifiPin)
+        val e = StubEngine(p)
+        val h = host(p, e)
+        assertEquals(e.reply, h.handle(start, "up", h.receive()))
+        assertEquals(0, e.stops)
+        assertTrue(h.scanMayBeActive())
     }
 
     @Test

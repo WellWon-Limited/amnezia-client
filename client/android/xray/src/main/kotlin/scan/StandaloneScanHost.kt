@@ -98,6 +98,8 @@ class StandaloneScanHost(context: Context) {
     private var pinNetwork: Network? = null
     private var pinLost = false
     private var violation: String? = null
+    private var violationCount = 0L          // every violation the live check saw (R2: invalidates a start in flight)
+    private var lastViolationReason = ""
     private var callbacks: List<ConnectivityManager.NetworkCallback> = emptyList()
     private var lastState: String? = null
     private var closed = false
@@ -138,16 +140,20 @@ class StandaloneScanHost(context: Context) {
 
         override fun policy(ownTunnel: OwnTunnel?): String = currentPolicy(ownTunnel)
 
+        override fun violations(): Long = synchronized(netLock) { violationCount }
+
+        override fun lastViolation(): String = synchronized(netLock) { lastViolationReason }
+
         override fun armProtector(pin: ScanPin) {
             synchronized(netLock) { violation = null }
-            val binder = ScanSocketBinder(pin, ::pinNow, socketPort, onEperm = ::onEperm)
+            val binder = ScanSocketBinder(pin, ::pinNow, socketPort, onEperm = ::onEperm, policyNow = { currentPolicy(core.ownTunnel()) })
             LibXray.tribeScanSetProtector(object : TribeScanProtector {
                 override fun protectFd(fd: Long): Boolean = runCatching { binder.protect(fd.toInt()) }.getOrDefault(false)
             })
         }
     }
 
-    private val core = StandaloneScanHostCore(
+    private val core: StandaloneScanHostCore = StandaloneScanHostCore(
         LibXrayScanEngine, platform, { generation.element() }, ::deviceSpareMb, { Log.i(TAG, it) },
     )
 
@@ -195,6 +201,16 @@ class StandaloneScanHost(context: Context) {
     private fun evaluate(defaultChanged: Boolean = false) {
         val active = core.scanMayBeActive()
         val reason = core.reason()
+        // R2: counted whether or not a scan is active - a start in flight sees the count move and is refused.
+        val counted = when {
+            reason == ForeignVpnPolicy.VPN_BLOCKED || reason == ForeignVpnPolicy.TUNNEL_CHANGED -> reason
+            defaultChanged && ForeignVpnPolicy.defaultChangeStopsScan(api) -> ForeignVpnPolicy.TUNNEL_CHANGED
+            else -> null
+        }
+        if (counted != null) synchronized(netLock) {
+            violationCount++
+            lastViolationReason = counted
+        }
         val lost = synchronized(netLock) { pinLost }
         val stop = when {
             !active -> null

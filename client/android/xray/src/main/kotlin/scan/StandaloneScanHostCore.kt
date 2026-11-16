@@ -44,6 +44,13 @@ interface StandaloneScanPlatform {
 
     // Installs the probe protector (ScanSocketBinder) armed for `pin`.
     fun armProtector(pin: ScanPin)
+
+    // How many times the live check saw another VPN / a block / a VPN change (it counts also while no scan is active):
+    // a start that saw this move while it was in flight is invalidated (review R2).
+    fun violations(): Long = 0L
+
+    // The reason of the last violation counted (vpn_blocked / tunnel_changed); "" = none yet.
+    fun lastViolation(): String = ""
 }
 
 class StandaloneScanHostCore(
@@ -90,6 +97,7 @@ class StandaloneScanHostCore(
     private var active = false              // a scan may be running in the engine
     private var lastOwnTunnel: OwnTunnel? = null
     private var messageOwnTunnel: OwnTunnel? = null // the value the message being handled carries (worker thread)
+    private var startViolations = 0L               // platform.violations() when the scan_start being handled began
 
     private val core = ScanHostCore(
         engine, element, deviceSpareMb, log, gateWaitMs, ScanHostCore.Mode.STANDALONE, ::preStart,
@@ -118,8 +126,29 @@ class StandaloneScanHostCore(
         }
         val reply = core.handle(request, receivedEpoch)
         track(request, reply)
-        return reply
+        return afterStart(request, reply, own)
     }
+
+    // Review R2: another VPN (or a block) that appears between the last pre-start check and the moment the scan is
+    // marked active - the window where the live check does not stop anything yet - invalidates the start: the policy
+    // is checked again right after the engine took it, and a violation counted in between also counts; the engine is
+    // stopped at once and the start answered as refused (the protector refuses every socket meanwhile).
+    private fun afterStart(request: String, reply: String, own: OwnTunnel?): String {
+        if (!synchronized(lock) { active } || actionOf(request) != "scan_start") return reply
+        val verdict = platform.policy(own)
+        val moved = platform.violations() != synchronized(lock) { startViolations }
+        if (verdict.isEmpty() && !moved) return reply
+        val why = verdict.ifEmpty { movedReason() }
+        log("Tribe scan: start invalidated after the engine took it ($why)")
+        stopAll(why)
+        return refused(why)
+    }
+
+    // A violation came (and may have gone) while a start was in flight: refused with its reason.
+    private fun movedReason(): String = platform.lastViolation().ifEmpty { ForeignVpnPolicy.VPN_BLOCKED }
+
+    private fun actionOf(request: String): String? =
+        ScanJson.topLevel(request)?.value("action")?.let { ScanJson.string(request, it) }
 
     // Ends every scan (bounded); the host stays open for the next start, whose epoch is new.
     fun stopAll(reason: String): Boolean {
@@ -168,6 +197,8 @@ class StandaloneScanHostCore(
 
     private fun preStart(action: String, request: String): ScanPreStart {
         val own = synchronized(lock) { messageOwnTunnel }
+        val seen = platform.violations()
+        if (action == "scan_start") synchronized(lock) { startViolations = seen }
         val verdict = platform.policy(own)
         if (verdict.isNotEmpty()) return ScanPreStart.refuse(refused(verdict))
         if (action == "scan_add") {
@@ -186,8 +217,12 @@ class StandaloneScanHostCore(
             runCatching { platform.resolve(p, host, RESOLVE_TIMEOUT_MS) }.getOrDefault(emptyList())
                 .filter(::isIpLiteral).distinct().take(MAX_BASE_IPS)
         }.orEmpty()
-        // The pin must still hold right before the engine call (the lookup may have taken its 2 s).
+        // The pin must still hold right before the engine call (the lookup may have taken its 2 s), and the policy too
+        // (review R2): another VPN or a block that appeared meanwhile - or came and went - refuses the start.
         if (platform.processPin() != p.id) return ScanPreStart.refuse(refused(NETWORK_BIND))
+        val again = platform.policy(own)
+        if (again.isNotEmpty()) return ScanPreStart.refuse(refused(again))
+        if (platform.violations() != seen) return ScanPreStart.refuse(refused(movedReason()))
         log("Tribe scan: pinned ${p.kind.wire}, probe_base_ips=${ips.size}")
         if (ips.isEmpty()) return ScanPreStart.PROCEED
         return ScanPreStart.proceed(",\"probe_base_ips\":" + ips.joinToString(",", "[", "]") { "\"$it\"" })
@@ -219,6 +254,9 @@ class ScanSocketBinder<D>(
     // The pin that holds now (the running scan's, while its network is up and no violation stopped the scan).
     private val pinNow: () -> ScanPin?,
     private val port: Port<D>,
+    // The other-VPN / blocked verdict now (ForeignVpnPolicy, "" = allowed): any verdict refuses the socket, also in
+    // the moments before the live check stopped the scan (review R2).
+    private val policyNow: () -> String = { "" },
     private val onEperm: () -> Unit = {},
 ) {
     enum class Outcome { OK, EPERM, FAILED }
@@ -230,11 +268,11 @@ class ScanSocketBinder<D>(
     }
 
     fun protect(fd: Int): Boolean {
-        if (fd < 0 || pinNow() != pin) return false
+        if (fd < 0 || pinNow() != pin || policyNow().isNotEmpty()) return false
         val dup = runCatching { port.duplicate(fd) }.getOrNull() ?: return false
         try {
             return when (runCatching { port.bind(pin, dup) }.getOrDefault(Outcome.FAILED)) {
-                Outcome.OK -> pinNow() == pin
+                Outcome.OK -> pinNow() == pin && policyNow().isEmpty()
                 Outcome.EPERM -> {
                     onEperm()
                     false

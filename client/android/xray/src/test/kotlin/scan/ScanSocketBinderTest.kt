@@ -52,6 +52,20 @@ class ScanSocketBinderTest {
         assertEquals(listOf(1007), port.closed)
     }
 
+    // Review R2: the current other-VPN / blocked verdict refuses every socket, also before the live check stopped the
+    // scan; a verdict that turns up during the bind fails the socket too.
+    @Test
+    fun foreignVpnVerdictRefusesTheSocket() {
+        val port = FakePort()
+        assertFalse(ScanSocketBinder(pin, { pin }, port, policyNow = { "vpn_blocked" }).protect(7))
+        assertTrue(port.binds.isEmpty(), "never bound")
+        var verdict = ""
+        port.afterBind = { verdict = "vpn_blocked" }
+        assertFalse(ScanSocketBinder(pin, { pin }, port, policyNow = { verdict }).protect(7))
+        assertEquals(listOf(1007), port.closed)
+        assertTrue(ScanSocketBinder(pin, { pin }, FakePort(), policyNow = { "" }).protect(8))
+    }
+
     @Test
     fun lostOrChangedPinNeverBinds() {
         val port = FakePort()
