@@ -267,22 +267,27 @@ void UpstreamLeaseClient::runProbe(const ProbeRequest &pr, std::function<void(co
     auto live = std::make_shared<Live>();
     live->clock.start();
     const qint64 cap = pr.bytes;
-    // AVPN Scanner (review F2): the wire allowance of a scan probe - headers + body as read, in bounded chunks,
-    // aborted the moment the count would pass it; -1 = not set (the upstream session's check, unchanged).
+    // AVPN Scanner (review F2, follow-up): the wire allowance of a scan probe. The app never READS more than it:
+    // header bytes are charged first (Qt hands them over parsed, as one block), then every read is min(chunk,
+    // what is left), Qt's own buffer ahead of us is bounded to what is left (setReadBufferSize, so TCP backpressure
+    // holds the peer back), and the reply is aborted the moment nothing is left. What can still arrive beyond it
+    // is only what was in transit: the kernel's socket receive buffer plus one TLS record (16 KiB) - never read,
+    // never counted. -1 = not set (the upstream session's check, unchanged).
     const qint64 wireCap = pr.maxWireBytes;
-    constexpr qint64 kChunk = 16384;
-    if (wireCap >= 0)
-        r->setReadBufferSize(kChunk); // Qt buffers at most one chunk ahead of us
-    auto overWire = [r, facts, wireCap]() {
-        if (wireCap >= 0 && facts->wireBytes > wireCap) {
-            facts->cutAtCap = true;
-            if (r->isRunning())
-                r->abort();
-            return true;
-        }
-        return false;
+    static constexpr qint64 kChunk = 16384;
+    const auto left = [facts, wireCap]() { return wireCap - facts->wireBytes; };
+    const auto boundBuffer = [r, left, wireCap]() {
+        if (wireCap >= 0 && left() > 0)
+            r->setReadBufferSize(qMin(kChunk, left())); // never 0: that would mean "unbounded"
     };
-    auto countHeaders = [r, facts, live, overWire]() {
+    if (wireCap >= 0)
+        r->setReadBufferSize(qMin(kChunk, qMax<qint64>(1, wireCap))); // before the event loop sends the request
+    auto cut = [r, facts]() {
+        facts->cutAtCap = true;
+        if (r->isRunning())
+            r->abort();
+    };
+    auto countHeaders = [r, facts, live, wireCap, left, cut, boundBuffer]() {
         if (live->headersCounted || !r->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid())
             return;
         live->headersCounted = true;
@@ -290,14 +295,26 @@ void UpstreamLeaseClient::runProbe(const ProbeRequest &pr, std::function<void(co
         for (const auto &p : r->rawHeaderPairs())
             h += p.first.size() + p.second.size() + 4;
         facts->wireBytes += h;
-        overWire();
+        if (wireCap >= 0 && left() < 0)
+            cut(); // the headers alone passed it: nothing of the body is read
+        else
+            boundBuffer();
     };
-    auto drain = [r, facts, live, cap, wireCap, countHeaders, overWire]() {
+    auto drain = [r, facts, live, cap, wireCap, countHeaders, left, cut, boundBuffer]() {
         countHeaders();
         for (;;) {
             if (facts->cutAtCap)
                 return;
-            const QByteArray chunk = wireCap >= 0 ? r->read(kChunk) : r->readAll();
+            qint64 want = kChunk;
+            if (wireCap >= 0) {
+                if (left() <= 0) {
+                    if (r->bytesAvailable() > 0 || r->isRunning())
+                        cut(); // nothing is left of the allowance: stop at once
+                    return;
+                }
+                want = qMin(want, left());
+            }
+            const QByteArray chunk = wireCap >= 0 ? r->read(want) : r->readAll();
             if (chunk.isEmpty())
                 return;
             const qint64 t = live->clock.elapsed();
@@ -309,14 +326,14 @@ void UpstreamLeaseClient::runProbe(const ProbeRequest &pr, std::function<void(co
             facts->bytesReceived += chunk.size();
             facts->wireBytes += chunk.size();
             live->hash.addData(chunk);
-            if (facts->bytesReceived > cap && r->isRunning()) {
-                r->abort(); // oversize: not the body we asked for - stop downloading it
+            if (facts->bytesReceived > cap) {
+                if (r->isRunning())
+                    r->abort(); // oversize: not the body we asked for - stop downloading it
                 return;
             }
-            if (overWire())
-                return;
             if (wireCap < 0)
                 return; // readAll took everything there was
+            boundBuffer();
         }
     };
     connect(r, &QNetworkReply::metaDataChanged, r, countHeaders);

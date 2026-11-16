@@ -1015,6 +1015,7 @@ void TribeScanner::holdStart(const QString &scanId, const ScanStartRequest &req,
         return finishHeldStart(scanId, false);
     HeldRetry h;
     h.scanId = scanId;
+    h.asked = bindingNow();
     h.start = req;
     h.isStart = true;
     h.waitVpn = scanHostNotNowWaitsForTunnel(r);
@@ -1029,8 +1030,14 @@ void TribeScanner::holdAdd(const QString &scanId, const QList<ScanHostCandidate>
     const QString key = scanId + QStringLiteral("/add/") + QString::number(++m_notNowSerial);
     HeldRetry h;
     h.scanId = scanId;
+    h.asked = bindingNow();
     h.add = cands;
     h.isStart = false;
+    for (const ScanHostCandidate &c : cands) { // the seats of THIS scan's candidates, as they are now
+        const QString cand = c.id.section(QLatin1Char('#'), 0, 0);
+        if (m_leases.contains(cand))
+            h.leases.insert(cand, m_leases.value(cand).leaseId);
+    }
     h.waitVpn = scanHostNotNowWaitsForTunnel(r);
     h.dueAt = now() + m_m.tunables().drainMs;
     m_notNow.insert(key, h);
@@ -1073,15 +1080,28 @@ void TribeScanner::fireNotNow(bool byVpn)
         QPointer<TribeScanner> self(this);
         if (h.isStart) {
             emitLog(QStringLiteral("host start: once more"));
-            sendHost(scanCompact(scanEncodeStart(h.start)), [self, key](const QByteArray &reply) {
+            m_unconfirmed.insert(scanId, h.start.maxBytes); // sent: possibly accepted from now on (review R2)
+            const ScanBinding asked = h.asked;
+            sendHost(scanCompact(scanEncodeStart(h.start)), [self, key, scanId, asked](const QByteArray &reply) {
                 if (!self)
                     return;
                 const ScanHostReply r = scanDecodeReply(reply);
+                const bool held = self->m_notNow.contains(key);
                 if (r.kind == ScanHostReplyKind::Ack || reply.isEmpty()) {
                     self->m_notNow.remove(key); // taken (or no answer: the polls decide)
+                    self->m_unconfirmed.remove(scanId);
+                    if (r.kind == ScanHostReplyKind::Ack && self->m_zeroSettled.contains(scanId)) {
+                        // The scan was settled as never taken (its freeze found no such scan) and the host took the
+                        // start after all: end it now and charge what it really used, outside any scan.
+                        self->cancelLateStart(scanId, self->m_zeroSettled.take(scanId));
+                    } else if (!held && !self->bindingCurrent(asked) && !self->m_hostScans.contains(scanId)) {
+                        self->cancelLateStart(scanId, -1);
+                    }
                     return;
                 }
-                self->finishHeldStart(key, true, &r); // the second refusal: no third attempt
+                self->m_unconfirmed.remove(scanId);
+                if (held)
+                    self->finishHeldStart(key, true, &r); // the second refusal: no third attempt
             });
         } else {
             sendHost(scanCompact(scanEncodeAdd(scanId, h.add)), [self, key](const QByteArray &reply) {
@@ -1123,23 +1143,56 @@ void TribeScanner::refuseHeldAdd(const QString &key)
     const auto it = m_notNow.constFind(key);
     if (it == m_notNow.constEnd())
         return;
-    const QList<ScanHostCandidate> cands = it->add;
+    const HeldRetry h = it.value();
     m_notNow.remove(key);
-    for (const ScanHostCandidate &c : cands)
+    if (!bindingCurrent(h.asked)) {
+        // A held add of an OLDER scan (review R1): it never touches the current scan's candidates; the seats it
+        // still holds (the same lease ids as when it was held) are released as that scan's, its refusals dropped.
+        QStringList stale;
+        for (auto l = h.leases.constBegin(); l != h.leases.constEnd(); ++l)
+            if (m_leases.contains(l.key()) && m_leases.value(l.key()).leaseId == l.value()) {
+                stale << l.value();
+                m_leases.remove(l.key());
+            }
+        emitLog(QStringLiteral("held add of an older scan dropped, %1 seats released").arg(stale.size()));
+        releaseStaleLeases(stale);
+        return;
+    }
+    for (const ScanHostCandidate &c : h.add)
         dispatch(m_m.candidateRefused(c.id, QStringLiteral("host_busy"), now()));
+}
+
+// A late "accepted" of a retried start whose scan is gone: cancel that host scan and charge what it used
+// (its final total when the cancel ack carries it, else its grant - the upper bound), outside any scan.
+void TribeScanner::cancelLateStart(const QString &scanId, qint64 grant)
+{
+    emitLog(QStringLiteral("late accepted start of a finished scan: cancelled"));
+    const bool cellular = m_lastNet.kind == ScanNetKind::Cellular;
+    QPointer<TribeScanner> self(this);
+    sendHost(scanCompact(scanEncodeCancel(scanId)), [self, grant, cellular](const QByteArray &reply) {
+        if (!self)
+            return;
+        const ScanHostReply r = scanDecodeReply(reply);
+        const qint64 used = r.kind == ScanHostReplyKind::Ack && r.finalTotals ? r.bytesSpent : grant;
+        if (used > 0)
+            self->chargeOutsideScan(used, cellular);
+    });
 }
 
 void TribeScanner::doFreeze(const ScanAction &a)
 {
     emitLog(QStringLiteral("action freeze_host_scan"));
-    if (m_notNow.contains(a.scanId)) {
-        // The machine stops a scan whose start the host has not taken yet (a held "not now"): nothing was
-        // admitted - settled at once, no freeze to a host that knows no such scan.
+    if (m_notNow.contains(a.scanId) && !m_notNow.value(a.scanId).fired) {
+        // The machine stops a scan whose start is only HELD (the host refused it, the retry not sent): nothing
+        // was admitted - settled at once, no freeze to a host that knows no such scan.
         m_notNow.remove(a.scanId);
         m_hostScans.remove(a.scanId);
         dispatch(m_m.hostFailed(a.scanId, ScanHostError::Other, now(), /*startAccepted=*/false, QStringLiteral("busy")));
         return;
     }
+    // A retried start already SENT (review R2) is possibly accepted: the normal freeze / cancel path, polled
+    // again; a host that never took it answers unknown_scan, which settles it as zero.
+    m_notNow.remove(a.scanId);
     if (!m_host || m_host->availability() != ScanHostAvailability::Available)
         return; // no ack: the machine charges the whole grant after scan_freeze_ack_ms
     const QString scanId = a.scanId;
@@ -1148,8 +1201,16 @@ void TribeScanner::doFreeze(const ScanAction &a)
         if (!self)
             return;
         const ScanHostReply r = scanDecodeReply(reply);
-        if (r.kind == ScanHostReplyKind::FreezeAck && r.scanId == scanId)
+        if (r.kind == ScanHostReplyKind::FreezeAck && r.scanId == scanId) {
             self->dispatch(self->m_m.hostFreezeAck(scanId, r.bytesSpent, r.bytesReserved, self->now()));
+        } else if (r.kind == ScanHostReplyKind::Error && r.error == ScanHostError::UnknownScan
+                   && self->m_unconfirmed.contains(scanId)) {
+            // The retried start was never taken (so far): settled as zero; should its "accepted" still come,
+            // that host scan is cancelled and charged then (cancelLateStart).
+            self->m_zeroSettled.insert(scanId, self->m_unconfirmed.value(scanId));
+            self->m_hostScans.remove(scanId);
+            self->dispatch(self->m_m.hostFailed(scanId, ScanHostError::UnknownScan, self->now(), /*startAccepted=*/false));
+        }
     });
 }
 

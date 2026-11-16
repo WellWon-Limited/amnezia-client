@@ -140,6 +140,12 @@ if [ "${1:-}" = "--mutate" ]; then
     "report-fact-unbound@@TribeScanner.cpp@@    if (reportId.isEmpty() || reportId != m_checkReportId || !bindingCurrent(m_checkAsked)) {@@    if (false) {"
     "report-fact-new-scan-kept@@TribeScanner.cpp@@    if (reportId.isEmpty() || reportId != m_checkReportId || !bindingCurrent(m_checkAsked)) {@@    if (reportId.isEmpty() || reportId != m_checkReportId) {"
     "awg-withheld-reason-lost@@TribeScanner.cpp@@            *refused << qMakePair(scanProbeIdOf(c), m_awgWithheldReason);@@            *refused << qMakePair(scanProbeIdOf(c), QStringLiteral(\"config\"));"
+    "held-add-unbound@@TribeScanner.cpp@@    if (!bindingCurrent(h.asked)) {\n        // A held add of an OLDER scan@@    if (false) {\n        // A held add of an OLDER scan"
+    "sent-retry-settled-as-never-taken@@TribeScanner.cpp@@    if (m_notNow.contains(a.scanId) && !m_notNow.value(a.scanId).fired) {@@    if (m_notNow.contains(a.scanId)) {"
+    "late-accept-not-cancelled@@TribeScanner.cpp@@                        self->cancelLateStart(scanId, self->m_zeroSettled.take(scanId));@@                        self->m_zeroSettled.remove(scanId);"
+    "unconfirmed-unknown-not-zero@@TribeScanner.cpp@@                   && self->m_unconfirmed.contains(scanId)) {@@                   && false) {"
+    "wire-read-and-buffer-unbounded@@UpstreamLeaseClient.cpp@@                want = qMin(want, left());@@                ;%%            r->setReadBufferSize(qMin(kChunk, left())); // never 0@@            ; // never 0%%        r->setReadBufferSize(qMin(kChunk, qMax<qint64>(1, wireCap))); // before the event loop@@        ; // before the event loop"
+    "wire-left-zero-read-on@@UpstreamLeaseClient.cpp@@                if (left() <= 0) {\n                    if (r->bytesAvailable() > 0 || r->isRunning())\n                        cut(); // nothing is left of the allowance: stop at once\n                    return;\n                }@@"
     "live-probe-digest-trusted@@ScanApiClient.cpp@@                      && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(data.nonce, data.bytes);@@;"
   )
   caught=0; missed=0; broken=0

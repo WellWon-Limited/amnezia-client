@@ -388,8 +388,13 @@ private:
         QList<ScanHostCandidate> add;  // SECRET
         bool waitVpn = false;          // tunnel_changed: on the next vpnState event (bounded by dueAt)
         qint64 dueAt = -1;
-        bool fired = false;
+        bool fired = false;            // the retry was sent (a start is then possibly accepted)
+        ScanBinding asked;             // the scan that held it (review R1)
+        QHash<QString, QString> leases; // add: candidate id -> its lease id at hold time (SECRET)
     };
+    void cancelLateStart(const QString &scanId, qint64 grant);
+    QHash<QString, qint64> m_unconfirmed; // retried starts sent, not answered yet -> their grant (max_bytes)
+    QHash<QString, qint64> m_zeroSettled; // retried starts settled as zero (freeze: unknown_scan) -> their grant
     void holdStart(const QString &scanId, const ScanStartRequest &req, const ScanHostReply &r);
     void holdAdd(const QString &scanId, const QList<ScanHostCandidate> &cands, const ScanHostReply &r);
     void fireNotNow(bool byVpn);
