@@ -1771,6 +1771,7 @@ private:
     void docBeginRun(bool full, bool nodeScan); // the run state of startDoctor, shared with the Scanner's check
     bool                         m_scanNetHooked = false;     // iOS: the app path monitor's change hook is set
     bool                         m_scanSvcBusy = false;       // the Scanner's service step runs (item 6)
+    qint64                       m_scannerOffRefreshAskMs = 0; // the last /v1/config refresh asked for scanner_off
     void scanServiceDone(const QString &result, const QString &message);
     avpn::ScannerSwitches        m_scanSwitches;
     TribeScanner                *m_scanner = nullptr;        // owned (child), deleted first in the destructor

@@ -303,6 +303,7 @@ signals:
     void openScreenRequested();
     void closeScreenRequested();
     void switchesChanged();
+    void serverSwitchedOff(); // a scan endpoint answered 404 (scanner_off): the engine refreshes /v1/config at once
 
 private:
     // The scan an asynchronous reply belongs to (review F1/F5): captured at request time, compared at reply time.
