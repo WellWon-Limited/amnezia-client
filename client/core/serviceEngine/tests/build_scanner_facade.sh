@@ -183,6 +183,8 @@ if [ "${1:-}" = "--mutate" ]; then
     "process-data-on-old-nam@@ScanApiClient.cpp@@        second.nam = self ? self->requestNam() : nullptr;@@        ;"
     "process-cancel-token-ignored@@ScanApiClient.cpp@@        if (cancel && *cancel) {\n            // appSideOnlyWhenOpen@@        if (false) {\n            // appSideOnlyWhenOpen"
     "process-retire-not-deleting@@ScanApiClient.cpp@@    if (!running()) {\n        nam->deleteLater();\n        return;\n    }@@    if (!running())\n        return;"
+    "process-manifest-failure-not-held@@TribeScanner.cpp@@        emitLog(QStringLiteral(\"manifest failure held: host connecting\"));\n        m_held = PendingManifest{id, true, true, r};@@        emitLog(QStringLiteral(\"manifest failure held: host connecting\"));\n        deliverManifest(id, r, QStringList());\n        return;\n        m_held = PendingManifest{id, true, true, r};"
+    "process-manifest-failure-reason-generic@@TribeScanner.cpp@@            reason = QStringLiteral(\"host_vpn_blocked\");@@            ;"
   )
   caught=0; missed=0; broken=0
   printf '%-38s %s\n' "mutation" "result"

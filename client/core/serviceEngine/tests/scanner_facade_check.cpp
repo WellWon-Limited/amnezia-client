@@ -3783,6 +3783,62 @@ static void caseProcessHostReasons()
     }
 }
 
+// Q3 (lead 16.11): the manifest fails on the network while the probe process is still being reached, or already says
+// another VPN / a block applies to Tribe (another app's lockdown fails both): the screen says host_vpn_blocked; with
+// the process open (or still connecting past the bound) the failure stays today's manifest_unavailable.
+static void caseProcessManifestFailureBlocked()
+{
+    enum class Then { Blocked, Open, AlreadyBlocked };
+    for (const Then then : {Then::Blocked, Then::Open, Then::AlreadyBlocked}) {
+        for (const bool on : {true, false}) {
+            g_case = QStringLiteral("process_manifest_failure_%1%2")
+                         .arg(then == Then::Blocked ? QStringLiteral("blocked") : then == Then::Open ? QStringLiteral("open") : QStringLiteral("already_blocked"),
+                              on ? QString() : QStringLiteral("_flags_off"));
+            World w(capsAndroidProcess());
+            w.server.manifestStatus = 503;
+            w.host.avail = ScanHostAvailability::Unavailable;
+            w.host.reason = then == Then::AlreadyBlocked ? QStringLiteral("vpn_blocked") : QStringLiteral("connecting");
+            w.start();
+            if (on)
+                w.s->setPolicy(ScanProcessPolicy::all(true));
+            w.s->open();
+            w.run(300); // the manifest failed; the host has not answered yet
+            if (then == Then::Blocked) {
+                w.host.reason = QStringLiteral("vpn_blocked");
+                w.host.onAvailabilityChanged();
+            } else if (then == Then::Open) {
+                w.host.gen = kScanServiceGen;
+                w.host.genKnown = true;
+                w.host.avail = ScanHostAvailability::Available;
+                w.host.reason.clear();
+                w.host.onAvailabilityChanged();
+            }
+            w.run(500);
+            CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
+            const QString reason = w.s->view().value("empty").toMap().value("reason").toString();
+            if (!on)
+                CHECK_EQ(reason, QStringLiteral("manifest_unavailable")); // release 140: as before
+            else
+                CHECK_EQ(reason, then == Then::Open ? QStringLiteral("manifest_unavailable") : QStringLiteral("host_vpn_blocked"));
+            CHECK_EQ(w.host.count("scan_start"), 0);
+        }
+    }
+    // still connecting when the bound passes: today's failure
+    {
+        g_case = QStringLiteral("process_manifest_failure_connecting_bound");
+        World w(capsAndroidProcess());
+        w.server.manifestStatus = 503;
+        w.host.avail = ScanHostAvailability::Unavailable;
+        w.host.reason = QStringLiteral("connecting");
+        w.start();
+        w.s->setPolicy(ScanProcessPolicy::all(true));
+        w.s->open();
+        w.run(w.s->machine().tunables().stopMs + 1000);
+        CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
+        CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("manifest_unavailable"));
+    }
+}
+
 // ownNamPerScan (§3.7): one manager per scan - every request of the scan (manifest, token, batch, release, outcomes,
 // both live probe requests) goes out on it, never on the app's; replaced on a network change and on a tunnel
 // transition (the old one retired); released with the screen.
@@ -4259,6 +4315,7 @@ int main(int argc, char **argv)
     caseQnamCut();
     caseProcessLateJoin();
     caseProcessHostReasons();
+    caseProcessManifestFailureBlocked();
     caseProcessOwnNam();
     caseProcessCancelLive();
     caseLiveProbeCancelToken();

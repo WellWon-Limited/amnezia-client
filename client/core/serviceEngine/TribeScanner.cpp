@@ -795,6 +795,19 @@ void TribeScanner::manifestComplete(const QString &id)
         return;
     const ScanApiClient::Manifest r = it->result;
     m_manifests.erase(it);
+    if (id == m_manifestReqId && !r.ok && m_policy.forwardHostReason && r.reason == QLatin1String("manifest_unavailable")
+        && m_host && m_host->availability() == ScanHostAvailability::Unavailable
+        && m_host->unavailableReason() == QLatin1String("connecting")) {
+        // Q3 (lead 16.11): the manifest failed on the network while the probe process is still being reached - a
+        // blocked network (another app's lockdown, another VPN) fails both. Held under the same bound as a good
+        // manifest: the host's answer names the screen (host_vpn_blocked), else the failure as today.
+        emitLog(QStringLiteral("manifest failure held: host connecting"));
+        m_held = PendingManifest{id, true, true, r};
+        m_heldIps.clear();
+        m_heldUntil = now() + m_m.tunables().stopMs;
+        reschedule();
+        return;
+    }
     if (id != m_manifestReqId || !r.ok) {
         deliverManifest(id, r, QStringList());
         return;
@@ -915,7 +928,14 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
             emitLog(QStringLiteral("scanner switched off by the server: no requests until the switches change"));
             emit serverSwitchedOff();
         }
-        dispatch(m_m.manifestUnavailable(r.reason, t, r.bytes)); // the request's real bytes (never its worst case)
+        QString reason = r.reason;
+        if (m_policy.forwardHostReason && reason == QLatin1String("manifest_unavailable") && m_host
+            && m_host->availability() == ScanHostAvailability::Unavailable
+            && scanProcessNoScanReason(m_host->unavailableReason()) == QLatin1String("host_vpn_blocked")) {
+            // Q3: the network failed AND the probe process says another VPN / a block applies to Tribe: that is why.
+            reason = QStringLiteral("host_vpn_blocked");
+        }
+        dispatch(m_m.manifestUnavailable(reason, t, r.bytes)); // the request's real bytes (never its worst case)
     }
     dispatch(m_m.appRequestDone(id, r.bytes, now())); // idempotent after manifestReady; the real bytes otherwise
 }
