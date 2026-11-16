@@ -86,7 +86,12 @@ inline constexpr qint64 kTribeScanRateWindowMs = 1000;    // every message (poll
 inline constexpr int kTribeScanRateMax = 40;
 inline constexpr qint64 kTribeScanStartWindowMs = 10000;  // scan_start (each builds new probe cores)
 inline constexpr int kTribeScanStartMax = 6;
-inline constexpr int kTribeScanStopBeforeTunnelMs = 1000; // stop-all wait before a tunnel change
+// Before a tunnel change: the engine's stop gets this long, then every probe child still alive is killed
+// and waited for (kTribeScanChildDeathMs); the hook's own bound is their sum (kTribeScanTunnelHookCapMs) plus a
+// pf flush, and at most one in-flight scan_start in front of it (a replacing start waits up to 3 s).
+inline constexpr int kTribeScanStopBeforeTunnelMs = 2000;
+inline constexpr int kTribeScanChildDeathMs = 500;
+inline constexpr int kTribeScanTunnelHookCapMs = kTribeScanStopBeforeTunnelMs + kTribeScanChildDeathMs;
 inline constexpr int kTribeScanStopOnQuitMs = 2000;
 inline constexpr int kTribeScanStopForAppMs = 500;        // scanStopAll from the app
 inline constexpr qint64 kTribeScanDisarmGraceMs = 5000;   // pf exemption outlives deadline_ms by this
@@ -160,8 +165,10 @@ QString tribeScanCheckAwgProbeBinary(const QString &path, bool requireRootOwned,
 // ([A-Za-z0-9]{1,15}; a Windows friendly name is not - the index alone is used there); for scan_caps and
 // scan_start the awg_mini options (`awg`, may be null): "awg_probe_binary", and on scan_start
 // "awg_live_peer" {"public_key", "endpoint"} (present fields only).
+// "host_epoch" (>= 0): the service's tunnel-change count the message belongs to (the engine refuses a start
+// older than its last stop as stale_epoch).
 QByteArray tribeScanHostOptions(const ScanNetSource &gen, const TribeScanUplink *bindTo = nullptr,
-                                const TribeScanAwgOptions *awg = nullptr);
+                                const TribeScanAwgOptions *awg = nullptr, qint64 hostEpoch = -1);
 
 // The service's element of the strict generation tuple.
 class TribeScanGeneration
@@ -207,6 +214,17 @@ struct TribeScanRouteEvent {
 };
 TribeScanRouteEvent tribeScanRouteEvent(const char *msg, qsizetype len, int uplinkIndex);
 
+// The probe children of this process (macOS; the engine spawns `<binary> probe` per AmneziaWG session):
+//  - tribeScanParseProcArgs: argv from a KERN_PROCARGS2 buffer (argc, exec path, padding, argv...);
+//  - tribeScanIsProbeChild: exactly `<binaryPath> probe` - never the live tunnel's `<binary> -f utun`;
+//  - tribeScanKillProbeChildren: SIGKILL every such direct child and wait up to `deathWaitMs` until each one
+//    is dead (gone, or a zombie: no fd, no packet). The engine that spawned it reaps it (its exec.Cmd waits);
+//    reaping it here could free the pid while the engine still holds it, and a later kill from the engine
+//    could then hit an unrelated process. Returns the number killed; -1 = some did not die in time.
+QStringList tribeScanParseProcArgs(const QByteArray &procargs2);
+bool tribeScanIsProbeChild(const QString &exePath, const QStringList &argv, const QString &binaryPath);
+int tribeScanKillProbeChildren(const QString &binaryPath, int deathWaitMs = kTribeScanChildDeathMs);
+
 // --- what the host runs on ---------------------------------------------------------------------------------------
 
 struct TribeScanDeps {
@@ -224,6 +242,9 @@ struct TribeScanDeps {
     // thread, at the arrival of each message).
     std::function<QString()> awgProbeBinary;
     std::function<TribeScanAwgLive()> awgLive;
+    // Kills the engine's probe children (tribeScanKillProbeChildren on the service's amneziawg-go); returns
+    // the number killed, -1 = some did not die in time. Any thread.
+    std::function<int()> killProbeChildren;
     bool routeMonitor = true; // the macOS PF_ROUTE listener
 };
 
@@ -243,8 +264,12 @@ public:
     int scanSubmit(quint64 requestId, const QString &message) override;
     int scanStopAll() override;
 
-    // Ends every scan before the service changes a tunnel (blocks up to kTribeScanStopBeforeTunnelMs only
-    // while a scan runs; instant otherwise). `reason` is a short code for the log.
+    // Ends every scan before the service changes a tunnel, and returns only when nothing of it can send:
+    // under the start mutex (no scan_start / scan_add in between) the tunnel-change count moves - so every
+    // start or add queued before is answered tunnel_changed and never reaches the engine - the engine stops
+    // (kTribeScanStopBeforeTunnelMs), every probe child is killed and dead, the pf exemption is gone. A stop the
+    // engine does not confirm refuses new scans (teardown_pending) until it does. Instant when no scan ever
+    // ran; bounded otherwise (kTribeScanTunnelHookCapMs + a pf flush, after an in-flight start). Main thread.
     void stopAllBeforeTunnelChange(const char *reason);
     // aboutToQuit: no more messages, stop-all, exemption removed, worker joined.
     void shutdown();
@@ -275,6 +300,9 @@ private:
     void endActive(const QString &scanId, const char *why);
     void scheduleDisarm(quint64 serial, qint64 afterMs);           // any thread -> main
     void readRouteSocket();                                        // main thread (macOS)
+    // The engine stops (waitMs), probe children die, the exemption goes; a stop the engine does not confirm
+    // sets m_teardownPending. The caller holds m_startMutex. Any thread.
+    bool teardown(const char *reason, int waitMs);
     qint64 nowMs() const;
 
     TribeScanDeps m_deps;
@@ -289,6 +317,8 @@ private:
     // arrived" and the engine's scan_start one step against a concurrent change.
     QMutex m_startMutex;
     std::atomic<quint64> m_tunnelChanges{0};
+    bool m_teardownPending = false;          // guarded by m_startMutex
+    std::atomic<bool> m_stopAllQueued{false}; // one pending app stop-all covers repeated calls
     TribeScanRateWindow m_rate{kTribeScanRateWindowMs, kTribeScanRateMax};             // main thread
     TribeScanRateWindow m_startRate{kTribeScanStartWindowMs, kTribeScanStartMax};      // worker thread
 
