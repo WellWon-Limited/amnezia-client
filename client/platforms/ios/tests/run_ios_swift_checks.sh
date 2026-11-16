@@ -49,6 +49,19 @@ xcrun --sdk macosx swiftc -Onone -parse-as-library \
     "$SCRIPT_DIR/UpstreamLeaseTests.swift"
 "$WORK_DIR/upstream_lease_tests" "$REPO_ROOT/client/core/serviceEngine/tests/vectors"
 
+# AVPN (Scanner, lane L4): the extension's probe host relay (TribeScanHost.swift) against stub engine symbols,
+# replaying scan_host_vectors.json byte for byte, + the source gate of its wiring into the provider (nothing
+# of the scan host reaches xraySocketProtectionFailed / cancelTunnelWithError; stop-all before every core
+# stop, restart and peer change).
+echo "== 1b-scan хостовый Swift-тест хоста сканера (векторы C++) + проверка точек вызова =="
+xcrun --sdk macosx swiftc -Onone -parse-as-library \
+    -o "$WORK_DIR/scan_bridge_tests" \
+    "$IOS_DIR/TribeScanHost.swift" \
+    "$IOS_DIR/XraySocketCallbackLifecycle.swift" \
+    "$SCRIPT_DIR/ScanBridgeTests.swift"
+"$WORK_DIR/scan_bridge_tests" "$REPO_ROOT/client/core/serviceEngine/tests/vectors"
+bash "$SCRIPT_DIR/check_ios_scan_wiring.sh"
+
 # AVPN (upstream nodes): --ne-typecheck = every Swift source of the NE target (list as in
 # client/ios/networkextension/CMakeLists.txt) typechecked for iphoneos against the conan packages
 # awg-apple 3.1.4-tribe.12 (wireguard.h with LibXrayTribeHTTP), hev-socks5-tunnel 2.15.0 and
