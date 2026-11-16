@@ -57,7 +57,7 @@ static void testBounds()
     check(iosScanReplyTimeoutMs(scanCompact(scanEncodeCaps())) == 2000, "caps: 2 s");
     check(iosScanReplyTimeoutMs(scanCompact(scanEncodePoll(QStringLiteral("s"), 3))) == 2000, "poll: 2 s");
     check(iosScanReplyTimeoutMs(scanCompact(scanEncodeFreeze(QStringLiteral("s")))) == 2000, "freeze: 2 s");
-    check(iosScanReplyTimeoutMs(scanCompact(scanEncodeCancel(QStringLiteral("s")))) == 3000, "cancel: 3 s (engine drain 1.5 s)");
+    check(iosScanReplyTimeoutMs(scanCompact(scanEncodeCancel(QStringLiteral("s")))) == 2000, "cancel: 2 s (answered at once; the final total comes by poll)");
     check(iosScanReplyTimeoutMs(scanCompact(scanEncodeAdd(QStringLiteral("s"), {}))) == 3500, "add: 3.5 s (lifecycle gate)");
     ScanStartRequest r;
     r.scanId = QStringLiteral("s");

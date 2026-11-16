@@ -5,7 +5,8 @@
 # ScanBridgeTests.swift.
 #  1. Nothing the scan host runs can reach the tunnel's failure path: TribeScanHost.swift and
 #     PacketTunnelProvider+Scan.swift never name xraySocketProtectionFailed, cancelTunnelWithError, the
-#     tunnel's socket callback slot or its runtime session, and never stop, start or reconfigure the tunnel.
+#     tunnel's socket callback slot or its runtime session, and never stop, start or reconfigure the tunnel
+#     (the WireGuard adapter is only read: getRuntimeConfiguration for the live peer).
 #  2. handleAppMessage: the scan dispatch comes before the line that logs the message; the unknown-action
 #     reply comes before the branches, and every branch's action is in tribeAppActionsWithBranch.
 #  3. Stop-all comes first at every place the tunnel core stops, restarts or changes peer: stopTunnel,
@@ -60,7 +61,8 @@ def before(text, first, second, what):
 forbidden = ["xraySocketProtectionFailed", "cancelTunnelWithError", "LibXraySetSockCallback", "xrayRuntimeSession",
              "xraySocketCallbackRegistry", "xrayProtectCounters", "protectXraySocket", "retireXrayCallback",
              "LibXrayStopXray", "LibXrayRunXray", "stopTunnel(", "startTunnel(", "setTunnelNetworkSettings",
-             "reasserting", "stopXray(", "startXray(", "wgAdapter", "Socks5Tunnel"]
+             "reasserting", "stopXray(", "startXray(", "Socks5Tunnel", ".update(tunnelConfiguration",
+             "softRestartBackend", "rebindListenPort", "adapter.stop(", "adapter.start(", "wgSetConfig", "wgTurnO"]
 for name in ["TribeScanHost.swift", "PacketTunnelProvider+Scan.swift"]:
     src = code(read(f"{ios}/{name}"))
     for word in forbidden:
@@ -68,6 +70,9 @@ for name in ["TribeScanHost.swift", "PacketTunnelProvider+Scan.swift"]:
 scan_glue = code(read(f"{ios}/PacketTunnelProvider+Scan.swift"))
 check(scan_glue.count("LibXrayTribeScanMessage") == 1 and scan_glue.count("LibXrayTribeScanStopAll") == 1,
       "the engine's C symbols are used only through TribeScanEngine (one place)")
+adapter_uses = re.findall(r"(?:wgAdapter|adapter)\.([A-Za-z_]+)", scan_glue)
+check(set(adapter_uses) <= {"getRuntimeConfiguration"},
+      f"the scan glue only reads the WireGuard adapter (getRuntimeConfiguration), uses: {sorted(set(adapter_uses))}")
 
 # 2. handleAppMessage
 provider = code(read(f"{ios}/PacketTunnelProvider.swift"))

@@ -10,7 +10,9 @@ import Foundation
 // LibXrayTribeScanStopAll) that record what they receive and hand out malloc'd replies; the test counts that
 // every reply is released exactly once.
 //
-// Covered: the relay round trip (request bytes unchanged, host options only on scan_start), unknown scan
+// Covered: the relay round trip (request bytes unchanged; host option `gen` with every message, the
+// interface index and the live AWG peer only with scan_start), the live-peer parse, cancel then polls until
+// "final", the masked awg_mini pool, unknown scan
 // actions, the refusal without a physical path, stop-all ordering under the lifecycle gate, the generation
 // element, `gen` of progress / caps / access attempts, caps lowered by memory headroom, the JSON splice, and the
 // byte-for-byte replay of every request and reply of scan_host_vectors.json through the relay. Not covered
@@ -137,6 +139,8 @@ private final class Fixture {
     var bindIndex: UInt32 = 7
     var satisfied = true
     var availableMB: Double?
+    var livePeer: String?
+    var livePeerAsked = 0
     let generation = TribeScanPathGeneration(epoch: 0x5eed_0000_0000_00ab)
     let gate = XrayNativeLifecycleGate()
     var logs: [String] = []
@@ -147,6 +151,7 @@ private final class Fixture {
             TribeScanPathInfo(bindIndex: self.bindIndex, satisfied: self.satisfied, element: self.generation.element)
         },
         availableMB: { [unowned self] in self.availableMB },
+        liveAwgPeer: { [unowned self] in self.livePeerAsked += 1; return self.livePeer },
         log: { [unowned self] line in self.logLock.lock(); self.logs.append(line); self.logLock.unlock() })
 
     init() {
@@ -182,20 +187,23 @@ private func testRelayRoundTrip() {
     let caps = f.send(capsRequest)
     var calls = Stub.snapshot()
     expect(calls.count == 1 && calls[0].request == capsRequest, "caps: the engine got the request bytes unchanged")
-    expect(calls.first?.options == nil, "caps: no host options")
+    let genOption = "{\"gen\":\(element)}"
+    expect(calls.first?.options == genOption, "caps: host options carry only gen, got \(calls.first?.options ?? "nil")")
     expect(caps == text(insertingAtClose(Stub.reply, ",\"gen\":\(element)")), "caps: engine bytes + gen only, got \(caps)")
 
     Stub.reply = bytes(#"{"type":"scan_ack","scan_id":"s1","accepted":1,"mem_mb":31}"#)
     let start = f.send(startJSON)
     calls = Stub.snapshot()
     expect(calls.count == 2 && calls[1].request == bytes(startJSON), "start: request bytes unchanged (token and config included)")
-    expect(calls.last?.options == #"{"bind_interface_index":7}"#, "start: host options carry the physical interface index, got \(calls.last?.options ?? "nil")")
+    expect(calls.last?.options == "{\"bind_interface_index\":7,\"gen\":\(element)}",
+           "start: host options carry the physical interface index and gen, got \(calls.last?.options ?? "nil")")
+    expect(f.livePeerAsked == 1, "start: the live AWG peer asked once")
     expect(start == #"{"type":"scan_ack","scan_id":"s1","accepted":1,"mem_mb":31}"#, "start: the ack comes back unchanged")
 
     Stub.reply = bytes(#"{"type":"scan_progress","scan_id":"s1","seq":0,"phase":"reach","items":[],"bytes_spent":0,"mem_mb":31,"done":false,"reason":"","access":null}"#)
     let poll = f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#)
     expect(poll == text(insertingAtClose(Stub.reply, ",\"gen\":\(element)")), "poll: progress gets gen, nothing else changes")
-    expect(Stub.snapshot().last?.options == nil, "poll: no host options")
+    expect(Stub.snapshot().last?.options == genOption, "poll: host options carry gen")
 
     for (action, reply) in [("scan_add", #"{"type":"scan_ack","scan_id":"s1","accepted":2,"mem_mb":null}"#),
                             ("scan_freeze", #"{"type":"scan_freeze_ack","scan_id":"s1","spent":1,"reserved":2}"#),
@@ -205,9 +213,11 @@ private func testRelayRoundTrip() {
         let out = f.send(request)
         expect(out == reply, "\(action): reply unchanged, got \(out)")
         expect(Stub.snapshot().last?.request == bytes(request), "\(action): request unchanged")
+        expect(Stub.snapshot().last?.options == genOption, "\(action): host options carry gen")
     }
 
     expect(Stub.outstanding == 0 && Stub.releasedTwice == 0, "every engine reply released exactly once (outstanding \(Stub.outstanding), twice \(Stub.releasedTwice))")
+    expect(f.livePeerAsked == 1, "the live AWG peer is asked by scan_start only")
 
     // Secrets never reach the log; ids, sizes and codes do.
     let logs = f.logs.joined(separator: "\n")
@@ -477,6 +487,59 @@ private func testCapsByHeadroom() {
     expect((lowObj?["gen"] as? NSDictionary)?["source"] as? String == "ne", "caps carry the ne element")
 }
 
+private func testLivePeerAndCancel() {
+    // The live AWG peer of a UAPI runtime configuration: the first peer only, the private key never in the result.
+    let uapi = "private_key=" + String(repeating: "a", count: 64) + "\nlisten_port=51820\n"
+        + "public_key=" + String(repeating: "B", count: 64) + "\npreshared_key=" + String(repeating: "c", count: 64)
+        + "\nendpoint=203.0.113.7:51820\nallowed_ip=0.0.0.0/0\nlast_handshake_time_sec=1\n"
+        + "public_key=" + String(repeating: "d", count: 64) + "\nendpoint=198.51.100.1:1\n"
+    let peer = TribeScanHost.awgLivePeerJSON(fromUAPI: uapi)
+    expect(peer == "{\"endpoint\":\"203.0.113.7:51820\",\"public_key\":\"" + String(repeating: "b", count: 64) + "\"}",
+           "the first peer's key (lower-case hex) and endpoint, got \(peer ?? "nil")")
+    expect(!(peer ?? "").contains("aaaa") && !(peer ?? "").contains("cccc"), "neither the private nor the preshared key")
+    let v6 = TribeScanHost.awgLivePeerJSON(fromUAPI: "public_key=" + String(repeating: "e", count: 64) + "\nendpoint=[2001:db8::1]:443\n")
+    expect(v6?.contains("[2001:db8::1]:443") == true, "an IPv6 endpoint")
+    let keyOnly = TribeScanHost.awgLivePeerJSON(fromUAPI: "public_key=" + String(repeating: "f", count: 64) + "\n")
+    expect(keyOnly == "{\"public_key\":\"" + String(repeating: "f", count: 64) + "\"}", "a peer without an endpoint: the key alone")
+    expect(TribeScanHost.awgLivePeerJSON(fromUAPI: "private_key=" + String(repeating: "a", count: 64) + "\n") == nil, "no peer: nil")
+    expect(TribeScanHost.awgLivePeerJSON(fromUAPI: "public_key=short\nendpoint=1.2.3.4:5\n") == nil, "a malformed key: nil")
+    expect(TribeScanHost.awgLivePeerJSON(fromUAPI: "") == nil, "empty: nil")
+
+    // scan_start on an AWG tunnel carries it; nothing else does.
+    let f = Fixture()
+    f.livePeer = keyOnly
+    let element = f.generation.element.json
+    _ = f.send(startJSON)
+    expect(Stub.snapshot().last?.options == "{\"bind_interface_index\":7,\"gen\":\(element),\"awg_live_peer\":\(keyOnly ?? "")}",
+           "start on an AWG tunnel: awg_live_peer, got \(Stub.snapshot().last?.options ?? "nil")")
+    _ = f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#)
+    expect(Stub.snapshot().last?.options == "{\"gen\":\(element)}", "a poll never carries the live peer")
+    expect(f.livePeerAsked == 1, "the live peer is read for scan_start only")
+    expect(!f.logs.joined().contains("ffff"), "the live peer's key is never logged")
+
+    // scan_cancel answers at once; the polls after it are relayed until the final progress (and after it).
+    Stub.reply = bytes(#"{"type":"scan_ack","scan_id":"s1","accepted":0,"mem_mb":20}"#)
+    expect(f.send(#"{"action":"scan_cancel","scan_id":"s1"}"#) == #"{"type":"scan_ack","scan_id":"s1","accepted":0,"mem_mb":20}"#,
+           "the cancel ack as the engine sent it")
+    for final in [false, true, true] {
+        let progress = "{\"type\":\"scan_progress\",\"scan_id\":\"s1\",\"seq\":3,\"phase\":\"done\",\"items\":[],\"bytes_spent\":9000,"
+            + "\"bytes_reserved\":\(final ? 0 : 10240),\"done\":\(final),\"final\":\(final),\"reason\":\"cancelled\",\"gen\":\(element)}"
+        Stub.reply = bytes(progress)
+        expect(f.send(#"{"action":"scan_poll","scan_id":"s1","since":3}"#) == progress, "poll after cancel (final \(final)) relayed unchanged")
+    }
+
+    // The engine's awg_mini pool stays closed on iOS.
+    expect(!TribeScanHost.awgMiniOffered, "awg_mini is not offered by this build")
+    let caps = #"{"type":"scan_caps","version":"tribe-scan-v1","max_full_concurrent":1,"max_leg_concurrent":6,"max_awg_concurrent":2,"can_verify_composite":false,"dns_plan":true,"reach_stage":true,"needs_vpn":true,"kinds":["xray_full","xray_leg","awg_mini"],"mem_mb":12,"platform":"ios"}"#
+    Stub.reply = bytes(caps)
+    f.availableMB = 40
+    let out = jsonObject(bytes(f.send(#"{"action":"scan_caps"}"#)))
+    expect((out?["max_awg_concurrent"] as? Int) == 0 && (out?["kinds"] as? [String]) == ["xray_full", "xray_leg"],
+           "the awg_mini pool and kind are masked")
+    expect((out?["max_leg_concurrent"] as? Int) == 6 && (out?["max_full_concurrent"] as? Int) == 1 && out?["mem_available_mb"] == nil,
+           "masking alone changes no other pool and says no headroom")
+}
+
 private func testJSONSpans() {
     let b = bytes(#" { "a" : 1 , "s":"x}\"{", "o":{"k":[1,{"z":"]"}],"n":null}, "t":true, "neg":-12, "f":1.5 } "#)
     guard let o = TribeScanJSON.topLevel(b) else {
@@ -537,7 +600,10 @@ private func replayVectors(_ dir: String) {
         if TribeScanHost.relayedActions.contains(m.action) {
             relayed += 1
             expect(calls.count == 1 && calls[0].request == input, "request \(name): the engine got the vector bytes unchanged")
-            expect((calls.first?.options != nil) == (m.action == "scan_start"), "request \(name): host options only on scan_start")
+            let gen = "\"gen\":\(f.generation.element.json)"
+            let opts = calls.first?.options ?? ""
+            expect(m.action == "scan_start" ? opts == "{\"bind_interface_index\":7,\(gen)}" : opts == "{\(gen)}",
+                   "request \(name): host options \(opts)")
             expect(out == #"{"type":"scan_ack","scan_id":"v","accepted":0,"mem_mb":null}"#, "request \(name): the engine's answer unchanged")
         } else {
             local += 1
@@ -547,7 +613,7 @@ private func replayVectors(_ dir: String) {
     }
     expect(relayed + local + provider == requests.count && relayed >= 15, "requests: \(relayed) relayed, \(local) local, \(provider) provider")
 
-    var unchanged = 0, spliced = 0
+    var unchanged = 0, spliced = 0, masked = 0
     for v in replies {
         let name = v["name"] as? String ?? "?"
         let input = vectorBytes(v["json"] as Any)
@@ -567,7 +633,8 @@ private func replayVectors(_ dir: String) {
             continue
         }
         spliced += 1
-        if o.value("gen") == nil {
+        let awgOffered = type == "scan_caps" && ((o.value("max_awg_concurrent").flatMap { TribeScanJSON.int(input, $0) } ?? 0) > 0)
+        if o.value("gen") == nil && !awgOffered {
             expect(out == insertingAtClose(input, ",\"gen\":\(element.json)"), "reply \(name): exactly the engine's bytes + gen")
         }
         if let inObj = jsonObject(input)?.mutableCopy() as? NSMutableDictionary,
@@ -577,7 +644,15 @@ private func replayVectors(_ dir: String) {
                    && (gen?["counter"] as? Int) == Int(element.counter), "reply \(name): gen = the ne element")
             inObj.removeObject(forKey: "gen")
             outObj.removeObject(forKey: "gen")
-            expect(inObj == outObj, "reply \(name): nothing but gen differs")
+            if awgOffered {
+                // The awg_mini pool is closed on iOS (TribeScanHost.awgMiniOffered): pool 0, kind gone, rest as sent.
+                expect((outObj["max_awg_concurrent"] as? Int) == 0 && !((outObj["kinds"] as? [String]) ?? []).contains("awg_mini"),
+                       "reply \(name): awg_mini masked")
+                inObj["max_awg_concurrent"] = 0
+                inObj["kinds"] = ((inObj["kinds"] as? [String]) ?? []).filter { $0 != "awg_mini" }
+                masked += 1
+            }
+            expect(inObj == outObj, "reply \(name): nothing but gen (and the masked awg pool) differs")
         } else {
             expect(false, "reply \(name): JSON before and after")
         }
@@ -585,7 +660,8 @@ private func replayVectors(_ dir: String) {
     expect(unchanged + spliced == replies.count && spliced >= 5, "replies: \(unchanged) byte for byte, \(spliced) + gen")
     expect(Stub.outstanding == 0 && Stub.releasedTwice == 0, "vector replay: every engine reply released once")
     print("scan host vectors: \(requests.count) requests (\(relayed) relayed unchanged, \(local) answered here, \(provider) left to the provider), "
-          + "\(replies.count) replies (\(unchanged) byte for byte, \(spliced) + gen); byte_gate cases are the engine's (Go)")
+          + "\(replies.count) replies (\(unchanged) byte for byte, \(spliced) + gen, \(masked) of them with the awg pool masked); "
+          + "byte_gate cases are the engine's (Go)")
 }
 
 private func vectorPoll(_ f: Fixture) -> [UInt8] {
@@ -609,6 +685,7 @@ struct ScanBridgeTests {
         testGeneration()
         testProgressGen()
         testCapsByHeadroom()
+        testLivePeerAndCancel()
         testJSONSpans()
         replayVectors(args[1])
         if failures > 0 {

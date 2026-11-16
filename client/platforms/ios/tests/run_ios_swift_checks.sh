@@ -61,6 +61,9 @@ xcrun --sdk macosx swiftc -Onone -parse-as-library \
     "$SCRIPT_DIR/ScanBridgeTests.swift"
 "$WORK_DIR/scan_bridge_tests" "$REPO_ROOT/client/core/serviceEngine/tests/vectors"
 bash "$SCRIPT_DIR/check_ios_scan_wiring.sh"
+# The same relay linked with the REAL engine (awg-apple's macOS libwg-go.a from the conan cache; SKIPPED without
+# it): every request vector, the real caps, one local scan bound to lo0 through freeze, cancel and final.
+bash "$SCRIPT_DIR/run_scan_engine_replay.sh"
 # The app side's pure parts (IosScanHost.h) against the app's decoder; needs Qt for macOS.
 if [[ -d "${QT_ROOT:-$HOME/Qt/6.11.1/macos}" ]]; then
     OUT_DIR="$WORK_DIR/ios-scan-host" bash "$SCRIPT_DIR/build_ios_scan_host_check.sh"
