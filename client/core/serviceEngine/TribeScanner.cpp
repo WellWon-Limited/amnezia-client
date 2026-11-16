@@ -706,6 +706,11 @@ void TribeScanner::queryCaps(std::function<void()> then)
             ScanHostCaps caps = r.caps;
             if (self->m_awgWithheld && self->m_host)
                 caps.maxAwgConcurrent = qMax(caps.maxAwgConcurrent, self->m_host->knownCaps().maxAwgConcurrent);
+            // lateHostJoin = a host bound on demand (the Android scan process): it probes beside any tunnel and with
+            // the VPN off, so the Scanner never connects or cancels a connect for it (S3, plan §3.11) - whatever an
+            // older engine's caps answer says.
+            if (self->m_policy.lateHostJoin)
+                caps.needsVpn = false;
             // The host's path element outside a scan rides in the caps reply ("gen", iOS extension). A late caps
             // answer may carry an element older than the joined one: foldHostGen never moves the tuple back.
             const QJsonValue g = QJsonDocument::fromJson(reply).object().value(QLatin1String("gen"));

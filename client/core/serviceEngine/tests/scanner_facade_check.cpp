@@ -4181,6 +4181,32 @@ static void caseProcessRenewAfterLoss()
     }
 }
 
+
+// S3 in process mode (plan §3.11): the probe process never needs the tunnel - even a scan_caps answer saying
+// needs_vpn (an older engine) never makes the Scanner connect with the VPN off; flags off: release 140's
+// connect-on-open follows the caps as before.
+static void caseProcessNeverConnects()
+{
+    for (const bool on : {true, false}) {
+        g_case = on ? QStringLiteral("process_never_connects") : QStringLiteral("process_never_connects_flags_off");
+        World w(capsAndroidProcess());
+        w.host.real.needsVpn = true; // the host's caps answer asks for the tunnel
+        w.host.gen = kScanServiceGen;
+        w.host.genKnown = true;
+        w.start();
+        if (on)
+            w.s->setPolicy(ScanProcessPolicy::all(true));
+        w.s->open();
+        w.run(20000);
+        w.run(40000); // past the cooldown
+        w.s->retry();
+        w.run(500);
+        CHECK_EQ(w.engine.userConnects, on ? 0 : 1);
+        CHECK_EQ(w.engine.cancels, 0);
+        CHECK(!w.s->machine().caps().needsVpn == on);
+    }
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -4241,6 +4267,7 @@ int main(int argc, char **argv)
     caseProcessRecordByPin();
     caseProcessAppPath();
     caseProcessRenewAfterLoss();
+    caseProcessNeverConnects();
     if (g_fail) {
         std::fprintf(stderr, "scanner_facade_check: %d of %d checks FAILED\n", g_fail, g_checks);
         return 1;

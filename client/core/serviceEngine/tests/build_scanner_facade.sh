@@ -163,6 +163,7 @@ if [ "${1:-}" = "--mutate" ]; then
     "process-wanted-after-network-read@@TribeScanner.cpp@@    if (m_policy.lateHostJoin)\n        renewHostWish(); // first@@    if (false)\n        renewHostWish(); // first"
     "process-wish-never-renewed@@TribeScanner.cpp@@    if (m_host->availability() != ScanHostAvailability::Available)\n        m_hostWantedSent = false;@@"
     "process-app-path-not-refreshed@@TribeScanner.cpp@@        noteAppPathNow(); // splitPathBudget: the admission below@@        ; // splitPathBudget: the admission below"
+    "process-caps-may-need-vpn@@TribeScanner.cpp@@            if (self->m_policy.lateHostJoin)\n                caps.needsVpn = false;@@"
     "process-release-rereads-network@@TribeScanner.cpp@@        ScanNetwork n = m_lastNet;\n        n.sources.removeAll(m_hostGen);@@        ScanNetwork n = buildNetwork();\n        n.sources.removeAll(m_hostGen);"
     "process-host-never-released@@TribeScanner.cpp@@    setHostWanted((m_m.screenOpen() && !m_suspendedOpen) || m_opening || !hostQuiet());@@    setHostWanted(true);"
     "process-reason-not-forwarded@@TribeScanner.cpp@@        if (m_policy.forwardHostReason) // the host's own reason@@        if (false) // the host's own reason"
