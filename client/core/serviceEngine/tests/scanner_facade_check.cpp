@@ -161,6 +161,7 @@ struct FakeEngine : IScanEngine {
     QString liveProbeBase(const ScanCurrent &) const override { return QString(); }
     bool appInFront() const override { return true; }
     bool reportQueueFull() const override { return queueFull; }
+    QString uiLanguage() const override { return QStringLiteral("ru"); }
     void userConnectForScan() override { ++userConnects; }
     void cancelPendingConnect() override { ++cancels; }
     void connectRow(const QString &nodeId, const QStringList &order, qint64 ttl, bool userOrigin, bool force) override
@@ -743,6 +744,7 @@ struct World {
             n.countryCode = i % 2 ? QStringLiteral("NL") : QStringLiteral("DE");
             n.transport = ScanTransport::Xray;
             n.entryIp = QStringLiteral("198.51.100.%1").arg(10 + i);
+            n.transportVersion = QStringLiteral("v-%1").arg(4 + i); // the node pool's version (the row chip)
             n.entryPort = 443;
             engine.own << n;
             server.nodes << QJsonObject{{"node_id", id}, {"tier", 0}, {"rank", i}, {"crowd_works", false}};
@@ -826,6 +828,7 @@ struct World {
         engine.cur.label = QStringLiteral("Live");
         engine.cur.countryCode = QStringLiteral("DE");
         engine.cur.transport = ScanTransport::Xray;
+        engine.cur.transportVersion = QStringLiteral("v-live");
     }
 
     // Advance the fake clock to `until`, delivering every reply and firing the one timer when it is due.
@@ -1707,6 +1710,72 @@ static void caseCapsFromHost()
     CHECK(st && st->value("limits").toObject().value("leg_concurrency").toInt() > 0);
 }
 
+// The screen fields the core's JSON leaves out: the row's protocol version, the card's server name and
+// country, the country menu's localized names, the return-home switch, the network-change shade.
+static void caseScreenFields()
+{
+    g_case = QStringLiteral("screen_fields");
+    TuningStore::set({}, {{QStringLiteral("scanner"), true}});
+    World w;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    CHECK(!w.s->returnHome());
+    w.s->open();
+    w.run(20000);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+    CHECK_EQ(w.row(QStringLiteral("5:xray")).value("version").toString(), QStringLiteral("v-5"));
+    CHECK_EQ(w.row(QStringLiteral("4:xray")).value("version").toString(), QStringLiteral("v-live"));
+    const QVariantMap card = w.s->view().value("card").toMap();
+    CHECK_EQ(card.value("server_label").toString(), QStringLiteral("Live"));
+    CHECK_EQ(card.value("server_cc").toString(), QStringLiteral("DE"));
+    bool de = false, fi = false;
+    for (const QVariant &c : w.s->view().value("bar").toMap().value("countries").toList()) {
+        const QVariantMap m = c.toMap();
+        de = de || (m.value("cc").toString() == QLatin1String("DE") && m.value("name").toString() == QStringLiteral("Германия"));
+        fi = fi || (m.value("cc").toString() == QLatin1String("FI") && m.value("name").toString() == QStringLiteral("Финляндия"));
+    }
+    CHECK(de && fi);
+    // scanner_return_home (absent = false) as a property
+    TuningStore::set({}, {{QStringLiteral("scanner"), true}, {QStringLiteral("scanner_return_home"), true}});
+    w.s->refreshSwitches();
+    CHECK(w.s->returnHome());
+    TuningStore::set({}, {{QStringLiteral("scanner"), true}});
+    w.s->refreshSwitches();
+    CHECK(!w.s->returnHome());
+
+    // a change while results are shown: the shade «Сеть сменилась» over NoScan network_changed
+    g_case = QStringLiteral("network_changed_shade_results");
+    w.run(5000);
+    w.engine.net.appSources[0].counter = 5;
+    w.s->networkChanged();
+    CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("network_changed"));
+    CHECK_EQ(w.s->shade().value("text_key").toString(), QStringLiteral("network_changed"));
+
+    // a change mid-scan: the machine rescans by itself, the same shade says so
+    g_case = QStringLiteral("network_changed_shade_scan");
+    World m;
+    m.liveOn(QStringLiteral("4:xray"));
+    m.start();
+    m.s->open();
+    m.run(1200);
+    m.engine.net.appSources[0].counter = 2;
+    m.s->networkChanged();
+    CHECK(m.s->view().value("phase").toString() == QStringLiteral("preparing"));
+    CHECK_EQ(m.s->shade().value("text_key").toString(), QStringLiteral("network_changed"));
+    // with the screen closed nothing is shown
+    g_case = QStringLiteral("network_changed_no_shade_closed");
+    World c;
+    c.liveOn(QStringLiteral("4:xray"));
+    c.start();
+    c.s->open();
+    c.run(20000);
+    c.s->close();
+    c.run(3000);
+    c.engine.net.appSources[0].counter = 9;
+    c.s->networkChanged();
+    CHECK(!c.s->shade().value("visible").toBool());
+}
+
 // The shade queue surface: a machine shade shows, hides after its hold, frees the slot.
 static void caseShade()
 {
@@ -1798,6 +1867,7 @@ int main(int argc, char **argv)
     caseCapsGen();
     caseCapsFromHost();
     caseShade();
+    caseScreenFields();
     caseQnamCut();
     if (g_fail) {
         std::fprintf(stderr, "scanner_facade_check: %d of %d checks FAILED\n", g_fail, g_checks);

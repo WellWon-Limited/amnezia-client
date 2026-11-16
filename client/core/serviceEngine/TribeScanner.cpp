@@ -1,5 +1,6 @@
 #include "TribeScanner.h"
 
+#include "DoctorReport.h"    // doctor::countryDisplayName: the app's country names (ru / es tables, QLocale)
 #include "ScanPlan.h"        // scanAwgMiniFlag
 #include "TuningStore.h"
 #include "UpstreamVerdict.h" // upstreamUnverifiableStrictTuned
@@ -112,6 +113,7 @@ TribeScanner::TribeScanner(const Deps &d, QObject *parent)
     m_enabled = TuningStore::flag(QLatin1String(kScannerFlag), false);
     m_doctorLegacy = TuningStore::flag(QLatin1String(kDoctorLegacyFlag), false);
     m_connectOnOpen = scanConnectOnOpenFlag();
+    m_returnHome = TuningStore::flag(QLatin1String(kScannerReturnHomeFlag), false);
     if (m_host) {
         m_host->onAvailabilityChanged = [self]() {
             if (self)
@@ -311,6 +313,31 @@ void TribeScanner::refreshView()
     const qint64 t = now();
     const ScanView v = m_m.view(t);
     QJsonObject j = scanViewToJson(v);
+    // Screen fields the core's JSON leaves out (scanner-api-note.md (b)): the row's protocol version (the
+    // engine's node data, «Amnezia v3.1»), the card's server name and country, the country menu's names.
+    QJsonArray rows = j.value(QLatin1String("rows")).toArray();
+    for (int i = 0; i < rows.size() && i < v.rows.size(); ++i) {
+        QJsonObject r = rows.at(i).toObject();
+        r.insert(QStringLiteral("version"), v.rows.at(i).transportVersion);
+        rows[i] = r;
+    }
+    j.insert(QStringLiteral("rows"), rows);
+    QJsonObject card = j.value(QLatin1String("card")).toObject();
+    if (v.card.mode != ScanCardMode::Hidden && v.card.mode != ScanCardMode::Off) {
+        card.insert(QStringLiteral("server_label"), v.card.serverLabel);
+        card.insert(QStringLiteral("server_cc"), v.card.serverCountry);
+    }
+    j.insert(QStringLiteral("card"), card);
+    QJsonObject bar = j.value(QLatin1String("bar")).toObject();
+    QJsonArray countries = bar.value(QLatin1String("countries")).toArray();
+    const QString lang = m_engine->uiLanguage();
+    for (int i = 0; i < countries.size(); ++i) {
+        QJsonObject c = countries.at(i).toObject();
+        c.insert(QStringLiteral("name"), doctor::countryDisplayName(c.value(QLatin1String("cc")).toString(), lang));
+        countries[i] = c;
+    }
+    bar.insert(QStringLiteral("countries"), countries);
+    j.insert(QStringLiteral("bar"), bar);
     j.insert(QStringLiteral("cooldown_ends_at_ms"), double(t < m_m.cooldownUntil() ? m_m.cooldownUntil() : 0));
     j.insert(QStringLiteral("next_change_at_ms"), double(v.nextChangeAtMs));
     j.insert(QStringLiteral("screen_open"), m_m.screenOpen());
@@ -380,7 +407,19 @@ void TribeScanner::notifyNetwork()
         return;
     m_lastNet = n;
     emitLog(QStringLiteral("network kind=%1 sources=%2").arg(QLatin1String(scanNetKindName(n.kind))).arg(n.sources.size()));
+    const ScanPhase before = m_m.phase();
     dispatch(m_m.networkChanged(n, cachedFor(n), m_engine->appInFront(), now()));
+    // «Сеть сменилась — проверяем заново» (artboard): a scan the change restarted (the machine rescans by
+    // itself), or results that the change turned into the new network's cache (NoScan network_changed).
+    const bool restarted = (before == ScanPhase::Reach || before == ScanPhase::Data || before == ScanPhase::Self)
+                           && scanPhaseScanning(m_m.phase());
+    const bool resultsVoided = m_m.phase() == ScanPhase::NoScan && m_m.view(now()).empty.reason == QLatin1String("network_changed");
+    if (m_m.screenOpen() && (restarted || resultsVoided)) {
+        ShadeRequest r;
+        r.tone = ShadeTone::Info;
+        r.textKey = QStringLiteral("network_changed");
+        doShade(r);
+    }
 }
 
 // The host's element of the strict tuple (plan §2.11a). It joins the tuple only at open(), from
@@ -1026,12 +1065,14 @@ void TribeScanner::refreshSwitches()
     const bool en = TuningStore::flag(QLatin1String(kScannerFlag), false);
     const bool legacy = TuningStore::flag(QLatin1String(kDoctorLegacyFlag), false);
     const bool coo = scanConnectOnOpenFlag();
-    if (en == m_enabled && legacy == m_doctorLegacy && coo == m_connectOnOpen)
+    const bool home = TuningStore::flag(QLatin1String(kScannerReturnHomeFlag), false);
+    if (en == m_enabled && legacy == m_doctorLegacy && coo == m_connectOnOpen && home == m_returnHome)
         return;
     const bool switchedOff = m_enabled && !en;
     m_enabled = en;
     m_doctorLegacy = legacy;
     m_connectOnOpen = coo;
+    m_returnHome = home;
     emit switchesChanged();
     if (switchedOff) {
         // The Scanner no longer exists: the screen closes as on «назад» (which cancels only a pending connect

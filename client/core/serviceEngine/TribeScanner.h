@@ -91,6 +91,8 @@ public:
     virtual QString liveProbeBase(const ScanCurrent &c) const = 0;
     virtual bool appInFront() const = 0;
     virtual bool reportQueueFull() const = 0;
+    // The app's UI language ("ru", "en", "es", ...: AvpnEngineQml::appLang()) for the country menu's names.
+    virtual QString uiLanguage() const = 0;
     // The ONLY three ways to the tunnel (CONNECT-INVARIANTS §32).
     virtual void userConnectForScan() = 0;
     virtual void cancelPendingConnect() = 0;
@@ -122,6 +124,7 @@ public:
 
 inline constexpr char kScannerFlag[] = "scanner";
 inline constexpr char kDoctorLegacyFlag[] = "doctor_legacy";
+inline constexpr char kScannerReturnHomeFlag[] = "scanner_return_home";
 inline constexpr char kScanBudgetStoreKey[] = "avpn/scanBudget";
 inline constexpr char kScanCacheStorePrefix[] = "avpn/scanCache/";
 inline constexpr char kScanCacheIndexKey[] = "avpn/scanCacheIndex";
@@ -136,6 +139,7 @@ class TribeScanner : public QObject
     Q_PROPERTY(bool enabled READ enabled NOTIFY switchesChanged)
     Q_PROPERTY(bool doctorLegacy READ doctorLegacy NOTIFY switchesChanged)
     Q_PROPERTY(bool connectOnOpen READ connectOnOpen NOTIFY switchesChanged)
+    Q_PROPERTY(bool returnHome READ returnHome NOTIFY switchesChanged)
     Q_PROPERTY(QVariantMap view READ view NOTIFY viewChanged)
     Q_PROPERTY(bool screenOpen READ screenOpen NOTIFY viewChanged)
     Q_PROPERTY(QVariantMap shade READ shade NOTIFY shadeChanged)
@@ -160,6 +164,7 @@ public:
     bool enabled() const { return m_enabled; }
     bool doctorLegacy() const { return m_doctorLegacy; }
     bool connectOnOpen() const { return m_connectOnOpen; }
+    bool returnHome() const { return m_returnHome; }
     QVariantMap view() const { return m_viewMap; }
     bool screenOpen() const { return m_m.screenOpen(); }
     QVariantMap shade() const { return m_shadeMap; }
@@ -302,6 +307,7 @@ private:
     bool m_enabled = false;
     bool m_doctorLegacy = false;
     bool m_connectOnOpen = true;
+    bool m_returnHome = false;
 
     ScanNetwork m_lastNet;
     bool m_hostGenFolded = false;

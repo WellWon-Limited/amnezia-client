@@ -92,6 +92,12 @@ if [ "${1:-}" = "--mutate" ]; then
     "kill-switch-reason-lost@@TribeScanner.cpp@@            self->m_relabel = qMakePair(scanId, QStringLiteral(\"host_kill_switch\"));@@            ;"
     "poll-refusal-ends-scan@@TribeScanner.cpp@@    if (refusedRound) {@@    if (false) {"
     "shutting-down-as-round@@TribeScanner.cpp@@(r.errorCode == QLatin1String(\"ipc_refused\") && r.detail != QLatin1String(\"shutting_down\"))@@r.errorCode == QLatin1String(\"ipc_refused\")"
+    "row-version-missing@@TribeScanner.cpp@@        r.insert(QStringLiteral(\"version\"), v.rows.at(i).transportVersion);@@        ;"
+    "card-server-label-missing@@TribeScanner.cpp@@        card.insert(QStringLiteral(\"server_label\"), v.card.serverLabel);@@        ;"
+    "country-name-missing@@TribeScanner.cpp@@        c.insert(QStringLiteral(\"name\"), doctor::countryDisplayName(c.value(QLatin1String(\"cc\")).toString(), lang));@@        ;"
+    "return-home-flag-ignored@@TribeScanner.cpp@@    m_returnHome = home;@@    Q_UNUSED(home);"
+    "network-shade-missing@@TribeScanner.cpp@@    if (m_m.screenOpen() && (restarted || resultsVoided)) {@@    if (false) {"
+    "network-shade-results-missing@@TribeScanner.cpp@@    if (m_m.screenOpen() && (restarted || resultsVoided)) {@@    if (m_m.screenOpen() && restarted) {"
     "live-probe-digest-trusted@@ScanApiClient.cpp@@                      && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(data.nonce, data.bytes);@@;"
   )
   caught=0; missed=0; broken=0
