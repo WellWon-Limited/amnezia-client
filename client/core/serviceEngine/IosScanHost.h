@@ -32,8 +32,9 @@
 namespace avpn {
 
 // What the iOS host can do as far as the app knows before the extension answered scan_caps (the platform fixture
-// hostIosFull of tests/scan_scenarios.h, except awg_mini: its runner, awg-apple patch 0014, is not in this build;
-// the extension's caps offer no awg_mini kind either). needsVpn: probes run inside the tunnel extension.
+// hostIosFull of tests/scan_scenarios.h, except awg_mini: its runner (awg-apple patch 0014) is not opened on iOS;
+// the extension masks the engine's awg_mini pool until it is opened, TribeScanHost.swift awgMiniOffered).
+// needsVpn: probes run inside the tunnel extension.
 inline ScanHostCaps iosScanKnownCaps()
 {
     ScanHostCaps c;
@@ -41,18 +42,19 @@ inline ScanHostCaps iosScanKnownCaps()
     c.canVerifyComposite = false;
     c.maxLegConcurrent = 4;
     c.dnsPlan = true;
-    c.maxAwgConcurrent = 0; // 2 once the AWG mini runner (patch 0014) is in the extension
+    c.maxAwgConcurrent = 0; // 2 once the extension offers the AWG mini runner's pool (patch 0014)
     c.reachStage = true;
     c.needsVpn = true;
     c.platform = QStringLiteral("ios");
     return c;
 }
 
-// The bound of one relayed message by its action (the extension is in another process; every bound is ours): the
-// engine answers scan_cancel after its drain of up to 1.5 s and a scan_start that replaces a running scan after up
-// to 3 s (recipes/awg-apple/README.md "tribe-scan"); a scan_start or scan_add also waits for the extension's
-// lifecycle gate, which a tunnel core stop may hold for up to 2 s; the host-local scan_stop_all waits up to 2 s.
-// Everything else is answered at once.
+// The bound of one relayed message by its action (the extension is in another process; every bound is ours): a
+// scan_start that replaces a running scan is answered after up to 3 s (recipes/awg-apple/README.md "tribe-scan"),
+// and it also waits for the extension's live-peer read (<= 0.5 s) and its lifecycle gate, which a tunnel core stop
+// may hold for up to 2 s; scan_add waits for the gate too; the host-local scan_stop_all waits up to 2 s in the
+// engine. Everything else - scan_cancel included: it answers at once and the final total comes in a later
+// scan_progress with "final" - is answered at once.
 inline int iosScanReplyTimeoutMs(const QByteArray &request)
 {
     const QString action = QJsonDocument::fromJson(request).object().value(QLatin1String("action")).toString();
@@ -60,7 +62,7 @@ inline int iosScanReplyTimeoutMs(const QByteArray &request)
         return 6000;
     if (action == QLatin1String("scan_add"))
         return 3500;
-    if (action == QLatin1String("scan_cancel") || action == QLatin1String("scan_stop_all"))
+    if (action == QLatin1String("scan_stop_all"))
         return 3000;
     return 2000;
 }
