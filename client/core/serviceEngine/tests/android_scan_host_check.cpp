@@ -113,6 +113,16 @@ static void testPending()
     EXPECT(got3 == QList<QByteArray>{"reply-c"} && p.size() == 0 && p.nextDeadlineMs() == -1, "drained");
     const qint64 d = p.add([](const QByteArray &) {}, 1);
     EXPECT(d > c, "ids grow");
+    // ids go to Kotlin as an int: within 1..2^31-1, wrapping, never one still pending
+    EXPECT(kAndroidScanMaxId == 2147483647, "int range");
+    AndroidScanPending w(3);
+    const qint64 w1 = w.add([](const QByteArray &) {}, 100), w2 = w.add([](const QByteArray &) {}, 100), w3 = w.add([](const QByteArray &) {}, 100);
+    EXPECT(w1 == 1 && w2 == 2 && w3 == 3, "ids 1..max");
+    w.take(w2);
+    EXPECT(w.add([](const QByteArray &) {}, 100) == 2, "wraps to the first free id, skipping pending ones");
+    w.take(w1);
+    w.take(w3);
+    EXPECT(w.add([](const QByteArray &) {}, 100) == 3 && w.add([](const QByteArray &) {}, 100) == 1, "keeps wrapping");
 }
 
 

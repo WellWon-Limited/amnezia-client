@@ -14,6 +14,13 @@
 // states of both hosts come through the existing natives (AndroidController::scanReplyReceived / scanHostStateReceived)
 // and are told apart by their source (AndroidScanHost.h androidScanStateRead). A mode change runs the
 // AndroidScanModeSwitch order: at most one host ever gets scan messages.
+// The Kotlin half (feat/asp-kotlin) keeps the in-tunnel wish in the UI process's memory only and re-sends it at every
+// bind of the activity: so C++ sends "off" after every app start in process mode (the first refreshMode), and after a
+// switch OFF it keeps a persisted latch (QSettings kScanInTunnelOnLatchKey) and sends "on" after an app start and at
+// every bind (AndroidController::status) until an in_tunnel:true acknowledgement clears it - so a tunnel service that
+// stored "off" (its own file) is corrected even after a restart. A scan process the client reports lost
+// ({"reason":"scan_process"}: died, refused, the 5 s backstop) is never rebound by itself; the next renewed wish
+// withdraws and re-sends it (Kotlin ignores a repeated setWanted(true)).
 //
 // Nothing here touches the tunnel: no connect, no stop, no restart. "In-tunnel off / on" only closes or opens the
 // in-tunnel probe host inside the tunnel service, never its tunnel. Request bytes carry the scan token and configs:
@@ -33,6 +40,7 @@
 #include <QJniEnvironment>
 #include <QJniObject>
 #include <QObject>
+#include <QSettings>
 #include <QTimer>
 #include <QtCore/qcoreapplication_platform.h>
 
@@ -51,6 +59,17 @@ qint64 monoMs()
 }
 
 constexpr char kScanClient[] = "org/amnezia/vpn/TribeScanServiceClient";
+constexpr char kScanInTunnelOnLatchKey[] = "avpn/scanInTunnelOnUnconfirmed"; // set at a switch OFF, cleared by in_tunnel:true
+
+bool latchLoad() { return QSettings().value(QLatin1String(kScanInTunnelOnLatchKey), false).toBool(); }
+void latchStore(bool on)
+{
+    QSettings s;
+    if (on)
+        s.setValue(QLatin1String(kScanInTunnelOnLatchKey), true);
+    else
+        s.remove(QLatin1String(kScanInTunnelOnLatchKey));
+}
 constexpr char kScanAppNetwork[] = "org/amnezia/vpn/util/net/ScanAppNetwork";
 
 // A missing Kotlin method (an APK without the process lane) throws: cleared here, read as a failure.
@@ -124,7 +143,11 @@ struct AndroidScanHost::State
     // process mode
     AndroidScanModeSwitch sw;
     bool wanted = false;        // the coordinator needs the host (setWanted)
-    bool bound = false;         // TribeScanServiceClient.setWanted(true) was asked and not undone
+    bool bound = false;         // :tribeScan is bound for us (setWanted(true) asked; not lost, not undone)
+    bool kotlinWanted = false;  // what TribeScanServiceClient.setWanted last got
+    bool lost = false;          // the client reported the process gone (scan_process): no rebind until a renewed wish
+    bool onLatch = false;       // after a switch OFF: "on" not yet acknowledged with in_tunnel:true (persisted)
+    bool startResendDone = false; // the latch's resend after this app start went out
     bool appNetStarted = false; // ScanAppNetwork.start() was called and not stopped
     bool pOpen = false;
     bool pHasGen = false;
@@ -155,8 +178,8 @@ struct AndroidScanHost::State
             return QString();
         if (!processMode())
             return QStringLiteral("no_vpn");
-        if (sw.failed())
-            return QStringLiteral("scan_process"); // the mode change failed closed
+        if (sw.failed() || lost)
+            return QStringLiteral("scan_process"); // the mode change failed closed / the process is gone
         if (sw.switching() || !bound || !pReason.size())
             return QStringLiteral("connecting");
         return pReason;
@@ -227,7 +250,14 @@ struct AndroidScanHost::State
             appNetStarted = true;
         }
         if (!bound && wanted && sw.processBindAllowed()) {
+            if (kotlinWanted)
+                jniSetWanted(false); // after a loss: the client binds again only after the wish was withdrawn
             bound = true;
+            lost = false;
+            pOpen = false;
+            pHasGen = false;
+            pReason.clear(); // "connecting" until the (new) process registers
+            kotlinWanted = true;
             jniSetWanted(true);
         }
     }
@@ -235,8 +265,10 @@ struct AndroidScanHost::State
     // stopMonitor: the app's ScanAppNetwork too (not needed now, or leaving process mode: release 140 starts it itself).
     void unbind(bool stopMonitor)
     {
-        if (bound) {
-            bound = false;
+        bound = false;
+        lost = false;
+        if (kotlinWanted) {
+            kotlinWanted = false;
             jniSetWanted(false); // the process stops everything and exits
         }
         pOpen = false;
@@ -257,6 +289,10 @@ struct AndroidScanHost::State
             case AndroidScanModeSwitch::Cmd::InTunnelOff:
             case AndroidScanModeSwitch::Cmd::InTunnelOn: {
                 const bool on = c == AndroidScanModeSwitch::Cmd::InTunnelOn;
+                if (on != onLatch) { // a switch OFF: "on" stays owed until acknowledged; ON: nothing owed
+                    onLatch = on;
+                    latchStore(on);
+                }
                 const bool running = jniInTunnel(on);
                 qInfo() << "AndroidScanHost: in-tunnel host" << (on ? "on" : "off") << (running ? "sent" : "no tunnel service");
                 run(sw.inTunnelDelivered(running, monoMs()));
@@ -275,6 +311,16 @@ struct AndroidScanHost::State
             }
         }
         armMode();
+    }
+
+    // After a switch OFF (also in an earlier run of the app): "on" again, once per app start and at every bind, until
+    // an in_tunnel:true acknowledgement - only while the in-tunnel host is the one in force (never in process mode).
+    void resendOnIfOwed(const char *why)
+    {
+        if (!onLatch || processMode() || sw.relay() != AndroidScanModeSwitch::Relay::InTunnel)
+            return;
+        qInfo() << "AndroidScanHost: in-tunnel host on again (" << why << ")";
+        jniInTunnel(true); // idempotent at the service; the acknowledgement clears the latch
     }
 
     // OFF: the host-local stop-all, answered (its own 3 s bound) before the unbind.
@@ -309,6 +355,7 @@ std::shared_ptr<AndroidScanHost::State> makeState()
 {
     auto s = std::make_shared<AndroidScanHost::State>();
     AndroidScanHost::State *raw = s.get();
+    s->onLatch = latchLoad();
     s->expiry.setSingleShot(true);
     s->modeTimer.setSingleShot(true);
     QObject::connect(&s->expiry, &QTimer::timeout, &s->context, [raw]() {
@@ -358,7 +405,16 @@ std::shared_ptr<AndroidScanHost::State> makeState()
                          const AndroidScanHost::State::Snapshot before = raw->snapshot();
                          if (st.from == AndroidScanState::From::ScanProcess) {
                              // Only the process we bound in process mode; a late state of an unbound one is dropped.
-                             if (raw->processMode() && raw->bound) {
+                             if (raw->processMode() && raw->bound && !st.open && st.reason == QLatin1String("scan_process")) {
+                                 // The client lost it (died, refused, its 5 s backstop) and unbound: no rebind by
+                                 // itself - the next renewed wish withdraws and re-sends it (bind()).
+                                 raw->bound = false;
+                                 raw->lost = true;
+                                 raw->pOpen = false;
+                                 raw->pHasGen = false;
+                                 raw->pReason = st.reason;
+                                 raw->pKind = ScanNetKind::Unknown;
+                             } else if (raw->processMode() && raw->bound) {
                                  raw->pOpen = androidScanProcessOpen(st);
                                  raw->pHasGen = raw->pOpen && st.hasGen;
                                  if (raw->pHasGen)
@@ -371,10 +427,24 @@ std::shared_ptr<AndroidScanHost::State> makeState()
                              raw->hasGen = st.hasGen;
                              if (st.hasGen)
                                  raw->gen = st.gen;
+                             if (st.hasInTunnel && st.inTunnel && raw->onLatch) {
+                                 raw->onLatch = false; // "on" acknowledged: nothing owed any more
+                                 latchStore(false);
+                             }
                              if (st.hasInTunnel)
                                  raw->run(raw->sw.inTunnelState(st.inTunnel, monoMs()));
                          }
                          raw->notify(before);
+                     },
+                     Qt::QueuedConnection);
+    // The activity's status snapshot after every bind to its tunnel service: the own tunnel as it is (also on a cold
+    // start with a live tunnel), and an owed in-tunnel "on" again.
+    QObject::connect(AndroidController::instance(), &AndroidController::status, &s->context,
+                     [raw](AndroidController::ConnectionState state) {
+                         using CS = AndroidController::ConnectionState;
+                         raw->ownTunnel = androidOwnTunnelOf(state == CS::CONNECTED, state == CS::CONNECTING || state == CS::DISCONNECTING
+                                                                                         || state == CS::RECONNECTING);
+                         raw->resendOnIfOwed("bind");
                      },
                      Qt::QueuedConnection);
     QObject::connect(AndroidController::instance(), &AndroidController::connectionStateChanged, &s->context,
@@ -508,6 +578,10 @@ bool AndroidScanHost::refreshMode()
         qInfo() << "AndroidScanHost: probe host mode" << (want ? "process" : "in-tunnel");
         s.run(s.sw.setProcess(want, monoMs()));
         s.notify(before);
+    }
+    if (!s.startResendDone) {
+        s.startResendDone = true;
+        s.resendOnIfOwed("app start"); // the Kotlin side keeps the wish in memory only
     }
     return s.processMode();
 }

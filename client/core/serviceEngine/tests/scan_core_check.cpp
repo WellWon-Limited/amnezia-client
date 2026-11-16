@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <random>
 
 using namespace avpn;
@@ -3992,6 +3993,69 @@ static void splitPathBudget()
     }
 }
 
+
+// The app path of the Android probe process (ScanAppNetwork default_kind, the Kotlin lane 16.11): app requests are
+// admitted and charged by the default physical network, not the tuple's kind; "unknown" (API 31+ before its callback)
+// counts as cellular; the linger starts when that path leaves cellular. Off: release 140 (the tuple's kind).
+static void appPathKind()
+{
+    World ww = baseWorld("app_path", hostAndroidProcess(), ScanNetKind::Wifi);
+    ww.nodes = ownOnly(ww.nodes);
+    QJsonArray nearCap;
+    nearCap << QJsonObject{{QStringLiteral("at_ms"), double(kT0 - 10 * 60000)}, {QStringLiteral("bytes"), double(5242880 - 100000)},
+                           {QStringLiteral("cellular"), true}};
+    ScanOpen o;
+    o.network = withHost(ww.net);
+    for (const bool on : {true, false}) {
+        const auto fresh = [&]() {
+            auto m = std::make_unique<ScanMachine>(ww.caps);
+            m->setPolicy(ScanProcessPolicy::all(on));
+            m->restoreBudget(nearCap);
+            return m;
+        };
+        auto u = fresh(); // unknown: cellular rules (a nearly used cellular hour blocks the scan)
+        u->noteAppPath(true, ScanNetKind::Unknown, kT0);
+        u->opened(o, kT0 + 10);
+        CHECK(on ? (u->phase() == ScanPhase::NoScan && u->view(kT0 + 10).empty.reason == QLatin1String("budget"))
+                 : u->phase() == ScanPhase::Preparing);
+        auto k = fresh(); // known Wi-Fi: Wi-Fi's rules
+        k->noteAppPath(true, ScanNetKind::Wifi, kT0);
+        k->opened(o, kT0 + 10);
+        CHECK(k->phase() == ScanPhase::Preparing);
+        auto c = fresh(); // known cellular under a Wi-Fi tuple: cellular rules
+        c->noteAppPath(true, ScanNetKind::Cellular, kT0);
+        c->opened(o, kT0 + 10);
+        CHECK(on ? c->phase() == ScanPhase::NoScan : c->phase() == ScanPhase::Preparing);
+        // the app path leaves cellular, the tuple unchanged: the linger runs from there
+        auto l = fresh();
+        l->networkChanged(ww.net, ScanCachedResult(), false, kT0);
+        l->noteAppPath(true, ScanNetKind::Cellular, kT0 + 100);
+        l->noteAppPath(true, ScanNetKind::Wifi, kT0 + 1000);
+        CHECK(!on || l->leftCellularAt() == kT0 + 1000);
+        l->opened(o, kT0 + 6000);
+        CHECK(on ? l->phase() == ScanPhase::NoScan : l->phase() == ScanPhase::Preparing);
+        // an unknown path becoming known (the monitor just started) is not a switch: no linger
+        auto q = fresh();
+        q->networkChanged(ww.net, ScanCachedResult(), false, kT0);
+        q->noteAppPath(true, ScanNetKind::Unknown, kT0 + 100);
+        q->noteAppPath(true, ScanNetKind::Wifi, kT0 + 200);
+        CHECK(q->leftCellularAt() < 0);
+        q->opened(o, kT0 + 300);
+        CHECK(q->phase() == ScanPhase::Preparing);
+        auto a = fresh();
+        a->networkChanged(ww.net, ScanCachedResult(), false, kT0);
+        a->noteAppPath(true, ScanNetKind::Cellular, kT0 + 100);
+        a->noteAppPath(true, ScanNetKind::Wifi, kT0 + 1000);
+        a->opened(o, kT0 + 1000 + 31000);
+        CHECK(a->phase() == ScanPhase::Preparing);
+        // no app path (every platform but the Android probe process): the tuple's kind, exactly as before
+        auto n = fresh();
+        n->noteAppPath(false, ScanNetKind::Unknown, kT0);
+        n->opened(o, kT0 + 10);
+        CHECK(n->phase() == ScanPhase::Preparing);
+    }
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -4021,6 +4085,7 @@ int main(int argc, char **argv)
     cooldownSameIdentity();
     appSideOnlyWhenOpen();
     splitPathBudget();
+    appPathKind();
     properties();
     if (g_fail) {
         std::printf("scan_core_check: %d of %d FAILED\n", g_fail, g_total);

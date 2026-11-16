@@ -111,6 +111,11 @@ struct ScanNetFacts {
     QString reportingKey = QStringLiteral("unknown"); // upstreamNetworkKey(...): the only key that leaves the device
     QString gatewayHash;                               // optional local hash of gateway / subnet ("" = none)
     QList<ScanNetSource> appSources;                   // the app process's path monitor element(s)
+    // AVPN android probe process (android-scan-process-plan.md §3.7; ScanAppNetwork default_kind): the path app requests
+    // are admitted and charged by when it is not `kind` (the tuple's identity). hasAppPath false (every other platform):
+    // `kind`, as before. appPathKind Unknown = not known yet (API 31+ before the best-matching callback): cellular.
+    bool hasAppPath = false;
+    ScanNetKind appPathKind = ScanNetKind::Unknown;
 };
 
 // The AmneziaWG mini-session input of ONE own AWG node, from the engine (plan awg-probe-plan.md §3): the
@@ -552,6 +557,8 @@ private:
     void closeScreen();                       // closed(): the screen's app side ends (close / suspend)
     void maybeJoinHost();                     // lateHostJoin
     void setHostWanted(bool want);            // lateHostJoin: IScanHost::setWanted, only on a change
+    void renewHostWish();                     // lateHostJoin: a user's open / retry renews it while the host is not there
+    void noteAppPathNow();                    // splitPathBudget: the app path's kind, read again
     void updateHostWanted();
     bool hostQuiet() const;                   // nothing scanning, no host scan or record left to settle
     void retireScanNam(bool abortNow, const char *why);

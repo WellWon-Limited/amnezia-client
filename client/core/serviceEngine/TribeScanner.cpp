@@ -518,6 +518,7 @@ void TribeScanner::persistCache(const ScanCachedResult &c)
 
 void TribeScanner::notifyNetwork()
 {
+    noteAppPathNow();
     const ScanNetwork n = buildNetwork();
     if (n == m_lastNet)
         return;
@@ -633,7 +634,10 @@ void TribeScanner::hostAvailabilityChanged()
         // Our own release (nothing scanning, every record settled) or a refusal: the element leaves without a network
         // change.
         m_hostGenFolded = false;
-        const ScanNetwork n = buildNetwork();
+        // The tuple without the element (not re-read: the app's monitor stops with the release too).
+        ScanNetwork n = m_lastNet;
+        n.sources.removeAll(m_hostGen);
+        n.hostKind = ScanNetKind::Unknown;
         m_lastNet = n;
         emitLog(QStringLiteral("host released: its element left the tuple"));
         dispatch(m_m.networkSourceReleased(n, cachedFor(n), now()));
@@ -896,6 +900,7 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
         m_active.tokenExpiresAtMs = r.tokenExpiresAtMs;
         if (!m_shade.visible() && m_shade.pendingCount() == 0)
             m_shade = ShadeQueue(shadeTimingFrom(r.view.numbers));
+        noteAppPathNow(); // splitPathBudget: the admission below sees the app path as it is now
         dispatch(m_m.manifestReady(in, t));
     } else {
         if (r.reason == QLatin1String("scanner_off")) {
@@ -1896,7 +1901,7 @@ void TribeScanner::open(bool withCheck)
     m_suspendedOpen = false;
     m_opening = true; // no release in between (the report queue's step below runs before the screen is open)
     if (m_policy.lateHostJoin)
-        setHostWanted(true); // first: the app's own monitor starts (seeded) before the network is read below
+        renewHostWish(); // first: the app's own monitor starts (seeded) before the network is read below
     ScanNetSource g;
     if (!m_hostGenFolded && hostGenerationNow(g)) {
         m_hostGenFolded = true; // the host's element joins the tuple here, before anything is measured
@@ -1909,6 +1914,7 @@ void TribeScanner::open(bool withCheck)
     o.withCheck = withCheck;
     o.connectOnOpen = m_connectOnOpen;
     m_lastNet = o.network;
+    noteAppPathNow();
     emitLog(QStringLiteral("open with_check=%1").arg(withCheck));
     dispatch(m_m.reportQueueState(m_engine->reportQueueFull(), now()));
     m_opening = false;
@@ -1936,6 +1942,8 @@ void TribeScanner::retry()
 {
     if (m_serverOff)
         return; // the server's switch is off: no retry loop of requests
+    renewHostWish();  // lateHostJoin: the user's retry renews the wish (no automatic rebind after a loss)
+    noteAppPathNow();
     dispatch(m_m.retryTapped(now()));
 }
 
@@ -2317,6 +2325,26 @@ void TribeScanner::setHostWanted(bool want)
     m_releaseRequested = !want;
     emitLog(want ? QStringLiteral("host wanted") : QStringLiteral("host released"));
     m_host->setWanted(want);
+}
+
+// lateHostJoin: a user-driven open / retry renews the wish while the host is not Available (after a loss the host
+// side binds again only on a renewed wish - never by itself); otherwise the wish only follows changes.
+void TribeScanner::renewHostWish()
+{
+    if (!m_policy.lateHostJoin || !m_host)
+        return;
+    if (m_host->availability() != ScanHostAvailability::Available)
+        m_hostWantedSent = false;
+    setHostWanted(true);
+}
+
+// splitPathBudget: the app path's kind as the engine sees it now (Android probe process: default_kind).
+void TribeScanner::noteAppPathNow()
+{
+    if (!m_policy.splitPathBudget)
+        return;
+    const ScanNetFacts f = m_engine->network();
+    m_m.noteAppPath(f.hasAppPath, f.appPathKind, now());
 }
 
 // Needed while the screen is open and the app in front, or while host work is not settled (bounded: the records'

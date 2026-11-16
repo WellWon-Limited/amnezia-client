@@ -166,7 +166,13 @@ struct FakeEngine : IScanEngine {
     std::function<void(const QString &, quint64)> lightHook; // set by the world: answers the facts (with the ask id)
 
     ScanCurrent current() const override { return cur; }
-    ScanNetFacts network() const override { return net; }
+    mutable std::function<void()> onNetworkRead; // tests: the coordinator read the network now
+    ScanNetFacts network() const override
+    {
+        if (onNetworkRead)
+            onNetworkRead();
+        return net;
+    }
     void fillManifestInput(ScanManifestInput &in) const override
     {
         in.ownNodes = own;
@@ -487,10 +493,13 @@ struct FakeHost : IScanHost {
     QList<bool> wantedCalls;
     QList<qint64> wantedAt;
     quint64 nextEpoch = 0x5c5c5c5c5c5c0001ULL;
+    std::function<void(bool)> onWanted; // tests: the app's own monitor follows the wish (ScanAppNetwork start / stop)
     void setWanted(bool w) override
     {
         wantedCalls << w;
         wantedAt << ev->clock->t;
+        if (onDemand && onWanted)
+            onWanted(w);
         if (!onDemand)
             return;
         if (!w) { // unbound: the process exits; its element is gone
@@ -505,6 +514,8 @@ struct FakeHost : IScanHost {
             });
             return;
         }
+        if (avail != ScanHostAvailability::Available)
+            reason = QStringLiteral("connecting"); // a bind under way (also a renewed one after a loss)
         ev->at(bindMs, [this]() { // bound: registered, pinned, its element known (a fresh epoch per process start)
             if (wantedCalls.isEmpty() || !wantedCalls.last() || avail == ScanHostAvailability::Available)
                 return;
@@ -3783,6 +3794,8 @@ static void caseProcessOwnNam()
         w.host.gen = kScanServiceGen;
         w.host.genKnown = true;
         w.liveOn(QStringLiteral("4:xray"));
+        // scan 1's live probe (warm, data) as usual; scan 2's warm request spans the tunnel transition below
+        w.liveScript = {{120, false}, {120, false}, {600, false}, {120, false}};
         w.start();
         QList<QPointer<QNetworkAccessManager>> made;
         w.s->onNetworkManager = [&made](QNetworkAccessManager *n) { made << QPointer<QNetworkAccessManager>(n); };
@@ -3839,13 +3852,6 @@ static void caseProcessOwnNam()
             CHECK(!w.liveNams.at(i).isEmpty() && w.liveNams.at(i) != second);
         for (const QString &n : w.liveNams)
             CHECK(!n.isEmpty()); // both live probe requests always on a scan manager, never the app's
-        // a network change with nothing sent after it (the result is shown): the manager is retired all the same
-        QPointer<QNetworkAccessManager> shown = made.last();
-        CHECK(!shown.isNull());
-        w.engine.net.appSources[0].counter = 3;
-        w.s->networkChanged();
-        flushDeletes();
-        CHECK(shown.isNull());
         // the screen closes: released once idle (here at once: nothing of it is in flight)
         QPointer<QNetworkAccessManager> last = made.last();
         w.s->close();
@@ -3855,6 +3861,27 @@ static void caseProcessOwnNam()
         for (const auto &n : made)
             CHECK(n.isNull()); // nothing of a scan's managers outlives it
     }
+    // a network change with nothing sent after it (the result is shown, the screen open): retired all the same
+    g_case = QStringLiteral("process_own_nam_change_while_shown");
+    World r(capsAndroidProcess());
+    r.host.gen = kScanServiceGen;
+    r.host.genKnown = true;
+    r.start();
+    QList<QPointer<QNetworkAccessManager>> rm;
+    r.s->onNetworkManager = [&rm](QNetworkAccessManager *n) { rm << QPointer<QNetworkAccessManager>(n); };
+    r.s->setNetworkManagerFactory([](QObject *parent) { return new QNetworkAccessManager(parent); });
+    r.s->setPolicy(ScanProcessPolicy::all(true));
+    r.s->open();
+    r.run(20000);
+    CHECK_EQ(r.phase(), QStringLiteral("done"));
+    CHECK(!rm.isEmpty() && !rm.last().isNull());
+    const QPointer<QNetworkAccessManager> shown = rm.last();
+    const int sent = int(r.http.sent.size());
+    r.engine.net.appSources[0].counter = 3;
+    r.s->networkChanged();
+    flushDeletes();
+    CHECK_EQ(int(r.http.sent.size()), sent); // nothing went out after the change...
+    CHECK(shown.isNull());                   // ...and the manager of the old path is gone
 }
 
 // appSideOnlyWhenOpen (§3.5): the screen closes while the live probe's warm request is in flight - its data request
@@ -3946,7 +3973,25 @@ static void caseProcessHostLifecycle()
         w.start();
         if (on)
             w.s->setPolicy(ScanProcessPolicy::all(true));
+        if (on) {
+            auto epoch = std::make_shared<quint64>(0xa1a1a1a1a1a10000ULL);
+            w.host.onWanted = [&w, epoch](bool wanted) { // ScanAppNetwork start (seeded, a new epoch) / stop
+                if (wanted)
+                    w.engine.net.appSources = {ScanNetSource{QStringLiteral("app"), ++*epoch, 1}};
+                else
+                    w.engine.net.appSources.clear();
+            };
+            w.engine.net.appSources.clear(); // not running before the screen opens
+        }
+        bool wantedAtEveryRead = true; // the app's monitor is started (by the wish) before the network is read
+        w.engine.onNetworkRead = [&w, &wantedAtEveryRead]() {
+            if (w.host.wantedCalls.isEmpty() || !w.host.wantedCalls.last())
+                wantedAtEveryRead = false;
+        };
         w.s->open();
+        w.engine.onNetworkRead = nullptr;
+        if (on)
+            CHECK(wantedAtEveryRead);
         if (!on) {
             CHECK(w.host.wantedCalls.isEmpty());
             w.run(w.s->machine().tunables().stopMs + 1000); // never bound: release 140's "connecting" bound
@@ -3970,14 +4015,17 @@ static void caseProcessHostLifecycle()
         w.run(3000); // nothing left to settle: released, the element leaves silently
         CHECK(w.host.wantedCalls.last() == false);
         CHECK(scanNetSourceOf(w.s->lastNetwork().sources, QStringLiteral("scan_service")) == nullptr);
+        CHECK(scanNetSourceOf(w.s->lastNetwork().sources, QStringLiteral("app")) != nullptr); // only the host's element left
         CHECK_EQ(w.s->machine().cooldownUntil(), cool);
         CHECK_EQ(w.phase(), QStringLiteral("done"));
-        // reopened inside the cooldown: the last result (S6), the host bound again
+        CHECK_EQ(w.s->view().value(QStringLiteral("verified")).toInt(), verified); // the result stays current
+        // reopened inside the cooldown: the app's monitor restarted (a new epoch) - same network, so the cooldown holds
+        // (keepCooldownOnSameIdentity) and no new scan starts; the rows are the cache now (S6 without a linger, §3.5)
         w.s->open();
         w.run(500);
         CHECK_EQ(manifestCalls(w), 1);
-        CHECK_EQ(w.phase(), QStringLiteral("done"));
-        CHECK_EQ(w.s->view().value(QStringLiteral("verified")).toInt(), verified);
+        CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
+        CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("cooldown"));
         CHECK(w.host.wantedCalls.last() == true);
         // the app goes to the background: the screen closes (remembered), the host is released
         w.s->suspendForBackground();
@@ -4063,6 +4111,76 @@ static void caseScanNamSettings()
     CHECK(pd.isNull());
 }
 
+
+// The app path (ScanAppNetwork default_kind) is read again right before the scan is admitted: "unknown" at open (API
+// 31+ before its callback) is cellular; known as Wi-Fi by the time the manifest is in, the scan runs under Wi-Fi's
+// rules (no cap). Kept unknown: the cellular cap.
+static void caseProcessAppPath()
+{
+    for (const bool known : {true, false}) {
+        g_case = known ? QStringLiteral("process_app_path_known") : QStringLiteral("process_app_path_unknown");
+        World w(capsAndroidProcess());
+        w.host.gen = kScanServiceGen;
+        w.host.genKnown = true;
+        w.host.pinKind = ScanNetKind::Wifi;
+        w.engine.net.hasAppPath = true;
+        w.engine.net.appPathKind = ScanNetKind::Unknown;
+        w.server.manifestLatency = 300;
+        w.start();
+        w.s->setPolicy(ScanProcessPolicy::all(true));
+        w.s->open();
+        w.run(100);
+        if (known)
+            w.engine.net.appPathKind = ScanNetKind::Wifi; // the callback fired while the manifest was on its way
+        w.run(1000);
+        CHECK_EQ(w.host.count("scan_start"), 1);
+        const qint64 grant = w.grantOf(w.s->machine().scanId());
+        if (known)
+            CHECK_EQ(grant, qint64(-1));
+        else
+            CHECK(grant > 0 && grant < 1572864);
+    }
+}
+
+// No automatic rebind after the scan process was lost (died, refused, its backstop) - the user's «Повторить» renews
+// the wish (the Kotlin side binds again only after a renewed one), and the scan goes on once it is back.
+static void caseProcessRenewAfterLoss()
+{
+    for (const bool on : {true, false}) {
+        g_case = on ? QStringLiteral("process_renew_after_loss") : QStringLiteral("process_renew_after_loss_flags_off");
+        World w(capsAndroidProcess());
+        w.host.onDemand = on;
+        w.host.avail = on ? ScanHostAvailability::Unavailable : ScanHostAvailability::Available;
+        w.host.reason = QStringLiteral("connecting");
+        w.host.gen = kScanServiceGen;
+        w.host.genKnown = !on;
+        w.start();
+        if (on)
+            w.s->setPolicy(ScanProcessPolicy::all(true));
+        w.s->open();
+        w.run(20000);
+        CHECK_EQ(w.phase(), QStringLiteral("done"));
+        const int wishes = int(w.host.wantedCalls.count(true));
+        // the process is gone without our asking
+        w.host.avail = ScanHostAvailability::Unavailable;
+        w.host.reason = QStringLiteral("scan_process");
+        w.host.genKnown = false;
+        w.host.onAvailabilityChanged();
+        w.run(40000); // past the cooldown; nothing rebinds by itself
+        CHECK_EQ(int(w.host.wantedCalls.count(true)), wishes);
+        w.s->retry();
+        if (!on) {
+            CHECK(w.host.wantedCalls.isEmpty()); // release 140: no wish at all
+            continue;
+        }
+        CHECK_EQ(int(w.host.wantedCalls.count(true)), wishes + 1); // renewed by the user's retry
+        w.run(20000);
+        CHECK_EQ(w.phase(), QStringLiteral("done"));
+        CHECK_EQ(manifestCalls(w), 2);
+        CHECK_EQ(w.host.count("scan_start"), 2);
+    }
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -4121,6 +4239,8 @@ int main(int argc, char **argv)
     caseProcessHostLifecycle();
     caseScanNamSettings();
     caseProcessRecordByPin();
+    caseProcessAppPath();
+    caseProcessRenewAfterLoss();
     if (g_fail) {
         std::fprintf(stderr, "scanner_facade_check: %d of %d checks FAILED\n", g_fail, g_checks);
         return 1;

@@ -189,6 +189,10 @@ inline bool androidScanReplyGen(const QByteArray &reply, ScanNetSource &out)
     return true;
 }
 
+// Request ids go to the scan process as a Java int (TribeScanServiceClient.message(int id, ...)) and come back as a
+// long (QtAndroidController.onScanReply): they stay within 1..2^31-1, wrapping and skipping an id still pending.
+inline constexpr qint64 kAndroidScanMaxId = 2147483647;
+
 // Requests in flight, each bound to its id and its deadline. A reply completes only its own id, once; an expired
 // id is gone (its late reply is dropped). Pure: the host drives it with its clock and one timer.
 class AndroidScanPending
@@ -196,9 +200,16 @@ class AndroidScanPending
 public:
     using ReplyFn = std::function<void(const QByteArray &)>;
 
+    explicit AndroidScanPending(qint64 maxId = kAndroidScanMaxId) : m_maxId(qMax<qint64>(1, maxId)) {}
+
     qint64 add(ReplyFn fn, qint64 deadlineMs)
     {
-        const qint64 id = ++m_lastId;
+        for (qint64 n = 0; n <= m_maxId; ++n) { // bounded: the table never holds 2^31 requests
+            m_lastId = m_lastId >= m_maxId ? 1 : m_lastId + 1;
+            if (!m_items.contains(m_lastId))
+                break;
+        }
+        const qint64 id = m_lastId;
         m_items.insert(id, Item{std::move(fn), deadlineMs});
         return id;
     }
@@ -246,6 +257,7 @@ private:
         ReplyFn fn;
         qint64 deadlineMs = 0;
     };
+    qint64 m_maxId = kAndroidScanMaxId;
     qint64 m_lastId = 0;
     QHash<qint64, Item> m_items;
 };

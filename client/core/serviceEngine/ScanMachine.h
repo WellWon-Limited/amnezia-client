@@ -681,6 +681,26 @@ public:
         return scanHostPathCellular(m_net.hostKind, scanAppCellularAt(appPath(), now));
     }
     qint64 leftCellularAt() const { return m_leftCellularAt; }
+    // The Android probe process's app path (ScanAppNetwork default_kind, the Kotlin lane 16.11): under splitPathBudget
+    // app requests are admitted and charged by it; present = false (every other host) = the tuple's kind, as before.
+    // Unknown (not known yet) counts as cellular. The linger starts when a KNOWN cellular path is seen leaving - not
+    // when an unknown one becomes known (the monitor just started: nothing was seen switching).
+    void noteAppPath(bool present, ScanNetKind kind, qint64 now)
+    {
+        now = clock(now);
+        if (!present) {
+            m_appPathPresent = false;
+            return;
+        }
+        if (!m_appPathPresent)
+            m_lastKnownAppKind = m_net.kind; // the tuple's kind is the path's last known one
+        if (kind != ScanNetKind::Unknown) {
+            noteDefaultKind(m_lastKnownAppKind, kind, now);
+            m_lastKnownAppKind = kind;
+        }
+        m_appPathPresent = true;
+        m_appPathKind = kind;
+    }
 
     // --- screen -----------------------------------------------------------------------------------------------
     ScanStep opened(const ScanOpen &o, qint64 now)
@@ -893,10 +913,18 @@ private:
             m_leftCellularAt = now;
     }
 
+    // The app path's kind now: the noted default network (Unknown = cellular), else the tuple's kind.
+    ScanNetKind appPathKindNow() const
+    {
+        if (!m_appPathPresent)
+            return m_net.kind;
+        return m_appPathKind == ScanNetKind::Unknown ? ScanNetKind::Cellular : m_appPathKind;
+    }
+
     ScanAppPath appPath() const
     {
         ScanAppPath p;
-        p.defaultKind = m_net.kind;
+        p.defaultKind = appPathKindNow();
         p.leftCellularAtMs = m_leftCellularAt;
         p.linger = m_policy.cellularLinger;
         p.lingerS = m_t.cellularLingerS;
@@ -920,7 +948,8 @@ private:
     {
         if (m_phase == ScanPhase::Connecting || m_phase == ScanPhase::Preparing) {
             // Nothing measured yet: the scan simply targets the new network.
-            noteDefaultKind(m_net.kind, n.kind, now);
+            if (!m_appPathPresent)
+                noteDefaultKind(m_net.kind, n.kind, now); // with its own app path, that path decides (noteAppPath)
             m_net = n;
             m_scanNet = n;
             m_rowsKey = n.key;
@@ -2018,7 +2047,8 @@ private:
         // keepCooldownOnSameIdentity (plan §3.5, S6 without a linger): a new monitor epoch of the same kind, key and
         // fingerprint is not another network for the manual cooldown.
         const bool keepCooldown = m_policy.keepCooldownOnSameIdentity && scanNetworkSameIdentity(m_net, n);
-        noteDefaultKind(m_net.kind, n.kind, now);
+        if (!m_appPathPresent)
+            noteDefaultKind(m_net.kind, n.kind, now); // with its own app path, that path decides (noteAppPath)
         m_net = n;
         // Fresh rows of the old generation are no longer current evidence: they stay only as cache rows of
         // their own fingerprint (shown with their age if it matches); unproven live rows go.
@@ -3979,6 +4009,9 @@ private:
     ScanProcessPolicy m_policy;        // all off = release 140 (ScanTypes.h)
     qint64 m_leftCellularAt = -1;      // cellularLinger: when the default network was seen leaving cellular
     bool m_tunnelPathCellular = true;  // amendment A-2: the tunnel's outer path (unknown = cellular)
+    bool m_appPathPresent = false;     // the app path is its own fact (Android probe process: default_kind)
+    ScanNetKind m_appPathKind = ScanNetKind::Unknown;
+    ScanNetKind m_lastKnownAppKind = ScanNetKind::Unknown; // its last KNOWN kind (the linger's "left cellular")
     bool m_scanAdmitCellular = false;  // splitPathBudget: this scan was admitted under the cellular rules
     ScanBudgetLedger m_ledger;
     ScanPhase m_phase = ScanPhase::Idle;
