@@ -517,7 +517,7 @@ static void startPath()
     tribeScanBeforeTunnelChange("awg_activate");
     QList<QString> order = fake::engine().orderSnapshot();
     const QList<QString> want = {QStringLiteral("arm:en7"), QStringLiteral("scan_message:scan_start"),
-                                 QStringLiteral("stop_all:2000"), QStringLiteral("kill"), QStringLiteral("disarm")};
+                                 QStringLiteral("stop_all:2000"), QStringLiteral("disarm")}; // no kill: the engine confirmed
     if (order != want)
         std::fprintf(stderr, "  order: %s\n", qPrintable(order.join(QLatin1Char(' '))));
     CHECK_EQ(order, want);
@@ -611,8 +611,7 @@ static void startPath()
     CHECK_EQ(h.host->scanStopAll(), 0);
     CHECK(waitFor([]() { return countOf(fake::engine().orderSnapshot(), QStringLiteral("disarm")) == 1; }));
     order = fake::engine().orderSnapshot();
-    CHECK(order.size() >= 5 && order.at(2) == QStringLiteral("stop_all:500") && order.at(3) == QStringLiteral("kill")
-          && order.at(4) == QStringLiteral("disarm"));
+    CHECK(order.size() >= 4 && order.at(2) == QStringLiteral("stop_all:500") && order.at(3) == QStringLiteral("disarm"));
 
     // scan_start rate: 6 in 10 s, the 7th is the service's refusal and never reaches the engine.
     fake::engine().reset();
@@ -782,6 +781,17 @@ static void awgParts()
     const QJsonObject startOff = obj(tribeScanHostOptions(g.now(), &u, &off));
     CHECK(!startOff.contains(QLatin1String("awg_probe_binary")) && !startOff.contains(QLatin1String("awg_live_peer")));
 
+    CHECK(tribeScanAwgDecide(bin, upNoPeer, false).unavailable == QStringLiteral("awg_live_peer_unknown"));
+    CHECK(tribeScanAwgDecide(bin, unknown, false).unavailable == QStringLiteral("awg_live_peer_unknown"));
+    CHECK(tribeScanAwgDecide(bin, up, false).unavailable.isEmpty() && tribeScanAwgDecide(QString(), upNoPeer, false).unavailable.isEmpty());
+    const QByteArray capsRaw = R"({"type":"scan_caps","version":"tribe-scan-v1","max_full_concurrent":2,"kinds":["xray_full"],"can_verify_composite":true,"needs_vpn":false})";
+    CHECK(tribeScanAddAwgUnavailable(capsRaw, QString()) == capsRaw); // untouched without a reason
+    CHECK(obj(tribeScanAddAwgUnavailable(capsRaw, QStringLiteral("awg_live_peer_unknown"))).value(QLatin1String("awg_unavailable")).toString()
+          == QStringLiteral("awg_live_peer_unknown"));
+    CHECK(tribeScanAddAwgUnavailable(R"({"error":"internal"})", QStringLiteral("awg_live_peer_unknown")) == QByteArray(R"({"error":"internal"})"));
+    CHECK(tribeScanInspectRequest(R"({"action":"scan_add","scan_id":"s","candidates":[{"kind":"xray_leg"},{"kind":"awg_mini"}]})").hasAwgMini);
+    CHECK(!tribeScanInspectRequest(R"({"action":"scan_add","scan_id":"s","candidates":[{"kind":"xray_leg"}]})").hasAwgMini);
+
     // The binary check: only a binary that answers `probe --abi` with the ABI passes.
     QTemporaryDir tmp;
     const QString good = script(tmp.path(), QStringLiteral("good"),
@@ -853,11 +863,32 @@ static void awgHost()
           && peer.value(QLatin1String("endpoint")).toString() == h.awgLive.endpoint);
     CHECK_EQ(h.send(R"({"action":"scan_caps"})", &r), 0);
     CHECK(lastOptions().contains(QLatin1String("awg_probe_binary")) && !lastOptions().contains(QLatin1String("awg_live_peer")));
-    // A live tunnel whose peer is unknown, or a daemon whose state cannot be told: no binary at all.
+    // A live tunnel whose peer is unknown, or a daemon whose state cannot be told: no binary at all, and the
+    // caps say why (host-only "awg_unavailable", the reason the iOS host gives).
+    CHECK(!obj(r).contains(QLatin1String("awg_unavailable"))); // peer known above: no reason
     h.awgLive.publicKey.clear();
     h.awgLive.endpoint.clear();
     CHECK_EQ(h.send(R"({"action":"scan_caps"})", &r), 0);
     CHECK(!lastOptions().contains(QLatin1String("awg_probe_binary")));
+    CHECK_EQ(obj(r).value(QLatin1String("awg_unavailable")).toString(), QStringLiteral("awg_live_peer_unknown"));
+    CHECK(scanDecodeReply(r).kind == ScanHostReplyKind::Caps); // the app's decoder ignores the addition
+    // A start or an add carrying awg_mini sessions is refused like on iOS (the coordinator sends it again
+    // without them and marks those rows); the engine never sees it.
+    QJsonObject awgStart = obj(startRequest(QStringLiteral("a3w")));
+    {
+        QJsonArray cands = awgStart.value(QLatin1String("candidates")).toArray();
+        QJsonObject c0 = cands.at(0).toObject();
+        c0.insert(QStringLiteral("kind"), QStringLiteral("awg_mini"));
+        cands.append(c0);
+        awgStart.insert(QStringLiteral("candidates"), cands);
+    }
+    const int engineCalls = fake::engine().snapshot().size();
+    h.clock += 2000;
+    CHECK_EQ(h.send(QJsonDocument(awgStart).toJson(QJsonDocument::Compact), &r), 0);
+    CHECK_EQ(r, QByteArray(R"({"error":"internal","detail":"awg_live_peer_unknown"})"));
+    CHECK_EQ(h.send(R"({"action":"scan_add","scan_id":"a2","candidates":[{"id":"9","kind":"awg_mini","config":"{}"}]})", &r), 0);
+    CHECK_EQ(r, QByteArray(R"({"error":"internal","detail":"awg_live_peer_unknown"})"));
+    CHECK_EQ(fake::engine().snapshot().size(), engineCalls);
     h.clock += 2000;
     CHECK_EQ(h.send(startRequest(QStringLiteral("a3")), &r), 0);
     CHECK(!lastOptions().contains(QLatin1String("awg_probe_binary")) && !lastOptions().contains(QLatin1String("awg_live_peer")));
@@ -865,6 +896,8 @@ static void awgHost()
     h.clock += 2000;
     CHECK_EQ(h.send(startRequest(QStringLiteral("a4")), &r), 0);
     CHECK(!lastOptions().contains(QLatin1String("awg_probe_binary")));
+    CHECK_EQ(h.send(R"({"action":"scan_caps"})", &r), 0);
+    CHECK_EQ(obj(r).value(QLatin1String("awg_unavailable")).toString(), QStringLiteral("awg_live_peer_unknown"));
     // No probe-capable binary: nothing either, whatever the tunnel.
     h.awgLive.state = 0;
     {
@@ -873,6 +906,7 @@ static void awgHost()
     }
     CHECK_EQ(h.send(R"({"action":"scan_caps"})", &r), 0);
     CHECK(!lastOptions().contains(QLatin1String("awg_probe_binary")));
+    CHECK(!obj(r).contains(QLatin1String("awg_unavailable"))); // no binary: caps simply offer no awg_mini
     {
         QMutexLocker l(&h.uplinkMutex);
         h.awgBinary = bin;
@@ -1007,12 +1041,30 @@ static void teardownTests()
     CHECK(scanDecodeReply(r).kind == ScanHostReplyKind::Ack);
     CHECK_EQ(fake::engine().orderSnapshot(),
              (QList<QString>{QStringLiteral("stop_all:0"), QStringLiteral("arm:en7"), QStringLiteral("scan_message:scan_start")}));
-    // A child that does not die in time refuses new scans as well (until the engine confirms).
+    // The stop carries the epoch of the change (the engine refuses older starts as stale_epoch), and the
+    // zero-wait check that cleared the refusal carried the same epoch.
+    {
+        double stopEpoch = -1, zeroEpoch = -1;
+        for (const fake::Call &c : fake::engine().snapshot())
+            if (c.what == QStringLiteral("stop_all") && c.waitMs == 0)
+                zeroEpoch = double(c.epoch);
+        CHECK(zeroEpoch == epoch0 + 1);
+        fake::engine().reset();
+        fake::engine().reply = ack;
+        h.host->stopAllBeforeTunnelChange("xray_stop");
+        for (const fake::Call &c : fake::engine().snapshot())
+            if (c.what == QStringLiteral("stop_all"))
+                stopEpoch = double(c.epoch);
+        CHECK(stopEpoch == epoch0 + 2);
+        CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("kill")), 0); // confirmed: no belt
+    }
+    // A stop the engine does not confirm and a child that does not die in time: refused as well.
     fake::engine().reset();
     fake::engine().reply = ack;
     h.killResult = -1;
-    fake::engine().stopAllResult = true;
+    fake::engine().stopAllResult = false;
     h.host->stopAllBeforeTunnelChange("awg_deactivate");
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("kill")), 1);
     h.killResult = 0;
     fake::engine().stopAllResult = false;
     h.clock += 2000;

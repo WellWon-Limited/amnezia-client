@@ -13,7 +13,9 @@
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QDir>
 #include <QFile>
+#include <QTemporaryDir>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -24,6 +26,13 @@
 
 #include <arpa/inet.h>
 #include <atomic>
+#include <csignal>
+#include <libproc.h>
+#include <spawn.h>
+#include <sys/proc_info.h>
+#include <sys/wait.h>
+#include <vector>
+extern char **environ;
 #include <cstdio>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -68,6 +77,185 @@ static QJsonObject vless(const QString &tag, int port)
                                                                      {"port", port},
                                                                      {"users", QJsonArray{QJsonObject{{"id", "6b0e6e1c-0f5b-4e1e-9d1a-2a3b4c5d6e7f"},
                                                                                                       {"encryption", "none"}}}}}}}}}};
+}
+
+template <typename P>
+static bool waitUntil(P pred, int ms)
+{
+    QElapsedTimer t;
+    t.start();
+    while (!pred()) {
+        if (t.elapsed() > ms)
+            return false;
+        QThread::msleep(5);
+    }
+    return true;
+}
+
+// This process's AF_INET / AF_INET6 sockets (the probe instances live in it).
+static int inetSockets()
+{
+    const int bytes = proc_pidinfo(::getpid(), PROC_PIDLISTFDS, 0, nullptr, 0);
+    if (bytes <= 0)
+        return -1;
+    std::vector<proc_fdinfo> fds(size_t(bytes) / sizeof(proc_fdinfo) + 32);
+    const int got = proc_pidinfo(::getpid(), PROC_PIDLISTFDS, 0, fds.data(), int(fds.size() * sizeof(proc_fdinfo)));
+    int n = 0;
+    for (int i = 0; i < got / int(sizeof(proc_fdinfo)); ++i) {
+        if (fds[size_t(i)].proc_fdtype != PROX_FDTYPE_SOCKET)
+            continue;
+        socket_fdinfo si;
+        if (proc_pidfdinfo(::getpid(), fds[size_t(i)].proc_fd, PROC_PIDFDSOCKETINFO, &si, sizeof(si)) == int(sizeof(si))
+            && (si.psi.soi_family == AF_INET || si.psi.soi_family == AF_INET6))
+            ++n;
+    }
+    return n;
+}
+
+// Every child of this process, alive or not yet reaped.
+static int children()
+{
+    pid_t pids[256];
+    return proc_listchildpids(::getpid(), pids, sizeof(pids));
+}
+
+static pid_t spawnHelper(const QString &path, const QStringList &args)
+{
+    QList<QByteArray> store{path.toLocal8Bit()};
+    for (const QString &a : args)
+        store << a.toLocal8Bit();
+    std::vector<char *> argv;
+    for (QByteArray &b : store)
+        argv.push_back(b.data());
+    argv.push_back(nullptr);
+    pid_t pid = -1;
+    return posix_spawn(&pid, store.first().constData(), nullptr, nullptr, argv.data(), environ) == 0 ? pid : -1;
+}
+
+static QString awgCandidateConfig(int ifIndex, int udpPort, int tcpPort)
+{
+    const QString uapi = QStringLiteral("private_key=%1\nlisten_port=0\nreplace_peers=true\npublic_key=%2\nendpoint=127.0.0.1:%3\n"
+                                        "replace_allowed_ips=true\nallowed_ip=127.0.0.1/32\n")
+                             .arg(QString(QStringLiteral("11")).repeated(32), QString(QStringLiteral("22")).repeated(32))
+                             .arg(udpPort);
+    return QString::fromUtf8(QJsonDocument(QJsonObject{{"uapi", uapi},
+                                                       {"address", "10.8.0.2/32"},
+                                                       {"mtu", 1280},
+                                                       {"bound_if", ifIndex},
+                                                       {"prime_echo_target", QJsonValue::Null},
+                                                       {"probe", QJsonObject{{"host", "example.com"}, {"ip", "127.0.0.1"}, {"port", tcpPort}}}})
+                                 .toJson(QJsonDocument::Compact));
+}
+
+// A scan stopped through the service's own stop (the epoch message) while one probe is in flight: when the
+// stop answers true, no probe child of this process and no probe socket is left; with a hung child the
+// stop still answers within its bound.
+static void stopProofs(const TribeScanDeps &deps, const ScanNetSource &gen, const TribeScanUplink &lo, qint64 &epoch)
+{
+    const QString helper = qEnvironmentVariable("TRIBE_SCAN_SLEEPER");
+    const QString probeBin = qEnvironmentVariable("TRIBE_AWG_PROBE_BIN");
+    CHECK(!helper.isEmpty() && !probeBin.isEmpty());
+    if (helper.isEmpty() || probeBin.isEmpty())
+        return;
+    CHECK(children() == 0);
+    const auto startScan = [&](const QString &id, const ScanHostCandidate &c, const QString &awgBinary) {
+        ScanStartRequest r;
+        r.scanId = id;
+        r.deadlineMs = 60000;
+        r.probeBase = QStringLiteral("https://127.0.0.1:%1").arg(closedLoopbackPort());
+        r.token = QStringLiteral("stop-proof-token-0123456789");
+        r.limits.concurrency = c.kind == ScanProbeKind::XrayFull ? 1 : 0;
+        r.limits.legConcurrency = c.kind == ScanProbeKind::XrayLeg ? 1 : 0;
+        r.limits.awgConcurrency = c.kind == ScanProbeKind::AwgMini ? 1 : 0;
+        r.limits.ttfbMs = 15000;
+        r.limits.totalMs = 30000;
+        r.limits.stallMs = 10000;
+        r.limits.awgHandshakeMs = 5000; // the contract maximum: the child waits that long
+        r.limits.entryIpSpacingMs = 0;
+        r.limits.stage1StaggerMs = 0;
+        r.candidates = {c};
+        TribeScanAwgOptions awg;
+        awg.binary = awgBinary;
+        const QByteArray raw = deps.message(scanCompact(scanEncodeStart(r)), tribeScanHostOptions(gen, &lo, &awg, epoch));
+        const ScanHostReply a = scanDecodeReply(raw);
+        if (a.kind != ScanHostReplyKind::Ack)
+            std::fprintf(stderr, "  start %s refused: %s\n", qPrintable(id), raw.left(200).constData());
+        return a.kind == ScanHostReplyKind::Ack;
+    };
+    const auto stopNow = [&](int waitMs, qint64 *elapsed) {
+        ++epoch; // a tunnel change
+        QElapsedTimer t;
+        t.start();
+        const bool ok = deps.stopAll(waitMs, epoch);
+        *elapsed = t.elapsed();
+        return ok;
+    };
+    qint64 took = 0;
+
+    // 1. An Xray leg stalled on a path that accepts and never answers.
+    const int holdPort = closedLoopbackPort();
+    const pid_t holder = spawnHelper(helper, {QStringLiteral("--hold"), QString::number(holdPort)});
+    CHECK(holder > 0);
+    CHECK(waitUntil([&]() {
+        const int s = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = htons(quint16(holdPort));
+        const bool up = ::connect(s, reinterpret_cast<sockaddr *>(&a), sizeof(a)) == 0;
+        ::close(s);
+        return up;
+    }, 5000));
+    const int base = inetSockets();
+    ScanHostCandidate leg;
+    leg.id = QStringLiteral("leg-stall");
+    leg.kind = ScanProbeKind::XrayLeg;
+    leg.config = QString::fromUtf8(QJsonDocument(QJsonObject{{"outbound", vless("leg", holdPort)}, {"dns", QJsonArray()}}).toJson(QJsonDocument::Compact));
+    leg.costBytes = 83456;
+    CHECK(startScan(QStringLiteral("stop-leg"), leg, QString()));
+    CHECK(waitUntil([&]() { return inetSockets() > base; }, 5000)); // the leg's connection is open
+    CHECK(stopNow(3000, &took));
+    const int afterLeg = inetSockets();
+    std::printf("stop during an Xray leg: true after %lld ms, sockets %d -> %d (baseline %d)\n", qlonglong(took), base + 1, afterLeg, base);
+    CHECK(afterLeg == base);
+    ::kill(holder, SIGKILL);
+    int st = 0;
+    ::waitpid(holder, &st, 0);
+    // A start of the epoch before that stop is refused by the engine itself (the service drops it earlier).
+    const ScanHostReply stale = scanDecodeReply(deps.message(R"({"action":"scan_add","scan_id":"stop-leg","candidates":[]})",
+                                                             tribeScanHostOptions(gen, nullptr, nullptr, epoch - 1)));
+    CHECK(stale.kind == ScanHostReplyKind::Error && stale.errorCode == QStringLiteral("stale_epoch"));
+
+    // 2. A real AmneziaWG probe child waiting for a handshake that never comes.
+    CHECK(children() == 0);
+    ScanHostCandidate awgc;
+    awgc.id = QStringLiteral("awg-wait");
+    awgc.kind = ScanProbeKind::AwgMini;
+    awgc.config = awgCandidateConfig(lo.index, closedLoopbackPort(), closedLoopbackPort());
+    awgc.costBytes = 90000;
+    CHECK(startScan(QStringLiteral("stop-awg"), awgc, probeBin));
+    CHECK(waitUntil([&]() { return tribeScanProbeChildPids(probeBin).size() == 1; }, 5000));
+    CHECK(stopNow(3000, &took));
+    const int kidsAfterAwg = children();
+    std::printf("stop during an AmneziaWG probe child: true after %lld ms, children %d, sockets %d (baseline %d)\n",
+                qlonglong(took), kidsAfterAwg, inetSockets(), base);
+    CHECK(kidsAfterAwg == 0); // killed AND reaped by the engine
+    CHECK(inetSockets() == base);
+
+    // 3. A hung child (reads its job, never answers): the stop still answers within its bound.
+    QTemporaryDir tmp;
+    const QString hung = QDir(tmp.path()).filePath(QStringLiteral("amneziawg-go"));
+    CHECK(QFile::copy(helper, hung));
+    QFile::setPermissions(hung, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    CHECK(startScan(QStringLiteral("stop-hung"), awgc, hung));
+    CHECK(waitUntil([&]() { return tribeScanProbeChildPids(hung).size() == 1; }, 5000));
+    const bool hungStopped = stopNow(2000, &took);
+    std::printf("stop with a hung probe child: %s after %lld ms (bound 2000 ms), children %d\n", hungStopped ? "true" : "false",
+                qlonglong(took), children());
+    CHECK(hungStopped);
+    CHECK(took <= 2000 + 1500); // the bound, with room for a loaded machine (an upper bound only)
+    CHECK(children() == 0);
+    CHECK(inetSockets() == base);
 }
 
 int main(int argc, char **argv)
@@ -250,7 +438,9 @@ int main(int argc, char **argv)
     CHECK(stop && QJsonDocument::fromJson(QByteArray(stop)).object().value(QLatin1String("stopped")).toBool());
     if (stop)
         amnezia_xray_free(stop);
-    CHECK(deps.stopAll(500));
+    qint64 epoch = 1;
+    CHECK(deps.stopAll(500, epoch));
+    stopProofs(deps, gen, lo, epoch);
     CHECK(g_tunnelCallback.load() == 0);
     std::printf("tribe_scan_engine_check: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

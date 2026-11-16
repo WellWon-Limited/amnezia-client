@@ -152,7 +152,16 @@ struct TribeScanAwgOptions {
     QString livePeerKey; // with a live tunnel: at least one of the two
     QString livePeerEndpoint;
     bool livePeer = false;
+    // Why awg_mini is not offered although the probe binary is there: "awg_live_peer_unknown" (a tunnel is
+    // up and its peer cannot be told, or the daemon's state cannot be read); "" otherwise.
+    QString unavailable;
 };
+inline constexpr char kTribeAwgLivePeerUnknown[] = "awg_live_peer_unknown";
+
+// The one host-only addition the service makes to an engine reply: "awg_unavailable": <reason> in a
+// scan_caps reply (ignored by decoders that do not know it). Returns the reply untouched when `reason` is
+// empty or the reply is not scan_caps.
+QByteArray tribeScanAddAwgUnavailable(const QByteArray &capsReply, const QString &reason);
 TribeScanAwgOptions tribeScanAwgDecide(const QString &binary, const TribeScanAwgLive &live, bool stale);
 
 // The probe binary check: `path` is a regular executable file (not a symlink), owned by root and not
@@ -194,6 +203,7 @@ struct TribeScanRequestInfo {
     QString action;
     QString scanId;
     qint64 deadlineMs = -1;
+    bool hasAwgMini = false; // a candidate of kind awg_mini (scan_start / scan_add)
 };
 TribeScanRequestInfo tribeScanInspectRequest(const QByteArray &message);
 bool tribeScanKnownAction(const QString &action);
@@ -223,14 +233,18 @@ TribeScanRouteEvent tribeScanRouteEvent(const char *msg, qsizetype len, int upli
 //    could then hit an unrelated process. Returns the number killed; -1 = some did not die in time.
 QStringList tribeScanParseProcArgs(const QByteArray &procargs2);
 bool tribeScanIsProbeChild(const QString &exePath, const QStringList &argv, const QString &binaryPath);
+QList<qint64> tribeScanProbeChildPids(const QString &binaryPath); // alive or zombie: `<binaryPath> probe` children
 int tribeScanKillProbeChildren(const QString &binaryPath, int deathWaitMs = kTribeScanChildDeathMs);
 
 // --- what the host runs on ---------------------------------------------------------------------------------------
 
 struct TribeScanDeps {
-    // The engine (amnezia_xray_scan_message / amnezia_xray_scan_stop_all in production).
+    // The engine (amnezia_xray_scan_message in production). stopAll = the host-only message
+    // {"action":"scan_stop_all","wait_ms":n} with {"host_epoch":E}: true = nothing of any scan is alive
+    // (instances, jobs, probe children killed and reaped, access attempts); the engine refuses starts / adds
+    // with a lower host_epoch afterwards (stale_epoch).
     std::function<QByteArray(const QByteArray &message, const QByteArray &hostOptions)> message;
-    std::function<bool(int waitMs)> stopAll;
+    std::function<bool(int waitMs, qint64 hostEpoch)> stopAll;
     std::function<TribeScanUplink()> uplink;
     // The scan-lifetime kill-switch exemption (macOS pf; no-ops elsewhere). arm: 1 = armed, 0 = not
     // needed (no kill switch of ours), -1 = needed but failed - the scan is then refused, because probes
@@ -242,8 +256,9 @@ struct TribeScanDeps {
     // thread, at the arrival of each message).
     std::function<QString()> awgProbeBinary;
     std::function<TribeScanAwgLive()> awgLive;
-    // Kills the engine's probe children (tribeScanKillProbeChildren on the service's amneziawg-go); returns
-    // the number killed, -1 = some did not die in time. Any thread.
+    // The belt after a stop the engine did not confirm: kills the engine's probe children
+    // (tribeScanKillProbeChildren on the service's amneziawg-go); returns the number killed, -1 = some did not
+    // die in time. Never called after a confirmed stop (the engine killed and reaped them itself). Any thread.
     std::function<int()> killProbeChildren;
     bool routeMonitor = true; // the macOS PF_ROUTE listener
 };

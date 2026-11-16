@@ -76,10 +76,9 @@ QTL=(-framework QtCore -framework QtNetwork -framework QtRemoteObjects -Wl,-rpat
 INC=(-I"$HERE" -I"$ROOT/service/server" -I"$ROOT/client" -I"$ROOT/ipc" -I"$ROOT/client/mozilla/shared" -I"$GEN")
 CXX=(clang++ -std=c++17 -fPIC -Wall -Wno-deprecated-declarations)
 
-# A stand-in for the probe binary in the child-kill check (it only sleeps; killed by the check).
-printf '#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n' > "$GEN/sleeper.c"
-cc -o "$GEN/sleeper" "$GEN/sleeper.c"
-export TRIBE_SCAN_SLEEPER="$GEN/sleeper"
+# The test stand-in (scan_helper.c): a sleeper, a hung `amneziawg-go probe`, a TCP holder.
+cc -o "$GEN/scan_helper" "$HERE/scan_helper.c"
+export TRIBE_SCAN_SLEEPER="$GEN/scan_helper"
 
 # 1
 "${CXX[@]}" -I"$HERE/fake_bindings" "${INC[@]}" "${QTI[@]}" \
