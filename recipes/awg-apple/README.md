@@ -428,7 +428,10 @@ only, no verdict). The tunnel's callback may be armed, rejecting or cleared: pro
 1 on iOS / 2 on the macOS NE; `limits.leg_concurrency` for `xray_leg`, capped at 6; `limits.awg_concurrency` for `awg_mini`, capped
 at 2 on iOS / 4 on the macOS NE, offered only with patch 0014 - see "awg_mini" below), at most ONE
 probe core instance alive at
-once on iOS (a full probe, or one leg instance with up to 24 legs), in queue order. `xray_full`: the
+once on iOS (a full probe, or one leg instance with up to 24 legs), in queue order; a leg instance
+closes in the background after its last leg, and its slot is free only once it has closed (gate
+`TestTribeScanInstanceCapSlowClose`: a slow close, the live count sampled every millisecond, the
+memory guard never measuring during a close). `xray_full`: the
 whole sanitized profile with its inbounds, `api`, `stats`, `metrics` and `log` removed, dialled with
 `core.Dial` carrying the removed inbound's tag (routing rules on `inboundTag` still match): no
 listener, no port, no credential. `xray_leg`: config `{"outbound": ..., "dns": [...]}` (host

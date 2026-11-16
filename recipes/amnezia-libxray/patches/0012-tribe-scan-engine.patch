@@ -1633,10 +1633,10 @@ index 0000000..b968f79
 +}
 diff --git a/tribescan/engine.go b/tribescan/engine.go
 new file mode 100644
-index 0000000..e226b0a
+index 0000000..f9c6c7c
 --- /dev/null
 +++ b/tribescan/engine.go
-@@ -0,0 +1,1161 @@
+@@ -0,0 +1,1173 @@
 +// Package tribescan is the probe engine of the Tribe VPN Scanner: the host side of the app's
 +// tribe-scan-v1 contract (ScanHostContract.h, wire.go).
 +//
@@ -2038,22 +2038,34 @@ index 0000000..e226b0a
 +	}
 +}
 +
++// closeBatchLocked closes a batch's leg instance in the background. Its instance slot is released only
++// after the instance is closed: until then it is alive (LiveWork counts it, its memory is not back),
++// so the cap and the memory guard must not let the next instance start.
 +func (s *Scan) closeBatchLocked(b *batch) {
 +	b.closeOnce.Do(func() {
-+		if b.inst != nil {
-+			inst := b.inst
-+			b.inst = nil
-+			s.closers.Add(1)
-+			liveWork.closers.Add(1)
-+			go func() {
-+				defer func() { s.closers.Done(); liveWork.closers.Add(-1) }()
-+				s.closeInstance(inst)
++		inst, slot := b.inst, b.slot
++		b.inst, b.slot = nil, false
++		if inst == nil {
++			if slot {
++				s.instances--
++			}
++			return
++		}
++		s.closers.Add(1)
++		liveWork.closers.Add(1)
++		go func() {
++			defer s.closers.Done()
++			defer func() { // closed (closeInstance recovers a panicking Close): no longer closing, then the slot
++				liveWork.closers.Add(-1)
++				if slot {
++					s.mu.Lock()
++					s.instances--
++					s.mu.Unlock()
++					s.kick() // the dispatcher may start the next instance now
++				}
 +			}()
-+		}
-+		if b.slot {
-+			b.slot = false
-+			s.instances--
-+		}
++			s.closeInstance(inst)
++		}()
 +	})
 +}
 +
@@ -4898,10 +4910,10 @@ index 0000000..36cbc04
 +}
 diff --git a/tribescan/legs_test.go b/tribescan/legs_test.go
 new file mode 100644
-index 0000000..eb3874a
+index 0000000..95e4d04
 --- /dev/null
 +++ b/tribescan/legs_test.go
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,317 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -4985,6 +4997,67 @@ index 0000000..eb3874a
 +		if d.Error != "" {
 +			t.Fatalf("%+v", d)
 +		}
++	}
++	assertNoInstances(t)
++}
++
++// A leg instance closes in the background after its batch's last leg; its instance slot is free only
++// once it is closed, so with a slow close (an iPhone under memory pressure) the next instance still
++// waits: the live count never passes the cap, at any moment (sampled every millisecond, not only when
++// a job starts), and the memory guard never measures while an instance is still closing.
++func TestTribeScanInstanceCapSlowClose(t *testing.T) {
++	e := newKitEnv(t)
++	plat := e.plat
++	plat.MaxInstances = 1
++	plat.MaxLegsPerInstance = 2
++	maxLive := liveMax(&plat)
++	// The memory guard (before every new instance, and every 250 ms of a probe) must never measure
++	// while an instance is still closing: its memory is not back yet.
++	var guardSawClosing atomic.Int64
++	plat.MemStartMinMB = 1
++	plat.AvailableMB = func() float64 {
++		if LiveWork().Closers > 0 {
++			guardSawClosing.Add(1)
++		}
++		return 1 << 20
++	}
++	SetCloseInstanceHook(func() { time.Sleep(250 * time.Millisecond) })
++	defer SetCloseInstanceHook(nil)
++	var sampled atomic.Int64
++	stop := make(chan struct{})
++	sampler := make(chan struct{})
++	go func() {
++		defer close(sampler)
++		for {
++			select {
++			case <-stop:
++				return
++			case <-time.After(time.Millisecond):
++			}
++			for n, seen := LiveWork().Instances, sampled.Load(); n > seen && !sampled.CompareAndSwap(seen, n); seen = sampled.Load() {
++			}
++		}
++	}()
++	var cands []map[string]any
++	for i := 0; i < 6; i++ { // 3 leg instances of 2 legs
++		cands = append(cands, KitLegCandidate(fmt.Sprintf("leg%d", i), VlessOutbound("p", e.vless), nil, nil))
++	}
++	cands = append(cands, KitFullCandidate("full", e.vless))
++	r := KitRun(t, KitRequest("s-slow-close", e.srv.Base(), map[string]any{"concurrency": 1, "leg_concurrency": 2}, 30000, cands...),
++		"", plat, 40*time.Second)
++	close(stop)
++	<-sampler
++	if len(r.Data()) != 7 {
++		t.Fatalf("data %d", len(r.Data()))
++	}
++	for _, d := range r.Data() {
++		if d.Error != "" {
++			t.Fatalf("%+v", d)
++		}
++	}
++	if maxLive.Load() != 1 || sampled.Load() != 1 || guardSawClosing.Load() != 0 {
++		t.Fatalf("instances alive at once with a cap of 1: in jobs %d, sampled %d; memory guard calls during a close %d",
++			maxLive.Load(), sampled.Load(), guardSawClosing.Load())
 +	}
 +	assertNoInstances(t)
 +}
