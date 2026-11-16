@@ -14,8 +14,9 @@
 //
 //   scan_lab_e2e register                 POST /v1/trial (as the app: WG public key, device id, platform macos)
 //                                         + GET /v1/subscription?app_version=..., writes $LAB/device.json
-//   scan_lab_e2e scan A|B|C|D             one scenario (A Wi-Fi, B cellular budget, C stop mid-scan,
-//                                         D server switch off mid-run); journal on stdout, evidence JSON
+//   scan_lab_e2e scan A|B|C|D|S           one scenario (A Wi-Fi, B cellular budget, C stop mid-scan,
+//                                         D server switch off mid-run, S = A's single scan, used with a
+//                                         server-side number override); journal on stdout, evidence JSON
 //                                         in $LAB/runs/<scenario>.json
 // Env: TRIBE_SCAN_LAB=1, SCAN_LAB_DIR (default ~/avpn-build/scan-lab), SCAN_LAB_API (http://127.0.0.1:48481),
 //      SCAN_LAB_SWITCH_OFF (scenario D: a command that turns v1_scanner off), TRIBE_SCAN_LAB_ROOTS (the
@@ -50,6 +51,7 @@
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QRemoteObjectHost>
+#include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QThread>
@@ -542,7 +544,7 @@ int doRegister(QNetworkAccessManager &nam)
     const QJsonObject body{{QStringLiteral("public_key"), publicKey}, {QStringLiteral("device_id"), deviceId},
                            {QStringLiteral("platform"), QStringLiteral("macos")}, {QStringLiteral("model"), QStringLiteral("scan-lab")}};
     const HttpResult t = httpCall(nam, QStringLiteral("POST"), QStringLiteral("/v1/trial"), QJsonDocument(body).toJson(QJsonDocument::Compact), QString());
-    out(QStringLiteral("POST /v1/trial -> %1 %2").arg(t.status).arg(QString::fromUtf8(t.body).left(200).replace(QRegularExpression(QStringLiteral("\"subscription_token\":\"[^\"]+\"")), QStringLiteral("\"subscription_token\":\"<redacted>\""))));
+    out(QStringLiteral("POST /v1/trial -> %1 %2").arg(t.status).arg(QString::fromUtf8(t.body).replace(QRegularExpression(QStringLiteral("\"subscription_token\":\"[^\"]+\"")), QStringLiteral("\"subscription_token\":\"<redacted>\"")).left(300)));
     if (t.status != 200)
         return 1;
     const QString token = QJsonDocument::fromJson(t.body).object().value(QStringLiteral("subscription_token")).toString();
@@ -576,6 +578,65 @@ bool applyConfig(QNetworkAccessManager &nam)
             .arg(int(TuningStore::flag(QStringLiteral("upstream_nodes"), false)))
             .arg(scanNums.join(QLatin1Char(' '))));
     return sigOk && parsed;
+}
+
+// The probe side's TCP connections of this process still open: remote ports of the lab's proxies (link relays) and
+// of the probe host's fronts (every front but the app's API front). The engine runs in this process.
+int probeSocketsLeft(QString *detail)
+{
+    const QJsonObject w = readJson(g_lab + QStringLiteral("/world/world.json"));
+    QSet<int> ports;
+    for (const QJsonValue &v : w.value(QStringLiteral("servers")).toArray())
+        ports.insert(v.toObject().value(QStringLiteral("port")).toInt());
+    for (const QJsonValue &v : w.value(QStringLiteral("fronts")).toArray())
+        if (v.toObject().value(QStringLiteral("name")).toString() != QLatin1String("app"))
+            ports.insert(v.toObject().value(QStringLiteral("port")).toInt());
+    QProcess p;
+    p.start(QStringLiteral("/usr/sbin/lsof"), {QStringLiteral("-nP"), QStringLiteral("-a"), QStringLiteral("-p"),
+                                               QString::number(QCoreApplication::applicationPid()), QStringLiteral("-iTCP")});
+    p.waitForFinished(10000);
+    int n = 0;
+    QStringList lines;
+    for (const QString &line : QString::fromUtf8(p.readAllStandardOutput()).split(QLatin1Char('\n'))) {
+        const int arrow = line.indexOf(QLatin1String("->"));
+        if (arrow < 0)
+            continue;
+        const QString remote = line.mid(arrow + 2).section(QLatin1Char(' '), 0, 0);
+        const int port = remote.section(QLatin1Char(':'), -1).toInt();
+        if (ports.contains(port)) {
+            ++n;
+            lines << line.simplified();
+        }
+    }
+    if (detail)
+        *detail = lines.join(QStringLiteral(" | "));
+    return n;
+}
+
+// Tries the machine's report paths in the current state; returns true when a schema-5 report reached the server.
+bool reportPath(TribeScanner &scanner, LabEngine &engine, const QString &when)
+{
+    const int before = engine.reportIds.size();
+    scanner.tapCheck();
+    const bool viaCheck = waitFor([&]() { return engine.reportIds.size() > before; }, 2000);
+    if (!viaCheck)
+        scanner.tapReportLink();
+    const bool started = viaCheck || waitFor([&]() { return engine.reportIds.size() > before; }, 2000);
+    const QString phase = scanner.view().value(QStringLiteral("phase")).toString();
+    if (!started) {
+        out(QStringLiteral("REPORT: no report path %1 (phase %2; card needs a live connection, the link exists in empty/no_scan only)").arg(when, phase));
+        evt(QStringLiteral("report_path"), {{QStringLiteral("when"), when}, {QStringLiteral("phase"), phase}, {QStringLiteral("started"), false}});
+        return false;
+    }
+    engine.lastBenchStatus = 0;
+    waitFor([&]() { return engine.lastBenchStatus != 0; }, 10000);
+    check(engine.lastBenchStatus == 201, QStringLiteral("report %1 via %2 in phase %3: POST /v1/bench/report (doctor schema 5) -> %4")
+                                             .arg(when, viaCheck ? QStringLiteral("tapCheck") : QStringLiteral("tapReportLink"), phase)
+                                             .arg(engine.lastBenchStatus));
+    evt(QStringLiteral("report_path"), {{QStringLiteral("when"), when}, {QStringLiteral("phase"), phase}, {QStringLiteral("started"), true},
+                                        {QStringLiteral("status"), engine.lastBenchStatus}});
+    spin(1500);
+    return engine.lastBenchStatus == 201;
 }
 
 int doScan(QNetworkAccessManager &nam, const QString &scenario)
@@ -663,23 +724,40 @@ int doScan(QNetworkAccessManager &nam, const QString &scenario)
         return p == QLatin1String("done") || p == QLatin1String("empty") || p == QLatin1String("no_scan");
     };
     QJsonObject result;
-    if (scenario == QLatin1String("A") || scenario == QLatin1String("B")) {
+    if (scenario == QLatin1String("A") || scenario == QLatin1String("B") || scenario == QLatin1String("S")) {
         scanner.open();
         check(waitFor(terminal, 60000), QStringLiteral("scan reached a final phase: %1").arg(phaseOf(scanner)));
         spin(3000); // outcomes, release, final totals
         out(QStringLiteral("final view: ") + lastView);
         result.insert(QStringLiteral("final_view"), QJsonObject::fromVariantMap(scanner.view()));
-        // The full check («Проверить и отправить отчёт»), else the empty state's report link.
-        scanner.tapCheck();
-        if (!waitFor([&]() { return !engine.reportIds.isEmpty(); }, 3000)) {
-            out(QStringLiteral("tapCheck started no report check; trying tapReportLink"));
-            scanner.tapReportLink();
-            waitFor([&]() { return !engine.reportIds.isEmpty(); }, 3000);
+        // The full check («Проверить и отправить отчёт») needs the card (a live connection); the report link
+        // exists in Empty / NoScan only. Desktop with the VPN off and working rows: neither (recorded, not a failure).
+        reportPath(scanner, engine, QStringLiteral("after the scan"));
+        if (scenario == QLatin1String("A")) {
+            // A second scan on the same network after the manual cooldown: the stored manifest is revalidated
+            // (If-None-Match -> 304) and the token comes from POST /v1/scan/token.
+            const qint64 cd = scanner.view().value(QStringLiteral("cooldown_ends_at_ms")).toLongLong();
+            if (cd > nowMs())
+                spin(int(qMin<qint64>(cd - nowMs() + 300, 35000)));
+            int mark = g_events.size();
+            out(QStringLiteral("SECOND SCAN (retry after the cooldown)"));
+            scanner.retry();
+            spin(300);
+            check(waitFor(terminal, 60000), QStringLiteral("second scan reached a final phase: %1").arg(phaseOf(scanner)));
+            spin(3000);
+            bool m304 = false, tok = false;
+            for (int i = mark; i < g_events.size(); ++i) {
+                const QJsonObject e = g_events.at(i).toObject();
+                if (e.value(QStringLiteral("ev")).toString() != QLatin1String("http"))
+                    continue;
+                if (e.value(QStringLiteral("path")).toString() == QLatin1String("/v1/scan/manifest") && e.value(QStringLiteral("status")).toInt() == 304)
+                    m304 = true;
+                if (e.value(QStringLiteral("path")).toString() == QLatin1String("/v1/scan/token") && e.value(QStringLiteral("status")).toInt() == 200)
+                    tok = true;
+            }
+            check(m304 && tok, QStringLiteral("second scan: manifest revalidated 304 (%1) and token from /v1/scan/token (%2)").arg(int(m304)).arg(int(tok)));
+            result.insert(QStringLiteral("second_view"), QJsonObject::fromVariantMap(scanner.view()));
         }
-        check(!engine.reportIds.isEmpty(), QStringLiteral("the machine started a report check (%1)").arg(engine.reportIds.join(QLatin1Char(','))));
-        waitFor([&]() { return engine.lastBenchStatus != 0; }, 10000);
-        check(engine.lastBenchStatus == 201, QStringLiteral("POST /v1/bench/report (doctor schema 5) accepted: %1").arg(engine.lastBenchStatus));
-        spin(1500);
         scanner.close();
         spin(2000);
     } else if (scenario == QLatin1String("C")) {
@@ -693,9 +771,12 @@ int doScan(QNetworkAccessManager &nam, const QString &scenario)
         out(QStringLiteral("STOP pressed in phase %1").arg(phaseOf(scanner)));
         evt(QStringLiteral("stop_pressed"), {{QStringLiteral("phase"), phaseOf(scanner)}});
         scanner.stop();
-        check(waitFor(terminal, 15000), QStringLiteral("after stop a final phase: %1").arg(phaseOf(scanner)));
+        // «Остановить» ends the scan and closes the screen (closeScreenRequested): the machine goes idle.
+        check(waitFor([&]() { return terminal() || phaseOf(scanner) == QLatin1String("idle"); }, 15000),
+              QStringLiteral("after stop: phase %1, screen open %2").arg(phaseOf(scanner)).arg(int(scanner.screenOpen())));
         spin(4000); // freeze ack, drain, final totals, release
         result.insert(QStringLiteral("final_view"), QJsonObject::fromVariantMap(scanner.view()));
+        reportPath(scanner, engine, QStringLiteral("after the stop"));
         scanner.close();
         spin(1500);
     } else if (scenario == QLatin1String("D")) {
@@ -744,6 +825,14 @@ int doScan(QNetworkAccessManager &nam, const QString &scenario)
             if (e.toObject().value(QStringLiteral("ev")).toString() == QLatin1String("http"))
                 ++after;
         check(after == before, QStringLiteral("while scanner_off, open/retry made no request (%1 -> %2)").arg(before).arg(after));
+        // The server switch back on (the operator); the screen still shows NoScan scanner_off: its report link
+        // sends the check to a server that validates schema 5 again.
+        const QString on = qEnvironmentVariable("SCAN_LAB_SWITCH_ON");
+        QProcess p2;
+        p2.start(QStringLiteral("/bin/bash"), {QStringLiteral("-c"), on});
+        waitFor([&]() { return p2.state() == QProcess::NotRunning; }, 20000);
+        out(QStringLiteral("SERVER SWITCH ON again: exit %1").arg(p2.exitCode()));
+        reportPath(scanner, engine, QStringLiteral("in NoScan scanner_off"));
         scanner.close();
         spin(500);
     }
@@ -759,7 +848,12 @@ int doScan(QNetworkAccessManager &nam, const QString &scenario)
     check(static_cast<LoopbackOnlyNam &>(nam).blocked == 0, QStringLiteral("no app request went to a non-loopback host"));
     check(engine.userConnects == 0 && engine.rowCalls == 0, QStringLiteral("the scan never asked the engine to connect (desktop, VPN off)"));
 
-    // Nothing of the engine left alive: the engine's own stop answers stopped=true at once.
+    // Nothing of the probes left alive: no probe-side connection of this process, and the engine's own stop
+    // answers stopped=true.
+    QString left;
+    const int leftN = probeSocketsLeft(&left);
+    check(leftN == 0, QStringLiteral("no probe connection left open after the scan (%1) %2").arg(leftN).arg(left));
+    result.insert(QStringLiteral("probe_sockets_left"), leftN);
     char *stop = amnezia_xray_scan_stop_all(3000);
     const QString stopReply = QString::fromUtf8(stop);
     amnezia_xray_free(stop);
@@ -797,6 +891,6 @@ int main(int argc, char **argv)
         return doRegister(nam);
     if (mode == QLatin1String("scan") && argc > 2)
         return doScan(nam, QString::fromLocal8Bit(argv[2]));
-    std::printf("usage: scan_lab_e2e register | scan A|B|C|D\n");
+    std::printf("usage: scan_lab_e2e register | scan A|B|C|D|S\n");
     return 2;
 }
