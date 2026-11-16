@@ -25,11 +25,14 @@ import os
 // AWG mini probe (patch 0014): this host passes what the runner needs - the physical interface index and, on an
 // AmneziaWG tunnel, `awg_live_peer` (the adapter's current peer) with scan_start; it refuses awg_mini candidates
 // when that peer cannot be read, and stops every scan before a peer change of the live tunnel. Its pool is
-// offered (lowered by memory headroom); the app gates it. Build 140's in-place peer switch must call
-// tribeScanStopAllIfUsed first (PacketTunnelProvider+DataWatch.swift tribeSwitchConfiguration). The adapter's own
-// backend stops, pauses and replacements (review F2) end every scan through the adapter's tribeBackendWillRestart
-// callback (awg-apple patch 0015, tribeScanAttachAdapter): a synchronous engine stop bounded to 600 ms, without the
-// lifecycle gate - see tribeScanBackendWillRestart. A socket rebind keeps scans.
+// offered (lowered by memory headroom); the app gates it. The adapter's own backend stops, pauses and replacements
+// (review F2) end every scan through the adapter's tribeBackendWillRestart callback (awg-apple patch 0015,
+// tribeScanAttachAdapter): a synchronous engine stop bounded to 600 ms, without the lifecycle gate - see
+// tribeScanBackendWillRestart. The data-watch in-place switch (build 141) is one of them: the adapter's
+// switchBackend stops the engine itself (its wgTurnOff) and calls the existing hook
+// TribeBackendHook.before(.restart, tribeBackendWillRestart) right before it, so the scans end there;
+// tribeSwitchConfiguration(_:) (PacketTunnelProvider+DataWatch.swift) only resolves the candidate's configuration
+// and may return nil - it stops nothing. A socket rebind keeps scans.
 
 /// The adapter's backend-restart callback (awg-apple patch 0015: `tribeBackendWillRestart`, called synchronously on
 /// the adapter's work queue right before stop / pause / restart / rebind; nil = no callback). Reached through this
