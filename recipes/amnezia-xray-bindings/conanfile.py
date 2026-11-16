@@ -194,7 +194,7 @@ class AmneziaXrayBindings(ConanFile):
                      "github.com/xtls/xray-core/common/log")
             # engine 0012 and the exports of 0001 next to a restarting singleton core.
             self.run("go test -race -count=1 -tags tribescan_testkit ./tribescan")
-            self.run("go test -race -count=1 -tags tribescan_testkit -run '^TestTribeScanBindingsExport$' .")
+            self.run("go test -race -count=1 -tags tribescan_testkit -run '^TestTribeScanBindings(Export|AwgChild)$' .")
 
     def build(self):
         with chdir(self, self.source_folder):
