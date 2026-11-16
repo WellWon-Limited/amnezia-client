@@ -2699,3 +2699,65 @@ bool IosController::isTestFlight() {
     return receiptURL && [[receiptURL lastPathComponent] isEqualToString:@"sandboxReceipt"];
 }
 
+
+// AVPN (Scanner, plan scanner-client-plan.md §2.3, lane L4): the app side of the probe host channel
+// ({"action":"scan_*"}, PacketTunnelProvider+Scan.swift). The same session as checkStatus (a retained manager,
+// sendProviderMessage), but the bytes travel as they are: the tribe-scan-v1 JSON is decoded only by the Scanner's
+// coordinator (ScanHostContract.h), never here, and never logged (it carries the scan token and the configs).
+bool IosController::scanHostRunning()
+{
+    NETunnelProviderManager *tunnel = retainedCurrentTunnel();
+    if (!tunnel)
+        return false;
+    const NEVPNStatus status = tunnel.connection.status;
+    [tunnel release];
+    return status == NEVPNStatusConnected || status == NEVPNStatusReasserting;
+}
+
+void IosController::sendScanMessage(const QByteArray &message, int timeoutMs,
+                                    std::function<void(ScanSendResult, const QByteArray &)> done)
+{
+    if (!done)
+        return;
+    if (QThread::currentThread() != thread()) {
+        QMetaObject::invokeMethod(this, [this, message, timeoutMs, done] { sendScanMessage(message, timeoutMs, done); },
+                                  Qt::QueuedConnection);
+        return;
+    }
+    // Exactly once (reply, nil reply, send error and the deadline race for one flag), always queued onto this
+    // thread - never from inside this call.
+    const auto finished = std::make_shared<std::atomic_bool>(false);
+    const auto finish = [this, finished, done](ScanSendResult result, const QByteArray &bytes) {
+        QMetaObject::invokeMethod(this, [finished, done, result, bytes] {
+            if (!finished->exchange(true))
+                done(result, bytes);
+        }, Qt::QueuedConnection);
+    };
+    NETunnelProviderManager *tunnel = retainedCurrentTunnel();
+    if (!tunnel || (tunnel.connection.status != NEVPNStatusConnected
+                    && tunnel.connection.status != NEVPNStatusReasserting)) {
+        if (tunnel)
+            [tunnel release];
+        finish(ScanSendResult::NeedsVpn, QByteArray()); // the host lives in the extension: it is not running
+        return;
+    }
+    QTimer::singleShot(qBound(200, timeoutMs, 10000), this, [finished, done] {
+        if (!finished->exchange(true))
+            done(ScanSendResult::Timeout, QByteArray());
+    });
+    NSData *data = message.toNSData();
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        // tunnel: our retain is released at the end of the block (checkStatus pattern); the block keeps data.
+        NETunnelProviderSession *session = (NETunnelProviderSession *)tunnel.connection;
+        NSError *sendError = nil;
+        const BOOL sent = [session sendProviderMessage:data returnError:&sendError responseHandler:^(NSData *response) {
+            finish(response ? ScanSendResult::Reply : ScanSendResult::NoReply,
+                   response ? QByteArray::fromNSData(response) : QByteArray());
+        }];
+        if (!sent || sendError) {
+            qWarning() << "IosController::sendScanMessage : send failed";
+            finish(ScanSendResult::NoReply, QByteArray());
+        }
+        [tunnel release];
+    });
+}

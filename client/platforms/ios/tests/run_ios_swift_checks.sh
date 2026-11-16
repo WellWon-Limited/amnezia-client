@@ -49,6 +49,25 @@ xcrun --sdk macosx swiftc -Onone -parse-as-library \
     "$SCRIPT_DIR/UpstreamLeaseTests.swift"
 "$WORK_DIR/upstream_lease_tests" "$REPO_ROOT/client/core/serviceEngine/tests/vectors"
 
+# AVPN (Scanner, lane L4): the extension's probe host relay (TribeScanHost.swift) against stub engine symbols,
+# replaying scan_host_vectors.json byte for byte, + the source gate of its wiring into the provider (nothing
+# of the scan host reaches xraySocketProtectionFailed / cancelTunnelWithError; stop-all before every core
+# stop, restart and peer change).
+echo "== 1b-scan хостовый Swift-тест хоста сканера (векторы C++) + проверка точек вызова =="
+xcrun --sdk macosx swiftc -Onone -parse-as-library \
+    -o "$WORK_DIR/scan_bridge_tests" \
+    "$IOS_DIR/TribeScanHost.swift" \
+    "$IOS_DIR/XraySocketCallbackLifecycle.swift" \
+    "$SCRIPT_DIR/ScanBridgeTests.swift"
+"$WORK_DIR/scan_bridge_tests" "$REPO_ROOT/client/core/serviceEngine/tests/vectors"
+bash "$SCRIPT_DIR/check_ios_scan_wiring.sh"
+# The app side's pure parts (IosScanHost.h) against the app's decoder; needs Qt for macOS.
+if [[ -d "${QT_ROOT:-$HOME/Qt/6.11.1/macos}" ]]; then
+    OUT_DIR="$WORK_DIR/ios-scan-host" bash "$SCRIPT_DIR/build_ios_scan_host_check.sh"
+else
+    echo "iOS scan host check: SKIPPED (no Qt for macOS; set QT_ROOT)"
+fi
+
 # AVPN (upstream nodes): --ne-typecheck = every Swift source of the NE target (list as in
 # client/ios/networkextension/CMakeLists.txt) typechecked for iphoneos against the conan packages
 # awg-apple 3.1.4-tribe.12 (wireguard.h with LibXrayTribeHTTP), hev-socks5-tunnel 2.15.0 and
@@ -56,19 +75,21 @@ xcrun --sdk macosx swiftc -Onone -parse-as-library \
 if [[ "${1:-}" == "--ne-typecheck" ]]; then
     echo "== 1c typecheck цели NE (iphoneos, пакеты conan) =="
     PATH="$HOME/Library/Python/3.13/bin:$PATH"
+    # AVPN (Scanner, L4): the newest recipe revision that HAS a matching binary - a newer revision exported
+    # without one (a configure that failed in build()) no longer hides the packages that exist.
     pkg() { # <ref> <python filter on the package settings/options> -> package folder
         local ref="$1" filter="$2" id
-        id=$(conan list "$ref:*" --format=json 2>/dev/null | python3 -I -c "
+        id=$(conan list "$ref#*:*" --format=json 2>/dev/null | python3 -I -c "
 import json, sys
 d = json.load(sys.stdin)['Local Cache']
 for rr in d.values():
-    for rev in rr['revisions'].values():
+    for rid, rev in sorted(rr['revisions'].items(), key=lambda kv: -float(kv[1].get('timestamp', 0))):
         for pid, p in rev.get('packages', {}).items():
             s = p['info'].get('settings', {}); o = p['info'].get('options', {})
-            if $filter: print(pid); sys.exit(0)
+            if $filter: print(rid + ':' + pid); sys.exit(0)
 ")
         [[ -n "$id" ]] || { echo "СТОП: нет пакета $ref для iOS в кеше conan" >&2; exit 1; }
-        conan cache path "$ref:$id" 2>/dev/null
+        conan cache path "$ref#$id" 2>/dev/null
     }
     AWG="${AWG_APPLE_PACKAGE_DIR:-$(pkg awg-apple/3.1.4-tribe.12 "s.get('os') == 'iOS'")}"
     HEVP="${HEV_PACKAGE_DIR:-$(pkg hev-socks5-tunnel/2.15.0 "s.get('os') == 'iOS' and o.get('as_framework') == 'True'")}"
@@ -76,6 +97,7 @@ for rr in d.values():
     WGS="$AWG/src/Sources"
     grep -q LibXrayTribeHTTP "$AWG/include/wireguard.h" || { echo "СТОП: $AWG без LibXrayTribeHTTP" >&2; exit 1; }
     grep -q LibXrayTribeOutboundStats "$AWG/include/wireguard.h" || { echo "СТОП: $AWG без LibXrayTribeOutboundStats" >&2; exit 1; }
+    grep -q LibXrayTribeScanMessage "$AWG/include/wireguard.h" || { echo "СТОП: $AWG без LibXrayTribeScanMessage (патч 0013)" >&2; exit 1; }
     sed 's/@BUILD_IOS_GROUP_IDENTIFIER@/group.typecheck/' "$IOS_DIR/GroupIdentifier.swift.in" > "$WORK_DIR/GroupIdentifier.swift"
     SDK=$(xcrun --sdk iphoneos --show-sdk-path)
     xcrun --sdk iphoneos swiftc -typecheck -target arm64-apple-ios16.0 -sdk "$SDK" -swift-version 5 \
@@ -102,7 +124,8 @@ for rr in d.values():
         "$IOS_DIR/XraySocketCallbackLifecycle.swift" "$IOS_DIR/UpstreamLeaseMachine.swift" \
         "$IOS_DIR/UpstreamLeaseWire.swift" "$IOS_DIR/UpstreamLeaseRenewer.swift" \
         "$IOS_DIR/UpstreamProxyMeter.swift" \
-        "$IOS_DIR/XrayTunables.swift" "$IOS_DIR/PacketTunnelProvider+Upstream.swift"
+        "$IOS_DIR/XrayTunables.swift" "$IOS_DIR/PacketTunnelProvider+Upstream.swift" \
+        "$IOS_DIR/TribeScanHost.swift" "$IOS_DIR/PacketTunnelProvider+Scan.swift"
     echo "NE typecheck passed (awg-apple: $AWG)"
     exit 0
 fi

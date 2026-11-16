@@ -1,0 +1,123 @@
+#!/bin/bash
+# AVPN Scanner lane L6a: build + run the coordinator checks (tests/scanner_facade_check.cpp): TribeScanner +
+# ScanApiClient end to end on a fake clock with a fake tribe-scan-v1 host, a fake HTTP server (signed
+# manifest + ETag/304, token, signed probe-batch, release, outcomes) and a fake engine; one case drives the
+# production QNAM layer against a local QTcpServer (the byte cut). QtCore + QtNetwork + libcrypto (a test key
+# from a public seed, never a real key). No tunnel, no service, no device.
+#   --mutate : every coordinator rule in MUTATIONS is broken one at a time in a copy of its source file; the
+#              checks must fail for each (exit 0 only when every mutation is caught).
+# QT_ROOT=$HOME/Qt/6.11.1/macos (default).
+set -euo pipefail
+QT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}"
+SSL="${OPENSSL_ROOT:-$(brew --prefix openssl@3)}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SE="$(cd "$HERE/.." && pwd)"
+CLIENT="$(cd "$HERE/../../.." && pwd)"
+WORK="$(mktemp -d /tmp/tribe-scanner-facade.XXXXXX)"
+trap 'rm -rf -- "${WORK:?}"' EXIT
+ARCH_FLAGS=()
+[ "$(uname -m)" = "arm64" ] && ARCH_FLAGS=(-include arm_acle.h)
+FLAGS=(-std=c++17 -fPIC ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} -Wall -Wextra -Wno-unused-parameter
+  -I"$SE" -I"$CLIENT" -I"$QT/include" -I"$QT/lib/QtCore.framework/Headers" -I"$QT/lib/QtNetwork.framework/Headers"
+  -I"$SSL/include" -F"$QT/lib")
+LINK=(-F"$QT/lib" -framework QtCore -framework QtNetwork -L"$SSL/lib" -lcrypto -Wl,-rpath,"$QT/lib")
+
+# Objects that never change between mutations: built once.
+"$QT/libexec/moc" -f"TribeScanner.h" "$SE/TribeScanner.h" -o "$WORK/moc_TribeScanner.cpp"
+"$QT/libexec/moc" -f"ScanApiClient.h" "$SE/ScanApiClient.h" -o "$WORK/moc_ScanApiClient.cpp"
+"$QT/libexec/moc" -f"UpstreamLeaseClient.h" "$SE/UpstreamLeaseClient.h" -o "$WORK/moc_UpstreamLeaseClient.cpp"
+for src in "$SE/UpstreamLeaseClient.cpp" "$SE/Ed25519Verify.cpp" "$WORK/moc_TribeScanner.cpp" "$WORK/moc_ScanApiClient.cpp" \
+           "$WORK/moc_UpstreamLeaseClient.cpp" "$HERE/scanner_facade_check.cpp"; do
+  clang++ "${FLAGS[@]}" -c "$src" -o "$WORK/$(basename "${src%.cpp}").o" &
+done
+wait
+FIXED=("$WORK/UpstreamLeaseClient.o" "$WORK/Ed25519Verify.o" "$WORK/moc_TribeScanner.o" "$WORK/moc_ScanApiClient.o"
+  "$WORK/moc_UpstreamLeaseClient.o" "$WORK/scanner_facade_check.o")
+
+# $1 = directory with TribeScanner.cpp + ScanApiClient.cpp, $2 = output binary.
+build_with() {
+  clang++ "${FLAGS[@]}" -c "$1/TribeScanner.cpp" -o "$1/TribeScanner.o" &
+  clang++ "${FLAGS[@]}" -c "$1/ScanApiClient.cpp" -o "$1/ScanApiClient.o" &
+  wait
+  clang++ "${FIXED[@]}" "$1/TribeScanner.o" "$1/ScanApiClient.o" "${LINK[@]}" -o "$2"
+}
+
+if [ "${1:-}" = "--mutate" ]; then
+  mkdir -p "$WORK/base"
+  cp "$SE/TribeScanner.cpp" "$SE/ScanApiClient.cpp" "$WORK/base/"
+  build_with "$WORK/base" "$WORK/base/check"
+  QT_PLUGIN_PATH="$QT/plugins" "$WORK/base/check" >/dev/null 2>&1 || { echo "baseline checks fail - fix them before mutating"; exit 1; }
+  # name@@file@@from@@to   (literal text of the file; "\n" = newline; each "from" must occur exactly once;
+  # several sites: name@@file@@from1@@to1%%from2@@to2)
+  MUTATIONS=(
+    "abandoned-manifest-bytes-dropped@@TribeScanner.cpp@@        dispatch(m_m.appRequestDone(id, r.bytes, t));\n        return;@@        return;"
+    "no-poll-while-draining@@TribeScanner.cpp@@if (!(running && it.key() == m_m.scanId()) && !m_m.draining()) {@@if (!(running && it.key() == m_m.scanId())) {"
+    "connect-row-without-user-origin@@TribeScanner.cpp@@m_engine->connectRow(a.nodeId, a.ids, a.hintTtlMs, a.userOrigin, a.forceConnect);@@m_engine->connectRow(a.nodeId, a.ids, a.hintTtlMs, false, a.forceConnect);"
+    "connect-row-without-force@@TribeScanner.cpp@@m_engine->connectRow(a.nodeId, a.ids, a.hintTtlMs, a.userOrigin, a.forceConnect);@@m_engine->connectRow(a.nodeId, a.ids, a.hintTtlMs, a.userOrigin, false);"
+    "connect-row-dropped@@TribeScanner.cpp@@        m_engine->connectRow(a.nodeId, a.ids, a.hintTtlMs, a.userOrigin, a.forceConnect);\n@@"
+    "cancel-pending-connect-dropped@@TribeScanner.cpp@@        m_engine->cancelPendingConnect();\n@@"
+    "user-connect-for-scan-dropped@@TribeScanner.cpp@@        m_engine->userConnectForScan();\n@@"
+    "freeze-ack-not-delivered@@TribeScanner.cpp@@            self->dispatch(self->m_m.hostFreezeAck(scanId, r.bytesSpent, r.bytesReserved, self->now()));@@            ;"
+    "cancel-ack-final-not-delivered@@TribeScanner.cpp@@            self->dispatch(self->m_m.hostCancelAck(scanId, r.bytesSpent, self->now()));\n            return;@@            return;"
+    "host-gen-change-not-folded@@TribeScanner.cpp@@        m_hostGen = g;\n        notifyNetwork();\n        return;@@        return;"
+    "refusal-code-lost@@TribeScanner.cpp@@self->m_m.probeLeaseRefused(cand, it.code, self->now())@@self->m_m.probeLeaseRefused(cand, QString(), self->now())"
+    "release-without-lease-ids@@TribeScanner.cpp@@            leaseIds << it->leaseId;\n@@"
+    "token-of-abandoned-manifest@@TribeScanner.cpp@@    if (id != m_manifestReqId) {@@    if (r.ok) m_active.token = r.scanToken;\n    if (id != m_manifestReqId) {"
+    "sticky-access-from-older-scan@@TribeScanner.cpp@@        in.access = ScanAccess(); // the host's own attempt@@        in.access = g_stickyAccess; // the host's own attempt%%void TribeScanner::deliverProgress(ScanHostProgress p, const QString &startToken)\n{@@void TribeScanner::deliverProgress(ScanHostProgress p, const QString &startToken)\n{\n    if (p.access.hasFacts()) g_stickyAccess = p.access.facts;%%QString scanCacheStoreKey(@@static ScanAccess g_stickyAccess;\nQString scanCacheStoreKey("
+    "tick-not-delivered@@TribeScanner.cpp@@        dispatch(m_m.tick(t)); // a wake-up@@        afterStep(); // a wake-up"
+    "caps-not-applied@@TribeScanner.cpp@@            self->m_m.setCaps(r.caps); // the machine is built@@            ; // the machine is built"
+    "view-wake-ignored@@TribeScanner.cpp@@    for (qint64 t : {m_machineWake, m_viewWake, m_shadeWake, m_nextPollAt})@@    for (qint64 t : {m_machineWake, m_shadeWake, m_nextPollAt})"
+    "host-start-on-unavailable@@TribeScanner.cpp@@    if (!m_host || m_host->availability() != ScanHostAvailability::Available) {\n        emitLog(QStringLiteral(\"action start_host_scan refused@@    if (!m_host) {\n        emitLog(QStringLiteral(\"action start_host_scan refused"
+    "url-logged@@ScanApiClient.cpp@@    rq.maxBytes = run->left();\n    QPointer<ScanApiClient> self(this);\n    m_http->send(rq, [self, run](const IScanHttp::Response &r) {\n        if (!self)\n            return;\n        run->spent += r.bytes;\n        run->result.statusManifest@@    rq.maxBytes = run->left();\n    emitLog(rq.url);\n    QPointer<ScanApiClient> self(this);\n    m_http->send(rq, [self, run](const IScanHttp::Response &r) {\n        if (!self)\n            return;\n        run->spent += r.bytes;\n        run->result.statusManifest"
+    "if-none-match-not-sent@@ScanApiClient.cpp@@        rq.headers << qMakePair(QByteArrayLiteral(\"If-None-Match\"), run->stored.etag);@@        ;"
+    "stored-token-after-304@@ScanApiClient.cpp@@        run->result.scanToken = token;\n        run->result.ok = true;@@        run->result.scanToken = run->stored.obj.value(QLatin1String(\"scan_token\")).toObject().value(QLatin1String(\"token\")).toString();\n        run->result.ok = true;"
+    "manifest-signature-not-checked@@ScanApiClient.cpp@@    if (!verifyDetachedWithContext(key, QLatin1String(kScanManifestSigContext), body, sig))\n        return false;@@"
+    "batch-signature-not-checked@@ScanApiClient.cpp@@            if (!sigOk || o.value@@            if (o.value"
+    "batch-cut-missing@@ScanApiClient.cpp@@    rq.body = QJsonDocument(QJsonObject{{QStringLiteral(\"profile_ids\"), arr}, {QStringLiteral(\"include_config\"), includeConfig}})\n                  .toJson(QJsonDocument::Compact);\n    rq.maxBytes = costBytes;@@    rq.body = QJsonDocument(QJsonObject{{QStringLiteral(\"profile_ids\"), arr}, {QStringLiteral(\"include_config\"), includeConfig}})\n                  .toJson(QJsonDocument::Compact);"
+    "revision-refetch-skipped@@ScanApiClient.cpp@@        if (rev > run->stored.revision && !run->refetched) {@@        if (false) {"
+    "live-probe-digest-trusted@@ScanApiClient.cpp@@                      && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(data.nonce, data.bytes);@@;"
+  )
+  caught=0; missed=0; broken=0
+  printf '%-38s %s\n' "mutation" "result"
+  for m in "${MUTATIONS[@]}"; do
+    name="${m%%@@*}"; rest="${m#*@@}"; file="${rest%%@@*}"; sites="${rest#*@@}"
+    dir="$WORK/m-$name"; mkdir -p "$dir"
+    cp "$SE/TribeScanner.cpp" "$SE/ScanApiClient.cpp" "$dir/"
+    if ! SITES="$sites" python3 -I - "$dir/$file" <<'PY'
+import os, sys
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+for site in os.environ["SITES"].split("%%"):
+    frm, to = site.split("@@", 1)
+    frm = frm.replace("\\n", "\n")
+    to = to.replace("\\n", "\n")
+    n = src.count(frm)
+    if n != 1:
+        sys.stderr.write("pattern occurs %d times: %r\n" % (n, frm[:60]))
+        sys.exit(3)
+    src = src.replace(frm, to)
+open(path, "w", encoding="utf-8").write(src)
+PY
+    then
+      printf '%-38s %s\n' "$name" "NOT APPLIED"; broken=$((broken + 1)); continue
+    fi
+    if ! build_with "$dir" "$dir/check" 2>"$dir/build.log"; then
+      printf '%-38s %s\n' "$name" "BUILD FAILED"; head -5 "$dir/build.log"; broken=$((broken + 1)); continue
+    fi
+    if QT_PLUGIN_PATH="$QT/plugins" "$dir/check" >"$dir/run.log" 2>&1; then
+      printf '%-38s %s\n' "$name" "MISSED"; missed=$((missed + 1))
+    else
+      first="$(grep -m1 -E '^FAIL|LEAK' "$dir/run.log" | sed -E 's#^FAIL [^ ]*/([^/ ]+:[0-9]+)#\1#' | cut -c1-90 || true)"
+      printf '%-38s caught (%s)\n' "$name" "${first:-non-zero exit}"; caught=$((caught + 1))
+    fi
+  done
+  echo ">>> mutations: ${#MUTATIONS[@]}, caught $caught, missed $missed, not applied/build $broken"
+  [ "$missed" -eq 0 ] && [ "$broken" -eq 0 ]
+  exit $?
+fi
+
+mkdir -p "$WORK/main"
+cp "$SE/TribeScanner.cpp" "$SE/ScanApiClient.cpp" "$WORK/main/"
+build_with "$WORK/main" "$WORK/scanner_facade_check"
+echo ">>> build ok"
+QT_PLUGIN_PATH="$QT/plugins" "$WORK/scanner_facade_check"

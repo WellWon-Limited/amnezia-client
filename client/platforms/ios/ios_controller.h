@@ -92,6 +92,16 @@ public:
     // true = sent; the reply arrives as upstreamLeaseEvent. false = invalid lease or no live tunnel.
     bool sendUpstreamLeaseSet(const avpn_ios::UpstreamLeaseEnvelope &lease);
 
+    // AVPN (Scanner, plan scanner-client-plan.md §2.3, lane L4; caller: serviceEngine/IosScanHost.mm). One
+    // tribe-scan-v1 message to the live extension (PacketTunnelProvider+Scan.swift), the bytes as they are and the
+    // reply bytes as they come. `done` exactly once, on this controller's thread, never from inside the call:
+    // Reply + bytes | NeedsVpn - no running extension (no profile, not Connected/Reasserting) | NoReply - no
+    // answer (send error, nil reply) | Timeout - nothing within timeoutMs (200..10000). Never touches the tunnel.
+    enum class ScanSendResult { Reply, NeedsVpn, NoReply, Timeout };
+    void sendScanMessage(const QByteArray &message, int timeoutMs,
+                         std::function<void(ScanSendResult, const QByteArray &)> done);
+    bool scanHostRunning(); // the extension runs (Connected/Reasserting): the scan host can answer
+
     bool shareText(const QStringList &filesToSend);
     QString openFile();
 

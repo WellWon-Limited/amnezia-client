@@ -1,0 +1,1483 @@
+// AVPN Scanner - coordinator checks (lane L6a): TribeScanner + ScanApiClient driven end to end on a fake
+// clock, with a fake probe host that speaks real `tribe-scan-v1` JSON (ScanHostContract.h encoders and
+// decoders: freeze ack, final totals, opening / closing access attempts, the shared byte gate), a fake HTTP
+// layer playing the server (signed manifest with ETag and 304, scan token, signed probe-batch, release,
+// outcomes) and a fake engine (the three tunnel actions, light checks, report checks). One QTcpServer case
+// proves the production QNAM layer cuts an answer at its reservation.
+// Build + run: tests/build_scanner_facade.sh (--mutate: the coordinator rule breaks, each must fail here).
+
+#include "../ScanApiClient.h"
+#include "../TribeScanner.h"
+
+#include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QTimeZone>
+#include <QCryptographicHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QMultiMap>
+#include <QNetworkAccessManager>
+#include <QTcpServer>
+#include <QTcpSocket>
+
+#include <openssl/evp.h>
+
+#include <cstdio>
+#include <functional>
+
+using namespace avpn;
+
+static int g_checks = 0;
+static int g_fail = 0;
+static QString g_case;
+
+#define CHECK(cond)                                                                                          \
+    do {                                                                                                     \
+        ++g_checks;                                                                                          \
+        if (!(cond)) {                                                                                       \
+            ++g_fail;                                                                                        \
+            std::fprintf(stderr, "FAIL %s:%d [%s] %s\n", __FILE__, __LINE__, qPrintable(g_case), #cond);     \
+        }                                                                                                    \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                                                       \
+    do {                                                                                                     \
+        ++g_checks;                                                                                          \
+        const auto va = (a);                                                                                 \
+        const auto vb = (b);                                                                                 \
+        if (!(va == vb)) {                                                                                   \
+            ++g_fail;                                                                                        \
+            std::fprintf(stderr, "FAIL %s:%d [%s] %s == %s (%s vs %s)\n", __FILE__, __LINE__, qPrintable(g_case), \
+                         #a, #b, qPrintable(QVariant::fromValue(va).toString()),                             \
+                         qPrintable(QVariant::fromValue(vb).toString()));                                    \
+        }                                                                                                    \
+    } while (0)
+
+static const qint64 kT0 = 1789000000000LL;
+
+// --- markers that must never reach a log line -------------------------------------------------------------
+static const char *kApiBase = "https://api.leakhost.example";
+static const char *kTunnelBase = "https://tunnel.leakhost.example";
+static const char *kDeviceToken = "DEVICE-TOKEN-SECRET";
+static const char *kProviderHost = "provider-leak.example";
+static const char *kProviderIp = "203.0.113.77";
+static const char *kProviderConfig = "SECRET-PROVIDER-CONFIG";
+static const QStringList kLeakMarkers = {QStringLiteral("leakhost.example"), QStringLiteral("provider-leak.example"),
+                                         QStringLiteral("203.0.113.77"), QStringLiteral("198.51.100."),
+                                         QStringLiteral("tsc1."), QStringLiteral("LEASEID"), QStringLiteral("DEVICE-TOKEN"),
+                                         QStringLiteral("SECRET-PROVIDER-CONFIG"), QStringLiteral("OWN-CONFIG"),
+                                         QStringLiteral("net-access"), QStringLiteral("net-exit")};
+
+// --- test key (a public seed, never a real key) --------------------------------------------------------------
+struct TestKey {
+    EVP_PKEY *k = nullptr;
+    explicit TestKey(const char *seedText)
+    {
+        const QByteArray seed = QCryptographicHash::hash(QByteArray(seedText), QCryptographicHash::Sha256);
+        k = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, reinterpret_cast<const unsigned char *>(seed.constData()),
+                                         size_t(seed.size()));
+    }
+    ~TestKey() { EVP_PKEY_free(k); }
+    QString pubHex() const
+    {
+        unsigned char raw[32];
+        size_t len = sizeof raw;
+        EVP_PKEY_get_raw_public_key(k, raw, &len);
+        return QString::fromLatin1(QByteArray(reinterpret_cast<const char *>(raw), int(len)).toHex());
+    }
+    QByteArray sign(const QByteArray &msg) const
+    {
+        unsigned char sig[64];
+        size_t len = sizeof sig;
+        EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+        EVP_DigestSignInit(ctx, nullptr, nullptr, nullptr, k);
+        EVP_DigestSign(ctx, sig, &len, reinterpret_cast<const unsigned char *>(msg.constData()), size_t(msg.size()));
+        EVP_MD_CTX_free(ctx);
+        return QByteArray(reinterpret_cast<const char *>(sig), int(len)).toBase64();
+    }
+};
+
+// --- the event loop of the fake world ------------------------------------------------------------------------
+struct World;
+
+struct FakeClock : IScanClock {
+    qint64 t = kT0;
+    qint64 nowMs() override { return t; }
+};
+
+struct FakeTimer : IScanTimer {
+    FakeClock *clock = nullptr;
+    qint64 due = -1;
+    void arm(qint64 delayMs) override { due = clock->t + qMax<qint64>(0, delayMs); }
+    void cancel() override { due = -1; }
+};
+
+struct MemStore : IScanStore {
+    QHash<QString, QByteArray> m;
+    QByteArray read(const QString &key) const override { return m.value(key); }
+    bool write(const QString &key, const QByteArray &value) override
+    {
+        m.insert(key, value);
+        return true;
+    }
+    void remove(const QString &key) override { m.remove(key); }
+};
+
+struct Events {
+    FakeClock *clock = nullptr;
+    QMultiMap<qint64, std::function<void()>> q;
+    void at(qint64 delayMs, std::function<void()> f) { q.insert(clock->t + qMax<qint64>(0, delayMs), std::move(f)); }
+};
+
+// --- the fake engine ------------------------------------------------------------------------------------------
+struct FakeEngine : IScanEngine {
+    Events *ev = nullptr;
+    ScanCurrent cur;
+    ScanNetFacts net;
+    QList<ScanOwnNode> own;
+    int userConnects = 0;
+    int cancels = 0;
+    struct RowCall {
+        QString id;
+        QStringList order;
+        qint64 ttl = 0;
+        bool userOrigin = false;
+        bool force = false;
+    };
+    QList<RowCall> rowCalls;
+    int lights = 0;
+    int reports = 0;
+    bool queueFull = false;
+    std::function<void(const QString &)> lightHook; // set by the world: answers the three facts
+
+    ScanCurrent current() const override { return cur; }
+    ScanNetFacts network() const override { return net; }
+    void fillManifestInput(ScanManifestInput &in) const override
+    {
+        in.ownNodes = own;
+        in.ruSplitOn = true;
+    }
+    QString ownProbeConfig(const ScanCandidate &c) const override { return QStringLiteral("OWN-CONFIG-") + c.id; }
+    QString liveProbeBase(const ScanCurrent &) const override { return QString(); }
+    bool appInFront() const override { return true; }
+    bool reportQueueFull() const override { return queueFull; }
+    void userConnectForScan() override { ++userConnects; }
+    void cancelPendingConnect() override { ++cancels; }
+    void connectRow(const QString &nodeId, const QStringList &order, qint64 ttl, bool userOrigin, bool force) override
+    {
+        rowCalls << RowCall{nodeId, order, ttl, userOrigin, force};
+    }
+    void startLightChecks(const QString &nodeId) override
+    {
+        ++lights;
+        if (lightHook)
+            lightHook(nodeId);
+    }
+    void startReportCheck(const QString &, const QJsonObject &, bool) override { ++reports; }
+};
+
+// --- the fake server (HTTP) -------------------------------------------------------------------------------------
+struct Server {
+    TestKey key{"tribe-scanner-facade-test-NOT-A-REAL-KEY"};
+    TestKey wrong{"tribe-scanner-facade-wrong-key"};
+    bool badManifestSig = false;
+    bool badBatchSig = false;
+    qint64 revision = 7;
+    qint64 tokenRevision = 7;
+    int tokenSerial = 0;
+    QByteArray etag = "\"sm1.AAAAAAAAAAAAAAAAAAAAAA\"";
+    QList<ScanManifestUpstream> unused;
+    QJsonArray nodes;     // ScanManifestNode objects
+    QJsonArray upstream;  // ScanManifestUpstream objects
+    QHash<QString, QString> refuse; // profile id -> refusal code
+    int batchPad = 0;     // extra bytes in the probe-batch answer (to pass its reservation)
+    int manifestLatency = 40;
+    int latency = 40;
+    qint64 deviceBytesPerHour = 0;
+    int leaseSerial = 0;
+    QStringList releasedLeases;
+    int outcomeItems = 0;
+    QList<IScanHttp::Request> calls;
+
+    QByteArray manifestBody(qint64 now)
+    {
+        const QString exp = QDateTime::fromMSecsSinceEpoch(now + 24LL * 3600 * 1000, QTimeZone::UTC).toString(Qt::ISODate);
+        const QString texp = QDateTime::fromMSecsSinceEpoch(now + 600000, QTimeZone::UTC).toString(Qt::ISODate);
+        const QJsonObject o{{"type", "scan_manifest"}, {"version", 1}, {"issued_at", exp}, {"expires_at", exp}, {"ttl_s", 86400},
+                            {"network_key", "wifi"}, {"upstream_revision", double(revision)}, {"upstream_eligible", true},
+                            {"direct_api_base", QString::fromLatin1(kApiBase)}, {"tunnel_api_base", QString::fromLatin1(kTunnelBase)},
+                            {"scan_token", QJsonObject{{"token", QStringLiteral("tsc1.MANIFEST-TOKEN-%1").arg(++tokenSerial)},
+                                                       {"expires_at", texp}, {"ttl_s", 600}, {"max_requests", 400},
+                                                       {"max_bytes", 67108864}}},
+                            {"device_budget", QJsonObject{{"requests_per_hour", 2000}, {"bytes_per_hour", double(deviceBytesPerHour)}}},
+                            {"probe", QJsonObject{{"path", "/v1/probe"}, {"default_bytes", 65536}, {"max_bytes", 1048576},
+                                                  {"scheme", "tribe-probe-v1"}}},
+                            {"numbers", QJsonObject()}, {"nodes", nodes}, {"upstream", upstream}};
+        return QJsonDocument(o).toJson(QJsonDocument::Compact);
+    }
+
+    IScanHttp::Response handle(const IScanHttp::Request &r, qint64 now)
+    {
+        calls << r;
+        IScanHttp::Response out;
+        const QUrl url(r.url);
+        const QString path = url.path();
+        const auto auth = [&r]() {
+            for (const auto &h : r.headers)
+                if (h.first == "Authorization")
+                    return h.second;
+            return QByteArray();
+        };
+        const auto hdr = [&r](const char *name) {
+            for (const auto &h : r.headers)
+                if (h.first == name)
+                    return h.second;
+            return QByteArray();
+        };
+        if (auth() != QByteArray("Bearer ") + kDeviceToken) {
+            out.status = 401;
+            return out;
+        }
+        if (path == QLatin1String("/v1/scan/manifest")) {
+            if (!hdr("If-None-Match").isEmpty() && hdr("If-None-Match") == etag) {
+                out.status = 304;
+                out.headers.insert("etag", etag);
+                return out;
+            }
+            out.status = 200;
+            out.body = manifestBody(now);
+            const QByteArray msg = QByteArray("tribe-scan-manifest-v1\n") + out.body;
+            out.headers.insert("x-tribe-sig", badManifestSig ? wrong.sign(msg) : key.sign(msg));
+            out.headers.insert("etag", etag);
+            return out;
+        }
+        if (path == QLatin1String("/v1/scan/token")) {
+            out.status = 200;
+            out.body = QJsonDocument(QJsonObject{{"type", "scan_token"}, {"scan_token", QStringLiteral("tsc1.POST-TOKEN-%1").arg(++tokenSerial)},
+                                                 {"expires_in_s", 600}, {"upstream_revision", double(tokenRevision)},
+                                                 {"budgets", QJsonObject{{"max_requests", 400}, {"max_bytes", 67108864},
+                                                                         {"requests_per_hour", 2000}, {"bytes_per_hour", 268435456}}}})
+                           .toJson(QJsonDocument::Compact);
+            return out;
+        }
+        if (path == QLatin1String("/v1/upstream/lease/probe-batch")) {
+            const QJsonObject req = QJsonDocument::fromJson(r.body).object();
+            const bool cfg = req.value("include_config").toBool();
+            QJsonArray items;
+            for (const QJsonValue &v : req.value("profile_ids").toArray()) {
+                const QString pid = v.toString();
+                if (refuse.contains(pid)) {
+                    items << QJsonObject{{"profile_id", pid}, {"granted", false}, {"code", refuse.value(pid)}};
+                    continue;
+                }
+                QJsonObject it{{"profile_id", pid}, {"granted", true},
+                               {"lease_id", QStringLiteral("LEASEIDLEASEIDLEASEIDLEASEID%1").arg(++leaseSerial, 4, 10, QLatin1Char('0'))},
+                               {"expires_in_s", 60}};
+                if (cfg)
+                    it.insert("config", QString::fromLatin1(kProviderConfig));
+                items << it;
+            }
+            QJsonObject body{{"type", "upstream_probe_batch"}, {"upstream_revision", double(revision)}, {"items", items}};
+            if (batchPad > 0)
+                body.insert("pad", QString(batchPad, QLatin1Char('x')));
+            out.status = 200;
+            out.body = QJsonDocument(body).toJson(QJsonDocument::Compact);
+            const QByteArray msg = QByteArray("tribe-upstream-lease-v1\n") + out.body;
+            out.headers.insert("x-tribe-sig", badBatchSig ? wrong.sign(msg) : key.sign(msg));
+            return out;
+        }
+        if (path == QLatin1String("/v1/upstream/lease/probe-batch/release")) {
+            for (const QJsonValue &v : QJsonDocument::fromJson(r.body).object().value("lease_ids").toArray())
+                releasedLeases << v.toString();
+            out.status = 204;
+            return out;
+        }
+        if (path == QLatin1String("/v1/telemetry/path-outcomes")) {
+            outcomeItems += QJsonDocument::fromJson(r.body).object().value("items").toArray().size();
+            out.status = 200;
+            out.body = R"({"accepted":1,"duplicate":0,"ignored":0,"rejected":0})";
+            return out;
+        }
+        out.status = 404;
+        return out;
+    }
+};
+
+struct FakeHttp : IScanHttp {
+    Events *ev = nullptr;
+    Server *server = nullptr;
+    struct Sent {
+        Request req;
+        Response resp;
+    };
+    QList<Sent> sent;
+    qint64 totalBytes = 0;
+    void send(const Request &r, DoneFn done) override
+    {
+        Response resp = server->handle(r, ev->clock->t);
+        qint64 bytes = scanHttpRequestBytes(r) + 16 + resp.body.size();
+        for (auto it = resp.headers.constBegin(); it != resp.headers.constEnd(); ++it)
+            bytes += it.key().size() + it.value().size() + 4;
+        if (r.maxBytes >= 0 && bytes > r.maxBytes) { // the production layer aborts there (checked below)
+            resp.status = 0;
+            resp.body.clear();
+            resp.cut = true;
+            bytes = r.maxBytes;
+        }
+        resp.bytes = bytes;
+        sent << Sent{r, resp};
+        totalBytes += bytes;
+        const int lat = QUrl(r.url).path() == QLatin1String("/v1/scan/manifest") ? server->manifestLatency : server->latency;
+        ev->at(lat, [done, resp]() { done(resp); });
+    }
+    int count(const char *path) const
+    {
+        int n = 0;
+        for (const Sent &s : sent)
+            n += QUrl(s.req.url).path() == QLatin1String(path) ? 1 : 0;
+        return n;
+    }
+    // A copy (the list grows while the world runs); req.url empty = none.
+    Sent last(const char *path) const
+    {
+        for (int i = sent.size() - 1; i >= 0; --i)
+            if (QUrl(sent.at(i).req.url).path() == QLatin1String(path))
+                return sent.at(i);
+        return Sent();
+    }
+};
+
+// --- the fake probe host (real tribe-scan-v1 JSON) ---------------------------------------------------------------
+struct Outcome {
+    bool works = true;
+    int rtt = 60;
+    int durMs = 400;
+};
+
+struct FakeHost : IScanHost {
+    Events *ev = nullptr;
+    ScanHostCaps known;
+    ScanHostCaps real;
+    ScanHostAvailability avail = ScanHostAvailability::Available;
+    bool genKnown = false;
+    ScanNetSource gen{QStringLiteral("service"), 0x5e5e5e5e5e5e5e5eULL, 1};
+    bool progressGen = true;
+    enum class Freeze { Ack, NoAck };
+    enum class Cancel { FinalInPoll, FinalInAck, NoFinal };
+    Freeze freeze = Freeze::Ack;
+    Cancel cancel = Cancel::FinalInPoll;
+    QString accessOpen = QStringLiteral("answered"); // answered | network_error | none
+    QHash<QString, Outcome> outcomes;
+    int latency = 5;
+    int stopAlls = 0;
+    QList<QJsonObject> requests; // decoded (raw JSON objects, for assertions)
+    QStringList actions;
+
+    struct Probe {
+        ScanHostCandidate c;
+        qint64 launchAt = -1;
+        qint64 finishAt = -1;
+        bool emitted = false;
+    };
+    struct Scan {
+        QString id;
+        QString token;
+        qint64 startAt = 0;
+        qint64 deadline = 0;
+        int bytes = 65536;
+        ScanHostByteGate gate;
+        QList<Probe> probes;
+        qint64 seq = 0;
+        bool cancelled = false;
+        bool ended = false;   // final reported
+        bool deadlineHit = false;
+        ScanAccessAttempt open;
+        ScanAccessAttempt close;
+        QList<ScanProbeFacts> items;
+    };
+    QHash<QString, Scan> scans;
+    QString current;
+
+    ScanHostCaps knownCaps() const override { return known; }
+    ScanHostAvailability availability() const override { return avail; }
+    bool generation(ScanNetSource &out) const override
+    {
+        if (!genKnown)
+            return false;
+        out = gen;
+        return true;
+    }
+    void stopAll() override { ++stopAlls; }
+
+    void sendMessage(const QByteArray &request, ReplyFn reply) override
+    {
+        const QJsonObject o = QJsonDocument::fromJson(request).object();
+        requests << o;
+        actions << o.value("action").toString();
+        ev->at(latency, [this, request, reply]() { reply(handle(request)); });
+    }
+
+    void launch(Scan &s, qint64 now)
+    {
+        for (Probe &p : s.probes) {
+            if (p.launchAt >= 0 || s.cancelled || s.gate.frozen() || now > s.startAt + s.deadline)
+                continue;
+            if (!s.gate.admit(p.c.id, p.c.costBytes))
+                continue;
+            p.launchAt = now;
+            const Outcome o = outcomes.value(p.c.id.section(QLatin1Char('#'), 0, 0), Outcome());
+            p.finishAt = now + o.durMs;
+        }
+    }
+
+    ScanProbeFacts itemOf(Scan &s, Probe &p, ScanProbeError err)
+    {
+        ScanProbeFacts f;
+        f.id = p.c.id;
+        f.stage = ScanStage::Data;
+        f.seq = ++s.seq;
+        const QString cid = p.c.id.section(QLatin1Char('#'), 0, 0);
+        const Outcome o = outcomes.value(cid, Outcome());
+        f.bytesRequested = s.bytes;
+        f.startMs = p.launchAt - s.startAt;
+        f.endMs = qMax(f.startMs, (err == ScanProbeError::None ? p.finishAt : ev->clock->t) - s.startAt);
+        f.error = err;
+        if (err == ScanProbeError::None && o.works) {
+            f.httpStatus = 200;
+            f.ttfb1Ms = 150;
+            f.rttMs = o.rtt;
+            f.t64Ms = 120;
+            f.durationMs = o.durMs;
+            f.bytesReceived = s.bytes;
+            f.shaOk = true;
+            if (cid.startsWith(QLatin1String("up:"))) {
+                f.egressClass = QStringLiteral("other");
+                f.egressAsn = 65001;
+                f.egressNetToken = QStringLiteral("net-exit-") + cid.mid(3, 4);
+                f.dnsExercised = true;
+            } else {
+                f.egressClass = QStringLiteral("tribe-node");
+                f.egressNode = scanHostPartOf(cid);
+            }
+        } else if (err == ScanProbeError::None) {
+            f.httpStatus = 503;
+            f.durationMs = o.durMs;
+        }
+        const qint64 used = qMin<qint64>(p.c.costBytes, err == ScanProbeError::None ? s.bytes + 1024 + 8192 : 4096);
+        f.spentBytes = used;
+        s.gate.finish(p.c.id, used);
+        p.emitted = true;
+        return f;
+    }
+
+    void advance(Scan &s, qint64 now)
+    {
+        launch(s, now);
+        if (!s.cancelled && now >= s.startAt + s.deadline && !s.deadlineHit) {
+            s.deadlineHit = true;
+            for (Probe &p : s.probes)
+                if (p.launchAt >= 0 && !p.emitted)
+                    s.items << itemOf(s, p, ScanProbeError::Deadline);
+        }
+        for (Probe &p : s.probes)
+            if (p.launchAt >= 0 && !p.emitted && p.finishAt <= now && !s.deadlineHit)
+                s.items << itemOf(s, p, ScanProbeError::None);
+    }
+
+    ScanAccessAttempt attempt(const QString &mode, qint64 atMs)
+    {
+        ScanAccessAttempt a;
+        if (mode == QLatin1String("none"))
+            return a;
+        a.attempted = true;
+        a.httpAnswered = mode == QLatin1String("answered");
+        if (a.httpAnswered) {
+            a.facts.asn = 64500;
+            a.facts.netToken = QStringLiteral("net-access");
+        }
+        a.atMs = atMs;
+        a.hasGen = true;
+        a.gen = gen;
+        return a;
+    }
+
+    void closeScan(Scan &s, qint64 now)
+    {
+        for (Probe &p : s.probes)
+            if (p.launchAt >= 0 && !p.emitted)
+                s.items << itemOf(s, p, ScanProbeError::Cancelled);
+        if (s.close.attempted == false) {
+            s.close = attempt(accessOpen, now - s.startAt);
+            s.gate.finish(QStringLiteral("netinfo_close"), 2048);
+        }
+    }
+
+    QByteArray progressOf(Scan &s, qint64 since, bool final)
+    {
+        ScanHostProgress p;
+        p.scanId = s.id;
+        for (const ScanProbeFacts &f : s.items)
+            if (f.seq > since)
+                p.items << f;
+        p.seq = s.seq;
+        bool allDone = true;
+        for (const Probe &pr : s.probes)
+            allDone = allDone && pr.emitted;
+        p.phase = s.items.isEmpty() ? QStringLiteral("reach") : QStringLiteral("data");
+        p.bytesSpent = s.gate.spent();
+        p.bytesReserved = s.gate.reserved();
+        p.access = s.open;
+        if (final) {
+            p.done = true;
+            p.finalTotals = true;
+            p.phase = QStringLiteral("done");
+            p.reason = s.deadlineHit ? QStringLiteral("deadline") : QStringLiteral("cancelled");
+            p.accessClose = s.close;
+            p.bytesReserved = 0;
+            s.ended = true;
+        } else if (allDone && !s.probes.isEmpty()) {
+            p.done = true;
+            p.reason = QStringLiteral("complete");
+        }
+        if (progressGen) {
+            p.hasGen = true;
+            p.gen = gen;
+        }
+        return scanCompact(scanEncodeProgress(p));
+    }
+
+    QByteArray handle(const QByteArray &request)
+    {
+        const qint64 now = ev->clock->t;
+        ScanHostRequest r;
+        QString detail;
+        const ScanHostError e = scanDecodeRequest(request, r, &detail);
+        if (e == ScanHostError::UnknownAction)
+            return R"({"error":"unknown_action"})";
+        if (e != ScanHostError::None)
+            return R"({"error":"bad_request","detail":"decode"})";
+        switch (r.action) {
+        case ScanHostAction::Caps: {
+            QStringList kinds;
+            if (real.maxFullConcurrent > 0) kinds << QStringLiteral("xray_full");
+            if (real.maxLegConcurrent > 0) kinds << QStringLiteral("xray_leg");
+            if (real.maxAwgConcurrent > 0) kinds << QStringLiteral("awg_mini");
+            return scanCompact(scanEncodeCapsReply(real, kinds));
+        }
+        case ScanHostAction::Start: {
+            Scan s;
+            s.id = r.start.scanId;
+            s.token = r.start.token;
+            s.startAt = now;
+            s.deadline = r.start.deadlineMs;
+            s.bytes = r.start.bytes;
+            s.gate = ScanHostByteGate(r.start.maxBytes);
+            if (accessOpen != QLatin1String("none") && s.gate.admit(QStringLiteral("netinfo_open"), r.start.limits.netinfoCostBytes)) {
+                s.gate.finish(QStringLiteral("netinfo_open"), 2048);
+                s.open = attempt(accessOpen, 0);
+            }
+            s.gate.admit(QStringLiteral("netinfo_close"), r.start.limits.netinfoCostBytes);
+            for (const ScanHostCandidate &c : r.start.candidates)
+                s.probes << Probe{c};
+            if (!current.isEmpty() && scans.contains(current))
+                scans[current].cancelled = true;
+            current = s.id;
+            scans.insert(s.id, s);
+            launch(scans[s.id], now);
+            return scanCompact(scanEncodeAck(s.id, r.start.candidates.size(), 30));
+        }
+        case ScanHostAction::Add: {
+            if (!scans.contains(r.start.scanId))
+                return scanCompact(QJsonObject{{"error", "unknown_scan"}, {"scan_id", r.start.scanId}});
+            Scan &s = scans[r.start.scanId];
+            for (const ScanHostCandidate &c : r.candidates)
+                s.probes << Probe{c};
+            launch(s, now);
+            return scanCompact(scanEncodeAck(s.id, r.candidates.size(), 30));
+        }
+        case ScanHostAction::Poll: {
+            if (!scans.contains(r.start.scanId))
+                return scanCompact(QJsonObject{{"error", "unknown_scan"}, {"scan_id", r.start.scanId}});
+            Scan &s = scans[r.start.scanId];
+            advance(s, now);
+            const bool final = (s.cancelled && cancel == Cancel::FinalInPoll) || s.deadlineHit || s.ended;
+            if (final && !s.ended)
+                closeScan(s, now);
+            if (s.cancelled && cancel == Cancel::NoFinal && !s.deadlineHit)
+                return progressOf(s, r.since, false);
+            return progressOf(s, r.since, final);
+        }
+        case ScanHostAction::Freeze: {
+            if (!scans.contains(r.start.scanId))
+                return scanCompact(QJsonObject{{"error", "unknown_scan"}, {"scan_id", r.start.scanId}});
+            if (freeze == Freeze::NoAck)
+                return QByteArray();
+            Scan &s = scans[r.start.scanId];
+            advance(s, now);
+            s.gate.freeze();
+            return scanCompact(scanEncodeFreezeAck(s.id, s.gate.spent(), s.gate.reserved()));
+        }
+        case ScanHostAction::Cancel: {
+            if (!scans.contains(r.start.scanId))
+                return scanCompact(QJsonObject{{"error", "unknown_scan"}, {"scan_id", r.start.scanId}});
+            Scan &s = scans[r.start.scanId];
+            advance(s, now);
+            s.cancelled = true;
+            if (cancel == Cancel::FinalInAck) {
+                closeScan(s, now);
+                s.ended = true;
+                return scanCompact(scanEncodeCancelAck(s.id, s.gate.spent(), 30));
+            }
+            return scanCompact(scanEncodeAck(s.id, 0, 30));
+        }
+        }
+        return R"({"error":"internal"})";
+    }
+    int count(const char *action) const { return actions.count(QLatin1String(action)); }
+    const QJsonObject *lastRequest(const char *action) const
+    {
+        for (int i = requests.size() - 1; i >= 0; --i)
+            if (requests.at(i).value("action").toString() == QLatin1String(action))
+                return &requests.at(i);
+        return nullptr;
+    }
+};
+
+// --- the world ---------------------------------------------------------------------------------------------------
+static ScanHostCaps capsMac()
+{
+    ScanHostCaps c;
+    c.maxFullConcurrent = 2;
+    c.canVerifyComposite = true;
+    c.maxLegConcurrent = 6;
+    c.dnsPlan = true;
+    c.maxAwgConcurrent = 0;
+    c.needsVpn = false;
+    c.platform = QStringLiteral("macos");
+    return c;
+}
+
+static ScanHostCaps capsIos()
+{
+    ScanHostCaps c;
+    c.maxFullConcurrent = 1;
+    c.canVerifyComposite = false;
+    c.maxLegConcurrent = 4;
+    c.dnsPlan = true;
+    c.maxAwgConcurrent = 0;
+    c.needsVpn = true;
+    c.platform = QStringLiteral("ios");
+    return c;
+}
+
+static const QStringList kPids = {QStringLiteral("a1a1a1a1a1a1a1a1"), QStringLiteral("b2b2b2b2b2b2b2b2"), QStringLiteral("c3c3c3c3c3c3c3c3")};
+
+struct World {
+    FakeClock clock;
+    FakeTimer timer;
+    MemStore store;
+    Events ev;
+    FakeEngine engine;
+    Server server;
+    FakeHttp http;
+    FakeHost host;
+    std::unique_ptr<TribeScanner> s;
+    QStringList logs;
+    QList<UpstreamLeaseClient::ProbeRequest> liveProbes;
+    bool liveWorks = true;
+    int lightDelayMs = 300;
+
+    explicit World(const ScanHostCaps &caps = capsMac(), ScanNetKind kind = ScanNetKind::Wifi, int ownNodes = 8)
+    {
+        timer.clock = &clock;
+        ev.clock = &clock;
+        engine.ev = &ev;
+        http.ev = &ev;
+        http.server = &server;
+        host.ev = &ev;
+        host.known = caps;
+        host.real = caps;
+        engine.net.kind = kind;
+        engine.net.reportingKey = kind == ScanNetKind::Cellular ? QStringLiteral("cell:250-02:4g") : QStringLiteral("wifi");
+        engine.net.appSources = {ScanNetSource{QStringLiteral("app"), 0xa1a1a1a1a1a1a1a1ULL, 1}};
+        for (int i = 0; i < ownNodes; ++i) {
+            const QString id = QStringLiteral("%1:xray").arg(4 + i);
+            ScanOwnNode n;
+            n.nodeId = id;
+            n.label = QStringLiteral("Node %1").arg(4 + i);
+            n.countryCode = i % 2 ? QStringLiteral("NL") : QStringLiteral("DE");
+            n.transport = ScanTransport::Xray;
+            n.entryIp = QStringLiteral("198.51.100.%1").arg(10 + i);
+            n.entryPort = 443;
+            engine.own << n;
+            server.nodes << QJsonObject{{"node_id", id}, {"tier", 0}, {"rank", i}, {"crowd_works", false}};
+            host.outcomes.insert(id, Outcome{true, 50 + 10 * i, 350 + 40 * i});
+        }
+        for (int i = 0; i < kPids.size(); ++i) {
+            const QString pid = kPids.at(i);
+            const QString addr = i == 0 ? QString::fromLatin1(kProviderIp) : QString::fromLatin1(kProviderHost);
+            const QJsonObject leg{{"tag", "proxy"}, {"protocol", "vless"},
+                                  {"outbound", QJsonObject{{"protocol", "vless"}, {"settings", QJsonObject{{"vnext", QJsonArray{QJsonObject{{"address", addr}, {"port", 443}}}}}}}},
+                                  {"dialer", QJsonValue::Null}, {"standalone", true}};
+            const QJsonObject route{{"route", "leg"}, {"leg", "proxy"}};
+            const QJsonObject projection{{"version", 1}, {"legs", QJsonArray{leg}},
+                                         {"catch_all", QJsonObject{{"tcp", route}, {"udp", route}}},
+                                         {"dns", QJsonArray{QJsonObject{{"address", "1.1.1.1"}, {"tag", QJsonValue::Null}, {"transport", "udp"}, {"route", "leg"}, {"leg", "proxy"}}}}};
+            server.upstream << QJsonObject{{"profile_id", pid}, {"label", QStringLiteral("Provider %1").arg(i + 1)}, {"ordinal", 1},
+                                           {"label_custom", false}, {"country_code", "FI"}, {"tier", 1}, {"rank", i}, {"crowd_works", false},
+                                           {"priority", 0}, {"probe_class", "single"}, {"config_sha256", QString(64, QLatin1Char('a'))},
+                                           {"protocols", QJsonArray{"proto:vless"}}, {"trimmed", false}, {"legs_total", 1},
+                                           {"projection", projection}};
+            host.outcomes.insert(QStringLiteral("up:") + pid, Outcome{true, 70 + 10 * i, 500});
+        }
+        engine.lightHook = [this](const QString &) {
+            ev.at(lightDelayMs, [this]() {
+                ScanLightFact sv;
+                sv.kind = ScanFactKind::Services;
+                sv.state = ScanFactState::Done;
+                sv.chips = {2, 2, 2, 2};
+                s->lightFact(sv);
+                ScanLightFact st;
+                st.kind = ScanFactKind::Sites;
+                st.state = ScanFactState::Done;
+                st.ok = true;
+                s->lightFact(st);
+            });
+        };
+    }
+
+    void start()
+    {
+        TuningStore::set({}, {{QStringLiteral("scanner"), true}});
+        TribeScanner::Deps d;
+        d.engine = &engine;
+        d.host = &host;
+        d.http = &http;
+        d.store = &store;
+        d.clock = &clock;
+        d.timer = &timer;
+        s = std::make_unique<TribeScanner>(d);
+        s->log = [this](const QString &l) { logs << l; };
+        s->api()->log = [this](const QString &l) { logs << QStringLiteral("api ") + l; };
+        s->configureApi(nullptr, []() { return QString::fromLatin1(kApiBase); }, [this]() { return server.key.pubHex(); },
+                        []() { return QString::fromLatin1(kDeviceToken); });
+        s->api()->setProbeRunner([this](const UpstreamLeaseClient::ProbeRequest &r, std::function<void(const UpstreamProbeFacts &)> done) {
+            liveProbes << r;
+            UpstreamProbeFacts f;
+            f.bytesRequested = r.bytes;
+            f.nonce = r.nonce;
+            f.httpStatus = liveWorks ? 200 : 502;
+            f.bytesReceived = liveWorks ? r.bytes : 0;
+            f.bodySha256Hex = liveWorks ? tribeProbeExpectedSha256Hex(r.nonce, r.bytes) : QByteArray();
+            f.ttfbMs = 90;
+            f.elapsedMs = 160;
+            f.maxStallMs = 0;
+            f.egressClass = QStringLiteral("tribe-node");
+            f.egressNode = scanHostPartOf(engine.cur.nodeId);
+            f.egressAsnHeader = QStringLiteral("unknown");
+            ev.at(120, [done, f]() { done(f); });
+        });
+    }
+
+    void liveOn(const QString &nodeId, bool working = true)
+    {
+        engine.cur = ScanCurrent();
+        engine.cur.nodeId = nodeId;
+        engine.cur.live = true;
+        engine.cur.dataFlowing = working;
+        engine.cur.connecting = !working;
+        engine.cur.liveRttMs = 45;
+        engine.cur.origin = nodeId.startsWith(QLatin1String("up:")) ? ScanOrigin::Upstream : ScanOrigin::Own;
+        engine.cur.label = QStringLiteral("Live");
+        engine.cur.countryCode = QStringLiteral("DE");
+        engine.cur.transport = ScanTransport::Xray;
+    }
+
+    // Advance the fake clock to `until`, delivering every reply and firing the one timer when it is due.
+    void runUntil(qint64 until)
+    {
+        for (int guard = 0; guard < 200000; ++guard) {
+            QCoreApplication::processEvents();
+            qint64 next = -1;
+            if (!ev.q.isEmpty())
+                next = ev.q.firstKey();
+            if (timer.due >= 0 && (next < 0 || timer.due < next))
+                next = timer.due;
+            if (next < 0 || next > until) {
+                clock.t = qMax(clock.t, until);
+                QCoreApplication::processEvents();
+                return;
+            }
+            clock.t = qMax(clock.t, next);
+            if (!ev.q.isEmpty() && ev.q.firstKey() <= clock.t) {
+                auto f = ev.q.first();
+                ev.q.erase(ev.q.begin());
+                f();
+                continue;
+            }
+            if (timer.due >= 0 && timer.due <= clock.t) {
+                timer.due = -1;
+                s->timerFired();
+            }
+        }
+        CHECK(!"event loop runaway");
+    }
+    void run(qint64 ms) { runUntil(clock.t + ms); }
+
+    QString phase() const { return s->view().value(QStringLiteral("phase")).toString(); }
+    QVariantList rows() const { return s->view().value(QStringLiteral("rows")).toList(); }
+    QVariantMap row(const QString &id) const
+    {
+        for (const QVariant &v : rows())
+            if (v.toMap().value("id").toString() == id)
+                return v.toMap();
+        return QVariantMap();
+    }
+    bool rowFlag(const QString &id, const char *flag) const { return row(id).value("flags").toStringList().contains(QLatin1String(flag)); }
+    qint64 ledgerLast() const
+    {
+        const auto &e = s->machine().ledger().entries();
+        return e.isEmpty() ? 0 : e.last().bytes;
+    }
+    int ledgerCount() const { return s->machine().ledger().entries().size(); }
+    bool logsClean() const
+    {
+        for (const QString &l : logs)
+            for (const QString &m : kLeakMarkers)
+                if (l.contains(m)) {
+                    std::fprintf(stderr, "LEAK in log line: marker %s\n", qPrintable(m));
+                    return false;
+                }
+        return true;
+    }
+};
+
+// --- cases -------------------------------------------------------------------------------------------------------
+
+// A full scan end to end: manifest (signed 200, stored with its ETag), caps, the host scan, the seats, the
+// live-tunnel proof, the light checks, the stop (freeze, cancel, final), outcomes, cache, ledger.
+static void caseFullScan()
+{
+    g_case = QStringLiteral("full_scan");
+    World w;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    CHECK_EQ(w.phase(), QStringLiteral("preparing"));
+    w.run(20000);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+    CHECK_EQ(w.http.count("/v1/scan/manifest"), 1);
+    CHECK(w.host.count("scan_caps") >= 1);
+    CHECK_EQ(w.host.count("scan_start"), 1);
+    const QJsonObject *st = w.host.lastRequest("scan_start");
+    CHECK(st && st->value("probe").toObject().value("token").toString().startsWith(QLatin1String("tsc1.MANIFEST-TOKEN")));
+    CHECK(st && st->value("probe").toObject().value("base").toString() == QLatin1String(kTunnelBase));
+    // own candidates carry the engine's config, a provider leg its projection's outbound
+    bool ownCfg = false;
+    if (st)
+        for (const QJsonValue &v : st->value("candidates").toArray())
+            ownCfg = ownCfg || v.toObject().value("config").toString().startsWith(QLatin1String("OWN-CONFIG-"));
+    CHECK(ownCfg);
+    const QJsonObject *add = w.host.lastRequest("scan_add");
+    CHECK(add != nullptr);
+    if (add) {
+        bool legCfg = false;
+        for (const QJsonValue &v : add->value("candidates").toArray())
+            legCfg = legCfg || v.toObject().value("config").toString().contains(QLatin1String("\"outbound\""));
+        CHECK(legCfg);
+    }
+    CHECK_EQ(w.http.count("/v1/upstream/lease/probe-batch"), 1);
+    // stop protocol: freeze first, then the cancel, then the final through a poll
+    const int fi = w.host.actions.indexOf(QStringLiteral("scan_freeze"));
+    const int ci = w.host.actions.indexOf(QStringLiteral("scan_cancel"));
+    CHECK(fi >= 0 && ci > fi);
+    CHECK(!w.s->machine().draining());
+    CHECK_EQ(w.s->pollsActive(), 0);
+    // rows: own rows works, the live row proven by the tunnel probe, providers verified with this scan's access
+    CHECK(w.s->view().value("verified").toInt() >= 10);
+    CHECK_EQ(w.row(QStringLiteral("4:xray")).value("state").toString(), QStringLiteral("connected"));
+    CHECK(w.rowFlag(QStringLiteral("4:xray"), "current"));
+    CHECK(!w.rowFlag(QStringLiteral("4:xray"), "live_unverified")); // proven by the live-tunnel probe
+    CHECK_EQ(w.liveProbes.size(), 2); // warm + data on one connection
+    CHECK(w.liveProbes.size() == 2 && w.liveProbes.at(0).scanToken == st->value("probe").toObject().value("token").toString());
+    // seats released with their lease ids, outcomes sent, cache + ledger persisted, light checks ran
+    CHECK(!w.server.releasedLeases.isEmpty());
+    CHECK(w.server.outcomeItems > 0);
+    CHECK(w.store.m.contains(QLatin1String(kScanBudgetStoreKey)));
+    CHECK(w.store.m.contains(scanCacheStoreKey(QStringLiteral("wifi"), w.s->lastNetwork().fingerprint)));
+    CHECK_EQ(w.engine.lights, 1);
+    CHECK_EQ(w.engine.userConnects, 0);
+    CHECK_EQ(w.engine.cancels, 0);
+    CHECK(w.engine.rowCalls.isEmpty());
+    // the one allowance: the ledger entry = every app request's real bytes + the host's final total
+    qint64 hostFinal = 0;
+    for (const FakeHost::Scan &sc : w.host.scans)
+        hostFinal += sc.gate.spent();
+    const qint64 lightWorst = w.s->machine().tunables().costLightBytes;
+    qint64 live = 8192 + 1024 + 1024 + 65536;
+    live = qMin<qint64>(live, w.s->machine().tunables().costTunnelProbeBytes);
+    CHECK_EQ(w.ledgerLast(), w.http.totalBytes + hostFinal + lightWorst + live);
+    CHECK(w.logsClean());
+}
+
+// 304: the stored copy is revalidated with its exact ETag; the scan uses the token of POST /v1/scan/token.
+// A token grant with a newer revision refetches without If-None-Match.
+static void caseManifest304()
+{
+    g_case = QStringLiteral("manifest_304");
+    World w;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(20000);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+    w.s->close();
+    w.run(31000);
+    w.s->open();
+    w.run(20000);
+    CHECK_EQ(w.http.count("/v1/scan/manifest"), 2);
+    const FakeHttp::Sent m = w.http.last("/v1/scan/manifest");
+    QByteArray inm;
+    for (const auto &h : m.req.headers)
+        if (h.first == "If-None-Match")
+            inm = h.second;
+    CHECK_EQ(inm, w.server.etag);
+    CHECK_EQ(m.resp.status, 304);
+    CHECK_EQ(w.http.count("/v1/scan/token"), 1);
+    const QJsonObject *st = w.host.lastRequest("scan_start");
+    CHECK(st && st->value("probe").toObject().value("token").toString().startsWith(QLatin1String("tsc1.POST-TOKEN")));
+    CHECK_EQ(w.host.count("scan_start"), 2);
+    // the manifest request id got the real bytes of the 304 + the token (ledger = every real byte)
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+    // a newer revision in the token grant: the stored copy is dropped, the manifest refetched unconditionally
+    w.server.tokenRevision = 9;
+    w.server.revision = 9;
+    w.s->close();
+    w.run(31000);
+    w.s->open();
+    w.run(20000);
+    CHECK_EQ(w.http.count("/v1/scan/manifest"), 4);
+    const FakeHttp::Sent m2 = w.http.last("/v1/scan/manifest");
+    bool cond = false;
+    for (const auto &h : m2.req.headers)
+        cond = cond || h.first == "If-None-Match";
+    CHECK(!cond && m2.resp.status == 200);
+    CHECK(w.logsClean());
+}
+
+// A manifest whose signature fails is never used or stored: NoScan "manifest_invalid", no host scan.
+static void caseManifestSignature()
+{
+    g_case = QStringLiteral("manifest_signature");
+    World w;
+    w.server.badManifestSig = true;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(5000);
+    CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
+    CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("manifest_invalid"));
+    CHECK_EQ(w.host.count("scan_start"), 0);
+    CHECK(!w.store.m.contains(scanManifestStoreKey(QStringLiteral("wifi"))));
+    CHECK(w.logsClean());
+}
+
+// probe-batch: one granted, one no_seat («Не проверено»), one disabled (dropped); only the grant is probed
+// and released; a batch with a bad signature grants nothing.
+static void caseBatchPartial()
+{
+    g_case = QStringLiteral("batch_partial");
+    World w(capsMac(), ScanNetKind::Wifi, 6);
+    w.server.refuse.insert(kPids.at(1), QStringLiteral("no_seat"));
+    w.server.refuse.insert(kPids.at(2), QStringLiteral("disabled"));
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(20000);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+    const QString up0 = QStringLiteral("up:") + kPids.at(0);
+    const QString up1 = QStringLiteral("up:") + kPids.at(1);
+    const QString up2 = QStringLiteral("up:") + kPids.at(2);
+    CHECK_EQ(w.row(up0).value("state").toString(), QStringLiteral("works"));
+    CHECK(w.rowFlag(up1, "unverified"));
+    CHECK(w.row(up2).isEmpty());
+    CHECK_EQ(w.server.releasedLeases.size(), 1);
+    CHECK(w.server.releasedLeases.size() == 1 && w.server.releasedLeases.first().startsWith(QLatin1String("LEASEID")));
+    bool addedOther = false;
+    for (const QJsonObject &r : w.host.requests)
+        if (r.value("action").toString() == QLatin1String("scan_add"))
+            for (const QJsonValue &v : r.value("candidates").toArray())
+                addedOther = addedOther || v.toObject().value("id").toString() != up0;
+    CHECK(!addedOther);
+
+    g_case = QStringLiteral("batch_bad_signature");
+    World b(capsMac(), ScanNetKind::Wifi, 6);
+    b.server.badBatchSig = true;
+    b.liveOn(QStringLiteral("4:xray"));
+    b.start();
+    b.s->open();
+    b.run(20000);
+    CHECK_EQ(b.host.count("scan_add"), 0);
+    CHECK(b.rowFlag(up0, "unverified"));
+    CHECK(b.server.releasedLeases.isEmpty());
+}
+
+// Cellular: the app slice is reserved first; the host's grant = the allowance minus the app slice; every app
+// request carries its reservation as its cut, and an answer past it is cut (a transport failure).
+static void caseCellularBudget()
+{
+    g_case = QStringLiteral("cellular_budget");
+    World w(capsMac(), ScanNetKind::Cellular, 6);
+    w.liveOn(QStringLiteral("4:xray"));
+    w.server.batchPad = 20000; // the probe-batch answer passes its 12 KiB reservation
+    w.start();
+    w.s->open();
+    w.run(150);
+    const ScanTunables t = w.s->machine().tunables();
+    const FakeHttp::Sent m = w.http.last("/v1/scan/manifest");
+    CHECK_EQ(m.req.maxBytes, qint64(t.costManifestBytes) + t.costApiBytes);
+    w.run(20000);
+    const QJsonObject *st = w.host.lastRequest("scan_start");
+    CHECK(st != nullptr);
+    const qint64 grant = st ? qint64(st->value("max_bytes").toDouble(-1)) : -1;
+    const qint64 a = t.budgetScanBytes; // a fresh hour: A = scan_budget_scan_bytes
+    const qint64 slice = m.resp.bytes + t.costTunnelProbeBytes + t.costLightBytes + t.costOutcomesBytes
+                         + t.costBatchBytes + t.costApiBytes;
+    CHECK_EQ(grant, a - slice);
+
+    const FakeHttp::Sent b = w.http.last("/v1/upstream/lease/probe-batch");
+    CHECK_EQ(b.req.maxBytes, qint64(t.costBatchBytes));
+    CHECK(b.resp.cut && b.resp.bytes == t.costBatchBytes);
+    // the cut batch = a transport failure: providers «Не проверено», never probed
+    CHECK(w.rowFlag(QStringLiteral("up:") + kPids.at(0), "unverified"));
+    CHECK_EQ(w.host.count("scan_add"), 0);
+    const FakeHttp::Sent o = w.http.last("/v1/telemetry/path-outcomes");
+    CHECK_EQ(o.req.maxBytes, qint64(t.costOutcomesBytes));
+    // the ledger never passes the allowance and equals the real bytes
+    CHECK(w.ledgerLast() <= a);
+    qint64 hostFinal = 0;
+    for (const FakeHost::Scan &sc : w.host.scans)
+        hostFinal += sc.gate.spent();
+    qint64 live = qMin<qint64>(8192 + 1024 + 1024 + 65536, t.costTunnelProbeBytes);
+    CHECK_EQ(w.ledgerLast(), w.http.totalBytes + hostFinal + t.costLightBytes + live);
+    CHECK(w.logsClean());
+}
+
+// Stop -> freeze -> drain: the three charges of the host share (final total; ack spent + reserved; the whole
+// grant), plus the final total carried by the cancel ack.
+static qint64 drainCase(FakeHost::Freeze fz, FakeHost::Cancel cn, qint64 *grantOut, qint64 *ackOut, qint64 *finalOut,
+                        qint64 *appOut, bool *pollsDuringDrain)
+{
+    World w(capsMac(), ScanNetKind::Cellular, 8);
+    w.server.latency = 2; // every app answer is in before the host settles (else it is charged at its worst case)
+    w.host.freeze = fz;
+    w.host.cancel = cn;
+    for (int i = 0; i < 8; ++i)
+        w.host.outcomes[QStringLiteral("%1:xray").arg(4 + i)].durMs = 2500 + 100 * i; // still in flight at the stop
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(1500);
+    CHECK(w.phase() == QStringLiteral("reach") || w.phase() == QStringLiteral("data"));
+    const int pollsBefore = w.host.count("scan_poll");
+    w.s->stop(); // «Остановить»: the scan stops, the screen closes, the VPN stays as it is
+    const qint64 ackSnapshotAt = w.clock.t;
+    Q_UNUSED(ackSnapshotAt);
+    w.run(800);
+    *pollsDuringDrain = w.host.count("scan_poll") > pollsBefore;
+    w.run(15000);
+    CHECK(!w.s->machine().draining());
+    const QJsonObject *st = w.host.lastRequest("scan_start");
+    *grantOut = st ? qint64(st->value("max_bytes").toDouble(-1)) : -1;
+    qint64 ack = 0, fin = 0;
+    for (const FakeHost::Scan &sc : w.host.scans)
+        fin += sc.gate.spent();
+    *ackOut = ack;
+    *finalOut = fin;
+    const ScanTunables t = w.s->machine().tunables();
+    qint64 live = qMin<qint64>(8192 + 1024 + 1024 + 65536, t.costTunnelProbeBytes);
+    *appOut = w.http.totalBytes + t.costLightBytes + live;
+    CHECK_EQ(w.engine.cancels, 0);
+    CHECK_EQ(w.engine.userConnects, 0);
+    return w.ledgerLast();
+}
+
+static void caseDrain()
+{
+    qint64 grant = 0, ack = 0, fin = 0, app = 0;
+    bool polls = false;
+    g_case = QStringLiteral("drain_final_in_poll");
+    qint64 ledger = drainCase(FakeHost::Freeze::Ack, FakeHost::Cancel::FinalInPoll, &grant, &ack, &fin, &app, &polls);
+    CHECK(polls); // the coordinator keeps polling while the machine drains
+    CHECK_EQ(ledger, app + fin);
+    CHECK(fin < grant);
+
+    g_case = QStringLiteral("drain_final_in_ack");
+    ledger = drainCase(FakeHost::Freeze::Ack, FakeHost::Cancel::FinalInAck, &grant, &ack, &fin, &app, &polls);
+    CHECK_EQ(ledger, app + fin);
+
+    g_case = QStringLiteral("drain_ack_no_final");
+    {
+        World w(capsMac(), ScanNetKind::Cellular, 8);
+        w.server.latency = 2;
+        w.host.cancel = FakeHost::Cancel::NoFinal;
+        for (int i = 0; i < 8; ++i)
+            w.host.outcomes[QStringLiteral("%1:xray").arg(4 + i)].durMs = 2500 + 100 * i;
+        w.liveOn(QStringLiteral("4:xray"));
+        w.start();
+        w.s->open();
+        w.run(1500);
+        // the freeze ack's numbers, as the host computes them at that moment
+        w.s->stop();
+        w.run(6); // the freeze is answered (latency 5)
+        qint64 spent = 0, reserved = 0;
+        for (const FakeHost::Scan &sc : w.host.scans) {
+            spent = sc.gate.spent();
+            reserved = sc.gate.reserved();
+        }
+        w.run(15000);
+        const ScanTunables t = w.s->machine().tunables();
+        qint64 live = qMin<qint64>(8192 + 1024 + 1024 + 65536, t.costTunnelProbeBytes);
+        CHECK(!w.s->machine().draining());
+        CHECK_EQ(w.ledgerLast(), w.http.totalBytes + t.costLightBytes + live + spent + reserved);
+    }
+
+    g_case = QStringLiteral("drain_no_ack");
+    ledger = drainCase(FakeHost::Freeze::NoAck, FakeHost::Cancel::FinalInPoll, &grant, &ack, &fin, &app, &polls);
+    CHECK_EQ(ledger, app + grant);
+}
+
+// Network change mid-scan (the app's path monitor counts a change): the scan is cancelled and restarted on the
+// new tuple; a host element that CHANGES is a network change too; a host element first seen inside a scan is
+// folded in at the next open.
+static void caseNetworkChange()
+{
+    g_case = QStringLiteral("network_change_app");
+    World w;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(1200);
+    CHECK(w.phase() == QStringLiteral("reach") || w.phase() == QStringLiteral("data"));
+    const QString first = w.s->machine().scanId();
+    const QString gen0 = w.s->lastNetwork().generation();
+    w.engine.net.appSources[0].counter = 2;
+    w.s->networkChanged();
+    CHECK(w.s->lastNetwork().generation() != gen0);
+    w.run(20000);
+    CHECK_EQ(w.host.count("scan_start"), 2);
+    CHECK(w.s->machine().scanId() != first);
+    CHECK(w.host.count("scan_freeze") >= 1);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+
+    g_case = QStringLiteral("network_change_host_gen");
+    World h;
+    h.host.genKnown = true; // the host gives its element before the scan: it is in the tuple from the open
+    h.liveOn(QStringLiteral("4:xray"));
+    h.start();
+    h.s->open();
+    h.run(1200);
+    const ScanNetSource *in = scanNetSourceOf(h.s->lastNetwork().sources, QStringLiteral("service"));
+    CHECK(in != nullptr);
+    const QString hfirst = h.s->machine().scanId();
+    h.host.gen.counter = 2; // the host's path monitor counted a change (scan_progress.gen)
+    h.run(20000);
+    CHECK(h.s->machine().scanId() != hfirst);
+    CHECK_EQ(h.host.count("scan_start"), 2);
+
+    g_case = QStringLiteral("host_gen_first_seen_in_scan");
+    World f;
+    f.liveOn(QStringLiteral("4:xray"));
+    f.start();
+    f.s->open();
+    f.run(20000);
+    CHECK_EQ(f.host.count("scan_start"), 1); // seen only inside scan_progress: no restart, never joins
+    CHECK_EQ(f.phase(), QStringLiteral("done"));
+    CHECK(scanNetSourceOf(f.s->lastNetwork().sources, QStringLiteral("service")) == nullptr);
+    f.s->close();
+    f.run(1000);
+    f.s->open(); // inside the cooldown: the same tuple, the last result, no new scan (S6)
+    f.run(500);
+    CHECK(scanNetSourceOf(f.s->lastNetwork().sources, QStringLiteral("service")) == nullptr);
+    CHECK_EQ(f.host.count("scan_start"), 1);
+}
+
+// Cooldown: reopening inside scan_manual_cooldown_s shows the last result and starts nothing; the countdown
+// view is refreshed at its nextChangeAtMs without any event; after it «Повторить» scans again.
+static void caseCooldown()
+{
+    g_case = QStringLiteral("cooldown");
+    World w;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(12000);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+    w.s->close();
+    w.run(1000);
+    w.s->open();
+    w.run(500);
+    CHECK_EQ(w.host.count("scan_start"), 1);
+    CHECK_EQ(w.http.count("/v1/scan/manifest"), 1);
+    CHECK_EQ(w.s->view().value("bar").toMap().value("button").toString(), QStringLiteral("retry_in_s"));
+    CHECK(w.s->view().value("cooldown_ends_at_ms").toDouble() > double(w.clock.t));
+    w.run(25000); // no event: the timer re-reads the view at its next change
+    CHECK_EQ(w.s->view().value("bar").toMap().value("button").toString(), QStringLiteral("retry"));
+    w.s->retry();
+    w.run(15000);
+    CHECK_EQ(w.host.count("scan_start"), 2);
+}
+
+// An abandoned manifest (a network change while Preparing asked again) still gets its real bytes; the live
+// probe and the access evidence use the token of the manifest the scan really runs on.
+static void caseAbandonedManifest()
+{
+    g_case = QStringLiteral("abandoned_manifest");
+    World w(capsMac(), ScanNetKind::Cellular, 6);
+    w.liveOn(QStringLiteral("4:xray"));
+    w.server.manifestLatency = 600; // the first answer comes after the second, while the scan still runs
+    w.start();
+    w.s->open();
+    w.run(100);
+    CHECK_EQ(w.phase(), QStringLiteral("preparing"));
+    w.server.manifestLatency = 40;
+    w.engine.net.appSources[0].counter = 2;
+    w.s->networkChanged();
+    w.run(20000);
+    CHECK_EQ(w.http.count("/v1/scan/manifest"), 2);
+    CHECK_EQ(w.host.count("scan_start"), 1);
+    const QJsonObject *st = w.host.lastRequest("scan_start");
+    const QString token = st ? st->value("probe").toObject().value("token").toString() : QString();
+    CHECK(!token.isEmpty());
+    for (const auto &p : w.liveProbes)
+        CHECK_EQ(p.scanToken, token);
+    // the scan's ledger entry = every real byte: the abandoned manifest counts its real bytes, not 280 KiB
+    const ScanTunables t = w.s->machine().tunables();
+    qint64 hostFinal = 0;
+    for (const FakeHost::Scan &sc : w.host.scans)
+        hostFinal += sc.gate.spent();
+    const qint64 live = qMin<qint64>(8192 + 1024 + 1024 + 65536, t.costTunnelProbeBytes);
+    CHECK_EQ(w.ledgerCount(), 1);
+    CHECK_EQ(w.ledgerLast(), w.http.totalBytes + hostFinal + t.costLightBytes + live);
+    // the engine moves to a node the scan did not prove (chosen elsewhere): its live proof uses the token of
+    // the scan the screen shows
+    w.liveOn(QStringLiteral("12:xray"));
+    w.s->engineStateChanged();
+    w.run(3000);
+    CHECK_EQ(w.liveProbes.size(), 4);
+    for (const auto &p : w.liveProbes)
+        CHECK_EQ(p.scanToken, token);
+}
+
+// Access facts only from THIS scan's host attempts: a later scan whose host made no attempt never reuses the
+// earlier scan's facts (its provider rows stay «Не проверено»).
+static void caseAccessScope()
+{
+    g_case = QStringLiteral("access_scope");
+    World w(capsMac(), ScanNetKind::Wifi, 6);
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(20000);
+    const QString up0 = QStringLiteral("up:") + kPids.at(0);
+    CHECK_EQ(w.row(up0).value("state").toString(), QStringLiteral("works"));
+    w.host.accessOpen = QStringLiteral("none");
+    w.s->close();
+    w.run(31000);
+    w.s->open();
+    w.run(20000);
+    CHECK_EQ(w.host.count("scan_start"), 2);
+    CHECK(w.rowFlag(up0, "unverified"));
+}
+
+// A row tap: the connect request carries userOrigin + forceConnect and the visible order; nothing else ever
+// reaches the tunnel (VPN off on macOS: no connect on open). iPhone with the VPN off: the ordinary connect on
+// open, and back before «Подключено» cancels exactly that connect.
+static void caseConnectPaths()
+{
+    g_case = QStringLiteral("row_tap");
+    World w;
+    w.start(); // VPN off, macOS host: the scan runs without a tunnel
+    w.s->open();
+    w.run(20000);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+    CHECK_EQ(w.engine.userConnects, 0);
+    w.s->tapRow(QStringLiteral("5:xray"));
+    CHECK_EQ(w.engine.rowCalls.size(), 1);
+    if (!w.engine.rowCalls.isEmpty()) {
+        const FakeEngine::RowCall c = w.engine.rowCalls.first();
+        CHECK_EQ(c.id, QStringLiteral("5:xray"));
+        CHECK(c.userOrigin);
+        CHECK(c.force);
+        CHECK(!c.order.isEmpty() && !c.order.contains(QStringLiteral("5:xray")));
+        CHECK(c.ttl > 0);
+    }
+    CHECK_EQ(w.engine.userConnects, 0);
+    CHECK_EQ(w.engine.cancels, 0);
+
+    g_case = QStringLiteral("connect_on_open_ios");
+    World i(capsIos());
+    i.host.avail = ScanHostAvailability::NeedsVpn;
+    i.start();
+    i.s->open();
+    CHECK_EQ(i.engine.userConnects, 1);
+    CHECK_EQ(i.phase(), QStringLiteral("connecting"));
+    i.run(300);
+    i.s->close(); // back before «Подключено»: the ordinary cancel of THAT connect
+    CHECK_EQ(i.engine.cancels, 1);
+    i.run(1000);
+    CHECK_EQ(i.engine.cancels, 1);
+    CHECK(i.engine.rowCalls.isEmpty());
+
+    g_case = QStringLiteral("connect_on_open_ios_connected");
+    World j(capsIos());
+    j.host.avail = ScanHostAvailability::NeedsVpn;
+    j.start();
+    j.s->open();
+    CHECK_EQ(j.engine.userConnects, 1);
+    j.run(400);
+    j.liveOn(QStringLiteral("4:xray"));
+    j.host.avail = ScanHostAvailability::Available;
+    if (j.host.onAvailabilityChanged)
+        j.host.onAvailabilityChanged();
+    j.s->engineStateChanged();
+    j.run(20000);
+    CHECK_EQ(j.host.count("scan_start"), 1);
+    j.s->close(); // after «Подключено»: nothing turns the VPN off
+    j.run(1000);
+    CHECK_EQ(j.engine.cancels, 0);
+    CHECK_EQ(j.engine.userConnects, 1);
+}
+
+// No host: the scan ends with NoScan host_* and nothing is sent or polled.
+static void caseHostUnavailable()
+{
+    g_case = QStringLiteral("host_unavailable");
+    World w;
+    w.host.avail = ScanHostAvailability::Unavailable;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(5000);
+    CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
+    CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_internal"));
+    CHECK_EQ(w.host.count("scan_start"), 0);
+    CHECK_EQ(w.host.count("scan_poll"), 0);
+    CHECK_EQ(w.engine.userConnects, 0);
+}
+
+// The machine is built from the host's own scan_caps answer, not the compiled guess.
+static void caseCapsFromHost()
+{
+    g_case = QStringLiteral("caps_from_host");
+    ScanHostCaps guess = capsMac();
+    guess.maxLegConcurrent = 0;
+    guess.dnsPlan = false;
+    World w(guess);
+    w.host.real = capsMac();
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(20000);
+    const QJsonObject *st = w.host.lastRequest("scan_start");
+    bool leg = false;
+    if (st)
+        for (const QJsonValue &v : st->value("candidates").toArray())
+            leg = leg || v.toObject().value("kind").toString() == QLatin1String("xray_leg");
+    CHECK(leg);
+    CHECK(st && st->value("limits").toObject().value("leg_concurrency").toInt() > 0);
+}
+
+// The shade queue surface: a machine shade shows, hides after its hold, frees the slot.
+static void caseShade()
+{
+    g_case = QStringLiteral("shade");
+    World w;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->showShade(QStringLiteral("warning"), QStringLiteral("test_key"), {QStringLiteral("1")});
+    CHECK(w.s->shade().value("visible").toBool());
+    CHECK_EQ(w.s->shade().value("text_key").toString(), QStringLiteral("test_key"));
+    w.run(1600);
+    CHECK(w.s->shade().value("leaving").toBool() || !w.s->shade().value("visible").toBool());
+    w.run(1000);
+    CHECK(!w.s->shade().value("visible").toBool());
+}
+
+// The production HTTP layer cuts an answer the moment it would pass the request's reservation.
+static void caseQnamCut()
+{
+    g_case = QStringLiteral("qnam_cut");
+    QTcpServer srv;
+    CHECK(srv.listen(QHostAddress::LocalHost, 0));
+    QObject::connect(&srv, &QTcpServer::newConnection, [&srv]() {
+        QTcpSocket *c = srv.nextPendingConnection();
+        QObject::connect(c, &QTcpSocket::readyRead, c, [c]() {
+            c->readAll();
+            const QByteArray body(200000, 'z');
+            c->write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
+                     + QByteArray::number(body.size()) + "\r\n\r\n");
+            c->write(body);
+        });
+    });
+    QNetworkAccessManager nam;
+    ScanQnamHttp http(&nam);
+    IScanHttp::Request rq;
+    rq.url = QStringLiteral("http://127.0.0.1:%1/v1/scan/manifest").arg(srv.serverPort());
+    rq.maxBytes = 30000;
+    rq.timeoutMs = 5000;
+    bool done = false;
+    IScanHttp::Response got;
+    http.send(rq, [&](const IScanHttp::Response &r) {
+        got = r;
+        done = true;
+    });
+    QElapsedTimer t;
+    t.start();
+    while (!done && t.elapsed() < 5000)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    CHECK(done);
+    CHECK(got.cut);
+    CHECK_EQ(got.status, 0);
+    CHECK(got.bytes <= rq.maxBytes);
+    CHECK(got.body.isEmpty());
+
+    // and an answer inside the reservation is complete
+    IScanHttp::Request ok = rq;
+    ok.maxBytes = 400000;
+    done = false;
+    http.send(ok, [&](const IScanHttp::Response &r) {
+        got = r;
+        done = true;
+    });
+    t.restart();
+    while (!done && t.elapsed() < 5000)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    CHECK(done && !got.cut && got.status == 200 && got.body.size() == 200000);
+}
+
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+    caseFullScan();
+    caseManifest304();
+    caseManifestSignature();
+    caseBatchPartial();
+    caseCellularBudget();
+    caseDrain();
+    caseNetworkChange();
+    caseCooldown();
+    caseAbandonedManifest();
+    caseAccessScope();
+    caseConnectPaths();
+    caseHostUnavailable();
+    caseCapsFromHost();
+    caseShade();
+    caseQnamCut();
+    if (g_fail) {
+        std::fprintf(stderr, "scanner_facade_check: %d of %d checks FAILED\n", g_fail, g_checks);
+        return 1;
+    }
+    std::printf("scanner_facade_check: OK (%d checks)\n", g_checks);
+    return 0;
+}
