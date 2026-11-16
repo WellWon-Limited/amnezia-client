@@ -137,22 +137,20 @@ static void parityWithIos()
                     f.configChanged = n > 0;
                     all.push_back(f);
                 }
-    // One known difference: renew_rejected (the shared lease machine's code after 422s in a row) is kept
-    // here and dropped by the iOS list today - reported to the iOS lane. Everything else is identical.
+    // renew_rejected (the shared lease machine's code after 422s in a row): the iOS list keeps it too since the
+    // Scanner engine lane (it was dropped there before) - the two rules are now identical on every input.
     int mismatches = 0, renewRejectedKept = 0;
     for (const UpstreamTunnelStatus &f : all) {
         const UpstreamTunnelStatus q = normalizeUpstreamTunnelStatus(f);
-        avpn_ios::UpstreamStatusFields i = avpn_ios::normalizeUpstreamStatus(toIos(f));
-        if (f.state == QLatin1String("terminal") && f.code == QLatin1String("renew_rejected")) {
-            if (q.code == QLatin1String("renew_rejected") && i.code.empty())
-                ++renewRejectedKept;
-            i.code = "renew_rejected"; // compare the rest
-        }
+        const avpn_ios::UpstreamStatusFields i = avpn_ios::normalizeUpstreamStatus(toIos(f));
+        if (f.state == QLatin1String("terminal") && f.code == QLatin1String("renew_rejected")
+            && q.code == QLatin1String("renew_rejected") && i.code == "renew_rejected")
+            ++renewRejectedKept;
         if (!same(q, i))
             ++mismatches;
     }
-    check(mismatches == 0, "normalize: identical to IosNativePolicy.h on every input but renew_rejected");
-    check(renewRejectedKept == 4 * 4, "normalize: renew_rejected kept on every terminal input");
+    check(mismatches == 0, "normalize: identical to IosNativePolicy.h on every input");
+    check(renewRejectedKept == 4 * 4, "normalize: renew_rejected kept on every terminal input by both rules");
 
     // Change rule on pairs of normalized statuses (a sample of the cross product).
     int changeMismatches = 0;

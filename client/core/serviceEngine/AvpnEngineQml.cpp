@@ -507,8 +507,10 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         avpn::upstreamPlatformRuntimeReady().store(avpn::windowsUpstreamGeoPresentIn(installDir));
     }
 #elif defined(Q_OS_ANDROID)
-    // Release C (lane P1): the Xray runtime is linked into every Android build (XrayPlatformGate.h); the
-    // geo data ships inside it. The real gate is features.xray_client_android.
+    // Release C (lane P1): the Xray runtime is linked into every Android build (XrayPlatformGate.h). The geo
+    // data is no longer inside the AAR (libXray 1.0.3-tribe.2, patch 0010-android-no-embedded-geo): the app
+    // ships the cut tribe-xray-geo pair and passes its directory as datDir. The real gate is
+    // features.xray_client_android.
     avpn::xrayPlatformRuntimeReady().store(avpn::kAndroidXrayRuntimeBundled);
 #endif
     // AVPN upstream nodes (lane L1): a stub's start failure is excluded for the attempt BEFORE the tunnel
