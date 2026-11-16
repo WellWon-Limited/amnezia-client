@@ -3739,6 +3739,7 @@ static void caseProcessHostReasons()
     const QList<Before> before = {{"vpn_blocked", "host_vpn_blocked", "service_off", false},
                                   {"tunnel_changed", "host_tunnel_changed", "service_off", false},
                                   {"network_bind", "host_internal", "service_off", false},
+                                  {"no_network", "host_no_network", "service_off", false}, // review R5
                                   {"connecting", "host_internal", "service_off", true}};
     for (const Before &b : before) {
         for (const bool on : {true, false}) {

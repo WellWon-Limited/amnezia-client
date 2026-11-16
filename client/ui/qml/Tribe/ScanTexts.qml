@@ -140,6 +140,7 @@ QtObject {
     readonly property string otherVpnText: qsTr("Другой VPN не пускает проверку мимо себя. Подключение к Tribe работает как обычно.") // text, the same state
     readonly property string nothingTitle: qsTr("Здесь пока нечего проверить")               // title, NoScan nothing_to_check: nothing this device can probe; the card «Ваше подключение» stays, no button
     readonly property string nothingText: qsTr("Сканер проверяет серверы Xray и провайдеров — для этого устройства их пока нет. Подключение работает как обычно.") // text, the same state
+    readonly property string noNetworkTitle: qsTr("Нет связи")                                // title, NoScan host_no_network (review R5): the device has no network at all, button «Повторить»; the home screen's existing wording reused (PageConnectTribe)
     readonly property string deviceHourLimit: qsTr("Лимит сканов на этот час исчерпан")        // hint over the button / the blocked text, bar hint device_budget_hour: the device's hourly allowance on any network (Android), the button «Повторить через N мин»
     // ELSEWHERE: «Не удалось сохранить отчёт на устройстве — он не отправлен» - chat toast, TribeSupportChat.cpp (queue lane)
     // NO FRAME, existing texts reused (no new wording; listed so the owner sees every fallback):
@@ -220,6 +221,8 @@ QtObject {
         case "nothing_to_check":        // NO FRAME (Android probe process): nothing to probe here - not «nothing works»; the card
                                         // keeps the live node and its light checks; no button
             return { layout: "blocked", icon: "radar", title: t.nothingTitle, text: t.nothingText, action: "none", primary: true, showCard: true }
+        case "host_no_network":         // NO FRAME (Android probe process, review R5): no physical network at all - not a failure
+            return { layout: "blocked", icon: "wifi", title: t.noNetworkTitle, text: "", action: "retry", primary: true }
         case "host_busy":               // NO FRAME: the host's "not now" - the tunnel is switching; «Повторить» at once
         case "host_tunnel_changed":
         case "host_stop_pending":

@@ -241,12 +241,14 @@ inline constexpr int kScanCacheMaxNetworks = 8;
 // Store key of a network's cached result (network key + weak fingerprint, hashed: nothing readable on disk).
 QString scanCacheStoreKey(const QString &networkKey, const QString &fingerprint);
 
-// forwardHostReason (android-scan-process-plan.md §3.8): the process host's reason as the failure detail - the two
-// causes the screen names (vpn_blocked -> host_vpn_blocked, tunnel_changed -> host_tunnel_changed); every other
-// reason (connecting past the hold, network_bind, no_network, scan_process, unknown) is the generic host_internal.
+// forwardHostReason (android-scan-process-plan.md §3.8): the process host's reason as the failure detail - the causes
+// the screen names (vpn_blocked -> host_vpn_blocked, tunnel_changed -> host_tunnel_changed, and review R5: no_network
+// -> host_no_network, the device has no physical network at all); every other reason (connecting past the hold,
+// network_bind, scan_process, unknown) is the generic host_internal.
 inline QString scanProcessHostDetail(const QString &hostReason)
 {
-    if (hostReason == QLatin1String("vpn_blocked") || hostReason == QLatin1String("tunnel_changed"))
+    if (hostReason == QLatin1String("vpn_blocked") || hostReason == QLatin1String("tunnel_changed")
+        || hostReason == QLatin1String("no_network"))
         return hostReason;
     return QString();
 }

@@ -945,10 +945,12 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
         }
         QString reason = r.reason;
         if (m_policy.forwardHostReason && reason == QLatin1String("manifest_unavailable") && m_host
-            && m_host->availability() == ScanHostAvailability::Unavailable
-            && scanProcessNoScanReason(m_host->unavailableReason()) == QLatin1String("host_vpn_blocked")) {
-            // Q3: the network failed AND the probe process says another VPN / a block applies to Tribe: that is why.
-            reason = QStringLiteral("host_vpn_blocked");
+            && m_host->availability() == ScanHostAvailability::Unavailable) {
+            // Q3: the network failed AND the probe process says another VPN / a block applies to Tribe (or, R5, there is
+            // no network at all): that is why.
+            const QString why = scanProcessNoScanReason(m_host->unavailableReason());
+            if (why == QLatin1String("host_vpn_blocked") || why == QLatin1String("host_no_network"))
+                reason = why;
         }
         dispatch(m_m.manifestUnavailable(reason, t, r.bytes)); // the request's real bytes (never its worst case)
     }
