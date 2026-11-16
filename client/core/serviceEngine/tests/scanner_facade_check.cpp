@@ -25,6 +25,7 @@
 #include <openssl/evp.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 
 using namespace avpn;
@@ -1028,6 +1029,10 @@ struct World {
             }
         }
         CHECK(!"event loop runaway");
+        // An unbounded wait (a timer re-armed for ever) is a broken rule: the remaining worlds would each spin to the
+        // guard too - stop here with the failure.
+        std::fprintf(stderr, "scanner_facade_check: event loop runaway in [%s], stopping\n", qPrintable(g_case));
+        std::exit(1);
     }
     void run(qint64 ms) { runUntil(clock.t + ms); }
 
