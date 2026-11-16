@@ -84,6 +84,14 @@ if [ "${1:-}" = "--mutate" ]; then
     "lost-scan-ignored@@TribeScanner.cpp@@if (r.error != ScanHostError::UnknownScan || running)@@if (r.error != ScanHostError::UnknownScan)"
     "dead-host-polled@@TribeScanner.cpp@@if (it->pollInFlight || !hostUp)@@if (it->pollInFlight)"
     "caps-gen-ignored@@TribeScanner.cpp@@                self->m_capsGenKnown = true;@@                ;"
+    "unavailable-host-started@@TribeScanner.cpp@@    if (r.ok && m_host && m_host->availability() == ScanHostAvailability::Unavailable) {@@    if (false) {"
+    "version-reason-collapsed@@TribeScanner.cpp@@        return hostReason;\n    return QStringLiteral(\"service_off\");@@        return QStringLiteral(\"service_off\");\n    return QStringLiteral(\"service_off\");"
+    "connecting-not-waited@@TribeScanner.cpp@@        && m_host->unavailableReason() == QLatin1String(\"connecting\")) {\n        // The desktop service@@        && false) {\n        // The desktop service"
+    "connecting-wait-unbounded@@TribeScanner.cpp@@    if (m_heldUntil >= 0 && t >= m_heldUntil)\n        resolveHeld(true);@@"
+    "held-not-resumed-when-ready@@TribeScanner.cpp@@                if (self)\n                    self->resolveHeld(false);@@                Q_UNUSED(self);"
+    "kill-switch-reason-lost@@TribeScanner.cpp@@            self->m_relabel = qMakePair(scanId, QStringLiteral(\"host_kill_switch\"));@@            ;"
+    "poll-refusal-ends-scan@@TribeScanner.cpp@@    if (refusedRound) {@@    if (false) {"
+    "shutting-down-as-round@@TribeScanner.cpp@@(r.errorCode == QLatin1String(\"ipc_refused\") && r.detail != QLatin1String(\"shutting_down\"))@@r.errorCode == QLatin1String(\"ipc_refused\")"
     "live-probe-digest-trusted@@ScanApiClient.cpp@@                      && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(data.nonce, data.bytes);@@;"
   )
   caught=0; missed=0; broken=0

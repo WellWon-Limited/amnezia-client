@@ -367,7 +367,10 @@ struct FakeHost : IScanHost {
     Freeze freeze = Freeze::Ack;
     Cancel cancel = Cancel::FinalInPoll;
     QString accessOpen = QStringLiteral("answered"); // answered | network_error | none
-    QString refuseStart;          // non-empty: scan_start answered {"error": refuseStart}
+    QString refuseStart;          // non-empty: scan_start answered {"error": refuseStart, "detail": refuseDetail}
+    QString refuseDetail;
+    QString reason = QStringLiteral("service_off"); // unavailableReason() while not Available
+    QByteArray pollReplyOnce;     // non-empty: the next poll is answered with exactly this
     qint64 loseScansAt = -1;      // the host forgets every scan from this clock time on (unknown_scan)
     bool capsGen = false;         // the caps reply carries the host's element ("gen", as the iOS extension)
     QHash<QString, Outcome> outcomes;
@@ -403,6 +406,11 @@ struct FakeHost : IScanHost {
 
     ScanHostCaps knownCaps() const override { return known; }
     ScanHostAvailability availability() const override { return avail; }
+    QString unavailableReason() const override
+    {
+        return avail == ScanHostAvailability::Available ? QString()
+               : avail == ScanHostAvailability::NeedsVpn ? QStringLiteral("no_vpn") : reason;
+    }
     bool generation(ScanNetSource &out) const override
     {
         if (!genKnown)
@@ -584,7 +592,8 @@ struct FakeHost : IScanHost {
         }
         case ScanHostAction::Start: {
             if (!refuseStart.isEmpty())
-                return scanCompact(QJsonObject{{"error", refuseStart}});
+                return scanCompact(refuseDetail.isEmpty() ? QJsonObject{{"error", refuseStart}}
+                                                          : QJsonObject{{"error", refuseStart}, {"detail", refuseDetail}});
             Scan s;
             s.id = r.start.scanId;
             s.token = r.start.token;
@@ -616,6 +625,11 @@ struct FakeHost : IScanHost {
             return scanCompact(scanEncodeAck(s.id, r.candidates.size(), 30));
         }
         case ScanHostAction::Poll: {
+            if (!pollReplyOnce.isEmpty()) {
+                const QByteArray once = pollReplyOnce;
+                pollReplyOnce.clear();
+                return once;
+            }
             if (!scans.contains(r.start.scanId))
                 return scanCompact(QJsonObject{{"error", "unknown_scan"}, {"scan_id", r.start.scanId}});
             Scan &s = scans[r.start.scanId];
@@ -1399,20 +1413,24 @@ static void caseHostUnavailable()
     w.s->open();
     w.run(5000);
     CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
-    CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_internal"));
+    CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("service_off"));
+    CHECK(!w.s->machine().draining());
     CHECK_EQ(w.host.count("scan_start"), 0);
     CHECK_EQ(w.host.count("scan_poll"), 0);
     CHECK_EQ(w.engine.userConnects, 0);
 
-    // the start never reached a host: settled at once (no eternal drain), the host charged nothing
-    g_case = QStringLiteral("host_unavailable_cellular");
-    World c(capsMac(), ScanNetKind::Cellular, 6);
-    c.host.avail = ScanHostAvailability::Unavailable;
+    // the start never reached a host (the iPhone's tunnel is up but its extension does not answer yet):
+    // settled at once (no eternal drain), the host charged nothing
+    g_case = QStringLiteral("host_not_ready_cellular");
+    World c(capsIos(), ScanNetKind::Cellular, 6);
+    c.host.avail = ScanHostAvailability::NeedsVpn;
     c.liveOn(QStringLiteral("4:xray"));
     c.start();
     c.s->open();
-    c.run(200); // manifest (40 ms) in: the start is refused at once
+    c.run(200); // manifest (40 ms) in: the start never leaves the app
     CHECK_EQ(c.phase(), QStringLiteral("no_scan"));
+    CHECK_EQ(c.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_no_vpn"));
+    CHECK_EQ(c.host.count("scan_start"), 0);
     CHECK(!c.s->machine().draining());
     const ScanTunables t = c.s->machine().tunables();
     const qint64 appSlice = qint64(t.costManifestBytes) + t.costApiBytes + t.costTunnelProbeBytes + t.costLightBytes
@@ -1433,6 +1451,127 @@ static bool onlyScanEntryAppSide(const World &w, qint64 appSlice, const ScanTuna
         if (e.at(i).bytes > postMax)
             return false;
     return true;
+}
+
+// The desktop host's unavailable reasons: service_off and the version mismatch get their own NoScan reasons
+// (no start is ever sent); "connecting" waits for the host, bounded by scan_stop_ms.
+static void caseHostReasons()
+{
+    const QList<QPair<QString, QString>> map = {{QStringLiteral("service_off"), QStringLiteral("service_off")},
+                                               {QStringLiteral("service_old"), QStringLiteral("service_old")},
+                                               {QStringLiteral("service_mismatch"), QStringLiteral("service_mismatch")},
+                                               {QStringLiteral("something_new"), QStringLiteral("service_off")}};
+    for (const auto &m : map) {
+        g_case = QStringLiteral("host_reason_") + m.first;
+        World w;
+        w.host.avail = ScanHostAvailability::Unavailable;
+        w.host.reason = m.first;
+        w.liveOn(QStringLiteral("4:xray"));
+        w.start();
+        w.s->open();
+        w.run(500);
+        CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
+        CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), m.second);
+        CHECK_EQ(w.host.count("scan_start"), 0);
+        CHECK(!w.s->machine().draining());
+        CHECK_EQ(w.engine.cancels, 0);
+    }
+
+    g_case = QStringLiteral("host_connecting_then_ready");
+    World c;
+    c.host.avail = ScanHostAvailability::Unavailable;
+    c.host.reason = QStringLiteral("connecting");
+    c.liveOn(QStringLiteral("4:xray"));
+    c.start();
+    c.s->open();
+    c.run(1000);
+    CHECK_EQ(c.phase(), QStringLiteral("preparing")); // waiting for the service, nothing sent to it
+    CHECK_EQ(c.host.count("scan_start"), 0);
+    c.host.avail = ScanHostAvailability::Available;
+    c.host.onAvailabilityChanged();
+    c.run(20000);
+    CHECK_EQ(c.host.count("scan_start"), 1);
+    CHECK_EQ(c.phase(), QStringLiteral("done"));
+
+    g_case = QStringLiteral("host_connecting_forever");
+    World f;
+    f.host.avail = ScanHostAvailability::Unavailable;
+    f.host.reason = QStringLiteral("connecting");
+    f.liveOn(QStringLiteral("4:xray"));
+    f.start();
+    f.s->open();
+    f.run(f.s->machine().tunables().stopMs - 500);
+    CHECK_EQ(f.phase(), QStringLiteral("preparing"));
+    f.run(1000); // the bound (scan_stop_ms) passed: the service never came
+    CHECK_EQ(f.phase(), QStringLiteral("no_scan"));
+    CHECK_EQ(f.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("service_off"));
+    CHECK_EQ(f.host.count("scan_start"), 0);
+    CHECK(!f.s->machine().draining());
+}
+
+// The desktop service's other answers: a kill switch it cannot open for probes stops the scan with
+// host_kill_switch; rate_limited / ipc_refused at the start are host errors (NoScan host_other, settled at
+// once); a poll refused by the IPC bounds is a skipped round; ipc_refused shutting_down ends the scan bounded.
+static void caseServiceErrors()
+{
+    g_case = QStringLiteral("kill_switch_exemption");
+    World k;
+    k.host.refuseStart = QStringLiteral("internal");
+    k.host.refuseDetail = QStringLiteral("kill_switch_exemption");
+    k.liveOn(QStringLiteral("4:xray"));
+    k.start();
+    k.s->open();
+    k.run(500);
+    CHECK_EQ(k.phase(), QStringLiteral("no_scan"));
+    CHECK_EQ(k.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_kill_switch"));
+    CHECK(!k.s->machine().draining());
+    CHECK_EQ(k.engine.cancels, 0);
+    k.host.refuseStart.clear(); // a later scan with the switch fixed: the plain reasons again
+    k.run(31000);
+    k.s->retry();
+    k.run(20000);
+    CHECK_EQ(k.phase(), QStringLiteral("done"));
+
+    for (const auto &e : QList<QPair<QString, QString>>{{QStringLiteral("rate_limited"), QStringLiteral("scan_start")},
+                                                       {QStringLiteral("ipc_refused"), QStringLiteral("queue_full")}}) {
+        g_case = QStringLiteral("start_refused_") + e.first;
+        World w;
+        w.host.refuseStart = e.first;
+        w.host.refuseDetail = e.second;
+        w.liveOn(QStringLiteral("4:xray"));
+        w.start();
+        w.s->open();
+        w.run(500);
+        CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
+        CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_other"));
+        CHECK(!w.s->machine().draining());
+    }
+
+    g_case = QStringLiteral("poll_refused_round");
+    World p;
+    p.liveOn(QStringLiteral("4:xray"));
+    p.start();
+    p.s->open();
+    p.run(400);
+    p.host.pollReplyOnce = QByteArrayLiteral("{\"error\":\"ipc_refused\",\"detail\":\"queue_full\"}");
+    p.run(20000);
+    CHECK_EQ(p.phase(), QStringLiteral("done"));
+    CHECK(p.s->view().value("verified").toInt() >= 10);
+
+    g_case = QStringLiteral("poll_shutting_down");
+    World d(capsMac(), ScanNetKind::Wifi, 8);
+    for (int i = 0; i < 8; ++i)
+        d.host.outcomes[QStringLiteral("%1:xray").arg(4 + i)].durMs = 4000;
+    d.liveOn(QStringLiteral("4:xray"));
+    d.start();
+    d.s->open();
+    d.run(1000);
+    d.host.pollReplyOnce = QByteArrayLiteral("{\"error\":\"ipc_refused\",\"detail\":\"shutting_down\"}");
+    d.run(350); // the refused poll: the scan ends at once (a host failure, not a skipped round)
+    CHECK(d.phase() != QStringLiteral("reach") && d.phase() != QStringLiteral("data"));
+    d.run(2500); // the drain is bounded (scan_drain_ms after the freeze ack)
+    CHECK(d.phase() != QStringLiteral("reach") && d.phase() != QStringLiteral("data"));
+    CHECK(!d.s->machine().draining());
 }
 
 // A refused scan_start ({"error":"no_vpn"} of the iOS host, or any error answer): draining() false at once,
@@ -1653,6 +1792,8 @@ int main(int argc, char **argv)
     caseConnectPaths();
     caseHostUnavailable();
     caseRefusedStart();
+    caseHostReasons();
+    caseServiceErrors();
     caseHostDied();
     caseCapsGen();
     caseCapsFromHost();
