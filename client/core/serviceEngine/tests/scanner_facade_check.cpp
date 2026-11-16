@@ -19,6 +19,7 @@
 #include <QNetworkAccessManager>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QTimer>
 #include <QHostAddress>
 
 #include <openssl/evp.h>
@@ -415,6 +416,8 @@ struct FakeHost : IScanHost {
     bool awgWithheld = false;     // the caps reply withholds AWG for this scan (desktop: live peer unknown)
     QList<QByteArray> startNotNow; // the next scan_start messages are answered with these (one each)
     QList<QByteArray> addNotNow;   // the same for scan_add
+    QList<int> startLatency;       // per scan_start: the host takes it (and answers) after this many ms
+    QList<int> startReplyLag;      // per scan_start: the host takes it AT ONCE, its answer comes this much later
     qint64 loseScansAt = -1;      // the host forgets every scan from this clock time on (unknown_scan)
     bool capsGen = false;         // the caps reply carries the host's element ("gen", as the iOS extension)
     int awgLivePeerUnknown = 0;   // 1: starts / adds WITH awg_mini are refused (live peer unknown); 2: every start
@@ -473,6 +476,19 @@ struct FakeHost : IScanHost {
         if (avail == ScanHostAvailability::Unavailable) { // gone: no answer within the host's bound
             ev->at(2000, [reply]() { reply(QByteArray()); });
             return;
+        }
+        if (o.value("action").toString() == QLatin1String("scan_start")) {
+            const int lat = startLatency.isEmpty() ? latency : startLatency.takeFirst();
+            const int lag = startReplyLag.isEmpty() ? 0 : startReplyLag.takeFirst();
+            if (lag > 0) {
+                const QByteArray answer = handle(request); // taken now, answered later
+                ev->at(lag, [reply, answer]() { reply(answer); });
+                return;
+            }
+            if (lat != latency && avail == ScanHostAvailability::Available) {
+                ev->at(lat, [this, request, reply]() { reply(handle(request)); });
+                return;
+            }
         }
         if (avail == ScanHostAvailability::NeedsVpn) { // the extension is not running (the iOS host's answer)
             ev->at(latency, [reply]() { reply(QByteArrayLiteral("{\"error\":\"no_vpn\"}")); });
@@ -2472,6 +2488,106 @@ static void caseHostNotNow()
     CHECK(!l.s->machine().draining());
 }
 
+// Review R1: a held scan_add of scan A that fires after scan B started never touches B's candidates; A's seats go
+// back as A's.
+static void caseHeldAddOfOlderScan()
+{
+    g_case = QStringLiteral("held_add_older_scan");
+    World w(capsMac(), ScanNetKind::Wifi, 4);
+    w.host.addNotNow = {kStopPending};             // A's first add is refused for a moment
+    for (const QString &pid : kPids)               // B's provider probes still run when A's held add comes due
+        w.host.outcomes[QStringLiteral("up:") + pid].durMs = 4000;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(300);                                    // A's first add was refused and is held (2 s)
+    const QJsonObject *first = w.host.lastRequest("scan_add");
+    CHECK(first != nullptr);
+    const QString aScan = w.s->machine().scanId();
+    const auto addsOf = [&w](const QString &scan) {
+        int n = 0;
+        for (const QJsonObject &r : w.host.requests)
+            n += r.value("action").toString() == QLatin1String("scan_add") && r.value("scan_id").toString() == scan ? 1 : 0;
+        return n;
+    };
+    const int aAdds = addsOf(aScan);
+    w.engine.net.appSources[0].counter = 7;        // the network changes: scan B
+    w.s->networkChanged();
+    w.run(20000);                                  // B runs; A's held add comes due meanwhile
+    CHECK(w.s->machine().scanId() != aScan);
+    CHECK_EQ(addsOf(aScan), aAdds);                // A's held add was never sent again
+    for (int i = 0; i < kPids.size(); ++i)         // and never refused B's candidates
+        CHECK_EQ(w.row(QStringLiteral("up:") + kPids.at(i)).value("state").toString(), QStringLiteral("works"));
+    CHECK_EQ(w.server.releasedLeases.size(), 6);   // A's three and B's three, each once
+    CHECK_EQ(QSet<QString>(w.server.releasedLeases.begin(), w.server.releasedLeases.end()).size(), 6);
+}
+
+// Review R2: a stop while the RETRIED start awaits its answer - the host took it: the normal freeze / cancel
+// path (its bytes counted); the host never took it: settled as zero; the host takes it only after the freeze
+// found nothing: that host scan is cancelled and charged then.
+static void caseStopDuringRetriedStart()
+{
+    g_case = QStringLiteral("stop_retried_start_taken");
+    World w(capsMac(), ScanNetKind::Cellular, 6);
+    w.server.latency = 2;
+    w.host.startNotNow = {kStopPending};
+    w.host.startReplyLag = {0, 800};               // the retry is TAKEN at once, its answer comes 800 ms later
+    for (int i = 0; i < 6; ++i)
+        w.host.outcomes[QStringLiteral("%1:xray").arg(4 + i)].durMs = 3000;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(2200);                                   // the retry went at ~2.05 s
+    CHECK_EQ(w.host.count("scan_start"), 2);
+    w.s->stop();                                   // before its answer
+    w.run(6000);
+    CHECK(w.host.count("scan_freeze") >= 1);
+    CHECK(w.host.count("scan_cancel") >= 1);
+    CHECK(!w.s->machine().draining());
+    qint64 hostSpent = 0;
+    for (const FakeHost::Scan &sc : w.host.scans)
+        hostSpent += sc.gate.spent();
+    CHECK(hostSpent > 0);
+    CHECK(w.ledgerCount() >= 1 && w.s->machine().ledger().entries().first().bytes >= hostSpent); // counted
+
+    g_case = QStringLiteral("stop_retried_start_never_taken");
+    World n(capsMac(), ScanNetKind::Cellular, 6);
+    n.server.latency = 2;
+    n.host.startNotNow = {kStopPending, kStopPending};
+    n.host.startReplyLag = {0, 800};               // the retry is refused at once, the refusal comes late
+    n.liveOn(QStringLiteral("4:xray"));
+    n.start();
+    n.s->open();
+    n.run(2200);
+    n.s->stop();
+    n.run(6000);
+    CHECK(!n.s->machine().draining());
+    const QJsonObject *nst = n.host.lastRequest("scan_start");
+    const qint64 ngrant = nst ? qint64(nst->value("max_bytes").toDouble(-1)) : -1;
+    for (const ScanLedgerEntry &x : n.s->machine().ledger().entries())
+        CHECK(x.bytes < ngrant);                    // settled as zero for the host
+
+    g_case = QStringLiteral("stop_retried_start_taken_late");
+    World l(capsMac(), ScanNetKind::Cellular, 6);
+    l.server.latency = 2;
+    l.host.startNotNow = {kStopPending};
+    l.host.startLatency = {5, 800};                // the retry reaches the host only after the freeze
+    l.liveOn(QStringLiteral("4:xray"));
+    l.start();
+    l.s->open();
+    l.run(2200);
+    l.s->stop();                                   // freeze -> unknown_scan -> settled as zero
+    const int cancelsBefore = l.host.count("scan_cancel");
+    l.run(6000);                                   // then the host takes the start after all
+    CHECK(l.host.count("scan_cancel") > cancelsBefore); // that host scan is ended
+    const QJsonObject *lst = l.host.lastRequest("scan_start");
+    const qint64 lgrant = lst ? qint64(lst->value("max_bytes").toDouble(-1)) : -1;
+    bool charged = false;
+    for (const ScanLedgerEntry &x : l.s->machine().ledger().entries())
+        charged = charged || x.bytes == lgrant;     // and charged (no final total in its ack: its grant)
+    CHECK(charged);
+}
+
 // --- review F1 / F5 / F2: replies bound to their scan, the wire allowance of a probe ------------------------
 
 // F1: a live-probe result that comes after the network changed (a new scan probes the same live node) never
@@ -2558,10 +2674,24 @@ static void caseWireCap()
     QTcpServer srv;
     CHECK(srv.listen(QHostAddress::LocalHost, 0));
     QString mode = QStringLiteral("big_error");
-    QObject::connect(&srv, &QTcpServer::newConnection, [&srv, &mode]() {
+    qint64 streamed = 0;
+    QObject::connect(&srv, &QTcpServer::newConnection, [&srv, &mode, &streamed]() {
         while (QTcpSocket *c = srv.nextPendingConnection()) {
-            QObject::connect(c, &QTcpSocket::readyRead, c, [c, &mode]() {
+            QObject::connect(c, &QTcpSocket::readyRead, c, [c, &mode, &streamed]() {
                 c->readAll();
+                if (mode == QLatin1String("stream")) {
+                    // an unbounded body: written as fast as the socket takes it, until the client goes
+                    c->write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+                    auto *t = new QTimer(c);
+                    QObject::connect(t, &QTimer::timeout, c, [c, &streamed]() {
+                        if (c->state() != QAbstractSocket::ConnectedState || c->bytesToWrite() > 262144)
+                            return;
+                        const QByteArray chunk(65536, 's');
+                        streamed += c->write(chunk);
+                    });
+                    t->start(2);
+                    return;
+                }
                 if (mode == QLatin1String("big_headers")) {
                     c->write("HTTP/1.1 200 OK\r\nX-Pad: " + QByteArray(60000, 'h') + "\r\nContent-Length: 4\r\n\r\nbody");
                 } else {
@@ -2600,12 +2730,20 @@ static void caseWireCap()
     // an oversized error body: cut at the allowance, the count is what was read (one chunk past it at most)
     UpstreamProbeFacts e = run(30000, 65536);
     CHECK(e.cutAtCap);
-    CHECK(e.wireBytes > 30000 && e.wireBytes <= 30000 + 16384 + 512);
+    CHECK(e.wireBytes <= 30000);             // the app never READ more than the allowance
+    CHECK(e.wireBytes > 30000 - 16384);
     // oversized headers: counted, cut
     mode = QStringLiteral("big_headers");
     UpstreamProbeFacts h = run(30000, 65536);
     CHECK(h.cutAtCap);
     CHECK(h.wireBytes >= 60000);
+    // an unbounded streamed body: the bytes the app reads never pass the allowance, whatever the peer sends
+    mode = QStringLiteral("stream");
+    UpstreamProbeFacts st = run(30000, 65536);
+    CHECK(st.cutAtCap);
+    CHECK(st.wireBytes <= 30000);
+    CHECK(streamed > st.wireBytes); // the peer did send more: it never reached the app
+    mode = QStringLiteral("big_error");
     // no allowance (the upstream session's data check): today's behaviour - the body bounded by `bytes` only
     mode = QStringLiteral("big_error");
     UpstreamProbeFacts d = run(-1, 65536);
@@ -2742,6 +2880,8 @@ int main(int argc, char **argv)
     caseShade();
     caseStaleLiveProbe();
     caseHostNotNow();
+    caseHeldAddOfOlderScan();
+    caseStopDuringRetriedStart();
     caseStaleBatch();
     caseStaleLightFacts();
     caseWireCap();
