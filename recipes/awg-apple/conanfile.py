@@ -383,7 +383,7 @@ class AwgApple(ConanFile):
             "AWG_APPLE_TRIBE_HTTP_ABI": "libxray-tribe-http-v1" if self._pins["tribe_http"] else "",
             # tribe.12+: LibXrayTribeOutboundStats present (README "tribe.12"); "" = absent.
             "AWG_APPLE_TRIBE_STATS_ABI": "libxray-tribe-stats-v1" if self._pins["tribe_stats"] else "",
-            # 0013: LibXrayTribeScanStart/Poll/Cancel present (README "tribe-scan"); "" = absent.
+            # 0013: LibXrayTribeScanMessage / LibXrayTribeScanStopAll present (README "tribe-scan"); "" = absent.
             "AWG_APPLE_TRIBE_SCAN_ABI": "libxray-tribe-scan-v1" if self._pins.get("tribe_scan") else "",
             "AWG_APPLE_ENGINE_CAPABILITIES": "awg.random_trailers;awg.disable_cookies",
             # Tribe seamless roaming (patch 0003 + TribeRoaming.swift): the NE CMake target
