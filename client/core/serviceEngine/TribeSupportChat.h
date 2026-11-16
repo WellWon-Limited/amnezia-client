@@ -101,6 +101,10 @@ class TribeSupportChat : public QObject {
     // expires; that edge is not signalled (read it again when the button is pressed).
     Q_PROPERTY(int reportsPending READ reportsPending NOTIFY reportQueueChanged)
     Q_PROPERTY(bool reportsFull READ reportsFull NOTIFY reportQueueChanged)
+    // F4: reports the server refused (terminal 4xx), kept with their payload in the rejected store
+    // (5 most recent / 16 MiB); retried once after an app update or a change of the server's support
+    // limits, and with the user's next «Отправить логи» (sendDiagReport / resendRejectedReports).
+    Q_PROPERTY(int reportsRejected READ reportsRejected NOTIFY reportQueueChanged)
 
 public:
     // reportQueueDir: tests only; empty = <AppDataLocation>/support-report-queue.
@@ -139,18 +143,27 @@ public:
     // Enqueues one report: humanText -> a thread message, diagText -> diag.log, benchJson -> POST
     // /v1/bench/report (optional; empty = not part of this report). Returns {result, id}:
     // result "queued" | "full" | "too_large" | "empty" | "invalid" | "disabled" (kill switch
-    // support_diag) | "unsupported" (server log_mime has no text/plain) | "io_error" (not persisted:
-    // the text and the log were sent once directly, nothing survives a failure). The reservation is
-    // consumed on "queued" and released on every other result.
+    // support_diag) | "unsupported" (server log_mime has no text/plain) | "unsaved_sending" (F3: the
+    // queue could not write it; ONE direct attempt is running, nothing survives the app - follow
+    // reportStatusChanged(id): "sent_unsaved" = both support parts acknowledged, "not_saved" = not
+    // persisted and not confirmed) | "not_saved" (not persisted and no direct attempt possible).
+    // Never "queued" for something that is not on disk. The reservation is consumed on "queued" and
+    // released on every other result.
     Q_INVOKABLE QVariantMap submitReport(const QString &humanText, const QString &diagText,
                                          const QString &benchJson = QString(),
                                          const QString &reservation = QString());
-    // "queued" | "sending" | "delivered" | "rejected" | "unknown" for one report id.
+    // "queued" | "sending" | "delivered" | "rejected" (kept in the rejected store, or evicted from it:
+    // see reportStatus.kept) | "unsaved_sending" | "sent_unsaved" | "not_saved" | "unknown".
     Q_INVOKABLE QString reportResult(const QString &reportId) const;
-    // {result, reason ("log:413", "corrupt:checksum", ...), parts: {text|log|bench: pending|acked|rejected}}
+    // {result, reason ("log:413", "evicted:log:413", "corrupt:checksum", "not_persisted", ...),
+    //  parts: {text|log|bench: pending|acked|rejected|failed}, kept (payload in the rejected store)}
     Q_INVOKABLE QVariantMap reportStatus(const QString &reportId) const;
+    // F4: the user's explicit «Отправить логи»: every rejected report back into the queue. Returns how
+    // many moved (the queue's room permitting). sendDiagReport() calls it itself.
+    Q_INVOKABLE int resendRejectedReports();
     int reportsPending() const;
     bool reportsFull() const;
+    int reportsRejected() const;
 
     Q_INVOKABLE void retryMessage(int localId);    // повторить failed-эхо
     Q_INVOKABLE void discardMessage(int localId);  // убрать failed-эхо
@@ -244,7 +257,16 @@ private:
     void kickReportQueue(bool foreground); // live answer (false) / app active (true), then pump
     void reportQueueTouched(const QString &reportId);
     void appendSavedServerMessage(const QByteArray &replyBody, const QString &echoLocalUrl);
-    void sendUnqueuedFallback(const QString &humanText, const QByteArray &diagBytes);
+    // F3: a report the queue could not persist - one direct attempt, tracked by its own id.
+    struct Unsaved {
+        QString id;
+        QMap<QString, QString> parts; // text|log -> pending|acked|failed
+        QString result;               // "" while sending | "sent_unsaved" | "not_saved"
+    };
+    QString sendUnsaved(const QString &humanText, const QByteArray &diagBytes, const QByteArray &benchJson,
+                        QString *reportId);
+    const Unsaved *unsavedById(const QString &reportId) const;
+    void settleUnsavedEcho(int localId, bool ok);
     // Бэкофф-поллинг серверного постера видео (handoff Занавеса §C: постер генерится
     // асинхронно, один refresh после POST почти всегда рано): 2с→5с→10с×3, стоп по
     // появлению постера / исчерпанию попыток / уходу со страницы (mark-read-гигиена).
@@ -282,6 +304,9 @@ private:
     std::unique_ptr<srq::SupportReportQueue> m_reportQueue;
     bool m_queuePostInFlight = false;
     QHash<QString, int> m_queueRowIds; // "<report>/<part>" -> stable negative row id in the feed
+    QList<Unsaved> m_unsaved;                       // F3: last 16 unsaved reports (memory only, honest)
+    QHash<int, QPair<QString, QString>> m_unsavedEcho; // echo localId -> (unsaved report id, part kind)
+    QString m_limitsKey;                             // F4: digest of the server's support limits seen last
     // Пока наш POST в полёте, тред НЕ перечитываем: поллинг мог привезти уже
     // закоммиченную серверную копию при ещё живом эхе → дубль на экране.
     // Отложенные запросы (поллинг/пуш во время долгого аплоада) копятся во флаг

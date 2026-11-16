@@ -959,12 +959,17 @@ inline QString checkDiagText(const QString &reportJson, const QString &diagRepor
     return QString::fromUtf8(out + rest.left(room) + marker);
 }
 
-// The shade of the check follows the SUPPORT-thread result of THIS report (plan §3.1): both support parts
-// (text, log) acknowledged -> Sent («Отчёт отправлен в поддержку»); the queue refused it terminally or the
-// Send stage's bound passed (offline: the post waits for its own timeout, or older reports hold the channel)
-// -> Queued («Отчёт уйдёт, когда появится связь»); otherwise wait for the queue's next status. The bench part never decides the shade (a 429 there
-// keeps the report queued for an hour, the support thread already has it).
-enum class CheckDelivery { Wait, Sent, Queued };
+// The shade of the check follows the SUPPORT-thread result of THIS report (plan §3.1; queue lane F3/F4):
+//  Sent     - both support parts (text, log) acknowledged («Отчёт отправлен в поддержку»), also for a report the
+//             queue could not write and sent once directly (sent_unsaved) and for one whose bench copy alone was
+//             refused; the bench part never decides the shade (a 429 there holds it for an hour);
+//  NotSaved - not written to disk and not confirmed: not_saved, or unsaved_sending once the Send bound passed,
+//             or an id the queue does not know - never «уйдёт», nothing survives the app (report_check_not_saved);
+//  Rejected - the server refused the text or the log terminally; the payload stays in the queue's rejected
+//             store and is retried after an app update (report_check_rejected);
+//  Queued   - on disk and not yet delivered when the bound passed («Отчёт уйдёт, когда появится связь»);
+//  Wait     - otherwise (the queue's next status decides).
+enum class CheckDelivery { Wait, Sent, Queued, NotSaved, Rejected };
 inline CheckDelivery checkDelivery(const QString &result, const QString &textPart, const QString &logPart,
                                    bool boundPassed)
 {
@@ -973,14 +978,20 @@ inline CheckDelivery checkDelivery(const QString &result, const QString &textPar
     const bool anySupport = !textPart.isEmpty() || !logPart.isEmpty();
     if (anySupport && textDone && logDone)
         return CheckDelivery::Sent;
-    if (result == QLatin1String("delivered"))
+    if (result == QLatin1String("delivered") || result == QLatin1String("sent_unsaved"))
         return CheckDelivery::Sent;
-    if (result == QLatin1String("rejected") || result == QLatin1String("unknown") || textPart == QLatin1String("rejected")
-        || logPart == QLatin1String("rejected"))
-        return CheckDelivery::Queued;
-    if (boundPassed)
-        return CheckDelivery::Queued;
-    return CheckDelivery::Wait;
+    if (result == QLatin1String("not_saved") || result == QLatin1String("unknown"))
+        return CheckDelivery::NotSaved;
+    const bool supportRejected = textPart == QLatin1String("rejected") || logPart == QLatin1String("rejected");
+    if (result == QLatin1String("rejected"))
+        return CheckDelivery::Rejected; // a refused bench alone with text + log acked was Sent above
+    if (!boundPassed)
+        return CheckDelivery::Wait;
+    if (result == QLatin1String("unsaved_sending"))
+        return CheckDelivery::NotSaved;
+    if (supportRejected)
+        return CheckDelivery::Rejected;
+    return CheckDelivery::Queued;
 }
 
 } // namespace doctor
