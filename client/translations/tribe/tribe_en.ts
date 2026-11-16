@@ -1005,7 +1005,7 @@
 <context>
     <name>PageConnectTribe</name>
     <message>
-        <location filename="../../ui/qml/Tribe/Pages/PageConnectTribe.qml" line="+174"/>
+        <location filename="../../ui/qml/Tribe/Pages/PageConnectTribe.qml" line="+175"/>
         <source>12 дн.</source>
         <translation>12 d</translation>
     </message>
@@ -1025,7 +1025,7 @@
         <translation>Our servers are starting up — trial access will arrive in an upcoming update, no account needed</translation>
     </message>
     <message>
-        <location line="+23"/>
+        <location line="+24"/>
         <source>Это устройство привязано к другому аккаунту. Обратитесь в поддержку — мы поможем.</source>
         <translation>This device is linked to another account. Contact support — we&apos;ll help.</translation>
     </message>
@@ -1066,12 +1066,12 @@
     </message>
     <message>
         <location line="+203"/>
-        <location line="+453"/>
+        <location line="+456"/>
         <source>Проверяем трафик…</source>
         <translation>Checking traffic…</translation>
     </message>
     <message>
-        <location line="-451"/>
+        <location line="-454"/>
         <source>Трафик шёл мимо VPN — пробуем другой путь</source>
         <translation>Traffic went around the VPN — trying another route</translation>
     </message>
@@ -1096,7 +1096,7 @@
         <translation>Connected, but traffic is not getting through</translation>
     </message>
     <message>
-        <location line="-685"/>
+        <location line="-686"/>
         <source>Нет связи</source>
         <translation>No connection</translation>
     </message>
@@ -1106,7 +1106,7 @@
         <translation>Loading…</translation>
     </message>
     <message>
-        <location line="+687"/>
+        <location line="+688"/>
         <source>Доступ приостановлен — подписка истекла</source>
         <translation>Access paused — subscription expired</translation>
     </message>
@@ -1213,7 +1213,7 @@
         <translation>Auto</translation>
     </message>
     <message>
-        <location line="+244"/>
+        <location line="+247"/>
         <source>Заменить сервер</source>
         <translation>Change server</translation>
     </message>
@@ -1233,7 +1233,7 @@
         <translation>Picking a server…</translation>
     </message>
     <message>
-        <location line="-58"/>
+        <location line="-59"/>
         <source>Доктор</source>
         <translation>Doctor</translation>
     </message>
@@ -1687,7 +1687,7 @@ A gift for every friend!</translation>
 <context>
     <name>PageServersTribe</name>
     <message>
-        <location filename="../../ui/qml/Tribe/Pages/PageServersTribe.qml" line="+143"/>
+        <location filename="../../ui/qml/Tribe/Pages/PageServersTribe.qml" line="+145"/>
         <source>Сервер</source>
         <translation>Server</translation>
     </message>
@@ -1742,7 +1742,7 @@ A gift for every friend!</translation>
         <translation>CONNECTION MODE</translation>
     </message>
     <message>
-        <location line="+28"/>
+        <location line="+30"/>
         <source>Только транспорт Amnezia (AmneziaWG)</source>
         <translation>Amnezia transport only (AmneziaWG)</translation>
     </message>
@@ -1767,7 +1767,7 @@ A gift for every friend!</translation>
         <translation>ALL LOCATIONS</translation>
     </message>
     <message>
-        <location line="+95"/>
+        <location line="+97"/>
         <source>ONLINE</source>
         <translation>ONLINE</translation>
     </message>
@@ -1891,6 +1891,400 @@ You can attach a photo or video.</translation>
         <location line="+9"/>
         <source>Отмена</source>
         <translation>Cancel</translation>
+    </message>
+</context>
+<context>
+    <name>ScanTexts</name>
+    <message>
+        <location filename="../../ui/qml/Tribe/ScanTexts.qml" line="+14"/>
+        <location line="+77"/>
+        <source>Сканер</source>
+        <translation>Scanner</translation>
+    </message>
+    <message>
+        <location line="-76"/>
+        <source>Wi‑Fi</source>
+        <translation>Wi‑Fi</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сотовая</source>
+        <translation>Cellular</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Проверено только что</source>
+        <translation>Checked just now</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Проверено %1&#xa0;мин назад</source>
+        <translation>Checked %1&#xa0;min ago</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>РАБОТАЮТ СЕЙЧАС</source>
+        <translation>WORKING NOW</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Подключаемся…</source>
+        <translation>Connecting…</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Проверяем доступность · %1 из&#xa0;%2</source>
+        <translation>Checking reachability · %1 of&#xa0;%2</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Проверяем доступность</source>
+        <translation>Checking reachability</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Проверяем передачу данных · рабочих %1 из&#xa0;%2</source>
+        <translation>Checking data transfer · working %1 of&#xa0;%2</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Проверяем ваше подключение</source>
+        <translation>Checking your connection</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Рабочие ноды появятся здесь</source>
+        <translation>Working nodes will appear here</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Ищем ещё… до %1&#xa0;с</source>
+        <translation>Looking for more… up to %1&#xa0;s</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>работает у других в вашей сети — по обезличенным отчётам устройств того же оператора</source>
+        <translation>works for others on your network — from anonymised reports of devices on the same carrier</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Работает у других в вашей сети</source>
+        <translation>Works for others on your network</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Скан завершён</source>
+        <translation>Scan finished</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Работает</source>
+        <translation>Works</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Медленно</source>
+        <translation>Slow</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Не проверено</source>
+        <translation>Not checked</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Подключение…</source>
+        <translation>Connecting…</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Подключено</source>
+        <translation>Connected</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Не удалось</source>
+        <translation>Failed</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>быстро</source>
+        <translation>fast</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>средне</source>
+        <translation>medium</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Проверим при подключении</source>
+        <translation>Checked on connect</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>%1&#xa0;мс</source>
+        <translation>%1&#xa0;ms</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>~%1&#xa0;мс</source>
+        <translation>~%1&#xa0;ms</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Ваше подключение</source>
+        <translation>Your connection</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>VPN не подключён</source>
+        <translation>VPN is not connected</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сервер</source>
+        <translation>Server</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сервисы</source>
+        <translation>Services</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сайты РФ</source>
+        <translation>RU sites</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Скорость</source>
+        <translation>Speed</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>по кнопке</source>
+        <translation>with the button</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>работают</source>
+        <translation>open</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>не открываются</source>
+        <translation>do not open</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>выключено</source>
+        <translation>off</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>комфортно</source>
+        <translation>comfortable</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>медленно</source>
+        <translation>slow</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Проверить и отправить отчёт</source>
+        <translation>Check and send a report</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Проверяем…</source>
+        <translation>Checking…</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Все страны</source>
+        <translation>All countries</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Остановить</source>
+        <translation>Stop</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Повторить</source>
+        <translation>Retry</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Повторить через %1&#xa0;с</source>
+        <translation>Retry in %1&#xa0;s</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Повторить через %1&#xa0;мин</source>
+        <translation>Retry in %1&#xa0;min</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Скан потратит до %1&#xa0;МБ</source>
+        <translation>The scan uses up to %1&#xa0;MB</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Лимит сканов в мобильной сети на этот час</source>
+        <translation>Cellular scan limit for this hour</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>В мобильной сети сейчас ничего не работает</source>
+        <translation>Nothing works on the cellular network right now</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Подключитесь к Wi‑Fi — через него VPN обычно работает. Когда телефон подключится, откройте приложение — проверим ещё раз сами.</source>
+        <translation>Connect to Wi‑Fi — the VPN usually works through it. When the phone is connected, open the app — we will check again by ourselves.</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Понял, подключусь к Wi‑Fi</source>
+        <translation>Got it, I will connect to Wi‑Fi</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>В этой сети Wi‑Fi сейчас ничего не работает</source>
+        <translation>Nothing works on this Wi‑Fi network right now</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Попробуйте мобильный интернет или другую сеть Wi‑Fi.</source>
+        <translation>Try mobile data or another Wi‑Fi network.</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Понял</source>
+        <translation>Got it</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Отправить отчёт в поддержку</source>
+        <translation>Send a report to support</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Отправляем отчёт…</source>
+        <translation>Sending the report…</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Найдена 1 рабочая нода</source>
+        <translation>Found 1 working node</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Найдено %1 рабочая нода</source>
+        <translation>Found %1 working nodes</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Найдено %1 рабочие ноды</source>
+        <translation>Found %1 working nodes</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Найдено %1 рабочих нод</source>
+        <translation>Found %1 working nodes</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сейчас все места заняты — подключаем следующую</source>
+        <translation>All seats are taken right now — connecting the next server</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Не удалось подключиться — подключаем следующую</source>
+        <translation>Could not connect — connecting the next one</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Не удалось подключиться — проверьте снова через минуту</source>
+        <translation>Could not connect — check again in a minute</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Отчёт отправлен в поддержку</source>
+        <translation>Report sent to support</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Отчёт уйдёт, когда появится связь</source>
+        <translation>The report will be sent once you are online</translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>Запустить сканер</source>
+        <translation>Start the scanner</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Пауза между сканами</source>
+        <translation>Pause between scans</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Повторный скан — через полминуты после прошлого.</source>
+        <translation>A new scan is possible half a minute after the last one.</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Не удалось запустить проверку</source>
+        <translation>Could not start the check</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Попробуйте ещё раз через минуту.</source>
+        <translation>Try again in a minute.</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Служба Tribe VPN не запущена</source>
+        <translation>The Tribe VPN service is not running</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Проверка идёт через службу приложения. Нажмите «Повторить» — приложение запустит её снова.</source>
+        <translation>The check runs through the app&apos;s service. Tap “Retry” — the app will start it again.</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>ПРОШЛЫЙ РЕЗУЛЬТАТ</source>
+        <translation>LAST RESULT</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>VPN выключен — чтобы проверить ноды, нужно подключиться</source>
+        <translation>The VPN is off — connect to check the nodes</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Подключиться и проверить</source>
+        <translation>Connect and check</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сеть сменилась — проверяем заново</source>
+        <translation>The network changed — checking again</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Отчёты ждут связи: %1. Новая проверка — после отправки</source>
+        <translation>Reports waiting for a connection: %1. A new check after they are sent</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>проверяем загрузку…</source>
+        <translation>checking the download…</translation>
     </message>
 </context>
 <context>
@@ -2184,7 +2578,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>TribeServiceChips</name>
     <message>
-        <location filename="../../ui/qml/Tribe/components/TribeServiceChips.qml" line="+31"/>
+        <location filename="../../ui/qml/Tribe/components/TribeServiceChips.qml" line="+39"/>
         <source>работает</source>
         <translation>working</translation>
     </message>
@@ -2454,7 +2848,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+3153"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+3190"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Label «%1» — measurement WITHOUT our tunnel. Turn off Tribe VPN first.</translation>
     </message>
@@ -2554,7 +2948,7 @@ You can attach a photo or video.</translation>
         <translation>Report sent to developer ✓</translation>
     </message>
     <message>
-        <location line="-2429"/>
+        <location line="-2439"/>
         <source>Предыдущей версии для возврата нет</source>
         <translation>There is no previous version to go back to</translation>
     </message>
@@ -2569,12 +2963,12 @@ You can attach a photo or video.</translation>
         <translation>Restoring the previous version…</translation>
     </message>
     <message>
-        <location line="+162"/>
+        <location line="+163"/>
         <source>Готово, перезапускаем приложение…</source>
         <translation>Done, restarting the app…</translation>
     </message>
     <message>
-        <location line="+13"/>
+        <location line="+14"/>
         <source>Обновление внутри приложения тут недоступно</source>
         <translation>In-app updates are not available here</translation>
     </message>
@@ -2605,7 +2999,7 @@ You can attach a photo or video.</translation>
         <translation>Could not refresh the server list. Try connecting again.</translation>
     </message>
     <message>
-        <location line="+247"/>
+        <location line="+255"/>
         <source>Отправляем…</source>
         <translation>Sending…</translation>
     </message>
@@ -2769,12 +3163,12 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+267"/>
-        <location line="+3463"/>
+        <location line="+3491"/>
         <source>Сервер не пропускает трафик — попробуйте другой сервер</source>
         <translation>The server is not passing traffic — try another server</translation>
     </message>
     <message>
-        <location line="-3143"/>
+        <location line="-3171"/>
         <source>Трафик не проходит ни через один сервер — проверьте сеть и попробуйте снова</source>
         <translation>Traffic gets through no server — check your network and try again</translation>
     </message>
@@ -3004,7 +3398,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>avpn::TribeSupportChat</name>
     <message>
-        <location filename="../../core/serviceEngine/TribeSupportChat.cpp" line="+187"/>
+        <location filename="../../core/serviceEngine/TribeSupportChat.cpp" line="+188"/>
         <source>Нет сети — сообщение не отправлено</source>
         <translation>No network — message not sent</translation>
     </message>
@@ -3025,24 +3419,25 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+1"/>
-        <location line="+710"/>
+        <location line="+1021"/>
         <source>Нет авторизации</source>
         <translation>Not authorized</translation>
     </message>
     <message>
-        <location line="-709"/>
+        <location line="-1020"/>
+        <location line="+755"/>
         <source>Не отправлено (ошибка %1)</source>
         <translation>Not sent (error %1)</translation>
     </message>
     <message>
-        <location line="+571"/>
+        <location line="-120"/>
         <location line="+55"/>
-        <location line="+127"/>
+        <location line="+374"/>
         <source>Файл недоступен</source>
         <translation>File is unavailable</translation>
     </message>
     <message>
-        <location line="-167"/>
+        <location line="-414"/>
         <source>Формат видео не поддерживается (mp4/mov/webm)</source>
         <translation>Video format is not supported (mp4/mov/webm)</translation>
     </message>
@@ -3073,21 +3468,28 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+7"/>
+        <location line="+15"/>
         <source>Диагностика больше %1 МБ</source>
         <translation>The diagnostics exceed %1 MB</translation>
     </message>
     <message>
-        <location line="+1"/>
+        <location line="-14"/>
         <source>Диагностика больше %1 КБ</source>
         <translation>The diagnostics exceed %1 KB</translation>
     </message>
     <message>
-        <location line="+175"/>
+        <location line="+12"/>
+        <source>Отчёты ждут связи: %1. Новая проверка — после отправки</source>
+        <translation>Reports waiting for a connection: %1. A new check after they are sent</translation>
+    </message>
+    <message>
+        <location line="+219"/>
+        <location line="+156"/>
         <source>Сервер ещё не принимает диагностику — обновление скоро</source>
         <translation>The server does not accept diagnostics yet — an update is coming</translation>
     </message>
     <message>
-        <location line="-218"/>
+        <location line="-430"/>
         <source>Формат изображения не поддерживается</source>
         <translation>Image format is not supported</translation>
     </message>
