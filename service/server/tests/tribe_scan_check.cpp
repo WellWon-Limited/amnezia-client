@@ -654,6 +654,27 @@ static void generation()
     CHECK(waitFor([&]() { return changed == 2; }));
 }
 
+static void logInjection()
+{
+    fake::engine().reset();
+    Harness h;
+    fake::engine().reply = [](const QByteArray &, const QByteArray &) { return QByteArray(R"({"error":"bad\nrequest"})"); };
+    {
+        QMutexLocker l(&g_logMutex);
+        g_log.clear();
+    }
+    h.clock += 2000;
+    QByteArray r;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("evil\n[tribescan] forged line")), &r), 0);
+    QMutexLocker l(&g_logMutex);
+    bool sawStart = false;
+    for (const QString &line : std::as_const(g_log)) {
+        CHECK(!line.contains(QLatin1Char('\n')) && !line.contains(QStringLiteral("forged")));
+        sawStart = sawStart || line.contains(QStringLiteral("scan_start scan=?"));
+    }
+    CHECK(sawStart);
+}
+
 static void logPrivacy(const QString &vectorsPath)
 {
     QStringList secrets = {QStringLiteral("SECRET-TOKEN"), QStringLiteral("SECRET-CONFIG"), QStringLiteral("203.0.113.9"),
@@ -704,6 +725,7 @@ int main(int argc, char **argv)
     startPath();
     bounds();
     generation();
+    logInjection();
     logPrivacy(vectors);
     qInstallMessageHandler(nullptr);
     std::printf("tribe_scan_check: %d checks, %d failed\n", g_checks, g_failed);

@@ -58,6 +58,21 @@ bool plainIfname(const QString &name)
     return true;
 }
 
+// An id from the client as a log token: plain ids only (the app's are "scan-<ms>-<n>"), nothing else.
+QString logId(const QString &id)
+{
+    if (id.isEmpty() || id.size() > 64)
+        return QStringLiteral("-");
+    for (const QChar c : id) {
+        const bool ok = (c >= QLatin1Char('a') && c <= QLatin1Char('z')) || (c >= QLatin1Char('A') && c <= QLatin1Char('Z'))
+                        || (c >= QLatin1Char('0') && c <= QLatin1Char('9')) || c == QLatin1Char('-') || c == QLatin1Char('_')
+                        || c == QLatin1Char('.') || c == QLatin1Char(':');
+        if (!ok)
+            return QStringLiteral("?");
+    }
+    return id;
+}
+
 quint64 randomEpoch()
 {
     quint64 e = 0;
@@ -476,8 +491,8 @@ QByteArray TribeScanHost::process(const QByteArray &message)
     } else {
         endActive(req.scanId, "start_refused");
     }
-    qInfo().noquote() << "[tribescan] scan_start scan=" + req.scanId << "bytes" << message.size() << "->"
-                      << (r.type.isEmpty() ? r.error : r.type);
+    qInfo().noquote() << "[tribescan] scan_start scan=" + logId(req.scanId) << "bytes" << message.size() << "->"
+                      << logId(r.type.isEmpty() ? r.error : r.type);
     return reply;
 }
 

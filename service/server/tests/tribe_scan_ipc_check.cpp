@@ -19,6 +19,8 @@
 #include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QRemoteObjectHost>
 #include <QThread>
 
@@ -286,6 +288,42 @@ static void olderService()
     CHECK(fake::engine().snapshot().isEmpty());
 }
 
+// The production order (service/server/localserver.cpp:36-44): a plain QLocalServer, the first connection
+// is handed to a URL-less QRemoteObjectHost, and only then are both sources enabled.
+static void lazyRemotingLikeLocalServer()
+{
+    fake::engine().reset();
+    const QString path = QStringLiteral("%1/tribe-scan-ipc-%2-lazy").arg(QDir::tempPath()).arg(QCoreApplication::applicationPid());
+    QLocalServer::removeServer(path);
+    QLocalServer server;
+    server.setSocketOptions(QLocalServer::WorldAccessOption);
+    CHECK(server.listen(path));
+    QRemoteObjectHost node;
+    WitnessSource witness;
+    TribeScanHost scan(testDeps());
+    bool enabled = false;
+    QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+        while (QLocalSocket *sock = server.nextPendingConnection()) {
+            node.addHostSideConnection(sock);
+            if (!enabled) {
+                enabled = true;
+                node.enableRemoting(&witness);
+                node.enableRemoting(&scan);
+            }
+        }
+    });
+    DaemonScanHost h(DaemonScanHost::serviceTransport(QUrl(QStringLiteral("local:") + path)));
+    CHECK(waitFor([&]() { return h.availability() == ScanHostAvailability::Available; }));
+    fake::engine().reply = [](const QByteArray &, const QByteArray &) { return QByteArray(R"({"type":"scan_ack","scan_id":"z","accepted":0,"mem_mb":null})"); };
+    Reply r;
+    send(h, R"({"action":"scan_freeze","scan_id":"z"})", r);
+    CHECK(waitFor([&]() { return r.got; }));
+    CHECK(r.bytes == QByteArray(R"({"type":"scan_ack","scan_id":"z","accepted":0,"mem_mb":null})"));
+    // A second app connection (the app's own IpcClient node is one already) sees the same sources.
+    DaemonScanHost h2(DaemonScanHost::serviceTransport(QUrl(QStringLiteral("local:") + path)));
+    CHECK(waitFor([&]() { return h2.availability() == ScanHostAvailability::Available; }));
+}
+
 static void noService()
 {
     DaemonScanHost h(DaemonScanHost::serviceTransport(testUrl("none")));
@@ -298,6 +336,7 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     fullService();
+    lazyRemotingLikeLocalServer();
     olderService();
     noService();
     std::printf("tribe_scan_ipc_check: %d checks, %d failed\n", g_checks, g_failed);
