@@ -41,9 +41,9 @@ PageType {
     readonly property string blockKind: !noScan ? ""
         : reason === "cooldown" ? "pause"
         : reason === "budget" ? "limit"
-        : (reason === "host_unavailable" || reason === "host_service") ? "service"
-        : (reason.indexOf("host_") === 0 || reason === "service_off" || reason.indexOf("manifest_") === 0
-           || reason === "not_entitled" || reason === "over_quota") ? "engine"
+        : (reason === "service_off" || reason === "host_unavailable" || reason === "host_service") ? "service"
+        : (reason.indexOf("host_") === 0 || reason === "service_old" || reason === "service_mismatch"
+           || reason.indexOf("manifest_") === 0 || reason === "not_entitled" || reason === "over_quota") ? "engine"
         : ""
     readonly property bool emptyResult: phase === "empty"
     readonly property bool showBar: phase !== "idle" && blockKind === "" && !emptyResult
