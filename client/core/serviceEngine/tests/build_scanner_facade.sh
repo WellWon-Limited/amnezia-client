@@ -185,6 +185,8 @@ if [ "${1:-}" = "--mutate" ]; then
     "process-retire-not-deleting@@ScanApiClient.cpp@@    if (!running()) {\n        nam->deleteLater();\n        return;\n    }@@    if (!running())\n        return;"
     "process-manifest-failure-not-held@@TribeScanner.cpp@@        emitLog(QStringLiteral(\"manifest failure held: host connecting\"));\n        m_held = PendingManifest{id, true, true, r};@@        emitLog(QStringLiteral(\"manifest failure held: host connecting\"));\n        deliverManifest(id, r, QStringList());\n        return;\n        m_held = PendingManifest{id, true, true, r};"
     "process-manifest-failure-reason-generic@@TribeScanner.cpp@@            reason = QStringLiteral(\"host_vpn_blocked\");@@            ;"
+    "process-pin-kind-not-told@@TribeScanner.cpp@@        m_m.hostPinKind(m_host->pathKind());@@        ;"
+    "process-pin-kind-move-not-a-change@@TribeScanner.cpp@@            notifyNetwork(); // the same element, another pin kind@@            ; // the same element, another pin kind"
   )
   caught=0; missed=0; broken=0
   printf '%-38s %s\n' "mutation" "result"

@@ -100,6 +100,7 @@ class StandaloneScanHost(context: Context) {
     private var violation: String? = null
     private var violationCount = 0L          // every violation the live check saw (R2: invalidates a start in flight)
     private var lastViolationReason = ""
+    private var lastPick: String? = null     // ScanNetworkPick.pickPart of the generation signature (R3)
     private var callbacks: List<ConnectivityManager.NetworkCallback> = emptyList()
     private var lastState: String? = null
     private var closed = false
@@ -199,6 +200,7 @@ class StandaloneScanHost(context: Context) {
     // After a network event: a violation during a scan stops the engine at once (the protector refuses from this
     // moment), then the state is announced.
     private fun evaluate(defaultChanged: Boolean = false) {
+        observeGeneration()
         val active = core.scanMayBeActive()
         val reason = core.reason()
         // R2: counted whether or not a scan is active - a start in flight sees the count move and is refused.
@@ -395,7 +397,6 @@ class StandaloneScanHost(context: Context) {
                 synchronized(netLock) {
                     if (physical.remove(network) == null) return
                     if (pinNetwork == network) pinLost = true
-                    generation.observe(signatureLocked())
                     epermSeen = false
                 }
                 evaluate()
@@ -493,10 +494,10 @@ class StandaloneScanHost(context: Context) {
         synchronized(netLock) {
             physical.clear()
             physical.putAll(seeded)
-            generation.observe(signatureLocked())
             defaultNet = active
             defaultCaps = activeCaps
         }
+        observeGeneration() // the baseline
     }
 
     private fun setDefault(network: Network, caps: NetworkCapabilities?) {
@@ -518,7 +519,6 @@ class StandaloneScanHost(context: Context) {
     private fun updatePhysical(network: Network, change: (PhysNet?) -> PhysNet) {
         synchronized(netLock) {
             physical[network] = change(physical[network])
-            generation.observe(signatureLocked())
         }
         evaluate()
     }
@@ -527,5 +527,18 @@ class StandaloneScanHost(context: Context) {
         (lp.interfaceName ?: "") + "|" + lp.linkAddresses.map { it.toString() }.sorted().joinToString(",")
 
     // One entry per physical network: "kind|interface|addresses" (in memory only, never sent or logged).
-    private fun signatureLocked(): String = physical.values.map { it.kind.wire + "|" + it.link }.sorted().joinToString(";")
+    private fun physicalSignaturesLocked(): List<String> = physical.values.map { it.kind.wire + "|" + it.link }
+
+    // The element's generation after any change (R3): the physical networks and the network a scan would pin now -
+    // picked outside the lock (API 28-30 asks the system), observed under it.
+    private fun observeGeneration() {
+        val best = runCatching { platform.pick() }.getOrNull()
+        synchronized(netLock) {
+            val previous = lastPick
+            lastPick = ScanNetworkPick.pickPart(previous, best)
+            val signature = ScanNetworkPick.generationSignature(physicalSignaturesLocked(), lastPick)
+            // the first known pick is the baseline, not a move
+            if (previous == null && lastPick != null) generation.rebase(signature) else generation.observe(signature)
+        }
+    }
 }

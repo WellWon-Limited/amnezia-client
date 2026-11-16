@@ -13,6 +13,30 @@ class ScanNetworkPickTest {
     private val eth = ScanNetFacts(id = 13, kind = ScanNetKind.ETHERNET, validated = true)
     private val vpn = ScanNetFacts(id = 99, kind = ScanNetKind.UNKNOWN, validated = true, vpn = true)
 
+    // Review R3: the best physical network moving from Wi-Fi to cellular while both stay up is a new generation of the
+    // scan process's element (a network change for the app), not only a new `kind` in its state; the first known pick
+    // is the baseline; an unknown pick keeps the last known one.
+    @Test
+    fun bestNetworkMoveIsANewGeneration() {
+        val links = listOf("wifi|wlan0|10.0.0.5/24", "cellular|rmnet0|100.64.0.9/32")
+        val g = ScanPathGeneration(7, ScanNetElement.SCAN_SERVICE_SOURCE)
+        var pick: String? = null
+        fun seen(best: ScanPin?): Long {
+            val previous = pick
+            pick = ScanNetworkPick.pickPart(previous, best)
+            val sig = ScanNetworkPick.generationSignature(links, pick)
+            if (previous == null && pick != null) g.rebase(sig) else g.observe(sig)
+            return g.element().counter
+        }
+        assertEquals(0, seen(null), "the monitor started, no pick yet")
+        assertEquals(0, seen(ScanPin(11, ScanNetKind.WIFI)), "the first known pick is the baseline")
+        assertEquals(0, seen(ScanPin(11, ScanNetKind.WIFI)))
+        assertEquals(0, seen(null), "no pick right now: the last known one stays")
+        assertEquals(1, seen(ScanPin(12, ScanNetKind.CELLULAR)), "Wi-Fi -> cellular, both still up: a new generation")
+        assertEquals(1, seen(ScanPin(12, ScanNetKind.CELLULAR)))
+        assertEquals(ScanNetworkPick.generationSignature(links.reversed(), "x"), ScanNetworkPick.generationSignature(links, "x"))
+    }
+
     @Test
     fun api31UsesOnlyTheBestMatchingNetwork() {
         // The system's best physical network is cellular (e.g. Wi-Fi without internet): Wi-Fi is not preferred.

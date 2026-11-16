@@ -168,6 +168,28 @@ static void testOwnTunnelUnknown()
     EXPECT(!AndroidOwnTunnelTracker::pushTo(true, true, false), "own tunnel: no change, nothing pushed");
 }
 
+// Review R3: a kind-only change of the scan process's pin (the best physical network moved, the same element) is a
+// generation change for the coordinator; availability / reason / mode move the availability.
+static void testHostMovedByKind()
+{
+    AndroidScanHostSeen a;
+    a.available = true;
+    a.hasGen = true;
+    a.gen = ScanNetSource{QStringLiteral("scan_service"), 0x1234, 2};
+    a.processMode = true;
+    a.kind = ScanNetKind::Wifi;
+    AndroidScanHostSeen b = a;
+    EXPECT(!androidScanHostMoved(a, b).generation && !androidScanHostMoved(a, b).availability, "seen: nothing moved");
+    b.kind = ScanNetKind::Cellular;
+    EXPECT(androidScanHostMoved(a, b).generation && !androidScanHostMoved(a, b).availability, "seen: kind only = generation moved");
+    b = a;
+    b.gen.counter = 3;
+    EXPECT(androidScanHostMoved(a, b).generation, "seen: counter moved");
+    b = a;
+    b.reason = QStringLiteral("vpn_blocked");
+    EXPECT(androidScanHostMoved(a, b).availability && !androidScanHostMoved(a, b).generation, "seen: reason moved");
+}
+
 static void testStateRead()
 {
     AndroidScanState st;
@@ -394,6 +416,7 @@ int main(int argc, char **argv)
     testPending();
     testModeDecision();
     testOwnTunnelUnknown();
+    testHostMovedByKind();
     testStateRead();
     testModeSwitchOrders();
     std::printf("android_scan_host_check: %d checks, %d failures\n", g_checks, g_failures);

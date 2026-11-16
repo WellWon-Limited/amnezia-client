@@ -185,13 +185,7 @@ struct AndroidScanHost::State
         return pReason;
     }
 
-    struct Snapshot {
-        bool available = false;
-        bool hasGen = false;
-        ScanNetSource gen;
-        QString reason;
-        bool processMode = false;
-    };
+    using Snapshot = AndroidScanHostSeen;
     Snapshot snapshot() const
     {
         Snapshot s;
@@ -199,17 +193,17 @@ struct AndroidScanHost::State
         s.hasGen = genNow(s.gen);
         s.reason = reasonNow();
         s.processMode = processMode();
+        s.kind = processMode() && processAvailable() ? pKind : ScanNetKind::Unknown; // pathKind()
         return s;
     }
 
-    // Availability / reason / generation moved since `before`: tell the coordinator (on the GUI thread, queued -
-    // never from inside one of its own calls).
+    // Availability / reason / generation (or the pin's kind, review R3) moved since `before`: tell the coordinator (on
+    // the GUI thread, queued - never from inside one of its own calls).
     void notify(const Snapshot &before)
     {
-        const Snapshot after = snapshot();
-        const bool genMoved = before.hasGen != after.hasGen || (before.hasGen && after.hasGen && before.gen != after.gen);
-        const bool availMoved = before.available != after.available || before.reason != after.reason
-                                || before.processMode != after.processMode;
+        const AndroidScanHostMoved moved = androidScanHostMoved(before, snapshot());
+        const bool genMoved = moved.generation;
+        const bool availMoved = moved.availability;
         if (!genMoved && !availMoved)
             return;
         QTimer::singleShot(0, &context, [this, genMoved, availMoved]() {

@@ -3925,6 +3925,22 @@ static void hostLostChargeByPin()
         lose(m, kT0 + 400);
         CHECK(!m.draining() && ledgerOf(m, kT0 + 6000, 1) == grant);
     }
+    // review R3: the grant was made for a Wi-Fi pin, the host reports it pinned cellular (the best network moved before
+    // the start reached it): the scan's host bytes are cellular; policy off: release 140's one entry by the tuple
+    for (const bool on : {true, false}) {
+        World w = baseWorld("pin_moved", hostAndroidProcess(), ScanNetKind::Wifi);
+        w.nodes = ownOnly(w.nodes);
+        ScanMachine m(w.caps);
+        m.setPolicy(ScanProcessPolicy::all(on));
+        ScanOpen o;
+        o.network = withHost(w.net, ScanNetKind::Wifi);
+        m.opened(o, kT0);
+        m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        m.hostPinKind(ScanNetKind::Cellular);
+        finishScan(m, {QStringLiteral("4:xray")}, kT0 + 400, 40000);
+        CHECK(!m.draining());
+        CHECK(ledgerOf(m, kT0 + 40000, 1) == (on ? 40000 : 0));
+    }
     // the screen's reason for a budget wait: the device hour (any network) is not the cellular hour; policy off keeps
     // release 140's one hint
     for (const bool on : {true, false}) {

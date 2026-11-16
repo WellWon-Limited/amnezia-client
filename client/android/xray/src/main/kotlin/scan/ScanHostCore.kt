@@ -62,6 +62,12 @@ class ScanPathGeneration(val epoch: Long, val source: String = ScanNetElement.SO
         return true
     }
 
+    // The signature becomes the baseline without counting (the scan process's first known pick, R3).
+    @Synchronized
+    fun rebase(signature: String) {
+        last = signature
+    }
+
     @Synchronized
     fun element(): ScanNetElement = ScanNetElement(epoch, counter, source)
 }

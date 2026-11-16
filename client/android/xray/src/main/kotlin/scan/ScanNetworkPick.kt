@@ -48,6 +48,17 @@ data class ScanNetFacts(
 object ScanNetworkPick {
     const val API_BEST_MATCHING = 31
 
+    // The generation signature of the scan process's element (review R3): every physical network ("kind|interface|
+    // addresses", any order) AND the network a scan would pin now (its id and kind) - so the best physical network
+    // moving (Wi-Fi to cellular while both stay up) is a new generation, i.e. a network change for the app, not only
+    // a new `kind` in the state.
+    // `pick` = pickPart(): the best network once one is known; an unknown pick (no callback yet, none right now) keeps
+    // the last known one, so only a move between two known networks counts.
+    fun generationSignature(physical: Collection<String>, pick: String?): String =
+        physical.sorted().joinToString(";") + "|pick=" + (pick ?: "-")
+
+    fun pickPart(previous: String?, best: ScanPin?): String? = best?.let { "${it.kind.wire}:${it.id}" } ?: previous
+
     // The physical network a scan pins now; null = none (the host is not available: "connecting" while API 31+
     // waits for the best-matching callback with physical networks up, else "no_network").
     //  - API 31+: the network registerBestMatchingNetworkCallback(INTERNET + NOT_VPN) reported last

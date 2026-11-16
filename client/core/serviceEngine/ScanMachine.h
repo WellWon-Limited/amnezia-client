@@ -664,6 +664,19 @@ public:
     // Amendment A-2: the engine's own tunnel was (re-)established; `cellular` = the default network was cellular
     // then, or unknown. Read only under splitPathBudget (requests riding the tunnel).
     void noteTunnelPath(bool cellular) { m_tunnelPathCellular = cellular; }
+    // Review R3 (splitPathBudget): the kind of the network the host pinned for the running scan, as the host reports
+    // it - it may differ from the kind the grant was made for (the best physical network moved between the
+    // coordinator's last state and the start). A cellular pin makes the scan's host charge cellular (it never goes
+    // back: bytes may have moved on either); a known kind marks the pin known.
+    void hostPinKind(ScanNetKind kind)
+    {
+        if (!m_policy.splitPathBudget || kind == ScanNetKind::Unknown || !m_cur.open || !m_cur.hostStarted
+            || m_cur.stage == HostStage::Settled)
+            return;
+        m_cur.hostKindKnown = true;
+        if (kind == ScanNetKind::Cellular)
+            m_cur.hostCellular = true;
+    }
     bool tunnelPathCellular() const { return m_tunnelPathCellular; }
     // Is an app request sent now charged (and admitted) as cellular? Without splitPathBudget: the network's kind,
     // exactly as before. With it: ScanBudget.h scanAppRequestCellular (the linger, the tunnel's outer path).

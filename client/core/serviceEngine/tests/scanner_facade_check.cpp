@@ -4139,6 +4139,45 @@ static void caseProcessRecordByPin()
     }
 }
 
+// Review R3: the scan process's pin moves from Wi-Fi to cellular with the element unchanged (the best physical network
+// moved while both stay up): the coordinator hears it, the scan restarts on the new tuple («Сеть сменилась»), and the
+// scan the move cut is charged cellular; release 140 (flags off): no restart, one entry by the tuple's kind.
+static void caseProcessPinKindMove()
+{
+    for (const bool on : {true, false}) {
+        g_case = on ? QStringLiteral("process_pin_kind_move") : QStringLiteral("process_pin_kind_move_flags_off");
+        World w(capsAndroidProcess(), ScanNetKind::Wifi, 6);
+        w.host.gen = kScanServiceGen;
+        w.host.genKnown = true;
+        w.host.pinKind = ScanNetKind::Wifi;
+        longProbes(w, 4000);
+        w.start();
+        if (on)
+            w.s->setPolicy(ScanProcessPolicy::all(true));
+        w.s->open();
+        w.run(600);
+        CHECK_EQ(w.host.count("scan_start"), 1);
+        const QString scan = w.s->machine().scanId();
+        CHECK(w.phase() == QStringLiteral("reach") || w.phase() == QStringLiteral("data"));
+        w.host.pinKind = ScanNetKind::Cellular; // the same element, another kind
+        w.host.onGenerationChanged();
+        w.run(50);
+        if (on) {
+            CHECK(w.s->machine().scanId() != scan);
+            CHECK_EQ(w.s->shade().value(QStringLiteral("text_key")).toString(), QStringLiteral("network_changed"));
+            CHECK(w.s->lastNetwork().hostKind == ScanNetKind::Cellular);
+        } else {
+            CHECK(w.s->machine().scanId() == scan);
+        }
+        // the cut scan settles (its freeze answered) long before the new one (4 s probes) commits anything
+        w.run(1500);
+        if (on)
+            CHECK(!w.s->machine().ledger().entries().isEmpty() && w.ledgerSum(1) > 0); // its host share: cellular
+        else
+            CHECK_EQ(w.ledgerSum(1), 0);
+    }
+}
+
 // The scan's manager copies the app manager's settings (never its connections); retiring it.
 static void caseScanNamSettings()
 {
@@ -4322,6 +4361,7 @@ int main(int argc, char **argv)
     caseProcessHostLifecycle();
     caseScanNamSettings();
     caseProcessRecordByPin();
+    caseProcessPinKindMove();
     caseProcessAppPath();
     caseProcessRenewAfterLoss();
     caseProcessNeverConnects();

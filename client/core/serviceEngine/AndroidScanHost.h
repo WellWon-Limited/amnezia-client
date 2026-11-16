@@ -173,6 +173,31 @@ inline bool androidScanProcessOpen(const AndroidScanState &s)
            && s.gen.source == QLatin1String(kAndroidScanProcessSource) && s.reason.isEmpty();
 }
 
+// What the coordinator must hear after a state of either host (review R3): the generation moved - also when only the
+// pinned network's KIND changed (the best physical network moved from Wi-Fi to cellular while both stay up: the
+// coordinator rebuilds its tuple, whose hostKind differs) - and / or availability, reason or mode moved.
+struct AndroidScanHostSeen {
+    bool available = false;
+    bool hasGen = false;
+    ScanNetSource gen;
+    QString reason;
+    bool processMode = false;
+    ScanNetKind kind = ScanNetKind::Unknown;
+};
+struct AndroidScanHostMoved {
+    bool generation = false;
+    bool availability = false;
+};
+inline AndroidScanHostMoved androidScanHostMoved(const AndroidScanHostSeen &before, const AndroidScanHostSeen &after)
+{
+    AndroidScanHostMoved m;
+    m.generation = before.hasGen != after.hasGen || (before.hasGen && after.hasGen && before.gen != after.gen)
+                   || before.kind != after.kind;
+    m.availability = before.available != after.available || before.reason != after.reason
+                     || before.processMode != after.processMode;
+    return m;
+}
+
 // The `gen` element of a scan_caps / scan_progress reply; false when absent, null or malformed. Read only: the reply
 // bytes go to the coordinator unchanged.
 inline bool androidScanReplyGen(const QByteArray &reply, ScanNetSource &out)

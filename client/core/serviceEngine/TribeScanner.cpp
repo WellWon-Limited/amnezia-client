@@ -663,14 +663,20 @@ bool TribeScanner::hostGenerationNow(ScanNetSource &out) const
 
 void TribeScanner::hostGenerationChanged()
 {
+    // Review R3 (splitPathBudget): the host's pin kind is part of the tuple - the running scan's host charge learns
+    // the kind the host really pinned first, then a kind-only change (the same element) is a network change too.
+    if (m_policy.splitPathBudget && m_host)
+        m_m.hostPinKind(m_host->pathKind());
     ScanNetSource g;
     if (!m_hostGenFolded && m_policy.lateHostJoin && hostGenerationNow(g)) {
         maybeJoinHost();
         return;
     }
-    if (hostGenerationNow(g))
+    if (hostGenerationNow(g)) {
         foldHostGen(g, false);
-    else if (m_hostGenFolded) {
+        if (m_policy.splitPathBudget && m_hostGenFolded && m_host && m_host->pathKind() != m_lastNet.hostKind)
+            notifyNetwork(); // the same element, another pin kind
+    } else if (m_hostGenFolded) {
         m_hostGenFolded = false; // the source vanished
         notifyNetwork();
     }
