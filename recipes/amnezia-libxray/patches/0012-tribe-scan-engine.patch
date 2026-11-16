@@ -363,18 +363,20 @@ index 0000000..60b67e8
 +}
 diff --git a/tribescan/direct.go b/tribescan/direct.go
 new file mode 100644
-index 0000000..3966f79
+index 0000000..efdaa2c
 --- /dev/null
 +++ b/tribescan/direct.go
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,111 @@
 +package tribescan
 +
-+// The host's DIRECT access check (plan v2.2, "proof by exclusion"): one HTTPS GET of
-+// <probe.base>/v1/netinfo with the scan token on a socket that runs the probe protector (bound to the
-+// physical interface / VpnService.protect), so it leaves through the ACCESS network, not a tunnel.
-+// "opening" runs before the first probe, "closing" after the last one. "answered" = any HTTP answer;
-+// "network_error" = no HTTP at all (timeout, reset, unreachable). A 200 also tells the access ASN and
-+// net token. The check is not charged to bytes_spent (the contract's formula counts probes only).
++// The host's DIRECT access attempts (plan §2.2c, "proof by exclusion"): one HTTPS GET of
++// <probe.base><probe.netinfo_path> with the scan token on a socket that runs the probe protector
++// (bound to the physical interface / VpnService.protect), so it leaves through the ACCESS network, not
++// a tunnel. The opening attempt runs before the first probe, the closing one during the stop. Each is
++// admitted by the byte gate (netinfo_cost_bytes, ids netinfo_open / netinfo_close) and charged what
++// it used: 8192 for the TLS connection + the plaintext read, or 512 when TLS never came up.
++// http_answered = an HTTP answer of any status; a DNS, TCP or TLS failure or a timeout is false. A 200
++// of our server also tells the access ASN and net token.
 +
 +import (
 +	"bufio"
@@ -387,35 +389,43 @@ index 0000000..3966f79
 +	"sync/atomic"
 +	"time"
 +
++	clog "github.com/xtls/xray-core/common/log"
 +	xnet "github.com/xtls/xray-core/common/net"
 +	"github.com/xtls/xray-core/transport/internet"
 +)
-+
-+// AccessAttempt is one direct check (ATTEMPT on the wire).
-+type AccessAttempt struct {
-+	Attempted bool   `json:"attempted"`
-+	Result    string `json:"result"` // answered | network_error
-+}
 +
 +// directDialOverride is a test seam (set only by the test kit): the address the direct check dials
 +// instead of the probe host's ("" in production). The TLS name stays the probe host.
 +var directDialOverride atomic.Pointer[string]
 +
 +type directResult struct {
-+	attempt  AccessAttempt
++	answered bool
 +	asn      int64
 +	netToken string
++	used     int64
++}
++
++type countingReader struct {
++	r io.Reader
++	n int64
++}
++
++func (c *countingReader) Read(p []byte) (int, error) {
++	n, err := c.r.Read(p)
++	c.n += int64(n)
++	return n, err
 +}
 +
 +func (s *Scan) directCheck(timeout time.Duration) (res directResult) {
-+	res.attempt = AccessAttempt{Attempted: true, Result: "network_error"}
++	res.used = reachOverhead
 +	defer func() {
 +		if r := recover(); r != nil {
 +			s.panics.Add(1)
 +		}
 +	}()
-+	// Its own context: the closing check also runs after a cancel stopped the probes.
-+	base := internet.ContextWithSocketProtector(context.Background(), s.protectSocket)
++	// Its own context (the closing attempt runs after a cancel stopped the probes), with the probe
++	// protector and the probe log scope.
++	base := clog.ContextWithScope(internet.ContextWithSocketProtector(context.Background(), s.protectSocket), scopeHandler{})
 +	ctx, cancel := context.WithTimeout(base, timeout)
 +	defer cancel()
 +	dest := xnet.TCPDestination(xnet.ParseAddress(s.host), xnet.Port(s.port))
@@ -434,31 +444,30 @@ index 0000000..3966f79
 +	tc := tls.Client(conn, &tls.Config{ServerName: s.host, NextProtos: []string{"http/1.1"},
 +		MinVersion: tls.VersionTLS12, RootCAs: s.plat.RootCAs})
 +	if err := tc.HandshakeContext(ctx); err != nil {
-+		if isTLSAnswer(err) {
-+			res.attempt.Result = "answered" // something on the path answered (not HTTP, but not silence)
-+		}
-+		return res
++		return res // no HTTP answer
 +	}
-+	u := probeURL(s.req.ProbeBase, "/v1/netinfo", "", 0, "x")
-+	path := u.Path
++	cr := &countingReader{r: tc}
++	defer func() { res.used = tlsOverhead + cr.n }()
++	u := probeURL(s.req.ProbeBase, s.req.NetinfoPath, "", 0, "x")
 +	var b strings.Builder
-+	b.WriteString("GET " + path + " HTTP/1.1\r\nHost: " + u.Host + "\r\nAuthorization: Bearer " + s.req.Token +
++	b.WriteString("GET " + u.Path + " HTTP/1.1\r\nHost: " + u.Host + "\r\nAuthorization: Bearer " + s.req.Token +
 +		"\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nUser-Agent: TribeScan/1\r\nConnection: close\r\n\r\n")
 +	if _, err := io.WriteString(tc, b.String()); err != nil {
 +		return res
 +	}
-+	resp, err := http.ReadResponse(bufio.NewReader(tc), nil)
++	resp, err := http.ReadResponse(bufio.NewReader(cr), nil)
 +	if err != nil {
 +		return res
 +	}
 +	defer resp.Body.Close()
-+	res.attempt.Result = "answered"
++	res.answered = true
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 +	if resp.StatusCode == http.StatusOK && resp.Header.Get("X-Tribe-Api") == "1" {
 +		var info struct {
 +			Asn      *int64  `json:"asn"`
 +			NetToken *string `json:"net_token"`
 +		}
-+		if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&info) == nil {
++		if json.Unmarshal(body, &info) == nil {
 +			if info.Asn != nil && *info.Asn > 0 && *info.Asn <= 4294967295 {
 +				res.asn = *info.Asn
 +			}
@@ -676,10 +685,10 @@ index 0000000..b968f79
 +}
 diff --git a/tribescan/engine.go b/tribescan/engine.go
 new file mode 100644
-index 0000000..8d96387
+index 0000000..9466643
 --- /dev/null
 +++ b/tribescan/engine.go
-@@ -0,0 +1,981 @@
+@@ -0,0 +1,1012 @@
 +// Package tribescan is the probe engine of the Tribe VPN Scanner: the host side of the app's
 +// tribe-scan-v1 contract (ScanHostContract.h, wire.go).
 +//
@@ -874,12 +883,13 @@ index 0000000..8d96387
 +	ipInflight      map[string]int
 +	lastOpen        map[string]time.Time
 +	lastReachLaunch time.Time
-+	gate            *ByteGate // the one shared byte cap (review F6)
-+	frozen          bool      // scan_freeze: nothing new starts, probes in flight drain
-+	opening         *AccessAttempt
-+	closing         *AccessAttempt
-+	accessAsn       int64
-+	accessNetToken  string
++	gate            *ByteGate // the one shared byte cap (review F6); frozen by scan_freeze
++	openAdmitted    bool      // the opening access attempt's reservation (netinfo_open)
++	closeAdmitted   bool      // the closing attempt's, held from the start (netinfo_close)
++	opening         *Attempt
++	closing         *Attempt
++	gen             *Gen // the host's path monitor, from the latest message's host options
++	final           bool // the scan is over: nothing in flight or reserved, bytes_spent is final
 +	done            bool
 +	closed          bool // past the deadline or stopped: scan_add accepts nothing
 +	reason          string
@@ -915,6 +925,10 @@ index 0000000..8d96387
 +		s.memRun = opts.MemRunMinMB
 +	}
 +	s.deadline = s.started.Add(time.Duration(req.DeadlineMs) * time.Millisecond)
++	// Access attempts (plan §2.2c): the opening one is admitted first, the closing one's
++	// reservation is held from the start, so a frozen scan can still make it.
++	s.openAdmitted = s.gate.Admit(netinfoOpenID, int64(req.Limits.NetinfoCostBytes))
++	s.closeAdmitted = s.gate.Admit(netinfoCloseID, int64(req.Limits.NetinfoCostBytes))
 +	s.ctx, s.cancel = context.WithCancelCause(context.Background())
 +	// Every probe instance and dial: the probe's own socket protector and log scope (core 0011).
 +	s.pctx = clog.ContextWithScope(internet.ContextWithSocketProtector(s.ctx, s.protectSocket), scopeHandler{})
@@ -1110,22 +1124,58 @@ index 0000000..8d96387
 +	return time.Duration(s.req.Limits.Stage1TimeoutMs) * time.Millisecond
 +}
 +
-+func (s *Scan) recordAccess(r directResult, closing bool) {
++// Gate ids of the two access attempts (the vectors' names).
++const (
++	netinfoOpenID  = "netinfo_open"
++	netinfoCloseID = "netinfo_close"
++)
++
++// accessAttempt makes one direct access attempt under its reservation and records it.
++func (s *Scan) accessAttempt(closing bool) {
++	id := netinfoOpenID
 +	s.mu.Lock()
-+	defer s.mu.Unlock()
-+	a := r.attempt
++	admitted := s.openAdmitted
 +	if closing {
-+		s.closing = &a
++		id, admitted = netinfoCloseID, s.closeAdmitted
++	}
++	gen := s.gen
++	s.mu.Unlock()
++	if !admitted {
++		return // max_bytes could not cover it: attempted false (null on the wire)
++	}
++	at := s.sinceStart(time.Now())
++	r := s.directCheck(s.directTimeout())
++	a := &Attempt{Attempted: true, HTTPAnswered: r.answered, AtMs: at, Gen: gen}
++	if r.answered {
++		if r.asn > 0 {
++			a.Asn = i64(r.asn)
++		}
++		a.NetToken = sp(r.netToken)
++	}
++	s.mu.Lock()
++	s.gate.Finish(id, r.used)
++	if closing {
++		s.closing = a
 +	} else {
-+		s.opening = &a
-+	}
-+	if r.asn > 0 {
-+		s.accessAsn = r.asn
-+	}
-+	if r.netToken != "" {
-+		s.accessNetToken = r.netToken
++		s.opening = a
 +	}
 +	s.signalLocked()
++	s.mu.Unlock()
++}
++
++// sinceStart is t on the scan's clock (ms after scan_start, monotonic).
++func (s *Scan) sinceStart(t time.Time) *int64 {
++	return i64(max(0, t.Sub(s.started).Milliseconds()))
++}
++
++// setGen keeps the host's latest path monitor element.
++func (s *Scan) setGen(g *Gen) {
++	if g == nil {
++		return
++	}
++	s.mu.Lock()
++	s.gen = g
++	s.mu.Unlock()
 +}
 +
 +// run is the dispatcher: the only launcher of reach dials and data jobs. The opening direct check
@@ -1138,16 +1188,12 @@ index 0000000..8d96387
 +			s.abort(ReasonInternal)
 +		}
 +		close(s.drained)
-+		s.mu.Lock()
-+		needClosing := !s.done // a completed scan already ran its closing check after its last probe
-+		s.mu.Unlock()
-+		if needClosing {
-+			s.recordAccess(s.directCheck(s.directTimeout()), true)
-+		}
++		// The stop: the closing attempt after the last probe ended, then the final totals.
++		s.accessAttempt(true)
 +		s.drain()
 +		s.releaseTerms()
 +	}()
-+	s.recordAccess(s.directCheck(s.directTimeout()), false)
++	s.accessAttempt(false)
 +	timer := time.NewTimer(time.Hour)
 +	defer timer.Stop()
 +	for {
@@ -1155,7 +1201,11 @@ index 0000000..8d96387
 +		now := time.Now()
 +		if s.ctx.Err() == nil && !now.Before(s.deadline) {
 +			if s.done {
++				// A drained queue that was never stopped: the deadline ends it.
 +				s.closed = true
++				if s.stopReason == "" {
++					s.stopReason = ReasonDeadline
++				}
 +				s.mu.Unlock()
 +				return
 +			}
@@ -1174,16 +1224,10 @@ index 0000000..8d96387
 +		}
 +		next := s.dispatchLocked(now)
 +		if !s.done && s.allFinalLocked() {
-+			// The queue drained: the closing check after the last probe, then done (a later
-+			// scan_add reopens the scan and the next drain checks again).
-+			s.mu.Unlock()
-+			res := s.directCheck(s.directTimeout())
-+			s.recordAccess(res, true)
-+			s.mu.Lock()
-+			if s.allFinalLocked() && s.ctx.Err() == nil {
-+				s.done, s.reason = true, ReasonComplete
-+				s.signalLocked()
-+			}
++			// The queue drained: done, "complete", NOT final - the scan stays open for scan_add
++			// until the deadline or the app's freeze + cancel.
++			s.done, s.reason = true, ReasonComplete
++			s.signalLocked()
 +		}
 +		s.mu.Unlock()
 +		wait := time.Until(s.deadline)
@@ -1223,6 +1267,7 @@ index 0000000..8d96387
 +		}
 +	}
 +	s.closed = true
++	s.final = true // nothing in flight, nothing reserved: bytes_spent is the final total
 +	s.signalLocked()
 +}
 +
@@ -1255,7 +1300,7 @@ index 0000000..8d96387
 +}
 +
 +func (s *Scan) dispatchLocked(now time.Time) (next time.Time) {
-+	if s.frozen {
++	if s.gate.Frozen() {
 +		return next // scan_freeze: nothing new starts
 +	}
 +	l := s.req.Limits
@@ -1536,8 +1581,9 @@ index 0000000..8d96387
 +	}
 +}
 +
-+func (s *Scan) probe(inst *core.Instance, plan *probePlan, c *Candidate) Item {
++func (s *Scan) probe(inst *core.Instance, plan *probePlan, c *Candidate) (it Item) {
 +	t0 := time.Now()
++	defer func() { it.StartMs, it.EndMs = s.sinceStart(t0), s.sinceStart(time.Now()) }()
 +	total := time.Duration(s.req.Limits.TotalMs) * time.Millisecond
 +	if c.TotalMs > 0 {
 +		total = time.Duration(c.TotalMs) * time.Millisecond
@@ -1597,7 +1643,8 @@ index 0000000..8d96387
 +func (s *Scan) progress(since int64) Progress {
 +	s.mu.Lock()
 +	p := Progress{Type: "scan_progress", ScanID: s.req.ScanID, Seq: int64(len(s.items)), BytesSpent: s.gate.Spent(),
-+		BytesReserved: s.gate.Reserved(), Done: s.done, Reason: s.reason, Items: []Item{}}
++		BytesReserved: s.gate.Reserved(), Done: s.done, Final: s.final, Reason: s.reason, Items: []Item{},
++		Access: s.opening, AccessClose: s.closing, Gen: s.gen}
 +	if !s.done {
 +		p.Reason = ""
 +	}
@@ -1614,13 +1661,6 @@ index 0000000..8d96387
 +	}
 +	for i := since; i < int64(len(s.items)) && len(p.Items) < maxItemsPerReply; i++ {
 +		p.Items = append(p.Items, s.items[i])
-+	}
-+	if s.opening != nil || s.closing != nil || s.accessAsn > 0 || s.accessNetToken != "" {
-+		a := &Access{Opening: s.opening, Closing: s.closing, NetToken: sp(s.accessNetToken)}
-+		if s.accessAsn > 0 {
-+			a.Asn = i64(s.accessAsn)
-+		}
-+		p.Access = a
 +	}
 +	s.mu.Unlock()
 +	p.MemMB = memMB(s.plat)
@@ -1663,10 +1703,10 @@ index 0000000..8d96387
 +}
 diff --git a/tribescan/engine_test.go b/tribescan/engine_test.go
 new file mode 100644
-index 0000000..291bc10
+index 0000000..582a83f
 --- /dev/null
 +++ b/tribescan/engine_test.go
-@@ -0,0 +1,828 @@
+@@ -0,0 +1,854 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -1721,7 +1761,7 @@ index 0000000..291bc10
 +func newKitEnv(t *testing.T) *kitEnv {
 +	t.Helper()
 +	srv := NewProbeServer(t)
-+	t.Cleanup(func() { StopAll(5 * time.Second) }) // a failed test never leaves a scan running
++	t.Cleanup(func() { StopAllWait(5 * time.Second) }) // a failed test never leaves a scan running
 +	return &kitEnv{srv: srv, vless: StartVlessServer(t, srv.Port), plat: kitPlatform(srv)}
 +}
 +
@@ -1771,16 +1811,28 @@ index 0000000..291bc10
 +		t.Fatalf("egress facts %s", raw)
 +	}
 +	// Wire bytes read (both bodies and their response headers) + 8192 for the TLS connection.
-+	if low := int64(1024 + 65536 + 8192); deref(d.SpentBytes) < low || deref(d.SpentBytes) > low+4096 || r.Final.BytesSpent != deref(d.SpentBytes) {
-+		t.Fatalf("spent %d / %d, want %d + headers", deref(d.SpentBytes), r.Final.BytesSpent, low)
++	// The scan's total adds the opening access attempt (TLS + its answer); the closing one stays
++	// reserved until the stop.
++	if low := int64(1024 + 65536 + 8192); deref(d.SpentBytes) < low || deref(d.SpentBytes) > low+4096 ||
++		r.Final.BytesSpent-deref(d.SpentBytes) < 8192 || r.Final.BytesSpent-deref(d.SpentBytes) > 10240 || r.Final.BytesReserved != 10240 {
++		t.Fatalf("spent %d / %d reserved %d, want %d + headers", deref(d.SpentBytes), r.Final.BytesSpent, r.Final.BytesReserved, low)
 +	}
 +	if !listenedFree.Load() {
 +		t.Fatal("the probe instance listened on the profile's inbound port")
 +	}
-+	// The direct checks bracket the probe: opening before, closing after (plan v2.2).
-+	if a := r.Final.Access; a == nil || a.Opening == nil || a.Closing == nil || a.Opening.Result != "answered" ||
-+		a.Closing.Result != "answered" || deref(a.Asn) != 12389 || deref(a.NetToken) != "accessTok9" || e.srv.NetinfoCalls() != 2 {
-+		t.Fatalf("access %+v netinfo calls %d", r.Final.Access, e.srv.NetinfoCalls())
++	// The access attempts bracket the probe (plan §2.2c): the opening one before it; "complete" is
++	// not final, the closing one comes with the app's freeze + cancel, then the final totals.
++	if a := r.Final.Access; a == nil || !a.Attempted || !a.HTTPAnswered || deref(a.Asn) != 12389 ||
++		deref(a.NetToken) != "accessTok9" || deref(a.AtMs) > deref(d.StartMs) || r.Final.AccessClose != nil || r.Final.Final {
++		t.Fatalf("opening %+v close %+v final %v", r.Final.Access, r.Final.AccessClose, r.Final.Final)
++	}
++	fa, ack, fin := KitStop(t, "s-ok", 5*time.Second)
++	if fa.Reserved != 10240 || fa.Spent != r.Final.BytesSpent || deref(ack.Final) {
++		t.Fatalf("freeze ack %+v cancel ack %+v", fa, ack)
++	}
++	if c := fin.AccessClose; c == nil || !c.HTTPAnswered || deref(c.AtMs) < deref(d.EndMs) || fin.Reason != ReasonCancelled ||
++		fin.BytesSpent-deref(d.SpentBytes) < 2*8192 || fin.BytesSpent-deref(d.SpentBytes) > 2*10240 || e.srv.NetinfoCalls() != 2 {
++		t.Fatalf("final %+v close %+v netinfo calls %d", fin, fin.AccessClose, e.srv.NetinfoCalls())
 +	}
 +	seen := e.srv.Seen()
 +	if len(seen) != 2 || seen[0].Bytes != 1024 || seen[1].Bytes != 65536 || seen[0].RemoteAddr != seen[1].RemoteAddr {
@@ -1905,19 +1957,22 @@ index 0000000..291bc10
 +		}
 +		t0 := time.Now()
 +		KitMessage(t, `{"action":"scan_cancel","scan_id":"s-cancel"}`, "", e.plat, &ack)
-+		// The ack comes after the drain with the final wire total: the 1 KiB warm-up, the headers
-+		// and the 32 KiB the stalled body had delivered, plus one TLS connection (review F7).
-+		if ack.Type != "scan_ack" || ack.ScanID != "s-cancel" || !deref(ack.Final) || time.Since(t0) > time.Second ||
-+			deref(ack.BytesSpent) < 8192+1024+32768 || LiveInstances() != 0 {
++		// Answered at once; a probe is in flight, so no final total in the ack.
++		if ack.Type != "scan_ack" || ack.ScanID != "s-cancel" || ack.Final != nil || time.Since(t0) > 200*time.Millisecond {
 +			t.Fatalf("cancel ack %+v after %v", ack, time.Since(t0))
 +		}
++		// The final progress: the 1 KiB warm-up, the headers and the 32 KiB the stalled body had
++		// delivered plus one TLS connection, and both access attempts (review F7, plan §2.2c).
++		p := KitPollFinal(t, "s-cancel", 5*time.Second)
 +		assertNoInstances(t)
-+		// A poll of the cancelled scan answers done with the same total and the closing check.
-+		r := KitPoll(t, &KitResult{ScanID: "s-cancel"}, 5*time.Second, time.Now())
-+		p := r.Final
-+		if !p.Done || p.Reason != ReasonCancelled || p.BytesSpent != deref(ack.BytesSpent) || p.BytesReserved != 0 ||
-+			p.Access == nil || p.Access.Closing == nil {
-+			t.Fatalf("poll after cancel: %+v", p)
++		if p.Reason != ReasonCancelled || p.BytesSpent < 8192+1024+32768+2*8192 || p.Access == nil || p.AccessClose == nil ||
++			time.Since(t0) > 2*time.Second {
++			t.Fatalf("final after cancel: %+v after %v", p, time.Since(t0))
++		}
++		var again Ack
++		KitMessage(t, `{"action":"scan_cancel","scan_id":"s-cancel"}`, "", e.plat, &again)
++		if !deref(again.Final) || deref(again.BytesSpent) != p.BytesSpent {
++			t.Fatalf("cancel of a finished scan: %+v, final total %d", again, p.BytesSpent)
 +		}
 +	})
 +	t.Run("freeze, then cancel", func(t *testing.T) {
@@ -1927,8 +1982,9 @@ index 0000000..291bc10
 +		t0 := time.Now()
 +		var fa FreezeAck
 +		KitMessage(t, `{"action":"scan_freeze","scan_id":"s-freeze"}`, "", e.plat, &fa)
-+		// Answered at once: "a" (in flight) still holds its 83456; "b" never starts.
-+		if fa.Type != "scan_freeze_ack" || fa.ScanID != "s-freeze" || fa.BytesReserved != 83456 || time.Since(t0) > 100*time.Millisecond {
++		// Answered at once: "a" (in flight) still holds its 83456, the closing attempt its 10240; "b"
++		// never starts.
++		if fa.Type != "scan_freeze_ack" || fa.ScanID != "s-freeze" || fa.Reserved != 83456+10240 || time.Since(t0) > 100*time.Millisecond {
 +			t.Fatalf("freeze ack %+v after %v", fa, time.Since(t0))
 +		}
 +		time.Sleep(300 * time.Millisecond)
@@ -1938,8 +1994,10 @@ index 0000000..291bc10
 +			t.Fatalf("frozen scan: %+v live %d", p, LiveInstances())
 +		}
 +		KitMessage(t, `{"action":"scan_cancel","scan_id":"s-freeze"}`, "", e.plat, &ack)
-+		if !deref(ack.Final) || deref(ack.BytesSpent) > 83456 || deref(ack.BytesSpent) < 8192+1024 {
-+			t.Fatalf("final ack %+v", ack)
++		p = KitPollFinal(t, "s-freeze", 5*time.Second)
++		// The freeze ack bounds everything the scan transferred afterwards.
++		if p.BytesSpent > fa.Spent+fa.Reserved || p.BytesSpent < fa.Spent+8192+1024 || p.AccessClose == nil {
++			t.Fatalf("final %+v after freeze ack %+v", p, fa)
 +		}
 +		assertNoInstances(t)
 +	})
@@ -2223,7 +2281,8 @@ index 0000000..291bc10
 +		before := len(e.srv.Seen())
 +		r := KitRun(t, KitRequest("s-cut", e.srv.Base(), map[string]any{"max_bytes": 100000}, 15000, cand), "", e.plat, 20*time.Second)
 +		d, _ := r.DataByID("capped")
-+		if d.Error != ErrBudget || deref(d.ShaOK) || deref(d.SpentBytes) != 40000 || r.Final.BytesSpent != 40000 || r.Final.BytesReserved != 0 {
++		if d.Error != ErrBudget || deref(d.ShaOK) || deref(d.SpentBytes) != 40000 || r.Final.BytesSpent-40000 < 8192 ||
++			r.Final.BytesSpent-40000 > 10240 || r.Final.BytesReserved != 10240 {
 +			t.Fatalf("%+v final %+v", d, r.Final)
 +		}
 +		if seen := e.srv.Seen()[before:]; len(seen) != 2 { // the warm-up passed, the sized body was cut
@@ -2484,23 +2543,30 @@ index 0000000..291bc10
 +	e := newKitEnv(t)
 +	SetDirectAddr(fmt.Sprintf("127.0.0.1:%d", FreePort(t))) // nothing listens: no HTTP at all
 +	defer SetDirectAddr(fmt.Sprintf("127.0.0.1:%d", e.srv.Port))
-+	r := KitRun(t, KitRequest("s-direct-down", e.srv.Base(), nil, 10000, KitFullCandidate("a", e.vless)), "", e.plat, 20*time.Second)
-+	a := r.Final.Access
-+	if a == nil || a.Opening == nil || a.Closing == nil || a.Opening.Result != "network_error" || a.Closing.Result != "network_error" ||
-+		a.Asn != nil || r.Data()[0].Error != "" {
-+		t.Fatalf("access %+v data %+v", a, r.Data())
++	gen := `{"gen":{"source":"test","epoch":"5eed5eed5eed5eed","counter":3}}`
++	r := KitRun(t, KitRequest("s-direct-down", e.srv.Base(), nil, 10000, KitFullCandidate("a", e.vless)), gen, e.plat, 20*time.Second)
++	_, _, fin := KitStop(t, "s-direct-down", 5*time.Second)
++	a, c := fin.Access, fin.AccessClose
++	if a == nil || c == nil || !a.Attempted || a.HTTPAnswered || c.HTTPAnswered || a.Asn != nil || c.NetToken != nil ||
++		r.Data()[0].Error != "" || a.Gen == nil || a.Gen.Counter != 3 || fin.Gen == nil {
++		t.Fatalf("access %+v close %+v data %+v", a, c, r.Data())
 +	}
-+	raw, _ := json.Marshal(r.Final)
-+	if !strings.Contains(string(raw), `"opening":{"attempted":true,"result":"network_error"}`) {
++	// No HTTP answer: what a socket that got nothing back costs, both attempts.
++	if spent := fin.BytesSpent - deref(r.Data()[0].SpentBytes); spent != 2*512 {
++		t.Fatalf("attempts charged %d", spent)
++	}
++	raw, _ := json.Marshal(fin)
++	if !strings.Contains(string(raw), `"access":{"attempted":true,"http_answered":false,"asn":null,"net_token":null,"at_ms":`) ||
++		!strings.Contains(string(raw), `"gen":{"source":"test","epoch":"5eed5eed5eed5eed","counter":3}}`) {
 +		t.Fatalf("wire %s", raw)
 +	}
 +}
 diff --git a/tribescan/export.go b/tribescan/export.go
 new file mode 100644
-index 0000000..e2c6c00
+index 0000000..85924aa
 --- /dev/null
 +++ b/tribescan/export.go
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,211 @@
 +package tribescan
 +
 +// One entry point for every host: Message takes one tribe-scan-v1 request (the app's JSON, relayed
@@ -2516,8 +2582,7 @@ index 0000000..e2c6c00
 +)
 +
 +const (
-+	replaceWait = 3 * time.Second         // a new scan_start waits this long for the old scan's instances
-+	cancelDrain = 1500 * time.Millisecond // scan_cancel's drain, inside the app's kScanDrainMs (2 s)
++	replaceWait = 3 * time.Second // a new scan_start waits this long for the old scan's instances
 +	maxStopWait = 10 * time.Second
 +)
 +
@@ -2548,7 +2613,33 @@ index 0000000..e2c6c00
 +	return c
 +}
 +
-+// Message handles one request and returns the reply JSON. hostOptionsJSON is read by scan_start.
++// parseHostGen reads "gen" (the host's path monitor, ScanNetworkGeneration.h) from the host options
++// of any message; nil when absent or malformed (the progress then repeats the last good one).
++func parseHostGen(raw string) *Gen {
++	if raw == "" {
++		return nil
++	}
++	var o struct {
++		Gen *struct {
++			Source  *string      `json:"source"`
++			Epoch   *string      `json:"epoch"`
++			Counter *json.Number `json:"counter"`
++		} `json:"gen"`
++	}
++	if json.Unmarshal([]byte(raw), &o) != nil || o.Gen == nil || o.Gen.Source == nil || o.Gen.Epoch == nil || o.Gen.Counter == nil {
++		return nil
++	}
++	src, ep := *o.Gen.Source, *o.Gen.Epoch
++	n, err := o.Gen.Counter.Int64()
++	if src == "" || len(src) > 16 || !hex16(ep) || err != nil || n < 0 || n > 1<<53-1 {
++		return nil
++	}
++	return &Gen{Source: src, Epoch: ep, Counter: n}
++}
++
++// Message handles one request and returns the reply JSON. hostOptionsJSON: scan_start reads the
++// binding / memory options; every message may carry "gen" (the host's path monitor), kept for the
++// progress and the next access attempt.
 +func Message(requestJSON, hostOptionsJSON string, plat Platform) string {
 +	req, werr := DecodeRequest([]byte(requestJSON))
 +	if werr != nil {
@@ -2571,6 +2662,7 @@ index 0000000..e2c6c00
 +		return encode(ErrorReply{Error: "unknown_scan", ScanID: req.ScanID})
 +	}
 +	current.Unlock()
++	s.setGen(parseHostGen(hostOptionsJSON))
 +	switch req.Action {
 +	case "scan_poll":
 +		return encode(s.progress(req.Since))
@@ -2578,26 +2670,23 @@ index 0000000..e2c6c00
 +		// Step 1 of the two-step cancel: nothing new starts (the dispatcher holds the same lock), probes
 +		// in flight keep draining; answered at once with what is spent and still reserved.
 +		s.mu.Lock()
-+		s.frozen = true
++		s.gate.Freeze()
 +		spent, reserved := s.gate.Spent(), s.gate.Reserved()
 +		s.mu.Unlock()
 +		s.kick()
-+		return encode(FreezeAck{Type: "scan_freeze_ack", ScanID: s.req.ScanID, BytesSpent: spent, BytesReserved: reserved})
++		return encode(FreezeAck{Type: "scan_freeze_ack", ScanID: s.req.ScanID, Spent: spent, Reserved: reserved})
 +	case "scan_cancel":
-+		// Stop every probe, drain (bounded, inside the app's kScanDrainMs), then answer with the
-+		// FINAL byte total: every probe has reported the wire bytes it read, cut bodies included
-+		// (review F7). A later poll answers done with the same total.
++		// Step 2, answered at once: every probe ends, then the closing access attempt, then the
++		// final scan_progress (done, final, bytes_spent, access_close). The ack carries the final
++		// total only when the scan is already over.
 +		s.abort(ReasonCancelled)
-+		t := time.NewTimer(cancelDrain)
-+		select {
-+		case <-s.drained: // the closing direct check still runs; a later poll shows it
-+		case <-t.C:
-+		}
-+		t.Stop()
++		ack := Ack{Type: "scan_ack", ScanID: s.req.ScanID, MemMB: memMB(plat)}
 +		s.mu.Lock()
-+		spent := s.gate.Spent() + s.gate.Reserved() // still reserved only if the drain timed out (pessimistic)
++		if s.final {
++			ack.Final, ack.BytesSpent = bp(true), i64(s.gate.Spent())
++		}
 +		s.mu.Unlock()
-+		return encode(Ack{Type: "scan_ack", ScanID: s.req.ScanID, MemMB: memMB(plat), Final: bp(true), BytesSpent: i64(spent)})
++		return encode(ack)
 +	default: // scan_add
 +		s.mu.Lock()
 +		accepted := 0
@@ -2647,6 +2736,7 @@ index 0000000..e2c6c00
 +		}
 +	}
 +	s := newScan(req, opts, plat)
++	s.gen = parseHostGen(hostOptionsJSON)
 +	current.Lock()
 +	if current.scan != nil { // a concurrent scan_start won
 +		current.scan.abort(ReasonCancelled)
@@ -3134,10 +3224,10 @@ index 0000000..130bd5d
 +}
 diff --git a/tribescan/gate.go b/tribescan/gate.go
 new file mode 100644
-index 0000000..e76b1d8
+index 0000000..b71063f
 --- /dev/null
 +++ b/tribescan/gate.go
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,69 @@
 +package tribescan
 +
 +// ByteGate is the scan's ONE shared byte cap (review F6), the Go twin of ScanHostContract.h's
@@ -3151,6 +3241,7 @@ index 0000000..e76b1d8
 +	max      int64
 +	spent    int64
 +	reserved int64
++	frozen   bool
 +	open     map[string]int64
 +}
 +
@@ -3160,10 +3251,10 @@ index 0000000..e76b1d8
 +}
 +
 +// Admit reserves cost for probe id: true and reserved, or false and nothing changes (one
-+// reservation per probe).
++// reservation per probe; nothing after Freeze).
 +func (g *ByteGate) Admit(id string, cost int64) bool {
 +	cost = max(0, cost)
-+	if _, dup := g.open[id]; dup {
++	if _, dup := g.open[id]; dup || g.frozen {
 +		return false
 +	}
 +	if g.max >= 0 && g.spent+g.reserved+cost > g.max {
@@ -3186,15 +3277,21 @@ index 0000000..e76b1d8
 +	g.spent += min(max(0, used), cost)
 +}
 +
-+// Charge counts bytes outside a reservation (a reach socket) only if they fit.
++// Charge counts bytes outside a reservation (a reach socket) only if they fit and the gate is not
++// frozen.
 +func (g *ByteGate) Charge(bytes int64) bool {
 +	bytes = max(0, bytes)
-+	if g.max >= 0 && g.spent+g.reserved+bytes > g.max {
++	if g.frozen || (g.max >= 0 && g.spent+g.reserved+bytes > g.max) {
 +		return false
 +	}
 +	g.spent += bytes
 +	return true
 +}
++
++// Freeze (scan_freeze, plan §2.2b step 5): nothing is admitted or charged any more; open
++// reservations still finish, so spent + reserved now bound everything the scan can still transfer.
++func (g *ByteGate) Freeze()      { g.frozen = true }
++func (g *ByteGate) Frozen() bool { return g.frozen }
 +
 +// Spent, Reserved and Open report the gate's state.
 +func (g *ByteGate) Spent() int64    { return g.spent }
@@ -3459,7 +3556,7 @@ index 0000000..36cbc04
 +}
 diff --git a/tribescan/legs_test.go b/tribescan/legs_test.go
 new file mode 100644
-index 0000000..ddef3d5
+index 0000000..8fa8a99
 --- /dev/null
 +++ b/tribescan/legs_test.go
 @@ -0,0 +1,255 @@
@@ -3656,8 +3753,8 @@ index 0000000..ddef3d5
 +		time.Sleep(600 * time.Millisecond)
 +		KitMessage(t, `{"action":"scan_cancel","scan_id":"s-leg-cancel"}`, "", e.plat, &ack)
 +		// Three legs were in flight, each had read its warm-up and 32 KiB of the stalled body.
-+		if !deref(ack.Final) || deref(ack.BytesSpent) < 3*(8192+1024+32768) {
-+			t.Fatalf("cancel ack %+v", ack)
++		if p := KitPollFinal(t, "s-leg-cancel", 5*time.Second); p.BytesSpent < 3*(8192+1024+32768) {
++			t.Fatalf("final %+v", p)
 +		}
 +		assertNoInstances(t)
 +	})
@@ -3765,10 +3862,10 @@ index 0000000..5ec30fd
 +func ProcessRSSMB() float64 { return -1 }
 diff --git a/tribescan/privacy.go b/tribescan/privacy.go
 new file mode 100644
-index 0000000..83262d7
+index 0000000..03c0c95
 --- /dev/null
 +++ b/tribescan/privacy.go
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,248 @@
 +package tribescan
 +
 +// Probe log privacy. A probe instance lives in the tunnel's process, and the process log (the
@@ -3817,8 +3914,10 @@ index 0000000..83262d7
 +func ScopeMessages() int64 { return scopeMessages.Load() }
 +
 +// redactGrace keeps a stopped scan's terms registered for goroutines that log after their
-+// instance closed.
-+var redactGrace = 30 * time.Second
++// instance closed (atomic: a test shortens it while older scans still stop).
++var redactGrace atomic.Int64
++
++func init() { redactGrace.Store(int64(30 * time.Second)) }
 +
 +// Keys whose string values name a provider's server or credential (lower case).
 +var termKeys = map[string]int{
@@ -3910,7 +4009,7 @@ index 0000000..83262d7
 +	if len(rel) == 0 {
 +		return
 +	}
-+	time.AfterFunc(redactGrace, func() {
++	time.AfterFunc(time.Duration(redactGrace.Load()), func() {
 +		for _, r := range rel {
 +			r()
 +		}
@@ -4017,10 +4116,10 @@ index 0000000..83262d7
 +}
 diff --git a/tribescan/privacy_test.go b/tribescan/privacy_test.go
 new file mode 100644
-index 0000000..a43bf88
+index 0000000..b1acc71
 --- /dev/null
 +++ b/tribescan/privacy_test.go
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,268 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -4088,8 +4187,13 @@ index 0000000..a43bf88
 +		})
 +		return out
 +	}
-+	// A failing check stops the test early: the descriptors come back before its report.
-+	t.Cleanup(func() { restore() })
++	// A failing check stops the test early: the descriptors come back before its report, which
++	// then carries what was captured (a race report lands there too).
++	t.Cleanup(func() {
++		if got := restore(); t.Failed() {
++			t.Logf("captured fds 1 and 2:\n%s", got)
++		}
++	})
 +	return restore
 +}
 +
@@ -4170,9 +4274,8 @@ index 0000000..a43bf88
 +	defer clog.RegisterHandler(&kitLogHandler{})
 +	scopeLevel.Store(int32(clog.Severity_Debug)) // count what the scope takes
 +	defer scopeLevel.Store(int32(clog.Severity_Unknown))
-+	grace := redactGrace
-+	redactGrace = 0
-+	defer func() { redactGrace = grace }()
++	grace := redactGrace.Swap(0)
++	defer redactGrace.Store(grace)
 +
 +	plat := e.plat
 +	plat.JobHook = func(string) {
@@ -4372,10 +4475,10 @@ index 0000000..558cc22
 +}
 diff --git a/tribescan/testkit.go b/tribescan/testkit.go
 new file mode 100644
-index 0000000..7e6d74d
+index 0000000..8ac16ff
 --- /dev/null
 +++ b/tribescan/testkit.go
-@@ -0,0 +1,720 @@
+@@ -0,0 +1,771 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -5096,12 +5199,63 @@ index 0000000..7e6d74d
 +	}
 +	return true
 +}
++
++// StopAllWait is StopAll that also waits for the stop's closing access attempt and final totals,
++// so a test's last scan never reaches the next test's server.
++func StopAllWait(wait time.Duration) bool {
++	current.Lock()
++	s := current.scan
++	current.Unlock()
++	if s == nil {
++		return true
++	}
++	StopAll(wait)
++	select {
++	case <-s.stopped:
++		return true
++	case <-time.After(wait):
++		return false
++	}
++}
++
++// KitPollFinal polls a scan until its final progress (final: true) and returns it.
++func KitPollFinal(t testing.TB, scanID string, timeout time.Duration) Progress {
++	t.Helper()
++	for deadline := time.Now().Add(timeout); ; {
++		var p Progress
++		raw := KitMessage(t, fmt.Sprintf(`{"action":"scan_poll","scan_id":%q,"since":0}`, scanID), "", Platform{}, &p)
++		if p.Type != "scan_progress" {
++			t.Fatalf("poll: %s", raw)
++		}
++		if p.Final {
++			if !p.Done || p.BytesReserved != 0 {
++				t.Fatalf("final progress not done or still reserved: %s", raw)
++			}
++			return p
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("scan %s gave no final progress in %v: %s", scanID, timeout, raw)
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++}
++
++// KitStop ends a scan the way the app does - scan_freeze, then scan_cancel - and polls its final
++// progress.
++func KitStop(t testing.TB, scanID string, timeout time.Duration) (FreezeAck, Ack, Progress) {
++	t.Helper()
++	var fa FreezeAck
++	var ack Ack
++	KitMessage(t, fmt.Sprintf(`{"action":"scan_freeze","scan_id":%q}`, scanID), "", Platform{}, &fa)
++	KitMessage(t, fmt.Sprintf(`{"action":"scan_cancel","scan_id":%q}`, scanID), "", Platform{}, &ack)
++	return fa, ack, KitPollFinal(t, scanID, timeout)
++}
 diff --git a/tribescan/vectors_test.go b/tribescan/vectors_test.go
 new file mode 100644
-index 0000000..5853331
+index 0000000..f17d23e
 --- /dev/null
 +++ b/tribescan/vectors_test.go
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,271 @@
 +package tribescan
 +
 +// Replays the app's shared vectors (client/core/serviceEngine/tests/vectors/scan_host_vectors.json,
@@ -5202,7 +5356,7 @@ index 0000000..5853331
 +	switch r.Action {
 +	case "scan_poll":
 +		out["scan_id"], out["since"] = r.ScanID, r.Since
-+	case "scan_cancel":
++	case "scan_cancel", "scan_freeze":
 +		out["scan_id"] = r.ScanID
 +	case "scan_add":
 +		out["scan_id"], out["candidates"] = r.ScanID, cands(r.Candidates)
@@ -5214,9 +5368,11 @@ index 0000000..5853331
 +			"per_entry_ip": l.PerEntryIP, "entry_ip_spacing_ms": l.EntryIPSpacingMs, "stage1_timeout_ms": l.Stage1TimeoutMs,
 +			"concurrency": l.Concurrency, "leg_concurrency": l.LegConcurrency, "awg_concurrency": l.AwgConcurrency,
 +			"ttfb_ms": l.TTFBMs, "stall_ms": l.StallMs, "stall_after_bytes": l.StallAfterBytes, "total_ms": l.TotalMs,
-+			"awg_handshake_ms": l.AwgHandshakeMs, "awg_prime_echoes": l.AwgPrimeEchoes, "awg_spacing_ms": l.AwgSpacingMs}
++			"awg_handshake_ms": l.AwgHandshakeMs, "awg_prime_echoes": l.AwgPrimeEchoes, "awg_spacing_ms": l.AwgSpacingMs,
++			"netinfo_cost_bytes": l.NetinfoCostBytes}
 +		out["probe"] = map[string]any{"access_asn": s.AccessAsn, "access_net_token_len": utf16Len(s.AccessNetToken),
-+			"base": s.ProbeBase, "bytes": s.Bytes, "path": s.ProbePath, "token_len": utf16Len(s.Token), "warm_bytes": s.WarmBytes}
++			"base": s.ProbeBase, "bytes": s.Bytes, "path": s.ProbePath, "netinfo_path": s.NetinfoPath,
++			"token_len": utf16Len(s.Token), "warm_bytes": s.WarmBytes}
 +	}
 +	return out
 +}
@@ -5357,6 +5513,8 @@ index 0000000..5853331
 +				gate.Finish(op.ID, op.Bytes)
 +			case "charge":
 +				ok = gate.Charge(op.Bytes)
++			case "freeze":
++				gate.Freeze()
 +			default:
 +				t.Fatalf("byte_gate %s: op %q", g.Name, op.Op)
 +			}
@@ -5371,10 +5529,10 @@ index 0000000..5853331
 +}
 diff --git a/tribescan/wire.go b/tribescan/wire.go
 new file mode 100644
-index 0000000..c2167da
+index 0000000..c0a1dae
 --- /dev/null
 +++ b/tribescan/wire.go
-@@ -0,0 +1,655 @@
+@@ -0,0 +1,705 @@
 +package tribescan
 +
 +// Wire format of the probe host contract tribe-scan-v1. The contract's owner is the app's pure scan core
@@ -5475,6 +5633,7 @@ index 0000000..c2167da
 +	TotalMs          int `json:"total_ms"`
 +	AwgHandshakeMs   int `json:"awg_handshake_ms"`
 +	AwgPrimeEchoes   int `json:"awg_prime_echoes"`
++	NetinfoCostBytes int `json:"netinfo_cost_bytes"`
 +	AwgSpacingMs     int `json:"awg_spacing_ms"`
 +}
 +
@@ -5503,6 +5662,7 @@ index 0000000..c2167da
 +	Limits         Limits
 +	ProbeBase      string
 +	ProbePath      string
++	NetinfoPath    string // probe.netinfo_path (default /v1/netinfo): the access attempts
 +	Token          string // SECRET
 +	WarmBytes      int64
 +	Bytes          int64
@@ -5733,7 +5893,7 @@ index 0000000..c2167da
 +		dst    *int
 +		lo, hi int64
 +	}
-+	s.Limits = Limits{AwgHandshakeMs: 1500, AwgPrimeEchoes: 1, AwgSpacingMs: 50}
++	s.Limits = Limits{AwgHandshakeMs: 1500, AwgPrimeEchoes: 1, AwgSpacingMs: 50, NetinfoCostBytes: 10240}
 +	for _, f := range []lf{
 +		{"stage1_sockets", &s.Limits.Stage1Sockets, 1, 64},
 +		{"stage1_stagger_ms", &s.Limits.Stage1StaggerMs, 0, 1000},
@@ -5758,6 +5918,7 @@ index 0000000..c2167da
 +		{"awg_handshake_ms", &s.Limits.AwgHandshakeMs, 300, 5000},
 +		{"awg_prime_echoes", &s.Limits.AwgPrimeEchoes, 0, 3},
 +		{"awg_spacing_ms", &s.Limits.AwgSpacingMs, 50, 1000},
++		{"netinfo_cost_bytes", &s.Limits.NetinfoCostBytes, 1024, 1048576},
 +	} {
 +		v, ok := l.intField(f.key, f.lo, f.hi, int64(*f.dst), false, false)
 +		if !ok {
@@ -5771,6 +5932,14 @@ index 0000000..c2167da
 +	}
 +	if s.ProbePath, ok = p.strField("path", 128, true, false); !ok || !strings.HasPrefix(s.ProbePath, "/") {
 +		return nil, badRequest("probe.path")
++	}
++	if s.NetinfoPath, ok = p.strField("netinfo_path", 128, false, false); !ok {
++		return nil, badRequest("probe.netinfo_path")
++	}
++	if s.NetinfoPath == "" {
++		s.NetinfoPath = "/v1/netinfo"
++	} else if !strings.HasPrefix(s.NetinfoPath, "/") {
++		return nil, badRequest("probe.netinfo_path")
 +	}
 +	if s.Token, ok = p.strField("token", 4096, true, false); !ok || s.Token == "" {
 +		return nil, badRequest("probe.token")
@@ -5826,6 +5995,9 @@ index 0000000..c2167da
 +	if strings.ContainsAny(s.ProbePath, "?# \r\n") {
 +		return badRequest("probe.path")
 +	}
++	if strings.ContainsAny(s.NetinfoPath, "?# \r\n") {
++		return badRequest("probe.netinfo_path")
++	}
 +	return nil
 +}
 +
@@ -5858,37 +6030,49 @@ index 0000000..c2167da
 +	BytesSpent *int64 `json:"bytes_spent,omitempty"`
 +}
 +
-+// Access is the progress "access" object (null while unknown): the access network's facts and the
-+// host's direct checks (plan v2.2).
-+type Access struct {
-+	Asn      *int64         `json:"asn"`
-+	NetToken *string        `json:"net_token"`
-+	Opening  *AccessAttempt `json:"opening"`
-+	Closing  *AccessAttempt `json:"closing"`
++// Gen is the host's own path monitor element (ScanNetworkGeneration.h), passed through from the host
++// options of each message: {"source": <= 16 chars, "epoch": 16 lower-case hex, "counter": int}.
++type Gen struct {
++	Source  string `json:"source"`
++	Epoch   string `json:"epoch"`
++	Counter int64  `json:"counter"`
 +}
 +
-+// FreezeAck answers scan_freeze: from this answer on no probe starts; reserved = the reservations
-+// still open (review v2.1 F7).
++// Attempt is one direct access attempt (ATTEMPT; plan §2.2c). An attempt not made is null.
++type Attempt struct {
++	Attempted    bool    `json:"attempted"`
++	HTTPAnswered bool    `json:"http_answered"` // false = no HTTP answer at all (DNS, TCP, TLS, timeout)
++	Asn          *int64  `json:"asn"`
++	NetToken     *string `json:"net_token"`
++	AtMs         *int64  `json:"at_ms"` // its start, ms after scan_start (the items' clock)
++	Gen          *Gen    `json:"gen"`
++}
++
++// FreezeAck answers scan_freeze at once: from it on nothing is admitted; spent + reserved bound
++// everything the scan can still transfer (review v2.1 F7).
 +type FreezeAck struct {
-+	Type          string `json:"type"`
-+	ScanID        string `json:"scan_id"`
-+	BytesSpent    int64  `json:"bytes_spent"`
-+	BytesReserved int64  `json:"bytes_reserved"`
++	Type     string `json:"type"`
++	ScanID   string `json:"scan_id"`
++	Spent    int64  `json:"spent"`
++	Reserved int64  `json:"reserved"`
 +}
 +
 +// Progress is the scan_progress reply.
 +type Progress struct {
-+	Type          string  `json:"type"`
-+	ScanID        string  `json:"scan_id"`
-+	Seq           int64   `json:"seq"`
-+	Phase         string  `json:"phase"`
-+	Items         []Item  `json:"items"`
-+	BytesSpent    int64   `json:"bytes_spent"`
-+	BytesReserved int64   `json:"bytes_reserved"`
-+	MemMB         *int64  `json:"mem_mb"`
-+	Done          bool    `json:"done"`
-+	Reason        string  `json:"reason"`
-+	Access        *Access `json:"access"`
++	Type          string   `json:"type"`
++	ScanID        string   `json:"scan_id"`
++	Seq           int64    `json:"seq"`
++	Phase         string   `json:"phase"`
++	Items         []Item   `json:"items"`
++	BytesSpent    int64    `json:"bytes_spent"`
++	BytesReserved int64    `json:"bytes_reserved"`
++	MemMB         *int64   `json:"mem_mb"`
++	Done          bool     `json:"done"`
++	Final         bool     `json:"final,omitempty"` // the scan is over: bytes_spent is its final total
++	Reason        string   `json:"reason"`
++	Access        *Attempt `json:"access"`       // the opening attempt (null before it is made)
++	AccessClose   *Attempt `json:"access_close"` // the closing attempt (in the final progress)
++	Gen           *Gen     `json:"gen"`
 +}
 +
 +// Item is one reach or data result. Reach items use Seq, ID, Stage, OK, Ms, Error only.
@@ -5915,11 +6099,22 @@ index 0000000..c2167da
 +	Retries        *int        `json:"retries,omitempty"`
 +	DNSExercised   bool        `json:"dns_exercised,omitempty"`
 +	DNS            []DNSResult `json:"dns,omitempty"` // host addition
-+	// awg_mini only (a separate runner fills them).
++	// The probe's first dial and last byte, ms after scan_start (the attempts' at_ms clock).
++	StartMs *int64 `json:"start_ms,omitempty"`
++	EndMs   *int64 `json:"end_ms,omitempty"`
++	// awg_mini only (the AmneziaWG runner fills them; the prime echoes are diagnostic only).
 +	HandshakeOK *bool  `json:"handshake_ok,omitempty"`
 +	HandshakeMs *int64 `json:"handshake_ms,omitempty"`
 +	EchoSent    *int   `json:"echo_sent,omitempty"`
 +	EchoReplies *int   `json:"echo_replies,omitempty"`
++}
++
++// awgFields is the awg_mini block of a data item, written as a whole (handshake_ms may be null).
++type awgFields struct {
++	HandshakeOK bool   `json:"handshake_ok"`
++	HandshakeMs *int64 `json:"handshake_ms"`
++	EchoSent    int    `json:"echo_sent"`
++	EchoReplies int    `json:"echo_replies"`
 +}
 +
 +// MarshalJSON keeps the data item's nullable fields present as null (the app's decoder accepts
@@ -5961,15 +6156,28 @@ index 0000000..c2167da
 +		Retries        int         `json:"retries"`
 +		DNSExercised   bool        `json:"dns_exercised,omitempty"`
 +		DNS            []DNSResult `json:"dns,omitempty"`
-+		HandshakeOK    *bool       `json:"handshake_ok,omitempty"`
-+		HandshakeMs    *int64      `json:"handshake_ms,omitempty"`
-+		EchoSent       *int        `json:"echo_sent,omitempty"`
-+		EchoReplies    *int        `json:"echo_replies,omitempty"`
++		StartMs        *int64      `json:"start_ms"`
++		EndMs          *int64      `json:"end_ms"`
++		*awgFields
 +	}
 +	d := dataItem{Seq: it.Seq, ID: it.ID, Stage: it.Stage, Ttfb1Ms: it.Ttfb1Ms, RttMs: it.RttMs, T64Ms: it.T64Ms,
 +		DurationMs: it.DurationMs, EgressClass: it.EgressClass, EgressNode: it.EgressNode, EgressAsn: it.EgressAsn,
 +		NetToken: it.NetToken, Error: it.Error, DNSExercised: it.DNSExercised, DNS: it.DNS,
-+		HandshakeOK: it.HandshakeOK, HandshakeMs: it.HandshakeMs, EchoSent: it.EchoSent, EchoReplies: it.EchoReplies}
++		StartMs: it.StartMs, EndMs: it.EndMs}
++	// Like the app's encoder: the awg block only once something of the session happened.
++	if (it.HandshakeOK != nil && *it.HandshakeOK) || (it.EchoSent != nil && *it.EchoSent > 0) || it.HandshakeMs != nil {
++		a := &awgFields{HandshakeMs: it.HandshakeMs}
++		if it.HandshakeOK != nil {
++			a.HandshakeOK = *it.HandshakeOK
++		}
++		if it.EchoSent != nil {
++			a.EchoSent = *it.EchoSent
++		}
++		if it.EchoReplies != nil {
++			a.EchoReplies = *it.EchoReplies
++		}
++		d.awgFields = a
++	}
 +	if it.HTTPStatus != nil {
 +		d.HTTPStatus = *it.HTTPStatus
 +	}
