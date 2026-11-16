@@ -22,6 +22,12 @@
 //    start that never reached a host (no host / not available) - settled at once with host charge 0; every
 //    other failure (a poll error, the running scan unknown to the host, the host gone mid-scan) keeps the
 //    default: the machine's bounded draining rule.
+//  - An Unavailable host never gets a start: NoScan "service_off" («Служба Tribe VPN не запущена»),
+//    "service_old" or "service_mismatch" (the service differs from the app: update it); "connecting" holds the manifest
+//    in Preparing until onAvailabilityChanged, at most scan_stop_ms. A scan_start refused with
+//    internal/kill_switch_exemption shows "host_kill_switch". A poll refused by the service's IPC bounds
+//    (ipc_refused too_large / rate_limited / queue_full, rate_limited) is a skipped round; ipc_refused
+//    shutting_down and every other error are host failures.
 //  - Bytes (plan §2.2b): every app-side action is executed with its costBytes as the hard cut, and its real
 //    bytes go back with appRequestDone for EVERY request id - an abandoned manifest (superseded by a network
 //    change) included; light checks report their worst case when their facts are in.
@@ -46,6 +52,7 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QObject>
+#include <QPair>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -84,6 +91,8 @@ public:
     virtual QString liveProbeBase(const ScanCurrent &c) const = 0;
     virtual bool appInFront() const = 0;
     virtual bool reportQueueFull() const = 0;
+    // The app's UI language ("ru", "en", "es", ...: AvpnEngineQml::appLang()) for the country menu's names.
+    virtual QString uiLanguage() const = 0;
     // The ONLY three ways to the tunnel (CONNECT-INVARIANTS §32).
     virtual void userConnectForScan() = 0;
     virtual void cancelPendingConnect() = 0;
@@ -115,6 +124,7 @@ public:
 
 inline constexpr char kScannerFlag[] = "scanner";
 inline constexpr char kDoctorLegacyFlag[] = "doctor_legacy";
+inline constexpr char kScannerReturnHomeFlag[] = "scanner_return_home";
 inline constexpr char kScanBudgetStoreKey[] = "avpn/scanBudget";
 inline constexpr char kScanCacheStorePrefix[] = "avpn/scanCache/";
 inline constexpr char kScanCacheIndexKey[] = "avpn/scanCacheIndex";
@@ -129,6 +139,7 @@ class TribeScanner : public QObject
     Q_PROPERTY(bool enabled READ enabled NOTIFY switchesChanged)
     Q_PROPERTY(bool doctorLegacy READ doctorLegacy NOTIFY switchesChanged)
     Q_PROPERTY(bool connectOnOpen READ connectOnOpen NOTIFY switchesChanged)
+    Q_PROPERTY(bool returnHome READ returnHome NOTIFY switchesChanged)
     Q_PROPERTY(QVariantMap view READ view NOTIFY viewChanged)
     Q_PROPERTY(bool screenOpen READ screenOpen NOTIFY viewChanged)
     Q_PROPERTY(QVariantMap shade READ shade NOTIFY shadeChanged)
@@ -153,6 +164,7 @@ public:
     bool enabled() const { return m_enabled; }
     bool doctorLegacy() const { return m_doctorLegacy; }
     bool connectOnOpen() const { return m_connectOnOpen; }
+    bool returnHome() const { return m_returnHome; }
     QVariantMap view() const { return m_viewMap; }
     bool screenOpen() const { return m_m.screenOpen(); }
     QVariantMap shade() const { return m_shadeMap; }
@@ -248,6 +260,8 @@ private:
 
     void doRequestManifest(const ScanAction &a);
     void manifestComplete(const QString &requestId);
+    void deliverManifest(const QString &requestId, const ScanApiClient::Manifest &r);
+    void resolveHeld(bool force);
     QString configOf(const ScanCandidate &c) const;
     void doStartHost(const ScanAction &a);
     void doAddHost(const ScanAction &a);
@@ -293,6 +307,7 @@ private:
     bool m_enabled = false;
     bool m_doctorLegacy = false;
     bool m_connectOnOpen = true;
+    bool m_returnHome = false;
 
     ScanNetwork m_lastNet;
     bool m_hostGenFolded = false;
@@ -305,6 +320,9 @@ private:
     QString m_manifestReqId;                 // the machine's current RequestManifest
     QHash<QString, PendingManifest> m_manifests;
     Active m_active;
+    PendingManifest m_held;                  // a manifest waiting for a "connecting" host (desktop)
+    qint64 m_heldUntil = -1;
+    QPair<QString, QString> m_relabel;       // scan id -> the NoScan reason the screen shows instead of host_<error>
     QHash<QString, HostScan> m_hostScans;    // host scan id -> its state
     QHash<QString, Lease> m_leases;          // candidate id -> its probe lease
     QString m_lightReqId;

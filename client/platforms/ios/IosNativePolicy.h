@@ -574,10 +574,15 @@ struct UpstreamStatusFields {
     std::string meterScope = "tunnel";
 };
 
+// The terminal codes the tunnel owner may send (contract section 5) - the same list as
+// UpstreamStatusWire.h::upstreamStatusTerminalCodeKnown, incl. renew_rejected (the shared lease machine ends a
+// renewing session with it after kUpstreamRenewRejectedLimit 422 answers in a row). Without it the code read as
+// "" here: the app left the node with no notice and no journal code (parity test:
+// core/serviceEngine/tests/build_ios_terminal_codes.sh).
 inline bool upstreamTerminalCodeKnown(const std::string &c)
 {
     return c == "disabled" || c == "lease_gone" || c == "not_entitled" || c == "over_quota"
-           || c == "no_seat_reacquire" || c == "standby_unconfirmed";
+           || c == "no_seat_reacquire" || c == "standby_unconfirmed" || c == "renew_rejected";
 }
 
 inline UpstreamStatusFields normalizeUpstreamStatus(UpstreamStatusFields f)

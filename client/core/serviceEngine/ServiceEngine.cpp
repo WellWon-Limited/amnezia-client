@@ -446,8 +446,62 @@ const SubscriptionNode *ServiceEngine::networkMemoryCandidate() const
     return n;
 }
 
+// AVPN Scanner (CONNECT-INVARIANTS §32 п. 2): a row tap's one-attempt order hint (see ServiceEngine.h).
+void ServiceEngine::setAttemptOrder(const QStringList &order, qint64 ttlMs)
+{
+    static constexpr int kMaxHintRows = 32;
+    static constexpr qint64 kMaxHintTtlMs = 10 * 60 * 1000;
+    m_attemptOrder.clear();
+    for (const QString &raw : order) {
+        const QString id = raw.trimmed();
+        if (!id.isEmpty() && !m_attemptOrder.contains(id))
+            m_attemptOrder << id;
+        if (m_attemptOrder.size() >= kMaxHintRows)
+            break;
+    }
+    const qint64 ttl = qBound<qint64>(0, ttlMs, kMaxHintTtlMs);
+    if (m_attemptOrder.isEmpty() || ttl <= 0) {
+        clearAttemptOrder();
+        return;
+    }
+    m_attemptOrderUntilMs = nowMs() + ttl;
+    appendSwitchLog(QStringLiteral("attempt order hint: %1 rows, %2 s").arg(m_attemptOrder.size()).arg(ttl / 1000));
+}
+
+QStringList ServiceEngine::attemptOrder() const
+{
+    if (m_attemptOrderUntilMs < 0 || nowMs() > m_attemptOrderUntilMs)
+        return {};
+    return m_attemptOrder;
+}
+
+// The first hinted node the ladder could take anyway: in the pool, a protocol this client raises, allowed
+// by the transport mode in force, alive, not manual_only/RU (they never enter an automatic choice, §14.3),
+// not failed in this session and not excluded in this attempt. Never `exclude` (the node being left).
+const SubscriptionNode *ServiceEngine::hintedCandidate(const QString &exclude) const
+{
+    if (m_attemptOrder.isEmpty() || m_attemptOrderUntilMs < 0 || nowMs() > m_attemptOrderUntilMs)
+        return nullptr;
+    const TransportMode mode = transportMode();
+    for (const QString &id : m_attemptOrder) {
+        if (id == exclude)
+            continue;
+        const SubscriptionNode *n = findNode(id);
+        if (!n || !isSupportedProtoNode(*n) || !transportAllowed(*n, mode) || healthAggregate(*n) <= 0.0
+            || isManualOnlyNode(*n))
+            continue;
+        if (m_failedThisSession.contains(n->nodeId) || m_attemptExcluded.contains(n->nodeId))
+            continue;
+        return n;
+    }
+    return nullptr;
+}
+
 const SubscriptionNode *ServiceEngine::nextCandidate() const
 {
+    // AVPN Scanner: a live hint of a row tap goes first (its head is the tapped row), as in connect().
+    if (const SubscriptionNode *hinted = hintedCandidate(QString()))
+        return hinted;
     if (const SubscriptionNode *pinned = pinnedCandidate())
         return pinned;
     const bool autoPick = TuningStore::flag(QStringLiteral("transport_auto_pick"), true);
@@ -862,6 +916,14 @@ bool ServiceEngine::connect(QString &error)
             && !m_attemptExcluded.contains(t->nodeId))
             candidate = *t;
     }
+    // AVPN Scanner (§32 п. 2): a row tap's order hint for this attempt - its head is the tapped row (the pin
+    // alone is a location: its best transport may be another row), then the rows after it; a hinted node
+    // that failed in this attempt is skipped, so the ladder takes the next row.
+    if (!candidate)
+        if (const SubscriptionNode *hinted = hintedCandidate(QString())) {
+            candidate = *hinted;
+            appendSwitchLog(QStringLiteral("attempt order hint: start on %1").arg(hinted->nodeId));
+        }
     if (!candidate)
         if (const SubscriptionNode *pinned = pinnedCandidate())
             candidate = *pinned;
@@ -1244,6 +1306,8 @@ bool ServiceEngine::onTunnelConnected() // AVPN
         // so "Connected" means data flows through our exit, not just a handshake.
         m_state = (currentNodeIsXray() || m_verifyEveryTransport) ? EngineState::Verifying
                                                                   : EngineState::Connected;
+        if (m_state == EngineState::Connected)
+            clearAttemptOrder(); // AVPN Scanner: no verify phase - the tap's attempt is over
         return true;
     }
     return false;
@@ -1254,6 +1318,7 @@ bool ServiceEngine::verifySucceeded() // AVPN awg31-xray-v1
     if (m_state != EngineState::Verifying)
         return false;
     m_state = EngineState::Connected;
+    clearAttemptOrder(); // AVPN Scanner: data passed - the tap's attempt is over
     m_health.reset();
     m_probeFailStreak = 0;
     // AVPN (независимое ревью волны, MAJOR-1): доказанный трафик через туннель = data-plane жив.
@@ -1343,6 +1408,7 @@ bool ServiceEngine::adoptTunnelConnected(const QString &nodeId, const QString &p
     m_switchUpPhase = false;
     m_pendingSwitchIsReup = false;
     m_interrupted = InterruptedSwitch{}; // туннель жив — повтор прерванного свитча не нужен
+    clearAttemptOrder(); // AVPN Scanner: an adopted session is no tap's attempt
     // 5.1.109 (S4.1): a live session this process did not start. The mode in force for it is decided
     // by the gate: a known transport the mode excludes -> Auto; the session found at startup takes
     // the stored choice unless its known transport contradicts it (TransportModeGate.h).
@@ -1530,7 +1596,10 @@ bool ServiceEngine::onDead(bool tunnelStillUp, const QString &reasonIn)
     // B3: identity неизвестна → локации нет, exclA пуст — авто-выбор из всего пула.
     std::optional<SubscriptionNode> candidate;
     const bool autoPick = TuningStore::flag(QStringLiteral("transport_auto_pick"), true);
-    if (autoPick || m_modeGate.inForce() != TransportMode::Auto) {
+    // AVPN Scanner (§32 п. 2): inside a row tap's attempt the next hinted row goes first.
+    if (const SubscriptionNode *hinted = hintedCandidate(m_currentNodeId)) {
+        candidate = *hinted;
+    } else if (autoPick || m_modeGate.inForce() != TransportMode::Auto) {
         const QString loc = deadLocation.isEmpty() ? currentLocation() : deadLocation;
         const SubscriptionNode *c = nullptr;
         if (!loc.isEmpty())

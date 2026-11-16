@@ -45,6 +45,13 @@
 #include "ReportDelivery.h"
 #include "TribeDiagReport.h" // AVPN (diag-report, Task 4 bff-3): единый диагностический отчёт для чата поддержки
 #include "logger.h" // AVPN (diag-report): Logger::userLogsFilePath() — хвост лога приложения в отчёт
+#include "TribeScanner.h"     // AVPN Scanner (lane L6b): the coordinator, IScanEngine, ScanLightFact
+#include "TribeSupportChat.h" // AVPN Scanner: the support report queue (reserve / submit / status)
+#include "XrayConfigBuilder.h" // AVPN Scanner: an own path's probe config (the exact tunnel config)
+#include "UpstreamNode.h"     // AVPN Scanner: upstream display names, isUpstreamNode
+#ifdef Q_OS_IOS
+#include "IosScanHost.h"      // AVPN Scanner: the app process's path monitor element (iosnetworkwatcher is not in the app)
+#endif
 
 #include <algorithm> // AVPN (панель администратора): сортировка строк свипа
 #include "AvpnIntentBridge.h" // AVPN (Task E): консьюмер «намерений» App Intent авто-паузы → pause/resume
@@ -160,6 +167,275 @@ ObservedTunnel observedTunnelOf(Vpn::ConnectionState st)
 }
 } // namespace
 
+// ── AVPN Scanner (lane L6b; CONNECT-INVARIANTS §32) ────────────────────────────────────────────────────────
+
+// The platform probe host behind the client switch: the real host (IosScanHost / DaemonScanHost, made by the
+// factory of coreController.cpp) is created only once features.scanner is on - before that nothing of the
+// Scanner runs (no path monitor, no message to the tunnel extension or the service). Off again: the host
+// stays (it may still drain a scan), but reads Unavailable and relays nothing new; stopAll() always reaches
+// it. A pure relay otherwise (IScanHost.h obligations are the inner host's).
+class GatedScanHost final : public IScanHost
+{
+public:
+    void setFactory(const ScanHostCaps &caps, std::function<IScanHost *()> make)
+    {
+        m_caps = caps;
+        m_make = std::move(make);
+        if (m_enabled && !m_inner) {
+            ensure();
+            if (m_inner && onAvailabilityChanged)
+                onAvailabilityChanged();
+        }
+    }
+    void setEnabled(bool on)
+    {
+        if (on == m_enabled)
+            return;
+        m_enabled = on;
+        if (on)
+            ensure();
+        if (onAvailabilityChanged)
+            onAvailabilityChanged();
+    }
+    bool hasInner() const { return bool(m_inner); }
+
+    ScanHostCaps knownCaps() const override { return m_inner ? m_inner->knownCaps() : m_caps; }
+    ScanHostAvailability availability() const override
+    {
+        return (m_enabled && m_inner) ? m_inner->availability() : ScanHostAvailability::Unavailable;
+    }
+    // The inner host's code; no host on this platform (Android until lane A3, the macOS NE build) or the
+    // switch off = "no_host" (the coordinator reads every unknown code as NoScan service_off).
+    QString unavailableReason() const override
+    {
+        return (m_enabled && m_inner) ? m_inner->unavailableReason() : QStringLiteral("no_host");
+    }
+    void sendMessage(const QByteArray &request, ReplyFn reply) override
+    {
+        if (m_enabled && m_inner) {
+            m_inner->sendMessage(request, std::move(reply));
+            return;
+        }
+        // No host: "no answer", exactly once and never from inside sendMessage (IScanHost.h point 2).
+        QTimer::singleShot(0, &m_context, [reply]() {
+            if (reply)
+                reply(QByteArray());
+        });
+    }
+    bool generation(ScanNetSource &out) const override { return m_enabled && m_inner && m_inner->generation(out); }
+    void stopAll() override
+    {
+        if (m_inner)
+            m_inner->stopAll();
+    }
+
+private:
+    void ensure()
+    {
+        if (m_inner || !m_make)
+            return;
+        m_inner.reset(m_make());
+        if (!m_inner)
+            return;
+        m_inner->onAvailabilityChanged = [this]() {
+            if (m_enabled && onAvailabilityChanged)
+                onAvailabilityChanged();
+        };
+        m_inner->onGenerationChanged = [this]() {
+            if (m_enabled && onGenerationChanged)
+                onGenerationChanged();
+        };
+    }
+
+    ScanHostCaps m_caps;
+    std::function<IScanHost *()> m_make;
+    bool m_enabled = false;
+    QObject m_context;
+    std::unique_ptr<IScanHost> m_inner; // last: destroyed first
+};
+
+// IScanEngine (TribeScanner.h) over this engine: the live status, the network, the manifest input, the own
+// probe configs - and the only three tunnel paths, forwarded to the engine's own guarded entries.
+class ScanEngineAdapter final : public IScanEngine
+{
+public:
+    explicit ScanEngineAdapter(AvpnEngineQml *e) : m_e(e) {}
+
+    ScanCurrent current() const override;
+    ScanNetFacts network() const override;
+    void fillManifestInput(ScanManifestInput &in) const override;
+    QString ownProbeConfig(const ScanCandidate &c) const override;
+    QString liveProbeBase(const ScanCurrent &c) const override;
+    bool appInFront() const override { return AvpnEngineQml::uiForeground(); }
+    bool reportQueueFull() const override { return m_e->m_support && m_e->m_support->reportsFull(); }
+    QString uiLanguage() const override { return m_e->appLang(); }
+    void userConnectForScan() override { m_e->scanUserConnect(); }
+    void cancelPendingConnect() override { m_e->scanCancelPendingConnect(); }
+    void connectRow(const QString &nodeId, const QStringList &attemptOrder, qint64 hintTtlMs, bool userOrigin,
+                    bool forceConnect) override
+    {
+        m_e->connectToNode(nodeId, attemptOrder, hintTtlMs, userOrigin, forceConnect);
+    }
+    void startLightChecks(const QString &nodeId) override { m_e->scanStartLightChecks(nodeId); }
+    void startReportCheck(const QString &reportId, const QJsonObject &report, bool withConnection) override
+    {
+        m_e->scanStartReportCheck(reportId, report, withConnection);
+    }
+
+    // The display name the Connect card would show for a pool row (pickerDisplay / upstreamDisplayName).
+    QString rowLabel(const DebugSnapshot &s, const NodeDebugRow &r) const
+    {
+        const QString country = doctor::countryDisplayName(r.countryCode, m_e->appLang());
+        if (r.upstream)
+            return avpn::upstreamDisplayName(r.name, r.upstreamLabelCustom, r.upstreamOrdinal, country,
+                                             AvpnEngineQml::tr("Сервер"));
+        QList<PickerRow> loc{{r.location, r.proto, r.name, country, -1}};
+        if (r.name.isEmpty() && !r.location.isEmpty())
+            for (const NodeDebugRow &o : s.pool)
+                if (&o != &r && o.location == r.location)
+                    loc.append({o.location, o.proto, o.name, QString(), -1});
+        return pickerDisplay(loc).constFirst().name;
+    }
+
+private:
+    AvpnEngineQml *m_e;
+};
+
+ScanCurrent ScanEngineAdapter::current() const
+{
+    ScanCurrent c;
+    const DebugSnapshot s = m_e->m_engine.debugSnapshot();
+    const Vpn::ConnectionState nat = m_e->m_lastTunnelState;
+    const bool nativeUp = nat == Vpn::Connected || nat == Vpn::Reconnecting || nat == Vpn::Disconnecting;
+    const SubscriptionNode *next = m_e->m_engine.nextCandidate();
+    const ScanLiveView v = scanLiveView(s.state, nativeUp, s.currentNodeId, m_e->m_engine.pendingSwitchNodeId(),
+                                        m_e->m_engine.pinnedNodeId(), next ? next->nodeId : QString(),
+                                        m_e->m_wantConnected, m_e->m_needsRestart, m_e->m_dataFlowing);
+    c.nodeId = v.nodeId;
+    c.live = v.live;
+    c.connecting = v.connecting;
+    c.failed = v.failed;
+    c.attemptNodeId = v.attemptNodeId;
+    c.dataFlowing = v.live && m_e->m_dataFlowing;
+    c.liveRttMs = v.live ? m_e->m_liveRtt : -1;
+    const QString shown = !c.nodeId.isEmpty() ? c.nodeId : c.attemptNodeId;
+    for (const NodeDebugRow &r : s.pool) {
+        if (r.nodeId != shown)
+            continue;
+        c.origin = r.upstream ? ScanOrigin::Upstream : ScanOrigin::Own;
+        c.countryCode = r.countryCode;
+        c.transport = scanTransportFrom(r.proto);
+        c.transportVersion = r.upstream || isXrayProto(r.proto) ? QString() : r.protoVersion;
+        c.tier = r.upstream ? r.upstreamTier : 0;
+        c.label = rowLabel(s, r);
+        break;
+    }
+    return c;
+}
+
+ScanNetFacts ScanEngineAdapter::network() const
+{
+    ScanNetFacts f;
+    const QString t = m_e->doctorNetType();
+    f.kind = t == QLatin1String("wifi") ? ScanNetKind::Wifi
+           : t == QLatin1String("cellular") ? ScanNetKind::Cellular
+           : t == QLatin1String("ethernet") ? ScanNetKind::Ethernet : ScanNetKind::Unknown;
+    f.reportingKey = m_e->upstreamNetworkKeyNow();
+    if (!m_e->m_scanSwitches.scanner)
+        return f; // the Scanner does not exist: no path monitor is touched for it
+#if defined(Q_OS_IOS)
+    ScanNetSource app;
+    if (IosScanHost::appGeneration(app))
+        f.appSources << app;
+#else
+    // macOS desktop: the authoritative nw_path_monitor (utun/ipsec/ppp excluded); the QNetworkInformation
+    // fallback of the other platforms has no source (epoch 0) - their element comes from their own lane.
+    const UplinkMonitor *m = UplinkMonitor::instance();
+    if (m->pathEpoch() != 0) {
+        ScanNetSource app;
+        app.source = QStringLiteral("app");
+        app.epoch = m->pathEpoch();
+        app.counter = m->pathCounter();
+        f.appSources << app;
+        f.gatewayHash = m->pathGatewayHash();
+        const QString k = m->pathKind(); // the physical medium (with the VPN up the platform reports utun)
+        if (k == QLatin1String("wifi"))
+            f.kind = ScanNetKind::Wifi;
+        else if (k == QLatin1String("ethernet"))
+            f.kind = ScanNetKind::Ethernet;
+        else if (k == QLatin1String("cellular"))
+            f.kind = ScanNetKind::Cellular;
+    }
+#endif
+    return f;
+}
+
+void ScanEngineAdapter::fillManifestInput(ScanManifestInput &in) const
+{
+    const DebugSnapshot s = m_e->m_engine.debugSnapshot();
+    for (const NodeDebugRow &r : s.pool) {
+        if (r.upstream) {
+            const QString pid = r.nodeId.startsWith(QLatin1String("up:")) ? r.nodeId.mid(3) : r.nodeId;
+            in.upstreamNames.insert(pid, rowLabel(s, r));
+            continue;
+        }
+        if (!r.transportSupported)
+            continue;
+        ScanOwnNode n;
+        n.nodeId = r.nodeId;
+        n.label = rowLabel(s, r);
+        n.countryCode = r.countryCode;
+        n.transport = scanTransportFrom(r.proto);
+        n.transportVersion = isXrayProto(r.proto) ? QString() : r.protoVersion;
+        n.entryIp = endpointHost(r.endpoint);
+        n.entryPort = AwgConfigBuilder::port(r.endpoint);
+        n.manualOnly = r.manualOnly;
+        n.ru = r.countryCode.compare(QLatin1String("RU"), Qt::CaseInsensitive) == 0;
+        if (n.transport == ScanTransport::Xray) {
+            const SubscriptionNode *node = m_e->m_engine.nodeById(r.nodeId);
+            n.configAvailable = node && !XrayConfigBuilder::coreConfig(*node).isEmpty();
+        }
+        in.ownNodes << n;
+    }
+    in.freshFailures = m_e->m_engine.failedThisSession();
+    in.lastKnownGood = m_e->m_engine.networkMemoryNode();
+    in.restrictCountry.clear();
+    in.awgProbeIpKnown = false; // the awg_mini config (UAPI with the device's own key) is not built here
+    in.ruSplitOn = QSettings().value(QStringLiteral("AvpnBypass/masterOn"), false).toBool();
+}
+
+// SECRET: the probe config of an own path. xray_full = the exact core config the tunnel would get;
+// xray_leg = its one outbound (the host forces its own tag) without DNS plan; awg_mini = none in this build
+// (the host answers such a candidate with error config -> «Не проверено»).
+QString ScanEngineAdapter::ownProbeConfig(const ScanCandidate &c) const
+{
+    if (c.origin != ScanOrigin::Own)
+        return {};
+    const SubscriptionNode *n = m_e->m_engine.nodeById(c.id);
+    if (!n || isUpstreamNode(*n) || !n->xray.has_value())
+        return {};
+    switch (c.kind) {
+    case ScanProbeKind::XrayFull:
+        return XrayConfigBuilder::coreConfigText(*n);
+    case ScanProbeKind::XrayLeg: {
+        const QJsonArray outs = XrayConfigBuilder::coreConfig(*n).value(QStringLiteral("outbounds")).toArray();
+        if (outs.isEmpty() || !outs.first().isObject())
+            return {};
+        const QJsonObject leg{{QStringLiteral("outbound"), outs.first().toObject()}, {QStringLiteral("dns"), QJsonArray()}};
+        return QString::fromUtf8(QJsonDocument(leg).toJson(QJsonDocument::Compact));
+    }
+    default:
+        return {};
+    }
+}
+
+QString ScanEngineAdapter::liveProbeBase(const ScanCurrent &c) const
+{
+    if (c.origin == ScanOrigin::Upstream || c.nodeId.isEmpty())
+        return {}; // the manifest's tunnel_api_base (the lease's for a provider profile)
+    return whoamiBaseUrl(m_e->m_baseUrl, c.transport == ScanTransport::Xray, !qgetenv("AVPN_API_URL").isEmpty());
+}
+
 AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *store,
                              QNetworkAccessManager *nam, QObject *parent)
     : QObject(parent), m_tunnel(conn, this), m_store(store), m_nam(nam), m_conn(conn)
@@ -168,6 +444,14 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // использования (переустановка на iOS стирает QSettings → без этого новый триал и потеря
     // оплаченных дней). Один блокирующий Keychain-раунд ~мс со сторожем; не-Apple — no-op.
     IdentityAnchor::syncAtStartup();
+
+    // AVPN Scanner (lane L6b): the engine interface of the coordinator and the switch-gated probe host exist
+    // from the start (the coordinator is attached by coreController); the switches are read again on every
+    // /v1/config apply (configApplied below, scanApplySwitches).
+    m_processEpoch = QRandomGenerator::global()->generate64() | 1;
+    m_scanAdapter = std::make_unique<ScanEngineAdapter>(this);
+    m_scanHost = std::make_unique<GatedScanHost>();
+    m_scanSwitches = scannerSwitchesFrom([](const QString &k, bool d) { return avpn::TuningStore::flag(k, d); });
 
     // dev/E2E: переопределение control plane (напр. http://127.0.0.1:48480 — локальный бэкенд)
     const QByteArray envUrl = qgetenv("AVPN_API_URL");
@@ -233,8 +517,10 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         avpn::upstreamPlatformRuntimeReady().store(avpn::windowsUpstreamGeoPresentIn(installDir));
     }
 #elif defined(Q_OS_ANDROID)
-    // Release C (lane P1): the Xray runtime is linked into every Android build (XrayPlatformGate.h); the
-    // geo data ships inside it. The real gate is features.xray_client_android.
+    // Release C (lane P1): the Xray runtime is linked into every Android build (XrayPlatformGate.h). The geo
+    // data is no longer inside the AAR (libXray 1.0.3-tribe.2, patch 0010-android-no-embedded-geo): the app
+    // ships the cut tribe-xray-geo pair and passes its directory as datDir. The real gate is
+    // features.xray_client_android.
     avpn::xrayPlatformRuntimeReady().store(avpn::kAndroidXrayRuntimeBundled);
 #endif
     // AVPN upstream nodes (lane L1): a stub's start failure is excluded for the attempt BEFORE the tunnel
@@ -443,6 +729,15 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         }
         m_outboxWasConnected = nowConnected;
     }, Qt::QueuedConnection);
+
+    // AVPN Scanner (lane L6b): the coordinator reads the live status after every change (deduplicated in
+    // scanSyncState, which also follows a row tap's chain); the physical path moving is a network change.
+    // Nothing here acts on the tunnel.
+    connect(this, &AvpnEngineQml::changed, this, [this] { scanSyncState(); }, Qt::QueuedConnection);
+    connect(this, &AvpnEngineQml::dataFlowingChanged, this, [this] { scanSyncState(); }, Qt::QueuedConnection);
+    connect(this, &AvpnEngineQml::liveQualityChanged, this, [this] { scanSyncState(); }, Qt::QueuedConnection);
+    connect(avpn::UplinkMonitor::instance(), &avpn::UplinkMonitor::pathChanged, this, [this] { scanNotifyNetwork(); });
+    connect(avpn::UplinkMonitor::instance(), &avpn::UplinkMonitor::changed, this, [this](bool) { scanNotifyNetwork(); });
 
     // прогресс-бар мастера: пересчитывать на каждом тике под-машин (v5.4)
     auto ftTick = [this] { if (ftRunning()) ftUpdatePercent(); };
@@ -685,6 +980,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     static const QStringList kBakedEdges{QStringLiteral("https://api.tribevpn.com"),
                                          QStringLiteral("https://vpn.wellwon.hk")};
     // 5.1.108: AVPN_API_URL pins the control plane - no stored edge, no edge walk to the prod edges.
+    m_configPubKeyHex = kConfigPubKeyHex; // AVPN Scanner: the coordinator verifies the manifest with the same key
     m_configSvc = new avpn::ConfigService(m_nam, m_baseUrl, kConfigPubKeyHex, kBakedEdges, this, devApi);
     // AVPN upstream nodes: lease / standby / probe I/O with the same client, key and token as /v1 calls.
     // The direct base is read at each call (edge walk moves m_baseUrl).
@@ -772,6 +1068,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                     if (upOn && m_configSvc && m_configSvc->isFresh())
                         maybeRefreshStandby("start");
                 }
+                scanApplySwitches("config"); // AVPN Scanner: the client switches of this config
                 emit changed();
             });
     connect(m_configSvc, &avpn::ConfigService::activeEdgeChanged, this,
@@ -1325,6 +1622,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         };
         connect(ni, &QNetworkInformation::reachabilityChanged, this, netEvent);
         connect(ni, &QNetworkInformation::transportMediumChanged, this, netEvent);
+        connect(ni, &QNetworkInformation::transportMediumChanged, this, [this]() { scanNotifyNetwork(); }); // AVPN Scanner
     }
     // Ответы control plane: метод, путь без идентификаторов, код. Только пути API (/v1, /admin) —
     // запросы к сторонним хостам (бенч, пробы) сюда не попадают; саму досылку журнала не пишем.
@@ -5143,6 +5441,18 @@ void AvpnEngineQml::kickBootstrap()
 
 void AvpnEngineQml::start()
 {
+    noteUserStart();
+    reconcile();
+    // reconcile мог ранне-выйти (op-in-flight) без эмита — а направление (stopping) уже сменилось;
+    // UI должен увидеть его сразу, не дожидаясь терминального колбэка. // AVPN
+    emit changed();
+}
+
+// The user-start bookkeeping of start() (AVPN Scanner, plan §2.12: shared with connectToNode, the row tap
+// with the VPN off - review F4). Intent on, a fresh series of attempts; the tunnel is moved by reconcile().
+void AvpnEngineQml::noteUserStart()
+{
+    noteIntentChange();
     Avpn_recordGuiIntent(true);
     m_userIntentKnown = true;
     // AVPN (Task 7): явный start() выходит из паузы (пользователь сам поднял VPN).
@@ -5170,10 +5480,13 @@ void AvpnEngineQml::start()
     // был guardedStop() — ручной Connect гасил живой туннель после ложного Error.
     m_statusRequestAttempts = 0;
     m_statusRetryTimer.stop();
-    reconcile();
-    // reconcile мог ранне-выйти (op-in-flight) без эмита — а направление (stopping) уже сменилось;
-    // UI должен увидеть его сразу, не дожидаясь терминального колбэка. // AVPN
-    emit changed();
+}
+
+// AVPN Scanner: every action on the intent moves the serial - the Scanner's own pending connect (and a row
+// tap's chain) stops being the Scanner's the moment anything else touches the intent.
+void AvpnEngineQml::noteIntentChange()
+{
+    ++m_intentSerial;
 }
 
 // Orb tap (connect audit 2026-11-04, revised P1-4): the single entry point of the orb. The tap does
@@ -5205,6 +5518,7 @@ QString AvpnEngineQml::orbTap()
 
 void AvpnEngineQml::stop()
 {
+    noteIntentChange(); // AVPN Scanner
     Avpn_recordGuiIntent(false);
     m_userIntentKnown = true;
     cancelStartPreparation();
@@ -6195,6 +6509,7 @@ void AvpnEngineQml::onSwitchDeadline()
 
 void AvpnEngineQml::reprobe()
 {
+    noteIntentChange(); // AVPN Scanner
     clearNetworkMemoryForAutoTap(); // plan v3 step 5 (#6): «Авто» = fastest, not the remembered path
     // AVPN: re-pick авто-ноды через единый reconcile (не дёргаем m_engine.connect() напрямую — это
     // обходило бы стейт-машину и давало back-to-back up()). Снимаем pin; если онлайн — перевыбираем.
@@ -6281,6 +6596,7 @@ void AvpnEngineQml::switchToNode(const QString &nodeId)
 // AVPN (фикс-волна 2026-09-22, A6): persist=false — свип бенча/Доктор: pin только в памяти.
 void AvpnEngineQml::switchToNodeImpl(const QString &nodeId, bool persist)
 {
+    noteIntentChange(); // AVPN Scanner
     QString err;
     if (!m_engine.setPinnedNode(nodeId, err)) {
         emit error(humanPinError(err));
@@ -6313,8 +6629,9 @@ void AvpnEngineQml::pinAndReconnect(const QString &nodeId)
 void AvpnEngineQml::pinAndReconnectImpl(const QString &nodeId, bool persist, bool forceConnect,
                                         StartOrigin origin)
 {
+    noteIntentChange(); // AVPN Scanner
     m_startOrigin = origin; // plan v3 step 5: picker tap = user, Doctor alternatives/restore = Doctor
-    if (!forceConnect && !featureEnabled(QStringLiteral("picker_instant_reconnect"), true)) {
+    if (pinReconnectSelectOnly(forceConnect, featureEnabled(QStringLiteral("picker_instant_reconnect"), true))) {
         switchToNodeImpl(nodeId, persist);
         return;
     }
@@ -6326,9 +6643,11 @@ void AvpnEngineQml::pinAndReconnectImpl(const QString &nodeId, bool persist, boo
     if (persist) persistPin();
     const QString st = debugSnapshot().value(QStringLiteral("state")).toString();
     const bool up = avpn::isTunnelUpStateName(st); // AVPN awg31-xray-v1: verifying = туннель поднят
-    if (up || forceConnect) {
+    // DebugSnapshot.h::pinReconnectIntent (AVPN Scanner, review F4): down + forceConnect = connect.
+    const PinReconnectIntent intent = pinReconnectIntent(up, forceConnect);
+    if (intent.wantConnected) {
         m_wantConnected = true;
-        m_needsRestart = up;     // поднят: stop→Disconnected→start; лежит: reconcile просто стартует
+        m_needsRestart = intent.needsRestart; // поднят: stop→Disconnected→start; лежит: reconcile просто стартует
         m_restartRequestedMs = QDateTime::currentMSecsSinceEpoch(); // волна-4 (P1-6)
         m_restartOrigin = QStringLiteral("pin");
         m_startAttempts = 0;
@@ -6355,6 +6674,7 @@ void AvpnEngineQml::selectAuto()
 
 void AvpnEngineQml::selectAutoImpl(bool persist)
 {
+    noteIntentChange(); // AVPN Scanner
     m_engine.clearPin();
     if (persist) persistPin();
     m_wantConnected = false;
@@ -6371,6 +6691,7 @@ void AvpnEngineQml::selectAutoImpl(bool persist)
 // цель и просим переключиться: reconcile сделает stop→Disconnected→start на ней (iOS-safe).
 void AvpnEngineQml::rotateNext()
 {
+    noteIntentChange(); // AVPN Scanner
     const QString next = m_engine.nextLiveNodeId();
     if (next.isEmpty()) {
         emit error(tr("Недостаточно живых серверов для переключения"));
@@ -6392,6 +6713,596 @@ void AvpnEngineQml::rotateNext()
     m_startAttempts = 0;
     emit changed();
     reconcile();
+}
+
+// ---- AVPN Scanner (lane L6b; CONNECT-INVARIANTS §32; plan scanner-client-plan.md v2.2 §2.12, §3, §4.4) -----
+// The coordinator (TribeScanner) never touches the tunnel; its machine's three tunnel actions arrive here
+// through IScanEngine (ScanEngineAdapter above) and nowhere else. Each is journalled with its own reason code:
+// scan_row (ConnectRow), scan_open (UserConnectForScan), scan_cancel (CancelPendingConnect). No timer, watchdog
+// or retry of this section acts on the tunnel.
+
+namespace {
+// Bounds of the report check's Send stage (the existing Doctor stage guard, shorter here: the card waits
+// for the support thread's answer, not for a whole stage) and of its diag.log (the attachment cap is 2 MiB;
+// the server may announce less, so a second, small copy goes when the queue refuses the first as too large).
+constexpr int kScanCheckSendBoundMs = 8000;
+constexpr int kScanCheckDiagMaxBytes = 1536 * 1024;
+constexpr int kScanCheckDiagSmallBytes = 256 * 1024;
+constexpr int kScanCheckStageCount = 6; // network, connect, servers, services, rusplit, speed
+
+QString scanCurrentKey(const ScanCurrent &c)
+{
+    return QStringList{c.nodeId, QString::number(c.live), QString::number(c.connecting), QString::number(c.dataFlowing),
+                       QString::number(c.failed), c.attemptNodeId, QString::number(c.liveRttMs),
+                       QString::number(int(c.origin)), c.label, c.countryCode, QString::number(int(c.transport)),
+                       c.transportVersion, QString::number(c.tier)}
+        .join(QLatin1Char('|'));
+}
+} // namespace
+
+IScanEngine *AvpnEngineQml::scanEngine() { return m_scanAdapter.get(); }
+IScanHost *AvpnEngineQml::scanHost() { return m_scanHost.get(); }
+
+void AvpnEngineQml::setScanHostFactory(const ScanHostCaps &caps, std::function<IScanHost *()> make)
+{
+    if (m_scanHost)
+        m_scanHost->setFactory(caps, std::move(make));
+}
+
+void AvpnEngineQml::attachSupport(TribeSupportChat *support)
+{
+    m_support = support;
+    if (!support)
+        return;
+    // Queued: reserveReport() emits it from inside the coordinator's own action.
+    connect(support, &TribeSupportChat::reportQueueChanged, this, [this]() {
+        if (m_scanner)
+            m_scanner->reportQueueChanged();
+    }, Qt::QueuedConnection);
+    connect(support, &TribeSupportChat::reportStatusChanged, this, [this](const QString &id, const QString &result) {
+        Q_UNUSED(result);
+        if (!m_scanCheck.active || !m_scanCheck.submitted || id != m_scanCheck.queueReportId)
+            return;
+        // Deferred: the queue pumps its next part right after this status (text acked -> log sending).
+        QTimer::singleShot(0, this, [this, e = m_docEpoch]() {
+            if (e == m_docEpoch)
+                scanCheckDelivery(false);
+        });
+    });
+}
+
+void AvpnEngineQml::attachScanner(TribeScanner *scanner)
+{
+    m_scanner = scanner;
+    if (!scanner)
+        return;
+    scanner->setParent(this); // owned: deleted first in the destructor (it holds the adapter and the host)
+    scanner->configureApi(m_nam, [this]() { return m_baseUrl; }, [this]() { return m_configPubKeyHex; },
+                          [this]() { return authToken(); });
+    connect(scanner, &TribeScanner::shadeChanged, this, &AvpnEngineQml::shadeChanged);
+    scanApplySwitches("attach");
+    QTimer::singleShot(0, this, [this]() {
+        if (!m_scanner)
+            return;
+        m_scanner->reportQueueChanged();
+        m_scanLastCurrent.clear();
+        scanSyncState();
+    });
+}
+
+AvpnEngineQml::~AvpnEngineQml()
+{
+    if (m_support && !m_scanCheck.reservation.isEmpty())
+        m_support->releaseReport(m_scanCheck.reservation); // an aborted check gives its queue slot back
+#ifdef Q_OS_IOS
+    if (m_scanNetHooked)
+        IosScanHost::setAppGenerationChanged(nullptr);
+#endif
+    delete m_scanner; // before the adapter and the gated host it points at
+    m_scanner = nullptr;
+}
+
+void AvpnEngineQml::scanJournal(const QString &line, const QJsonObject &fields)
+{
+    reliabilityEvent(line);
+    avpn::TribeJournal::append(QStringLiteral("scanner"), fields);
+}
+
+QVariantMap AvpnEngineQml::shade() const
+{
+    return (m_scanner && m_scanSwitches.scanner) ? m_scanner->shade() : QVariantMap();
+}
+
+void AvpnEngineQml::shadeShow(const QString &kind, const QString &textId, const QStringList &args)
+{
+    if (!m_scanner || !m_scanSwitches.scanner)
+        return; // the switch off = today's toasts (S9)
+    m_scanner->showShade(kind, textId, args);
+}
+
+void AvpnEngineQml::shadeTapped()
+{
+    if (m_scanner)
+        m_scanner->tapShade();
+}
+
+void AvpnEngineQml::scanApplySwitches(const char *why)
+{
+    const ScannerSwitches next = scannerSwitchesFrom([](const QString &k, bool d) { return avpn::TuningStore::flag(k, d); });
+    const bool changedSwitches = next != m_scanSwitches;
+    const bool wasOn = m_scanSwitches.scanner;
+    m_scanSwitches = next;
+    if (changedSwitches)
+        reliabilityEvent(QStringLiteral("scanner_switches scanner=%1 return_home=%2 doctor_legacy=%3 connect_on_open=%4 "
+                                        "awg_mini=%5 why=%6")
+                             .arg(int(next.scanner)).arg(int(next.returnHome)).arg(int(next.doctorLegacy))
+                             .arg(int(next.connectOnOpen)).arg(int(next.awgMini)).arg(QLatin1String(why)));
+#ifdef Q_OS_IOS
+    if (next.scanner && !m_scanNetHooked) { // the app's path monitor starts only with the Scanner
+        m_scanNetHooked = true;
+        IosScanHost::setAppGenerationChanged([this]() { scanNotifyNetwork(); });
+    }
+#endif
+    // On: the host first, then the coordinator. Off: the coordinator closes (cancelling only a pending
+    // connect it started itself) and stops its host scans, then the host goes dark.
+    if (next.scanner) {
+        if (m_scanHost)
+            m_scanHost->setEnabled(true);
+        if (m_scanner)
+            m_scanner->refreshSwitches();
+    } else {
+        if (m_scanner)
+            m_scanner->refreshSwitches();
+        if (m_scanHost)
+            m_scanHost->setEnabled(false);
+        if (wasOn)
+            m_scanRow = ScanRowAttempt();
+    }
+    if (next.scanner && !wasOn) {
+        m_scanLastCurrent.clear();
+        scanNotifyNetwork();
+        scanSyncState();
+    }
+    if (changedSwitches) {
+        emit scannerSwitchesChanged();
+        emit shadeChanged();
+    }
+}
+
+void AvpnEngineQml::scanNotifyNetwork()
+{
+    if (m_scanner && m_scanSwitches.scanner)
+        m_scanner->networkChanged();
+}
+
+// The live status for the coordinator (deduplicated), the own connect's «Подключено» latch and a row tap's
+// chain (connectFailed for every node the ladder left, attemptEnded when it cannot go on, the return home).
+void AvpnEngineQml::scanSyncState()
+{
+    noteScanOwnConnectProgress(m_scanOwnConnect, m_dataFlowing);
+    if (!m_scanner || !m_scanSwitches.scanner)
+        return;
+    if (m_scanRow.active) {
+        const QString engineNode = m_engine.currentNodeId();
+        const bool gaveUp = !m_wantConnected || m_startBackoffRound > m_scanRowBackoffRound
+                            || m_engine.dataPlaneExhausted();
+        const ScanRowStep st = scanRowAttemptObserve(m_scanRow, m_intentSerial, engineNode, m_dataFlowing, gaveUp);
+        for (const QString &n : st.failed) {
+            scanJournal(QStringLiteral("scan_row_failed reason=scan_row node=%1").arg(n),
+                        {{QStringLiteral("event"), QStringLiteral("row_failed")}, {QStringLiteral("reason"), QStringLiteral("scan_row")},
+                         {QStringLiteral("node"), n}});
+            m_scanner->connectFailed(n);
+        }
+        if (st.ended) {
+            scanJournal(QStringLiteral("scan_row_ended reason=scan_row"),
+                        {{QStringLiteral("event"), QStringLiteral("row_ended")}, {QStringLiteral("reason"), QStringLiteral("scan_row")}});
+            m_scanner->attemptEnded();
+        }
+        if (st.connected) {
+            scanJournal(QStringLiteral("scan_row_connected reason=scan_row node=%1 return_home=%2")
+                            .arg(st.connectedNode).arg(int(m_scanSwitches.returnHome)),
+                        {{QStringLiteral("event"), QStringLiteral("row_connected")}, {QStringLiteral("reason"), QStringLiteral("scan_row")},
+                         {QStringLiteral("node"), st.connectedNode}});
+            if (m_scanSwitches.returnHome)
+                emit scannerReturnHomeRequested();
+        }
+    }
+    const QString key = scanCurrentKey(m_scanAdapter->current());
+    if (key == m_scanLastCurrent)
+        return;
+    m_scanLastCurrent = key;
+    m_scanner->engineStateChanged();
+}
+
+// Path (b): the ordinary start() from VPN off - «Подключаемся…» of an iPhone / Android Scanner (REQ S3 (b)).
+void AvpnEngineQml::scanUserConnect()
+{
+    const bool upOrComing = avpn::isTunnelUpStateName(m_engine.debugSnapshot().state);
+    const bool needsVpn = m_scanHost && m_scanHost->knownCaps().needsVpn;
+    const ScanOpenConnect d = decideScanOpenConnect(m_scanSwitches.scanner, needsVpn, m_wantConnected, upOrComing);
+    if (d != ScanOpenConnect::Start) {
+        const QString why = QLatin1String(scanOpenConnectName(d));
+        scanJournal(QStringLiteral("scan_connect_ignored reason=scan_open why=%1").arg(why),
+                    {{QStringLiteral("event"), QStringLiteral("connect_ignored")}, {QStringLiteral("reason"), QStringLiteral("scan_open")},
+                     {QStringLiteral("why"), why}});
+        return;
+    }
+    const quint64 id = ++m_scanConnectSerial;
+    scanJournal(QStringLiteral("scan_connect reason=scan_open attempt=%1").arg(id),
+                {{QStringLiteral("event"), QStringLiteral("connect")}, {QStringLiteral("reason"), QStringLiteral("scan_open")},
+                 {QStringLiteral("attempt"), double(id)}});
+    start(); // StartOrigin::User: network memory first, the ordinary orb path
+    m_scanOwnConnect.id = id;
+    m_scanOwnConnect.processEpoch = m_processEpoch;
+    m_scanOwnConnect.intentSerial = m_intentSerial; // right after its own start(): anything later supersedes it
+    m_scanOwnConnect.reachedConnected = m_dataFlowing;
+}
+
+// Path (c): the ordinary stop() of THAT connect, only before «Подключено» (DebugSnapshot.h::decideScanCancel).
+void AvpnEngineQml::scanCancelPendingConnect()
+{
+    noteScanOwnConnectProgress(m_scanOwnConnect, m_dataFlowing);
+    const ScanCancel d = decideScanCancel(m_scanOwnConnect, m_processEpoch, m_intentSerial, m_wantConnected, m_dataFlowing);
+    const QString why = QLatin1String(scanCancelName(d));
+    if (d != ScanCancel::Stop) {
+        scanJournal(QStringLiteral("scan_cancel_ignored reason=scan_cancel why=%1 attempt=%2").arg(why).arg(m_scanOwnConnect.id),
+                    {{QStringLiteral("event"), QStringLiteral("cancel_ignored")}, {QStringLiteral("reason"), QStringLiteral("scan_cancel")},
+                     {QStringLiteral("why"), why}, {QStringLiteral("attempt"), double(m_scanOwnConnect.id)}});
+        return;
+    }
+    const quint64 id = m_scanOwnConnect.id;
+    m_scanOwnConnect = ScanOwnConnect();
+    scanJournal(QStringLiteral("scan_cancel_connect reason=scan_cancel attempt=%1").arg(id),
+                {{QStringLiteral("event"), QStringLiteral("cancel")}, {QStringLiteral("reason"), QStringLiteral("scan_cancel")},
+                 {QStringLiteral("attempt"), double(id)}});
+    stop(); // the orb's stop while connecting: the VPN, which was off, stays off
+}
+
+// Path (a): a row tap. The row must connect with the VPN off too (review F4): the user-start bookkeeping of
+// start(), then pinAndReconnectImpl with force and a user origin; with the tunnel up the ordinary move
+// (reconcile: stop -> Disconnected -> start). The one-attempt hint's head is the tapped row (the pin alone
+// is a location), then the rows after it in the visible order.
+void AvpnEngineQml::connectToNode(const QString &nodeId, const QStringList &attemptOrder, qint64 hintTtlMs,
+                                  bool machineUserOrigin, bool machineForce)
+{
+    const ScanRowGate g = decideScanRowConnect(m_scanSwitches.scanner, nodeId);
+    if (g != ScanRowGate::Connect) {
+        const QString why = g == ScanRowGate::IgnoreSwitchOff ? QStringLiteral("switch_off") : QStringLiteral("no_node");
+        scanJournal(QStringLiteral("scan_connect_ignored reason=scan_row why=%1").arg(why),
+                    {{QStringLiteral("event"), QStringLiteral("connect_ignored")}, {QStringLiteral("reason"), QStringLiteral("scan_row")},
+                     {QStringLiteral("why"), why}});
+        return;
+    }
+    // The pin is checked before the intent changes: a row that cannot be pinned leaves everything as it was.
+    QString err;
+    if (!m_engine.setPinnedNode(nodeId, err)) {
+        scanJournal(QStringLiteral("scan_connect_ignored reason=scan_row why=pin node=%1").arg(nodeId),
+                    {{QStringLiteral("event"), QStringLiteral("connect_ignored")}, {QStringLiteral("reason"), QStringLiteral("scan_row")},
+                     {QStringLiteral("why"), QStringLiteral("pin")}, {QStringLiteral("node"), nodeId}});
+        emit error(humanPinError(err));
+        return;
+    }
+    const bool upOrComing = avpn::isTunnelUpStateName(m_engine.debugSnapshot().state);
+    const ScannerRowConnect rc = scannerRowConnect(upOrComing);
+    if (!machineUserOrigin || !machineForce) // the machine always sets both; the engine decides anyway
+        reliabilityEvent(QStringLiteral("scan_connect_flags machine_user=%1 machine_force=%2")
+                             .arg(int(machineUserOrigin)).arg(int(machineForce)));
+    scanJournal(QStringLiteral("scan_connect reason=scan_row node=%1 up=%2 order=%3")
+                    .arg(nodeId).arg(int(upOrComing)).arg(attemptOrder.size()),
+                {{QStringLiteral("event"), QStringLiteral("connect")}, {QStringLiteral("reason"), QStringLiteral("scan_row")},
+                 {QStringLiteral("node"), nodeId}, {QStringLiteral("up"), upOrComing},
+                 {QStringLiteral("order"), int(attemptOrder.size())}});
+    if (rc.userStartBookkeeping)
+        noteUserStart();
+    QStringList hint{nodeId};
+    hint << attemptOrder;
+    facadeScanRowHint(m_engine, hint, hintTtlMs);
+    pinAndReconnectImpl(nodeId, pinOriginPersists(PinOrigin::UserChoice), rc.forceConnect,
+                        rc.userOrigin ? StartOrigin::User : StartOrigin::AutoTap);
+    scanRowAttemptBegin(m_scanRow, nodeId, m_intentSerial);
+    m_scanRowBackoffRound = m_startBackoffRound;
+}
+
+// StartLightChecks: the light facts of «Ваше подключение» on every scan (plan §3, F9) from the existing
+// checks - the server (known at once), the home chips of THIS connection (read, no new probe), the RU sites
+// (the Doctor's corpus, only with «Доступ к сайтам РФ»). Answered deferred (never inside the coordinator's
+// own action), each bounded by scan_light_timeout_ms of the manifest.
+void AvpnEngineQml::scanStartLightChecks(const QString &nodeId)
+{
+    const quint64 epoch = ++m_scanLightEpoch;
+    QTimer::singleShot(0, this, [this, epoch, nodeId]() {
+        if (!m_scanner || epoch != m_scanLightEpoch)
+            return;
+        const bool same = !nodeId.isEmpty() && nodeId == m_engine.currentNodeId() && state() == QLatin1String("connected");
+        reliabilityEvent(QStringLiteral("scan_light_checks node=%1 live=%2").arg(nodeId).arg(int(same)));
+        ScanLightFact server;
+        server.kind = ScanFactKind::Server;
+        server.state = same ? ScanFactState::Done : ScanFactState::Unknown;
+        m_scanner->lightFact(server);
+        ScanLightFact svc;
+        svc.kind = ScanFactKind::Services;
+        bool fresh = false;
+        svc.chips = doctor::scanChipStates(m_serviceStatus, &fresh);
+        if (!same || !fresh) {
+            svc.state = ScanFactState::Unknown;
+            svc.needsButton = true; // «?» + «проверим по кнопке»: the chips did not run on this connection
+            if (!same)
+                svc.chips = QList<int>(4, -1);
+        } else {
+            svc.state = ScanFactState::Done;
+        }
+        m_scanner->lightFact(svc);
+        ScanLightFact sites;
+        sites.kind = ScanFactKind::Sites;
+        if (!QSettings().value(QStringLiteral("AvpnBypass/masterOn"), false).toBool()) {
+            sites.state = ScanFactState::Off; // «Сайты РФ: выключено»
+            m_scanner->lightFact(sites);
+            return;
+        }
+        if (!same) {
+            sites.state = ScanFactState::Unknown;
+            m_scanner->lightFact(sites);
+            return;
+        }
+        const int bound = m_scanner->machine().tunables().lightTimeoutMs;
+        probeRuSites(qBound(1000, bound - 500, 6000), [this, epoch](const QStringList &names, const QList<bool> &oks) {
+            if (!m_scanner || epoch != m_scanLightEpoch)
+                return;
+            const doctor::StageResult r = doctor::ruSplitStage(names, oks);
+            ScanLightFact f;
+            f.kind = ScanFactKind::Sites;
+            f.state = r.status == doctor::Skip ? ScanFactState::Unknown : ScanFactState::Done;
+            f.ok = r.status == doctor::Ok;
+            m_scanner->lightFact(f);
+        });
+    });
+}
+
+void AvpnEngineQml::probeRuSites(int transferTimeoutMs, std::function<void(const QStringList &, const QList<bool> &)> done)
+{
+    const QStringList raw = TuningStore::listOr(QStringLiteral("rusplit_watch"), rusentinel::defaultWatch());
+    auto names = std::make_shared<QStringList>();
+    auto oks = std::make_shared<QList<bool>>();
+    QStringList urls;
+    for (const QString &entry : raw) {
+        QString name, url;
+        if (!rusentinel::parseWatchEntry(entry, name, url))
+            continue;
+        names->append(name);
+        oks->append(false);
+        urls.append(url);
+    }
+    if (urls.isEmpty() || !m_nam) {
+        done(*names, *oks);
+        return;
+    }
+    auto pending = std::make_shared<int>(int(urls.size()));
+    for (int i = 0; i < urls.size(); ++i) {
+        QNetworkRequest req{QUrl(urls.at(i))};
+        req.setTransferTimeout(transferTimeoutMs);
+        req.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        QNetworkReply *rep = m_nam->get(req);
+        auto code = std::make_shared<int>(0);
+        connect(rep, &QNetworkReply::metaDataChanged, this, [rep, code] {
+            if (*code > 0)
+                return;
+            *code = rep->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (*code > 0)
+                rep->abort(); // the headers decide; the body is not fetched
+        });
+        connect(rep, &QNetworkReply::finished, this, [rep, code, i, names, oks, pending, done] {
+            rep->deleteLater();
+            int c = *code;
+            if (c <= 0)
+                c = rep->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (i < oks->size())
+                (*oks)[i] = (c > 0 && c < 500);
+            if (--*pending == 0)
+                done(*names, *oks);
+        });
+    }
+}
+
+// StartReportCheck: «Проверить и отправить отчёт» (withConnection) or the empty state's «Отправить отчёт в
+// поддержку». A queue slot first (backpressure: none free = no check), then the Doctor pipeline in scan mode.
+void AvpnEngineQml::scanStartReportCheck(const QString &reportId, const QJsonObject &report, bool withConnection)
+{
+    if (!m_scanSwitches.scanner) {
+        scanRefuseReportCheck(reportId, "switch_off");
+        return;
+    }
+    if (doctorRunning() || m_benchRunning || sweepRunning() || abRunning() || ccRunning() || ftRunning()) {
+        scanRefuseReportCheck(reportId, "busy");
+        return;
+    }
+    if (!m_support) {
+        scanRefuseReportCheck(reportId, "no_support");
+        return;
+    }
+    const QString reservation = m_support->reserveReport();
+    if (reservation.isEmpty()) {
+        scanRefuseReportCheck(reportId, "queue_full");
+        return;
+    }
+    m_scanCheck = ScanCheck();
+    m_scanCheck.active = true;
+    m_scanCheck.machineReportId = reportId;
+    m_scanCheck.reservation = reservation;
+    m_scanCheck.machineReport = report;
+    m_scanCheck.withConnection = withConnection;
+    scanJournal(QStringLiteral("scan_report_check start with_connection=%1").arg(int(withConnection)),
+                {{QStringLiteral("event"), QStringLiteral("report_check")}, {QStringLiteral("with_connection"), withConnection}});
+    docBeginRun(/*full=*/false, /*nodeScan=*/true);
+    // Deferred: the first stage must not run inside the coordinator's own action.
+    QTimer::singleShot(0, this, [this, e = m_docEpoch]() {
+        if (e == m_docEpoch && m_scanCheck.active)
+            docStartNetwork();
+    });
+}
+
+// The check could not start (the queue full in a race with the machine's own gate, another diagnostic
+// running, the switch off). The machine has no refusal event yet (lane L1): the queue state goes to it and
+// the check ends as not sent.
+void AvpnEngineQml::scanRefuseReportCheck(const QString &reportId, const char *why)
+{
+    scanJournal(QStringLiteral("scan_report_refused why=%1").arg(QLatin1String(why)),
+                {{QStringLiteral("event"), QStringLiteral("report_refused")}, {QStringLiteral("why"), QLatin1String(why)}});
+    QTimer::singleShot(0, this, [this, reportId]() {
+        if (!m_scanner)
+            return;
+        m_scanner->reportQueueChanged();
+        m_scanner->reportCheckDone(false, reportId);
+    });
+}
+
+void AvpnEngineQml::scanCheckStageDone(const doctor::StageResult &r)
+{
+    if (!m_scanner)
+        return;
+    m_scanner->reportCheckProgress(int(m_docStages.size()), kScanCheckStageCount);
+    if (!m_scanCheck.withConnection)
+        return; // the empty state's report: no card to fill
+    ScanLightFact f;
+    if (r.id == QLatin1String("servers")) {
+        f.kind = ScanFactKind::Server;
+        f.state = ScanFactState::Done;
+    } else if (r.id == QLatin1String("services")) {
+        f.kind = ScanFactKind::Services;
+        bool fresh = false;
+        f.chips = doctor::scanChipStates(m_serviceStatus, &fresh);
+        f.state = (r.status == doctor::Skip || !fresh) ? ScanFactState::Unknown : ScanFactState::Done;
+    } else if (r.id == QLatin1String("rusplit")) {
+        f.kind = ScanFactKind::Sites;
+        if (r.data.value(QStringLiteral("enabled")).toBool(true) == false)
+            f.state = ScanFactState::Off;
+        else {
+            f.state = r.status == doctor::Skip ? ScanFactState::Unknown : ScanFactState::Done;
+            f.ok = r.status == doctor::Ok;
+        }
+    } else if (r.id == QLatin1String("speed")) {
+        f.kind = ScanFactKind::Speed;
+        const doctor::SpeedCardFact sp = doctor::speedCardFact(r.data.value(QStringLiteral("down_mbit")).toDouble(-1), r.status);
+        f.state = sp.known ? ScanFactState::Done : ScanFactState::Unknown;
+        f.bars = sp.bars;
+        f.word = sp.word;
+    } else {
+        return;
+    }
+    m_scanner->lightFact(f);
+}
+
+// docFinish of the check: the schema-5 report (the machine's summary as `scan`), validated by the server's
+// rules, into the support queue with the human text and diag.log - ALWAYS (REQ S8); the bench copy only when
+// valid. Then the card waits for the support thread's answer, bounded by the Send stage guard.
+void AvpnEngineQml::scanCheckSubmit()
+{
+    if (!m_scanCheck.active || m_scanCheck.submitted)
+        return;
+    docEnter(DoctorPhase::Send);
+    m_docGuard.start(qMin(doctor::clampStageTimeoutMs(TuningStore::numberOr(QStringLiteral("diag_stage_timeout_ms"), 0)),
+                          kScanCheckSendBoundMs));
+    QJsonObject extra = benchExtra();
+    extra.insert(QStringLiteral("doctor_mode"), QStringLiteral("check"));
+    if (!m_docBenchFull.isEmpty())
+        extra.insert(QStringLiteral("bench"), m_docBenchFull);
+    const int dirty = CrashGuard::instance().dirtyExitCount();
+    if (dirty > 0) {
+        extra.insert(QStringLiteral("dirty_exits_since_last"), dirty);
+        CrashGuard::instance().resetDirtyExitCount();
+    }
+    attachReliabilityContext(extra, m_engine.debugSnapshot().switchLog, m_reliabilityRing.lines);
+    const QJsonObject mr = m_scanCheck.machineReport;
+    extra.insert(QStringLiteral("check"), QJsonObject{{QStringLiteral("id"), mr.value(QStringLiteral("id"))},
+                                                      {QStringLiteral("created_at_ms"), mr.value(QStringLiteral("created_at_ms"))},
+                                                      {QStringLiteral("with_connection"), m_scanCheck.withConnection},
+                                                      {QStringLiteral("scan_stats"), mr.value(QStringLiteral("scan_stats"))}});
+    QJsonObject rep = doctor::fitCheckReport(doctor::buildCheckReport(m_docStages, extra, mr.value(QStringLiteral("scan")).toObject()));
+    QString why;
+    bool valid = doctor::checkReportValid(rep, &why);
+    if (!valid && rep.contains(QStringLiteral("scan"))) {
+        // A summary the server would refuse must not cost the stages their bench copy.
+        QJsonObject noScan = rep;
+        noScan.remove(QStringLiteral("scan"));
+        QString why2;
+        if (doctor::checkReportValid(noScan, &why2)) {
+            rep = noScan;
+            valid = true;
+            why = QStringLiteral("scan_dropped:") + why;
+        }
+    }
+    m_docReport = rep;
+    m_docSummary = rep.value(QStringLiteral("summary")).toString();
+    m_docHasProblem = doctor::hasProblem(m_docStages);
+    avpn::TribeJournal::append(QStringLiteral("doctor_report"),
+                               {{QStringLiteral("mode"), QStringLiteral("check")},
+                                {QStringLiteral("has_problem"), m_docHasProblem},
+                                {QStringLiteral("summary"), m_docSummary},
+                                {QStringLiteral("bench_valid"), valid},
+                                {QStringLiteral("why"), why},
+                                {QStringLiteral("report"), rep}});
+    const QString json = QString::fromUtf8(QJsonDocument(rep).toJson(QJsonDocument::Compact));
+    const QString human = doctorHumanReport();
+    QVariantMap res;
+    if (m_support) {
+        res = m_support->submitReport(human, doctor::checkDiagText(json, buildDiagReport(), kScanCheckDiagMaxBytes),
+                                      valid ? json : QString(), m_scanCheck.reservation);
+        m_scanCheck.reservation.clear(); // consumed on "queued", released on every other result
+        if (res.value(QStringLiteral("result")).toString() == QLatin1String("too_large")) {
+            const QString again = m_support->reserveReport();
+            res = m_support->submitReport(human, doctor::checkDiagText(json, QString(), kScanCheckDiagSmallBytes),
+                                          valid ? json : QString(), again);
+        }
+    }
+    const QString result = res.value(QStringLiteral("result")).toString();
+    m_scanCheck.submitted = true;
+    m_scanCheck.queueReportId = res.value(QStringLiteral("id")).toString();
+    scanJournal(QStringLiteral("scan_report_check submitted result=%1 bench=%2 why=%3 stages=%4")
+                    .arg(result.isEmpty() ? QStringLiteral("none") : result).arg(int(valid)).arg(why)
+                    .arg(m_docStages.size()),
+                {{QStringLiteral("event"), QStringLiteral("report_submitted")}, {QStringLiteral("result"), result},
+                 {QStringLiteral("bench"), valid}, {QStringLiteral("why"), why}});
+    if (result != QLatin1String("queued")) {
+        scanCheckFinish(false);
+        return;
+    }
+    QTimer::singleShot(0, this, [this, e = m_docEpoch]() {
+        if (e == m_docEpoch)
+            scanCheckDelivery(false);
+    });
+}
+
+void AvpnEngineQml::scanCheckDelivery(bool boundPassed)
+{
+    if (!m_scanCheck.active || !m_scanCheck.submitted || m_scanCheck.answered || !m_support)
+        return;
+    const QVariantMap st = m_support->reportStatus(m_scanCheck.queueReportId);
+    const QVariantMap parts = st.value(QStringLiteral("parts")).toMap();
+    const doctor::CheckDelivery d = doctor::checkDelivery(st.value(QStringLiteral("result")).toString(),
+                                                          parts.value(QStringLiteral("text")).toString(),
+                                                          parts.value(QStringLiteral("log")).toString(), boundPassed);
+    if (d == doctor::CheckDelivery::Wait)
+        return;
+    scanCheckFinish(d == doctor::CheckDelivery::Sent);
+}
+
+void AvpnEngineQml::scanCheckFinish(bool sent)
+{
+    if (!m_scanCheck.active || m_scanCheck.answered)
+        return;
+    const QString machineId = m_scanCheck.machineReportId;
+    if (m_support && !m_scanCheck.reservation.isEmpty())
+        m_support->releaseReport(m_scanCheck.reservation); // nothing was submitted for it
+    scanJournal(QStringLiteral("scan_report_check done delivery=%1").arg(sent ? QStringLiteral("sent") : QStringLiteral("queued")),
+                {{QStringLiteral("event"), QStringLiteral("report_done")}, {QStringLiteral("sent"), sent}});
+    m_scanCheck = ScanCheck();
+    m_docGuard.stop();
+    m_docPhase = DoctorPhase::Idle;
+    m_docPercent = 100;
+    CrashGuard::instance().setPhase(state() == QLatin1String("connected") ? "connected" : "idle");
+    emit doctorChanged(); // not doctorFinished: the old sheet would send its own copy to the thread
+    if (m_scanner)
+        m_scanner->reportCheckDone(sent, machineId);
 }
 
 // ---- AVPN awg31-xray-v1 (спека 2026-09-01 §2.3): транспорты, verifying, история, reseed ----------
@@ -7931,6 +8842,8 @@ void AvpnEngineQml::onForegroundDebounced()
     const ForegroundPlan plan = planForeground(m_lastFgRefreshMs > 0 ? now - m_lastFgRefreshMs : -1, -1);
     reliabilityEvent(QStringLiteral("foreground_return sub=%1").arg(plan.refreshSubscription));
     kickBootstrap();
+    if (m_scanner && m_scanSwitches.scanner)
+        m_scanner->appForeground(); // AVPN Scanner: a pending Wi-Fi intent may open the Scanner now
 #if defined(Q_OS_IOS) || defined(MACOS_NE)
     // Connect audit 2026-11-04 (VPN-SELF-OFF-ANALYSIS-2026-09-27 plan item 6, partial: status refresh
     // only; re-arming the watchdog while an operation is in flight is not done): while the app was
@@ -8837,11 +9750,18 @@ void AvpnEngineQml::startDoctor(bool full)
     // взаимоисключение с бенч-машинами: доктор делит BenchRunner и туннельные переходы
     if (m_benchRunning || sweepRunning() || abRunning() || ccRunning() || ftRunning())
         return;
-    ++m_docEpoch;
-    m_docFull = full && featureEnabled(QStringLiteral("doctor_full"), true);
     // Plan v3 step 5: the Doctor trims (services end with the probe series, no speed test without a
     // working connection) are part of features.node_scan; off = the previous Doctor, unchanged.
-    m_docNodeScan = featureEnabled(QStringLiteral("node_scan"), false);
+    docBeginRun(full && featureEnabled(QStringLiteral("doctor_full"), true), featureEnabled(QStringLiteral("node_scan"), false));
+    docStartNetwork();
+}
+
+// The run state of one Doctor run (startDoctor; AVPN Scanner: the report check shares it).
+void AvpnEngineQml::docBeginRun(bool full, bool nodeScan)
+{
+    ++m_docEpoch;
+    m_docFull = full;
+    m_docNodeScan = nodeScan;
     m_docStages.clear();
     m_docReport = QJsonObject();
     m_docBenchFull = QJsonObject();
@@ -8861,7 +9781,6 @@ void AvpnEngineQml::startDoctor(bool full)
     m_docSpeedLoaded = 0;
     m_docSpeedCollapsed = false;
     CrashGuard::instance().setPhase("doctor");
-    docStartNetwork();
 }
 
 // D-3: стадия 0 — сеть клиента ДО подъёма туннеля. Captive + сигналы платформы + форс-прогон
@@ -8940,6 +9859,11 @@ void AvpnEngineQml::docNetMaybeDone()
 void AvpnEngineQml::docStartConnect()
 {
     docEnter(DoctorPhase::Connect);
+    if (m_scanCheck.active && !m_docWasConnected) {
+        // AVPN Scanner (§32 п. 1): the Scanner's check never raises the VPN - with it off the stage is skipped.
+        docStageDone(doctor::connectStageNoVpn());
+        return;
+    }
     if (m_docWasConnected) {
         // VPN уже поднят — сразу проверяем, идут ли данные через туннель. Сторож ОБЯЗАТЕЛЕН:
         // у QNetworkReply нет таймаута общей длительности (урок NetAwait.h), а docEnter для
@@ -9005,6 +9929,22 @@ void AvpnEngineQml::cancelDoctor()
 {
     if (!doctorRunning())
         return;
+    if (m_scanCheck.active) {
+        // AVPN Scanner: the report is always sent (REQ S8) - an interrupted check sends what it has.
+        if (m_scanCheck.submitted)
+            return;
+        ++m_docEpoch;
+        m_docGuard.stop();
+        m_docConnecting = false;
+        if (m_docBenchStarted) {
+            m_bench->cancel();
+            m_docBenchStarted = false;
+            m_benchRunning = false;
+            emit benchChanged();
+        }
+        scanCheckSubmit();
+        return;
+    }
     ++m_docEpoch; // стейл-колбэки всех стадий отбрасываются
     m_docGuard.stop();
     // отмена посреди перебора альтернатив — вернуть исходный выбор (fire-and-forget)
@@ -9195,6 +10135,8 @@ void AvpnEngineQml::docStageDone(const doctor::StageResult &r)
                                 {QStringLiteral("note"), r.note},
                                 {QStringLiteral("data"), r.data}});
     emit doctorChanged();
+    if (m_scanCheck.active)
+        scanCheckStageDone(r); // AVPN Scanner: the card's facts and the check's progress
     const DoctorPhase donePh = m_docPhase;
     QTimer::singleShot(0, this, [this, e = m_docEpoch, donePh] {
         if (e != m_docEpoch)
@@ -9272,7 +10214,10 @@ void AvpnEngineQml::docGuardFired()
         docAltRecord(/*probe2=*/false);
         break;
     case DoctorPhase::Send:
-        docFinish();
+        if (m_scanCheck.active && m_scanCheck.submitted)
+            scanCheckDelivery(/*boundPassed=*/true); // AVPN Scanner: no answer from the thread yet -> queued
+        else
+            docFinish();
         break;
     case DoctorPhase::Idle:
         break;
@@ -9370,6 +10315,12 @@ void AvpnEngineQml::docStartSpeed()
         docStageDone(doctor::speedStage(-1, 0, 0));
         return;
     }
+    if (m_scanCheck.active && m_engine.currentNodeIsUpstream()) {
+        // AVPN Scanner: the bench host is cut by provider profiles (lab D5); the /v1/probe sample of the plan
+        // needs the coordinator's scan token (not in this build).
+        docStageDone(doctor::speedStageSkippedUpstream());
+        return;
+    }
     m_docBenchStarted = true;
     m_benchRunning = true;
     m_benchStage = QStringLiteral("start"); // benchStageFrac() тикает процент Speed-стадии
@@ -9429,6 +10380,11 @@ void AvpnEngineQml::docDirectSpeed(double down, int idle, int loaded, bool colla
 void AvpnEngineQml::docStartRuSplit()
 {
     docEnter(DoctorPhase::RuSplit);
+    if (m_scanCheck.active && state() != QLatin1String("connected")) {
+        // AVPN Scanner: with the VPN off the corpus would only show the direct path, not the split.
+        docStageDone(doctor::stageSkippedNoVpn(QStringLiteral("rusplit")));
+        return;
+    }
     // Выключенный «Доступ к сайтам РФ» — честный Skip с причиной (раньше фаза молча
     // пропускалась, и поддержка не видела, что сплит у клиента вовсе не включён).
     bool masterOn = false;
@@ -9494,6 +10450,10 @@ void AvpnEngineQml::docStartRuSplit()
 
 void AvpnEngineQml::docStartAltNodes()
 {
+    if (m_scanCheck.active) { // AVPN Scanner (plan §3): no alternatives - the scan rows are the alternatives
+        docFinish();
+        return;
+    }
     // Триггер (быстрый режим): только при реальной проблеме на текущей ноде И наличии
     // альтернатив. Различает «нода сломана» (альтернатива работает → остаёмся на ней) от
     // «сеть/оператор» (все мертвы → честный вердикт + возврат исходного выбора).
@@ -9753,6 +10713,10 @@ void AvpnEngineQml::docAltRecord(bool probe2)
 
 void AvpnEngineQml::docFinish()
 {
+    if (m_scanCheck.active) {
+        scanCheckSubmit(); // AVPN Scanner: schema 5 into the support queue, no bench upload of its own
+        return;
+    }
     docEnter(DoctorPhase::Send);
     {
         QJsonObject extra = benchExtra();
@@ -10193,6 +11157,8 @@ void AvpnEngineQml::onUpstreamLeave(const QString &code, const QString &detail)
 
 void AvpnEngineQml::noteUpstreamRevision(qint64 revision)
 {
+    if (m_scanner)
+        m_scanner->noteUpstreamRevision(revision); // AVPN Scanner: stored manifests of an older revision go
     if (!avpn::upstreamRevisionNeedsRefresh(revision, m_engine.upstreamRevision(), m_upstreamRefreshAskedRev))
         return;
     m_upstreamRefreshAskedRev = revision;

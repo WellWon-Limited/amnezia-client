@@ -724,6 +724,179 @@ static void a5HintedCardRow()
     CHECK(hintedPoolRow(pool, QString(), QString()) == -1);
 }
 
+// ── AVPN Scanner (lane L6b; CONNECT-INVARIANTS §32; plan scanner-client-plan.md §2.12) ──────────────────
+// The engine's half of the three tunnel paths. Every block names the rule it pins; the mutation pass of the
+// lane breaks each rule once and this file must fail.
+
+// Review F4: a row tapped with the VPN off must CONNECT (the picker's tap only stores the target).
+static void scannerRowTapConnectsWithVpnOff()
+{
+    const ScannerRowConnect rc = scannerRowConnect(/*tunnelUpOrComingUp=*/false);
+    CHECK(rc.userStartBookkeeping); // start()'s bookkeeping first: intent on, fresh attempts, no pause
+    CHECK(rc.forceConnect);
+    CHECK(rc.userOrigin);
+    // Composed with the existing intent rule of pinAndReconnectImpl: down + force = connect, no restart.
+    const PinReconnectIntent in = pinReconnectIntent(/*tunnelUp=*/false, rc.forceConnect);
+    CHECK(in.wantConnected);
+    CHECK(!in.needsRestart);
+    // Control: the picker's tap (force false) with the VPN off only stores the target - the F4 defect if
+    // the Scanner had used pinAndReconnect().
+    const PinReconnectIntent picker = pinReconnectIntent(false, false);
+    CHECK(!picker.wantConnected);
+    CHECK(!picker.needsRestart);
+    // The picker's kill switch never turns a forced connect into "select only".
+    CHECK(!pinReconnectSelectOnly(rc.forceConnect, /*instantReconnectOn=*/false));
+    CHECK(pinReconnectSelectOnly(false, false));
+    CHECK(!pinReconnectSelectOnly(false, true));
+}
+
+// VPN on: the row tap is the ordinary move (reconcile restart), without start()'s bookkeeping.
+static void scannerRowTapMovesLiveTunnel()
+{
+    const ScannerRowConnect rc = scannerRowConnect(/*tunnelUpOrComingUp=*/true);
+    CHECK(!rc.userStartBookkeeping);
+    CHECK(rc.forceConnect);
+    CHECK(rc.userOrigin);
+    const PinReconnectIntent in = pinReconnectIntent(true, rc.forceConnect);
+    CHECK(in.wantConnected);
+    CHECK(in.needsRestart);
+    // Same as the picker's tap on a live tunnel (unchanged behaviour of 2026-07-10).
+    const PinReconnectIntent picker = pinReconnectIntent(true, false);
+    CHECK(picker.wantConnected && picker.needsRestart);
+    CHECK(decideScanRowConnect(true, QStringLiteral("9:xray")) == ScanRowGate::Connect);
+    CHECK(decideScanRowConnect(true, QStringLiteral(" ")) == ScanRowGate::IgnoreNoNode);
+    CHECK(decideScanRowConnect(false, QStringLiteral("9")) == ScanRowGate::IgnoreSwitchOff);
+}
+
+// Switches absent (the server switch v1_scanner off) = the Scanner does not exist; defaults as published.
+static void scannerSwitchesAbsentIsToday()
+{
+    const auto from = [](const QMap<QString, bool> &m) {
+        return scannerSwitchesFrom([&m](const QString &k, bool d) { return m.contains(k) ? m.value(k) : d; });
+    };
+    const ScannerSwitches none = from({});
+    CHECK(!none.scanner);
+    CHECK(!none.returnHome);
+    CHECK(!none.doctorLegacy);
+    CHECK(!none.connectOnOpen); // with the Scanner absent there is nothing to connect for
+    CHECK(!none.awgMini);
+    CHECK(none.doctorSheet);    // the old Doctor sheet stays reachable as today
+    CHECK(none == ScannerSwitches());
+    // Other keys without `scanner` change nothing.
+    CHECK(from({{QStringLiteral("scanner_return_home"), true}, {QStringLiteral("doctor_legacy"), true},
+                {QStringLiteral("scanner_connect_on_open"), true}, {QStringLiteral("scanner_awg_mini"), true}})
+          == ScannerSwitches());
+    CHECK(from({{QStringLiteral("scanner"), false}}) == ScannerSwitches());
+    // scanner on, nothing else: stay in the Scanner, connect on open (compiled default), no AWG mini, the
+    // Doctor merged into the Scanner (no old sheet).
+    const ScannerSwitches on = from({{QStringLiteral("scanner"), true}});
+    CHECK(on.scanner);
+    CHECK(!on.returnHome);
+    CHECK(!on.doctorLegacy);
+    CHECK(on.connectOnOpen);
+    CHECK(!on.awgMini);
+    CHECK(!on.doctorSheet);
+    const ScannerSwitches all = from({{QStringLiteral("scanner"), true}, {QStringLiteral("scanner_return_home"), true},
+                                      {QStringLiteral("doctor_legacy"), true}, {QStringLiteral("scanner_connect_on_open"), false},
+                                      {QStringLiteral("scanner_awg_mini"), true}});
+    CHECK(all.returnHome && all.doctorLegacy && !all.connectOnOpen && all.awgMini && all.doctorSheet);
+}
+
+// Path (b): the ordinary start() only from VPN off, only where probes need the tunnel process.
+static void scannerConnectOnOpen()
+{
+    CHECK(decideScanOpenConnect(true, /*hostNeedsVpn=*/true, /*want=*/false, /*up=*/false) == ScanOpenConnect::Start);
+    CHECK(decideScanOpenConnect(false, true, false, false) == ScanOpenConnect::IgnoreSwitchOff);
+    CHECK(decideScanOpenConnect(true, /*hostNeedsVpn=*/false, false, false) == ScanOpenConnect::IgnoreNoVpnNeeded); // macOS / Windows
+    CHECK(decideScanOpenConnect(true, true, /*want=*/true, false) == ScanOpenConnect::IgnoreAlreadyOn);
+    CHECK(decideScanOpenConnect(true, true, false, /*up=*/true) == ScanOpenConnect::IgnoreAlreadyOn);
+    CHECK(QLatin1String(scanOpenConnectName(ScanOpenConnect::IgnoreAlreadyOn)) == QLatin1String("already_on"));
+}
+
+// Path (c): the ordinary stop() of the Scanner's OWN connect, only before «Подключено».
+static void scannerCancelPendingConnect()
+{
+    const quint64 proc = 0x1234;
+    ScanOwnConnect a;
+    // Nothing started by this machine: never a stop.
+    CHECK(decideScanCancel(a, proc, 1, true, false) == ScanCancel::IgnoreNoAttempt);
+    a.id = 7;
+    a.processEpoch = proc;
+    a.intentSerial = 5;
+    // Before «Подключено», the same attempt, the intent still on: the ordinary stop.
+    CHECK(decideScanCancel(a, proc, 5, /*want=*/true, /*dataFlowing=*/false) == ScanCancel::Stop);
+    // A cancel arriving after connected: ignored (data passes now ...).
+    CHECK(decideScanCancel(a, proc, 5, true, /*dataFlowing=*/true) == ScanCancel::IgnoreAfterConnected);
+    // ... and still ignored when the data stopped later: «Подключено» once = the Scanner never turns it off.
+    ScanOwnConnect latched = a;
+    noteScanOwnConnectProgress(latched, /*dataFlowingNow=*/true);
+    CHECK(latched.reachedConnected);
+    CHECK(decideScanCancel(latched, proc, 5, true, /*dataFlowing=*/false) == ScanCancel::IgnoreAfterConnected);
+    ScanOwnConnect notLatched = a;
+    noteScanOwnConnectProgress(notLatched, false);
+    CHECK(!notLatched.reachedConnected);
+    // Relaunch: a record of another process (a stale flag) never cancels anything.
+    CHECK(decideScanCancel(a, /*processEpoch=*/0x9999, 5, true, false) == ScanCancel::IgnoreOtherProcess);
+    // The user (or any other path) touched the intent after the Scanner's start: not the Scanner's any more.
+    CHECK(decideScanCancel(a, proc, /*intentSerial=*/6, true, false) == ScanCancel::IgnoreSuperseded);
+    // Already stopped: nothing to cancel.
+    CHECK(decideScanCancel(a, proc, 5, /*want=*/false, false) == ScanCancel::IgnoreNotPending);
+    CHECK(QLatin1String(scanCancelName(ScanCancel::IgnoreAfterConnected)) == QLatin1String("after_connected"));
+}
+
+// A row tap's chain as the coordinator sees it: the node the ladder left, the end, «Подключено».
+static void scannerRowChain()
+{
+    ScanRowAttempt a;
+    CHECK(scanRowAttemptObserve(a, 1, QStringLiteral("9"), true, false).failed.isEmpty()); // inactive: silent
+    scanRowAttemptBegin(a, QStringLiteral("9"), 3);
+    ScanRowStep st = scanRowAttemptObserve(a, 3, QStringLiteral("9"), false, false);
+    CHECK(st.failed.isEmpty() && !st.connected && !st.ended);
+    st = scanRowAttemptObserve(a, 3, QStringLiteral("11"), false, false); // the ladder left 9 for 11
+    CHECK(st.failed == QStringList{QStringLiteral("9")});
+    st = scanRowAttemptObserve(a, 3, QStringLiteral("11"), false, false);
+    CHECK(st.failed.isEmpty()); // reported once
+    st = scanRowAttemptObserve(a, 3, QStringLiteral("11"), /*dataFlowing=*/true, false);
+    CHECK(st.connected && st.connectedNode == QLatin1String("11"));
+    CHECK(!a.active);
+    // The chain gives up: the current node failed, the chain ends.
+    scanRowAttemptBegin(a, QStringLiteral("9"), 4);
+    st = scanRowAttemptObserve(a, 4, QStringLiteral("9"), false, /*gaveUp=*/true);
+    CHECK(st.ended && st.failed == QStringList{QStringLiteral("9")});
+    // Another action took the tunnel (orb, another tap): silent, no failure reported.
+    scanRowAttemptBegin(a, QStringLiteral("9"), 5);
+    st = scanRowAttemptObserve(a, /*intentSerial=*/6, QStringLiteral("10"), false, true);
+    CHECK(st.failed.isEmpty() && !st.ended && !st.connected && !a.active);
+    // Data on another node than the tapped one in one step: the tapped one is reported failed first.
+    scanRowAttemptBegin(a, QStringLiteral("9"), 7);
+    st = scanRowAttemptObserve(a, 7, QStringLiteral("10"), true, false);
+    CHECK(st.connected && st.failed == QStringList{QStringLiteral("9")});
+}
+
+// The live status: the live node and the target of an attempt in progress (never probed with its key).
+static void scannerLiveView()
+{
+    const QString none;
+    ScanLiveView v = scanLiveView(QStringLiteral("disconnected"), false, none, none, none, QStringLiteral("9"), false, false, false);
+    CHECK(!v.live && !v.connecting && v.nodeId.isEmpty() && v.attemptNodeId.isEmpty());
+    v = scanLiveView(QStringLiteral("connecting"), false, QStringLiteral("9"), none, none, QStringLiteral("9"), true, false, false);
+    CHECK(!v.live && v.connecting && v.attemptNodeId == QLatin1String("9"));
+    v = scanLiveView(QStringLiteral("connected"), true, QStringLiteral("9"), none, none, QStringLiteral("9"), true, false, true);
+    CHECK(v.live && !v.connecting && v.nodeId == QLatin1String("9") && v.attemptNodeId.isEmpty());
+    // The engine's own switch 9 -> 10, down phase: 9 is still live, 10 is the attempt.
+    v = scanLiveView(QStringLiteral("switching"), true, QStringLiteral("9"), QStringLiteral("10"), none, none, true, false, false);
+    CHECK(v.live && v.nodeId == QLatin1String("9") && v.attemptNodeId == QLatin1String("10"));
+    // Up phase (current = target, the old runtime gone).
+    v = scanLiveView(QStringLiteral("switching"), false, QStringLiteral("10"), none, none, none, true, false, false);
+    CHECK(!v.live && v.attemptNodeId == QLatin1String("10"));
+    // A row tap on a live tunnel: the restart's target is the pinned row.
+    v = scanLiveView(QStringLiteral("connected"), true, QStringLiteral("9"), none, QStringLiteral("11"), QStringLiteral("11"), true, true, true);
+    CHECK(v.live && v.nodeId == QLatin1String("9") && v.attemptNodeId == QLatin1String("11"));
+    // VPN off with the intent on (start preparation / retry): the next connect's node.
+    v = scanLiveView(QStringLiteral("error"), false, none, none, none, QStringLiteral("12"), true, false, false);
+    CHECK(v.failed && !v.connecting && v.attemptNodeId == QLatin1String("12"));
+}
+
 int main()
 {
     a1ErrorDoesNotLatchAdoption();
@@ -746,6 +919,13 @@ int main()
     gap1DoctorNodeProblem();
     gap4ReportReliabilityContext();
     a5HintedCardRow();
+    scannerRowTapConnectsWithVpnOff();
+    scannerRowTapMovesLiveTunnel();
+    scannerSwitchesAbsentIsToday();
+    scannerConnectOnOpen();
+    scannerCancelPendingConnect();
+    scannerRowChain();
+    scannerLiveView();
     if (g_fail) {
         std::printf("facade_policy_check: %d FAILED\n", g_fail);
         return 1;

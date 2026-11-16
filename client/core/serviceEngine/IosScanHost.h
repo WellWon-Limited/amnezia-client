@@ -150,6 +150,7 @@ public:
 
     ScanHostCaps knownCaps() const override { return iosScanKnownCaps(); }
     ScanHostAvailability availability() const override;
+    QString unavailableReason() const override { return availability() == ScanHostAvailability::Available ? QString() : QStringLiteral("no_vpn"); }
     void sendMessage(const QByteArray &request, ReplyFn reply) override;
     bool generation(ScanNetSource &out) const override;
     void stopAll() override;

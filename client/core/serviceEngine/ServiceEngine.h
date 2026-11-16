@@ -217,7 +217,31 @@ public:
     void noteStartFailedForTier(const QString &why);
     // A user start / stop: a new attempt - its exclusions are forgotten. The engine's own stops inside
     // one attempt (watchdog, restart) keep them.
-    void beginUserAttempt() { m_attemptExcluded.clear(); }
+    void beginUserAttempt()
+    {
+        m_attemptExcluded.clear();
+        clearAttemptOrder(); // AVPN Scanner: a hint belongs to the attempt it was given for
+    }
+    // ---- AVPN Scanner (CONNECT-INVARIANTS §32 п. 2, plan scanner-client-plan.md §2.12) ----
+    // A row tap's one-attempt order hint: the visible order after the country filter, starting after the
+    // tapped row. The existing ladder consults it in this attempt only, before its own pick: step 3 of
+    // onDead (another node), and connect()/nextCandidate() when the pinned node itself cannot be raised.
+    // A hinted node is taken only when it is a candidate the ladder could take anyway (supported, alive,
+    // allowed by the transport mode, not failed in this session or excluded in this attempt). Gone after
+    // ttlMs, on beginUserAttempt() (a user start / stop / another tap), when data passed (verifySucceeded,
+    // a Connected without a verify phase) and on an adoption. requestStop() keeps it: the restart that
+    // moves a live tunnel onto the tapped row runs through requestStop. No timer, no I/O.
+    void setAttemptOrder(const QStringList &order, qint64 ttlMs);
+    QStringList attemptOrder() const; // the live hint ("" entries dropped, expired = empty)
+    void clearAttemptOrder()
+    {
+        m_attemptOrder.clear();
+        m_attemptOrderUntilMs = -1;
+    }
+    // The target of the engine's own two-phase switch while its down phase runs ("" = none).
+    QString pendingSwitchNodeId() const { return m_pendingSwitchNodeId; }
+    // Nodes whose data plane failed since the last stop (the ladder does not go round them).
+    QSet<QString> failedThisSession() const { return m_failedThisSession; }
     // "Own tier pre-exhausted by evidence" (UpstreamTier.h::decideFastTierOpen): the facade hands the
     // reachability evidence it has before each start; connect() decides for THIS attempt (a pin / manual
     // pick never), logs one line, and the tier gate then treats every own node as freshly failed on this
@@ -548,6 +572,9 @@ private:
     const SubscriptionNode *findNode(const QString &nodeId) const;
     const SubscriptionNode *pinnedCandidate() const;
     const SubscriptionNode *networkMemoryCandidate() const; // plan v3 step 5
+    // AVPN Scanner: the first node of the live attempt-order hint the ladder may take (see setAttemptOrder);
+    // `exclude` = the node being left. nullptr = no hint or no usable hinted node.
+    const SubscriptionNode *hintedCandidate(const QString &exclude) const;
     bool anySupportedNode() const;
     // 5.1.109: can location `loc` be raised at all / under transport mode `mode` (the rule of
     // setPinnedNode and pinLacksTransport). anySupported - a connectable node of any proto.
@@ -660,6 +687,8 @@ private:
     bool          m_okRecorded = false;  // один успех / один провал на сессию подъёма
     bool          m_failRecorded = false;
     std::optional<Subscription> m_pendingReseed; // отложенное тело reseed (применить в терминале)
+    QStringList   m_attemptOrder;            // AVPN Scanner: a row tap's one-attempt order hint
+    qint64        m_attemptOrderUntilMs = -1; // its end (nowMs clock); -1 = none
 };
 
 } // namespace avpn

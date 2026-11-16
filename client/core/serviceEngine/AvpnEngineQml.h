@@ -33,6 +33,7 @@
 #include <QVariantMap>
 
 #include <functional> // AVPN (Доктор D-6): sink большого DF-echo блок-профиля эндпоинта
+#include <memory>     // AVPN Scanner: the engine adapter and the gated probe host
 
 #include "DoctorReport.h" // AVPN (Доктор v1): чистые вердикты стадий диагностики (юнит-покрыты)
 
@@ -49,6 +50,16 @@ class BenchRunner;  // AVPN (панель администратора): in-app 
 class BypassListService; // AVPN server-driven АнтиВПН (Task 10): серверные bypass-списки (BypassListService.h)
 class WhitelistDetector; // AVPN (белые списки): детект РКН-режима «работает только whitelist» (WhitelistDetector.h)
 class RuSplitSentinel;   // AVPN (Доктор D-3 п.26): фоновый дозор RU-сайтов при вкл. сплите (RuSplitSentinel.h)
+// AVPN Scanner (CONNECT-INVARIANTS §32): the coordinator (TribeScanner.h), the support report queue
+// (TribeSupportChat.h), the engine interface the coordinator calls (IScanEngine, implemented in the .cpp)
+// and the switch-gated platform probe host (IScanHost.h).
+class TribeScanner;
+class TribeSupportChat;
+class IScanEngine;
+class IScanHost;
+struct ScanHostCaps;
+class ScanEngineAdapter;
+class GatedScanHost;
 
 class AvpnEngineQml : public QObject {
     Q_OBJECT
@@ -310,6 +321,25 @@ class AvpnEngineQml : public QObject {
     // и порядок ИЗ ЭТИХ ключей (неизвестный ключ скипается на QML-стороне, новые глифы требуют
     // релиза). Пусто/отсутствие ключа → фолбэк на вкомпиленный порядок (listOr «пусто=фолбэк»).
     Q_PROPERTY(QStringList onboardingBrandTiles READ onboardingBrandTiles NOTIFY changed)
+    // AVPN Scanner (plan scanner-client-plan.md §4.4-4.5, REMOTE-TUNING §1): the client switches, read-only.
+    // All ABSENT while the server switch v1_scanner is off = the Scanner does not exist: scannerEnabled
+    // false, every other switch false, doctorSheetAvailable true (the Doctor sheet as today).
+    //  scannerEnabled       features.scanner (absent = false)
+    //  scannerReturnHome    features.scanner_return_home: home after «Подключено» from a row (false = stay)
+    //  doctorLegacy         features.doctor_legacy: the old Doctor sheet stays for one release
+    //  scannerConnectOnOpen features.scanner_connect_on_open (compiled default true, only with scanner on)
+    //  scannerAwgMini       features.scanner_awg_mini (false)
+    //  doctorSheetAvailable the home «Доктор» / the sheet are reachable: !scannerEnabled || doctorLegacy
+    Q_PROPERTY(bool scannerEnabled READ scannerEnabled NOTIFY scannerSwitchesChanged)
+    Q_PROPERTY(bool scannerReturnHome READ scannerReturnHome NOTIFY scannerSwitchesChanged)
+    Q_PROPERTY(bool doctorLegacy READ doctorLegacy NOTIFY scannerSwitchesChanged)
+    Q_PROPERTY(bool scannerConnectOnOpen READ scannerConnectOnOpen NOTIFY scannerSwitchesChanged)
+    Q_PROPERTY(bool scannerAwgMini READ scannerAwgMini NOTIFY scannerSwitchesChanged)
+    Q_PROPERTY(bool doctorSheetAvailable READ doctorSheetAvailable NOTIFY scannerSwitchesChanged)
+    // AVPN Scanner: the one notification shade (ShadeQueue.h, owned by TribeScanner; timing scan_shade_ms of
+    // the manifest, compiled fallback before one): {visible, leaving, id, tone: info|success|warning,
+    // text_key, args}. Empty while the scanner switch is off (then the toasts of today speak).
+    Q_PROPERTY(QVariantMap shade READ shade NOTIFY shadeChanged)
 public:
     // Волна-2: UI на экране (десктоп — видимость окна; мобильные — состояние приложения). Публичный:
     // им же пользуется TribeSupportChat для опроса бейджа.
@@ -827,6 +857,28 @@ public:
     // AVPN in-app Legal (Privacy/Terms, PageLegalTribe): кэш с диска + тихий fetch
     // tribevpn.com/legal/<doc>.<lang>.md (LegalDocs.h). Ошибки сети молчаливые:
     // страница живёт на кэше/qrc-снапшоте. doc ∈ privacy|terms, lang ∈ ru|en.
+    // ---- AVPN Scanner (CONNECT-INVARIANTS §32; plan scanner-client-plan.md §2.12, §3, §4.4) ----
+    bool scannerEnabled() const { return m_scanSwitches.scanner; }
+    bool scannerReturnHome() const { return m_scanSwitches.returnHome; }
+    bool doctorLegacy() const { return m_scanSwitches.doctorLegacy; }
+    bool scannerConnectOnOpen() const { return m_scanSwitches.connectOnOpen; }
+    bool scannerAwgMini() const { return m_scanSwitches.awgMini; }
+    bool doctorSheetAvailable() const { return m_scanSwitches.doctorSheet; }
+    QVariantMap shade() const;
+    // Enqueue a shade from anywhere (kind: "info" | "success" | "warning"; textId: the key the shade host
+    // translates; args: its placeholders). No-op while the scanner switch is off.
+    Q_INVOKABLE void shadeShow(const QString &kind, const QString &textId, const QStringList &args = {});
+    Q_INVOKABLE void shadeTapped();
+    // Wiring (coreController.cpp, // AVPN): the engine interface of the coordinator, the switch-gated probe
+    // host (the platform host is created by `make` only while features.scanner is on; `caps` until then),
+    // the support report queue, then the coordinator itself (owned by this engine from here on).
+    IScanEngine *scanEngine();
+    IScanHost *scanHost();
+    void setScanHostFactory(const ScanHostCaps &caps, std::function<IScanHost *()> make);
+    void attachSupport(TribeSupportChat *support);
+    void attachScanner(TribeScanner *scanner);
+    ~AvpnEngineQml() override;
+
     Q_INVOKABLE QString legalDocCached(const QString &doc, const QString &lang) const;
     Q_INVOKABLE void legalDocFetch(const QString &doc, const QString &lang);
 
@@ -915,6 +967,13 @@ signals:
     // AVPN (sub-grace): движок инициировал управляемое отключение «подписка истекла и грейс
     // прошёл» (см. enforceSubscriptionGrace). Парный флаг — Q_PROPERTY subEnforcedStop.
     void subscriptionEnforcedStop();
+    // AVPN Scanner: one of the switches above changed (after a /v1/config apply).
+    void scannerSwitchesChanged();
+    // AVPN Scanner: the shade's visible item changed (re-read `shade`).
+    void shadeChanged();
+    // AVPN Scanner: a row tap reached «Подключено» and features.scanner_return_home is on - the Scanner page
+    // goes home (plan S9: after 1 s, the page's own timer). Off (default): the user stays in the Scanner.
+    void scannerReturnHomeRequested();
 
 private slots:
     void onTick();
@@ -1651,6 +1710,68 @@ private:
     bool                         m_pushPermissionAsked = false;
     // AVPN (Task 9): один device token-POST за сессию на пару (token,env) — без дублей на каждый коннект.
     QString                      m_pushTokenSent;
+
+    // ---- AVPN Scanner (CONNECT-INVARIANTS §32) ----
+    // The ONLY three engine entries the Scanner reaches the tunnel through (the coordinator's
+    // UserConnectForScan / CancelPendingConnect / ConnectRow via IScanEngine; nothing else calls them):
+    //  scanUserConnect()  - path (b): the ordinary start() from VPN off (StartOrigin::User), recorded as the
+    //                       Scanner's own connect (m_scanOwnConnect);
+    //  scanCancelPendingConnect() - path (c): the ordinary stop() of THAT connect, only before «Подключено»
+    //                       (DebugSnapshot.h::decideScanCancel), journalled either way;
+    //  connectToNode()    - path (a): the user-start bookkeeping of start() when the tunnel is down, the order
+    //                       hint (ServiceEngine::setAttemptOrder, head = the tapped row), then
+    //                       pinAndReconnectImpl(force, StartOrigin::User) - review F4.
+    // Not Q_INVOKABLE on purpose: QML reaches them only through TribeScanner's machine.
+    friend class ScanEngineAdapter;
+    void scanUserConnect();
+    void scanCancelPendingConnect();
+    void connectToNode(const QString &nodeId, const QStringList &attemptOrder, qint64 hintTtlMs,
+                       bool machineUserOrigin, bool machineForce);
+    void noteUserStart();        // the user-start bookkeeping shared by start() and connectToNode()
+    void noteIntentChange();     // every action on the intent moves m_intentSerial (start/stop/pin/auto/rotate)
+    void scanApplySwitches(const char *why);
+    void scanSyncState();        // live status -> coordinator, the row tap's chain, the own connect latch
+    void scanNotifyNetwork();
+    void scanStartLightChecks(const QString &nodeId);
+    void scanStartReportCheck(const QString &reportId, const QJsonObject &report, bool withConnection);
+    void scanCheckStageDone(const doctor::StageResult &r);   // facts + progress of the report check
+    void scanCheckSubmit();                                   // the schema-5 report into the support queue
+    void scanCheckDelivery(bool guardFired);                  // the shade follows the support thread result
+    void scanCheckFinish(bool sent);
+    void scanRefuseReportCheck(const QString &reportId, const char *why);
+    void scanJournal(const QString &line, const QJsonObject &fields); // reliability ring + testing journal
+    // The RU corpus (lists.rusplit_watch) through the current path, the Doctor's request semantics (GET cut
+    // after the headers, any HTTP answer < 500 = reachable), each request bounded by transferTimeoutMs.
+    void probeRuSites(int transferTimeoutMs, std::function<void(const QStringList &, const QList<bool> &)> done);
+    void docBeginRun(bool full, bool nodeScan); // the run state of startDoctor, shared with the Scanner's check
+    bool                         m_scanNetHooked = false;     // iOS: the app path monitor's change hook is set
+    avpn::ScannerSwitches        m_scanSwitches;
+    TribeScanner                *m_scanner = nullptr;        // owned (child), deleted first in the destructor
+    TribeSupportChat            *m_support = nullptr;        // owned by CoreController, outlives this engine
+    std::unique_ptr<ScanEngineAdapter> m_scanAdapter;
+    std::unique_ptr<GatedScanHost> m_scanHost;
+    QString                      m_configPubKeyHex;          // the /v1/config key (the coordinator verifies with it)
+    quint64                      m_intentSerial = 0;
+    quint64                      m_processEpoch = 0;          // random per process: a record of another one is stale
+    quint64                      m_scanConnectSerial = 0;
+    avpn::ScanOwnConnect         m_scanOwnConnect;
+    avpn::ScanRowAttempt         m_scanRow;
+    int                          m_scanRowBackoffRound = 0;   // m_startBackoffRound when the row tap began
+    QString                      m_scanLastCurrent;           // the last ScanCurrent sent (dedupe, never secret)
+    quint64                      m_scanLightEpoch = 0;
+    // The full check of «Проверить и отправить отчёт» = the Doctor pipeline in scan mode (no start(), no
+    // alternatives, the report into the support queue).
+    struct ScanCheck {
+        bool active = false;
+        QString machineReportId;  // the machine's report id (reportCheckDone answers it)
+        QString reservation;      // TribeSupportChat::reserveReport() token until submitReport
+        QJsonObject machineReport;
+        bool withConnection = false;
+        QString queueReportId;    // the queue's report id after submitReport
+        bool submitted = false;
+        bool answered = false;
+    };
+    ScanCheck                    m_scanCheck;
 };
 
 } // namespace avpn

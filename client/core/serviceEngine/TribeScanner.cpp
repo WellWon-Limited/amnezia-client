@@ -1,5 +1,6 @@
 #include "TribeScanner.h"
 
+#include "DoctorReport.h"    // doctor::countryDisplayName: the app's country names (ru / es tables, QLocale)
 #include "ScanPlan.h"        // scanAwgMiniFlag
 #include "TuningStore.h"
 #include "UpstreamVerdict.h" // upstreamUnverifiableStrictTuned
@@ -112,6 +113,7 @@ TribeScanner::TribeScanner(const Deps &d, QObject *parent)
     m_enabled = TuningStore::flag(QLatin1String(kScannerFlag), false);
     m_doctorLegacy = TuningStore::flag(QLatin1String(kDoctorLegacyFlag), false);
     m_connectOnOpen = scanConnectOnOpenFlag();
+    m_returnHome = TuningStore::flag(QLatin1String(kScannerReturnHomeFlag), false);
     if (m_host) {
         m_host->onAvailabilityChanged = [self]() {
             if (self)
@@ -277,7 +279,7 @@ void TribeScanner::execute(const ScanAction &a)
 void TribeScanner::reschedule()
 {
     qint64 due = -1;
-    for (qint64 t : {m_machineWake, m_viewWake, m_shadeWake, m_nextPollAt})
+    for (qint64 t : {m_machineWake, m_viewWake, m_shadeWake, m_nextPollAt, m_heldUntil})
         if (t >= 0 && (due < 0 || t < due))
             due = t;
     if (due < 0) {
@@ -296,6 +298,8 @@ void TribeScanner::timerFired()
     }
     if (m_nextPollAt >= 0 && t >= m_nextPollAt)
         pollHost();
+    if (m_heldUntil >= 0 && t >= m_heldUntil)
+        resolveHeld(true);
     if (m_machineWake >= 0 && t >= m_machineWake) {
         m_machineWake = -1;
         dispatch(m_m.tick(t)); // a wake-up of the machine: it stops probes / fills the card, never the tunnel
@@ -309,9 +313,41 @@ void TribeScanner::refreshView()
     const qint64 t = now();
     const ScanView v = m_m.view(t);
     QJsonObject j = scanViewToJson(v);
+    // Screen fields the core's JSON leaves out (scanner-api-note.md (b)): the row's protocol version (the
+    // engine's node data, «Amnezia v3.1»), the card's server name and country, the country menu's names.
+    QJsonArray rows = j.value(QLatin1String("rows")).toArray();
+    for (int i = 0; i < rows.size() && i < v.rows.size(); ++i) {
+        QJsonObject r = rows.at(i).toObject();
+        r.insert(QStringLiteral("version"), v.rows.at(i).transportVersion);
+        rows[i] = r;
+    }
+    j.insert(QStringLiteral("rows"), rows);
+    QJsonObject card = j.value(QLatin1String("card")).toObject();
+    if (v.card.mode != ScanCardMode::Hidden && v.card.mode != ScanCardMode::Off) {
+        card.insert(QStringLiteral("server_label"), v.card.serverLabel);
+        card.insert(QStringLiteral("server_cc"), v.card.serverCountry);
+    }
+    j.insert(QStringLiteral("card"), card);
+    QJsonObject bar = j.value(QLatin1String("bar")).toObject();
+    QJsonArray countries = bar.value(QLatin1String("countries")).toArray();
+    const QString lang = m_engine->uiLanguage();
+    for (int i = 0; i < countries.size(); ++i) {
+        QJsonObject c = countries.at(i).toObject();
+        c.insert(QStringLiteral("name"), doctor::countryDisplayName(c.value(QLatin1String("cc")).toString(), lang));
+        countries[i] = c;
+    }
+    bar.insert(QStringLiteral("countries"), countries);
+    j.insert(QStringLiteral("bar"), bar);
     j.insert(QStringLiteral("cooldown_ends_at_ms"), double(t < m_m.cooldownUntil() ? m_m.cooldownUntil() : 0));
     j.insert(QStringLiteral("next_change_at_ms"), double(v.nextChangeAtMs));
     j.insert(QStringLiteral("screen_open"), m_m.screenOpen());
+    if (!m_relabel.first.isEmpty() && m_relabel.first == m_m.scanId() && v.phase == ScanPhase::NoScan) {
+        QJsonObject e = j.value(QLatin1String("empty")).toObject();
+        if (e.value(QLatin1String("reason")).toString().startsWith(QLatin1String("host_"))) {
+            e.insert(QStringLiteral("reason"), m_relabel.second);
+            j.insert(QStringLiteral("empty"), e);
+        }
+    }
     m_viewWake = v.nextChangeAtMs;
     if (j == m_viewJson)
         return;
@@ -371,7 +407,19 @@ void TribeScanner::notifyNetwork()
         return;
     m_lastNet = n;
     emitLog(QStringLiteral("network kind=%1 sources=%2").arg(QLatin1String(scanNetKindName(n.kind))).arg(n.sources.size()));
+    const ScanPhase before = m_m.phase();
     dispatch(m_m.networkChanged(n, cachedFor(n), m_engine->appInFront(), now()));
+    // «Сеть сменилась — проверяем заново» (artboard): a scan the change restarted (the machine rescans by
+    // itself), or results that the change turned into the new network's cache (NoScan network_changed).
+    const bool restarted = (before == ScanPhase::Reach || before == ScanPhase::Data || before == ScanPhase::Self)
+                           && scanPhaseScanning(m_m.phase());
+    const bool resultsVoided = m_m.phase() == ScanPhase::NoScan && m_m.view(now()).empty.reason == QLatin1String("network_changed");
+    if (m_m.screenOpen() && (restarted || resultsVoided)) {
+        ShadeRequest r;
+        r.tone = ShadeTone::Info;
+        r.textKey = QStringLiteral("network_changed");
+        doShade(r);
+    }
 }
 
 // The host's element of the strict tuple (plan §2.11a). It joins the tuple only at open(), from
@@ -392,12 +440,22 @@ void TribeScanner::foldHostGen(const ScanNetSource &g, bool fromProgress)
 void TribeScanner::hostAvailabilityChanged()
 {
     const ScanHostAvailability av = m_host ? m_host->availability() : ScanHostAvailability::Unavailable;
-    emitLog(QStringLiteral("host %1").arg(QLatin1String(scanHostAvailabilityName(av))));
+    emitLog(QStringLiteral("host %1 %2").arg(QLatin1String(scanHostAvailabilityName(av)), m_host ? m_host->unavailableReason() : QString()));
     if (av == ScanHostAvailability::Available) {
-        queryCaps(nullptr);
+        // A manifest held for a connecting host goes on once the caps of the host are in.
+        if (!m_held.requestId.isEmpty()) {
+            QPointer<TribeScanner> self(this);
+            queryCaps([self]() {
+                if (self)
+                    self->resolveHeld(false);
+            });
+        } else {
+            queryCaps(nullptr);
+        }
         hostGenerationChanged();
         return;
     }
+    resolveHeld(false);
     m_capsGenKnown = false;
     // The host went away while its scan ran (the service died, the channel broke): it took the start, so bytes
     // may have moved unreported - the machine freezes (unanswered here) and settles with the whole grant
@@ -539,6 +597,32 @@ void TribeScanner::manifestComplete(const QString &id)
         return;
     const ScanApiClient::Manifest r = it->result;
     m_manifests.erase(it);
+    if (id == m_manifestReqId && r.ok && m_host && m_host->availability() == ScanHostAvailability::Unavailable
+        && m_host->unavailableReason() == QLatin1String("connecting")) {
+        // The desktop service is still being reached (the first seconds after the app started): the scan waits
+        // in Preparing for onAvailabilityChanged, at most scan_stop_ms (the scan's own bound; no deadline runs yet).
+        emitLog(QStringLiteral("manifest held: host connecting"));
+        m_held = PendingManifest{id, true, true, r};
+        m_heldUntil = now() + m_m.tunables().stopMs;
+        reschedule();
+        return;
+    }
+    deliverManifest(id, r);
+}
+
+// The NoScan reason of a host that cannot take a scan at all (no start is ever sent to it). One vocabulary
+// with the screen: service_off («Служба Tribe VPN не запущена»; also "connecting" that never came and any
+// unknown code), service_old / service_mismatch (the app and the installed service differ: update the
+// service; connecting still works).
+static QString scanUnavailableNoScanReason(const QString &hostReason)
+{
+    if (hostReason == QLatin1String("service_old") || hostReason == QLatin1String("service_mismatch"))
+        return hostReason;
+    return QStringLiteral("service_off");
+}
+
+void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manifest &r)
+{
     const qint64 t = now();
     if (id != m_manifestReqId) {
         // Abandoned (a network change asked again): only its real bytes go back to its reservation.
@@ -546,7 +630,12 @@ void TribeScanner::manifestComplete(const QString &id)
         dispatch(m_m.appRequestDone(id, r.bytes, t));
         return;
     }
-    if (r.ok) {
+    if (r.ok && m_host && m_host->availability() == ScanHostAvailability::Unavailable) {
+        // A desktop host that cannot take the scan: no start is sent; the screen says why.
+        const QString reason = scanUnavailableNoScanReason(m_host->unavailableReason());
+        emitLog(QStringLiteral("host unavailable: %1").arg(reason));
+        dispatch(m_m.manifestUnavailable(reason, t));
+    } else if (r.ok) {
         ScanManifestInput in;
         in.manifest = r.view;
         m_engine->fillManifestInput(in);
@@ -566,6 +655,21 @@ void TribeScanner::manifestComplete(const QString &id)
         dispatch(m_m.manifestUnavailable(r.reason, t));
     }
     dispatch(m_m.appRequestDone(id, r.bytes, now())); // idempotent after manifestReady; the real bytes otherwise
+}
+
+// A held manifest: delivered when the host answers, or (force: the bound passed) with the host's reason.
+void TribeScanner::resolveHeld(bool force)
+{
+    if (m_held.requestId.isEmpty())
+        return;
+    const bool connecting = m_host && m_host->availability() == ScanHostAvailability::Unavailable
+                            && m_host->unavailableReason() == QLatin1String("connecting");
+    if (connecting && !force && m_held.requestId == m_manifestReqId)
+        return;
+    const PendingManifest h = m_held;
+    m_held = PendingManifest();
+    m_heldUntil = -1;
+    deliverManifest(h.requestId, h.result); // still connecting after the bound = service_off
 }
 
 // --- the probe host --------------------------------------------------------------------------------------------------
@@ -612,7 +716,11 @@ void TribeScanner::doStartHost(const ScanAction &a)
         auto it = self->m_hostScans.find(scanId);
         if (it != self->m_hostScans.end())
             self->m_hostScans.erase(it); // refused: nothing to poll
-        // The error IS the reply to scan_start: the host never took it (host charge 0, settled at once).
+        // The error IS the reply to scan_start: the host never took it (host charge 0, settled at once). The
+        // desktop service that cannot open its kill switch for probes says why: the screen shows
+        // host_kill_switch (the machine's reason is host_<error>, relabelled in the view for that scan).
+        if (r.error == ScanHostError::Internal && r.detail == QLatin1String("kill_switch_exemption"))
+            self->m_relabel = qMakePair(scanId, QStringLiteral("host_kill_switch"));
         self->dispatch(self->m_m.hostFailed(scanId, r.error, self->now(), /*startAccepted=*/false));
     });
     if (m_nextPollAt < 0)
@@ -728,6 +836,16 @@ void TribeScanner::onPollReply(const QString &scanId, const QByteArray &reply)
         if (r.progress.finalTotals)
             m_hostScans.erase(it);
         deliverProgress(r.progress, token);
+        return;
+    }
+    const bool refusedRound = r.kind == ScanHostReplyKind::Error
+                              && (r.errorCode == QLatin1String("rate_limited")
+                                  || (r.errorCode == QLatin1String("ipc_refused") && r.detail != QLatin1String("shutting_down")));
+    if (refusedRound) {
+        // The service's IPC bounds refused this poll (too_large / rate_limited / queue_full): the next round
+        // asks again; the machine's own deadline bounds the scan.
+        emitLog(QStringLiteral("host poll refused %1 %2").arg(r.errorCode, r.detail.left(16)));
+        reschedule();
         return;
     }
     if (r.kind == ScanHostReplyKind::Error) {
@@ -947,12 +1065,14 @@ void TribeScanner::refreshSwitches()
     const bool en = TuningStore::flag(QLatin1String(kScannerFlag), false);
     const bool legacy = TuningStore::flag(QLatin1String(kDoctorLegacyFlag), false);
     const bool coo = scanConnectOnOpenFlag();
-    if (en == m_enabled && legacy == m_doctorLegacy && coo == m_connectOnOpen)
+    const bool home = TuningStore::flag(QLatin1String(kScannerReturnHomeFlag), false);
+    if (en == m_enabled && legacy == m_doctorLegacy && coo == m_connectOnOpen && home == m_returnHome)
         return;
     const bool switchedOff = m_enabled && !en;
     m_enabled = en;
     m_doctorLegacy = legacy;
     m_connectOnOpen = coo;
+    m_returnHome = home;
     emit switchesChanged();
     if (switchedOff) {
         // The Scanner no longer exists: the screen closes as on «назад» (which cancels only a pending connect
