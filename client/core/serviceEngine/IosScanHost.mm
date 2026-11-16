@@ -105,6 +105,12 @@ public:
         m_changed = std::move(fn);
     }
 
+    QString kind()
+    {
+        std::lock_guard<std::mutex> g(m_lock);
+        return m_kind;
+    }
+
 private:
     AppPathMonitor() : m_gen(randomEpoch())
     {
@@ -145,6 +151,7 @@ private:
         {
             std::lock_guard<std::mutex> g(m_lock);
             const bool first = !m_gen.seen();
+            m_kind = iosAppPathKind(interfaces); // the same interfaces the signature names
             if (m_gen.observe(signature) || first)
                 changed = m_changed;
         }
@@ -156,6 +163,7 @@ private:
 
     std::mutex m_lock;
     IosAppNetGeneration m_gen;
+    QString m_kind; // iosAppPathKind of the last path
     std::function<void()> m_changed;
     dispatch_queue_t m_queue = nullptr;
     nw_path_monitor_t m_monitor = nullptr;
@@ -164,6 +172,8 @@ private:
 } // namespace
 
 bool IosScanHost::appGeneration(ScanNetSource &out) { return AppPathMonitor::instance().element(out); }
+
+QString IosScanHost::appPathKind() { return AppPathMonitor::instance().kind(); }
 
 void IosScanHost::setAppGenerationChanged(std::function<void()> onChanged)
 {

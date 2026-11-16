@@ -164,6 +164,23 @@ static void testAppGeneration()
     check(scanNetGeneration({gen.element(), ne}) != before, "an app path change changes the tuple's stamp");
 }
 
+static void testPathKind()
+{
+    check(iosAppPathKind({QStringLiteral("wifi:en0:4")}) == QLatin1String("wifi"), "Wi-Fi");
+    check(iosAppPathKind({QStringLiteral("cellular:pdp_ip0:2")}) == QLatin1String("cellular"), "cellular");
+    check(iosAppPathKind({QStringLiteral("wired:en5:9")}) == QLatin1String("ethernet"), "wired = ethernet");
+    check(iosAppPathKind({QStringLiteral("cellular:pdp_ip0:2"), QStringLiteral("wifi:en0:4")}) == QLatin1String("wifi"),
+          "Wi-Fi beats cellular (an iPhone on Wi-Fi with a SIM)");
+    check(iosAppPathKind({QStringLiteral("wifi:en0:4"), QStringLiteral("cellular:pdp_ip0:2"), QStringLiteral("wired:en5:9")})
+              == QLatin1String("ethernet"),
+          "wired beats Wi-Fi and cellular");
+    check(iosAppPathKind({QStringLiteral("wifi"), QStringLiteral("cellular")}) == QLatin1String("wifi"), "bare type names");
+    check(iosAppPathKind({}).isEmpty(), "no interface: empty");
+    check(iosAppPathKind({QStringLiteral("other:utun4:20"), QStringLiteral("loopback:lo0:1")}).isEmpty(),
+          "only virtual / loopback: empty");
+    check(iosAppPathKind({QStringLiteral("wifix:en0:4"), QStringLiteral(":wifi:1")}).isEmpty(), "near names are not kinds");
+}
+
 int main(int argc, char **argv)
 {
     const QString vectors = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QStringLiteral("client/core/serviceEngine/tests/vectors");
@@ -172,6 +189,7 @@ int main(int argc, char **argv)
     testHostAnswers();
     testGenPeek(vectors);
     testAppGeneration();
+    testPathKind();
     if (g_failures) {
         std::fprintf(stderr, "iOS scan host check: %d of %d checks FAILED\n", g_failures, g_checks);
         return 1;
