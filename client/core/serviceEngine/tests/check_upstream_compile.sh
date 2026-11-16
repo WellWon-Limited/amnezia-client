@@ -36,6 +36,8 @@ TUS=(
   "$SE/AvpnEngineQml.cpp"
   "$SE/ConfigService.cpp"
   "$CLIENT/core/protocols/xrayProtocol.cpp"
+  "$SE/ScanApiClient.cpp"
+  "$SE/TribeScanner.cpp"
 )
 fail=0
 for tu in "${TUS[@]}"; do
@@ -60,7 +62,8 @@ if [ "${IOS:-0}" = "1" ]; then
     -I$CLIENT/3rd/qrcodegen -I${AVPN_MAIN_CLIENT:-$HOME/amnezia-client/client}/3rd/qrcodegen -I$CLIENT/3rd/qtkeychain -I${AVPN_MAIN_CLIENT:-$HOME/amnezia-client/client} -I$BUILD_DIR/client/AmneziaVPN_autogen/include -I$BUILD_DIR/client -I$BUILD_DIR/client/3rd/qtkeychain -I$BUILD_DIR/3rd/qtkeychain/qtkeychain"
   IOS_DEF="-DQT_CORE_LIB -DQT_NETWORK_LIB -DQT_REMOTEOBJECTS_LIB -DQT_GUI_LIB -DQT_QML_LIB -DQT_NO_DEBUG -DAVPN_ENGINE_ENABLED=1 \
     -DGROUP_ID=\\\"group.hk.wellwon.tribe\\\" -DVPN_NE_BUNDLEID=\\\"hk.wellwon.vpn.network-extension\\\""
-  for tu in "$SE/ServiceEngine.cpp" "$SE/XrayConfigBuilder.cpp" "$SE/UpstreamLeaseClient.cpp" "$SE/VpnConnectionTunnelControl.cpp" "$SE/AvpnEngineQml.cpp"; do
+  for tu in "$SE/ServiceEngine.cpp" "$SE/XrayConfigBuilder.cpp" "$SE/UpstreamLeaseClient.cpp" "$SE/VpnConnectionTunnelControl.cpp" "$SE/AvpnEngineQml.cpp" \
+      "$SE/ScanApiClient.cpp" "$SE/TribeScanner.cpp"; do
     # shellcheck disable=SC2086
     if eval clang++ -std=gnu++17 -target arm64-apple-ios16.0 -isysroot "$SDK" $IOS_DEF $IOS_INC -fsyntax-only "\"$tu\"" 2>/tmp/upstream_compile_ios_err.txt; then
       echo "iOS syntax OK: ${tu#$CLIENT/}"
@@ -82,6 +85,8 @@ RELEASE_C_TUS=(
   "$SE/VpnConnectionTunnelControl.cpp"
   "$SE/AvpnEngineQml.cpp"
   "$SE/ConfigService.cpp"
+  "$SE/ScanApiClient.cpp"
+  "$SE/TribeScanner.cpp"
 )
 
 if [ "${ANDROID:-0}" = "1" ]; then
