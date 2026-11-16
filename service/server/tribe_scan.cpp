@@ -664,7 +664,7 @@ void TribeScanHost::scheduleDisarm(quint64 serial, qint64 afterMs)
             // A single shot that removes a firewall exemption of a scan the app never closed (it quit or
             // crashed); it never acts on a tunnel. Precise: a coarse timer may fire 5 % early, which for a
             // 120 s deadline would be before the scan itself ends.
-            QTimer::singleShot(std::chrono::milliseconds(afterMs), Qt::PreciseTimer, this, [this, serial]() {
+            auto fire = [this, serial]() {
                 QString id;
                 {
                     QMutexLocker l(&m_mutex);
@@ -673,7 +673,11 @@ void TribeScanHost::scheduleDisarm(quint64 serial, qint64 afterMs)
                     id = m_active.scanId;
                 }
                 endActive(id, "deadline");
-            });
+            };
+            if (m_disarmTimer)
+                m_disarmTimer(afterMs, fire);
+            else
+                QTimer::singleShot(std::chrono::milliseconds(afterMs), Qt::PreciseTimer, this, fire);
         },
         Qt::QueuedConnection);
 }

@@ -229,11 +229,17 @@ void DaemonScanHost::sendMessage(const QByteArray &request, ReplyFn reply)
     const quint64 id = ++m_nextId;
     QObject *timer = nullptr;
     if (m_state == DaemonScanTransport::State::Ready) {
-        auto *t = new QTimer(&m_ctx);
-        t->setSingleShot(true);
-        QObject::connect(t, &QTimer::timeout, &m_ctx, [this, id]() { finish(id, QByteArray()); });
-        t->start(daemonScanReplyBoundMs(request));
-        timer = t;
+        const int bound = daemonScanReplyBoundMs(request);
+        if (m_boundTimer) {
+            timer = m_boundTimer(bound, [this, id]() { finish(id, QByteArray()); });
+        } else {
+            auto *t = new QTimer(&m_ctx);
+            t->setSingleShot(true);
+            t->setTimerType(Qt::PreciseTimer); // a coarse timer may fire 5 % early
+            QObject::connect(t, &QTimer::timeout, &m_ctx, [this, id]() { finish(id, QByteArray()); });
+            t->start(bound);
+            timer = t;
+        }
     }
     m_pending.insert(id, Pending{std::move(reply), timer});
     if (m_state != DaemonScanTransport::State::Ready) {

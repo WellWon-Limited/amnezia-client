@@ -556,16 +556,40 @@ static void startPath()
     CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("disarm")), 0); // nothing was armed
     h.armResult = 1;
 
-    // A scan the app never closes: the exemption ends at deadline + grace by itself.
+    // A scan the app never closes: the exemption ends at deadline + grace by itself (the timer's arming and
+    // firing through the seam - no wall time; the default timer is a precise single shot).
+    struct Armed {
+        qint64 ms;
+        std::function<void()> fire;
+    };
+    QList<Armed> armed;
+    h.host->setDisarmTimerForTest([&](qint64 ms, std::function<void()> fire) { armed << Armed{ms, std::move(fire)}; });
     fake::engine().reset();
-    fake::engine().reply = [](const QByteArray &, const QByteArray &) { return QByteArray(R"({"type":"scan_ack","scan_id":"s4","accepted":1,"mem_mb":9})"); };
+    fake::engine().reply = [](const QByteArray &msg, const QByteArray &) {
+        return QStringLiteral("{\"type\":\"scan_ack\",\"scan_id\":\"%1\",\"accepted\":1,\"mem_mb\":9}")
+            .arg(obj(msg).value(QLatin1String("scan_id")).toString())
+            .toUtf8();
+    };
     h.clock += 2000;
     CHECK_EQ(h.send(startRequest(QStringLiteral("s4"), 1000), &r), 0);
-    QElapsedTimer t;
-    t.start();
-    CHECK(waitFor([]() { return countOf(fake::engine().orderSnapshot(), QStringLiteral("disarm")) == 1; },
-                  int(1000 + kTribeScanDisarmGraceMs + 2000)));
-    CHECK(t.elapsed() >= 1000 + kTribeScanDisarmGraceMs - 50);
+    CHECK(waitFor([&]() { return armed.size() == 1; }));
+    CHECK(armed.size() == 1 && armed.first().ms == 1000 + kTribeScanDisarmGraceMs);
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("disarm")), 0);
+    if (!armed.isEmpty())
+        armed.first().fire();
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("disarm")), 1);
+    // A deadline of an older scan does nothing to the scan that replaced it.
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("s4b"), 120000), &r), 0);
+    CHECK(waitFor([&]() { return armed.size() == 2; }));
+    CHECK(armed.size() == 2 && armed.last().ms == 120000 + kTribeScanDisarmGraceMs);
+    if (!armed.isEmpty())
+        armed.first().fire();
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("disarm")), 1);
+    if (armed.size() == 2)
+        armed.last().fire();
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("disarm")), 2);
+    h.host->setDisarmTimerForTest(nullptr);
 
     // The app's scanStopAll reaches the engine (worker) and removes the exemption.
     fake::engine().reset();
@@ -758,10 +782,9 @@ static void awgParts()
     CHECK(tribeScanCheckAwgProbeBinary(good, false) == good);
     CHECK(tribeScanCheckAwgProbeBinary(old, false).isEmpty());
     CHECK(tribeScanCheckAwgProbeBinary(badExit, false).isEmpty());
-    QElapsedTimer t;
-    t.start();
+    // A binary that does not answer within the bound is killed and refused (without the bound it would print
+    // the ABI after 5 s and pass, so the result alone proves the bound).
     CHECK(tribeScanCheckAwgProbeBinary(hang, false, 300).isEmpty());
-    CHECK(t.elapsed() < 2500);
     CHECK(tribeScanCheckAwgProbeBinary(noExec, false).isEmpty());
     CHECK(tribeScanCheckAwgProbeBinary(link, false).isEmpty());
     CHECK(tribeScanCheckAwgProbeBinary(QStringLiteral("relative/amneziawg-go"), false).isEmpty());
@@ -865,17 +888,15 @@ static void awgHost()
     const quint64 idA7 = 7003;
     h.clock += 2000;
     CHECK_EQ(h.host->scanSubmit(idA7, QString::fromUtf8(startRequest(QStringLiteral("a7")))), 0);
-    QThread::msleep(150); // the worker is inside the engine call now (blocked at the gate)
+    CHECK(waitFor([]() { return fake::engine().gateWaiters.load() == 1; }, 10000)); // the worker is inside the engine call
     std::thread opener([]() {
         QThread::msleep(300);
         fake::engine().openGate();
     });
-    QElapsedTimer t;
-    t.start();
     h.host->stopAllBeforeTunnelChange("awg_activate");
-    const qint64 waited = t.elapsed();
     opener.join();
-    CHECK(waited >= 200);
+    // The proof is the order, not a duration: the start is recorded only once the gate opens, so a stop-all
+    // that did not wait for it would come first.
     const QList<QString> order = fake::engine().orderSnapshot();
     const int iStart = order.indexOf(QStringLiteral("scan_message:scan_start"));
     const int iStop = order.indexOf(QStringLiteral("stop_all:1000"));

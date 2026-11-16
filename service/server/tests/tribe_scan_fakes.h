@@ -34,6 +34,7 @@ struct Engine {
     std::condition_variable gateCv;
     bool gateOpen = true;
 
+    std::atomic<int> gateWaiters{0}; // calls blocked at the closed gate right now
     std::atomic<int> setSockCallbackCalls{0};
     std::atomic<int> configureCalls{0};
     std::atomic<int> startCalls{0};

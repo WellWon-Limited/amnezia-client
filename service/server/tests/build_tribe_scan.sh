@@ -26,6 +26,23 @@ ROOT="$(cd "$HERE/../../.." && pwd)"
 VECTORS="$ROOT/client/core/serviceEngine/tests/vectors/scan_host_vectors.json"
 GEN="$(mktemp -d /tmp/avpn_tribe_scan.XXXXXX)"
 trap 'rm -rf "${GEN:?}"' EXIT
+# Any failing step ends the script with its status (set -e); say so in the log as well, so a failed run is
+# never read as a pass from its last lines. Read the exit status of this script itself, never through a pipe.
+trap 'rc=$?; echo ">>> build_tribe_scan.sh: FAILED (exit $rc at line $LINENO)" >&2' ERR
+# Every check binary runs as a stage with its status recorded here; the script's own status is the
+# count of failed stages (not only set -e), and a stage that cannot run is a failure unless skipped on
+# purpose (TRIBE_SCAN_ENGINE=0).
+FAILED=()
+stage() {
+  local name="$1"; shift
+  if "$@"; then
+    echo ">>> stage $name: ok"
+  else
+    local rc=$?
+    echo ">>> stage $name: FAILED (exit $rc)" >&2
+    FAILED+=("$name")
+  fi
+}
 
 MOCI=(-F"$QT/lib" -I"$QT/lib/QtCore.framework/Headers" -I"$QT/lib/QtRemoteObjects.framework/Headers" -I"$QT/include"
       -I"$ROOT/ipc" -I"$ROOT/client/mozilla/shared")
@@ -64,7 +81,7 @@ CXX=(clang++ -std=c++17 -fPIC -Wall -Wno-deprecated-declarations)
   "$ROOT/service/server/tribe_scan.cpp" "$HERE/tribe_scan_fakes.cpp" "$HERE/tribe_scan_platform_stubs.cpp" \
   "$HERE/tribe_scan_check.cpp" "$GEN/moc_rep_ipc_scan_interface_source.cpp" "${QTL[@]}" -o "$GEN/tribe_scan_check"
 echo ">>> build ok: tribe_scan_check"
-"$GEN/tribe_scan_check" "$VECTORS"
+stage tribe_scan_check "$GEN/tribe_scan_check" "$VECTORS"
 
 # 2
 "${CXX[@]}" -I"$HERE/fake_bindings" "${INC[@]}" "${QTI[@]}" \
@@ -73,13 +90,13 @@ echo ">>> build ok: tribe_scan_check"
   "$GEN/moc_rep_ipc_scan_interface_source.cpp" "$GEN/moc_rep_ipc_scan_interface_replica.cpp" \
   "$GEN/moc_rep_ipc_interface_source.cpp" "$GEN/moc_rep_ipc_interface_replica.cpp" "${QTL[@]}" -o "$GEN/tribe_scan_ipc_check"
 echo ">>> build ok: tribe_scan_ipc_check"
-"$GEN/tribe_scan_ipc_check"
+stage tribe_scan_ipc_check "$GEN/tribe_scan_ipc_check"
 
 # 3 (macOS pf)
 if [ "$(uname -s)" = "Darwin" ]; then
   "${CXX[@]}" -I"$ROOT/client" "${QTI[@]}" "$HERE/pf_scan_exemption_check.cpp" "${QTL[@]}" -o "$GEN/pf_scan_exemption_check"
   echo ">>> build ok: pf_scan_exemption_check"
-  "$GEN/pf_scan_exemption_check" "$ROOT/deploy/data/macos/pf" "$ROOT/deploy/tribe/tribe-svc-install.sh"
+  stage pf_scan_exemption_check "$GEN/pf_scan_exemption_check" "$ROOT/deploy/data/macos/pf" "$ROOT/deploy/tribe/tribe-svc-install.sh"
 fi
 
 # 4 (the real engine)
@@ -99,10 +116,13 @@ if [ "${TRIBE_SCAN_ENGINE:-1}" != "0" ]; then
       "$GEN/moc_rep_ipc_scan_interface_source.cpp" "$PKG/lib/libamnezia_xray.a" \
       -framework CoreFoundation -framework Security -lresolv "${QTL[@]}" -o "$GEN/tribe_scan_engine_check"
     echo ">>> build ok: tribe_scan_engine_check (engine $(basename "$(dirname "$PKG")"))"
-    "$GEN/tribe_scan_engine_check"
+    stage tribe_scan_engine_check "$GEN/tribe_scan_engine_check"
   else
-    echo ">>> tribe_scan_engine_check SKIPPED: no bindings package with amnezia_xray_scan_message"
+    echo ">>> stage tribe_scan_engine_check: FAILED - no bindings package with amnezia_xray_scan_message at '${PKG:-<none>}' (TRIBE_SCAN_ENGINE=0 skips it on purpose)" >&2
+    FAILED+=("tribe_scan_engine_check")
   fi
+else
+  echo ">>> stage tribe_scan_engine_check: skipped on purpose (TRIBE_SCAN_ENGINE=0)"
 fi
 
 # 5
@@ -114,4 +134,8 @@ if perl -ne 'print "$.: $_" if /q(Info|Warning|Debug|Critical)\(/ && /<<\s*(mess
   echo "FAIL: a log line streams a message, a reply or a path fact"; exit 1
 fi
 echo ">>> source gates ok"
+if [ "${#FAILED[@]}" -ne 0 ]; then
+  echo ">>> build_tribe_scan.sh: FAILED stages: ${FAILED[*]}" >&2
+  exit 1
+fi
 echo ">>> build_tribe_scan.sh: all checks passed"
