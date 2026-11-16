@@ -190,7 +190,7 @@ IosScanHost::IosScanHost() : m_state(std::make_shared<State>())
     QObject::connect(IosController::Instance(), &IosController::connectionStateChanged, &m_state->context,
                      [weak](Vpn::ConnectionState) {
                          const std::shared_ptr<State> s = weak.lock();
-                         if (!s)
+                         if (!s || !s->host)
                              return;
                          const bool now = IosController::Instance()->scanHostRunning();
                          if (now == s->available)
