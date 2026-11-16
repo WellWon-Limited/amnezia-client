@@ -83,7 +83,7 @@ if [ "${1:-}" = "--mutate" ]; then
     "unreached-start-as-accepted@@TribeScanner.cpp@@m_m.hostFailed(a.scanId, hostUnavailableError(), t, /*startAccepted=*/false)@@m_m.hostFailed(a.scanId, hostUnavailableError(), t)"
     "host-death-not-reported@@TribeScanner.cpp@@        dispatch(m_m.hostFailed(sid, hostUnavailableError(), now()));@@        ;"
     "lost-scan-ignored@@TribeScanner.cpp@@if (r.error != ScanHostError::UnknownScan || running)@@if (r.error != ScanHostError::UnknownScan)"
-    "dead-host-polled@@TribeScanner.cpp@@if (it->pollInFlight || !hostUp)@@if (it->pollInFlight)"
+    "dead-host-polled@@TribeScanner.cpp@@if (it->pollInFlight || !hostUp || m_notNow.contains(it.key()))@@if (it->pollInFlight || m_notNow.contains(it.key()))"
     "caps-gen-ignored@@TribeScanner.cpp@@                self->m_capsGenKnown = true;@@                ;"
     "unavailable-host-started@@TribeScanner.cpp@@    if (r.ok && m_host && m_host->availability() == ScanHostAvailability::Unavailable) {@@    if (false) {"
     "version-reason-collapsed@@TribeScanner.cpp@@        return hostReason;\n    return QStringLiteral(\"service_off\");@@        return QStringLiteral(\"service_off\");\n    return QStringLiteral(\"service_off\");"
@@ -140,6 +140,7 @@ if [ "${1:-}" = "--mutate" ]; then
   printf '%-38s %s\n' "mutation" "result"
   for m in "${MUTATIONS[@]}"; do
     name="${m%%@@*}"; rest="${m#*@@}"; file="${rest%%@@*}"; sites="${rest#*@@}"
+    if [ -n "${MUT_ONLY:-}" ] && [ "$name" != "$MUT_ONLY" ]; then continue; fi
     dir="$WORK/m-$name"; mkdir -p "$dir"
     cp "$SE/TribeScanner.cpp" "$SE/ScanApiClient.cpp" "$SE/UpstreamLeaseClient.cpp" "$dir/"
     if ! SITES="$sites" python3 -I - "$dir/$file" <<'PY'
