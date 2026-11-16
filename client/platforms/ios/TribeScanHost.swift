@@ -409,6 +409,7 @@ final class TribeScanLifecycle {
     private var epochStorage: UInt64 = 1
     private var closedStorage = false
     private var uncleanStorage = false
+    private var closesStorage: UInt64 = 0 // closing stops (stopTunnel) so far
 
     var epoch: UInt64 { lock.lock(); defer { lock.unlock() }; return epochStorage }
     /// From stopTunnel until the next successful startTunnel: every start is refused (no_vpn).
@@ -422,15 +423,26 @@ final class TribeScanLifecycle {
         lock.lock()
         defer { lock.unlock() }
         epochStorage &+= 1
-        if close { closedStorage = true }
+        if close {
+            closedStorage = true
+            closesStorage &+= 1
+        }
         return epochStorage
     }
 
-    /// The tunnel is up again (a successful startTunnel).
-    func reopen() {
+    /// Taken when a tunnel start begins (review R1): its success may reopen the host only if no stopTunnel came
+    /// in between.
+    var reopenToken: UInt64 { lock.lock(); defer { lock.unlock() }; return closesStorage }
+
+    /// The tunnel start that took `token` succeeded: the host opens again - unless a stopTunnel closed it after the
+    /// token was taken (a stop always wins over a late start completion). true = opened.
+    @discardableResult
+    func reopen(token: UInt64) -> Bool {
         lock.lock()
+        defer { lock.unlock() }
+        guard closesStorage == token else { return false }
         closedStorage = false
-        lock.unlock()
+        return true
     }
 
     func setUnclean(_ unclean: Bool) {
@@ -438,6 +450,14 @@ final class TribeScanLifecycle {
         uncleanStorage = unclean
         lock.unlock()
     }
+}
+
+/// The engine's stop answer, handed from its helper thread to the waiting adapter queue.
+final class TribeScanStopBox {
+    private let lock = NSLock()
+    private var storage = false
+    func set(_ v: Bool) { lock.lock(); storage = v; lock.unlock() }
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return storage }
 }
 
 // MARK: - the relay
@@ -496,7 +516,6 @@ final class TribeScanHost {
     private var startElements: [(scanId: String, element: TribeScanNetElement)] = []
     private var livePeerUnknownScans: [String] = [] // scans started on AmneziaWG without a known live peer
     private var startEpochs: [(scanId: String, epoch: UInt64)] = [] // the epoch each relayed start was received in
-    private var stopRequestQueued = false
 
     /// liveAwgPeer: the live tunnel's AmneziaWG peer; asked once per scan_start, before the lifecycle gate (it may
     /// wait for the WireGuard adapter).
@@ -721,23 +740,36 @@ final class TribeScanHost {
         return stopped
     }
 
-    /// The non-blocking stop for callers that must not wait (the WireGuard adapter's own backend restarts, on
-    /// its work queue): the epoch moves at once (no gate taken here), the stop-all itself runs on `queue`.
-    /// Repeated requests while one is queued are folded into it (the adapter may call several times per step).
-    func requestStopAll(reason: String, on queue: DispatchQueue) {
-        lifecycle.bump(close: false)
-        lock.lock()
-        let queued = stopRequestQueued
-        stopRequestQueued = true
-        lock.unlock()
-        guard !queued else { return }
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            self.stopRequestQueued = false
-            self.lock.unlock()
-            self.stopAll(reason: reason)
+    /// The engine wait of the WireGuard adapter's backend-restart stop (review F2), and the bound after which the
+    /// adapter's queue is let go whatever the engine does.
+    static let backendStopWaitMs: Int64 = 500
+    static let backendStopBoundMs = 600
+
+    /// The stop for the WireGuard adapter's own backend stop / pause / restart, on the adapter's work queue, right
+    /// before the backend operation: WITHOUT the lifecycle gate (a gate holder may sit in the engine for seconds;
+    /// the adapter's queue must not wait behind it), but synchronously, so the operation runs only after the
+    /// engine reported nothing alive. The epoch moves first (a plain lock); the engine's scan_stop_all carries it,
+    /// so a start inside the gate at this moment is refused by the engine (stale_epoch). The engine call runs on a
+    /// helper thread and is awaited at most backendStopBoundMs: a hung engine never holds the adapter. Idempotent
+    /// (the adapter may call several times per step). false = not stopped within the bound: journalled, new scans
+    /// refused until a stop check says stopped.
+    @discardableResult
+    func stopForBackendRestart(reason: String) -> Bool {
+        let epoch = lifecycle.bump(close: false)
+        let engine = self.engine
+        let done = DispatchSemaphore(value: 0)
+        let box = TribeScanStopBox()
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.set(Self.stopped(engine.stopAll(waitMs: Self.backendStopWaitMs, epoch: epoch)))
+            done.signal()
         }
+        let answered = done.wait(timeout: .now() + .milliseconds(Self.backendStopBoundMs)) == .success
+        let stopped = answered && box.value
+        lifecycle.setUnclean(!stopped)
+        log("Tribe scan: stop-all reason=\(Self.safeToken(reason)) stopped=\(stopped)"
+            + (answered ? "" : " (engine did not answer within \(Self.backendStopBoundMs) ms)")
+            + (stopped ? "" : "; new scans refused until a stop check says stopped"))
+        return stopped
     }
 
     // MARK: reply additions

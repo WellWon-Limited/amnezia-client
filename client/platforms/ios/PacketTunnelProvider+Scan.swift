@@ -27,9 +27,9 @@ import os
 // when that peer cannot be read, and stops every scan before a peer change of the live tunnel. Its pool is
 // offered (lowered by memory headroom); the app gates it. Build 140's in-place peer switch must call
 // tribeScanStopAllIfUsed first (PacketTunnelProvider+DataWatch.swift tribeSwitchConfiguration). The adapter's own
-// backend stops, pauses and replacements (review F2: probe sessions alive while the backend is replaced cost memory
-// in a 50 MB extension) end every scan through the adapter's tribeBackendWillRestart callback (awg-apple patch 0015,
-// tribeScanAttachAdapter) - a non-blocking request, see tribeScanBackendWillRestart. A socket rebind keeps scans.
+// backend stops, pauses and replacements (review F2) end every scan through the adapter's tribeBackendWillRestart
+// callback (awg-apple patch 0015, tribeScanAttachAdapter): a synchronous engine stop bounded to 600 ms, without the
+// lifecycle gate - see tribeScanBackendWillRestart. A socket rebind keeps scans.
 
 /// The adapter's backend-restart callback (awg-apple patch 0015: `tribeBackendWillRestart`, called synchronously on
 /// the adapter's work queue right before stop / pause / restart / rebind; nil = no callback). Reached through this
@@ -228,10 +228,14 @@ extension PacketTunnelProvider {
         }
     }
 
-    /// startTunnel's completion, wrapped: a successful start opens the host again (stopTunnel closed it).
+    /// startTunnel's completion, wrapped: a successful start opens the host again (stopTunnel closed it) - only the
+    /// start that asked for it, and only if no stopTunnel came since it began (review R1: a stop always wins over
+    /// a late success, e.g. startWireguard's asynchronous completion after the tunnel was already stopping).
     func tribeScanReopenOnSuccess(_ completion: @escaping ((any Error)?) -> Void) -> ((any Error)?) -> Void {
-        return { [weak self] error in
-            if error == nil { self?.tribeScanState.lifecycle.reopen() }
+        let lifecycle = tribeScanState.lifecycle
+        let token = lifecycle.reopenToken
+        return { error in
+            if error == nil { lifecycle.reopen(token: token) }
             completion(error)
         }
     }
@@ -243,11 +247,17 @@ extension PacketTunnelProvider {
     }
 
     /// Called on the adapter's work queue right before it stops, pauses, replaces or rebinds its backend; may come
-    /// several times per recovery step, so the reaction is idempotent (an epoch bump and one queued stop-all).
-    /// Never blocks there: the epoch moves at once (a lock, not the lifecycle gate) and the stop-all runs on the
-    /// scan queue. Taking the gate here could hold the tunnel's own recovery behind a scan start (up to 3 s in the
-    /// engine) or a stop-all (2 s), and an engine teardown that logs through the adapter's logger while waiting
-    /// could need this very queue.
+    /// several times per recovery step (idempotent: an epoch bump and an engine stop that finds nothing the second
+    /// time). For stop / pause / restart the backend operation waits for the engine's stop, at most 600 ms
+    /// (TribeScanHost.stopForBackendRestart), and never for the lifecycle gate: a gate holder may sit in the engine
+    /// for seconds (a replacing start 3 s, a stop-all 2 s).
+    /// No deadlock with this queue: the engine's teardown never needs it - the AmneziaWG runner's devices log to
+    /// their own silent logger (patch 0014, device.Logger with DiscardLogf), Xray probe instances and dials log
+    /// into their own scope (core 0011 log.ContextWithScope, scopeHandler drops them), and the one summary line per
+    /// probe goes through the extension's C logger to the adapter's logHandler, which only calls wg_log (os_log and
+    /// a file append) and journalQueue.async. The only code of the scan host that waits on this queue is the
+    /// live-peer read (getRuntimeConfiguration), on the scan queue, before the gate and bounded to 500 ms: while this
+    /// callback holds the queue it simply waits (or answers unknown), it holds nothing this callback needs.
     /// .rebind (wgBumpSockets, endpoints re-set, listen_port=0): the device, its peer and its memory stay, only the
     /// tunnel's own UDP socket is recreated - probes keep running (the same decision as on desktop).
     func tribeScanBackendWillRestart(_ reason: TribeBackendRestart) {
@@ -259,7 +269,7 @@ extension PacketTunnelProvider {
         }
         guard let state = tribeScanStateIfMade else { return } // no scan message ever: nothing to stop
         if let host = state.host {
-            host.requestStopAll(reason: "backend_\(reason.rawValue)", on: state.messageQueue)
+            host.stopForBackendRestart(reason: "backend_\(reason.rawValue)")
         } else {
             state.lifecycle.bump(close: false)
         }

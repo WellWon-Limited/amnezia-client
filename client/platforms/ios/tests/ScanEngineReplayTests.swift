@@ -302,9 +302,11 @@ private func expectNothingLeft(_ ok: Bool, _ message: String) { expect(ok, messa
 private func testStopAllLeavesNothing() {
     let base = socketCounts()
 
-    // 1. An AmneziaWG session alive (handshake wait 5 s to a closed UDP port of 127.0.0.1), stopped 5 times.
+    // 1. An AmneziaWG session alive (handshake wait 5 s to a closed UDP port of 127.0.0.1), stopped 10 times:
+    //    rounds 1-5 by the stop-all hooks (under the gate), rounds 6-10 by the adapter's backend-restart path
+    //    (stopForBackendRestart: no gate, synchronous, bounded) - when it returns, the backend operation runs.
     var f = Fixture()
-    for round in 1...5 {
+    for round in 1...10 {
         f = Fixture()
         f.live = .known("{\"public_key\":\"\(hex(0x40))\"}")
         let port = closedUDPPort()
@@ -320,9 +322,12 @@ private func testStopAllLeavesNothing() {
         }
         expect(during.udp > base.udp, "stop test \(round): the AmneziaWG session holds its UDP socket (\(base.udp) -> \(during.udp))")
         let t0 = Date()
-        let stopped = f.host.stopAll(reason: "replay_awg")
+        let backendPath = round > 5
+        let stopped = backendPath ? f.host.stopForBackendRestart(reason: "replay_backend_restart") : f.host.stopAll(reason: "replay_awg")
         let after = socketCounts()
-        expect(stopped && Date().timeIntervalSince(t0) < 2.5, "stop test \(round): StopAll during the AWG session, stopped within the bound")
+        let bound = backendPath ? 0.7 : 2.5
+        expect(stopped && Date().timeIntervalSince(t0) < bound,
+               "stop test \(round) (\(backendPath ? "backend restart" : "stop-all")): stopped within \(bound) s")
         expectNothingLeft(!stopped || after.udp <= base.udp,
                           "stop test \(round): StopAll said stopped with AmneziaWG sockets open (udp \(base.udp) -> \(after.udp))")
         // Whatever it said, the sockets close shortly after (no leak).
@@ -343,7 +348,7 @@ private func testStopAllLeavesNothing() {
         item = (p?["items"] as? [[String: Any]] ?? []).first { $0["stage"] as? String == "data" }
     } while item == nil && Date() < legUntil
     expect(item != nil, "the leg probe ended (\(item?["error"] ?? "no item"))")
-    let stoppedLeg = f.host.stopAll(reason: "replay_leg")
+    let stoppedLeg = f.host.stopForBackendRestart(reason: "replay_leg_backend_restart")
     let afterLeg = socketCounts()
     expect(stoppedLeg, "StopAll during the leg cleanup: stopped")
     expectNothingLeft(!stoppedLeg || (afterLeg.udp <= base.udp && afterLeg.tcp <= base.tcp),

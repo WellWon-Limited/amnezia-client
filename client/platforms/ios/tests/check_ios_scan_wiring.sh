@@ -15,7 +15,8 @@
 #  4. Both new Swift files are in the NE build list and in the --ne-typecheck list.
 #  5. The tunnel lifecycle (review F1, F2): stopTunnel closes the host, a successful startTunnel reopens it, the
 #     dispatch takes the epoch of its receipt before going async, the WireGuard adapter gets the backend-restart
-#     callback when it is made (before it starts), and that callback never takes the lifecycle gate or waits.
+#     callback when it is made (before it starts), that callback stops the engine synchronously and bounded but
+#     never takes the lifecycle gate, and a start's late success reopens the host only if no stop came since.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "$HERE/.." && pwd)"
@@ -119,8 +120,15 @@ start_wg = body(wg, "func startWireguard(") or ""
 before(start_wg, "WireGuardAdapter(with:", "tribeScanAttachAdapter(adapter)", "startWireguard: the backend-restart callback once the adapter exists")
 before(start_wg, "tribeScanAttachAdapter(adapter)", ".start(tunnelConfiguration", "startWireguard: the callback is set before the adapter starts")
 restart_cb = body(scan_glue, "func tribeScanBackendWillRestart(") or ""
-check(restart_cb != "" and "withExclusive" not in restart_cb and ".stopAll(" not in restart_cb and "wait(" not in restart_cb
-      and "requestStopAll(" in restart_cb, "the adapter's callback only requests a stop (no gate, no wait on its queue)")
+check(restart_cb != "" and "withExclusive" not in restart_cb and ".async" not in restart_cb
+      and "stopForBackendRestart(" in restart_cb, "the adapter's callback stops the engine synchronously (bounded), without the gate")
+backend_stop = body(code(read(f"{ios}/TribeScanHost.swift")), "func stopForBackendRestart(") or ""
+check(backend_stop != "" and "withExclusive" not in backend_stop and "backendStopBoundMs" in backend_stop
+      and "stopAll(waitMs: Self.backendStopWaitMs, epoch:" in backend_stop,
+      "stopForBackendRestart: no lifecycle gate, the engine stop with the new epoch, a bounded wait")
+reopen = body(scan_glue, "func tribeScanReopenOnSuccess(") or ""
+before(reopen, "let token = lifecycle.reopenToken", "return {", "the reopen token is taken when the start begins")
+check("reopen(token: token)" in reopen, "the reopen is bound to that start's token")
 check(re.search(r"case \.rebind:\s*return", restart_cb) is not None and re.search(r"case \.stop, \.pause, \.restart:", restart_cb) is not None,
       "the adapter's callback: stop / pause / restart request a stop, rebind keeps the scans")
 check("extension WireGuardAdapter: TribeBackendRestartObservable {}" in scan_glue, "the adapter's callback is active (conformance)")
