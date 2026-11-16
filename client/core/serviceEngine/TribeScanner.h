@@ -60,7 +60,9 @@
 //  - Network: the strict tuple = the engine's app source(s) + the host's element, which joins at open()
 //    from IScanHost::generation() or the "gen" of the host's last scan_caps reply; afterwards a change of it (generation() or scan_progress.gen) or its
 //    disappearance is a networkChanged. A host element seen only inside scan_progress never joins (the
-//    machine's own host-gen guard covers that scan; joining later would break the S6 cooldown).
+//    machine's own host-gen guard covers that scan; joining later would break the S6 cooldown). Only the
+//    CURRENT scan's progress (binding captured when its start was sent) moves the element, and it only moves
+//    forward: an older counter of the same monitor start, or a start already left, is a late reply's past.
 //  - Persistence (IScanStore): ledger "avpn/scanBudget" (restored at construction), cached results per
 //    network key + weak fingerprint under "avpn/scanCache/<16 hex>" (index "avpn/scanCacheIndex", <= 8), the
 //    stored manifests (ScanApiClient).
@@ -379,6 +381,8 @@ private:
     void persistCache(const ScanCachedResult &c);
     void notifyNetwork();
     void foldHostGen(const ScanNetSource &g, bool fromProgress);
+    bool hostGenStale(const ScanNetSource &g) const; // older than the joined element: a late reply's past
+    void setHostGen(const ScanNetSource &g);
     void hostAvailabilityChanged();
     void hostGenerationChanged();
     bool hostGenerationNow(ScanNetSource &out) const; // IScanHost::generation(), else the last scan_caps "gen"
@@ -493,7 +497,7 @@ private:
     void applyShadeStep(const ShadeStep &s);
     void pollHost();
     void onPollReply(const HostAsk &ask, const QByteArray &reply);
-    void deliverProgress(ScanHostProgress p, const QString &startToken);
+    void deliverProgress(ScanHostProgress p, const HostAsk &ask, const QString &startToken);
     void sendHost(const QByteArray &request, IScanHost::ReplyFn reply);
     ScanHostError hostUnavailableError() const;
 
@@ -530,6 +534,7 @@ private:
     ScanNetwork m_lastNet;
     bool m_hostGenFolded = false;
     ScanNetSource m_hostGen;
+    QList<ScanNetSource> m_hostGenLeft; // monitor starts (source + epoch) the host element moved away from (<= 8)
     bool m_capsGenKnown = false;   // the "gen" of the host's last scan_caps reply (iOS: its element outside a scan)
     ScanNetSource m_capsGen;
     bool m_capsInFlight = false;

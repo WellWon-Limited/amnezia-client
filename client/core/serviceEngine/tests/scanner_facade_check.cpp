@@ -2986,6 +2986,200 @@ static void caseLateAddRefusal()
     CHECK_EQ(w.crossEvents, 0);
 }
 
+static void longProbes(World &w, int ms)
+{
+    for (const QString &id : w.host.outcomes.keys())
+        w.host.outcomes[id].durMs = ms;
+}
+
+static bool scanning(const World &w) { return w.phase() == QLatin1String("reach") || w.phase() == QLatin1String("data"); }
+
+// Review 16.11 (progress before ownership): scan A's second poll is taken at once on G1 and answered 1.2 s later; the
+// host's path monitor counts a change meanwhile (G1 -> G2, scan B starts on G2); A's answer (G1) comes while A still
+// drains. It settles A's bytes only: B is neither cancelled nor restarted, the tuple keeps G2, A is charged once.
+static void caseLateProgressOfOlderScan()
+{
+    g_case = QStringLiteral("late_progress_of_older_scan");
+    World w;
+    w.host.genKnown = true;                        // G1 (counter 1) joins the tuple at the open
+    longProbes(w, 6000);                           // B still runs when A's answer arrives
+    HostPlan p;
+    p.scan = QStringLiteral("-");
+    p.steps = {{QStringLiteral("scan_poll"), 1, 0, 1200, false}};
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.host.script = [&p](const QJsonObject &o, int &proc, int &after, bool &lose) { return p.apply(o, proc, after, lose); };
+    w.s->open();
+    w.run(20);
+    const QString a = w.s->machine().scanId();
+    p.scan = a;
+    for (int i = 0; i < 300 && w.sentFor("scan_poll", a) < 2; ++i)
+        w.run(10);
+    CHECK_EQ(w.sentFor("scan_poll", a), 2);        // A's held poll is out: answered on G1
+    w.host.gen.counter = 2;                        // G2
+    w.host.onGenerationChanged();
+    w.run(300);
+    const QString b = w.s->machine().scanId();
+    CHECK(b != a);
+    CHECK_EQ(w.host.count("scan_start"), 2);
+    CHECK(scanning(w));
+    CHECK(w.s->machine().draining());              // A is still polled: its answer reaches onPollReply
+    const QString aProgress = QStringLiteral("host_progress ") + a;
+    const int before = w.hostEvents.count(aProgress);
+    w.run(1000);                                   // A's answer (G1) arrives
+    CHECK(w.hostEvents.count(aProgress) > before); // delivered: A's bytes
+    CHECK_EQ(w.s->machine().scanId(), b);          // B neither restarted...
+    CHECK_EQ(w.host.count("scan_start"), 2);
+    CHECK_EQ(w.sentFor("scan_freeze", b), 0);      // ...nor cancelled
+    CHECK_EQ(w.sentFor("scan_cancel", b), 0);
+    CHECK(scanning(w));
+    const ScanNetSource *in = scanNetSourceOf(w.s->lastNetwork().sources, QStringLiteral("service"));
+    CHECK(in != nullptr && in->counter == 2);      // the tuple keeps G2
+    w.run(20000);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+    CHECK_EQ(w.host.count("scan_start"), 2);
+    CHECK(!w.s->machine().draining());
+    CHECK_EQ(w.host.finals.value(a).size(), 1);    // A ended at the host, reported its final once
+    CHECK(w.chargesOf(a).isEmpty());               // the machine settled A; nothing charged here as well
+    CHECK_EQ(w.ledgerCount(), 2);                  // one ledger entry for A, one for B
+    CHECK_EQ(w.s->hostRecords(), 0);
+    CHECK_EQ(w.crossEvents, 0);
+
+    // Ownership on its own: A's held poll is taken only after the path moved on again (G3), so its late answer
+    // carries a NEWER element than B's G2. It still settles only A: B is restarted by its OWN next report of G3.
+    g_case = QStringLiteral("late_progress_newer_gen_of_older_scan");
+    World n;
+    n.host.genKnown = true;
+    longProbes(n, 6000);
+    QString sa = QStringLiteral("-"), sb = QStringLiteral("-");
+    int aPolls = 0, bPolls = 0;
+    n.host.script = [&](const QJsonObject &o, int &proc, int &after, bool &lose) {
+        if (o.value("action").toString() != QLatin1String("scan_poll"))
+            return false;
+        const QString id = o.value("scan_id").toString();
+        lose = false;
+        if (id == sa && aPolls++ == 1) { // A's second poll: taken 900 ms later, answered at once
+            proc = 900;
+            after = 0;
+            return true;
+        }
+        if (id == sb && bPolls++ == 0) { // B's first poll: taken at once (G2), answered after A's
+            proc = 0;
+            after = 700;
+            return true;
+        }
+        return false;
+    };
+    n.liveOn(QStringLiteral("4:xray"));
+    n.start();
+    n.s->open();
+    n.run(20);
+    const QString na = n.s->machine().scanId();
+    sa = na;
+    for (int i = 0; i < 300 && n.sentFor("scan_poll", na) < 2; ++i)
+        n.run(10);
+    CHECK_EQ(n.sentFor("scan_poll", na), 2);
+    const qint64 t0 = n.clock.t;
+    n.host.gen.counter = 2;                        // G2: B starts
+    n.host.onGenerationChanged();
+    const QString nb = n.s->machine().scanId();
+    CHECK(nb != na);
+    sb = nb;
+    n.ev.at(800, [&n]() { n.host.gen.counter = 3; }); // G3, before the host takes A's held poll
+    n.runUntil(t0 + 790);
+    CHECK_EQ(n.sentFor("scan_poll", nb), 1);       // B's only poll so far is out, answered on G2
+    n.runUntil(t0 + 905);                          // A's answer (G3) has come
+    CHECK_EQ(n.s->machine().scanId(), nb);         // it did not restart B
+    CHECK_EQ(n.sentFor("scan_freeze", nb), 0);
+    in = scanNetSourceOf(n.s->lastNetwork().sources, QStringLiteral("service"));
+    CHECK(in != nullptr && in->counter == 2);
+    n.run(1500);                                   // B's own next report of G3
+    in = scanNetSourceOf(n.s->lastNetwork().sources, QStringLiteral("service"));
+    CHECK(in != nullptr && in->counter == 3);
+    CHECK(n.s->machine().scanId() != nb);
+    n.run(20000);
+    CHECK(!n.s->machine().draining());
+    CHECK_EQ(n.host.finals.value(na).size(), 1);
+    CHECK(n.chargesOf(na).isEmpty());
+    CHECK_EQ(n.s->hostRecords(), 0);
+    CHECK_EQ(n.crossEvents, 0);
+}
+
+static int manifestCalls(const World &w)
+{
+    int n = 0;
+    for (const IScanHttp::Request &r : w.server.calls)
+        n += r.url.contains(QLatin1String("/v1/scan/manifest")) ? 1 : 0;
+    return n;
+}
+
+// Review 16.11 (the same shape in scan_caps): an iOS-like host reports its element in scan_caps and scan_progress. A
+// caps query is taken at once on G1 and answered 1.5 s later; meanwhile the current scan's progress moves the element
+// to G2 (a higher counter, or a new monitor start) and B's manifest waits for that caps answer. The late G1 never
+// moves the tuple back (before: G1 restored, B retargeted to it, then G2 again - two more network changes, two more
+// manifest fetches): B is fetched once and runs on G2, nothing restarts it. Then the last caps element (G1, from the
+// open) is read again on an availability event: still the past, the result stays.
+static void caseLateCapsGen()
+{
+    for (const bool newEpoch : {false, true}) {
+        g_case = QStringLiteral("late_caps_gen_%1").arg(QLatin1String(newEpoch ? "left_epoch" : "older_counter"));
+        World w;
+        w.host.capsGen = true;
+        longProbes(w, 3000);
+        int caps = 0;
+        int holdCaps = -1;
+        w.host.script = [&caps, &holdCaps](const QJsonObject &o, int &proc, int &after, bool &lose) {
+            if (o.value("action").toString() != QLatin1String("scan_caps") || caps++ != holdCaps)
+                return false;
+            proc = 0;
+            after = 1500;
+            lose = false;
+            return true;
+        };
+        w.liveOn(QStringLiteral("4:xray"));
+        w.start();                                 // the construction's caps: G1 known before the open
+        w.run(20);
+        w.s->open();                               // G1 joins the tuple
+        w.run(1200);
+        const QString a = w.s->machine().scanId();
+        CHECK(scanning(w));
+        holdCaps = caps;
+        const qint64 tHold = w.clock.t;
+        w.host.onAvailabilityChanged();            // still available: scan_caps asked again (held, G1)
+        w.run(10);
+        CHECK_EQ(w.host.count("scan_caps"), holdCaps + 1);
+        if (newEpoch) {
+            w.host.gen.epoch = 0x7a7a7a7a7a7a7a7aULL; // the extension restarted: a new monitor start
+            w.host.gen.counter = 0;
+        } else {
+            w.host.gen.counter = 2;
+        }
+        const ScanNetSource g2 = w.host.gen;
+        w.run(600);                                // A's next progress carries G2: A ends, B waits for the caps
+        CHECK(w.s->machine().scanId() != a);
+        const int fetched = manifestCalls(w);      // A's and B's
+        w.runUntil(tHold + 1500);                  // the held caps answer (G1) has just come
+        const ScanNetSource *in = scanNetSourceOf(w.s->lastNetwork().sources, QStringLiteral("service"));
+        CHECK(in != nullptr && *in == g2);         // the tuple keeps G2
+        w.run(2000);                               // B started
+        const QString b = w.s->machine().scanId();
+        CHECK_EQ(w.host.count("scan_start"), 2);
+        CHECK_EQ(manifestCalls(w), fetched);       // no manifest fetched again for a restored G1
+        in = scanNetSourceOf(w.s->lastNetwork().sources, QStringLiteral("service"));
+        CHECK(in != nullptr && *in == g2);
+        w.run(20000);
+        CHECK_EQ(w.s->machine().scanId(), b);
+        CHECK_EQ(w.host.count("scan_start"), 2);   // B never restarted
+        CHECK_EQ(w.phase(), QStringLiteral("done"));
+        w.host.onAvailabilityChanged();            // the last caps element read again (G1 from the open)
+        w.run(50);
+        in = scanNetSourceOf(w.s->lastNetwork().sources, QStringLiteral("service"));
+        CHECK(in != nullptr && *in == g2);
+        CHECK_EQ(w.phase(), QStringLiteral("done")); // the result is not voided as "network changed"
+        CHECK_EQ(w.crossEvents, 0);
+    }
+}
+
 // --- property: random answer ORDERS for one start / "not now" retry / stop / network change sequence ---------------
 struct Rng {
     quint64 s;
@@ -3436,6 +3630,8 @@ int main(int argc, char **argv)
     caseDuplicateFinals();
     caseRecordBound();
     caseLateAddRefusal();
+    caseLateProgressOfOlderScan();
+    caseLateCapsGen();
     propertyBytes();
     propertySeats();
     caseStaleBatch();
