@@ -78,6 +78,12 @@ if [ "${1:-}" = "--mutate" ]; then
     "release-bytes-not-reported@@TribeScanner.cpp@@[self, reqId](qint64 bytes) {\n        if (self)\n            self->dispatch(self->m_m.appRequestDone(reqId, bytes, self->now()));@@[self, reqId](qint64 bytes) {\n        if (self)\n            ;"
     "outcomes-bytes-not-reported@@TribeScanner.cpp@@[self, reqId](int, qint64 bytes) {\n        if (self)\n            self->dispatch(self->m_m.appRequestDone(reqId, bytes, self->now()));@@[self, reqId](int, qint64 bytes) {\n        if (self)\n            ;"
     "batch-bytes-not-reported@@TribeScanner.cpp@@        self->dispatch(self->m_m.appRequestDone(reqId, b.bytes, self->now()));@@        ;"
+    "start-refusal-as-accepted@@TribeScanner.cpp@@self->m_m.hostFailed(scanId, r.error, self->now(), /*startAccepted=*/false)@@self->m_m.hostFailed(scanId, r.error, self->now())"
+    "unreached-start-as-accepted@@TribeScanner.cpp@@m_m.hostFailed(a.scanId, hostUnavailableError(), t, /*startAccepted=*/false)@@m_m.hostFailed(a.scanId, hostUnavailableError(), t)"
+    "host-death-not-reported@@TribeScanner.cpp@@        dispatch(m_m.hostFailed(sid, hostUnavailableError(), now()));@@        ;"
+    "lost-scan-ignored@@TribeScanner.cpp@@if (r.error != ScanHostError::UnknownScan || running)@@if (r.error != ScanHostError::UnknownScan)"
+    "dead-host-polled@@TribeScanner.cpp@@if (it->pollInFlight || !hostUp)@@if (it->pollInFlight)"
+    "caps-gen-ignored@@TribeScanner.cpp@@                self->m_capsGenKnown = true;@@                ;"
     "live-probe-digest-trusted@@ScanApiClient.cpp@@                      && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(data.nonce, data.bytes);@@;"
   )
   caught=0; missed=0; broken=0

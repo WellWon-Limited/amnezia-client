@@ -15,9 +15,11 @@
 //    decides (ScanHostContract.h::scanDecodeReply).
 //  - `reply` is called EXACTLY ONCE per sendMessage, on the GUI thread, never from inside sendMessage itself
 //    (queue it: QTimer::singleShot(0, ...) or the platform's queued delivery). An empty QByteArray = no answer
-//    (the host process is gone, the IPC failed, or the host's own bound elapsed - every implementation bounds
-//    its wait; 2 s is enough for every action of the contract, which are all answered at once). Requests may
-//    overlap (a poll, an add and a freeze in flight together); replies may come in any order.
+//    (the host process is gone, the IPC failed, or the host's own bound elapsed). Every implementation bounds
+//    its wait PER ACTION, at most 6 s (the iOS host: scan_start 6 s, scan_add 3.5 s, scan_cancel and stop-all
+//    3 s, every other action 2 s); the coordinator relies only on the answer coming once, not on its timing.
+//    A host whose engine process is not running answers {"error":"no_vpn"} (or nothing). Requests may overlap
+//    (a poll, an add and a freeze in flight together); replies may come in any order.
 //  - Nothing here touches the tunnel: no connect, no stop, no restart, no route change. A host whose engine
 //    lives in the tunnel process (iOS NE, Android Xray service) reports NeedsVpn while that process is not
 //    running and NEVER starts it; the coordinator asks the engine lane for the ordinary user connect
@@ -79,11 +81,12 @@ public:
 
     // The host's own path monitor element of the strict generation tuple (ScanNetworkGeneration.h,
     // plan §2.11a): {source ("ne", "service", "xray_service"), epoch (random per monitor start), counter (path
-    // changes seen)}. false = not known now (the host is not running, or the platform relays it only inside
-    // scan_progress.gen). A host that learns it outside a scan (iOS: the extension's status reply; macOS: the
-    // service's route monitor) should answer it here BEFORE the first scan_start, so the first scan of a host
-    // epoch already carries it in its tuple (see TribeScanner: a source first seen inside a running scan is
-    // folded in only at the next open).
+    // changes seen)}, known OUTSIDE a scan. false = not known here. Two ways to give it, either is enough: answer
+    // it here (e.g. macOS: the service's route monitor), or let the engine put it as "gen" into its scan_caps
+    // reply (the iOS extension does) - the coordinator reads that field itself and uses it when this returns
+    // false. The element joins the tuple at the coordinator's open(); afterwards a change of it (here, in a
+    // scan_caps "gen" or in scan_progress.gen) or its disappearance is a network change. An element seen only
+    // inside scan_progress never joins (TribeScanner.h "Network").
     virtual bool generation(ScanNetSource &out) const = 0;
 
     // Best effort, no reply: end every scan this app started on the host (the Scanner switched off, the app
