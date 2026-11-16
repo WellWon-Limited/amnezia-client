@@ -102,7 +102,8 @@ for rr in d.values():
         "$IOS_DIR/XraySocketCallbackLifecycle.swift" "$IOS_DIR/UpstreamLeaseMachine.swift" \
         "$IOS_DIR/UpstreamLeaseWire.swift" "$IOS_DIR/UpstreamLeaseRenewer.swift" \
         "$IOS_DIR/UpstreamProxyMeter.swift" \
-        "$IOS_DIR/XrayTunables.swift" "$IOS_DIR/PacketTunnelProvider+Upstream.swift"
+        "$IOS_DIR/XrayTunables.swift" "$IOS_DIR/PacketTunnelProvider+Upstream.swift" \
+        "$IOS_DIR/TribeScanHost.swift" "$IOS_DIR/PacketTunnelProvider+Scan.swift"
     echo "NE typecheck passed (awg-apple: $AWG)"
     exit 0
 fi

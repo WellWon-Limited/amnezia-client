@@ -1,0 +1,570 @@
+import Darwin
+import Foundation
+
+// AVPN (Scanner, lane L4; plan ~/avpn-build/plans/provider-pool/scanner-client-plan.md v2.2 §2.2-§2.3, §2.11a):
+// the extension's side of the probe host contract `tribe-scan-v1` (owner: client/core/serviceEngine/
+// ScanHostContract.h). The Go engine (awg-apple patch 0013, ABI libxray-tribe-scan-v1) answers every contract
+// message; this layer relays them and adds only what the extension alone knows:
+//  - the host options of scan_start: the physical interface index. Go binds every probe socket to it itself;
+//    nothing here touches a probe socket, the tunnel's socket callback or the tunnel's failure path;
+//  - the extension's element of the strict network generation tuple ({"source":"ne", epoch, counter},
+//    ScanNetworkGeneration.h) as `gen` of scan_progress, of each access attempt made while the path did not move
+//    since scan_start, and of scan_caps (a host addition: the app learns the element before its first scan);
+//  - the pools of scan_caps lowered to the memory headroom of this moment (os_proc_available_memory);
+//  - stop-all under the lifecycle gate before the tunnel core stops, restarts or changes peer.
+// Reply bytes stay the engine's bytes: an addition is a splice into the top-level JSON object (or into an
+// access attempt object), nothing else changes. No logging of configs, hosts or tokens: action names, scan ids,
+// sizes and codes only.
+//
+// Foundation/Darwin only, host-tested by tests/ScanBridgeTests.swift (run_ios_swift_checks.sh). The provider
+// glue (C symbols, path monitor, call sites) is PacketTunnelProvider+Scan.swift.
+
+// MARK: - network generation element
+
+/// One element of the strict generation tuple: the extension's own path monitor.
+struct TribeScanNetElement: Equatable {
+    static let source = "ne"
+    let epoch: UInt64
+    let counter: Int64
+
+    var epochHex: String { String(format: "%016llx", epoch) }
+    /// Wire form (ScanNetworkGeneration.h::scanNetSourceToJson): the epoch is a 16-hex string.
+    var json: String { "{\"source\":\"\(Self.source)\",\"epoch\":\"\(epochHex)\",\"counter\":\(max(0, counter))}" }
+}
+
+/// What the path monitor saw, reduced to the facts the counter follows (plan §2.11a): whether the path is
+/// usable, the physical interfaces it uses, their addresses and the gateways. Kept in memory as a hash only.
+struct TribeScanPathFacts: Equatable {
+    var satisfied: Bool
+    var interfaces: [String]   // "type:name:index"
+    var addresses: [String]    // "name/numeric address"
+    var gateways: [String]
+
+    var signature: String {
+        "s=\(satisfied ? 1 : 0)|i=\(interfaces.sorted().joined(separator: ","))"
+            + "|a=\(addresses.sorted().joined(separator: ","))|g=\(gateways.sorted().joined(separator: ","))"
+    }
+
+    /// Numeric addresses of the named interfaces (getifaddrs), "name/address".
+    static func addresses(ofInterfaces names: Set<String>) -> [String] {
+        guard !names.isEmpty else { return [] }
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return [] }
+        defer { freeifaddrs(head) }
+        var out: [String] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            guard let addr = entry.pointee.ifa_addr else { continue }
+            let family = Int32(addr.pointee.sa_family)
+            guard family == AF_INET || family == AF_INET6 else { continue }
+            let name = String(cString: entry.pointee.ifa_name)
+            guard names.contains(name) else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let length = socklen_t(family == AF_INET ? MemoryLayout<sockaddr_in>.size : MemoryLayout<sockaddr_in6>.size)
+            guard getnameinfo(addr, length, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            out.append("\(name)/\(String(cString: host))")
+        }
+        return out
+    }
+}
+
+/// The extension's generation source: a random 64-bit epoch chosen when it starts, a counter that grows on
+/// every change of the path signature (the first update is the baseline). The counter never goes back, so an
+/// unchanged element between two moments proves the path did not move in between. Thread-safe.
+final class TribeScanPathGeneration {
+    let epoch: UInt64
+    private let lock = NSLock()
+    private var counter: Int64 = 0
+    private var lastSignature: Int?
+
+    init(epoch: UInt64 = UInt64.random(in: UInt64.min...UInt64.max)) {
+        self.epoch = epoch
+    }
+
+    /// One path update. true = the counter moved.
+    @discardableResult
+    func observe(signature: String) -> Bool {
+        let hash = signature.hashValue
+        lock.lock()
+        defer { lock.unlock() }
+        guard let last = lastSignature else {
+            lastSignature = hash
+            return false
+        }
+        guard last != hash else { return false }
+        lastSignature = hash
+        counter += 1
+        return true
+    }
+
+    var element: TribeScanNetElement {
+        lock.lock()
+        defer { lock.unlock() }
+        return TribeScanNetElement(epoch: epoch, counter: counter)
+    }
+}
+
+// MARK: - memory headroom -> pools of scan_caps
+
+/// The pools this extension can afford now. The engine (Go) has its own guard: no instance below 12 MB of
+/// headroom, the scan ends below 8 MB while one runs; these pools keep a scan inside it instead of failing.
+/// Estimates from the Mac measurements of recipes/awg-apple/README.md "Memory" (one leg instance +3.4 MB with
+/// 12 legs) and awg-probe-plan.md §4 (an awg_mini session 2-3 MB); device gates G1/G2 replace them.
+enum TribeScanCapsPolicy {
+    static let startFloorMB = 12.0   // = the engine's start guard (os_proc_available_memory before an instance)
+    static let runFloorMB = 8.0      // = the engine's run guard
+    static let legInstanceMB = 3.5   // one shared leg instance
+    static let perLegMB = 1.0        // one leg probe in flight (TLS state and buffers), conservative
+    static let perAwgSessionMB = 3.0 // one awg_mini session (pools only when the engine offers the kind)
+
+    struct Pools: Equatable {
+        var full = 0
+        var leg = 0
+        var awg = 0
+    }
+
+    /// nil headroom (not an iOS extension, e.g. the host test) = the engine's pools as they are.
+    static func pools(engine: Pools, availableMB: Double?) -> Pools {
+        guard let mb = availableMB, mb.isFinite else { return engine }
+        guard mb >= startFloorMB else { return Pools() }
+        let spare = mb - runFloorMB
+        let legs = Int(((spare - legInstanceMB) / perLegMB).rounded(.down))
+        let awg = Int((spare / perAwgSessionMB).rounded(.down))
+        return Pools(full: max(0, engine.full),
+                     leg: max(0, min(engine.leg, legs)),
+                     awg: max(0, min(engine.awg, awg)))
+    }
+}
+
+// MARK: - JSON spans (read and splice the engine's reply without re-encoding it)
+
+enum TribeScanJSON {
+    struct Member {
+        let key: String
+        let value: Range<Int>
+    }
+
+    struct Object {
+        let open: Int   // index of "{"
+        let close: Int  // index of "}"
+        let members: [Member]
+
+        func value(_ key: String) -> Range<Int>? { members.first { $0.key == key }?.value }
+    }
+
+    struct Edit {
+        let range: Range<Int>
+        let bytes: [UInt8]
+    }
+
+    private static let quote = UInt8(ascii: "\"")
+    private static let backslash = UInt8(ascii: "\\")
+    private static let openBrace = UInt8(ascii: "{")
+    private static let closeBrace = UInt8(ascii: "}")
+    private static let openBracket = UInt8(ascii: "[")
+    private static let closeBracket = UInt8(ascii: "]")
+    private static let colon = UInt8(ascii: ":")
+    private static let comma = UInt8(ascii: ",")
+
+    private static func isSpace(_ c: UInt8) -> Bool { c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D }
+
+    private static func skipSpace(_ b: [UInt8], _ from: Int, _ end: Int) -> Int {
+        var i = from
+        while i < end, isSpace(b[i]) { i += 1 }
+        return i
+    }
+
+    /// `start` at an opening quote; the index after the closing quote.
+    private static func stringEnd(_ b: [UInt8], _ start: Int, _ end: Int) -> Int? {
+        var i = start + 1
+        while i < end {
+            if b[i] == backslash { i += 2; continue }
+            if b[i] == quote { return i + 1 }
+            i += 1
+        }
+        return nil
+    }
+
+    private static func valueEnd(_ b: [UInt8], _ start: Int, _ end: Int) -> Int? {
+        guard start < end else { return nil }
+        let c = b[start]
+        if c == quote { return stringEnd(b, start, end) }
+        if c == openBrace || c == openBracket {
+            var depth = 0
+            var i = start
+            while i < end {
+                let x = b[i]
+                if x == quote {
+                    guard let e = stringEnd(b, i, end) else { return nil }
+                    i = e
+                    continue
+                }
+                if x == openBrace || x == openBracket {
+                    depth += 1
+                } else if x == closeBrace || x == closeBracket {
+                    depth -= 1
+                    if depth == 0 { return i + 1 }
+                }
+                i += 1
+            }
+            return nil
+        }
+        var i = start
+        while i < end, !isSpace(b[i]), b[i] != comma, b[i] != closeBrace, b[i] != closeBracket { i += 1 }
+        return i > start ? i : nil
+    }
+
+    /// The object whose "{" is the first non-space byte of `range`, its members in order.
+    static func object(_ b: [UInt8], in range: Range<Int>) -> Object? {
+        let end = range.upperBound
+        var i = skipSpace(b, range.lowerBound, end)
+        guard i < end, b[i] == openBrace else { return nil }
+        let open = i
+        var members: [Member] = []
+        i = skipSpace(b, i + 1, end)
+        guard i < end else { return nil }
+        if b[i] == closeBrace { return Object(open: open, close: i, members: []) }
+        while true {
+            guard i < end, b[i] == quote, let keyEnd = stringEnd(b, i, end),
+                  let key = string(b, i..<keyEnd) else { return nil }
+            i = skipSpace(b, keyEnd, end)
+            guard i < end, b[i] == colon else { return nil }
+            i = skipSpace(b, i + 1, end)
+            guard let vEnd = valueEnd(b, i, end) else { return nil }
+            members.append(Member(key: key, value: i..<vEnd))
+            i = skipSpace(b, vEnd, end)
+            guard i < end else { return nil }
+            if b[i] == comma {
+                i = skipSpace(b, i + 1, end)
+                continue
+            }
+            guard b[i] == closeBrace else { return nil }
+            return Object(open: open, close: i, members: members)
+        }
+    }
+
+    /// The top-level object of a whole message (only spaces may follow it).
+    static func topLevel(_ b: [UInt8]) -> Object? {
+        guard let o = object(b, in: 0..<b.count), skipSpace(b, o.close + 1, b.count) == b.count else { return nil }
+        return o
+    }
+
+    /// A string value (with its quotes in `range`) decoded; nil when it is not a string.
+    static func string(_ b: [UInt8], _ range: Range<Int>) -> String? {
+        guard range.count >= 2, b[range.lowerBound] == quote, b[range.upperBound - 1] == quote else { return nil }
+        let inner = b[(range.lowerBound + 1)..<(range.upperBound - 1)]
+        if !inner.contains(backslash) { return String(decoding: inner, as: UTF8.self) }
+        return (try? JSONSerialization.jsonObject(with: Data(b[range]), options: [.fragmentsAllowed])) as? String
+    }
+
+    static func isLiteral(_ b: [UInt8], _ range: Range<Int>, _ literal: String) -> Bool {
+        Array(b[range]) == Array(literal.utf8)
+    }
+
+    /// An integer value; nil for anything else (fraction, exponent, string, null).
+    static func int(_ b: [UInt8], _ range: Range<Int>) -> Int? {
+        guard !range.isEmpty, range.count <= 19 else { return nil }
+        var i = range.lowerBound
+        let negative = b[i] == UInt8(ascii: "-")
+        if negative { i += 1 }
+        guard i < range.upperBound else { return nil }
+        var v = 0
+        while i < range.upperBound {
+            let c = b[i]
+            guard c >= UInt8(ascii: "0"), c <= UInt8(ascii: "9") else { return nil }
+            v = v * 10 + Int(c - UInt8(ascii: "0"))
+            i += 1
+        }
+        return negative ? -v : v
+    }
+
+    /// Absent or null.
+    static func isAbsentOrNull(_ o: Object, _ b: [UInt8], _ key: String) -> Bool {
+        guard let r = o.value(key) else { return true }
+        return isLiteral(b, r, "null")
+    }
+
+    /// Edits that set members of `o`: a present member gets its value replaced, absent ones are appended in
+    /// one insertion before "}" (in the order given).
+    static func setMembers(_ o: Object, _ pairs: [(key: String, raw: String)]) -> [Edit] {
+        var edits: [Edit] = []
+        var appended: [String] = []
+        for pair in pairs {
+            if let r = o.value(pair.key) {
+                edits.append(Edit(range: r, bytes: Array(pair.raw.utf8)))
+            } else {
+                appended.append("\"\(pair.key)\":\(pair.raw)")
+            }
+        }
+        if !appended.isEmpty {
+            let text = (o.members.isEmpty ? "" : ",") + appended.joined(separator: ",")
+            edits.append(Edit(range: o.close..<o.close, bytes: Array(text.utf8)))
+        }
+        return edits
+    }
+
+    /// Non-overlapping edits applied from the end, so earlier ranges stay valid.
+    static func apply(_ b: [UInt8], _ edits: [Edit]) -> [UInt8] {
+        var out = b
+        for e in edits.sorted(by: { $0.range.lowerBound > $1.range.lowerBound }) {
+            out.replaceSubrange(e.range, with: e.bytes)
+        }
+        return out
+    }
+}
+
+// MARK: - the engine (C ABI libxray-tribe-scan-v1)
+
+/// The two C exports of the engine. Each returns malloc'd JSON (never NULL by the ABI) that is released here,
+/// exactly once, after it was copied.
+struct TribeScanEngine {
+    typealias MessageFn = @convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+    typealias StopAllFn = @convention(c) (Int64) -> UnsafeMutablePointer<CChar>?
+
+    let messageFn: MessageFn
+    let stopAllFn: StopAllFn
+    var release: (UnsafeMutablePointer<CChar>) -> Void = { free($0) }
+
+    static let internalError = Array(#"{"error":"internal"}"#.utf8)
+
+    /// The request bytes go to the engine exactly as given (plus the terminating NUL of a C string).
+    func message(_ request: [UInt8], hostOptions: String?) -> [UInt8] {
+        var buffer = request
+        buffer.append(0)
+        let raw: UnsafeMutablePointer<CChar>? = buffer.withUnsafeBufferPointer { bytes in
+            bytes.withMemoryRebound(to: CChar.self) { chars in
+                guard let hostOptions else { return messageFn(chars.baseAddress, nil) }
+                return hostOptions.withCString { messageFn(chars.baseAddress, $0) }
+            }
+        }
+        return take(raw)
+    }
+
+    func stopAll(waitMs: Int64) -> [UInt8] {
+        take(stopAllFn(waitMs))
+    }
+
+    private func take(_ raw: UnsafeMutablePointer<CChar>?) -> [UInt8] {
+        guard let raw else { return Self.internalError }
+        defer { release(raw) }
+        let count = strlen(raw)
+        return raw.withMemoryRebound(to: UInt8.self, capacity: count + 1) {
+            Array(UnsafeBufferPointer(start: $0, count: count))
+        }
+    }
+}
+
+// MARK: - the relay
+
+/// What the provider knows about its path when a scan starts.
+struct TribeScanPathInfo {
+    let bindIndex: UInt32   // the physical interface the tunnel's own sockets use (0 = none known)
+    let satisfied: Bool     // the path is usable now
+    let element: TribeScanNetElement
+}
+
+final class TribeScanHost {
+    static let relayedActions: Set<String> = ["scan_caps", "scan_start", "scan_add", "scan_poll", "scan_freeze",
+                                              "scan_cancel"]
+    /// Host-local action of the app adapter's IScanHost::stopAll (not a contract action; the engine never sees it).
+    static let stopAllAction = "scan_stop_all"
+    static let stopAllWaitMs: Int64 = 2000
+
+    static let unknownActionReply = Data(#"{"error":"unknown_action"}"#.utf8)
+    static let noPathReply = Data(#"{"error":"bad_request","detail":"host_options.bind_interface"}"#.utf8)
+    static let badJSONReply = Data(#"{"error":"bad_request","detail":"json"}"#.utf8)
+
+    private let engine: TribeScanEngine
+    private let gate: XrayNativeLifecycleGate
+    private let path: () -> TribeScanPathInfo
+    private let availableMB: () -> Double?
+    private let log: (String) -> Void
+
+    private let lock = NSLock()
+    private var startedAny = false
+    private var startElements: [(scanId: String, element: TribeScanNetElement)] = []
+
+    init(engine: TribeScanEngine, gate: XrayNativeLifecycleGate, path: @escaping () -> TribeScanPathInfo,
+         availableMB: @escaping () -> Double?, log: @escaping (String) -> Void) {
+        self.engine = engine
+        self.gate = gate
+        self.path = path
+        self.availableMB = availableMB
+        self.log = log
+    }
+
+    /// A scan message of the app: a JSON object whose "action" is a string starting with "scan_". Anything else
+    /// is not this host's (nil): the provider's own dispatch handles it.
+    static func scanMessage(of data: Data) -> (action: String, bytes: [UInt8])? {
+        guard data.count >= 16, data.range(of: Data("\"scan_".utf8)) != nil else { return nil }
+        let bytes = [UInt8](data)
+        guard let o = TribeScanJSON.topLevel(bytes), let r = o.value("action"),
+              let action = TribeScanJSON.string(bytes, r), action.hasPrefix("scan_") else { return nil }
+        return (action, bytes)
+    }
+
+    /// One scan message, answered synchronously (the provider runs it off its message handler).
+    func handle(_ request: [UInt8], action: String) -> Data {
+        if action == Self.stopAllAction {
+            let stopped = stopAll(reason: "app")
+            return Data("{\"type\":\"scan_stop_all_ack\",\"stopped\":\(stopped)}".utf8)
+        }
+        guard Self.relayedActions.contains(action) else {
+            log("Tribe scan: unknown action \(Self.safeToken(action))")
+            return Self.unknownActionReply
+        }
+        guard !request.contains(0) else { return Self.badJSONReply }
+        switch action {
+        case "scan_start":
+            return start(request)
+        case "scan_add":
+            // May launch probe instances: never inside a stop sequence.
+            let reply = gate.withExclusive { engine.message(request, hostOptions: nil) }
+            log("Tribe scan: add request_bytes=\(request.count) reply=\(Self.replyKind(reply))")
+            return Data(decorate(reply))
+        default:
+            let reply = engine.message(request, hostOptions: nil)
+            if action != "scan_poll" {
+                log("Tribe scan: \(action) reply=\(Self.replyKind(reply))")
+            }
+            return Data(decorate(reply))
+        }
+    }
+
+    private func start(_ request: [UInt8]) -> Data {
+        let scanId = Self.requestScanId(request)
+        // Under the gate: a start never interleaves with a stop sequence of the tunnel core.
+        let outcome: (reply: [UInt8], bindIndex: UInt32)? = gate.withExclusive {
+            let info = path()
+            guard info.satisfied, info.bindIndex > 0 else { return nil }
+            lock.lock()
+            startedAny = true
+            if let scanId {
+                startElements.removeAll { $0.scanId == scanId }
+                startElements.append((scanId, info.element))
+                if startElements.count > 4 { startElements.removeFirst(startElements.count - 4) }
+            }
+            lock.unlock()
+            let options = "{\"bind_interface_index\":\(info.bindIndex)}"
+            return (engine.message(request, hostOptions: options), info.bindIndex)
+        }
+        guard let outcome else {
+            log("Tribe scan: start scan=\(Self.safeToken(scanId ?? "")) refused: no physical path")
+            return Self.noPathReply
+        }
+        log("Tribe scan: start scan=\(Self.safeToken(scanId ?? "")) request_bytes=\(request.count) "
+            + "bind_if=\(outcome.bindIndex) reply=\(Self.replyKind(outcome.reply))")
+        return Data(decorate(outcome.reply))
+    }
+
+    /// Ends every running scan (engine reason tunnel_stopped) and waits up to 2 s for its probe instances, under
+    /// the lifecycle gate. Called before the tunnel core stops, restarts or changes peer. Nothing to do (and no
+    /// engine call) while no scan was ever started in this process.
+    @discardableResult
+    func stopAll(reason: String) -> Bool {
+        lock.lock()
+        let started = startedAny
+        lock.unlock()
+        guard started else { return true }
+        let reply = gate.withExclusive { engine.stopAll(waitMs: Self.stopAllWaitMs) }
+        var stopped = false
+        if let o = TribeScanJSON.topLevel(reply), let r = o.value("stopped") {
+            stopped = TribeScanJSON.isLiteral(reply, r, "true")
+        }
+        log("Tribe scan: stop-all reason=\(Self.safeToken(reason)) stopped=\(stopped)")
+        return stopped
+    }
+
+    // MARK: reply additions
+
+    /// The engine's reply with the extension's additions (see the file comment); every other byte unchanged.
+    func decorate(_ reply: [UInt8]) -> [UInt8] {
+        guard let o = TribeScanJSON.topLevel(reply), o.value("error") == nil, let tr = o.value("type"),
+              let type = TribeScanJSON.string(reply, tr) else { return reply }
+        let element = path().element
+        switch type {
+        case "scan_caps":
+            return TribeScanJSON.apply(reply, capsEdits(o, reply, element: element))
+        case "scan_progress":
+            return TribeScanJSON.apply(reply, progressEdits(o, reply, element: element))
+        default:
+            return reply
+        }
+    }
+
+    private func capsEdits(_ o: TribeScanJSON.Object, _ b: [UInt8], element: TribeScanNetElement) -> [TribeScanJSON.Edit] {
+        func pool(_ key: String) -> Int { o.value(key).flatMap { TribeScanJSON.int(b, $0) } ?? 0 }
+        let engine = TribeScanCapsPolicy.Pools(full: pool("max_full_concurrent"), leg: pool("max_leg_concurrent"),
+                                               awg: pool("max_awg_concurrent"))
+        let headroom = availableMB()
+        let now = TribeScanCapsPolicy.pools(engine: engine, availableMB: headroom)
+        var pairs: [(key: String, raw: String)] = []
+        if now != engine {
+            pairs.append(("max_full_concurrent", "\(now.full)"))
+            pairs.append(("max_leg_concurrent", "\(now.leg)"))
+            pairs.append(("max_awg_concurrent", "\(now.awg)"))
+            if let kr = o.value("kinds"),
+               let kinds = (try? JSONSerialization.jsonObject(with: Data(b[kr]))) as? [String] {
+                let keep = kinds.filter {
+                    !(($0 == "xray_full" && now.full == 0) || ($0 == "xray_leg" && now.leg == 0)
+                      || ($0 == "awg_mini" && now.awg == 0))
+                }
+                if let data = try? JSONSerialization.data(withJSONObject: keep) {
+                    pairs.append(("kinds", String(decoding: data, as: UTF8.self)))
+                }
+            }
+            if now.leg == 0 { pairs.append(("dns_plan", "false")) }
+            if now.full == 0 { pairs.append(("can_verify_composite", "false")) }
+            if let headroom { pairs.append(("mem_available_mb", "\(Int(max(0, headroom)))")) }
+        }
+        if TribeScanJSON.isAbsentOrNull(o, b, "gen") { pairs.append(("gen", element.json)) }
+        return TribeScanJSON.setMembers(o, pairs)
+    }
+
+    private func progressEdits(_ o: TribeScanJSON.Object, _ b: [UInt8], element: TribeScanNetElement) -> [TribeScanJSON.Edit] {
+        var edits: [TribeScanJSON.Edit] = []
+        if TribeScanJSON.isAbsentOrNull(o, b, "gen") {
+            edits += TribeScanJSON.setMembers(o, [("gen", element.json)])
+        }
+        // ATTEMPT.gen = the element when the attempt started: known exactly only when the element did not move
+        // since this scan's scan_start (the counter never goes back). Otherwise the attempt keeps no gen and
+        // the app's exclusion rule says "host_gen" (never a false proof).
+        guard let sr = o.value("scan_id"), let scanId = TribeScanJSON.string(b, sr),
+              startElement(of: scanId) == element else { return edits }
+        for key in ["access", "access_close"] {
+            guard let r = o.value(key), let attempt = TribeScanJSON.object(b, in: r),
+                  let att = attempt.value("attempted"), TribeScanJSON.isLiteral(b, att, "true"),
+                  TribeScanJSON.isAbsentOrNull(attempt, b, "gen") else { continue }
+            edits += TribeScanJSON.setMembers(attempt, [("gen", element.json)])
+        }
+        return edits
+    }
+
+    private func startElement(of scanId: String) -> TribeScanNetElement? {
+        lock.lock()
+        defer { lock.unlock() }
+        return startElements.last { $0.scanId == scanId }?.element
+    }
+
+    // MARK: log helpers (never a config, host or token)
+
+    static func safeToken(_ s: String) -> String {
+        guard !s.isEmpty, s.count <= 64, s.unicodeScalars.allSatisfy({
+            ($0.isASCII && CharacterSet.alphanumerics.contains($0)) || "._:-".unicodeScalars.contains($0)
+        }) else { return "#" }
+        return s
+    }
+
+    static func replyKind(_ reply: [UInt8]) -> String {
+        guard let o = TribeScanJSON.topLevel(reply) else { return "raw/\(reply.count)" }
+        if let er = o.value("error") { return "error/\(safeToken(TribeScanJSON.string(reply, er) ?? ""))" }
+        guard let tr = o.value("type") else { return "untyped/\(reply.count)" }
+        return "\(safeToken(TribeScanJSON.string(reply, tr) ?? ""))/\(reply.count)"
+    }
+
+    static func requestScanId(_ request: [UInt8]) -> String? {
+        guard let o = TribeScanJSON.topLevel(request), let r = o.value("scan_id") else { return nil }
+        return TribeScanJSON.string(request, r)
+    }
+}

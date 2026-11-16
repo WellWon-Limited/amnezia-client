@@ -393,6 +393,7 @@ extension PacketTunnelProvider {
             let identity = XraySocketCallbackIdentity(generation: active.generation,
                                                       sessionId: active.sessionId)
             let stopGeneration = xrayRuntimeSession.beginStop()
+            tribeScanStopAllIfUsed(reason: "core_stop") // AVPN (Scanner §2.3): inside the gate, before the core stops
             Socks5Tunnel.quit()
             let done: Bool
             if let identity, xraySocketCallbackRegistry.value(for: identity) != nil {

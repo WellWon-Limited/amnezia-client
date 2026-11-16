@@ -255,6 +255,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
           return
       }
 
+      if tribeHandleScanMessageIfScan(messageData, completionHandler: completionHandler) { return } // AVPN (Scanner §2.3): before the log line below - scan messages carry tokens and configs
+
       guard let message = String(data: messageData, encoding: .utf8) else {
           if let completionHandler {
               completionHandler(nil)
@@ -284,6 +286,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
           completionHandler(nil)
           return
       }
+
+      guard tribeAppActionHasBranch(action) else { tribeAnswerUnknownAction(action, completionHandler: completionHandler); return } // AVPN (Scanner §2.3, R4): every action gets an answer
 
       if action == Constants.kActionStatus {
           handleStatusAppMessage(messageData,
@@ -393,6 +397,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             store.record(source: "ne", event: "stop", fields: stop)
         }
 
+        tribeScanStopAllIfUsed(reason: "tunnel_stop") // AVPN (Scanner §2.3): probes end before any core stops
         cancelPendingOpenVPNReconnect()
         cancelPendingNetworkChangeHandling()
 
