@@ -55,8 +55,10 @@ PageType {
                         ? String(TribeEngine.scannerServiceAction()) : ""
     }
     property bool completed: false              // one read on show (onCompleted), then only on a real change
-    onReasonChanged: if (completed) refreshServiceAction()
-    onNoScanChanged: if (completed) refreshServiceAction()
+    // Deferred: reason and noScan change in one view update, and a handler of one can still read the other (and
+    // isServiceReason) before its binding is re-evaluated - then neither handler read the action.
+    onReasonChanged: if (completed) Qt.callLater(refreshServiceAction)
+    onNoScanChanged: if (completed) Qt.callLater(refreshServiceAction)
     readonly property var svc: (blocked && block.action === "ensureService") ? ScanTexts.serviceState(reason, serviceAction) : ({})
     property bool ensureRunning: false
     readonly property bool serviceBusy: ensureRunning
