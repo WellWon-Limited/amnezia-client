@@ -89,6 +89,7 @@ class AwgApple(ConanFile):
             "tribe_http": True,
             "tribe_stats": True,
             "tribe_scan": True,
+            "tribe_awg": True,
         },
     }
 
@@ -316,6 +317,14 @@ class AwgApple(ConanFile):
                     "api-xray.go api-xray_testhelper.go api-tribescan.go tribescan_other.go "
                     "api-tribescan_test.go"
                 )
+            if self._pins.get("tribe_awg"):
+                # (0014): the AmneziaWG runner against userspace nodes on 127.0.0.1 (the loopback
+                # harness of awg-probe-plan §6.4: happy path through the engine, unknown key and wrong
+                # H1, a live session on node A with the same key while B is probed, one session per
+                # node, spacing, cancel closes the device, interface binding, S4 prime echo,
+                # goroutine and fd leaks). Not under -race: amneziawg-go's own peer timer writes
+                # `duration` outside its lock (device/timers.go:41) and the detector reports it.
+                self.run("go test -count=1 -tags tribescan_testkit ./tribeawg")
             # tribe.11: the userspace direct split is a build gate too (absent before 0009).
             if os.path.exists(os.path.join(self.build_folder, "directsplit.go")):
                 self.run(
