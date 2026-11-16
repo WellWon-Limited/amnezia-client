@@ -213,7 +213,10 @@ M = [
      "    if (lastAskMs > 0 && nowMs - lastAskMs < kScannerOffRefreshMs)\n        return false;\n", "",
      ["build_facade_policy.sh"]),
     ("M61 scanner_off asks for no refresh", "DebugSnapshot.h",
-     "    lastAskMs = nowMs;\n    config.refreshIfStale(kScannerOffRefreshMs);", "    lastAskMs = nowMs;",
+     "    lastAskMs = nowMs;\n    config.refreshIfStale(0);", "    lastAskMs = nowMs;",
+     ["build_facade_policy.sh"]),
+    ("M61b scanner_off refreshes only a config older than a minute", "DebugSnapshot.h",
+     "    config.refreshIfStale(0);", "    config.refreshIfStale(kScannerOffRefreshMs);",
      ["build_facade_policy.sh"]),
 ]
 

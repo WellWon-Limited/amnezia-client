@@ -978,15 +978,23 @@ static void scannerCheckRefusal()
 }
 
 // The server's kill switch, immediate: 404 (scanner_off) -> one /v1/config refresh -> the refreshed switches turn
-// the Scanner off; ten 404s in a minute ask once.
+// the Scanner off; ten 404s in a minute ask once. The fake keeps ConfigService::refreshIfStale's age gate (no
+// fetch while the last one is younger than maxAge): the app fetched its config seconds before the switch went off.
 struct FakeConfigService {
     int asks = 0;
+    int fetches = 0;
     qint64 lastMaxAge = -1;
+    qint64 now = 0;
+    qint64 lastFetchMs = 0;
     QMap<QString, bool> features{{QStringLiteral("scanner"), true}};
     void refreshIfStale(qint64 maxAgeMs)
     {
         ++asks;
         lastMaxAge = maxAgeMs;
+        if (lastFetchMs > 0 && now - lastFetchMs < maxAgeMs)
+            return; // ConfigService::refreshIfStale: the config is "fresh", nothing is fetched
+        ++fetches;
+        lastFetchMs = now;
         features.remove(QStringLiteral("scanner")); // the refreshed config: v1_scanner off = the switches absent
     }
 };
@@ -999,14 +1007,20 @@ static void scannerKillSwitchImmediate()
     CHECK(switches().scanner);
     qint64 last = 0;
     const qint64 t0 = 1'700'000'000'000;
+    cfg.lastFetchMs = t0 - 10'000; // the config came 10 s before the switch went off (seen in the real app, pass 4)
+    cfg.now = t0;
     CHECK(facadeScannerOffRefresh(cfg, last, t0)); // the first 404
-    CHECK(cfg.asks == 1 && cfg.lastMaxAge == kScannerOffRefreshMs);
+    CHECK(cfg.asks == 1 && cfg.fetches == 1);      // fetched although the config was only 10 s old
     CHECK(!switches().scanner);                    // scannerEnabled false -> the page leaves, the entries go
-    for (int i = 1; i < 10; ++i)                   // nine more 404s within the minute
-        CHECK(!facadeScannerOffRefresh(cfg, last, t0 + i * 5000));
-    CHECK(cfg.asks == 1);
-    CHECK(facadeScannerOffRefresh(cfg, last, t0 + kScannerOffRefreshMs)); // a minute later: once more
-    CHECK(cfg.asks == 2);
+    for (int i = 1; i < 10; ++i) {                 // nine more 404s within the minute
+        cfg.now = t0 + i * 5000;
+        CHECK(!facadeScannerOffRefresh(cfg, last, cfg.now));
+    }
+    CHECK(cfg.asks == 1 && cfg.fetches == 1);
+    cfg.features.insert(QStringLiteral("scanner"), true); // the switch came back on meanwhile
+    cfg.now = t0 + kScannerOffRefreshMs;
+    CHECK(facadeScannerOffRefresh(cfg, last, cfg.now)); // a minute later: once more
+    CHECK(cfg.asks == 2 && cfg.fetches == 2);
 }
 
 // Review F1: a light fact goes back with the ask it answers; a fact of an older ask is dropped.

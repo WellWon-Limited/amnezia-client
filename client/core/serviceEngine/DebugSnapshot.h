@@ -1270,6 +1270,9 @@ inline bool scanDeliverLightFact(Scanner &scanner, const ScanLightAsk &ask, quin
 // fresh /v1/config at once through the existing refresh (ConfigService::refreshIfStale, the foreground path; no
 // new timer), at most once per kScannerOffRefreshMs - ten 404s in a minute are one request. The refreshed
 // switches then turn scannerEnabled off and the page leaves; the reverse waits for the periodic fetch.
+// The throttle is the ask's own (lastAskMs): the refresh itself runs whatever the config's age (maxAge 0). With
+// maxAge = kScannerOffRefreshMs a config fetched less than a minute before the 404 was "fresh", nothing was asked,
+// and scanner_off stops every later scan request - the entry points stayed until the periodic fetch (~15 min).
 inline constexpr qint64 kScannerOffRefreshMs = 60000;
 template <typename Config>
 inline bool facadeScannerOffRefresh(Config &config, qint64 &lastAskMs, qint64 nowMs)
@@ -1277,7 +1280,7 @@ inline bool facadeScannerOffRefresh(Config &config, qint64 &lastAskMs, qint64 no
     if (lastAskMs > 0 && nowMs - lastAskMs < kScannerOffRefreshMs)
         return false;
     lastAskMs = nowMs;
-    config.refreshIfStale(kScannerOffRefreshMs);
+    config.refreshIfStale(0);
     return true;
 }
 
