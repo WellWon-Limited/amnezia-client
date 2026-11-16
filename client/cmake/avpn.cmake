@@ -75,6 +75,7 @@ list(APPEND HEADERS
     ${AVPN_SE}/ServiceEngine.h
     ${AVPN_SE}/AvpnEngineQml.h
     ${AVPN_SE}/TribeSupportChat.h
+    ${AVPN_SE}/SupportReportQueue.h
     ${AVPN_SE}/AvpnPushBridge.h
     ${AVPN_SE}/AvpnDeepLinkBridge.h
     ${AVPN_SE}/AvpnIntentBridge.h
@@ -113,6 +114,21 @@ list(APPEND HEADERS
     ${AVPN_SE}/UpstreamLeaseOwner.h
     ${AVPN_SE}/UpstreamLeaseClient.h
     ${AVPN_SE}/XrayProfileSanitizer.h
+    # AVPN Scanner (plan scanner-client-plan.md §5.4; writers in order L6a -> L9 -> L4 -> L5)
+    ${AVPN_SE}/ScanTypes.h
+    ${AVPN_SE}/ScanTunables.h
+    ${AVPN_SE}/ScanNetworkGeneration.h
+    ${AVPN_SE}/ScanClass.h
+    ${AVPN_SE}/ScanPlan.h
+    ${AVPN_SE}/ScanBudget.h
+    ${AVPN_SE}/ScanOutcomes.h
+    ${AVPN_SE}/ScanHostContract.h
+    ${AVPN_SE}/ShadeQueue.h
+    ${AVPN_SE}/ScanMachine.h
+    ${AVPN_SE}/ScanAutoRace.h
+    ${AVPN_SE}/IScanHost.h
+    ${AVPN_SE}/ScanApiClient.h
+    ${AVPN_SE}/TribeScanner.h
 )
 
 set(AVPN_ENGINE_SRC
@@ -148,6 +164,8 @@ set(AVPN_ENGINE_SRC
     ${AVPN_SE}/RuSplitSentinel.cpp
     ${AVPN_SE}/TribeJournal.cpp
     ${AVPN_SE}/UpstreamLeaseClient.cpp
+    ${AVPN_SE}/ScanApiClient.cpp
+    ${AVPN_SE}/TribeScanner.cpp
 )
 list(APPEND SOURCES ${AVPN_ENGINE_SRC})
 
