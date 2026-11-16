@@ -645,6 +645,160 @@ void tRejectedKillSteps()
     }
 }
 
+// F4 addition: an evicted rejected report leaves a notice that rides on the next report's text.
+void tEvictionNotices()
+{
+    World w;
+    auto q = w.open();
+    QStringList ids;
+    qint64 firstCreated = 0;
+    for (int i = 0; i < 6; ++i) { // the 6th rejection evicts the oldest
+        if (i == 0)
+            firstCreated = w.now;
+        ids << rejectOne(*q, QByteArray("R") + QByteArray::number(i));
+        w.now += 60000;
+    }
+    CHECK(q->notices().size() == 1);
+    const Notice n = q->notices().first();
+    CHECK(n.reportId == ids.at(0) && n.createdAtMs == firstCreated);
+    CHECK(n.refused.value(QStringLiteral("log")) == 413 && n.refused.size() == 1);
+    CHECK(n.delivered == QStringList{QStringLiteral("text")});
+    q = w.open();
+    CHECK(q->notices().size() == 1); // journalled
+
+    // The next report's text carries one line per notice, after the user's own text.
+    const QString carrier = q->enqueue(report("Human N", "diag N")).reportId;
+    const QString second = q->enqueue(report("Human M")).reportId;
+    auto d = q->takeNext();
+    CHECK(d && d->reportId == carrier && d->kind == PartKind::Text);
+    CHECK(d->data.startsWith("Human N\n\n") && d->data.contains(defaultNoticeLine(n).toUtf8()));
+    CHECK(d->data.contains("413 for its log") && d->data.contains("delivered: text"));
+    q->fail(carrier, d->partId, Response::RetryNetwork, 0); // not delivered yet: the notice stays
+    CHECK(q->notices().size() == 1);
+    q = w.open();
+    CHECK(q->notices().size() == 1);
+    CHECK(q->entries().at(1).id == second && !q->entries().at(1).text.contains(QStringLiteral("could not be delivered")));
+    // A log ack does not clear it; only the carrying text part's ack does.
+    CHECK(q->ack(carrier, partId(*q, carrier, PartKind::Log)) == AckResult::Acked);
+    CHECK(q->notices().size() == 1);
+    CHECK(q->ack(carrier, partId(*q, carrier, PartKind::Text)) == AckResult::Finished);
+    CHECK(q->notices().isEmpty());
+    q = w.open();
+    CHECK(q->notices().isEmpty());
+
+    // A log-only report gets a text part for the notices; a full text keeps them for a later report.
+    World w2;
+    auto q2 = w2.open();
+    for (int i = 0; i < 6; ++i) {
+        rejectOne(*q2, QByteArray("S") + QByteArray::number(i));
+        w2.now += 1000;
+    }
+    const QString capped = q2->enqueue({{PartKind::Text, QByteArray(q2->limits().maxTextCodePoints, 'a')}}).reportId;
+    CHECK(q2->entries().last().id == capped && q2->entries().last().text.size() == q2->limits().maxTextCodePoints);
+    CHECK(q2->entries().last().noticeIds.isEmpty());
+    const QString logOnly = q2->enqueue(report("", "only a log")).reportId;
+    const Entry &lo = q2->entries().last();
+    CHECK(lo.id == logOnly && lo.partOfKind(PartKind::Text) && lo.noticeIds.size() == 1);
+    CHECK(lo.text.contains(QStringLiteral("could not be delivered")));
+    // The carrier's text refused (422): the notice is free again for the next report.
+    deliverOne(*q2); // capped text
+    d = q2->takeNext();
+    CHECK(d && d->reportId == logOnly && d->kind == PartKind::Text);
+    q2->fail(logOnly, d->partId, Response::Terminal, 422);
+    CHECK(q2->notices().size() == 1);
+    const QString again = q2->enqueue(report("Again")).reportId;
+    CHECK(q2->entries().last().id == again && q2->entries().last().noticeIds.size() == 1);
+
+    // The text delivered while the log still waits: the notice is cleared at once, not carried twice.
+    World w4;
+    auto q4 = w4.open();
+    for (int i = 0; i < 6; ++i) {
+        rejectOne(*q4, QByteArray("U") + QByteArray::number(i));
+        w4.now += 1000;
+    }
+    const QString c4 = q4->enqueue(report("Carrier", "diag")).reportId;
+    CHECK(deliverOne(*q4) == c4 + "/text");
+    CHECK(q4->notices().isEmpty() && q4->count() == 1);
+    q4->enqueue(report("After"));
+    CHECK(q4->entries().last().noticeIds.isEmpty());
+
+        // Bounded: the last 10. These reports' texts are refused (422), so no carrier delivers the notices.
+    World w3;
+    auto q3 = w3.open();
+    QStringList evicted;
+    for (int i = 0; i < 17; ++i) {
+        const QString id = q3->enqueue(report(QByteArray("T") + QByteArray::number(i))).reportId;
+        const auto t = q3->takeNext();
+        CHECK(t && t->reportId == id);
+        q3->fail(id, t->partId, Response::Terminal, 422);
+        evicted << id;
+        w3.now += 1000;
+    }
+    CHECK(q3->notices().size() == q3->limits().maxNotices);
+    CHECK(q3->notices().first().reportId == evicted.at(2) && q3->notices().last().reportId == evicted.at(11));
+}
+
+void tEvictionNoticeKillSteps()
+{
+    for (const char *step : {"evict_before_journal", "evict_after_journal"}) {
+        World w;
+        QString first;
+        {
+            auto q = w.open();
+            for (int i = 0; i < 5; ++i) {
+                const QString id = rejectOne(*q, QByteArray("K") + QByteArray::number(i));
+                if (i == 0)
+                    first = id;
+                w.now += 1000;
+            }
+            const std::string st = step;
+            q->setCrashHook([st](const char *s) { return st != s; });
+            rejectOne(*q, "K5"); // dies between the eviction and its notice / the file removal
+        }
+        auto q = w.open();
+        CHECK(q->rejected().size() == q->limits().maxRejected);
+        CHECK(!QFile::exists(q->rejectedPathFor(first)));
+        CHECK(q->notices().size() == 1 && q->notices().first().reportId == first); // exactly once
+        q = w.open();
+        CHECK(q->notices().size() == 1);
+    }
+    {
+        // Death between the carrying text's ack reaching the report file and the journal write.
+        World w;
+        QString carrier;
+        {
+            auto q = w.open();
+            for (int i = 0; i < 6; ++i) {
+                rejectOne(*q, QByteArray("A") + QByteArray::number(i));
+                w.now += 1000;
+            }
+            carrier = q->enqueue(report("C", "diag C")).reportId;
+            q->setCrashHook([](const char *s) { return qstrcmp(s, "ack_after_persist") != 0; });
+            CHECK(deliverOne(*q) == carrier + "/text");
+            CHECK(q->notices().size() == 1); // died before the journal write
+        }
+        auto q = w.open();
+        CHECK(q->notices().isEmpty()); // the report file says the text was delivered
+        CHECK(partOf(*q, carrier, PartKind::Text)->state == PartState::Acked);
+    }
+    {
+        // Death after the carrier was written: it still carries the notice after a restart (no second copy).
+        World w;
+        {
+            auto q = w.open();
+            for (int i = 0; i < 6; ++i) {
+                rejectOne(*q, QByteArray("B") + QByteArray::number(i));
+                w.now += 1000;
+            }
+            q->enqueue(report("first"));
+        }
+        auto q = w.open();
+        q->enqueue(report("second"));
+        CHECK(q->entries().size() == 2);
+        CHECK(q->entries().at(0).noticeIds.size() == 1 && q->entries().at(1).noticeIds.isEmpty());
+    }
+}
+
 void tLegacyMigration()
 {
     World w;
@@ -1157,6 +1311,34 @@ void tChatRateLimitAndTerminal()
     CHECK(chat3.reportsPending() == 20);
 }
 
+// F4 addition: after six refused logs, the next report's text tells support about the evicted one.
+void tChatEvictionNotice()
+{
+    QTemporaryDir tmp;
+    QNetworkAccessManager nam;
+    FakeBackend be;
+    CHECK(be.start());
+    be.statusFor = [](const QString &p) { return p.startsWith(QLatin1String("/v1/support/attachments")) ? 413 : 200; };
+    avpn::TribeSupportChat chat(&nam, nullptr, tmp.path() + QStringLiteral("/q"));
+    chat.setBaseUrl(be.url());
+    for (int i = 0; i < 6; ++i) {
+        const QString id = chat.submitReport(QStringLiteral("Human %1").arg(i), QStringLiteral("diag %1").arg(i))
+                               .value("id").toString();
+        CHECK(waitFor([&] { return chat.reportResult(id) == QLatin1String("rejected"); }));
+    }
+    CHECK(chat.reportsRejected() == 5);
+    be.statusFor = [](const QString &) { return 200; };
+    const QString next = chat.submitReport(QStringLiteral("Human next"), QStringLiteral("diag next")).value("id").toString();
+    CHECK(waitFor([&] { return chat.reportResult(next) == QLatin1String("delivered"); }));
+    QString lastText;
+    for (const FakeBackend::Req &r : be.got)
+        if (r.path == QLatin1String("/v1/support/messages"))
+            lastText = QString::fromUtf8(r.body);
+    CHECK(lastText.contains(QStringLiteral("Human next")));
+    CHECK(lastText.contains(QStringLiteral("Более ранний отчёт от")));
+    CHECK(lastText.contains(QStringLiteral("413 на лог")) && lastText.contains(QStringLiteral("доставлено: текст")));
+}
+
 // F3: the queue cannot write (storage full): an honest result, never "queued".
 void tChatUnsaved()
 {
@@ -1233,6 +1415,8 @@ int main(int argc, char **argv)
     tRejectedStoreBound();
     tRejectedRetryOnce();
     tRejectedKillSteps();
+    tEvictionNotices();
+    tEvictionNoticeKillSteps();
     tLegacyMigration();
     tAckWhileOtherInFlight();
     tAttachmentParts();
@@ -1244,6 +1428,7 @@ int main(int argc, char **argv)
     tChatOfflineThenOnline();
     tChatRateLimitAndTerminal();
     tChatUnsaved();
+    tChatEvictionNotice();
 #endif
     std::printf("support_report_queue_check: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

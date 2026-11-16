@@ -29,6 +29,12 @@
 //    <dir>/rejected/<report_id>.json (same format); <dir>/outcomes.json = the journal of finished
 //    reports. Moves between the two directories are renames (atomic on one volume); every step of a
 //    move is resolved by load() after a death.
+//  - Eviction notices: when a rejected report is evicted, a small notice (its id, creation time, the
+//    parts the server refused with their HTTP codes, the parts it had delivered) is journalled in the
+//    same atomic write as the eviction, before the file goes. Each notice is appended as one line to
+//    the TEXT part of the next report enqueued (a text part is created when the report has none), so
+//    support learns the earlier report existed; a notice leaves the journal only when such a text
+//    part is acknowledged. At most maxNotices (10), the oldest dropped first; one carrier at a time.
 //  - Bounds: maxReports (20) and maxDiskBytes (32 MiB) over report files, blocked files and live
 //    reservations. reserve() admits a check before its report exists: it holds one slot and the
 //    worst-case file size, so the report the check produces later is never refused for space.
@@ -50,6 +56,7 @@
 
 #include <QByteArray>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -64,6 +71,7 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QTimeZone>
 #include <QUuid>
 
 #include <algorithm>
@@ -181,6 +189,7 @@ struct Limits {
     int maxOutcomes = 32;
     int maxRejected = 5;                              // rejected store: the 5 most recent
     qint64 maxRejectedBytes = qint64(16) * 1024 * 1024; // and at most 16 MiB (5 worst-case reports fit)
+    int maxNotices = 10;                              // eviction notices kept until delivered
 };
 
 inline constexpr int kFormatVersion = 1;
@@ -258,6 +267,15 @@ struct Entry {
     bool retried = false;
     QString storedAt;         // rejected store: the file's path
     bool requeueMark = false; // the file was marked by a retry move that a death interrupted
+    QStringList noticeIds;    // eviction notices appended to this report's text part
+
+    const PartInfo *partOfKind(PartKind k) const
+    {
+        for (const PartInfo &p : parts)
+            if (p.kind == k)
+                return &p;
+        return nullptr;
+    }
 
     bool hasRejected() const
     {
@@ -310,6 +328,27 @@ struct Outcome {
     qint64 atMs = 0;
     QMap<QString, QString> parts; // kind name -> state name
 };
+
+// What support must learn about an evicted rejected report (no payload).
+struct Notice {
+    QString reportId;
+    qint64 createdAtMs = 0;
+    qint64 evictedAtMs = 0;
+    QMap<QString, int> refused; // kind name -> HTTP code
+    QStringList delivered;      // kind names the server had acknowledged
+};
+
+// Machine wording (tests, logs); the app installs a translated one (setNoticeFormatter).
+inline QString defaultNoticeLine(const Notice &n)
+{
+    QStringList refused;
+    for (auto it = n.refused.constBegin(); it != n.refused.constEnd(); ++it)
+        refused << QStringLiteral("%1 for its %2").arg(it.value()).arg(it.key());
+    return QStringLiteral("An earlier report of %1 UTC could not be delivered: the server answered %2; delivered: %3.")
+        .arg(QDateTime::fromMSecsSinceEpoch(n.createdAtMs, QTimeZone::UTC).toString(QStringLiteral("yyyy-MM-dd HH:mm")),
+             refused.join(QStringLiteral(", ")),
+             n.delivered.isEmpty() ? QStringLiteral("nothing") : n.delivered.join(QStringLiteral(", ")));
+}
 
 struct Status {
     ReportState state = ReportState::Unknown;
@@ -407,6 +446,7 @@ public:
         loadRejected();
         for (const auto &[e, path] : toStore)
             storeRejected(e, path);
+        reconcileNotices();
         sortEntries();
         m_maxSeq = 0;
         for (const Entry &e : m_entries)
@@ -529,6 +569,9 @@ public:
     }
 
     const QList<Entry> &rejected() const { return m_rejected; }
+    using NoticeFormatter = std::function<QString(const Notice &)>;
+    void setNoticeFormatter(NoticeFormatter f) { m_noticeLine = f ? std::move(f) : NoticeFormatter(defaultNoticeLine); }
+    const QList<Notice> &notices() const { return m_notices; }
     qint64 rejectedBytes() const
     {
         qint64 sum = 0;
@@ -623,11 +666,17 @@ public:
         p->state = PartState::Acked;
         p->hold = Hold::None;
         p->nextTryAtMs = 0;
+        // The text that carried eviction notices is delivered: support has them now.
+        const QStringList delivered = p->kind == PartKind::Text ? e.noticeIds : QStringList();
         if (!e.hasPending()) {
+            dropNotices(delivered, /*save=*/false); // saved with the outcome in finalize()
             finalize(idx);
             return AckResult::Finished;
         }
         persist(e);
+        if (m_crash && !m_crash("ack_after_persist"))
+            return AckResult::Acked;
+        dropNotices(delivered, /*save=*/true);
         return AckResult::Acked;
     }
 
@@ -946,6 +995,9 @@ private:
         while (!m_rejected.isEmpty()
                && (m_rejected.size() > m_limits.maxRejected || bytes > m_limits.maxRejectedBytes)) {
             const Entry old = m_rejected.first();
+            if (m_crash && !m_crash("evict_before_journal"))
+                return;
+            addNotice(old); // written by the same journal save as the eviction below
             recordOutcome(old.id, ReportState::Rejected, QStringLiteral("evicted:") + rejectReason(old),
                           partStates(old));
             if (m_crash && !m_crash("evict_after_journal"))
@@ -1047,6 +1099,68 @@ private:
         enforceRejectedBound();
     }
 
+    void addNotice(const Entry &e)
+    {
+        Notice n;
+        n.reportId = e.id;
+        n.createdAtMs = e.createdAtMs;
+        n.evictedAtMs = m_clock();
+        for (const PartInfo &p : e.parts) {
+            if (p.state == PartState::Acked)
+                n.delivered << kindName(p.kind);
+            else
+                n.refused.insert(kindName(p.kind), p.lastCode);
+        }
+        for (int i = 0; i < m_notices.size(); ++i)
+            if (m_notices.at(i).reportId == e.id)
+                m_notices.removeAt(i--);
+        m_notices.append(n);
+        while (m_notices.size() > m_limits.maxNotices)
+            m_notices.removeFirst();
+    }
+
+    void dropNotices(const QStringList &ids, bool save)
+    {
+        if (ids.isEmpty())
+            return;
+        const qsizetype before = m_notices.size();
+        m_notices.erase(std::remove_if(m_notices.begin(), m_notices.end(),
+                                       [&](const Notice &n) { return ids.contains(n.reportId); }),
+                        m_notices.end());
+        if (save && m_notices.size() != before)
+            saveOutcomes();
+    }
+
+    // A notice is free unless a queued report still waits to deliver the text that carries it.
+    QStringList freeNoticeIds() const
+    {
+        QSet<QString> carried;
+        for (const Entry &e : m_entries) {
+            const PartInfo *t = e.partOfKind(PartKind::Text);
+            if (t && t->state == PartState::Pending)
+                for (const QString &id : e.noticeIds)
+                    carried.insert(id);
+        }
+        QStringList free;
+        for (const Notice &n : m_notices)
+            if (!carried.contains(n.reportId))
+                free << n.reportId;
+        return free;
+    }
+
+    // After a death between a text ack and the journal write: the report files are the truth.
+    void reconcileNotices()
+    {
+        QStringList delivered;
+        for (const QList<Entry> *list : {&m_entries, &m_rejected})
+            for (const Entry &e : *list) {
+                const PartInfo *t = e.partOfKind(PartKind::Text);
+                if (t && t->state == PartState::Acked)
+                    delivered << e.noticeIds;
+            }
+        dropNotices(delivered, /*save=*/true);
+    }
+
     void dropOutcome(const QString &reportId)
     {
         const qsizetype before = m_outcomes.size();
@@ -1115,6 +1229,32 @@ private:
             }
         }
 
+        // Eviction notices ride on the text part (one line each, within the server's text cap; the rest
+        // waits for a later report). Not for the legacy migration (its id is derived from its content).
+        QStringList noticeIds;
+        if (!bypassBound) {
+            QString combined = text;
+            const QStringList free = freeNoticeIds();
+            for (const Notice &n : m_notices) {
+                if (!free.contains(n.reportId))
+                    continue;
+                const QString line = m_noticeLine(n);
+                const QString next = combined.isEmpty() ? line
+                    : combined + (noticeIds.isEmpty() ? QStringLiteral("\n\n") : QStringLiteral("\n")) + line;
+                if (int(next.toUcs4().size()) > m_limits.maxTextCodePoints)
+                    break;
+                combined = next;
+                noticeIds << n.reportId;
+            }
+            if (!noticeIds.isEmpty()) {
+                text = combined;
+                if (!parts.isEmpty() && parts.first().kind == PartKind::Text)
+                    parts.first().data = combined.toUtf8();
+                else
+                    parts.prepend(PartInput{PartKind::Text, combined.toUtf8()});
+            }
+        }
+
         const qint64 now = m_clock();
         Entry e;
         e.id = forcedId.isEmpty() ? m_ids() : forcedId;
@@ -1123,6 +1263,7 @@ private:
         e.seq = std::max(now, m_maxSeq + 1);
         e.createdAtMs = now;
         e.text = text;
+        e.noticeIds = noticeIds;
         QJsonArray jparts;
         for (const PartInput &in : parts) {
             PartInfo p;
@@ -1144,6 +1285,8 @@ private:
         root.insert(QStringLiteral("seq"), double(e.seq));
         root.insert(QStringLiteral("created_at_ms"), double(e.createdAtMs));
         root.insert(QStringLiteral("parts"), jparts);
+        if (!e.noticeIds.isEmpty())
+            root.insert(QStringLiteral("notice_ids"), QJsonArray::fromStringList(e.noticeIds));
         const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Compact);
         if (bytes.size() > worstCaseFileBytes(m_limits))
             return {EnqueueResult::TooLarge, QString()};
@@ -1207,6 +1350,9 @@ private:
         e.epochLimits = root.value(QStringLiteral("epoch_limits")).toString();
         e.retried = root.value(QStringLiteral("retried")).toBool(false);
         e.requeueMark = root.value(QStringLiteral("requeue")).toBool(false);
+        for (const QJsonValue &v : root.value(QStringLiteral("notice_ids")).toArray())
+            if (isCanonicalUuid(v.toString()))
+                e.noticeIds << v.toString();
         const QJsonArray jparts = root.value(QStringLiteral("parts")).toArray();
         if (e.seq <= 0 || e.createdAtMs < 0 || jparts.isEmpty() || jparts.size() > 3) {
             *why = QStringLiteral("fields");
@@ -1404,9 +1550,23 @@ private:
             j.insert(QStringLiteral("parts"), parts);
             arr.append(j);
         }
+        QJsonArray notices;
+        for (const Notice &n : m_notices) {
+            QJsonObject j;
+            j.insert(QStringLiteral("report_id"), n.reportId);
+            j.insert(QStringLiteral("created_at_ms"), double(n.createdAtMs));
+            j.insert(QStringLiteral("evicted_at_ms"), double(n.evictedAtMs));
+            QJsonObject refused;
+            for (auto it = n.refused.constBegin(); it != n.refused.constEnd(); ++it)
+                refused.insert(it.key(), it.value());
+            j.insert(QStringLiteral("refused"), refused);
+            j.insert(QStringLiteral("delivered"), QJsonArray::fromStringList(n.delivered));
+            notices.append(j);
+        }
         QJsonObject root;
         root.insert(QStringLiteral("v"), 1);
         root.insert(QStringLiteral("outcomes"), arr);
+        root.insert(QStringLiteral("notices"), notices);
         const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Compact);
         QDir().mkpath(m_dir);
         QSaveFile f(outcomesPath());
@@ -1420,10 +1580,28 @@ private:
     void loadOutcomes()
     {
         m_outcomes.clear();
+        m_notices.clear();
         QFile f(outcomesPath());
         if (f.open(QIODevice::ReadOnly)) {
-            const QJsonArray arr =
-                QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("outcomes")).toArray();
+            const QJsonObject jroot = QJsonDocument::fromJson(f.readAll()).object();
+            for (const QJsonValue &jv : jroot.value(QStringLiteral("notices")).toArray()) {
+                const QJsonObject j = jv.toObject();
+                Notice n;
+                n.reportId = j.value(QStringLiteral("report_id")).toString();
+                if (!isCanonicalUuid(n.reportId))
+                    continue;
+                n.createdAtMs = qint64(j.value(QStringLiteral("created_at_ms")).toDouble(0));
+                n.evictedAtMs = qint64(j.value(QStringLiteral("evicted_at_ms")).toDouble(0));
+                const QJsonObject refused = j.value(QStringLiteral("refused")).toObject();
+                for (auto it = refused.constBegin(); it != refused.constEnd(); ++it)
+                    n.refused.insert(it.key(), it.value().toInt());
+                for (const QJsonValue &k : j.value(QStringLiteral("delivered")).toArray())
+                    n.delivered << k.toString();
+                m_notices.append(n);
+            }
+            while (m_notices.size() > m_limits.maxNotices)
+                m_notices.removeFirst();
+            const QJsonArray arr = jroot.value(QStringLiteral("outcomes")).toArray();
             for (const QJsonValue &jv : arr) {
                 const QJsonObject j = jv.toObject();
                 Outcome o;
@@ -1456,6 +1634,8 @@ private:
     QList<Entry> m_rejected; // the rejected store, oldest rejection first
     QString m_ctxApp;
     QString m_ctxLimits;
+    QList<Notice> m_notices; // eviction notices not yet delivered, oldest first
+    NoticeFormatter m_noticeLine = defaultNoticeLine;
     QList<Outcome> m_outcomes;
     QSet<QString> m_finalIds;
     QList<Reservation> m_reservations;
