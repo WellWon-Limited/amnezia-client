@@ -31,9 +31,9 @@
 
 namespace avpn {
 
-// What the iOS host can do as far as the app knows before the extension answered scan_caps (the platform fixture
-// hostIosFull of tests/scan_scenarios.h, except awg_mini: its runner (awg-apple patch 0014) is not opened on iOS;
-// the extension masks the engine's awg_mini pool until it is opened, TribeScanHost.swift awgMiniOffered).
+// What the iOS host can do as far as the app knows before the extension answered scan_caps: the platform fixture
+// hostIosFull of tests/scan_scenarios.h (the extension offers the engine's awg_mini pool, lowered by its memory
+// headroom; the app gates awg_mini by the server switch, the concurrency number and the manifest flag).
 // needsVpn: probes run inside the tunnel extension.
 inline ScanHostCaps iosScanKnownCaps()
 {
@@ -42,7 +42,7 @@ inline ScanHostCaps iosScanKnownCaps()
     c.canVerifyComposite = false;
     c.maxLegConcurrent = 4;
     c.dnsPlan = true;
-    c.maxAwgConcurrent = 0; // 2 once the extension offers the AWG mini runner's pool (patch 0014)
+    c.maxAwgConcurrent = 2;
     c.reachStage = true;
     c.needsVpn = true;
     c.platform = QStringLiteral("ios");

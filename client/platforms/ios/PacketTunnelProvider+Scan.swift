@@ -16,10 +16,11 @@ import os
 // here acts on the tunnel: no connect, stop, restart, route or socket of the tunnel; probe sockets are bound by
 // the engine itself to the index passed in the host options, so a probe's failure stays the probe's.
 //
-// AWG mini probe (patch 0014 is in the engine): this host passes what the runner needs - the physical interface
-// index and, on an AmneziaWG tunnel, `awg_live_peer` (the adapter's current peer) with scan_start - and stops
-// every scan before a peer change of the live tunnel. Its pool stays closed on iOS (TribeScanHost.awgMiniOffered)
-// until the lead opens it; build 140's in-place peer switch must call tribeScanStopAllIfUsed first. The adapter's
+// AWG mini probe (patch 0014): this host passes what the runner needs - the physical interface index and, on an
+// AmneziaWG tunnel, `awg_live_peer` (the adapter's current peer) with scan_start; it refuses awg_mini candidates
+// when that peer cannot be read, and stops every scan before a peer change of the live tunnel. Its pool is
+// offered (lowered by memory headroom); the app gates it. Build 140's in-place peer switch must call
+// tribeScanStopAllIfUsed first (PacketTunnelProvider+DataWatch.swift tribeSwitchConfiguration). The adapter's
 // own backend restarts (TribeRoaming pause/resume, in-place soft restart, fresh port) keep the same peer and are
 // not hooked: a probe session then is wasteful for the probe, not unsafe for the tunnel.
 
@@ -163,24 +164,26 @@ extension PacketTunnelProvider {
                 return TribeScanPathInfo(bindIndex: index, satisfied: satisfied, element: generation.element)
             },
             availableMB: { Self.tribeScanAvailableMB() },
-            liveAwgPeer: { [weak self] in self?.tribeScanLiveAwgPeer() },
+            liveAwgPeer: { [weak self] in self?.tribeScanLiveAwgPeer() ?? .unknown },
             log: { neLog(.info, message: $0) })
     }
 
     /// The live AmneziaWG tunnel's peer for the scan_start host option `awg_live_peer`: the adapter's CURRENT
-    /// peer from its runtime configuration (UAPI), so a peer the tunnel moved to is the one refused. nil on an
-    /// Xray / OpenVPN tunnel, without a running adapter, or when the adapter does not answer within 500 ms. The
-    /// UAPI text (it carries the private key) is parsed here and dropped, never logged or kept.
-    func tribeScanLiveAwgPeer() -> String? {
-        guard protoType == .wireguard, let adapter = wgAdapter else { return nil }
+    /// peer from its runtime configuration (UAPI), so a peer the tunnel moved to is the one refused.
+    /// notAmneziaWG on an Xray / OpenVPN tunnel; unknown on AmneziaWG without a running adapter, without a peer in
+    /// its answer, or when it does not answer within 500 ms (the host then refuses awg_mini candidates). The UAPI
+    /// text (it carries the private key) is parsed here and dropped, never logged or kept.
+    func tribeScanLiveAwgPeer() -> TribeScanHost.LivePeer {
+        guard protoType == .wireguard else { return .notAmneziaWG }
+        guard let adapter = wgAdapter else { return .unknown }
         let done = DispatchSemaphore(value: 0)
         let box = TribeScanPeerBox()
         adapter.getRuntimeConfiguration { uapi in
             box.set(uapi.flatMap { TribeScanHost.awgLivePeerJSON(fromUAPI: $0) })
             done.signal()
         }
-        guard done.wait(timeout: .now() + .milliseconds(500)) == .success else { return nil }
-        return box.value
+        guard done.wait(timeout: .now() + .milliseconds(500)) == .success, let peer = box.value else { return .unknown }
+        return .known(peer)
     }
 
     static func tribeScanAvailableMB() -> Double? {

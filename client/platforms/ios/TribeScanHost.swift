@@ -9,12 +9,13 @@ import Foundation
 //    progress and access attempts with the latest one); with scan_start also the physical interface index (Go
 //    binds every probe socket to it itself; nothing here touches a probe socket, the tunnel's socket callback
 //    or the tunnel's failure path) and, on an AmneziaWG tunnel, the live peer (`awg_live_peer`: the AWG runner
-//    refuses that node);
+//    refuses that node). A start or add with awg_mini candidates on an AmneziaWG tunnel whose live peer is not
+//    known is refused here ({"error":"internal","detail":"awg_live_peer_unknown"}): the runner never runs blind;
 //  - the extension's element of the strict network generation tuple ({"source":"ne", epoch, counter},
 //    ScanNetworkGeneration.h) as `gen` of scan_progress, of each access attempt made while the path did not move
 //    since scan_start, and of scan_caps (a host addition: the app learns the element before its first scan);
-//  - the pools of scan_caps lowered to the memory headroom of this moment (os_proc_available_memory), and
-//    no awg_mini pool while TribeScanHost.awgMiniOffered is false;
+//  - the pools of scan_caps lowered to the memory headroom of this moment (os_proc_available_memory; the
+//    awg_mini pool too: no headroom for one session = pool 0 and no awg_mini kind);
 //  - stop-all under the lifecycle gate before the tunnel core stops, restarts or changes peer.
 // Reply bytes stay the engine's bytes: an addition is a splice into the top-level JSON object (or into an
 // access attempt object), nothing else changes. No logging of configs, hosts or tokens: action names, scan ids,
@@ -113,14 +114,16 @@ final class TribeScanPathGeneration {
 
 /// The pools this extension can afford now. The engine (Go) has its own guard: no instance below 12 MB of
 /// headroom, the scan ends below 8 MB while one runs; these pools keep a scan inside it instead of failing.
-/// Estimates from the Mac measurements of recipes/awg-apple/README.md "Memory" (one leg instance +3.4 MB with
-/// 12 legs) and awg-probe-plan.md §4 (an awg_mini session 2-3 MB); device gates G1/G2 replace them.
+/// From the Mac measurements of recipes/awg-apple/README.md: one leg instance +3.4 MB with 12 legs ("Memory");
+/// awg_mini sessions RSS +5.1-5.5 MB with 1, +6.9-7.2 with 2, +10.2-10.3 with 4 on 18 cores ("awg_mini":
+/// amneziawg-go runs 3 workers per CPU, an iPhone has 6 - an upper bound). Device gates G1/G2/G5 replace them.
 enum TribeScanCapsPolicy {
     static let startFloorMB = 12.0   // = the engine's start guard (os_proc_available_memory before an instance)
     static let runFloorMB = 8.0      // = the engine's run guard
     static let legInstanceMB = 3.5   // one shared leg instance
     static let perLegMB = 1.0        // one leg probe in flight (TLS state and buffers), conservative
-    static let perAwgSessionMB = 3.0 // one awg_mini session (pools only when the engine offers the kind)
+    static let firstAwgSessionMB = 5.5 // the first awg_mini session (its device, netstack and workers)
+    static let perAwgSessionMB = 2.0   // each further session
 
     struct Pools: Equatable {
         var full = 0
@@ -134,7 +137,7 @@ enum TribeScanCapsPolicy {
         guard mb >= startFloorMB else { return Pools() }
         let spare = mb - runFloorMB
         let legs = Int(((spare - legInstanceMB) / perLegMB).rounded(.down))
-        let awg = Int((spare / perAwgSessionMB).rounded(.down))
+        let awg = spare >= firstAwgSessionMB ? 1 + Int(((spare - firstAwgSessionMB) / perAwgSessionMB).rounded(.down)) : 0
         return Pools(full: max(0, engine.full),
                      leg: max(0, min(engine.leg, legs)),
                      awg: max(0, min(engine.awg, awg)))
@@ -246,6 +249,29 @@ enum TribeScanJSON {
             guard b[i] == closeBrace else { return nil }
             return Object(open: open, close: i, members: members)
         }
+    }
+
+    /// The element value ranges of the array whose "[" is the first non-space byte of `range` ([] when it is not
+    /// an array).
+    static func elements(_ b: [UInt8], in range: Range<Int>) -> [Range<Int>] {
+        let end = range.upperBound
+        var i = skipSpace(b, range.lowerBound, end)
+        guard i < end, b[i] == openBracket else { return [] }
+        var out: [Range<Int>] = []
+        i = skipSpace(b, i + 1, end)
+        if i < end, b[i] == closeBracket { return [] }
+        while i < end {
+            guard let vEnd = valueEnd(b, i, end) else { return [] }
+            out.append(i..<vEnd)
+            i = skipSpace(b, vEnd, end)
+            guard i < end else { return [] }
+            if b[i] == comma {
+                i = skipSpace(b, i + 1, end)
+                continue
+            }
+            return b[i] == closeBracket ? out : []
+        }
+        return []
     }
 
     /// The top-level object of a whole message (only spaces may follow it).
@@ -374,30 +400,41 @@ final class TribeScanHost {
     /// Host-local action of the app adapter's IScanHost::stopAll (not a contract action; the engine never sees it).
     static let stopAllAction = "scan_stop_all"
     static let stopAllWaitMs: Int64 = 2000
-    /// The AWG mini runner (awg-apple patch 0014) is in the engine, but its pool is not offered on iOS until the
-    /// lead opens it (device gate G5; build 140's in-place peer switch must call stop-all first). false = caps
-    /// carry max_awg_concurrent 0 and no awg_mini kind, whatever the engine says.
-    static let awgMiniOffered = false
+    /// The AWG mini runner (awg-apple patch 0014) is offered: caps pass the engine's awg_mini pool through, lowered
+    /// by TribeScanCapsPolicy. The app gates it (server switch, concurrency number, manifest flag). false would
+    /// close the pool and drop the kind whatever the engine says.
+    static let awgMiniOffered = true
 
     static let unknownActionReply = Data(#"{"error":"unknown_action"}"#.utf8)
     static let noPathReply = Data(#"{"error":"bad_request","detail":"host_options.bind_interface"}"#.utf8)
     static let badJSONReply = Data(#"{"error":"bad_request","detail":"json"}"#.utf8)
+    /// A start or add with awg_mini candidates on an AmneziaWG tunnel whose live peer could not be read: never
+    /// relayed (the runner could not refuse the live node). Contract pattern: internal + a detail naming the cause.
+    static let livePeerUnknownReply = Data(#"{"error":"internal","detail":"awg_live_peer_unknown"}"#.utf8)
+
+    /// The live tunnel as the AWG runner must know it.
+    enum LivePeer: Equatable {
+        case notAmneziaWG           // Xray / OpenVPN: no AmneziaWG peer to protect
+        case known(String)          // the awg_live_peer object (JSON text)
+        case unknown                // AmneziaWG, but its current peer could not be read
+    }
 
     private let engine: TribeScanEngine
     private let gate: XrayNativeLifecycleGate
     private let path: () -> TribeScanPathInfo
     private let availableMB: () -> Double?
-    private let liveAwgPeer: () -> String?
+    private let liveAwgPeer: () -> LivePeer
     private let log: (String) -> Void
 
     private let lock = NSLock()
     private var startedAny = false
     private var startElements: [(scanId: String, element: TribeScanNetElement)] = []
+    private var livePeerUnknownScans: [String] = [] // scans started on AmneziaWG without a known live peer
 
-    /// liveAwgPeer: the `awg_live_peer` object (JSON text) of the live AmneziaWG tunnel, nil on any other
-    /// tunnel; asked once per scan_start, before the lifecycle gate (it may wait for the WireGuard adapter).
+    /// liveAwgPeer: the live tunnel's AmneziaWG peer; asked once per scan_start, before the lifecycle gate (it may
+    /// wait for the WireGuard adapter).
     init(engine: TribeScanEngine, gate: XrayNativeLifecycleGate, path: @escaping () -> TribeScanPathInfo,
-         availableMB: @escaping () -> Double?, liveAwgPeer: @escaping () -> String? = { nil },
+         availableMB: @escaping () -> Double?, liveAwgPeer: @escaping () -> LivePeer = { .notAmneziaWG },
          log: @escaping (String) -> Void) {
         self.engine = engine
         self.gate = gate
@@ -452,6 +489,16 @@ final class TribeScanHost {
         return (action, bytes)
     }
 
+    /// Whether a scan_start / scan_add carries an awg_mini candidate.
+    static func hasAwgMini(_ request: [UInt8]) -> Bool {
+        guard let o = TribeScanJSON.topLevel(request), let cr = o.value("candidates") else { return false }
+        for element in TribeScanJSON.elements(request, in: cr) {
+            if let c = TribeScanJSON.object(request, in: element), let kr = c.value("kind"),
+               TribeScanJSON.string(request, kr) == "awg_mini" { return true }
+        }
+        return false
+    }
+
     /// One scan message, answered synchronously (the provider runs it off its message handler).
     func handle(_ request: [UInt8], action: String) -> Data {
         if action == Self.stopAllAction {
@@ -467,6 +514,10 @@ final class TribeScanHost {
         case "scan_start":
             return start(request)
         case "scan_add":
+            if let scanId = Self.requestScanId(request), livePeerUnknown(scanId), Self.hasAwgMini(request) {
+                log("Tribe scan: add scan=\(Self.safeToken(scanId)) refused: awg_mini without the live AmneziaWG peer")
+                return Self.livePeerUnknownReply
+            }
             // May launch probe instances: never inside a stop sequence.
             let reply = gate.withExclusive {
                 engine.message(request, hostOptions: Self.hostOptions(element: path().element))
@@ -484,7 +535,13 @@ final class TribeScanHost {
 
     private func start(_ request: [UInt8]) -> Data {
         let scanId = Self.requestScanId(request)
-        let livePeer = liveAwgPeer() // before the gate: it may wait for the WireGuard adapter's queue
+        let live = liveAwgPeer() // before the gate: it may wait for the WireGuard adapter's queue
+        if live == .unknown && Self.hasAwgMini(request) {
+            log("Tribe scan: start scan=\(Self.safeToken(scanId ?? "")) refused: awg_mini without the live AmneziaWG peer")
+            return Self.livePeerUnknownReply
+        }
+        var livePeer: String?
+        if case .known(let peer) = live { livePeer = peer }
         // Under the gate: a start never interleaves with a stop sequence of the tunnel core.
         let outcome: (reply: [UInt8], bindIndex: UInt32)? = gate.withExclusive {
             let info = path()
@@ -495,6 +552,9 @@ final class TribeScanHost {
                 startElements.removeAll { $0.scanId == scanId }
                 startElements.append((scanId, info.element))
                 if startElements.count > 4 { startElements.removeFirst(startElements.count - 4) }
+                livePeerUnknownScans.removeAll { $0 == scanId }
+                if live == .unknown { livePeerUnknownScans.append(scanId) }
+                if livePeerUnknownScans.count > 4 { livePeerUnknownScans.removeFirst(livePeerUnknownScans.count - 4) }
             }
             lock.unlock()
             let options = Self.hostOptions(element: info.element, bindIndex: info.bindIndex, awgLivePeer: livePeer)
@@ -592,6 +652,12 @@ final class TribeScanHost {
             edits += TribeScanJSON.setMembers(attempt, [("gen", element.json)])
         }
         return edits
+    }
+
+    private func livePeerUnknown(_ scanId: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return livePeerUnknownScans.contains(scanId)
     }
 
     private func startElement(of scanId: String) -> TribeScanNetElement? {
