@@ -88,7 +88,7 @@ public:
     bool generation(ScanNetSource &out) const override;
     void stopAll() override;
 
-    QString unavailableReason() const;
+    QString unavailableReason() const override;
     int pendingCount() const { return m_pending.size(); }
 
 private:

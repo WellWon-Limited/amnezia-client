@@ -73,6 +73,15 @@ public:
 
     virtual ScanHostAvailability availability() const = 0;
 
+    // Why availability() is not Available, as a stable code ("" while Available). Desktop (DaemonScanHost):
+    // "connecting" (transient: the first seconds after the app started - the coordinator waits for
+    // onAvailabilityChanged, bounded), "service_off" (no service answers), "service_old" / "service_mismatch"
+    // (the installed service is of another version than the app: the Scanner is unavailable until it is
+    // updated, connecting still works). iOS / Android: "no_vpn" while the tunnel process is not running.
+    // The coordinator maps Unavailable to NoScan "service_off", "service_old" or "service_mismatch" (any other
+    // code = service_off).
+    virtual QString unavailableReason() const = 0;
+
     // Relay one request (compact JSON of a ScanHostContract.h encoder: scan_caps, scan_start, scan_add,
     // scan_poll, scan_freeze, scan_cancel, or any future action - an unknown one must come back as
     // {"error":"unknown_action"} from the engine). See the rules above for `reply`.

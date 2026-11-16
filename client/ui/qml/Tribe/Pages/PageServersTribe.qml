@@ -28,6 +28,8 @@ PageType {
     // AVPN awg31-xray-v1: смена режима транспорта — тоже через PageStart (движок может
     // переподнять туннель ⇒ инвариант §5 «уход с UI выбора сначала» действует и здесь).
     signal pickTransport(string mode)
+    // AVPN (Scanner): the pinned «Запустить сканер» (the second entry into the Scanner; back returns here)
+    signal requestScanner()
 
 
     // iOS: PageController.safeArea* только для Android → max с SafeArea (как PageNotificationsTribe)
@@ -420,8 +422,10 @@ PageType {
             onModeRequested: (m) => root.pickTransport(m)
         }
 
+        // AVPN (Scanner, artboard 16.11): with the `scanner` switch on the hint under the mode is removed (the
+        // mode is visible anyway); switch off = as before
         Text {
-            visible: root.showTransportSelector
+            visible: root.showTransportSelector && !ScanSwitches.scanner
             Layout.fillWidth: true
             Layout.leftMargin: Theme.space.xl
             Layout.rightMargin: Theme.space.xl
@@ -464,6 +468,8 @@ PageType {
                 anchors.fill: parent
                 clip: true
                 topMargin: Theme.space.sm   // воздух под лейблом — скроллится со списком
+                // AVPN (Scanner): air under the last row inside the scroll, above the pinned button
+                bottomMargin: ScanSwitches.scanner ? Theme.space.lg : 0
                 spacing: Theme.space.sm
                 model: root.countries
                 boundsBehavior: Flickable.StopAtBounds
@@ -638,6 +644,26 @@ PageType {
                     text: qsTr("Повторить")
                     onClicked: TribeEngine.kickBootstrap()
                 }
+            }
+        }
+
+        // AVPN (Scanner, artboard «Экран выбора сервера»): «Запустить сканер» pinned on its own band above the
+        // nav (border-top, bg800, padding 12 / 24 / 16), TribeButton primary full width with the radar icon
+        Rectangle {
+            visible: ScanSwitches.scanner
+            Layout.fillWidth: true
+            Layout.preferredHeight: scanButton.implicitHeight + Theme.space.md + Theme.space.lg
+            color: Theme.color.bg800
+            Rectangle { width: parent.width; height: 1; color: Theme.color.border }
+            TribeButton {
+                id: scanButton
+                x: Theme.space.xl
+                y: Theme.space.md
+                width: parent.width - 2 * Theme.space.xl
+                variant: "primary"
+                strokeIcon: "radar"
+                text: ScanTexts.serversButton
+                onClicked: { Haptic.play("light"); root.requestScanner() }
             }
         }
     }
