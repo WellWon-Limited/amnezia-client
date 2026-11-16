@@ -53,6 +53,9 @@
 #ifdef Q_OS_IOS
 #include "IosScanHost.h"      // AVPN Scanner: the app process's path monitor element (iosnetworkwatcher is not in the app)
 #endif
+#ifdef Q_OS_ANDROID
+#include "AndroidScanHost.h"  // AVPN Scanner (lane A3): the app process's network element (NetworkState.kt ScanAppNetwork)
+#endif
 
 #include <algorithm> // AVPN (панель администратора): сортировка строк свипа
 #include "AvpnIntentBridge.h" // AVPN (Task E): консьюмер «намерений» App Intent авто-паузы → pause/resume
@@ -388,6 +391,14 @@ ScanNetFacts ScanEngineAdapter::network() const
     // The app's own path monitor (virtual interfaces prohibited): the physical kind under the VPN. The platform
     // medium is the fallback only - CoreTelephony makes it "cellular" whenever a radio is known, Wi-Fi or not.
     pathKind = IosScanHost::appPathKind();
+#elif defined(Q_OS_ANDROID)
+    // AVPN Scanner (lane A3): the app process's element and the physical kind of the UNDERLYING network (the VPN
+    // network excluded, NetworkState.kt ScanAppNetwork); the platform medium is the fallback only.
+    ScanNetSource app;
+    QString appKind;
+    if (AndroidScanHost::appGeneration(app, &appKind))
+        f.appSources << app;
+    pathKind = appKind;
 #else
     // macOS desktop: the authoritative nw_path_monitor (utun/ipsec/ppp excluded; under the Mac's own VPN its kind
     // comes from the route table's physical default route); the QNetworkInformation fallback of the other

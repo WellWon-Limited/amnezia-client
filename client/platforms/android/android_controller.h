@@ -67,6 +67,10 @@ public:
     // "upstream_lease":{...}} - secret, never logged. true = the activity handed it to the bound service;
     // false = no activity, no bound service, or the Kotlin half is missing (the seat lapses at TTL).
     bool sendUpstreamLeaseSet(const QByteArray &message);
+    // AVPN (Scanner, lane A3): one tribe-scan-v1 message to the Xray service's probe host (activity
+    // scanMessage(id, request) -> Action.SCAN_MESSAGE). The reply comes as scanReplyReceived with the same id.
+    // request = secret (scan token, configs), never logged. true = handed to the bound service.
+    bool sendScanMessage(qint64 id, const QByteArray &request);
 
     static bool initLogging();
     static void messageHandler(QtMsgType type, const QMessageLogContext &context, const QString &message);
@@ -97,6 +101,10 @@ signals:
     void upstreamLeaseEvent(const QVariantMap &upstream);
     // AVPN: the raw JNI event (Android thread) -> decoded on the controller's thread.
     void upstreamStatusReceived(const QByteArray &json);
+    // AVPN (Scanner, lane A3): emitted on the activity's thread (connect queued): the probe host's reply to request
+    // `id`, and its state {"open":bool,"gen":{...}} (ServiceEvent.SCAN_REPLY / SCAN_HOST_STATE).
+    void scanReplyReceived(qint64 id, const QByteArray &reply);
+    void scanHostStateReceived(const QByteArray &json);
 
 private:
     bool isWaitingStatus = true;
@@ -134,6 +142,8 @@ private:
     static void onActivityPaused(JNIEnv *env, jobject thiz);
     static void onActivityResumed(JNIEnv *env, jobject thiz);
     static void onUpstreamStatus(JNIEnv *env, jobject thiz, jstring json); // AVPN (release C), optional native
+    static void onScanReply(JNIEnv *env, jobject thiz, jlong id, jstring reply); // AVPN (Scanner A3), optional
+    static void onScanHostState(JNIEnv *env, jobject thiz, jstring json);        // AVPN (Scanner A3), optional
 
     template <typename Ret, typename ...Args>
     static auto callActivityMethod(const char *methodName, const char *signature, Args &&...args);

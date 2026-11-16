@@ -190,7 +190,21 @@ open class AmneziaVpnService : VpnService() {
                             // AVPN (android-ipc-contract.md section 3 rule 3): a recreated activity learns the
                             // upstream state right after STATUS; nothing for a session without upstream metadata.
                             xrayProtocol?.upstreamStatusEvent()?.let { sendUpstreamStatus(it, clientMessenger) }
+                            // AVPN (Scanner, lane A3): the probe host's state, Xray sessions only.
+                            xrayProtocol?.scanHost?.stateJson()?.let { sendScanHostState(it, clientMessenger) }
                         }
+                    }
+
+                    Action.SCAN_MESSAGE -> {
+                        // AVPN (Scanner, lane A3): relayed to the Xray service's probe host; the reply goes back to
+                        // replyTo with the request's id. Not an Xray session (AmneziaWG, OpenVPN): no probe host
+                        // here (decision A-7) - no_vpn.
+                        val id = msg.data?.getLong(MSG_SCAN_ID) ?: 0L
+                        val request = msg.data?.getString(MSG_SCAN_REQUEST) ?: ""
+                        val replyTo = msg.replyTo?.let { clientMessengers[it] ?: IpcMessenger(it, "ScanReply") }
+                        val reply: (String) -> Unit = { answer -> mainScope.launch { sendScanReply(id, answer, replyTo) } }
+                        val host = if (isConnected) xrayProtocol?.scanHost else null
+                        if (host != null) host.submit(request, reply) else reply("{\"error\":\"no_vpn\"}")
                     }
 
                     Action.UPSTREAM_LEASE_SET -> {
@@ -489,6 +503,27 @@ open class AmneziaVpnService : VpnService() {
     // AVPN (android-ipc-contract.md section 2): the hand-over runs off the main thread (the lease session
     // may wait for its state thread); the reply goes back on the main thread, always.
     @MainThread
+    private fun sendScanReply(id: Long, reply: String, to: IpcMessenger?) {
+        val message = {
+            ServiceEvent.SCAN_REPLY.packToMessage {
+                putLong(MSG_SCAN_ID, id)
+                putString(MSG_SCAN_REPLY, reply)
+            }
+        }
+        if (to != null) to.send(message) else clientMessengers.send(message)
+    }
+
+    // AVPN (Scanner, lane A3): {"open":bool,"gen":{...}} of the probe host, to one messenger or every client.
+    @MainThread
+    private fun sendScanHostState(state: String, to: IpcMessenger? = null) {
+        val message = {
+            ServiceEvent.SCAN_HOST_STATE.packToMessage {
+                putString(MSG_SCAN_STATE, state)
+            }
+        }
+        if (to != null) to.send(message) else clientMessengers.send(message)
+    }
+
     private fun handleUpstreamLeaseSet(message: String?, replyTo: IpcMessenger?) {
         val xray = xrayProtocol
         mainScope.launch {
@@ -586,6 +621,9 @@ open class AmneziaVpnService : VpnService() {
         // AVPN (android-ipc-contract.md section 3 rule 1): changes of an upstream session's status go to every
         // client. Called from the lease session's worker thread. Xray only.
         xrayProtocol?.upstreamStatusSink = { payload -> mainScope.launch { sendUpstreamStatus(payload) } }
+        // AVPN (Scanner, lane A3): the probe host's state changes (open / close / network generation) go to every
+        // client. Called from the host's threads. Xray only.
+        xrayProtocol?.scanStateSink = { state -> mainScope.launch { sendScanHostState(state) } }
 
         if (!checkPermission()) {
             protocolState.value = DISCONNECTED

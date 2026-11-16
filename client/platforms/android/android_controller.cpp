@@ -131,6 +131,18 @@ bool AndroidController::initialize()
             qWarning() << "AndroidController: no onUpstreamStatus in the Kotlin half - upstream lease status off";
         }
     }
+    // AVPN (Scanner, lane A3): the probe host's reply and state, optional the same way (without them the Scanner's
+    // host stays NeedsVpn on Android: every scan ends «Не проверено» / NoScan host_no_vpn).
+    {
+        const JNINativeMethod scanMethods[] = {
+            {"onScanReply", "(JLjava/lang/String;)V", reinterpret_cast<void *>(onScanReply)},
+            {"onScanHostState", "(Ljava/lang/String;)V", reinterpret_cast<void *>(onScanHostState)},
+        };
+        if (!env.registerNativeMethods(QT_ANDROID_CONTROLLER_CLASS, scanMethods, 2)) {
+            env.checkAndClearExceptions(QJniEnvironment::OutputMode::Silent);
+            qWarning() << "AndroidController: no scan natives in the Kotlin half - the Scanner's host is off";
+        }
+    }
 
     // AVPN (Task 9, FCM): natives пуш-сервиса + старт Kotlin-половины (см. avpn_fcm_bridge.cpp).
     // Неуспех НЕ валит контроллер: без Play Services пуши деградируют до поллинга чата.
@@ -187,6 +199,26 @@ bool AndroidController::sendUpstreamLeaseSet(const QByteArray &message)
     QJniEnvironment env;
     if (env.checkAndClearExceptions(QJniEnvironment::OutputMode::Silent)) {
         qWarning() << "AndroidController::sendUpstreamLeaseSet : the activity has no upstreamLeaseSet";
+        return false;
+    }
+    return sent;
+}
+
+// AVPN (Scanner, lane A3): the request carries the scan token and candidate configs - only the id is logged by the
+// caller. A missing Kotlin method is cleared and reads as "not sent".
+bool AndroidController::sendScanMessage(qint64 id, const QByteArray &request)
+{
+    if (request.isEmpty())
+        return false;
+    QJniObject activity = AndroidUtils::getActivity();
+    if (!activity.isValid())
+        return false;
+    const jboolean sent = activity.callMethod<jboolean>(
+        "scanMessage", "(JLjava/lang/String;)Z", jlong(id),
+        QJniObject::fromString(QString::fromUtf8(request)).object<jstring>());
+    QJniEnvironment env;
+    if (env.checkAndClearExceptions(QJniEnvironment::OutputMode::Silent)) {
+        qWarning() << "AndroidController::sendScanMessage : the activity has no scanMessage";
         return false;
     }
     return sent;
@@ -693,6 +725,23 @@ void AndroidController::onActivityResumed(JNIEnv *env, jobject thiz)
     Q_UNUSED(thiz);
 
     emit AndroidController::instance()->activityResumed();
+}
+
+// AVPN (Scanner, lane A3): ServiceEvent.SCAN_REPLY / SCAN_HOST_STATE forwarded by the activity, unchanged.
+// static
+void AndroidController::onScanReply(JNIEnv *env, jobject thiz, jlong id, jstring reply)
+{
+    Q_UNUSED(thiz);
+
+    emit AndroidController::instance()->scanReplyReceived(qint64(id), AndroidUtils::convertJString(env, reply).toUtf8());
+}
+
+// static
+void AndroidController::onScanHostState(JNIEnv *env, jobject thiz, jstring json)
+{
+    Q_UNUSED(thiz);
+
+    emit AndroidController::instance()->scanHostStateReceived(AndroidUtils::convertJString(env, json).toUtf8());
 }
 
 // AVPN (upstream nodes, release C): ServiceEvent.UPSTREAM_STATUS forwarded by the activity

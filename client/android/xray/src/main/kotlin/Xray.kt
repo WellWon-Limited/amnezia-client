@@ -28,6 +28,7 @@ import org.amnezia.vpn.protocol.xray.upstream.UpstreamEnvelopeException
 import org.amnezia.vpn.protocol.xray.upstream.UpstreamLeaseSession
 import org.amnezia.vpn.protocol.xray.upstream.UpstreamMeter
 import org.amnezia.vpn.protocol.xray.upstream.UpstreamMeterScope
+import org.amnezia.vpn.protocol.xray.scan.XrayScanHost
 import org.amnezia.vpn.util.Log
 import org.amnezia.vpn.util.net.InetNetwork
 import org.amnezia.vpn.util.net.ip
@@ -156,6 +157,7 @@ class Xray : Protocol() {
         // AVPN (upstream nodes): an upstream session is accounted from its start; a malformed lease fails the
         // start (never provider traffic without a seat). Created before the tunnel, started after it is up.
         val session = openUpstreamSession(config)
+        var goLimitBytes = 0L // the Go soft limit of this session (the scan host's pools, ScanCapsPolicy)
         try {
             // Inject SOCKS5 auth before starting xray. Re-uses existing credentials if present.
             ensureInboundAuth(xrayJsonConfig)
@@ -181,6 +183,7 @@ class Xray : Protocol() {
             tunnelCounters.reset(counterSource)
             tunInterface = DEFAULT_TUN_INTERFACE
             start(xrayConfig, xrayJsonConfigString, geoDir, vpnBuilder, protect)
+            goLimitBytes = xrayConfig.maxMemory
         } catch (e: Throwable) {
             closeUpstreamSession(session)
             teardownNative()
@@ -188,6 +191,11 @@ class Xray : Protocol() {
         }
 
         session?.start()
+        // AVPN (Scanner, lane A3): probes are admitted only while this core runs (decision A-7); the scan's own
+        // protector is VpnService.protect, the Go soft limit bounds its pools (ScanCapsPolicy).
+        runCatching { scanHost?.open(protect, goLimitBytes) }.onFailure {
+            Log.w(TAG, "Scan host not opened: ${it.javaClass.simpleName}")
+        }
         state.value = CONNECTED
         isRunning = true
     }
@@ -306,6 +314,9 @@ class Xray : Protocol() {
     }
 
     override fun stopVpn() {
+        // AVPN (Scanner, lane A3): every scan ends (bounded) and the host closes BEFORE anything of the tunnel
+        // changes - before the seat release, before the core stops.
+        stopScans("tunnel_stop")
         // AVPN (contract section 6): an upstream session releases its seat through the tunnel BEFORE the core
         // stops, bounded (release 1.5 s + 100 ms, outer wait 2 s); nothing is sent after a terminal answer or
         // while pending. stopVpn runs on the connection scope (IO), never on the main thread.
@@ -528,6 +539,7 @@ class Xray : Protocol() {
     // The core and its socket controllers only; tun2socks keeps the tun fd, so tun0 and the VpnService stay
     // (no reconnect restarts the core: reconnectVpn never starts it). Idempotent.
     private fun stopCoreForTerminalLease() {
+        stopScans("lease_terminal") // outside nativeLock: the stop-all is bounded but may take seconds
         synchronized(nativeLock) {
             if (!coreMayRun && !controllersArmed) return
             if (controllersArmed) {
@@ -560,6 +572,32 @@ class Xray : Protocol() {
         val reply = session.onLeaseSetMessage(message ?: "")
         runCatching { JSONObject(reply).optJSONObject("upstream") }.getOrNull()?.let { recordUpstreamSignature(it) }
         return reply
+    }
+
+    // ---- AVPN: the Scanner's probe host (lane A3) ---------------------------------------------------------------
+
+    @Volatile
+    private var scanHostOrNull: XrayScanHost? = null
+
+    // Receives the probe host's state payload {"open","gen"} on every change (set by the service; any thread).
+    @Volatile
+    var scanStateSink: ((String) -> Unit)? = null
+
+    // Created on first use once this protocol is initialized (it needs the service context), only in the process
+    // that runs it (:amneziaXrayService); null before that.
+    val scanHost: XrayScanHost?
+        get() = scanHostOrNull ?: if (!isInitialized) null else synchronized(this) {
+            scanHostOrNull ?: XrayScanHost(context).also { host ->
+                host.onStateChanged = { state -> scanStateSink?.invoke(state) }
+                scanHostOrNull = host
+            }
+        }
+
+    private fun stopScans(reason: String) {
+        val host = scanHostOrNull ?: return
+        runCatching { host.stopAllAndClose(reason) }.onFailure {
+            Log.w(TAG, "Scan stop-all failed: ${it.javaClass.simpleName}")
+        }
     }
 
     companion object {
