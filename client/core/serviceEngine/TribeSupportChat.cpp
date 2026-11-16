@@ -294,8 +294,12 @@ TribeSupportChat::TribeSupportChat(QNetworkAccessManager *nam, QObject *parent,
         if (!mig.reportId.isEmpty() || mig.result != srq::EnqueueResult::Empty)
             qInfo().noquote() << "[support-queue] legacy pendingDiag migrated result="
                               << srq::enqueueResultName(mig.result) << "id=" << mig.reportId;
+        // F4: rejected reports are retried once in a new context (here: another app version).
+        m_reportQueue->setContext(QCoreApplication::applicationVersion(), QString());
+        const int retried = m_reportQueue->retryRejected();
         qInfo().noquote() << "[support-queue] loaded pending=" << m_reportQueue->count()
-                          << "bytes=" << m_reportQueue->diskBytes();
+                          << "bytes=" << m_reportQueue->diskBytes()
+                          << "rejected=" << m_reportQueue->rejected().size() << "retried=" << retried;
     }
     // dev/E2E: тот же оверрайд control plane, что у AvpnEngineQml.
     const QByteArray envUrl = qgetenv("AVPN_API_URL");
@@ -619,6 +623,24 @@ void TribeSupportChat::applyThread(const QByteArray &json, bool fromCache)
     // «дублируем support.py»). Пусто/отсутствует → маркер 0/пустой список, эффективные
     // геттеры (eff*) падают на вкомпиленные kImageMaxBytes/kVideoMaxBytes/whitelist.
     const QJsonObject lim = root.value(QStringLiteral("limits")).toObject();
+    if (!lim.isEmpty() && m_reportQueue) {
+        // F4: a change of the server's own support limits (as /thread states them) gives every
+        // rejected report its one automatic retry. Key = digest of the limits object.
+        const QString key = QString::fromLatin1(
+            QCryptographicHash::hash(QJsonDocument(lim).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256)
+                .toHex()
+                .left(16));
+        if (key != m_limitsKey) {
+            m_limitsKey = key;
+            m_reportQueue->setContext(QCoreApplication::applicationVersion(), key);
+            const int n = m_reportQueue->retryRejected();
+            if (n > 0) {
+                qInfo().noquote() << "[support-queue] limits changed, rejected re-queued=" << n;
+                reportQueueTouched(QString());
+                pumpReportQueue();
+            }
+        }
+    }
     if (!lim.isEmpty()) {
         if (lim.contains(QStringLiteral("image_max_bytes")))
             m_imageMaxBytes = qint64(lim.value(QStringLiteral("image_max_bytes")).toDouble(0));
@@ -939,14 +961,19 @@ void TribeSupportChat::sendDiagReport(const QString &reportText)
     // именно тогда fire-and-forget терял отчёт навсегда.
     // L9 (F12): the report goes into the on-disk queue (its own id, written before the first send,
     // settled per part) instead of the single overwritten AvpnSupport/pendingDiag setting.
+    // F4: the user asks to send logs - reports the server rejected earlier go again with this one.
+    resendRejectedReports();
     const QVariantMap r = submitReport(QString(), reportText);
     const QString result = r.value(QStringLiteral("result")).toString();
     if (result == QLatin1String("full"))
         emit sendFailed(tr("Отчёты ждут связи: %1. Новая проверка — после отправки").arg(reportsPending()));
     else if (result == QLatin1String("too_large"))
         emit sendFailed(tr("Диагностика больше %1 МБ").arg(m_reportQueue->limits().maxLogBytes / (1024 * 1024)));
-    else if (result != QLatin1String("queued") && result != QLatin1String("io_error"))
+    else if (result == QLatin1String("not_saved"))
+        emit sendFailed(tr("Не удалось сохранить отчёт на устройстве — он не отправлен"));
+    else if (result != QLatin1String("queued") && result != QLatin1String("unsaved_sending"))
         emit sendFailed(tr("Не отправлено (ошибка %1)").arg(result));
+    // unsaved_sending: a direct attempt; its bubble turns «не отправлено» with a toast if it fails.
 }
 
 QString TribeSupportChat::reserveReport()
@@ -997,9 +1024,13 @@ QVariantMap TribeSupportChat::submitReport(const QString &humanText, const QStri
     qInfo().noquote() << "[support-queue] enqueue result=" << srq::enqueueResultName(out.result)
                       << "id=" << out.reportId << "parts=" << parts.size() << "bytes=" << total;
     if (out.result == srq::EnqueueResult::IoError) {
-        // Nothing could be persisted (disk full, no data dir): one direct send while the app runs.
-        sendUnqueuedFallback(human, diag);
-    } else if (out.result == srq::EnqueueResult::Queued) {
+        // F3: nothing is on disk (storage full, no data dir). One direct attempt while the app runs,
+        // reported as such: "unsaved_sending" -> "sent_unsaved" | "not_saved"; never "queued".
+        QString unsavedId;
+        const QString r = sendUnsaved(human, diag, benchJson.toUtf8(), &unsavedId);
+        return answer(r, unsavedId);
+    }
+    if (out.result == srq::EnqueueResult::Queued) {
         reportQueueTouched(out.reportId);
         rebuildMessages();
         pumpReportQueue();
@@ -1009,18 +1040,46 @@ QVariantMap TribeSupportChat::submitReport(const QString &humanText, const QStri
 
 QString TribeSupportChat::reportResult(const QString &reportId) const
 {
+    if (const Unsaved *u = unsavedById(reportId))
+        return u->result.isEmpty() ? QStringLiteral("unsaved_sending") : u->result;
     return srq::reportStateName(m_reportQueue->status(reportId).state);
 }
 
 QVariantMap TribeSupportChat::reportStatus(const QString &reportId) const
 {
-    const srq::Status s = m_reportQueue->status(reportId);
     QVariantMap parts;
+    if (const Unsaved *u = unsavedById(reportId)) {
+        for (auto it = u->parts.constBegin(); it != u->parts.constEnd(); ++it)
+            parts.insert(it.key(), it.value());
+        return {{QStringLiteral("result"), reportResult(reportId)},
+                {QStringLiteral("reason"), QStringLiteral("not_persisted")},
+                {QStringLiteral("parts"), parts},
+                {QStringLiteral("kept"), false}};
+    }
+    const srq::Status s = m_reportQueue->status(reportId);
     for (auto it = s.parts.constBegin(); it != s.parts.constEnd(); ++it)
         parts.insert(it.key(), it.value());
     return {{QStringLiteral("result"), srq::reportStateName(s.state)},
             {QStringLiteral("reason"), s.reason},
-            {QStringLiteral("parts"), parts}};
+            {QStringLiteral("parts"), parts},
+            {QStringLiteral("kept"), s.kept}};
+}
+
+int TribeSupportChat::reportsRejected() const
+{
+    return int(m_reportQueue->rejected().size());
+}
+
+int TribeSupportChat::resendRejectedReports()
+{
+    const int n = m_reportQueue->resendRejected();
+    if (n > 0) {
+        qInfo().noquote() << "[support-queue] rejected re-queued by the user=" << n;
+        reportQueueTouched(QString());
+        rebuildMessages();
+        pumpReportQueue();
+    }
+    return n;
 }
 
 int TribeSupportChat::reportsPending() const
@@ -1033,22 +1092,108 @@ bool TribeSupportChat::reportsFull() const
     return m_reportQueue->full();
 }
 
-void TribeSupportChat::sendUnqueuedFallback(const QString &humanText, const QByteArray &diagBytes)
+// F3: the queue could not persist the report. The text and the log go once through ordinary chat
+// echoes (they turn «не отправлено» with Retry/Discard on failure - the chat's normal unsaved state);
+// the bench copy is attempted once without tracking. The report's result follows the support parts:
+// both acknowledged -> "sent_unsaved", any failure -> "not_saved" at once. No retry, no "queued".
+QString TribeSupportChat::sendUnsaved(const QString &humanText, const QByteArray &diagBytes,
+                                      const QByteArray &benchJson, QString *reportId)
 {
-    if (!humanText.isEmpty())
-        sendText(humanText);
-    if (diagBytes.isEmpty())
-        return;
-    Echo e;
-    e.localId = -(++m_localSeq);
-    e.atMs = QDateTime::currentMSecsSinceEpoch();
-    e.kind = QStringLiteral("log");
-    e.mime = QStringLiteral("text/plain");
-    e.fileName = QStringLiteral("diag.log");
-    e.imageBytes = diagBytes; // text/plain грузится из памяти, как пережатое фото
-    m_echoes.append(e);
+    if (!m_nam || authToken().isEmpty() || (humanText.isEmpty() && diagBytes.isEmpty())) {
+        qInfo().noquote() << "[support-queue] not_saved: no direct attempt possible";
+        return QStringLiteral("not_saved");
+    }
+    Unsaved u;
+    u.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QList<int> echoIds;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (!humanText.isEmpty()) {
+        Echo e;
+        e.localId = -(++m_localSeq);
+        e.body = humanText;
+        e.atMs = now;
+        m_echoes.append(e);
+        echoIds << e.localId;
+        u.parts.insert(QStringLiteral("text"), QStringLiteral("pending"));
+        m_unsavedEcho.insert(e.localId, {u.id, QStringLiteral("text")});
+    }
+    if (!diagBytes.isEmpty()) {
+        Echo e;
+        e.localId = -(++m_localSeq);
+        e.atMs = now;
+        e.kind = QStringLiteral("log");
+        e.mime = QStringLiteral("text/plain");
+        e.fileName = QStringLiteral("diag.log");
+        e.imageBytes = diagBytes; // text/plain грузится из памяти, как пережатое фото
+        m_echoes.append(e);
+        echoIds << e.localId;
+        u.parts.insert(QStringLiteral("log"), QStringLiteral("pending"));
+        m_unsavedEcho.insert(e.localId, {u.id, QStringLiteral("log")});
+    }
+    m_unsaved.append(u);
+    while (m_unsaved.size() > 16)
+        m_unsaved.removeFirst();
+    *reportId = u.id;
+    qInfo().noquote() << "[support-queue] not persisted, direct attempt id=" << u.id
+                      << "parts=" << echoIds.size() << "bytes=" << (humanText.toUtf8().size() + diagBytes.size());
     rebuildMessages();
-    postEcho(m_echoes.last());
+    for (const int localId : std::as_const(echoIds))
+        if (Echo *e = echoByLocalId(localId))
+            postEcho(*e);
+    if (!benchJson.isEmpty()) {
+        QNetworkRequest req{QUrl(m_baseUrl + QStringLiteral("/v1/bench/report"))};
+        req.setRawHeader(QByteArrayLiteral("Authorization"), QByteArrayLiteral("Bearer ") + authToken().toUtf8());
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        QNetworkReply *reply = m_nam->post(req, benchJson);
+        armTimeout(reply, kNetTimeoutMs);
+        const QString id = u.id;
+        connect(reply, &QNetworkReply::finished, this, [reply, id]() {
+            reply->deleteLater();
+            qInfo().noquote() << "[support-queue] not persisted, bench id=" << id << "http="
+                              << reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        });
+    }
+    const Unsaved *now2 = unsavedById(*reportId);
+    return now2 && !now2->result.isEmpty() ? now2->result : QStringLiteral("unsaved_sending");
+}
+
+const TribeSupportChat::Unsaved *TribeSupportChat::unsavedById(const QString &reportId) const
+{
+    for (const Unsaved &u : m_unsaved)
+        if (u.id == reportId)
+            return &u;
+    return nullptr;
+}
+
+void TribeSupportChat::settleUnsavedEcho(int localId, bool ok)
+{
+    const auto it = m_unsavedEcho.find(localId);
+    if (it == m_unsavedEcho.end())
+        return;
+    const QString id = it->first;
+    const QString kind = it->second;
+    m_unsavedEcho.erase(it);
+    for (Unsaved &u : m_unsaved) {
+        if (u.id != id)
+            continue;
+        u.parts.insert(kind, ok ? QStringLiteral("acked") : QStringLiteral("failed"));
+        if (!u.result.isEmpty())
+            return; // already final ("not_saved" at the first failure)
+        if (!ok) {
+            u.result = QStringLiteral("not_saved");
+        } else {
+            bool all = true;
+            for (const QString &st : std::as_const(u.parts))
+                all = all && st == QLatin1String("acked");
+            if (all)
+                u.result = QStringLiteral("sent_unsaved");
+        }
+        if (!u.result.isEmpty()) {
+            qInfo().noquote() << "[support-queue] not persisted id=" << id << "result=" << u.result;
+            emit reportStatusChanged(id, u.result);
+        }
+        return;
+    }
 }
 
 void TribeSupportChat::reportQueueTouched(const QString &reportId)
@@ -1212,6 +1357,7 @@ void TribeSupportChat::postEcho(Echo &echo)
         echo.failed = true;
         rebuildMessages();
         emit sendFailed(tr("Нет авторизации"));
+        settleUnsavedEcho(localId, false); // F3
         return;
     }
 
@@ -1333,6 +1479,7 @@ void TribeSupportChat::postEcho(Echo &echo)
             m_refreshPending = false;
             refresh();
         }
+        settleUnsavedEcho(localId, code >= 200 && code < 300); // F3: an unsaved report's part, if it is one
         if (code >= 200 && code < 300)
             pumpReportQueue(); // L9: the chat just reached the server — due reports go too
     });

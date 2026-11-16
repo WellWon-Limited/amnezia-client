@@ -15,11 +15,20 @@
 //      Log   -> POST /v1/support/attachments text/plain (<= 2 MiB; 413 above)
 //      Bench -> POST /v1/bench/report application/json  (<= 256 KiB, the type doctor schema 5 cap; 413)
 //    A report and each of its parts have their own UUID. A report leaves the queue only when no part
-//    is pending: all acknowledged (Delivered) or some refused with a terminal 4xx (Rejected; the other
-//    parts are still delivered). The result is kept in a bounded journal (ids, result, codes).
+//    is pending: all acknowledged (Delivered: the file goes) or some refused with a terminal 4xx
+//    (Rejected; the other parts are still delivered). The result is kept in a bounded journal.
+//  - Rejected store (F4): a rejected report is never deleted for being rejected. Its file, payload
+//    intact, moves to <dir>/rejected/ (bound: maxRejected 5 most recent and maxRejectedBytes 16 MiB;
+//    beyond it the OLDEST rejected report is removed and the removal journalled "evicted:<reason>";
+//    queued reports are never evicted). It is retried ONCE automatically when the context it was
+//    rejected in changes (setContext: the app version, or the server's support limits as the chat
+//    observes them), and on demand (resendRejected: the user's explicit "send logs"). A retry moves
+//    it back with only its rejected parts pending; rejected again, it returns to the store.
 //  - Files: <dir>/<report_id>.json, one per report, written with QSaveFile BEFORE enqueue returns
 //    Queued and rewritten with QSaveFile on every part state change (payloads base64 + SHA-256);
-//    <dir>/outcomes.json = the journal of finished reports.
+//    <dir>/rejected/<report_id>.json (same format); <dir>/outcomes.json = the journal of finished
+//    reports. Moves between the two directories are renames (atomic on one volume); every step of a
+//    move is resolved by load() after a death.
 //  - Bounds: maxReports (20) and maxDiskBytes (32 MiB) over report files, blocked files and live
 //    reservations. reserve() admits a check before its report exists: it holds one slot and the
 //    worst-case file size, so the report the check produces later is never refused for space.
@@ -170,6 +179,8 @@ struct Limits {
     qint64 benchRateHoldMs = qint64(60) * 60 * 1000; // bench_report_ratelimit_per_hour, window_s=3600
     qint64 reservationTtlMs = qint64(15) * 60 * 1000; // a full check takes minutes, not a quarter hour
     int maxOutcomes = 32;
+    int maxRejected = 5;                              // rejected store: the 5 most recent
+    qint64 maxRejectedBytes = qint64(16) * 1024 * 1024; // and at most 16 MiB (5 worst-case reports fit)
 };
 
 inline constexpr int kFormatVersion = 1;
@@ -239,6 +250,22 @@ struct Entry {
     qint64 fileBytes = 0;
     QList<PartInfo> parts; // canonical order: text, log, bench
     QString text;          // payload of the Text part (small; the chat shows it while pending)
+    // Rejected store only: when and in which context it was rejected; whether its one automatic
+    // retry was used.
+    qint64 rejectedAtMs = 0;
+    QString epochApp;
+    QString epochLimits;
+    bool retried = false;
+    QString storedAt;         // rejected store: the file's path
+    bool requeueMark = false; // the file was marked by a retry move that a death interrupted
+
+    bool hasRejected() const
+    {
+        for (const PartInfo &p : parts)
+            if (p.state == PartState::Rejected)
+                return true;
+        return false;
+    }
 
     bool hasPending() const
     {
@@ -288,6 +315,7 @@ struct Status {
     ReportState state = ReportState::Unknown;
     QString reason;
     QMap<QString, QString> parts;
+    bool kept = false; // Rejected and its payload is in the rejected store (retry / manual resend possible)
 };
 
 class SupportReportQueue {
@@ -296,7 +324,9 @@ public:
     using IdGen = std::function<QString()>;
     // Test hook: returning false at a named step stops the operation there (simulated process death);
     // the test then reopens the queue from disk. Steps: "enqueue_before_commit",
-    // "persist_before_commit", "finalize_after_journal", "migrate_before_key_removal".
+    // "persist_before_commit", "finalize_after_journal", "migrate_before_key_removal",
+    // "reject_after_persist", "reject_after_journal", "evict_after_journal", "requeue_after_mark",
+    // "requeue_after_journal".
     using CrashHook = std::function<bool(const char *step)>;
 
     SupportReportQueue(QString dir, Clock clock, Limits limits = Limits(), IdGen ids = IdGen())
@@ -323,6 +353,7 @@ public:
         loadOutcomes();
         const QDir d(m_dir);
         const QStringList names = d.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+        QList<std::pair<Entry, QString>> toStore; // rejected reports whose move a death interrupted
         for (const QString &name : names) {
             const QString base = name.left(name.size() - 5);
             if (!isCanonicalUuid(base))
@@ -354,18 +385,29 @@ public:
                 continue;
             }
             e.fileBytes = size;
-            if (m_finalIds.contains(base) || !e.hasPending()) {
-                // Settled before the last process died (journal written, file not yet removed).
-                if (!m_finalIds.contains(base))
+            const Outcome *o = latestOutcome(base);
+            if (o && o->result == ReportState::Delivered) {
+                QFile::remove(path); // delivered: died after the journal, before the removal
+                continue;
+            }
+            if ((o && o->result == ReportState::Rejected) || (!e.hasPending() && e.hasRejected())) {
+                // Rejected: died between the final rewrite / the journal and the move. Finish the move.
+                if (!o)
                     recordOutcome(e);
+                toStore.append({e, path});
+                continue;
+            }
+            if (!e.hasPending()) {
+                recordOutcome(e);
                 QFile::remove(path);
                 continue;
             }
             m_entries.append(e);
         }
-        std::sort(m_entries.begin(), m_entries.end(), [](const Entry &a, const Entry &b) {
-            return a.seq != b.seq ? a.seq < b.seq : a.id < b.id;
-        });
+        loadRejected();
+        for (const auto &[e, path] : toStore)
+            storeRejected(e, path);
+        sortEntries();
         m_maxSeq = 0;
         for (const Entry &e : m_entries)
             m_maxSeq = std::max(m_maxSeq, e.seq);
@@ -422,7 +464,7 @@ public:
         if (data.isEmpty())
             return {EnqueueResult::Empty, QString()};
         const QString id = legacyId(data);
-        if (findEntry(id) || m_finalIds.contains(id))
+        if (findEntry(id) || m_finalIds.contains(id) || indexOfRejected(id) >= 0)
             return {EnqueueResult::Queued, id};
         return enqueueImpl({PartInput{PartKind::Log, data}}, QString(), id, /*bypassBound=*/true);
     }
@@ -442,6 +484,62 @@ public:
         st.remove(key);
         st.sync();
         return out;
+    }
+
+    // ── rejected store (F4) ──────────────────────────────────────────────────────────────────
+    // The context a rejection is stamped with: the app version and a fingerprint of the server's
+    // support limits as last observed ("" = not observed yet: never counts as a change).
+    void setContext(const QString &appVersion, const QString &limitsKey)
+    {
+        m_ctxApp = appVersion;
+        m_ctxLimits = limitsKey;
+    }
+
+    // The one automatic retry: every rejected report whose context changed since its rejection and
+    // whose retry is unused goes back into the queue (room permitting; otherwise on a later call).
+    int retryRejected()
+    {
+        int n = 0;
+        for (const QString &id : rejectedIds()) {
+            const int i = indexOfRejected(id);
+            const Entry &e = m_rejected.at(i);
+            if (e.retried)
+                continue;
+            const bool appChanged = !m_ctxApp.isEmpty() && !e.epochApp.isEmpty() && e.epochApp != m_ctxApp;
+            const bool limitsChanged =
+                !m_ctxLimits.isEmpty() && !e.epochLimits.isEmpty() && e.epochLimits != m_ctxLimits;
+            if ((appChanged || limitsChanged) && requeue(i, /*automatic=*/true))
+                ++n;
+        }
+        return n;
+    }
+
+    // The user's explicit "send logs": one rejected report (id) or all of them back into the queue,
+    // whether or not the automatic retry was used. Returns how many moved (room permitting).
+    int resendRejected(const QString &reportId = QString())
+    {
+        int n = 0;
+        for (const QString &id : rejectedIds()) {
+            if (!reportId.isEmpty() && id != reportId)
+                continue;
+            if (requeue(indexOfRejected(id), /*automatic=*/false))
+                ++n;
+        }
+        return n;
+    }
+
+    const QList<Entry> &rejected() const { return m_rejected; }
+    qint64 rejectedBytes() const
+    {
+        qint64 sum = 0;
+        for (const Entry &e : m_rejected)
+            sum += e.fileBytes;
+        return sum;
+    }
+    QString rejectedDir() const { return QDir(m_dir).filePath(QStringLiteral("rejected")); }
+    QString rejectedPathFor(const QString &reportId) const
+    {
+        return QDir(rejectedDir()).filePath(reportId + QStringLiteral(".json"));
     }
 
     // ── delivery ─────────────────────────────────────────────────────────────────────────────
@@ -616,6 +714,14 @@ public:
             s.parts = partStates(m_entries.at(idx));
             return s;
         }
+        const int ri = indexOfRejected(reportId);
+        if (ri >= 0) {
+            s.state = ReportState::Rejected;
+            s.reason = rejectReason(m_rejected.at(ri));
+            s.parts = partStates(m_rejected.at(ri));
+            s.kept = true;
+            return s;
+        }
         for (int i = int(m_outcomes.size()) - 1; i >= 0; --i) {
             const Outcome &o = m_outcomes.at(i);
             if (o.id == reportId) {
@@ -754,6 +860,203 @@ private:
     {
         const int i = indexOf(reportId);
         return i < 0 ? nullptr : &m_entries.at(i);
+    }
+
+    int indexOfRejected(const QString &reportId) const
+    {
+        for (int i = 0; i < m_rejected.size(); ++i)
+            if (m_rejected.at(i).id == reportId)
+                return i;
+        return -1;
+    }
+
+    QStringList rejectedIds() const
+    {
+        QStringList ids;
+        for (const Entry &e : m_rejected)
+            ids << e.id;
+        return ids;
+    }
+
+    const Outcome *latestOutcome(const QString &reportId) const
+    {
+        for (int i = int(m_outcomes.size()) - 1; i >= 0; --i)
+            if (m_outcomes.at(i).id == reportId)
+                return &m_outcomes.at(i);
+        return nullptr;
+    }
+
+    static QString rejectReason(const Entry &e)
+    {
+        QStringList reasons;
+        for (const PartInfo &p : e.parts)
+            if (p.state == PartState::Rejected)
+                reasons << QStringLiteral("%1:%2").arg(kindName(p.kind)).arg(p.lastCode);
+        return reasons.join(QLatin1Char(','));
+    }
+
+    void sortEntries()
+    {
+        std::sort(m_entries.begin(), m_entries.end(), [](const Entry &a, const Entry &b) {
+            return a.seq != b.seq ? a.seq < b.seq : a.id < b.id;
+        });
+    }
+
+    // Oldest rejection first: eviction takes the front.
+    void sortRejected()
+    {
+        std::sort(m_rejected.begin(), m_rejected.end(), [](const Entry &a, const Entry &b) {
+            if (a.rejectedAtMs != b.rejectedAtMs)
+                return a.rejectedAtMs < b.rejectedAtMs;
+            return a.seq != b.seq ? a.seq < b.seq : a.id < b.id;
+        });
+    }
+
+    static bool moveFile(const QString &from, const QString &to)
+    {
+        if (QFile::exists(to))
+            QFile::remove(to); // a stale copy of the same report: the source is the newer state
+        return QFile::rename(from, to);
+    }
+
+    // A settled report with a rejected part goes to the rejected store, payload intact.
+    void storeRejected(Entry e, const QString &from)
+    {
+        for (PartInfo &p : e.parts)
+            if (p.state == PartState::Pending)
+                p.state = PartState::Rejected; // a stale state in the file (the final rewrite failed)
+        QDir().mkpath(rejectedDir());
+        const QString to = rejectedPathFor(e.id);
+        if (moveFile(from, to)) {
+            e.storedAt = to;
+        } else {
+            e.storedAt = from; // stays where it is; the next load() moves it (the journal says rejected)
+            m_problems << QStringLiteral("move_failed:%1").arg(e.id);
+        }
+        e.fileBytes = QFileInfo(e.storedAt).size();
+        m_rejected.append(e);
+        enforceRejectedBound();
+    }
+
+    // Beyond the store's bound the OLDEST rejected report goes; the removal is journalled first.
+    void enforceRejectedBound()
+    {
+        sortRejected();
+        qint64 bytes = rejectedBytes();
+        while (!m_rejected.isEmpty()
+               && (m_rejected.size() > m_limits.maxRejected || bytes > m_limits.maxRejectedBytes)) {
+            const Entry old = m_rejected.first();
+            recordOutcome(old.id, ReportState::Rejected, QStringLiteral("evicted:") + rejectReason(old),
+                          partStates(old));
+            if (m_crash && !m_crash("evict_after_journal"))
+                return;
+            QFile::remove(old.storedAt);
+            bytes -= old.fileBytes;
+            m_rejected.removeFirst();
+        }
+    }
+
+    // Moves rejected report i back into the queue with its rejected parts pending. Steps: mark the
+    // file (parts pending, "requeue"), drop the rejection from the journal, rename into the queue
+    // directory; load() completes a move interrupted after the mark. false = no room / I/O failure.
+    bool requeue(int i, bool automatic)
+    {
+        Entry e = m_rejected.at(i);
+        if (indexOf(e.id) >= 0 || !admits(liveReservations(QString()), e.fileBytes))
+            return false;
+        for (PartInfo &p : e.parts)
+            if (p.state == PartState::Rejected) {
+                p.state = PartState::Pending;
+                p.attempts = 0;
+                p.hold = Hold::None;
+                p.nextTryAtMs = 0;
+            }
+        if (automatic)
+            e.retried = true;
+        if (!persist(e, e.storedAt, /*requeueMark=*/true))
+            return false;
+        if (m_crash && !m_crash("requeue_after_mark"))
+            return false;
+        dropOutcome(e.id);
+        if (m_crash && !m_crash("requeue_after_journal"))
+            return false;
+        if (!moveFile(e.storedAt, pathFor(e.id)))
+            return false; // the mark stays: the next load() finishes the move
+        m_rejected.removeAt(i);
+        e.storedAt.clear();
+        m_entries.append(e);
+        sortEntries();
+        persist(m_entries[indexOf(e.id)]); // best effort: clears the mark
+        return true;
+    }
+
+    void loadRejected()
+    {
+        m_rejected.clear();
+        const QDir rd(rejectedDir());
+        const QStringList names = rd.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+        for (const QString &name : names) {
+            const QString base = name.left(name.size() - 5);
+            if (!isCanonicalUuid(base))
+                continue;
+            const QString path = rd.filePath(name);
+            QFile rf(path);
+            if (!rf.open(QIODevice::ReadOnly)) {
+                m_problems << QStringLiteral("unreadable:rejected:%1").arg(base); // left in place
+                continue;
+            }
+            const QByteArray raw = rf.readAll();
+            rf.close();
+            Entry e;
+            QString why;
+            const Parse p = parseEntry(raw, base, &e, &why);
+            if (p == Parse::Future) {
+                m_problems << QStringLiteral("future:rejected:%1").arg(base);
+                continue;
+            }
+            if (p == Parse::Corrupt) {
+                QFile::remove(path);
+                m_problems << QStringLiteral("corrupt:%1:%2").arg(base, why);
+                recordOutcome(base, ReportState::Rejected, QStringLiteral("corrupt:") + why, {});
+                continue;
+            }
+            e.fileBytes = QFileInfo(path).size();
+            e.storedAt = path;
+            if (indexOf(base) >= 0) {
+                QFile::remove(path); // a stale copy of a report that is queued again
+                continue;
+            }
+            const Outcome *o = latestOutcome(base);
+            if (o && o->reason.startsWith(QLatin1String("evicted:"))) {
+                QFile::remove(path); // evicted: died after the journal, before the removal
+                continue;
+            }
+            if (e.requeueMark) { // died inside a retry move: finish it
+                dropOutcome(base);
+                if (moveFile(path, pathFor(base))) {
+                    e.storedAt.clear();
+                    m_entries.append(e);
+                    continue;
+                }
+            }
+            for (PartInfo &part : e.parts)
+                if (part.state == PartState::Pending && !e.requeueMark)
+                    part.state = PartState::Rejected;
+            m_rejected.append(e);
+        }
+        enforceRejectedBound();
+    }
+
+    void dropOutcome(const QString &reportId)
+    {
+        const qsizetype before = m_outcomes.size();
+        m_outcomes.erase(std::remove_if(m_outcomes.begin(), m_outcomes.end(),
+                                        [&](const Outcome &o) { return o.id == reportId; }),
+                         m_outcomes.end());
+        if (m_outcomes.size() != before) {
+            rebuildFinalIds();
+            saveOutcomes();
+        }
     }
 
     void clearInFlightIf(const QString &reportId, const QString &partId)
@@ -899,6 +1202,11 @@ private:
         }
         e.seq = qint64(root.value(QStringLiteral("seq")).toDouble(0));
         e.createdAtMs = qint64(root.value(QStringLiteral("created_at_ms")).toDouble(-1));
+        e.rejectedAtMs = std::max<qint64>(0, qint64(root.value(QStringLiteral("rejected_at_ms")).toDouble(0)));
+        e.epochApp = root.value(QStringLiteral("epoch_app")).toString();
+        e.epochLimits = root.value(QStringLiteral("epoch_limits")).toString();
+        e.retried = root.value(QStringLiteral("retried")).toBool(false);
+        e.requeueMark = root.value(QStringLiteral("requeue")).toBool(false);
         const QJsonArray jparts = root.value(QStringLiteral("parts")).toArray();
         if (e.seq <= 0 || e.createdAtMs < 0 || jparts.isEmpty() || jparts.size() > 3) {
             *why = QStringLiteral("fields");
@@ -982,9 +1290,9 @@ private:
 
     // Rewrites the report file with the index's part states (payloads unchanged). A failure leaves
     // the previous file: after a death the part is sent again (at least once).
-    bool persist(Entry &e)
+    bool persist(Entry &e, const QString &at = QString(), bool requeueMark = false)
     {
-        const QString path = pathFor(e.id);
+        const QString path = at.isEmpty() ? pathFor(e.id) : at;
         QFile in(path);
         if (!in.open(QIODevice::ReadOnly))
             return false;
@@ -1002,6 +1310,11 @@ private:
             jparts[i] = o;
         }
         root.insert(QStringLiteral("parts"), jparts);
+        root.insert(QStringLiteral("rejected_at_ms"), double(e.rejectedAtMs));
+        root.insert(QStringLiteral("epoch_app"), e.epochApp);
+        root.insert(QStringLiteral("epoch_limits"), e.epochLimits);
+        root.insert(QStringLiteral("retried"), e.retried);
+        root.insert(QStringLiteral("requeue"), requeueMark);
         const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Compact);
         QSaveFile f(path);
         if (!f.open(QIODevice::WriteOnly) || f.write(bytes) != bytes.size()) {
@@ -1018,28 +1331,39 @@ private:
         return true;
     }
 
-    // Every part settled: journal first, then the file goes. A death in between is resolved by load().
+    // Every part settled. Delivered: journal first, then the file goes. Rejected (F4): the final part
+    // states are written, the rejection journalled, then the file moves to the rejected store with its
+    // payload. A death between any two steps is resolved by load().
     void finalize(int idx)
     {
-        const Entry e = m_entries.at(idx);
-        recordOutcome(e);
-        if (m_crash && !m_crash("finalize_after_journal"))
+        if (!m_entries.at(idx).hasRejected()) {
+            const Entry e = m_entries.at(idx);
+            recordOutcome(e);
+            if (m_crash && !m_crash("finalize_after_journal"))
+                return;
+            QFile::remove(pathFor(e.id));
+            m_entries.removeAt(idx);
             return;
-        QFile::remove(pathFor(e.id));
+        }
+        Entry &live = m_entries[idx];
+        live.rejectedAtMs = m_clock();
+        live.epochApp = m_ctxApp;
+        live.epochLimits = m_ctxLimits;
+        persist(live); // best effort: every non-acked part in the store counts as rejected anyway
+        if (m_crash && !m_crash("reject_after_persist"))
+            return;
+        const Entry e = live;
+        recordOutcome(e);
+        if (m_crash && !m_crash("reject_after_journal"))
+            return;
         m_entries.removeAt(idx);
+        storeRejected(e, pathFor(e.id));
     }
 
     void recordOutcome(const Entry &e)
     {
-        QStringList reasons;
-        bool rejected = false;
-        for (const PartInfo &p : e.parts)
-            if (p.state == PartState::Rejected) {
-                rejected = true;
-                reasons << QStringLiteral("%1:%2").arg(kindName(p.kind)).arg(p.lastCode);
-            }
-        recordOutcome(e.id, rejected ? ReportState::Rejected : ReportState::Delivered,
-                      reasons.join(QLatin1Char(',')), partStates(e));
+        recordOutcome(e.id, e.hasRejected() ? ReportState::Rejected : ReportState::Delivered, rejectReason(e),
+                      partStates(e));
     }
 
     void recordOutcome(const QString &id, ReportState result, const QString &reason,
@@ -1129,6 +1453,9 @@ private:
     IdGen m_ids;
     CrashHook m_crash;
     QList<Entry> m_entries; // sorted by (seq, id)
+    QList<Entry> m_rejected; // the rejected store, oldest rejection first
+    QString m_ctxApp;
+    QString m_ctxLimits;
     QList<Outcome> m_outcomes;
     QSet<QString> m_finalIds;
     QList<Reservation> m_reservations;

@@ -112,6 +112,37 @@ const PartInfo *partOf(const SupportReportQueue &q, const QString &reportId, Par
     return nullptr;
 }
 
+// The decoded payload of one part as stored in a report file ("" when absent or broken).
+QByteArray storedPayload(const QString &path, PartKind kind)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return QByteArray();
+    const QJsonArray parts = QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("parts")).toArray();
+    for (const QJsonValue &v : parts)
+        if (v.toObject().value(QStringLiteral("kind")).toString() == kindName(kind))
+            return QByteArray::fromBase64(v.toObject().value(QStringLiteral("data")).toString().toLatin1());
+    return QByteArray();
+}
+
+// Enqueues a text+log report and has the server reject its log (413); returns its id.
+QString rejectOne(SupportReportQueue &q, const QByteArray &tag)
+{
+    const QString id = q.enqueue(report(tag, QByteArray("diag ") + tag)).reportId;
+    for (int guard = 0; guard < 4; ++guard) {
+        const auto d = q.takeNext();
+        if (!d)
+            break;
+        if (d->kind == PartKind::Log)
+            q.fail(d->reportId, d->partId, Response::Terminal, 413);
+        else
+            q.ack(d->reportId, d->partId);
+        if (q.status(id).state == ReportState::Rejected)
+            break;
+    }
+    return id;
+}
+
 // Takes the next part and acknowledges it; returns "<reportId>/<kind>" or "" when nothing is due.
 QString deliverOne(SupportReportQueue &q)
 {
@@ -415,10 +446,17 @@ void tTerminalSetAside()
     CHECK(s.reason == QLatin1String("log:413"));
     CHECK(s.parts.value(QStringLiteral("text")) == QLatin1String("acked"));
     CHECK(s.parts.value(QStringLiteral("log")) == QLatin1String("rejected"));
-    CHECK(!QFile::exists(q->pathFor(a)) && q->count() == 1);
+    CHECK(s.kept);
+    // F4: the payload is kept - moved to the rejected store, not deleted.
+    CHECK(!QFile::exists(q->pathFor(a)) && QFile::exists(q->rejectedPathFor(a)));
+    CHECK(q->rejected().size() == 1 && q->count() == 1);
+    CHECK(storedPayload(q->rejectedPathFor(a), PartKind::Log) == "diag A");
+    CHECK(storedPayload(q->rejectedPathFor(a), PartKind::Text) == "A");
     CHECK(deliverOne(*q) == b + "/text"); // the queue is not blocked
     q = w.open();
     CHECK(q->status(a).state == ReportState::Rejected && q->status(a).reason == QLatin1String("log:413"));
+    CHECK(q->status(a).kept && q->rejected().size() == 1 && q->count() == 0);
+    CHECK(!q->takeNext()); // a rejected report is not sent again on its own
 
     // The journal is bounded.
     QString first;
@@ -432,6 +470,179 @@ void tTerminalSetAside()
     q = w.open();
     CHECK(q->outcomes().size() == q->limits().maxOutcomes);
     CHECK(q->status(first).state == ReportState::Unknown);
+}
+
+void tRejectedStoreBound()
+{
+    World w;
+    auto q = w.open();
+    const QString queued = q->enqueue(report("", "", "{\"schema\":5}")).reportId; // stays queued throughout
+    {
+        const auto d = q->takeNext();
+        q->fail(d->reportId, d->partId, Response::RateLimited, 429);
+    }
+    QStringList ids;
+    for (int i = 0; i < 7; ++i) {
+        ids << rejectOne(*q, QByteArray("R") + QByteArray::number(i));
+        w.now += 1000;
+    }
+    CHECK(q->rejected().size() == q->limits().maxRejected);
+    CHECK(q->status(ids.at(0)).state == ReportState::Rejected && !q->status(ids.at(0)).kept);
+    CHECK(q->status(ids.at(0)).reason == QLatin1String("evicted:log:413")); // the removal is journalled
+    CHECK(q->status(ids.at(1)).reason == QLatin1String("evicted:log:413"));
+    CHECK(!QFile::exists(q->rejectedPathFor(ids.at(0))) && !QFile::exists(q->rejectedPathFor(ids.at(1))));
+    for (int i = 2; i < 7; ++i)
+        CHECK(q->status(ids.at(i)).kept && QFile::exists(q->rejectedPathFor(ids.at(i))));
+    CHECK(q->count() == 1 && q->entries().first().id == queued); // queued reports are never evicted
+    q = w.open();
+    CHECK(q->rejected().size() == q->limits().maxRejected && q->count() == 1);
+
+    // The byte bound evicts the oldest too.
+    World w2;
+    Limits l;
+    const qint64 one = [&] {
+        World probe;
+        auto pq = probe.open();
+        const QString id = rejectOne(*pq, "B0");
+        return QFileInfo(pq->rejectedPathFor(id)).size();
+    }();
+    l.maxRejectedBytes = 3 * one + one / 2;
+    auto q2 = w2.open(l);
+    QStringList big;
+    for (int i = 0; i < 5; ++i) {
+        big << rejectOne(*q2, QByteArray("B") + QByteArray::number(i));
+        w2.now += 1000;
+    }
+    CHECK(q2->rejected().size() == 3 && q2->rejectedBytes() <= l.maxRejectedBytes);
+    CHECK(!q2->status(big.at(0)).kept && !q2->status(big.at(1)).kept && q2->status(big.at(4)).kept);
+}
+
+void tRejectedRetryOnce()
+{
+    World w;
+    auto q = w.open();
+    q->setContext(QStringLiteral("5.1.110"), QStringLiteral("L1"));
+    const QString a = rejectOne(*q, "A");
+    CHECK(q->retryRejected() == 0); // same context: nothing to retry
+    q = w.open();
+    q->setContext(QStringLiteral("5.1.110"), QStringLiteral("L1"));
+    CHECK(q->retryRejected() == 0);
+    q->setContext(QStringLiteral("5.1.111"), QStringLiteral("L1")); // the app was updated
+    CHECK(q->retryRejected() == 1);
+    CHECK(q->status(a).state == ReportState::Queued && q->rejected().isEmpty());
+    CHECK(!QFile::exists(q->rejectedPathFor(a)) && QFile::exists(q->pathFor(a)));
+    CHECK(partOf(*q, a, PartKind::Text)->state == PartState::Acked); // only the rejected part goes again
+    q = w.open(); // the retry survives a restart as a queued report
+    q->setContext(QStringLiteral("5.1.111"), QStringLiteral("L1"));
+    CHECK(q->count() == 1 && q->status(a).state == ReportState::Queued);
+    auto d = q->takeNext();
+    CHECK(d && d->reportId == a && d->kind == PartKind::Log && d->data == "diag A");
+    q->fail(a, d->partId, Response::Terminal, 413); // rejected again
+    CHECK(q->status(a).kept);
+    q = w.open();
+    q->setContext(QStringLiteral("5.1.112"), QStringLiteral("L2"));
+    CHECK(q->retryRejected() == 0); // once
+    CHECK(q->status(a).kept && q->count() == 0);
+    CHECK(q->resendRejected() == 1); // the user's «Отправить логи» still sends it
+    CHECK(q->status(a).state == ReportState::Queued);
+
+    // A change of the server's limits is the other signal; an unknown context never counts.
+    World w2;
+    auto q2 = w2.open();
+    q2->setContext(QStringLiteral("5.1.110"), QStringLiteral("L1"));
+    const QString b = rejectOne(*q2, "B");
+    q2->setContext(QStringLiteral("5.1.110"), QString());
+    const QString c = rejectOne(*q2, "C"); // limits not observed yet
+    q2->setContext(QStringLiteral("5.1.110"), QStringLiteral("L2"));
+    CHECK(q2->retryRejected() == 1);
+    CHECK(q2->status(b).state == ReportState::Queued && q2->status(c).kept);
+
+    // No room in the queue: the retry waits, nothing is lost.
+    World w3;
+    auto q3 = w3.open();
+    q3->setContext(QStringLiteral("1"), QString());
+    const QString r = rejectOne(*q3, "R");
+    for (int i = 0; i < 20; ++i)
+        q3->enqueue(report("fill"));
+    q3->setContext(QStringLiteral("2"), QString());
+    CHECK(q3->retryRejected() == 0 && q3->status(r).kept && q3->count() == 20);
+}
+
+void tRejectedKillSteps()
+{
+    // Death after the final rewrite, before the journal: load() journals and moves it.
+    for (const char *step : {"reject_after_persist", "reject_after_journal"}) {
+        World w;
+        QString a;
+        {
+            auto q = w.open();
+            const std::string st = step;
+            q->setCrashHook([st](const char *s) { return st != s; });
+            a = rejectOne(*q, "A");
+            CHECK(QFile::exists(q->pathFor(a))); // died before the move
+        }
+        auto q = w.open();
+        CHECK(q->count() == 0 && q->status(a).kept && QFile::exists(q->rejectedPathFor(a)));
+        CHECK(storedPayload(q->rejectedPathFor(a), PartKind::Log) == "diag A");
+        CHECK(q->status(a).reason == QLatin1String("log:413"));
+    }
+    {
+        // Death before the final rewrite reached the disk: the part is simply pending again (sent again).
+        World w;
+        QString a;
+        {
+            auto q = w.open();
+            q->setCrashHook([](const char *s) {
+                return qstrcmp(s, "reject_after_persist") != 0 && qstrcmp(s, "persist_before_commit") != 0;
+            });
+            a = rejectOne(*q, "A");
+        }
+        auto q = w.open();
+        CHECK(q->count() == 1 && partOf(*q, a, PartKind::Log)->state == PartState::Pending);
+    }
+    {
+        // Death after the eviction's journal, before the removal: the bound holds after load().
+        World w;
+        QString first;
+        {
+            auto q = w.open();
+            for (int i = 0; i < q->limits().maxRejected; ++i) {
+                const QString id = rejectOne(*q, QByteArray("E") + QByteArray::number(i));
+                if (i == 0)
+                    first = id;
+                w.now += 1000;
+            }
+            q->setCrashHook([](const char *s) { return qstrcmp(s, "evict_after_journal") != 0; });
+            rejectOne(*q, "E5");
+            CHECK(QFile::exists(q->rejectedPathFor(first)));
+        }
+        auto q = w.open();
+        CHECK(q->rejected().size() == q->limits().maxRejected);
+        CHECK(!QFile::exists(q->rejectedPathFor(first)) && q->status(first).reason.startsWith(QLatin1String("evicted:")));
+    }
+    // Death inside a retry move, after the mark or after the journal: load() finishes the move.
+    for (const char *step : {"requeue_after_mark", "requeue_after_journal"}) {
+        World w;
+        QString a;
+        {
+            auto q = w.open();
+            q->setContext(QStringLiteral("1"), QString());
+            a = rejectOne(*q, "A");
+            q->setContext(QStringLiteral("2"), QString());
+            const std::string st = step;
+            q->setCrashHook([st](const char *s) { return st != s; });
+            CHECK(q->retryRejected() == 0);
+        }
+        auto q = w.open();
+        CHECK(q->count() == 1 && q->rejected().isEmpty() && q->status(a).state == ReportState::Queued);
+        CHECK(QFile::exists(q->pathFor(a)) && !QFile::exists(q->rejectedPathFor(a)));
+        const auto d = q->takeNext();
+        CHECK(d && d->kind == PartKind::Log && d->data == "diag A");
+        q->fail(a, d->partId, Response::Terminal, 413);
+        q = w.open();
+        q->setContext(QStringLiteral("3"), QString());
+        CHECK(q->retryRejected() == 0 && q->status(a).kept); // the interrupted move used the one retry
+    }
 }
 
 void tLegacyMigration()
@@ -472,6 +683,20 @@ void tLegacyMigration()
         q = w2.open();
         q->migrateLegacySetting(st);
         CHECK(q->count() == 0 && q->status(id).state == ReportState::Delivered);
+    }
+    World w4;
+    {
+        QSettings st(w4.tmp.path() + QStringLiteral("/s.ini"), QSettings::IniFormat);
+        st.setValue(key, QStringLiteral("legacy rejected"));
+        auto q = w4.open();
+        q->migrateLegacySetting(st);
+        const auto d = q->takeNext();
+        q->fail(d->reportId, d->partId, Response::Terminal, 415);
+        CHECK(q->rejected().size() == 1);
+        st.setValue(key, QStringLiteral("legacy rejected")); // the old value again
+        q = w4.open();
+        q->migrateLegacySetting(st);
+        CHECK(q->count() == 0 && q->rejected().size() == 1); // no second copy
     }
     World w3;
     {
@@ -897,8 +1122,18 @@ void tChatRateLimitAndTerminal()
     const QVariantMap st = chat2.reportStatus(id2);
     CHECK(st.value("reason").toString() == QLatin1String("log:413"));
     CHECK(st.value("parts").toMap().value("text").toString() == QLatin1String("acked"));
+    CHECK(st.value("kept").toBool()); // F4: the payload is kept in the rejected store
     CHECK(failures.size() == 1);
-    CHECK(chat2.reportsPending() == 0);
+    CHECK(chat2.reportsPending() == 0 && chat2.reportsRejected() == 1);
+    // The user's «Отправить логи» sends the rejected report again together with the new one.
+    const int attachmentsBefore = int(be.posts().filter(QStringLiteral("/v1/support/attachments")).size());
+    chat2.sendDiagReport(QStringLiteral("diag E"));
+    CHECK(waitFor([&] {
+        return be.posts().filter(QStringLiteral("/v1/support/attachments")).size() == attachmentsBefore + 2
+            && chat2.reportsPending() == 0;
+    }));
+    CHECK(chat2.reportsRejected() == 2); // both refused again (413), both still kept
+    CHECK(chat2.reportStatus(id2).value("kept").toBool());
 
     // Backpressure: a full queue refuses a new check and the legacy entry point says why.
     QTemporaryDir tmp3;
@@ -920,6 +1155,54 @@ void tChatRateLimitAndTerminal()
     chat3.sendDiagReport(QStringLiteral("diag"));
     CHECK(f3.size() == 1 && f3.first().contains(QStringLiteral("20")));
     CHECK(chat3.reportsPending() == 20);
+}
+
+// F3: the queue cannot write (storage full): an honest result, never "queued".
+void tChatUnsaved()
+{
+    QTemporaryDir tmp;
+    const QString qdir = tmp.path() + QStringLiteral("/q");
+    QNetworkAccessManager nam;
+    FakeBackend be;
+    CHECK(be.start());
+    avpn::TribeSupportChat chat(&nam, nullptr, qdir);
+    chat.setBaseUrl(be.url());
+    QFile::setPermissions(qdir, QFileDevice::ReadOwner | QFileDevice::ExeOwner);
+    QStringList finals;
+    QObject::connect(&chat, &avpn::TribeSupportChat::reportStatusChanged,
+                     [&](const QString &id, const QString &r) { finals << id + QLatin1Char(':') + r; });
+
+    const QVariantMap r1 = chat.submitReport(QStringLiteral("Human U"), QStringLiteral("diag U"),
+                                             QStringLiteral("{\"type\":\"doctor\",\"schema\":5}"));
+    const QString id1 = r1.value("id").toString();
+    CHECK(r1.value("result").toString() == QLatin1String("unsaved_sending") && !id1.isEmpty());
+    CHECK(chat.reportResult(id1) == QLatin1String("unsaved_sending"));
+    CHECK(chat.reportsPending() == 0); // nothing pretends to be queued
+    CHECK(waitFor([&] { return chat.reportResult(id1) == QLatin1String("sent_unsaved"); }));
+    CHECK(finals.contains(id1 + QStringLiteral(":sent_unsaved")));
+    const QVariantMap st1 = chat.reportStatus(id1);
+    CHECK(st1.value("parts").toMap().value("text").toString() == QLatin1String("acked"));
+    CHECK(st1.value("parts").toMap().value("log").toString() == QLatin1String("acked"));
+    CHECK(!st1.value("kept").toBool() && st1.value("reason").toString() == QLatin1String("not_persisted"));
+    CHECK(waitFor([&] { return be.posts().contains(QStringLiteral("/v1/bench/report")); })); // one bench attempt
+
+    chat.setBaseUrl(closedPortUrl()); // and offline
+    const QVariantMap r2 = chat.submitReport(QStringLiteral("Human V"), QStringLiteral("diag V"));
+    const QString id2 = r2.value("id").toString();
+    CHECK(r2.value("result").toString() == QLatin1String("unsaved_sending"));
+    CHECK(waitFor([&] { return chat.reportResult(id2) == QLatin1String("not_saved"); }));
+    CHECK(finals.contains(id2 + QStringLiteral(":not_saved")));
+    bool failedBubble = false;
+    for (const QVariant &v : chat.messages())
+        if (v.toMap().value("body").toString() == QLatin1String("Human V"))
+            failedBubble = v.toMap().value("failed").toBool() && !v.toMap().value("pending").toBool();
+    CHECK(failedBubble); // the chat's own «не отправлено», not a queue bubble
+
+    // No support part to send directly: not saved, at once.
+    CHECK(chat.submitReport(QString(), QString(), QStringLiteral("{\"schema\":5}")).value("result").toString()
+          == QLatin1String("not_saved"));
+    QFile::setPermissions(qdir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    CHECK(chat.submitReport(QStringLiteral("Human W"), QString()).value("result").toString() == QLatin1String("queued"));
 }
 #endif
 
@@ -947,6 +1230,9 @@ int main(int argc, char **argv)
     tOversizedAndInvalid();
     tRateLimitKept();
     tTerminalSetAside();
+    tRejectedStoreBound();
+    tRejectedRetryOnce();
+    tRejectedKillSteps();
     tLegacyMigration();
     tAckWhileOtherInFlight();
     tAttachmentParts();
@@ -957,6 +1243,7 @@ int main(int argc, char **argv)
 #ifdef SRQ_WITH_CHAT
     tChatOfflineThenOnline();
     tChatRateLimitAndTerminal();
+    tChatUnsaved();
 #endif
     std::printf("support_report_queue_check: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
