@@ -17,6 +17,7 @@ Item {
     property int total: 0
     property string selected: ""        // "" = «Все страны»
     property real menuLift: 4
+    property real maxButtonWidth: Theme.scan.menuButtonMax   // the bar narrows it on small screens
     readonly property bool opened: panel.opened
     signal chosen(string cc)
 
@@ -38,7 +39,7 @@ Item {
     Rectangle {
         id: btn
         height: Theme.scan.barHeight
-        width: Math.min(Theme.scan.menuButtonMax, Math.ceil(btnRow.implicitWidth) + Theme.space.md + 10)
+        width: Math.min(root.maxButtonWidth, Math.ceil(btnRow.implicitWidth) + Theme.space.md + 10)
         radius: Theme.radius.md
         color: panel.opened ? Theme.color.chipSelected : Theme.color.surface1
         border.width: 1

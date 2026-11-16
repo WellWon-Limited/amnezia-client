@@ -102,10 +102,17 @@ Item {
                 selected: root.bar.selected || ""
                 // menu bottom = 4 px under the bar's top edge (artboard .mn bottom: calc(100% - 4px))
                 menuLift: barRow.y + Theme.space.sm - 4
+                // up to 150, but never squeezing the action button below its own text (360 px phones)
+                maxButtonWidth: Math.max(Theme.scan.barHeight * 2,
+                                         Math.min(Theme.scan.menuButtonMax,
+                                                  root.width - 2 * Theme.space.xl - barRow.spacing - actionButton.textNeed))
                 onChosen: (cc) => root.countryChosen(cc)
             }
 
             TribeButton {
+                id: actionButton
+                // the label plus this bar's 16 px side padding (implicitWidth carries TribeButton's own 24)
+                readonly property real textNeed: Math.ceil(implicitWidth - 2 * Theme.space.xl + 2 * Theme.space.lg)
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
                 Layout.preferredHeight: Theme.scan.barHeight

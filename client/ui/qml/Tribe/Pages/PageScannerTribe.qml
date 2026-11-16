@@ -18,8 +18,9 @@ import "../../Controls2" // PageType
 PageType {
     id: root
 
-    signal back()
-    signal requestServerPicker()
+    signal back()                 // -> home (PageStart.goAvpnTab(0))
+    signal requestServerPicker()  // -> the servers page it was opened from
+    signal requestTab(int index)  // -> the chat (tab 1) it was opened from
 
     property string origin: "home"        // "home" | "servers" | "chat"
     property bool withCheck: false        // chat run_diag: open with the full check (L1 scenario chat_run_diag)
@@ -59,6 +60,7 @@ PageType {
         if (leaving) return
         leaving = true
         if (origin === "servers") root.requestServerPicker()
+        else if (origin === "chat") root.requestTab(1)
         else root.back()
     }
     function systemBack() { goBack() }     // PageStart.onEscapePressed (Android Back / Escape)
@@ -107,7 +109,7 @@ PageType {
             version: r.version !== undefined ? String(r.version) : (r.transport === "awg" ? (vmap[String(r.id)] || "") : ""),
             rstate: String(r.state || "works"), speed: String(r.speed || "none"),
             bars: Number(r.bars || 0), ms: r.ms === undefined ? -1 : Number(r.ms),
-            cache: f.cache === true, dimmed: f.dimmed === true, tappable: f.not_tappable !== true,
+            fromCache: f.cache === true, dimmed: f.dimmed === true, tappable: f.not_tappable !== true,
             verifying: f.verifying === true, current: f.current === true,
             unverified: f.unverified === true, liveUnverified: f.live_unverified === true, crowd: f.crowd === true
         }
@@ -118,7 +120,7 @@ PageType {
         let cacheAll = src.length > 0, crowd = false, liveL = "", liveC = ""
         for (let i = 0; i < src.length; ++i) {
             const it = toItem(src[i], vmap)
-            cacheAll = cacheAll && it.cache
+            cacheAll = cacheAll && it.fromCache
             crowd = crowd || it.crowd
             if (it.current && liveL === "") { liveL = it.label; liveC = it.cc }
             let at = -1
@@ -319,11 +321,9 @@ PageType {
                         tint: Theme.color.warning
                         weight: 1.8
                     }
-                    Text {
-                        x: Theme.space.lg
-                        width: parent.width - 2 * Theme.space.lg
-                        horizontalAlignment: Text.AlignHCenter
-                        wrapMode: Text.WordWrap
+                    Heading {
+                        maxWidth: parent.width - 2 * Theme.space.lg
+                        x: (parent.width - width) / 2
                         text: root.blockKind === "pause" ? ScanTexts.pauseTitle
                               : root.blockKind === "limit" ? ScanTexts.limitTitle
                               : root.blockKind === "service" ? ScanTexts.serviceTitle : ScanTexts.engineTitle
@@ -399,29 +399,36 @@ PageType {
                 }
                 Repeater {
                     model: rowsModel
-                    delegate: TribeScanRow {
-                        id: rowItem
+                    // the wrapper takes the Column's arrive / move animations, so the row keeps its own
+                    // opacity (cached 55 %, failed 50 %)
+                    delegate: Item {
+                        id: rowWrap
                         required property var model
                         width: content.width
-                        label: model.label
-                        countryCode: model.cc
-                        transport: model.transport
-                        version: model.version
-                        rowState: model.rstate
-                        speed: model.speed
-                        bars: model.bars
-                        ms: model.ms
-                        cached: model.cache && root.lastResult
-                        dimmed: model.dimmed
-                        tappable: model.tappable
-                        verifying: model.verifying
-                        liveUnverified: model.liveUnverified
-                        unverified: model.unverified
-                        crowd: model.crowd
-                        fallbackFlag: globeTile
-                        onTapped: {
-                            root.tappedId = model.rid
-                            if (root.hasScanner) TribeScanner.rowTapped(model.rid)
+                        height: rowItem.implicitHeight
+                        TribeScanRow {
+                            id: rowItem
+                            anchors.fill: parent
+                            label: rowWrap.model.label
+                            countryCode: rowWrap.model.cc
+                            transport: rowWrap.model.transport
+                            version: rowWrap.model.version
+                            rowState: rowWrap.model.rstate
+                            speed: rowWrap.model.speed
+                            bars: rowWrap.model.bars
+                            ms: rowWrap.model.ms
+                            cached: rowWrap.model.fromCache && root.lastResult
+                            dimmed: rowWrap.model.dimmed
+                            tappable: rowWrap.model.tappable
+                            verifying: rowWrap.model.verifying
+                            liveUnverified: rowWrap.model.liveUnverified
+                            unverified: rowWrap.model.unverified
+                            crowd: rowWrap.model.crowd
+                            fallbackFlag: globeTile
+                            onTapped: {
+                                root.tappedId = rowWrap.model.rid
+                                if (root.hasScanner) TribeScanner.rowTapped(rowWrap.model.rid)
+                            }
                         }
                     }
                 }
@@ -502,10 +509,10 @@ PageType {
             tint: Theme.color.warning
             weight: 1.8
         }
-        Text {
-            Layout.fillWidth: true
-            horizontalAlignment: Text.AlignHCenter
-            wrapMode: Text.WordWrap
+        Heading {
+            maxWidth: emptyBlock.width
+            Layout.preferredWidth: width
+            Layout.alignment: Qt.AlignHCenter
             text: emptyBlock.cell ? ScanTexts.emptyCellTitle : ScanTexts.emptyWifiTitle
             textFormat: Text.PlainText
             color: Theme.color.text1
@@ -589,6 +596,38 @@ PageType {
         onRetryTapped: if (root.hasScanner) TribeScanner.retryTapped()
         onConnectAndScanTapped: if (root.hasScanner) TribeScanner.connectAndScanTapped()
         onCountryChosen: (cc) => { if (root.hasScanner) TribeScanner.filterChosen(cc) }
+    }
+
+    // titles wrap balanced (artboard text-wrap: balance): the narrowest width that keeps the greedy line count,
+    // so the last line is not an orphan word
+    component Heading: Text {
+        id: heading
+        property real maxWidth: 0
+        FontMetrics { id: metrics; font: heading.font }
+        function linesAt(words, w) {
+            const space = metrics.advanceWidth(" ")
+            let n = 1, cur = 0
+            for (let i = 0; i < words.length; ++i) {
+                const ww = metrics.advanceWidth(words[i])
+                if (cur > 0 && cur + space + ww > w) { n += 1; cur = ww } else cur += (cur > 0 ? space : 0) + ww
+            }
+            return n
+        }
+        function balanced(t, maxW) {
+            const words = String(t).split(" ").filter(x => x.length > 0)
+            if (maxW <= 0 || words.length < 2) return maxW
+            const target = linesAt(words, maxW)
+            if (target < 2) return maxW
+            let lo = 0, hi = maxW
+            for (let k = 0; k < 12; ++k) {
+                const mid = (lo + hi) / 2
+                if (linesAt(words, mid) <= target) hi = mid; else lo = mid
+            }
+            return Math.min(maxW, Math.ceil(hi) + 2)
+        }
+        width: balanced(text, maxWidth)
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.WordWrap
     }
 
     // a provider row without a country: the servers page's globe tile

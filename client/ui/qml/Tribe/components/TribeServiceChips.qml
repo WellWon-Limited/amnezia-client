@@ -72,9 +72,12 @@ Row {
                 // лого сервиса (фирменный цвет — бренд-исключение); 18-px логотипы масштабируются под logoSize
                 Item {
                     anchors.verticalCenter: parent.verticalCenter
-                    width: chips.logoSize; height: chips.logoSize
+                    // default = the logo's own size (today's geometry, also for the generic tile)
+                    width: (chips.dense || chips.askMarks) ? chips.logoSize : logoLoader.width
+                    height: (chips.dense || chips.askMarks) ? chips.logoSize : logoLoader.height
                     opacity: chips.askMarks ? 0.55 : 1
                     Loader {
+                        id: logoLoader
                         anchors.centerIn: parent
                         scale: chips.logoSize / 18
                         sourceComponent: chip.key === "telegram" ? logoTelegram
