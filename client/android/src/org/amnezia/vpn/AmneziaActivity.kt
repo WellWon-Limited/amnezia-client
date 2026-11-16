@@ -135,6 +135,12 @@ class AmneziaActivity : QtActivity() {
                         // todo: add error reporting to Qt
                         QtAndroidController.onServiceError()
                     }
+
+                    ServiceEvent.UPSTREAM_STATUS -> {
+                        // AVPN (upstream nodes, android-ipc-contract.md section 3): forwarded to C++ unchanged
+                        // (UpstreamStatusWire.h decodes it); never logged.
+                        msg.data?.getString(MSG_UPSTREAM_STATUS)?.let { QtAndroidController.onUpstreamStatus(it) }
+                    }
                 }
             }
         }
@@ -725,6 +731,22 @@ class AmneziaActivity : QtActivity() {
         mainScope.launch {
             disconnectFromVpn()
         }
+    }
+
+    // AVPN (upstream nodes, android-ipc-contract.md section 2): the late seat hand-over of a provisional
+    // session, called by C++ (JNI "(Ljava/lang/String;)Z") on its own thread. `message` is the iOS provider
+    // message verbatim; the service answers with ServiceEvent.UPSTREAM_STATUS. true = handed to a bound
+    // service messenger; false = no bound service (the seat lapses at its TTL). The message carries the
+    // renew token: never logged.
+    @Suppress("unused")
+    fun upstreamLeaseSet(message: String): Boolean {
+        if (!isServiceConnected) return false
+        return vpnServiceMessenger.send(
+            Action.UPSTREAM_LEASE_SET.packToMessage {
+                putString(MSG_UPSTREAM_LEASE_SET, message)
+            },
+            replyTo = activityMessenger
+        ) != null
     }
 
     @Suppress("unused")

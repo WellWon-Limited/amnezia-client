@@ -192,7 +192,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // Предохранитель: на aboutToQuit синхронно флашим настройки и взводим detached-поток, который
     // через 2с (внутри 5с watchdog) завершает процесс штатно, если teardown не успел сам.
     // Overlay: наш файл, апстрим main.cpp/amneziaApplication.cpp не трогаем.
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER // macOS desktop; Windows since release C (the GUI owns the lease there too)
     // AVPN upstream nodes (point 15, owner 15.11): a REAL quit of the GUI ends an upstream session through the
     // normal user stop (release + stop, bounded); own nodes keep BUG-6. Every deliberate quit ends in
     // quit()/exit() and so here - closing/hiding the window never does. Overlay: hooked from our file, the
@@ -222,6 +222,20 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // Upstream nodes (point 14): the cut geo pair next to the service - a separate input that withholds
     // upstream candidates only (own Xray untouched); same check points as tun2socks, never per tick.
     avpn::upstreamPlatformRuntimeReady().store(avpn::macUpstreamGeoPresent());
+#elif defined(Q_OS_WIN)
+    // Release C (lane P1): the Xray runtime (tun2socks.exe, amnezia_xray.dll, wintun.dll) and the cut geo pair
+    // with its manifest next to Tribe-service.exe, in the install dir the GUI shares (XrayPlatformGate.h).
+    // Checked once: on Windows the installer replaces these files with the app closed (no in-app service
+    // install as on macOS). Without features.xray_client_windows neither input is read by any decision.
+    {
+        const QString installDir = QCoreApplication::applicationDirPath();
+        avpn::xrayPlatformRuntimeReady().store(avpn::windowsXrayRuntimePresentIn(installDir));
+        avpn::upstreamPlatformRuntimeReady().store(avpn::windowsUpstreamGeoPresentIn(installDir));
+    }
+#elif defined(Q_OS_ANDROID)
+    // Release C (lane P1): the Xray runtime is linked into every Android build (XrayPlatformGate.h); the
+    // geo data ships inside it. The real gate is features.xray_client_android.
+    avpn::xrayPlatformRuntimeReady().store(avpn::kAndroidXrayRuntimeBundled);
 #endif
     // AVPN upstream nodes (lane L1): a stub's start failure is excluded for the attempt BEFORE the tunnel
     // Error reaches reconcile (the restart picks another node); the lease owner's verdicts come back as
@@ -244,6 +258,12 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
 #if defined(Q_OS_IOS)
     // Contract §5: the extension's upstream status (every change and every upstream_lease_set reply).
     connect(IosController::Instance(), &IosController::upstreamLeaseEvent, this,
+            [this](const QVariantMap &upstream) { applyUpstreamTunnelStatus(QJsonObject::fromVariantMap(upstream)); },
+            Qt::QueuedConnection);
+#elif defined(Q_OS_ANDROID)
+    // Release C (decision A-1): the Xray service process owns the lease; its status event (the same contract
+    // §5 object, android-ipc-contract.md §3) takes the same path - a terminal state leaves the node.
+    connect(AndroidController::instance(), &AndroidController::upstreamLeaseEvent, this,
             [this](const QVariantMap &upstream) { applyUpstreamTunnelStatus(QJsonObject::fromVariantMap(upstream)); },
             Qt::QueuedConnection);
 #endif
@@ -741,7 +761,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                         if (m_engine.hasSubscription())
                             QTimer::singleShot(0, this, [this]() { refreshSubscription(); });
                         loadStandbyPackFromDisk();
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
                         // A live Xray session adopted at startup (switch still frozen off then) may be an
                         // upstream one of the previous GUI: confirm its seat now.
                         if (m_lastTunnelState == Vpn::Connected)
@@ -2650,7 +2670,15 @@ void AvpnEngineQml::applyModeChange(const avpn::ServiceEngine::ModeChange &c)
 // iOS and macOS only: the other platforms cannot raise Xray and their journal stays as it was.
 void AvpnEngineQml::journalXrayPolicy(bool atStart)
 {
-#if defined(Q_OS_IOS) || defined(Q_OS_MACOS)
+#if defined(Q_OS_ANDROID) || defined(Q_OS_WIN)
+    // Release C: Android/Windows journal it only while their own switch opens Xray (otherwise their journal
+    // stays as it was); the first such moment counts as the start line.
+    if (!m_configSvc || !avpn::xrayPlatformEnabledBy(m_configSvc->config().features))
+        return;
+    if (m_xrayPolicyJournaled.isEmpty())
+        atStart = true;
+#endif
+#if defined(Q_OS_IOS) || defined(Q_OS_MACOS) || defined(Q_OS_ANDROID) || defined(Q_OS_WIN)
     if (!m_configSvc)
         return;
     const QString why = QString::fromLatin1(avpn::xrayPolicyName(m_configSvc->xrayPolicy()));
@@ -10108,7 +10136,7 @@ void AvpnEngineQml::finishUpstreamVerify(int epoch, const avpn::UpstreamVerdictR
 // kill never gets here: the seat is freed at TTL and the next start adopts the session by its lease record.
 void AvpnEngineQml::endUpstreamSessionOnQuit()
 {
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
     const bool tunnelUp = m_lastTunnelState != Vpn::Disconnected && m_lastTunnelState != Vpn::Unknown;
     const bool upstreamSession = tunnelUp && (m_engine.currentNodeIsUpstream() || m_tunnel.upstreamActive());
     QElapsedTimer clock;

@@ -17,6 +17,7 @@ import os
 import stat
 import hashlib
 import io
+import zipfile
 
 from pathlib import Path
 
@@ -25,17 +26,28 @@ class AmneziaLibxray(ConanFile):
     # tribe.2: tribe.1 + Xray core moved to amnezia-xray-core v1.261101.0 (Go 1.27.4) with its
     # own controller-error patch, 0005 (FreeOSMemory loop started once per process) and 0006
     # (StopXray restores the Go memory settings), 0007 (in-process per-outbound counters,
-    # xray.OutboundStatsJSON) with core 0008 (the buffered first write is counted). Same
-    # pinned geo data. Its AAR has not been built or locked yet (release C): package() refuses
-    # to produce it until _pins_by_version records a reproduced artifact_sha256.
+    # xray.OutboundStatsJSON) with core 0008 (the buffered first write is counted), 0009 (root
+    # gomobile export TribeOutboundStatsJSON + const TribeStatsABI, ABI libxray-tribe-stats-v1;
+    # reserved place for the scanner exports) and 0010 (no geo data in the AAR: the core never
+    # reads APK assets, the app ships the cut tribe-xray-geo pair on disk). package() refuses an
+    # artifact whose sha256 differs from the lock recorded in _pins_by_version.
     version = "1.0.3-tribe.2"
     settings = "os", "arch", "compiler"
 
     # Core + Go per version (absent = tribe.1: the upstream go.mod pin v1.260728.0, Go 1.26.0).
+    # ndk: Pkg.BaseRevision of tools.android:ndk_path. gomobile otherwise takes the newest NDK
+    # under $ANDROID_HOME/ndk, so the bytes would depend on what else is installed (tribe.1's
+    # .note.android.ident says 11718014; this Mac also has 27.0.12077973). javac: the JDK
+    # major that compiles classes.jar (tribe.1's locked jar is javac 21 output; the app and CI
+    # build Android with JDK 17, so tribe.2 is locked on 17).
     _pins_default = {
         "go": "1.26.0",
         "core": "1.260728.0",
         "core_patches": ("0004-xray-core-controller-errors.patch",),
+        "ndk": "27.0.11718014",
+        "javac": 21,
+        "embedded_geo": True,
+        "tribe_stats": False,
         "artifact_sha256": "3bc7786bc21db0a5af66a268ab9ab34ad1158ad0fbd8cc63d2b9513eabf4984c",
     }
     _pins_by_version = {
@@ -44,9 +56,17 @@ class AmneziaLibxray(ConanFile):
             "core": "1.261101.0",
             "core_patches": ("0004-xray-core-261101-controller-errors.patch",
                              "0008-xray-core-261101-counted-buffered-flush.patch"),
-            "artifact_sha256": None,
+            "ndk": "27.0.11718014",
+            "javac": 17,
+            "embedded_geo": False,
+            "tribe_stats": True,
+            # Clean Conan homes at different paths, built in parallel, JDK 17 and NDK
+            # 27.0.11718014, gave these bytes three times (2026-11-16).
+            "artifact_sha256": "df35c00cb5fa4478cbcc323b153dc31b0c1af68b1ab62b6c4c1a6310c4478deb",
         },
     }
+    # Every ABI gomobile emits; the app's deploy/build.sh ships the same four.
+    _android_abis = ("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
 
     @property
     def _pins(self):
@@ -100,6 +120,9 @@ class AmneziaLibxray(ConanFile):
         get(self, f"https://github.com/amnezia-vpn/amnezia-libxray/archive/refs/tags/v{self._upstream_version}.zip",
             sha256="3b1194c2a76e73913fdae49983c40a219c45a164ebdae72ef1297469348de730", strip_root=True
         )
+        if not self._pins["embedded_geo"]:
+            # tribe.2+ (0010): the AAR carries no geo data, so the full pair is not fetched.
+            return
         data_dir = os.path.join(self.source_folder, "dat")
         mkdir(self, data_dir)
         download(
@@ -121,11 +144,26 @@ class AmneziaLibxray(ConanFile):
     def generate(self):
         env = Environment()
         ndk_path_str = self.conf.get("tools.android:ndk_path")
-        if ndk_path_str:
-            ndk_path = Path(ndk_path_str)
-            if len(ndk_path.parts) > 2:
-                sdk_path = ndk_path.parents[1]
-                env.define("ANDROID_HOME", str(sdk_path))
+        if not ndk_path_str:
+            raise ConanException(
+                f"{self.name}: tools.android:ndk_path is required (NDK {self._pins['ndk']})")
+        ndk_path = Path(ndk_path_str)
+        ndk_revision = None
+        properties = ndk_path / "source.properties"
+        if properties.is_file():
+            for line in properties.read_text(encoding="utf-8").splitlines():
+                key, _, value = line.partition("=")
+                if key.strip() == "Pkg.BaseRevision":
+                    ndk_revision = value.strip()
+        if ndk_revision != self._pins["ndk"]:
+            raise ConanException(
+                f"{self.name}/{self.version} is locked to NDK {self._pins['ndk']}; "
+                f"tools.android:ndk_path={ndk_path_str} is {ndk_revision!r}")
+        if len(ndk_path.parts) > 2:
+            sdk_path = ndk_path.parents[1]
+            env.define("ANDROID_HOME", str(sdk_path))
+        # gomobile prefers ANDROID_NDK_HOME over the newest NDK under $ANDROID_HOME/ndk.
+        env.define("ANDROID_NDK_HOME", str(ndk_path))
         env.vars(self).save_script("conan_provide_androidhome")
 
     def _patch_sources(self):
@@ -134,7 +172,29 @@ class AmneziaLibxray(ConanFile):
         build_stat = os.stat(build_path)
         os.chmod(build_path, build_stat.st_mode | stat.S_IEXEC)
 
+    def _javac_bin(self):
+        # gomobile compiles classes.jar with whatever `javac` is first on PATH, and the bytes
+        # differ between majors (javac 21 adds a MethodParameters attribute to the anonymous
+        # class in go/Seq$GoRefQueue$1 that javac 17 does not). JAVA_HOME, when set, goes first
+        # on PATH for build.sh; the major must be the version's pin.
+        java_home = os.environ.get("JAVA_HOME")
+        javac_bin = os.path.join(java_home, "bin") if java_home else None
+        javac = os.path.join(javac_bin, "javac") if javac_bin else "javac"
+        version = io.StringIO()
+        self.run(f'"{javac}" -version', stdout=version, stderr=version)
+        words = version.getvalue().split()
+        major = None
+        if len(words) >= 2 and words[0] == "javac":
+            major = words[1].split(".")[0]
+        if major != str(self._pins["javac"]):
+            raise ConanException(
+                f"{self.name}/{self.version} is locked to javac {self._pins['javac']}; "
+                f"{javac} is {version.getvalue().strip()!r} (set JAVA_HOME to a JDK "
+                f"{self._pins['javac']})")
+        return javac_bin
+
     def build(self):
+        javac_bin = self._javac_bin()
         self._patch_sources()
         # The pinned Xray core currently logs and ignores dial/listener controller errors.
         # Vendor the go.sum-locked graph, apply the narrow propagation patch, and prove both
@@ -201,6 +261,10 @@ class AmneziaLibxray(ConanFile):
                 self.run("go test -count=1 -run '^TestTribeBufferedFlushIsCounted$' "
                          "github.com/xtls/xray-core/common/buf")
                 self.run("go test -race -count=1 -run '^TestTribeOutboundStats$' ./xray")
+            if self._pins["tribe_stats"]:
+                # tribe.2 (0009): the root export Kotlin calls reads the instance the root
+                # RunXray started, with the protect callback armed; idle/stopped JSON frozen.
+                self.run("go test -count=1 -run '^TestTribeRootExports$' .")
             self.run(
                 "go test -count=1 -run '^TestTribeExternalControllerErrorsArePropagated$' "
                 "github.com/xtls/xray-core/transport/internet"
@@ -215,6 +279,8 @@ class AmneziaLibxray(ConanFile):
         gomobile_env.define("GOCACHE", go_cache)
         gomobile_env.define("GOFLAGS", "-mod=mod -trimpath -buildvcs=false")
         gomobile_env.define("GOTOOLCHAIN", "local")
+        if javac_bin:
+            gomobile_env.prepend_path("PATH", javac_bin)
         with gomobile_env.vars(self).apply():
             replacement = io.StringIO()
             self.run(
@@ -229,6 +295,28 @@ class AmneziaLibxray(ConanFile):
                 "github.com/xtls/xray-core/transport/internet"
             )
             self.run("./build.sh android")
+        self._check_aar(os.path.join(self.build_folder, "libxray.aar"))
+
+    def _check_aar(self, artifact):
+        # The AAR's shape: four ABIs, the bound root class, the Tribe exports the version
+        # declares, and geo data only where the version embeds it.
+        with zipfile.ZipFile(artifact) as aar:
+            names = set(aar.namelist())
+            missing = [f"jni/{abi}/libgojni.so" for abi in self._android_abis
+                       if f"jni/{abi}/libgojni.so" not in names]
+            if missing or "classes.jar" not in names:
+                raise ConanException(f"libxray.aar lacks {missing or ['classes.jar']}")
+            geo = sorted(n for n in names if n.startswith("assets/"))
+            if self._pins["embedded_geo"] != bool(geo):
+                raise ConanException(f"libxray.aar geo assets {geo} contradict embedded_geo")
+            with zipfile.ZipFile(io.BytesIO(aar.read("classes.jar"))) as jar:
+                bound = jar.read("org/amnezia/vpn/protocol/xray/libXray/LibXray.class")
+        expected = [b"runXray", b"stopXray", b"registerSocketControllers", b"clearSocketControllers"]
+        if self._pins["tribe_stats"]:
+            expected += [b"tribeOutboundStatsJSON", b"TribeStatsABI", b"libxray-tribe-stats-v1"]
+        absent = [name.decode() for name in expected if name not in bound]
+        if absent:
+            raise ConanException(f"LibXray.class does not bind {absent}")
 
     def package(self):
         copy(self, "libxray.aar", src=self.build_folder, dst=os.path.join(self.package_folder, "aar"))
@@ -261,4 +349,9 @@ class AmneziaLibxray(ConanFile):
             "AMNEZIA_LIBXRAY_CORE_VERSION": self._pins["core"],
             "AMNEZIA_LIBXRAY_GO_VERSION": self._pins["go"],
             "AMNEZIA_LIBXRAY_ABI": "gomobile-libxray-v2-controller-slot",
+            # tribe.2+: LibXray.tribeOutboundStatsJSON() present (0009); "" = absent.
+            "AMNEZIA_LIBXRAY_TRIBE_STATS_ABI":
+                "libxray-tribe-stats-v1" if self._pins["tribe_stats"] else "",
+            # "0" (tribe.2+): no assets/geo in the AAR; the app must ship tribe-xray-geo.
+            "AMNEZIA_LIBXRAY_GEO_EMBEDDED": "1" if self._pins["embedded_geo"] else "0",
         })

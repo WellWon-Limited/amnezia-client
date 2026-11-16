@@ -17,7 +17,7 @@
 #include "TuningStore.h"                // AVPN backend-first (T20): server-tunable пороги
 #include "ConnectTunables.h"            // AVPN: клампованные handshake-пороги (ревью 2026-07-11)
 #include "core/utils/constants/configKeys.h" // AVPN seamless roaming: ключи roam* в корень cfg
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER // macOS desktop; Windows since release C (UpstreamEngine.h)
     // AVPN awg31-xray-v1 (этап D2): статистика xray-пути демона через QtRO (xrayRuntimeStatus), async
     #include "core/utils/ipcClient.h"
     #include <QRemoteObjectPendingCall>
@@ -42,6 +42,17 @@
 #include <utility>
 #if defined(Q_OS_MACOS) || defined(Q_OS_IOS)
     #include <time.h> // AVPN upstream nodes: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - runs during sleep
+#elif defined(Q_OS_ANDROID)
+    #include <time.h> // AVPN release C: clock_gettime(CLOCK_BOOTTIME) - counts in suspend
+    #include "UpstreamStatusWire.h" // AVPN release C: the hand-over message (android-ipc-contract.md §2)
+#elif defined(Q_OS_WIN)
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #include <windows.h> // AVPN release C: GetTickCount64 - counts across sleep and hibernation
 #endif
 #if defined(Q_OS_MACOS) && !defined(MACOS_NE)
     // AVPN (BUG-4 auto-heal): прямой fire-and-forget {"type":"rebind"} демону (паттерн BUG-6)
@@ -62,7 +73,7 @@ VpnConnectionTunnelControl::VpnConnectionTunnelControl(VpnConnection *conn, QObj
     m_upOwner.setIo(m_leaseClient);
     {
         UpstreamLeaseOwner::Options o;
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
         o.keepOwnership = true;
 #endif
         o.scope = upstreamMeterScopeForBuild();
@@ -112,7 +123,7 @@ VpnConnectionTunnelControl::VpnConnectionTunnelControl(VpnConnection *conn, QObj
                 },
                 Qt::QueuedConnection);
     }
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
     // AVPN awg31-xray-v1 (этап D2): демон отдаёт кумулятивы rx/tx utun tun2socks по IPC — поллим,
     // пока поднят xray (старт в up(), стоп в down()). Интервал ~2с: чаще health-тика (4с), чтобы
     // HealthLoop видел свежие соседние замеры.
@@ -170,7 +181,7 @@ bool VpnConnectionTunnelControl::invokeConnect(const QJsonObject &cfg, const QSt
         Q_ARG(QJsonObject, cfg));
 }
 
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
 // AVPN awg31-xray-v1 (этап D2): один async-замер статистики xray-пути демона. Реплика на живом
 // xray-туннеле уже инициализирована (XrayProtocol::start ходил через неё) — withInterface не ждёт;
 // ответ — QRemoteObjectPendingCallWatcher (никакого waitForFinished на GUI-потоке, §1). Демон
@@ -220,7 +231,7 @@ void VpnConnectionTunnelControl::pollXrayRuntimeStatus()
 // nested QEventLoop (§1); идемпотентно (повторный вызов при уже известном xray — no-op).
 void VpnConnectionTunnelControl::adoptXrayIfRunning()
 {
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
     if (isXrayProto(m_lastUpProto))
         return; // путь уже опознан как xray — поллинг идёт
     IpcClient::withInterface([this](QSharedPointer<IpcInterfaceReplica> rep) {
@@ -370,7 +381,7 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         m_lastUpProto = QStringLiteral("xray");
         // Свежая сессия: статистика xray-пути начинается с нуля (кумулятивы демона/NE — с подъёма).
         m_stats = TunnelStats{};
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
         if (m_xrayStatsTimer)
             m_xrayStatsTimer->start();
 #endif
@@ -379,7 +390,7 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         return TunnelResult::success();
     }
     m_lastUpProto = QStringLiteral("awg");
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
     if (m_xrayStatsTimer)
         m_xrayStatsTimer->stop();
 #endif
@@ -565,7 +576,7 @@ void VpnConnectionTunnelControl::down()
     if (m_conn && !m_stopAfterRelease)
         QMetaObject::invokeMethod(m_conn, "disconnectFromVpn", Qt::QueuedConnection);
     m_stats = TunnelStats{};
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
     if (m_xrayStatsTimer)
         m_xrayStatsTimer->stop(); // AVPN awg31-xray-v1: сессия xray закрыта — поллинг демона не нужен
 #endif
@@ -578,8 +589,18 @@ qint64 VpnConnectionTunnelControl::upstreamClockMs()
 #if defined(Q_OS_MACOS) || defined(Q_OS_IOS)
     // Contract §7: keeps running while the device sleeps (same counter as mach_continuous_time).
     return qint64(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000ULL);
+#elif defined(Q_OS_ANDROID)
+    // Release C: the boot-time clock counts in suspend (Doze) - the same clock as the Xray service's
+    // SystemClock.elapsedRealtime (android-ipc-contract.md §5). CLOCK_MONOTONIC would stop in suspend.
+    struct timespec ts {};
+    clock_gettime(CLOCK_BOOTTIME, &ts);
+    return qint64(ts.tv_sec) * 1000 + qint64(ts.tv_nsec) / 1000000;
+#elif defined(Q_OS_WIN)
+    // Release C: milliseconds since boot, sleep and hibernation included (QueryUnbiasedInterruptTime
+    // would exclude them; QElapsedTimer's performance counter is not documented to count across sleep).
+    return qint64(GetTickCount64());
 #else
-    // Upstream nodes run on Apple platforms only in release A; elsewhere a monotonic reference.
+    // Linux: no upstream nodes (no Xray client); a monotonic reference.
     return QElapsedTimer::msecsSinceReference();
 #endif
 }
@@ -604,7 +625,7 @@ TunnelResult VpnConnectionTunnelControl::upUpstream(const Subscription &sub, con
     m_upStub = node;
     m_lastUpProto = QStringLiteral("xray");
     m_stats = TunnelStats{};
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
     if (m_xrayStatsTimer)
         m_xrayStatsTimer->stop(); // started with the core (bringUpUpstream)
 #endif
@@ -676,16 +697,21 @@ void VpnConnectionTunnelControl::applyUpstreamEvents(const QVector<UpstreamOwner
             // Contract §2: the provisional session's seat goes to the extension (upstream_lease_set).
             if (!IosController::Instance()->sendUpstreamLeaseSet(iosLeaseEnvelope(e.lease)))
                 qWarning() << "avpn upstream: lease hand-over not sent (no live tunnel) - the seat lapses at TTL";
+#elif defined(Q_OS_ANDROID)
+            // Release C (decision A-1): the same message to the Xray service process, which renews from now
+            // on (android-ipc-contract.md §2); its reply comes back as AndroidController::upstreamLeaseEvent.
+            if (!AndroidController::instance()->sendUpstreamLeaseSet(upstreamLeaseSetMessage(e.lease)))
+                qWarning() << "avpn upstream: lease hand-over not sent (no bound service) - the seat lapses at TTL";
 #endif
             emit upstreamLeaseHandover(e.lease);
             break;
         case UpstreamOwnerEventKind::Persist:
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
             QSettings().setValue(QLatin1String(kUpstreamLeaseRecordKey), e.record.toJson());
 #endif
             break;
         case UpstreamOwnerEventKind::ClearRecord:
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
             QSettings().remove(QLatin1String(kUpstreamLeaseRecordKey));
 #endif
             break;
@@ -753,7 +779,7 @@ void VpnConnectionTunnelControl::bringUpUpstream(const UpstreamOwnerEvent &e)
     m_lastConfigReport.insert(QStringLiteral("dns_fwd"), false);
     m_lastUpProto = QStringLiteral("xray");
     m_stats = TunnelStats{};
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
     if (m_xrayStatsTimer)
         m_xrayStatsTimer->start();
 #endif
@@ -803,7 +829,7 @@ void VpnConnectionTunnelControl::failUpstreamStart(const QString &codeIn, const 
 
 void VpnConnectionTunnelControl::adoptUpstreamFromRecord(qint64 daemonStartedAtWallMs)
 {
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
     if (!upstreamNodesEnabled() || !m_leaseClient || !m_leaseClient->configured() || m_upOwner.active())
         return;
     QSettings st;
@@ -839,7 +865,7 @@ void VpnConnectionTunnelControl::runAfterUpstreamRelease(std::function<void()> f
 
 void VpnConnectionTunnelControl::retryUpstreamAdoption()
 {
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if AVPN_UPSTREAM_GUI_OWNER
     if (!isXrayProto(m_lastUpProto) || m_upOwner.active())
         return;
     IpcClient::withInterface([this](QSharedPointer<IpcInterfaceReplica> rep) {
