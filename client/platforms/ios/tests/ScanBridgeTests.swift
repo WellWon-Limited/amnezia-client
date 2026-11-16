@@ -59,6 +59,7 @@ private enum Stub {
     static var messageDelayMs: UInt32 = 0
     static var returnNull = false
     static var oldEngine = false // an engine without the scan_stop_all message (answers unknown_action)
+    static var stopDelayMs: UInt32 = 0 // a slow (or hung) engine stop
     static var handedOut = Set<UInt>()
     static var releasedTwice = 0
 
@@ -70,6 +71,7 @@ private enum Stub {
         messageDelayMs = 0
         returnNull = false
         oldEngine = false
+        stopDelayMs = 0
         lock.unlock()
     }
 
@@ -124,8 +126,10 @@ private let stubMessage: TribeScanEngine.MessageFn = { request, options in
         Stub.lock.lock()
         let old = Stub.oldEngine
         let stopReply = Stub.stopReply
+        let stopDelay = Stub.stopDelayMs
         Stub.lock.unlock()
         if old { return Stub.handOut(bytes(#"{"error":"unknown_action"}"#)) }
+        if stopDelay > 0 { usleep(stopDelay * 1000) }
         let o = (try? JSONSerialization.jsonObject(with: Data(req))) as? [String: Any]
         Stub.record(EngineCall(kind: "stop_all", request: req, options: opts, waitMs: Int64((o?["wait_ms"] as? Int) ?? -1), at: now()))
         return Stub.handOut(stopReply)
@@ -651,7 +655,7 @@ private func testTunnelLifecycle() {
     expect(f.send(startJSON) == #"{"error":"no_vpn"}"#, "closed: a new start is refused no_vpn")
     Stub.reply = bytes(#"{"type":"scan_progress","scan_id":"s1","seq":1,"phase":"done","items":[],"bytes_spent":0,"done":true,"final":true,"reason":"tunnel_stopped","gen":null}"#)
     expect(f.send(#"{"action":"scan_poll","scan_id":"s1","since":0}"#).contains("\"final\":true"), "closed: polls still settle the old scan")
-    f.lifecycle.reopen()
+    f.lifecycle.reopen(token: f.lifecycle.reopenToken)
     Stub.reply = bytes(#"{"type":"scan_ack","scan_id":"s1","accepted":1,"mem_mb":null}"#)
     expect(f.send(startJSON) == #"{"type":"scan_ack","scan_id":"s1","accepted":1,"mem_mb":null}"#, "reopened: the start goes through")
 
@@ -693,26 +697,68 @@ private func testTunnelLifecycle() {
            "the stop check says stopped: the start goes through")
 }
 
-// Review F2: the adapter's backend-restart callback must not block its queue.
-private func testNonBlockingStop() {
-    let f = Fixture()
+// Review F2: the adapter's backend stop / pause / restart waits for the engine's stop (never for the gate), bounded.
+private func testBackendRestartStop() {
+    var f = Fixture()
     _ = f.send(startJSON)
-    let queue = DispatchQueue(label: "scan-test")
+    // A gate holder (a scan start sitting in the engine): the backend stop does not wait for it.
     let held = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
-    DispatchQueue.global().async { f.gate.withExclusive { held.signal(); release.wait() } }
+    var releasedAt = 0.0
+    DispatchQueue.global().async { f.gate.withExclusive { held.signal(); release.wait(); releasedAt = now() } }
     held.wait()
     let e0 = f.lifecycle.epoch
     let t0 = now()
-    f.host.requestStopAll(reason: "backend_restart", on: queue)
-    f.host.requestStopAll(reason: "backend_restart", on: queue) // the adapter may call several times per step
-    let took = now() - t0
-    expect(took < 0.05 && f.lifecycle.epoch == e0 + 2, "the requests return at once with the gate held and move the epoch (\(took) s)")
-    expect(f.send(bytes(startJSON), receivedEpoch: e0) == #"{"error":"tunnel_changed"}"#, "a start of the old epoch is stale at once")
+    let stopped = f.host.stopForBackendRestart(reason: "backend_restart")
+    let returnedAt = now()
     release.signal()
-    queue.sync {}
-    expect(Stub.snapshot().last?.kind == "stop_all", "the stop-all ran on the scan queue once the gate was free")
-    expect(Stub.snapshot().filter { $0.kind == "stop_all" }.count == 1, "two requests while one was queued: one stop-all")
+    let stop = Stub.snapshot().last
+    expect(stopped && returnedAt - t0 < 0.1, "the backend stop returns once the engine said stopped, gate held elsewhere (\(returnedAt - t0) s)")
+    expect(stop?.kind == "stop_all" && stop?.waitMs == 500 && (stop?.at ?? .infinity) <= returnedAt,
+           "the engine's stop (wait 500 ms) ran BEFORE the call returned, i.e. before the backend operation")
+    expect(stop?.options == "{\"host_epoch\":\(e0 + 1)}" && f.lifecycle.epoch == e0 + 1, "it carries the epoch it moved to")
+    while releasedAt == 0 { usleep(1000) }
+    expect(releasedAt > returnedAt, "the gate was still held by the other thread when it returned (no gate taken)")
+    expect(f.send(bytes(startJSON), receivedEpoch: e0) == #"{"error":"tunnel_changed"}"#, "a start of the old epoch is stale")
+    // Idempotent: a second call for the same step stops again (nothing left) and returns.
+    expect(f.host.stopForBackendRestart(reason: "backend_restart") && f.lifecycle.epoch == e0 + 2, "a repeated call is harmless")
+
+    // A hung engine: the adapter's queue is let go within the bound; "not stopped" is journalled and kept.
+    f = Fixture()
+    _ = f.send(startJSON)
+    Stub.stopDelayMs = 3000
+    let t1 = now()
+    let hungStopped = f.host.stopForBackendRestart(reason: "backend_pause")
+    let took = now() - t1
+    expect(!hungStopped && took >= 0.55 && took < 0.9, "a hung engine: the call returns within the bound, not stopped (\(took) s)")
+    expect(f.lifecycle.unclean && f.logs.contains { $0.contains("engine did not answer within 600 ms") }, "journalled, new scans refused")
+    Stub.stopDelayMs = 0
+    usleep(2_600_000) // let the hung stub call finish before the next test resets the stub
+}
+
+// Review R1: the host reopens only for the start that asked, and never after a stopTunnel that came since.
+private func testReopenBoundToStart() {
+    let lifecycle = TribeScanLifecycle()
+    // Start #1 succeeds: nothing was closed, the host stays open.
+    let t1 = lifecycle.reopenToken
+    expect(lifecycle.reopen(token: t1) && !lifecycle.closed, "a start with no stop in between: open")
+    // stopTunnel; start #2 begins; it succeeds: open again.
+    lifecycle.bump(close: true)
+    let t2 = lifecycle.reopenToken
+    expect(lifecycle.closed && lifecycle.reopen(token: t2) && !lifecycle.closed, "a start after the stop reopens the host")
+    // Start #3 pending -> stopTunnel -> its late success: the host stays closed (a stop always wins).
+    let t3 = lifecycle.reopenToken
+    lifecycle.bump(close: true)
+    expect(!lifecycle.reopen(token: t3) && lifecycle.closed, "start pending, stop, late success: the host stays closed")
+    // The adapter's own stop callback (close: false) neither reopens nor changes that.
+    lifecycle.bump(close: false)
+    expect(lifecycle.closed && !lifecycle.reopen(token: t3), "a non-closing bump does not reopen it either")
+    // The host behind it: a start after that late success is refused no_vpn.
+    let f = Fixture()
+    let token = f.lifecycle.reopenToken
+    f.host.stopAll(reason: "tunnel_stop", close: true)
+    f.lifecycle.reopen(token: token)
+    expect(f.send(startJSON) == #"{"error":"no_vpn"}"#, "late success after stopTunnel: starts still refused")
 }
 
 private func testJSONSpans() {
@@ -862,7 +908,8 @@ struct ScanBridgeTests {
         testLivePeerAndCancel()
         testLivePeerUnknown()
         testTunnelLifecycle()
-        testNonBlockingStop()
+        testBackendRestartStop()
+        testReopenBoundToStart()
         testJSONSpans()
         replayVectors(args[1])
         if failures > 0 {
