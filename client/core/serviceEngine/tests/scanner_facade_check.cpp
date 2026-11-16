@@ -1492,6 +1492,8 @@ static void caseHostReasons()
     CHECK_EQ(c.host.count("scan_start"), 0);
     c.host.avail = ScanHostAvailability::Available;
     c.host.onAvailabilityChanged();
+    c.run(300); // the held manifest goes on as soon as the service's caps are in
+    CHECK_EQ(c.host.count("scan_start"), 1);
     c.run(20000);
     CHECK_EQ(c.host.count("scan_start"), 1);
     CHECK_EQ(c.phase(), QStringLiteral("done"));
