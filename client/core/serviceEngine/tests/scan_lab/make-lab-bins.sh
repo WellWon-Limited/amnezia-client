@@ -12,7 +12,12 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 L="${SCAN_LAB_DIR:-$HOME/avpn-build/scan-lab}"
-GO="${GO_BIN:-$(ls -d "$HOME"/.conan2/p/b/go*/p/bin/go 2>/dev/null | while read -r g; do "$g" version | grep -q 'go1\.2[7-9]' && echo "$g"; done | head -1)}"
+GO="${GO_BIN:-}"
+if [ -z "$GO" ]; then
+  for g in "$HOME"/.conan2/p/b/go*/p/bin/go "$HOME"/.conan2/p/go*/p/bin/go; do
+    if [ -x "$g" ] && "$g" version 2>/dev/null | grep -q 'go1\.2[7-9]'; then GO="$g"; break; fi
+  done
+fi
 [ -x "$GO" ] || { echo "make-lab-bins.sh: no Go >= 1.27 (GO_BIN=...)"; exit 1; }
 PKG="${TRIBE_SCAN_ENGINE_PKG:-}"
 if [ -z "$PKG" ]; then
