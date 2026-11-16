@@ -7,12 +7,15 @@
 // falls back to the default; the clamp lives here, in code, so an operator typo cannot switch a rule off.
 //
 // Four groups of keys:
-//  1. published by the server (contract 1.5.0, upstream-scan/src/tribe_backend/config.py SCAN_CLIENT_NUMBERS,
-//     incl. the plan's G5 numbers): defaults and ranges copied from the server's own clamps;
-//  2. being added with the AWG probe (awg-probe-plan.md §6.1, contract 1.6.0): read by those exact names;
-//  3. not published yet (plan v2.2 §6 gap 1): compiled constants until the server adds these exact names;
-//  4. not published yet (plan v2.2 §2.2b, §6 gap 7): the worst-case costs of the one allowance (clamps
-//     x0.5..x4 of the default) and the freeze / drain waits - the same: compiled until published.
+//  1. published since contract 1.5.0 (src/tribe_backend/config.py SCAN_CLIENT_NUMBERS, incl. the plan's G5
+//     numbers): defaults and ranges copied from the server's own clamps;
+//  2. the AWG probe's numbers (awg-probe-plan.md §6.1), published since contract 1.6.0;
+//  3. the plan's gap-1 numbers (slow limits, entry-IP spacing, light-check bound, hint life, follow-up
+//     time), published since contract 1.7.0;
+//  4. the worst-case costs of the one allowance (clamps x0.5..x4 of the default) and the freeze / drain
+//     waits (plan v2.2 §2.2b), published since contract 1.7.0.
+// Every default and clamp equals the server's (checked against config.py of 1.7.0); the compiled values are
+// the fallback for a manifest that lacks a key.
 // scan_shade_ms also has a compiled fallback outside a manifest (ShadeQueue.h::shadeTimingFrom). The limit of a
 // racing probe (ScanAutoRace.h) is a compiled constant there: racing is not part of this release.
 // scanTunableTable() enumerates every key with its default and range (tests and the REMOTE-TUNING registry).
@@ -66,15 +69,15 @@ struct ScanTunables {
     int awgConcurrency = 0;
     int awgHandshakeMs = 1500;
     int awgPrimeEchoes = 1;
-    // 3. to be added by the server lane with exactly these names (plan v2.2 §6 gap 1)
+    // 3. published since 1.7.0 (plan v2.2 §6 gap 1)
     int slowTtfbMs = 1500;
     int slowT64Ms = 3000;
     int entryIpSpacingMs = 300;
     int lightTimeoutMs = 7000;
     int attemptHintTtlS = 120;
     int followUpMinLeftMs = 3000;
-    // 4. to be added by the server lane with exactly these names (plan v2.2 §2.2b, §6 gap 7): the worst-case
-    //    costs reserved inside the scan's ONE allowance, and the freeze / drain waits of a stopping scan
+    // 4. published since 1.7.0 (plan v2.2 §2.2b): the worst-case costs reserved inside the scan's ONE
+    //    allowance, and the freeze / drain waits of a stopping scan
     int costApiBytes = 10240;
     int costManifestBytes = 270336;
     int costBatchBytes = 12288;
@@ -92,8 +95,8 @@ struct ScanTunables {
 
 // The single authoritative table of the Scanner's numbers: key, field, default, min, max, unit, group, meaning.
 // The default is the compiled fallback for an absent key (and the value the server should publish); min..max
-// is the clamp applied here whatever the server sends. Groups: 1 published (1.5.0), 2 being added with the
-// AWG probe (1.6.0), 3 and 4 to be added by the server lane with these names (plan v2.2 §6 gaps 1 and 7).
+// is the clamp applied here whatever the server sends. Groups by the contract that published them: 1 (1.5.0),
+// 2 the AWG probe (1.6.0), 3 and 4 (1.7.0).
 struct ScanTunableSpec {
     const char *key;
     int ScanTunables::*field;

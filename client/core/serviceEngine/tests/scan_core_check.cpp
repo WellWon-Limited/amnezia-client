@@ -1482,7 +1482,8 @@ static void extras()
     CHECK(counts.value(QStringLiteral("works")).toInt() >= 1 && counts.value(QStringLiteral("unreachable")).toInt() == 1);
     QSet<QString> allowed{QStringLiteral("schema"), QStringLiteral("network_key"), QStringLiteral("manifest_revision"), QStringLiteral("candidates"),
                           QStringLiteral("counts"), QStringLiteral("top"), QStringLiteral("not_verified_reasons"), QStringLiteral("stop_reason"),
-                          QStringLiteral("duration_ms"), QStringLiteral("bytes_spent"), QStringLiteral("caps")};
+                          QStringLiteral("duration_ms"), QStringLiteral("bytes_spent"), QStringLiteral("caps"), QStringLiteral("seats_requested")};
+    CHECK(summaryRejects(sum).isEmpty()); // the strict 1.7.0 schema accepts it
     for (const QString &k : sum.keys())
         CHECK(allowed.contains(k)); // additionalProperties: false
     const QRegularExpression nodeId(QStringLiteral("^[0-9]{1,10}(:[a-z0-9_]{1,16}){0,2}$")), pid(QStringLiteral("^[0-9a-f]{16}$")),
@@ -1550,7 +1551,8 @@ static void extras()
     CHECK(db.releases == seats && db.maxReleaseIds <= 12); // every seat goes back, in batch releases
     CHECK(db.m.lastSummary().value(QStringLiteral("not_verified_reasons")).toObject().value(QStringLiteral("batch_cap")).toInt() == 15 - 8);
     CHECK(db.m.lastStats().value(QStringLiteral("seats_requested")).toInt() == 8
-          && !db.m.lastSummary().contains(QStringLiteral("seats_requested"))); // plan §6 gap 8: not in the closed summary yet
+          && db.m.lastSummary().value(QStringLiteral("seats_requested")).toInt() == 8); // contract 1.7.0
+    CHECK(summaryRejects(db.m.lastSummary()).isEmpty());
     // a leg host where every leg's DNS plan is proven and no composite: no configs asked
     World wn = baseWorld("noconfig", hostMac(), ScanNetKind::Wifi);
     QList<NodeSpec> legsOnly;
@@ -2090,14 +2092,14 @@ static void planV22()
         args.insert(QStringLiteral("ru_split_on"), false);
         const ScanStep s2 = nosplit.manifestReady(manifestInputFrom(args), kT0 + 50);
         CHECK(s2.find(ScanActionKind::StartHostScan) && s2.find(ScanActionKind::StartHostScan)->maxBytes == 1389568 + 40960);
-        // an app request reports its real bytes: the reservation is replaced (never above it)
+        // an app request reports its real bytes: they replace the reservation, also when they are more
         const qint64 used = m.allowanceUsed();
         m.appRequestDone(lp->requestId, 70000, kT0 + 700);
         CHECK(m.allowanceUsed() == used - 82944 + 70000);
-        m.appRequestDone(lc->requestId, 999999, kT0 + 800); // more than reserved: cut at the reservation
-        CHECK(m.allowanceUsed() == used - 82944 + 70000);
+        m.appRequestDone(lc->requestId, 40960 + 17000, kT0 + 800); // one chunk past its reservation: recorded
+        CHECK(m.allowanceUsed() == used - 82944 + 70000 + 17000);
         m.appRequestDone(QStringLiteral("scan-nope/batch"), 5, kT0 + 900); // unknown: nothing
-        CHECK(m.allowanceUsed() == used - 82944 + 70000);
+        CHECK(m.allowanceUsed() == used - 82944 + 70000 + 17000);
     }
     // Wi-Fi: include_config makes the batch reservation one config per seat
     {
@@ -2346,14 +2348,50 @@ static void planV22()
         g.finish(QStringLiteral("netinfo_close"), 1200);
         CHECK(g.spent() <= bound && g.reserved() == 0);
     }
-    // outcomes: the evidence field stays off until the server accepts it (plan §6 gap 9)
+    // outcomes: evidence on every item (contract 1.7.0): exclusion for a row proven by exclusion, else direct;
+    // a batch the strict server schema accepts, and one it would reject (the check is not vacuous)
     {
         ScanOutcomeItem it;
         it.kind = QStringLiteral("upstream");
         it.id = QStringLiteral("00000000000000a1");
         it.outcome = ScanClass::Works;
+        it.stage = ScanOutcomeStage::Data;
+        it.probe = QStringLiteral("leg");
+        it.rttMs = 62;
         it.evidence = QStringLiteral("exclusion");
-        CHECK(!kScanOutcomeEvidenceAccepted && !it.toJson(QStringLiteral("wifi")).contains(QStringLiteral("evidence")));
+        ScanOutcomeItem d = it;
+        d.id = QStringLiteral("9:xray");
+        d.kind = QStringLiteral("node");
+        d.outcome = ScanClass::Unreachable;
+        d.stage = ScanOutcomeStage::Reach;
+        d.evidence.clear();
+        ScanOutcomeItem odd = it;
+        odd.id = QStringLiteral("00000000000000a2");
+        odd.evidence = QStringLiteral("something");
+        CHECK(kScanOutcomeEvidenceAccepted && it.toJson(QStringLiteral("wifi")).value(QStringLiteral("evidence")).toString() == QLatin1String("exclusion")
+              && d.toJson(QStringLiteral("wifi")).value(QStringLiteral("evidence")).toString() == QLatin1String("direct")
+              && odd.toJson(QStringLiteral("wifi")).value(QStringLiteral("evidence")).toString() == QLatin1String("direct"));
+        ScanOutcomeCollector c;
+        c.begin(QStringLiteral("cell:250-02:4g"));
+        c.add(it);
+        c.add(d);
+        c.add(odd);
+        CHECK(c.batches().size() == 1 && outcomeBatchRejects(c.batches().first()).isEmpty());
+        QJsonObject bad = c.batches().first();
+        QJsonArray items = bad.value(QStringLiteral("items")).toArray();
+        QJsonObject i0 = items.at(0).toObject();
+        i0.insert(QStringLiteral("verdict_source"), QStringLiteral("x"));
+        items[0] = i0;
+        bad.insert(QStringLiteral("items"), items);
+        CHECK(outcomeBatchRejects(bad).startsWith(QStringLiteral("unknown key")));
+        i0.remove(QStringLiteral("verdict_source"));
+        i0.insert(QStringLiteral("evidence"), QStringLiteral("probably"));
+        items[0] = i0;
+        bad.insert(QStringLiteral("items"), items);
+        CHECK(outcomeBatchRejects(bad) == QLatin1String("enum"));
+        QJsonObject sum{{QStringLiteral("schema"), 1}, {QStringLiteral("network_key"), QStringLiteral("wifi")}, {QStringLiteral("candidates"), 3},
+                        {QStringLiteral("counts"), QJsonObject{}}, {QStringLiteral("seats_requested"), 49}};
+        CHECK(summaryRejects(sum) == QLatin1String("seats_requested"));
     }
 }
 
@@ -2796,10 +2834,7 @@ static void contractV23()
         CHECK(m.view(kT0 + 70).empty.reason == QLatin1String("host_kill_switch") && !m.draining());
         const QJsonObject sum = m.lastSummary();
         CHECK(sum.value(QStringLiteral("stop_reason")).toString() == QLatin1String("host_kill_switch") && sum.value(QStringLiteral("schema")).toInt() == 1);
-        for (const QString &k : sum.keys())
-            CHECK((QStringList{QStringLiteral("schema"), QStringLiteral("network_key"), QStringLiteral("manifest_revision"), QStringLiteral("candidates"),
-                               QStringLiteral("counts"), QStringLiteral("top"), QStringLiteral("not_verified_reasons"), QStringLiteral("stop_reason"),
-                               QStringLiteral("duration_ms"), QStringLiteral("bytes_spent"), QStringLiteral("caps")}).contains(k));
+        CHECK(summaryRejects(sum).isEmpty() && sum.value(QStringLiteral("seats_requested")).toInt() == 0);
         // with fresh results the stop reason is the host's too
         ScanMachine r(w.caps);
         r.opened(openOf(w, QString(), false), kT0);
@@ -2963,6 +2998,156 @@ static void cooldownRule()
     }
 }
 
+// --- real bytes above a reservation are recorded (review 16.11: the live probe cut on the wire) --------------
+
+static void overruns()
+{
+    // the allowance itself: admission atomic, a finish charges the real size, the remainder never negative
+    {
+        ScanAllowance g(100000);
+        CHECK(g.admit(QStringLiteral("a"), 60000) && g.admit(QStringLiteral("b"), 30000) && !g.admit(QStringLiteral("c"), 20000));
+        g.finish(QStringLiteral("a"), 60000 + 16384 + 900); // one chunk late
+        CHECK(g.spent() == 77284 && g.reserved() == 30000 && g.left() == 0 && g.overshoot() == 7284);
+        CHECK(!g.admit(QStringLiteral("c"), 1)); // the remainder is gone: nothing more is admitted
+        g.finish(QStringLiteral("b"), 1000);
+        CHECK(g.left() == 100000 - 78284 && g.overshoot() == 0 && g.admit(QStringLiteral("c"), 20000));
+        g.finish(QStringLiteral("c"), -5); // never negative
+        CHECK(g.spent() == 78284 && g.reserved() == 0);
+        ScanAllowance free;
+        CHECK(free.admit(QStringLiteral("x"), 1 << 30) && free.left() == -1 && free.overshoot() == 0);
+    }
+    World w = baseWorld("overrun", hostMac(), ScanNetKind::Cellular);
+    w.nodes = ownOnly(w.nodes);
+    const qint64 late = kScanAppChunkBytes + 1200; // one chunk + headers past the reservation
+    // the live probe: its real bytes count, the host's later admissions see the smaller remainder
+    {
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QStringLiteral("1"), true), kT0);
+        const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        const ScanAction *lp = s.find(ScanActionKind::ProbeLiveTunnel);
+        const ScanAction *lc = s.find(ScanActionKind::StartLightChecks);
+        CHECK(lp && lp->costBytes == 82944 && lc);
+        const qint64 grant = m.hostGrant();
+        Driver dd(w);
+        ScanProbeFacts f = dd.liveFacts(QStringLiteral("1"));
+        f.spentBytes = 82944 + late;
+        m.liveProbeResult(QStringLiteral("1"), f, kT0 + 700);
+        CHECK(m.allowanceOvershoot() == late && m.hostGrant() == grant); // recorded; the host keeps its grant
+        m.appRequestDone(lc->requestId, 20000, kT0 + 900);
+        CHECK(m.allowanceOvershoot() == late - (40960 - 20000) || m.allowanceOvershoot() == 0);
+        // a further app request (a release in the middle of the scan) is admitted only against what is left
+        m.stopTapped(kT0 + 1000);
+        m.hostFreezeAck(m.scanId(), 50000, 0, kT0 + 1030);
+        ScanHostProgress fin = progressOf(m, {}, 50000, 0, true);
+        fin.finalTotals = true;
+        m.hostProgress(fin, kT0 + 1100);
+        // ledger = manifest 20480 + live 82944 + late + light 20000 + the live row's outcome batch sent at the
+        // end and never reported (its worst case 16384) + host 50000
+        CHECK(!m.draining() && m.ledger().spentInHour(kT0 + 1100, true) == 20480 + 82944 + late + 20000 + 16384 + 50000);
+    }
+    // the manifest: a full answer one chunk past its reservation - the grant is cut from what is left
+    {
+        World wm = w;
+        wm.manifestBytes = 270336 + 10240 + late;
+        ScanMachine m(wm.caps);
+        m.opened(openOf(wm, QString(), false), kT0);
+        const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(wm)), kT0 + 50);
+        const ScanAction *a = s.find(ScanActionKind::StartHostScan);
+        CHECK(a && a->maxBytes == 1572864 - (270336 + 10240 + late) - 16384);
+        m.hostFailed(m.scanId(), ScanHostError::Internal, kT0 + 70, false);
+        CHECK(m.ledger().spentInHour(kT0 + 70, true) == 270336 + 10240 + late); // all of it, host 0
+    }
+    // the seat batch: its answer one chunk past its reservation
+    {
+        World wb = baseWorld("overrun_batch", hostMac(), ScanNetKind::Cellular);
+        ScanMachine m(wb.caps);
+        m.opened(openOf(wb, QString(), false), kT0);
+        const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(wb)), kT0 + 50);
+        const ScanAction *b = s.find(ScanActionKind::RequestProbeBatch);
+        CHECK(b && b->costBytes == 12288);
+        const qint64 before = m.allowanceUsed();
+        m.appRequestDone(b->requestId, 12288 + late, kT0 + 200);
+        CHECK(m.allowanceUsed() == before + late && m.allowanceOvershoot() == late);
+        m.hostFailed(m.scanId(), ScanHostError::Internal, kT0 + 300, false);
+        CHECK(m.ledger().spentInHour(kT0 + 300, true) == 20480 + 12288 + late);
+    }
+    // real bytes reported after the ledger entry was written, and for a request charged at once outside a
+    // scan: the excess over what was charged joins the hour; less is not refunded
+    {
+        ScanMachine m(w.caps);
+        m.opened(openOf(w, QStringLiteral("1"), true), kT0);
+        const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
+        const ScanAction *lp = s.find(ScanActionKind::ProbeLiveTunnel);
+        m.hostFailed(m.scanId(), ScanHostError::Internal, kT0 + 60, false); // settled at once: live at its worst case
+        const qint64 l0 = m.ledger().spentInHour(kT0 + 60, true);
+        const ScanStep r = m.appRequestDone(lp->requestId, 82944 + late, kT0 + 700);
+        CHECK(r.has(ScanActionKind::PersistBudget) && m.ledger().spentInHour(kT0 + 700, true) == l0 + late);
+        CHECK(m.appRequestDone(lp->requestId, 999999, kT0 + 800).actions.isEmpty()); // once
+        // a request outside a scan (the live probe of a connection that came up after the scan) is charged
+        // at once at its reservation; reported larger, the excess joins the hour too
+        const ScanStep c = m.vpnState(liveOf(w, QStringLiteral("2:xray"), true), kT0 + 2500);
+        const ScanAction *o = c.find(ScanActionKind::ProbeLiveTunnel);
+        CHECK(o && o->requestId.startsWith(QStringLiteral("post/")) && o->costBytes == 82944);
+        if (o) {
+            const qint64 l1 = m.ledger().spentInHour(kT0 + 2500, true);
+            m.appRequestDone(o->requestId, o->costBytes + 3000, kT0 + 2600);
+            CHECK(m.ledger().spentInHour(kT0 + 2600, true) == l1 + 3000);
+            m.appRequestDone(o->requestId, 1, kT0 + 2700);
+            CHECK(m.ledger().spentInHour(kT0 + 2700, true) == l1 + 3000);
+        }
+    }
+    // the hour is crossed because of an overrun: the scan's reservations fill what the hour had left, the live
+    // probe comes back one chunk late - recorded in full, the hour is past its cap, nothing negative, the next
+    // scan is blocked
+    {
+        World wh = baseWorld("overrun_hour", hostMac(), ScanNetKind::Cellular);
+        QList<NodeSpec> two;
+        for (const NodeSpec &n : wh.nodes)
+            if (n.id == QLatin1String("1") || n.id == QLatin1String("4:xray"))
+                two << n;
+        wh.nodes = two;
+        const qint64 cap = 5242880, left = 560000;
+        QJsonArray ledger;
+        ledger << QJsonObject{{QStringLiteral("at_ms"), double(kT0 - 20 * 60000)}, {QStringLiteral("bytes"), double(cap - left)}, {QStringLiteral("cellular"), true}};
+        ScanMachine m(wh.caps);
+        m.restoreBudget(ledger);
+        m.opened(openOf(wh, QStringLiteral("1"), true), kT0);
+        const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(wh)), kT0 + 50);
+        CHECK(s.has(ScanActionKind::StartHostScan) && m.allowanceBytes() == left && m.allowanceUsed() == left); // all of it reserved
+        Driver dd(wh);
+        ScanProbeFacts f = dd.liveFacts(QStringLiteral("1"));
+        f.spentBytes = 82944 + late;
+        m.liveProbeResult(QStringLiteral("1"), f, kT0 + 700);
+        CHECK(m.allowanceOvershoot() == late && m.hostGrant() >= 0);
+        m.stopTapped(kT0 + 1000);
+        m.tick(kT0 + 2000); // no freeze ack: the whole grant
+        CHECK(!m.draining() && m.ledger().spentInHour(kT0 + 2000, true) > cap
+              && m.ledger().spentInHour(kT0 + 2000, true) == cap - left + left + late); // every real byte, past the cap
+        CHECK(m.ledger().leftInHour(kT0 + 2000, cap, true) == 0);
+        const ScanStep again = m.retryTapped(kT0 + 31000); // after the cooldown: the hour blocks it
+        CHECK(!again.has(ScanActionKind::RequestManifest) && m.view(kT0 + 31000).bar.button == ScanBarButton::RetryInMinutes);
+    }
+    // a whole run with overruns on every cut reply: the ledger is never below the real bytes
+    {
+        World wr = baseWorld("overrun_run", hostMac(), ScanNetKind::Cellular);
+        wr.current = QStringLiteral("1");
+        wr.cutApp = QStringLiteral("light");
+        wr.appOverrunBytes = int(late);
+        wr.liveOverrunBytes = int(late);
+        wr.script << qMakePair(qint64(0), at("opened", openArgs(wr, wr.current, true)));
+        wr.runMs = 12000;
+        Driver d(wr);
+        d.run();
+        Fail f;
+        checkAllSteps(d, f, wr.name);
+        for (const QString &x : f.list)
+            checkMsg(false, x);
+        d.m.tick(d.now + 60000);
+        d.m.tick(d.now + 70000);
+        CHECK(d.overruns == 2 && d.m.ledger().spentInHour(d.now + 70000, true) >= d.appBytesReported);
+    }
+}
+
 // --- properties --------------------------------------------------------------------------------------------
 
 // Random worlds and random user/env events on top of the Driver: every invariant of every step holds.
@@ -3070,6 +3255,8 @@ static void properties()
             m.tick(d.now + 60000);
             m.tick(d.now + 70000);
             checkMsg(!m.draining(), w.name + QStringLiteral(": draining forever"));
+            // the ledger never understates: at least every real byte the coordinator reported
+            checkMsg(m.ledger().spentInHour(d.now + 70000, false) >= d.appBytesReported, w.name + QStringLiteral(": ledger below the real bytes"));
         }
         // tier admission: a shown non-forced row of tier T means every working row of a tier below T is shown
         // (checked on the machine's final state)
@@ -3253,6 +3440,7 @@ int main(int argc, char **argv)
     hostFailures();
     contractV23();
     cooldownRule();
+    overruns();
     properties();
     if (g_fail) {
         std::printf("scan_core_check: %d of %d FAILED\n", g_fail, g_total);

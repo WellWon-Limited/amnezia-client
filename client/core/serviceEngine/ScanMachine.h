@@ -58,7 +58,7 @@
 //    provider path stays «Не проверено» - unless proven by exclusion (ScanClass.h rule 4a: the opening and
 //    the closing attempt both failed at the network level around the probe; off with
 //    features.upstream_unverifiable_strict). An exclusion row counts as works (reason / stats "exclusion";
-//    the outcome's evidence field waits for the server, kScanOutcomeEvidenceAccepted).
+//    the outcome and the Doctor row carry evidence "exclusion", contract 1.7.0).
 //  - The live connection (F2) is a row «Подключено» at once, but «works» (counted, cached, in the summary)
 //    only after ProbeLiveTunnel - the sized, digest-checked /v1/probe through the live tunnel - says so, once
 //    per scan; the light checks (S8) also run again with every scan (F9).
@@ -95,7 +95,7 @@
 //    when a grant comes after the stop; a release the allowance cannot admit waits for the final release of
 //    the scan, which has its reservation. Refused: no_seat / rate_limited / transport -> «Не проверено»
 //    (never «Не работает»); disabled / not_entitled / over_quota / lease_gone -> dropped. Seats asked go to
-//    lastStats() (seats_requested; the Doctor summary gets it once the server accepts it, plan §6 gap 8).
+//    the Doctor summary (seats_requested, contract 1.7.0) and lastStats().
 //  - Rows: at most scan_list_target_works verified rows (the live connection, the connecting row and rows
 //    whose connect failed always kept; the rest admitted by tier first, fresh before cached, then speed),
 //    shown by speed class (fast, medium, slow), then ms, then tier, rank, id - a total order, so a row moves
@@ -515,7 +515,10 @@ struct ScanBarView {
 
 struct ScanEmptyView {
     ScanEmptyVariant variant = ScanEmptyVariant::None;
-    QString reason;                  // NoScan: service_off | budget | host | network_changed | connect_failed
+    QString reason;                  // NoScan: the coordinator's manifest reasons (service_off, service_old,
+                                     // service_mismatch, ...), budget, cooldown, vpn_off, network_changed,
+                                     // host_<error|detail> (host_no_vpn, host_memory, host_kill_switch, ...);
+                                     // Empty: connect_failed (the scan's own connect failed) or ""
     bool reportSending = false;      // «Отправляем отчёт…»
 };
 
@@ -580,6 +583,60 @@ inline QString scanHostFailureReason(ScanHostError e, const QString &detail = QS
         return (QStringLiteral("host_") + scanReasonKey(detail)).left(32);
     return QStringLiteral("host_") + QLatin1String(scanHostErrorName(e));
 }
+
+// The coordinator reads an app reply in chunks of this size and stops at the first chunk that passes the
+// request's reservation (costBytes), so a reported real size is at most the reservation + one chunk + the
+// response headers (kScanAppOvershootMaxBytes). The core charges the real size whatever it is.
+inline constexpr qint64 kScanAppChunkBytes = 16384;
+inline constexpr qint64 kScanAppOvershootMaxBytes = kScanAppChunkBytes + 4096;
+
+// The app's ONE allowance per scan (plan §2.2b, F6): admission is atomic like the host's gate (spent +
+// reserved + cost <= max), but a finished request is charged what REALLY went - also above its reservation
+// (a reply cut on the wire one chunk late): the excess comes out of the remainder, then out of the hour (the
+// ledger gets spent), never dropped; the remainder is never negative.
+class ScanAllowance
+{
+public:
+    explicit ScanAllowance(qint64 maxBytes = -1) : m_max(maxBytes) {}
+
+    bool admit(const QString &id, qint64 costBytes)
+    {
+        const qint64 cost = qMax<qint64>(0, costBytes);
+        if (m_open.contains(id))
+            return false;
+        if (m_max >= 0 && m_spent + m_reserved + cost > m_max)
+            return false;
+        m_open.insert(id, cost);
+        m_reserved += cost;
+        return true;
+    }
+
+    // The reservation is replaced by the real bytes (>= 0, not clamped to the reservation).
+    void finish(const QString &id, qint64 usedBytes)
+    {
+        const auto it = m_open.constFind(id);
+        if (it == m_open.constEnd())
+            return;
+        m_reserved -= it.value();
+        m_open.remove(id);
+        m_spent += qMax<qint64>(0, usedBytes);
+    }
+
+    void setMaxBytes(qint64 maxBytes) { m_max = maxBytes; }
+    qint64 spent() const { return m_spent; }
+    qint64 reserved() const { return m_reserved; }
+    qint64 maxBytes() const { return m_max; }
+    // What is still free (-1 = no cap); 0 once real bytes passed the allowance.
+    qint64 left() const { return m_max < 0 ? -1 : qMax<qint64>(0, m_max - m_spent - m_reserved); }
+    // Real bytes beyond the allowance (recorded, never dropped).
+    qint64 overshoot() const { return m_max < 0 ? 0 : qMax<qint64>(0, m_spent + m_reserved - m_max); }
+
+private:
+    qint64 m_max = -1;
+    qint64 m_spent = 0;
+    qint64 m_reserved = 0;
+    QHash<QString, qint64> m_open;
+};
 
 // --- the machine -----------------------------------------------------------------------------------------------
 
@@ -1011,19 +1068,25 @@ public:
         return s;
     }
 
-    // The real bytes of an app-side request (its reservation is replaced; never more than the worst case).
+    // The real bytes of an app-side request: they replace its reservation - also when they are MORE (the
+    // coordinator cuts a reply on the wire one transport chunk late at most): the ledger records what really
+    // went. Reported after its scan's ledger entry (or for a request charged at once outside a scan), only
+    // the excess over what was charged is added to the hour; less is never refunded.
     ScanStep appRequestDone(const QString &requestId, qint64 bytes, qint64 now)
     {
         now = clock(now);
         ScanStep s;
         const QString scanId = requestId.section(QLatin1Char('/'), 0, 0);
-        if (Settle *st = settleOf(scanId)) {
-            const auto it = st->app.constFind(requestId);
-            if (it != st->app.constEnd()) { // until the ledger entry is written
-                st->gate.finish(requestId, bytes < 0 ? it.value() : bytes);
-                st->app.remove(requestId);
-                st->emitted.remove(requestId);
-            }
+        Settle *st = settleOf(scanId);
+        const auto it = st ? st->app.constFind(requestId) : QHash<QString, qint64>::const_iterator();
+        if (st && it != st->app.constEnd()) { // until the ledger entry is written
+            st->gate.finish(requestId, bytes < 0 ? it.value() : bytes);
+            st->app.remove(requestId);
+            st->emitted.remove(requestId);
+        } else if (m_charged.contains(requestId)) {
+            const Charged c = m_charged.take(requestId);
+            if (bytes > c.bytes)
+                commitBytes(now, bytes - c.bytes, c.cellular, s);
         }
         finishStep(s, now);
         return s;
@@ -1541,6 +1604,8 @@ public:
     bool draining() const { return (m_cur.open && m_cur.hostStarted && m_cur.stage != HostStage::Settled) || m_prev.open; }
     qint64 allowanceBytes() const { return m_cur.gate.maxBytes(); }
     qint64 allowanceUsed() const { return m_cur.gate.spent() + m_cur.gate.reserved(); }
+    // Real bytes past the allowance (a reply cut one chunk late): recorded in the ledger, never dropped.
+    qint64 allowanceOvershoot() const { return m_cur.gate.overshoot(); }
     qint64 hostGrant() const { return m_cur.hostGrant; }
     // Not part of DoctorScanSummary (its schema is closed): seats asked, rows proven by exclusion, the
     // allowance split of the last finished scan.
@@ -1616,7 +1681,7 @@ private:
         bool open = false;
         QString scanId;
         bool cellular = false;
-        ScanHostByteGate gate;
+        ScanAllowance gate;
         QHash<QString, qint64> app;  // app request id -> reserved worst case, until it is done
         QSet<QString> emitted;       // of those, the ones really sent
         bool hostStarted = false;
@@ -2133,7 +2198,7 @@ private:
         m_cur.open = true;
         m_cur.scanId = m_scanId;
         m_cur.cellular = m_net.kind == ScanNetKind::Cellular;
-        m_cur.gate = ScanHostByteGate(pre.capBytes); // the scan's ONE allowance (F6)
+        m_cur.gate = ScanAllowance(pre.capBytes); // the scan's ONE allowance (F6)
         m_opening = ScanAccessAttempt();
         m_openingStamp.clear();
         m_accessStamp.clear();
@@ -2383,9 +2448,7 @@ private:
     // What the host may still get: the allowance minus everything the app side spent or holds (-1 = no cap).
     qint64 hostGrantNow() const
     {
-        if (m_cur.gate.maxBytes() < 0)
-            return -1;
-        return qMax<qint64>(0, m_cur.gate.maxBytes() - m_cur.gate.spent() - m_cur.gate.reserved());
+        return m_cur.gate.left();
     }
 
     // The cheapest probe the host could run (own candidates only, or every candidate still in the scan).
@@ -2899,14 +2962,16 @@ private:
     {
         if (!st.open || !st.scanEnded || (st.hostStarted && st.stage != HostStage::Settled))
             return;
-        for (auto it = st.app.constBegin(); it != st.app.constEnd(); ++it)
-            st.gate.finish(it.key(), it.value()); // sent, never reported: its worst case
+        for (auto it = st.app.constBegin(); it != st.app.constEnd(); ++it) {
+            st.gate.finish(it.key(), it.value()); // sent, never reported: its worst case for now
+            remember(it.key(), it.value(), st.cellular); // a later report of more adds the excess
+        }
         st.app.clear();
         st.emitted.clear();
         qint64 total = 0;
         if (st.gate.maxBytes() >= 0) {
             if (st.hostStarted)
-                st.gate.finish(QStringLiteral("host"), st.hostCharge); // never above the grant
+                st.gate.finish(QStringLiteral("host"), st.hostCharge); // the host's charge as settled
             total = st.gate.spent();
         } else {
             total = st.gate.spent() + (st.hostStarted ? st.hostCharge : 0);
@@ -2992,7 +3057,18 @@ private:
         commitBytes(now, cost, cellular, s);
         a.requestId = QStringLiteral("post/") + QString::number(++m_appSerial);
         a.costBytes = cost;
+        remember(a.requestId, cost, cellular); // a later report of more adds the excess
         return true;
+    }
+
+    // What the ledger already got for a request that may still report its real size (bounded: the oldest go).
+    void remember(const QString &id, qint64 bytes, bool cellular)
+    {
+        if (!m_charged.contains(id))
+            m_chargedOrder << id;
+        m_charged.insert(id, Charged{bytes, cellular});
+        while (m_chargedOrder.size() > 256)
+            m_charged.remove(m_chargedOrder.takeFirst());
     }
 
     // Reserve (not send yet) a request this scan will make, before the host's grant is cut.
@@ -3139,8 +3215,9 @@ private:
                 t.insert(QStringLiteral("probe"), QLatin1String(scanOutcomeProbeName(
                     m_cands.at(ci).followUp == FollowUp::Done ? ScanProbeKind::XrayFull : m_cands.at(ci).c.kind)));
             const int ri = rowIndex(r.id);
-            if (kScanOutcomeEvidenceAccepted && r.verified && ri >= 0)
-                t.insert(QStringLiteral("evidence"), m_rows.at(ri).evidence.isEmpty() ? QStringLiteral("direct") : m_rows.at(ri).evidence);
+            if (kScanOutcomeEvidenceAccepted && r.verified && !r.fromCache && ri >= 0)
+                t.insert(QStringLiteral("evidence"), m_rows.at(ri).evidence == QLatin1String("exclusion") ? m_rows.at(ri).evidence
+                                                                                                           : QStringLiteral("direct"));
             top << t;
         }
         o.insert(QStringLiteral("top"), top);
@@ -3154,6 +3231,7 @@ private:
         o.insert(QStringLiteral("stop_reason"), scanReasonKey(m_stopReason.isEmpty() ? QStringLiteral("works") : m_stopReason));
         o.insert(QStringLiteral("duration_ms"), double(qBound(qint64(0), now - m_scanStartAt, qint64(600000))));
         o.insert(QStringLiteral("bytes_spent"), double(qBound(qint64(0), m_spent, qint64(1073741824))));
+        o.insert(QStringLiteral("seats_requested"), qBound(0, m_seatsRequested, 48)); // contract 1.7.0
         o.insert(QStringLiteral("caps"), QJsonObject{{QStringLiteral("leg_probe"), m_caps.legProbe()},
                                                     {QStringLiteral("full_profile"), m_caps.fullProbe()},
                                                     {QStringLiteral("full_profile_parallel"), m_caps.maxFullConcurrent > 1},
@@ -3705,6 +3783,12 @@ private:
     bool m_hostDone = false;
     qint64 m_s2Start = -1;
     qint64 m_deadline = -1;
+    struct Charged {
+        qint64 bytes = 0;
+        bool cellular = false;
+    };
+    QHash<QString, Charged> m_charged; // request id -> what the ledger got for it (until its real size comes)
+    QStringList m_chargedOrder;
     qint64 m_cooldownUntil = 0;
     qint64 m_cooldownPrev = 0;        // the cooldown before this scan armed its own (a refused start restores it)
     bool m_liveProbeSent = false;     // this scan sent the live-tunnel probe (bytes moved: the cooldown holds)

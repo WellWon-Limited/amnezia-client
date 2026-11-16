@@ -4,6 +4,8 @@
 // file when any of them fails.
 #pragma once
 
+#include <QRegularExpression>
+
 #include "scan_world.h"
 
 #include <QStringList>
@@ -222,9 +224,10 @@ inline void checkStepInvariants(const Recorded &r, const QString &prevPhase, con
         f.check(r.spent + r.reserved <= r.cap, where + QStringLiteral(": provider probes past the byte cap"));
     // F7: a scan still settling its host bytes always has a wake (draining terminates)
     f.check(!r.draining || r.step.wakeAtMs >= 0, where + QStringLiteral(": draining without a wake"));
-    // F6: the scan's one allowance is never passed - app reservations + the host's grant <= A at every step
+    // F6: admission never passes the allowance; only real bytes reported above their reservation (a reply cut
+    // one transport chunk late) may - by at most one chunk + headers per such report - and they are recorded
     if (r.allowance >= 0)
-        f.check(r.allowanceUsed <= r.allowance, where + QStringLiteral(": the allowance passed"));
+        f.check(r.allowanceUsed <= r.allowance + r.overrunBound, where + QStringLiteral(": the allowance passed beyond the reported overruns"));
     for (const ScanAction &a : r.step.actions) {
         // the host's grant fits the allowance; every app request carries its reservation
         if (a.kind == ScanActionKind::StartHostScan && r.allowance >= 0)
@@ -247,6 +250,130 @@ inline void checkStepInvariants(const Recorded &r, const QString &prevPhase, con
 }
 
 inline QString phaseOf(const QJsonObject &view) { return view.value(QLatin1String("phase")).toString(); }
+
+// --- the server's strict schemas (api/openapi.yaml 1.7.0, additionalProperties false) ------------------------
+// What a server that rejects unknown fields and bad values says about our JSON: "" = accepted, else why not.
+
+inline bool intIn(const QJsonValue &v, qint64 lo, qint64 hi)
+{
+    return v.isDouble() && v.toDouble() == double(qint64(v.toDouble())) && v.toDouble() >= double(lo) && v.toDouble() <= double(hi);
+}
+
+inline bool keyLike(const QString &k)
+{
+    static const QRegularExpression re(QStringLiteral("^[a-z][a-z0-9_]{0,31}$"));
+    return re.match(k).hasMatch();
+}
+
+// PathOutcomeItem
+inline QString outcomeItemRejects(const QJsonObject &o)
+{
+    static const QStringList keys{QStringLiteral("kind"), QStringLiteral("id"), QStringLiteral("network_key"), QStringLiteral("outcome"),
+                                  QStringLiteral("stage"), QStringLiteral("ttfb_ms"), QStringLiteral("bytes"), QStringLiteral("duration_ms"),
+                                  QStringLiteral("probe"), QStringLiteral("rtt_ms"), QStringLiteral("evidence")};
+    for (const QString &k : o.keys())
+        if (!keys.contains(k))
+            return QStringLiteral("unknown key ") + k;
+    for (const char *k : {"kind", "id", "network_key", "outcome", "stage"})
+        if (!o.contains(QLatin1String(k)))
+            return QStringLiteral("missing ") + QLatin1String(k);
+    const auto in = [&o](const char *k, const QStringList &vals) { return !o.contains(QLatin1String(k)) || vals.contains(o.value(QLatin1String(k)).toString()); };
+    if (!in("kind", {QStringLiteral("node"), QStringLiteral("upstream")}) || o.value(QLatin1String("id")).toString().size() > 64)
+        return QStringLiteral("kind/id");
+    if (!scanNetworkKeyValid(o.value(QLatin1String("network_key")).toString()))
+        return QStringLiteral("network_key");
+    if (!in("outcome", {QStringLiteral("works"), QStringLiteral("slow"), QStringLiteral("no_data"), QStringLiteral("unreachable"), QStringLiteral("leak"),
+                        QStringLiteral("not_verified")})
+        || !in("stage", {QStringLiteral("cache"), QStringLiteral("reach"), QStringLiteral("data"), QStringLiteral("connect")})
+        || !in("probe", {QStringLiteral("tunnel"), QStringLiteral("full"), QStringLiteral("leg"), QStringLiteral("awg_mini")})
+        || !in("evidence", {QStringLiteral("direct"), QStringLiteral("exclusion")}))
+        return QStringLiteral("enum");
+    if ((o.contains(QLatin1String("ttfb_ms")) && !intIn(o.value(QLatin1String("ttfb_ms")), 0, 600000))
+        || (o.contains(QLatin1String("bytes")) && !intIn(o.value(QLatin1String("bytes")), 0, 1073741824))
+        || (o.contains(QLatin1String("duration_ms")) && !intIn(o.value(QLatin1String("duration_ms")), 0, 3600000))
+        || (o.contains(QLatin1String("rtt_ms")) && !intIn(o.value(QLatin1String("rtt_ms")), 0, 600000)))
+        return QStringLiteral("range");
+    return QString();
+}
+
+// PathOutcomeBatch {items: 1..128 PathOutcomeItem}
+inline QString outcomeBatchRejects(const QJsonObject &b)
+{
+    if (b.keys() != QStringList{QStringLiteral("items")})
+        return QStringLiteral("batch keys");
+    const QJsonArray items = b.value(QLatin1String("items")).toArray();
+    if (items.isEmpty() || items.size() > 128)
+        return QStringLiteral("batch size");
+    for (const QJsonValue &v : items) {
+        const QString why = outcomeItemRejects(v.toObject());
+        if (!why.isEmpty())
+            return why;
+    }
+    return QString();
+}
+
+// DoctorScanSummary (with DoctorScanRow)
+inline QString summaryRejects(const QJsonObject &o)
+{
+    static const QStringList keys{QStringLiteral("schema"), QStringLiteral("network_key"), QStringLiteral("manifest_revision"), QStringLiteral("candidates"),
+                                  QStringLiteral("counts"), QStringLiteral("top"), QStringLiteral("not_verified_reasons"), QStringLiteral("stop_reason"),
+                                  QStringLiteral("duration_ms"), QStringLiteral("bytes_spent"), QStringLiteral("caps"), QStringLiteral("seats_requested")};
+    for (const QString &k : o.keys())
+        if (!keys.contains(k))
+            return QStringLiteral("unknown key ") + k;
+    for (const char *k : {"schema", "network_key", "candidates", "counts"})
+        if (!o.contains(QLatin1String(k)))
+            return QStringLiteral("missing ") + QLatin1String(k);
+    if (o.value(QLatin1String("schema")).toInt() != 1 || !scanNetworkKeyValid(o.value(QLatin1String("network_key")).toString())
+        || !intIn(o.value(QLatin1String("candidates")), 0, 1024))
+        return QStringLiteral("head");
+    if (o.contains(QLatin1String("seats_requested")) && !intIn(o.value(QLatin1String("seats_requested")), 0, 48))
+        return QStringLiteral("seats_requested");
+    static const QStringList classes{QStringLiteral("works"), QStringLiteral("slow"), QStringLiteral("no_data"), QStringLiteral("unreachable"),
+                                     QStringLiteral("leak"), QStringLiteral("not_verified")};
+    const QJsonObject counts = o.value(QLatin1String("counts")).toObject();
+    for (auto it = counts.constBegin(); it != counts.constEnd(); ++it)
+        if (!classes.contains(it.key()) || !intIn(it.value(), 0, 1024))
+            return QStringLiteral("counts");
+    const QJsonArray top = o.value(QLatin1String("top")).toArray();
+    if (top.size() > 20)
+        return QStringLiteral("top size");
+    static const QRegularExpression nodeId(QStringLiteral("^[0-9]{1,10}(:[a-z0-9_]{1,16}){0,2}$")), pid(QStringLiteral("^[0-9a-f]{16}$"));
+    for (const QJsonValue &v : top) {
+        const QJsonObject r = v.toObject();
+        for (const QString &k : r.keys())
+            if (!QStringList{QStringLiteral("kind"), QStringLiteral("id"), QStringLiteral("class"), QStringLiteral("ms"), QStringLiteral("probe"),
+                             QStringLiteral("evidence")}.contains(k))
+                return QStringLiteral("row key ") + k;
+        const bool up = r.value(QLatin1String("kind")).toString() == QLatin1String("upstream");
+        if ((!up && r.value(QLatin1String("kind")).toString() != QLatin1String("node")) || !classes.contains(r.value(QLatin1String("class")).toString())
+            || !(up ? pid : nodeId).match(r.value(QLatin1String("id")).toString()).hasMatch())
+            return QStringLiteral("row");
+        if (r.contains(QLatin1String("evidence"))
+            && !QStringList{QStringLiteral("direct"), QStringLiteral("exclusion")}.contains(r.value(QLatin1String("evidence")).toString()))
+            return QStringLiteral("row evidence");
+        if (r.contains(QLatin1String("ms")) && !intIn(r.value(QLatin1String("ms")), 0, 600000))
+            return QStringLiteral("row ms");
+    }
+    const QJsonObject nv = o.value(QLatin1String("not_verified_reasons")).toObject();
+    if (nv.size() > 16)
+        return QStringLiteral("reasons size");
+    for (auto it = nv.constBegin(); it != nv.constEnd(); ++it)
+        if (!keyLike(it.key()) || !intIn(it.value(), 0, 1024))
+            return QStringLiteral("reasons");
+    if (o.contains(QLatin1String("stop_reason")) && !keyLike(o.value(QLatin1String("stop_reason")).toString()))
+        return QStringLiteral("stop_reason");
+    if ((o.contains(QLatin1String("duration_ms")) && !intIn(o.value(QLatin1String("duration_ms")), 0, 600000))
+        || (o.contains(QLatin1String("bytes_spent")) && !intIn(o.value(QLatin1String("bytes_spent")), 0, 1073741824)))
+        return QStringLiteral("range");
+    const QJsonObject caps = o.value(QLatin1String("caps")).toObject();
+    if (caps.size() > 8)
+        return QStringLiteral("caps size");
+    for (auto it = caps.constBegin(); it != caps.constEnd(); ++it)
+        if (!keyLike(it.key()) || !it.value().isBool())
+            return QStringLiteral("caps");
+    return QString();
+}
 
 inline void checkAllSteps(const Driver &d, Fail &f, const QString &name)
 {
@@ -1149,21 +1276,28 @@ inline QList<Scenario> scenarios()
     };
     const auto exclRow = [](const Driver &d) { return rowOf(lastView(d), up(1)); };
     l << Scenario{QStringLiteral("exclusion_both_failed"),
-                  {QStringLiteral("both attempts failed at the network level -> works"), QStringLiteral("outcome without the evidence field")},
+                  {QStringLiteral("both attempts failed at the network level -> works"), QStringLiteral("outcome and Doctor row with evidence exclusion")},
                   [exclWorld] { return exclWorld("exclusion_both_failed"); },
                   [exclRow](const Driver &d, Fail &f) {
                       const QJsonObject r = exclRow(d);
                       f.check(!r.isEmpty() && !r.value(QLatin1String("flags")).toArray().contains(QStringLiteral("unverified")),
                               QStringLiteral("works by exclusion"));
                       f.check(d.m.lastStats().value(QLatin1String("exclusion_rows")).toInt() == 1, QStringLiteral("stats"));
-                      bool sent = false, evidence = false;
-                      for (const ScanAction &a : actionsOf(d, ScanActionKind::SendOutcomes))
-                          for (const ScanOutcomeItem &it : a.outcomes)
+                      bool sent = false, evidence = false, strictOk = true;
+                      for (const ScanAction &a : actionsOf(d, ScanActionKind::SendOutcomes)) {
+                          ScanOutcomeCollector c;
+                          c.begin(a.networkKey);
+                          for (const ScanOutcomeItem &it : a.outcomes) {
+                              c.add(it);
                               if (it.id == pidOf(up(1)) && scanClassWorking(it.outcome)) {
                                   sent = true;
-                                  evidence = evidence || it.toJson(a.networkKey).contains(QStringLiteral("evidence"));
+                                  evidence = evidence || it.toJson(a.networkKey).value(QLatin1String("evidence")).toString() == QLatin1String("exclusion");
                               }
-                      f.check(sent && !evidence, QStringLiteral("works outcome, no evidence field (gap 9)"));
+                          }
+                          for (const QJsonObject &b : c.batches())
+                              strictOk = strictOk && outcomeBatchRejects(b).isEmpty();
+                      }
+                      f.check(sent && evidence && strictOk, QStringLiteral("works outcome with evidence exclusion, accepted by the strict schema"));
                       bool persisted = false;
                       for (const ScanAction &a : actionsOf(d, ScanActionKind::PersistResults))
                           for (const ScanCachedRow &c : a.cached.rows)
@@ -1177,8 +1311,8 @@ inline QList<Scenario> scenarios()
                       for (const QJsonValue &t : sum.value(QLatin1String("top")).toArray())
                           inTop = inTop || (t.toObject().value(QLatin1String("id")).toString() == pidOf(up(1))
                                             && t.toObject().value(QLatin1String("class")).toString() == QLatin1String("works")
-                                            && !t.toObject().contains(QStringLiteral("evidence")));
-                      f.check(inTop, QStringLiteral("summary top row, no evidence field (gap 9)"));
+                                            && t.toObject().value(QLatin1String("evidence")).toString() == QLatin1String("exclusion"));
+                      f.check(inTop && summaryRejects(sum).isEmpty(), QStringLiteral("summary top row with evidence exclusion, strict schema"));
                   }};
     const auto exclNot = [exclRow](const Driver &d, Fail &f) {
         const QJsonObject r = exclRow(d);
