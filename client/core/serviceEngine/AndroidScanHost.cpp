@@ -48,7 +48,8 @@ struct AndroidScanHost::State
             expiry.stop();
             return;
         }
-        expiry.start(int(qBound<qint64>(0, next - nowMs(), 10000)));
+        const qint64 wait = next - nowMs();
+        expiry.start(int(wait < 0 ? 0 : (wait > 10000 ? 10000 : wait)));
     }
 
     // Availability / generation moved: tell the coordinator (GUI thread).

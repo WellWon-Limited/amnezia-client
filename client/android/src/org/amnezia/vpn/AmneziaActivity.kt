@@ -750,7 +750,6 @@ class AmneziaActivity : QtActivity() {
     // message verbatim; the service answers with ServiceEvent.UPSTREAM_STATUS. true = handed to a bound
     // service messenger; false = no bound service (the seat lapses at its TTL). The message carries the
     // renew token: never logged.
-    @Suppress("unused")
     // AVPN (Scanner, lane A3): one tribe-scan-v1 message of the app's probe host (AndroidScanHost.cpp, JNI
     // "(JLjava/lang/String;)Z", called on its own thread). The service answers ServiceEvent.SCAN_REPLY with the same
     // id. true = handed to a bound service messenger; false = no bound service (the host answers no_vpn itself).
@@ -767,6 +766,7 @@ class AmneziaActivity : QtActivity() {
         ) != null
     }
 
+    @Suppress("unused")
     fun upstreamLeaseSet(message: String): Boolean {
         if (!isServiceConnected) return false
         return vpnServiceMessenger.send(
