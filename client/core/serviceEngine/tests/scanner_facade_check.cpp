@@ -2395,6 +2395,8 @@ static void caseHostNotNow()
     q.run(1000);
     CHECK_EQ(q.host.count("scan_start"), 1); // not on a timer: on the tunnel's report
     q.s->engineStateChanged();
+    q.run(100);
+    CHECK_EQ(q.host.count("scan_start"), 2);  // at once on that report
     q.run(20000);
     CHECK_EQ(q.host.count("scan_start"), 2);
     CHECK_EQ(q.phase(), QStringLiteral("done"));
