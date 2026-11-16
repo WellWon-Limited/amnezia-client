@@ -198,6 +198,14 @@ if(NOT IOS AND NOT ANDROID AND NOT MACOS_NE)
     qt_add_repc_replicas(${PROJECT} ${CMAKE_CURRENT_LIST_DIR}/../../ipc/ipc_scan_interface.rep)
 endif()
 
+# AVPN Scanner (lane A3, plan §2.5): the Android probe host over AndroidController's scan channel to the Xray
+# service process (client/android/xray/src/main/kotlin/scan/).
+if(ANDROID)
+    list(APPEND HEADERS ${AVPN_SE}/AndroidScanHost.h)
+    list(APPEND SOURCES ${AVPN_SE}/AndroidScanHost.cpp)
+    list(APPEND AVPN_ENGINE_SRC ${AVPN_SE}/AndroidScanHost.cpp)
+endif()
+
 # AVPN: нативные iOS-исходники — только для iOS-таргета.
 if(IOS)
     list(APPEND SOURCES ${CMAKE_CURRENT_LIST_DIR}/../platforms/ios/AvpnSafeArea.mm)
