@@ -146,6 +146,28 @@ static void testModeDecision()
     EXPECT(androidScanNoHostReply() == "{\"error\":\"no_host\"}", "no_host reply (wire §2)");
 }
 
+// Integration seam: a cold start with Tribe's tunnel up sent "down" before the activity's status snapshot, which the
+// scan process (Android 9-10 path) reads as a VPN that is not ours -> a false vpn_blocked. Unknown is "changing";
+// "down" only on a fact; a change of the wire value is pushed to a bound scan process (it re-reads it only with a
+// message, and nothing is relayed while it reports tunnel_changed).
+static void testOwnTunnelUnknown()
+{
+    AndroidOwnTunnelTracker t;
+    EXPECT(t.value() == AndroidOwnTunnel::Unknown, "own tunnel: unknown before the first fact");
+    EXPECT(QByteArray(t.wire()) == "changing", "own tunnel: unknown is sent as changing, never down");
+    EXPECT(QByteArray(androidOwnTunnelName(AndroidOwnTunnel::Unknown)) == "changing", "own tunnel: unknown wire name");
+    EXPECT(t.set(true, false) && QByteArray(t.wire()) == "up", "own tunnel: the status snapshot says up -> up, changed");
+    EXPECT(!t.set(true, false), "own tunnel: the same fact again is no change");
+    EXPECT(t.set(false, true) && QByteArray(t.wire()) == "changing", "own tunnel: reconnecting -> changing");
+    EXPECT(t.set(false, false) && QByteArray(t.wire()) == "down", "own tunnel: down only on a fact");
+    AndroidOwnTunnelTracker u;
+    EXPECT(!u.set(false, true), "own tunnel: unknown -> changing sends nothing new");
+    EXPECT(AndroidOwnTunnelTracker::pushTo(true, true, true), "own tunnel: a change goes to the bound scan process");
+    EXPECT(!AndroidOwnTunnelTracker::pushTo(true, false, true), "own tunnel: no process bound, nothing pushed");
+    EXPECT(!AndroidOwnTunnelTracker::pushTo(false, true, true), "own tunnel: release 140 mode, nothing pushed");
+    EXPECT(!AndroidOwnTunnelTracker::pushTo(true, true, false), "own tunnel: no change, nothing pushed");
+}
+
 static void testStateRead()
 {
     AndroidScanState st;
@@ -371,6 +393,7 @@ int main(int argc, char **argv)
     testVectorsGen(dir);
     testPending();
     testModeDecision();
+    testOwnTunnelUnknown();
     testStateRead();
     testModeSwitchOrders();
     std::printf("android_scan_host_check: %d checks, %d failures\n", g_checks, g_failures);

@@ -21,6 +21,7 @@
 // Upstream Amnezia has no counterpart.
 #pragma once
 
+#include <QByteArray>
 #include <QList>
 #include <QtGlobal>
 
@@ -39,22 +40,50 @@ inline bool androidScanProcessMode(bool scanner, bool processSwitch, bool xrayOf
 }
 
 // MSG_SCAN_OWN_TUNNEL (wire §1): the app's own tunnel as the scan process needs it on Android 9-10 (plan §3.3).
-enum class AndroidOwnTunnel { Down, Changing, Up };
+// Unknown = no connection-state fact yet (a cold start before the activity's status snapshot): sent as "changing",
+// never "down" - with Tribe's tunnel up the scan process would read "down" as a VPN that is not ours (vpn_blocked).
+enum class AndroidOwnTunnel { Unknown, Down, Changing, Up };
 inline const char *androidOwnTunnelName(AndroidOwnTunnel t)
 {
     switch (t) {
     case AndroidOwnTunnel::Up: return "up";
+    case AndroidOwnTunnel::Unknown:
     case AndroidOwnTunnel::Changing: return "changing";
     case AndroidOwnTunnel::Down: break;
     }
     return "down";
 }
 // From the app's connection state: connected -> up; any state on the way (preparing, connecting, reconnecting,
-// disconnecting) -> changing; disconnected, error, unknown -> down.
+// disconnecting) -> changing; disconnected, error -> down.
 inline AndroidOwnTunnel androidOwnTunnelOf(bool connected, bool transitional)
 {
     return connected ? AndroidOwnTunnel::Up : transitional ? AndroidOwnTunnel::Changing : AndroidOwnTunnel::Down;
 }
+
+// The own-tunnel state the host sends with every message to the scan process. Unknown until the first fact (the
+// activity's status snapshot after its bind, or a connection-state change); "down" only once the app knows the
+// tunnel is down. The scan process re-reads the value only with a message, and the host relays nothing while the
+// process reports itself closed (tunnel_changed / vpn_blocked): so a change of the wire value is pushed at once to a
+// bound process (pushTo), as a host-local scan_caps carrying it - otherwise "VPN is switching" would never clear
+// while the screen stays open.
+class AndroidOwnTunnelTracker
+{
+public:
+    AndroidOwnTunnel value() const { return m_value; }
+    const char *wire() const { return androidOwnTunnelName(m_value); }
+    // A connection-state fact; true = the wire value changed.
+    bool set(bool connected, bool transitional)
+    {
+        const QByteArray before(wire());
+        m_value = androidOwnTunnelOf(connected, transitional);
+        return before != QByteArray(wire());
+    }
+    // Whether a change (set() returned true) goes to the scan process now: process mode with :tribeScan bound.
+    static bool pushTo(bool processMode, bool processBound, bool changed) { return processMode && processBound && changed; }
+
+private:
+    AndroidOwnTunnel m_value = AndroidOwnTunnel::Unknown;
+};
 
 class AndroidScanModeSwitch
 {

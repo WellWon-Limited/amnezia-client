@@ -138,8 +138,8 @@ struct AndroidScanHost::State
     bool connected = false; // the VPN is connected (AndroidController); false = the service's state is stale
     bool hasGen = false;
     ScanNetSource gen;
-    // the app's own tunnel, for MSG_SCAN_OWN_TUNNEL
-    AndroidOwnTunnel ownTunnel = AndroidOwnTunnel::Down;
+    // the app's own tunnel, for MSG_SCAN_OWN_TUNNEL ("changing" until the first connection-state fact)
+    AndroidOwnTunnelTracker ownTunnel;
     // process mode
     AndroidScanModeSwitch sw;
     bool wanted = false;        // the coordinator needs the host (setWanted)
@@ -313,6 +313,25 @@ struct AndroidScanHost::State
         armMode();
     }
 
+    // A connection-state fact about the app's own tunnel. A change of what the scan process is told goes to a bound
+    // process at once, as a host-local scan_caps carrying it (AndroidOwnTunnelTracker): it re-reads the value only
+    // with a message, and nothing is relayed while it reports itself closed - its tunnel_changed / vpn_blocked from
+    // an earlier value would otherwise stay until the screen closes. The answer is not needed (its generation, if
+    // any, is read like every caps answer).
+    void ownTunnelFact(bool tunnelConnected, bool transitional)
+    {
+        const bool changed = ownTunnel.set(tunnelConnected, transitional);
+        if (!AndroidOwnTunnelTracker::pushTo(processMode(), bound, changed))
+            return;
+        const QByteArray request = QByteArrayLiteral("{\"action\":\"scan_caps\"}");
+        const qint64 id = pending.add([](const QByteArray &) {}, nowMs() + androidScanReplyTimeoutMs(request));
+        armExpiry();
+        if (!jniMessage(id, request, ownTunnel.wire())) {
+            pending.take(id); // not connected yet: the process reads the value with the first message after it registers
+            armExpiry();
+        }
+    }
+
     // After a switch OFF (also in an earlier run of the app): "on" again, once per app start and at every bind, until
     // an in_tunnel:true acknowledgement - only while the in-tunnel host is the one in force (never in process mode).
     void resendOnIfOwed(const char *why)
@@ -339,7 +358,7 @@ struct AndroidScanHost::State
             },
             nowMs() + androidScanReplyTimeoutMs(request));
         armExpiry();
-        if (!jniMessage(id, request, androidOwnTunnelName(ownTunnel))) {
+        if (!jniMessage(id, request, ownTunnel.wire())) {
             QTimer::singleShot(0, &context, [this, id]() {
                 const AndroidScanPending::ReplyFn fn = pending.take(id);
                 armExpiry();
@@ -442,8 +461,8 @@ std::shared_ptr<AndroidScanHost::State> makeState()
     QObject::connect(AndroidController::instance(), &AndroidController::status, &s->context,
                      [raw](AndroidController::ConnectionState state) {
                          using CS = AndroidController::ConnectionState;
-                         raw->ownTunnel = androidOwnTunnelOf(state == CS::CONNECTED, state == CS::CONNECTING || state == CS::DISCONNECTING
-                                                                                         || state == CS::RECONNECTING);
+                         raw->ownTunnelFact(state == CS::CONNECTED, state == CS::CONNECTING || state == CS::DISCONNECTING
+                                                                        || state == CS::RECONNECTING);
                          raw->resendOnIfOwed("bind");
                      },
                      Qt::QueuedConnection);
@@ -454,7 +473,7 @@ std::shared_ptr<AndroidScanHost::State> makeState()
                          const bool transitional = state == Vpn::ConnectionState::Preparing || state == Vpn::ConnectionState::Connecting
                                                    || state == Vpn::ConnectionState::Reconnecting
                                                    || state == Vpn::ConnectionState::Disconnecting;
-                         raw->ownTunnel = androidOwnTunnelOf(raw->connected, transitional);
+                         raw->ownTunnelFact(raw->connected, transitional);
                          if (!raw->connected) {
                              raw->open = false;   // the service's state is not known while the tunnel is down
                              raw->hasGen = false; // nor its element
@@ -510,7 +529,7 @@ void AndroidScanHost::sendMessage(const QByteArray &request, ReplyFn reply)
     }
     const qint64 id = m_state->pending.add(reply, nowMs() + androidScanReplyTimeoutMs(request));
     m_state->armExpiry();
-    const bool sent = process ? jniMessage(id, request, androidOwnTunnelName(m_state->ownTunnel))
+    const bool sent = process ? jniMessage(id, request, m_state->ownTunnel.wire())
                               : AndroidController::instance()->sendScanMessage(id, request);
     if (!sent) {
         // Not handed to a bound host: answered here, queued (never from inside sendMessage).
@@ -540,7 +559,7 @@ void AndroidScanHost::stopAll()
     const QByteArray request = androidScanStopAllRequest();
     const qint64 id = m_state->pending.add([](const QByteArray &) {}, nowMs() + androidScanReplyTimeoutMs(request));
     m_state->armExpiry();
-    const bool sent = m_state->processMode() ? jniMessage(id, request, androidOwnTunnelName(m_state->ownTunnel))
+    const bool sent = m_state->processMode() ? jniMessage(id, request, m_state->ownTunnel.wire())
                                              : AndroidController::instance()->sendScanMessage(id, request);
     if (!sent)
         m_state->pending.take(id);
