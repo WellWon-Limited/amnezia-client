@@ -2177,6 +2177,266 @@
             },
             "json": "",
             "name": "raw_empty"
+        },
+        {
+            "expect": {
+                "decoded": {
+                    "access": {
+                        "asn": 0,
+                        "at_ms": -1,
+                        "attempted": false,
+                        "gen": null,
+                        "http_answered": false,
+                        "net_token_len": 0
+                    },
+                    "access_close": {
+                        "asn": 0,
+                        "at_ms": -1,
+                        "attempted": false,
+                        "gen": null,
+                        "http_answered": false,
+                        "net_token_len": 0
+                    },
+                    "bytes_reserved": 0,
+                    "bytes_spent": 75708,
+                    "done": false,
+                    "final": false,
+                    "gen": null,
+                    "items": [
+                        {
+                            "bytes": 0,
+                            "bytes_requested": 65536,
+                            "duration_ms": null,
+                            "egress_asn": null,
+                            "egress_class": null,
+                            "egress_node": null,
+                            "end_ms": null,
+                            "error": "bind_failed",
+                            "http_status": 0,
+                            "id": "up:00000000000000a1",
+                            "net_token": null,
+                            "retries": 0,
+                            "rtt_ms": null,
+                            "seq": 1,
+                            "sha_ok": false,
+                            "spent_bytes": 0,
+                            "stage": "data",
+                            "start_ms": null,
+                            "t64_ms": null,
+                            "ttfb1_ms": null
+                        },
+                        {
+                            "bytes": 65536,
+                            "bytes_requested": 65536,
+                            "dns_exercised": true,
+                            "duration_ms": 760,
+                            "egress_asn": 64600,
+                            "egress_class": "other",
+                            "egress_node": null,
+                            "end_ms": 1010,
+                            "error": "",
+                            "http_status": 200,
+                            "id": "up:00000000000000a1",
+                            "net_token": "net-exit",
+                            "retries": 0,
+                            "rtt_ms": 62,
+                            "seq": 2,
+                            "sha_ok": true,
+                            "spent_bytes": 83456,
+                            "stage": "data",
+                            "start_ms": 250,
+                            "t64_ms": 180,
+                            "ttfb1_ms": 410
+                        }
+                    ],
+                    "phase": "data",
+                    "reason": "",
+                    "scan_id": "scan-1789000000000-1",
+                    "seq": 2
+                },
+                "error": "",
+                "kind": "progress"
+            },
+            "json": {
+                "access": null,
+                "access_close": null,
+                "bytes_reserved": 0,
+                "bytes_spent": 75708,
+                "done": false,
+                "gen": null,
+                "items": [
+                    {
+                        "bytes": 0,
+                        "bytes_requested": 65536,
+                        "duration_ms": null,
+                        "egress_asn": null,
+                        "egress_class": null,
+                        "egress_node": null,
+                        "end_ms": null,
+                        "error": "bind_failed",
+                        "http_status": 0,
+                        "id": "up:00000000000000a1",
+                        "net_token": null,
+                        "retries": 0,
+                        "rtt_ms": null,
+                        "seq": 1,
+                        "sha_ok": false,
+                        "spent_bytes": 0,
+                        "stage": "data",
+                        "start_ms": null,
+                        "t64_ms": null,
+                        "ttfb1_ms": null
+                    },
+                    {
+                        "bytes": 65536,
+                        "bytes_requested": 65536,
+                        "dns": [
+                            {
+                                "address": "1.1.1.1",
+                                "answers": 1,
+                                "error": "",
+                                "ms": 41,
+                                "ok": true,
+                                "rcode": 0,
+                                "transport": "udp"
+                            }
+                        ],
+                        "dns_exercised": true,
+                        "duration_ms": 760,
+                        "egress_asn": 64600,
+                        "egress_class": "other",
+                        "egress_node": null,
+                        "end_ms": 1010,
+                        "error": "",
+                        "http_status": 200,
+                        "id": "up:00000000000000a1",
+                        "net_token": "net-exit",
+                        "retries": 0,
+                        "rtt_ms": 62,
+                        "seq": 2,
+                        "sha_ok": true,
+                        "spent_bytes": 83456,
+                        "stage": "data",
+                        "start_ms": 250,
+                        "t64_ms": 180,
+                        "ttfb1_ms": 410
+                    }
+                ],
+                "mem_mb": null,
+                "phase": "data",
+                "reason": "",
+                "scan_id": "scan-1789000000000-1",
+                "seq": 2,
+                "type": "scan_progress"
+            },
+            "name": "progress_item_bind_failed_and_dns_detail"
+        },
+        {
+            "expect": {
+                "decoded": {
+                    "code": "bind_failed",
+                    "mem_mb": -1,
+                    "need_mb": -1
+                },
+                "error": "bind_failed",
+                "kind": "error"
+            },
+            "json": {
+                "error": "bind_failed"
+            },
+            "name": "error_bind_failed"
+        },
+        {
+            "expect": {
+                "decoded": {
+                    "code": "internal",
+                    "mem_mb": -1,
+                    "need_mb": -1
+                },
+                "error": "internal",
+                "kind": "error"
+            },
+            "json": {
+                "detail": "kill_switch_exemption",
+                "error": "internal"
+            },
+            "name": "error_internal_kill_switch_detail"
+        },
+        {
+            "expect": {
+                "decoded": {
+                    "access": {
+                        "asn": 0,
+                        "at_ms": -1,
+                        "attempted": false,
+                        "gen": null,
+                        "http_answered": false,
+                        "net_token_len": 0
+                    },
+                    "access_close": {
+                        "asn": 0,
+                        "at_ms": 7400,
+                        "attempted": true,
+                        "gen": {
+                            "counter": 3,
+                            "epoch": "5eed5eed5eed5eed",
+                            "source": "ne"
+                        },
+                        "http_answered": false,
+                        "net_token_len": 0
+                    },
+                    "bytes_reserved": 0,
+                    "bytes_spent": 271360,
+                    "done": true,
+                    "final": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "items": [
+                    ],
+                    "phase": "done",
+                    "reason": "cancelled",
+                    "scan_id": "scan-1789000000000-1",
+                    "seq": 4
+                },
+                "error": "",
+                "kind": "progress"
+            },
+            "json": {
+                "access": null,
+                "access_close": {
+                    "asn": null,
+                    "at_ms": 7400,
+                    "attempted": true,
+                    "gen": {
+                        "counter": 3,
+                        "epoch": "5eed5eed5eed5eed",
+                        "source": "ne"
+                    },
+                    "http_answered": false,
+                    "net_token": null
+                },
+                "bytes_reserved": 0,
+                "bytes_spent": 271360,
+                "done": true,
+                "final": true,
+                "gen": {
+                    "counter": 3,
+                    "epoch": "5eed5eed5eed5eed",
+                    "source": "ne"
+                },
+                "items": [
+                ],
+                "mem_mb": null,
+                "phase": "done",
+                "reason": "cancelled",
+                "scan_id": "scan-1789000000000-1",
+                "seq": 4,
+                "type": "scan_progress"
+            },
+            "name": "progress_final_opening_not_attempted_closing_failed"
         }
     ],
     "requests": [
@@ -4185,6 +4445,644 @@
                 "since": -1
             },
             "name": "poll_negative_since"
+        },
+        {
+            "expect": {
+                "decoded": {
+                    "action": "scan_start",
+                    "candidates": [
+                        {
+                            "config_len": 557,
+                            "cost_bytes": 85292,
+                            "dns_plan": false,
+                            "early_retry": false,
+                            "entry": "",
+                            "id": "2",
+                            "kind": "awg_mini",
+                            "profile_id": "",
+                            "reach_at_ms": -1
+                        }
+                    ],
+                    "deadline_ms": 9000,
+                    "limits": {
+                        "awg_concurrency": 0,
+                        "awg_handshake_ms": 1500,
+                        "awg_prime_echoes": 1,
+                        "awg_spacing_ms": 50,
+                        "concurrency": 2,
+                        "entry_ip_spacing_ms": 300,
+                        "leg_concurrency": 6,
+                        "netinfo_cost_bytes": 10240,
+                        "per_entry_ip": 2,
+                        "stage1_sockets": 16,
+                        "stage1_stagger_ms": 50,
+                        "stage1_timeout_ms": 1500,
+                        "stall_after_bytes": 16384,
+                        "stall_ms": 1500,
+                        "total_ms": 5000,
+                        "ttfb_ms": 3000
+                    },
+                    "max_bytes": -1,
+                    "probe": {
+                        "access_asn": 64500,
+                        "access_net_token_len": 10,
+                        "base": "https://api.example.test",
+                        "bytes": 65536,
+                        "netinfo_path": "/v1/netinfo",
+                        "path": "/v1/probe",
+                        "token_len": 21,
+                        "warm_bytes": 1024
+                    },
+                    "probe_base_ips": [
+                        "198.51.100.7",
+                        "2001:db8::7"
+                    ],
+                    "scan_id": "scan-1789000000000-1"
+                },
+                "error": ""
+            },
+            "json": {
+                "action": "scan_start",
+                "candidates": [
+                    {
+                        "config": "{\"address\":\"100.64.0.250/32\",\"bound_if\":4,\"mtu\":1280,\"prime_echo_target\":\"10.8.1.1\",\"probe\":{\"host\":\"api.tribe.example\",\"ip\":\"198.51.100.7\",\"port\":443},\"uapi\":\"private_key=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\\nlisten_port=0\\njc=4\\njmin=40\\njmax=70\\ns1=50\\ns2=100\\nh1=1234\\nh2=5678\\nh3=91011\\nh4=121314\\ni1=<b 0xf6ab3267fa>\\nreplace_peers=true\\npublic_key=2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40\\nendpoint=203.0.113.5:51820\\nreplace_allowed_ips=true\\nallowed_ip=198.51.100.7/32\\nallowed_ip=10.8.1.1/32\\n\"}",
+                        "cost_bytes": 85292,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": null,
+                        "id": "2",
+                        "kind": "awg_mini",
+                        "profile_id": null,
+                        "reach_at_ms": -1
+                    }
+                ],
+                "deadline_ms": 9000,
+                "limits": {
+                    "awg_concurrency": 0,
+                    "awg_handshake_ms": 1500,
+                    "awg_prime_echoes": 1,
+                    "awg_spacing_ms": 50,
+                    "concurrency": 2,
+                    "entry_ip_spacing_ms": 300,
+                    "leg_concurrency": 6,
+                    "netinfo_cost_bytes": 10240,
+                    "per_entry_ip": 2,
+                    "stage1_sockets": 16,
+                    "stage1_stagger_ms": 50,
+                    "stage1_timeout_ms": 1500,
+                    "stall_after_bytes": 16384,
+                    "stall_ms": 1500,
+                    "total_ms": 5000,
+                    "ttfb_ms": 3000
+                },
+                "max_bytes": null,
+                "probe": {
+                    "access_asn": 64500,
+                    "access_net_token": "net-access",
+                    "base": "https://api.example.test",
+                    "base_ips": [
+                        "198.51.100.7",
+                        "2001:db8::7"
+                    ],
+                    "bytes": 65536,
+                    "netinfo_path": "/v1/netinfo",
+                    "path": "/v1/probe",
+                    "token": "tsc1.TEST-NOT-A-TOKEN",
+                    "warm_bytes": 1024
+                },
+                "scan_id": "scan-1789000000000-1",
+                "version": "tribe-scan-v1"
+            },
+            "name": "start_awg_mini_typed_config_and_base_ips"
+        },
+        {
+            "expect": {
+                "decoded": {
+                    "action": "scan_start",
+                    "candidates": [
+                        {
+                            "bytes": 24576,
+                            "config_len": 28,
+                            "cost_bytes": 83456,
+                            "dns_plan": false,
+                            "early_retry": false,
+                            "entry": "10.0.0.1:443",
+                            "id": "2:xray",
+                            "kind": "xray_leg",
+                            "profile_id": "",
+                            "reach_at_ms": 0,
+                            "total_ms": 3000
+                        },
+                        {
+                            "config_len": 28,
+                            "cost_bytes": 83456,
+                            "dns_plan": false,
+                            "early_retry": false,
+                            "entry": "10.0.0.1:443",
+                            "id": "4:xray",
+                            "kind": "xray_leg",
+                            "profile_id": "",
+                            "reach_at_ms": 300
+                        },
+                        {
+                            "config_len": 28,
+                            "cost_bytes": 83456,
+                            "dns_plan": false,
+                            "early_retry": false,
+                            "entry": "10.0.0.2:443",
+                            "id": "5:xray",
+                            "kind": "xray_leg",
+                            "profile_id": "",
+                            "reach_at_ms": 100
+                        },
+                        {
+                            "config_len": 28,
+                            "cost_bytes": 83456,
+                            "dns_plan": false,
+                            "early_retry": false,
+                            "entry": "10.0.0.1:8443",
+                            "id": "7:xray",
+                            "kind": "xray_leg",
+                            "profile_id": "",
+                            "reach_at_ms": 600
+                        },
+                        {
+                            "config_len": 28,
+                            "cost_bytes": 83456,
+                            "dns_plan": false,
+                            "early_retry": false,
+                            "entry": "10.0.0.3:443",
+                            "id": "8:xray",
+                            "kind": "xray_leg",
+                            "profile_id": "",
+                            "reach_at_ms": 200
+                        },
+                        {
+                            "config_len": 28,
+                            "cost_bytes": 83456,
+                            "dns_plan": false,
+                            "early_retry": false,
+                            "entry": "10.0.0.2:8443",
+                            "id": "9:xray",
+                            "kind": "xray_leg",
+                            "profile_id": "",
+                            "reach_at_ms": 400
+                        },
+                        {
+                            "config_len": 29,
+                            "cost_bytes": 83456,
+                            "dns_plan": false,
+                            "early_retry": false,
+                            "entry": "10.0.0.4:443",
+                            "id": "10:xray",
+                            "kind": "xray_leg",
+                            "profile_id": "",
+                            "reach_at_ms": 300
+                        }
+                    ],
+                    "deadline_ms": 9000,
+                    "limits": {
+                        "awg_concurrency": 0,
+                        "awg_handshake_ms": 1500,
+                        "awg_prime_echoes": 1,
+                        "awg_spacing_ms": 50,
+                        "concurrency": 2,
+                        "entry_ip_spacing_ms": 300,
+                        "leg_concurrency": 6,
+                        "netinfo_cost_bytes": 10240,
+                        "per_entry_ip": 2,
+                        "stage1_sockets": 16,
+                        "stage1_stagger_ms": 50,
+                        "stage1_timeout_ms": 1500,
+                        "stall_after_bytes": 16384,
+                        "stall_ms": 1500,
+                        "total_ms": 5000,
+                        "ttfb_ms": 3000
+                    },
+                    "max_bytes": -1,
+                    "probe": {
+                        "access_asn": 64500,
+                        "access_net_token_len": 10,
+                        "base": "https://api.example.test",
+                        "bytes": 65536,
+                        "netinfo_path": "/v1/netinfo",
+                        "path": "/v1/probe",
+                        "token_len": 21,
+                        "warm_bytes": 1024
+                    },
+                    "scan_id": "scan-1789000000000-1"
+                },
+                "error": ""
+            },
+            "json": {
+                "action": "scan_start",
+                "candidates": [
+                    {
+                        "bytes": 24576,
+                        "config": "{\"test-config-for\":\"2:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.1",
+                            "port": 443
+                        },
+                        "id": "2:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 0,
+                        "total_ms": 3000
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"4:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.1",
+                            "port": 443
+                        },
+                        "id": "4:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 300
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"5:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.2",
+                            "port": 443
+                        },
+                        "id": "5:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 100
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"7:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.1",
+                            "port": 8443
+                        },
+                        "id": "7:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 600
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"8:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.3",
+                            "port": 443
+                        },
+                        "id": "8:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 200
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"9:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.2",
+                            "port": 8443
+                        },
+                        "id": "9:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 400
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"10:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.4",
+                            "port": 443
+                        },
+                        "id": "10:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 300
+                    }
+                ],
+                "deadline_ms": 9000,
+                "limits": {
+                    "awg_concurrency": 0,
+                    "awg_handshake_ms": 1500,
+                    "awg_prime_echoes": 1,
+                    "awg_spacing_ms": 50,
+                    "concurrency": 2,
+                    "entry_ip_spacing_ms": 300,
+                    "leg_concurrency": 6,
+                    "netinfo_cost_bytes": 10240,
+                    "per_entry_ip": 2,
+                    "stage1_sockets": 16,
+                    "stage1_stagger_ms": 50,
+                    "stage1_timeout_ms": 1500,
+                    "stall_after_bytes": 16384,
+                    "stall_ms": 1500,
+                    "total_ms": 5000,
+                    "ttfb_ms": 3000
+                },
+                "max_bytes": null,
+                "probe": {
+                    "access_asn": 64500,
+                    "access_net_token": "net-access",
+                    "base": "https://api.example.test",
+                    "bytes": 65536,
+                    "netinfo_path": "/v1/netinfo",
+                    "path": "/v1/probe",
+                    "token": "tsc1.TEST-NOT-A-TOKEN",
+                    "warm_bytes": 1024
+                },
+                "scan_id": "scan-1789000000000-1",
+                "version": "tribe-scan-v1"
+            },
+            "name": "start_candidate_job_bytes_total_ms"
+        },
+        {
+            "expect": {
+                "decoded": null,
+                "detail": "probe.base_ips",
+                "error": "bad_request"
+            },
+            "json": {
+                "action": "scan_start",
+                "candidates": [
+                    {
+                        "config": "{\"address\":\"100.64.0.250/32\",\"bound_if\":4,\"mtu\":1280,\"prime_echo_target\":\"10.8.1.1\",\"probe\":{\"host\":\"api.tribe.example\",\"ip\":\"198.51.100.7\",\"port\":443},\"uapi\":\"private_key=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\\nlisten_port=0\\njc=4\\njmin=40\\njmax=70\\ns1=50\\ns2=100\\nh1=1234\\nh2=5678\\nh3=91011\\nh4=121314\\ni1=<b 0xf6ab3267fa>\\nreplace_peers=true\\npublic_key=2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40\\nendpoint=203.0.113.5:51820\\nreplace_allowed_ips=true\\nallowed_ip=198.51.100.7/32\\nallowed_ip=10.8.1.1/32\\n\"}",
+                        "cost_bytes": 85292,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": null,
+                        "id": "2",
+                        "kind": "awg_mini",
+                        "profile_id": null,
+                        "reach_at_ms": -1
+                    }
+                ],
+                "deadline_ms": 9000,
+                "limits": {
+                    "awg_concurrency": 0,
+                    "awg_handshake_ms": 1500,
+                    "awg_prime_echoes": 1,
+                    "awg_spacing_ms": 50,
+                    "concurrency": 2,
+                    "entry_ip_spacing_ms": 300,
+                    "leg_concurrency": 6,
+                    "netinfo_cost_bytes": 10240,
+                    "per_entry_ip": 2,
+                    "stage1_sockets": 16,
+                    "stage1_stagger_ms": 50,
+                    "stage1_timeout_ms": 1500,
+                    "stall_after_bytes": 16384,
+                    "stall_ms": 1500,
+                    "total_ms": 5000,
+                    "ttfb_ms": 3000
+                },
+                "max_bytes": null,
+                "probe": {
+                    "access_asn": 64500,
+                    "access_net_token": "net-access",
+                    "base": "https://api.example.test",
+                    "base_ips": [
+                        "api.tribe.example"
+                    ],
+                    "bytes": 65536,
+                    "netinfo_path": "/v1/netinfo",
+                    "path": "/v1/probe",
+                    "token": "tsc1.TEST-NOT-A-TOKEN",
+                    "warm_bytes": 1024
+                },
+                "scan_id": "scan-1789000000000-1",
+                "version": "tribe-scan-v1"
+            },
+            "name": "base_ips_with_a_host_name"
+        },
+        {
+            "expect": {
+                "decoded": null,
+                "detail": "probe.base_ips",
+                "error": "bad_request"
+            },
+            "json": {
+                "action": "scan_start",
+                "candidates": [
+                    {
+                        "config": "{\"address\":\"100.64.0.250/32\",\"bound_if\":4,\"mtu\":1280,\"prime_echo_target\":\"10.8.1.1\",\"probe\":{\"host\":\"api.tribe.example\",\"ip\":\"198.51.100.7\",\"port\":443},\"uapi\":\"private_key=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\\nlisten_port=0\\njc=4\\njmin=40\\njmax=70\\ns1=50\\ns2=100\\nh1=1234\\nh2=5678\\nh3=91011\\nh4=121314\\ni1=<b 0xf6ab3267fa>\\nreplace_peers=true\\npublic_key=2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40\\nendpoint=203.0.113.5:51820\\nreplace_allowed_ips=true\\nallowed_ip=198.51.100.7/32\\nallowed_ip=10.8.1.1/32\\n\"}",
+                        "cost_bytes": 85292,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": null,
+                        "id": "2",
+                        "kind": "awg_mini",
+                        "profile_id": null,
+                        "reach_at_ms": -1
+                    }
+                ],
+                "deadline_ms": 9000,
+                "limits": {
+                    "awg_concurrency": 0,
+                    "awg_handshake_ms": 1500,
+                    "awg_prime_echoes": 1,
+                    "awg_spacing_ms": 50,
+                    "concurrency": 2,
+                    "entry_ip_spacing_ms": 300,
+                    "leg_concurrency": 6,
+                    "netinfo_cost_bytes": 10240,
+                    "per_entry_ip": 2,
+                    "stage1_sockets": 16,
+                    "stage1_stagger_ms": 50,
+                    "stage1_timeout_ms": 1500,
+                    "stall_after_bytes": 16384,
+                    "stall_ms": 1500,
+                    "total_ms": 5000,
+                    "ttfb_ms": 3000
+                },
+                "max_bytes": null,
+                "probe": {
+                    "access_asn": 64500,
+                    "access_net_token": "net-access",
+                    "base": "https://api.example.test",
+                    "base_ips": [
+                        "198.51.100.1",
+                        "198.51.100.2",
+                        "198.51.100.3",
+                        "198.51.100.4",
+                        "198.51.100.5",
+                        "198.51.100.6",
+                        "198.51.100.7",
+                        "198.51.100.8",
+                        "198.51.100.9"
+                    ],
+                    "bytes": 65536,
+                    "netinfo_path": "/v1/netinfo",
+                    "path": "/v1/probe",
+                    "token": "tsc1.TEST-NOT-A-TOKEN",
+                    "warm_bytes": 1024
+                },
+                "scan_id": "scan-1789000000000-1",
+                "version": "tribe-scan-v1"
+            },
+            "name": "base_ips_more_than_eight"
+        },
+        {
+            "expect": {
+                "decoded": null,
+                "detail": "candidates",
+                "error": "bad_request"
+            },
+            "json": {
+                "action": "scan_start",
+                "candidates": [
+                    {
+                        "bytes": 24576,
+                        "config": "{\"test-config-for\":\"2:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.1",
+                            "port": 443
+                        },
+                        "id": "2:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 0,
+                        "total_ms": 60000
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"4:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.1",
+                            "port": 443
+                        },
+                        "id": "4:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 300
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"5:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.2",
+                            "port": 443
+                        },
+                        "id": "5:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 100
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"7:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.1",
+                            "port": 8443
+                        },
+                        "id": "7:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 600
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"8:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.3",
+                            "port": 443
+                        },
+                        "id": "8:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 200
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"9:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.2",
+                            "port": 8443
+                        },
+                        "id": "9:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 400
+                    },
+                    {
+                        "config": "{\"test-config-for\":\"10:xray\"}",
+                        "cost_bytes": 83456,
+                        "dns_plan": false,
+                        "early_retry": false,
+                        "entry": {
+                            "ip": "10.0.0.4",
+                            "port": 443
+                        },
+                        "id": "10:xray",
+                        "kind": "xray_leg",
+                        "profile_id": null,
+                        "reach_at_ms": 300
+                    }
+                ],
+                "deadline_ms": 9000,
+                "limits": {
+                    "awg_concurrency": 0,
+                    "awg_handshake_ms": 1500,
+                    "awg_prime_echoes": 1,
+                    "awg_spacing_ms": 50,
+                    "concurrency": 2,
+                    "entry_ip_spacing_ms": 300,
+                    "leg_concurrency": 6,
+                    "netinfo_cost_bytes": 10240,
+                    "per_entry_ip": 2,
+                    "stage1_sockets": 16,
+                    "stage1_stagger_ms": 50,
+                    "stage1_timeout_ms": 1500,
+                    "stall_after_bytes": 16384,
+                    "stall_ms": 1500,
+                    "total_ms": 5000,
+                    "ttfb_ms": 3000
+                },
+                "max_bytes": null,
+                "probe": {
+                    "access_asn": 64500,
+                    "access_net_token": "net-access",
+                    "base": "https://api.example.test",
+                    "bytes": 65536,
+                    "netinfo_path": "/v1/netinfo",
+                    "path": "/v1/probe",
+                    "token": "tsc1.TEST-NOT-A-TOKEN",
+                    "warm_bytes": 1024
+                },
+                "scan_id": "scan-1789000000000-1",
+                "version": "tribe-scan-v1"
+            },
+            "name": "job_total_ms_out_of_range"
         }
     ],
     "schema": 1,

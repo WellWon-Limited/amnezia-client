@@ -38,6 +38,10 @@
 //     strict generation and scan token as now; the probe started at or after the opening attempt's start and
 //     ended at or before the closing attempt's start (one clock: ms after scan_start). Any HTTP answer, a
 //     missing attempt or time, another gen / generation / token -> no (the row stays «Не проверено»).
+//     "Made" means packets left the physical interface: an attempt the host could not send (budget, dns -
+//     the base's name did not resolve, bind - the socket protection failed, no_route) is reported NOT
+//     attempted (null / attempted false) and so never counts as a network-level failure: a not-attempted
+//     opening with a failed closing attempt is no bracket (ScanHostContract.h, "Access attempts").
 //  5. Slow: works, but ttfb1 > scan_slow_ttfb_ms or t64 > scan_slow_t64_ms.
 //  6. Speed: Slow class -> speed Slow; Works -> q = rtt + 0.5 * t64 (rtt missing -> ttfb1):
 //     q <= scan_class_fast_ms fast, <= scan_class_slow_ms medium, else slow.

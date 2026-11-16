@@ -18,7 +18,10 @@
 //             "ttfb_ms", "stall_ms", "stall_after_bytes", "total_ms", "awg_handshake_ms", "awg_prime_echoes",
 //             "awg_spacing_ms", "netinfo_cost_bytes"} (all int; a pool the host does not have gets 0),
 //   "probe":{"base":url, "path":"/v1/probe", "netinfo_path":"/v1/netinfo", "token":SECRET, "warm_bytes":int,
-//            "bytes":int, "access_asn":int|null, "access_net_token":str|null},
+//            "bytes":int, "access_asn":int|null, "access_net_token":str|null,
+//            "base_ips":[ip] (optional, 1..8 IP literals of the base's host: dialled in order with the host name
+//            as TLS name and Host, so the host needs no DNS; absent = the host resolves the name, and a DNS
+//            failure of an access attempt is "not attempted")},
 //   "candidates":[CAND]}                                          (candidates may be empty: scan_add follows)
 //  {"action":"scan_add", "scan_id":S, "candidates":[CAND]}        (provider candidates once their probe lease
 //                                                                 arrived, full follow-ups; appended to the queue)
@@ -27,17 +30,25 @@
 //  {"action":"scan_cancel", "scan_id":S}                          (stop every probe; sent after the freeze ack)
 //  CAND = {"id":str<=64 (probe id, opaque to the host), "kind":"xray_full"|"xray_leg"|"awg_mini",
 //          "config":SECRET str, "entry":{"ip","port"}|null, "reach_at_ms":int (-1 = no reach stage),
-//          "profile_id":hex16|null, "early_retry":bool, "dns_plan":bool, "cost_bytes":int}
+//          "profile_id":hex16|null, "early_retry":bool, "dns_plan":bool, "cost_bytes":int,
+//          "bytes":int (optional, 1024..4194304: this job's sized body instead of probe.bytes, e.g. a small
+//          race probe), "total_ms":int (optional, 1000..30000: this job's limit instead of limits.total_ms)}
 //   config per kind: xray_full = the whole sanitized Xray JSON (its socks inbound removed by the host);
 //     xray_leg = {"outbound": <the leg's outbound as dialled>, "dns": [{"address","tag","transport"}]}: the
 //     host builds ONE shared instance with every leg's outbound (forced tag, core.Dial) and, when dns_plan is
 //     true, sends one query per listed resolver through that leg (dns_exercised = all answered);
-//     awg_mini (awg-probe-plan.md §3, §6.3) = {"uapi": SECRET (the UAPI lines the live tunnel would get for
-//     this node, from AwgConfigBuilder with the DEVICE'S OWN key: listen_port=0, no persistent keepalive,
-//     allowed_ip = the probe IP /32 + the echo target /32), "probe": {"host": the active API host (TLS name
-//     and Host), "ip": its IP literal, "port": 443}, "prime_echo_target": ip|null (manifest
-//     awg_echo_target of the node, else of the manifest; ScanCandidate::awgEchoTarget), "bound_if": int|null
-//     (the physical interface index)}. No separate probe identity.
+//     awg_mini (awg-probe-plan.md §3, §6.3; built ONLY by scanAwgMiniConfig below from ScanAwgMiniInput) =
+//     {"uapi": SECRET (AmneziaWG UAPI set lines, no "set=1": private_key=<hex of the DEVICE'S OWN key>,
+//      listen_port=0, the node's obfuscation lines in order (jc, jmin, jmax, s1..s4, h1..h4, i1..i5, ...),
+//      replace_peers=true, public_key=<hex>, [preshared_key=<hex>], endpoint=<ip:port>,
+//      replace_allowed_ips=true, allowed_ip=<probe ip>/32|128, [allowed_ip=<echo target>/32|128]; no
+//      persistent keepalive), "address": the device's tunnel address "ip/prefix" (REQUIRED: the node drops
+//      packets from any other source; a candidate without it is never emitted), "mtu": int (optional,
+//      576..1500; absent = the runner's 1280), "probe": {"host": the active API host (TLS name and Host),
+//      "ip": its IP literal, "port": int}, "prime_echo_target": ip|null (manifest awg_echo_target of the
+//      node, else of the manifest; ScanCandidate::awgEchoTarget), "bound_if": int|null (the physical
+//      interface index)}. The handshake wait and the prime echoes are scan-wide (limits.awg_handshake_ms,
+//      limits.awg_prime_echoes). No separate probe identity.
 // Secrets travel only in `probe.token` and `candidates[].config`; the host never logs, echoes or stores
 // them (scanRedactForLog masks both for any journal line on the app side). Nothing in the schema is
 // platform specific: iOS (Swift, tunnel extension), macOS (root service) and Android (Kotlin) read the
@@ -84,15 +95,24 @@
 //                "spent_bytes":int, "retries":int, "dns_exercised":bool (legs; absent = false),
 //                "egress_node":str|null (X-Tribe-Egress-Node: our host node id, sent with class tribe-node),
 //                "start_ms":int|null, "end_ms":int|null (the probe's first dial and last byte, the at_ms base),
+//                "dns":[{...}] (optional, legs with dns_plan: per-resolver diagnostic detail - address,
+//                transport, ok, ms, rcode, answers, error; journal only, the app reads dns_exercised),
 //                awg_mini also: "handshake_ok":bool, "handshake_ms":int|null, "echo_sent":int,
 //                "echo_replies":int (the prime echoes: diagnostic only; the data fields are the
 //                normal ones of the sized download through the node)}
 //  reason: "" while running | "complete" (queue drained; the scan stays open for scan_add until
 //          deadline_ms) | "deadline" | "cancelled" | "budget" | "memory" | "tunnel_stopped" | "internal"
+//  item error: "" | reach_timeout | reach_refused | dial | tls | ttfb_timeout | stalled | total_timeout | http |
+//          short | digest | memory | budget | cancelled | deadline | config | internal | bind_failed (the
+//          probe's own socket protection failed: that probe only, no verdict - «Не проверено» - never a
+//          tunnel event); any other code decodes as internal
 //  Errors: {"error":"unknown_action"} (any action this host does not know - it MUST answer, R5),
 //          {"error":"bad_request","detail":str}, {"error":"version","supported":[str]},
 //          {"error":"unknown_scan","scan_id":S}, {"error":"memory","mem_mb":int,"need_mb":int} (memory guard
-//          refused the start), {"error":"no_vpn"} (the host needs a running tunnel), {"error":"internal"}.
+//          refused the start), {"error":"no_vpn"} (the host needs a running tunnel), {"error":"internal"} (a
+//          "detail" names the cause, e.g. "kill_switch_exemption": the desktop service cannot open its kill
+//          switch for probes - the screen says host_kill_switch), {"error":"bind_failed"} (the host's probe
+//          sockets cannot be bound to the physical interface).
 //  Error codes are an open set: an unknown one decodes as ScanHostError::Other, never as success.
 //
 // ---- host behaviour (every platform) -------------------------------------------------------------------
@@ -146,7 +166,12 @@
 //    grant (max_bytes). A poll of a finished scan answers the same final progress.
 //  - Access attempts (plan §2.2c): the opening attempt is admitted first, before any probe; the host keeps a
 //    reservation of netinfo_cost_bytes for the closing attempt from the start (it is released into spent by the
-//    attempt), so a frozen scan can still make it. No attempt when max_bytes cannot cover it (attempted false).
+//    attempt), so a frozen scan can still make it. An attempt that could not LEAVE the physical interface is
+//    NOT an attempt (null / attempted false, released from the gate at 0 bytes): budget (the grant cannot
+//    cover it), dns (the base's name did not resolve - give probe.base_ips), bind (the socket protection
+//    failed), no_route (ENETUNREACH / EHOSTUNREACH / EADDRNOTAVAIL / ENETDOWN on the bound interface). Only a
+//    failure AFTER packets left (refused, reset, timeout, TLS or HTTP failure) is attempted with
+//    http_answered false - the only kind the exclusion proof accepts.
 //  - Proof by exclusion (plan §2.8): the two attempts bracket the probes; when both failed at the network
 //    level on one host path state (same gen), the access network could not reach the probe host at all, so a
 //    probe that started after the opening and ended before the closing with a verified digest did not leave
@@ -171,6 +196,7 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QList>
+#include <QPair>
 #include <QString>
 #include <QStringList>
 
@@ -182,6 +208,8 @@ inline constexpr char kScanHostVersion[] = "tribe-scan-v1";
 inline constexpr int kScanHostMaxItems = 512;
 inline constexpr int kScanHostMaxCandidates = 128;
 inline constexpr qint64 kScanHostDeadlineGraceMs = 1000;
+// probe.base_ips at most (IP literals of the probe base's host).
+inline constexpr int kScanProbeBaseIpsMax = 8;
 // Two AmneziaWG initiations of one identity closer than this lose handshakes (awg-probe-plan.md §1.2:
 // 10 of 20 without spacing, 0 of 20 with 50 ms).
 inline constexpr int kScanAwgSpacingMs = 50;
@@ -250,6 +278,8 @@ struct ScanHostCandidate {
     bool earlyRetry = false;
     bool dnsPlan = false;      // xray_leg: exercise the config's DNS plan through the leg
     qint64 costBytes = 0;
+    int bytes = 0;             // optional per-job body size (0 = probe.bytes)
+    int totalMs = 0;           // optional per-job limit (0 = limits.total_ms)
 };
 
 struct ScanStartRequest {
@@ -264,6 +294,7 @@ struct ScanStartRequest {
     int warmBytes = 1024;
     int bytes = 65536;
     ScanAccess access;
+    QStringList probeBaseIps;  // optional IP literals of the base's host (sent only when not empty)
     QList<ScanHostCandidate> candidates;
 };
 
@@ -293,7 +324,7 @@ struct ScanHostProgress {
     ScanNetSource gen;
 };
 
-enum class ScanHostError { None, Malformed, UnknownAction, BadRequest, Version, UnknownScan, Memory, NoVpn, Internal, Other };
+enum class ScanHostError { None, Malformed, UnknownAction, BadRequest, Version, UnknownScan, Memory, NoVpn, Internal, Other, BindFailed };
 
 inline const char *scanHostErrorName(ScanHostError e)
 {
@@ -307,6 +338,7 @@ inline const char *scanHostErrorName(ScanHostError e)
     case ScanHostError::Memory: return "memory";
     case ScanHostError::NoVpn: return "no_vpn";
     case ScanHostError::Internal: return "internal";
+    case ScanHostError::BindFailed: return "bind_failed";
     case ScanHostError::Other: break;
     }
     return "other";
@@ -321,6 +353,7 @@ inline ScanHostError scanHostErrorFrom(const QString &s)
     if (s == QLatin1String("memory")) return ScanHostError::Memory;
     if (s == QLatin1String("no_vpn")) return ScanHostError::NoVpn;
     if (s == QLatin1String("internal")) return ScanHostError::Internal;
+    if (s == QLatin1String("bind_failed")) return ScanHostError::BindFailed;
     return ScanHostError::Other;
 }
 
@@ -428,6 +461,10 @@ inline QJsonObject scanHostCandidateToJson(const ScanHostCandidate &c)
     o.insert(QStringLiteral("early_retry"), c.earlyRetry);
     o.insert(QStringLiteral("dns_plan"), c.dnsPlan);
     o.insert(QStringLiteral("cost_bytes"), double(qMax<qint64>(0, c.costBytes)));
+    if (c.bytes > 0)
+        o.insert(QStringLiteral("bytes"), c.bytes);
+    if (c.totalMs > 0)
+        o.insert(QStringLiteral("total_ms"), c.totalMs);
     return o;
 }
 
@@ -471,6 +508,12 @@ inline QJsonObject scanEncodeStart(const ScanStartRequest &r)
     p.insert(QStringLiteral("bytes"), r.bytes);
     p.insert(QStringLiteral("access_asn"), r.access.asn > 0 ? QJsonValue(double(r.access.asn)) : QJsonValue(QJsonValue::Null));
     p.insert(QStringLiteral("access_net_token"), scanwire::strOrNull(r.access.netToken));
+    if (!r.probeBaseIps.isEmpty()) {
+        QJsonArray ips;
+        for (const QString &ip : r.probeBaseIps)
+            ips << ip;
+        p.insert(QStringLiteral("base_ips"), ips);
+    }
     o.insert(QStringLiteral("probe"), p);
     QJsonArray cs;
     for (const ScanHostCandidate &c : r.candidates)
@@ -524,7 +567,9 @@ inline QJsonValue scanRedactForLog(const QJsonValue &v)
         QJsonObject o = v.toObject();
         for (auto it = o.begin(); it != o.end(); ++it) {
             if (it.key() == QLatin1String("token") || it.key() == QLatin1String("config")
-                || it.key() == QLatin1String("access_net_token") || it.key() == QLatin1String("net_token"))
+                || it.key() == QLatin1String("access_net_token") || it.key() == QLatin1String("net_token")
+                || it.key() == QLatin1String("uapi") || it.key() == QLatin1String("address")
+                || it.key() == QLatin1String("private_key") || it.key() == QLatin1String("preshared_key"))
                 it.value() = it.value().isNull() ? QJsonValue(QJsonValue::Null) : QJsonValue(QStringLiteral("<redacted>"));
             else
                 it.value() = scanRedactForLog(it.value());
@@ -538,6 +583,162 @@ inline QJsonValue scanRedactForLog(const QJsonValue &v)
         return a;
     }
     return v;
+}
+
+// --- the awg_mini candidate config (the coordinator joins the secrets here, nowhere else) ------------------
+
+// What the coordinator knows for one AmneziaWG mini-session. Keys as the subscription carries them (base64)
+// or as 64 hex characters; obfuscation = the node's AmneziaWG UAPI lines, in order, with values exactly as
+// the UAPI wants them (jc, jmin, jmax, s1..s4, h1..h4, i1..i5, j1..j3, itime, header_protection_key as hex,
+// ...). Never logged; the built config is a SECRET string like every candidate config.
+struct ScanAwgMiniInput {
+    QString privateKey;                          // SECRET: the DEVICE'S OWN key (no separate probe identity)
+    QString address;                             // REQUIRED: the device's tunnel address, "ip" or "ip/prefix"
+    int mtu = 0;                                 // 0 = absent (the runner's 1280)
+    QString peerPublicKey;                       // the node's public key
+    QString presharedKey;                        // SECRET, optional
+    QString endpoint;                            // the node's "ip:port" / "[v6]:port"
+    QList<QPair<QString, QString>> obfuscation;  // UAPI key -> value, in order
+    QString probeHost;                           // the active API host: TLS name and Host
+    QString probeIp;                             // its IP literal (the session dials it without DNS)
+    int probePort = 443;
+    QString echoTarget;                          // prime echo target (ScanCandidate::awgEchoTarget), "" = none
+    int boundIf = -1;                            // the physical interface index, -1 = unknown (null)
+};
+
+namespace scanwire {
+
+// A WireGuard key (32 bytes) as base64 or 64 hex characters -> lowercase hex; "" when it is neither.
+inline QString wgKeyHex(const QString &key)
+{
+    const QString k = key.trimmed();
+    if (k.size() == 64) {
+        bool hex = true;
+        for (const QChar c : k)
+            hex = hex && ((c >= QLatin1Char('0') && c <= QLatin1Char('9')) || (c.toLower() >= QLatin1Char('a') && c.toLower() <= QLatin1Char('f')));
+        if (hex)
+            return k.toLower();
+    }
+    const auto r = QByteArray::fromBase64Encoding(k.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+    if (!r || r.decoded.size() != 32)
+        return QString();
+    return QString::fromLatin1(r.decoded.toHex());
+}
+
+inline bool isV6(const QString &ip) { return ip.contains(QLatin1Char(':')); }
+
+// "ip" or "ip/prefix" -> "ip/prefix" (a bare ip gets /32 or /128); "" when invalid.
+inline QString cidrOf(const QString &address)
+{
+    const QString a = address.trimmed();
+    const int slash = a.indexOf(QLatin1Char('/'));
+    const QString ip = slash < 0 ? a : a.left(slash);
+    if (!scanIsIpLiteral(ip))
+        return QString();
+    const int max = isV6(ip) ? 128 : 32;
+    if (slash < 0)
+        return ip + QLatin1Char('/') + QString::number(max);
+    bool ok = false;
+    const int prefix = a.mid(slash + 1).toInt(&ok);
+    if (!ok || prefix < 0 || prefix > max)
+        return QString();
+    return ip + QLatin1Char('/') + QString::number(prefix);
+}
+
+// "ip:port" / "[v6]:port" with an IP literal and a port 1..65535.
+inline bool endpointOk(const QString &e)
+{
+    QString host;
+    QString port;
+    if (e.startsWith(QLatin1Char('['))) {
+        const int close = e.indexOf(QStringLiteral("]:"));
+        if (close < 0)
+            return false;
+        host = e.mid(1, close - 1);
+        port = e.mid(close + 2);
+    } else {
+        const int colon = e.lastIndexOf(QLatin1Char(':'));
+        if (colon <= 0 || e.count(QLatin1Char(':')) != 1)
+            return false;
+        host = e.left(colon);
+        port = e.mid(colon + 1);
+    }
+    bool ok = false;
+    const int p = port.toInt(&ok);
+    return scanIsIpLiteral(host) && ok && p >= 1 && p <= 65535;
+}
+
+} // namespace scanwire
+
+// The awg_mini candidate config of the contract (header above) from the typed input; "" and *why set when
+// the input cannot make a session: awg_no_address, awg_no_key, awg_no_peer_key, awg_no_endpoint,
+// awg_no_api_ip, awg_bad_param, awg_bad_mtu. A candidate whose config is "" is never emitted.
+inline QString scanAwgMiniConfig(const ScanAwgMiniInput &in, QString *why = nullptr)
+{
+    using namespace scanwire;
+    const auto refuse = [why](const char *r) {
+        if (why)
+            *why = QLatin1String(r);
+        return QString();
+    };
+    const QString address = cidrOf(in.address);
+    if (address.isEmpty())
+        return refuse("awg_no_address");
+    const QString priv = wgKeyHex(in.privateKey);
+    if (priv.isEmpty())
+        return refuse("awg_no_key");
+    const QString peer = wgKeyHex(in.peerPublicKey);
+    if (peer.isEmpty())
+        return refuse("awg_no_peer_key");
+    const QString psk = in.presharedKey.isEmpty() ? QString() : wgKeyHex(in.presharedKey);
+    if (!in.presharedKey.isEmpty() && psk.isEmpty())
+        return refuse("awg_no_peer_key");
+    if (!endpointOk(in.endpoint))
+        return refuse("awg_no_endpoint");
+    if (!scanIsIpLiteral(in.probeIp) || in.probeHost.isEmpty() || in.probeHost.size() > 253 || in.probePort < 1 || in.probePort > 65535)
+        return refuse("awg_no_api_ip");
+    if (!in.echoTarget.isEmpty() && !scanIsIpLiteral(in.echoTarget))
+        return refuse("awg_bad_param");
+    if (in.mtu != 0 && (in.mtu < 576 || in.mtu > 1500))
+        return refuse("awg_bad_mtu");
+    static const QStringList structural = {QStringLiteral("private_key"), QStringLiteral("listen_port"), QStringLiteral("fwmark"),
+                                           QStringLiteral("replace_peers"), QStringLiteral("public_key"), QStringLiteral("preshared_key"),
+                                           QStringLiteral("endpoint"), QStringLiteral("persistent_keepalive_interval"),
+                                           QStringLiteral("replace_allowed_ips"), QStringLiteral("allowed_ip"),
+                                           QStringLiteral("protocol_version"), QStringLiteral("remove")};
+    QString uapi;
+    uapi += QStringLiteral("private_key=") + priv + QLatin1Char('\n');
+    uapi += QStringLiteral("listen_port=0\n");
+    for (const auto &kv : in.obfuscation) {
+        const QString k = kv.first.trimmed().toLower();
+        bool keyOk = !k.isEmpty() && k.size() <= 32 && k.at(0) >= QLatin1Char('a') && k.at(0) <= QLatin1Char('z');
+        for (const QChar c : k)
+            keyOk = keyOk && ((c >= QLatin1Char('a') && c <= QLatin1Char('z')) || (c >= QLatin1Char('0') && c <= QLatin1Char('9')) || c == QLatin1Char('_'));
+        const QString v = kv.second.trimmed();
+        if (!keyOk || structural.contains(k) || v.isEmpty() || v.size() > 4096 || v.contains(QLatin1Char('\n'))
+            || v.contains(QLatin1Char('\r')) || v.contains(QLatin1Char('=')))
+            return refuse("awg_bad_param");
+        uapi += k + QLatin1Char('=') + v + QLatin1Char('\n');
+    }
+    uapi += QStringLiteral("replace_peers=true\n");
+    uapi += QStringLiteral("public_key=") + peer + QLatin1Char('\n');
+    if (!psk.isEmpty())
+        uapi += QStringLiteral("preshared_key=") + psk + QLatin1Char('\n');
+    uapi += QStringLiteral("endpoint=") + in.endpoint.trimmed() + QLatin1Char('\n');
+    uapi += QStringLiteral("replace_allowed_ips=true\n");
+    uapi += QStringLiteral("allowed_ip=") + cidrOf(in.probeIp) + QLatin1Char('\n');
+    if (!in.echoTarget.isEmpty())
+        uapi += QStringLiteral("allowed_ip=") + cidrOf(in.echoTarget) + QLatin1Char('\n');
+    QJsonObject o;
+    o.insert(QStringLiteral("uapi"), uapi);
+    o.insert(QStringLiteral("address"), address);
+    if (in.mtu > 0)
+        o.insert(QStringLiteral("mtu"), in.mtu);
+    o.insert(QStringLiteral("probe"), QJsonObject{{QStringLiteral("host"), in.probeHost}, {QStringLiteral("ip"), in.probeIp},
+                                                  {QStringLiteral("port"), in.probePort}});
+    o.insert(QStringLiteral("prime_echo_target"), strOrNull(in.echoTarget));
+    o.insert(QStringLiteral("bound_if"), in.boundIf < 0 ? QJsonValue(QJsonValue::Null) : QJsonValue(in.boundIf));
+    return QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact));
 }
 
 // --- decode requests (the host side; also used to prove the round trip) -----------------------------------
@@ -583,6 +784,12 @@ inline bool scanDecodeCandidate(const QJsonValue &v, ScanHostCandidate &c)
     if (!intField(o, "cost_bytes", 0, qint64(1) << 32, 0, false, false, cost))
         return false;
     c.costBytes = cost;
+    qint64 jobBytes = 0, jobMs = 0;
+    if (!intField(o, "bytes", 1024, 4 * 1024 * 1024, 0, false, false, jobBytes)
+        || !intField(o, "total_ms", 1000, 30000, 0, false, false, jobMs))
+        return false;
+    c.bytes = int(jobBytes);
+    c.totalMs = int(jobMs);
     return true;
 }
 
@@ -722,6 +929,16 @@ inline ScanHostError scanDecodeRequest(const QByteArray &bytes, ScanHostRequest 
     r.warmBytes = int(warm);
     r.bytes = int(body);
     r.access.asn = asn;
+    const QJsonValue ips = p.value(QLatin1String("base_ips"));
+    if (!ips.isUndefined() && !ips.isNull()) {
+        if (!ips.isArray() || ips.toArray().isEmpty() || ips.toArray().size() > kScanProbeBaseIpsMax)
+            return bad("probe.base_ips");
+        for (const QJsonValue &ip : ips.toArray()) {
+            if (!ip.isString() || !scanIsIpLiteral(ip.toString()))
+                return bad("probe.base_ips");
+            r.probeBaseIps << ip.toString();
+        }
+    }
     if (!scanDecodeCandidates(o, r.candidates))
         return bad("candidates");
     return ScanHostError::None;

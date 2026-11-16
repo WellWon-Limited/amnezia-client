@@ -21,7 +21,9 @@
 //                              knows the API's IP (no DNS inside the session), and the node is neither the
 //                              live tunnel's node nor the target of a connect attempt in progress
 //                              ("awg_live": a second session of the same key there would move the live
-//                              endpoint). Otherwise the node is absent (A3);
+//                              endpoint). Otherwise the node is absent (A3). With all of that but the
+//                              device's own tunnel address unknown (the session's source; the runner needs
+//                              it) the node is order only, «Не проверено» awg_no_address;
 //      provider single      -> xray_leg when the host has legs and the projection is present, untrimmed and
 //                              has its one leg (a profile verdict needs the DNS plan through the leg AND a
 //                              host that exercises it - dnsThroughLeg; otherwise the machine confirms a
@@ -74,6 +76,8 @@ struct ScanPlanInput {
     QMap<QString, QString> upstreamNames;   // profile_id -> display name (UpstreamNode.h::upstreamDisplayName)
     bool awgMiniEnabled = false;            // features.scanner_awg_mini (scanAwgMiniFlag), compiled default off
     bool awgProbeIpKnown = false;           // the app resolved the API's IP (the RU-split carve-out set)
+    bool awgAddressKnown = true;            // the device's own tunnel address is known (awg_mini needs it as
+                                            // its source; unknown -> «Не проверено» awg_no_address)
 };
 
 inline constexpr char kScannerAwgMiniFlag[] = "scanner_awg_mini";
@@ -229,6 +233,10 @@ inline ScanPlan buildScanPlan(const ScanPlanInput &in)
                                                                                       : nullptr;
             if (why) {
                 exclude(n.nodeId, why); // A3: absent, never a failure
+                continue;
+            }
+            if (!in.awgAddressKnown) {
+                orderOnly(c, "awg_no_address"); // no source address for the session: «Не проверено»
                 continue;
             }
             c.kind = ScanProbeKind::AwgMini;

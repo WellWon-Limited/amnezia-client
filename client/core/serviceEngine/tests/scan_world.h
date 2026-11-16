@@ -9,7 +9,8 @@
 //   filter {cc}   network_changed {network, cached, app_in_front}   app_foreground {}
 //   vpn_state {current}   manifest_ready {manifest (server body), own_nodes, fresh_failures, last_known_good,
 //   access, strict_unverifiable, upstream_names}   manifest_unavailable {reason}
-//   host_failed {scan_id, error, start_accepted (default true)}   host_progress {reply (the host's scan_progress JSON, decoded by
+//   host_failed {scan_id, error, start_accepted (default true), detail}   candidate_refused {probe_id, reason}
+//   report_check_refused {report_id, reason}   host_progress {reply (the host's scan_progress JSON, decoded by
 //   ScanHostContract.h)}   lease_granted {node_id, access}   lease_refused {node_id, code}
 //   light_fact {kind, state, chips, ok, bars, word, needs_button}   row_tapped {node_id}
 //   connect_failed {node_id}   attempt_ended {}   check_tapped {}   report_link_tapped {}
@@ -17,7 +18,8 @@
 //   connect_and_scan_tapped {}   live_probe_result {node_id, facts (a data ITEM of ScanHostContract.h)}
 //   host_cancel_ack {scan_id, bytes_spent}   host_freeze_ack {scan_id, spent, reserved}
 //   app_request_done {request_id, bytes}   report_queue_state {full}   tick {}
-//   opened also takes connect_on_open (default true); manifest_ready also api_bytes, ru_split_on
+//   opened also takes connect_on_open (default true); manifest_ready also api_bytes, ru_split_on,
+//   awg_address_known (default true), probe_base_ips
 //   network = {kind, key, fingerprint, sources: [{source, epoch (16 hex), counter}]}; current = {node_id, live,
 //   connecting, data_flowing, failed, live_rtt_ms, origin, label, cc, transport, version, tier};
 //   cached = ScanTypes.h scanCachedResultToJson.
@@ -210,6 +212,9 @@ inline ScanManifestInput manifestInputFrom(const QJsonObject &a)
     in.strictUnverifiable = a.value(QLatin1String("strict_unverifiable")).toBool();
     in.apiBytes = qint64(a.value(QLatin1String("api_bytes")).toDouble(-1));
     in.ruSplitOn = a.value(QLatin1String("ru_split_on")).toBool(true);
+    in.awgAddressKnown = a.value(QLatin1String("awg_address_known")).toBool(true);
+    for (const QJsonValue &v : a.value(QLatin1String("probe_base_ips")).toArray())
+        in.probeBaseIps << v.toString();
     return in;
 }
 
@@ -219,6 +224,33 @@ inline ScanAccess accessFrom(const QJsonObject &o)
     a.asn = qint64(o.value(QLatin1String("asn")).toDouble(0));
     a.netToken = o.value(QLatin1String("net_token")).toString();
     return a;
+}
+
+// A fixed AmneziaWG mini-session input (fake keys 01..20 / 21..40): the shape the engine lane fills.
+inline ScanAwgMiniInput testAwgInput()
+{
+    ScanAwgMiniInput in;
+    QByteArray priv, peer;
+    for (int i = 1; i <= 32; ++i) {
+        priv.append(char(i));
+        peer.append(char(i + 32));
+    }
+    in.privateKey = QString::fromLatin1(priv.toBase64()); // base64 as the subscription carries it
+    in.peerPublicKey = QString::fromLatin1(peer.toHex());  // hex works too
+    in.address = QStringLiteral("100.64.0.250");
+    in.mtu = 1280;
+    in.endpoint = QStringLiteral("203.0.113.5:51820");
+    in.obfuscation = {{QStringLiteral("jc"), QStringLiteral("4")}, {QStringLiteral("jmin"), QStringLiteral("40")},
+                      {QStringLiteral("jmax"), QStringLiteral("70")}, {QStringLiteral("s1"), QStringLiteral("50")},
+                      {QStringLiteral("s2"), QStringLiteral("100")}, {QStringLiteral("h1"), QStringLiteral("1234")},
+                      {QStringLiteral("h2"), QStringLiteral("5678")}, {QStringLiteral("h3"), QStringLiteral("91011")},
+                      {QStringLiteral("h4"), QStringLiteral("121314")}, {QStringLiteral("I1"), QStringLiteral("<b 0xf6ab3267fa>")}};
+    in.probeHost = QStringLiteral("api.tribe.example");
+    in.probeIp = QStringLiteral("198.51.100.7");
+    in.probePort = 443;
+    in.echoTarget = QStringLiteral("10.8.1.1");
+    in.boundIf = 4;
+    return in;
 }
 
 // --- the dispatcher ------------------------------------------------------------------------------------------
@@ -265,7 +297,11 @@ inline ScanStep applyScanEvent(ScanMachine &m, const QJsonObject &ev, bool *know
     if (e == QLatin1String("manifest_unavailable")) return m.manifestUnavailable(a.value(QLatin1String("reason")).toString(), now);
     if (e == QLatin1String("host_failed"))
         return m.hostFailed(a.value(QLatin1String("scan_id")).toString(), scanHostErrorFrom(a.value(QLatin1String("error")).toString()), now,
-                            a.value(QLatin1String("start_accepted")).toBool(true));
+                            a.value(QLatin1String("start_accepted")).toBool(true), a.value(QLatin1String("detail")).toString());
+    if (e == QLatin1String("candidate_refused"))
+        return m.candidateRefused(a.value(QLatin1String("probe_id")).toString(), a.value(QLatin1String("reason")).toString(), now);
+    if (e == QLatin1String("report_check_refused"))
+        return m.reportCheckRefused(a.value(QLatin1String("report_id")).toString(), a.value(QLatin1String("reason")).toString(), now);
     if (e == QLatin1String("host_progress")) {
         const ScanHostReply r = scanDecodeReply(QJsonDocument(a.value(QLatin1String("reply")).toObject()).toJson(QJsonDocument::Compact));
         if (r.kind != ScanHostReplyKind::Progress)
@@ -387,6 +423,12 @@ struct World {
     bool ruSplitOn = true;
     bool strict = false;        // features.upstream_unverifiable_strict
     QString hostRefusesStart;   // the host answers scan_start with this error (e.g. "memory"): nothing admitted
+    QString hostRefusesDetail;  // ... and this "detail" (e.g. "kill_switch_exemption")
+    QString reportRefuse;       // the engine refuses the full check with this reason ("" = it runs)
+    bool openingSkipped = false; // the opening access attempt could not leave the interface (dns, bind, no_route)
+    bool awgAddressKnown = true; // the device's own tunnel address is known
+    bool manifestAccess = true;  // the app's own netinfo facts come with the manifest
+    QStringList probeBaseIps;   // given to the machine with the manifest
     int manifestBytes = 20480;  // what the manifest + token really cost (a 304 + the token; a full 200 ~ 270000)
     // scripted events: time offset -> event builder (gets the driver to read state)
     QList<QPair<qint64, std::function<QJsonObject(qint64)>>> script;
@@ -466,12 +508,20 @@ inline QJsonObject manifestArgs(const World &w)
                                {QStringLiteral("transport"), QLatin1String(scanTransportName(n.transport))},
                                {QStringLiteral("version"), n.version}, {QStringLiteral("entry_ip"), n.entryIp},
                                {QStringLiteral("entry_port"), n.entryPort}, {QStringLiteral("manual_only"), n.manualOnly}};
-    return QJsonObject{{QStringLiteral("manifest"), manifestBody(w)}, {QStringLiteral("own_nodes"), own},
-                       {QStringLiteral("fresh_failures"), QJsonArray()}, {QStringLiteral("last_known_good"), w.lastKnownGood},
-                       {QStringLiteral("access"), QJsonObject{{QStringLiteral("asn"), 64500}, {QStringLiteral("net_token"), QStringLiteral("net-access")}}},
-                       {QStringLiteral("awg_mini_enabled"), w.awgMini}, {QStringLiteral("awg_probe_ip_known"), w.awgIpKnown},
-                       {QStringLiteral("api_bytes"), w.manifestBytes}, {QStringLiteral("ru_split_on"), w.ruSplitOn},
-                       {QStringLiteral("strict_unverifiable"), w.strict}};
+    QJsonObject args{{QStringLiteral("manifest"), manifestBody(w)}, {QStringLiteral("own_nodes"), own},
+                      {QStringLiteral("fresh_failures"), QJsonArray()}, {QStringLiteral("last_known_good"), w.lastKnownGood},
+                      {QStringLiteral("access"), QJsonObject{{QStringLiteral("asn"), 64500}, {QStringLiteral("net_token"), QStringLiteral("net-access")}}},
+                      {QStringLiteral("awg_mini_enabled"), w.awgMini}, {QStringLiteral("awg_probe_ip_known"), w.awgIpKnown},
+                      {QStringLiteral("api_bytes"), w.manifestBytes}, {QStringLiteral("ru_split_on"), w.ruSplitOn},
+                      {QStringLiteral("strict_unverifiable"), w.strict}};
+    // later inputs only when set (the recorded vectors of earlier scenarios stay byte for byte)
+    if (!w.awgAddressKnown)
+        args.insert(QStringLiteral("awg_address_known"), false);
+    if (!w.manifestAccess)
+        args.insert(QStringLiteral("access"), QJsonObject());
+    if (!w.probeBaseIps.isEmpty())
+        args.insert(QStringLiteral("probe_base_ips"), QJsonArray::fromStringList(w.probeBaseIps));
+    return args;
 }
 
 inline ScanCurrent liveOf(const World &w, const QString &id, bool working)
@@ -671,8 +721,11 @@ public:
             case ScanActionKind::StartHostScan:
                 if (!w.hostRefusesStart.isEmpty()) {
                     const qint64 at = now + 20; // the error reply to scan_start
-                    schedule(at, ev("host_failed", at, {{QStringLiteral("scan_id"), a.scanId}, {QStringLiteral("error"), w.hostRefusesStart},
-                                                        {QStringLiteral("start_accepted"), false}}));
+                    QJsonObject args{{QStringLiteral("scan_id"), a.scanId}, {QStringLiteral("error"), w.hostRefusesStart},
+                                     {QStringLiteral("start_accepted"), false}};
+                    if (!w.hostRefusesDetail.isEmpty())
+                        args.insert(QStringLiteral("detail"), w.hostRefusesDetail);
+                    schedule(at, ev("host_failed", at, args));
                     break;
                 }
                 hostStart(a);
@@ -721,6 +774,11 @@ public:
                 break;
             }
             case ScanActionKind::StartReportCheck: {
+                if (!w.reportRefuse.isEmpty()) {
+                    schedule(now + 300, ev("report_check_refused", now + 300, {{QStringLiteral("report_id"), a.reportId},
+                                                                                {QStringLiteral("reason"), w.reportRefuse}}));
+                    break;
+                }
                 const QString d = w.delivery == ScanReportDelivery::Queued ? QStringLiteral("queued") : QStringLiteral("sent");
                 if (a.withConnection) {
                     for (int k = 1; k <= 3; ++k)
@@ -890,7 +948,7 @@ public:
         simAt = now;
         nextPoll = now + 300;
         // the opening attempt first, then the closing attempt's reservation for the whole scan
-        opening = attempt(w.accessOpen, QStringLiteral("netinfo_open"), false);
+        opening = w.openingSkipped ? ScanAccessAttempt() : attempt(w.accessOpen, QStringLiteral("netinfo_open"), false);
         closingReserved = w.accessOpen != QLatin1String("none") && gate.admit(QStringLiteral("netinfo_close"), limits.netinfoCostBytes);
         closing = ScanAccessAttempt();
         for (const ScanCandidate &c : a.candidates)
