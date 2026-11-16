@@ -24,13 +24,19 @@
 #include <algorithm>
 #include <cstdio>
 #include <memory>
+#include <cstring>
 #include <thread>
 #include <unistd.h>
 #include <utility>
 
 #ifdef Q_OS_MACOS
+    #include <csignal>
+    #include <libproc.h>
     #include <net/if.h>
     #include <net/route.h>
+    #include <spawn.h>
+    #include <sys/wait.h>
+extern char **environ;
 #endif
 
 using namespace avpn;
@@ -104,6 +110,7 @@ static QJsonObject obj(const QByteArray &b)
 struct Harness {
     qint64 clock = 100000;
     std::atomic<int> armResult{1};
+    std::atomic<int> killResult{0};
     QHash<quint64, QByteArray> replies;
     TribeScanUplink uplink = phys();
     QMutex uplinkMutex;
@@ -128,6 +135,10 @@ struct Harness {
             return armResult.load();
         };
         d.disarmFirewall = []() { fake::engine().note(QStringLiteral("disarm")); };
+        d.killProbeChildren = [this]() {
+            fake::engine().note(QStringLiteral("kill"));
+            return killResult.load();
+        };
         d.awgProbeBinary = [this]() {
             QMutexLocker l(&uplinkMutex);
             return awgBinary;
@@ -349,7 +360,8 @@ static void relayRoundTrip()
     const QList<fake::Call> calls = fake::engine().snapshot();
     CHECK(calls.size() == 1 && calls.first().message == QByteArray(R"({"action":"scan_caps"})"));
     // A non-start message carries only the service's generation.
-    CHECK(calls.size() == 1 && obj(calls.first().options).keys() == QStringList{QStringLiteral("gen")});
+    CHECK(calls.size() == 1
+          && obj(calls.first().options).keys() == (QStringList{QStringLiteral("gen"), QStringLiteral("host_epoch")}));
 
     // Unicode survives the QString hop both ways.
     const QByteArray uni = QStringLiteral("{\"action\":\"scan_poll\",\"scan_id\":\"с-Ж-✓\",\"since\":0}").toUtf8();
@@ -505,7 +517,7 @@ static void startPath()
     tribeScanBeforeTunnelChange("awg_activate");
     QList<QString> order = fake::engine().orderSnapshot();
     const QList<QString> want = {QStringLiteral("arm:en7"), QStringLiteral("scan_message:scan_start"),
-                                 QStringLiteral("stop_all:1000"), QStringLiteral("disarm")};
+                                 QStringLiteral("stop_all:2000"), QStringLiteral("disarm")}; // no kill: the engine confirmed
     if (order != want)
         std::fprintf(stderr, "  order: %s\n", qPrintable(order.join(QLatin1Char(' '))));
     CHECK_EQ(order, want);
@@ -769,6 +781,17 @@ static void awgParts()
     const QJsonObject startOff = obj(tribeScanHostOptions(g.now(), &u, &off));
     CHECK(!startOff.contains(QLatin1String("awg_probe_binary")) && !startOff.contains(QLatin1String("awg_live_peer")));
 
+    CHECK(tribeScanAwgDecide(bin, upNoPeer, false).unavailable == QStringLiteral("awg_live_peer_unknown"));
+    CHECK(tribeScanAwgDecide(bin, unknown, false).unavailable == QStringLiteral("awg_live_peer_unknown"));
+    CHECK(tribeScanAwgDecide(bin, up, false).unavailable.isEmpty() && tribeScanAwgDecide(QString(), upNoPeer, false).unavailable.isEmpty());
+    const QByteArray capsRaw = R"({"type":"scan_caps","version":"tribe-scan-v1","max_full_concurrent":2,"kinds":["xray_full"],"can_verify_composite":true,"needs_vpn":false})";
+    CHECK(tribeScanAddAwgUnavailable(capsRaw, QString()) == capsRaw); // untouched without a reason
+    CHECK(obj(tribeScanAddAwgUnavailable(capsRaw, QStringLiteral("awg_live_peer_unknown"))).value(QLatin1String("awg_unavailable")).toString()
+          == QStringLiteral("awg_live_peer_unknown"));
+    CHECK(tribeScanAddAwgUnavailable(R"({"error":"internal"})", QStringLiteral("awg_live_peer_unknown")) == QByteArray(R"({"error":"internal"})"));
+    CHECK(tribeScanInspectRequest(R"({"action":"scan_add","scan_id":"s","candidates":[{"kind":"xray_leg"},{"kind":"awg_mini"}]})").hasAwgMini);
+    CHECK(!tribeScanInspectRequest(R"({"action":"scan_add","scan_id":"s","candidates":[{"kind":"xray_leg"}]})").hasAwgMini);
+
     // The binary check: only a binary that answers `probe --abi` with the ABI passes.
     QTemporaryDir tmp;
     const QString good = script(tmp.path(), QStringLiteral("good"),
@@ -840,11 +863,32 @@ static void awgHost()
           && peer.value(QLatin1String("endpoint")).toString() == h.awgLive.endpoint);
     CHECK_EQ(h.send(R"({"action":"scan_caps"})", &r), 0);
     CHECK(lastOptions().contains(QLatin1String("awg_probe_binary")) && !lastOptions().contains(QLatin1String("awg_live_peer")));
-    // A live tunnel whose peer is unknown, or a daemon whose state cannot be told: no binary at all.
+    // A live tunnel whose peer is unknown, or a daemon whose state cannot be told: no binary at all, and the
+    // caps say why (host-only "awg_unavailable", the reason the iOS host gives).
+    CHECK(!obj(r).contains(QLatin1String("awg_unavailable"))); // peer known above: no reason
     h.awgLive.publicKey.clear();
     h.awgLive.endpoint.clear();
     CHECK_EQ(h.send(R"({"action":"scan_caps"})", &r), 0);
     CHECK(!lastOptions().contains(QLatin1String("awg_probe_binary")));
+    CHECK_EQ(obj(r).value(QLatin1String("awg_unavailable")).toString(), QStringLiteral("awg_live_peer_unknown"));
+    CHECK(scanDecodeReply(r).kind == ScanHostReplyKind::Caps); // the app's decoder ignores the addition
+    // A start or an add carrying awg_mini sessions is refused like on iOS (the coordinator sends it again
+    // without them and marks those rows); the engine never sees it.
+    QJsonObject awgStart = obj(startRequest(QStringLiteral("a3w")));
+    {
+        QJsonArray cands = awgStart.value(QLatin1String("candidates")).toArray();
+        QJsonObject c0 = cands.at(0).toObject();
+        c0.insert(QStringLiteral("kind"), QStringLiteral("awg_mini"));
+        cands.append(c0);
+        awgStart.insert(QStringLiteral("candidates"), cands);
+    }
+    const int engineCalls = fake::engine().snapshot().size();
+    h.clock += 2000;
+    CHECK_EQ(h.send(QJsonDocument(awgStart).toJson(QJsonDocument::Compact), &r), 0);
+    CHECK_EQ(r, QByteArray(R"({"error":"internal","detail":"awg_live_peer_unknown"})"));
+    CHECK_EQ(h.send(R"({"action":"scan_add","scan_id":"a2","candidates":[{"id":"9","kind":"awg_mini","config":"{}"}]})", &r), 0);
+    CHECK_EQ(r, QByteArray(R"({"error":"internal","detail":"awg_live_peer_unknown"})"));
+    CHECK_EQ(fake::engine().snapshot().size(), engineCalls);
     h.clock += 2000;
     CHECK_EQ(h.send(startRequest(QStringLiteral("a3")), &r), 0);
     CHECK(!lastOptions().contains(QLatin1String("awg_probe_binary")) && !lastOptions().contains(QLatin1String("awg_live_peer")));
@@ -852,6 +896,8 @@ static void awgHost()
     h.clock += 2000;
     CHECK_EQ(h.send(startRequest(QStringLiteral("a4")), &r), 0);
     CHECK(!lastOptions().contains(QLatin1String("awg_probe_binary")));
+    CHECK_EQ(h.send(R"({"action":"scan_caps"})", &r), 0);
+    CHECK_EQ(obj(r).value(QLatin1String("awg_unavailable")).toString(), QStringLiteral("awg_live_peer_unknown"));
     // No probe-capable binary: nothing either, whatever the tunnel.
     h.awgLive.state = 0;
     {
@@ -860,24 +906,46 @@ static void awgHost()
     }
     CHECK_EQ(h.send(R"({"action":"scan_caps"})", &r), 0);
     CHECK(!lastOptions().contains(QLatin1String("awg_probe_binary")));
+    CHECK(!obj(r).contains(QLatin1String("awg_unavailable"))); // no binary: caps simply offer no awg_mini
     {
         QMutexLocker l(&h.uplinkMutex);
         h.awgBinary = bin;
     }
 
-    // A tunnel change between the app's message and the engine call: that start gets no binary (its view of
-    // the live peer is from before the change).
+    // F2: a scan_start and a scan_add queued before a tunnel change are dropped (tunnel_changed) and never
+    // reach the engine - no probe of them can start during the change; a poll queued with them is still relayed
+    // (it starts nothing).
+    fake::engine().reset();
+    fake::engine().reply = [](const QByteArray &msg, const QByteArray &) {
+        return QStringLiteral("{\"type\":\"scan_ack\",\"scan_id\":\"%1\",\"accepted\":1,\"mem_mb\":9}")
+            .arg(obj(msg).value(QLatin1String("scan_id")).toString())
+            .toUtf8();
+    };
     fake::engine().closeGate();
-    const quint64 idPoll = 7001, idStart = 7002;
+    const quint64 idPoll = 7001, idStart = 7002, idAdd = 7004, idPoll2 = 7005;
     h.clock += 2000;
     CHECK_EQ(h.host->scanSubmit(idPoll, QStringLiteral("{\"action\":\"scan_poll\",\"scan_id\":\"a4\",\"since\":0}")), 0);
     CHECK_EQ(h.host->scanSubmit(idStart, QString::fromUtf8(startRequest(QStringLiteral("a5")))), 0);
-    h.host->stopAllBeforeTunnelChange("awg_activate"); // the worker sits in the poll; the start is queued
+    CHECK_EQ(h.host->scanSubmit(idAdd, QStringLiteral("{\"action\":\"scan_add\",\"scan_id\":\"a4\",\"candidates\":[]}")), 0);
+    CHECK_EQ(h.host->scanSubmit(idPoll2, QStringLiteral("{\"action\":\"scan_poll\",\"scan_id\":\"a4\",\"since\":0}")), 0);
+    CHECK(waitFor([]() { return fake::engine().gateWaiters.load() == 1; }, 10000)); // the worker sits in the first poll
+    h.host->stopAllBeforeTunnelChange("awg_activate");
     fake::engine().openGate();
-    CHECK(waitFor([&]() { return h.replies.contains(idStart); }));
-    CHECK(!lastOptions().contains(QLatin1String("awg_probe_binary")));
+    CHECK(waitFor([&]() { return h.replies.contains(idStart) && h.replies.contains(idAdd) && h.replies.contains(idPoll2); }));
+    CHECK_EQ(h.replies.value(idStart), QByteArray(R"({"error":"tunnel_changed"})"));
+    CHECK_EQ(h.replies.value(idAdd), QByteArray(R"({"error":"tunnel_changed"})"));
+    CHECK(scanDecodeReply(h.replies.value(idStart)).kind == ScanHostReplyKind::Error
+          && scanDecodeReply(h.replies.value(idStart)).errorCode == QStringLiteral("tunnel_changed"));
+    {
+        const QList<QString> o = fake::engine().orderSnapshot();
+        CHECK_EQ(countOf(o, QStringLiteral("scan_message:scan_start")), 0);
+        CHECK_EQ(countOf(o, QStringLiteral("scan_message:scan_add")), 0);
+        CHECK_EQ(countOf(o, QStringLiteral("scan_message:scan_poll")), 2);
+        CHECK_EQ(countOf(o, QStringLiteral("arm:")), 0); // no exemption for a dropped start
+    }
     h.clock += 2000;
-    CHECK_EQ(h.send(startRequest(QStringLiteral("a6")), &r), 0); // the next message has a fresh view
+    CHECK_EQ(h.send(startRequest(QStringLiteral("a6")), &r), 0); // a message after the change has a fresh view
+    CHECK(scanDecodeReply(r).kind == ScanHostReplyKind::Ack);
     CHECK(lastOptions().value(QLatin1String("awg_probe_binary")).toString() == bin);
 
     // A scan_start inside the engine and a tunnel change: the change waits for the start (so the new scan
@@ -899,11 +967,220 @@ static void awgHost()
     // that did not wait for it would come first.
     const QList<QString> order = fake::engine().orderSnapshot();
     const int iStart = order.indexOf(QStringLiteral("scan_message:scan_start"));
-    const int iStop = order.indexOf(QStringLiteral("stop_all:1000"));
+    const int iStop = order.indexOf(QStringLiteral("stop_all:2000"));
     if (!(iStart >= 0 && iStop > iStart))
         std::fprintf(stderr, "  order: %s\n", qPrintable(order.join(QLatin1Char(' '))));
     CHECK(iStart >= 0 && iStop > iStart);
     CHECK(waitFor([&]() { return h.replies.contains(idA7); }));
+}
+
+// --- F1 / F4: the teardown before a tunnel change, the app's stop-all, host_epoch ------------------------------
+
+static void teardownTests()
+{
+    fake::engine().reset();
+    Harness h;
+    const auto ack = [](const QByteArray &msg, const QByteArray &) {
+        return QStringLiteral("{\"type\":\"scan_ack\",\"scan_id\":\"%1\",\"accepted\":1,\"mem_mb\":9}")
+            .arg(obj(msg).value(QLatin1String("scan_id")).toString())
+            .toUtf8();
+    };
+    fake::engine().reply = ack;
+    QByteArray r;
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("t1")), &r), 0);
+    CHECK(scanDecodeReply(r).kind == ScanHostReplyKind::Ack);
+
+    // host_epoch: every message carries the tunnel-change count it belongs to; a tunnel change moves it.
+    CHECK_EQ(h.send(R"({"action":"scan_caps"})", &r), 0);
+    const double epoch0 = obj(fake::engine().snapshot().last().options).value(QLatin1String("host_epoch")).toDouble(-1);
+    CHECK(epoch0 >= 0);
+
+    // F1: the engine does not confirm the stop - the probe children are killed, the exemption goes, and the
+    // tunnel change proceeds (the hook returns); new scans and adds are refused until the engine confirms.
+    fake::engine().reset();
+    fake::engine().reply = ack;
+    fake::engine().stopAllResult = false;
+    {
+        QMutexLocker l(&g_logMutex);
+        g_log.clear();
+    }
+    h.host->stopAllBeforeTunnelChange("xray_start");
+    CHECK_EQ(fake::engine().orderSnapshot(),
+             (QList<QString>{QStringLiteral("stop_all:2000"), QStringLiteral("kill"), QStringLiteral("disarm")}));
+    {
+        QMutexLocker l(&g_logMutex);
+        int journal = 0;
+        for (const QString &line : std::as_const(g_log))
+            journal += line.contains(QStringLiteral("stopped= false")) && line.contains(QStringLiteral("new scans refused")) ? 1 : 0;
+        CHECK_EQ(journal, 1); // one line
+    }
+    CHECK_EQ(h.send(R"({"action":"scan_poll","scan_id":"t1","since":0})", &r), 0);
+    CHECK(obj(fake::engine().snapshot().last().options).value(QLatin1String("host_epoch")).toDouble() == epoch0 + 1);
+    fake::engine().reset();
+    fake::engine().reply = ack;
+    fake::engine().stopAllResult = false;
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("t2")), &r), 0);
+    CHECK_EQ(r, QByteArray(R"({"error":"teardown_pending"})"));
+    CHECK_EQ(h.send(R"({"action":"scan_add","scan_id":"t1","candidates":[]})", &r), 0);
+    CHECK_EQ(r, QByteArray(R"({"error":"teardown_pending"})"));
+    CHECK_EQ(h.send(R"({"action":"scan_poll","scan_id":"t1","since":0})", &r), 0); // a poll still answers
+    {
+        const QList<QString> o = fake::engine().orderSnapshot();
+        CHECK_EQ(countOf(o, QStringLiteral("stop_all:0")), 2); // each refused start / add asked the engine
+        CHECK_EQ(countOf(o, QStringLiteral("scan_message:scan_start")), 0);
+        CHECK_EQ(countOf(o, QStringLiteral("scan_message:scan_add")), 0);
+        CHECK_EQ(countOf(o, QStringLiteral("arm:")), 0);
+    }
+    fake::engine().reset();
+    fake::engine().reply = ack;
+    fake::engine().stopAllResult = true; // the engine confirms now
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("t3")), &r), 0);
+    CHECK(scanDecodeReply(r).kind == ScanHostReplyKind::Ack);
+    CHECK_EQ(fake::engine().orderSnapshot(),
+             (QList<QString>{QStringLiteral("stop_all:0"), QStringLiteral("arm:en7"), QStringLiteral("scan_message:scan_start")}));
+    // The stop carries the epoch of the change (the engine refuses older starts as stale_epoch), and the
+    // zero-wait check that cleared the refusal carried the same epoch.
+    {
+        double stopEpoch = -1, zeroEpoch = -1;
+        for (const fake::Call &c : fake::engine().snapshot())
+            if (c.what == QStringLiteral("stop_all") && c.waitMs == 0)
+                zeroEpoch = double(c.epoch);
+        CHECK(zeroEpoch == epoch0 + 1);
+        fake::engine().reset();
+        fake::engine().reply = ack;
+        h.host->stopAllBeforeTunnelChange("xray_stop");
+        for (const fake::Call &c : fake::engine().snapshot())
+            if (c.what == QStringLiteral("stop_all"))
+                stopEpoch = double(c.epoch);
+        CHECK(stopEpoch == epoch0 + 2);
+        CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("kill")), 0); // confirmed: no belt
+    }
+    // A stop the engine does not confirm and a child that does not die in time: refused as well.
+    fake::engine().reset();
+    fake::engine().reply = ack;
+    h.killResult = -1;
+    fake::engine().stopAllResult = false;
+    h.host->stopAllBeforeTunnelChange("awg_deactivate");
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("kill")), 1);
+    h.killResult = 0;
+    fake::engine().stopAllResult = false;
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("t4")), &r), 0);
+    CHECK_EQ(r, QByteArray(R"({"error":"teardown_pending"})"));
+    fake::engine().stopAllResult = true;
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("t5")), &r), 0);
+    CHECK(scanDecodeReply(r).kind == ScanHostReplyKind::Ack);
+
+    // F4: the app's stop-all is bounded - repeated calls coalesce into one pending stop, the rate bound applies.
+    fake::engine().reset();
+    fake::engine().reply = ack;
+    h.clock += 20000;
+    int accepted = 0;
+    for (int i = 0; i < 30; ++i)
+        accepted += h.host->scanStopAll() == 0 ? 1 : 0;
+    CHECK_EQ(accepted, 30);
+    CHECK(waitFor([]() { return countOf(fake::engine().orderSnapshot(), QStringLiteral("disarm")) >= 1; }));
+    QCoreApplication::processEvents();
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("stop_all:500")), 1); // one stop for 30 calls
+    CHECK_EQ(h.host->scanStopAll(), 0); // the next call after it ran is a new stop
+    CHECK(waitFor([]() { return countOf(fake::engine().orderSnapshot(), QStringLiteral("stop_all:500")) == 2; }));
+    h.clock += 20000;
+    int admitted = 0;
+    for (int i = 0; i < kTribeScanRateMax; ++i)
+        admitted += h.host->scanStopAll() == 0 ? 1 : 0;
+    CHECK_EQ(admitted, kTribeScanRateMax);
+    CHECK_EQ(h.host->scanStopAll(), int(TribeScanSubmit::RateLimited));
+    CHECK_EQ(h.host->scanSubmit(9001, QStringLiteral("{\"action\":\"scan_caps\"}")), int(TribeScanSubmit::RateLimited)); // one budget
+}
+
+#ifdef Q_OS_MACOS
+static pid_t spawnChild(const QString &path, const QStringList &args)
+{
+    QList<QByteArray> store;
+    store << path.toLocal8Bit();
+    for (const QString &a : args)
+        store << a.toLocal8Bit();
+    std::vector<char *> argv;
+    for (QByteArray &b : store)
+        argv.push_back(b.data());
+    argv.push_back(nullptr);
+    pid_t pid = -1;
+    if (posix_spawn(&pid, store.first().constData(), nullptr, nullptr, argv.data(), environ) != 0)
+        return -1;
+    // Wait until the exec is done (before it the child still shows this test's path).
+    const QString canon = QFileInfo(path).canonicalFilePath();
+    waitFor([&]() {
+        char p[PROC_PIDPATHINFO_MAXSIZE];
+        return proc_pidpath(pid, p, sizeof(p)) > 0 && QFileInfo(QString::fromUtf8(p)).canonicalFilePath() == canon;
+    });
+    return pid;
+}
+
+static bool aliveNotZombie(pid_t pid)
+{
+    int st = 0;
+    return ::kill(pid, 0) == 0 && ::waitpid(pid, &st, WNOHANG) == 0;
+}
+#endif
+
+static void childKill()
+{
+    // argv of a KERN_PROCARGS2 buffer, and which children are probe children.
+    QByteArray buf;
+    const int argc = 2;
+    buf.append(reinterpret_cast<const char *>(&argc), sizeof(argc));
+    buf.append("/x/amneziawg-go", 15);
+    buf.append(QByteArray(5, '\0'));
+    buf.append("/x/amneziawg-go\0probe\0ENV=1\0", 28);
+    CHECK_EQ(tribeScanParseProcArgs(buf), (QStringList{QStringLiteral("/x/amneziawg-go"), QStringLiteral("probe")}));
+    CHECK(tribeScanParseProcArgs(buf.left(int(sizeof(int)) + 22)).isEmpty()); // truncated
+    QByteArray huge = buf;
+    const int many = 1 << 20;
+    std::memcpy(huge.data(), &many, sizeof(many));
+    CHECK(tribeScanParseProcArgs(huge).isEmpty());
+    const QString b = QStringLiteral("/x/amneziawg-go");
+    CHECK(tribeScanIsProbeChild(b, {b, QStringLiteral("probe")}, b));
+    CHECK(!tribeScanIsProbeChild(b, {b, QStringLiteral("-f"), QStringLiteral("utun")}, b)); // the live tunnel
+    CHECK(!tribeScanIsProbeChild(b, {b, QStringLiteral("probe"), QStringLiteral("x")}, b));
+    CHECK(!tribeScanIsProbeChild(QStringLiteral("/y/amneziawg-go"), {b, QStringLiteral("probe")}, b));
+    CHECK(!tribeScanIsProbeChild(b, {b, QStringLiteral("probe")}, QString()));
+#ifdef Q_OS_MACOS
+    // Real children of this process: only `<bin> probe` dies; the tunnel's `<bin> -f utun`, `<bin> probe x` and
+    // another binary's `probe` stay.
+    const QString sleeper = qEnvironmentVariable("TRIBE_SCAN_SLEEPER");
+    CHECK(!sleeper.isEmpty());
+    if (sleeper.isEmpty())
+        return;
+    QTemporaryDir tmp;
+    const QString bin = QDir(tmp.path()).filePath(QStringLiteral("amneziawg-go"));
+    const QString other = QDir(tmp.path()).filePath(QStringLiteral("other-go"));
+    CHECK(QFile::copy(sleeper, bin) && QFile::copy(sleeper, other));
+    QFile::setPermissions(bin, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    QFile::setPermissions(other, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    const pid_t probe = spawnChild(bin, {QStringLiteral("probe")});
+    const pid_t probe2 = spawnChild(bin, {QStringLiteral("probe")});
+    const pid_t tunnel = spawnChild(bin, {QStringLiteral("-f"), QStringLiteral("utun")});
+    const pid_t extra = spawnChild(bin, {QStringLiteral("probe"), QStringLiteral("x")});
+    const pid_t otherProbe = spawnChild(other, {QStringLiteral("probe")});
+    CHECK(probe > 0 && probe2 > 0 && tunnel > 0 && extra > 0 && otherProbe > 0);
+    CHECK_EQ(tribeScanKillProbeChildren(bin), 2);
+    for (pid_t p : {probe, probe2}) {
+        int st = 0;
+        CHECK(::waitpid(p, &st, 0) == p && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL); // its spawner reaps it
+    }
+    CHECK(aliveNotZombie(tunnel) && aliveNotZombie(extra) && aliveNotZombie(otherProbe));
+    CHECK_EQ(tribeScanKillProbeChildren(bin), 0);
+    CHECK_EQ(tribeScanKillProbeChildren(QString()), 0);
+    for (pid_t p : {tunnel, extra, otherProbe}) {
+        ::kill(p, SIGKILL);
+        int st = 0;
+        ::waitpid(p, &st, 0);
+    }
+#endif
 }
 
 static void logInjection()
@@ -979,6 +1256,8 @@ int main(int argc, char **argv)
     bounds();
     generation();
     awgHost();
+    teardownTests();
+    childKill();
     logInjection();
     logPrivacy(vectors);
     qInstallMessageHandler(nullptr);

@@ -29,12 +29,18 @@
 #ifdef Q_OS_MACOS
     #include "platforms/macos/daemon/macosfirewall.h"
 
+    #include <cerrno>
+    #include <csignal>
     #include <cstring>
     #include <fcntl.h>
+    #include <libproc.h>
     #include <net/if.h>
     #include <net/route.h>
+    #include <sys/proc.h>
     #include <sys/socket.h>
+    #include <sys/sysctl.h>
     #include <unistd.h>
+    #include <vector>
 #endif
 
 namespace avpn {
@@ -49,6 +55,9 @@ const char kErrNoUplink[] = R"({"error":"bad_request","detail":"host_options.bin
 const char kErrStartRate[] = R"({"error":"rate_limited","detail":"scan_start"})";
 const char kErrInternal[] = R"({"error":"internal"})";
 const char kErrExemption[] = R"({"error":"internal","detail":"kill_switch_exemption"})";
+const char kErrTunnelChanged[] = R"({"error":"tunnel_changed"})";
+const char kErrTeardownPending[] = R"({"error":"teardown_pending"})";
+const char kErrAwgLivePeerUnknown[] = R"({"error":"internal","detail":"awg_live_peer_unknown"})"; // = the iOS host's
 
 bool plainIfname(const QString &name)
 {
@@ -110,13 +119,12 @@ QByteArray engineMessage(const QByteArray &message, const QByteArray &hostOption
     return reply;
 }
 
-bool engineStopAll(int waitMs)
+bool engineStopAll(int waitMs, qint64 hostEpoch)
 {
-    char *out = amnezia_xray_scan_stop_all(int64_t(waitMs));
-    if (!out)
-        return false;
-    const QJsonObject o = QJsonDocument::fromJson(QByteArray(out)).object();
-    amnezia_xray_free(out);
+    // Host-only: never relayed from the app (not one of the six actions).
+    const QByteArray msg = QByteArrayLiteral("{\"action\":\"scan_stop_all\",\"wait_ms\":") + QByteArray::number(qMax(0, waitMs)) + "}";
+    const QByteArray opts = QByteArrayLiteral("{\"host_epoch\":") + QByteArray::number(qMax<qint64>(0, hostEpoch)) + "}";
+    const QJsonObject o = QJsonDocument::fromJson(engineMessage(msg, opts)).object();
     return o.value(QLatin1String("stopped")).toBool();
 }
 
@@ -160,6 +168,15 @@ QString checkedServiceAwgProbeBinary()
     return result;
 }
 #endif
+
+int killServiceProbeChildren()
+{
+#ifdef Q_OS_MACOS
+    return tribeScanKillProbeChildren(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("amneziawg-go")));
+#else
+    return 0; // no AmneziaWG probe children outside macOS
+#endif
+}
 
 TribeScanAwgLive daemonAwgLive()
 {
@@ -215,11 +232,17 @@ QByteArray tribeScanGenerationJson(const ScanNetSource &g)
 TribeScanAwgOptions tribeScanAwgDecide(const QString &binary, const TribeScanAwgLive &live, bool stale)
 {
     TribeScanAwgOptions o;
-    if (binary.isEmpty() || stale || live.state < 0)
-        return o; // no binary, a tunnel change meanwhile, or the daemon's state cannot be told
+    if (binary.isEmpty() || stale)
+        return o; // no binary, or a tunnel change meanwhile
+    if (live.state < 0) {
+        o.unavailable = QLatin1String(kTribeAwgLivePeerUnknown); // the daemon's state cannot be told
+        return o;
+    }
     if (live.state > 0) {
-        if (live.publicKey.isEmpty() && live.endpoint.isEmpty())
-            return o; // a tunnel is up and its peer is unknown: no awg_mini rather than a probe to it
+        if (live.publicKey.isEmpty() && live.endpoint.isEmpty()) {
+            o.unavailable = QLatin1String(kTribeAwgLivePeerUnknown); // no awg_mini rather than a probe to it
+            return o;
+        }
         o.livePeer = true;
         o.livePeerKey = live.publicKey;
         o.livePeerEndpoint = live.endpoint;
@@ -255,10 +278,13 @@ QString tribeScanCheckAwgProbeBinary(const QString &path, bool requireRootOwned,
     return out == QByteArray(kTribeAwgProbeAbi) ? path : QString();
 }
 
-QByteArray tribeScanHostOptions(const ScanNetSource &gen, const TribeScanUplink *bindTo, const TribeScanAwgOptions *awg)
+QByteArray tribeScanHostOptions(const ScanNetSource &gen, const TribeScanUplink *bindTo, const TribeScanAwgOptions *awg,
+                                qint64 hostEpoch)
 {
     QJsonObject o;
     o.insert(QStringLiteral("gen"), scanNetSourceToJson(gen));
+    if (hostEpoch >= 0)
+        o.insert(QStringLiteral("host_epoch"), double(hostEpoch));
     if (bindTo) {
         o.insert(QStringLiteral("bind_interface_index"), bindTo->index);
         if (plainIfname(bindTo->name))
@@ -275,6 +301,18 @@ QByteArray tribeScanHostOptions(const ScanNetSource &gen, const TribeScanUplink 
             o.insert(QStringLiteral("awg_live_peer"), peer);
         }
     }
+    return QJsonDocument(o).toJson(QJsonDocument::Compact);
+}
+
+QByteArray tribeScanAddAwgUnavailable(const QByteArray &capsReply, const QString &reason)
+{
+    if (reason.isEmpty())
+        return capsReply;
+    const QJsonDocument doc = QJsonDocument::fromJson(capsReply);
+    if (!doc.isObject() || doc.object().value(QLatin1String("type")).toString() != QLatin1String("scan_caps"))
+        return capsReply;
+    QJsonObject o = doc.object();
+    o.insert(QStringLiteral("awg_unavailable"), reason);
     return QJsonDocument(o).toJson(QJsonDocument::Compact);
 }
 
@@ -322,6 +360,8 @@ TribeScanRequestInfo tribeScanInspectRequest(const QByteArray &message)
     const QJsonValue d = o.value(QLatin1String("deadline_ms"));
     if (d.isDouble())
         r.deadlineMs = qint64(d.toDouble());
+    for (const QJsonValue &c : o.value(QLatin1String("candidates")).toArray())
+        r.hasAwgMini = r.hasAwgMini || c.toObject().value(QLatin1String("kind")).toString() == QLatin1String("awg_mini");
     return r;
 }
 
@@ -396,6 +436,111 @@ TribeScanRouteEvent tribeScanRouteEvent(const char *msg, qsizetype len, int upli
 #endif
 }
 
+QStringList tribeScanParseProcArgs(const QByteArray &b)
+{
+    QStringList argv;
+    int argc = 0;
+    if (b.size() < int(sizeof(int)))
+        return argv;
+    std::memcpy(&argc, b.constData(), sizeof(int));
+    if (argc <= 0 || argc > 4096)
+        return argv;
+    qsizetype i = sizeof(int);
+    while (i < b.size() && b.at(i) != '\0') // the exec path
+        ++i;
+    while (i < b.size() && b.at(i) == '\0') // its padding
+        ++i;
+    for (int k = 0; k < argc && i < b.size(); ++k) {
+        const qsizetype start = i;
+        while (i < b.size() && b.at(i) != '\0')
+            ++i;
+        argv << QString::fromLocal8Bit(b.constData() + start, i - start);
+        ++i;
+    }
+    if (argv.size() != argc)
+        return QStringList(); // truncated: never a match
+    return argv;
+}
+
+bool tribeScanIsProbeChild(const QString &exePath, const QStringList &argv, const QString &binaryPath)
+{
+    return !binaryPath.isEmpty() && exePath == binaryPath && argv.size() == 2 && argv.at(1) == QLatin1String("probe");
+}
+
+QList<qint64> tribeScanProbeChildPids(const QString &binaryPath)
+{
+    QList<qint64> out;
+#ifdef Q_OS_MACOS
+    const QString canon = binaryPath.isEmpty() ? QString() : QFileInfo(binaryPath).canonicalFilePath();
+    if (canon.isEmpty())
+        return out;
+    std::vector<pid_t> pids(1024);
+    const int n = proc_listchildpids(::getpid(), pids.data(), int(pids.size() * sizeof(pid_t)));
+    if (n <= 0)
+        return out;
+    int argmax = 0;
+    size_t len = sizeof(argmax);
+    int argmaxMib[2] = {CTL_KERN, KERN_ARGMAX};
+    if (::sysctl(argmaxMib, 2, &argmax, &len, nullptr, 0) != 0 || argmax <= 0)
+        argmax = 256 * 1024;
+    QByteArray args(argmax, Qt::Uninitialized);
+    for (int k = 0; k < n && k < int(pids.size()); ++k) {
+        const pid_t pid = pids[size_t(k)];
+        if (pid <= 0)
+            continue;
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        if (proc_pidpath(pid, path, sizeof(path)) <= 0)
+            continue; // a zombie has no path any more: it can neither send nor be confused with a live one
+        int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
+        size_t size = size_t(args.size());
+        if (::sysctl(mib, 3, args.data(), &size, nullptr, 0) != 0)
+            continue;
+        const QStringList argv = tribeScanParseProcArgs(QByteArray::fromRawData(args.constData(), qsizetype(size)));
+        if (tribeScanIsProbeChild(QFileInfo(QString::fromUtf8(path)).canonicalFilePath(), argv, canon))
+            out << qint64(pid); // never the live tunnel's `amneziawg-go -f utun`, never anything else
+    }
+#else
+    Q_UNUSED(binaryPath)
+#endif
+    return out;
+}
+
+int tribeScanKillProbeChildren(const QString &binaryPath, int deathWaitMs)
+{
+#ifdef Q_OS_MACOS
+    QList<pid_t> killed;
+    for (const qint64 p : tribeScanProbeChildPids(binaryPath))
+        if (::kill(pid_t(p), SIGKILL) == 0)
+            killed << pid_t(p);
+    // Dead = gone or a zombie (no fd, no packet). The engine's exec.Cmd reaps it (see the header).
+    QElapsedTimer t;
+    t.start();
+    for (;;) {
+        bool allDead = true;
+        for (pid_t pid : std::as_const(killed)) {
+            if (::kill(pid, 0) != 0 && errno == ESRCH)
+                continue; // gone (reaped)
+            // A zombie still answers kill(pid, 0); proc_pidinfo fails for it, KERN_PROC_PID reports SZOMB.
+            struct kinfo_proc kp;
+            size_t kpLen = sizeof(kp);
+            int kpMib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+            if (::sysctl(kpMib, 4, &kp, &kpLen, nullptr, 0) == 0 && kpLen == sizeof(kp) && kp.kp_proc.p_stat == SZOMB)
+                continue;
+            allDead = false;
+        }
+        if (allDead)
+            return int(killed.size());
+        if (t.elapsed() >= deathWaitMs)
+            return -1;
+        QThread::msleep(2);
+    }
+#else
+    Q_UNUSED(binaryPath)
+    Q_UNUSED(deathWaitMs)
+    return 0;
+#endif
+}
+
 TribeScanDeps tribeScanServiceDeps()
 {
     TribeScanDeps d;
@@ -416,6 +561,7 @@ TribeScanDeps tribeScanServiceDeps()
     d.awgProbeBinary = [] { return QString(); };
 #endif
     d.awgLive = daemonAwgLive;
+    d.killProbeChildren = killServiceProbeChildren;
     return d;
 }
 
@@ -509,12 +655,18 @@ int TribeScanHost::scanStopAll()
 {
     if (m_shuttingDown.load())
         return int(TribeScanSubmit::ShuttingDown);
+    if (!m_rate.admit(nowMs())) // the same bound as every message
+        return int(TribeScanSubmit::RateLimited);
+    if (m_stopAllQueued.exchange(true))
+        return int(TribeScanSubmit::Accepted); // one pending stop-all already covers this call
     QMetaObject::invokeMethod(
         m_workerContext,
         [this]() {
-            const bool stopped = m_everStarted.load() && m_deps.stopAll ? m_deps.stopAll(kTribeScanStopForAppMs) : true;
-            endActive(QString(), "app_stop_all");
-            qInfo() << "[tribescan] stop-all reason=app stopped=" << stopped;
+            m_stopAllQueued.store(false);
+            if (!m_everStarted.load())
+                return;
+            QMutexLocker st(&m_startMutex);
+            teardown("app_stop_all", kTribeScanStopForAppMs);
         },
         Qt::QueuedConnection);
     return int(TribeScanSubmit::Accepted);
@@ -541,26 +693,69 @@ QByteArray TribeScanHost::process(const QByteArray &message, const TribeScanAwgL
         gen = m_gen.now();
     }
 
+    const qint64 epoch = qint64(tunnelChanges); // host_epoch: the tunnel-change count this message belongs to
     if (req.action == QLatin1String("scan_caps")) { // the engine offers awg_mini only with the binary
         const TribeScanAwgOptions awg = tribeScanAwgDecide(m_deps.awgProbeBinary ? m_deps.awgProbeBinary() : QString(), live,
                                                            m_tunnelChanges.load() != tunnelChanges);
-        return m_deps.message ? m_deps.message(message, tribeScanHostOptions(gen, nullptr, &awg)) : QByteArray(kErrInternal);
+        const QByteArray reply = m_deps.message ? m_deps.message(message, tribeScanHostOptions(gen, nullptr, &awg, epoch))
+                                                : QByteArray(kErrInternal);
+        // The same reason the iOS host gives, for the coordinator to mark the AWG rows of this scan.
+        return tribeScanAddAwgUnavailable(reply, awg.unavailable);
     }
-    if (!start) {
-        const QByteArray reply = m_deps.message ? m_deps.message(message, tribeScanHostOptions(gen)) : QByteArray(kErrInternal);
+    const bool add = req.action == QLatin1String("scan_add");
+    if (!start && !add) { // poll / freeze / cancel: they start nothing
+        const QByteArray reply = m_deps.message ? m_deps.message(message, tribeScanHostOptions(gen, nullptr, nullptr, epoch))
+                                                : QByteArray(kErrInternal);
         const TribeScanReplyInfo r = tribeScanInspectReply(reply);
         if (r.finalTotals && !r.scanId.isEmpty())
             endActive(r.scanId, "final"); // the host scan is over: its exemption goes
         return reply;
     }
 
-    if (!m_startRate.admit(nowMs())) {
-        qInfo() << "[tribescan] scan_start refused rate_limited";
-        return QByteArray(kErrStartRate);
+    if (start) {
+        if (!m_startRate.admit(nowMs())) {
+            qInfo() << "[tribescan] scan_start refused rate_limited";
+            return QByteArray(kErrStartRate);
+        }
+        if (!tribeScanUplinkUsable(up)) {
+            qInfo() << "[tribescan] scan_start refused no_physical_uplink";
+            return QByteArray(kErrNoUplink);
+        }
     }
-    if (!tribeScanUplinkUsable(up)) {
-        qInfo() << "[tribescan] scan_start refused no_physical_uplink";
-        return QByteArray(kErrNoUplink);
+    const QString awgBinary = (start || req.hasAwgMini) && m_deps.awgProbeBinary ? m_deps.awgProbeBinary() : QString(); // may run the check once
+    if (req.hasAwgMini && tribeScanAwgDecide(awgBinary, live, false).unavailable == QLatin1String(kTribeAwgLivePeerUnknown)) {
+        // As the iOS host: AmneziaWG sessions are refused while the live peer cannot be told; the coordinator
+        // sends the start / add again without them and marks those rows with this reason.
+        qInfo().noquote() << "[tribescan]" << req.action << "refused awg_live_peer_unknown";
+        return QByteArray(kErrAwgLivePeerUnknown);
+    }
+
+    // From here to the engine's answer: one step against stopAllBeforeTunnelChange, which holds the same
+    // mutex while it moves the tunnel-change count and stops the engine. A start or add queued before a tunnel
+    // change is dropped here and never reaches the engine; one already in the engine completes first and is
+    // then stopped by the hook.
+    QMutexLocker st(&m_startMutex);
+    if (m_tunnelChanges.load() != tunnelChanges) {
+        qInfo().noquote() << "[tribescan]" << req.action << "refused tunnel_changed";
+        return QByteArray(kErrTunnelChanged);
+    }
+    if (m_teardownPending) {
+        // The last stop was not confirmed: nothing new until the engine says nothing of it is alive.
+        if (m_deps.stopAll && m_deps.stopAll(0, qint64(m_tunnelChanges.load()))) { // the engine's truth
+            m_teardownPending = false;
+            qInfo() << "[tribescan] teardown complete";
+        } else {
+            qInfo().noquote() << "[tribescan]" << req.action << "refused teardown_pending";
+            return QByteArray(kErrTeardownPending);
+        }
+    }
+    if (add) {
+        const QByteArray reply = m_deps.message ? m_deps.message(message, tribeScanHostOptions(gen, nullptr, nullptr, epoch))
+                                                : QByteArray(kErrInternal);
+        const TribeScanReplyInfo r = tribeScanInspectReply(reply);
+        if (r.finalTotals && !r.scanId.isEmpty())
+            endActive(r.scanId, "final");
+        return reply;
     }
 
     quint64 serial = 0;
@@ -582,21 +777,15 @@ QByteArray TribeScanHost::process(const QByteArray &message, const TribeScanAwgL
     if (exemptionFailed) {
         // The kill switch is ours and blocks the uplink, and its exemption did not load: fail closed. A scan
         // still running in the engine lost its rule as well, so it ends too.
-        if (m_everStarted.load() && m_deps.stopAll)
-            m_deps.stopAll(kTribeScanStopForAppMs);
+        if (m_everStarted.load())
+            teardown("kill_switch_exemption", kTribeScanStopForAppMs);
         qInfo() << "[tribescan] scan_start refused kill_switch_exemption";
         return QByteArray(kErrExemption);
     }
     m_everStarted.store(true);
-    const QString awgBinary = m_deps.awgProbeBinary ? m_deps.awgProbeBinary() : QString(); // may run the check once
-    QByteArray reply;
-    {
-        // One step against stopAllBeforeTunnelChange: either the scan exists when a tunnel change ends every
-        // scan, or this start sees the change and gets no AmneziaWG binary (its live peer may be stale).
-        QMutexLocker st(&m_startMutex);
-        const TribeScanAwgOptions awg = tribeScanAwgDecide(awgBinary, live, m_tunnelChanges.load() != tunnelChanges);
-        reply = m_deps.message ? m_deps.message(message, tribeScanHostOptions(gen, &up, &awg)) : QByteArray(kErrInternal);
-    }
+    const TribeScanAwgOptions awg = tribeScanAwgDecide(awgBinary, live, false);
+    const QByteArray reply = m_deps.message ? m_deps.message(message, tribeScanHostOptions(gen, &up, &awg, epoch))
+                                            : QByteArray(kErrInternal);
     const TribeScanReplyInfo r = tribeScanInspectReply(reply);
     if (r.type == QLatin1String("scan_ack")) {
         // deadline_ms is bounded by the contract (1 s .. 120 s); an out-of-range value was refused above
@@ -684,15 +873,33 @@ void TribeScanHost::scheduleDisarm(quint64 serial, qint64 afterMs)
 
 void TribeScanHost::stopAllBeforeTunnelChange(const char *reason)
 {
-    {
-        QMutexLocker st(&m_startMutex); // a scan_start in the engine now completes first
-        ++m_tunnelChanges;
-    }
+    // Held through the whole stop: no scan_start / scan_add between the count moving and the engine stopping.
+    QMutexLocker st(&m_startMutex);
+    ++m_tunnelChanges;
     if (!m_everStarted.load())
         return; // the engine never ran a scan in this process
-    const bool stopped = m_deps.stopAll ? m_deps.stopAll(kTribeScanStopBeforeTunnelMs) : true;
-    endActive(QString(), reason);
-    qInfo() << "[tribescan] stop-all reason=" << reason << "stopped=" << stopped;
+    teardown(reason, kTribeScanStopBeforeTunnelMs);
+}
+
+bool TribeScanHost::teardown(const char *reason, int waitMs)
+{
+    // The epoch of the stop: the engine refuses every later start / add of a lower epoch (stale_epoch).
+    const bool stopped = m_deps.stopAll ? m_deps.stopAll(waitMs, qint64(m_tunnelChanges.load())) : true;
+    // "stopped" = the engine killed and reaped its probe children itself. Only after a stop it did not
+    // confirm does the service kill the `amneziawg-go probe` children (the belt; never the live tunnel's
+    // amneziawg-go). The two cannot double-signal a reused pid: the engine's exec.Cmd is the only reaper, the
+    // service never reaps, so a pid this kill sees is not free; a pid the engine reaps between this listing
+    // and kill(2) is handed out again only after the pid counter wraps (99999 new processes in between).
+    const int killed = !stopped && m_deps.killProbeChildren ? m_deps.killProbeChildren() : 0;
+    endActive(QString(), reason); // the pf exemption
+    if (!stopped || killed < 0)
+        m_teardownPending = true;
+    if (!stopped || killed != 0)
+        qWarning() << "[tribescan] stop-all reason=" << reason << "stopped=" << stopped << "probe_children_killed=" << killed
+                   << (m_teardownPending ? "new scans refused until the engine confirms the teardown" : "");
+    else
+        qInfo() << "[tribescan] stop-all reason=" << reason << "stopped=" << stopped;
+    return stopped && killed >= 0;
 }
 
 void TribeScanHost::notePathEvent(bool loss)
@@ -728,9 +935,12 @@ void TribeScanHost::shutdown()
 {
     if (m_shuttingDown.exchange(true))
         return;
-    if (m_everStarted.load() && m_deps.stopAll)
-        m_deps.stopAll(kTribeScanStopOnQuitMs);
-    endActive(QString(), "shutdown");
+    if (m_everStarted.load()) {
+        QMutexLocker st(&m_startMutex);
+        teardown("shutdown", kTribeScanStopOnQuitMs);
+    } else {
+        endActive(QString(), "shutdown");
+    }
 #ifdef Q_OS_MACOS
     if (m_routeNotifier) {
         m_routeNotifier->setEnabled(false);

@@ -21,6 +21,7 @@ struct Call {
     QByteArray message;  // scan_message: the request bytes as received
     QByteArray options;  // scan_message: host_options ("" = NULL)
     qint64 waitMs = -1;  // stop_all
+    qint64 epoch = -1;   // stop_all: host_epoch
 };
 
 struct Engine {

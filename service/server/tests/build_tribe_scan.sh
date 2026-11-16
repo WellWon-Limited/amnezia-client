@@ -76,6 +76,10 @@ QTL=(-framework QtCore -framework QtNetwork -framework QtRemoteObjects -Wl,-rpat
 INC=(-I"$HERE" -I"$ROOT/service/server" -I"$ROOT/client" -I"$ROOT/ipc" -I"$ROOT/client/mozilla/shared" -I"$GEN")
 CXX=(clang++ -std=c++17 -fPIC -Wall -Wno-deprecated-declarations)
 
+# The test stand-in (scan_helper.c): a sleeper, a hung `amneziawg-go probe`, a TCP holder.
+cc -o "$GEN/scan_helper" "$HERE/scan_helper.c"
+export TRIBE_SCAN_SLEEPER="$GEN/scan_helper"
+
 # 1
 "${CXX[@]}" -I"$HERE/fake_bindings" "${INC[@]}" "${QTI[@]}" \
   "$ROOT/service/server/tribe_scan.cpp" "$HERE/tribe_scan_fakes.cpp" "$HERE/tribe_scan_platform_stubs.cpp" \
