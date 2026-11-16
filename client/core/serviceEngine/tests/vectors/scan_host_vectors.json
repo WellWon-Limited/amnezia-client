@@ -4505,7 +4505,7 @@
                 "action": "scan_start",
                 "candidates": [
                     {
-                        "config": "{\"address\":\"100.64.0.250/32\",\"bound_if\":4,\"mtu\":1280,\"prime_echo_target\":\"10.8.1.1\",\"probe\":{\"host\":\"api.tribe.example\",\"ip\":\"198.51.100.7\",\"port\":443},\"uapi\":\"private_key=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\\nlisten_port=0\\njc=4\\njmin=40\\njmax=70\\ns1=50\\ns2=100\\nh1=1234\\nh2=5678\\nh3=91011\\nh4=121314\\ni1=<b 0xf6ab3267fa>\\nreplace_peers=true\\npublic_key=2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40\\nendpoint=203.0.113.5:51820\\nreplace_allowed_ips=true\\nallowed_ip=198.51.100.7/32\\nallowed_ip=10.8.1.1/32\\n\"}",
+                        "config": "{\"address\":\"100.64.0.250/32\",\"bound_if\":4,\"mtu\":1280,\"prime_echo_target\":\"10.8.1.1\",\"probe\":{\"host\":\"api.tribe.example\",\"ip\":\"198.51.100.7\",\"port\":443},\"uapi\":\"private_key=1111111111111111111111111111111111111111111111111111111111111111\\nlisten_port=0\\njc=4\\njmin=40\\njmax=70\\ns1=50\\ns2=100\\nh1=1234\\nh2=5678\\nh3=91011\\nh4=121314\\ni1=<b 0xf6ab3267fa>\\nreplace_peers=true\\npublic_key=2222222222222222222222222222222222222222222222222222222222222222\\nendpoint=203.0.113.5:51820\\nreplace_allowed_ips=true\\nallowed_ip=198.51.100.7/32\\nallowed_ip=10.8.1.1/32\\n\"}",
                         "cost_bytes": 85292,
                         "dns_plan": false,
                         "early_retry": false,
@@ -4823,7 +4823,7 @@
                 "action": "scan_start",
                 "candidates": [
                     {
-                        "config": "{\"address\":\"100.64.0.250/32\",\"bound_if\":4,\"mtu\":1280,\"prime_echo_target\":\"10.8.1.1\",\"probe\":{\"host\":\"api.tribe.example\",\"ip\":\"198.51.100.7\",\"port\":443},\"uapi\":\"private_key=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\\nlisten_port=0\\njc=4\\njmin=40\\njmax=70\\ns1=50\\ns2=100\\nh1=1234\\nh2=5678\\nh3=91011\\nh4=121314\\ni1=<b 0xf6ab3267fa>\\nreplace_peers=true\\npublic_key=2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40\\nendpoint=203.0.113.5:51820\\nreplace_allowed_ips=true\\nallowed_ip=198.51.100.7/32\\nallowed_ip=10.8.1.1/32\\n\"}",
+                        "config": "{\"address\":\"100.64.0.250/32\",\"bound_if\":4,\"mtu\":1280,\"prime_echo_target\":\"10.8.1.1\",\"probe\":{\"host\":\"api.tribe.example\",\"ip\":\"198.51.100.7\",\"port\":443},\"uapi\":\"private_key=1111111111111111111111111111111111111111111111111111111111111111\\nlisten_port=0\\njc=4\\njmin=40\\njmax=70\\ns1=50\\ns2=100\\nh1=1234\\nh2=5678\\nh3=91011\\nh4=121314\\ni1=<b 0xf6ab3267fa>\\nreplace_peers=true\\npublic_key=2222222222222222222222222222222222222222222222222222222222222222\\nendpoint=203.0.113.5:51820\\nreplace_allowed_ips=true\\nallowed_ip=198.51.100.7/32\\nallowed_ip=10.8.1.1/32\\n\"}",
                         "cost_bytes": 85292,
                         "dns_plan": false,
                         "early_retry": false,
@@ -4882,7 +4882,7 @@
                 "action": "scan_start",
                 "candidates": [
                     {
-                        "config": "{\"address\":\"100.64.0.250/32\",\"bound_if\":4,\"mtu\":1280,\"prime_echo_target\":\"10.8.1.1\",\"probe\":{\"host\":\"api.tribe.example\",\"ip\":\"198.51.100.7\",\"port\":443},\"uapi\":\"private_key=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\\nlisten_port=0\\njc=4\\njmin=40\\njmax=70\\ns1=50\\ns2=100\\nh1=1234\\nh2=5678\\nh3=91011\\nh4=121314\\ni1=<b 0xf6ab3267fa>\\nreplace_peers=true\\npublic_key=2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40\\nendpoint=203.0.113.5:51820\\nreplace_allowed_ips=true\\nallowed_ip=198.51.100.7/32\\nallowed_ip=10.8.1.1/32\\n\"}",
+                        "config": "{\"address\":\"100.64.0.250/32\",\"bound_if\":4,\"mtu\":1280,\"prime_echo_target\":\"10.8.1.1\",\"probe\":{\"host\":\"api.tribe.example\",\"ip\":\"198.51.100.7\",\"port\":443},\"uapi\":\"private_key=1111111111111111111111111111111111111111111111111111111111111111\\nlisten_port=0\\njc=4\\njmin=40\\njmax=70\\ns1=50\\ns2=100\\nh1=1234\\nh2=5678\\nh3=91011\\nh4=121314\\ni1=<b 0xf6ab3267fa>\\nreplace_peers=true\\npublic_key=2222222222222222222222222222222222222222222222222222222222222222\\nendpoint=203.0.113.5:51820\\nreplace_allowed_ips=true\\nallowed_ip=198.51.100.7/32\\nallowed_ip=10.8.1.1/32\\n\"}",
                         "cost_bytes": 85292,
                         "dns_plan": false,
                         "early_retry": false,

@@ -361,9 +361,16 @@ extern char *LibXrayTribeScanStopAll(int64_t waitMs);
   instance (full or leg, the background leg closes included), no reach / data job, no AmneziaWG
   device, no desktop probe child (killed with SIGKILL and reaped), no access attempt (a stop
   cancels the closing attempt: it is then not attempted, log code `stopped`), no goroutine that can
-  still open a socket. `{"stopped":false}` = the wait ran out: the teardown goes on in the
+  still open a socket. `{"stopped":false,...}` = the wait ran out: the teardown goes on in the
   background, every `scan_start` is refused with `{"error":"internal","detail":"stopping"}` until it
-  has finished, and a later StopAll waits for it again. Call it under `xrayNativeLifecycleGate` before
+  has finished, and a later StopAll waits for it again. The false reply names what is still alive at
+  that moment, top-level numbers in a fixed order (`LiveWork()`):
+  `{"stopped":false,"instances":1,"jobs":0,"closers":1,"attempts":0,"awg":0,"children":0}` -
+  `instances` probe core instances (a leg instance still closing included, also counted in
+  `closers`), `jobs` reach / data jobs, `attempts` direct access attempts, `awg` the runner's
+  AmneziaWG devices (tribeawg, registered by 0014), `children` the desktop service's probe children;
+  `{"stopped":true}` stays exactly that. Hosts read only `stopped`; the service journals the rest
+  (`tribeScanParseStopReply`: every top-level number). Call it under `xrayNativeLifecycleGate` before
   the tunnel core stops, restarts or changes peer. Its epoch variant goes through the message
   channel, no new export: `LibXrayTribeScanMessage("{\"action\":\"scan_stop_all\",\"wait_ms\":n}",
   "{\"host_epoch\":E}")` (host-only, never from the app) remembers E (the highest wins) and answers
@@ -371,11 +378,21 @@ extern char *LibXrayTribeScanStopAll(int64_t waitMs);
   `scan_start` / `scan_add` whose `host_epoch` is lower than the last stop's is refused with
   `{"error":"stale_epoch","detail":"host_epoch"}` and opens nothing (no epoch = no check). A
   `scan_start` that replaces a running scan tears it down the same way and waits up to 3 s for it
-  (else `internal` / `stopping`). Gates: `TestTribeScanStopAllNothingAlive` (stop during AmneziaWG
+  (else `internal` / `stopping`). A stop wins over a start in flight (review followup 2, F2): the
+  stop records its epoch under the lock every start and add check it with, and a start checks it
+  again at the moment it installs its scan, after any wait; a stop that comes while a start waits
+  for a teardown cancels that start at once - `stale_epoch` when its epoch is now older, else
+  `internal` / `stopping` - so no scan starts after a stop that returned `{"stopped":true}`. An add
+  checks the epoch and enqueues under that same lock (before, an older add racing a stop could get
+  `scan_ack` with `accepted` 0 instead of `stale_epoch`; it never opened anything: the stop's
+  teardown ends the scan it would add to). Gates: `TestTribeScanStopAllNothingAlive` (stop during AmneziaWG
   sessions, during a slow leg-instance close, during the closing attempt against a black hole; the
   timeout path; `host_epoch`; zero `LiveWork()` counted at the moment StopAll returns, a goroutine
-  leak check), the runner's `StopAll during a session` (device count 0), the service's
-  `TestTribeScanStopAllHungChild` (a child that never answers is killed and reaped).
+  leak check), `TestTribeScanStopRacesStart` (a start waiting for the old scan's teardown, the old
+  instance's close held by a hook, then a stop with a newer epoch / without one: the start is
+  refused and opens nothing; the stop first, then the older start), the runner's `StopAll during a
+  session` (device count 0), the service's `TestTribeScanStopAllHungChild` (a child that never
+  answers is killed and reaped).
 - iOS adapter restarts (patch 0015): `WireGuardAdapter.tribeBackendWillRestart:
   ((TribeBackendRestart) -> Void)?` runs synchronously on the adapter's work queue right before it
   stops (`.stop`), pauses (`.pause`, pauseBackend), replaces (`.restart`, restartBackendInPlace: soft
@@ -428,7 +445,10 @@ only, no verdict). The tunnel's callback may be armed, rejecting or cleared: pro
 1 on iOS / 2 on the macOS NE; `limits.leg_concurrency` for `xray_leg`, capped at 6; `limits.awg_concurrency` for `awg_mini`, capped
 at 2 on iOS / 4 on the macOS NE, offered only with patch 0014 - see "awg_mini" below), at most ONE
 probe core instance alive at
-once on iOS (a full probe, or one leg instance with up to 24 legs), in queue order. `xray_full`: the
+once on iOS (a full probe, or one leg instance with up to 24 legs), in queue order; a leg instance
+closes in the background after its last leg, and its slot is free only once it has closed (gate
+`TestTribeScanInstanceCapSlowClose`: a slow close, the live count sampled every millisecond, the
+memory guard never measuring during a close). `xray_full`: the
 whole sanitized profile with its inbounds, `api`, `stats`, `metrics` and `log` removed, dialled with
 `core.Dial` carrying the removed inbound's tag (routing rules on `inboundTag` still match): no
 listener, no port, no credential. `xray_leg`: config `{"outbound": ..., "dns": [...]}` (host
@@ -459,7 +479,11 @@ and the scan ends with reason `memory`; at `scan_start` the reply is `{"error":"
 >= 8 MB while it runs (checked every 250 ms). Item errors: `dial`, `tls`, `ttfb_timeout`, `stalled`,
 `total_timeout`, `http` (with `http_status`: anything but a 200 of our server, i.e. without
 `X-Tribe-Api: 1`, a redirect, 401/404/429), `short`, `digest`, `memory`, `budget`, `cancelled`,
-`deadline`, `config`, `internal`, `bind_failed`. Every goroutine recovers a panic (`internal`); a
+`deadline`, `config`, `internal`, `bind_failed`. A stream that the job's `total_ms` or the scan's
+stop closes is named as the watchdog names it whichever closes it first (an Xray stream ends with
+the dial's context, possibly before the watchdog's 20 ms tick): `total_timeout` (`ttfb_timeout` when
+nothing came back) or the stop code, never `short` / `http` / `dial` from the truncated read (gate
+`TestTribeScanDeadlineVerdict`). Every goroutine recovers a panic (`internal`); a
 panic inside xray-core's own goroutines cannot be caught (plan R3).
 
 Stop (review v2.1 F7, contract `tribe-scan-v1` final) is two-step: `scan_freeze` freezes the byte

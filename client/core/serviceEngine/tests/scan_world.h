@@ -230,11 +230,9 @@ inline ScanAccess accessFrom(const QJsonObject &o)
 inline ScanAwgMiniInput testAwgInput()
 {
     ScanAwgMiniInput in;
-    QByteArray priv, peer;
-    for (int i = 1; i <= 32; ++i) {
-        priv.append(char(i));
-        peer.append(char(i + 32));
-    }
+    // Obviously fake keys (any 32 bytes are a WireGuard key): repeated bytes, nothing a secret
+    // scanner reads as one in the public fork.
+    const QByteArray priv(32, char(0x11)), peer(32, char(0x22));
     in.privateKey = QString::fromLatin1(priv.toBase64()); // base64 as the subscription carries it
     in.peerPublicKey = QString::fromLatin1(peer.toHex());  // hex works too
     in.address = QStringLiteral("100.64.0.250");
