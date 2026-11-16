@@ -34,6 +34,10 @@
 //  - Every asynchronous reply fed into the machine is bound to the scan that asked (scan id + scan token +
 //    network generation at request time): a stale live-probe result or light fact is dropped (its bytes still
 //    accounted); a stale probe-batch reply never touches the current scan - its grants are released at once.
+//  - A transient "not now" of the host (tunnel_changed, internal/stop_pending = teardown_pending, stale_epoch) to scan_start or
+//    scan_add is not a failure: sent ONCE more by the coordinator after the tunnel settled (tunnel_changed: the
+//    next vpnState, at most scan_drain_ms; the others: after scan_drain_ms); a second refusal ends the start as
+//    refused (startAccepted = false, no host charge) with NoScan host_busy, an add's candidates «Не проверено».
 //  - Bytes (plan §2.2b): every app-side action is executed with its costBytes as the hard cut, and its real
 //    bytes go back with appRequestDone for EVERY request id - an abandoned manifest (superseded by a network
 //    change) included; light checks report their worst case when their facts are in.
@@ -363,6 +367,22 @@ private:
     void doStartHost(const ScanAction &a);
     void doAddHost(const ScanAction &a);
     void retryStartWithoutAwg(const QString &scanId, const ScanStartRequest &req);
+    struct HeldRetry {
+        QString scanId;
+        bool isStart = true;
+        ScanStartRequest start;        // SECRET (token, configs): never logged
+        QList<ScanHostCandidate> add;  // SECRET
+        bool waitVpn = false;          // tunnel_changed: on the next vpnState event (bounded by dueAt)
+        qint64 dueAt = -1;
+        bool fired = false;
+    };
+    void holdStart(const QString &scanId, const ScanStartRequest &req, const ScanHostReply &r);
+    void holdAdd(const QString &scanId, const QList<ScanHostCandidate> &cands, const ScanHostReply &r);
+    void fireNotNow(bool byVpn);
+    void finishHeldStart(const QString &key, bool running, const ScanHostReply *second = nullptr);
+    void refuseHeldAdd(const QString &key);
+    QHash<QString, HeldRetry> m_notNow; // a start (key = scan id) or an add refused with a transient "not now"
+    quint64 m_notNowSerial = 0;
     void doFreeze(const ScanAction &a);
     void doCancel(const ScanAction &a);
     void doProbeBatch(const ScanAction &a);

@@ -412,6 +412,8 @@ struct FakeHost : IScanHost {
     QString refuseDetail;
     QString reason = QStringLiteral("service_off"); // unavailableReason() while not Available
     QByteArray pollReplyOnce;     // non-empty: the next poll is answered with exactly this
+    QList<QByteArray> startNotNow; // the next scan_start messages are answered with these (one each)
+    QList<QByteArray> addNotNow;   // the same for scan_add
     qint64 loseScansAt = -1;      // the host forgets every scan from this clock time on (unknown_scan)
     bool capsGen = false;         // the caps reply carries the host's element ("gen", as the iOS extension)
     int awgLivePeerUnknown = 0;   // 1: starts / adds WITH awg_mini are refused (live peer unknown); 2: every start
@@ -634,6 +636,8 @@ struct FakeHost : IScanHost {
             return scanCompact(cr);
         }
         case ScanHostAction::Start: {
+            if (!startNotNow.isEmpty())
+                return startNotNow.takeFirst();
             bool hasAwg = false;
             for (const ScanHostCandidate &c : r.start.candidates)
                 hasAwg = hasAwg || c.kind == ScanProbeKind::AwgMini;
@@ -664,6 +668,8 @@ struct FakeHost : IScanHost {
             return scanCompact(scanEncodeAck(s.id, r.start.candidates.size(), 30));
         }
         case ScanHostAction::Add: {
+            if (!addNotNow.isEmpty())
+                return addNotNow.takeFirst();
             if (!scans.contains(r.start.scanId))
                 return scanCompact(QJsonObject{{"error", "unknown_scan"}, {"scan_id", r.start.scanId}});
             for (const ScanHostCandidate &c : r.candidates)
@@ -2227,6 +2233,140 @@ static void caseScannerOff()
 }
 
 
+// --- a transient "not now" of the host: tunnel_changed / stop_pending / stale_epoch -----------------------
+
+static const QByteArray kTunnelChanged = "{\"error\":\"tunnel_changed\"}";
+static const QByteArray kStopPending = "{\"error\":\"internal\",\"detail\":\"stop_pending\"}";
+static const QByteArray kStaleEpoch = "{\"error\":\"stale_epoch\"}";
+
+static void caseHostNotNow()
+{
+    g_case = QStringLiteral("not_now_tunnel_changed_once");
+    World w;
+    w.host.startNotNow = {kTunnelChanged};
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(300);
+    CHECK_EQ(w.host.count("scan_start"), 1);
+    CHECK(w.phase() != QStringLiteral("no_scan")); // not a failure: the scan waits for the tunnel
+    CHECK_EQ(w.host.count("scan_poll"), 0);        // a start the host has not taken is not polled
+    w.s->engineStateChanged();                     // the tunnel reported its state
+    w.run(20000);
+    CHECK_EQ(w.host.count("scan_start"), 2);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+
+    g_case = QStringLiteral("not_now_twice_no_loop");
+    World t; // no live tunnel: nothing proven, so the refusal is the result (with a live row it would be Done)
+    t.host.startNotNow = {kTunnelChanged, kTunnelChanged, kTunnelChanged, kTunnelChanged};
+    t.start();
+    t.s->open();
+    t.run(300);
+    t.s->engineStateChanged();
+    t.run(300);
+    for (int i = 0; i < 3; ++i) {
+        t.s->engineStateChanged();
+        t.run(500);
+    }
+    t.run(5000);
+    CHECK_EQ(t.host.count("scan_start"), 2);       // once more, never a loop
+    CHECK_EQ(t.phase(), QStringLiteral("no_scan"));
+    CHECK_EQ(t.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_busy"));
+    CHECK(!t.s->machine().draining());
+    CHECK_EQ(t.host.count("scan_freeze"), 0);
+
+    g_case = QStringLiteral("not_now_stop_pending_waits");
+    World p;
+    p.host.startNotNow = {kStopPending};
+    p.liveOn(QStringLiteral("4:xray"));
+    p.start();
+    p.s->open();
+    p.run(1500);
+    CHECK_EQ(p.host.count("scan_start"), 1);       // waiting scan_drain_ms (2000)
+    p.run(800);
+    CHECK_EQ(p.host.count("scan_start"), 2);
+    p.run(20000);
+    CHECK_EQ(p.phase(), QStringLiteral("done"));
+
+    g_case = QStringLiteral("not_now_stale_epoch_twice");
+    World e(capsMac(), ScanNetKind::Cellular, 6);
+    e.host.startNotNow = {kStaleEpoch, kStaleEpoch};
+    e.start(); // no live tunnel: nothing was probed, the cooldown is not armed
+    e.s->open();
+    e.run(5000);
+    CHECK_EQ(e.host.count("scan_start"), 2);
+    CHECK_EQ(e.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_busy"));
+    CHECK_EQ(e.s->view().value("bar").toMap().value("button").toString(), QStringLiteral("retry"));
+    const QJsonObject *st = e.host.lastRequest("scan_start");
+    const qint64 grant = st ? qint64(st->value("max_bytes").toDouble(-1)) : -1;
+    CHECK(grant > 0 && e.ledgerLast() < grant); // no host charge
+    e.run(1100);
+    e.s->retry();
+    e.run(20000);
+    CHECK_EQ(e.host.count("scan_start"), 3);    // «Повторить» works
+
+    g_case = QStringLiteral("not_now_tunnel_changed_no_event");
+    World n;
+    n.host.startNotNow = {kTunnelChanged};
+    n.start();
+    n.s->open();
+    n.run(3000); // no vpnState within scan_drain_ms: the start was not taken
+    CHECK_EQ(n.host.count("scan_start"), 1);
+    CHECK_EQ(n.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_busy"));
+
+    g_case = QStringLiteral("not_now_stop_while_held");
+    World s(capsMac(), ScanNetKind::Cellular, 6);
+    s.host.startNotNow = {kStopPending};
+    s.liveOn(QStringLiteral("4:xray"));
+    s.start();
+    s.s->open();
+    s.run(300);
+    s.s->stop();
+    s.run(3000);
+    CHECK_EQ(s.host.count("scan_start"), 1);       // stopped while held: never sent again
+    CHECK_EQ(s.host.count("scan_freeze"), 0);
+    CHECK(!s.s->machine().draining());
+    const QJsonObject *sst = s.host.lastRequest("scan_start");
+    const qint64 sgrant = sst ? qint64(sst->value("max_bytes").toDouble(-1)) : -1;
+    for (const ScanLedgerEntry &x : s.s->machine().ledger().entries())
+        CHECK(x.bytes < sgrant);                    // the host was never charged
+
+    g_case = QStringLiteral("not_now_add_once");
+    World a(capsMac(), ScanNetKind::Wifi, 4);
+    a.host.addNotNow = {kStopPending};
+    a.liveOn(QStringLiteral("4:xray"));
+    a.start();
+    a.s->open();
+    a.run(20000);
+    CHECK(a.host.count("scan_add") >= 2); // the refused add went once more
+    for (int i = 0; i < kPids.size(); ++i)
+        CHECK_EQ(a.row(QStringLiteral("up:") + kPids.at(i)).value("state").toString(), QStringLiteral("works"));
+
+    g_case = QStringLiteral("not_now_teardown_pending");
+    World d; // the desktop service's name of stop_pending
+    d.host.startNotNow = {QByteArrayLiteral("{\"error\":\"teardown_pending\"}")};
+    d.liveOn(QStringLiteral("4:xray"));
+    d.start();
+    d.s->open();
+    d.run(1500);
+    CHECK_EQ(d.host.count("scan_start"), 1);
+    d.run(800);
+    CHECK_EQ(d.host.count("scan_start"), 2);
+    d.run(20000);
+    CHECK_EQ(d.phase(), QStringLiteral("done"));
+
+    g_case = QStringLiteral("not_now_with_live_row");
+    World l; // refused twice with a live connection: its proven row is the result (Done), no third start
+    l.host.startNotNow = {kStopPending, kStopPending};
+    l.liveOn(QStringLiteral("4:xray"));
+    l.start();
+    l.s->open();
+    l.run(20000);
+    CHECK_EQ(l.host.count("scan_start"), 2);
+    CHECK_EQ(l.phase(), QStringLiteral("done"));
+    CHECK(!l.s->machine().draining());
+}
+
 // --- review F1 / F5 / F2: replies bound to their scan, the wire allowance of a probe ------------------------
 
 // F1: a live-probe result that comes after the network changed (a new scan probes the same live node) never
@@ -2496,6 +2636,7 @@ int main(int argc, char **argv)
     caseCapsFromHost();
     caseShade();
     caseStaleLiveProbe();
+    caseHostNotNow();
     caseStaleBatch();
     caseStaleLightFacts();
     caseWireCap();
