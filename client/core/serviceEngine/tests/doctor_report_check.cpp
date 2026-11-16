@@ -288,6 +288,155 @@ int main()
               "report: нет ключей и IP");
     }
 
+    // ==== AVPN Scanner (lane L6b): the check of «Ваше подключение» - schema 5 (openapi DoctorCheckReport) ====
+    {
+        // A summary as ScanMachine::buildSummary writes it (keys, types, ranges of DoctorScanSummary).
+        const QJsonObject scan{
+            {"schema", 1}, {"network_key", "cell:250-02:4g"}, {"manifest_revision", 12}, {"candidates", 23},
+            {"counts", QJsonObject{{"works", 8}, {"slow", 2}, {"not_verified", 3}}},
+            {"top", QJsonArray{QJsonObject{{"kind", "node"}, {"id", "9"}, {"class", "works"}, {"ms", 41}, {"probe", "tunnel"}},
+                               QJsonObject{{"kind", "node"}, {"id", "9:xray"}, {"class", "slow"}, {"ms", 380}, {"probe", "leg"}},
+                               QJsonObject{{"kind", "upstream"}, {"id", "0123456789abcdef"}, {"class", "not_verified"}}}},
+            {"not_verified_reasons", QJsonObject{{"composite", 2}, {"no_seat", 1}}},
+            {"stop_reason", "works"}, {"duration_ms", 4100}, {"bytes_spent", 812345},
+            {"caps", QJsonObject{{"leg_probe", true}, {"full_profile", false}, {"full_profile_parallel", false},
+                                 {"awg_mini", false}, {"probe_with_vpn_off", false}}}};
+        CHECK(scanSummaryValid(scan), "check: a summary of the machine's shape passes");
+        QList<StageResult> st;
+        st << networkStage(0, "cellular", "lte", -1, -1, -1) << connectStageNoVpn()
+           << serverStage("Латвия", "LV", 120) << servicesStage(4, 4, {}, false, false)
+           << ruSplitStage({"Яндекс"}, {true}) << speedStage(24.0, 40, 90)
+           << altNodesStage({"x"}, {true}, QString()); // not a check stage: dropped by the builder
+        const QJsonObject extra{{"app_ver", "test"}};
+        const QJsonObject good = buildCheckReport(st, extra, scan);
+        QString why;
+        CHECK(checkReportValid(good, &why), "check: good report valid");
+        CHECK(good.value("schema").toInt() == 5 && good.value("mode").toString() == "check", "check: schema 5, mode check");
+        CHECK(good.value("stages").toArray().size() == 6, "check: six stages, altnodes dropped");
+        CHECK(good.value("scan").toObject() == scan, "check: the machine's summary is the scan block");
+        // No summary of the scan: no `scan` key (the schema has no null for it).
+        CHECK(!buildCheckReport(st, extra, QJsonObject()).contains("scan") && checkReportValid(buildCheckReport(st, extra, {})),
+              "check: without a scan summary the key is absent and the report valid");
+        // The connect stage of a VPN-off check: skipped, never "connected".
+        CHECK(connectStageNoVpn().status == Skip && !connectStageNoVpn().data.value("could_connect").toBool(),
+              "check: connect stage with the VPN off is skipped");
+
+        auto bad = [&](QJsonObject o, const char *msg) {
+            QString w;
+            CHECK(!checkReportValid(o, &w) && !w.isEmpty(), msg);
+        };
+        { QJsonObject o = good; o.remove("mode"); bad(o, "check: missing mode rejected"); }
+        { QJsonObject o = good; o.insert("mode", "Check!"); bad(o, "check: malformed mode rejected"); }
+        { QJsonObject o = good; o.insert("schema", 4); bad(o, "check: schema 4 is not this report"); }
+        { QJsonObject o = good; o.insert("type", "bench"); bad(o, "check: type must be doctor"); }
+        for (const char *k : {"cellular", "cell", "wifi:asn:0", "cell:250-2:4g", "wifi:aa:bb:cc:dd:ee:ff", "cell:250-02"}) {
+            QJsonObject sc = scan; sc.insert("network_key", k);
+            QJsonObject o = good; o.insert("scan", sc);
+            bad(o, "check: a bare or malformed network class rejected");
+        }
+        for (const char *k : {"wifi", "unknown", "wifi:asn:12389", "cell:asn:31133:5g", "cell:250-99:unknown"}) {
+            QJsonObject sc = scan; sc.insert("network_key", k);
+            QJsonObject o = good; o.insert("scan", sc);
+            CHECK(checkReportValid(o), "check: a full network key passes");
+        }
+        auto withTop = [&](const QJsonObject &row) {
+            QJsonObject sc = scan; sc.insert("top", QJsonArray{row});
+            QJsonObject o = good; o.insert("scan", sc);
+            return o;
+        };
+        bad(withTop(QJsonObject{{"kind", "node"}, {"id", "185.250.44.223"}, {"class", "works"}}), "check: an address-like node id rejected");
+        bad(withTop(QJsonObject{{"kind", "upstream"}, {"id", "up:0123456789abcdef"}, {"class", "works"}}), "check: an engine id up:... rejected");
+        bad(withTop(QJsonObject{{"kind", "upstream"}, {"id", "10.0.0.1"}, {"class", "works"}}), "check: an address as a profile id rejected");
+        bad(withTop(QJsonObject{{"kind", "node"}, {"id", "9"}, {"class", "works"}, {"evidence", "direct"}}),
+            "check: a row key the server does not accept yet (evidence) rejected");
+        bad(withTop(QJsonObject{{"kind", "node"}, {"id", "9"}, {"class", "fast"}}), "check: an unknown class rejected");
+        bad(withTop(QJsonObject{{"kind", "node"}, {"id", "9"}, {"class", "works"}, {"ms", -1}}), "check: negative ms rejected");
+        { QJsonObject sc = scan; sc.insert("leg", "vless://x"); QJsonObject o = good; o.insert("scan", sc); bad(o, "check: an unknown scan key rejected"); }
+        { QJsonObject sc = scan; sc.insert("counts", QJsonObject{{"works", 1.5}}); QJsonObject o = good; o.insert("scan", sc); bad(o, "check: a non-integer count rejected"); }
+        { QJsonObject sc = scan; sc.insert("candidates", 2000); QJsonObject o = good; o.insert("scan", sc); bad(o, "check: candidates over 1024 rejected"); }
+        {
+            QJsonArray a = good.value("stages").toArray();
+            a.append(a.first());
+            QJsonObject o = good; o.insert("stages", a);
+            bad(o, "check: a duplicate stage id rejected");
+        }
+        {
+            QJsonArray a = good.value("stages").toArray();
+            QJsonObject e = a.first().toObject(); e.insert("id", "altnodes"); a[0] = e;
+            QJsonObject o = good; o.insert("stages", a);
+            bad(o, "check: a stage outside the six rejected");
+        }
+        {
+            QJsonArray a = good.value("stages").toArray();
+            QJsonObject e = a.first().toObject(); e.insert("status", 3); a[0] = e;
+            QJsonObject o = good; o.insert("stages", a);
+            bad(o, "check: status 3 rejected");
+        }
+        {
+            QJsonArray a = good.value("stages").toArray();
+            QJsonObject e = a.first().toObject(); e.insert("note", QString(501, QChar('x'))); a[0] = e;
+            QJsonObject o = good; o.insert("stages", a);
+            bad(o, "check: a note over 500 rejected");
+        }
+        { QJsonObject o = good; o.insert("summary", QString(4001, QChar('x'))); bad(o, "check: a summary over 4000 rejected"); }
+        // Over 256 KiB: rejected as it is; fitCheckReport gives up `extra` first and the report passes.
+        {
+            QJsonObject big = extra;
+            big.insert("bench", QString(300 * 1024, QChar('b')));
+            const QJsonObject huge = buildCheckReport(st, big, scan);
+            QString w;
+            CHECK(checkReportBytes(huge) > kCheckReportMaxBytes && !checkReportValid(huge, &w) && w == "size",
+                  "check: over 256 KiB rejected");
+            const QJsonObject fit = fitCheckReport(huge);
+            CHECK(checkReportBytes(fit) <= kCheckReportMaxBytes && checkReportValid(fit), "check: fitted report valid");
+            CHECK(fit.value("scan").toObject() == scan && fit.value("stages").toArray().size() == 6,
+                  "check: fitting never cuts stages or the scan block");
+            CHECK(!fit.value("extra").toObject().contains("bench") && fit.value("extra").toObject().value("app_ver") == "test",
+                  "check: the bench goes first, the small context stays");
+        }
+        // The builder itself clamps what the server would refuse.
+        {
+            QList<StageResult> long1;
+            StageResult r = serverStage("x", "LV", 1);
+            r.note = QString(800, QChar('n'));
+            long1 << r;
+            CHECK(checkReportValid(buildCheckReport(long1, {}, {})), "check: the builder clamps a long note");
+        }
+
+        // diag.log: the report first, never cut; the whole within the attachment cap, cut on a UTF-8 boundary.
+        {
+            const QString json = QString::fromUtf8(QJsonDocument(good).toJson(QJsonDocument::Compact));
+            const QString diag = checkDiagText(json, QString(600 * 1024, QChar(0x0416)), 300 * 1024); // 'Ж' = 2 bytes
+            CHECK(diag.toUtf8().size() <= 300 * 1024, "diag: within the cap");
+            CHECK(diag.contains(json), "diag: the report is whole");
+            CHECK(diag.endsWith("[truncated]\n") && !diag.contains(QChar::ReplacementCharacter), "diag: cut cleanly");
+            CHECK(checkDiagText(json, "short", 300 * 1024).endsWith("short"), "diag: a short diag stays whole");
+        }
+
+        // The shade follows the support thread: both parts acked = sent; else wait, and the bound = queued.
+        CHECK(checkDelivery("queued", "acked", "acked", false) == CheckDelivery::Sent, "delivery: text + log acked -> sent (bench pending)");
+        CHECK(checkDelivery("delivered", "acked", "acked", false) == CheckDelivery::Sent, "delivery: delivered -> sent");
+        CHECK(checkDelivery("sending", "acked", "pending", false) == CheckDelivery::Wait, "delivery: log still pending -> wait");
+        CHECK(checkDelivery("queued", "acked", "pending", false) == CheckDelivery::Wait, "delivery: between parts -> wait");
+        CHECK(checkDelivery("queued", "pending", "pending", true) == CheckDelivery::Queued, "delivery: the Send bound -> queued");
+        CHECK(checkDelivery("rejected", "rejected", "pending", false) == CheckDelivery::Queued, "delivery: refused -> not sent");
+        CHECK(checkDelivery("unknown", "", "", false) == CheckDelivery::Queued, "delivery: unknown id -> not sent");
+        CHECK(checkDelivery("queued", "acked", "", false) == CheckDelivery::Sent, "delivery: a report without a log part");
+
+        // The card's facts.
+        CHECK(!speedCardFact(-1, Skip).known, "speed card: not measured");
+        CHECK(speedCardFact(24.0, Ok).bars == 5 && speedCardFact(24.0, Ok).word == "comfortable", "speed card: fast");
+        CHECK(speedCardFact(3.0, Warn).bars == 2 && speedCardFact(3.0, Warn).word == "slow", "speed card: slow");
+        bool fresh = true;
+        const QVariantList svc{QVariantMap{{"key", "whatsapp"}, {"state", 2}, {"stale", false}},
+                               QVariantMap{{"key", "telegram"}, {"state", 0}, {"stale", true}},
+                               QVariantMap{{"key", "youtube"}, {"state", -1}, {"stale", false}}};
+        const QList<int> chips = scanChipStates(svc, &fresh);
+        CHECK(chips == (QList<int>{-1, -1, -1, 2}) && fresh, "chips: order Telegram YouTube Instagram WhatsApp, stale = unknown");
+        scanChipStates({QVariantMap{{"key", "telegram"}, {"state", 2}, {"stale", true}}}, &fresh);
+        CHECK(!fresh, "chips: only stale ones = «проверим по кнопке»");
+    }
+
     if (g_fail) { std::printf(">>> ПРОВАЛОВ: %d\n", g_fail); return 1; }
     std::printf(">>> doctor_report_check: все проверки зелёные\n");
     return 0;
