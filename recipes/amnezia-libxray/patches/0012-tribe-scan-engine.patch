@@ -315,10 +315,10 @@ index 0000000..3d31454
 +}
 diff --git a/tribescan/awg_test.go b/tribescan/awg_test.go
 new file mode 100644
-index 0000000..19e8a52
+index 0000000..86620ae
 --- /dev/null
 +++ b/tribescan/awg_test.go
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,441 @@
 +//go:build tribescan_testkit
 +
 +package tribescan
@@ -652,6 +652,22 @@ index 0000000..19e8a52
 +	}
 +}
 +
++// memAdmissionReading: the caller of AvailableMB is the admission guard (memMayStart), not the running
++// probes' watchdog (memRunOK).
++func memAdmissionReading() bool {
++	pcs := make([]uintptr, 16)
++	frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs)])
++	for {
++		fr, more := frames.Next()
++		if strings.HasSuffix(fr.Function, ".memMayStart") {
++			return true
++		}
++		if !more {
++			return false
++		}
++	}
++}
++
 +// Review F4 (followup 2): on iOS an AmneziaWG session runs next to the single Xray leg instance (cap 1),
 +// which closes in the background after its last leg. Admitting new work (memMayStart: an instance or a
 +// session) must not measure while an instance is still closing - its memory is about to come back, so a
@@ -683,16 +699,7 @@ index 0000000..19e8a52
 +	var admissions, admissionsInClose, watchInClose atomic.Int64
 +	var inClose atomic.Bool // inside the slow close
 +	plat.AvailableMB = func() float64 {
-+		pcs := make([]uintptr, 16)
-+		frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
-+		admission := false
-+		for {
-+			fr, more := frames.Next()
-+			admission = admission || strings.HasSuffix(fr.Function, ".memMayStart")
-+			if !more {
-+				break
-+			}
-+		}
++		admission := memAdmissionReading()
 +		closing := inClose.Load()
 +		switch {
 +		case admission:
@@ -5219,7 +5226,7 @@ index 0000000..36cbc04
 +}
 diff --git a/tribescan/legs_test.go b/tribescan/legs_test.go
 new file mode 100644
-index 0000000..95e4d04
+index 0000000..9c7329d
 --- /dev/null
 +++ b/tribescan/legs_test.go
 @@ -0,0 +1,317 @@
@@ -5313,19 +5320,19 @@ index 0000000..95e4d04
 +// A leg instance closes in the background after its batch's last leg; its instance slot is free only
 +// once it is closed, so with a slow close (an iPhone under memory pressure) the next instance still
 +// waits: the live count never passes the cap, at any moment (sampled every millisecond, not only when
-+// a job starts), and the memory guard never measures while an instance is still closing.
++// a job starts), and the admission memory guard never measures while an instance is still closing.
 +func TestTribeScanInstanceCapSlowClose(t *testing.T) {
 +	e := newKitEnv(t)
 +	plat := e.plat
 +	plat.MaxInstances = 1
 +	plat.MaxLegsPerInstance = 2
 +	maxLive := liveMax(&plat)
-+	// The memory guard (before every new instance, and every 250 ms of a probe) must never measure
-+	// while an instance is still closing: its memory is not back yet.
++	// The memory guard of a new instance must never measure while an instance is still closing: its
++	// memory is not back yet. (The running probes' watchdog may: a low reading then is real.)
 +	var guardSawClosing atomic.Int64
 +	plat.MemStartMinMB = 1
 +	plat.AvailableMB = func() float64 {
-+		if LiveWork().Closers > 0 {
++		if LiveWork().Closers > 0 && memAdmissionReading() {
 +			guardSawClosing.Add(1)
 +		}
 +		return 1 << 20
