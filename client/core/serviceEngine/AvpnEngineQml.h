@@ -340,6 +340,9 @@ class AvpnEngineQml : public QObject {
     // the manifest, compiled fallback before one): {visible, leaving, id, tone: info|success|warning,
     // text_key, args}. Empty while the scanner switch is off (then the toasts of today speak).
     Q_PROPERTY(QVariantMap shade READ shade NOTIFY shadeChanged)
+    // AVPN Scanner (item 6): the Scanner's own «Запустить службу» runs (scannerEnsureService) - the button shows
+    // progress; the result comes with scannerServiceResult.
+    Q_PROPERTY(bool scannerServiceBusy READ scannerServiceBusy NOTIFY scannerServiceChanged)
 public:
     // Волна-2: UI на экране (десктоп — видимость окна; мобильные — состояние приложения). Публичный:
     // им же пользуется TribeSupportChat для опроса бейджа.
@@ -869,6 +872,18 @@ public:
     // translates; args: its placeholders). No-op while the scanner switch is off.
     Q_INVOKABLE void shadeShow(const QString &kind, const QString &textId, const QStringList &args = {});
     Q_INVOKABLE void shadeTapped();
+    // AVPN Scanner (item 6, desktop «служба не запущена»): ONLY from the user's tap on that state's button. Runs
+    // the EXISTING service step of Connect (guardedStart, macOS desktop): the same confirm dialog, the same bundled
+    // installer with the administrator prompt, or the same wait for launchd - never a tunnel start, nothing new
+    // privileged. Result: scannerServiceResult(result, message), result "ok" (the service runs and is this app's)
+    // | "declined" (the dialog was refused) | "failed" (message = the installer's error) | "busy" (an install
+    // already runs) | "unsupported" (Windows: the installer owns the service; iOS / Android: no service).
+    Q_INVOKABLE void scannerEnsureService();
+    // What that tap would do now, for an honest button text: "install" | "update" | "start" | "none" |
+    // "unsupported" (DebugSnapshot.h::macServiceActionName). Reads the service files and processes: call it when
+    // the state is shown, not in a binding.
+    Q_INVOKABLE QString scannerServiceAction() const;
+    bool scannerServiceBusy() const { return m_scanSvcBusy; }
     // Wiring (coreController.cpp, // AVPN): the engine interface of the coordinator, the switch-gated probe
     // host (the platform host is created by `make` only while features.scanner is on; `caps` until then),
     // the support report queue, then the coordinator itself (owned by this engine from here on).
@@ -974,6 +989,9 @@ signals:
     // AVPN Scanner: a row tap reached «Подключено» and features.scanner_return_home is on - the Scanner page
     // goes home (plan S9: after 1 s, the page's own timer). Off (default): the user stays in the Scanner.
     void scannerReturnHomeRequested();
+    // AVPN Scanner (item 6): scannerServiceBusy changed / the result of scannerEnsureService.
+    void scannerServiceChanged();
+    void scannerServiceResult(const QString &result, const QString &message);
 
 private slots:
     void onTick();
@@ -1143,6 +1161,9 @@ private:
     // AVPN (beachball-фикс): финиш фоновой установки root-демона (главный поток, queued из worker).
     // ok → reconcile() продолжает старт (намерение живо); fail → error + счёт попытки.
     void finishSvcInstall(bool ok, const QString &err);
+    // The privileged part of the service step in a background QThread (shared by Connect and the Scanner).
+    void startSvcWorker(bool needInstall, std::function<void(bool, const QString &)> done);
+    void finishScannerSvc(bool ok, const QString &err);
     // 5.1.108: Xray is supported only when the installed service carries tun2socks
     // (MacServiceInstaller::macXrayRuntimePresent -> NodeRotation.h::xrayPlatformRuntimeReady).
     // Called at construction and on every start after the service check/install.
@@ -1586,6 +1607,7 @@ private:
     // rebuildApiCarveOut()). Сев applyRuBypassSplit исключает их (+ вкомпиленный фолбэк) из
     // байпаса — control plane всегда через туннель, см. CidrCarve.h.
     QList<QHostAddress>          m_apiHostIps;
+    QHash<QString, QStringList>  m_apiHostIpsByHost;          // AVPN Scanner: the same IPs per host (knownHostIps)
     QString                      m_lastBypassSeedStamp; // AVPN: стамп последнего доехавшего сева АнтиВПН (BypassSeedStamp.h) — скип пересева при неизменных входах
     bool                         m_busy = false;
     // AVPN (macOS, beachball-фикс): установка root-демона идёт в фоновом потоке; флаг гейтит
@@ -1737,7 +1759,7 @@ private:
     void scanCheckStageDone(const doctor::StageResult &r);   // facts + progress of the report check
     void scanCheckSubmit();                                   // the schema-5 report into the support queue
     void scanCheckDelivery(bool guardFired);                  // the shade follows the support thread result
-    void scanCheckFinish(bool sent);
+    void scanCheckFinish(bool sent, bool notify = true);
     void scanRefuseReportCheck(const QString &reportId, const char *why);
     void scanJournal(const QString &line, const QJsonObject &fields); // reliability ring + testing journal
     // The RU corpus (lists.rusplit_watch) through the current path, the Doctor's request semantics (GET cut
@@ -1745,6 +1767,8 @@ private:
     void probeRuSites(int transferTimeoutMs, std::function<void(const QStringList &, const QList<bool> &)> done);
     void docBeginRun(bool full, bool nodeScan); // the run state of startDoctor, shared with the Scanner's check
     bool                         m_scanNetHooked = false;     // iOS: the app path monitor's change hook is set
+    bool                         m_scanSvcBusy = false;       // the Scanner's service step runs (item 6)
+    void scanServiceDone(const QString &result, const QString &message);
     avpn::ScannerSwitches        m_scanSwitches;
     TribeScanner                *m_scanner = nullptr;        // owned (child), deleted first in the destructor
     TribeSupportChat            *m_support = nullptr;        // owned by CoreController, outlives this engine
