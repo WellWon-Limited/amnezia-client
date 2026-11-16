@@ -35,9 +35,8 @@ class AmneziaLibxray(ConanFile):
     # dialer state and the probe's own socket protector), shared engine 0012 (package tribescan, the
     # same file as awg-apple's and amnezia-xray-bindings') and 0013 (root gomobile exports
     # TribeScanMessage / TribeScanStopAll / TribeScanSetProtector + const TribeScanABI, in the place
-    # 0009 reserved). NOT LOCKED YET: package() refuses it until two clean builds (JDK 17, NDK
-    # 27.0.11718014) give the same sha256 and it is recorded below; the app keeps tribe.2 until then.
-    # Rebuilding tribe.2 from this recipe: set `version` back to it (its pins are unchanged).
+    # 0009 reserved). Locked below; the app requires tribe.3. Rebuilding tribe.2 from this recipe:
+    # set `version` back to it (its pins are unchanged; rebuilt to its lock on 2026-11-16).
     version = "1.0.3-tribe.3"
     settings = "os", "arch", "compiler"
 
@@ -84,8 +83,9 @@ class AmneziaLibxray(ConanFile):
             "embedded_geo": False,
             "tribe_stats": True,
             "tribe_scan": True,
-            # Pending: two clean builds with the same bytes, then record their sha256 here.
-            "artifact_sha256": None,
+            # Two clean Conan homes at different paths, built in parallel, JDK 17 and NDK
+            # 27.0.11718014, gave these bytes (2026-11-16).
+            "artifact_sha256": "b0ba3d97976830af44f79a9284752f697e09b769acd2167bd64c042d853fa6ad",
         },
     }
     # Every ABI gomobile emits; the app's deploy/build.sh ships the same four.
