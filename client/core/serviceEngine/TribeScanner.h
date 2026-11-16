@@ -18,6 +18,10 @@
 //  - Secrets join only through scanBuildStartRequest / scanBuildHostCandidates (ScanMachine.h); the scan
 //    token, lease ids and configs live here and in ScanApiClient only; no journal line carries a token, a
 //    lease id, a config, a URL, an entry address or a provider host (counts, kinds, statuses, byte totals).
+//  - Host failures: hostFailed(..., startAccepted = false) ONLY for the error reply to scan_start itself or a
+//    start that never reached a host (no host / not available) - settled at once with host charge 0; every
+//    other failure (a poll error, the running scan unknown to the host, the host gone mid-scan) keeps the
+//    default: the machine's bounded draining rule.
 //  - Bytes (plan §2.2b): every app-side action is executed with its costBytes as the hard cut, and its real
 //    bytes go back with appRequestDone for EVERY request id - an abandoned manifest (superseded by a network
 //    change) included; light checks report their worst case when their facts are in.
@@ -25,7 +29,7 @@
 //    the machine; ScanManifestInput.access stays empty; progress of an older host scan is delivered for its
 //    byte settlement with access / access_close stripped.
 //  - Network: the strict tuple = the engine's app source(s) + the host's element, which joins at open()
-//    from IScanHost::generation(); afterwards a change of it (generation() or scan_progress.gen) or its
+//    from IScanHost::generation() or the "gen" of the host's last scan_caps reply; afterwards a change of it (generation() or scan_progress.gen) or its
 //    disappearance is a networkChanged. A host element seen only inside scan_progress never joins (the
 //    machine's own host-gen guard covers that scan; joining later would break the S6 cooldown).
 //  - Persistence (IScanStore): ledger "avpn/scanBudget" (restored at construction), cached results per
@@ -239,6 +243,7 @@ private:
     void foldHostGen(const ScanNetSource &g, bool fromProgress);
     void hostAvailabilityChanged();
     void hostGenerationChanged();
+    bool hostGenerationNow(ScanNetSource &out) const; // IScanHost::generation(), else the last scan_caps "gen"
     void queryCaps(std::function<void()> then);
 
     void doRequestManifest(const ScanAction &a);
@@ -292,6 +297,8 @@ private:
     ScanNetwork m_lastNet;
     bool m_hostGenFolded = false;
     ScanNetSource m_hostGen;
+    bool m_capsGenKnown = false;   // the "gen" of the host's last scan_caps reply (iOS: its element outside a scan)
+    ScanNetSource m_capsGen;
     bool m_capsInFlight = false;
     QList<std::function<void()>> m_capsWaiters;
 

@@ -367,6 +367,9 @@ struct FakeHost : IScanHost {
     Freeze freeze = Freeze::Ack;
     Cancel cancel = Cancel::FinalInPoll;
     QString accessOpen = QStringLiteral("answered"); // answered | network_error | none
+    QString refuseStart;          // non-empty: scan_start answered {"error": refuseStart}
+    qint64 loseScansAt = -1;      // the host forgets every scan from this clock time on (unknown_scan)
+    bool capsGen = false;         // the caps reply carries the host's element ("gen", as the iOS extension)
     QHash<QString, Outcome> outcomes;
     int latency = 5;
     int stopAlls = 0;
@@ -414,6 +417,14 @@ struct FakeHost : IScanHost {
         const QJsonObject o = QJsonDocument::fromJson(request).object();
         requests << o;
         actions << o.value("action").toString();
+        if (avail == ScanHostAvailability::Unavailable) { // gone: no answer within the host's bound
+            ev->at(2000, [reply]() { reply(QByteArray()); });
+            return;
+        }
+        if (avail == ScanHostAvailability::NeedsVpn) { // the extension is not running (the iOS host's answer)
+            ev->at(latency, [reply]() { reply(QByteArrayLiteral("{\"error\":\"no_vpn\"}")); });
+            return;
+        }
         ev->at(latency, [this, request, reply]() { reply(handle(request)); });
     }
 
@@ -552,6 +563,10 @@ struct FakeHost : IScanHost {
         ScanHostRequest r;
         QString detail;
         const ScanHostError e = scanDecodeRequest(request, r, &detail);
+        if (loseScansAt >= 0 && now >= loseScansAt) {
+            scans.clear();
+            current.clear();
+        }
         if (e == ScanHostError::UnknownAction)
             return R"({"error":"unknown_action"})";
         if (e != ScanHostError::None)
@@ -562,9 +577,14 @@ struct FakeHost : IScanHost {
             if (real.maxFullConcurrent > 0) kinds << QStringLiteral("xray_full");
             if (real.maxLegConcurrent > 0) kinds << QStringLiteral("xray_leg");
             if (real.maxAwgConcurrent > 0) kinds << QStringLiteral("awg_mini");
-            return scanCompact(scanEncodeCapsReply(real, kinds));
+            QJsonObject cr = scanEncodeCapsReply(real, kinds);
+            if (capsGen)
+                cr.insert(QStringLiteral("gen"), scanNetSourceToJson(gen));
+            return scanCompact(cr);
         }
         case ScanHostAction::Start: {
+            if (!refuseStart.isEmpty())
+                return scanCompact(QJsonObject{{"error", refuseStart}});
             Scan s;
             s.id = r.start.scanId;
             s.token = r.start.token;
@@ -685,6 +705,7 @@ struct World {
     QStringList logs;
     QList<UpstreamLeaseClient::ProbeRequest> liveProbes;
     bool liveWorks = true;
+    bool liveBadDigest = false; // the body arrives in full but is not the one the nonce defines
     int lightDelayMs = 300;
 
     explicit World(const ScanHostCaps &caps = capsMac(), ScanNetKind kind = ScanNetKind::Wifi, int ownNodes = 8)
@@ -768,7 +789,7 @@ struct World {
             f.nonce = r.nonce;
             f.httpStatus = liveWorks ? 200 : 502;
             f.bytesReceived = liveWorks ? r.bytes : 0;
-            f.bodySha256Hex = liveWorks ? tribeProbeExpectedSha256Hex(r.nonce, r.bytes) : QByteArray();
+            f.bodySha256Hex = liveWorks ? tribeProbeExpectedSha256Hex(liveBadDigest ? QByteArray("other-nonce") : r.nonce, r.bytes) : QByteArray();
             f.ttfbMs = 90;
             f.elapsedMs = 160;
             f.maxStallMs = 0;
@@ -918,6 +939,22 @@ static void caseFullScan()
     live = qMin<qint64>(live, w.s->machine().tunables().costTunnelProbeBytes);
     CHECK_EQ(w.ledgerLast(), w.http.totalBytes + hostFinal + lightWorst + live);
     CHECK(w.logsClean());
+}
+
+// The live row is proven only by the digest the device computes itself: a full body with another digest
+// leaves it «Подключено», unproven, not counted.
+static void caseLiveDigest()
+{
+    g_case = QStringLiteral("live_bad_digest");
+    World w;
+    w.liveBadDigest = true;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(20000);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+    CHECK_EQ(w.liveProbes.size(), 2);
+    CHECK(w.rowFlag(QStringLiteral("4:xray"), "live_unverified"));
 }
 
 // 304: the stored copy is revalidated with its exact ETag; the scan uses the token of POST /v1/scan/token.
@@ -1349,6 +1386,8 @@ static void caseConnectPaths()
     CHECK_EQ(j.engine.userConnects, 1);
 }
 
+static bool onlyScanEntryAppSide(const World &w, qint64 appSlice, const ScanTunables &t);
+
 // No host: the scan ends with NoScan host_* and nothing is sent or polled.
 static void caseHostUnavailable()
 {
@@ -1364,6 +1403,147 @@ static void caseHostUnavailable()
     CHECK_EQ(w.host.count("scan_start"), 0);
     CHECK_EQ(w.host.count("scan_poll"), 0);
     CHECK_EQ(w.engine.userConnects, 0);
+
+    // the start never reached a host: settled at once (no eternal drain), the host charged nothing
+    g_case = QStringLiteral("host_unavailable_cellular");
+    World c(capsMac(), ScanNetKind::Cellular, 6);
+    c.host.avail = ScanHostAvailability::Unavailable;
+    c.liveOn(QStringLiteral("4:xray"));
+    c.start();
+    c.s->open();
+    c.run(200); // manifest (40 ms) in: the start is refused at once
+    CHECK_EQ(c.phase(), QStringLiteral("no_scan"));
+    CHECK(!c.s->machine().draining());
+    const ScanTunables t = c.s->machine().tunables();
+    const qint64 appSlice = qint64(t.costManifestBytes) + t.costApiBytes + t.costTunnelProbeBytes + t.costLightBytes
+                            + t.costOutcomesBytes + t.costBatchBytes + t.costApiBytes;
+    CHECK(onlyScanEntryAppSide(c, appSlice, t)); // the app side only: host charge 0
+}
+
+// The ledger after a scan whose host never took the start: exactly ONE entry for the scan (the first: the
+// app side, no host charge) and after it only the post-scan requests the core charges at their worst case
+// one by one (e.g. the release of a seat granted after the stop) - never a host grant.
+static bool onlyScanEntryAppSide(const World &w, qint64 appSlice, const ScanTunables &t)
+{
+    const QList<ScanLedgerEntry> &e = w.s->machine().ledger().entries();
+    if (e.isEmpty() || e.first().bytes <= 0 || e.first().bytes > appSlice)
+        return false;
+    const qint64 postMax = qMax(qMax<qint64>(t.costApiBytes, t.costOutcomesBytes), qMax<qint64>(t.costLightBytes, t.costTunnelProbeBytes));
+    for (int i = 1; i < e.size(); ++i)
+        if (e.at(i).bytes > postMax)
+            return false;
+    return true;
+}
+
+// A refused scan_start ({"error":"no_vpn"} of the iOS host, or any error answer): draining() false at once,
+// host charge 0, one ledger entry; a reopen right after it stays in the cooldown with that one entry.
+static void caseRefusedStart()
+{
+    g_case = QStringLiteral("refused_start");
+    World w(capsMac(), ScanNetKind::Cellular, 6);
+    w.host.refuseStart = QStringLiteral("no_vpn");
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(60); // manifest 40 ms + the start's answer 5 ms
+    CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
+    CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_no_vpn"));
+    CHECK(!w.s->machine().draining());
+    const QJsonObject *st = w.host.lastRequest("scan_start");
+    const qint64 grant = st ? qint64(st->value("max_bytes").toDouble(-1)) : -1;
+    CHECK(grant > 0);
+    const ScanTunables t = w.s->machine().tunables();
+    const qint64 appSlice = qint64(t.costManifestBytes) + t.costApiBytes + t.costTunnelProbeBytes + t.costLightBytes
+                            + t.costOutcomesBytes + t.costBatchBytes + t.costApiBytes;
+    CHECK(onlyScanEntryAppSide(w, appSlice, t));
+    CHECK_EQ(w.host.count("scan_freeze"), 0); // nothing to freeze: the host never took it
+    w.run(3000);
+    CHECK(onlyScanEntryAppSide(w, appSlice, t)); // nothing charged later for the host either
+    const int entries = w.ledgerCount();
+    CHECK_EQ(w.host.count("scan_poll"), 0);
+    // reopen right after the failure: the cooldown holds, nothing new is fetched or started
+    w.s->close();
+    w.run(500);
+    w.s->open();
+    w.run(1000);
+    CHECK_EQ(w.host.count("scan_start"), 1);
+    CHECK_EQ(w.http.count("/v1/scan/manifest"), 1);
+    CHECK_EQ(w.ledgerCount(), entries);
+    CHECK_EQ(w.s->view().value("bar").toMap().value("button").toString(), QStringLiteral("retry_in_s"));
+}
+
+// The host went away mid-scan (the service died / the channel broke) or forgot the running scan: it took the
+// start, so the settle is the draining rule - bounded (scan_freeze_ack_ms), the whole grant charged.
+static void caseHostDied()
+{
+    g_case = QStringLiteral("host_died_mid_scan");
+    World w(capsMac(), ScanNetKind::Cellular, 8);
+    w.server.latency = 2;
+    for (int i = 0; i < 8; ++i)
+        w.host.outcomes[QStringLiteral("%1:xray").arg(4 + i)].durMs = 4000;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->open();
+    w.run(1500);
+    CHECK(w.phase() == QStringLiteral("reach") || w.phase() == QStringLiteral("data"));
+    const QJsonObject *st = w.host.lastRequest("scan_start");
+    const qint64 grant = st ? qint64(st->value("max_bytes").toDouble(-1)) : -1;
+    const int pollsBefore = w.host.count("scan_poll");
+    w.host.avail = ScanHostAvailability::Unavailable;
+    if (w.host.onAvailabilityChanged)
+        w.host.onAvailabilityChanged();
+    CHECK(w.phase() != QStringLiteral("reach") && w.phase() != QStringLiteral("data"));
+    w.run(1200); // scan_freeze_ack_ms (1000) bounds the settle
+    CHECK(!w.s->machine().draining());
+    CHECK_EQ(w.ledgerCount(), 1);
+    CHECK_EQ(w.host.count("scan_poll"), pollsBefore); // a dead host is not polled
+    const ScanTunables t = w.s->machine().tunables();
+    const qint64 live = qMin<qint64>(8192 + 1024 + 1024 + 65536, t.costTunnelProbeBytes);
+    CHECK_EQ(w.ledgerLast(), w.http.totalBytes + t.costLightBytes + live + grant);
+
+    g_case = QStringLiteral("host_lost_scan");
+    World l(capsMac(), ScanNetKind::Cellular, 8);
+    l.server.latency = 2;
+    for (int i = 0; i < 8; ++i)
+        l.host.outcomes[QStringLiteral("%1:xray").arg(4 + i)].durMs = 4000;
+    l.liveOn(QStringLiteral("4:xray"));
+    l.start();
+    l.s->open();
+    l.run(1000);
+    const QJsonObject *lst = l.host.lastRequest("scan_start");
+    const qint64 lgrant = lst ? qint64(lst->value("max_bytes").toDouble(-1)) : -1;
+    l.host.loseScansAt = l.clock.t; // the next poll answers unknown_scan for the running scan
+    l.run(2000);                    // one poll (300 ms) + the unanswered freeze (1000 ms)
+    CHECK(!l.s->machine().draining());
+    CHECK(l.phase() != QStringLiteral("reach") && l.phase() != QStringLiteral("data"));
+    CHECK_EQ(l.ledgerCount(), 1);
+    const qint64 llive = qMin<qint64>(8192 + 1024 + 1024 + 65536, t.costTunnelProbeBytes);
+    CHECK_EQ(l.ledgerLast(), l.http.totalBytes + t.costLightBytes + llive + lgrant);
+}
+
+// Outside a scan the iOS extension reports its path element in the scan_caps reply: it joins the tuple at the
+// next open and a change of it is a network change.
+static void caseCapsGen()
+{
+    g_case = QStringLiteral("caps_gen");
+    World w;
+    w.host.capsGen = true;
+    w.host.progressGen = false;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start(); // the construction asks scan_caps: its gen is known before the first open
+    w.run(20);
+    w.s->open();
+    CHECK(scanNetSourceOf(w.s->lastNetwork().sources, QStringLiteral("service")) != nullptr);
+    w.run(20000);
+    CHECK_EQ(w.host.count("scan_start"), 1);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+    w.host.gen.epoch = 0x6f6f6f6f6f6f6f6fULL; // the extension restarted: a new epoch in the next caps reply
+    w.host.avail = ScanHostAvailability::Unavailable;
+    w.host.onAvailabilityChanged();
+    w.host.avail = ScanHostAvailability::Available;
+    w.host.onAvailabilityChanged();
+    w.run(50);
+    CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("network_changed"));
 }
 
 // The machine is built from the host's own scan_caps answer, not the compiled guess.
@@ -1460,6 +1640,7 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     caseFullScan();
+    caseLiveDigest();
     caseManifest304();
     caseManifestSignature();
     caseBatchPartial();
@@ -1471,6 +1652,9 @@ int main(int argc, char **argv)
     caseAccessScope();
     caseConnectPaths();
     caseHostUnavailable();
+    caseRefusedStart();
+    caseHostDied();
+    caseCapsGen();
     caseCapsFromHost();
     caseShade();
     caseQnamCut();
