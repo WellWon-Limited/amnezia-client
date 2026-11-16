@@ -1,5 +1,8 @@
 patches:
   "3.1.4-tribe.12":
+    # + 0015: WireGuardAdapter.tribeBackendWillRestart, an optional callback run synchronously right
+    # before the adapter stops, pauses, replaces or rebinds its backend (TribeBackendRestart in
+    # TribeRoaming.swift); nil = no call. The provider stops its probe sessions there.
     # + 0014: the Scanner's AmneziaWG mini-session runner (package tribeawg + api-tribescan-awg.go,
     # which hands it to 0013's engine host): a userspace device on an in-memory netstack with its own
     # registry and logger; awg_mini in scan_caps (2 at once on iOS, 4 on the macOS NE). No new export.
@@ -31,6 +34,7 @@ patches:
     - patch_file: "patches/0011-tribe-outbound-stats.patch"
     - patch_file: "patches/0013-tribe-scan-probe.patch"
     - patch_file: "patches/0014-tribe-scan-awg.patch"
+    - patch_file: "patches/0015-tribe-backend-restart-hook.patch"
   "3.1.4-tribe.11":
     # tribe.10 (all unchanged) + 0009: userspace direct split. The TUN wrapper hands TCP/UDP packets
     # whose destination is in the list (wgSetDirectSplit, a CIDR file) to a gVisor stack that
