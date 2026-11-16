@@ -18,7 +18,7 @@ CLIENT="$(cd "$HERE/../../.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$HOME/amnezia-client/deploy/build-macos-desktop}"
 FLAGS_MAKE="$BUILD_DIR/client/CMakeFiles/AmneziaVPN.dir/flags.make"
 [ -f "$FLAGS_MAKE" ] || { echo "no flags.make at $FLAGS_MAKE"; exit 2; }
-ORIG_CLIENT="$(grep -E '^CXX_INCLUDES' "$FLAGS_MAKE" | tr ' ' '\n' | grep -E '^-I.*/client$' | grep -v deploy | head -1 | sed 's/^-I//')"
+ORIG_CLIENT="$(grep -E '^CXX_INCLUDES' "$FLAGS_MAKE" | tr ' ' '\n' | grep -E '^-I.*/client$' | grep -vxF -- "-I${BUILD_DIR%/}/client" | grep -v deploy | head -1 | sed 's/^-I//')"
 rewrite() { sed "s#${ORIG_CLIENT}#${CLIENT}#g"; }
 INCLUDES="$(grep -E '^CXX_INCLUDES' "$FLAGS_MAKE" | sed 's/^CXX_INCLUDES = //' | rewrite)"
 # Fallback for 3rd submodules a git worktree may not have checked out (qtkeychain): the main checkout's
