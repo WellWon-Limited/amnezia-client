@@ -560,6 +560,7 @@ struct Recorded {
     qint64 allowanceUsed = 0;
     bool draining = false;     // a scan still settling its host bytes (must always have a wake)
     qint64 overrunBound = 0;   // what the reports so far may have put past the allowance (overruns x one chunk)
+    QJsonObject summary;       // the machine's lastSummary() right after this step (the Doctor `scan` block)
 };
 
 // The driver: the coordinator + host + engine stand-in, all on the fake clock.
@@ -632,7 +633,7 @@ public:
         }
         const ScanStep s = applyScanEvent(m, e);
         Recorded r{e, s, scanViewToJson(m.view(now)), m.spentBytes(), m.leaseReservedBytes(), m.capBytes(), m.allowanceBytes(), m.allowanceUsed(),
-                   m.draining(), overruns * kScanAppOvershootMaxBytes};
+                   m.draining(), overruns * kScanAppOvershootMaxBytes, m.lastSummary()};
         steps << r;
         react(s);
         return s;
