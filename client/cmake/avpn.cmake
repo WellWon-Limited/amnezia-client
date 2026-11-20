@@ -303,10 +303,10 @@ endif()
 # printing it force-include (it overrides their -DGIT_COMMIT_HASH); the header changes only with the commit, so only
 # those three files recompile. No upstream file is touched.
 set(AVPN_GIT_COMMIT_HEADER "${CMAKE_CURRENT_BINARY_DIR}/avpn_git_commit.h")
-execute_process(COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${AVPN_GIT_COMMIT_HEADER}
+execute_process(COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${AVPN_GIT_COMMIT_HEADER} -DDEVTOOLS=${AVPN_DEV_TOOLS}
                         -P ${CMAKE_CURRENT_LIST_DIR}/avpn_git_commit.cmake)
 add_custom_target(avpn_git_commit ALL
-    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${AVPN_GIT_COMMIT_HEADER}
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${AVPN_GIT_COMMIT_HEADER} -DDEVTOOLS=${AVPN_DEV_TOOLS}
             -P ${CMAKE_CURRENT_LIST_DIR}/avpn_git_commit.cmake
     BYPRODUCTS ${AVPN_GIT_COMMIT_HEADER}
     COMMENT "AVPN: commit label"

@@ -54,19 +54,22 @@ object Log {
     var saveLogs: Boolean
         get() = _saveLogs
         set(value) {
-            if (useSaveLogs(value)) Prefs.save(PREFS_SAVE_LOGS_KEY, value)
+            // AVPN (Android developer tools): the test flavour always writes the text log (cacheDir/logs, read through
+            // run-as); the stored user switch is left as the user set it.
+            if (useSaveLogs(value) && !BuildConfig.AVPN_DEV_TOOLS) Prefs.save(PREFS_SAVE_LOGS_KEY, value)
         }
 
     // AVPN (emulator round 3, C1): the flag taken without writing it - for the value just read from the app's file and
     // for a VPN service told by message (MSG_SAVE_LOGS): the app's file is written by the app's process only, since every
     // write of a process puts its whole copy back (Prefs.kt). true: the flag changed.
     fun useSaveLogs(value: Boolean): Boolean {
-        if (_saveLogs == value) return false
-        if (value && !logDir.exists() && !logDir.mkdir()) {
+        val effective = value || BuildConfig.AVPN_DEV_TOOLS // AVPN (Android developer tools): always on in the test flavour
+        if (_saveLogs == effective) return false
+        if (effective && !logDir.exists() && !logDir.mkdir()) {
             NativeLog.e(TAG, "Failed to create dir: $logDir")
             return false
         }
-        _saveLogs = value
+        _saveLogs = effective
         return true
     }
 
