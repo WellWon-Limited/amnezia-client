@@ -67,7 +67,11 @@ int main(int argc, char *argv[])
 
 #ifdef Q_OS_ANDROID
     // QTBUG-95974 QTBUG-95764 QTBUG-102168
+#ifndef AVPN_DEV_TOOLS
+    // AVPN: the test build (AVPN_DEV_TOOLS) leaves Qt's accessibility bridge on, so that `uiautomator dump` (a driver
+    // that connects as an accessibility client) sees the QML items by their Accessible.name; release keeps it off.
     qputenv("QT_ANDROID_DISABLE_ACCESSIBILITY", "1");
+#endif
     qputenv("ANDROID_OPENSSL_SUFFIX", "_3");
 #endif
 
