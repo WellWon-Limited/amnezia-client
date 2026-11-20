@@ -53,13 +53,16 @@ object Log {
     var saveLogs: Boolean
         get() = _saveLogs
         set(value) {
-            if (_saveLogs != value) {
-                if (value && !logDir.exists() && !logDir.mkdir()) {
+            // AVPN (Android developer tools): the test flavour always writes the text log (cacheDir/logs, read through
+            // run-as); the stored user switch is left as the user set it.
+            val effective = value || BuildConfig.AVPN_DEV_TOOLS
+            if (_saveLogs != effective) {
+                if (effective && !logDir.exists() && !logDir.mkdir()) {
                     NativeLog.e(TAG, "Failed to create dir: $logDir")
                     return
                 }
-                _saveLogs = value
-                Prefs.save(PREFS_SAVE_LOGS_KEY, value)
+                _saveLogs = effective
+                if (!BuildConfig.AVPN_DEV_TOOLS) Prefs.save(PREFS_SAVE_LOGS_KEY, value)
             }
         }
 

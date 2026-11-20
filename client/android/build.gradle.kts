@@ -17,6 +17,11 @@ val qtTargetSdkVersion: String by gradleProperties
 val qtTargetAbiList: String by gradleProperties
 val outputBaseName: String by gradleProperties
 
+// AVPN (Android developer tools): the test flavour is the release build type + this switch (env AVPN_DEV_TOOLS, the same
+// one the CMake option reads). Off (unset) = the release build is exactly as before.
+val avpnDevTools: Boolean =
+    providers.environmentVariable("AVPN_DEV_TOOLS").orNull?.lowercase() in setOf("1", "on", "true")
+
 android {
     namespace = "org.amnezia.vpn"
 
@@ -68,6 +73,9 @@ android {
                 resources.excludes += "DebugProbesKt.bin"
             }
             signingConfig = signingConfigs["release"]
+            // AVPN (Android developer tools): the test flavour is debuggable so that `adb shell run-as` reaches the
+            // journal and the control files; false (the default) for every other build.
+            if (avpnDevTools) isDebuggable = true
         }
 
         create("fdroid") {

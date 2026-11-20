@@ -4066,7 +4066,10 @@ void AvpnEngineQml::setJournalUserOn(bool on)
 
 void AvpnEngineQml::syncJournal()
 {
-    const bool on = avpn::journal::journalEnabled(journalUserOn(), journalForced(), journalVisible());
+    bool on = avpn::journal::journalEnabled(journalUserOn(), journalForced(), journalVisible());
+#ifdef AVPN_DEV_TOOLS
+    on = true; // AVPN (test build): the journal is always written (read from the device by the tester), not only when forced
+#endif
     const bool was = avpn::TribeJournal::active();
     avpn::TribeJournal::setActive(on, m_store && m_store->isSaveLogs());
     if (on && !was) {
