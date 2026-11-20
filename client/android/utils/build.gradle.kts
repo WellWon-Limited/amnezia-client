@@ -7,8 +7,17 @@ kotlin {
     jvmToolchain(17)
 }
 
+fun avpnDevTools(): Boolean =
+    providers.environmentVariable("AVPN_DEV_TOOLS").orNull?.lowercase() in setOf("1", "on", "true")
+
 android {
     namespace = "org.amnezia.vpn.util"
+
+    defaultConfig {
+        // AVPN (Android developer tools): true only in the test flavour (env AVPN_DEV_TOOLS=1 at build time, the same
+        // switch as the CMake option). Release builds get false: Log.kt behaves exactly as upstream.
+        buildConfigField("boolean", "AVPN_DEV_TOOLS", avpnDevTools().toString())
+    }
 
     buildFeatures {
         // add BuildConfig class
