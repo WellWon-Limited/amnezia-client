@@ -92,8 +92,10 @@ has "$(code "$FACADE")" 'endExactRowRequest(r->connected);' || bad "R3: the end 
 has "$(code "$CLIENT/ui/qml/Tribe/Pages/PageConnectTribe.qml")" ': root.engineOwnStopping ? qsTr("Отключаемся…")' \
     && [ "$(grep -c 'root.engineOwnStopping ? qsTr("Отключаемся…")' "$CLIENT/ui/qml/Tribe/Pages/PageConnectTribe.qml")" = "2" ] \
     || bad "R5: the caption and the button say «Отключаемся…» from the orb's own state only"
-awk '/#ifdef AVPN_DEV_TOOLS/{f=1} f&&/tribe-reset-ledger/{print "ok"; exit} f&&/#endif/{exit}' "$FACADE" | grep -q ok \
-    || bad "R6: the empty-ledger control file must exist only in AVPN_DEV_TOOLS builds"
+awk '/#ifdef AVPN_DEV_TOOLS/{f=1} f&&/devtools::consumeResetLedger/{print "ok"; exit} f&&/#endif/{exit}' "$FACADE" | grep -q ok \
+    || bad "R6: the empty-ledger control file must be read only in AVPN_DEV_TOOLS builds"
+awk '/#ifdef AVPN_DEV_TOOLS/{f=1} f&&/tribe-reset-ledger/{print "ok"; exit} /^namespace avpn::devtools/{n++} n>1{exit}' "$ENGINE/DevTools.h" | grep -q ok \
+    || bad "R6: the empty-ledger control file name must exist only inside the AVPN_DEV_TOOLS part of DevTools.h"
 
 # S1 (device round 5): every Scanner row request that does not connect ends through endScanRowRequest - the owner's
 # failed result and a seat-first failure with the live tunnel kept; the seat client follows the request's route.

@@ -43,6 +43,7 @@
 #include "UpstreamLeaseClient.h" // AVPN upstream nodes: standby pack fetch/store, data probe
 #include "UplinkMonitor.h" // AVPN (волна-3): физический аплинк без учёта собственного utun
 #include "RuSplitSentinel.h" // AVPN (Доктор D-3 п.26): фоновый дозор RU-сайтов при вкл. сплите
+#include "DevTools.h" // AVPN: the control files of the test build (AVPN_DEV_TOOLS)
 #include "TuningStore.h" // AVPN backend-first (T8): потокобезопасный снапшот numbers/features/lists
 #include "AnnounceGate.h" // AVPN (announce-quiet): тихое окно попапов объявлений после онбординга
 #include "SubscriptionGate.h" // AVPN (sub-grace): «подписка истекла и грейс прошёл» → управляемый stop
@@ -1678,16 +1679,12 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         }
         bool devLedgerReset = false;
 #ifdef AVPN_DEV_TOOLS
-        // R6 (device round 4, development builds only): Documents/tribe-reset-ledger -> start from an empty ledger once.
-        {
-            const QString control = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)
-                                  + QStringLiteral("/tribe-reset-ledger");
-            if (QFile::exists(control)) {
-                s.remove(QLatin1String(kPathLedgerSettingsKey));
-                QFile::remove(control);
-                qWarning() << "[avpn dev] path ledger reset by the control file";
-                devLedgerReset = true;
-            }
+        // R6 (device round 4, development builds only): the control file tribe-reset-ledger (DevTools.h) -> start from an
+        // empty ledger once.
+        if (avpn::devtools::consumeResetLedger()) {
+            s.remove(QLatin1String(kPathLedgerSettingsKey));
+            qWarning() << "[avpn dev] path ledger reset by the control file";
+            devLedgerReset = true;
         }
 #endif
         m_engine.loadPathLedger(s.value(QLatin1String(kPathLedgerSettingsKey)).toByteArray());

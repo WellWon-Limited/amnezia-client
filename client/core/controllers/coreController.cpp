@@ -3,12 +3,6 @@
 #include <QDirIterator>
 #include <QTranslator>
 #include <QTimer>
-#ifdef AVPN_DEV_TOOLS // AVPN: development-build flag overrides (Documents/tribe-dev-flags.json)
-    #include <QFile>
-    #include <QJsonDocument>
-    #include <QJsonObject>
-    #include <QStandardPaths>
-#endif
 
 #include "core/utils/selfhosted/sshSession.h"
 #include "core/controllers/selfhosted/installController.h"
@@ -31,6 +25,7 @@
     #include "core/serviceEngine/ScanPathProberApi.h" // AVPN path engine stage 2: the race's probe host
     #include "core/serviceEngine/TribeNetInfo.h"      // AVPN: avpn::cellularGeneration (the Scanner's net_radio)
     #include "core/serviceEngine/TuningStore.h"       // AVPN: development-build flag overrides
+    #include "core/serviceEngine/DevTools.h"          // AVPN: the control files of the test build
     #if defined(Q_OS_IOS)
         #include "core/serviceEngine/IosScanHost.h" // AVPN Scanner (lane L4): the probe host in the tunnel extension
         #if defined(AVPN_IOS_APP_SCAN_HOST)
@@ -300,16 +295,12 @@ void CoreController::initControllers()
     // check goes into TribeSupport's queue. Switch features.scanner absent = nothing of it runs.
     avpnEngine->attachSupport(tribeSupport); // AVPN
 #ifdef AVPN_DEV_TOOLS
-    // AVPN (development builds only): Documents/tribe-dev-flags.json {"path_race": true, ...} forces client flags over
-    // the server's (TuningStore.h), e.g. the probe race whose server switch is off.
+    // AVPN (development builds only): tribe-dev-flags.json in the control dir (DevTools.h: Documents on iOS, the app's
+    // files dir on Android) {"path_race": true, ...} forces client flags over the server's (TuningStore.h), e.g. the
+    // probe race whose server switch is off.
     {
-        QFile f(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + QStringLiteral("/tribe-dev-flags.json"));
-        if (f.open(QIODevice::ReadOnly)) {
-            QMap<QString, bool> flags;
-            const QJsonObject o = QJsonDocument::fromJson(f.read(16384)).object();
-            for (auto it = o.constBegin(); it != o.constEnd(); ++it)
-                if (it.value().isBool())
-                    flags.insert(it.key(), it.value().toBool());
+        const QMap<QString, bool> flags = avpn::devtools::readDevFlags();
+        if (!flags.isEmpty()) {
             avpn::TuningStore::setDevFlags(flags);
             qWarning() << "[avpn dev] client flags forced by the control file:" << flags.keys();
         }
