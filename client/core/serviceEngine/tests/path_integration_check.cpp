@@ -172,6 +172,15 @@ static bool journalHas(const QStringList &j, const char *needle)
     return false;
 }
 
+// One journal line that has all three.
+static bool journalLineHas(const QStringList &j, const char *a, const char *b, const char *c)
+{
+    for (const QString &l : j)
+        if (l.contains(QLatin1String(a)) && l.contains(QLatin1String(b)) && l.contains(QLatin1String(c)))
+            return true;
+    return false;
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -369,6 +378,52 @@ int main(int argc, char **argv)
         r.eng.verifySucceeded();
         CHECK(r.result().connected && r.eng.pathStateHere(QStringLiteral("17")) == QLatin1String("working"));
         CHECK(!r.eng.pathLedgerJson().contains("wifi:")); // the Wi-Fi leg was cut, not recorded
+    }
+
+    // 7b. Device round 12 (iPhone Air): a live session moves from Wi-Fi to a mobile network where its server carries
+    //     nothing. The loss is evidence about the network it was observed on: the report's key and generation are both
+    //     that network's, so it is recorded there and the next start there does not lead with the server again.
+    //     Before: the mobile network's key with the Wi-Fi leg's generation - dropped as not current, "working" kept.
+    {
+        Rig r(pool);
+        QString err;
+        path::NetworkObservation lte, home;
+        lte.medium = path::NetMedium::Cellular;
+        lte.carrier = QStringLiteral("250-01");
+        lte.radio = QStringLiteral("lte");
+        home.medium = path::NetMedium::Wifi;
+        home.gateway = QStringLiteral("192.168.1.1");
+        home.subnet = QStringLiteral("192.168.1.0/24");
+        const auto connect17 = [&r, &err] {
+            CHECK(r.eng.connect(err) && r.last() == QLatin1String("17"));
+            r.up();
+            CHECK(r.eng.verifySucceeded(220) && r.result().connected);
+        };
+        r.eng.observeNetwork(lte);
+        connect17(); // an earlier session on the mobile network: 17 "works" there
+        r.eng.requestStop();
+        r.confirmStop();
+        r.eng.observeNetwork(home);
+        connect17(); // live on Wi-Fi
+        r.eng.observeNetwork(lte); // the phone moves while connected: the session stays, the network is the mobile one
+        CHECK(r.eng.state() == EngineState::Connected && r.eng.pathStateHere(QStringLiteral("17")) == QLatin1String("working"));
+        r.journal.clear();
+        CHECK(r.eng.reenterVerifying() && r.eng.verifyFailed(QStringLiteral("no data")) && r.eng.attemptRunning());
+        r.journal << r.eng.takeAttemptJournal();
+        const QByteArray here = QStringLiteral("path_outcome net=%1 net_gen=%2 node=17")
+                                    .arg(r.eng.network().local).arg(r.eng.network().generation).toUtf8();
+        CHECK(r.eng.network().local.startsWith(QLatin1String("cell:")));
+        CHECK(journalLineHas(r.journal, here.constData(), "outcome=no_data", "state=suspect"));
+        CHECK(r.eng.pathStateHere(QStringLiteral("17")) == QLatin1String("suspect"));
+        r.confirmStop();
+        CHECK(r.last() == QLatin1String("16")); // the failover attempt, without 17
+        r.eng.requestStop(); // the person stops it before it connects: nothing known about 16 here
+        r.confirmStop();
+        CHECK(r.eng.connect(err) && r.last() == QLatin1String("16")); // the next start here: 17 is not the first choice
+        r.eng.requestStop();
+        r.confirmStop();
+        r.eng.observeNetwork(home);
+        CHECK(r.eng.pathStateHere(QStringLiteral("17")) == QLatin1String("working")); // Wi-Fi's own evidence is untouched
     }
 
     // 8. A live tunnel found at launch: adopted as a leg, one data check decides; no data -> the attempt walks on.
@@ -577,6 +632,84 @@ int main(int argc, char **argv)
         CHECK(t.last() == QLatin1String("16") && t.eng.pathStateHere(QStringLiteral("17")) == QLatin1String("unknown"));
         t.journal << t.eng.takeAttemptJournal();
         CHECK(journalHas(t.journal, "leg_preempted_for_proof node=17 to=16") && journalHas(t.journal, "pick=proof"));
+        // Device round 12 (iPhone Air, Wi-Fi, Auto): a path that carried data here a moment ago leads and the race is
+        // skipped for it. Its check starving is then nobody's proof: "another path works here" in the ledger alone never
+        // ends a leg that is up and being checked. It keeps its whole data check and writes its own outcome, so the next
+        // tap reorders by itself. Before: every tap left the known path 1 s into its check, recorded nothing and repeated.
+        const auto knownLeads = [&err](Rig &k, FakeProber &kp) {
+            CHECK(k.eng.connect(err) && k.last() == QLatin1String("17")); // no probe host yet: one plain start
+            k.up();
+            CHECK(k.eng.verifySucceeded(220));
+            k.result();
+            k.eng.requestStop();
+            k.confirmStop();
+            CHECK(k.eng.recordProbeProof(QStringLiteral("16"), QStringLiteral("test"))); // 16 "works here" by the ledger
+            k.eng.setProber(&kp);
+            k.journal.clear();
+            CHECK(k.eng.connect(err) && k.last() == QLatin1String("17") && !k.eng.raceRunning() && kp.started.isEmpty());
+            k.journal << k.eng.takeAttemptJournal();
+            CHECK(journalHas(k.journal, "race_skipped known=17 fresh"));
+            k.up(); // 17 is up, in its check
+        };
+        {   // no first byte for the whole check: no_data is recorded, 17 is suspect, the next tap does not lead with it
+            Rig k(pool);
+            FakeProber kp;
+            knownLeads(k, kp);
+            const int downs = k.tun.downs;
+            k.pass(1000);
+            k.eng.noteCheckStarved(true); // 1 s without a first byte
+            CHECK(k.tun.downs == downs && k.eng.isVerifying());
+            k.pass(3000);
+            CHECK(k.tun.downs == downs && k.eng.isVerifying()); // the whole data check is its own
+            CHECK(k.eng.verifyFailed(QStringLiteral("whoami no data")) && k.tun.downs == downs + 1);
+            k.confirmStop();
+            CHECK(k.last() == QLatin1String("16") && k.eng.pathStateHere(QStringLiteral("17")) == QLatin1String("suspect"));
+            CHECK(journalLineHas(k.journal, "path_outcome", "node=17", "outcome=no_data")
+                  && !journalHas(k.journal, "leg_preempted_for_proof"));
+            k.up();
+            CHECK(k.eng.verifySucceeded(300) && k.result().connected);
+            k.eng.requestStop();
+            k.confirmStop();
+            CHECK(k.eng.connect(err) && k.last() == QLatin1String("16")); // the second tap: 17 is not the first choice
+        }
+        {   // a first byte at 1.5 s: connected on the known path, data_ok
+            Rig k(pool);
+            FakeProber kp;
+            knownLeads(k, kp);
+            const int downs = k.tun.downs;
+            k.pass(1000);
+            k.eng.noteCheckStarved(true);
+            k.pass(500);
+            k.eng.noteCheckStarved(false); // bytes arrive
+            CHECK(k.tun.downs == downs && k.eng.verifySucceeded(1500));
+            const path::AttemptResult res = k.result();
+            CHECK(res.connected && res.path.id.id == QLatin1String("17") && res.paths == 1);
+            CHECK(journalLineHas(k.journal, "path_outcome", "node=17", "outcome=data_ok")
+                  && !journalHas(k.journal, "leg_preempted_for_proof"));
+        }
+        {   // the winner of an EARLIER tap's race is not a proof of this attempt: it does not end the leg either
+            Rig k(pool);
+            FakeProber kp;
+            k.eng.setProber(&kp);
+            k.eng.setRaceTimingsForTest(atOnce);
+            CHECK(k.eng.connect(err) && k.last() == QLatin1String("17"));
+            k.up();
+            k.pass(500);
+            k.eng.onProbeResult(kp.stampOf("16"), path::PathOutcome::ProbeOk, 1000); // this tap's race proves 16
+            CHECK(k.eng.verifySucceeded(220) && k.result().connected); // 17 carried data: the race ends with the result
+            CHECK(journalHas(k.journal, "race_winner node=16"));
+            k.eng.requestStop();
+            k.confirmStop();
+            k.journal.clear();
+            CHECK(k.eng.connect(err) && k.last() == QLatin1String("17") && !k.eng.raceRunning());
+            k.up();
+            k.pass(1000);
+            const int downs = k.tun.downs;
+            k.eng.noteCheckStarved(true);
+            k.journal << k.eng.takeAttemptJournal();
+            CHECK(journalHas(k.journal, "race_skipped known=17 fresh"));
+            CHECK(k.tun.downs == downs && k.eng.isVerifying() && !journalHas(k.journal, "leg_preempted_for_proof"));
+        }
         // A leg raised blind after the race's wait (its own probe proved nothing) yields to a later proof: nothing
         // recorded, the proven path comes up; a leg already up keeps its check.
         Rig y(pool);
@@ -869,10 +1002,10 @@ int main(int argc, char **argv)
         Rig r(pool);
         QString err;
         CHECK(r.eng.connect(err) && r.last() == QLatin1String("17"));
-        CHECK(r.eng.onLocalBuild(true) == false); // the phase stays Connecting
+        CHECK(r.eng.onLocalBuild(ServiceEngine::LocalBuildReport::Building, r.eng.attemptLeg()) == false); // the phase stays Connecting
         r.pass(8000);
         CHECK(r.tun.ups.size() == 1 && r.tun.downs == 0 && r.eng.attemptRunning()); // not judged while building
-        r.eng.onLocalBuild(false);
+        r.eng.onLocalBuild(ServiceEngine::LocalBuildReport::Built, r.eng.attemptLeg());
         r.pass(4000); // 4 s of the server's 4.5 s
         CHECK(r.tun.ups.size() == 1 && r.tun.downs == 0);
         r.up();
@@ -890,7 +1023,7 @@ int main(int argc, char **argv)
         Rig r(pool);
         QString err;
         CHECK(r.eng.connect(err) && r.last() == QLatin1String("17"));
-        r.eng.onLocalBuild(true);
+        r.eng.onLocalBuild(ServiceEngine::LocalBuildReport::Building, r.eng.attemptLeg());
         r.pass(19500);
         CHECK(r.tun.downs == 0 && r.tun.ups.size() == 1);
         r.pass(1000);
@@ -904,6 +1037,132 @@ int main(int argc, char **argv)
         CHECK(plain.eng.connect(err) && plain.last() == QLatin1String("17"));
         plain.pass(4500);
         CHECK(plain.tun.downs == 1 && plain.eng.pathStateHere(QStringLiteral("17")) == QLatin1String("suspect"));
+    }
+    // android2 V2 (21.11): the service builds one start at a time and names the engine leg of every report. A leg is
+    // local from its start command until its own "built"; a report of another leg changes nothing; a start the service
+    // ended without a tunnel is a local outcome. Nothing is recorded against a server whose tunnel never began.
+    {
+        using LB = ServiceEngine::LocalBuildReport;
+        {   // the start waits in the service (busy with an earlier build): no "no handshake" at 4.5 s
+            Rig r(pool);
+            r.eng.setLocalBuildReported(true);
+            QString err;
+            CHECK(r.eng.connect(err) && r.last() == QLatin1String("17"));
+            const quint64 leg = r.eng.attemptLeg();
+            r.pass(8000);
+            CHECK(r.tun.downs == 0 && r.eng.attemptRunning()); // not judged: its build has not even begun
+            CHECK(r.eng.onLocalBuild(LB::Built, leg - 1) == false); // a late "built" of an earlier start: not this leg's
+            r.eng.onLocalBuild(LB::Building, leg + 1);              // nor a report of a later one
+            r.pass(4500);
+            CHECK(r.tun.downs == 0);
+            r.eng.onLocalBuild(LB::Building, leg); // its own build begins 12.5 s after the command
+            r.pass(7000);
+            CHECK(r.tun.downs == 0);
+            r.pass(1000);
+            CHECK(r.tun.downs == 1 && journalHas(r.journal, "leg_local_build_overrun leg=")); // the local bound, from the start
+            CHECK(journalHas(r.journal, "leg_build_other report=built") && journalHas(r.journal, "leg_build begin leg="));
+            r.confirmStop();
+            CHECK(r.last() == QLatin1String("16") && r.eng.attemptRunning());
+            CHECK(!journalHas(r.journal, "path_outcome") && r.eng.pathStateHere(QStringLiteral("17")) == QLatin1String("unknown"));
+        }
+        {   // the service did not start this leg's tunnel ("Tunnel build 7: end, not started"): a local outcome at once
+            Rig r(pool);
+            r.eng.setLocalBuildReported(true);
+            QString err;
+            CHECK(r.eng.connect(err) && r.last() == QLatin1String("17"));
+            const quint64 leg = r.eng.attemptLeg();
+            r.pass(500);
+            r.eng.onLocalBuild(LB::Building, leg);
+            r.eng.onLocalBuild(LB::NotStarted, leg);
+            r.pass(500);
+            CHECK(r.tun.downs == 1 && journalHas(r.journal, "leg_build not_started leg="));
+            r.confirmStop();
+            CHECK(r.last() == QLatin1String("16"));
+            r.pass(6000); // 16 is never built either: still not judged by the server deadline
+            CHECK(!journalHas(r.journal, "path_outcome"));
+        }
+        {   // its own "built": the server has the full deadline from then, and a server that does not answer is judged
+            Rig r(pool);
+            r.eng.setLocalBuildReported(true);
+            QString err;
+            CHECK(r.eng.connect(err) && r.last() == QLatin1String("17"));
+            const quint64 leg = r.eng.attemptLeg();
+            r.pass(1000);
+            r.eng.onLocalBuild(LB::Building, leg);
+            r.eng.onLocalBuild(LB::Built, leg);
+            r.pass(4000);
+            CHECK(r.tun.downs == 0);
+            r.pass(1000);
+            CHECK(r.tun.downs == 1 && r.eng.pathStateHere(QStringLiteral("17")) == QLatin1String("suspect"));
+            CHECK(journalHas(r.journal, "leg_build end leg="));
+        }
+    }
+    // android2 P5b (21.11): Wi-Fi off during connecting. The facade's observation carries the authoritative uplink
+    // (NetworkKey.h withPhysicalUplink, AvpnEngineQml::currentNetworkObservation): the medium pick still said Wi-Fi
+    // with no fingerprint, the uplink said "no physical network". The leg in flight is stopped unrecorded, the attempt
+    // ends NoNetwork once (the facade then waits for the uplink), and no further leg is raised without a network.
+    {
+        path::NetworkObservation pickedWifi; // what the medium pick gave the moment Wi-Fi went off
+        pickedWifi.medium = path::NetMedium::Wifi;
+        path::NetworkObservation home;
+        home.medium = path::NetMedium::Wifi;
+        home.gateway = QStringLiteral("192.168.1.1");
+        home.subnet = QStringLiteral("192.168.1.0/24");
+        path::NetworkObservation cell;
+        cell.medium = path::NetMedium::Cellular;
+        cell.carrier = QStringLiteral("250-01");
+        cell.radio = QStringLiteral("lte");
+        {
+            Rig r(pool);
+            QString err;
+            CHECK(r.eng.connect(err) && r.last() == QLatin1String("17"));
+            r.pass(500);
+            r.eng.observeNetwork(path::withPhysicalUplink(pickedWifi, /*authoritative=*/true, /*up=*/false));
+            CHECK(!r.eng.network().usable());
+            CHECK(r.tun.downs == 1); // the leg in flight goes down at once
+            r.confirmStop();
+            const path::AttemptResult res = r.result();
+            CHECK(!res.connected && res.reason == path::FailReason::NoNetwork && res.paths == 1);
+            r.pass(20000);
+            CHECK(r.tun.ups.size() == 1 && !r.eng.attemptRunning()); // no server walked without a network
+            CHECK(!journalHas(r.journal, "path_outcome")); // nothing written against any server
+            // the uplink returns: the network is usable again and the next start (the facade's reconcile) connects
+            r.eng.observeNetwork(path::withPhysicalUplink(home, true, true));
+            CHECK(r.eng.network().usable());
+            CHECK(r.eng.connect(err) && r.tun.ups.size() == 2);
+        }
+        {   // a gap shorter than the stop (a Wi-Fi -> cellular handover with an empty physical set for 300 ms): the
+            // attempt goes on on the new network - no NoNetwork result, the next leg starts after the stop
+            Rig r(pool);
+            QString err;
+            CHECK(r.eng.connect(err) && r.last() == QLatin1String("17"));
+            r.pass(500);
+            r.eng.observeNetwork(path::withPhysicalUplink(pickedWifi, true, false));
+            r.now += 300;
+            r.eng.observeNetwork(path::withPhysicalUplink(cell, true, true));
+            CHECK(r.eng.network().usable() && r.eng.attemptRunning());
+            r.confirmStop();
+            CHECK(r.tun.ups.size() == 2 && r.eng.attemptRunning());
+            CHECK(!r.eng.takeAttemptResult().has_value());
+            r.up();
+            CHECK(r.eng.verifySucceeded(300));
+            const path::AttemptResult res = r.result();
+            CHECK(res.connected && !journalHas(r.journal, "no_handshake"));
+        }
+        {   // a LIVE session is not ended by a down (the service's own reconnect handles it - android2 P5a passed)
+            Rig r(pool);
+            QString err;
+            CHECK(r.eng.connect(err));
+            r.up();
+            CHECK(r.eng.verifySucceeded(300));
+            CHECK(r.result().connected);
+            r.eng.observeNetwork(path::withPhysicalUplink(pickedWifi, true, false));
+            r.pass(25000);
+            CHECK(r.tun.downs == 0 && r.tun.ups.size() == 1 && r.eng.state() == EngineState::Connected);
+            r.eng.observeNetwork(path::withPhysicalUplink(home, true, true));
+            r.pass(1000);
+            CHECK(r.tun.downs == 0 && r.eng.state() == EngineState::Connected && !r.eng.attemptRunning());
+        }
     }
     std::printf("path_integration_check: %d/%d passed\n", g_total - g_failed, g_total);
     return g_failed ? 1 : 0;

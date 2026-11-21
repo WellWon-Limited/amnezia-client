@@ -487,8 +487,11 @@ inline int trafficSyncTicks(int configuredTicks, bool uiActive)
 // reaches the ledger (AvpnEngineQml::finishVerify). Not the path's ("the check did not happen", nothing recorded):
 // the device had no network; the check was stretched by a suspension (wall time far past its budget - a request
 // that hung 13.8 s after the app sat in the background); the tunnel itself carried data while the check ran (its
-// receive counter grew) but our endpoints did not answer - a control-plane problem, not a dead path.
-enum class CheckBlame { Path, NoNetwork, Suspended, ControlPlane };
+// receive counter grew) but our endpoints did not answer - a control-plane problem, not a dead path; the network
+// changed while the check ran (review of the live-loss report, R25: a re-check of a live session begun on Wi-Fi that
+// ended on the mobile network a moment later was written as the mobile network's "no data") - a check judges the
+// network it ran on, and a check that spans two describes neither.
+enum class CheckBlame { Path, NoNetwork, Suspended, ControlPlane, NetworkChanged };
 inline const char *checkBlameName(CheckBlame b)
 {
     switch (b) {
@@ -496,16 +499,19 @@ inline const char *checkBlameName(CheckBlame b)
     case CheckBlame::NoNetwork: return "no_network";
     case CheckBlame::Suspended: return "suspended";
     case CheckBlame::ControlPlane: return "control_plane";
+    case CheckBlame::NetworkChanged: return "network_changed";
     }
     return "";
 }
 inline constexpr qint64 kCheckStretchGraceMs = 3000;
 inline constexpr qint64 kCheckTunnelRxProofBytes = 4096;
 inline CheckBlame checkFailureBlame(bool uplinkUp, qint64 wallElapsedMs, qint64 budgetMs, bool statsValid,
-                                    qint64 rxDeltaBytes)
+                                    qint64 rxDeltaBytes, bool sameNetwork)
 {
     if (!uplinkUp)
         return CheckBlame::NoNetwork;
+    if (!sameNetwork)
+        return CheckBlame::NetworkChanged;
     if (wallElapsedMs > budgetMs + kCheckStretchGraceMs)
         return CheckBlame::Suspended;
     if (statsValid && rxDeltaBytes >= kCheckTunnelRxProofBytes)
@@ -1705,6 +1711,29 @@ inline int hintedPoolRow(const QList<NodeDebugRow> &pool, const QString &hintNod
             if (endpointHost(pool.at(i).endpoint) == host)
                 return i;
     return -1;
+}
+
+// Which server the home card names (AvpnEngineQml::currentNode). android2 "P7 card after UI kill" (21.11): the UI
+// process restarted while connected with a pinned choice, the adopted session's identity was unknown and the card
+// named the PINNED server (Эстония 3) while the traffic went through another (Германия 1). The pin is the person's
+// choice, never the identity of a running session:
+//  - Live: the live session's node (connected / verifying), or the node the walking attempt tries now;
+//  - Unknown: a live session whose node is not known - the session's own hint (hintedPoolRow / its address,
+//    «Текущий сервер»), never the pin;
+//  - Pin: no live session - the person's choice at once (a tap in the picker shows it while connecting);
+//  - None: nothing to name («Умный выбор сервера»).
+enum class CardNodeSource { None, Live, Unknown, Pin };
+inline CardNodeSource cardNodeSource(bool liveSession, bool walking, bool switching, bool liveIdKnown, bool pinned)
+{
+    if ((liveSession || walking) && liveIdKnown)
+        return CardNodeSource::Live;
+    if (liveSession)
+        return CardNodeSource::Unknown;
+    if (pinned)
+        return CardNodeSource::Pin;
+    if (switching && liveIdKnown)
+        return CardNodeSource::Live;
+    return CardNodeSource::None;
 }
 
 struct DebugSnapshot {

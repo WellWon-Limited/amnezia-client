@@ -291,8 +291,9 @@ public:
     // R1 (device round 4): the ledger outcome of a provider start failure code (Inconclusive = not the path's).
     static path::PathOutcome startFailureOutcome(const QString &code);
     bool raceRunning() const { return m_race.running(); }
-    // T1 (device round 6): the running data check has had no first byte past its first-byte share. With a proven
-    // alternative from the race, the leg is left at once (nothing recorded) and the owner brings the proven path up;
+    // T1 (device round 6): the running data check has had no first byte past its first-byte share. With a path the
+    // race of THIS attempt proved, the leg is left at once (nothing recorded) and the owner brings the proven path up;
+    // with none (the race was skipped or proved nothing) the leg keeps its whole check and writes its own outcome;
     // a leg that is receiving bytes is never abandoned. The facade tells it (its check knows the bytes): own and
     // provider legs alike, through one first-byte watch (NetAwait.h::watchFirstByte) - false once bytes arrive.
     void noteCheckStarved(bool starved);
@@ -474,11 +475,21 @@ public:
     // The person refused the system's VPN permission dialog while the leg was starting (Android; the platform
     // reports the fact, the owner ends the ATTEMPT: nothing recorded, no other leg). true: the phase changed.
     bool onPermissionDenied();
-    // The platform builds the running leg's tunnel interface (`building`) or has built it (Android: the VPN service
-    // from the start command until VpnService.Builder.establish() returned and the backend runs). The leg's start
-    // clock stands in between - the device's own time is never evidence about the server (AttemptOwner.h "Local
-    // build"). Only a leg in Starting is affected. true: the phase changed.
-    bool onLocalBuild(bool building);
+    // The platform builds a leg's tunnel interface (Building) or has built it (Built) (Android: the VPN service from
+    // the start command until VpnService.Builder.establish() returned and the backend runs), or did not start that
+    // leg's tunnel at all (NotStarted: the service was busy with an earlier start, the config was refused locally). The
+    // leg's start clock stands until its own "built" - the device's own time is never evidence about the server
+    // (AttemptOwner.h "Local build"); NotStarted ends the leg with a local outcome (nothing recorded). `leg` is the leg
+    // number the start carried (VpnConnectionTunnelControl: tribeStartLeg in the start config, echoed by the service):
+    // a report of another leg (an earlier start that is still building, or ends late) changes nothing (android2 V2: a
+    // "built" of a start the service had refused was taken for the running leg and its server judged). Only a leg in
+    // Starting is affected. true: the phase changed.
+    enum class LocalBuildReport { Building, Built, NotStarted };
+    bool onLocalBuild(LocalBuildReport report, quint64 leg);
+    // The platform reports its builds with the leg numbers above (Android with the service's build events): a leg is
+    // local from its start command until its own "built" (AttemptOwner::setLocalBuildReported). Default off: iOS and
+    // desktop judge a leg from its start exactly as before.
+    void setLocalBuildReported(bool on) { m_owner.setLocalBuildReported(on); }
 
     // AVPN (Android-адопт): туннель ФАКТИЧЕСКИ жив (AndroidController::initConnectionState после
     // ре-байнда мессенджера/холодного старта), а движок — в терминале после фейкового Disconnected
@@ -687,6 +698,7 @@ private:
     int m_legStartFailures = 0;
     bool m_checkRerun = false;
     bool m_facadeStop = false;                 // the facade itself takes the tunnel down (user stop / restart)
+    quint64 m_legBuildBegun = 0;               // the leg whose own "building" was reported (onLocalBuild)
     std::optional<path::AttemptTimings> m_timingsForTest;
     QList<SubscriptionNode> m_packCandidates;  // upstream: synthesized from the standby pack
     QList<SubscriptionNode> m_merged;          // subscription nodes + pack candidates (the pick pool)

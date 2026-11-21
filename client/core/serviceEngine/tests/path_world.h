@@ -171,6 +171,11 @@ public:
     static constexpr int kBuildNever = std::numeric_limits<int>::max();
     int buildMs = -1;
     QHash<QString, int> buildMsFor;
+    // The service that builds (android2 V2, 21.11): `buildReachMs` - the start command reaches it this long after it was
+    // sent; `serialBuilds` - it builds one start at a time and a stop does not cut a build short, so a start sent during
+    // the previous leg's build begins only when that build ends. Defaults: at once, independent (the model above).
+    int buildReachMs = 0;
+    bool serialBuilds = false;
     int localOverruns = 0; // LocalBuildOverrun effects
 
     // --- driving --------------------------------------------------------------------------------------------
@@ -186,7 +191,8 @@ public:
     int lostSeatAnswers = 0;    // provider probe seats left to the server's TTL
     int yields = 0;             // legs that gave way to a proven path (ProofReady)
     // The facade's starving data check (WhoamiVerdict.h kWhoamiFirstByteShareMs): no first byte this long after the
-    // check started -> ProofReady(starved) with the race's first proof as the lead. -1 = not modelled.
+    // check started -> ProofReady(starved), no path named (the engine's rule: ServiceEngine::noteCheckStarved - the
+    // owner knows the proofs of its attempt itself). -1 = not modelled.
     int starveShareMs = -1;
     // The rule in front of the owner, for comparisons with the device rounds of 19.11 (test only; production = Proposed):
     //  Old     (build 086b20e0a): the first choice starts blind at once, only a starving check yields, no lead;
@@ -339,10 +345,16 @@ private:
                 const int build = buildMsFor.value(e.path.id.id, buildMs);
                 qint64 base = now;
                 if (build >= 0) {
-                    schedule(now, AttemptEvent::localBuild(0, e.stamp, true));
-                    if (build == kBuildNever)
+                    qint64 begin = now + buildReachMs;
+                    if (serialBuilds)
+                        begin = std::max(begin, m_serviceFreeAt);
+                    schedule(begin, AttemptEvent::localBuild(0, e.stamp, true));
+                    if (build == kBuildNever) {
+                        m_serviceFreeAt = std::numeric_limits<qint64>::max();
                         break;
-                    base = now + build;
+                    }
+                    base = begin + build;
+                    m_serviceFreeAt = base;
                     schedule(base, AttemptEvent::localBuild(0, e.stamp, false));
                 }
                 switch (b.kind) {
@@ -378,7 +390,10 @@ private:
                             || owner.phase() != AttemptPhase::Checking)
                             return;
                         m_checkStarved = true;
-                        deliver(AttemptEvent::proofReady(now, true, rule == Rule::Proposed ? race.winner() : QString()));
+                        if (rule == Rule::Proposed)
+                            deliver(AttemptEvent::proofReady(now, true));
+                        else
+                            yieldStarvedAsBefore();
                     });
                 }
                 rechecks += e.recheck ? 1 : 0;
@@ -431,10 +446,33 @@ private:
     quint64 m_seq = 0;
     QList<std::pair<qint64, qint64>> m_suspend;
     QHash<quint64, Behaviour> m_legBehaviour;
+    qint64 m_serviceFreeAt = 0; // serialBuilds: the end of the build in progress
     QHash<quint64, int> m_checkGen;
     UserChoice m_raceChoice;
     TransportMode m_raceMode = TransportMode::Auto;
     bool m_checkStarved = false; // the running check passed its first-byte share (the facade's m_checkStarved)
+
+    // Rule::Old / Rule::Current only - the starve yield of those builds: a starving check gave way as soon as ANY
+    // untried path was "working" in the ledger, and the choice after the stop took the head of the order (no lead).
+    // The owner no longer has that rule (AttemptOwner.h: only a proof of its own attempt ends a leg that is up), so
+    // the emulation of the earlier builds ends the leg itself, nothing recorded.
+    void yieldStarvedAsBefore()
+    {
+        if (owner.phase() != AttemptPhase::Checking)
+            return;
+        QSet<QString> tried;
+        for (const LegTrace &l : legs)
+            if (l.stamp.attempt == owner.attempt())
+                tried.insert(l.path);
+        for (const PathCandidate &c : m_pool) {
+            if (tried.contains(c.id.id) || ledger.view(tracker.current().local, c.id, wall()).state != PathState::Working)
+                continue;
+            ++yields;
+            raceLog << QStringLiteral("yield:%1").arg(owner.currentPath().id.id);
+            deliver(AttemptEvent::pathFailed(now, owner.currentLeg(), PathOutcome::Inconclusive));
+            return;
+        }
+    }
 
     void startOwnerAfterRace(const char *why, const QString &lead = {})
     {
@@ -492,8 +530,11 @@ private:
                     deliver(AttemptEvent::pathFailed(now, owner.currentLeg(), PathOutcome::Inconclusive));
                 } else if (owner.running() && (rule != Rule::Old || m_checkStarved)) {
                     // a proof while a leg is in flight (the engine's rule; build 086b20e0a: only to a starving check)
-                    deliver(AttemptEvent::proofReady(now, m_checkStarved,
-                                                     rule == Rule::Proposed ? e.path.id.id : QString()));
+                    if (rule != Rule::Proposed && m_checkStarved)
+                        yieldStarvedAsBefore();
+                    else
+                        deliver(AttemptEvent::proofReady(now, m_checkStarved,
+                                                         rule == Rule::Proposed ? e.path.id.id : QString()));
                 }
                 break;
             case RaceEffectType::Winner:

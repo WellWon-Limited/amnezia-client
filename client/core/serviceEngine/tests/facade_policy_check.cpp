@@ -1223,15 +1223,67 @@ static void r20PhysicalLossDuringConnect()
     CHECK(afterFailure(false, false, false) == FailedAttemptIntent::Drop);
 }
 
+// android2 P5b (21.11): Wi-Fi off during connecting. The medium pick still said Wi-Fi with no subnet ("wifi:-", a usable
+// key) and the attempt walked four servers without a network. The observation now carries the authoritative uplink.
+static void p5bOfflineObservation()
+{
+    using namespace avpn::path;
+    NetworkObservation wifi;
+    wifi.medium = NetMedium::Wifi;
+    wifi.gateway = QStringLiteral("gw-a");
+    wifi.subnet = QStringLiteral("192.168.1.0/24");
+    NetworkObservation wifiNoFingerprint; // what the pick gave on the phone the moment Wi-Fi went off
+    wifiNoFingerprint.medium = NetMedium::Wifi;
+
+    // authoritative source, physical set empty: offline (empty key), whatever the medium pick says
+    CHECK(localNetworkKey(withPhysicalUplink(wifiNoFingerprint, /*authoritative=*/true, /*up=*/false)).isEmpty());
+    CHECK(withPhysicalUplink(wifi, true, false).medium == NetMedium::Offline);
+    CHECK(withPhysicalUplink(wifi, true, false).gateway.isEmpty());
+    // authoritative and up: the observation as the platform read it
+    CHECK(localNetworkKey(withPhysicalUplink(wifi, true, true)) == localNetworkKey(wifi));
+    // the fallback (QNetworkInformation: iOS, Windows, the NE build) says down on every own-tunnel teardown (D2):
+    // never "offline" from it - the observation is unchanged
+    CHECK(localNetworkKey(withPhysicalUplink(wifiNoFingerprint, /*authoritative=*/false, false)) == QLatin1String("wifi:-"));
+    CHECK(localNetworkKey(withPhysicalUplink(wifi, false, false)) == localNetworkKey(wifi));
+
+    // through the generation owner: Wi-Fi -> down -> the same Wi-Fi back = two network changes, the middle one unusable
+    NetworkTracker t;
+    CHECK(t.observe(withPhysicalUplink(wifi, true, true)) && t.current().usable());
+    const quint64 g = t.current().generation;
+    CHECK(t.observe(withPhysicalUplink(wifiNoFingerprint, true, false)) && !t.current().usable());
+    CHECK(!t.observe(withPhysicalUplink(wifiNoFingerprint, true, false))); // a repeated down changes nothing
+    CHECK(t.observe(withPhysicalUplink(wifi, true, true)) && t.current().usable() && t.current().generation == g + 2);
+}
+
+// android2 "P7 card after UI kill" (21.11): connected through Германия 1 with the choice Эстония 3 pinned; the UI process
+// restarted, the adopted session's identity was unknown, and the card named the pin.
+static void p7CardNeverNamesThePinForALiveSession()
+{
+    // live (connected / verifying), identity unknown, a pin: the session's own hint, never the pin
+    CHECK(cardNodeSource(/*live=*/true, false, false, /*idKnown=*/false, /*pinned=*/true) == CardNodeSource::Unknown);
+    CHECK(cardNodeSource(true, false, false, false, false) == CardNodeSource::Unknown);
+    // live and identified: the live node, pin or not (a failover away from the pin shows where the traffic goes)
+    CHECK(cardNodeSource(true, false, false, true, true) == CardNodeSource::Live);
+    // the attempt walks: the node being tried now; between legs (no node yet) the person's pick at once
+    CHECK(cardNodeSource(false, /*walking=*/true, false, true, true) == CardNodeSource::Live);
+    CHECK(cardNodeSource(false, true, false, false, true) == CardNodeSource::Pin);
+    // nothing live: the pin (the picker tap shows its server while connecting), else the old node of a switch, else none
+    CHECK(cardNodeSource(false, false, false, false, true) == CardNodeSource::Pin);
+    CHECK(cardNodeSource(false, false, /*switching=*/true, true, false) == CardNodeSource::Live);
+    CHECK(cardNodeSource(false, false, false, false, false) == CardNodeSource::None);
+}
+
 static void checkBlameRule()
 {
     using avpn::CheckBlame;
-    CHECK(avpn::checkFailureBlame(true, 4500, 4000, true, 100) == CheckBlame::Path);       // no data through the tunnel
-    CHECK(avpn::checkFailureBlame(true, 4500, 4000, false, -1) == CheckBlame::Path);       // no counter: as before
-    CHECK(avpn::checkFailureBlame(false, 4500, 4000, true, 0) == CheckBlame::NoNetwork);   // the network went away
-    CHECK(avpn::checkFailureBlame(true, 13800, 4000, true, 0) == CheckBlame::Suspended);   // 13.8 s after the background
-    CHECK(avpn::checkFailureBlame(true, 6400, 4000, true, 90000) == CheckBlame::ControlPlane); // the tunnel carries data
-    CHECK(avpn::checkFailureBlame(true, 7000, 4000, true, 0) == CheckBlame::Path);         // within the stretch grace
+    CHECK(avpn::checkFailureBlame(true, 4500, 4000, true, 100, true) == CheckBlame::Path);       // no data through the tunnel
+    CHECK(avpn::checkFailureBlame(true, 4500, 4000, false, -1, true) == CheckBlame::Path);       // no counter: as before
+    CHECK(avpn::checkFailureBlame(false, 4500, 4000, true, 0, true) == CheckBlame::NoNetwork);   // the network went away
+    CHECK(avpn::checkFailureBlame(true, 13800, 4000, true, 0, true) == CheckBlame::Suspended);   // 13.8 s after the background
+    CHECK(avpn::checkFailureBlame(true, 6400, 4000, true, 90000, true) == CheckBlame::ControlPlane); // the tunnel carries data
+    CHECK(avpn::checkFailureBlame(true, 7000, 4000, true, 0, true) == CheckBlame::Path);         // within the stretch grace
+    CHECK(avpn::checkFailureBlame(true, 4500, 4000, true, 0, false) == CheckBlame::NetworkChanged); // began on another network
+    CHECK(avpn::checkFailureBlame(false, 4500, 4000, true, 0, false) == CheckBlame::NoNetwork);     // no network outranks it
 }
 
 static void whitelistTriggerFromOwner()
@@ -1617,6 +1669,8 @@ static void nodeFigureOneRule()
 int main()
 {
     r20PhysicalLossDuringConnect();
+    p5bOfflineObservation();
+    p7CardNeverNamesThePinForALiveSession();
     a1ErrorDoesNotLatchAdoption();
     a4AdoptNewSessionAfterOff();
     rev1UnconfirmedStopIsDriven();

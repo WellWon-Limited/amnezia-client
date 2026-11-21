@@ -633,6 +633,36 @@ static void testOwnerLive()
                                      TransportMode::Auto, s.tracker.current()));
     CHECK(s.owner.phase() == AttemptPhase::Idle && !s.owner.running());
 
+    // Device round 12: the live session moved to another network and was lost there. What a report says is about ONE
+    // network - its key and its generation are the same network's (the one the loss was observed on), so the ledger
+    // write is not dropped as "not current" and the path stops being "working" there; the old network keeps its own.
+    {
+        const NetworkObservation lte = cell("250-02", "lte");
+        World w2 = w;
+        w2.set(key(lte), QStringLiteral("17"), Behaviour::noData(300));
+        w2.set(key(lte), QStringLiteral("16"), ok);
+        Sim m(pool, w2, home);
+        m.ledger.record(key(lte), pool[0].id, PathOutcome::DataOk, m.wall(), 300, 100); // 17 "works" on LTE by history
+        CHECK(m.tap(UserChoice::automatic()).connected && m.owner.currentPath().id.id == QLatin1String("17"));
+        m.changeNetworkAt(m.now, lte);
+        m.idle(200);
+        CHECK(m.owner.phase() == AttemptPhase::Connected && m.owner.network().local == key(lte));
+        const int before = int(m.reports.size());
+        m.deliver(AttemptEvent::liveLost(m.now, PathOutcome::NoData, false, true, UserChoice::automatic(),
+                                         TransportMode::Auto, m.tracker.current()));
+        CHECK(m.reports.size() == before + 1);
+        const OutcomeReport rep = m.reports.value(before);
+        CHECK(rep.outcome == PathOutcome::NoData && rep.path.id == QLatin1String("17"));
+        CHECK(rep.network == key(lte) && rep.networkGeneration == m.tracker.current().generation);
+        CHECK(stateOf(m, pool[0]) == PathState::Suspect);                                       // on LTE
+        CHECK(m.ledger.view(k, pool[0].id, m.wall()).state == PathState::Working);              // on Wi-Fi, untouched
+        m.run([&] { return m.results.size() > 1; }, 30000);
+        CHECK(m.results.size() == 2 && m.results.last().connected && m.results.last().path.id.id == QLatin1String("16"));
+        // every report of a leg names one network too (key and generation of the network the leg ran on)
+        for (const OutcomeReport &o : m.reports)
+            CHECK(o.network == (o.networkGeneration == m.tracker.current().generation ? key(lte) : k));
+    }
+
     // an adopted live tunnel: one data check decides; data passes -> Connected without a start
     from = int(s.legs.size());
     s.deliver(AttemptEvent::adopted(s.now, pool[1], UserChoice::automatic(), TransportMode::Auto, s.tracker.current()));
@@ -676,6 +706,84 @@ static void testOwnerLive()
 // blocked (RU blocks of their exits since 06.11 / 10.11, COMPLAINTS K01). Provider priority: the journal's fresh
 // Xray-mode attempt at 19:59 took 2eec first among the providers (it had the best priority then) -
 // `providerFirst` = that order; false = the pessimistic order of the 20:03 rounds (b1fd, 53a6 before 2eec).
+// --- AttemptOwner: a starving check yields only to a proof of its own attempt (device round 12 of 21.11) ---
+
+static void testOwnerStarved()
+{
+    const NetworkObservation home = wifi("192.168.12.1"), lte = cell("250-02", "lte");
+    const QList<PathCandidate> pool = { awg("17", "EE", false, 2.0), awg("16", "NL") };
+    World w;
+    for (const NetworkObservation &n : { home, lte }) {
+        w.set(key(n), QStringLiteral("17"), Behaviour::works(300, 3000, 1500)); // first byte at 1.5 s: past the 1 s share
+        w.set(key(n), QStringLiteral("16"), Behaviour::works(300, 400, 100));
+    }
+    Sim s(pool, w, home);
+    // Both "work" on both networks by the ledger - 17 carried data, 16 has a probe proof: history, not a proof that waits.
+    for (const NetworkObservation &n : { home, lte }) {
+        s.ledger.record(key(n), pool[0].id, PathOutcome::DataOk, s.wall(), 300, 100);
+        s.ledger.record(key(n), pool[1].id, PathOutcome::ProbeOk, s.wall(), 200);
+    }
+    const auto checking17 = [&s] {
+        return s.owner.phase() == AttemptPhase::Checking && s.owner.currentPath().id.id == QLatin1String("17");
+    };
+    const auto start = [&s, &checking17] {
+        s.deliver(AttemptEvent::userStart(s.now, UserChoice::automatic(), TransportMode::Auto, s.tracker.current()));
+        s.run(checking17, 5000);
+        return checking17();
+    };
+    const auto finish = [&s] {
+        const int before = int(s.results.size());
+        s.run([&s, before] { return s.results.size() > before; }, 20000);
+        return s.results.size() > before ? s.results.last() : AttemptResult{};
+    };
+
+    // 1. No proof in this attempt: the starving leg is not ended - it connects on its own late first byte.
+    CHECK(start());
+    s.deliver(AttemptEvent::proofReady(s.now, true));
+    CHECK(s.yields == 0 && checking17());
+    AttemptResult r = finish();
+    CHECK(r.connected && r.path.id.id == QLatin1String("17") && r.paths == 1);
+    stopLive(s);
+
+    // 2. A proof named in this attempt while the leg was not starving: nothing then; the leg connects.
+    CHECK(start());
+    s.deliver(AttemptEvent::proofReady(s.now, false, QStringLiteral("16")));
+    CHECK(s.yields == 0 && checking17());
+    r = finish();
+    CHECK(r.connected && r.path.id.id == QLatin1String("17"));
+    stopLive(s);
+    //    The NEXT attempt: that proof was the earlier attempt's. 16 still "works" by the ledger and is in the order,
+    //    yet the starving leg is not ended.
+    CHECK(start());
+    s.deliver(AttemptEvent::proofReady(s.now, true));
+    CHECK(s.yields == 0 && checking17());
+    r = finish();
+    CHECK(r.connected && r.path.id.id == QLatin1String("17") && r.paths == 1);
+    stopLive(s);
+
+    // 3. A proof of the old network says nothing about the new one: named on Wi-Fi, the leg restarted on cellular starves.
+    CHECK(start());
+    s.deliver(AttemptEvent::proofReady(s.now, false, QStringLiteral("16")));
+    s.changeNetworkAt(s.now, lte);
+    s.run([&s, &checking17] { return s.legs.size() >= 5 && checking17(); }, 5000);
+    CHECK(s.legs.size() == 5 && s.legs.last().network == key(lte) && checking17());
+    s.deliver(AttemptEvent::proofReady(s.now, true));
+    CHECK(s.yields == 0 && checking17());
+    r = finish();
+    CHECK(r.connected && r.path.id.id == QLatin1String("17"));
+    stopLive(s);
+
+    // 4. A proof of THIS attempt on this network, then the check starves: the leg yields to it (nothing recorded) and
+    //    the next leg is that path - whichever came first, the proof or the starving.
+    CHECK(start());
+    s.deliver(AttemptEvent::proofReady(s.now, false, QStringLiteral("16")));
+    const int reports = int(s.reports.size());
+    s.deliver(AttemptEvent::proofReady(s.now, true));
+    CHECK(s.yields == 1 && s.reports.size() == reports && s.owner.phase() == AttemptPhase::Stopping);
+    r = finish();
+    CHECK(r.connected && r.path.id.id == QLatin1String("16") && r.paths == 2);
+}
+
 static QList<PathCandidate> pool1711(bool providerFirst = true)
 {
     const int p2eec = providerFirst ? 0 : 2, pb1fd = providerFirst ? 1 : 0, p53a6 = providerFirst ? 2 : 1;
@@ -1079,6 +1187,69 @@ static void scenarioLocalBuild()
         s.deliver(AttemptEvent::localBuild(s.now, s.owner.currentLeg(), true)); // connected: not a leg in Starting
         s.idle(t.localBuildMs + 1000);
         CHECK(s.owner.phase() == AttemptPhase::Connected && s.results.size() == 1 && s.localOverruns == 0);
+    }
+}
+
+// android2 V2 (21.11, Redmi, «Доступ к сайтам РФ» on): the service builds one start at a time, 31-39 s each. A leg
+// that overran its local bound was stopped and the next leg's start sent - but the service took that start only after
+// the previous build ended (7.9 s later at 08:13:38-08:13:46), and the next leg's 4.5 s clock ran from the command:
+// "no handshake" recorded against a server whose tunnel build never began. With the platform's reports on, the time
+// from the start command to the leg's own "built" is the device's: bounded by the local bound, never a server verdict.
+static void scenarioLocalBuildQueued()
+{
+    const NetworkObservation home = wifi("192.168.4.1");
+    const QString k = key(home);
+    const AttemptTimings t;
+    for (const bool reported : { false, true }) {
+        World w;
+        for (const char *id : { "n16", "n17", "n15" })
+            w.set(k, QString::fromLatin1(id), Behaviour::works(700, 400, 100));
+        Sim s({ awg("n16", "RS"), awg("n17", "EE", false, 0.9), awg("n15", "FI", false, 0.8) }, w, home);
+        s.buildMs = 33000;
+        s.buildReachMs = 400;
+        s.serialBuilds = true;
+        s.owner.setLocalBuildReported(reported);
+        const AttemptResult r = s.tap(UserChoice::automatic());
+        if (!reported) {
+            // the defect, for contrast: the clock from the command judges the second leg while its build has not begun
+            row("V2 queued builds, clock from the command (the defect)", s, r, 0);
+            bool judged = false;
+            for (const OutcomeReport &rep : s.reports)
+                judged = judged || rep.outcome == PathOutcome::NoHandshake;
+            CHECK(judged);
+            continue;
+        }
+        // reported: every leg's time until its own "built" is local - no server is judged, nothing is recorded
+        row("V2 queued builds, local until built", s, r, 0);
+        CHECK(!r.connected && s.reports.isEmpty() && s.ledger.size() == 0);
+        CHECK(s.localOverruns >= 2 && s.legs.size() == 3); // the third leg is cut by the budget, also unrecorded
+        for (int i = 1; i < s.legs.size(); ++i) // each leg had the whole local bound from its start command
+            CHECK(s.legs[i].startedMs - s.legs[i - 1].startedMs >= t.localBuildMs);
+    }
+    {   // a fast build (0.3 s, reached after 0.4 s): the server is judged after its "built" with the full deadline
+        World w;
+        w.set(k, QStringLiteral("n17"), Behaviour::works(700, 400, 100));
+        Sim s({ awg("n16", "RS"), awg("n17", "EE", false, 0.9) }, w, home);
+        s.buildMs = 300;
+        s.buildReachMs = 400;
+        s.serialBuilds = true;
+        s.owner.setLocalBuildReported(true);
+        const AttemptResult r = s.tap(UserChoice::automatic());
+        row("reported fast build, n16 really dead", s, r, 0);
+        CHECK(r.connected && r.path.id.id == QLatin1String("n17"));
+        CHECK(stateOf(s, awg("n16", "RS")) == PathState::Suspect); // judged - after its own build
+        CHECK(s.legs[1].startedMs >= 400 + 300 + t.awgStartMs);
+        CHECK(s.reports.last().connectMs == 700); // the server's part only
+    }
+    {   // a server that answers 4.4 s after its own "built", the start having waited 7.9 s in the service: connects
+        World w;
+        w.set(k, QStringLiteral("n17"), Behaviour::works(t.awgStartMs - 100, 400, 100));
+        Sim s({ awg("n17", "EE") }, w, home);
+        s.buildMs = 300;
+        s.buildReachMs = 7900;
+        s.owner.setLocalBuildReported(true);
+        const AttemptResult r = s.tap(UserChoice::automatic());
+        CHECK(r.connected && s.legs.size() == 1 && s.localOverruns == 0);
     }
 }
 
@@ -2428,6 +2599,7 @@ int main()
     testSpeedOrder();
     testOwnerStale();
     testOwnerLive();
+    testOwnerStarved();
     scenarioHomeWifi();
     scenarioClean();
     scenarioWhitelist();
@@ -2436,6 +2608,7 @@ int main()
     scenarioSuspended();
     scenarioPermissionPrompt();
     scenarioLocalBuild();
+    scenarioLocalBuildQueued();
     scenarioPreference();
     scenarioModeBeatsPreference();
     scenarioRevision();

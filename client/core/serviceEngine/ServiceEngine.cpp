@@ -752,8 +752,11 @@ bool ServiceEngine::recordProbeProof(const QString &nodeId, const QString &sourc
 void ServiceEngine::noteCheckStarved(bool starved)
 {
     m_checkStarved = starved;
-    if (starved) // T1: a starving check of a leg goes when a proven path waits - the race's first proof leads
-        feedOwner(path::AttemptEvent::proofReady(nowMs(), true, m_race.winner()));
+    // T1: a starving check of a leg goes when a path proven by the race of THIS attempt waits. Which paths those are
+    // is the owner's own knowledge (AttemptOwner.h: the proofs it was told in this attempt on this network) - no path
+    // is named here: the race object outlives its tap, and its winner would be an earlier attempt's (round 12).
+    if (starved)
+        feedOwner(path::AttemptEvent::proofReady(nowMs(), true));
 }
 
 void ServiceEngine::startOwnerAfterRace(const char *why, const QString &lead)
@@ -1757,19 +1760,44 @@ bool ServiceEngine::onPermissionDenied()
     return m_state != before;
 }
 
-bool ServiceEngine::onLocalBuild(bool building)
+bool ServiceEngine::onLocalBuild(LocalBuildReport report, quint64 leg)
 {
     if (m_owner.phase() != path::AttemptPhase::Starting)
         return false;
-    if (building == m_owner.legBuilding())
-        return false; // a repeated report changes nothing
+    const char *what = report == LocalBuildReport::Building ? "building"
+                       : report == LocalBuildReport::Built  ? "built"
+                                                            : "not_started";
+    if (leg != m_owner.currentLeg().leg) {
+        attemptJournal(QStringLiteral("leg_build_other report=%1 of_leg=%2 leg=%3 (a report of another start - not this leg's build)")
+                           .arg(QLatin1String(what)).arg(leg).arg(m_owner.currentLeg().leg));
+        return false;
+    }
     const EngineState before = m_state;
-    attemptJournal(building ? QStringLiteral("leg_build begin leg=%1 node=%2 (the device builds its tunnel: the start clock stands)")
-                                  .arg(m_owner.currentLeg().leg).arg(m_owner.currentPath().id.id)
-                            : QStringLiteral("leg_build end leg=%1 node=%2 build_ms=%3 (the server's start deadline runs from now)")
-                                  .arg(m_owner.currentLeg().leg).arg(m_owner.currentPath().id.id)
-                                  .arg(m_owner.legLocalBuildMs()));
-    feedOwner(path::AttemptEvent::localBuild(nowMs(), m_owner.currentLeg(), building));
+    switch (report) {
+    case LocalBuildReport::Building:
+        if (m_legBuildBegun == leg)
+            return false; // a repeated report changes nothing
+        m_legBuildBegun = leg;
+        attemptJournal(QStringLiteral("leg_build begin leg=%1 node=%2 (the device builds its tunnel: the start clock stands)")
+                           .arg(leg).arg(m_owner.currentPath().id.id));
+        if (!m_owner.legBuilding())
+            feedOwner(path::AttemptEvent::localBuild(nowMs(), m_owner.currentLeg(), true));
+        break;
+    case LocalBuildReport::Built:
+        if (!m_owner.legBuilding())
+            return false; // nothing local runs for this leg (a repeated report)
+        attemptJournal(QStringLiteral("leg_build end leg=%1 node=%2 build_ms=%3 (the server's start deadline runs from now)")
+                           .arg(leg).arg(m_owner.currentPath().id.id).arg(m_owner.legLocalBuildMs()));
+        feedOwner(path::AttemptEvent::localBuild(nowMs(), m_owner.currentLeg(), false));
+        break;
+    case LocalBuildReport::NotStarted:
+        // the tunnel of this leg never started: the device's outcome, nothing about the server; the stop that follows
+        // also ends what the service may still be building for an earlier start
+        attemptJournal(QStringLiteral("leg_build not_started leg=%1 node=%2 build_ms=%3 (the device did not start this tunnel - a local outcome, nothing recorded against the path)")
+                           .arg(leg).arg(m_owner.currentPath().id.id).arg(m_owner.legLocalBuildMs()));
+        feedOwner(path::AttemptEvent::pathFailed(nowMs(), m_owner.currentLeg(), path::PathOutcome::Inconclusive));
+        break;
+    }
     return m_state != before;
 }
 
