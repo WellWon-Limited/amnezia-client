@@ -1273,6 +1273,118 @@ static void p7CardNeverNamesThePinForALiveSession()
     CHECK(cardNodeSource(false, false, false, false, false) == CardNodeSource::None);
 }
 
+// Review F1 of the android2 lane (21.11): Connect tapped with no physical network. The observation is offline, the
+// attempt ends at once inside the start with NoNetwork; syncAttempt judges that result (failedAttemptIntent: keep the
+// request and wait for the uplink, «Нет сети — подключимся, когда она появится») - and guardedStart dropped the intent
+// right after it, so the uplink's return started nothing. The start's refusal adds nothing to a result already judged.
+static void f1StartRefusalJudgedByItsResult()
+{
+    // the start ended in a result of THIS attempt that syncAttempt judged: the result decides (intent, text)
+    CHECK(startRefusal(/*endedAttempt=*/7, /*judgedAttempt=*/7) == StartRefusal::JudgedByResult);
+    // the judged result kept the request: the uplink's return is what starts it
+    CHECK(failedAttemptIntent(/*serversWereJudged=*/true, /*uplinkUp=*/false, false) == FailedAttemptIntent::Wait);
+    // a refusal no result explains (no tunnel adapter, no subscription and no nodes: connect() never fed the owner)
+    CHECK(startRefusal(0, 0) == StartRefusal::DropIntent);
+    CHECK(startRefusal(0, 6) == StartRefusal::DropIntent); // an earlier attempt's judgement is not this start's
+    // a result syncAttempt did not judge (superseded by a newer intent): the start's own rule
+    CHECK(startRefusal(7, 6) == StartRefusal::DropIntent);
+}
+
+// Review F2 (21.11): after an offline observation (empty key) the network returned as a kind the app cannot name
+// (Bluetooth tethering: authoritative uplink up, medium Unknown). "Unknown is not a network change" kept the EMPTY key
+// and every start ended NoNetwork until the app restarted. Unknown keeps the last KNOWN network; with none it is the
+// usable placeholder "unknown".
+static void f2UnknownAfterOffline()
+{
+    using namespace avpn::path;
+    NetworkObservation wifi;
+    wifi.medium = NetMedium::Wifi;
+    wifi.gateway = QStringLiteral("gw-a");
+    wifi.subnet = QStringLiteral("192.168.1.0/24");
+    const NetworkObservation unknown; // medium Unknown
+    NetworkTracker t;
+    CHECK(t.observe(withPhysicalUplink(wifi, true, true)));
+    const QString wifiKey = t.current().local;
+    CHECK(t.observe(withPhysicalUplink(wifi, /*authoritative=*/true, /*up=*/false)) && !t.current().usable());
+    const quint64 offlineGen = t.current().generation;
+    // the uplink is back, its kind unknown: a usable network, a new generation
+    CHECK(t.observe(withPhysicalUplink(unknown, true, true)));
+    CHECK(t.current().usable() && t.current().local == QLatin1String("unknown") && t.current().generation == offlineGen + 1);
+    CHECK(!t.observe(withPhysicalUplink(unknown, true, true))); // a repeated unknown changes nothing
+    // the real kind becomes known: its own key, one more change
+    CHECK(t.observe(withPhysicalUplink(wifi, true, true)) && t.current().local == wifiKey
+          && t.current().generation == offlineGen + 2);
+    // Unknown with a known network (iOS under any VPN, the uplink up): the network is kept, no change - as before
+    CHECK(!t.observe(withPhysicalUplink(unknown, true, true)) && t.current().local == wifiKey);
+    CHECK(!t.observe(withPhysicalUplink(unknown, /*authoritative=*/false, false)) && t.current().local == wifiKey);
+}
+
+// android3 runs a, f (21.11): the owner's stop never reached the service and was given up (attempt_stop_unconfirmed); the
+// facade's view stayed "Disconnecting" - reconcile waits for a terminal there, so the uplink's return and a tap did
+// nothing. The service's next status snapshot resolves the view.
+static void android3StatusResolvesAGivenUpStop()
+{
+    using A = AndroidStatusAction;
+    const TeardownLatch none;
+    // the block, as it was: a transitional view is not actionable (reconcile waits for its terminal)
+    CHECK(!reconcileActionable(ObservedTunnel::Transitional, none));
+    // the service runs nothing: our own stop is over (not a loss) - and then a start is possible again
+    CHECK(androidStatusAction(false, /*serviceDisconnected=*/true, /*engineConnected=*/false, ObservedTunnel::Transitional,
+                              /*attemptRunning=*/false) == A::ConfirmOwnStop);
+    CHECK(reconcileActionable(ObservedTunnel::Disconnected, none));
+    // the service runs the tunnel (the orphan came up): adopted, as any live tunnel the engine does not hold
+    CHECK(androidStatusAction(/*serviceConnected=*/true, false, false, ObservedTunnel::Transitional, false) == A::Adopt);
+    // the existing rules stay: a session the service no longer runs; views that agree
+    CHECK(androidStatusAction(false, true, /*engineConnected=*/true, ObservedTunnel::Connected, false) == A::Disconnected);
+    CHECK(androidStatusAction(false, true, false, ObservedTunnel::Disconnected, false) == A::Nothing);
+    CHECK(androidStatusAction(true, false, true, ObservedTunnel::Connected, false) == A::Nothing);
+    // an attempt walks (its own legs resolve the view) or the snapshot is in between (its terminal comes as an event)
+    CHECK(androidStatusAction(false, true, false, ObservedTunnel::Transitional, /*attemptRunning=*/true) == A::Nothing);
+    CHECK(androidStatusAction(false, false, false, ObservedTunnel::Transitional, false) == A::Nothing);
+    // a stop that ends late is not a loss: the result's decision on the request stands
+    CHECK(classifyLoss(/*weAreOperating=*/true, QStringLiteral("error"), false, false, /*uplinkUp=*/true) == LossClass::Own);
+}
+
+// Review R2 (21.11): the person tapped Stop the moment the handshake completed; the CONNECTED already in flight came after
+// our stop and the Android adoption set the intent back on (the person's Stop overruled). The person's last will owns
+// the outcome: a late Connected after a stop of ours while the person wants the VPN off is stopped, never adopted.
+static void r2LateConnectedAfterThePersonsStop()
+{
+    using A = ObservedTunnelAdoption;
+    // the person's OFF, our stop still unconfirmed: the tunnel is stopped (reconcile), the intent stays off
+    CHECK(adoptObservedTunnel(/*ourStopPending=*/true, /*wantConnected=*/false) == A::StopIt);
+    // our stop was the engine's (no network, failover, a restart for another choice): the request is on - adopted
+    CHECK(adoptObservedTunnel(false, true) == A::Adopt);
+    CHECK(adoptObservedTunnel(true, true) == A::Adopt);
+    // no stop of ours pending (a session started outside the app after OFF - the tile): as before, adopted
+    CHECK(adoptObservedTunnel(false, false) == A::Adopt);
+}
+
+// Review R3 (21.11): Connect, Stop during the first bind, the app to the background; on return the service's STATUS said
+// "connected" and the STATUS entry adopted it - setting the intent on before the person's-will rule was asked. Both
+// entries (native state, STATUS) now decide by the same rule.
+static void r3StatusAdoptionObeysThePersonsStop()
+{
+    using A = AndroidStatusAction;
+    // STATUS connected, the person's OFF with our stop unconfirmed: stop it, the intent stays off
+    CHECK(androidStatusDecision(/*serviceConnected=*/true, false, /*engineConnected=*/false, ObservedTunnel::Transitional,
+                                false, /*ourStopPending=*/true, /*wantConnected=*/false) == A::StopIt);
+    // the stop was the engine's (no network: the request is kept on): adopted
+    CHECK(androidStatusDecision(true, false, false, ObservedTunnel::Transitional, false, /*ourStopPending=*/false,
+                                /*wantConnected=*/true) == A::Adopt);
+    CHECK(androidStatusDecision(true, false, false, ObservedTunnel::Transitional, false, true, true) == A::Adopt);
+    // found at launch, nothing of ours pending: adopted as before
+    CHECK(androidStatusDecision(true, false, false, ObservedTunnel::Unknown, false, false, false) == A::Adopt);
+    // the other answers are androidStatusAction's, unchanged
+    CHECK(androidStatusDecision(false, true, false, ObservedTunnel::Transitional, false, true, false) == A::ConfirmOwnStop);
+    CHECK(androidStatusDecision(false, true, true, ObservedTunnel::Connected, false, false, true) == A::Disconnected);
+    // one rule for both entries: the STATUS StopIt is exactly the native entry's StopIt
+    for (const bool pending : { false, true })
+        for (const bool want : { false, true })
+            CHECK((androidStatusDecision(true, false, false, ObservedTunnel::Transitional, false, pending, want) == A::StopIt)
+                  == (adoptObservedTunnel(pending, want) == ObservedTunnelAdoption::StopIt));
+}
+
 static void checkBlameRule()
 {
     using avpn::CheckBlame;
@@ -1671,6 +1783,11 @@ int main()
     r20PhysicalLossDuringConnect();
     p5bOfflineObservation();
     p7CardNeverNamesThePinForALiveSession();
+    f1StartRefusalJudgedByItsResult();
+    f2UnknownAfterOffline();
+    android3StatusResolvesAGivenUpStop();
+    r2LateConnectedAfterThePersonsStop();
+    r3StatusAdoptionObeysThePersonsStop();
     a1ErrorDoesNotLatchAdoption();
     a4AdoptNewSessionAfterOff();
     rev1UnconfirmedStopIsDriven();

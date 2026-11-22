@@ -1602,7 +1602,17 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     connect(AndroidController::instance(), &AndroidController::status, this,
             [this](AndroidController::ConnectionState st) {
                 const bool thinkConnected = (state() == QLatin1String("connected"));
-                if (st == AndroidController::ConnectionState::CONNECTED && !thinkConnected) {
+                // review R3: the STATUS entry asks the same person's-will rule as the native-state entry, before the intent
+                const AndroidStatusAction action = androidStatusDecision(
+                    st == AndroidController::ConnectionState::CONNECTED, st == AndroidController::ConnectionState::DISCONNECTED,
+                    thinkConnected, observedTunnelOf(m_lastTunnelState), m_engine.attemptRunning(),
+                    m_latch.awaitingStopConfirm, m_wantConnected);
+                if (action == AndroidStatusAction::StopIt) {
+                    // the person's Stop of a start that ran on anyway: the service is stopped, the intent stays off (the
+                    // stop the person asked for is still unconfirmed: its Disconnected ends it, VpnConnection's listener)
+                    reliabilityEvent(QStringLiteral("adopt_refused why=status reason=person_stopped"));
+                    AndroidController::instance()->stop();
+                } else if (action == AndroidStatusAction::Adopt) {
                     m_wantConnected = true;
                     syncIntent(); // I7
                     m_engine.setLocalBuildReported(AndroidController::reportsTunnelBuild()); // android2 V2: its failover legs
@@ -1615,8 +1625,13 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                                                   ? QStringLiteral("-")
                                                   : m_serviceSessionMeta.value(QStringLiteral("node_id")).toString()));
                     onConnectionStateChanged(Vpn::Connected);
-                } else if (st == AndroidController::ConnectionState::DISCONNECTED && thinkConnected) {
+                } else if (action == AndroidStatusAction::Disconnected) {
                     onConnectionStateChanged(Vpn::Disconnected);
+                } else if (action == AndroidStatusAction::ConfirmOwnStop) {
+                    // android3 runs a, f: the stop the owner gave up on is over - the facade's view leaves "Disconnecting"
+                    reliabilityEvent(QStringLiteral("native_status_confirms_stop native=%1").arg(int(m_lastTunnelState)));
+                    applyNativeState(Vpn::Disconnected, /*confirmsOwnStop=*/true);
+                    QTimer::singleShot(0, this, [this]() { reconcile(); });
                 }
             },
             Qt::QueuedConnection);
@@ -3527,6 +3542,16 @@ bool AvpnEngineQml::syncAttempt()
     }
     // The owner asked for the data check again on the same tunnel: the running check is void at once (its late
     // answer is dropped by the epoch), the new one starts from the top of the event loop.
+    // android3 runs a, f: the owner gave a stop up - nothing will tell the facade how the platform's tunnel ended. With
+    // the attempt over, ask the service once (its snapshot resolves the view: AndroidStatusAction, restoreConnection).
+    if (m_engine.takeStopGivenUp()) {
+#ifdef Q_OS_ANDROID
+        if (!m_engine.attemptRunning()) {
+            reliabilityEvent(QStringLiteral("native_status_requested why=stop_unconfirmed native=%1").arg(int(m_lastTunnelState)));
+            AndroidController::instance()->requestStatus();
+        }
+#endif
+    }
     if (m_engine.takeCheckRerun()) {
         ++m_verifyEpoch;
         QTimer::singleShot(0, this, [this]() {
@@ -3565,6 +3590,7 @@ bool AvpnEngineQml::syncAttempt()
     const std::optional<avpn::path::AttemptResult> current = resultIsCurrent ? result : std::optional<avpn::path::AttemptResult>();
     if (const std::optional<avpn::path::AttemptResult> &r = current) {
         changedAny = true;
+        m_judgedAttempt = r->attempt; // this result decides the request (a start that ended with it adds nothing)
         if (m_exactReq.active() && r->reason != avpn::path::FailReason::StoppedByUser)
             endExactRowRequest(r->connected);
         if (!r->connected && r->reason != avpn::path::FailReason::StoppedByUser)
@@ -4208,11 +4234,12 @@ void AvpnEngineQml::adoptNativeIdentity()
 
 // Единая точка адопта наблюдённого живого туннеля (Connected от ОС, не наша операция).
 // true = движок принял факт «подключено» (адопт выполнен).
-bool AvpnEngineQml::tryAdoptObservedTunnel(const char *why)
+bool AvpnEngineQml::tryAdoptObservedTunnel(const char *why, bool ourStopPending)
 {
     if (!avpn::TuningStore::flag(QStringLiteral("adopt_live_tunnel")))
         return false;
 #if defined(Q_OS_IOS) || defined(MACOS_NE)
+    Q_UNUSED(ourStopPending) // iOS: the latch itself and the session generation decide (decideTunnelAdoption)
     const QVariantMap metadata = IosController::Instance()->sessionMetadata();
     // Ревью CL-A r2 (A4): сравниваем только однородные поколения (runtime↔runtime или конфигурации).
     const TunnelAdoption verdict = decideTunnelAdoption(
@@ -4262,9 +4289,24 @@ bool AvpnEngineQml::tryAdoptObservedTunnel(const char *why)
     // Не-iOS платформы: поведение базы 3c8cc74e — адопт, если наша операция не в полёте.
     if (m_op != Op::None)
         return false;
+    // Review R2: after the person's Stop a late Connected of that session is stopped, not adopted (reconcile stops it)
+    if (adoptObservedTunnel(ourStopPending, m_wantConnected) == ObservedTunnelAdoption::StopIt) {
+        reliabilityEvent(QStringLiteral("adopt_refused why=%1 reason=person_stopped").arg(QLatin1String(why)));
+        QTimer::singleShot(0, this, [this]() { reconcile(); });
+        return false;
+    }
     m_wantConnected = true;
     syncIntent(); // I7
+#ifdef Q_OS_ANDROID
+    // android3 runs a, f: a session found running by a native Connected (not a STATUS) is named by the metadata the
+    // service sent with that state (android2 P7), as in the STATUS adoption
+    m_engine.setLocalBuildReported(AndroidController::reportsTunnelBuild());
+    const bool adopted = m_engine.adoptTunnelConnected(m_serviceSessionMeta.value(QStringLiteral("node_id")).toString(),
+                                                       m_serviceSessionMeta.value(QStringLiteral("proto")).toString(),
+                                                       m_serviceSessionMeta.value(QStringLiteral("endpoint")).toString());
+#else
     const bool adopted = m_engine.adoptTunnelConnected();
+#endif
     syncAttempt();
     return adopted;
 #endif
@@ -5835,6 +5877,11 @@ void AvpnEngineQml::clearBenchHistory()
 
 void AvpnEngineQml::onConnectionStateChanged(Vpn::ConnectionState s) // AVPN
 {
+    applyNativeState(s, /*confirmsOwnStop=*/false);
+}
+
+void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnStop)
+{
     // Review E2 of 18.11: an event of an older leg (a duplicate error, a late answer) is dropped before any state
     // changes; a confirmed teardown of that older tunnel still frees what was held for its stop.
     if (m_engine.nativeEventStale(m_tunnel.nativeLegSeen())) {
@@ -5868,6 +5915,7 @@ void AvpnEngineQml::onConnectionStateChanged(Vpn::ConnectionState s) // AVPN
     // AVPN (фикс-волна 2026-09-22, A1/A9): состояние движка ДО колбэка — Error/Disconnected посреди
     // СВОЕГО свитча/failover движка не является внешним обрывом (решение ниже).
     const QString engineStateBefore = m_engine.debugSnapshot().state;
+    bool ourStopPendingBefore = false; // review R2: a stop of ours awaited this state (latch before it is observed)
 #ifdef Q_OS_IOS
     // AVPN (iOS data watch, 141, stage 2): Reasserting (shown as Connecting) -> Connected of a session the
     // engine holds: the extension re-applied its network settings, as an in-place switch does. One fresh
@@ -5885,6 +5933,7 @@ void AvpnEngineQml::onConnectionStateChanged(Vpn::ConnectionState s) // AVPN
         // One mapping for both uses (audit of 137); Unknown and Transitional are the same no-op here.
         // With the state before it: an Error with no native attempt since the last terminal (a provider seat or
         // profile refused before the core started) proves nothing new and asks for no status (D4 of 16.11).
+        ourStopPendingBefore = m_latch.awaitingStopConfirm; // review R2: read before the state clears the latch
         observeTunnelState(m_latch, observedTunnelOf(m_lastTunnelState), observedTunnelOf(s), errorProvesTeardown);
         if (s == Vpn::Disconnected) {
             syncControlPlaneEdge(false);   // E10: the stored edge again before the release goes out directly
@@ -5931,7 +5980,7 @@ void AvpnEngineQml::onConnectionStateChanged(Vpn::ConnectionState s) // AVPN
         // (DebugSnapshot.h::decideTunnelAdoption): Error адопт не блокирует; OFF-намерение не
         // блокирует НОВУЮ сессию (Настройки/Shortcuts); стоп этой же сессии в пути — блокирует.
         if (!m_engine.onTunnelConnected() && !m_engine.isVerifying())
-            tryAdoptObservedTunnel("connected");
+            tryAdoptObservedTunnel("connected", ourStopPendingBefore);
         else
             identifyAdoptedSession();
 #if defined(AMNEZIA_DESKTOP) && !defined(MACOS_NE)
@@ -6023,7 +6072,8 @@ void AvpnEngineQml::onConnectionStateChanged(Vpn::ConnectionState s) // AVPN
         reliabilityEvent(QStringLiteral("live_session_lost native=%1").arg(int(s)));
     if (s == Vpn::Disconnected || s == Vpn::Error) {
         const QString est = m_engine.debugSnapshot().state; // DebugSnapshot-структура (поле, не QVariantMap)
-        const bool weAreOperating = (m_op != Op::None) || liveSessionLost; // наш start/stop в полёте
+        const bool weAreOperating = (m_op != Op::None) || liveSessionLost // наш start/stop в полёте
+                                    || confirmsOwnStop; // android3: the end of the owner's own stop, seen late
         const bool engineStillSwitching = (s == Vpn::Disconnected && engineOwnTransitionState(est));
         const bool interrupted = m_engine.attemptRunning(); // the attempt owner walks on: our own operation
         // Волна-3 (2026-09-28): класс обрыва вместо «внешний / не внешний». Намерение снимает ТОЛЬКО
@@ -6883,16 +6933,28 @@ void AvpnEngineQml::guardedStart()
     // застекало второй loop.exec(). QScopedValueRollback гарантирует сброс даже при исключении.
     syncStandbyCandidates(); // upstream nodes: pack candidates against the pool in force (pure, no I/O)
     bool ok;
+    bool connectCalled; // review F1: only a connect() that ran can have ended in its own attempt's result
     {
         QScopedValueRollback<bool> syncGuard(m_inSyncNetCall, true);
         syncIntent(); // I1/I7: the value in force is read and pushed right before the attempt begins
-        ok = (m_engine.hasSubscription() || !m_engine.candidateNodes().isEmpty()) && m_engine.connect(err);
+        connectCalled = m_engine.hasSubscription() || !m_engine.candidateNodes().isEmpty();
+        ok = connectCalled && m_engine.connect(err);
     }
     if (!ok) {
         // Подъём не удался ДО туннеля (терминального колбэка не будет) — снимаем op-in-flight, считаем
         // попытку, показываем ошибку. Авто-ретрай не запускаем; орб станет «Connect».
+        // Review F1: an attempt that ended at once has a result, and syncAttempt judges it (the request kept for the
+        // uplink, or dropped with the result's own text) - that judgement stands (DebugSnapshot.h startRefusal).
         settleOperation("attempt_not_started");
+        const std::optional<avpn::path::AttemptResult> &ended = m_engine.pendingAttemptResult();
+        const quint64 endedAttempt = connectCalled && ended ? ended->attempt : 0;
         syncAttempt(); // the attempt's journal lines and its result (ended at once)
+        if (startRefusal(endedAttempt, m_judgedAttempt) == StartRefusal::JudgedByResult) {
+            reliabilityEvent(QStringLiteral("attempt_not_started judged_by_result attempt=%1 err=%2 want=%3")
+                                 .arg(endedAttempt).arg(err).arg(int(m_wantConnected)));
+            emit changed();
+            return;
+        }
         m_wantConnected = false;
         reliabilityEvent(QStringLiteral("intent_off why=attempt_not_started err=%1").arg(err));
         emit error(humanEngineError(err)); // AVPN awg31-xray-v1: no_transport/unsupported_proto → человеческий текст

@@ -57,11 +57,13 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.amnezia.vpn.protocol.getStatistics
+import org.amnezia.vpn.protocol.ProtocolState
 import org.amnezia.vpn.protocol.getStatus
 import org.amnezia.vpn.qt.QtAndroidController
 import org.amnezia.vpn.util.LibraryLoader.loadSharedLibrary
 import org.amnezia.vpn.util.Log
 import org.amnezia.vpn.util.Prefs
+import org.amnezia.vpn.util.ServiceCommandQueue
 import org.json.JSONException
 import org.json.JSONObject
 import org.qtproject.qt.android.bindings.QtActivity
@@ -90,6 +92,16 @@ class AmneziaActivity : QtActivity() {
     private var isWaitingStatus = true
     private var isServiceConnected = false
     private var isInBoundState = false
+    // AVPN (android3 runs a, f): the commands given while the service is not bound yet, delivered in order on the bind
+    // (ServiceCommandQueue) - a stop sent before the bind completed used to vanish and leave the start's tunnel running.
+    private sealed interface ServiceCommand {
+        object Disconnect : ServiceCommand
+        class Connect(val vpnConfig: String) : ServiceCommand
+    }
+    private val serviceCommands = ServiceCommandQueue<ServiceCommand>()
+    // AVPN (review R3): a start intent of ours was accepted by Android and no bind has completed since - a stop then goes
+    // the same way (an intent with ACTION_DISCONNECT), so it reaches the service whatever this activity does next
+    private var startIntentAccepted = false
     private var notificationStateReceiver: BroadcastReceiver? = null
     private lateinit var vpnServiceMessenger: IpcMessenger
     private var pfd: ParcelFileDescriptor? = null
@@ -208,6 +220,9 @@ class AmneziaActivity : QtActivity() {
                 if (isWaitingStatus) {
                     vpnServiceMessenger.send(Action.REQUEST_STATUS, replyTo = activityMessenger)
                 }
+                // AVPN (android3 runs a, f): what was given before the bind, in order
+                startIntentAccepted = false // review R3: from here the messenger reaches this service
+                serviceCommands.onBound().forEach(::sendServiceCommand)
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
@@ -215,6 +230,7 @@ class AmneziaActivity : QtActivity() {
                 isServiceConnected = false
                 vpnServiceMessenger.reset()
                 isWaitingStatus = true
+                dropServiceCommands("the service went away")
                 QtAndroidController.onServiceDisconnected()
                 doBindService()
             }
@@ -584,15 +600,31 @@ class AmneziaActivity : QtActivity() {
     private fun doBindService() {
         Log.d(TAG, "Bind service")
         vpnProto?.let { proto ->
-            Intent(this, proto.serviceClass).also {
-                bindService(it, serviceConnection, BIND_ABOVE_CLIENT and BIND_AUTO_CREATE)
+            // AVPN (review R1): `or` - the flags combine (upstream's `and` gave 0: no BIND_AUTO_CREATE, a bind to a service
+            // that is not running waited for nothing); the bound state is what bindService answered
+            isInBoundState = Intent(this, proto.serviceClass).let {
+                bindService(it, serviceConnection, BIND_ABOVE_CLIENT or BIND_AUTO_CREATE)
             }
-            isInBoundState = true
+            if (!isInBoundState) {
+                Log.w(TAG, "Bind service: refused")
+                dropServiceCommands("the bind was refused")
+            }
         }
     }
 
+    // AVPN (review R1): the commands kept for a bind that is given up are moot (ServiceCommandQueue)
+    @MainThread
+    private fun dropServiceCommands(why: String) {
+        val dropped = serviceCommands.clear()
+        if (dropped.isNotEmpty())
+            Log.w(TAG, "Service commands dropped ($why): ${dropped.joinToString { it.javaClass.simpleName }}")
+    }
+
+    // Review R1: whatever the reason (the activity stops, the binding died, another protocol's service), the bind is given
+    // up - what was kept for it is dropped.
     @MainThread
     private fun doUnbindService() {
+        dropServiceCommands("unbind")
         if (isInBoundState) {
             Log.d(TAG, "Unbind service")
             isWaitingStatus = true
@@ -711,13 +743,20 @@ class AmneziaActivity : QtActivity() {
             if (isServiceConnected) {
                 if (proto.serviceClass == vpnProto?.serviceClass) {
                     vpnProto = proto
-                    connectToVpn(vpnConfig)
+                    giveServiceCommand(ServiceCommand.Connect(vpnConfig))
                     return
                 }
                 doUnbindService()
             }
             vpnProto = proto
             isWaitingStatus = false
+            // AVPN (android3 runs a, f): a stop given before the bind still waits - this start goes behind it, not as a
+            // second intent ahead of it
+            if (serviceCommands.startWaits(ServiceCommand.Connect(vpnConfig), bound = false,
+                                           binding = isInBoundState && !isServiceConnected)) {
+                Log.i(TAG, "Start VPN: waits behind a command given before the service was bound")
+                return
+            }
             startVpnService(vpnConfig, proto)
             doBindService()
         } ?: QtAndroidController.onServiceError()
@@ -758,6 +797,7 @@ class AmneziaActivity : QtActivity() {
         }.also {
             try {
                 ContextCompat.startForegroundService(this, it)
+                startIntentAccepted = true // review R3
             } catch (e: SecurityException) {
                 Log.e(TAG, "Failed to start ${proto.serviceClass.simpleName}: $e")
                 QtAndroidController.onServiceError()
@@ -768,7 +808,44 @@ class AmneziaActivity : QtActivity() {
     @MainThread
     private fun disconnectFromVpn() {
         Log.d(TAG, "Disconnect from VPN")
-        vpnServiceMessenger.send(Action.DISCONNECT)
+        giveServiceCommand(ServiceCommand.Disconnect)
+    }
+
+    // AVPN (android3 runs a, f): every messenger command of the start/stop protocol goes through the queue - sent now when
+    // bound and nothing waits ahead of it, kept for the bind in progress, or logged when there is no service to give it to.
+    @MainThread
+    private fun giveServiceCommand(command: ServiceCommand) {
+        when (serviceCommands.offer(command, bound = isServiceConnected, binding = isInBoundState && !isServiceConnected,
+                                    afterStartIntent = command is ServiceCommand.Disconnect && startIntentAccepted)) {
+            ServiceCommandQueue.Disposition.SEND -> sendServiceCommand(command)
+            ServiceCommandQueue.Disposition.AS_INTENT -> sendStopIntent()
+            ServiceCommandQueue.Disposition.QUEUED -> Log.i(TAG, "Service command ${command.javaClass.simpleName}: kept until the service is bound")
+            ServiceCommandQueue.Disposition.NO_SERVICE -> Log.w(TAG, "Service command ${command.javaClass.simpleName}: no service bound or binding - not sent")
+        }
+    }
+
+    // AVPN (review R3): the stop of a start intent Android accepted, as the next start-service intent of that service
+    // (AmneziaVpnService.onStartCommand, ACTION_DISCONNECT): ordered after the start, independent of the bind.
+    @MainThread
+    private fun sendStopIntent() {
+        val proto = vpnProto ?: run {
+            Log.w(TAG, "Disconnect from VPN: no service class - not sent")
+            return
+        }
+        Log.i(TAG, "Disconnect from VPN: as an intent to ${proto.serviceClass.simpleName} (its start intent is in flight)")
+        try {
+            ContextCompat.startForegroundService(this, Intent(this, proto.serviceClass).setAction(ACTION_DISCONNECT))
+        } catch (e: RuntimeException) {
+            Log.e(TAG, "Disconnect from VPN: the stop intent was refused: $e")
+        }
+    }
+
+    @MainThread
+    private fun sendServiceCommand(command: ServiceCommand) {
+        when (command) {
+            is ServiceCommand.Disconnect -> vpnServiceMessenger.send(Action.DISCONNECT)
+            is ServiceCommand.Connect -> connectToVpn(command.vpnConfig)
+        }
     }
 
     /**
@@ -787,6 +864,24 @@ class AmneziaActivity : QtActivity() {
             checkVpnPermission {
                 checkNotificationPermission {
                     startVpn(vpnConfig)
+                }
+            }
+        }
+    }
+
+    // AVPN (android3 runs a, f): the service's status snapshot, as after a bind (the engine gave up waiting for a stop).
+    // Not bound yet: the bind in progress sends REQUEST_STATUS itself; no service at all: nothing of ours runs.
+    @Suppress("unused")
+    fun requestStatus() {
+        mainScope.launch {
+            isWaitingStatus = true
+            when {
+                isServiceConnected -> vpnServiceMessenger.send(Action.REQUEST_STATUS, replyTo = activityMessenger)
+                isInBoundState -> Log.i(TAG, "Request status: on the bind in progress")
+                vpnProto != null -> doBindService()
+                else -> {
+                    isWaitingStatus = false
+                    QtAndroidController.onStatus(ProtocolState.DISCONNECTED)
                 }
             }
         }

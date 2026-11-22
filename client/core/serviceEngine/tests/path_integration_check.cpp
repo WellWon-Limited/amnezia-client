@@ -6,6 +6,7 @@
 // the same node first, then without it), refused provider seats, the user's stop, an exact server, a network change,
 // an adopted session judged by its data check, a stop that is never confirmed, and that a user action clears no
 // evidence. Build/run: build_path_integration.sh. QtCore/QtNetwork, no event loop needed.
+#include "../DebugSnapshot.h" // startRefusal, failedAttemptIntent (review F1)
 #include "../ServiceEngine.h"
 #include "../SubscriptionParser.h"
 #include "../TuningStore.h"
@@ -1163,6 +1164,87 @@ int main(int argc, char **argv)
             r.pass(1000);
             CHECK(r.tun.downs == 0 && r.eng.state() == EngineState::Connected && !r.eng.attemptRunning());
         }
+    }
+    // Review F1 (21.11): Connect tapped while the authoritative uplink says "no physical network". The start ends at
+    // once with a result of its own attempt (NoNetwork) - the facade's syncAttempt judges it (Wait: the request kept),
+    // and the start's refusal adds nothing (startRefusal). The uplink returns: the start (after the facade's 1.5 s
+    // rule) connects. Control: a refusal without a result (no tunnel adapter) is the start's own and drops the intent.
+    {
+        path::NetworkObservation home;
+        home.medium = path::NetMedium::Wifi;
+        home.gateway = QStringLiteral("192.168.1.1");
+        home.subnet = QStringLiteral("192.168.1.0/24");
+        Rig r(pool);
+        r.eng.observeNetwork(path::withPhysicalUplink(home, /*authoritative=*/true, /*up=*/false));
+        QString err;
+        CHECK(!r.eng.connect(err) && err == QLatin1String("no_network"));
+        const std::optional<path::AttemptResult> ended = r.eng.takeAttemptResult();
+        CHECK(ended.has_value() && ended->reason == path::FailReason::NoNetwork && r.tun.ups.isEmpty());
+        // the facade: syncAttempt judges this result (it serves the intent of the tap) and keeps the request
+        const quint64 judged = ended ? ended->attempt : 0;
+        CHECK(failedAttemptIntent(true, /*uplinkUp=*/false, r.eng.attemptAfterLiveLoss()) == FailedAttemptIntent::Wait);
+        CHECK(startRefusal(ended ? ended->attempt : 0, judged) == StartRefusal::JudgedByResult); // the intent stays
+        // the uplink returns; the facade's reconcile (1.5 s later) starts again
+        r.eng.observeNetwork(path::withPhysicalUplink(home, true, true));
+        r.now += 1500;
+        CHECK(r.eng.connect(err) && r.last() == QLatin1String("17"));
+        r.up();
+        CHECK(r.eng.verifySucceeded(300));
+        CHECK(r.result().connected);
+
+        ServiceEngine bare; // no tunnel adapter: refused before any attempt - no result to judge
+        CHECK(!bare.connect(err) && !bare.takeAttemptResult().has_value());
+        CHECK(startRefusal(0, judged) == StartRefusal::DropIntent);
+    }
+    // Review F2 (21.11): offline, then the uplink returns as a kind the app cannot name (Bluetooth tethering). A start
+    // then is not refused with no_network: it runs on the placeholder network "unknown".
+    {
+        path::NetworkObservation home;
+        home.medium = path::NetMedium::Wifi;
+        home.gateway = QStringLiteral("192.168.1.1");
+        home.subnet = QStringLiteral("192.168.1.0/24");
+        Rig r(pool);
+        r.eng.observeNetwork(path::withPhysicalUplink(home, true, false));
+        CHECK(!r.eng.network().usable());
+        r.eng.observeNetwork(path::withPhysicalUplink(path::NetworkObservation{}, /*authoritative=*/true, /*up=*/true));
+        CHECK(r.eng.network().usable() && r.eng.network().local == QLatin1String("unknown"));
+        QString err;
+        CHECK(r.eng.connect(err) && err.isEmpty() && r.last() == QLatin1String("17"));
+        r.up();
+        CHECK(r.eng.verifySucceeded(300));
+        CHECK(r.result().connected);
+    }
+    // android3 runs a, f (21.11): the stop of the leg never reached the service (sent before its bind), the owner gave the
+    // stop up (attempt_stop_unconfirmed) and ended NoNetwork; later the service's tunnel came up by itself. That native
+    // Connected (VpnConnection now reports it, the facade adopts with the session's metadata) makes the session the
+    // owner's leg: one data check, then Connected on its real node - never left running behind «Connect».
+    {
+        path::NetworkObservation home;
+        home.medium = path::NetMedium::Wifi;
+        home.gateway = QStringLiteral("192.168.1.1");
+        home.subnet = QStringLiteral("192.168.1.0/24");
+        Rig r(pool);
+        QString err;
+        CHECK(r.eng.connect(err) && r.last() == QLatin1String("17"));
+        r.pass(1000);
+        r.eng.observeNetwork(path::withPhysicalUplink(home, true, false));
+        CHECK(r.tun.downs == 1);
+        r.pass(10500); // no Disconnected ever comes
+        CHECK(journalHas(r.journal, "attempt_stop_unconfirmed leg="));
+        const path::AttemptResult lost = r.result();
+        CHECK(!lost.connected && lost.reason == path::FailReason::NoNetwork && !r.eng.attemptRunning());
+        r.eng.observeNetwork(path::withPhysicalUplink(home, true, true));
+        // the orphan tunnel reports itself: adopted with its identity, judged by its data check
+        r.eng.adoptTunnelConnected(QStringLiteral("17"), QStringLiteral("awg"), QStringLiteral("1.1.1.17:585"));
+        CHECK(r.eng.isVerifying() && r.eng.currentNodeId() == QLatin1String("17"));
+        CHECK(r.eng.verifySucceeded(300));
+        const path::AttemptResult res = r.result();
+        CHECK(res.connected && res.path.id.id == QLatin1String("17") && r.tun.ups.size() == 1);
+        // review R2: the same fact delivered again (a second Connected of that session) adopts nothing new: no new
+        // attempt, no stop, the live session stays
+        CHECK(!r.eng.adoptTunnelConnected(QStringLiteral("17"), QStringLiteral("awg"), QStringLiteral("1.1.1.17:585")));
+        CHECK(!r.eng.attemptRunning() && r.eng.state() == EngineState::Connected && r.tun.downs == 1);
+        CHECK(!r.eng.takeAttemptResult().has_value());
     }
     std::printf("path_integration_check: %d/%d passed\n", g_total - g_failed, g_total);
     return g_failed ? 1 : 0;
