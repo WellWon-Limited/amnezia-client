@@ -267,13 +267,15 @@ extension TribeDevXrayLab {
         var counts = [String: Int]()
         let patterns: [(NSRegularExpression?, String)] = [
             (try? NSRegularExpression(pattern: #"tunneling request to (tcp|udp):\S*:(\d+)"#), "leg"),
-            (try? NSRegularExpression(pattern: #"handling DNS traffic to (tcp|udp):\S*:(\d+)"#), "dnsout")]
+            (try? NSRegularExpression(pattern: #"handling DNS traffic to (tcp|udp):\S*:(\d+)"#), "dnsout"),
+            (try? NSRegularExpression(pattern: #"taking detour \[([A-Za-z0-9_-]+)\] for \[(tcp|udp):"#), "detour")]
         for line in text.split(separator: "\n") {
             let l = String(line)
             let r = NSRange(l.startIndex..., in: l)
             for (rx, kind) in patterns {
                 guard let m = rx?.firstMatch(in: l, range: r),
                       let n = Range(m.range(at: 1), in: l), let p = Range(m.range(at: 2), in: l) else { continue }
+                if kind == "detour" { counts["detour:\(l[n].lowercased()):\(l[p])", default: 0] += 1; continue }
                 let port = String(l[p])
                 counts["\(kind):\(l[n]):\(["53", "443", "80"].contains(port) ? port : "other")", default: 0] += 1
             }
