@@ -168,6 +168,20 @@ enum TribeDevXrayLab {
                 notes.append("onerule")
             }
         }
+        for t in tokens where t.hasPrefix("socksidle=") {
+            guard let secs = Int(t.dropFirst("socksidle=".count)), secs > 0,
+                  var ibs = json["inbounds"] as? [[String: Any]], !ibs.isEmpty else { continue }
+            var st = ibs[0]["settings"] as? [String: Any] ?? [:]
+            st["userLevel"] = 7
+            ibs[0]["settings"] = st
+            json["inbounds"] = ibs
+            var policy = json["policy"] as? [String: Any] ?? [:]
+            var levels = policy["levels"] as? [String: Any] ?? [:]
+            levels["7"] = ["connIdle": secs]
+            policy["levels"] = levels
+            json["policy"] = policy
+            notes.append("socksidle=\(secs)")
+        }
         var port: Int?
         if set.contains("metrics"), let p = freeLoopbackPort() {
             json["metrics"] = ["listen": "127.0.0.1:\(p)"]
@@ -225,9 +239,15 @@ enum TribeDevXrayLab {
 extension TribeDevXrayLab {
     // hev `misc` overrides: `rw=<ms>` replaces read-write-timeout (tcp and udp, as xray_rw_timeout_ms does on 142),
     // `udpidle=<ms>` adds udp-read-write-timeout (udp only).
-    static func hevOverrides(_ tokens: [String], readWriteTimeout: inout Int) -> [String] {
+    static func hevOverrides(_ tokens: [String], readWriteTimeout: inout Int, base: inout [String]) -> [String] {
         var extra = [String]()
         var touched = false
+        for t in tokens where t.hasPrefix("maxsess=") {
+            guard let v = Int(t.dropFirst("maxsess=".count)), v > 0 else { continue }
+            base.removeAll { $0.hasPrefix("max-session-count:") }
+            extra.append("max-session-count: \(v)")
+            touched = true
+        }
         for t in tokens {
             let kv = t.split(separator: "=", maxSplits: 1).map(String.init)
             guard kv.count == 2, let v = Int(kv[1]), v > 0 else { continue }

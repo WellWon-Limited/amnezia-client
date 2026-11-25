@@ -771,8 +771,10 @@ extension PacketTunnelProvider {
         let connectTimeout = connectTimeoutMs ?? 5000
 #if AVPN_DEV_TOOLS
         var readWriteTimeout = readWriteTimeoutMs ?? 60000 // AVPN (dev lab air-H): hev timeout overrides
-        let devHevExtra = TribeDevXrayLab.hevOverrides(TribeDevXrayLab.tokens(), readWriteTimeout: &readWriteTimeout)
-        let miscTunables = (XrayTunables.hevMiscLines(tunables) + devHevExtra).joined(separator: "\n  ")
+        var devHevBase = XrayTunables.hevMiscLines(tunables)
+        let devHevExtra = TribeDevXrayLab.hevOverrides(TribeDevXrayLab.tokens(), readWriteTimeout: &readWriteTimeout,
+                                                       base: &devHevBase)
+        let miscTunables = (devHevBase + devHevExtra).joined(separator: "\n  ")
 #else
         let readWriteTimeout = readWriteTimeoutMs ?? 60000
         // AVPN (upstream nodes, contract section 3): task-stack-size (20480 when absent, as before),
