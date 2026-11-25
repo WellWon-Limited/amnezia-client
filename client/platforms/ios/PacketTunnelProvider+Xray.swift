@@ -293,6 +293,11 @@ extension PacketTunnelProvider {
             : NEDNSSettings(servers: ["1.1.1.1"])
             applyXrayIPv6Policy(xrayConfig, settings: settings)
             applyXraySplitTunnel(xrayConfig, settings: settings)
+#if AVPN_DEV_TOOLS
+            // AVPN (dev lab air-H, development builds only): config variants + the memory sampler (TribeDevXrayLab.swift)
+            let devTokens = TribeDevXrayLab.tokens()
+            TribeDevXrayLab.applyRoutes(devTokens, settings: settings)
+#endif
 
             // AVPN backend-first (Task 6): cache the network-change reconnect debounce for this tunnel
             // session (used by scheduleNetworkChangeHandling in PacketTunnelProvider.swift). Fallback
@@ -343,6 +348,10 @@ extension PacketTunnelProvider {
             let socksCredentials = ensureInboundAuth(jsonDict: &jsonDict, port: port, address: address)
             // AVPN (upstream nodes): the lease renewer's requests go through this inbound.
             tribeUpstream.socks = (port: port, user: socksCredentials.username, pass: socksCredentials.password)
+#if AVPN_DEV_TOOLS
+            let devIsUpstream = ((jsonDict["inbounds"] as? [[String: Any]])?.first?["tag"] as? String) == "tribe-in"
+            let devMetricsPort = TribeDevXrayLab.apply(devTokens, to: &jsonDict, upstream: devIsUpstream) // AVPN (dev lab)
+#endif
             // AVPN (upstream nodes): per-outbound counters for meter_scope "proxy" (merged, never replacing).
             mergeUpstreamStatsKeys(into: &jsonDict)
             // AVPN (floor 19.11, §28 on the Xray path): the RU split inside the core (no system routes for it).
@@ -402,6 +411,14 @@ extension PacketTunnelProvider {
                         // AVPN (upstream nodes): core and hev run - the lease owner starts (a core
                         // restart on an uplink change keeps the renewer it has).
                         if error == nil && !preservingCounters { self.attachUpstreamRenewer(upstreamPlan) }
+#if AVPN_DEV_TOOLS
+                        if error == nil { // AVPN (dev lab air-H): the 2 s memory sampler of this core start
+                            TribeDevMemSampler.shared.start(metricsPort: devMetricsPort, hevTotals: { [weak self] in
+                                let s = self?.readHevTrafficSample()
+                                return (Int(s?.rxBytes ?? 0), Int(s?.txBytes ?? 0))
+                            })
+                        }
+#endif
                         completionHandler(error)
                     }
                 }
@@ -421,6 +438,9 @@ extension PacketTunnelProvider {
 
     func stopXray(completionHandler: () -> Void) {
         stopTribeStatsTimer() // AVPN (build 141): the statistics line of the Xray path
+#if AVPN_DEV_TOOLS
+        TribeDevMemSampler.shared.stop() // AVPN (dev lab air-H)
+#endif
         // AVPN (этап D3): снапшот/инвалидация поколения и нативное закрытие — под тем же gate'ом,
         // что оба плеча старта: поздний старт либо целиком успевает раньше и гасится здесь, либо
         // видит новое поколение до того, как тронуть process-global движки.

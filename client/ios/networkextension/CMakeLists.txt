@@ -105,6 +105,8 @@ target_sources(${CLIENT_IOS_NE_TARGET_NAME} PRIVATE
     ${CLIENT_ROOT_DIR}/platforms/ios/PacketTunnelProvider+DataWatch.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/PacketTunnelProvider+OpenVPN.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/PacketTunnelProvider+Xray.swift
+    # AVPN (dev lab air-H): Xray memory lab, compiled to nothing outside AVPN_DEV_TOOLS builds
+    ${CLIENT_ROOT_DIR}/platforms/ios/TribeDevXrayLab.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/IPv4RouteSpec.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/IPv6RouteSpec.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/WGConfig.swift
