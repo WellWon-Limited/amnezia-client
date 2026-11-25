@@ -689,12 +689,20 @@ inline bool prepRefreshOnNetworkChange(bool haveSubscription)
 // otherwise connect). The former 2.5 s grace after adoption (kAdoptTapGraceMs) is removed: with a
 // dead data path the orb showed "Connected", the user tapped it to turn the VPN off and the tap was
 // dropped ("tap does not disconnect, it connects again").
-//  - our own stop in flight (ownStopInFlight, orb "Disconnecting…") -> StopAgain: the idempotent
-//    stop path is re-issued, as upstream re-calls closeConnection() on Disconnecting, so a stuck
-//    stop has a way out; it never restarts. The former "tap while stopping = start" rule restarted
-//    the tunnel 0.2-1.0 s after a user stop (device journals 2026-10-21..11-04: 91 of 218 user
-//    stops followed by a reconnect within 60 s, the start being pinned_location_ready right after
-//    Disconnected with no adoption in between);
+//  - our own stop in flight (ownStopInFlight, orb "Disconnecting…": the person asked for off and the
+//    native teardown is not confirmed yet) -> Start. The tap reverses the person's ask, as a tap on
+//    "Connecting…" does: the intent turns on at once (the orb reads "Connecting…") and the start
+//    WAITS for the stop - reconcile() acts only from a terminal state (m_opInFlight, the latch gate),
+//    so the start goes out after the stop's Disconnected and the teardown keeps its one owner; no
+//    second native stop, no start over a closing session. Device round air-F 25.11 (iPhone Air,
+//    dea025cda): the former StopAgain re-issued a stop that was already in flight (a no-op), so a
+//    Connect 0.55 s after Stop (provider row, native stop 0.65 s) and 3.7 s after Stop (iOS reported
+//    the stop after 4.5 / 5.6 s) was dropped and the VPN stayed off. A stuck stop is driven by the
+//    stop watchdog and its retries, never by the tap. This reverses the 2026-11-04 rule "a tap while
+//    stopping never starts" (CONNECT-INVARIANTS §26): its evidence - 91 of 218 user stops followed by
+//    a restart 0.2-1.0 s later, journals 21.10-04.11 - predates the orb_tap line, so a person's
+//    Connect and an unintended second tap could not be told apart; each such tap is now journaled
+//    as orb_tap decision=start right after decision=stop;
 //  - off and idle -> Start. "Busy with intent off" that is NOT our stop (a tunnel brought up from
 //    iOS/macOS Settings or by the system while our intent is off, redeem/transfer flows) is not
 //    "Disconnecting…": the orb reads "Connect" and the tap starts;
@@ -810,7 +818,7 @@ struct ExactRowRequest {
     }
 };
 
-enum class OrbTap { Start, Stop, StopAgain, Ignore };
+enum class OrbTap { Start, Stop, Ignore };
 // waitingUplink (F1 of round 2): the intent is on and the start waits for the physical network. That is a visible
 // pending state (the orb shows connecting, the caption says there is no network), so a tap cancels it like any
 // pending connect - never a new start without a network.
@@ -818,7 +826,7 @@ inline OrbTap decideOrbTap(bool engineConnected, bool busy, bool wantConnected, 
                            bool ownOpInFlight, bool preparingStart, bool liveSessionPending, bool waitingUplink = false)
 {
     if (ownStopping)
-        return OrbTap::StopAgain;
+        return OrbTap::Start; // the person's Connect; reconcile starts it after our stop's Disconnected
     if (waitingUplink && wantConnected && !engineConnected)
         return OrbTap::Stop;
     if (preparingStart || ownOpInFlight)
@@ -837,7 +845,6 @@ inline const char *orbTapName(OrbTap d)
     switch (d) {
     case OrbTap::Start: return "start";
     case OrbTap::Stop: return "stop";
-    case OrbTap::StopAgain: return "stop_again";
     case OrbTap::Ignore: return "ignored";
     }
     return "?";

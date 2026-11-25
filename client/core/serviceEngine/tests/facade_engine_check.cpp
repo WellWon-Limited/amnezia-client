@@ -207,6 +207,7 @@ struct FacadeSim {
     ServiceEngine eng;
     NativeDouble nat;
     bool legacy = false;
+    bool legacyLoss = false; // applyNativeState before air-F: the answer to our pending stop with no op in flight is external
     qint64 now = 1'800'000'000'000LL;
     bool want = false;
     bool needsRestart = false;
@@ -355,6 +356,7 @@ struct FacadeSim {
         }
         log(QStringLiteral("native_state=%1 intent_on=%2 engine=%3").arg(int(s)).arg(int(want)).arg(eng.debugSnapshot().state));
         const QString engineStateBefore = eng.debugSnapshot().state;
+        const bool ourStopPendingBefore = latch.awaitingStopConfirm; // read before the state clears the latch
         observeTunnelState(latch, observedOf(last), observedOf(s), errorProvesTeardown());
         last = s;
         if (s == Nat::Connected)
@@ -365,7 +367,8 @@ struct FacadeSim {
             eng.onTunnelDisconnected();
         if (s == Nat::Disconnected || s == Nat::Error) {
             const QString est = eng.debugSnapshot().state;
-            const bool weAreOperating = op != Op::None;
+            // the answer to our own pending stop is our operation, also after the stop's op settled without it
+            const bool weAreOperating = op != Op::None || (!legacyLoss && ourStopPendingBefore);
             const bool engineStillSwitching = s == Nat::Disconnected && engineOwnTransitionState(est);
             const LossClass loss = classifyLoss(weAreOperating, engineStillSwitching ? est : engineStateBefore,
                                                 eng.attemptRunning(), false, true);
@@ -428,6 +431,40 @@ struct FacadeSim {
         else
             reconcile();
         drain();
+    }
+    // The person's Connect (start() -> noteUserStart): the intent on with a new epoch, then reconcile - which acts only
+    // from a terminal state, so a start asked during our own stop waits for that stop's Disconnected.
+    void userStart()
+    {
+        want = true;
+        needsRestart = false;
+        eng.setIntentEpoch(++epoch);
+        reconcile();
+        drain();
+    }
+    // The facade's busy as the orb reads it: an operation of ours, an unconfirmed stop, the owner's walk or check, a
+    // transitional native state.
+    bool busyNow() const
+    {
+        const bool transitional = last != Nat::Connected && last != Nat::Disconnected && last != Nat::Error
+                                  && last != Nat::Unknown;
+        return opInFlight || latch.awaitingStopConfirm || eng.attemptRunning() || eng.isVerifying() || transitional;
+    }
+    // The orb tap (AvpnEngineQml::orbTap): decideOrbTap on the facade's state, journaled as on the device.
+    QString orbTap()
+    {
+        const bool engineConnected = eng.state() == EngineState::Connected;
+        const bool ownStopping = ownStopInFlight(want, op == Op::Stopping, latch.awaitingStopConfirm);
+        const OrbTap d = decideOrbTap(engineConnected, busyNow(), want, ownStopping, op != Op::None,
+                                      /*preparingStart=*/false, /*liveSessionPending=*/false);
+        const QString name = QLatin1String(orbTapName(d));
+        log(QStringLiteral("orb_tap state=%1 busy=%2 decision=%3")
+                .arg(eng.debugSnapshot().state).arg(int(busyNow())).arg(name));
+        if (d == OrbTap::Start)
+            userStart();
+        else if (d != OrbTap::Ignore)
+            userStop();
+        return name;
     }
     // The seat request of a provider leg fails (VpnConnectionTunnelControl::failUpstreamStart): the engine is told first
     // (deferred), then the adapter's Error goes into the native stream.
@@ -801,11 +838,99 @@ static void ownStopJoinScenarios()
     }
 }
 
+// Device round air-F 25.11 (iPhone Air, build dea025cda): Stop, then Connect while our own native stop is not confirmed
+// yet. R: 09:56:21.636 orb_tap stop, 09:56:22.188 "orb_tap state=disconnected busy=1 decision=stop_again", 09:56:22.292
+// the native Disconnected (a provider row, 0.65 s). E1 08:51:58 / W3 09:18:30: the same tap 3.7 s after the Stop, while
+// iOS reported the stop only after 4.5 / 5.6 s (NE stop_ms 15 / 18). The Connect was read as a second stop each time
+// and the VPN stayed off.
+static void orbTapDuringOwnStopScenarios()
+{
+    TuningStore::set({}, {{QStringLiteral("rebind_heal"), false}, {QStringLiteral("xray_client"), true},
+                          {QStringLiteral("upstream_nodes"), true}}, {}, {});
+    avpn::upstreamPlatformRuntimeReady().store(true);
+    const auto rig = [](bool ios) { return std::make_unique<FacadeSim>(providerPoolJson(), /*legacyStop=*/false, ios); };
+    const QString nine = QStringLiteral("9");
+
+    // Q1 (R, 0.55 s) and Q2 (E1/W3, 3.7 s): the tap is the Connect; it waits for the stop's Disconnected, then starts.
+    for (const qint64 gapMs : {550LL, 3700LL}) {
+        for (const bool ios : {true, false}) {
+            auto f = rig(ios);
+            connectOwn(*f, "9");
+            CHECK(f->orbTap() == QLatin1String("stop"));
+            CHECK(f->nat.downs == 1 && f->op == FacadeSim::Op::Stopping && !f->want);
+            f->deliver();                               // Disconnecting: the echo of our stop
+            f->drain();
+            f->pass(gapMs);
+            CHECK(f->orbTap() == QLatin1String("start")); // dea025cda: stop_again, the intent stayed off
+            CHECK(f->want && f->nat.downs == 1 && f->nat.ups.size() == 1); // no second stop, no start over the teardown
+            f->nat.emitState(Nat::Disconnected);        // the stop is confirmed
+            f->deliverAll();
+            CHECK(!f->has("external_loss") && f->count("attempt_start") == 1 && f->nat.ups.size() == 2);
+            f->comesUp();
+            CHECK(f->connectedOn(nine) && f->nat.downs == 1);
+            f->dumpIfAsked(gapMs < 1000 ? "Q1 Connect 0.55 s after Stop" : "Q2 Connect 3.7 s after Stop, slow native stop");
+        }
+    }
+
+    // Q3: our stop's operation settled before its answer (the stop deadline, a terminal Connected on our stop) - the latch
+    // still awaits the Disconnected and the orb still reads "Disconnecting…". The tap is the Connect; the Disconnected that
+    // confirms our stop is ours, not an external loss (before: intent_off why=external_loss, the start never came).
+    for (const bool legacyLoss : {true, false}) {
+        auto f = rig(true);
+        f->legacyLoss = legacyLoss;
+        connectOwn(*f, "9");
+        CHECK(f->orbTap() == QLatin1String("stop"));
+        f->deliver();
+        f->drain();
+        f->settle("watchdog");                          // the stop deadline: the op settles, the latch keeps waiting
+        CHECK(f->latch.awaitingStopConfirm && f->op == FacadeSim::Op::None);
+        CHECK(f->orbTap() == QLatin1String("start"));
+        CHECK(f->has("reconcile_awaits_status") && f->nat.ups.size() == 1 && f->nat.downs == 1);
+        f->nat.emitState(Nat::Disconnected);
+        f->deliverAll();
+        CHECK(f->has("intent_off why=external_loss") == legacyLoss);
+        CHECK((f->nat.ups.size() == 2) == !legacyLoss);
+        if (!legacyLoss) {
+            f->comesUp();
+            CHECK(f->connectedOn(nine));
+        }
+        f->dumpIfAsked(legacyLoss ? "Q3 latch only, before" : "Q3 latch only, after");
+    }
+
+    // Q4: nothing else widens. "Connecting…" still stops; Stop, Connect, Stop inside one teardown ends off with one native
+    // stop and no start; a tap on "Connect" after the confirmed stop starts at once.
+    {
+        auto f = rig(true);
+        f->tapRow(nine);
+        f->nat.emitState(Nat::Connecting);
+        f->deliverAll();
+        CHECK(f->orbTap() == QLatin1String("stop") && !f->want);
+        f->dumpIfAsked("Q4 Connecting tap stops");
+    }
+    {
+        auto f = rig(true);
+        connectOwn(*f, "9");
+        CHECK(f->orbTap() == QLatin1String("stop"));
+        f->deliver();
+        f->drain();
+        CHECK(f->orbTap() == QLatin1String("start"));  // the Connect, waiting for the teardown
+        CHECK(f->orbTap() == QLatin1String("stop"));   // cancelled again before the stop is confirmed
+        CHECK(!f->want && f->nat.downs == 1);
+        f->nat.emitState(Nat::Disconnected);
+        f->deliverAll();
+        CHECK(!f->want && f->nat.ups.size() == 1 && f->count("attempt_start") == 0);
+        CHECK(!f->has("external_loss") && f->eng.state() != EngineState::Connected);
+        CHECK(f->orbTap() == QLatin1String("start") && f->nat.ups.size() == 2);
+        f->dumpIfAsked("Q4 Stop, Connect, Stop in one teardown");
+    }
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
 
     ownStopJoinScenarios();
+    orbTapDuringOwnStopScenarios();
 
     // --- AVPN Scanner, review F4: VPN off -> row tap -> connect() on the tapped node ---
     {

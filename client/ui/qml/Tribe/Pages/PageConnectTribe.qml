@@ -249,7 +249,7 @@ PageType {
                 TribeEngine.setWhitelistAcked(false)
             // The tap policy lives in the engine (orbTap -> decideOrbTap, journaled as orb_tap):
             // off -> start, a shown "Connected" -> stop, "Checking…" -> ignored, our own stop in
-            // flight ("Disconnecting…") -> the stop is re-issued, never a restart (as upstream).
+            // flight ("Disconnecting…") -> start, which waits for that stop's Disconnected.
             // Haptics only for a real start/stop: medium on, light off; arm() guards the terminal
             // feedback (success/light/error on the actual transition).
             const decision = String(TribeEngine.orbTap())

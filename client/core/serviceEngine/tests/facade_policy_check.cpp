@@ -444,7 +444,7 @@ static void wave4UpstreamBehaviour()
     CHECK(decideOrbTap(false, false, true, false, false, false, false) == OrbTap::Start);  // before: the wait read as idle
     CHECK(decideOrbTap(false, false, true, false, false, false, false, /*waitingUplink=*/true) == OrbTap::Stop);
     CHECK(decideOrbTap(false, false, false, false, false, false, false, true) == OrbTap::Start); // intent off: nothing waits
-    CHECK(decideOrbTap(false, true, false, true, true, false, false, true) == OrbTap::StopAgain); // a stop in flight wins
+    CHECK(decideOrbTap(false, true, false, true, true, false, false, true) == OrbTap::Start); // our stop in flight wins
     CHECK(decideOrbTap(false, true, true, false, false, false, true) == OrbTap::Ignore);   // "Checking…", status not yet in
     CHECK(decideOrbTap(true, true, true, false, false, false, true) == OrbTap::Ignore);    // still pending while busy
     // Tap 1 s after adoption with the orb showing "Connected" stops (the old 2.5 s grace swallowed it;
@@ -453,18 +453,25 @@ static void wave4UpstreamBehaviour()
     CHECK(decideOrbTap(false, true, true, false, false, true, false) == OrbTap::Stop);    // cancel our own start preparation
     CHECK(decideOrbTap(false, true, true, false, true, true, true) == OrbTap::Stop);      // our op in flight: stop is legitimate
     CHECK(decideOrbTap(false, true, true, false, false, false, false) == OrbTap::Stop);   // "Connecting…" (upstream: in progress -> close)
-    // A second tap during our own stop ("Disconnecting…") never restarts the tunnel (device journals:
-    // pinned_location_ready + NE start 0.2-1.0 s after guarded_stop why=user); it re-issues the stop.
+    // Device round air-F 25.11 (iPhone Air, R quick Stop->Connect, E1, W3): a tap during our own stop
+    // ("Disconnecting…", the native teardown not confirmed yet) is the person's Connect. It was read as a second stop
+    // (decision=stop_again) and the VPN stayed off; now it turns the intent on and the start waits for the stop's
+    // Disconnected (reconcile acts only from a terminal state) - the teardown keeps its one owner.
     CHECK(ownStopInFlight(false, true, false));
     CHECK(ownStopInFlight(false, false, true));   // stop retry pending: still our stop
     CHECK(!ownStopInFlight(true, true, false));   // a start() during our stop: not "Disconnecting…"
-    CHECK(decideOrbTap(false, true, false, ownStopInFlight(false, true, true), true, false, false) == OrbTap::StopAgain);
-    CHECK(decideOrbTap(true, true, false, true, false, false, false) == OrbTap::StopAgain);
+    // the journal line of the round: orb_tap state=disconnected busy=1 (op Stopping, the latch awaits the Disconnected)
+    CHECK(decideOrbTap(false, true, false, ownStopInFlight(false, true, true), true, false, false) == OrbTap::Start);
+    CHECK(decideOrbTap(false, true, false, ownStopInFlight(false, false, true), false, false, false) == OrbTap::Start);
+    CHECK(decideOrbTap(true, true, false, true, false, false, false) == OrbTap::Start);
+    // After that tap the intent is on and our stop still runs: the orb reads "Connecting…" and the next tap cancels the
+    // queued start (an op in flight) - the toggle stays the person's, nothing else is widened.
+    CHECK(decideOrbTap(false, true, true, ownStopInFlight(true, true, true), true, false, false) == OrbTap::Stop);
     // Observed foreign Connecting with intent off (tunnel started from Settings / by the system, or a
     // redeem flow keeps busy): not our stop, the label is not "Disconnecting…", the tap starts.
     CHECK(!ownStopInFlight(false, false, false));
     CHECK(decideOrbTap(false, true, false, ownStopInFlight(false, false, false), false, false, false) == OrbTap::Start);
-    CHECK(QByteArray(orbTapName(OrbTap::StopAgain)) == "stop_again");
+    CHECK(QByteArray(orbTapName(OrbTap::Start)) == "start");
     CHECK(QByteArray(orbTapName(OrbTap::Ignore)) == "ignored");
     // P1-5: сторож старта ждёт натив, пока тот сообщает живую сессию, но не дольше 4 перевзводов.
     // P2-2: классификация отказа API.

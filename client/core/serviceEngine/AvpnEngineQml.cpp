@@ -6128,6 +6128,10 @@ void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnSto
     if (s == Vpn::Disconnected || s == Vpn::Error) {
         const QString est = m_engine.debugSnapshot().state; // DebugSnapshot-структура (поле, не QVariantMap)
         const bool weAreOperating = (m_op != Op::None) || liveSessionLost // наш start/stop в полёте
+                                    // air-F (25.11): the answer to our own stop that the latch still awaited (its op
+                                    // settled first: the stop deadline, a terminal Connected) - never an external
+                                    // loss, so a Connect tapped meanwhile starts after it instead of being dropped
+                                    || ourStopPendingBefore
                                     || confirmsOwnStop; // android3: the end of the owner's own stop, seen late
         const bool engineStillSwitching = (s == Vpn::Disconnected && engineOwnTransitionState(est));
         const bool interrupted = m_engine.attemptRunning(); // the attempt owner walks on: our own operation
@@ -6680,11 +6684,10 @@ QString AvpnEngineQml::orbTap()
                          .arg(st).arg(int(m_busy)).arg(QLatin1String(orbTapName(d)))
                          .arg(int(m_liveSessionPending)).arg(int(waitingUplink())));
     switch (d) {
-    case OrbTap::Start:
+    case OrbTap::Start: // also during our own stop: the intent turns on, reconcile starts after the stop's Disconnected
         start();
         break;
     case OrbTap::Stop:
-    case OrbTap::StopAgain: // idempotent: an in-flight stop is not restarted (stop() checks m_op)
         stop();
         break;
     case OrbTap::Ignore:
