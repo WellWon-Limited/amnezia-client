@@ -348,6 +348,11 @@ extension PacketTunnelProvider {
             let socksCredentials = ensureInboundAuth(jsonDict: &jsonDict, port: port, address: address)
             // AVPN (upstream nodes): the lease renewer's requests go through this inbound.
             tribeUpstream.socks = (port: port, user: socksCredentials.username, pass: socksCredentials.password)
+            // AVPN (round air-H 25.11): the inbound's UDP associations (one per DNS query) close after N idle seconds
+            // instead of hev's 60 - own and provider sessions alike (XrayTunables.swift, XrayInboundUdpIdle).
+            let udpIdle = XrayInboundUdpIdle.apply(
+                to: &jsonDict, seconds: XrayTunables.inboundUdpIdleSeconds(xrayConfig.tunables))
+            xrayLog(.info, message: "Tribe xray: inbound UDP idle \(udpIdle)")
 #if AVPN_DEV_TOOLS
             let devIsUpstream = ((jsonDict["inbounds"] as? [[String: Any]])?.first?["tag"] as? String) == "tribe-in"
             let devMetricsPort = TribeDevXrayLab.apply(devTokens, to: &jsonDict, upstream: devIsUpstream) // AVPN (dev lab)
