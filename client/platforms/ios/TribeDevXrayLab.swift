@@ -179,12 +179,29 @@ enum TribeDevXrayLab {
         let sniff = ((json["inbounds"] as? [[String: Any]])?.first?["sniffing"] as? [String: Any])
         let override = (sniff?["destOverride"] as? [String])?.joined(separator: "+") ?? "-"
         let dnsServers = ((json["dns"] as? [String: Any])?["servers"] as? [Any])?.count ?? 0
+        let legKinds = outbounds(json).filter(isProxy).map { ob -> String in
+            let ss = ob["streamSettings"] as? [String: Any] ?? [:]
+            let st = ob["settings"] as? [String: Any] ?? [:]
+            let user = ((st["vnext"] as? [[String: Any]])?.first?["users"] as? [[String: Any]])?.first ?? st
+            let flow = (user["flow"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "-"
+            let enc = ((user["encryption"] as? String) ?? "-").split(separator: ".").first.map(String.init) ?? "-"
+            let dialer = (ss["sockopt"] as? [String: Any])?["dialerProxy"] != nil ? "+dialer" : ""
+            return "\(ob["protocol"] as? String ?? "?")/\(ss["network"] as? String ?? "tcp")/\(ss["security"] as? String ?? "none")/flow=\(flow)/enc=\(enc)\(dialer)"
+        }
+        appendLog("\(stamp()) LEGS \(legKinds.joined(separator: " "))")
         appendLog("\(stamp()) START upstream=\(upstream ? 1 : 0) tokens=[\(tokens.joined(separator: ","))] applied=[\(notes.joined(separator: ","))] bytes=\(before)->\(after) outbounds=\(proxies.count)proxy/\(outbounds(json).count) rules=\(counts0.rules)->\(counts1.rules) domains=\(counts0.domains)->\(counts1.domains) ips=\(counts0.ips)->\(counts1.ips) sniff=\(sniff?["enabled"] as? Bool ?? false):\(override) dns_servers=\(dnsServers) fakedns=\(json["fakedns"] != nil ? 1 : 0) mux=\(outbounds(json).contains { (($0["mux"] as? [String: Any])?["enabled"] as? Bool) == true } ? 1 : 0)")
         return port
     }
 
-    // `rusplit`: the RU ranges as excluded system routes (v4 and v6), the own row's split.
+    // `doh`: the tunnel's DNS as DNS over HTTPS to Cloudflare (one TCP connection through the tunnel instead of one UDP
+    // flow per query). `rusplit`: the RU ranges as excluded system routes (v4 and v6), the own row's split.
     static func applyRoutes(_ tokens: [String], settings: NEPacketTunnelNetworkSettings) {
+        if tokens.contains("doh") {
+            let doh = NEDNSOverHTTPSSettings(servers: ["1.1.1.1", "1.0.0.1"])
+            doh.serverURL = URL(string: "https://cloudflare-dns.com/dns-query")
+            settings.dnsSettings = doh
+            appendLog("\(stamp()) DNS doh cloudflare")
+        }
         guard tokens.contains("rusplit"), let d = dir,
               let text = try? String(contentsOf: d.appendingPathComponent("ru.txt"), encoding: .utf8) else { return }
         let cidrs = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -202,6 +219,46 @@ enum TribeDevXrayLab {
         settings.ipv4Settings?.excludedRoutes = v4
         settings.ipv6Settings?.excludedRoutes = v6
         appendLog("\(stamp()) ROUTES rusplit v4=\(v4.count) v6=\(v6.count)")
+    }
+}
+
+extension TribeDevXrayLab {
+    // hev `misc` overrides: `rw=<ms>` replaces read-write-timeout (tcp and udp, as xray_rw_timeout_ms does on 142),
+    // `udpidle=<ms>` adds udp-read-write-timeout (udp only).
+    static func hevOverrides(_ tokens: [String], readWriteTimeout: inout Int) -> [String] {
+        var extra = [String]()
+        var touched = false
+        for t in tokens {
+            let kv = t.split(separator: "=", maxSplits: 1).map(String.init)
+            guard kv.count == 2, let v = Int(kv[1]), v > 0 else { continue }
+            if kv[0] == "rw" { readWriteTimeout = v; touched = true }
+            if kv[0] == "udpidle" { extra.append("udp-read-write-timeout: \(v)"); touched = true }
+        }
+        if touched { appendLog("\(stamp()) HEV read-write-timeout=\(readWriteTimeout) \(extra.joined(separator: " "))") }
+        return extra
+    }
+
+    // Destinations the core dialled, by network and port, from its own log (info level, this core start only):
+    // never a host, only counts.
+    static func coreLogSummary() -> String {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first, // = xrayCoreLogURL
+              let data = try? Data(contentsOf: caches.appendingPathComponent("xray-core.log")),
+              let text = String(data: data, encoding: .utf8) else { return "corelog=?" }
+        var counts = [String: Int]()
+        let patterns: [(NSRegularExpression?, String)] = [
+            (try? NSRegularExpression(pattern: #"tunneling request to (tcp|udp):\S*:(\d+)"#), "leg"),
+            (try? NSRegularExpression(pattern: #"handling DNS traffic to (tcp|udp):\S*:(\d+)"#), "dnsout")]
+        for line in text.split(separator: "\n") {
+            let l = String(line)
+            let r = NSRange(l.startIndex..., in: l)
+            for (rx, kind) in patterns {
+                guard let m = rx?.firstMatch(in: l, range: r),
+                      let n = Range(m.range(at: 1), in: l), let p = Range(m.range(at: 2), in: l) else { continue }
+                let port = String(l[p])
+                counts["\(kind):\(l[n]):\(["53", "443", "80"].contains(port) ? port : "other")", default: 0] += 1
+            }
+        }
+        return "corelog " + counts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
     }
 }
 
@@ -235,7 +292,7 @@ final class TribeDevMemSampler {
         queue.async {
             self.timer?.cancel()
             self.timer = nil
-            TribeDevXrayLab.appendLog("\(TribeDevXrayLab.stamp()) STOP after \(Int(Date().timeIntervalSince(self.started))) s")
+            TribeDevXrayLab.appendLog("\(TribeDevXrayLab.stamp()) STOP after \(Int(Date().timeIntervalSince(self.started))) s \(TribeDevXrayLab.coreLogSummary())")
         }
     }
 
@@ -331,10 +388,11 @@ final class TribeDevMemSampler {
             for t in thresholds where fp >= Double(t) && !dumped.contains(t) {
                 dumped.insert(t)
                 dump(t, port: port)
-                line += " DUMP=\(t)"
+                line += " DUMP=\(t) \(TribeDevXrayLab.coreLogSummary())"
                 break
             }
         }
+        if Int(Date().timeIntervalSince(started)) % 30 < 2 { line += " \(TribeDevXrayLab.coreLogSummary())" }
         TribeDevXrayLab.appendLog(line)
     }
 }

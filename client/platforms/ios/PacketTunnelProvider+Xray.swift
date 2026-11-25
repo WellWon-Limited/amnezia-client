@@ -769,10 +769,16 @@ extension PacketTunnelProvider {
         // (TuningStore numbers.xray_connect_timeout_ms/xray_rw_timeout_ms). Fallbacks are byte-for-byte
         // the pre-Task-6 literals. task-stack-size/limit-nofile intentionally left untouched.
         let connectTimeout = connectTimeoutMs ?? 5000
+#if AVPN_DEV_TOOLS
+        var readWriteTimeout = readWriteTimeoutMs ?? 60000 // AVPN (dev lab air-H): hev timeout overrides
+        let devHevExtra = TribeDevXrayLab.hevOverrides(TribeDevXrayLab.tokens(), readWriteTimeout: &readWriteTimeout)
+        let miscTunables = (XrayTunables.hevMiscLines(tunables) + devHevExtra).joined(separator: "\n  ")
+#else
         let readWriteTimeout = readWriteTimeoutMs ?? 60000
         // AVPN (upstream nodes, contract section 3): task-stack-size (20480 when absent, as before),
         // tcp-buffer-size and max-session-count only when xray_tunables carries them.
         let miscTunables = XrayTunables.hevMiscLines(tunables).joined(separator: "\n  ")
+#endif
         let config = """
         tunnel:
           mtu: 9000
