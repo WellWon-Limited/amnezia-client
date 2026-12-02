@@ -2,6 +2,7 @@
 
 #include "NodeRotation.h" // AVPN (Task 10): isSupportedProtoNode — awg-контракт неприменим к чужим proto
 #include "UpstreamNode.h" // AVPN upstream nodes: kill switch upstream_nodes + stub parser
+#include "TierAccess.h"   // AVPN two tiers: a Basic device keeps no node of ours (plan 15.9)
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -192,6 +193,8 @@ bool SubscriptionParser::parse(const QByteArray &json, Subscription &out, QStrin
     if (upstreamOn && upstreamJsonInt(root.value("upstream_revision"), 1, kUpstreamMaxRevision, upstreamRevision))
         out.upstreamRevision = upstreamRevision;
     const bool acceptUpstream = upstreamOn && out.upstreamRevision > 0;
+    // AVPN two tiers (contract 1.23.0): absent on older servers -> Unknown -> nothing is dropped.
+    const Tier tier = parseTierAccess(root).tier;
 
     for (const QJsonValue &nv : root.value("nodes").toArray()) {
         const QJsonObject no = nv.toObject();
@@ -256,6 +259,9 @@ bool SubscriptionParser::parse(const QByteArray &json, Subscription &out, QStrin
                 n.xray = xp;
             }
         }
+        // AVPN two tiers (plan 15.9): the server never gives a Basic device our nodes; a stray one never enters the pool.
+        if (dropNodeForTier(tier, nodeTierIsPremium(no)))
+            continue;
         out.nodes << n;
     }
     return true;

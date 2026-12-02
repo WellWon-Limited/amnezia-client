@@ -73,6 +73,9 @@
 #include "EdgeWalk.h"             // AVPN (разбор 2026-09-23): хосты всех edge — в carve-out заранее
 #include "BypassSeedStamp.h"      // AVPN: стамп входов сева АнтиВПН — скип пересева 10k CIDR при неизменных входах
 #include "BypassMaster.h"         // AVPN «Доступ к сайтам РФ»: the one decision of the switch's effective value
+#include "TierAccess.h"           // AVPN two tiers: tier, access block, locked nodes, promised day (pure)
+#include <QUuid>                  // AVPN two tiers: the promised day's operation id
+#include <QFileInfo>              // AVPN two tiers: the developer builds' tier patch file
 #include "RouteBudget.h"          // AVPN «Доступ к сайтам РФ»: the platform's route budget of the split
 #include "RouteReduce.h"          // AVPN «Доступ к сайтам РФ»: the split list cut to that budget (a subset)
 #include "RuApps.h"               // AVPN «Доступ к сайтам РФ», Android layer 1: Russian apps outside the tunnel
@@ -1905,6 +1908,8 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         QString lkgErr;
         if (!lkg.isEmpty() && !m_engine.loadSubscriptionFromLkg(lkg, lkgErr))
             qWarning() << "avpn: lkg subscription cache unusable:" << lkgErr; // не фатально: bootstrap догрузит
+        else if (!lkg.isEmpty())
+            noteTierAccess(lkg, /*live=*/false); // AVPN two tiers: the tier line and locks of the last answer
     }
     // AVPN awg31-xray-v1 (спека §2.3): локальные настройки транспорта — ручной режим (avpn/transportMode:
     // auto|awg|xray, незнакомое = auto) и the path engine's evidence ledger (avpn/pathLedger, versioned JSON - a
@@ -1939,6 +1944,22 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         }
         // AVPN (RouteBudget.h): the route budget override of its control file - read here first, then before every seed
         avpn::RouteBudgetInputs::setDev(avpn::readDevRouteBudget());
+        // AVPN two tiers: the dev tier patch (noteTierAccess) is re-applied when its file changes (before the backend
+        // ships contract 1.23.0, the test rig checks the screens' tier states with it)
+        auto *devTier = new QTimer(this);
+        devTier->setInterval(2000);
+        connect(devTier, &QTimer::timeout, this, [this]() {
+            const QFileInfo fi(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+                               + QStringLiteral("/tribe-dev-tier.json"));
+            const QDateTime stamp = fi.exists() ? fi.lastModified() : QDateTime();
+            if (stamp == m_devTierStamp)
+                return;
+            m_devTierStamp = stamp;
+            if (!m_lastTierBody.isEmpty())
+                noteTierAccess(m_lastTierBody, /*live=*/true);
+            emit changed(); // nodePool / currentNode carry the Premium mark
+        });
+        devTier->start();
 #endif
         m_engine.loadPathLedger(s.value(QLatin1String(kPathLedgerSettingsKey)).toByteArray());
         m_reliabilityRing.lines = s.value(QStringLiteral("avpn/reliabilityLog")).toStringList().mid(0, 128);
@@ -3258,6 +3279,8 @@ QVariantMap AvpnEngineQml::currentNode() const
     node["choiceNodeId"] = choiceId;
     node["choiceName"] = choiceName;
     node["choiceIsShown"] = choiceShown;
+    // AVPN two tiers: our Premium server (subscription nodes[].tier) - the [Premium] badge first in the card's badge row
+    node["premium"] = pick && !pick->upstream && m_premiumNodeIds.contains(pick->nodeId);
     return node;
 }
 
@@ -3333,6 +3356,10 @@ QVariantList AvpnEngineQml::nodePool() const
         // Per-network evidence (path engine ledger): the node failed on THIS network (suspect / dead).
         const QString here = m_engine.pathStateHere(id);
         n[QStringLiteral("lastAttemptFailed")] = here == QLatin1String("suspect") || here == QLatin1String("dead");
+        // AVPN two tiers: our Premium server (nodes[].tier; never a provider row) - the list row's [Premium] badge
+        n[QStringLiteral("premium")] = !upstream && m_premiumNodeIds.contains(id);
+        // the server panel's country level (plan 18.11): the country's own name, never a row's label
+        n[QStringLiteral("countryName")] = doctor::countryDisplayName(n.value(QStringLiteral("countryCode")).toString(), lang);
         byId.insert(id, n);
         // A provider row keeps the engine's order (tier, then priority): its Scanner figure is shown, not ranked.
         rows.append({ id, upstream ? -1 : rtt });
@@ -4892,6 +4919,7 @@ QJsonObject AvpnEngineQml::benchExtra() const
     extra.insert(QStringLiteral("node_id"), debugSnapshot().value(QStringLiteral("currentNodeId")).toString());
     QSettings s;
     extra.insert(QStringLiteral("bypass_on"), avpn::bypassMasterOn(s));
+    extra.insert(QStringLiteral("ru_direct"), avpn::ruDirectAllowed(s)); // AVPN two tiers: the tier's right (18.12)
     extra.insert(QStringLiteral("liauto_on"), s.value(QStringLiteral("AvpnBypass/liAutoOn"), true).toBool());
     extra.insert(QStringLiteral("dns_mask_on"), s.value(QStringLiteral("AvpnBypass/dnsMaskOn"), true).toBool());
     // системная таймзона = где ФИЗИЧЕСКИ устройство (egress loc в network{} — где выход туннеля).
@@ -6849,6 +6877,8 @@ void AvpnEngineQml::finishBootstrapSuccess(const QByteArray &body)
     QString err;
     const QString pinBefore = m_engine.pinnedNodeId();
     const bool parseOk = m_engine.loadSubscription(body, err);
+    if (parseOk)
+        noteTierAccess(body, /*live=*/true); // AVPN two tiers
     bool bodyHasNodes = false;
     {
         Subscription parsed;
@@ -10263,7 +10293,9 @@ void AvpnEngineQml::applyRuBypassSplit()
     }
 #endif
     QSettings s;
-    const bool masterOn = avpn::bypassMasterOn(s); // the switch (BypassMaster.h)
+    // the mode in force: the switch AND the tier's right (BypassMaster.h; plan 18.12 - Basic: the whole tunnel, the
+    // switch kept)
+    const bool masterOn = avpn::bypassModeOn(s);
     const int routeBudget = avpn::bypassRouteBudgetHere(); // RouteBudget.h: unlimited off Android and on Android <= 12
     applyRuBypassApps(masterOn); // Android layer 1 (apps) - before the sites' early returns: the mode off clears it too
     // the mode's sites (the RU list and its foreign endpoints): with the switch, unless the budget is 0 (Android 13+ at
@@ -11040,6 +11072,7 @@ void AvpnEngineQml::refreshSubscription()
             return; // битый ответ не затирает валидные числа
         }
         m_engine.updateSubscriptionTraffic(sub.trafficUsed, sub.trafficLimit, sub.expiresAt);
+        noteTierAccess(body, /*live=*/true); // AVPN two tiers: tier line, CTA, promised day, locks, the RU right
         // AVPN (LKG, HARDENING-BACKLOG H-3): каждый удачный фетч освежает дисковый кэш — после
         // долгой фоновой жизни холодный старт покажет свежие цифры, а не данные последнего bootstrap.
         // Тело уже валидно (parse выше); m_pool этот путь трогает ТОЛЬКО через reseed ниже.
@@ -11368,6 +11401,214 @@ void AvpnEngineQml::requestCabinetLink(const QString &intent)
                 url = withIntent(wl.url);
         }
         emit cabinetLinkReady(url);
+    });
+}
+
+// ---- AVPN two tiers (plan docs/plans/2026-12-02-premium-tiers.md, contract 1.23.0; TierAccess.h) ----
+
+// Every parsed subscription body (LKG at start, bootstrap, refresh) feeds the tier, the access block, the locked
+// nodes and our Premium node ids. An older server sends none: everything reads as absent and the UI is as before.
+// The RU right (18.12) is stored here (BypassMaster.h kRuDirectKey): a fresh body without it removes the key
+// (allowed). "live" (a network answer): a change of the mode in force re-applies the split through the same path as
+// the switch (reapplyBypass), and Premium -> Basic with the switch on shows the one-time notice (ruDirectRevoked).
+void AvpnEngineQml::noteTierAccess(const QByteArray &body, bool live)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(body);
+    if (!doc.isObject())
+        return;
+    QJsonObject root = doc.object();
+#ifdef AVPN_DEV_TOOLS
+    // Developer builds only (the desktop test rig, before the backend ships 1.23.0): <AppData>/tribe-dev-tier.json
+    // replaces the body's tier, access and locked_nodes and may mark nodes Premium ("premium_node_ids": [...], or
+    // "premium_own": true = every own node) - the screens' states can be checked on a test device. Re-read every 2 s
+    // by the dev timer in the constructor (the last body is kept for it). A release build has none of this.
+    m_lastTierBody = body;
+    {
+        QFile f(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/tribe-dev-tier.json"));
+        const QJsonDocument patch = f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.read(256 * 1024)) : QJsonDocument();
+        if (patch.isObject()) {
+            const QJsonObject p = patch.object();
+            for (const char *k : {"tier", "access", "locked_nodes"})
+                if (p.contains(QLatin1String(k)))
+                    root.insert(QLatin1String(k), p.value(QLatin1String(k)));
+            QSet<QString> mark;
+            for (const QJsonValue &v : p.value(QStringLiteral("premium_node_ids")).toArray())
+                mark.insert(v.toString());
+            const bool allOwn = p.value(QStringLiteral("premium_own")).toBool(false);
+            QJsonArray nodes = root.value(QStringLiteral("nodes")).toArray();
+            for (int i = 0; i < nodes.size(); ++i) {
+                QJsonObject o = nodes.at(i).toObject();
+                const QString id = o.value(QStringLiteral("node_id")).toString();
+                if (mark.contains(id) || (allOwn && !id.startsWith(QStringLiteral("up:"))))
+                    o.insert(QStringLiteral("tier"), QStringLiteral("premium"));
+                nodes[i] = o;
+            }
+            root.insert(QStringLiteral("nodes"), nodes);
+        }
+    }
+#endif
+    m_tierAccess = avpn::parseTierAccess(root);
+    QSet<QString> premium;
+    for (const QJsonValue &v : root.value(QStringLiteral("nodes")).toArray()) {
+        const QJsonObject o = v.toObject();
+        if (avpn::nodeTierIsPremium(o))
+            premium.insert(o.value(QStringLiteral("node_id")).toString());
+    }
+    m_premiumNodeIds = premium;
+
+    QSettings s;
+    const bool before = avpn::ruDirectAllowed(s);
+    if (m_tierAccess.ruDirect.has_value())
+        s.setValue(avpn::kRuDirectKey, *m_tierAccess.ruDirect);
+    else
+        s.remove(avpn::kRuDirectKey);
+    const bool now = avpn::ruDirectAllowed(s);
+    const avpn::RuDirectChange change = avpn::decideRuDirectChange(
+        before, now, avpn::bypassMasterOn(s), s.value(avpn::kRuDirectNoticeKey, false).toBool());
+    const bool notify = live && change.notify;
+    if (notify)
+        s.setValue(avpn::kRuDirectNoticeKey, true);
+    if (change.clearNotice)
+        s.remove(avpn::kRuDirectNoticeKey);
+    s.sync();
+
+    emit tierAccessChanged();
+    if (before != now) {
+        avpn::TribeJournal::append(QStringLiteral("ru_direct"),
+                                   {{QStringLiteral("allowed"), now},
+                                    {QStringLiteral("tier"), QString::fromLatin1(avpn::tierName(m_tierAccess.tier))}});
+        emit bypassMasterOnChanged(); // the card's lock and the Doctor read the right
+    }
+    // the same re-configuration as a manual switch (no new mechanism); from the top of the event loop - this can run
+    // inside a reply's callback
+    if (live && change.reapply)
+        QTimer::singleShot(0, this, [this]() { reapplyBypass(); });
+    if (notify)
+        emit ruDirectRevoked();
+}
+
+bool AvpnEngineQml::ruDirectAllowed() const
+{
+    return avpn::ruDirectAllowed();
+}
+
+bool AvpnEngineQml::nodePremium(const QString &nodeId) const
+{
+    return !nodeId.isEmpty() && m_premiumNodeIds.contains(nodeId);
+}
+
+QVariantMap AvpnEngineQml::tierAccess() const
+{
+    const avpn::TierAccess &t = m_tierAccess;
+    const QString lang = appLang();
+    QVariantMap m;
+    m[QStringLiteral("known")] = t.tier != avpn::Tier::Unknown;
+    m[QStringLiteral("tier")] = QString::fromLatin1(avpn::tierName(t.tier));
+    m[QStringLiteral("hasAccess")] = t.hasAccess;
+    m[QStringLiteral("state")] = t.state;
+    m[QStringLiteral("endsAt")] = t.endsAt;
+    m[QStringLiteral("graceUntil")] = t.graceUntil;
+    m[QStringLiteral("ruDirect")] = ruDirectAllowed();
+    m[QStringLiteral("ruDirectKnown")] = t.ruDirect.has_value();
+    m[QStringLiteral("ruDirectReason")] = t.ruDirectReason;
+    m[QStringLiteral("cta")] = QVariantMap{{QStringLiteral("present"), t.cta.present},
+                                           {QStringLiteral("label"), t.cta.label},
+                                           {QStringLiteral("note"), t.cta.note},
+                                           {QStringLiteral("kind"), t.cta.kind},
+                                           {QStringLiteral("planId"), t.cta.planId}};
+    m[QStringLiteral("promisedDay")] = QVariantMap{{QStringLiteral("present"), t.promisedDay.present},
+                                                   {QStringLiteral("available"), t.promisedDay.available},
+                                                   {QStringLiteral("reason"), t.promisedDay.reason},
+                                                   {QStringLiteral("nextAvailableAt"), t.promisedDay.nextAvailableAt},
+                                                   {QStringLiteral("activeUntil"), t.promisedDay.activeUntil},
+                                                   {QStringLiteral("debtDays"), t.promisedDay.debtDays}};
+    // The lock sheet's tiles: the server's figures; without them, what this device's list holds (its locations and the
+    // locked ones, their countries) - never an invented number.
+    QSet<QString> locations, countries;
+    for (const avpn::SubscriptionNode &n : m_engine.subscription().nodes) {
+        if (n.upstream.has_value() && !avpn::upstreamKindListed(avpn::upstreamRowKind(n.upstream->kind, n.countryCode)))
+            continue;
+        locations.insert(!n.location.isEmpty() ? n.location : (n.hostId > 0 ? QString::number(n.hostId) : n.nodeId));
+        if (!n.countryCode.isEmpty())
+            countries.insert(n.countryCode.toUpper());
+    }
+    QVariantList locked;
+    QSet<QString> lockedKeys;
+    for (const avpn::LockedNode &n : t.lockedNodes) {
+        const QString loc = !n.location.isEmpty() ? n.location
+                            : (n.hostId > 0 ? QString::number(n.hostId) : n.countryCode + QLatin1Char(':') + n.label);
+        locations.insert(QStringLiteral("lock:") + loc); // a location counts once (AWG and Xray of one host)
+        // a row's key is unique: the location, its protocol, and a counter for a repeat
+        QString key = QStringLiteral("lock:%1:%2").arg(loc, n.proto);
+        for (int i = 2; lockedKeys.contains(key); ++i)
+            key = QStringLiteral("lock:%1:%2:%3").arg(loc, n.proto).arg(i);
+        lockedKeys.insert(key);
+        if (!n.countryCode.isEmpty())
+            countries.insert(n.countryCode);
+        const QString name = !n.label.isEmpty() ? doctor::localizedNodeLabel(n.label, n.countryCode, lang)
+                                                : doctor::countryDisplayName(n.countryCode, lang);
+        locked.append(QVariantMap{{QStringLiteral("key"), key},
+                                  {QStringLiteral("name"), name.isEmpty() ? n.countryCode : name},
+                                  {QStringLiteral("countryCode"), n.countryCode},
+                                  {QStringLiteral("region"), n.region},
+                                  {QStringLiteral("proto"), n.proto.isEmpty() ? QStringLiteral("awg") : n.proto},
+                                  {QStringLiteral("location"), n.location},
+                                  {QStringLiteral("hostId"), n.hostId}});
+    }
+    m[QStringLiteral("lockedNodes")] = locked;
+    m[QStringLiteral("servers")] = t.statsServers >= 0 ? t.statsServers : int(locations.size());
+    m[QStringLiteral("countries")] = t.statsCountries >= 0 ? t.statsCountries : int(countries.size());
+    m[QStringLiteral("statsFromServer")] = t.statsServers >= 0;
+    return m;
+}
+
+// POST /v1/subscription/promised-day (plan 3.4/3.5): Bearer = the device token, body { operation_id }. The id is made
+// once per press and kept for retries (double tap, a lost answer, a retry after being offline - 10 minutes); a terminal
+// answer drops it. The same async pattern as requestCabinetLink (armTimeout, no nested loop).
+void AvpnEngineQml::requestPromisedDay()
+{
+    if (m_promisedDayBusy)
+        return;
+    const QString token = authToken();
+    if (!m_nam || token.isEmpty()) {
+        emit promisedDayFinished(QStringLiteral("network"));
+        return;
+    }
+    QSettings s;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    QString opId = s.value(avpn::kPromisedOpIdKey).toString();
+    if (!avpn::reusePromisedOpId(opId, s.value(avpn::kPromisedOpAtKey).toLongLong(), nowMs)) {
+        opId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        s.setValue(avpn::kPromisedOpIdKey, opId);
+        s.setValue(avpn::kPromisedOpAtKey, nowMs);
+        s.sync();
+    }
+    QNetworkRequest req{QUrl(m_baseUrl + QStringLiteral("/v1/subscription/promised-day"))};
+    req.setRawHeader(QByteArrayLiteral("Authorization"), QByteArrayLiteral("Bearer ") + token.toUtf8());
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    const QJsonObject body{{QStringLiteral("operation_id"), opId}};
+    m_promisedDayBusy = true;
+    emit tierAccessChanged();
+    QNetworkReply *reply = m_nam->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    armTimeout(reply);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+        const QString outcome = avpn::promisedDayOutcome(code, doc.isObject() ? doc.object() : QJsonObject());
+        if (avpn::promisedDayTerminal(outcome)) {
+            QSettings st;
+            st.remove(avpn::kPromisedOpIdKey);
+            st.remove(avpn::kPromisedOpAtKey);
+            st.sync();
+        }
+        avpn::TribeJournal::append(QStringLiteral("promised_day"),
+                                   {{QStringLiteral("outcome"), outcome}, {QStringLiteral("http"), code}});
+        m_promisedDayBusy = false;
+        emit tierAccessChanged();
+        emit promisedDayFinished(outcome);
+        if (outcome == QLatin1String("ok"))
+            refreshSubscription(); // the new end and the access block; the keys come back on the server's side
     });
 }
 
@@ -12453,7 +12694,7 @@ void AvpnEngineQml::docStartRuSplit()
     bool masterOn = false;
     {
         QSettings st;
-        modeOn = avpn::bypassMasterOn(st);  // the switch itself (AVPN 02.12.2026: the stage tells off from apps-only)
+        modeOn = avpn::bypassModeOn(st);    // the mode in force: the switch and the tier's right (AVPN 02.12.2026: the stage tells off from apps-only)
         masterOn = avpn::bypassSitesOn(st); // the site routes (round 59 review, finding 2)
     }
     if (!masterOn) {
