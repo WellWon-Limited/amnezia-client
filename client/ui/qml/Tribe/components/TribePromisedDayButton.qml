@@ -12,6 +12,8 @@ Rectangle {
 
     property string mode: "ready"
     property string reason: ""
+    property string title: ""              // access.promised_day.label (the server's words), else the compiled ones
+    property string note: ""               // access.promised_day.note
     signal clicked()
 
     readonly property bool pressable: mode === "ready"
@@ -70,7 +72,7 @@ Rectangle {
             Text {
                 id: title
                 anchors.verticalCenter: parent.verticalCenter
-                text: qsTr("Обещанный платёж — ещё 1 день")
+                text: btn.title !== "" ? btn.title : qsTr("Обещанный платёж — ещё 1 день")
                 textFormat: Text.PlainText
                 color: Theme.color.sceneButtonText
                 font.family: Theme.font.body
@@ -83,7 +85,7 @@ Rectangle {
             anchors.horizontalCenter: parent.horizontalCenter
             text: btn.mode === "run" ? qsTr("Включаем день доступа…")
                   : btn.mode === "off" ? btn.reason
-                  : qsTr("Следующая оплата будет на 1 день короче")
+                  : btn.note !== "" ? btn.note : qsTr("Следующая оплата будет на 1 день короче")
             textFormat: Text.PlainText
             color: Theme.color.text3
             font.family: Theme.font.body

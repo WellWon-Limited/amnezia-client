@@ -1084,7 +1084,7 @@
 <context>
     <name>PageConnectTribe</name>
     <message>
-        <location filename="../../ui/qml/Tribe/Pages/PageConnectTribe.qml" line="+265"/>
+        <location filename="../../ui/qml/Tribe/Pages/PageConnectTribe.qml" line="+258"/>
         <source>12 дн.</source>
         <translation>12 d</translation>
     </message>
@@ -1114,12 +1114,12 @@
         <translation>Día prometido activado — ya puedes conectarte</translation>
     </message>
     <message>
-        <location line="+4"/>
+        <location line="+6"/>
         <source>Нет связи с Tribe — попробуйте ещё раз</source>
         <translation>Sin conexión con Tribe — inténtalo de nuevo</translation>
     </message>
     <message>
-        <location line="+1"/>
+        <location line="+2"/>
         <source>Обещанный день уже был — снова можно позже</source>
         <translation>Ya usaste un día prometido — vuelve a intentarlo más tarde</translation>
     </message>
@@ -1127,6 +1127,11 @@
         <location line="+2"/>
         <source>Доступ ещё действует</source>
         <translation>Tu acceso sigue activo</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сейчас все места заняты — попробуйте через несколько минут</source>
+        <translation>Ahora todas las plazas están ocupadas: inténtalo en unos minutos</translation>
     </message>
     <message>
         <location line="+1"/>
@@ -1195,12 +1200,12 @@
     </message>
     <message>
         <location line="+1"/>
-        <location line="+600"/>
+        <location line="+601"/>
         <source>Проверяем трафик…</source>
         <translation>Comprobando el tráfico…</translation>
     </message>
     <message>
-        <location line="-598"/>
+        <location line="-599"/>
         <source>Трафик шёл мимо VPN — пробуем другой путь</source>
         <translation>El tráfico iba por fuera de la VPN: probando otra ruta</translation>
     </message>
@@ -1216,12 +1221,12 @@
     </message>
     <message>
         <location line="+3"/>
-        <location line="+591"/>
+        <location line="+592"/>
         <source>Отключаемся…</source>
         <translation>Desconectando…</translation>
     </message>
     <message>
-        <location line="-590"/>
+        <location line="-591"/>
         <source>Проверяем…</source>
         <translation>Verificando…</translation>
     </message>
@@ -1241,12 +1246,7 @@
         <translation>Conectado, pero el tráfico no pasa</translation>
     </message>
     <message>
-        <location line="-932"/>
-        <source>Пробный Premium</source>
-        <translation>Premium de prueba</translation>
-    </message>
-    <message>
-        <location line="+5"/>
+        <location line="-924"/>
         <source>обещанный день до %1 в %2</source>
         <translation>día prometido hasta el %1 a las %2</translation>
     </message>
@@ -1261,7 +1261,7 @@
         <translation>hasta el %1</translation>
     </message>
     <message>
-        <location line="+10"/>
+        <location line="+12"/>
         <source>Доступ закончился в %1 — VPN отключится в %2</source>
         <translation>El acceso terminó a las %1 — la VPN se apagará a las %2</translation>
     </message>
@@ -1276,18 +1276,12 @@
         <translation>El acceso terminó el %1 a las %2</translation>
     </message>
     <message>
-        <location line="+9"/>
-        <source>Снова можно с %1</source>
-        <translation>Disponible de nuevo desde el %1</translation>
-    </message>
-    <message>
-        <location line="+2"/>
-        <location line="+242"/>
+        <location line="+247"/>
         <source>Прошлый обещанный день ещё не оплачен</source>
         <translation>El día prometido anterior aún no está pagado</translation>
     </message>
     <message>
-        <location line="-165"/>
+        <location line="-168"/>
         <source>Нет связи</source>
         <translation>Sin conexión</translation>
     </message>
@@ -1297,7 +1291,7 @@
         <translation>Cargando…</translation>
     </message>
     <message>
-        <location line="+585"/>
+        <location line="+589"/>
         <source>Российские приложения — напрямую, сайты РФ — через VPN.</source>
         <translation>Las apps rusas se conectan directamente; los sitios rusos van por la VPN.</translation>
     </message>
@@ -1392,7 +1386,7 @@
         <translation>Servidor ruso: la disponibilidad de servicios es la misma que dentro de Rusia</translation>
     </message>
     <message>
-        <location line="+45"/>
+        <location line="+46"/>
         <source>Как продлить доступ</source>
         <translation>Cómo extender el acceso</translation>
     </message>
@@ -1424,7 +1418,7 @@
         <translation>¿Cómo renuevo el acceso?</translation>
     </message>
     <message>
-        <location line="-169"/>
+        <location line="-170"/>
         <source>в этой сети не отвечает</source>
         <translation>no responde en esta red</translation>
     </message>
@@ -1434,7 +1428,7 @@
         <translation>El servicio elige el nodo más rápido</translation>
     </message>
     <message>
-        <location line="+305"/>
+        <location line="+306"/>
         <location line="+4"/>
         <source>Заменить сервер</source>
         <translation>Cambiar servidor</translation>
@@ -1445,8 +1439,8 @@
         <translation>Instalando…</translation>
     </message>
     <message>
-        <location line="-590"/>
-        <location line="+591"/>
+        <location line="-591"/>
+        <location line="+592"/>
         <source>Подключаемся…</source>
         <translation>Conectando…</translation>
     </message>
@@ -1960,7 +1954,7 @@ bancos, cines, servicios estatales y marketplaces siguen funcionando ¡sin conmu
         <translation>El servicio elegirá el mejor transporte</translation>
     </message>
     <message>
-        <location line="+153"/>
+        <location line="+168"/>
         <source>ONLINE</source>
         <translation>ONLINE</translation>
     </message>
@@ -1970,12 +1964,12 @@ bancos, cines, servicios estatales y marketplaces siguen funcionando ¡sin conmu
         <translation>~%1 ms</translation>
     </message>
     <message>
-        <location line="-348"/>
+        <location line="-363"/>
         <source>Режим соединения — «Авто»: у этого сервера нет транспорта %1</source>
         <translation>Modo de conexión «Auto»: este servidor no tiene transporte %1</translation>
     </message>
     <message>
-        <location line="+489"/>
+        <location line="+504"/>
         <source>Нет активного доступа</source>
         <translation>Sin acceso activo</translation>
     </message>
@@ -3363,7 +3357,7 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>El acceso a sitios rusos es parte de Premium. Ahora todos los sitios pasan por la VPN</translation>
     </message>
     <message>
-        <location line="+91"/>
+        <location line="+93"/>
         <source>Доступ закончился</source>
         <translation>El acceso ha terminado</translation>
     </message>
@@ -3383,7 +3377,7 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Más de 20 países y servidores Premium rápidos</translation>
     </message>
     <message>
-        <location line="+18"/>
+        <location line="+19"/>
         <source>сервер</source>
         <translation>servidor</translation>
     </message>
@@ -3469,7 +3463,7 @@ Puedes adjuntar una foto o un video.</translation>
 <context>
     <name>TribePromisedDayButton</name>
     <message>
-        <location filename="../../ui/qml/Tribe/components/TribePromisedDayButton.qml" line="+73"/>
+        <location filename="../../ui/qml/Tribe/components/TribePromisedDayButton.qml" line="+75"/>
         <source>Обещанный платёж — ещё 1 день</source>
         <translation>Pago prometido — 1 día más</translation>
     </message>
@@ -3765,7 +3759,7 @@ Puedes adjuntar una foto o un video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5028"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5030"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Etiqueta «%1»: medición SIN nuestro túnel. Primero apaga Tribe VPN.</translation>
     </message>
@@ -3865,7 +3859,7 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Reporte enviado al desarrollador ✓</translation>
     </message>
     <message>
-        <location line="-3380"/>
+        <location line="-3381"/>
         <source>Предыдущей версии для возврата нет</source>
         <translation>No hay una versión anterior a la que volver</translation>
     </message>
@@ -3881,12 +3875,12 @@ Puedes adjuntar una foto o un video.</translation>
     </message>
     <message>
         <location line="+163"/>
-        <location line="+4903"/>
+        <location line="+4904"/>
         <source>Готово, перезапускаем приложение…</source>
         <translation>Listo, reiniciando la aplicación…</translation>
     </message>
     <message>
-        <location line="-4883"/>
+        <location line="-4884"/>
         <source>Обновление внутри приложения тут недоступно</source>
         <translation>Las actualizaciones dentro de la aplicación no están disponibles aquí</translation>
     </message>
@@ -3916,7 +3910,7 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Servidor actual</translation>
     </message>
     <message>
-        <location line="+392"/>
+        <location line="+393"/>
         <source>Нет активной подписки. Оформите её, чтобы подключиться.</source>
         <translation>No hay una suscripción activa. Consigue una para conectarte.</translation>
     </message>
@@ -4261,7 +4255,7 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Auto</translation>
     </message>
     <message>
-        <location line="+799"/>
+        <location line="+831"/>
         <source>Сначала войдите или подключитесь</source>
         <translation>Primero inicia sesión o conéctate</translation>
     </message>

@@ -64,9 +64,21 @@ has "$page" 'readonly property bool serverCta: accessCta.present === true' || ba
 
 # ---- T6 ----
 start="$(code "$START")"
-has "$start" 'TribeLockSheet {' && has "$start" 'function onRequestPremiumSheet(reason) { lockSheet.show(reason) }' \
-    || bad "T6: PageStart must host the one Premium sheet"
+has "$start" 'TribeLockSheet {' && has "$start" 'lockSheet.show(String(ta.state || "") === "expired" ? "ended" : reason)' \
+    && has "$start" 'if (!ta || ta.ui !== true) return' \
+    || bad "T6: PageStart must host the one Premium sheet, only with features.tiers_ui"
 has "$start" 'TribeEngine.requestCabinetLink("renew")' || bad "T6: the sheet's button opens the cabinet through the web link"
+
+# ---- T7 ---- contract 1.23.0: the screens follow /v1/config features.tiers_ui and features.promised_day (default false);
+# the web link sends its intent in the body; Android tells its channel
+has "$eng" 'return featureEnabled(QStringLiteral("tiers_ui"), false);' || bad "T7: features.tiers_ui gates the tier UI"
+has "$eng" 'featureEnabled(QStringLiteral("promised_day"), false)' || bad "T7: features.promised_day gates the promised-day button"
+has "$page" 'readonly property bool showPromise: subExpired && promisedDay.available === true && tierAccess.promisedDayOn === true' \
+    || bad "T7: the promised-day button only when available and switched on"
+has "$(body "$ENG" 'void AvpnEngineQml::requestCabinetLink(const QString &intent)')" 'QJsonObject linkBody{{QStringLiteral("intent"),' \
+    || bad "T7: the web link must send its intent in the body"
+has "$(code "$HERE/../SubscriptionRequest.h")" 'query.addQueryItem(QStringLiteral("channel"), channel);' \
+    || bad "T7: GET /v1/subscription carries the Android channel"
 
 [ "$fail" -eq 0 ] && echo "tier access wiring: OK"
 exit "$fail"

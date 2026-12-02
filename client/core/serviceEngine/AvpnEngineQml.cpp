@@ -1342,6 +1342,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                         maybeRefreshStandby("start");
                 }
                 scanApplySwitches("config"); // AVPN Scanner: the client switches of this config
+                emit tierAccessChanged();    // AVPN two tiers: features.tiers_ui / promised_day may have changed
                 emit changed();
             });
     connect(m_configSvc, &avpn::ConfigService::activeEdgeChanged, this,
@@ -3280,7 +3281,7 @@ QVariantMap AvpnEngineQml::currentNode() const
     node["choiceName"] = choiceName;
     node["choiceIsShown"] = choiceShown;
     // AVPN two tiers: our Premium server (subscription nodes[].tier) - the [Premium] badge first in the card's badge row
-    node["premium"] = pick && !pick->upstream && m_premiumNodeIds.contains(pick->nodeId);
+    node["premium"] = pick && !pick->upstream && tiersUi() && m_premiumNodeIds.contains(pick->nodeId);
     return node;
 }
 
@@ -3316,6 +3317,7 @@ QVariantList AvpnEngineQml::nodePool() const
     }
     display = pickerDisplay(display);
 
+    const bool tiersUiNow = tiersUi(); // AVPN two tiers: the Premium badge only with features.tiers_ui
     // Provider rows (owner 17.11): no ICMP target, so their figure is the Scanner's latest result on THIS network,
     // while the Scanner itself would show it (TribeScanner::listFigures); otherwise none - never invented.
     const QHash<QString, int> scanMs =
@@ -3357,7 +3359,7 @@ QVariantList AvpnEngineQml::nodePool() const
         const QString here = m_engine.pathStateHere(id);
         n[QStringLiteral("lastAttemptFailed")] = here == QLatin1String("suspect") || here == QLatin1String("dead");
         // AVPN two tiers: our Premium server (nodes[].tier; never a provider row) - the list row's [Premium] badge
-        n[QStringLiteral("premium")] = !upstream && m_premiumNodeIds.contains(id);
+        n[QStringLiteral("premium")] = !upstream && tiersUiNow && m_premiumNodeIds.contains(id);
         // the server panel's country level (plan 18.11): the country's own name, never a row's label
         n[QStringLiteral("countryName")] = doctor::countryDisplayName(n.value(QStringLiteral("countryCode")).toString(), lang);
         byId.insert(id, n);
@@ -11365,7 +11367,8 @@ void AvpnEngineQml::requestCabinetLink(const QString &intent)
             out += (out.contains(QLatin1Char('?')) ? QLatin1Char('&') : QLatin1Char('?'));
             out += kv;
         };
-        if (!intent.isEmpty())
+        // contract 1.23.0: the server's link already carries the body's intent (…?wl=…&intent=renew) - never twice
+        if (!intent.isEmpty() && !QUrlQuery(QUrl(out)).hasQueryItem(QStringLiteral("intent")))
             add(QStringLiteral("intent=") + QString::fromLatin1(QUrl::toPercentEncoding(intent)));
         if (!lang.isEmpty())
             add(QStringLiteral("lang=") + lang);
@@ -11387,8 +11390,17 @@ void AvpnEngineQml::requestCabinetLink(const QString &intent)
     QNetworkRequest req{QUrl(m_baseUrl + QStringLiteral("/v1/cabinet/web-link"))};
     req.setRawHeader(QByteArrayLiteral("Authorization"),
                      QByteArrayLiteral("Bearer ") + token.toUtf8());
+    // AVPN two tiers (contract 1.23.0): the optional body { intent: renew | account, channel: play | apk } - renew (the
+    // gold button) opens the plans sheet, account the plain cabinet; Android tells its channel (a play build's purchase
+    // intent is refused with 403 - the fallback URL below). The query intent stays for the cabinet's own reading.
+    QJsonObject linkBody{{QStringLiteral("intent"),
+                          intent == QLatin1String("renew") ? QStringLiteral("renew") : QStringLiteral("account")}};
+    const QString channel = avpn::distributionChannel();
+    if (!channel.isEmpty())
+        linkBody.insert(QStringLiteral("channel"), channel);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
 
-    QNetworkReply *reply = m_nam->post(req, QByteArray());
+    QNetworkReply *reply = m_nam->post(req, QJsonDocument(linkBody).toJson(QJsonDocument::Compact));
     armTimeout(reply); // жёсткий таймаут без nested loop
     connect(reply, &QNetworkReply::finished, this, [this, reply, fallback, withIntent]() {
         reply->deleteLater();
@@ -11428,6 +11440,7 @@ void AvpnEngineQml::noteTierAccess(const QByteArray &body, bool live)
         const QJsonDocument patch = f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.read(256 * 1024)) : QJsonDocument();
         m_devExpired = false;
         m_devSheet.clear();
+        m_devForceUi = patch.isObject(); // the test rig's patch draws the tiers' screens (features.tiers_ui / promised_day)
         if (patch.isObject()) {
             const QJsonObject p = patch.object();
             for (const char *k : {"tier", "access", "locked_nodes"})
@@ -11498,14 +11511,32 @@ bool AvpnEngineQml::ruDirectAllowed() const
 
 bool AvpnEngineQml::nodePremium(const QString &nodeId) const
 {
-    return !nodeId.isEmpty() && m_premiumNodeIds.contains(nodeId);
+    return tiersUi() && !nodeId.isEmpty() && m_premiumNodeIds.contains(nodeId);
+}
+
+// The contract's switch (/v1/config features.tiers_ui, default false): badges, locks, the Premium sheet and the tier line
+// are drawn only with it on. The developer builds' tier patch turns it on for the test rig.
+bool AvpnEngineQml::tiersUi() const
+{
+#ifdef AVPN_DEV_TOOLS
+    if (m_devForceUi)
+        return true;
+#endif
+    return featureEnabled(QStringLiteral("tiers_ui"), false);
 }
 
 QVariantMap AvpnEngineQml::tierAccess() const
 {
     const avpn::TierAccess &t = m_tierAccess;
     const QString lang = appLang();
+    const bool ui = tiersUi();
+    bool promisedOn = featureEnabled(QStringLiteral("promised_day"), false);
+#ifdef AVPN_DEV_TOOLS
+    promisedOn = promisedOn || m_devForceUi;
+#endif
     QVariantMap m;
+    m[QStringLiteral("ui")] = ui;                         // features.tiers_ui
+    m[QStringLiteral("promisedDayOn")] = promisedOn;      // features.promised_day
     m[QStringLiteral("known")] = t.tier != avpn::Tier::Unknown;
     m[QStringLiteral("tier")] = QString::fromLatin1(avpn::tierName(t.tier));
     m[QStringLiteral("hasAccess")] = t.hasAccess;
@@ -11518,37 +11549,33 @@ QVariantMap AvpnEngineQml::tierAccess() const
     m[QStringLiteral("cta")] = QVariantMap{{QStringLiteral("present"), t.cta.present},
                                            {QStringLiteral("label"), t.cta.label},
                                            {QStringLiteral("note"), t.cta.note},
-                                           {QStringLiteral("kind"), t.cta.kind},
-                                           {QStringLiteral("planId"), t.cta.planId}};
+                                           {QStringLiteral("kind"), t.cta.kind}};
     m[QStringLiteral("promisedDay")] = QVariantMap{{QStringLiteral("present"), t.promisedDay.present},
                                                    {QStringLiteral("available"), t.promisedDay.available},
                                                    {QStringLiteral("reason"), t.promisedDay.reason},
                                                    {QStringLiteral("nextAvailableAt"), t.promisedDay.nextAvailableAt},
                                                    {QStringLiteral("activeUntil"), t.promisedDay.activeUntil},
-                                                   {QStringLiteral("debtDays"), t.promisedDay.debtDays}};
-    // The lock sheet's tiles: the server's figures; without them, what this device's list holds (its locations and the
-    // locked ones, their countries) - never an invented number.
-    QSet<QString> locations, countries;
-    for (const avpn::SubscriptionNode &n : m_engine.subscription().nodes) {
-        if (n.upstream.has_value() && !avpn::upstreamKindListed(avpn::upstreamRowKind(n.upstream->kind, n.countryCode)))
-            continue;
-        locations.insert(!n.location.isEmpty() ? n.location : (n.hostId > 0 ? QString::number(n.hostId) : n.nodeId));
-        if (!n.countryCode.isEmpty())
-            countries.insert(n.countryCode.toUpper());
-    }
+                                                   {QStringLiteral("debtDays"), t.promisedDay.debtDays},
+                                                   {QStringLiteral("label"), t.promisedDay.label},
+                                                   {QStringLiteral("note"), t.promisedDay.note}};
+    // the lock sheet's tiles: only the server's live figures (access.stats); without them the sheet shows no figures
+    m[QStringLiteral("hasStats")] = t.hasStats;
+    m[QStringLiteral("servers")] = t.statsServers;
+    m[QStringLiteral("countries")] = t.statsCountries;
+    m[QStringLiteral("ownServers")] = t.statsOwnServers;
+    // locked_nodes: a showcase only (never connectable, never pinged), drawn with features.tiers_ui
     QVariantList locked;
     QSet<QString> lockedKeys;
     for (const avpn::LockedNode &n : t.lockedNodes) {
+        if (!ui)
+            break;
         const QString loc = !n.location.isEmpty() ? n.location
                             : (n.hostId > 0 ? QString::number(n.hostId) : n.countryCode + QLatin1Char(':') + n.label);
-        locations.insert(QStringLiteral("lock:") + loc); // a location counts once (AWG and Xray of one host)
         // a row's key is unique: the location, its protocol, and a counter for a repeat
         QString key = QStringLiteral("lock:%1:%2").arg(loc, n.proto);
         for (int i = 2; lockedKeys.contains(key); ++i)
             key = QStringLiteral("lock:%1:%2:%3").arg(loc, n.proto).arg(i);
         lockedKeys.insert(key);
-        if (!n.countryCode.isEmpty())
-            countries.insert(n.countryCode);
         const QString name = !n.label.isEmpty() ? doctor::localizedNodeLabel(n.label, n.countryCode, lang)
                                                 : doctor::countryDisplayName(n.countryCode, lang);
         locked.append(QVariantMap{{QStringLiteral("key"), key},
@@ -11560,9 +11587,6 @@ QVariantMap AvpnEngineQml::tierAccess() const
                                   {QStringLiteral("hostId"), n.hostId}});
     }
     m[QStringLiteral("lockedNodes")] = locked;
-    m[QStringLiteral("servers")] = t.statsServers >= 0 ? t.statsServers : int(locations.size());
-    m[QStringLiteral("countries")] = t.statsCountries >= 0 ? t.statsCountries : int(countries.size());
-    m[QStringLiteral("statsFromServer")] = t.statsServers >= 0;
 #ifdef AVPN_DEV_TOOLS
     // developer builds only (the test rig, tribe-dev-tier.json): "dev_expired" shows the screens of an ended access,
     // "dev_sheet" opens the Premium sheet ("locked" | "ru" | "ended") - a release build has neither key

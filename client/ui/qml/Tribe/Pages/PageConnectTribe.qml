@@ -139,8 +139,8 @@ PageType {
         const d = new Date(String(iso))
         return isNaN(d.getTime()) ? null : d
     }
-    readonly property string tierName: tierKind === "basic" ? "Basic"
-                                       : tierKind === "trial" ? qsTr("Пробный Premium") : "Premium"
+    // contract 1.23.0: premium | base (the trial is premium - the contract has no trial mark)
+    readonly property string tierName: tierKind === "basic" ? "Basic" : "Premium"
     // «до 14.01.2027»; the promised day: «обещанный день до 04.12 в 14:05»
     readonly property string tierDetail: {
         if (accessPromised) {
@@ -151,7 +151,9 @@ PageType {
         const d = isoDate(tierAccess.endsAt || (hasEngine ? TribeEngine.subExpiresAt : ""))
         return d ? qsTr("до %1").arg(Qt.formatDateTime(d, "dd.MM.yyyy")) : ""
     }
-    readonly property bool showTierLine: tierKnown && subLoadedNow && !subExpired
+    // features.tiers_ui (/v1/config, default false) draws the tier line, badges, locks and the Premium sheet
+    readonly property bool tiersUi: tierAccess.ui === true
+    readonly property bool showTierLine: tiersUi && tierKnown && subLoadedNow && !subExpired
     // the end of access said honestly (lab section 6): the grace hour while the tunnel holds, then the moment it ended
     readonly property string accessCaption: {
         const st = String(tierAccess.state || "")
@@ -166,19 +168,9 @@ PageType {
             return qsTr("Доступ закончился %1 в %2").arg(Qt.formatDateTime(end, "dd.MM")).arg(Qt.formatDateTime(end, "HH:mm"))
         return ""
     }
-    // «Обещанный платёж — ещё 1 день» (plan 3, 18.7): the server decides (access.promised_day.available); a refusal it
-    // explains keeps the button dimmed with the reason, other refusals hide it
-    readonly property string promiseOffText: {
-        const r = String(promisedDay.reason || "")
-        const next = isoDate(promisedDay.nextAvailableAt)
-        if ((r === "cooldown" || r === "fingerprint_cooldown") && next)
-            return qsTr("Снова можно с %1").arg(Qt.formatDateTime(next, "dd.MM"))
-        if (r === "debt_unpaid")
-            return qsTr("Прошлый обещанный день ещё не оплачен")
-        return ""
-    }
-    readonly property bool showPromise: subExpired && promisedDay.present === true
-                                        && (promisedDay.available === true || promiseOffText !== "")
+    // «Обещанный платёж — ещё 1 день» (plan 3, 18.7; contract 1.23.0): drawn only when the server says available and
+    // features.promised_day is on; its words come from the server (access.promised_day.label / note)
+    readonly property bool showPromise: subExpired && promisedDay.available === true && tierAccess.promisedDayOn === true
     readonly property bool promiseBusy: hasEngine && TribeEngine.promisedDayBusy === true
     // the server's renewal button (access.cta): the same words on every platform; absent - today's gold CTA
     readonly property bool serverCta: accessCta.present === true
@@ -415,10 +407,14 @@ PageType {
                 return
             }
             Haptic.play("error")
+            // contract 1.23.0: 409 not_expired | debt_unpaid | cooldown | fingerprint_cooldown | no_fingerprint |
+            // traffic_exhausted | ip_limit | capacity | already_granted; 403 blocked | brand; 404 disabled
             root.pageNotice(outcome === "network" ? qsTr("Нет связи с Tribe — попробуйте ещё раз")
-                            : (outcome === "cooldown" || outcome === "fingerprint_cooldown") ? qsTr("Обещанный день уже был — снова можно позже")
+                            : (outcome === "cooldown" || outcome === "fingerprint_cooldown" || outcome === "already_granted")
+                              ? qsTr("Обещанный день уже был — снова можно позже")
                             : outcome === "debt_unpaid" ? qsTr("Прошлый обещанный день ещё не оплачен")
                             : outcome === "not_expired" ? qsTr("Доступ ещё действует")
+                            : outcome === "capacity" ? qsTr("Сейчас все места заняты — попробуйте через несколько минут")
                             : qsTr("Обещанный день сейчас недоступен"))
         }
         // AVPN (sub-grace): движок сам погасил туннель — подписка истекла и грейс прошёл.
@@ -855,7 +851,7 @@ PageType {
             cursorShape: Qt.PointingHandCursor
             Accessible.role: Accessible.Button
             Accessible.name: qsTr("Доступ к сайтам РФ — доступно в тарифе Premium")
-            onClicked: { Haptic.play("selection"); root.requestPremiumSheet("ru") }
+            onClicked: { Haptic.play("selection"); if (root.tiersUi) root.requestPremiumSheet("ru") }
         }
     }
 
@@ -1454,8 +1450,9 @@ PageType {
         TribePromisedDayButton {
             width: parent.width
             visible: root.showPromise
-            mode: root.promiseBusy ? "run" : (root.promisedDay.available === true ? "ready" : "off")
-            reason: root.promiseOffText
+            mode: root.promiseBusy ? "run" : "ready"
+            title: String(root.promisedDay.label || "")
+            note: String(root.promisedDay.note || "")
             onClicked: if (root.hasEngine) TribeEngine.requestPromisedDay()
         }
 

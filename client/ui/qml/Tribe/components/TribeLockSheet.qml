@@ -30,6 +30,8 @@ Item {
     readonly property var access: (hasEngine && TribeEngine.tierAccess) ? TribeEngine.tierAccess : ({})
     readonly property var cta: access.cta || ({})
     readonly property bool ended: reason === "ended"
+    // access.stats (contract 1.23.0 LockSheetStats: live figures); without them the sheet shows no figures
+    readonly property bool hasStats: access.hasStats === true
     readonly property int servers: Number(access.servers || 0)
     readonly property int countries: Number(access.countries || 0)
     // access.cta.kind "info" (the App Store fallback) or a store build without a server's word: the words, no action
@@ -143,6 +145,7 @@ Item {
 
                 // three tiles: servers, countries, UNLIM
                 GridLayout {
+                    visible: sheet.hasStats
                     Layout.fillWidth: true
                     columns: 3
                     columnSpacing: Theme.space.sm

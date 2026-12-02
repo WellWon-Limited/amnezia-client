@@ -864,6 +864,7 @@ public:
     QVariantMap tierAccess() const;
     bool ruDirectAllowed() const;
     bool promisedDayBusy() const { return m_promisedDayBusy; }
+    bool tiersUi() const; // /v1/config features.tiers_ui (default false)
     // A node of our own Premium servers (subscription nodes[].tier, TierAccess.h): the [Premium] badge of the Scanner rows
     // (the server list and the card read nodePool / currentNode .premium). False on an older server.
     Q_INVOKABLE bool nodePremium(const QString &nodeId) const;
@@ -1856,6 +1857,7 @@ private:
     QByteArray                   m_lastTierBody;      // the dev tier patch re-applies on top of it (noteTierAccess)
     QDateTime                    m_devTierStamp;
     bool                         m_devExpired = false; // the patch's dev_expired / dev_sheet (tierAccess map)
+    bool                         m_devForceUi = false; // a patch is present: features.tiers_ui / promised_day on
     QString                      m_devSheet;
 #endif
     int                          m_pendingRedeemAttempts = 0; // AVPN: ретраи redeemTransfer, пока движок занят bootstrap'ом (холодный старт по диплинку)

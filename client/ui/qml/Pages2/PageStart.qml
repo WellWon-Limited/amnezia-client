@@ -142,7 +142,12 @@ PageType {
         }
         // AVPN two tiers (plan 18.4): a locked server, the locked «Доступ к сайтам РФ» or a row while access is over -
         // the global Premium sheet (TribeLockSheet below)
-        function onRequestPremiumSheet(reason) { lockSheet.show(reason) }
+        function onRequestPremiumSheet(reason) {
+            const ta = typeof TribeEngine !== "undefined" ? TribeEngine.tierAccess : undefined
+            if (!ta || ta.ui !== true) return   // features.tiers_ui off: no Premium sheet
+            // access over (locked_nodes also come then): the sheet says so
+            lockSheet.show(String(ta.state || "") === "expired" ? "ended" : reason)
+        }
         // AVPN: админ-вход (Dev.adminMode) → просмотр пула нод (#5)
         function onRequestAdminServers() { tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageLocationsTribe.qml") }
         // AVPN (server picker): страница выбора сервера (замена шторки TribeNodeSheet)
