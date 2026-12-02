@@ -38,10 +38,16 @@ UI="$CLIENT/ui/controllers/connectionUiController.cpp"
 APP="$CLIENT/amneziaApplication.cpp"
 
 # ---- N1 ----
+# A manager may be deleted only the way NetAwait.h retires a generation: moved to the retirement thread on the line
+# right before its deleteLater (review of 145: the Scanner's per-scan managers, ScanApiClient.cpp
+# scanDestroyNetworkManager). A delete or deleteLater of a manager without that move is a GUI-thread join.
 for f in $(grep -rlE --include=*.cpp --include=*.h --include=*.mm 'clearConnectionCache\(\)|delete (m_)?nam\b|nam->deleteLater' "$CLIENT" \
              | grep -v '/tests/' | grep -v '/3rd' || true); do
-    view -DAVPN_ENGINE_ENABLED=1 "$f" | grep -qE 'clearConnectionCache\(\)|delete (m_)?nam\b|nam->deleteLater' \
+    v="$(view -DAVPN_ENGINE_ENABLED=1 "$f")"
+    printf '%s\n' "$v" | grep -qE 'clearConnectionCache\(\)|delete (m_)?nam\b' \
         && bad "N1: $f clears Qt's connection cache or deletes a QNAM with the engine (the GUI would wait for the HTTP thread)"
+    printf '%s\n' "$v" | awk '/nam->deleteLater/ { if (prev !~ /nam->moveToThread\(apiRetirementThread\(\)\);/) bad = 1 } { prev = $0 } END { exit bad }' \
+        || bad "N1: $f deletes a QNAM on its own thread (the GUI would wait for the HTTP thread) - move it to apiRetirementThread() first"
 done
 
 # ---- N2 ----
