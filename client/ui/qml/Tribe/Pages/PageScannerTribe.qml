@@ -42,6 +42,11 @@ PageType {
     signal requestTab(int index)  // -> the chat (tab 1) it was opened from
 
     property string origin: "home"        // "home" | "servers" | "chat"
+    // owner 02.12: opened by a Scanner button (its radar icon) - the page scans at once, as its own «Сканировать» of
+    // «Все страны» would (scanSelected: refused silently during the pause / the hour, the button then counts down);
+    // opened by the home server card - the choice, no scan. Never a connect of its own: «Подключиться и проверить» stays
+    // the person's press.
+    property bool scanOnOpen: false
 
     readonly property real safeTop: Math.max(PageController.safeAreaTopMargin, SafeArea.margins.top)
     readonly property bool hasScanner: typeof TribeScanner !== "undefined"
@@ -302,6 +307,13 @@ PageType {
         else showChoice()
     }
     function systemBack() { navBack() }
+    // «Все серверы» (owner 02.12): the old server list; leaving the page stops nothing more than any back does
+    function openServerList() {
+        if (leaving) return
+        leaving = true
+        Haptic.play("light")
+        root.requestServerPicker()
+    }
 
     Component.onCompleted: {
         syncRows()
@@ -314,11 +326,18 @@ PageType {
             else TribeScanner.open(false)
         }
         // owner 24.11: the page opens on the choice with «Все страны» selected; only a scan that already runs (Support's
-        // check started it with the page closed) is shown as it goes
+        // check, the background scan of «Заменить сервер») is shown as it goes
         pane = scanning ? "result" : "choose"
+        ScanReplace.pageOpened()   // this page owns the scan screen while it is open
+        if (scanOnOpen && choosing && chooseAction === "scan")
+            scanSelected()
     }
-    // leaving the screen = closed(): a running scan stops, a pending connect the scan started is cancelled (S19)
-    Component.onDestruction: if (hasScanner) TribeScanner.close()
+    // leaving the screen = closed(): a running scan stops, a pending connect the scan started is cancelled (S19); a
+    // background replace run that was scanning ends with it (nothing moves)
+    Component.onDestruction: {
+        ScanReplace.pageClosing()
+        if (hasScanner) TribeScanner.close()
+    }
 
     Connections {
         target: root.hasScanner ? TribeScanner : null
@@ -528,6 +547,16 @@ PageType {
                         showGlyph: root.ringMode === "scan" || root.ringMode === "idle"
                         tappable: false
                     }
+                    // owner 02.12: the radar on the choice is a Scan button too - the same press as «Сканировать» of
+                    // the selected scope (nothing while that button would not scan: the pause, «Показать результат»,
+                    // «Подключиться и проверить»)
+                    MouseArea {
+                        objectName: "scannerRingsTap"
+                        anchors.fill: parent
+                        enabled: root.choosing && root.chooseAction === "scan" && !root.scanGated
+                        cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: { Haptic.play("light"); root.scanSelected() }
+                    }
                     Column {
                         anchors.centerIn: parent
                         visible: root.ringMode === "count"
@@ -667,6 +696,47 @@ PageType {
                         font.pixelSize: Theme.font.bodyS
                         lineHeight: 20
                         lineHeightMode: Text.FixedHeight
+                    }
+                    // owner 02.12: the home server card opens the Scanner now; the server list (manual pick, «Авто», the
+                    // transport mode) stays one tap away here, under the choice - the kit's list row, the «Все страны»
+                    // disc with the server glyph, a chevron (back from the list returns home, as before)
+                    Item { width: 1; height: Theme.space.sm }
+                    TribeListRow {
+                        objectName: "scannerAllServers"
+                        width: parent.width
+                        height: Theme.scan.rowHeight
+                        title: ScanTexts.allServers
+                        leftItem: Item {
+                            width: Theme.scan.flag
+                            height: Theme.scan.rowHeight
+                            Rectangle {
+                                anchors.centerIn: parent
+                                width: Theme.scan.flag
+                                height: Theme.scan.flag
+                                radius: width / 2
+                                color: Theme.color.glass
+                                border.width: 1
+                                border.color: Theme.color.border2
+                                TribeStrokeIcon {
+                                    anchors.centerIn: parent
+                                    width: parent.width * 0.5
+                                    height: parent.height * 0.5
+                                    icon: "server"
+                                    tint: Theme.color.accent
+                                }
+                            }
+                        }
+                        rightItem: TribeStrokeIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 18
+                            height: 18
+                            icon: "chevron-right"
+                            tint: Theme.color.text3
+                        }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: ScanTexts.allServers
+                        Accessible.onPressAction: root.openServerList()
+                        onClicked: root.openServerList()
                     }
                 }
 

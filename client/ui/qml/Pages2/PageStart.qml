@@ -76,9 +76,11 @@ PageType {
 
     // AVPN (Scanner): open the Scanner page (non-tab, back to `origin`: home | servers | chat). Only while the
     // `scanner` switch is on. (The full check no longer opens it: it runs from Support, variant B 18.11.)
-    function openScanner(origin) {
+    // scan (owner 02.12): the Scanner buttons - its radar icon - open it AND scan (PageScannerTribe.scanOnOpen); the
+    // server card and the coordinator's own opening show the choice without a scan.
+    function openScanner(origin, scan) {
         if (!ScanSwitches.scanner) return
-        tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageScannerTribe.qml", { origin: origin })
+        tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageScannerTribe.qml", { origin: origin, scanOnOpen: scan === true })
     }
     function currentPageIs(name) {
         return tabBarStackView.currentItem && String(tabBarStackView.currentItem.objectName).indexOf(name) !== -1
@@ -187,10 +189,12 @@ PageType {
                 doctorSheet.show()
             }
         }
-        // AVPN (Scanner): «Сканер» (home) / «Запустить сканер» (servers)
+        // AVPN (Scanner): «Сканер» (home) / «Запустить сканер» (servers) - open and scan (owner 02.12)
         function onRequestScanner() {
-            root.openScanner(root.currentPageIs("PageServersTribe.qml") ? "servers" : "home")
+            root.openScanner(root.currentPageIs("PageServersTribe.qml") ? "servers" : "home", true)
         }
+        // AVPN (Scanner): the home server card - the Scanner page on its choice, no scan (owner 02.12)
+        function onRequestScannerPage() { root.openScanner("home", false) }
         // AVPN in-app Legal: Privacy/Terms внутри приложения (кэш+fallback, без выброса в браузер)
         function onRequestLegalDoc(doc) { tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageLegalTribe.qml", { docKey: doc }) }
         // AVPN: онбординг пройден («Приступим») → запоминаем и уводим на Connect

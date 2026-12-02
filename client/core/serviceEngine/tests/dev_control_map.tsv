@@ -27,7 +27,7 @@ cmdQuit	quit:quit	client/core/serviceEngine/DevControlInstall.cpp	env.quit = [] 
 chain	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	const decision = String(TribeEngine.orbTap())
 chain	client/ui/qml/Pages2/PageStart.qml	onActivated: function(index) { root.goAvpnTab(index) }
 chain	client/ui/qml/Pages2/PageStart.qml	function onRequestServerPicker() { tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageServersTribe.qml") }
-chain	client/ui/qml/Pages2/PageStart.qml	root.openScanner(root.currentPageIs("PageServersTribe.qml") ? "servers" : "home")
+chain	client/ui/qml/Pages2/PageStart.qml	root.openScanner(root.currentPageIs("PageServersTribe.qml") ? "servers" : "home", true)
 chain	client/ui/qml/Tribe/Pages/PageServersTribe.qml	root.pickNode(entry.nodeId)
 chain	client/ui/qml/Tribe/Pages/PageServersTribe.qml	root.pickAuto()
 chain	client/ui/qml/Tribe/Pages/PageServersTribe.qml	return transportSelector.tapSegment(key)

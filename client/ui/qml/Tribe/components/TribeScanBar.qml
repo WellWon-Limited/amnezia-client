@@ -116,7 +116,9 @@ Item {
         else root.retryTapped()
     }
 
-    implicitHeight: col.implicitHeight + Theme.space.sm + Theme.space.lg
+    // owner 02.12: the same gap above the button (or its hint) and below it, to the bottom menu's edge - one token for both
+    readonly property real edgeGap: Theme.space.md
+    implicitHeight: col.implicitHeight + 2 * edgeGap
 
     ColumnLayout {
         id: col
@@ -125,7 +127,7 @@ Item {
         anchors.top: parent.top
         anchors.leftMargin: Theme.space.xl
         anchors.rightMargin: Theme.space.xl
-        anchors.topMargin: Theme.space.sm
+        anchors.topMargin: root.edgeGap
         spacing: Theme.space.sm
 
         Text {
