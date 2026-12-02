@@ -13,11 +13,17 @@ package org.amnezia.vpn.util
 // (DebugSnapshot.h judgeThawStall). It decides nothing by itself.
 //
 // The verdict (verdictSec): how long the path has gone without inbound data that proved it, reported ONLY while the
-// session is stalled right now - nothing came in for STALL_PROBE_MS while at least MIN_DEMAND_BYTES of demand went out
-// (the session's own handshakes and keepalives are not demand). 0 = not stalled now (data comes in, or nobody sends:
-// an idle phone is never reported). Counted from the last LASTING data (data that comes in at least LASTING_MS after
-// the last stall: the server's handshakes and stray retransmissions of a dying path do not start the wait over), never
-// across a sampling gap. -1 = unknown (no sample yet, or the last one is older than QUIET_SAMPLE_MAX_AGE_MS).
+// session is stalled right now - nothing came in for STALL_PROBE_MS of unanswered demand while at least MIN_DEMAND_BYTES
+// of demand went out (the session's own handshakes and keepalives are not demand). 0 = not stalled now (data comes in,
+// or nobody sends: an idle phone is never reported). Counted from the later of the last LASTING data (data that comes in
+// at least LASTING_MS after the last stall: the server's handshakes and stray retransmissions of a dying path do not
+// start the wait over) and the start of the current unanswered demand, never across a sampling gap. -1 = unknown (no
+// sample yet, or the last one is older than QUIET_SAMPLE_MAX_AGE_MS).
+// Review of 145 (02.12.2026): the stall and the verdict both start with the demand, not with the last data. Before, an
+// idle but healthy link (60 s of reading, nothing sent) followed by one burst whose reply landed in the next 1-s sample
+// was "stalled" at once (no data for 60 s >= 4 s) with a verdict of 60 s >= awg_probe_dead_stall_s - a data check after
+// every pause. Now the burst is stalled only after STALL_PROBE_MS of its own unanswered demand, and the verdict grows
+// from that demand's start: the 20 s rule needs ~20 s of unanswered traffic, as on a path that dies while in use.
 
 /** The session's own outbound traffic (what it sends without any user traffic), from its AmneziaWG configuration. */
 data class TribeServiceTraffic(
@@ -162,6 +168,7 @@ class TribeDataStall(
     private val keepaliveCredit = LongArray(1)
     private var observedSince = 0L
     private var lastFlowAt: Long? = null
+    private var demandStartAt: Long? = null // the first sample of the current unanswered demand (its previous sample's time)
     private var lastStallAt: Long? = null
     private var stalledNow = false
 
@@ -194,6 +201,7 @@ class TribeDataStall(
         if (elapsed > SAMPLING_GAP_MS || elapsed < 0) {
             // nothing was observed in between: neither silence nor data; the clocks and the demand count start again
             lastProgressAt = atMs
+            demandStartAt = null
             demandSinceProgress = 0; demandSinceHandshake = 0
             lastDemandAt = atMs; lastDemandAtBeforeWindow = atMs
             return
@@ -201,10 +209,13 @@ class TribeDataStall(
         if (countersReset || data > 0) {
             lastProgressAt = atMs
             demandSinceProgress = 0
+            demandStartAt = null // the path answered: the next unanswered demand starts a new wait
             // lasting data only: the stray data of a dying path between two stalls does not start the wait over
             if (data > 0 && lastStallAt.let { it == null || atMs - it >= LASTING_MS }) lastFlowAt = atMs
             return
         }
+        // the wait starts with the demand: the sample before the first one that sent demand after the last answer
+        if (demand > 0 && demandStartAt == null) demandStartAt = atMs - elapsed
         demandSinceProgress += demand
         demandSinceHandshake += demand
         if (demand > 0) lastDemandAt = atMs
@@ -218,10 +229,16 @@ class TribeDataStall(
             if (window <= handshakeTx) lastDemandAt = lastDemandAtBeforeWindow
             demandSinceHandshake = 0
             lastDemandAtBeforeWindow = lastDemandAt
-            if (demandSinceProgress < requiredTx) demandSinceProgress = 0
+            if (demandSinceProgress < requiredTx) {
+                demandSinceProgress = 0
+                demandStartAt = null
+            }
         }
-        if (atMs - lastDemandAt >= IDLE_MS) demandSinceProgress = 0 // nobody sends anything: no stall to judge
-        val stalledFor = atMs - lastProgressAt
+        if (atMs - lastDemandAt >= IDLE_MS) { // nobody sends anything: no stall to judge
+            demandSinceProgress = 0
+            demandStartAt = null
+        }
+        val stalledFor = atMs - maxOf(lastProgressAt, demandStartAt ?: atMs)
         val probeMs = if (bootstrap) maxOf(BOOTSTRAP_PROBE_MS, stallProbeMs) else stallProbeMs
         // one handshake's worth of what went out since the last handshake may be its unanswered initiation
         val held = minOf(demandSinceHandshake, handshakeTx)
@@ -235,7 +252,7 @@ class TribeDataStall(
     fun verdictSec(nowMs: Long): Long {
         if (!started || nowMs - lastSampleAt > QUIET_SAMPLE_MAX_AGE_MS || nowMs < lastSampleAt) return -1
         if (!stalledNow) return 0
-        val since = maxOf(lastFlowAt ?: observedSince, observedSince)
+        val since = maxOf(lastFlowAt ?: observedSince, observedSince, demandStartAt ?: nowMs)
         return maxOf(0L, nowMs - since) / 1000
     }
 }

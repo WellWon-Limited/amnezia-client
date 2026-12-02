@@ -66,14 +66,40 @@ class TribeDataStallTest {
     }
 
     @Test
-    fun strayDataBetweenStallsDoesNotStartTheWaitOver() {
+    fun dataBetweenStallsStartsTheWaitOver() {
+        // Review of 145: the wait starts with the unanswered demand, and any answer ends it - a path that still answers
+        // now and then is judged by the live probe, not by this number alone
         val s = Session(); s.start()
         repeat(10) { s.second(3000, 1500) }
         repeat(20) { s.second(0, 2000) }               // stalled
         assertEquals(0L, s.second(4000, 2000))         // a burst: not stalled now (data came in)
         repeat(3) { s.second(0, 2000) }
         val v = s.second(0, 2000)                      // stalled again: 4 s later
-        assertEquals(25L, v)                           // the burst was not lasting: still counted from second 10
+        assertEquals(4L, v)                            // counted from the demand after the burst
+    }
+
+    @Test
+    fun aBurstAfterAnIdleMinuteAnsweredInTheNextSampleIsNoStall() {
+        // Review of 145 (F1): 60 s of reading (nothing sent), then a QUIC burst whose reply lands one sample later. Before:
+        // stalled at once with a verdict of 70 s (>= the 20 s check threshold) - a data check after every pause.
+        val s = Session(); s.start()
+        repeat(10) { s.second(3000, 1500) }
+        repeat(60) { s.second(0, 0) }
+        assertEquals(0L, s.second(0, 6000))            // the burst went out, its reply is not here yet
+        assertEquals(0L, s.second(8000, 500))          // the reply
+        repeat(30) { assertEquals(0L, s.second(3000, 1500)) }
+    }
+
+    @Test
+    fun anUnansweredBurstAfterAnIdleMinuteCountsFromTheBurst() {
+        val s = Session(); s.start()
+        repeat(10) { s.second(3000, 1500) }
+        repeat(60) { s.second(0, 0) }
+        val verdicts = (1..25).map { s.second(0, 2000) } // the person sends, nothing comes back
+        assertEquals(0L, verdicts[2])                    // 3 s of unanswered demand: not stalled yet
+        assertEquals(4L, verdicts[3])                    // 4 s: stalled, 4 s since the burst - not 74 s since the last data
+        assertEquals(19L, verdicts[18])                  // below the 20 s threshold for 19 s
+        assertEquals(20L, verdicts[19])                  // 20 s of unanswered traffic: the check may start
     }
 
     @Test
