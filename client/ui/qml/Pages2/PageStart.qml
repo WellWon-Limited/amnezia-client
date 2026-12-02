@@ -142,13 +142,7 @@ PageType {
         }
         // AVPN two tiers (plan 18.4): a locked server, the locked «Доступ к сайтам РФ» or a row while access is over -
         // the global Premium sheet (TribeLockSheet below)
-        function onRequestPremiumSheet(reason) {
-            const ta = typeof TribeEngine !== "undefined" ? TribeEngine.tierAccess : undefined
-            if (!ta || ta.ui !== true) return   // features.tiers_ui off: no Premium sheet
-            // access over (locked_nodes also come then; grace = ended, the tunnel only holds): the sheet says so
-            const st = String(ta.state || "")
-            lockSheet.show(st === "expired" || st === "grace" ? "ended" : reason)
-        }
+        function onRequestPremiumSheet(reason) { root.openPremiumSheet(reason) }
         // AVPN: админ-вход (Dev.adminMode) → просмотр пула нод (#5)
         function onRequestAdminServers() { tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageLocationsTribe.qml") }
         // AVPN (server picker): страница выбора сервера (замена шторки TribeNodeSheet)
@@ -874,6 +868,13 @@ PageType {
     // under it (the sheet's destruction contract covers a tab switch). Its one gold button opens the cabinet through
     // the one-time web link (cabinetLinkReady below, guarded by premiumLinkWait).
     property bool premiumLinkWait: false
+    function openPremiumSheet(reason) {
+        const ta = typeof TribeEngine !== "undefined" ? TribeEngine.tierAccess : undefined
+        if (!ta || ta.ui !== true) return   // features.tiers_ui off: no Premium sheet
+        // access over (locked_nodes also come then; grace = ended, the tunnel only holds): the sheet says so
+        const st = String(ta.state || "")
+        lockSheet.show(st === "expired" || st === "grace" ? "ended" : reason)
+    }
     TribeLockSheet {
         id: lockSheet
         anchors.fill: parent
@@ -926,7 +927,7 @@ PageType {
         // build never sends the key
         function onTierAccessChanged() {
             const s = String(TribeEngine.tierAccess.devSheet || "")
-            if (s !== "" && !lockSheet.opened) lockSheet.show(s)
+            if (s !== "" && !lockSheet.opened) root.openPremiumSheet(s)
         }
         // AVPN two tiers (plan 18.12): Premium -> Basic while «Доступ к сайтам РФ» is on - once, the top shade (the toast
         // with the scanner switch off); the switch is kept and the mode returns by itself after a payment

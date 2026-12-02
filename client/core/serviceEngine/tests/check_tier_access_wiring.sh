@@ -65,6 +65,7 @@ has "$page" 'readonly property bool serverCta: accessCta.present === true' || ba
 # ---- T6 ----
 start="$(code "$START")"
 has "$start" 'TribeLockSheet {' && has "$start" 'lockSheet.show(st === "expired" || st === "grace" ? "ended" : reason)' \
+    && has "$start" 'function onRequestPremiumSheet(reason) { root.openPremiumSheet(reason) }' \
     && has "$start" 'if (!ta || ta.ui !== true) return' \
     || bad "T6: PageStart must host the one Premium sheet, only with features.tiers_ui"
 has "$start" 'TribeEngine.requestCabinetLink("renew")' || bad "T6: the sheet's button opens the cabinet through the web link"

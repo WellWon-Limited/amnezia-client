@@ -1039,6 +1039,10 @@ PageType {
     Text {
         id: connectCaption
         anchors.horizontalCenter: parent.horizontalCenter
+        // AVPN two tiers: a long line (the end of access with the grace's date) wraps inside the page margins instead
+        // of running past the window's edges
+        width: Math.min(implicitWidth, root.width - 2 * Theme.space.xl)
+        wrapMode: Text.WordWrap
         // мобайл: чуть ниже орба; десктоп: ровно на lg ВЫШЕ карточки — тот же зазор, что чипы↔карточка // AVPN
         anchors.top: root.isMobile ? orb.bottom : undefined
         anchors.topMargin: 30 - root.sceneCaptionSqueeze - (root.showTierLine ? 18 : 0)
