@@ -10,6 +10,7 @@ import android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
+import android.os.Looper
 import androidx.core.content.getSystemService
 import kotlin.LazyThreadSafetyMode.NONE
 import kotlinx.coroutines.delay
@@ -153,6 +154,17 @@ class PhysicalUplink {
 // The same set is the Android source of the physical uplink (PhysicalUplink above): UplinkMonitor.cpp registers
 // onPhysicalUplink and calls watchUplink; every change of "the set is empty" is then told as it happens (on the
 // ConnectivityManager callback thread; C++ moves it to its own thread).
+// AVPN (Scanner on Android; plan android-scan-process-plan.md v3 §3.5, wire android-scan-process-wire.md §1): the
+// Scanner's probe-process mode has its own, separate monitor (pure state: ScanAppNetworkState). C++ starts it when the
+// Scanner needs it and stops it when not, and reads it without starting it; the lifelong monitor above (element,
+// watchUplink) is never touched by it, so the physical uplink keeps its source whatever the Scanner does:
+//  - start(context): seeded synchronously from getAllNetworks(), so the first element is complete; a new epoch;
+//    also follows the default physical network (API 31+ registerBestMatchingNetworkCallback, API 28-30
+//    registerDefaultNetworkCallback) for the additive `default_kind`;
+//  - stop(): every callback of that monitor unregistered, its state cleared;
+//  - elementIfRunning(): element + `default_kind`, "" when not running (never starts anything).
+// JNI: start "(Landroid/content/Context;)V", stop "()V" (or "(Landroid/content/Context;)V"), elementIfRunning
+// "()Ljava/lang/String;" (or "(Landroid/content/Context;)Ljava/lang/String;"), element as before.
 object ScanAppNetwork {
     private val lock = Any()
     private val epoch = java.security.SecureRandom().nextLong()
@@ -171,7 +183,7 @@ object ScanAppNetwork {
     // -2 = no source (the callback could not be registered: the C++ side keeps its QNetworkInformation fallback).
     @JvmStatic
     fun watchUplink(context: Context): Int {
-        start(context)
+        startLegacy(context)
         val cm = context.applicationContext.getSystemService<ConnectivityManager>() ?: return -2
         synchronized(lock) {
             if (!registered) return -2
@@ -199,7 +211,7 @@ object ScanAppNetwork {
     // {"source":"app","epoch":"<16 hex>","counter":n,"kind":"wifi|cellular|ethernet|"}; "" before the first network.
     @JvmStatic
     fun element(context: Context): String {
-        start(context)
+        startLegacy(context)
         synchronized(lock) {
             if (last == null) return ""
             val hex = java.lang.Long.toHexString(epoch).padStart(16, '0')
@@ -207,7 +219,7 @@ object ScanAppNetwork {
         }
     }
 
-    private fun start(context: Context) {
+    private fun startLegacy(context: Context) {
         synchronized(lock) {
             if (started) return
             started = true
@@ -263,6 +275,127 @@ object ScanAppNetwork {
             runCatching { onPhysicalUplink(up) }
                 .onFailure { Log.w(TAG, "Physical uplink not told: ${it.javaClass.simpleName}") }
         }
+    }
+
+    // ---- Probe-process mode: the Scanner's own monitor (start / stop / elementIfRunning) ----
+    private val scanLock = Any()
+    private val scanState = ScanAppNetworkState { java.security.SecureRandom().nextLong() }
+    private var scanCm: ConnectivityManager? = null
+    private var scanCallbacks: List<NetworkCallback> = emptyList()
+    private var scanToken = 0L // callbacks of an earlier start are ignored
+
+    @JvmStatic
+    fun start(context: Context) {
+        synchronized(scanLock) {
+            if (scanState.running) return
+            scanStopLocked()
+            val manager = context.applicationContext.getSystemService<ConnectivityManager>() ?: return
+            scanCm = manager
+            val my = ++scanToken
+            scanState.begin(explicit = true, seed = scanSeed(manager))
+            val registered = ArrayList<NetworkCallback>()
+            scanPhysicalCallback(my).let { cb ->
+                if (scanRegister { manager.registerNetworkCallback(scanPhysicalRequest(), cb) }) registered += cb
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val cb = object : NetworkCallback() {
+                    override fun onAvailable(network: Network) = scanCurrent(my) { scanState.setBest(network) }
+                    override fun onLost(network: Network) = scanCurrent(my) { scanState.setBest(null) }
+                }
+                if (scanRegister { manager.registerBestMatchingNetworkCallback(scanPhysicalRequest(), cb, Handler(Looper.getMainLooper())) }) {
+                    registered += cb
+                }
+            } else {
+                scanSeedActive(manager)
+                val cb = object : NetworkCallback() {
+                    override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = scanCurrent(my) {
+                        scanState.setActive(network, caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN), scanTransportOf(caps))
+                    }
+                    override fun onLost(network: Network) = scanCurrent(my) { scanState.setActive(null, true, null) }
+                }
+                if (scanRegister { manager.registerDefaultNetworkCallback(cb) }) registered += cb
+            }
+            scanCallbacks = registered
+        }
+    }
+
+    @JvmStatic
+    fun stop() {
+        synchronized(scanLock) { scanStopLocked() }
+    }
+
+    @JvmStatic
+    fun stop(@Suppress("UNUSED_PARAMETER") context: Context) = stop()
+
+    @JvmStatic
+    fun elementIfRunning(): String = scanState.elementWithDefault(Build.VERSION.SDK_INT)
+
+    @JvmStatic
+    fun elementIfRunning(@Suppress("UNUSED_PARAMETER") context: Context): String = elementIfRunning()
+
+    private fun scanStopLocked() {
+        scanToken++
+        val manager = scanCm
+        scanCallbacks.forEach { cb -> runCatching { manager?.unregisterNetworkCallback(cb) } }
+        scanCallbacks = emptyList()
+        scanState.end()
+    }
+
+    private fun scanCurrent(my: Long, block: () -> Unit) {
+        synchronized(scanLock) { if (my == scanToken) block() }
+    }
+
+    private fun scanRegister(block: () -> Unit): Boolean = runCatching(block)
+        .onFailure { Log.w(TAG, "Scan network monitor not started: ${it.javaClass.simpleName}") }
+        .isSuccess
+
+    private fun scanPhysicalRequest(): NetworkRequest = NetworkRequest.Builder()
+        .addCapability(NET_CAPABILITY_INTERNET)
+        .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        .build()
+
+    private fun scanTransportOf(caps: NetworkCapabilities): String = when {
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+        else -> "other"
+    }
+
+    private fun scanLinkOf(lp: android.net.LinkProperties): String =
+        (lp.interfaceName ?: "") + "|" + lp.linkAddresses.map { it.toString() }.sorted().joinToString(",")
+
+    private fun scanPhysicalCallback(my: Long) = object : NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = scanCurrent(my) {
+            scanState.update(network) { old ->
+                ScanAppNetworkState.Net(scanTransportOf(caps), old?.link ?: "", caps.hasCapability(NET_CAPABILITY_VALIDATED))
+            }
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, lp: android.net.LinkProperties) = scanCurrent(my) {
+            scanState.update(network) { old -> ScanAppNetworkState.Net(old?.transport ?: "other", scanLinkOf(lp), old?.validated ?: false) }
+        }
+
+        override fun onLost(network: Network) = scanCurrent(my) { scanState.remove(network) }
+    }
+
+    // The physical networks as they are now (INTERNET + NOT_VPN).
+    @Suppress("DEPRECATION")
+    private fun scanSeed(manager: ConnectivityManager): Map<Network, ScanAppNetworkState.Net> {
+        val out = HashMap<Network, ScanAppNetworkState.Net>()
+        for (n in runCatching { manager.allNetworks.toList() }.getOrDefault(emptyList())) {
+            val caps = runCatching { manager.getNetworkCapabilities(n) }.getOrNull() ?: continue
+            if (!caps.hasCapability(NET_CAPABILITY_INTERNET) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
+            val lp = runCatching { manager.getLinkProperties(n) }.getOrNull()
+            out[n] = ScanAppNetworkState.Net(scanTransportOf(caps), lp?.let(::scanLinkOf) ?: "", caps.hasCapability(NET_CAPABILITY_VALIDATED))
+        }
+        return out
+    }
+
+    private fun scanSeedActive(manager: ConnectivityManager) {
+        val n = runCatching { manager.activeNetwork }.getOrNull() ?: return
+        val caps = runCatching { manager.getNetworkCapabilities(n) }.getOrNull() ?: return
+        scanState.setActive(n, caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN), scanTransportOf(caps))
     }
 
     private fun kindLocked(): String {
