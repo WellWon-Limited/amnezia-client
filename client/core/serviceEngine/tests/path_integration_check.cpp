@@ -255,6 +255,218 @@ int main(int argc, char **argv)
         CHECK(r.eng.pathStateHere(QStringLiteral("16")) == QLatin1String("suspect"));
     }
 
+    // 2r. Emulator rounds of 26.11 (F2, Android): the VPN service rebuilds the live session in place after a network
+    //     change and reports Reconnecting until the rebuilt tunnel's first handshake, with no deadline. A rebuild is a
+    //     leg's connect to the same node: it gets the local-build limit plus the AmneziaWG start deadline (20 + 4.5 s with
+    //     the compiled timings), in the owner's awake time. In time it is invisible; past it the session is a failed leg.
+    {
+        const qint64 boundMs = 20000 + 4500;
+        auto live = [&](Rig &r) {
+            QString err;
+            CHECK(r.eng.connect(err) && r.last() == QLatin1String("17"));
+            r.up();
+            CHECK(r.eng.verifySucceeded() && r.eng.state() == EngineState::Connected);
+            r.result();
+        };
+        // a. In time: nothing lost, nothing recorded, no stop, no new start.
+        {
+            Rig r(pool);
+            CHECK(!r.eng.noteLiveRebuild()); // no live session yet (cold start: the engine holds nothing)
+            live(r);
+            const int downs = r.tun.downs, ups = int(r.tun.ups.size());
+            CHECK(r.eng.noteLiveRebuild() && r.eng.liveRebuildWaiting());
+            CHECK(!r.eng.noteLiveRebuild()); // a later sight (a status snapshot after the edge) does not extend it
+            r.pass(boundMs - 2000);
+            CHECK(!r.eng.onTunnelConnected()); // the rebuild's Connected: not a new session for the facade
+            CHECK(!r.eng.liveRebuildWaiting());
+            r.pass(boundMs);
+            CHECK(r.tun.downs == downs && int(r.tun.ups.size()) == ups && !r.eng.attemptRunning());
+            CHECK(r.eng.state() == EngineState::Connected && r.eng.pathStateHere(QStringLiteral("17")) == QLatin1String("working"));
+        }
+        // b. No Connected: lost at the bound as a failed leg - the node counts as tried, the next node is dialled first.
+        {
+            Rig r(pool);
+            live(r);
+            const int downs = r.tun.downs, ups = int(r.tun.ups.size());
+            CHECK(r.eng.noteLiveRebuild());
+            r.pass(boundMs - 1000);
+            CHECK(r.tun.downs == downs && r.eng.liveRebuildWaiting()); // not yet
+            r.pass(1500);
+            CHECK(r.tun.downs == downs + 1 && r.eng.attemptRunning() && !r.eng.liveRebuildWaiting());
+            r.confirmStop();
+            CHECK(int(r.tun.ups.size()) == ups + 1 && r.last() == QLatin1String("16")); // not 17 again
+            CHECK(r.eng.pathStateHere(QStringLiteral("17")) == QLatin1String("suspect")); // the leg's NoHandshake
+        }
+        // c. Reconnecting -> Connected -> Reconnecting again: the second rebuild has its own full bound.
+        {
+            Rig r(pool);
+            live(r);
+            const int downs = r.tun.downs;
+            CHECK(r.eng.noteLiveRebuild());
+            r.pass(20000);
+            r.eng.onTunnelConnected();
+            CHECK(r.eng.noteLiveRebuild());
+            r.pass(boundMs - 2000); // 42 s after the first sight: the first bound would have fired long ago
+            CHECK(r.tun.downs == downs && r.eng.liveRebuildWaiting());
+            r.pass(2500);
+            CHECK(r.tun.downs == downs + 1 && r.eng.attemptRunning());
+        }
+        // d. The person's Stop during the wait: the stop goes out, nothing fires later.
+        {
+            Rig r(pool);
+            live(r);
+            CHECK(r.eng.noteLiveRebuild());
+            r.pass(5000);
+            r.eng.requestStop();
+            CHECK(!r.eng.liveRebuildWaiting());
+            r.confirmStop();
+            const int downs = r.tun.downs, ups = int(r.tun.ups.size());
+            r.pass(boundMs * 2);
+            CHECK(r.tun.downs == downs && int(r.tun.ups.size()) == ups && !r.eng.attemptRunning());
+        }
+        // e. Disconnected during the wait: the existing loss path, once; the bound never fires after it.
+        {
+            Rig r(pool);
+            live(r);
+            CHECK(r.eng.noteLiveRebuild());
+            r.pass(3000);
+            r.eng.onTunnelDisconnected();
+            CHECK(!r.eng.liveRebuildWaiting());
+            const int downs = r.tun.downs, ups = int(r.tun.ups.size());
+            r.pass(boundMs * 2);
+            CHECK(r.tun.downs == downs && int(r.tun.ups.size()) == ups);
+        }
+        // f. The owner's own stop (a new start of the person's while connected): the wait ends, nothing extra fires.
+        {
+            Rig r(pool);
+            live(r);
+            CHECK(r.eng.noteLiveRebuild());
+            r.pass(3000);
+            QString err;
+            CHECK(r.eng.connect(err)); // a new attempt: the owner stops the live leg itself
+            r.pass(500);
+            CHECK(!r.eng.liveRebuildWaiting());
+            const int downs = r.tun.downs;
+            r.confirmStop();
+            r.up();
+            CHECK(r.eng.verifySucceeded() && r.eng.state() == EngineState::Connected);
+            r.result();
+            r.pass(boundMs * 2);
+            CHECK(r.tun.downs == downs && !r.eng.attemptRunning());
+        }
+        // h. Round 58 review, finding 4: the engine restarts the bound when told the sight is a new rebuild (the facade's
+        //    rule, rebuildSightIsNew - case i models both entries), and a sight of the same rebuild never extends it.
+        {
+            Rig r(pool);
+            live(r);
+            const int downs = r.tun.downs;
+            CHECK(r.eng.noteLiveRebuild(/*newRebuild=*/true)); // the first rebuild's edge
+            r.pass(15000);                                     // its Connected came while the activity was unbound
+            CHECK(!r.eng.noteLiveRebuild());                   // a snapshot's sight: no extension
+            CHECK(r.eng.noteLiveRebuild(/*newRebuild=*/true)); // the second rebuild's edge: armed afresh
+            r.pass(boundMs - 1000); // 38.5 s after the first edge: the first bound would have fired 14 s ago
+            CHECK(r.tun.downs == downs && r.eng.liveRebuildWaiting());
+            r.pass(1500);
+            CHECK(r.tun.downs == downs + 1 && r.eng.attemptRunning());
+        }
+        // i. Emulator round 4, case d: the live edge and a status snapshot feed ONE entry (the facade's applyNativeState),
+        //    modelled here with the facade's view and its two rules (DebugSnapshot.h snapshotFeedsView, rebuildSightIsNew).
+        {
+            enum View { Connected, Unfinished };
+            struct Facade {
+                Rig &r;
+                View view = Connected;
+                int arms = 0;
+                void native(View s) // applyNativeState: the bound for an unfinished state, the Connected ends it
+                {
+                    const View before = view;
+                    view = s;
+                    if (s == Unfinished) {
+                        if (r.eng.noteLiveRebuild(rebuildSightIsNew(before == Unfinished)))
+                            ++arms;
+                    } else {
+                        r.eng.onTunnelConnected();
+                    }
+                }
+                void edge(View s) { native(s); }
+                void snapshot(View s)
+                {
+                    if (snapshotFeedsView(true, s == view))
+                        native(s);
+                }
+            };
+            // order 1: a warm return finds the rebuild (snapshot), then its live edge arrives after the re-bind
+            {
+                Rig r(pool);
+                live(r);
+                Facade f{r};
+                const int downs = r.tun.downs;
+                f.snapshot(Unfinished); // the view leaves «Connected» at once (the screen says Connecting), bound armed
+                CHECK(f.view == Unfinished && f.arms == 1 && r.eng.liveRebuildWaiting());
+                r.pass(10000);
+                f.edge(Unfinished); // the same rebuild: not a new sight, the bound does not restart
+                CHECK(f.arms == 1);
+                r.pass(boundMs - 10000 + 500); // the bound of the FIRST sight fires
+                CHECK(r.tun.downs == downs + 1 && r.eng.attemptRunning());
+            }
+            // order 2: the live edge first, then a snapshot of the same rebuild: the snapshot changes nothing
+            {
+                Rig r(pool);
+                live(r);
+                Facade f{r};
+                const int downs = r.tun.downs;
+                f.edge(Unfinished);
+                CHECK(f.arms == 1);
+                r.pass(10000);
+                f.snapshot(Unfinished); // same as the view: not fed
+                CHECK(f.arms == 1);
+                r.pass(boundMs - 10000 + 500);
+                CHECK(r.tun.downs == downs + 1);
+            }
+            // a Connected missed while unbound: the CONNECTED snapshot puts the view back and ends the wait; the next
+            // rebuild is a new sight with its own full bound (review finding 4, both entries)
+            {
+                Rig r(pool);
+                live(r);
+                Facade f{r};
+                const int downs = r.tun.downs;
+                f.edge(Unfinished);
+                r.pass(15000);
+                f.snapshot(Connected);
+                CHECK(f.view == Connected && !r.eng.liveRebuildWaiting());
+                f.snapshot(Unfinished); // the second rebuild, seen at the next return
+                CHECK(f.arms == 2 && r.eng.liveRebuildWaiting());
+                r.pass(boundMs - 1000);
+                CHECK(r.tun.downs == downs); // its own bound, not the rest of the first
+                r.pass(1500);
+                CHECK(r.tun.downs == downs + 1);
+            }
+            // a snapshot of an unchanged Connected changes nothing
+            {
+                Rig r(pool);
+                live(r);
+                Facade f{r};
+                f.snapshot(Connected);
+                CHECK(f.view == Connected && f.arms == 0 && !r.eng.liveRebuildWaiting());
+            }
+        }
+        // g. A suspension inside the wait does not count, and the platform's answer gets the resume grace.
+        {
+            Rig r(pool);
+            live(r);
+            const int downs = r.tun.downs;
+            CHECK(r.eng.noteLiveRebuild());
+            r.pass(boundMs - 1000);
+            r.now += 10 * 60 * 1000; // ten minutes frozen in the background
+            r.eng.attemptTick();
+            r.pass(1500); // inside the resume grace (2 s): the status read on return still decides
+            CHECK(r.tun.downs == downs && r.eng.liveRebuildWaiting());
+            r.eng.noteLiveSessionUp(); // the snapshot says Connected
+            r.pass(boundMs);
+            CHECK(r.tun.downs == downs && r.eng.state() == EngineState::Connected);
+        }
+    }
+
     // 2a. T1 (owner road 26.11, J1; review C5): the app returns on an AmneziaWG session whose path is dead and the first
     //     status asked after the return says so: the stall verdict as the live probe reads it (freshDataStallSec) is past
     //     the threshold outside the network grace - the facade's judgement (DebugSnapshot.h judgeThawStall) starts the

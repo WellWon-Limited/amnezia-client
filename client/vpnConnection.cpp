@@ -18,6 +18,7 @@
 #ifdef AMNEZIA_DESKTOP
     #include "core/utils/ipcClient.h"
     #include <core/protocols/wireGuardProtocol.h>
+    #include <core/protocols/xrayProtocol.h> // AVPN (round mac-D3): setServiceLostHandler
     #include <QRemoteObjectPendingCallWatcher>
 #endif
 
@@ -33,12 +34,67 @@
 #endif
 
 #include "core/serviceEngine/CidrValidate.h" // AVPN: IPv6-CIDR для split-фильтра (header-only)
+#include "core/serviceEngine/RouteBudget.h"  // AVPN «Доступ к сайтам РФ»: the seed's counts for the service's log
 #include "core/serviceEngine/TuningStore.h" // AVPN backend-first-3 (Task 8): status_poll_ms (header-only)
 #include "core/utils/networkUtilities.h"
 #include "core/utils/serverConfigUtils.h"
 #include "vpnConnection.h"
 
 using namespace ProtocolUtils;
+
+#ifdef AMNEZIA_DESKTOP
+namespace {
+// AVPN (round mac-B, test Mac 25.11.2026: three crashes, SIGSEGV at 0x30 in QMetaObject::activate under
+// QIODevice::channelReadyRead of a socket on this thread). VpnConnection::setConnectionState runs INSIDE the protocol's
+// callback - for AmneziaWG inside LocalSocketController::readData, the readyRead of the daemon socket. Upstream waited
+// for the service's replies there (QRemoteObjectPendingReply::waitForFinished = a nested event loop on this thread),
+// and that loop ran the queued disconnectFromVpn / connectToVpn of the next step: the protocol, its controller and the
+// daemon socket were deleted while the socket was still emitting readyRead (app log: «Connected» -> «Deactivating»
+// 4 ms later inside the wait -> the last line «Successfully flushed DNS» -> the crash). The rule: no event loop is
+// ever spun inside a protocol's callback, so a protocol is destroyed only by a command event of its own
+// (connectToVpn / disconnectFromVpn), never under its own stack. The requests go out in the same order as before
+// (the service handles them in order); only their results are logged when they come.
+// macOS only (the platform where it was measured); the other desktops keep upstream's waits.
+void logIpcResult(QObject *ctx, QRemoteObjectPendingReply<bool> reply, const char *ok, const char *failed)
+{
+#ifdef Q_OS_MACOS
+    auto *watcher = new QRemoteObjectPendingCallWatcher(reply, ctx);
+    QObject::connect(watcher, &QRemoteObjectPendingCallWatcher::finished, ctx,
+                     [ok, failed](QRemoteObjectPendingCallWatcher *call) {
+                         if (call->error() == QRemoteObjectPendingCall::NoError && call->returnValue().toBool())
+                             qDebug() << ok;
+                         else
+                             qWarning() << failed;
+                         call->deleteLater();
+                     });
+#else
+    Q_UNUSED(ctx)
+    if (reply.waitForFinished() && reply.returnValue())
+        qDebug() << ok;
+    else
+        qWarning() << failed;
+#endif
+}
+
+// The service's interface for the protocol callbacks. macOS: as it is now, never waited for - IpcClient::Interface()
+// calls waitForSource, which spins an event loop while the service restarts (review M1: the same door); a service that
+// is not up gets nothing, as after upstream's 1 s wait. Other desktops: upstream's IpcClient::withInterface.
+template <typename Func>
+void withInterfaceNow(Func func)
+{
+#ifdef Q_OS_MACOS
+    const QSharedPointer<IpcInterfaceReplica> iface = IpcClient::InterfaceIfReady();
+    if (iface.isNull()) {
+        qWarning() << "VpnConnection::onConnectionStateChanged: the service is not running - nothing sent";
+        return;
+    }
+    func(iface);
+#else
+    IpcClient::withInterface(func);
+#endif
+}
+} // namespace
+#endif
 
 VpnConnection::VpnConnection(SecureServersRepository* serversRepository, SecureAppSettingsRepository* appSettingsRepository, QObject *parent)
     : QObject(parent),
@@ -54,6 +110,24 @@ VpnConnection::VpnConnection(SecureServersRepository* serversRepository, SecureA
     // Polling belongs to the observer lifetime: Settings/Shortcuts can start without connectToVpn.
     connect(&m_checkTimer, &QTimer::timeout, IosController::Instance(), &IosController::checkStatus);
 #endif
+#ifdef Q_OS_ANDROID
+    // AVPN (round 58 review, finding 3; phone 26.11, T1): the service reports a live session this object has no protocol
+    // for - Connect, Stop in the app (the protocol is dropped at the end of every disconnect), then the notification's
+    // «Подключиться» or the tile: the CONNECTED edge reached nobody and the app showed «Connect» over a working VPN. An
+    // attempt of ours always has its protocol (connectToVpn creates it before the service is asked to start), so a
+    // CONNECTED without one is never our attempt's: the protocol is wired back the way the first snapshot does
+    // (restoreConnection) and the fact goes on as a native Connected - the engine's one Adopt rule decides (the attempt
+    // owner first: onTunnelConnected; else tryAdoptObservedTunnel with the person's-will test). The copy of this CONNECTED
+    // that AndroidController queues to the new protocol (connectionStateChanged) is the same state and is dropped there.
+    connect(AndroidController::instance(), &AndroidController::vpnStateChanged, this,
+            [this](AndroidController::ConnectionState state) {
+                if (state != AndroidController::ConnectionState::CONNECTED || !m_vpnProtocol.isNull())
+                    return;
+                restoreConnection();
+                if (m_vpnProtocol)
+                    m_vpnProtocol->setConnectionState(Vpn::ConnectionState::Connected);
+            });
+#endif
 }
 
 VpnConnection::~VpnConnection()
@@ -65,6 +139,27 @@ void VpnConnection::onBytesChanged(quint64 receivedBytes, quint64 sentBytes)
     if (m_reconnectProbing)
         m_reconnectProbeAnswered = true; // AVPN (волна-3): демон ответил на status — жив
     emit bytesChanged(receivedBytes, sentBytes);
+}
+
+// AVPN (round mac-D3): queued from the facade on this thread, so it reaches the service in order with the stops this thread
+// sends (disconnectFromVpn). The reply is not awaited: a lost renewal only shortens the lease (8 s), never blocks a stop.
+void VpnConnection::syncKillSwitchHold(bool intentOn, const QStringList &controlPlaneAddrs)
+{
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    static constexpr int kHoldTtlMs = 8000;
+    const bool killSwitchOn = m_appSettingsRepository && m_appSettingsRepository->isKillSwitchEnabled();
+    const int ttl = (intentOn && killSwitchOn) ? kHoldTtlMs : 0;
+    if (ttl != m_killSwitchHoldSent)
+        qInfo().noquote() << "[killswitch] hold" << (ttl > 0 ? "on" : "off") << "intent=" << intentOn
+                          << "kill_switch=" << killSwitchOn << "control_plane=" << controlPlaneAddrs.size();
+    m_killSwitchHoldSent = ttl;
+    IpcClient::withInterface([ttl, controlPlaneAddrs](QSharedPointer<IpcInterfaceReplica> iface) {
+        iface->setKillSwitchHold(ttl, ttl > 0 ? controlPlaneAddrs : QStringList());
+    });
+#else
+    Q_UNUSED(intentOn);
+    Q_UNUSED(controlPlaneAddrs);
+#endif
 }
 
 void VpnConnection::onKillSwitchModeChanged(bool enabled)
@@ -137,16 +232,14 @@ void VpnConnection::onConnectionStateChanged(Vpn::ConnectionState state)
         container = m_connectContainer;
 #endif
 
-    IpcClient::withInterface([&](QSharedPointer<IpcInterfaceReplica> iface) {
+    // AVPN (round mac-B): this runs inside the protocol's callback - no event loop here (logIpcResult, withInterfaceNow)
+    withInterfaceNow([&](QSharedPointer<IpcInterfaceReplica> iface) {
         switch (state) {
             case Vpn::ConnectionState::Connected: {
                 iface->resetIpStack();
 
-                auto flushDns = iface->flushDns();
-                if (flushDns.waitForFinished() && flushDns.returnValue())
-                    qDebug() << "VpnConnection::onConnectionStateChanged: Successfully flushed DNS";
-                else
-                    qWarning() << "VpnConnection::onConnectionStateChanged: Failed to flush DNS";
+                logIpcResult(this, iface->flushDns(), "VpnConnection::onConnectionStateChanged: Successfully flushed DNS",
+                             "VpnConnection::onConnectionStateChanged: Failed to flush DNS");
 
                 if (!ContainerUtils::isAwgContainer(container) && container != DockerContainer::WireGuard) {
                     QString dns1 = m_vpnConfiguration.value(configKey::dns1).toString();
@@ -181,17 +274,11 @@ void VpnConnection::onConnectionStateChanged(Vpn::ConnectionState state)
             } break;
             case Vpn::ConnectionState::Disconnected:
             case Vpn::ConnectionState::Error: {
-                auto flushDns = iface->flushDns();
-                if (flushDns.waitForFinished() && flushDns.returnValue())
-                    qDebug() << "VpnConnection::onConnectionStateChanged: Successfully flushed DNS";
-                else
-                    qWarning() << "VpnConnection::onConnectionStateChanged: Failed to flush DNS";
-
-                auto clearSavedRoutes = iface->clearSavedRoutes();
-                if (clearSavedRoutes.waitForFinished() && clearSavedRoutes.returnValue())
-                    qDebug() << "VpnConnection::onConnectionStateChanged: Successfully cleared saved routes";
-                else
-                    qWarning() << "VpnConnection::onConnectionStateChanged: Failed to clear saved routes";
+                logIpcResult(this, iface->flushDns(), "VpnConnection::onConnectionStateChanged: Successfully flushed DNS",
+                             "VpnConnection::onConnectionStateChanged: Failed to flush DNS");
+                logIpcResult(this, iface->clearSavedRoutes(),
+                             "VpnConnection::onConnectionStateChanged: Successfully cleared saved routes",
+                             "VpnConnection::onConnectionStateChanged: Failed to clear saved routes");
             } break;
             default:
                 break;
@@ -429,6 +516,10 @@ void VpnConnection::createProtocolConnections()
     // AVPN (волна-4): сокет демона оборвался сам — потеря компонента (см. ControllerImpl::daemonSocketLost).
     if (auto *wg = qobject_cast<WireguardProtocol *>(m_vpnProtocol.data()))
         connect(wg, &WireguardProtocol::daemonSocketLost, this, &VpnConnection::daemonLost);
+    // AVPN (round mac-D3): the service gone under an Xray session is the same component loss (the facade keeps the
+    // intent and reconnects - AvpnEngineQml daemonLost -> LossClass::Component), not an external one that drops it.
+    if (auto *xray = dynamic_cast<XrayProtocol *>(m_vpnProtocol.data()))
+        xray->setServiceLostHandler([this]() { emit daemonLost(); });
 #endif
 }
 
@@ -574,6 +665,13 @@ void VpnConnection::appendSplitTunnelingConfig()
 
     m_vpnConfiguration.insert(configKey::appSplitTunnelType, appsRouteMode);
     m_vpnConfiguration.insert(configKey::splitTunnelApps, appsJsonArray);
+#if defined(Q_OS_ANDROID)
+    // AVPN «Доступ к сайтам РФ» (RouteBudget.h): the seed's list size before the cut and the route budget, for the
+    // service's one line at each tunnel build ("bypass apps excluded=.. routes applied=.. of <total> budget=<N>").
+    // Counts only; the service ignores them otherwise.
+    m_vpnConfiguration.insert(QStringLiteral("avpnBypassRoutesTotal"), avpn::RouteBudgetInputs::lastSeedTotal());
+    m_vpnConfiguration.insert(QStringLiteral("avpnBypassRouteBudget"), avpn::RouteBudgetInputs::lastSeedBudget());
+#endif
 
     qDebug() << QString("Site split tunneling is %1, route mode is %2")
                         .arg(m_appSettingsRepository->isSitesSplitTunnelingEnabled() ? "enabled" : "disabled")
@@ -584,6 +682,12 @@ void VpnConnection::appendSplitTunnelingConfig()
 }
 
 #ifdef Q_OS_ANDROID
+void VpnConnection::ensureAndroidProtocol()
+{
+    if (m_vpnProtocol.isNull())
+        restoreConnection();
+}
+
 void VpnConnection::restoreConnection()
 {
     createAndroidConnections();
@@ -606,6 +710,9 @@ AndroidVpnProtocol *VpnConnection::createDefaultAndroidVpnProtocol()
 {
     return new AndroidVpnProtocol(m_vpnConfiguration);
 }
+#endif
+#ifndef Q_OS_ANDROID
+void VpnConnection::ensureAndroidProtocol() {}
 #endif
 
 QString VpnConnection::bytesPerSecToText(quint64 bytes)
@@ -681,20 +788,14 @@ void VpnConnection::disconnectFromVpn()
                                   setConnectionState(Vpn::ConnectionState::Disconnected);
                                   disconnect(*connection);
                                   delete connection;
-                              } else if (state == AndroidController::ConnectionState::CONNECTED && m_vpnProtocol.isNull()) {
+                              } else if (state == AndroidController::ConnectionState::CONNECTED) {
                                   // AVPN (android3 runs a, f, 21.11): the service reports a running tunnel instead of the
-                                  // stop - the stop never reached it (or it brought the session up again). With the protocol
-                                  // gone this fact reached nobody: the tunnel ran behind a «Connect» screen and no later stop
-                                  // could reach the service. The protocol is wired back as for a live service found at start
-                                  // (restoreConnection) and the fact goes on: the engine adopts the session or stops it.
-                                  // Review R2: through the restored protocol's own state, so the copy of this CONNECTED that
-                                  // AndroidController queues to that protocol (connectionStateChanged) is the same state and
-                                  // is dropped there - the facade sees one Connected, not two.
+                                  // stop - the stop never reached it (or it brought the session up again). This listener
+                                  // ends; the protocol is wired back and the fact goes on by the constructor's listener
+                                  // (connected first, so it has already run: a CONNECTED without a protocol, round 58
+                                  // review finding 3) - the engine adopts the session or stops it (review R2).
                                   disconnect(*connection);
                                   delete connection;
-                                  restoreConnection();
-                                  if (m_vpnProtocol)
-                                      m_vpnProtocol->setConnectionState(Vpn::ConnectionState::Connected);
                               }
                           });
 #endif

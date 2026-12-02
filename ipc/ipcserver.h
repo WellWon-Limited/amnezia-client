@@ -18,6 +18,9 @@ class IpcServer : public IpcInterfaceSource
 {
 public:
     explicit IpcServer(QObject *parent = nullptr);
+#ifndef Q_OS_WIN
+    ~IpcServer() override; // AVPN
+#endif
     virtual int createPrivilegedProcess() override;
 
     virtual int routeAddList(const QString &gw, const QStringList &ips) override;
@@ -41,6 +44,7 @@ public:
     virtual bool enableKillSwitch(const QJsonObject &excludeAddr, int vpnAdapterIndex) override;
     virtual bool disableKillSwitch() override;
     virtual bool refreshKillSwitch( bool enabled ) override;
+    virtual bool setKillSwitchHold(int ttlMs, const QStringList &controlPlaneAddrs) override; // AVPN (round mac-D3)
     virtual bool updateResolvers(const QString& ifname, const QList<QHostAddress>& resolvers) override;
     virtual bool restoreResolvers() override;
     virtual bool xrayStart(const QString& cfg) override;
@@ -53,6 +57,11 @@ public:
     avpn::TribeScanHost *scanHost() { return &m_scanHost; }
 
 private:
+#ifndef Q_OS_WIN
+    void onProcessControllerLost(IpcServerProcess *process); // AVPN
+    bool m_closing = false; // AVPN: the service shuts down - its own sockets close, no client was lost
+#endif
+
     int m_localpid = 0;
     avpn::TribeScanHost m_scanHost{avpn::tribeScanServiceDeps()}; // AVPN (Scanner)
 

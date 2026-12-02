@@ -5,6 +5,7 @@
 #ifdef Q_OS_ANDROID
 #include "platforms/android/android_controller.h" // AVPN: адопт снапшота статуса (рассинхрон после фона)
 #include "platforms/android/avpn_selfupdate_android.h" // AVPN (2026-11-16): site APK self-update
+#include <QJniObject> // AVPN «Доступ к сайтам РФ», layer 1: our own package name (never excluded)
 #endif
 
 #include "core/repositories/secureAppSettingsRepository.h"
@@ -71,6 +72,10 @@
 #include "CidrCarve.h"            // AVPN RU-direct: carve-out IP API из сева (control plane всегда в туннеле)
 #include "EdgeWalk.h"             // AVPN (разбор 2026-09-23): хосты всех edge — в carve-out заранее
 #include "BypassSeedStamp.h"      // AVPN: стамп входов сева АнтиВПН — скип пересева 10k CIDR при неизменных входах
+#include "BypassMaster.h"         // AVPN «Доступ к сайтам РФ»: the one decision of the switch's effective value
+#include "RouteBudget.h"          // AVPN «Доступ к сайтам РФ»: the platform's route budget of the split
+#include "RouteReduce.h"          // AVPN «Доступ к сайтам РФ»: the split list cut to that budget (a subset)
+#include "RuApps.h"               // AVPN «Доступ к сайтам РФ», Android layer 1: Russian apps outside the tunnel
 #include <QHostInfo>              // AVPN RU-direct: async-резолв хоста API для carve-out
 #include <QPointer>               // AVPN (разбор 2026-09-23): колбэк истечения фонового времени iOS
 #include "LegalDocs.h"            // AVPN in-app Legal: URL/кэш/валидация Privacy/Terms
@@ -110,6 +115,9 @@
 #if defined(Q_OS_MACOS) && !defined(MACOS_NE)
 // AVPN (P-ANN, macOS): регистрация бейджа дока (platforms/macos/AvpnDockBadge.mm).
 extern "C" void AvpnDockBadge_install();
+// AVPN (24.11.2026, cause F): the app's own observations of the system's sleep (platforms/macos/AvpnSystemSleep.mm):
+// NSWorkspace will sleep / did wake / screens did wake, and a person's press or key in the window.
+void AvpnSystemSleep_install(std::function<void(avpn::SleepSignal)> sink);
 #endif
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -644,9 +652,20 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // Overlay: наш файл, апстрим main.cpp/amneziaApplication.cpp не трогаем.
 #if AVPN_UPSTREAM_GUI_OWNER // macOS desktop; Windows since release C (the GUI owns the lease there too)
     // AVPN upstream nodes (point 15, owner 15.11): a REAL quit of the GUI ends an upstream session through the
-    // normal user stop (release + stop, bounded); own nodes keep BUG-6. Every deliberate quit ends in
+    // normal user stop (release + stop, bounded); own AmneziaWG keeps BUG-6, own Xray ends in ~AmneziaApplication
+    // (UpstreamEngine.h, AppExitKind). Every deliberate quit ends in
     // quit()/exit() and so here - closing/hiding the window never does. Overlay: hooked from our file, the
     // upstream amneziaApplication.cpp is untouched (as the iOS guard below).
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    // AVPN (round mac-D3): a quit gives the lease on the intent back first (queued ahead of the stop the quit sends):
+    // a session the quit ends lifts its block; an AmneziaWG session the quit leaves running keeps its own.
+    connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
+        beginExit(); // round mac-D4: the first aboutToQuit handler - nothing new starts from here
+        if (m_conn)
+            QMetaObject::invokeMethod(m_conn, "syncKillSwitchHold", Qt::QueuedConnection, Q_ARG(bool, false),
+                                      Q_ARG(QStringList, QStringList()));
+    });
+#endif
     connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] { endUpstreamSessionOnQuit(); });
 #endif
 #ifdef Q_OS_IOS
@@ -881,10 +900,9 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                          /*quiet=*/true);
         },
         [this] { return benchExtra().value(QStringLiteral("net_type")).toString(); },
-        [] {
-            QSettings st;
-            return st.value(QStringLiteral("AvpnBypass/masterOn"), false).toBool();
-        },
+        // round 59 review, finding 2: the RU-sites check follows the site routes - while RU sites go through the VPN
+        // (Android 13+ at N = 0) it neither probes them nor reports their failures
+        [] { return avpn::bypassSitesOn(); },
         this);
     connect(m_ruSentinel, &RuSplitSentinel::sitesStateChanged, this, &AvpnEngineQml::changed);
     connect(this, &AvpnEngineQml::changed, this, [this] {
@@ -1218,6 +1236,17 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                 if (!m_subRefreshTimer.isActive() || m_subRefreshTimer.interval() != refreshMs)
                     m_subRefreshTimer.start(refreshMs);
                 m_remoteCfg = c;
+                // AVPN «Доступ к сайтам РФ» (RouteBudget.h): the server's route budget (client number
+                // android_bypass_route_budget; absent = the compiled one). A change re-reads the switch and its row.
+                {
+                    const int before = avpn::bypassRouteBudgetHere();
+                    avpn::RouteBudgetInputs::setServer(
+                        c.numbers.contains(avpn::kRouteBudgetNumberKey)
+                            ? std::optional<double>(c.numbers.value(avpn::kRouteBudgetNumberKey))
+                            : std::nullopt);
+                    if (avpn::bypassRouteBudgetHere() != before)
+                        emit bypassMasterOnChanged();
+                }
                 // AVPN (разбор 2026-09-23): новые edge с сервера — сразу в carve-out (см. resolveApiCarveHosts).
                 if (!c.edges.isEmpty())
                     resolveApiCarveHosts(avpn::edgeHosts(c.edges));
@@ -1390,6 +1419,15 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     });
     m_transitionTimer.start();
     // AVPN (фикс-волна 2026-09-22, A1): ограниченные повторы запроса статуса и стопа (backoff).
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    // AVPN (round mac-D3): the lease is 8 s (VpnConnection::syncKillSwitchHold), renewed every 2 s while the app runs;
+    // the first tick also gives back a lease a crashed previous run left (intent off at start).
+    m_killSwitchHoldTimer.setInterval(2000);
+    connect(&m_killSwitchHoldTimer, &QTimer::timeout, this, [this]() { syncKillSwitchHold(); });
+    m_killSwitchHoldTimer.start();
+    QTimer::singleShot(0, this, [this]() { syncKillSwitchHold(); });
+    QTimer::singleShot(0, this, [this]() { takeRestartConnectAtLaunch(); }); // round mac-E3: once per launch
+#endif
     m_statusRetryTimer.setSingleShot(true);
     connect(&m_statusRetryTimer, &QTimer::timeout, this, [this]() {
 #if defined(Q_OS_IOS) || defined(MACOS_NE)
@@ -1615,6 +1653,16 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // AVPN (P-ANN, macOS): бейдж непрочитанных на иконке дока — питается unreadCount моста
     // (aps.badge на десктоп не приходит). Реализация — platforms/macos/AvpnDockBadge.mm.
     AvpnDockBadge_install();
+    // AVPN (24.11.2026, cause F; SystemAwake.h): the observations of the system's sleep feed the one fact. The guard:
+    // the observers outlive nothing they call - the engine lives to the app's end, and a late notice finds no engine.
+    AvpnSystemSleep_install([guard = QPointer<AvpnEngineQml>(this)](avpn::SleepSignal s) {
+        if (!guard)
+            return;
+        if (s == avpn::SleepSignal::PersonInput)
+            guard->notePersonPresent(); // the one entry for "a person is here"
+        else
+            guard->noteSleepSignal(s);
+    });
 #endif
 
     // AVPN (Task 9): разрешение на пуши спрашиваем ОДИН раз — после первого успешного коннекта (UX:
@@ -1660,12 +1708,42 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                     st == AndroidController::ConnectionState::CONNECTED, st == AndroidController::ConnectionState::DISCONNECTED,
                     thinkConnected, observedTunnelOf(m_lastTunnelState), m_engine.attemptRunning(),
                     m_latch.awaitingStopConfirm, m_wantConnected);
+                // F2 entry c: a service that holds an unfinished tunnel no attempt of ours owns (a rebuild, or a start
+                // whose UI process is gone) - decided by the same person's-will rule
+                // the service holds an unfinished tunnel: a rebuild (RECONNECTING) or a start (CONNECTING)
+                const bool serviceUnfinished = st == AndroidController::ConnectionState::CONNECTING
+                                               || st == AndroidController::ConnectionState::RECONNECTING;
+                const AndroidStatusAction rebuild = androidRebuildStatusDecision(
+                    serviceUnfinished, thinkConnected, m_engine.attemptRunning(), m_latch.awaitingStopConfirm, m_wantConnected);
+                // F2 + emulator round 4, case d (warm return onto a dead network: ~25 s of «Connected» with nothing
+                // loading): a snapshot of the session the engine holds gives the view exactly what the live edge gives -
+                // through the same native-state entry (applyNativeState: the screen, the health gate and the rebuild's
+                // bound together), only when the view differs. A rebuild (RECONNECTING) or a redelivered start
+                // (CONNECTING, review finding 7) becomes the view's unfinished state and starts its bound; a CONNECTED
+                // puts the view back and ends the wait (also a Connected missed while unbound). Only for a session the
+                // engine holds (thinkConnected is the engine's own state, not this view) - so it never meets the
+                // take-over or the adoption below, which are for a session the engine does NOT hold.
+                if (thinkConnected) {
+                    const Vpn::ConnectionState seen = st == AndroidController::ConnectionState::CONNECTED ? Vpn::Connected
+                        : st == AndroidController::ConnectionState::RECONNECTING                       ? Vpn::Reconnecting
+                        : st == AndroidController::ConnectionState::CONNECTING                         ? Vpn::Connecting
+                                                                                                        : Vpn::Unknown;
+                    if (avpn::snapshotFeedsView(seen != Vpn::Unknown, seen == m_lastTunnelState)) {
+                        reliabilityEvent(QStringLiteral("snapshot_view state=%1 view=%2").arg(int(seen)).arg(int(m_lastTunnelState)));
+                        applyNativeState(seen, /*confirmsOwnStop=*/false);
+                    } else if (st == AndroidController::ConnectionState::CONNECTED) {
+                        m_engine.noteLiveSessionUp();
+                    }
+                }
                 if (action == AndroidStatusAction::StopIt) {
                     // the person's Stop of a start that ran on anyway: the service is stopped, the intent stays off (the
                     // stop the person asked for is still unconfirmed: its Disconnected ends it, VpnConnection's listener)
                     reliabilityEvent(QStringLiteral("adopt_refused why=status reason=person_stopped"));
                     AndroidController::instance()->stop();
                 } else if (action == AndroidStatusAction::Adopt) {
+                    // round 58 review, finding 3: a later stop must reach the service - the connection object gets the
+                    // protocol back if an earlier stop of this process dropped it (queued before any stop of ours)
+                    QMetaObject::invokeMethod(m_conn, "ensureAndroidProtocol", Qt::QueuedConnection);
                     m_wantConnected = true;
                     syncIntent(); // I7
                     m_engine.setLocalBuildReported(AndroidController::reportsTunnelBuild()); // android2 V2: its failover legs
@@ -1685,6 +1763,29 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                     reliabilityEvent(QStringLiteral("native_status_confirms_stop native=%1").arg(int(m_lastTunnelState)));
                     applyNativeState(Vpn::Disconnected, /*confirmsOwnStop=*/true);
                     QTimer::singleShot(0, this, [this]() { reconcile(); });
+                } else if (rebuild == AndroidStatusAction::StopIt) {
+                    // F2 entry c, the person did not want it (their stop is still unconfirmed): stopped, intent stays off
+                    reliabilityEvent(QStringLiteral("takeover_refused why=status reason=person_stopped"));
+                    AndroidController::instance()->stop();
+                } else if (rebuild == AndroidStatusAction::TakeOver) {
+                    // F2 entry c: the engine takes the unfinished session over instead of waiting on a tunnel whose age it
+                    // cannot know. The intent is on (as an adopted CONNECTED service sets it), the view is the service's
+                    // transition, and our own stop goes out (the service's disconnect accepts CONNECTING and RECONNECTING): its latch
+                    // holds every start (reconcileGate) and a tap is the person's Stop (decideOrbTap: our op in flight) until
+                    // the Disconnected, which arrives with no attempt running - nothing is credited to a leg. Then
+                    // reconcile starts the ordinary connect, the same one a tap on Connect starts.
+                    reliabilityEvent(QStringLiteral("takeover_rebuild state=%1 session_node=%2")
+                                         .arg(st == AndroidController::ConnectionState::CONNECTING
+                                                  ? QStringLiteral("connecting")
+                                                  : QStringLiteral("reconnecting"),
+                                              m_serviceSessionMeta.value(QStringLiteral("node_id")).toString().isEmpty()
+                                                  ? QStringLiteral("-")
+                                                  : m_serviceSessionMeta.value(QStringLiteral("node_id")).toString()));
+                    QMetaObject::invokeMethod(m_conn, "ensureAndroidProtocol", Qt::QueuedConnection); // finding 3
+                    m_wantConnected = true;
+                    syncIntent(); // I7
+                    onConnectionStateChanged(Vpn::Reconnecting);
+                    guardedStop("takeover_rebuild");
                 }
             },
             Qt::QueuedConnection);
@@ -1804,6 +1905,8 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                 devLedgerReset = true;
             }
         }
+        // AVPN (RouteBudget.h): the route budget override of its control file - read here first, then before every seed
+        avpn::RouteBudgetInputs::setDev(avpn::readDevRouteBudget());
 #endif
         m_engine.loadPathLedger(s.value(QLatin1String(kPathLedgerSettingsKey)).toByteArray());
         m_reliabilityRing.lines = s.value(QStringLiteral("avpn/reliabilityLog")).toStringList().mid(0, 128);
@@ -2702,6 +2805,11 @@ void AvpnEngineQml::resolveApiCarveHosts(const QStringList &hosts)
 // Nothing is dropped from the list.
 void AvpnEngineQml::resolveApiCarveHostsStillMissing()
 {
+    // Merge of lead/143-names into the macOS line: on desktop (no Qt host-cache clear) every tunnel transition asks here
+    // at once - the quit's own stop too, inside the quit pump. Once the exit has begun (round mac-D4 latch) no lookup is
+    // started: Qt's host-info pool would have to finish it while the app tears down, and nothing would read the answer.
+    if (m_exiting)
+        return;
     QStringList missing;
     for (const QString &host : std::as_const(m_apiCarveHostsAsked))
         if (m_apiHostIpsByHost.value(host).isEmpty() && QHostAddress(host).isNull())
@@ -2754,6 +2862,8 @@ QString AvpnEngineQml::livePingUrl() const
 // QualityProbe moves the last good endpoint to the front.
 void AvpnEngineQml::measureLiveProbe()
 {
+    if (heldBySystemSleep(avpn::SleepHeld::LiveProbe))
+        return; // AVPN (24.11.2026): no probe through the tunnel while the system is not fully awake
     if (!m_probe)
         return;
     if (!m_probe->endpoints().contains(livePingUrl()))
@@ -2987,13 +3097,23 @@ QVariantMap AvpnEngineQml::currentNode() const
     // сервера» при работающем VPN. Показываем честный факт из подсказки сессии: ноду пула с тем же
     // id или хостом, иначе сам адрес. Identity движка (health/failover) это не меняет.
     QString hintOnlyEndpoint;
+    QString hintOnlyProto; // the session's own transport when no row of its identity is in the pool (macOS daemon)
     if (source == CardNodeSource::Unknown) {
         const ServiceEngine::SessionHint hint = m_engine.sessionHint();
-        const int row = hintedPoolRow(s.pool, hint.nodeId, hint.endpoint);
+        QString hintProto;
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+        // Round mac-C (review N4): a session adopted from the daemon has a known transport (AmneziaWG) and full
+        // endpoint - the card names only a row of that identity, never another listener of the same host.
+        if (m_adoptedNoProto)
+            hintProto = hint.proto.isEmpty() ? QStringLiteral("awg") : hint.proto;
+#endif
+        const int row = hintedPoolRow(s.pool, hint.nodeId, hint.endpoint, hintProto);
         if (row >= 0)
             pick = &s.pool.at(row);
-        else
+        else {
             hintOnlyEndpoint = hint.endpoint;
+            hintOnlyProto = hintProto;
+        }
     }
     // android2 P7: with a pin and no hint at all the card still says «Текущий сервер», not «Умный выбор сервера» (that
     // names Auto, which the person did not choose); in Auto the old look stays.
@@ -3025,7 +3145,7 @@ QVariantMap AvpnEngineQml::currentNode() const
     // AVPN awg31-xray-v1: транспорт показанного узла — бейдж «Amnezia v3.1»/«Xray» на карточке
     // Connect. Даём из currentNode (а не сканом nodePool в QML): nodePool пересобирает и ранжирует
     // весь снапшот на КАЖДЫЙ changed() (тик ~4с) — биндинг главного экрана этого не стоит.
-    node["proto"]        = pick ? pick->proto : QString();
+    node["proto"]        = pick ? pick->proto : hintOnlyProto;
     // AVPN upstream nodes (point 16): the shown node is a provider profile (its own badge, no provider name).
     node["upstream"]     = pick ? pick->upstream : false;
     node["upstreamTier"] = pick ? pick->upstreamTier : 0;
@@ -3427,6 +3547,38 @@ void AvpnEngineQml::cancelStartPreparation()
 
 // ---- Path engine, stage 1 (design 2026-11-17): the facade's side of the attempt owner -----------------------
 
+// AVPN (round mac-D3, kill switch across the app's own transitions; RESULTS of round mac-D3 "design"): the person's intent
+// "VPN on" is the lifetime of the kill switch block. The service keeps the block across a stop while this lease runs
+// (KillSwitch::setHold); the API edges (m_apiHostIps, every edge candidate) pass while no session is open, so a provider
+// leg's seat request reaches the API. Sent on every intent sync and renewed by m_killSwitchHoldTimer.
+void AvpnEngineQml::syncKillSwitchHold()
+{
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    if (!m_conn)
+        return;
+    if (IpcClient::interfaceIncompatible()) {
+        // Round mac-E2: the lease can only fail over an incompatible service - not sent; the replica is asked again
+        // now and then (a service replaced from outside is met); one line, not one per tick.
+        if (!m_svcIncompatibleLogged) {
+            m_svcIncompatibleLogged = true;
+            qInfo() << "[killswitch] the running service's IPC contract differs from this app's - no lease until it is updated";
+            reliabilityEvent(QStringLiteral("svc_incompatible lease_paused"));
+        }
+        return; // quiet: the one line above; the restart after the person's update is the recovery (round mac-E3)
+    }
+    QStringList controlPlane;
+    for (const QHostAddress &ip : std::as_const(m_apiHostIps)) {
+        if (ip.protocol() == QAbstractSocket::IPv4Protocol && controlPlane.size() < 16)
+            controlPlane << ip.toString();
+    }
+    // Round mac-D4: once the exit has begun the lease is only ever released (a tick or an intent sync inside the quit's
+    // pump must not arm it again after the aboutToQuit release).
+    const bool hold = m_wantConnected && !m_exiting;
+    QMetaObject::invokeMethod(m_conn, "syncKillSwitchHold", Qt::QueuedConnection, Q_ARG(bool, hold),
+                              Q_ARG(QStringList, hold ? controlPlane : QStringList()));
+#endif
+}
+
 void AvpnEngineQml::syncIntent()
 {
     // Review E8 of 18.11: the person's choice is independent of what the pool or the mode can serve right now -
@@ -3467,9 +3619,11 @@ void AvpnEngineQml::syncIntent()
     const bool moved = m_intentEpoch.set(v);
     m_engine.setUserChoice(c);
     m_engine.setIntentEpoch(m_intentEpoch.epoch);
-    if (moved)
+    if (moved) {
         reliabilityEvent(QStringLiteral("intent_epoch moved=%1 wanted=%2 choice=%3 mode=%4")
                              .arg(m_intentEpoch.epoch).arg(int(v.wanted)).arg(choiceJournal(), v.mode));
+        syncKillSwitchHold(); // round mac-D3: the person's Stop releases the block at once, a Connect arms it
+    }
 }
 
 QString AvpnEngineQml::choiceJournal() const
@@ -3826,7 +3980,7 @@ avpn::path::NetworkObservation AvpnEngineQml::currentNetworkObservation() const
     else if (kind == QLatin1String("cellular"))
         o.medium = avpn::path::NetMedium::Cellular;
     // nothing known: Unknown keeps the last network (never "offline" from a guess - a leg's own deadline judges)
-    o.gateway = netKindInputs().gatewayHash; // the macOS path monitor; "" elsewhere
+    o.gateway = netKindInputs().gatewayHash; // macOS: the physical routers (UplinkMonitor.h uplinkPhysicalFacts); "" elsewhere
     o.subnet = physicalSubnet(kind);
     o.carrier = avpn::carrierCode();
     o.radio = avpn::cellularGenerationForKind(kind, avpn::cellularGeneration());
@@ -4450,6 +4604,22 @@ bool AvpnEngineQml::tryAdoptObservedTunnel(const char *why, bool ourStopPending)
     const bool adopted = m_engine.adoptTunnelConnected(m_serviceSessionMeta.value(QStringLiteral("node_id")).toString(),
                                                        m_serviceSessionMeta.value(QStringLiteral("proto")).toString(),
                                                        m_serviceSessionMeta.value(QStringLiteral("endpoint")).toString());
+#elif defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    // Round mac-C (DaemonAdoptHint.h): the daemon's tunnel is adopted with what the daemon says about it - AmneziaWG
+    // to its peer's endpoint - and its node is named by that endpoint, so a mode change, a server choice or a
+    // failover acts on it as on a session this GUI started. An older daemon says no endpoint: no hint, as before
+    // (the transport is still known: liveSessionTransport).
+    bool adopted = false;
+    if (m_adoptedNoProto && !m_daemonAdoptHint.endpoint.isEmpty()) {
+        adopted = m_engine.adoptTunnelConnected(QString(), m_daemonAdoptHint.proto, m_daemonAdoptHint.endpoint);
+        if (!m_engine.currentIdentityKnown())
+            m_engine.tryIdentifyCurrentNode();
+        reliabilityEvent(QStringLiteral("adopt_daemon_session identified=%1 node=%2")
+                             .arg(int(m_engine.currentIdentityKnown())).arg(m_engine.currentNodeId()));
+    } else {
+        adopted = m_engine.adoptTunnelConnected();
+    }
+    m_daemonAdoptHint = avpn::DaemonAdoptHint(); // one adoption: never a later session's
 #else
     const bool adopted = m_engine.adoptTunnelConnected();
 #endif
@@ -4483,7 +4653,15 @@ void AvpnEngineQml::identifyAdoptedSession()
 
 void AvpnEngineQml::onTick()
 {
-    noteUplinkFact(); // round 142 (B2): the iOS app path monitor tells no event without the Scanner's hook
+    // AVPN (24.11.2026, cause F): the health driver stands while the system is not fully awake - no DEAD verdict and
+    // no failover on samples taken across a sleep, no live probe, no seat renewal, no standby or traffic refresh.
+    if (heldBySystemSleep(avpn::SleepHeld::HealthTick)) {
+        m_engine.resetHealthSampling();
+        return;
+    }
+    // round 142 (B2): the iOS app path monitor tells no event without the Scanner's hook. Read right after the sleep
+    // gate: the gate is a constant false on iOS, and on macOS the fact also comes with every network notice.
+    noteUplinkFact();
     // S2 (device round 5): the identity of an adopted session is looked for on every tick until it is known - after a
     // relaunch the session metadata often arrives after the first Connected (the card had no server name, the
     // Scanner showed «VPN не подключён»).
@@ -4627,7 +4805,7 @@ QJsonObject AvpnEngineQml::benchExtra() const
     extra.insert(QStringLiteral("tunnel_state"), state());
     extra.insert(QStringLiteral("node_id"), debugSnapshot().value(QStringLiteral("currentNodeId")).toString());
     QSettings s;
-    extra.insert(QStringLiteral("bypass_on"), s.value(QStringLiteral("AvpnBypass/masterOn"), true).toBool());
+    extra.insert(QStringLiteral("bypass_on"), avpn::bypassMasterOn(s));
     extra.insert(QStringLiteral("liauto_on"), s.value(QStringLiteral("AvpnBypass/liAutoOn"), true).toBool());
     extra.insert(QStringLiteral("dns_mask_on"), s.value(QStringLiteral("AvpnBypass/dnsMaskOn"), true).toBool());
     // системная таймзона = где ФИЗИЧЕСКИ устройство (egress loc в network{} — где выход туннеля).
@@ -4738,7 +4916,7 @@ void AvpnEngineQml::startBench(const QString &label)
     }
     if (effLabel.isEmpty())
         effLabel = connected
-            ? bypassLabel(QSettings().value(QStringLiteral("AvpnBypass/masterOn"), true).toBool())
+            ? bypassLabel(avpn::bypassMasterOn())
             : QStringLiteral("manual");
     m_benchRunning = true;
     m_benchStage = QStringLiteral("start");
@@ -5019,7 +5197,11 @@ void AvpnEngineQml::startBypassAb()
         return;
     }
     ++m_abEpoch;
-    m_abOrigOn = QSettings().value(QStringLiteral("AvpnBypass/masterOn"), true).toBool();
+    {
+        const QSettings s;
+        m_abOrigOn = avpn::bypassMasterOn(s);
+        m_abOrigStored = s.contains(avpn::kBypassMasterKey) ? s.value(avpn::kBypassMasterKey) : QVariant();
+    }
     m_abOrigLiAuto = QSettings().value(QStringLiteral("AvpnBypass/liAutoOn"), true).toBool();
     m_abFirst = QJsonObject();
     m_abSecond = QJsonObject();
@@ -5043,8 +5225,7 @@ void AvpnEngineQml::cancelBypassAb()
             st.sync();
         }
     }
-    if (QSettings().value(QStringLiteral("AvpnBypass/masterOn"), true).toBool() != m_abOrigOn)
-        setBypassMasterOn(m_abOrigOn);
+    abRestoreBypassMaster();
     m_abPhase = AbPhase::Idle;
     m_abProgress.clear();
     emit abChanged();
@@ -5059,7 +5240,7 @@ void AvpnEngineQml::abEnterPhase(AbPhase ph, int guardMs)
 
 void AvpnEngineQml::abStartBench(bool second)
 {
-    const bool on = QSettings().value(QStringLiteral("AvpnBypass/masterOn"), true).toBool();
+    const bool on = avpn::bypassMasterOn();
     m_abProgress = tr("замер %1/2 · байпас %2").arg(second ? 2 : 1).arg(on ? tr("ВКЛ") : tr("ВЫКЛ"));
     m_benchRunning = true;
     m_benchStage = QStringLiteral("start");
@@ -5164,8 +5345,7 @@ void AvpnEngineQml::abFail(const QString &reason)
             st.sync();
         }
     }
-    if (QSettings().value(QStringLiteral("AvpnBypass/masterOn"), true).toBool() != m_abOrigOn)
-        setBypassMasterOn(m_abOrigOn);
+    abRestoreBypassMaster();
     m_abPhase = AbPhase::Idle;
     m_abProgress.clear();
     emit abChanged();
@@ -6046,6 +6226,7 @@ void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnSto
     reliabilityEvent(QStringLiteral("native_state=%1 intent_on=%2 engine=%3 node=%4 proto=%5")
         .arg(int(s)).arg(m_wantConnected).arg(m_engine.debugSnapshot().state)
         .arg(m_engine.currentNodeId()).arg(m_engine.currentNodeProto()));
+    [[maybe_unused]] const Vpn::ConnectionState viewBefore = m_lastTunnelState; // F2 (Android): a new sight of an unfinished state?
     if (m_probe) m_probe->cancel();
     // Волна «как апстрим» (2026-09-28): keep-alive соединения к API, открытые через туннель, после
     // его гашения мертвы, но QNAM их переиспользует — все запросы висели до таймаута 15 с (журнал
@@ -6124,6 +6305,25 @@ void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnSto
     // приложения посреди перехода не даст гейт mayCommit в момент передачи финишеру.
     if (s == Vpn::Disconnected || s == Vpn::Error || s == Vpn::Connected)
         QTimer::singleShot(1500, this, [this] { maybeAutoUpdate(); });
+#if defined(Q_OS_ANDROID)
+    // Emulator rounds of 26.11 (F2) + emulator round 4, case d: on Android Reconnecting is the VPN service rebuilding the
+    // session it holds in place after a network change (the new interface first, then the old backend off - seamless),
+    // reporting Connected only after the rebuilt tunnel's first handshake, with no deadline of its own; Connecting of a
+    // session the engine holds is a start Android redelivered after the service process restarted. The engine gives
+    // both a leg's bound (ServiceEngine::noteLiveRebuild): in time it is invisible, past it the live session is lost as
+    // a failed leg and the owner's attempt walks on. ONE place for both entries - the live edge and a status snapshot of
+    // the session the engine holds (the snapshot feeds this function, see the STATUS handler) - so the screen, the
+    // health gate and the bound always agree. A sight is new when the view was not already unfinished: the edge from
+    // Connected, or a snapshot after a return that found the view Connected (a missed Connected put back by a CONNECTED
+    // snapshot first); the same rebuild seen twice - a snapshot and then its edge after the re-bind, or the reverse - is
+    // one rebuild and never restarts the bound. iOS keeps its intermediate Reconnecting.
+    if (s == Vpn::Reconnecting || s == Vpn::Connecting) {
+        const bool newSight = avpn::rebuildSightIsNew(viewBefore == Vpn::Reconnecting || viewBefore == Vpn::Connecting);
+        if (m_engine.noteLiveRebuild(/*newRebuild=*/newSight))
+            reliabilityEvent(QStringLiteral("rebuild_wait node=%1 new=%2 state=%3")
+                                 .arg(m_engine.currentNodeId()).arg(int(newSight)).arg(int(s)));
+    }
+#endif
     // Правдивый статус: маппим РЕАЛЬНОЕ состояние VpnConnection в фазу движка. up() лишь ставит
     // туннель в очередь (async) и НЕ объявляет Connected — переход прилетает сюда.
     switch (s) {
@@ -6209,6 +6409,7 @@ void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnSto
     }
         break;
     case Vpn::Reconnecting:
+        // Android: the rebuild's bound is given above the switch (one place for the edge and the snapshot).
         // Промежуточное iOS-Reconnecting: НЕ инициируем свитч/реконнект — дождёмся терминала.
         break;
     default: // Unknown/Preparing/Connecting/Disconnecting — промежуточные, фазу движка не трогаем.
@@ -6226,6 +6427,9 @@ void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnSto
     // Ревью CL-A r2 (K3): после liveSessionFound фасад снял свой Op::Starting и ждёт реальный статус.
     // Disconnected/Error до Connected — это сорвавшийся Connect пользователя (намерение сохраняем,
     // попытка считается, reconcile повторит старт), а не внешний обрыв с тихим снятием намерения.
+    // Round mac-D3: the tunnel starts again - the drop a component loss explained is over (DebugSnapshot.h).
+    if (s == Vpn::Preparing || s == Vpn::Connecting || s == Vpn::Connected)
+        componentLossExplains(m_componentLost, m_componentLostMs, 0, false, /*tunnelStarts=*/true);
     const bool liveSessionLost = m_liveSessionPending && (s == Vpn::Disconnected || s == Vpn::Error);
     if (s == Vpn::Connected || s == Vpn::Disconnected || s == Vpn::Error) {
         m_liveSessionPending = false;
@@ -6241,9 +6445,11 @@ void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnSto
         const bool interrupted = m_engine.attemptRunning(); // the attempt owner walks on: our own operation
         // Волна-3 (2026-09-28): класс обрыва вместо «внешний / не внешний». Намерение снимает ТОЛЬКО
         // External (§13); «нет сети» → ждём аплинк; «упал компонент» (демон) → повтор через reconcile.
-        const bool componentLost = componentLossFresh(m_componentLost, m_componentLostMs,
-                                                      QDateTime::currentMSecsSinceEpoch()); // волна-4: ≤ 30 с
-        m_componentLost = false;
+        // Round mac-D3: the mark explains the whole drop (an Xray service loss: Disconnected, then Error); a start
+        // consumes it (below).
+        const bool componentLost = componentLossExplains(m_componentLost, m_componentLostMs,
+                                                         QDateTime::currentMSecsSinceEpoch(), // волна-4: ≤ 30 с
+                                                         /*terminalState=*/true, /*tunnelStarts=*/false);
         const LossClass loss = classifyLoss(weAreOperating, engineStillSwitching ? est : engineStateBefore,
                                             interrupted, componentLost, uplinkUp());
         if (loss == LossClass::External) {
@@ -6862,6 +7068,11 @@ void AvpnEngineQml::stop()
 // из start/stop/switchToNode/rotateNext/selectAuto/reprobe и из onConnectionStateChanged/onWatchdog.
 void AvpnEngineQml::reconcile()
 {
+    // AVPN (24.11.2026, cause F): while the system is not fully awake the tunnel is not moved on the engine's own
+    // initiative - a start, a restart and a watchdog's retry wait for the awake edge, which reconciles once. A person's
+    // action is not held: a press in the window is a proof of a full wake and comes first (SystemAwake.h).
+    if (heldBySystemSleep(avpn::SleepHeld::Reconcile))
+        return;
     if (m_paused)
         return;          // во время авто-паузы туннель ведёт pause-логика — не вмешиваемся
     if (m_opInFlight)
@@ -6963,6 +7174,8 @@ void AvpnEngineQml::reconcile()
 // op-in-flight + сторож; m_busy держим до прихода Connected (UI «подбираем…»).
 void AvpnEngineQml::guardedStart()
 {
+    if (m_exiting)
+        return; // round mac-D4: the app's exit has begun - no start, no preparation, no seat request
 #if defined(Q_OS_MACOS) && !defined(MACOS_NE)
     // 5.1.109 (S4.1): the runtime gate is looked at BEFORE the start preparation, so the card and
     // connect() read the same value. A start is in flight here (the intent is set): with "Xray"
@@ -7012,15 +7225,20 @@ void AvpnEngineQml::guardedStart()
     // про обновление один раз за сессию; отказ = подключаемся со старой службой (раньше отказ снимал
     // намерение, и VPN не поднимался вовсе). Неустановленную/неживую службу ставить всё равно надо.
     // DebugSnapshot.h::macServicePlan (AVPN Scanner, item 6: the same decision for the Scanner's explicit tap).
+    // Round mac-E2: an incompatible service (the replica's SignatureMismatch) must be replaced before any connect -
+    // no attempt, no leg, no seat request is started over it (DebugSnapshot.h::macServicePlan).
     const avpn::MacServicePlan plan = avpn::macServicePlan(avpn::macServiceInstalled(), avpn::macServiceRunning(),
-                                                           avpn::macServiceOutdated(), m_svcUpgradeDeclined);
+                                                           avpn::macServiceOutdated(), m_svcUpgradeDeclined,
+                                                           IpcClient::interfaceIncompatible());
     const bool outdatedOnly = plan.outdatedOnly;
     const bool needInstall = plan.needInstall;
     if (plan.act) {
         if (needInstall) {
             QString cerr;
-            if (!avpn::macInstallServiceConfirm(&cerr)) {
-                if (outdatedOnly) {
+            const bool accepted = avpn::macInstallServiceConfirm(&cerr, plan.required);
+            const avpn::MacServiceStep step = avpn::macServiceStepAfterConfirm(plan, accepted);
+            if (step != avpn::MacServiceStep::Install) {
+                if (step == avpn::MacServiceStep::ConnectWithOld) {
                     m_svcUpgradeDeclined = true;
                     reliabilityEvent(QStringLiteral("svc_upgrade_declined old_daemon_kept"));
                     // продолжаем старт со старой службой — ниже по функции
@@ -7031,7 +7249,8 @@ void AvpnEngineQml::guardedStart()
                     // The flag used to stay set on this return: the next Connect skipped its own
                     // preparation, and until then the facade never looked idle (no mode admission).
                     m_startPrepared = false;
-                    reliabilityEvent(QStringLiteral("intent_off why=svc_install_declined"));
+                    reliabilityEvent(plan.required ? QStringLiteral("intent_off why=svc_update_required_declined")
+                                                   : QStringLiteral("intent_off why=svc_install_declined"));
                     emit error(cerr.isEmpty() ? tr("Установка службы VPN отменена") : cerr);
                     emit changed();
                     return;
@@ -7040,6 +7259,8 @@ void AvpnEngineQml::guardedStart()
         }
         if (!(outdatedOnly && m_svcUpgradeDeclined)) {
         m_busy = true;               // орб — спиннер; текст даёт svcInstalling
+        m_svcInstallCuredIncompatible = needInstall && plan.required; // round mac-E3: finishSvcInstall restarts the app
+        m_svcInstallRow = m_exactReq.active() ? m_exactReq.row : QString();
         startSvcWorker(needInstall, [this](bool ok, const QString &ierr) { finishSvcInstall(ok, ierr); });
         return;                       // продолжение старта — из finishSvcInstall (queued)
         }
@@ -7168,8 +7389,83 @@ void AvpnEngineQml::startSvcWorker(bool needInstall, std::function<void(bool, co
 }
 
 // AVPN (beachball-фикс): финиш фоновой установки root-демона. Главный поток (queued из worker).
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+// Round mac-E3: the restart after an install that cured an incompatible service - the self-update restart path
+// (AppExitKind::Restart, the relaunch step of its finisher, the 1.5 s quit, its «перезапускаем…» text). Nothing is
+// connected at this moment (the start waited for the install); the exit latch forbids new starts during it.
+void AvpnEngineQml::restartForServiceUpdate()
+{
+    avpn::RestartConnectRecord r;
+    if (m_wantConnected) { // the person's request, if they still want it
+        r.writtenMs = QDateTime::currentMSecsSinceEpoch();
+        r.kind = m_svcInstallRow.isEmpty() ? QStringLiteral("connect") : QStringLiteral("row");
+        r.row = m_svcInstallRow;
+        QSettings st;
+        avpn::writeRestartConnect(st, r);
+    }
+    m_svcInstallRow.clear();
+    reliabilityEvent(QStringLiteral("svc_install_restart record=%1").arg(r.valid() ? r.kind : QStringLiteral("none")));
+    qInfo() << "[svc] the incompatible service is replaced - the app restarts (a new process meets the new service)";
+    m_selfUpdateStage = tr("Готово, перезапускаем приложение…");
+    emit selfUpdateChanged();
+    emit notice(m_selfUpdateStage);
+    const QString app = QDir(QCoreApplication::applicationDirPath() + QStringLiteral("/../..")).canonicalPath();
+    avpn::SelfUpdate::relaunchAfterExit(QCoreApplication::applicationPid(), app);
+    m_appExitKind = avpn::AppExitKind::Restart;
+    QTimer::singleShot(1500, qApp, &QCoreApplication::quit);
+}
+
+// Round mac-E3: the next launch takes the record (once - it is removed as it is read) and judges it when this process's
+// replica has answered: compatible and fresh -> the person's connect goes on without a second press; anything else ->
+// dropped, the app stays off. Waits for the handshake at most 10 s.
+void AvpnEngineQml::takeRestartConnectAtLaunch()
+{
+    QSettings st;
+    const avpn::RestartConnectRecord r = avpn::takeRestartConnect(st);
+    if (r.writtenMs == 0 && r.kind.isEmpty())
+        return;
+    reliabilityEvent(QStringLiteral("restart_connect taken kind=%1 age_ms=%2")
+                         .arg(r.kind).arg(QDateTime::currentMSecsSinceEpoch() - r.writtenMs));
+    auto *wait = new QTimer(this);
+    wait->setInterval(250);
+    auto polls = std::make_shared<int>(0);
+    connect(wait, &QTimer::timeout, this, [this, wait, polls, r]() {
+        const bool valid = IpcClient::interfaceValid();
+        const bool incompatible = IpcClient::interfaceIncompatible();
+        if (!valid && !incompatible && ++*polls < 40)
+            return; // the handshake has not answered yet
+        wait->stop();
+        wait->deleteLater();
+        const avpn::RestartConnectStep step = avpn::restartConnectStep(r, QDateTime::currentMSecsSinceEpoch(),
+                                                                       valid && !incompatible);
+        reliabilityEvent(QStringLiteral("restart_connect %1 kind=%2 service=%3")
+                             .arg(step == avpn::RestartConnectStep::Honour ? QStringLiteral("honoured") : QStringLiteral("dropped"),
+                                  r.kind, valid ? QStringLiteral("compatible")
+                                                : (incompatible ? QStringLiteral("incompatible") : QStringLiteral("no_answer"))));
+        if (step != avpn::RestartConnectStep::Honour)
+            return;
+        if (r.kind == QLatin1String("row"))
+            connectToNode(r.row, {}, 0, /*machineUserOrigin=*/true, /*machineForce=*/true);
+        else
+            start();
+    });
+    wait->start();
+}
+#endif
+
 void AvpnEngineQml::finishSvcInstall(bool ok, const QString &err)
 {
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    // Round mac-E3: the install cured an incompatible service - the app restarts itself (DebugSnapshot.h
+    // restartAfterServiceInstall); the person's connect crosses the restart as the one-shot record.
+    const bool curedIncompatible = std::exchange(m_svcInstallCuredIncompatible, false);
+    if (avpn::restartAfterServiceInstall(ok, curedIncompatible)) {
+        m_svcInstallInFlight = false;
+        m_svcInstalling = false;
+        restartForServiceUpdate();
+        return;
+    }
+#endif
     m_svcInstallInFlight = false;
     m_svcInstalling = false;
     m_busy = false;              // guardedStart сам вернёт busy, если старт продолжится
@@ -7256,35 +7552,61 @@ void AvpnEngineQml::hookDaemonWakeSignals()
     });
 }
 
-void AvpnEngineQml::onDaemonWakeup()         { daemonWakeEvent("wakeup"); }
+void AvpnEngineQml::onDaemonWakeup()
+{
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    // The service's kIOMessageSystemHasPoweredOn - a full wake (a dark wake does not deliver it): a proof of "awake".
+    // When it is the awake edge, the edge's one evaluation decides everything (SystemAwake.h wakeEvaluation). When the
+    // fact is already awake (another proof of the same wake came first, or the app missed the "will sleep"), it means
+    // what it meant before the gate - a reason to check a live session - and goes through the same probe decision as
+    // every entry (SystemAwake.h wakeProbeDecision, in daemonWakeEvent): an attempt's check is left alone, a chain in
+    // flight is joined (review F2 of 558d79086).
+    if (noteSleepSignal(avpn::SleepSignal::ServicePoweredOn))
+        return;
+#endif
+    daemonWakeEvent("wakeup");
+}
 void AvpnEngineQml::onDaemonNetworkChanged() { daemonWakeEvent("networkChanged"); }
 
 void AvpnEngineQml::daemonWakeEvent(const char *why)
 {
+    // AVPN (24.11.2026, cause F): a BSSID change in a Power Nap dark wake (Wi-Fi associates for seconds with the lid
+    // closed) is no reason to probe or restart: nothing passes there. Held; the awake edge looks at the network and the
+    // tunnel as they are then, once (leaveSystemSleep). Not covered by the gate (by decision of the review of
+    // 558d79086): with features.wake_restart off the vanilla rep -> VpnConnection::reconnectToVpn subscriptions are not
+    // cut (hookDaemonWakeSignals returns early) and run in dark wakes as upstream does - "off" means upstream behaviour.
+    if (heldBySystemSleep(avpn::SleepHeld::TunnelProbe))
+        return;
     // Kill-switch мог флипнуться уже ПОСЛЕ среза ванильных подписок — честно возвращаем ваниль.
     if (!avpn::TuningStore::flag(QStringLiteral("wake_restart"))) {
         // VpnConnection живёт в своём потоке — только queued (ревью 5.1.95, п.6).
         QMetaObject::invokeMethod(m_conn, &VpnConnection::reconnectToVpn, Qt::QueuedConnection);
         return;
     }
-    if (!m_wantConnected)
-        return;                                  // намерения нет — спека §2.1 шаг 1
-    if (m_lastTunnelState != Vpn::Connected)
-        return;                                  // туннель не поднят — рвать/чинить нечего
+    // The one decision of every entry into the wake probe (SystemAwake.h wakeProbeDecision): no intent - nothing to
+    // repair (спека §2.1 шаг 1); the tunnel not up or an attempt of the engine in flight - its own check decides;
+    // a chain already running - wakeup+networkChanged летят пачкой, одна проба.
+    const avpn::WakeProbe decision = avpn::wakeProbeDecision(m_wantConnected, m_lastTunnelState == Vpn::Connected,
+                                                             wakeProbeEngineLive(), m_wakeProbing);
+    if (decision == avpn::WakeProbe::None)
+        return;
     // Ночные дельты rx/tx не должны дать ложный onDead первым же health-tick (спека §2.2).
     m_engine.resetHealthSampling();
-    if (m_wakeProbing)
-        return;                                  // wakeup+networkChanged летят пачкой — одна проба
+    if (decision == avpn::WakeProbe::Joined)
+        return;
     m_wakeProbing = true;
     m_wakeProbeAttempt = 0;                      // новый цикл проб — счётчик повторов с нуля
     qInfo() << "[wake]" << why << "— probing tunnel liveness";
     // Сети после сна нужно время (реассоциация Wi-Fi, DHCP) — пробуем чуть отложенно.
-    QTimer::singleShot(2500, this, [this]() { wakeLivenessProbe(); });
+    const int epoch = ++m_wakeProbeEpoch; // a sleep before the probe ends this chain (enterSystemSleep)
+    QTimer::singleShot(2500, this, [this, epoch]() { wakeLivenessProbe(epoch); });
 }
 
-void AvpnEngineQml::wakeLivenessProbe()
+void AvpnEngineQml::wakeLivenessProbe(int epoch)
 {
-    if (!m_wantConnected || m_lastTunnelState != Vpn::Connected) {
+    if (epoch != m_wakeProbeEpoch)
+        return;                                  // the chain was ended (the system went to sleep meanwhile)
+    if (!avpn::liveSessionToProbe(m_wantConnected, m_lastTunnelState == Vpn::Connected, wakeProbeEngineLive())) {
         m_wakeProbing = false;                   // состояние уехало, пока ждали — не вмешиваемся
         m_wakeProbeAttempt = 0;
         return;
@@ -7295,8 +7617,10 @@ void AvpnEngineQml::wakeLivenessProbe()
     QNetworkRequest req{QUrl(QStringLiteral("https://connectivitycheck.gstatic.com/generate_204"))};
     req.setTransferTimeout(4000);
     QNetworkReply *r = m_nam->head(req);
-    connect(r, &QNetworkReply::finished, this, [this, r]() {
+    connect(r, &QNetworkReply::finished, this, [this, r, epoch]() {
         r->deleteLater();
+        if (epoch != m_wakeProbeEpoch)
+            return;                              // answered across a sleep: no verdict (the awake edge probes anew)
         m_wakeProbing = false;
         const int code = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const bool alive = (r->error() == QNetworkReply::NoError && (code == 204 || code == 200));
@@ -7307,7 +7631,7 @@ void AvpnEngineQml::wakeLivenessProbe()
             qInfo() << "[wake] tunnel alive — nothing to do";
             return;
         }
-        if (!m_wantConnected || m_lastTunnelState != Vpn::Connected)
+        if (!avpn::liveSessionToProbe(m_wantConnected, m_lastTunnelState == Vpn::Connected, wakeProbeEngineLive()))
             return;                              // за время пробы состояние уехало
         // AVPN seamless roaming (§23.9): смена BSSID на mesh — секундный провал радио; одна
         // неудачная проба через 2.5 с = ещё не «мёртв». Повторяем пробу (кап
@@ -7316,14 +7640,14 @@ void AvpnEngineQml::wakeLivenessProbe()
             ++m_wakeProbeAttempt;
             m_wakeProbing = true;
             qInfo() << "[wake] probe failed — retry" << m_wakeProbeAttempt << "before restart";
-            QTimer::singleShot(4000, this, [this]() { wakeLivenessProbe(); });
+            QTimer::singleShot(4000, this, [this, epoch]() { wakeLivenessProbe(epoch); });
             return;
         }
         m_wakeProbeAttempt = 0;
         // Мёртв → штатный рестарт ЧЕРЕЗ reconcile (спека §2.1 шаг 3, паттерн pinAndReconcile):
         // m_needsRestart → guardedStop→Disconnected→guardedStart; m_op взведён → §13-гард
         // weAreOperating держит намерение; сторож — движковый клампованный, не жёсткие 20с.
-        qInfo() << "[wake] tunnel dead after sleep — restarting (our operation)";
+        qInfo() << "[wake] tunnel dead after a wake or a network change — restarting (our operation)";
         m_wakeRestartPending = true;
         m_wakeTries = 1;
         m_needsRestart = true;
@@ -7335,6 +7659,10 @@ void AvpnEngineQml::wakeLivenessProbe()
 
 void AvpnEngineQml::wakeKick()
 {
+    // AVPN (24.11.2026): a network that "returns" in a dark wake spends no try and raises nothing; the awake edge
+    // reconciles once.
+    if (heldBySystemSleep(avpn::SleepHeld::WakeRetry))
+        return;
     if (!m_wakeRestartPending)
         return;
     if (m_lastTunnelState == Vpn::Connected) {   // уже поднялись (сами или предыдущим ретраем)
@@ -7356,7 +7684,118 @@ void AvpnEngineQml::wakeKick()
     reconcile();
 }
 
+// The engine's input of the wake probe's decision (SystemAwake.h wakeProbeDecision). macOS desktop app: the engine holds
+// a live session - not an attempt in flight or its data check (review F2 of 558d79086). Windows / Linux: true - their
+// wake path keeps its rule from before the sleep gate (the platform's Connected only); nothing changes there.
+bool AvpnEngineQml::wakeProbeEngineLive() const
+{
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    return m_engine.state() == avpn::EngineState::Connected;
+#else
+    return true;
+#endif
+}
+
 #endif // AMNEZIA_DESKTOP && !MACOS_NE (wake-перехват)
+
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+// ---- AVPN (owner's Mac 24.11.2026, cause F): the system's sleep (SystemAwake.h) ------------------------------------
+// The one gate: every automatic mechanism asks it once at its own entry; true = it does nothing now.
+bool AvpnEngineQml::heldBySystemSleep(avpn::SleepHeld what)
+{
+    return m_systemAwake.hold(what);
+}
+
+bool AvpnEngineQml::noteSleepSignal(avpn::SleepSignal s)
+{
+    // A proof of what is already true (every press in the window while awake) costs nothing more.
+    if (m_systemAwake.awake() && s != avpn::SleepSignal::WillSleep)
+        return false;
+    // Kill switch features.system_sleep_gate (default on): off - "will sleep" is not taken, the engine acts in dark
+    // wakes as before the gate; a sleep already taken ends at the next observation.
+    const bool gate = avpn::TuningStore::flag(QStringLiteral("system_sleep_gate"), true);
+    switch (m_systemAwake.note(s, QDateTime::currentMSecsSinceEpoch(), gate)) {
+    case avpn::SleepEdge::Slept:
+        enterSystemSleep();
+        return false;
+    case avpn::SleepEdge::Woke:
+        leaveSystemSleep();
+        return true;
+    case avpn::SleepEdge::None:
+        if (s == avpn::SleepSignal::WillSleep && !gate)
+            reliabilityEvent(QStringLiteral("system_sleep_ignored gate=off"));
+        return false;
+    }
+    return false;
+}
+
+void AvpnEngineQml::enterSystemSleep()
+{
+    reliabilityEvent(QStringLiteral("system_sleep asleep=1 intent_on=%1 native=%2 engine=%3 attempt=%4")
+                         .arg(int(m_wantConnected)).arg(int(m_lastTunnelState)).arg(m_engine.debugSnapshot().state)
+                         .arg(int(m_engine.attemptRunning())));
+    qInfo() << "[sleep] the system goes to sleep - the engine starts, probes and restarts nothing until a full wake";
+    // The attempt owner: its clock stands, a running check is void, no next leg (AttemptOwner.h "System asleep").
+    m_engine.setSystemAwake(false);
+    ++m_verifyEpoch;         // the data check in flight is dropped (the owner runs it again on the awake edge)
+    ++m_wakeProbeEpoch;      // so is a wake probe chain in flight - its verdict would be about a sleeping network
+    m_wakeProbing = false;
+    m_wakeProbeAttempt = 0;
+    if (m_probe)
+        m_probe->cancel();   // the live probe in flight
+    // A restart a wake probe asked for and nobody has carried out yet: the awake edge probes again and decides.
+    if (m_needsRestart && m_restartOrigin == QLatin1String("wake")) {
+        m_needsRestart = false;
+        m_restartOrigin.clear();
+        m_restartRequestedMs = -1;
+        reliabilityEvent(QStringLiteral("restart_dropped origin=wake why=system_sleep"));
+    }
+    syncAttempt();
+    emit changed();
+}
+
+// The awake edge: exactly one evaluation (SystemAwake.h wakeEvaluation), in this order.
+void AvpnEngineQml::leaveSystemSleep()
+{
+    const QString why = QLatin1String(avpn::sleepSignalName(m_systemAwake.wokeBy()));
+    const qint64 asleepMs = m_systemAwake.lastAsleepMs();
+    // 1. The network as it is now - once (the path engine first, then the Scanner). The owner, still asleep, notes a
+    //    change and moves a running attempt to the new network in step 2.
+    scanNotifyNetwork();
+    // 2. The owner resumes: the leg in flight gets its grace, a check is run again, a held next leg or loss is taken.
+    m_engine.setSystemAwake(true);
+    m_engine.resetHealthSampling(); // samples across the sleep say nothing
+    syncAttempt();
+    const avpn::WakeEvaluation e = avpn::wakeEvaluation(m_wantConnected, m_lastTunnelState == Vpn::Connected,
+                                                        wakeProbeEngineLive(), m_wakeProbing, m_wakeRestartPending);
+    reliabilityEvent(QStringLiteral("system_sleep asleep=0 why=%1 asleep_s=%2 held=%3 held_n=%4 probe=%5 "
+                                    "wake_restart=%6 net_gen=%7")
+                         .arg(why).arg(asleepMs >= 0 ? asleepMs / 1000 : -1)
+                         .arg(avpn::sleepHeldNames(m_systemAwake.heldMask())).arg(m_systemAwake.heldCount())
+                         .arg(int(e.probeTunnel)).arg(int(e.resumeWakeRestart)).arg(m_engine.network().generation));
+    qInfo().noquote() << "[sleep] full wake (" + why + ") - one look at the network and the tunnel";
+    // 3. A wake restart that waited for the network goes on once (its retry may have been held in a dark wake; it
+    //    restores the intent the failed restart dropped and decides its tries itself - review F1 of 558d79086).
+    if (e.resumeWakeRestart)
+        wakeKick();
+    // 4. One liveness probe of the live session (§18: alive - nothing; dead - a restart through reconcile).
+    if (e.probeTunnel && avpn::TuningStore::flag(QStringLiteral("wake_restart")))
+        daemonWakeEvent("awake");
+    // 5. The intent once: a start or a restart that was held.
+    if (e.reconcile)
+        QTimer::singleShot(0, this, [this]() { reconcile(); });
+    emit changed();
+}
+#endif // Q_OS_MACOS && !MACOS_NE (the system's sleep)
+
+// AVPN (review F3 of 558d79086): the one entry for "a person is here" (see the header). The window's input reaches it
+// through AvpnSystemSleep.mm (spontaneous presses and keys only); a test command channel calls it itself.
+void AvpnEngineQml::notePersonPresent()
+{
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    noteSleepSignal(avpn::SleepSignal::PersonInput);
+#endif
+}
 
 #if defined(Q_OS_MACOS) && !defined(MACOS_NE)
 // AVPN (BUG-6): путь к сокету демона — тот же, что у LocalSocketController (initializeInternal).
@@ -7406,6 +7845,8 @@ void AvpnEngineQml::probeDaemonTunnelOnStartup()
                 && m_op == Op::None && m_lastTunnelState != Vpn::Connected) {
                 qInfo() << "[adopt] daemon holds a live tunnel — adopting (GUI restart)";
                 m_adoptedNoProto = true;
+                // Round mac-C: the daemon says which peer it holds - the adoption below names the node by it.
+                m_daemonAdoptHint = avpn::daemonAdoptHintFromStatus(o);
                 // AVPN (независимое ревью волны, MINOR-4): если демон держит xray, статистику
                 // адоптированной сессии никто не поллит (m_lastUpProto пуст) — HealthLoop слеп.
                 m_tunnel.adoptXrayIfRunning();
@@ -7840,7 +8281,8 @@ void AvpnEngineQml::pinAndReconnectImpl(const QString &nodeId, bool persist, boo
         // Seat first (D4 of 16.11): a provider node is not worth the working tunnel until its seat and a valid
         // profile are in hand - the seat is taken through the live tunnel now; onUpstreamPrepared restarts.
         const avpn::SubscriptionNode *target = m_engine.nodeById(nodeId);
-        if (avpn::upstreamSeatFirst(intent.needsRestart, target && avpn::isUpstreamNode(*target), m_tunnel.upstreamActive())) {
+        if (!m_exiting // round mac-D5: no seat is taken for a switch once the exit has begun
+            && avpn::upstreamSeatFirst(intent.needsRestart, target && avpn::isUpstreamNode(*target), m_tunnel.upstreamActive())) {
             if (const quint64 prepareId = m_tunnel.prepareUpstream(m_engine.subscription(), *target)) {
                 m_seatFirst = avpn::UpstreamSeatFirst{true, nodeId, prevPin, persist, m_intentSerial, prepareId};
                 m_needsRestart = false; // the live tunnel stays until the seat is in hand
@@ -8121,7 +8563,8 @@ void AvpnEngineQml::scannerEnsureService()
     }
     const bool installed = avpn::macServiceInstalled(), running = avpn::macServiceRunning(), outdated = avpn::macServiceOutdated();
     // The explicit tap asks again even when the update was declined on Connect in this session.
-    const MacServicePlan plan = macServicePlan(installed, running, outdated, /*upgradeDeclined=*/false);
+    const MacServicePlan plan = macServicePlan(installed, running, outdated, /*upgradeDeclined=*/false,
+                                               IpcClient::interfaceIncompatible()); // round mac-E2
     reliabilityEvent(QStringLiteral("scan_service action=%1").arg(QLatin1String(macServiceActionName(installed, running, outdated))));
     if (!plan.act) {
         scanServiceDone(QStringLiteral("ok"), QString());
@@ -8627,9 +9070,14 @@ void AvpnEngineQml::setTransportMode(const QString &mode)
     // The rule - DebugSnapshot.h::decidePinOnTransportMode (facade_policy_check).
     const avpn::TransportMode effective = m_engine.transportMode();
     const QString st = debugSnapshot().value(QStringLiteral("state")).toString();
+    QString liveProto = m_engine.currentNodeProto();
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    // Round mac-C: a session adopted from the daemon is AmneziaWG even while its node is not named (DaemonAdoptHint.h).
+    liveProto = avpn::liveSessionTransport(liveProto, m_adoptedNoProto);
+#endif
     const avpn::PinModeDecision d = avpn::decidePinOnTransportMode(
         avpn::transportModeToString(effective), m_engine.pinnedNodeId(), m_engine.pinLacksTransport(effective),
-        avpn::isTunnelUpStateName(st), m_engine.currentNodeProto());
+        avpn::isTunnelUpStateName(st), liveProto);
     if (d.clearPin) {
         m_engine.clearPin();
         persistPin();
@@ -8930,6 +9378,12 @@ bool AvpnEngineQml::unnamedProviderSession() const
 
 void AvpnEngineQml::startDataPathVerification()
 {
+    // AVPN (24.11.2026, cause F): a raised path is not checked while the system is not fully awake (24.11: a check
+    // begun in the second the Mac slept stayed "checking" for 1004 s and was decided in a dark wake). The attempt owner
+    // marked the check void and runs it again on the awake edge (AttemptOwner.h "System asleep"): its rerun comes back
+    // here then.
+    if (heldBySystemSleep(avpn::SleepHeld::DataCheck))
+        return;
     m_upstreamFallbackVerify = false;
     // R1: what the attribution gate of a failure needs - the wall clock and the tunnel's receive counter at the start
     m_verifyWallStartMs = QDateTime::currentMSecsSinceEpoch();
@@ -8960,6 +9414,38 @@ void AvpnEngineQml::startWhoamiVerification()
     m_pathCheck = QStringLiteral("checking");
     qInfo() << "[avpn whoami] tunnel up on" << m_engine.currentNodeId() << m_engine.currentNodeProto()
             << "— checking the data path";
+#if defined(Q_OS_ANDROID)
+    // Phone 26.11 (the data check with split routes): the service says CONNECTED on the handshake, ~0.1 s after the
+    // interface exists, but Android makes the VPN network usable for this app's sockets only after it has installed the
+    // network's routes - +0.2-0.3 s with 8 routes, +0.6-1.2 s with 500, +2.1-3.1 s with 1000 (ConnectivityService
+    // "NetReassign" of the app's default request). A request sent before that is cut or gets nothing, and a cut used to
+    // be final "no data" within ~1.4 s - the node marked dead. The first request now waits for the system's own report
+    // (UplinkMonitor::vpnDefault: the app's default network is the VPN), bounded inside the attempt owner's grace
+    // (whoamiUsableWaitMs), and the check's window starts then; a try sent before it anyway is "not yet" (whoamiNext).
+    {
+        auto *uplink = avpn::UplinkMonitor::instance();
+        const int waitMs = avpn::whoamiUsableWaitMs(m_engine.checkGraceMs());
+        if ((uplink->vpnDefault() == 0 || uplink->vpnDefault() == -1) && waitMs > 0) {
+            auto *hold = new QObject(this); // one wait: the system's report or the bound, whichever comes first
+            const auto go = [this, epoch, hold](const char *why) {
+                if (hold->property("done").toBool())
+                    return;
+                hold->setProperty("done", true);
+                hold->deleteLater();
+                reliabilityEvent(QStringLiteral("check_waited_usable why=%1 ms=%2")
+                                     .arg(QLatin1String(why)).arg(m_verifyClock.elapsed()));
+                m_verifyClock.start(); // the check's window starts when the network is usable (or at the bound)
+                whoamiAttempt(epoch);
+            };
+            connect(uplink, &avpn::UplinkMonitor::vpnDefaultChanged, hold, [go](bool vpn) {
+                if (vpn)
+                    go("usable");
+            });
+            QTimer::singleShot(waitMs, hold, [go]() { go("bound"); });
+            return;
+        }
+    }
+#endif
     // Floor 19.11 (DataCheckRetry.h): the request goes as soon as the tunnel is up - no 800 ms wait by the clock.
     // Next event-loop turn, not inline: after this transition's queued handlers (upstream's connection-cache clear
     // on Connected, the deferred abort snapshot) so the fresh request is never stranded or cancelled by them. A try
@@ -9019,6 +9505,11 @@ void AvpnEngineQml::whoamiAttempt(int epoch)
     req.setRawHeader(QByteArrayLiteral("Accept-Encoding"), QByteArrayLiteral("identity"));
     req.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
     QNetworkReply *r = m_nam->get(req);
+    // Android (phone 26.11): sent before the system made our VPN network this app's default - its answer is "not yet"
+    bool sentBeforeUsable = false;
+#if defined(Q_OS_ANDROID)
+    sentBeforeUsable = avpn::UplinkMonitor::instance()->vpnDefault() == 0 || avpn::UplinkMonitor::instance()->vpnDefault() == -1;
+#endif
     // S3 (device round 5): judged by progress, not by a hard per-request cut. The first byte must come within the
     // whoami share (`left`); once bytes flow, the request lives while they keep coming (no gap longer than
     // kWhoamiStallMs), up to the whole check budget (the backstop below). A path that moves its payload steadily but
@@ -9060,7 +9551,8 @@ void AvpnEngineQml::whoamiAttempt(int epoch)
     }
     const qint64 armedWall = QDateTime::currentMSecsSinceEpoch();
     const bool otherEdge = base != m_baseUrl;
-    connect(r, &QNetworkReply::finished, this, [this, r, epoch, nonce, rx, drain, t0, armedWall, left, otherEdge]() {
+    connect(r, &QNetworkReply::finished, this,
+            [this, r, epoch, nonce, rx, drain, t0, armedWall, left, otherEdge, sentBeforeUsable]() {
         r->deleteLater();
         drain();
         if (epoch != m_verifyEpoch || !m_engine.isVerifying())
@@ -9092,7 +9584,7 @@ void AvpnEngineQml::whoamiAttempt(int epoch)
                 .arg(m_verifyClock.elapsed() - t0)
                 .arg(m_verifyAttempts)
                 .arg(otherEdge ? QStringLiteral("other") : QStringLiteral("active"))
-            + QStringLiteral(" sent_ms=%1").arg(t0);
+            + QStringLiteral(" sent_ms=%1 usable=%2").arg(t0).arg(sentBeforeUsable ? 0 : 1);
         // Review N2: cut before a decisive answer and the timer fired late (monotonic or wall clock -
         // the latter also covers device sleep) = the app was suspended mid-request: no evidence.
         // Not counted as a sent request; Connected without the mark; memory and streak untouched.
@@ -9123,7 +9615,8 @@ void AvpnEngineQml::whoamiAttempt(int epoch)
         if (!avpn::whoamiNotYet(o))
             ++m_whoamiAnswered;
         const qint64 leftNow = avpn::whoamiBudgetMs(m_engine.dataCheckMs()) - m_verifyClock.elapsed();
-        const avpn::WhoamiNext next = avpn::whoamiNext(v, o, m_whoamiAnswered, m_verifyAttempts - 1, leftNow);
+        const avpn::WhoamiNext next =
+            avpn::whoamiNext(v, o, m_whoamiAnswered, m_verifyAttempts - 1, leftNow, sentBeforeUsable);
         if (next.step == avpn::WhoamiStep::Retry) {
             // The shared data-check rule (DataCheckRetry.h): a try that got nothing (no route / DNS yet / refused
             // before any byte), or "past the VPN" on the first answer (routes of a fresh tunnel not applied yet) -
@@ -9134,9 +9627,10 @@ void AvpnEngineQml::whoamiAttempt(int epoch)
             return;
         }
         // S3: the transfer time is the path's speed on this network (the ledger ranks slower working paths lower)
-        if (v == avpn::WhoamiVerdict::Works)
+        if (next.verdict == avpn::WhoamiVerdict::Works)
             m_lastVerifyTtfbMs = int(m_verifyClock.elapsed() - t0);
-        finishWhoami(epoch, v, facts);
+        // the step's own verdict (WhoamiNext::verdict): a try that said nothing about the path ends in the tiebreak
+        finishWhoami(epoch, next.verdict, facts);
     });
 }
 
@@ -9596,8 +10090,8 @@ bool AvpnEngineQml::autoPauseEnabled() const
     return s.value(QStringLiteral("AvpnSettings/autoPauseRu"), true).toBool();
 }
 
-// AVPN RU-direct: сев split-tunnel под единый тумблер «Доступ к сайтам РФ» (AvpnBypass/masterOn, default
-// ON). Зовётся из guardedStart ПЕРЕД коннектом → конфиг готов к appendSplitTunnelingConfig. Сеет ВЕСЬ рунет
+// AVPN RU-direct: сев split-tunnel под единый тумблер «Доступ к сайтам РФ» (its effective value: BypassMaster.h;
+// off by default on Android 13+). Зовётся из guardedStart ПЕРЕД коннектом → конфиг готов к appendSplitTunnelingConfig. Сеет ВЕСЬ рунет
 // CIDR в режим VpnAllExceptSites → рунет мимо туннеля (реальный РФ-IP). Домены отсекает сам движок,
 // потому кормим ТОЛЬКО CIDR из ru_prefixes.h: v4 проходит checkIpSubnetFormat везде; v6 — isIpv6Cidr
 // на iOS/Android (десктоп-демон v6-сплит не умеет, там v6 отсеется — см. appendSplitTunnelingConfig).
@@ -9615,8 +10109,21 @@ void AvpnEngineQml::applyRuBypassSplit()
     // инварианта «apply = реконсиляция»: идемпотентный посев + persist на диск + уборка сирот на
     // старте сервиса + дебаунс RouteMonitor (инцидент: 8646 маршрутов-сирот после краша сервиса).
     using amnezia::RouteMode;
+#ifdef AVPN_DEV_TOOLS
+    { // AVPN (developer build only): the control file is read again before every seed (each connect)
+        const int before = avpn::bypassRouteBudgetHere();
+        avpn::RouteBudgetInputs::setDev(avpn::readDevRouteBudget());
+        if (avpn::bypassRouteBudgetHere() != before)
+            emit bypassMasterOnChanged();
+    }
+#endif
     QSettings s;
-    const bool masterOn = s.value(QStringLiteral("AvpnBypass/masterOn"), true).toBool();
+    const bool masterOn = avpn::bypassMasterOn(s); // the switch (BypassMaster.h)
+    const int routeBudget = avpn::bypassRouteBudgetHere(); // RouteBudget.h: unlimited off Android and on Android <= 12
+    applyRuBypassApps(masterOn); // Android layer 1 (apps) - before the sites' early returns: the mode off clears it too
+    // the mode's sites (the RU list and its foreign endpoints): with the switch, unless the budget is 0 (Android 13+ at
+    // N = 0 - no routes, the apps layer alone); Li Auto keeps its own switch as before. The same predicate as up()'s.
+    const bool sitesOn = avpn::bypassSitesOn(masterOn, routeBudget);
     // AVPN (китайские сервисы, 2026-07-03): второй независимый тумблер «Li Auto» (default ВКЛ). Оба тумблера
     // сеют в один и тот же split-набор (RouteMode::VpnAllExceptSites) — оси не конфликтуют, список объединяется.
     const bool liAutoOn = s.value(QStringLiteral("AvpnBypass/liAutoOn"), true).toBool();
@@ -9629,7 +10136,8 @@ void AvpnEngineQml::applyRuBypassSplit()
     // иначе прежний seed продолжил бы исключать трафик). Вкл/выкл сплита под РФ-ноду решается ПО
     // ФАКТИЧЕСКОЙ ноде в VpnConnectionTunnelControl::up() (покрывает failover/авто-RU-fallback/мёртвый
     // RU-pin — прежний гейт по pinnedNodeIsRu() тут расходился с реальностью, когда нода ≠ pin).
-    if (!masterOn && !liAutoOn) {
+    if (!sitesOn && !liAutoOn) {
+        avpn::RouteBudgetInputs::setLastSeed(0, routeBudget);
         m_store->setSitesSplitTunnelingEnabled(false);
         // Страховка (ревью A5): пока сплит выключен, стор могли мутировать в обход этой функции —
         // сбрасываем стамп, чтобы ре-ВКЛ гарантированно пересеял (цена — один сев на переключение).
@@ -9648,7 +10156,8 @@ void AvpnEngineQml::applyRuBypassSplit()
     // Оба-OFF выше чистят стамп (страховка от мутаций стора при выключенном сплите) — ре-ВКЛ
     // всегда пересеет. Carve-IP — из apiCarveIps(), ЕДИНОГО источника с rebuildApiCarveOut.
     const QString seedStamp =
-            avpn::bypassSeedStamp(masterOn, liAutoOn, useRemote, bl.version, apiCarveIps());
+            avpn::bypassSeedStamp(sitesOn, liAutoOn, useRemote, bl.version, apiCarveIps())
+            + QStringLiteral("|budget=") + QString::number(routeBudget); // a new budget = a new seed
     if (seedStamp == m_lastBypassSeedStamp) {
         qInfo("[AVPN bypass] seed unchanged — skip (v=%d)", useRemote ? bl.version : -1);
         return;
@@ -9662,7 +10171,8 @@ void AvpnEngineQml::applyRuBypassSplit()
     // вкомпиленном фолбэке) — Госуслуги-carve и LiAuto молча исчезали. usedRemote* ниже — per-group
     // источник для лога (см. qInfo в конце функции).
     bool usedRemoteRu = false, usedRemoteExtra = false, usedRemoteLiAuto = false;
-    if (masterOn) {
+    QStringList fixedGroups; // the foreign groups below (Gosuslugi endpoints, Li Auto): never cut by the route budget
+    if (sitesOn) {
         // AVPN Task 10: рунет CIDR — серверный (bl.ruCidrs) при валидном снапшоте, иначе вкомпиленный.
         usedRemoteRu = useRemote;
         const QStringList ru = useRemote ? bl.ruCidrs : avpn::ruPrefixes();
@@ -9691,6 +10201,7 @@ void AvpnEngineQml::applyRuBypassSplit()
         const QStringList bypassExtra = usedRemoteExtra ? bl.bypassExtra : extraFallback;
         for (const QString &cidr : bypassExtra)
             sites.insert(cidr, {cidr});
+        fixedGroups << bypassExtra;
     }
 
     // AVPN (китайские сервисы, 2026-07-03): узкие /24 серверов Li Auto (理想汽车, app com.chehejia.oc.m01) →
@@ -9722,6 +10233,7 @@ void AvpnEngineQml::applyRuBypassSplit()
         const QStringList liAuto = usedRemoteLiAuto ? bl.cnLiAutoCidrs : liAutoFallback;
         for (const QString &cidr : liAuto)
             sites.insert(cidr, {cidr});
+        fixedGroups << liAuto;
     }
 
     // AVPN carve-out (incident 2026-07-05, extracted in T6 — rebuildApiCarveOut(sites) above): the API
@@ -9731,11 +10243,43 @@ void AvpnEngineQml::applyRuBypassSplit()
     // current address.
     rebuildApiCarveOut(sites);
 
+    // AVPN «Доступ к сайтам РФ» (RouteBudget.h, RouteReduce.h): the list cut to the platform's route budget - a subset,
+    // never a widened prefix (a left-out RU network goes through the VPN, as with the mode off). The foreign groups (the
+    // Gosuslugi endpoints, Li Auto) are never cut and count against the budget; the RU part takes the rest: a lossless
+    // merge first, then the largest prefixes. Unlimited (off Android, Android <= 12): the list exactly as before.
+    if (routeBudget < 0) {
+        avpn::RouteBudgetInputs::setLastSeed(int(sites.size()), routeBudget);
+    } else {
+        QList<avpn::RoutePrefix> fixedCover;
+        for (const QString &cidr : fixedGroups) {
+            avpn::RoutePrefix p;
+            if (avpn::parseRoutePrefix(cidr, p))
+                fixedCover << p;
+        }
+        QStringList ruPart, fixedPart;
+        for (auto it = sites.cbegin(); it != sites.cend(); ++it)
+            (avpn::routeInsideAny(it.key(), fixedCover) ? fixedPart : ruPart) << it.key();
+        const int ruBudget = std::max(0, routeBudget - int(fixedPart.size()));
+        const avpn::RouteReduction cut = avpn::reduceRoutes(ruPart, ruBudget, /*priority=*/{});
+        if (cut.changed) {
+            QMap<QString, QStringList> reduced;
+            for (const QString &cidr : fixedPart)
+                reduced.insert(cidr, sites.value(cidr));
+            for (const QString &cidr : cut.routes)
+                reduced.insert(cidr, {cidr});
+            sites = reduced;
+        }
+        avpn::RouteBudgetInputs::setLastSeed(int(ruPart.size() + fixedPart.size()), routeBudget);
+        qInfo("[AVPN bypass] routes applied=%d of %d budget=%d merged=%d fixed=%d", int(sites.size()),
+              int(ruPart.size() + fixedPart.size()), routeBudget, cut.merged + int(fixedPart.size()),
+              int(fixedPart.size()));
+    }
+
     // AVPN Task 10 (per-group fallback): источник — ПО ГРУППАМ, не одним общим useRemote — с тех пор
     // как пустая группа на сервере падает на вкомпиленный дефолт, а не на пустой список (см. выше).
     // ru/extra/liauto=1 → взят серверный снапшот для этой группы, =0 → вкомпиленный фолбэк.
     qInfo("[AVPN bypass] seed source cidrs=%d (master=%d liauto=%d) remote{ru=%d extra=%d liauto=%d} v=%d",
-          int(sites.size()), masterOn ? 1 : 0, liAutoOn ? 1 : 0,
+          int(sites.size()), sitesOn ? 1 : 0, liAutoOn ? 1 : 0,
           usedRemoteRu ? 1 : 0, usedRemoteExtra ? 1 : 0, usedRemoteLiAuto ? 1 : 0,
           useRemote ? bl.version : -1);
 
@@ -9756,9 +10300,87 @@ void AvpnEngineQml::applyRuBypassSplit()
 void AvpnEngineQml::setBypassMasterOn(bool on)
 {
     QSettings s;
-    s.setValue(QStringLiteral("AvpnBypass/masterOn"), on);
+    s.setValue(avpn::kBypassMasterKey, on); // BypassMaster.h: this switch is the key's only writer
     s.sync();
+    emit bypassMasterOnChanged();
     reapplyBypass();
+}
+
+bool AvpnEngineQml::bypassMasterOn() const
+{
+    return avpn::bypassMasterOn();
+}
+
+bool AvpnEngineQml::bypassSitesDirect() const
+{
+    return avpn::bypassRouteBudgetHere() != 0;
+}
+
+// AVPN «Доступ к сайтам РФ», Android layer 1 (RuApps.h, owner 26.11): the listed Russian apps (ru_apps.h) excluded from
+// the tunnel while the mode is on - on every Android version, at no route cost. Stored as upstream's per-app split (all
+// apps except these); VpnConnection::appendSplitTunnelingConfig puts it into the session config (appSplitTunnelType 2 +
+// splitTunnelApps) and the service's Protocol.buildVpnInterface excludes the installed ones. The mode off = no app
+// excluded, exactly as before (the upstream per-app screen is not reachable in the Tribe UI, so this list is ours, like
+// the sites one). Written only when it differs: every start calls this.
+void AvpnEngineQml::applyRuBypassApps(bool masterOn)
+{
+#if defined(Q_OS_ANDROID)
+    if (!m_store)
+        return;
+    using amnezia::AppsRouteMode;
+    QString own = avpn::kTribeAndroidPackage;
+    {
+        const QJniObject context = QNativeInterface::QAndroidApplication::context();
+        if (context.isValid()) {
+            const QString pkg = context.callObjectMethod("getPackageName", "()Ljava/lang/String;").toString();
+            if (!pkg.isEmpty())
+                own = pkg;
+        }
+    }
+    const QStringList apps = avpn::bypassAppsForConfig(masterOn, avpn::ruAppPackages(), avpn::ruAppNever(), own);
+    const bool on = !apps.isEmpty();
+    if (on) {
+        QStringList stored;
+        for (const amnezia::InstalledAppInfo &a : m_store->vpnApps(AppsRouteMode::VpnAllExceptApps))
+            stored << a.packageName;
+        if (stored != apps) {
+            QVector<amnezia::InstalledAppInfo> v;
+            for (const QString &p : apps) {
+                amnezia::InstalledAppInfo info;
+                info.packageName = p;
+                v.append(info);
+            }
+            m_store->setVpnApps(AppsRouteMode::VpnAllExceptApps, v);
+        }
+        if (m_store->appsRouteMode() != AppsRouteMode::VpnAllExceptApps)
+            m_store->setAppsRouteMode(AppsRouteMode::VpnAllExceptApps);
+    }
+    if (m_store->isAppsSplitTunnelingEnabled() != on)
+        m_store->setAppsSplitTunnelingEnabled(on);
+    qInfo("[AVPN bypass] apps listed=%d (mode %s)", int(apps.size()), masterOn ? "on" : "off");
+#else
+    Q_UNUSED(masterOn);
+#endif
+}
+
+// The A/B bench flips the switch through setBypassMasterOn and puts the stored key back exactly at its end: a bench
+// leaves no choice behind (an absent key stays absent). The tunnel is re-applied when the value changes.
+void AvpnEngineQml::abRestoreBypassMaster()
+{
+    QSettings st;
+    const bool before = avpn::bypassMasterOn(st);
+    auto put = [&st](const QString &key, const QVariant &v) {
+        if (v.isValid())
+            st.setValue(key, v);
+        else
+            st.remove(key);
+    };
+    put(avpn::kBypassMasterKey, m_abOrigStored);
+    st.sync();
+    if (avpn::bypassMasterOn(st) != before) {
+        emit bypassMasterOnChanged();
+        reapplyBypass();
+    }
 }
 
 // AVPN (звонки): «RU-DNS маскировка» — гейт Яндекс-DNS-подмены (читается в
@@ -10951,8 +11573,7 @@ QString AvpnEngineQml::buildDiagReport() const
         ? (QDateTime::currentSecsSinceEpoch() - m_lastConfigAppliedEpoch)
         : -1; // конфиг ещё не применялся → ключ опускается
 
-    const bool bypassOn =
-        QSettings().value(QStringLiteral("AvpnBypass/masterOn"), true).toBool();
+    const bool bypassOn = avpn::bypassMasterOn();
     const QString logTail = avpn::TribeDiagReport::readLogTail(Logger::userLogsFilePath());
     QString report = avpn::TribeDiagReport::build(s, bypassOn, logTail, meta)
         + QStringLiteral("\n[reliability transitions]\n") + m_reliabilityRing.lines.join(QLatin1Char('\n'));
@@ -11641,7 +12262,7 @@ void AvpnEngineQml::docDirectSpeed(double down, int idle, int loaded, bool colla
     bool masterOn = false;
     {
         QSettings st;
-        masterOn = st.value(QStringLiteral("AvpnBypass/masterOn"), false).toBool();
+        masterOn = avpn::bypassSitesOn(st); // the site routes (round 59 review, finding 2)
     }
     if (!suspicious || url.isEmpty() || !masterOn) {
         docStageDone(doctor::speedStage(down, idle, loaded, collapsed, -1));
@@ -11686,7 +12307,7 @@ void AvpnEngineQml::docStartRuSplit()
     bool masterOn = false;
     {
         QSettings st;
-        masterOn = st.value(QStringLiteral("AvpnBypass/masterOn"), false).toBool();
+        masterOn = avpn::bypassSitesOn(st); // the site routes (round 59 review, finding 2)
     }
     if (!masterOn) {
         docStageDone(doctor::ruSplitStage({}, {}, /*enabled=*/false));
@@ -12430,8 +13051,21 @@ void AvpnEngineQml::finishUpstreamVerify(int epoch, const avpn::UpstreamVerdictR
 // tunnel down; journal "guarded_stop why=user") plus one line "upstream session ended on app quit"; the event
 // loop runs nested for at most kUpstreamQuitStopBoundMs, then the exit goes on regardless. A crash or a force
 // kill never gets here: the seat is freed at TTL and the next start adopts the session by its lease record.
+void AvpnEngineQml::beginExit()
+{
+    if (m_exiting)
+        return;
+    m_exiting = true;
+    m_engine.setExiting();
+    cancelSeatFirst(); // review of f810803d3 (2): the pending seat-first switch goes with its prepare - a late Prepared is ignored
+    m_tunnel.abandonUpstreamStartsForExit(); // round mac-D5: the provider start's asynchronous half (grant, re-acquire, prepare)
+    m_killSwitchHoldTimer.stop();
+    reliabilityEvent(QStringLiteral("app_exit_begun"));
+}
+
 void AvpnEngineQml::endUpstreamSessionOnQuit()
 {
+    beginExit(); // round mac-D4: the quit's pump below runs the event loop - a queued reconcile must start nothing
 #if AVPN_UPSTREAM_GUI_OWNER
     const bool tunnelUp = m_lastTunnelState != Vpn::Disconnected && m_lastTunnelState != Vpn::Unknown;
     const bool upstreamSession = tunnelUp && (m_engine.currentNodeIsUpstream() || m_tunnel.upstreamActive());
@@ -12440,6 +13074,9 @@ void AvpnEngineQml::endUpstreamSessionOnQuit()
     avpn::UpstreamQuitHooks h;
     h.userStop = [this]() { stop(); };
     h.stopped = [this]() { return m_lastTunnelState == Vpn::Disconnected; };
+    // round mac-D2: the seat's release answered (or given up), not only sent; review of f810803d3 (3): and no acquire the
+    // exit abandoned is still waiting for its answer (its grant is given back when it comes) - VpnConnectionTunnelControl.
+    h.releaseSettled = [this]() { return m_tunnel.upstreamRequestsSettled(); };
     h.pump = [](int ms) {
         QEventLoop loop;
         QTimer::singleShot(ms, &loop, &QEventLoop::quit);
@@ -12448,8 +13085,10 @@ void AvpnEngineQml::endUpstreamSessionOnQuit()
     h.nowMs = [&clock]() { return clock.elapsed(); };
     h.journal = [this](const QString &line) { reliabilityEvent(line); };
     if (avpn::runUpstreamQuit(m_appExitKind, avpn::upstreamNodesEnabled(), upstreamSession, h))
-        reliabilityEvent(QStringLiteral("upstream_quit_stop stopped=%1 ms=%2")
-                             .arg(int(m_lastTunnelState == Vpn::Disconnected)).arg(clock.elapsed()));
+        reliabilityEvent(QStringLiteral("upstream_quit_stop stopped=%1 release_settled=%2 ms=%3")
+                             .arg(int(m_lastTunnelState == Vpn::Disconnected))
+                             .arg(int(m_tunnel.upstreamRequestsSettled()))
+                             .arg(clock.elapsed()));
 #endif
 }
 

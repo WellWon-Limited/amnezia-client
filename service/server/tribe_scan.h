@@ -35,6 +35,23 @@
 //    group). Removed when the scan ends (final reply, stop-all, deadline + grace, shutdown) and at service
 //    start (crash recovery). Fail-closed: when the kill switch is ours but the exemption cannot be
 //    loaded, scan_start is refused ({"error":"internal","detail":"kill_switch_exemption"}).
+//  - macOS routes of the pinned sockets (round mac-C, 25.11.2026): a socket pinned to the uplink (IP_BOUND_IF) is
+//    routed only by routes scoped to that interface, or by the primary default when no more specific route of
+//    another interface covers the destination. An AmneziaWG session's 0/1 + 128/1 via its utun cover all of IPv4,
+//    so every pinned probe failed at once with ENETUNREACH, before pf ever saw a packet (`route get -ifscope en0`
+//    "not in table"; the scan ended in 0.3 s with nothing found). An Xray session never had this: it installs the
+//    same pair scoped to the uplink for its own pinned core sockets (RouterMac::routeAddXray, upstream #2479), and
+//    with the VPN off nothing hides the primary default. So the host adds that pair - 0/1 and 128/1 via the
+//    uplink's IPv4 router, scoped to the uplink - for the scan's lifetime, only when a socket pinned to the uplink
+//    has no route through the table (tribeScanHalvesNeeded), and deletes exactly what it added: with the pf
+//    exemption (every end of a scan), when the uplink changes under it, and at service start (crash recovery).
+//    Ownership is an intent log in a root-owned file next to the pf token (kTribeScanRoutesRecord; the kernel keeps
+//    no mark of who added a route - RTF_PROTO3 is not stored): written durably before an add, trimmed after a
+//    delete (protocol at tribeScanArmHalfRoutes). A route it found (an Xray session's) is never touched. Then every
+//    candidate's entry address must have a pinned route: a scan never probes a target it cannot reach, which the
+//    app would store as "not working" (review N2). Needed but not in force = the no-uplink refusal
+//    (host_options.bind_interface). Scoped routes serve pinned lookups only; under the kill switch a user's pinned
+//    socket still meets pf on the uplink, which passes DNS only through the tunnel (macospfanchors.h dnsSessionRules).
 //
 // What it never does: start, stop or reconfigure a tunnel; register a socket callback; log a request, a
 // reply, a config, a token, a host, an address or an interface name (only ids, codes and sizes); retry.
@@ -123,6 +140,7 @@ struct TribeScanUplink {
     bool up = false;       // IsUp and IsRunning
     bool loopback = false;
     bool virtualType = false; // QNetworkInterface::Virtual (wintun, wireguard-nt, utun where Qt says so)
+    bool unreadable = false;  // the route table could not be read: the uplink is unknown - never a path fact
 };
 
 // utun / ipsec / ppp / gif / stf / bridge / awdl / llw (the list of macosroutemonitor.cpp isVirtualIfname).
@@ -204,6 +222,7 @@ struct TribeScanRequestInfo {
     QString scanId;
     qint64 deadlineMs = -1;
     bool hasAwgMini = false; // a candidate of kind awg_mini (scan_start / scan_add)
+    QList<quint32> entryIps; // the IPv4 entry addresses of the candidates (host order; others are not listed)
 };
 TribeScanRequestInfo tribeScanInspectRequest(const QByteArray &message);
 bool tribeScanKnownAction(const QString &action);
@@ -217,12 +236,107 @@ struct TribeScanReplyInfo {
 TribeScanReplyInfo tribeScanInspectReply(const QByteArray &reply);
 
 // One PF_ROUTE message (macOS): `resample` = worth a fresh uplink sample; `loss` = the current uplink
-// (index) lost its default route, an address or its link. Cloned and host routes are ignored.
+// (index) lost its default route, an address or its link. Cloned and host routes are ignored, and so are the
+// scoped half routes this process writes itself (ownPid: the scan's, an Xray session's routeAddXray): its own
+// plumbing is no path fact - the delete at a scan's end read as a loss and moved the generation twice after every
+// scan under AmneziaWG (test Mac 25.11: the rows just found turned stale).
 struct TribeScanRouteEvent {
     bool resample = false;
     bool loss = false;
 };
-TribeScanRouteEvent tribeScanRouteEvent(const char *msg, qsizetype len, int uplinkIndex);
+TribeScanRouteEvent tribeScanRouteEvent(const char *msg, qsizetype len, int uplinkIndex, qint64 ownPid = -1);
+
+// --- the uplink's half routes for pinned probe sockets (macOS; see the header comment) ---------------------------
+
+// One of the pair: dst 0.0.0.0/1 or 128.0.0.0/1 via `gateway`, scoped to `ifindex`. Addresses in host order.
+struct TribeScanHalfRoute {
+    quint32 dst = 0;
+    quint32 gateway = 0;
+    int ifindex = 0;
+    bool operator==(const TribeScanHalfRoute &o) const { return dst == o.dst && gateway == o.gateway && ifindex == o.ifindex; }
+};
+inline constexpr quint32 kTribeScanHalfLow = 0x00000000u;  // 0.0.0.0/1
+inline constexpr quint32 kTribeScanHalfHigh = 0x80000000u; // 128.0.0.0/1
+// A destination in each half the kernel is asked about after an arm (a pinned UDP connect: no packet is sent).
+inline constexpr quint32 kTribeScanTestLow = 0x01010101u;  // 1.1.1.1
+inline constexpr quint32 kTribeScanTestHigh = 0xC0000201u; // 192.0.2.1 (TEST-NET-1)
+
+// Which half a socket pinned to the uplink cannot reach through the routing table (review N2, round mac-C: one sample
+// address per half decided for the whole half, and an AmneziaWG exclusion such as 1.1.1.1/32 via the uplink made the
+// low half look routed while every other address of it stayed hidden). Read from the table itself: a half is NEEDED
+// when an unscoped route of ANOTHER interface lies in it (an AmneziaWG 0/1 via its utun, a VPN's finer split, a static
+// host route into a tunnel) - such a route hides the primary default from pinned lookups for its addresses - and no
+// route scoped to the uplink covers the whole half (0/1 or 128/1 with RTF_IFSCOPE on the uplink: an Xray session's
+// pair, or ours). Ignored: defaults, cloned and link-layer entries, and the special ranges a probe never dials
+// (127/8, 169.254/16, 224/4 and above).
+struct TribeScanHalfNeed {
+    bool low = false;
+    bool high = false;
+    bool any() const { return low || high; }
+};
+TribeScanHalfNeed tribeScanHalvesNeeded(const QByteArray &dump, int uplinkIndex);
+// From the same dump: the scoped half routes on any interface (dst 0/1 or 128/1, RTF_IFSCOPE, an IPv4 gateway).
+QList<TribeScanHalfRoute> tribeScanScopedHalfRoutes(const QByteArray &dump);
+// From the same dump: the IPv4 router of the default route on `ifindex` (0 = none).
+quint32 tribeScanDefaultRouter(const QByteArray &dump, int ifindex);
+// From the same dump: the primary IPv4 default route (dst 0, mask 0, an IPv4 gateway, not scoped) - the uplink the
+// probes bind to; a scoped default only when there is no primary one; ifindex 0 = none. A /1 is no default.
+struct TribeScanDefaultRoute {
+    int ifindex = 0;
+    quint32 gateway = 0;
+};
+TribeScanDefaultRoute tribeScanPrimaryDefault(const QByteArray &dump);
+
+struct TribeScanRouteArm {
+    int result = 0;                  // 1 = added, 0 = not needed (pinned sockets route through the table), -1 = needed, not in force
+    QList<TribeScanHalfRoute> added; // what this arm added, never a route it found
+};
+// The kernel and the disk as the half routes see them. pinned(ifindex, dst) = a socket pinned to ifindex has a route to
+// dst; write(add, route) = 0 on success, else errno (EEXIST on add: a route is there - never ours; ESRCH on delete: it
+// is gone); table() = the AF_INET route table (NET_RT_DUMP); recordRead / recordWrite = the ownership record
+// (recordWrite("") removes it; true only once the bytes are durable).
+struct TribeScanRouteOps {
+    std::function<bool(int ifindex, quint32 dst)> pinned;
+    std::function<int(bool add, const TribeScanHalfRoute &r)> write;
+    std::function<QByteArray()> table;
+    std::function<QByteArray()> recordRead;
+    std::function<bool(const QByteArray &bytes)> recordWrite;
+};
+// The ownership record is an intent log (review N3): it names every half route this host has added or is about to
+// add, and nothing else. Protocol:
+//   arm     - recover first (below); read the table; nothing needed -> nothing written. Else record += the routes to
+//             add (durable BEFORE the first RTM_ADD - no record, no add), add each (EEXIST: someone else's -> record -=
+//             it), check the table and a pinned lookup per half; any failure removes what was added and answers -1;
+//   remove  - delete each route; record -= the ones deleted or already gone (ESRCH); a failed delete stays recorded
+//             and is retried by the next recover;
+//   recover - at service start and before each arm: for each recorded route, the live table decides - absent: gone
+//             (a reboot, a removal) -> forgotten; present scoped to the same interface but via another gateway:
+//             someone else's now -> forgotten, never deleted; present as recorded: ours -> deleted.
+// A kill between any two steps leaves the record a superset of what is ours in the kernel, and recover removes it.
+// Residual: a route someone else adds in the instant between our table read and our RTM_ADD gets EEXIST and is
+// dropped from the record - but if the service dies inside that same instant the record still names it, and a later
+// recover could delete it while its gateway is unchanged.
+TribeScanRouteArm tribeScanArmHalfRoutes(const TribeScanUplink &u, quint32 router, const TribeScanRouteOps &ops);
+// Returns the routes that could not be deleted (they stay in the record).
+QList<TribeScanHalfRoute> tribeScanRemoveHalfRoutes(const QList<TribeScanHalfRoute> &routes, const TribeScanRouteOps &ops);
+// Returns how many recorded routes were deleted.
+int tribeScanRecoverHalfRoutes(const TribeScanRouteOps &ops);
+// The routing-socket message of an RTM_ADD (add) or RTM_DELETE of one half route: RTA_DST, RTA_GATEWAY, RTA_NETMASK,
+// RTF_UP | RTF_GATEWAY | RTF_STATIC | RTF_IFSCOPE, rtm_index = the scope. "" outside macOS.
+QByteArray tribeScanHalfRouteMessage(bool add, const TribeScanHalfRoute &r, int seq);
+// The record (one line each, "half <dst> <gateway> <ifindex>" in hex/decimal); parse keeps only well-formed half routes.
+inline constexpr char kTribeScanRoutesRecord[] = "/Library/Application Support/TribeVPN/scan/uplink-routes";
+QByteArray tribeScanHalfRoutesRecord(const QList<TribeScanHalfRoute> &routes);
+// Round mac-D3: an Xray session's own pair (0/1 + 128/1 via the uplink's router, scoped to the uplink) is owned by the
+// service's Xray core session - Xray::startXray adds it (RouterMac::routeAddXray), Xray::stopXray deletes it. A service
+// killed under own Xray never ran the stop, and the pair stayed until a later Xray session's stop. The same intent log
+// as the scan's, in its own record (the scan's recover before each arm must never delete a live Xray session's pair):
+// written durably before the add, cleared after the delete, recovered at service start (clearLeftoverRoutes).
+inline constexpr char kTribeXrayRoutesRecord[] = "/Library/Application Support/TribeVPN/scan/xray-uplink-routes";
+QList<TribeScanHalfRoute> tribeXrayHalfRoutes(int ifindex, const QString &gatewayV4); // empty unless IPv4 + an index
+bool tribeXrayRoutesWillBeAdded(const QString &ifname, const QString &gateway);
+void tribeXrayRoutesDeleted();
+QList<TribeScanHalfRoute> tribeScanParseHalfRoutesRecord(const QByteArray &record);
 
 // The probe children of this process (macOS; the engine spawns `<binary> probe` per AmneziaWG session):
 //  - tribeScanParseProcArgs: argv from a KERN_PROCARGS2 buffer (argc, exec path, padding, argv...);
@@ -270,6 +384,15 @@ struct TribeScanDeps {
     // "the access network cannot reach the probe host" (false exclusion evidence, plan §2.2c, §2.8).
     std::function<int(const QString &ifname)> armFirewall;
     std::function<void()> disarmFirewall;
+    // The uplink's half routes for the pinned probe sockets (macOS; nothing elsewhere): armRoutes adds them where a
+    // socket pinned to the uplink has no route and tells what it added; disarmRoutes deletes exactly those;
+    // clearLeftoverRoutes deletes the recorded ones a previous service instance left (it died mid-scan). Any thread.
+    std::function<TribeScanRouteArm(const TribeScanUplink &u)> armRoutes;
+    std::function<void(const QList<TribeScanHalfRoute> &added)> disarmRoutes;
+    std::function<void()> clearLeftoverRoutes;
+    // A socket pinned to the uplink has a route to this IPv4 target (review N2: checked for every candidate's entry
+    // before the engine gets the scan - a target the scan cannot route to would be stored as "not working").
+    std::function<bool(int ifindex, quint32 dst)> pinnedRoute;
     // awg_mini: the checked probe binary ("" = none; worker thread) and the live AmneziaWG tunnel (main
     // thread, at the arrival of each message).
     std::function<QString()> awgProbeBinary;
@@ -337,14 +460,21 @@ private:
         QString scanId;
         quint64 serial = 0;
         bool armed = false;
+        QList<TribeScanHalfRoute> routes; // the half routes this scan added
+        int uplinkIndex = 0;              // the uplink its probes are pinned to
     };
 
     // worker thread; `live` / `tunnelChanges` as they were when the message arrived (main thread)
     QByteArray process(const QByteArray &message, const TribeScanAwgLive &live, quint64 tunnelChanges);
     void sample(const TribeScanUplink &up, bool loss);             // any thread
     void publishGeneration(const ScanNetSource &g);                // any thread -> main
-    // The active scan ends ("" = whichever is active); its exemption is removed. Any thread.
+    // The active scan ends ("" = whichever is active); its exemption and its half routes are removed. Any thread.
     bool endActive(const QString &scanId, const char *why); // true = an exemption was removed
+    // The uplink moved: the active scan's half routes lead to a router it may no longer have - they go now (the
+    // scan itself is ended by the app, its generation moved too). Any thread.
+    void dropRoutes(const char *why);
+    // How many of the request's entry addresses a socket pinned to `uplinkIndex` cannot reach (review N2). Any thread.
+    int unroutedTargets(const TribeScanRequestInfo &req, int uplinkIndex) const;
     void scheduleDisarm(quint64 serial, qint64 afterMs);           // any thread -> main
     void readRouteSocket();                                        // main thread (macOS)
     // The engine stops (waitMs), probe children die, the exemption goes; a stop the engine does not confirm
@@ -374,6 +504,7 @@ private:
     QMutex m_fwMutex;
     mutable QMutex m_mutex;
     TribeScanGeneration m_gen;
+    bool m_lossPending = false;              // guarded by m_mutex: a loss seen while the table was unreadable (review of 25fc28096)
     Active m_active;
     quint64 m_serial = 0;
     int m_lastUplinkIndex = 0;

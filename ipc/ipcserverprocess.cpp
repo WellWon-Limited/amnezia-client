@@ -1,6 +1,7 @@
 #include "ipcserverprocess.h"
 #include "ipc.h"
 #include <QProcess>
+#include <QFileInfo> // AVPN (round mac-D2)
 
 #ifndef Q_OS_IOS
 
@@ -19,12 +20,22 @@ IpcServerProcess::IpcServerProcess(QObject *parent) :
     connect(m_process.data(), &QProcess::errorOccurred, [&](QProcess::ProcessError error){
         qDebug() << "IpcServerProcess errorOccurred " << error;
     });
+    // AVPN (round mac-D2): when the child's first output came, once per start - with the exec time below it tells a
+    // "[STACK]" line that never reached the app (device round D 10:24:34) apart: no exec, no output, or not read.
+    connect(m_process.data(), &QProcess::readyReadStandardError, this, [this]() { noteFirstOutput("stderr", m_firstErrNoted); });
+    connect(m_process.data(), &QProcess::readyReadStandardOutput, this, [this]() { noteFirstOutput("stdout", m_firstOutNoted); });
 
+#ifndef Q_OS_WIN
+    avpn::OwnedChildren::service().add(m_process.data(), m_program); // AVPN
+#endif
 }
 
 IpcServerProcess::~IpcServerProcess()
 {
     qDebug() << "IpcServerProcess::~IpcServerProcess";
+#ifndef Q_OS_WIN
+    avpn::OwnedChildren::service().remove(m_process.data()); // AVPN
+#endif
 }
 
 void IpcServerProcess::start()
@@ -33,25 +44,95 @@ void IpcServerProcess::start()
         qDebug() << "IpcServerProcess failed to start, program is empty";
     }
 
+#ifdef Q_OS_WIN
     Utils::killProcessByName(m_process->program());
+#else
+    // AVPN (macOS orphan tun2socks 24.11.2026): the previous instance of this program is one of our own
+    // children - ended by its handle and reaped before the start, so its TUN device is free. Never a search by
+    // name: pkill <full path> matched nothing, a name would match other users' and other products' processes.
+    if (const int ended = avpn::OwnedChildren::service().endOthersOf(m_program, m_process.data()))
+        qDebug() << "IpcServerProcess ended the previous instance(s):" << ended;
+    m_control.onStarted();
+    m_xrayGeneration = avpn::XraySessionLedger::service().generation; // AVPN (review F2)
+#endif
+    m_firstErrNoted = m_firstOutNoted = false; // AVPN (round mac-D2)
+    m_startClock.start();
     m_process->start();
     qDebug() << "IpcServerProcess started, " << m_process->program() << m_process->arguments();
 
-    m_process->waitForStarted();
+    const bool running = m_process->waitForStarted();
+    // AVPN (round mac-D2): "started" above is the request; this is the child really running (fork + exec).
+    qInfo().noquote() << QStringLiteral("[ipcproc] %1 running=%2 pid=%3 after %4 ms")
+                             .arg(QFileInfo(m_process->program()).fileName())
+                             .arg(running ? 1 : 0)
+                             .arg(qint64(m_process->processId()))
+                             .arg(m_startClock.elapsed());
+}
+
+// AVPN (round mac-D2)
+void IpcServerProcess::noteFirstOutput(const char *channel, bool &noted)
+{
+    if (noted)
+        return;
+    noted = true;
+    qInfo().noquote() << QStringLiteral("[ipcproc] %1 first %2 at +%3 ms")
+                             .arg(QFileInfo(m_process->program()).fileName(), QLatin1String(channel))
+                             .arg(m_startClock.isValid() ? m_startClock.elapsed() : -1);
 }
 
 void IpcServerProcess::terminate() {
+#ifndef Q_OS_WIN
+    m_control.onEndRequested(); // AVPN
+#endif
     m_process->terminate();
 }
 
 void IpcServerProcess::kill() {
+#ifndef Q_OS_WIN
+    m_control.onEndRequested(); // AVPN
+#endif
     m_process->kill();
 }
 
 void IpcServerProcess::close()
 {
+#ifndef Q_OS_WIN
+    m_control.onEndRequested(); // AVPN
+#endif
     m_process->close();
 }
+
+#ifndef Q_OS_WIN
+void IpcServerProcess::controllerConnected()
+{
+    m_control.onControllerConnected();
+}
+
+avpn::ControllerLoss IpcServerProcess::controllerLost()
+{
+    const avpn::ControllerLoss loss = m_control.onControllerLost(m_process->state() != QProcess::NotRunning);
+    if (loss != avpn::ControllerLoss::Keep)
+        qWarning() << "IpcServerProcess: the last controller left a running" << m_process->program()
+                   << (loss == avpn::ControllerLoss::Abandoned ? "(abandoned)" : "(end requested)");
+    return loss;
+}
+
+void IpcServerProcess::endChild()
+{
+    avpn::endChildLater(m_process.data());
+}
+
+QString IpcServerProcess::tunDevice() const
+{
+    if (m_program != amnezia::PermittedProcess::Tun2Socks)
+        return {};
+    const QStringList args = m_process->arguments();
+    const qsizetype i = args.indexOf(QStringLiteral("-device"));
+    if (i < 0 || i + 1 >= args.size() || !args.at(i + 1).startsWith(QStringLiteral("tun://")))
+        return {};
+    return args.at(i + 1).mid(int(qstrlen("tun://")));
+}
+#endif
 
 void IpcServerProcess::setArguments(const QStringList &arguments)
 {
@@ -82,6 +163,9 @@ void IpcServerProcess::setProgram(int programId)
     m_program = static_cast<amnezia::PermittedProcess>(programId);
     m_process->setProgram(amnezia::permittedProcessPath(m_program));
     m_process->setArguments({});
+#ifndef Q_OS_WIN
+    avpn::OwnedChildren::service().setProgram(m_process.data(), m_program); // AVPN
+#endif
 }
 
 void IpcServerProcess::setWorkingDirectory(const QString &dir)

@@ -2,7 +2,10 @@
 
 
 #include <QApplication>
+#include <QDateTime>
+#include <QElapsedTimer>
 #include <QHostAddress>
+#include <QTimer>
 #include <QRegularExpression>
 #include <algorithm>
 
@@ -46,6 +49,25 @@ static bool isValidIpOrCidr(const QString &value) {
 
 KillSwitch* s_instance = nullptr;
 
+// AVPN (round mac-D3/D4): the lease's clocks. The running lease is measured on the monotonic clock - a wall clock that
+// steps back (no app renewing) must not keep a block beyond its ttl, one that steps forward must not end a lease the app
+// renews (review of 99635acf2, finding 1). The wall clock only carries the deadline across a service restart.
+static qint64 systemWallMs() { return QDateTime::currentMSecsSinceEpoch(); }
+static qint64 systemMonoMs()
+{
+    static QElapsedTimer t = []() { QElapsedTimer e; e.start(); return e; }();
+    return t.elapsed() + 1; // never 0: 0 means "no lease"
+}
+static qint64 (*s_wallMs)() = &systemWallMs;
+static qint64 (*s_monoMs)() = &systemMonoMs;
+void KillSwitch::setClocksForTest(qint64 (*wallMs)(), qint64 (*monoMs)())
+{
+    s_wallMs = wallMs ? wallMs : &systemWallMs;
+    s_monoMs = monoMs ? monoMs : &systemMonoMs;
+}
+static const QString kHoldUntilKey = QStringLiteral("Conf/killSwitchHoldUntilMs");
+static const QString kHoldAddrsKey = QStringLiteral("Conf/killSwitchHoldAddrs");
+
 KillSwitch* KillSwitch::instance()
 {
     if (s_instance == nullptr) {
@@ -63,6 +85,30 @@ bool KillSwitch::init()
     if (isStrictKillSwitchEnabled()) {
         return disableAllTraffic();
     }
+
+#ifdef Q_OS_MACOS
+    // AVPN (round mac-D3): a service that starts inside the app's lease on the intent (the previous process died with
+    // the VPN wanted on - mid-switch or mid-session) keeps the block that process left until the app's next session
+    // opens or the lease ends; the dead session's passes go, the API edges stay. Never beyond kHoldMaxMs.
+    {
+        // The one place the wall clock is judged: the deadline a previous process persisted, at most kHoldMaxMs away.
+        const qint64 until = m_appSettigns->value(kHoldUntilKey, 0).toLongLong();
+        const qint64 now = s_wallMs();
+        if (until > now && until - now <= kHoldMaxMs && MacOSFirewall::isInstalled()) {
+            m_holdUntilWallMs = until;
+            m_holdDeadlineMs = s_monoMs() + (until - now);
+            m_holdAddrs = m_appSettigns->value(kHoldAddrsKey).toStringList();
+            m_sessionAllowAddrs.clear();
+            keepBlockForNextSession();
+            armHoldTimer();
+            qInfo().noquote() << "[killswitch] kill switch hold: the service starts inside the intent - the block stays for"
+                              << (until - now) << "ms or until the next session";
+            return true;
+        }
+        m_appSettigns->remove(kHoldUntilKey);
+        m_appSettigns->remove(kHoldAddrsKey);
+    }
+#endif
 
     // AVPN: self-heal на старте демона. Если прошлый инстанс упал с загруженным
     // firewall-анкором ("tribe") / висящим pf.token — здесь он снимается (на macOS
@@ -84,6 +130,15 @@ bool KillSwitch::refresh(bool enabled)
     m_appSettigns->setValue("Conf/strictKillSwitchEnabled", enabled);
 #endif
 
+#ifdef Q_OS_MACOS
+    // AVPN (round mac-D3): the client sends refresh(false) for the kill switch turned off too - nothing is held then.
+    if (!enabled && m_holdDeadlineMs > 0) {
+        m_holdDeadlineMs = 0;
+        m_holdUntilWallMs = 0;
+        m_holdAddrs.clear();
+        persistHold();
+    }
+#endif
     if (isStrictKillSwitchEnabled()) {
         return disableAllTraffic();
     }  else {
@@ -135,17 +190,22 @@ bool KillSwitch::disableKillSwitch() {
 #endif
 
 #ifdef Q_OS_MACOS
+    // AVPN (pf state ownership, macospfanchors.h): a stop ends the kill-switch session and leaves no session
+    // pf state. Strict: the block stays and every anchor of the session is flushed; otherwise every tribe/*
+    // anchor is flushed. The session's tun goes with it (killswitch.h).
+    // Round mac-D3: under the app's lease on the intent (setHold) a stop ends the session, not the block - the next
+    // session replaces the session anchors under it; the lease's release or end lifts it.
+    const bool hadBlock = m_sessionOpen || m_blockHeld;
+    m_sessionOpen = false;
+    m_createdTun.clear();
+    if (hadBlock && holdActive() && !isStrictKillSwitchEnabled()) {
+        keepBlockForNextSession();
+        m_allowedRanges.clear();
+        return true;
+    }
+    m_blockHeld = false;
     if (isStrictKillSwitchEnabled()) {
-        MacOSFirewall::setAnchorEnabled(QStringLiteral("000.allowLoopback"), true);
-        MacOSFirewall::setAnchorEnabled(QStringLiteral("100.blockAll"), true);
-        MacOSFirewall::setAnchorEnabled(QStringLiteral("110.allowNets"), false);
-        MacOSFirewall::setAnchorEnabled(QStringLiteral("120.blockNets"), false);
-        MacOSFirewall::setAnchorEnabled(QStringLiteral("200.allowVPN"), false);
-        MacOSFirewall::setAnchorEnabled(QStringLiteral("250.blockIPv6"), true);
-        MacOSFirewall::setAnchorEnabled(QStringLiteral("290.allowDHCP"), false);
-        MacOSFirewall::setAnchorEnabled(QStringLiteral("300.allowLAN"), false);
-        MacOSFirewall::setAnchorEnabled(QStringLiteral("310.blockDNS"), false);
-        MacOSFirewall::setAnchorEnabled(QStringLiteral("400.allowPIA"), false);
+        MacOSFirewall::applyStrictBlock();
     } else {
         MacOSFirewall::uninstall();
     }
@@ -176,14 +236,14 @@ bool KillSwitch::disableAllTraffic() {
     LinuxFirewall::setAnchorEnabled(LinuxFirewall::IPv6, QStringLiteral("250.blockIPv6"), true);
 #endif
 #ifdef Q_OS_MACOS
-    // double-check + ensure our firewall is installed and enabled. This is necessary as
-    // other software may disable pfctl before re-enabling with their own rules (e.g other VPNs)
-    if (!MacOSFirewall::isInstalled())
-        MacOSFirewall::install();
-    MacOSFirewall::ensureRootAnchorPriority();
-    MacOSFirewall::setAnchorEnabled(QStringLiteral("100.blockAll"), true);
-    MacOSFirewall::setAnchorEnabled(QStringLiteral("000.allowLoopback"), true);
-    MacOSFirewall::setAnchorEnabled(QStringLiteral("250.blockIPv6"), true);
+    // AVPN (pf state ownership): callers - KillSwitch::init (the service start with strict on: never a
+    // session), refresh(true) (strict turned on), the IPC slot. A tunnel session up: its own anchors stay and
+    // the block is added; it outlives the session (its stop applies the strict block). No session: the block
+    // alone, which also flushes what a previous session or service process left.
+    if (m_sessionOpen)
+        MacOSFirewall::addBlockToSession();
+    else
+        MacOSFirewall::applyStrictBlock();
 #endif
     m_allowedRanges.clear();
     return true;
@@ -403,24 +463,6 @@ bool KillSwitch::enableKillSwitch(const QJsonObject &configStr, int vpnAdapterIn
 #endif
 
 #ifdef Q_OS_MACOS
-    // double-check + ensure our firewall is installed and enabled. This is necessary as
-    // other software may disable pfctl before re-enabling with their own rules (e.g other VPNs)
-    if (!MacOSFirewall::isInstalled())
-        MacOSFirewall::install();
-
-    MacOSFirewall::ensureRootAnchorPriority();
-    MacOSFirewall::setAnchorEnabled(QStringLiteral("000.allowLoopback"), true);
-    MacOSFirewall::setAnchorEnabled(QStringLiteral("100.blockAll"), blockAll);
-    MacOSFirewall::setAnchorEnabled(QStringLiteral("110.allowNets"), allowNets);
-    MacOSFirewall::setAnchorTable(QStringLiteral("110.allowNets"), allowNets, QStringLiteral("allownets"), allownets);
-
-    MacOSFirewall::setAnchorEnabled(QStringLiteral("120.blockNets"), blockNets);
-    MacOSFirewall::setAnchorTable(QStringLiteral("120.blockNets"), blockNets, QStringLiteral("blocknets"), blocknets);
-    MacOSFirewall::setAnchorEnabled(QStringLiteral("200.allowVPN"), true);
-    MacOSFirewall::setAnchorEnabled(QStringLiteral("250.blockIPv6"), true);
-    MacOSFirewall::setAnchorEnabled(QStringLiteral("290.allowDHCP"), true);
-    MacOSFirewall::setAnchorEnabled(QStringLiteral("300.allowLAN"), true);
-
     QStringList dnsServers;
     if (!dns1.isEmpty())
         dnsServers.append(dns1);
@@ -429,12 +471,167 @@ bool KillSwitch::enableKillSwitch(const QJsonObject &configStr, int vpnAdapterIn
 
     dnsServers.append(allowedDnsServers);
 
-    MacOSFirewall::setAnchorEnabled(QStringLiteral("310.blockDNS"), true);
-    MacOSFirewall::setAnchorTable(QStringLiteral("310.blockDNS"), true, QStringLiteral("dnsaddr"), dnsServers);
-    MacOSFirewall::setAnchorEnabled(QStringLiteral("400.allowPIA"), true);
+    // AVPN (pf state ownership, macospfanchors.h): every tribe/* anchor of this session is written by one
+    // call; 200.allowVPN passes only the tun this session brought up (IpcServer::createTun), never the
+    // rule an earlier (AmneziaWG) session left in the kernel. The service's own sockets pass by 400.allowPIA.
+    FirewallParams params {};
+    params.blockAll = blockAll;
+    params.allowNets = allowNets;
+    params.allowAddrs = allownets;
+    params.blockNets = blockNets;
+    params.blockAddrs = blocknets;
+    params.dnsServers = dnsServers;
+    params.allowPIA = true;
+    // The tun brought up for this session (IpcServer::createTun) is taken: it is this session's from here on.
+    const QString tunnel = m_createdTun;
+    m_createdTun.clear();
+    MacOSFirewall::applySessionRules(params, tunnel);
+    m_sessionOpen = true;
+    m_blockHeld = false; // round mac-D3: a held block is this session's from here on
+    m_sessionAllowAddrs = params.allowAddrs;
     // AVPN (diag): what the kill switch lets out - the server and the resolvers of this session.
     qDebug().noquote() << "[killswitch] split" << splitTunnelType << "allownets:" << allownets.join(QStringLiteral(", "))
                        << "| dnsaddr:" << dnsServers.join(QStringLiteral(", "));
 #endif
     return true;
 }
+
+#ifdef Q_OS_MACOS
+// AVPN (pf state ownership): the AmneziaWG kill switch of its own utun opens the session
+// (WireguardUtilsMacos::applyFirewallRules); a tun created for another session being built is not this one's.
+void KillSwitch::openTunnelSession(const FirewallParams &params, const QString &tunnelIfname)
+{
+    m_createdTun.clear();
+    MacOSFirewall::applySessionRules(params, tunnelIfname);
+    m_sessionOpen = true;
+    m_blockHeld = false; // round mac-D3: a held block is this session's from here on
+    m_sessionAllowAddrs = params.allowAddrs;
+}
+#endif
+
+bool KillSwitch::setHold(int ttlMs, const QStringList &controlPlaneAddrs)
+{
+#ifdef Q_OS_MACOS
+    QStringList addrs;
+    for (const QString &a : controlPlaneAddrs) {
+        if (isValidIpOrCidr(a) && !addrs.contains(a))
+            addrs << a;
+        else if (!a.isEmpty())
+            qWarning() << "IPC: rejected an invalid control-plane address of the kill switch hold";
+    }
+    if (ttlMs > 0) {
+        const bool fresh = m_holdDeadlineMs == 0;
+        m_holdDeadlineMs = s_monoMs() + qMin(ttlMs, kHoldMaxMs);
+        m_holdUntilWallMs = s_wallMs() + qMin(ttlMs, kHoldMaxMs);
+        const bool addrsChanged = addrs != m_holdAddrs;
+        m_holdAddrs = addrs;
+        persistHold();
+        armHoldTimer();
+        if (fresh)
+            qInfo().noquote() << "[killswitch] kill switch hold: armed, ttl" << ttlMs << "ms, control plane passes:" << addrs.size();
+        if (addrsChanged && m_blockHeld && !m_sessionOpen)
+            keepBlockForNextSession(); // the seat request of the next leg goes to the current edges
+        return true;
+    }
+    const bool had = m_holdDeadlineMs > 0;
+    m_holdDeadlineMs = 0;
+    m_holdUntilWallMs = 0;
+    m_holdAddrs.clear();
+    persistHold();
+    if (m_holdTimer)
+        m_holdTimer->stop();
+    if (had)
+        qInfo() << "[killswitch] kill switch hold: released";
+    if (m_blockHeld && !m_sessionOpen)
+        liftHeldBlock("released");
+    return true;
+#else
+    (void)ttlMs;
+    (void)controlPlaneAddrs;
+    return true;
+#endif
+}
+
+bool KillSwitch::holdTimerActive() const
+{
+#ifdef Q_OS_MACOS
+    return m_holdTimer && m_holdTimer->isActive();
+#else
+    return false;
+#endif
+}
+
+void KillSwitch::holdTick()
+{
+#ifdef Q_OS_MACOS
+    if (m_holdDeadlineMs == 0)
+        return;
+    if (s_monoMs() < m_holdDeadlineMs) {
+        armHoldTimer();
+        return;
+    }
+    m_holdDeadlineMs = 0;
+    m_holdUntilWallMs = 0;
+    m_holdAddrs.clear();
+    persistHold();
+    qInfo() << "[killswitch] kill switch hold: expired (no renewal from the app)";
+    if (m_blockHeld && !m_sessionOpen)
+        liftHeldBlock("expired");
+#endif
+}
+
+#ifdef Q_OS_MACOS
+bool KillSwitch::holdActive() const
+{
+    return m_holdDeadlineMs > 0 && s_monoMs() < m_holdDeadlineMs;
+}
+
+// The block stays: pf and every anchor of the ended session; its pass table also lets the API edges through (the next
+// provider leg's seat request; the person's traffic has no tunnel to pass and stays blocked).
+void KillSwitch::keepBlockForNextSession()
+{
+    m_blockHeld = true;
+    QStringList pass = m_sessionAllowAddrs;
+    for (const QString &a : m_holdAddrs)
+        if (!pass.contains(a))
+            pass << a;
+    MacOSFirewall::setAnchorEnabled(QStringLiteral("110.allowNets"), true);
+    MacOSFirewall::setAnchorTable(QStringLiteral("110.allowNets"), true, QStringLiteral("allownets"), pass);
+    qInfo().noquote() << "[killswitch] kill switch hold: the session ended, its block stays until the next session;"
+                      << "control plane passes:" << m_holdAddrs.size();
+}
+
+void KillSwitch::liftHeldBlock(const char *why)
+{
+    m_blockHeld = false;
+    qInfo().noquote() << "[killswitch] kill switch hold: the block is lifted -" << why;
+    if (isStrictKillSwitchEnabled())
+        MacOSFirewall::applyStrictBlock();
+    else
+        MacOSFirewall::uninstall();
+}
+
+void KillSwitch::persistHold()
+{
+    if (!m_appSettigns)
+        return;
+    if (m_holdDeadlineMs > 0) {
+        m_appSettigns->setValue(kHoldUntilKey, m_holdUntilWallMs);
+        m_appSettigns->setValue(kHoldAddrsKey, m_holdAddrs);
+    } else {
+        m_appSettigns->remove(kHoldUntilKey);
+        m_appSettigns->remove(kHoldAddrsKey);
+    }
+}
+
+void KillSwitch::armHoldTimer()
+{
+    if (!m_holdTimer) {
+        m_holdTimer = new QTimer(this);
+        m_holdTimer->setSingleShot(true);
+        connect(m_holdTimer, &QTimer::timeout, this, &KillSwitch::holdTick);
+    }
+    const qint64 left = m_holdDeadlineMs - s_monoMs();
+    m_holdTimer->start(int(qBound(qint64(0), left + 10, qint64(kHoldMaxMs) + 10)));
+}
+#endif

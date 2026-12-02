@@ -11,6 +11,8 @@
 #define AVPN_PATH_PROBER_FACADE 1
 #include "ServiceProbe.h"    // AVPN backend-first (Task 4): ServiceProbeConfig — m_svcCfgsAll (kill-switch чипов)
 #include "SignalQuality.h"   // AVPN: RTT→0..5 баров (EWMA+гистерезис)
+#include "SystemAwake.h"     // AVPN (24.11.2026, cause F): the fact "the system is fully awake" and its gate
+#include "DaemonAdoptHint.h" // AVPN (round mac-C): what the GUI knows about the macOS daemon's adopted tunnel
 #include "SelfUpdate.h"      // AVPN (2026-09-02): установка обновления внутри приложения (macOS)
 #include "LaunchGuard.h"     // AVPN (self-update v2): безопасный запуск после обновления + откат
 #include "TunnelWatchResume.h" // AVPN (iOS data watch, 141): the hand-over at a return of the app (tested)
@@ -278,6 +280,12 @@ class AvpnEngineQml : public QObject {
     // (blocked_versions → updateState 3) с откатом на сохранённую предыдущую копию, одноразовое
     // уведомление после отката. Механика — SelfUpdate.cpp + LaunchGuard.cpp.
     Q_PROPERTY(bool autoUpdate READ autoUpdate WRITE setAutoUpdate NOTIFY autoUpdateChanged)
+    // AVPN «Доступ к сайтам РФ»: the effective value (BypassMaster.h, one decision); QML shows it and never stores it.
+    Q_PROPERTY(bool bypassMasterOn READ bypassMasterOn NOTIFY bypassMasterOnChanged)
+    // Whether the mode's sites go directly on this device (RouteBudget.h: the route budget is not 0 - false only on Android
+    // 13+ at N = 0, where the apps layer alone works): the main screen's caption says so. The budget can change with the
+    // server's number (and a developer build's control file): notified with the value.
+    Q_PROPERTY(bool bypassSitesDirect READ bypassSitesDirect NOTIFY bypassMasterOnChanged)
     Q_PROPERTY(bool selfUpdateBusy READ selfUpdateBusy NOTIFY selfUpdateChanged)
     Q_PROPERTY(bool selfUpdateBackground READ selfUpdateBackground NOTIFY selfUpdateChanged)
     Q_PROPERTY(QString selfUpdateStage READ selfUpdateStage NOTIFY selfUpdateChanged)
@@ -701,6 +709,12 @@ public:
     // Orb tap: decideOrbTap (start / stop / ignored, journaled as orb_tap); programmatic
     // start()/stop() calls (Doctor, rotation) do not go through the policy.
     Q_INVOKABLE QString orbTap();
+    // AVPN (review F3 of 558d79086; SystemAwake.h): the one engine entry for "a person is here" - a proof that the
+    // system is fully awake. The window's input calls it (a press or key from the window system only); a test command
+    // channel that speaks for a person calls it before its start()/stop() - never a faked input event. Without it a
+    // programmatic start() while the system sleeps waits for the awake edge; stop() is never held. macOS desktop app;
+    // a no-op elsewhere.
+    void notePersonPresent();
     Q_INVOKABLE void reprobe();                      // повторный выбор ноды (re-pick)
     Q_INVOKABLE void manualSwitch();                 // принудительный свитч (как DEAD)
     Q_INVOKABLE void resetLkg();                     // очистить кэш токена/подписки (re-enroll при start)
@@ -896,6 +910,13 @@ public:
     // QML-стор флашится с батч-задержкой ~500 мс, туннель гасится быстрее → guardedStart читал СТАРОЕ
     // значение и поднимал туннель без сплита («переподключился, а сплит не активен»).
     Q_INVOKABLE void setBypassMasterOn(bool on);
+    // The switch's value (avpn::bypassMasterOn, BypassMaster.h): the stored key, on when absent.
+    bool bypassMasterOn() const;
+    bool bypassSitesDirect() const; // avpn::bypassRouteBudgetHere() != 0
+    // «Доступ к сайтам РФ», Android layer 1 (RuApps.h): the listed Russian apps excluded from the tunnel while the mode
+    // is on, stored as upstream's per-app split; no app excluded while it is off. No-op off Android.
+    void applyRuBypassApps(bool masterOn);
+    void abRestoreBypassMaster(); // the bench's end: the switch's stored keys as before it
 
     // AVPN (звонки, 2026-07-03): саб-опция «RU-DNS маскировка» (AvpnBypass/dnsMaskOn, default ВКЛ).
     // OFF ⇒ DNS = бэкендовский 1.1.1.1 через туннель (честный гео для звонков/CDN), маршрутный
@@ -973,6 +994,7 @@ signals:
     void selfUpdateInstalled();
     void selfUpdateChanged();
     void autoUpdateChanged();
+    void bypassMasterOnChanged();
     void rollbackNoticeChanged();
     void changed();
     void error(const QString &message);
@@ -1118,6 +1140,17 @@ private:
     // tapped now or saved earlier: its transports first, then fallback with a notice) or an exact node (a Scanner
     // row: that one path, an honest error if it fails).
     void syncIntent();
+    // AVPN (round mac-D3, macOS desktop): the service's lease on the intent (VpnConnection::syncKillSwitchHold).
+    void syncKillSwitchHold();
+    // AVPN (round mac-D4): the app's exit has begun - set once at the first aboutToQuit handler; from then on nothing new
+    // starts (guardedStart, the engine's gate: ServiceEngine::setExiting) and the kill switch lease is only released.
+    void beginExit();
+    bool m_exiting = false;
+    bool m_svcIncompatibleLogged = false; // AVPN (round mac-E2): the paused lease is logged once
+    bool m_svcInstallCuredIncompatible = false; // AVPN (round mac-E3): the running install replaces an incompatible service
+    QString m_svcInstallRow;                     // ... started by a Scanner row (its exact request crosses the restart)
+    void restartForServiceUpdate();              // AVPN (round mac-E3)
+    void takeRestartConnectAtLaunch();           // AVPN (round mac-E3)
     QString choiceJournal() const;
     // Pin a server the person tapped. A server the transport mode cannot serve switches the mode to Auto and is
     // selected (coordinator decision 9 of 18.11: the latest explicit action wins; the UI gets a notice).
@@ -1298,9 +1331,24 @@ private:
     void onDaemonWakeup();            // сигнал wakeup реплики демона (queued)
     void onDaemonNetworkChanged();    // сигнал networkChanged реплики (та же обработка)
     void daemonWakeEvent(const char *why);
-    void wakeLivenessProbe();         // async HEAD через туннель; мёртв → needsRestart+reconcile
+    void wakeLivenessProbe(int epoch); // async HEAD через туннель; мёртв → needsRestart+reconcile; epoch: the chain's
     void wakeKick();                  // ретрай подъёма по появлению сети (кап tries)
+    bool wakeProbeEngineLive() const; // the engine's input of SystemAwake.h wakeProbeDecision (per platform)
 #endif
+    // AVPN (owner's Mac 24.11.2026, cause F; SystemAwake.h): the one fact "the system is fully awake" and the one gate
+    // of the engine's own automation. heldBySystemSleep(what) is called once at the entry of each automatic mechanism
+    // (reconcile, daemonWakeEvent, wakeKick, onTick, measureLiveProbe, startDataPathVerification); true = do nothing
+    // now. The attempt owner reads the same fact in its context (ServiceEngine::setSystemAwake). Sources: the macOS
+    // desktop app only (AvpnSystemSleep.mm, the service's wakeup); elsewhere the gate is a constant false.
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    bool heldBySystemSleep(avpn::SleepHeld what);
+    bool noteSleepSignal(avpn::SleepSignal s); // true: this observation was the awake edge (its evaluation ran)
+    void enterSystemSleep();
+    void leaveSystemSleep();
+#else
+    static constexpr bool heldBySystemSleep(avpn::SleepHeld) { return false; } // no "will sleep" source here
+#endif
+    avpn::SystemAwake m_systemAwake;
 #if defined(Q_OS_MACOS) && !defined(MACOS_NE)
     // AVPN (BUG-6, адопция при перезапуске GUI): демон держит туннель после выхода GUI, но на
     // холодном старте протокол (LocalSocketController) не создаётся до клика Connect — факт
@@ -1311,6 +1359,9 @@ private:
     void probeDaemonTunnelOnStartup();
     void daemonDirectDeactivate();
     bool m_adoptedNoProto = false;
+    // AVPN (round mac-C, DaemonAdoptHint.h): the daemon's own words about the tunnel the startup probe adopts (its
+    // transport, its peer's endpoint) - the engine names the node by them, as for a session this GUI started.
+    avpn::DaemonAdoptHint m_daemonAdoptHint;
 #endif
     // AVPN (sub-grace): из onTick при connected — «подписка истекла и грейс прошёл» → управляемый
     // stop() (тот же путь, что пользовательский: намерение OFF + reconcile) + subscriptionEnforcedStop().
@@ -1453,6 +1504,7 @@ private:
     SessionGeneration           m_stopGeneration;        // поколение гасимой сессии (A4: runtime/конфигурации)
     int                         m_statusRequestAttempts = 0; // запросы статуса в текущем ожидании
     QTimer                      m_statusRetryTimer;      // backoff запросов статуса (1/2/4 с)
+    QTimer                      m_killSwitchHoldTimer;   // AVPN (round mac-D3): renews the lease on the intent
     int                         m_stopRetries = 0;       // повторы стопа после дедлайна (≤2)
     QTimer                      m_stopRetryTimer;        // backoff повторов стопа (2/4 с)
     // Ревью CL-A r2 (K3/C4): системный диалог «Разрешить VPN» в пути — сторож старта не рвёт коннект.
@@ -1515,6 +1567,9 @@ private:
     AbPhase                      m_abPhase = AbPhase::Idle;
     int                          m_abEpoch = 0;
     bool                         m_abOrigOn = true;    // исходный AvpnBypass/masterOn (вернём в конце)
+    // The switch's stored key before the bench (BypassMaster.h; invalid = absent), put back exactly at its end: a bench
+    // never leaves a choice behind (abRestoreBypassMaster).
+    QVariant                     m_abOrigStored;
     bool                         m_abOrigLiAuto = true; // v5.5: исходный liAutoOn — off-фаза A/B гасит
                                                         // и его (иначе «bypass-off» ≠ ваниль: split_on
                                                         // остаётся из-за Li Auto default-ON)
@@ -1749,6 +1804,7 @@ private:
     // wakeTries — счётчик против капа wakeRestartMaxTriesTuned. Не-macOS: не используются.
     bool                         m_wakeProbing = false;
     int                          m_wakeProbeAttempt = 0;   // AVPN seamless roaming: повторы пробы до рестарта
+    int                          m_wakeProbeEpoch = 0;     // AVPN (24.11.2026): the probe chain in flight; a sleep ends it
     bool                         m_wakeRestartPending = false;
     int                          m_wakeTries = 0;
     bool                         m_transferredAway = false; // AVPN: 410 transferred (подписка уехала на другое устройство)

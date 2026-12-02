@@ -150,6 +150,11 @@ public:
 
     // Подключиться: выбрать ноду и поднять туннель. [СКАФФОЛД: выбор=первый, реальный скоринг в C-4]
     bool connect(QString &error);
+    // Round mac-D4: the app's exit has begun (the facade's first aboutToQuit, AvpnEngineQml::beginExit) - nothing new
+    // starts from here: connect() refuses and a leg the attempt owner asks for is not raised (no tunnel, no seat
+    // request); a running tunnel is left as it is. Never cleared: the process ends.
+    void setExiting() { m_exiting = true; }
+    bool exiting() const { return m_exiting; }
 
     EngineState state() const { return m_state; }
     // AVPN: подписка уже загружена (есть ноды) → connect() можно звать ЛОКАЛЬНО, без сетевого startFlow
@@ -200,6 +205,23 @@ public:
     // The lease owner said the running upstream session must leave its node: the live session is lost (refused /
     // no seat recorded) and the failover attempt walks on without it. false = not connected on an upstream node.
     bool leaveUpstreamNode(const QString &code, const QString &detail = QString());
+    // Android (emulator rounds of 26.11, F2): the platform rebuilds the live session in place - the VPN service, after a
+    // network change, establishes the new interface, turns the old backend off and reports Reconnecting until the
+    // rebuilt tunnel's first handshake, with no deadline of its own. A rebuild is a leg's connect to the same node, so it
+    // gets a leg's bound: the local-build limit plus the session kind's start deadline (AttemptTimings, no tunable of its
+    // own), counted in the owner's awake time from the first sight of the rebuild - the live Reconnecting edge, or a
+    // status snapshot that says so after a return. A Connected within it ends the wait with nothing changed or recorded
+    // (onTunnelConnected, noteLiveSessionUp); past it the live session is lost as a start leg whose handshake deadline
+    // passed (NoHandshake: the node counts as tried) and the owner's ordinary attempt walks on - judgeLiveRebuild on the
+    // attempt tick. Only for a session the engine holds (Connected, owner Connected, no attempt running).
+    // true = the wait began now (false: no live session, or it waits already - a later sight does not extend it).
+    // newRebuild (round 58 review, finding 4): the live Reconnecting edge - the service reports it only from CONNECTED,
+    // so it is always a NEW rebuild: it starts the bound afresh even when one is still armed from a rebuild whose
+    // Connected was missed while the activity was unbound. A snapshot's sight (false) never extends a running wait.
+    bool noteLiveRebuild(bool newRebuild = false);
+    // A platform fact that the live session is up (a status snapshot after a return): ends a rebuild's wait, nothing else.
+    void noteLiveSessionUp();
+    bool liveRebuildWaiting() const { return m_rebuildDeadline >= 0; }
     bool currentNodeIsUpstream() const;
     // upstream_revision of the subscription in force (0 = none).
     qint64 upstreamRevision() const { return m_pool.subscription().upstreamRevision; }
@@ -233,6 +255,11 @@ public:
     // generation: an attempt in flight restarts on the new network, late answers of the old one change nothing.
     void observeNetwork(const path::NetworkObservation &o);
     const path::NetworkKey &network() const { return m_net.current(); }
+    // AVPN (owner's Mac 24.11.2026, cause F; SystemAwake.h): the system is (not) fully awake. The attempt owner reads
+    // the fact in its context at every event (AttemptOwner.h "System asleep"); the edge reaches it at once. Only the
+    // macOS desktop facade ever says false; elsewhere it stays true and nothing changes.
+    void setSystemAwake(bool awake);
+    bool systemAwake() const { return m_systemAwake; }
     void attemptTick();
     // Stage 2: a race that runs before the owner's first leg is part of the attempt (the orb is busy, reconcile waits).
     bool attemptRunning() const { return m_owner.running() || m_raceFirst; }
@@ -315,6 +342,7 @@ public:
     int attemptTotal() const { return m_owner.running() ? m_owner.progressTotal() : 0; }
     // The data check deadline of a leg (the facade's checks finish inside it).
     int dataCheckMs() const { return m_owner.timings().dataCheckMs; }
+    int checkGraceMs() const { return m_owner.timings().checkGraceMs; } // the owner's backstop past dataCheckMs
     std::optional<path::AttemptResult> takeAttemptResult() { return std::exchange(m_lastResult, std::nullopt); }
     // android3 runs a, f: the owner gave a stop up (StopUnconfirmed) since the last look - the platform's view of the
     // tunnel is unknown and only a fresh native status can tell it (the facade asks for one on Android).
@@ -638,6 +666,11 @@ private:
     bool applyPendingReseedBetweenRuntimes();
     void markUpStarted();
     void appendSwitchLog(const QString &line);
+    // F2 (rebuild of the live session): the wait ends (a Connected, a loss, a stop), or the bound is judged on the tick.
+    void endLiveRebuild(const QString &why);
+    void judgeLiveRebuild();
+    qint64 m_rebuildDeadline = -1;   // the owner's awake ms by which a rebuilt live session must report Connected
+    qint64 m_rebuildLastTickMs = -1; // the clock at the last tick of the wait (a longer gap = a suspension: resume grace)
     qint64 nowMs() const;
     // Сессия лечения (rebind/переподъём) принадлежит ноде: сбрасывается при смене ноды, стопе,
     // connect() и адопте — переподъём той же ноды бюджет НЕ возвращает (иначе вечная лестница).
@@ -685,6 +718,7 @@ private:
     TransportModeGate m_modeGate; // 5.1.109: the stored choice and the mode in force (TransportModeGate.h)
     // Path engine (design 2026-11-17): the one owner of attempts, the evidence, the network, the user's choice.
     path::AttemptOwner m_owner;
+    bool m_systemAwake = true; // setSystemAwake: the owner's context reads it (SelectionContext::systemAsleep)
     QList<SubscriptionNode> m_scanOffered;   // contract 1.14.0
     qint64 m_scanOfferedRevision = 0;
     // stage 2
@@ -701,6 +735,7 @@ private:
     bool m_raceFirst = false; // the race runs and the owner waits for its first proven path (or its end)
     QSet<QString> m_raceFailed; // paths whose probe failed in the race of this tap: last in this attempt's order
     bool m_attemptAfterLiveLoss = false; // the attempt in flight (or just ended) is the failover of a lost live session
+    bool m_exiting = false; // round mac-D4: setExiting
     bool raceAllowed() const;
     void beginRaceForTap();
     // The race of this tap waits for the prober's session (caps().ready) for at most the race's own wait

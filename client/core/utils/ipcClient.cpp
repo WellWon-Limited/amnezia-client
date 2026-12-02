@@ -15,6 +15,18 @@ IpcClient& IpcClient::Instance()
     return ipcClient;
 }
 
+bool IpcClient::interfaceIncompatible()
+{
+    const QSharedPointer<IpcInterfaceReplica> rep = Instance().m_interface;
+    return rep && rep->state() == QRemoteObjectReplica::SignatureMismatch;
+}
+
+bool IpcClient::interfaceValid()
+{
+    const QSharedPointer<IpcInterfaceReplica> rep = Instance().m_interface;
+    return rep && rep->state() == QRemoteObjectReplica::Valid;
+}
+
 QSharedPointer<IpcInterfaceReplica> IpcClient::Interface()
 {
     QSharedPointer<IpcInterfaceReplica> rep = Instance().m_interface;
@@ -29,6 +41,15 @@ QSharedPointer<IpcInterfaceReplica> IpcClient::Interface()
     if (!rep->isReplicaValid()) {
         qWarning() << "IpcClient::Interface(): Replica is invalid";
     }
+    return rep;
+}
+
+// AVPN (round mac-B review M1): see ipcClient.h - validity first, no waitForSource.
+QSharedPointer<IpcInterfaceReplica> IpcClient::InterfaceIfReady()
+{
+    QSharedPointer<IpcInterfaceReplica> rep = Instance().m_interface;
+    if (rep.isNull() || !rep->isReplicaValid())
+        return nullptr;
     return rep;
 }
 

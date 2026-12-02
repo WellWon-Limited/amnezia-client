@@ -2,6 +2,7 @@
 // (DebugSnapshot.h / ReportDelivery.h). Каждый блок — сценарий из ревью реализации; на коде до
 // фикса он либо не собирается (решения не было — фасад делал дефектное действие инлайн), либо
 // падает на утверждении (canAdoptObservedTunnel «manual OFF»).
+#include <QTemporaryDir>
 #include "../DebugSnapshot.h"
 #include "../DoctorReport.h"
 #include "../NodeRanking.h" // nodeFigure (U7)
@@ -691,6 +692,20 @@ static void wave4UpstreamBehaviour()
     CHECK(componentLossFresh(true, now - 1000, now));
     CHECK(!componentLossFresh(true, now - 60000, now));
     CHECK(!componentLossFresh(false, now - 1000, now));
+    // Round mac-D3: an Xray session that lost its service reports Disconnected, then Error - one drop, both explained;
+    // the next start ends the drop.
+    bool mark = true;
+    CHECK(componentLossExplains(mark, now - 100, now, /*terminal=*/true, /*starts=*/false)); // Disconnected
+    CHECK(componentLossExplains(mark, now - 100, now + 8, true, false));                     // Error 603, 8 ms later
+    CHECK(mark);
+    CHECK(!componentLossExplains(mark, now - 100, now + 500, false, /*starts=*/true) && !mark); // the reconnect starts
+    CHECK(!componentLossExplains(mark, now - 100, now + 5000, true, false)); // a later drop is not this loss
+    mark = true; // AmneziaWG: the daemon loss ends with one Disconnected, the reconnect consumes the mark
+    CHECK(componentLossExplains(mark, now - 100, now, true, false));
+    CHECK(!componentLossExplains(mark, now - 100, now + 900, false, true) && !mark);
+    mark = true; // no start after the drop (intent off elsewhere): the mark expires with its bound
+    CHECK(componentLossExplains(mark, now - 100, now, true, false));
+    CHECK(!componentLossExplains(mark, now - 100, now + 60000, true, false));
 }
 
 static void a12Outbox()
@@ -1369,6 +1384,83 @@ static void r2LateConnectedAfterThePersonsStop()
     CHECK(adoptObservedTunnel(false, false) == A::Adopt);
 }
 
+// Emulator rounds of 26.11 (F2, entry c): a cold start while the service rebuilds a session after a network change -
+// the screen showed "off" over a held interface that carried nothing. The STATUS entry takes the session over (our stop,
+// then the ordinary connect) by the same person's-will rule an adopted CONNECTED service obeys.
+static void f2cStatusTakesOverARebuild()
+{
+    using A = AndroidStatusAction;
+    // one rule for both unfinished states (the facade passes CONNECTING || RECONNECTING, H5): RECONNECTING - the service's
+    // rebuild after a network change; CONNECTING - a start whose UI process is gone (round 3, the app swiped away at the
+    // notification question during the first connect: the service kept the leg's tunnel with no handshake, the reopened
+    // app said "off", nothing loaded). Snapshot unfinished x engine idle x no attempt, nothing of ours pending: taken over
+    // (will off or on: the intent of a fresh process is off, as for an adopted CONNECTED service)
+    CHECK(androidRebuildStatusDecision(/*serviceUnfinished=*/true, /*engineConnected=*/false, /*attemptRunning=*/false,
+                                       /*ourStopPending=*/false, /*wantConnected=*/false) == A::TakeOver);
+    CHECK(androidRebuildStatusDecision(true, false, false, false, true) == A::TakeOver);
+    // the person's Stop with our stop unconfirmed: stopped, no connect after it
+    CHECK(androidRebuildStatusDecision(true, false, false, /*ourStopPending=*/true, /*wantConnected=*/false) == A::StopIt);
+    // our stop pending but the will on (the engine's own stop): taken over
+    CHECK(androidRebuildStatusDecision(true, false, false, true, true) == A::TakeOver);
+    // the engine holds the session: its rebuild bound decides (ServiceEngine::noteLiveRebuild), not this
+    CHECK(androidRebuildStatusDecision(true, /*engineConnected=*/true, false, false, true) == A::Nothing);
+    // a running attempt owns the tunnel (B7: the tap's attempt beside a redelivered start - its own leg judges it)
+    CHECK(androidRebuildStatusDecision(true, false, /*attemptRunning=*/true, false, true) == A::Nothing);
+    CHECK(androidRebuildStatusDecision(true, false, true, true, false) == A::Nothing);
+    CHECK(androidRebuildStatusDecision(true, false, true, false, false) == A::Nothing);
+    // any other snapshot (CONNECTED, DISCONNECTED, DISCONNECTING, UNKNOWN): not this rule, whatever the rest
+    for (const bool engine : { false, true })
+        for (const bool attempt : { false, true })
+            for (const bool pending : { false, true })
+                for (const bool want : { false, true })
+                    CHECK(androidRebuildStatusDecision(/*serviceUnfinished=*/false, engine, attempt, pending, want)
+                          == A::Nothing);
+    // the rule is the Adopt rule's will test exactly: with nothing held and no attempt, StopIt here <=> StopIt there
+    for (const bool pending : { false, true })
+        for (const bool want : { false, true })
+            CHECK((androidRebuildStatusDecision(true, false, false, pending, want) == A::StopIt)
+                  == (adoptObservedTunnel(pending, want) == ObservedTunnelAdoption::StopIt));
+    // the Adopt rule for a CONNECTED service is unchanged
+    CHECK(androidStatusDecision(true, false, false, ObservedTunnel::Unknown, false, false, false) == A::Adopt);
+    CHECK(androidStatusDecision(true, false, false, ObservedTunnel::Transitional, false, true, false) == A::StopIt);
+    // an unfinished snapshot (CONNECTING, RECONNECTING) is still Nothing for the CONNECTED/DISCONNECTED rule
+    CHECK(androidStatusDecision(false, false, false, ObservedTunnel::Unknown, false, false, false) == A::Nothing);
+    // the take-over's stop holds every start until its Disconnected, and a tap meanwhile is a Stop, never a Start
+    TeardownLatch stop;
+    stop.awaitingStopConfirm = true;
+    CHECK(reconcileGate(stop, ObservedTunnel::Transitional, /*wantConnected=*/true, true) == ReconcileGate::AwaitStatus);
+    CHECK(reconcileGate(stop, ObservedTunnel::Transitional, true, false) == ReconcileGate::Wait);
+    CHECK(!ownStopInFlight(/*wantConnected=*/true, /*opStopping=*/true, true)); // shown as a transition, not «Disconnecting»
+    CHECK(decideOrbTap(/*engineConnected=*/false, /*busy=*/true, /*wantConnected=*/true, /*ownStopping=*/false,
+                       /*ownOpInFlight=*/true, false, false) == OrbTap::Stop);
+}
+
+// Phone 26.11 (T1) / round 58 review, finding 3: Connect, Stop in the app, then the notification's «Подключиться» - a
+// session the service started by itself in a live UI process. The FIX is in VpnConnection (the protocol restored for a
+// CONNECTED without one, ensureAndroidProtocol): it is not host-testable and is proven by
+// check_android_adopt_protocol_wiring.sh P1-P4 (fails on the old code) and the phone (T1 4/4, phone-3). These rows do NOT
+// test the fix (round 59 review: they pass with and without it) - they pin the UNCHANGED Adopt rule the fix routes the fact
+// into: after a confirmed Stop nothing of ours is pending, so the OFF intent does not block the new session (A4) - it is
+// adopted, never stopped; only a Stop of ours still unconfirmed with the request off stops it.
+static void t1NotificationStartIsAdopted()
+{
+    using A = AndroidStatusAction;
+    // the live edge's rule (tryAdoptObservedTunnel on Android = adoptObservedTunnel): confirmed Stop, request off -> adopt
+    CHECK(adoptObservedTunnel(/*ourStopPending=*/false, /*wantConnected=*/false) == ObservedTunnelAdoption::Adopt);
+    // the person's Stop still unconfirmed (the CONNECTED is that same session's, arriving late): stopped
+    CHECK(adoptObservedTunnel(true, false) == ObservedTunnelAdoption::StopIt);
+    // the snapshot's rule for the same facts gives the same answer (one decision for edge and snapshot)
+    for (const bool pending : { false, true })
+        for (const bool want : { false, true }) {
+            const A snap = androidStatusDecision(/*serviceConnected=*/true, false, /*engineConnected=*/false,
+                                                 ObservedTunnel::Disconnected, /*attemptRunning=*/false, pending, want);
+            CHECK((snap == A::StopIt) == (adoptObservedTunnel(pending, want) == ObservedTunnelAdoption::StopIt));
+            CHECK(snap == A::StopIt || snap == A::Adopt);
+        }
+    // the engine holds a session: no adoption from either entry (the views agree)
+    CHECK(androidStatusDecision(true, false, /*engineConnected=*/true, ObservedTunnel::Connected, false, false, true) == A::Nothing);
+}
+
 // Review R3 (21.11): Connect, Stop during the first bind, the app to the background; on return the service's STATUS said
 // "connected" and the STATUS entry adopted it - setting the intent on before the person's-will rule was asked. Both
 // entries (native state, STATUS) now decide by the same rule.
@@ -1780,6 +1872,63 @@ static void scannerServicePlan()
     // Running and current: nothing.
     CHECK(!macServicePlan(true, true, false, false).act);
     CHECK(QLatin1String(macServiceActionName(true, true, false)) == QLatin1String("none"));
+
+    // Round mac-E2: an INCOMPATIBLE running service (the replica's SignatureMismatch) - its replacement is required for a
+    // connect: asked even after a decline in this session, never "connect through it".
+    for (bool declined : {false, true}) {
+        const MacServicePlan inc = macServicePlan(true, true, /*outdated=*/true, declined, /*incompatible=*/true);
+        CHECK(inc.required && inc.act && inc.needInstall && !inc.outdatedOnly);
+        CHECK(macServiceStepAfterConfirm(inc, /*accepted=*/true) == MacServiceStep::Install);   // the install path
+        CHECK(macServiceStepAfterConfirm(inc, /*accepted=*/false) == MacServiceStep::StayOff);  // off, one honest line
+    }
+    CHECK(macServicePlan(true, true, /*outdated=*/false, false, /*incompatible=*/true).required); // the fact, not a version
+    // ... a failed install is the existing StayOff of finishSvcInstall; the next Connect asks again: nothing remembered
+    CHECK(macServicePlan(true, true, true, /*declined=*/true, true).act);
+    // A compatible older service keeps the wave-3 rule: a decline connects through it, a declined session is not asked again.
+    const MacServicePlan older = macServicePlan(true, true, true, false, /*incompatible=*/false);
+    CHECK(!older.required && older.outdatedOnly);
+    CHECK(macServiceStepAfterConfirm(older, false) == MacServiceStep::ConnectWithOld);
+    CHECK(!macServicePlan(true, true, true, true, false).act);
+    // No service at all: a decline stays off (as before).
+    CHECK(macServiceStepAfterConfirm(macServicePlan(false, false, true, false, false), false) == MacServiceStep::StayOff);
+    // An incompatible service that is not running is not "running and incompatible": the existing install / start rules.
+    CHECK(!macServicePlan(true, false, false, false, true).required);
+
+    // Round mac-E3: the trigger - only an install that cured an INCOMPATIBLE service restarts the app.
+    CHECK(restartAfterServiceInstall(/*installOk=*/true, /*wasIncompatible=*/true));
+    CHECK(!restartAfterServiceInstall(true, false));  // a compatible older service replaced: no restart
+    CHECK(!restartAfterServiceInstall(false, true));  // the install failed: nothing to restart for
+    CHECK(!restartAfterServiceInstall(false, false)); // declined: no install ran
+    // ... the one-shot record across the restart (a real QSettings file)
+    {
+        QTemporaryDir dir;
+        QSettings st(dir.filePath(QStringLiteral("rc.ini")), QSettings::IniFormat);
+        const qint64 t = 1764000000000LL;
+        RestartConnectRecord w;
+        w.writtenMs = t;
+        w.kind = QStringLiteral("connect");
+        writeRestartConnect(st, w);
+        const RestartConnectRecord first = takeRestartConnect(st);
+        CHECK(first.valid() && first.kind == QLatin1String("connect"));
+        CHECK(restartConnectStep(first, t + 4000, /*serviceCompatible=*/true) == RestartConnectStep::Honour); // fresh, once
+        CHECK(!takeRestartConnect(st).valid()); // taken: a second launch finds nothing - consumed twice impossible
+        CHECK(restartConnectStep(first, t + kRestartConnectFreshMs + 1, true) == RestartConnectStep::Drop); // stale
+        CHECK(restartConnectStep(first, t - 1, true) == RestartConnectStep::Drop); // the clock went back: not "fresh"
+        CHECK(restartConnectStep(first, t + 4000, /*serviceCompatible=*/false) == RestartConnectStep::Drop); // still incompatible
+        CHECK(restartConnectStep(RestartConnectRecord(), t, true) == RestartConnectStep::Drop); // nothing written
+        RestartConnectRecord row;
+        row.writtenMs = t;
+        row.kind = QStringLiteral("row");
+        row.row = QStringLiteral("up:aaaaaaaaaaaaaaa0");
+        writeRestartConnect(st, row);
+        const RestartConnectRecord taken = takeRestartConnect(st);
+        CHECK(taken.kind == QLatin1String("row") && taken.row == row.row);
+        CHECK(restartConnectStep(taken, t + 1000, true) == RestartConnectStep::Honour);
+        RestartConnectRecord bad = row;
+        bad.row.clear();
+        CHECK(!bad.valid() && restartConnectStep(bad, t + 1000, true) == RestartConnectStep::Drop);
+        CHECK(kRestartConnectFreshMs == 60000);
+    }
 }
 
 // Owner's iPhone 16.11 (build 140), D4: a provider start refused before the core ever started (lease transport
@@ -1991,6 +2140,8 @@ static void t1ThawStallCheck()
 
 int main()
 {
+    f2cStatusTakesOverARebuild();
+    t1NotificationStartIsAdopted();
     s1ExactRowWinsOverTheMode();
     t1ThawStallCheck();
     r50UplinkMoveVoidsTheLiveClaim();

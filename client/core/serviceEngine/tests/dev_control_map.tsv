@@ -1,0 +1,70 @@
+# AVPN (desktop test rig): the test command channel's command -> app entry point map, read by check_dev_control_wiring.sh.
+# A row: the C++ function of DevControlApp.cpp, the call it makes (js = a QML function, cpp = a Q_INVOKABLE/slot,
+# sig = a signal it emits, quit = the env's quit), where that entry is declared, and the button's own call site that
+# makes the same call. A function's calls must be exactly its rows. `chain` rows: a fixed string that must stay in a
+# file - the rest of the button's path down to the engine (the page's host handler, the engine call).
+# fn	call	decl_file	decl	button_file	button_call
+cmdConnect	js:onOrbClicked	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	function onOrbClicked() {	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	onClicked: root.onOrbClicked()
+cmdReplace	js:onReplaceServerClicked	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	function onReplaceServerClicked() {	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	onClicked: root.onReplaceServerClicked()
+cmdStop	js:onOrbClicked	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	function onOrbClicked() {	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	onClicked: root.onOrbClicked()
+showPage	sig:activated	client/ui/qml/Tribe/components/TribeBottomNav.qml	signal activated(int index)	client/ui/qml/Tribe/components/TribeBottomNav.qml	nav.currentIndex = index; nav.activated(index)
+showPage	sig:requestServerPicker	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	signal requestServerPicker()	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	root.requestServerPicker()
+showPage	sig:requestScanner	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	signal requestScanner()	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	onClicked: { Haptic.play("light"); root.requestScanner() }
+showPage	sig:requestScanner	client/ui/qml/Tribe/Pages/PageServersTribe.qml	signal requestScanner()	client/ui/qml/Tribe/Pages/PageServersTribe.qml	onClicked: { Haptic.play("light"); root.requestScanner() }
+cmdChoose	js:tapRow	client/ui/qml/Tribe/Pages/PageServersTribe.qml	function tapRow(entry) {	client/ui/qml/Tribe/Pages/PageServersTribe.qml	onClicked: root.tapRow(row.d)
+cmdAuto	js:tapAuto	client/ui/qml/Tribe/Pages/PageServersTribe.qml	function tapAuto() {	client/ui/qml/Tribe/Pages/PageServersTribe.qml	onClicked: root.tapAuto()
+cmdMode	js:tapMode	client/ui/qml/Tribe/Pages/PageServersTribe.qml	function tapMode(key) {	client/ui/qml/Tribe/components/TribeTransportSelector.qml	onClicked: root.tapSegment(segment.modelData.key)
+cmdScanSelect	js:select	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	function select(sc) {	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	onClicked: root.select(scope)
+cmdScanStart	js:action	client/ui/qml/Tribe/components/TribeScanBar.qml	function action() {	client/ui/qml/Tribe/components/TribeScanBar.qml	onPressed: root.pressAction = root.action()
+cmdScanStart	js:fire	client/ui/qml/Tribe/components/TribeScanBar.qml	function fire(a) {	client/ui/qml/Tribe/components/TribeScanBar.qml	if (a === root.action()) root.fire(a)
+cmdScanStop	js:action	client/ui/qml/Tribe/components/TribeScanBar.qml	function action() {	client/ui/qml/Tribe/components/TribeScanBar.qml	onPressed: root.pressAction = root.action()
+cmdScanStop	js:fire	client/ui/qml/Tribe/components/TribeScanBar.qml	function fire(a) {	client/ui/qml/Tribe/components/TribeScanBar.qml	if (a === root.action()) root.fire(a)
+cmdScanConnect	cpp:tapRow	client/core/serviceEngine/TribeScanner.h	Q_INVOKABLE void tapRow(const QString &id);	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	onRowTapped: (rid) => { if (root.hasScanner) TribeScanner.tapRow(rid) }
+cmdScanBack	cpp:keyPressEvent	client/ui/controllers/qml/pageController.h	void keyPressEvent(Qt::Key key);	client/ui/qml/main2.qml	PageController.keyPressEvent(event.key)
+cmdWindowShow	sig:raiseMainWindow	client/ui/controllers/qml/pageController.h	void raiseMainWindow();	client/core/controllers/coreSignalHandlers.cpp	&NotificationHandler::raiseRequested, m_coreController->m_pageController, &PageController::raiseMainWindow
+cmdQuit	quit:quit	client/core/serviceEngine/DevControlInstall.cpp	env.quit = [] { QCoreApplication::quit(); };	client/ui/utils/systemTrayNotificationHandler.cpp	[&](){ qApp->quit(); }
+# the rest of each path
+chain	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	const decision = String(TribeEngine.orbTap())
+chain	client/ui/qml/Pages2/PageStart.qml	onActivated: function(index) { root.goAvpnTab(index) }
+chain	client/ui/qml/Pages2/PageStart.qml	function onRequestServerPicker() { tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageServersTribe.qml") }
+chain	client/ui/qml/Pages2/PageStart.qml	root.openScanner(root.currentPageIs("PageServersTribe.qml") ? "servers" : "home")
+chain	client/ui/qml/Tribe/Pages/PageServersTribe.qml	root.pickNode(entry.nodeId)
+chain	client/ui/qml/Tribe/Pages/PageServersTribe.qml	root.pickAuto()
+chain	client/ui/qml/Tribe/Pages/PageServersTribe.qml	return transportSelector.tapSegment(key)
+chain	client/ui/qml/Tribe/Pages/PageServersTribe.qml	onModeRequested: (m) => root.pickTransport(m)
+chain	client/ui/qml/Tribe/components/TribeTransportSelector.qml	root.modeRequested(key)
+chain	client/ui/qml/Pages2/PageStart.qml	if (typeof TribeEngine !== "undefined") TribeEngine.pinAndReconnect(nodeId)
+chain	client/ui/qml/Pages2/PageStart.qml	TribeEngine.selectAuto()
+chain	client/ui/qml/Pages2/PageStart.qml	TribeEngine.setTransportMode(mode)
+chain	client/ui/controllers/qml/pageController.cpp	emit escapePressed();
+chain	client/ui/qml/Pages2/PageStart.qml	tabBarStackView.currentItem.systemBack()
+chain	client/ui/qml/main2.qml	function onRaiseMainWindow() {
+chain	client/ui/qml/main2.qml	objectName: "pageStart"
+chain	client/ui/qml/Pages2/PageStart.qml	objectName: "tabBarStackView"
+chain	client/ui/qml/Pages2/PageStart.qml	objectName: "avpnBottomNav"
+chain	client/core/controllers/coreController.cpp	setQmlContextProperty("TribeEngine", avpnEngine);
+chain	client/core/controllers/coreController.cpp	setQmlContextProperty("TribeScanner", tribeScanner);
+chain	client/core/controllers/coreController.cpp	setQmlContextProperty("PageController", m_pageController);
+chain	client/ui/qml/Tribe/ScanSwitches.qml	readonly property bool scanner: hasEngine ? TribeEngine.scannerEnabled === true
+chain	client/ui/qml/Tribe/ScanSwitches.qml	readonly property bool replacesDoctor: scanner && !doctorLegacy
+chain	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	visible: ScanSwitches.replacesDoctor
+chain	client/ui/qml/Tribe/Pages/PageServersTribe.qml	visible: ScanSwitches.scanner
+chain	client/ui/qml/Pages2/PageStart.qml	if (!ScanSwitches.scanner) return
+chain	client/ui/qml/Pages2/PageStart.qml	visible: root.avpnNav && !root.onboardingActive && !root.kbActive
+chain	client/ui/qml/Tribe/components/TribeScanRow.qml	enabled: row.tappable
+chain	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	tappable: f.not_tappable !== true
+chain	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	objectName: "scannerBar"
+chain	client/ui/qml/Tribe/components/TribeScanBar.qml	objectName: "scannerActionButton"
+chain	client/ui/qml/Tribe/components/TribeScanBar.qml	if (a === "scan") root.scanTapped()
+chain	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	onScanTapped: root.scanSelected()
+chain	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	onShowTapped: root.showSelected()
+chain	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	onStopTapped: root.stopScan()
+chain	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	onRetryTapped: root.retryScan()
+chain	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	if (root.choosing) root.connectSelected()
+chain	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	else if (root.hasScanner) TribeScanner.connectAndScan()
+chain	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	TribeScanner.chooseCountry(selected)
+chain	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	TribeScanner.showSlot(selected)
+chain	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	if (hasScanner) TribeScanner.retry()
+chain	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	TribeScanner.stop()
+chain	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	function systemBack() { navBack() }
+chain	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	TribeEngine.rotateNext()   // round-robin на следующую живую ноду (заворот) // AVPN

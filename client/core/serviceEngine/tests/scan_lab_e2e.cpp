@@ -216,6 +216,7 @@ public:
     bool disableKillSwitch() override { return false; }
     bool disableAllTraffic() override { return false; }
     bool refreshKillSwitch(bool) override { return false; }
+    bool setKillSwitchHold(int, const QStringList &) override { return false; }
     bool addKillSwitchAllowedRange(const QStringList) override { return false; }
     bool resetKillSwitchAllowedRange(const QStringList) override { return false; }
     bool enablePeerTraffic(const QJsonObject &) override { return false; }
@@ -248,6 +249,10 @@ TribeScanDeps labServiceDeps()
     };
     d.armFirewall = [](const QString &) { return 0; };
     d.disarmFirewall = []() {};
+    d.armRoutes = [](const TribeScanUplink &) { return TribeScanRouteArm(); }; // never the kernel's routes here
+    d.disarmRoutes = [](const QList<TribeScanHalfRoute> &) {};
+    d.clearLeftoverRoutes = []() {};
+    d.pinnedRoute = [](int, quint32) { return true; };
     d.awgProbeBinary = []() { return QString(); };
     d.awgLive = []() {
         TribeScanAwgLive l;

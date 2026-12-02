@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Shapes
-import QtCore                        // AVPN: Settings (флаг «АвтоVPN» AvpnBypass/masterOn)
 import Qt5Compat.GraphicalEffects as Fx
 
 import ".."              // Theme
@@ -240,6 +239,20 @@ PageType {
     readonly property real sceneOrbSqueeze: Math.min(sceneDeficit, 32 + Theme.space.lg - 16)
     readonly property real sceneCaptionSqueeze: Math.min(sceneDeficit - sceneOrbSqueeze, 30 - 16)
 
+    // «Заменить сервер» (refreshBtn): a live connection -> the next live node (rotateNext, CONNECT-INVARIANTS §11);
+    // off or an ended attempt -> the server choice; busy -> nothing. One function, so a test harness presses exactly
+    // this button. Returns what it did.
+    function onReplaceServerClicked() {
+        if (!root.hasEngine) return "no_engine"
+        if (TribeEngine.busy) return "busy"
+        if (!root.isOn) {
+            root.requestServerPicker()
+            return "server_choice"
+        }
+        TribeEngine.rotateNext()   // round-robin на следующую живую ноду (заворот) // AVPN
+        return "rotate_next"
+    }
+
     function onOrbClicked() {
         if (!previewSim && typeof TribeEngine !== "undefined") {
             // AVPN (белые списки): тап по коннекту при активном режиме — вернуть попап-объяснение
@@ -344,21 +357,16 @@ PageType {
     // конструктора уже ПОСЛЕ показа окна (QTimer::singleShot) — безопасно, как обычный start().
     Timer { id: simTimer; interval: 1500; onTriggered: { root.simConnecting = false; root.simConnected = true } }
 
-    // AVPN RU-direct: флаг «АвтоVPN» (единый РФ-доступ). Тот же стор/ключ, что читает движок
-    // (AvpnEngineQml::applyRuBypassSplit → QSettings AvpnBypass/masterOn). defaultOnMigrated — одноразовый
-    // force-on для старых юзеров (перенесён из удалённого PageSecurityTribe), чтобы РФ-доступ работал у всех.
-    Settings {
-        id: bypassStore
-        category: "AvpnBypass"
-        property bool masterOn: true
-        property bool defaultOnMigrated: false
-    }
-    Component.onCompleted: {
-        if (!bypassStore.defaultOnMigrated) {
-            bypassStore.masterOn = true
-            bypassStore.defaultOnMigrated = true
-        }
-    }
+    // AVPN RU-direct: «Доступ к сайтам РФ» shows the engine's value (BypassMaster.h, owner 26.11: the stored switch, on when
+    // absent). This page does not store the switch (its old QtCore Settings object wrote the default on the first load);
+    // the one writer is TribeEngine.setBypassMasterOn. Without an engine (preview) it shows on.
+    readonly property bool ruAccessOn: hasEngine ? TribeEngine.bypassMasterOn === true : true
+    // Whether the mode's sites go directly here (RouteBudget.h): false only on Android 13+ at a route budget of 0, where
+    // the mode's apps layer alone works - the card's secondary line says so (owner 26.11). Preview: true.
+    readonly property bool ruSitesDirect: hasEngine ? TribeEngine.bypassSitesDirect === true : true
+    // The caption says what is applied (round 59 review, finding 1): only with the switch ON and the site routes not
+    // applied - off, every app goes through the VPN and the card keeps its offer line.
+    readonly property bool ruAppsOnlyCaption: ruAccessOn && !ruSitesDirect
 
     // AVPN: иконка «RU-шар» (редизайн 2026-07-02, по эталон-скрину): тёмная скруглённая плитка,
     // внутри круг с мягким диагональным сине-красным градиентом (RU-мотив, НЕ триколор-полосы)
@@ -622,7 +630,10 @@ PageType {
         anchors.left: parent.left; anchors.right: parent.right
         anchors.leftMargin: root.isMobile ? Theme.space.xl : Theme.space.lg
         anchors.rightMargin: root.isMobile ? Theme.space.xl : Theme.space.lg
-        implicitHeight: 68; height: 68   // ниже серверной карточки (84) — компактный баннер
+        // ниже серверной карточки (84) — компактный баннер 68 px; its height follows its text like the kit's other cards
+        // (content + margins) only when the content needs more - the Android 13+ caption in 3 lines on a narrow screen
+        // (phone 27.11: a fixed 68 px clipped it). Every other text fits in 68 px, so the card is 68 px as before.
+        implicitHeight: Math.max(68, avCardTexts.implicitHeight + 2 * Theme.space.md); height: implicitHeight
         radius: Theme.radius.xl
         color: Qt.rgba(0x1E/255, 0x29/255, 0x3B/255, 0.40)
         border.width: 1; border.color: Qt.rgba(0x33/255, 0x41/255, 0x55/255, 0.5)
@@ -633,22 +644,22 @@ PageType {
                 id: avCardIcon
                 width: 52; height: 52
                 anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
-                active: bypassStore.masterOn
+                active: root.ruAccessOn
             }
             TribeToggle {
                 id: avCardToggle
                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                checked: bypassStore.masterOn
+                checked: root.ruAccessOn
                 // тост при переключении убран (реш. 2026-07-02) — состояние видно по текстовке баннера
                 onToggled: {
-                    // bypassStore (QML Settings) флашится с задержкой ~500 мс — для UI-биндингов этого
-                    // достаточно, но движок читает QSettings РАНЬШЕ (teardown быстрее записи). Поэтому
-                    // значение передаём явно: setBypassMasterOn пишет синхронно и передёргивает туннель.
-                    bypassStore.masterOn = checked
+                    // the engine writes the choice synchronously and re-applies the tunnel (setBypassMasterOn); the
+                    // switch then follows the engine's value again
                     if (root.hasEngine) TribeEngine.setBypassMasterOn(checked)
+                    checked = Qt.binding(function() { return root.ruAccessOn })
                 }
             }
             Column {
+                id: avCardTexts
                 // отступы уже (md/sm, не lg/md) — обе текстовки влезают без обрезки // AVPN
                 anchors.left: avCardIcon.right; anchors.leftMargin: Theme.space.md
                 anchors.right: avCardToggle.left; anchors.rightMargin: Theme.space.sm
@@ -657,7 +668,7 @@ PageType {
                 // текстовки зависят от тумблера (реш. 2026-07-02): off = оффер, on = подтверждение
                 Text {
                     width: parent.width
-                    text: bypassStore.masterOn ? qsTr("Доступ к сайтам РФ включён")
+                    text: root.ruAccessOn ? qsTr("Доступ к сайтам РФ включён")
                                                : qsTr("Надоело выключать VPN?")
                     color: "white"; elide: Text.ElideRight
                     fontSizeMode: Text.HorizontalFit; minimumPixelSize: 10
@@ -666,15 +677,21 @@ PageType {
                 // AVPN (Scanner, variant B 18.11): the «Сайты РФ» status left the Scanner with its card; when the
                 // engine's background RU check (RuSplitSentinel) says the sites do not open, the banner says so.
                 // WAITS FOR THE ENGINE: TribeEngine.ruSitesState "ok" | "bad" | "unknown" (not sent yet).
+                // The switch on and the site routes not applied (Android 13+ at a route budget of 0, owner 26-27.11): the
+                // same secondary line says what the mode does on this phone - at its normal size, wrapped, never cut (the
+                // card grows with it); no fitting to a box (phone 27.11: the shrink-to-fit cut the text and looped).
                 Text {
-                    readonly property bool sitesBad: bypassStore.masterOn && root.hasEngine
+                    readonly property bool sitesBad: root.ruAccessOn && root.hasEngine && root.ruSitesDirect
                                                      && TribeEngine.ruSitesState === "bad"
                     width: parent.width
-                    text: sitesBad ? qsTr("Сайты РФ сейчас не открываются")
-                          : bypassStore.masterOn ? qsTr("Теперь VPN выключать не нужно.")
+                    text: root.ruAppsOnlyCaption
+                          ? qsTr("Российские приложения — напрямую, сайты РФ — через VPN.")
+                          : sitesBad ? qsTr("Сайты РФ сейчас не открываются")
+                          : root.ruAccessOn ? qsTr("Теперь VPN выключать не нужно.")
                                                : qsTr("Ozon, WB, Госуслуги, Банки, Kinopoisk")
                     color: sitesBad ? Theme.color.warning : root.slate500; elide: Text.ElideRight
-                    fontSizeMode: Text.HorizontalFit; minimumPixelSize: 9
+                    wrapMode: root.ruAppsOnlyCaption ? Text.WordWrap : Text.NoWrap
+                    fontSizeMode: root.ruAppsOnlyCaption ? Text.FixedSize : Text.HorizontalFit; minimumPixelSize: 9
                     font.family: Theme.font.body; font.pixelSize: 11
                 }
             }
@@ -1436,15 +1453,7 @@ PageType {
                 // CONNECT-INVARIANTS §11); with nothing to replace - off, or an attempt that ended - it opens the
                 // server choice. It never starts a connection by itself: the orb does. Busy (connecting, switching,
                 // stopping): nothing.
-                onClicked: {
-                    if (!root.hasEngine) return
-                    if (TribeEngine.busy) return
-                    if (!root.isOn) {
-                        root.requestServerPicker()
-                        return
-                    }
-                    TribeEngine.rotateNext()   // round-robin на следующую живую ноду (заворот) // AVPN
-                }
+                onClicked: root.onReplaceServerClicked()
             }
         }
 

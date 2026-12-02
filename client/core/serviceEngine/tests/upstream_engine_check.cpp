@@ -792,8 +792,11 @@ static void ownerHandedOverAdoption()
             }
         pump(300);
         CHECK(edge.paths.isEmpty() && client.heldReleases() == 1); // the stop is not confirmed yet
+        CHECK(!client.releasesSettled()); // round mac-D2: held = not settled (the quit waits)
         client.tunnelStopped(); // the Disconnected of that stop (upstreamTunnelDown)
+        CHECK(!client.releasesSettled()); // sent, its answer not here yet
         pump(600);
+        CHECK(client.releasesSettled()); // answered 204
         CHECK(edge.paths == QStringList{QStringLiteral("/v1/upstream/lease/") + L1});
         CHECK(edge.auths == QStringList{QStringLiteral("Bearer devtok")} && edge.bodies == QStringList{QString()});
         CHECK(done && o.pendingReleases() == 0);
@@ -1520,9 +1523,12 @@ static void quitEndsUpstreamSession()
         int pumps = 0;
         bool disconnected = false;
         QStringList journal;
+        qint64 releaseAnsweredAt = -1; // round mac-D2: the clock at which the release's answer arrives (-1 = no hook)
         UpstreamQuitHooks hooks(bool stopReachesService)
         {
             UpstreamQuitHooks h;
+            if (releaseAnsweredAt >= 0)
+                h.releaseSettled = [this]() { return clock >= releaseAnsweredAt; };
             h.userStop = [this]() {
                 e.requestStop();
                 owner.disconnect(clock);
@@ -1568,12 +1574,110 @@ static void quitEndsUpstreamSession()
         CHECK(r.journal == QStringList{QStringLiteral("upstream session ended on app quit")});
     }
     {
+        // Round mac-D2 (device: the quit ended when the tunnel stopped, as the release went out - the exit cut it off and
+        // the seat stayed paid until its TTL): the quit waits for the release's answer too, within the same bound.
+        Rig r;
+        upstreamRig(r);
+        r.releaseAnsweredAt = 700; // the stop at 300, the answer to the release 400 ms later
+        CHECK(runUpstreamQuit(AppExitKind::Quit, true, true, r.hooks(true)));
+        CHECK(r.disconnected && r.io.last("release"));
+        CHECK(r.clock >= 700 && r.clock < 700 + 50);
+    }
+    {
+        // ... and a release that never gets its answer: the quit goes on at the bound.
+        Rig r;
+        upstreamRig(r);
+        r.releaseAnsweredAt = kUpstreamQuitStopBoundMs * 10;
+        CHECK(runUpstreamQuit(AppExitKind::Quit, true, true, r.hooks(true)));
+        CHECK(r.disconnected && r.clock == kUpstreamQuitStopBoundMs);
+    }
+    {
         // The stop never reaches the service: the quit still goes on at the bound (never hangs).
         Rig r;
         upstreamRig(r);
         CHECK(runUpstreamQuit(AppExitKind::Quit, true, true, r.hooks(false)));
         CHECK(r.io.last("release") && r.t.downs == 1 && !r.disconnected);
         CHECK(r.clock == kUpstreamQuitStopBoundMs && r.pumps == kUpstreamQuitStopBoundMs / 50);
+    }
+    {
+        // Review of 2af7b3a52 (finding 3): the person stopped the provider session a moment ago - the tunnel is already
+        // down (no session to end) but the seat's release has no answer yet: the quit waits for it, no second stop.
+        Rig r;
+        upstreamRig(r);
+        r.disconnected = true;
+        r.releaseAnsweredAt = 500;
+        CHECK(runUpstreamQuit(AppExitKind::Quit, true, /*upstreamSession=*/false, r.hooks(true)));
+        CHECK(r.clock >= 500 && r.clock < 500 + 50 && r.t.downs == 0);
+        CHECK(r.journal == QStringList{QStringLiteral("upstream quit waits for a seat release")});
+        Rig n; // ... never answered: the exit goes on at the bound
+        upstreamRig(n);
+        n.disconnected = true;
+        n.releaseAnsweredAt = kUpstreamQuitStopBoundMs * 10;
+        CHECK(runUpstreamQuit(AppExitKind::Quit, true, false, n.hooks(true)));
+        CHECK(n.clock == kUpstreamQuitStopBoundMs);
+        Rig s; // ... settled already (an own-node quit, a release answered before): no wait at all
+        upstreamRig(s);
+        s.releaseAnsweredAt = 0;
+        CHECK(!runUpstreamQuit(AppExitKind::Quit, true, false, s.hooks(true)));
+        CHECK(s.pumps == 0 && s.journal.isEmpty() && s.clock == 0);
+        Rig h; // a hidden window never exits: nothing waits
+        upstreamRig(h);
+        h.releaseAnsweredAt = 500;
+        CHECK(!runUpstreamQuit(AppExitKind::Hide, true, false, h.hooks(true)) && h.pumps == 0);
+    }
+    {
+        // Round mac-D4 (review finding 5): a provider leg ended (Disconnected), the intent is kept, its seat's release is in
+        // flight and a reconcile is queued - the person quits. The exit has begun (the facade's first aboutToQuit ->
+        // ServiceEngine::setExiting): the queued start starts nothing (no attempt, no leg, no seat request) and the quit
+        // waits only for the release, within the bound.
+        Rig r;
+        upstreamRig(r);
+        r.disconnected = true;
+        r.releaseAnsweredAt = 700;
+        const auto acquires = [&r]() {
+            int n = 0;
+            for (const FakeIo::Call &c : r.io.calls)
+                n += c.what == QLatin1String("acquire") ? 1 : 0;
+            return n;
+        };
+        const int acquiresBefore = acquires();
+        const qsizetype upsBefore = r.t.ups.size();
+        r.e.setExiting();
+        QString err;
+        CHECK(!r.e.connect(err)); // the queued reconcile's start
+        CHECK(r.t.ups.size() == upsBefore && acquires() == acquiresBefore);
+        CHECK(runUpstreamQuit(AppExitKind::Quit, true, /*upstreamSession=*/false, r.hooks(true)));
+        CHECK(r.t.ups.size() == upsBefore && acquires() == acquiresBefore && r.t.downs == 0);
+        CHECK(r.clock >= 700 && r.clock < 700 + 50);
+    }
+    {
+        // ... and an attempt already walking: the leg the owner asks for after the exit began is not raised.
+        Rig r;
+        QString err;
+        setFlags(true);
+        r.e.setTunnel(&r.t);
+        CHECK(r.e.loadSubscription(body(QJsonArray{awgNode("9", 9, "EE"), awgNode("8", 8, "FI")}), err));
+        CHECK(r.e.connect(err));
+        const qsizetype upsFirst = r.t.ups.size();
+        CHECK(upsFirst == 1); // the first leg is up
+        r.e.setExiting();
+        r.e.onTunnelDisconnected(); // that leg dies while the exit runs
+        CHECK(r.t.ups.size() == upsFirst); // no next leg
+        CHECK(!r.e.attemptRunning());
+    }
+    {
+        // ... an own AmneziaWG tunnel up (a failover from a provider row) with the old seat's release in flight: the quit
+        // waits for the release and leaves the tunnel running (BUG-6) - no stop is sent.
+        Rig r;
+        QString err;
+        setFlags(true);
+        r.e.setTunnel(&r.t);
+        CHECK(r.e.loadSubscription(body(QJsonArray{awgNode("9", 9, "EE"), stubNode("aaaaaaaaaaaaaaa0", 1, 0)}), err));
+        CHECK(r.e.adoptTunnelConnected(QStringLiteral("9"), QStringLiteral("awg"), QString()));
+        r.releaseAnsweredAt = 500;
+        r.e.setExiting();
+        CHECK(runUpstreamQuit(AppExitKind::Quit, true, /*upstreamSession=*/false, r.hooks(true)));
+        CHECK(r.t.downs == 0 && r.t.ups.isEmpty() && r.clock >= 500 && r.clock < 550);
     }
     for (AppExitKind k : {AppExitKind::Restart, AppExitKind::Hide}) {
         Rig r;
@@ -5136,6 +5240,124 @@ static AcquireReply floorDenial(qint64 floorOrder)
     r.fromTribeApi = true;
     return r;
 }
+// Round mac-D5 (review of 07c91000c): the app's exit has begun (AvpnEngineQml::beginExit -> VpnConnectionTunnelControl::
+// abandonUpstreamStartsForExit -> UpstreamLeaseOwner::abandonForExit) while a provider start is not up. Its asynchronous half -
+// the grant, a floor denial's re-issue, a prepared seat - starts nothing; a grant is given back.
+static void exitAbandonsStart()
+{
+    const SubscriptionNode a = stubOf(QStringLiteral("aaaaaaaaaaaaaaa0"));
+    const QString profile = a.upstream->profileId, sha = a.upstream->configSha256;
+    const qint64 T = 21000000;
+    const auto has = [](const QVector<UpstreamOwnerEvent> &ev, UpstreamOwnerEventKind k) {
+        for (const UpstreamOwnerEvent &e : ev)
+            if (e.kind == k)
+                return true;
+        return false;
+    };
+    const auto count = [](const FakeIo &io, const char *what) {
+        int n = 0;
+        for (const FakeIo::Call &c : io.calls)
+            n += c.what == QLatin1String(what) ? 1 : 0;
+        return n;
+    };
+    UpstreamLeaseOwner::Options op;
+    op.keepOwnership = true; // the macOS / Windows GUI owner
+    {
+        // the acquire is in flight, the exit begins, the grant arrives: no BringUp, that grant's seat goes back
+        FakeIo io;
+        UpstreamLeaseOwner o(&io);
+        o.setOptions(op);
+        o.begin(a, 1, std::nullopt, T, 1000);
+        const quint64 acq = io.last("acquire")->id;
+        CHECK(o.startNotUp());
+        o.abandonForExit(T + 50);
+        const QVector<UpstreamOwnerEvent> ev = o.onAcquireReply(acq, granted(profile, sha, 3), T + 300);
+        CHECK(!has(ev, UpstreamOwnerEventKind::BringUp) && !o.active());
+        CHECK(count(io, "release") == 1 && count(io, "acquire") == 1);
+    }
+    {
+        // ... a floor denial arrives instead: nothing is asked again
+        FakeIo io;
+        UpstreamLeaseOwner o(&io);
+        o.setOptions(op);
+        o.begin(a, 1, std::nullopt, T, 1000);
+        const quint64 acq = io.last("acquire")->id;
+        o.abandonForExit(T + 50);
+        const QVector<UpstreamOwnerEvent> ev = o.onAcquireReply(acq, floorDenial(525252), T + 300);
+        CHECK(count(io, "acquire") == 1 && !has(ev, UpstreamOwnerEventKind::BringUp));
+    }
+    {
+        // a seat taken before a switch under a live own tunnel (prepare): its grant switches nothing, the seat goes back
+        FakeIo io;
+        UpstreamLeaseOwner o(&io);
+        o.setOptions(op);
+        o.prepare(a, 1, T, 1000);
+        const quint64 acq = io.last("acquire")->id;
+        o.abandonForExit(T + 50);
+        const QVector<UpstreamOwnerEvent> ev = o.onAcquireReply(acq, granted(profile, sha, 3), T + 300);
+        CHECK(!has(ev, UpstreamOwnerEventKind::Prepared) && !has(ev, UpstreamOwnerEventKind::BringUp) && !o.preparing());
+        CHECK(count(io, "release") == 1);
+    }
+    {
+        // Review of f810803d3 (3): the quit waits for an acquire the exit abandoned - its grant arrives inside the wait (+300 ms),
+        // is given back, the release is answered (+500 ms), then the exit goes on. The hook is the owner half of the production
+        // predicate (VpnConnectionTunnelControl::upstreamRequestsSettled: requestsOutstanding() == 0 && the client's releases).
+        FakeIo io;
+        UpstreamLeaseOwner o(&io);
+        o.setOptions(op);
+        o.begin(a, 1, std::nullopt, T, 1000);
+        const quint64 acq = io.last("acquire")->id;
+        o.abandonForExit(T + 10);
+        CHECK(o.requestsOutstanding() > 0); // the cancelled acquire is still out
+        qint64 clock = 0;
+        int pumps = 0;
+        quint64 rel = 0;
+        bool answered = false;
+        UpstreamQuitHooks h;
+        h.userStop = []() {};
+        h.stopped = []() { return true; };
+        h.releaseSettled = [&o]() { return o.requestsOutstanding() == 0; };
+        h.pump = [&](int ms) {
+            clock += ms;
+            ++pumps;
+            if (clock >= 300 && rel == 0) {
+                o.onAcquireReply(acq, granted(profile, sha, 3), T + clock);
+                if (const FakeIo::Call *r = io.last("release"))
+                    rel = r->id;
+            }
+            if (rel != 0 && clock >= 500 && !answered) {
+                answered = true;
+                o.onReleaseDone(rel, T + clock);
+            }
+        };
+        h.nowMs = [&clock]() { return clock; };
+        h.journal = [](const QString &) {};
+        CHECK(runUpstreamQuit(AppExitKind::Quit, true, /*upstreamSession=*/false, h));
+        CHECK(rel != 0 && answered && clock >= 500 && clock < 550 && o.requestsOutstanding() == 0);
+        // nothing pending (an own-node quit): no wait at all
+        FakeIo io2;
+        UpstreamLeaseOwner o2(&io2);
+        o2.setOptions(op);
+        UpstreamQuitHooks h2 = h;
+        h2.releaseSettled = [&o2]() { return o2.requestsOutstanding() == 0; };
+        clock = 0;
+        pumps = 0;
+        CHECK(!runUpstreamQuit(AppExitKind::Quit, true, false, h2) && pumps == 0);
+    }
+    {
+        // a provider session that is UP is not touched here (the quit's userStop ends it): no release, still active
+        FakeIo io;
+        UpstreamLeaseOwner o(&io);
+        o.setOptions(op);
+        o.begin(a, 1, std::nullopt, T, 1000);
+        CHECK(has(o.onAcquireReply(io.last("acquire")->id, granted(profile, sha, 3), T + 300), UpstreamOwnerEventKind::BringUp));
+        o.tunnelUp(T + 400);
+        const int released = count(io, "release");
+        CHECK(!o.startNotUp());
+        CHECK(o.abandonForExit(T + 500).isEmpty() && o.active() && count(io, "release") == released);
+    }
+}
+
 // Round 18 R1: the owner hands the client the hedge for exactly the acquire the machine sends before a possible provisional start
 // (LeaseAction::beforeProvisionalStart) of a session that has a pack entry to start from (provisionalFallback). Every other acquire waits
 // the full lease share - above all an ACTIVE session's re-acquire after its lease ran out (a direct request of a profile WITH a pack
@@ -5692,6 +5914,7 @@ int main(int argc, char **argv)
     orderFloorCheck();
     floorDenialRetry();
     hedgeDecision();
+    exitAbandonsStart();
     earlyRefusals();
     scanOfferedRows();
     quitEndsUpstreamSession();

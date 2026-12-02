@@ -257,6 +257,68 @@ bool ServiceEngine::leaveUpstreamNode(const QString &code, const QString &detail
     return true;
 }
 
+bool ServiceEngine::noteLiveRebuild(bool newRebuild)
+{
+    if (m_state != EngineState::Connected || m_owner.phase() != path::AttemptPhase::Connected || m_owner.running())
+        return false;
+    if (m_rebuildDeadline >= 0 && !newRebuild)
+        return false; // the wait runs already: a later sight of the same rebuild does not extend it
+    const path::AttemptTimings t = attemptTimings();
+    m_owner.setTimings(t);
+    path::PathKind kind = path::PathKind::OwnAwg;
+    if (const SubscriptionNode *n = findNode(m_currentNodeId))
+        kind = path::pathCandidateFromNode(*n).kind;
+    const qint64 boundMs = qint64(t.localBuildMs) + m_owner.startTimeoutMs(kind);
+    m_rebuildDeadline = m_owner.awakeMs() + boundMs;
+    m_rebuildLastTickMs = nowMs();
+    attemptJournal(QStringLiteral("rebuild_wait node=%1 bound_ms=%2")
+                       .arg(m_currentNodeId.isEmpty() ? QStringLiteral("?") : m_currentNodeId)
+                       .arg(boundMs));
+    return true;
+}
+
+void ServiceEngine::noteLiveSessionUp()
+{
+    if (m_rebuildDeadline >= 0)
+        endLiveRebuild(QStringLiteral("connected"));
+}
+
+void ServiceEngine::endLiveRebuild(const QString &why)
+{
+    if (m_rebuildDeadline < 0)
+        return;
+    m_rebuildDeadline = -1;
+    m_rebuildLastTickMs = -1;
+    attemptJournal(QStringLiteral("rebuild_end node=%1 why=%2")
+                       .arg(m_currentNodeId.isEmpty() ? QStringLiteral("?") : m_currentNodeId, why));
+}
+
+void ServiceEngine::judgeLiveRebuild()
+{
+    if (m_rebuildDeadline < 0)
+        return;
+    // The live session changed otherwise (the owner's own stop, the person's stop or start, a loss): the wait is over.
+    if (m_state != EngineState::Connected || m_owner.phase() != path::AttemptPhase::Connected || m_owner.running()) {
+        endLiveRebuild(QStringLiteral("session_changed"));
+        return;
+    }
+    const qint64 now = nowMs();
+    const path::AttemptTimings t = attemptTimings();
+    // A suspension (the gap does not count in the owner's awake time either): the platform's answer gets the resume
+    // grace a leg in flight gets, so a status that comes with the return is read before the bound is judged.
+    if (m_rebuildLastTickMs >= 0 && now - m_rebuildLastTickMs > t.clockJumpMs)
+        m_rebuildDeadline = std::max(m_rebuildDeadline, m_owner.awakeMs() + t.resumeGraceMs);
+    m_rebuildLastTickMs = now;
+    if (m_owner.awakeMs() < m_rebuildDeadline)
+        return;
+    m_rebuildDeadline = -1;
+    m_rebuildLastTickMs = -1;
+    appendSwitchLog(QStringLiteral("the rebuilt session on %1 did not come back in time: the attempt walks on")
+                        .arg(m_currentNodeId));
+    loseLiveSession(path::PathOutcome::NoHandshake, /*tunnelGone=*/false, /*restart=*/true,
+                    QStringLiteral("rebuilt session without handshake"));
+}
+
 void ServiceEngine::noteStartRefused(const QString &nodeId, const QString &code)
 {
     if (nodeId.isEmpty() || m_owner.phase() != path::AttemptPhase::Starting || m_owner.currentPath().id.id != nodeId)
@@ -356,7 +418,24 @@ path::SelectionContext ServiceEngine::ownerContext() const
     if (m_race.running())
         for (const QString &id : m_race.inFlightPathIds())
             c.crowd.insert(id, 0.0);
+    c.systemAsleep = !m_systemAwake; // AttemptOwner.h "System asleep" (SystemAwake.h)
     return c;
+}
+
+void ServiceEngine::setSystemAwake(bool awake)
+{
+    if (awake == m_systemAwake)
+        return;
+    m_systemAwake = awake;
+    attemptJournal(QStringLiteral("system_awake=%1 owner=%2 running=%3 leg=%4")
+                       .arg(int(awake))
+                       .arg(QLatin1String(path::attemptPhaseName(m_owner.phase())))
+                       .arg(int(m_owner.running()))
+                       .arg(m_owner.currentLeg().leg));
+    m_owner.setTimings(attemptTimings());
+    // The owner learns of the edge now, not at the next tick: asleep - a running check is void and its clock stands;
+    // awake - it takes the step it held, once.
+    feedOwner(path::AttemptEvent::tick(nowMs()));
 }
 
 void ServiceEngine::attemptJournal(const QString &line)
@@ -396,6 +475,14 @@ void ServiceEngine::applyOwnerEffects(const QList<path::AttemptEffect> &effects)
     for (const path::AttemptEffect &e : effects) {
         switch (e.type) {
         case path::EffectType::StartPath: {
+            if (m_exiting) {
+                // Round mac-D4: the app's exit has begun - the leg is not raised (no tunnel, no seat request); the owner
+                // hears it ended with nothing proven and walks to its end the same way.
+                appendSwitchLog(QStringLiteral("leg %1 not raised: the app is exiting").arg(e.path.id.id));
+                m_ownerQueue << path::AttemptEvent::pathFailed(nowMs(), e.stamp, path::PathOutcome::Inconclusive,
+                                                               /*tunnelGone=*/true);
+                break;
+            }
             const SubscriptionNode *n = findNode(e.path.id.id);
             // pick=proof: the path a race proof named (AttemptOwner.h "Lead"); pick=order: the head of the order
             attemptJournal(QStringLiteral("attempt_leg attempt=%1 net_gen=%2 leg=%3 node=%4 kind=%5 timeout_ms=%6 "
@@ -590,6 +677,7 @@ void ServiceEngine::attemptTick()
     if (m_race.running())
         applyRaceEffects(m_race.tick(nowMs()));
     feedOwner(path::AttemptEvent::tick(nowMs()));
+    judgeLiveRebuild(); // F2: after the tick - an answer the platform gave by now wins over the bound
 }
 
 // ---- Stage 2: the probe race (path/PathRace.h) ------------------------------------------------------------------
@@ -871,6 +959,7 @@ void ServiceEngine::applyRaceEffects(const QList<path::RaceEffect> &effects)
 
 void ServiceEngine::loseLiveSession(path::PathOutcome outcome, bool tunnelGone, bool restart, const QString &why)
 {
+    endLiveRebuild(QStringLiteral("session_lost")); // F2: whatever ends the live session ends a rebuild's wait
     attemptJournal(QStringLiteral("live_lost node=%1 outcome=%2 tunnel_gone=%3 failover=%4 why=%5")
                        .arg(m_currentNodeId.isEmpty() ? QStringLiteral("?") : m_currentNodeId,
                             QLatin1String(path::pathOutcomeName(outcome)))
@@ -1298,6 +1387,10 @@ bool ServiceEngine::connect(QString &error)
         m_state = EngineState::Error;
         return false;
     }
+    if (m_exiting) { // round mac-D4: the app's exit has begun - no new attempt
+        error = QStringLiteral("the app is exiting");
+        return false;
+    }
     m_modeGate.sessionStartedByUs(); // 5.1.109 (S4.1): never re-judged as an adopted session
     m_attemptAfterLiveLoss = false;
     m_owner.setTimings(attemptTimings());
@@ -1609,6 +1702,9 @@ bool ServiceEngine::onTunnelConnected() // AVPN
         feedOwner(path::AttemptEvent::tunnelUp(nowMs(), m_owner.currentLeg()));
         return true;
     }
+    // F2: the rebuild of the live session reports its tunnel up - the wait ends, nothing else changes.
+    if (m_owner.phase() == path::AttemptPhase::Connected)
+        noteLiveSessionUp();
     // A Connected of a leg being stopped (a late answer of the platform) is not a session: nothing to adopt.
     return m_owner.phase() == path::AttemptPhase::Stopping && !m_facadeStop;
 }
@@ -1899,6 +1995,7 @@ bool ServiceEngine::onLocalBuild(LocalBuildReport report, quint64 leg)
 // StoppedByUser once the stop is confirmed (onTunnelDisconnected); the ledger is not touched.
 void ServiceEngine::requestStop() // AVPN
 {
+    endLiveRebuild(QStringLiteral("person_stop")); // F2: the person's Stop ends a rebuild's wait; nothing fires later
     m_sessionHintNodeId.clear();
     m_sessionHintProto.clear();
     m_sessionHintEndpoint.clear();

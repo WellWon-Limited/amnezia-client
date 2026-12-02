@@ -22,6 +22,7 @@
 #include <QThread>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <memory>
 #include <cstring>
@@ -30,10 +31,12 @@
 #include <utility>
 
 #ifdef Q_OS_MACOS
+    #include <arpa/inet.h>
     #include <csignal>
     #include <libproc.h>
     #include <net/if.h>
     #include <net/route.h>
+    #include <netinet/in.h>
     #include <spawn.h>
     #include <sys/wait.h>
 extern char **environ;
@@ -123,6 +126,11 @@ struct Harness {
     }();
     std::unique_ptr<TribeScanHost> host;
     quint64 nextId = 1;
+    // The uplink's half routes: what armRoutes answers (guarded by uplinkMutex; result 0 = not needed, noted only
+    // when it is not 0, so the order lists of the other checks stay as they are), the leftover clears counted.
+    TribeScanRouteArm routeArm;
+    std::atomic<int> routeClears{0};
+    QList<quint32> unrouted; // entry addresses a pinned socket cannot reach (guarded by uplinkMutex)
 
     Harness()
     {
@@ -136,6 +144,20 @@ struct Harness {
             return armResult.load();
         };
         d.disarmFirewall = []() { fake::engine().note(QStringLiteral("disarm")); };
+        d.armRoutes = [this](const TribeScanUplink &u) {
+            QMutexLocker l(&uplinkMutex);
+            if (routeArm.result != 0)
+                fake::engine().note(QStringLiteral("routes:arm:%1").arg(u.index));
+            return routeArm;
+        };
+        d.disarmRoutes = [](const QList<TribeScanHalfRoute> &added) {
+            fake::engine().note(QStringLiteral("routes:disarm:%1").arg(added.size()));
+        };
+        d.clearLeftoverRoutes = [this]() { ++routeClears; };
+        d.pinnedRoute = [this](int, quint32 ip) {
+            QMutexLocker l(&uplinkMutex);
+            return !unrouted.contains(ip);
+        };
         d.killProbeChildren = [this]() {
             fake::engine().note(QStringLiteral("kill"));
             TribeScanKillResult k;
@@ -158,6 +180,11 @@ struct Harness {
     {
         QMutexLocker l(&uplinkMutex);
         uplink = u;
+    }
+    void setRouteArm(const TribeScanRouteArm &a)
+    {
+        QMutexLocker l(&uplinkMutex);
+        routeArm = a;
     }
     // Submits and waits for the reply; returns the slot's code, the reply in *out.
     int send(const QByteArray &message, QByteArray *out = nullptr, int waitMs = 3000)
@@ -715,6 +742,47 @@ static void generation()
     CHECK_EQ(changed, 1);
     h.host->notePathEvent(false); // nothing moved
     CHECK_EQ(changed, 1);
+    // Round mac-D2 (device round D 10:24:24): a route-table read that failed is unknown, never a path fact - the
+    // generation stays; the uplink read right after it is the same path.
+    {
+        TribeScanUplink unreadable;
+        unreadable.unreadable = true;
+        h.setUplink(unreadable);
+        h.host->notePathEvent(false);
+        CHECK_EQ(changed, 1);
+        h.setUplink(phys());
+        h.host->notePathEvent(false);
+        CHECK_EQ(changed, 1);
+    }
+    // Review of 25fc28096 (finding 4, round mac-D3): a loss the routing socket confirmed (the uplink went down, its
+    // address or default went) while the table cannot be read is deferred, never erased: the next readable sample
+    // moves the generation even when the uplink came back with the same address and router (equal fingerprint).
+    {
+        Harness hl;
+        int moves = 0;
+        QObject::connect(hl.host.get(), &IpcScanInterfaceSource::scanGenerationChanged, hl.host.get(), [&](const QString &) { ++moves; });
+        hl.host->notePathEvent(false); // the baseline
+        TribeScanUplink unreadable;
+        unreadable.unreadable = true;
+        hl.setUplink(unreadable);
+        hl.host->notePathEvent(true); // the loss, read at the same moment the dump failed
+        CHECK_EQ(moves, 0);           // no verdict without a table
+        hl.setUplink(phys());         // back, same address and router
+        hl.host->notePathEvent(false);
+        CHECK_EQ(moves, 1);           // the deferred loss is applied
+        hl.host->notePathEvent(false);
+        CHECK_EQ(moves, 1);           // once
+        // Round mac-D4: the readable sample right after carries its own loss - one move for both, the pending one is
+        // consumed with it (it used to survive the short-circuit and move the generation again one sample later).
+        hl.setUplink(unreadable);
+        hl.host->notePathEvent(true);
+        CHECK_EQ(moves, 1);
+        hl.setUplink(phys());
+        hl.host->notePathEvent(true);
+        CHECK_EQ(moves, 2);
+        hl.host->notePathEvent(false); // the same fingerprint, no loss: nothing
+        CHECK_EQ(moves, 2);
+    }
 
     fake::engine().reply = [](const QByteArray &, const QByteArray &) { return QByteArray(R"({"type":"scan_ack","scan_id":"g","accepted":0,"mem_mb":null})"); };
     CHECK_EQ(h.send(R"({"action":"scan_freeze","scan_id":"g"})"), 0);
@@ -1306,6 +1374,698 @@ static void logPrivacy(const QString &vectorsPath)
     std::printf("log: %d service lines checked against %lld markers\n", lines, qlonglong(secrets.size()));
 }
 
+// --- the uplink's half routes for pinned probe sockets (round mac-C: under AmneziaWG every pinned probe had no route) ---
+
+#ifdef Q_OS_MACOS
+// One AF_INET route-table entry as NET_RT_DUMP writes it: rt_msghdr, then DST, GATEWAY, NETMASK (each rounded to 4).
+// maskLen = the trimmed netmask sockaddr's length (0 = a /0 mask, 5 = a /1 mask as the kernel keeps it), -1 = none.
+static QByteArray dumpEntry(int flags, int index, quint32 dst, bool gwInet, quint32 gw, int maskLen, quint8 maskByte = 0x80)
+{
+    const auto inet = [](quint32 a) {
+        sockaddr_in s{};
+        s.sin_len = sizeof(s);
+        s.sin_family = AF_INET;
+        s.sin_addr.s_addr = htonl(a);
+        return QByteArray(reinterpret_cast<const char *>(&s), sizeof(s));
+    };
+    QByteArray body = inet(dst);
+    int addrs = RTA_DST | RTA_GATEWAY;
+    if (gwInet) {
+        body += inet(gw);
+    } else {
+        QByteArray link(20, '\0'); // a sockaddr_dl (the tunnel's link): AF_LINK
+        link[0] = char(20);
+        link[1] = char(AF_LINK);
+        body += link;
+    }
+    if (maskLen >= 0) {
+        addrs |= RTA_NETMASK;
+        QByteArray mask(maskLen > 0 ? 8 : 4, '\0');
+        mask[0] = char(maskLen);
+        if (maskLen >= 5)
+            mask[4] = char(maskByte);
+        body += mask;
+    }
+    rt_msghdr h{};
+    h.rtm_version = RTM_VERSION;
+    h.rtm_type = RTM_GET;
+    h.rtm_flags = flags;
+    h.rtm_index = u_short(index);
+    h.rtm_addrs = addrs;
+    h.rtm_msglen = u_short(sizeof(h) + size_t(body.size()));
+    return QByteArray(reinterpret_cast<const char *>(&h), sizeof(h)) + body;
+}
+
+static quint32 saAt(const QByteArray &m, qsizetype off)
+{
+    sockaddr_in s{};
+    std::memcpy(&s, m.constData() + off, sizeof(s));
+    return ntohl(s.sin_addr.s_addr);
+}
+#endif
+
+#ifdef Q_OS_MACOS
+// The kernel and the disk as the half routes see them (review N2, N3): a route table (dumped as NET_RT_DUMP writes it),
+// pinned lookups judged from it the way the kernel did on the test Mac (an unscoped route of another interface hides the
+// primary default for its addresses unless a route scoped to the pinned interface covers them), the ownership record on
+// a disk, and a kill switch of the process: after `budget` mutations (route writes, record writes) the process is dead
+// - nothing it does changes the kernel or the disk any more.
+struct FakeKernel {
+    struct Route {
+        quint32 dst = 0;
+        int prefix = 0;   // 32 = host
+        int flags = 0;
+        int ifindex = 0;
+        quint32 gw = 0;   // 0 = a link gateway
+    };
+    QList<Route> routes;
+    QByteArray disk;
+    bool diskFails = false;
+    QHash<quint32, int> addError;    // dst -> errno of an add (EEXIST: someone else's route arrives just then)
+    QHash<quint32, int> deleteError; // dst -> errno of a delete
+    int budget = -1;                 // mutations left before the process dies; -1 = never
+    QStringList writes;
+    static constexpr int kUp = 7;
+    static constexpr quint32 kRouter = 0xC0000201u;
+
+    bool alive() { return budget != 0; }
+    void spend() { if (budget > 0) --budget; }
+    static quint32 maskOf(int prefix) { return prefix == 0 ? 0u : 0xFFFFFFFFu << (32 - prefix); }
+    void add(quint32 dst, int prefix, int flags, int ifindex, quint32 gw = 0)
+    {
+        routes << Route{dst, prefix, flags | RTF_UP | (prefix == 32 ? RTF_HOST : 0), ifindex, gw};
+    }
+    void defaultOff()   // the VPN off: the primary default, loopback, link-local, multicast, the LAN
+    {
+        add(0, 0, RTF_GATEWAY | RTF_STATIC, kUp, kRouter);
+        add(0x7F000000u, 8, RTF_STATIC, 1);
+        add(0xA9FE0000u, 16, RTF_STATIC, kUp);
+        add(0xE0000000u, 4, RTF_STATIC, kUp);
+        add(0xC0000200u, 24, 0, kUp);
+    }
+    void awgTunnel(int utun = 20)
+    {
+        add(0x00000000u, 1, RTF_STATIC, utun);
+        add(0x80000000u, 1, RTF_STATIC, utun);
+    }
+    bool hasHalf(quint32 dst, int ifindex, quint32 gw) const
+    {
+        for (const Route &r : routes)
+            if (r.dst == dst && r.prefix == 1 && (r.flags & RTF_IFSCOPE) && r.ifindex == ifindex && r.gw == gw)
+                return true;
+        return false;
+    }
+    int halves() const // scoped half routes on the uplink
+    {
+        int n = 0;
+        for (const Route &r : routes)
+            n += (r.prefix == 1 && (r.flags & RTF_IFSCOPE) && r.ifindex == kUp) ? 1 : 0;
+        return n;
+    }
+    QByteArray dump() const
+    {
+        QByteArray out;
+        for (const Route &r : routes) {
+            const int maskLen = r.prefix == 32 ? -1 : (r.prefix == 0 ? 0 : 5 + (r.prefix > 8) + (r.prefix > 16) + (r.prefix > 24));
+            QByteArray e = dumpEntry(r.flags | (r.gw ? RTF_GATEWAY : 0), r.ifindex, r.dst, r.gw != 0, r.gw, qMin(maskLen, 5),
+                                     quint8(maskOf(r.prefix) >> 24));
+            out += e;
+        }
+        return out;
+    }
+    bool pinned(int ifindex, quint32 dst) const
+    {
+        int best = -1;
+        bool bestOk = false;
+        for (const Route &r : routes) {
+            const bool mine = (r.flags & RTF_IFSCOPE) && r.ifindex == ifindex;
+            if ((dst & maskOf(r.prefix)) != r.dst || r.prefix < best || (r.prefix == best && !mine))
+                continue; // the longest match; at an equal length a route scoped to the pinned interface wins
+            if (r.flags & RTF_IFSCOPE) {
+                if (r.ifindex != ifindex)
+                    continue;
+                best = r.prefix;
+                bestOk = true;
+            } else if (r.prefix == 0 || r.ifindex == ifindex) {
+                best = r.prefix;
+                bestOk = r.ifindex == ifindex;
+            } else {
+                best = r.prefix;
+                bestOk = false; // another interface's route hides the primary default
+            }
+        }
+        return bestOk;
+    }
+    TribeScanRouteOps ops()
+    {
+        TribeScanRouteOps o;
+        o.pinned = [this](int ifindex, quint32 dst) { return pinned(ifindex, dst); };
+        o.table = [this]() { return dump(); };
+        o.recordRead = [this]() { return disk; };
+        o.recordWrite = [this](const QByteArray &b) {
+            if (!alive())
+                return true; // a dead process believes nothing
+            spend();
+            if (diskFails)
+                return false;
+            disk = b;
+            return true;
+        };
+        o.write = [this](bool add, const TribeScanHalfRoute &r) {
+            if (!alive())
+                return 0;
+            spend();
+            writes << QStringLiteral("%1:%2").arg(add ? QStringLiteral("add") : QStringLiteral("del")).arg(r.dst == 0 ? 0 : 128);
+            if (add) {
+                const int e = addError.value(r.dst, 0);
+                if (e == EEXIST || hasHalf(r.dst, r.ifindex, r.gateway) || hasHalf(r.dst, r.ifindex, 0)) {
+                    if (!hasHalf(r.dst, r.ifindex, r.gateway))
+                        routes << Route{r.dst, 1, RTF_UP | RTF_IFSCOPE | RTF_STATIC | RTF_GATEWAY, r.ifindex, r.gateway};
+                    return EEXIST;
+                }
+                if (e != 0)
+                    return e;
+                routes << Route{r.dst, 1, RTF_UP | RTF_IFSCOPE | RTF_STATIC | RTF_GATEWAY, r.ifindex, r.gateway};
+                return 0;
+            }
+            if (const int e = deleteError.value(r.dst, 0))
+                return e;
+            for (int i = 0; i < routes.size(); ++i)
+                if (routes.at(i).dst == r.dst && routes.at(i).prefix == 1 && (routes.at(i).flags & RTF_IFSCOPE)
+                    && routes.at(i).ifindex == r.ifindex) {
+                    routes.removeAt(i);
+                    return 0;
+                }
+            return ESRCH;
+        };
+        return o;
+    }
+};
+#endif
+
+static void uplinkRoutes()
+{
+#ifdef Q_OS_MACOS
+    // The message the service writes: RTM_ADD / RTM_DELETE of one half, scoped to the uplink.
+    TribeScanHalfRoute hi;
+    hi.dst = kTribeScanHalfHigh;
+    hi.gateway = 0xC0000201u; // 192.0.2.1
+    hi.ifindex = 7;
+    for (const bool add : {true, false}) {
+        const QByteArray m = tribeScanHalfRouteMessage(add, hi, 42);
+        rt_msghdr h{};
+        CHECK(m.size() == qsizetype(sizeof(h) + 3 * sizeof(sockaddr_in)));
+        if (m.size() < qsizetype(sizeof(h) + 3 * sizeof(sockaddr_in)))
+            continue;
+        std::memcpy(&h, m.constData(), sizeof(h));
+        CHECK_EQ(int(h.rtm_msglen), int(m.size()));
+        CHECK_EQ(int(h.rtm_version), RTM_VERSION);
+        CHECK_EQ(int(h.rtm_type), add ? RTM_ADD : RTM_DELETE);
+        CHECK_EQ(int(h.rtm_index), 7);
+        CHECK_EQ(h.rtm_seq, 42);
+        CHECK_EQ(h.rtm_addrs, RTA_DST | RTA_GATEWAY | RTA_NETMASK);
+        CHECK_EQ(h.rtm_flags, RTF_UP | RTF_GATEWAY | RTF_STATIC | RTF_IFSCOPE);
+        CHECK_EQ(saAt(m, sizeof(h)), kTribeScanHalfHigh);
+        CHECK_EQ(saAt(m, sizeof(h) + sizeof(sockaddr_in)), 0xC0000201u);
+        CHECK_EQ(saAt(m, sizeof(h) + 2 * sizeof(sockaddr_in)), 0x80000000u); // a /1 mask
+    }
+
+    // The route table: the default's IPv4 router per interface (the uplink's router when getGatewayAndIface
+    // hands an IPv6 gateway).
+    const int scoped = RTF_UP | RTF_GATEWAY | RTF_STATIC | RTF_IFSCOPE;
+    const QByteArray dump = dumpEntry(RTF_UP | RTF_GATEWAY | RTF_STATIC, 7, 0, true, 0xC0000201u, 0)   // primary default en7
+                            + dumpEntry(scoped, 9, 0, true, 0xC6336401u, 0)                          // scoped default en9
+                            + dumpEntry(RTF_UP | RTF_STATIC, 20, 0, false, 0, 5)                     // the tunnel's 0/1
+                            + dumpEntry(scoped, 7, kTribeScanHalfLow, true, 0xC0000201u, 5)          // a half route
+                            + dumpEntry(scoped, 11, 0x0A000000u, true, 0xC0000201u, 5, 0xFF);        // 10/8 on en11
+    CHECK_EQ(tribeScanDefaultRouter(dump, 7), 0xC0000201u);
+    CHECK_EQ(tribeScanDefaultRouter(dump, 9), 0xC6336401u); // a scoped default when there is no primary one
+    CHECK_EQ(tribeScanDefaultRouter(dump, 20), 0u);         // the tunnel has no IPv4 router
+    CHECK_EQ(tribeScanDefaultRouter(dump, 11), 0u);         // a /8 is no default
+    CHECK_EQ(tribeScanDefaultRouter(dump.left(dump.size() - 3), 7), 0xC0000201u); // a cut dump: no read past its end
+    CHECK_EQ(tribeScanDefaultRouter(QByteArray(), 7), 0u);
+    // The uplink itself from the same dump (round mac-D2: readUplink no longer uses the helper that gave up when the
+    // table grew): the primary default wins over a scoped one, the tunnel's 0/1 and the scoped half routes.
+    {
+        const QByteArray first = dumpEntry(scoped, 7, kTribeScanHalfLow, true, 0xC0000201u, 5)    // a half route first
+                                 + dumpEntry(RTF_UP | RTF_STATIC, 20, 0, false, 0, 5)             // the tunnel's 0/1
+                                 + dumpEntry(scoped, 9, 0, true, 0xC6336401u, 0)                  // scoped default en9
+                                 + dumpEntry(RTF_UP | RTF_GATEWAY | RTF_STATIC, 7, 0, true, 0xC0000201u, 0); // primary en7
+        TribeScanDefaultRoute d = tribeScanPrimaryDefault(first);
+        CHECK_EQ(d.ifindex, 7);
+        CHECK_EQ(d.gateway, 0xC0000201u);
+        d = tribeScanPrimaryDefault(dumpEntry(scoped, 9, 0, true, 0xC6336401u, 0)); // only a scoped default
+        CHECK_EQ(d.ifindex, 9);
+        CHECK_EQ(d.gateway, 0xC6336401u);
+        d = tribeScanPrimaryDefault(dumpEntry(scoped, 7, kTribeScanHalfLow, true, 0xC0000201u, 5)
+                                    + dumpEntry(RTF_UP | RTF_STATIC, 20, 0, false, 0, 5)); // halves and a link gateway only
+        CHECK_EQ(d.ifindex, 0);
+        CHECK_EQ(tribeScanPrimaryDefault(QByteArray()).ifindex, 0);
+    }
+
+    // The scoped half routes this process writes are no path fact - the kernel's delete report of one (as the test Mac
+    // showed it: GATEWAY, STATIC, PRCLONING, IFSCOPE, CONDEMNED, the /1 mask trimmed to 5 bytes) read as a loss of the
+    // uplink and moved the generation after every scan; anyone else's still counts, and so does any other route.
+    const auto report = [](int type, int pid, int flags, quint32 dst, int maskLen, quint8 maskByte) {
+        QByteArray m = dumpEntry(flags, 7, dst, true, 0xC0000201u, maskLen, maskByte);
+        rt_msghdr h{};
+        std::memcpy(&h, m.constData(), sizeof(h));
+        h.rtm_type = u_char(type);
+        h.rtm_pid = pid;
+        std::memcpy(m.data(), &h, sizeof(h));
+        return m;
+    };
+    const int deleted = RTF_GATEWAY | RTF_DONE | RTF_STATIC | RTF_PRCLONING | RTF_IFSCOPE | RTF_CONDEMNED;
+    const auto ev = [](const QByteArray &m, qint64 pid) { return tribeScanRouteEvent(m.constData(), m.size(), 7, pid); };
+    for (const quint32 half : {kTribeScanHalfLow, kTribeScanHalfHigh}) {
+        TribeScanRouteEvent e = ev(report(RTM_DELETE, 4242, deleted, half, 5, 0x80), 4242);
+        CHECK(!e.resample && !e.loss);
+        e = ev(report(RTM_ADD, 4242, RTF_UP | RTF_GATEWAY | RTF_DONE | RTF_STATIC | RTF_IFSCOPE, half, 5, 0x80), 4242);
+        CHECK(!e.resample && !e.loss);
+        e = ev(report(RTM_DELETE, 4243, deleted, half, 5, 0x80), 4242); // another process's
+        CHECK(e.resample && e.loss);
+    }
+    TribeScanRouteEvent e = ev(report(RTM_DELETE, 4242, RTF_GATEWAY | RTF_DONE | RTF_STATIC, kTribeScanHalfLow, 5, 0x80), 4242);
+    CHECK(e.resample && e.loss); // not scoped: not one of these
+    e = ev(report(RTM_DELETE, 4242, deleted, 0, 0, 0), 4242);
+    CHECK(e.resample && e.loss); // a scoped default of the uplink: a path fact
+    e = ev(report(RTM_DELETE, 4242, deleted, 0x0A000000u, 5, 0xFF), 4242);
+    CHECK(e.resample && e.loss); // a scoped /8: not a half
+    e = ev(report(RTM_DELETE, 4242, deleted, kTribeScanHalfHigh, 5, 0x80), -1);
+    CHECK(e.resample && e.loss); // no pid given (the tests above): as before
+#endif
+
+    // The record of what was added: written as it was, read back as it was; anything else in it is dropped.
+    {
+        TribeScanHalfRoute lo;
+        lo.dst = kTribeScanHalfLow;
+        lo.gateway = 0xC0000201u;
+        lo.ifindex = 11;
+        TribeScanHalfRoute up = lo;
+        up.dst = kTribeScanHalfHigh;
+        const QByteArray rec = tribeScanHalfRoutesRecord({lo, up});
+        CHECK_EQ(rec, QByteArray("half 0 c0000201 11\nhalf 80000000 c0000201 11\n"));
+        CHECK(tribeScanParseHalfRoutesRecord(rec) == (QList<TribeScanHalfRoute>{lo, up}));
+        CHECK(tribeScanHalfRoutesRecord({}).isEmpty());
+        CHECK(tribeScanParseHalfRoutesRecord("half a000000 c0000201 11\n"        // not a half
+                                             "half 0 0 11\n"                     // no gateway
+                                             "half 0 c0000201 0\n"               // no interface
+                                             "full 0 c0000201 11\n"              // not a record line
+                                             "half 0 c0000201 11 extra\n"
+                                             "half 0 c0000201 11\nhalf 0 c0000201 11\n") // a duplicate
+              == (QList<TribeScanHalfRoute>{lo}));
+        CHECK(tribeScanParseHalfRoutesRecord(QByteArray(5000, 'x')).isEmpty());
+    }
+
+#ifdef Q_OS_MACOS
+    // Review N2: the need is read from the table, half by half - never from one sample address.
+    {
+        FakeKernel k;
+        k.defaultOff();
+        TribeScanHalfNeed n = tribeScanHalvesNeeded(k.dump(), FakeKernel::kUp);
+        CHECK(!n.low && !n.high); // the VPN off: loopback, link-local, multicast and the LAN hide nothing
+        k.awgTunnel();
+        n = tribeScanHalvesNeeded(k.dump(), FakeKernel::kUp);
+        CHECK(n.low && n.high); // AmneziaWG
+        k.add(0x01010101u, 32, RTF_STATIC | RTF_GATEWAY, FakeKernel::kUp, FakeKernel::kRouter); // an exclusion 1.1.1.1/32
+        n = tribeScanHalvesNeeded(k.dump(), FakeKernel::kUp);
+        CHECK(n.low && n.high);                       // the exclusion does not unhide the rest of the low half
+        CHECK(k.pinned(FakeKernel::kUp, kTribeScanTestLow)); // ... though the old sample address now routes
+        CHECK(!k.pinned(FakeKernel::kUp, 0x05050505u));      // ... and its neighbours do not
+        FakeKernel x;
+        x.defaultOff();
+        for (int p = 1; p <= 7; ++p) // an Xray tun's split 1/8 .. 64/2, 128/1
+            x.add(p == 1 ? 0x80000000u : (0x80000000u >> (p - 1)), p == 1 ? 1 : p, RTF_STATIC, 22);
+        n = tribeScanHalvesNeeded(x.dump(), FakeKernel::kUp);
+        CHECK(n.low && n.high); // a finer split hides both halves too
+        x.routes << FakeKernel::Route{kTribeScanHalfLow, 1, RTF_UP | RTF_IFSCOPE | RTF_STATIC | RTF_GATEWAY, FakeKernel::kUp, FakeKernel::kRouter};
+        x.routes << FakeKernel::Route{kTribeScanHalfHigh, 1, RTF_UP | RTF_IFSCOPE | RTF_STATIC | RTF_GATEWAY, FakeKernel::kUp, FakeKernel::kRouter};
+        n = tribeScanHalvesNeeded(x.dump(), FakeKernel::kUp);
+        CHECK(!n.low && !n.high); // ... and the Xray session's own scoped pair serves them
+        FakeKernel h;
+        h.defaultOff();
+        h.add(0x08080808u, 32, RTF_STATIC | RTF_GATEWAY, 20, 0x0A000001u); // a host route into a tunnel
+        h.add(0xC6336402u, 32, RTF_WASCLONED | RTF_GATEWAY, 20, 0x0A000001u); // a clone: churn, ignored
+        n = tribeScanHalvesNeeded(h.dump(), FakeKernel::kUp);
+        CHECK(n.low && !n.high);
+        FakeKernel sd;
+        sd.defaultOff();
+        sd.awgTunnel();
+        sd.add(0, 0, RTF_STATIC | RTF_GATEWAY | RTF_IFSCOPE, FakeKernel::kUp, FakeKernel::kRouter); // a scoped default
+        n = tribeScanHalvesNeeded(sd.dump(), FakeKernel::kUp);
+        CHECK(!n.low && !n.high);
+    }
+
+    // The arm: nothing when the table serves pinned sockets; both halves under AmneziaWG (with an exclusion too).
+    TribeScanUplink u = phys();
+    {
+        FakeKernel k; // the VPN off
+        k.defaultOff();
+        const TribeScanRouteArm a = tribeScanArmHalfRoutes(u, FakeKernel::kRouter, k.ops());
+        CHECK(a.result == 0 && a.added.isEmpty() && k.writes.isEmpty() && k.disk.isEmpty());
+    }
+    {
+        FakeKernel k; // AmneziaWG + an exclusion 1.1.1.1/32 via the uplink: the old sample test added only the high half
+        k.defaultOff();
+        k.awgTunnel();
+        k.add(0x01010101u, 32, RTF_STATIC | RTF_GATEWAY, FakeKernel::kUp, FakeKernel::kRouter);
+        const TribeScanRouteArm a = tribeScanArmHalfRoutes(u, FakeKernel::kRouter, k.ops());
+        CHECK_EQ(a.result, 1);
+        CHECK_EQ(k.writes, (QStringList{QStringLiteral("add:0"), QStringLiteral("add:128")}));
+        CHECK(a.added.size() == 2 && k.halves() == 2);
+        CHECK(k.pinned(FakeKernel::kUp, 0x05050505u) && k.pinned(FakeKernel::kUp, 0xC6336401u));
+        CHECK(tribeScanParseHalfRoutesRecord(k.disk) == a.added); // recorded: exactly what was added
+        CHECK(tribeScanRemoveHalfRoutes(a.added, k.ops()).isEmpty());
+        CHECK(k.halves() == 0 && k.disk.isEmpty());
+    }
+    {
+        FakeKernel k; // someone's low half arrives between the table read and our add: never ours
+        k.defaultOff();
+        k.awgTunnel();
+        k.addError.insert(kTribeScanHalfLow, EEXIST);
+        const TribeScanRouteArm a = tribeScanArmHalfRoutes(u, FakeKernel::kRouter, k.ops());
+        CHECK(a.result == 1 && a.added.size() == 1 && a.added.first().dst == kTribeScanHalfHigh);
+        CHECK(tribeScanParseHalfRoutesRecord(k.disk) == a.added);
+        tribeScanRemoveHalfRoutes(a.added, k.ops());
+        CHECK(k.halves() == 1 && k.disk.isEmpty()); // someone's stays
+    }
+    {
+        FakeKernel k; // the second add fails: the first goes again, nothing recorded, fail closed
+        k.defaultOff();
+        k.awgTunnel();
+        k.addError.insert(kTribeScanHalfHigh, EPERM);
+        const TribeScanRouteArm a = tribeScanArmHalfRoutes(u, FakeKernel::kRouter, k.ops());
+        CHECK(a.result == -1 && a.added.isEmpty() && k.halves() == 0 && k.disk.isEmpty());
+        CHECK_EQ(k.writes, (QStringList{QStringLiteral("add:0"), QStringLiteral("add:128"), QStringLiteral("del:0")}));
+    }
+    {
+        FakeKernel k; // the intent cannot be made durable: nothing is added
+        k.defaultOff();
+        k.awgTunnel();
+        k.diskFails = true;
+        const TribeScanRouteArm a = tribeScanArmHalfRoutes(u, FakeKernel::kRouter, k.ops());
+        CHECK(a.result == -1 && k.writes.isEmpty() && k.halves() == 0);
+    }
+    {
+        FakeKernel k; // needed, no IPv4 router anywhere: nothing written, fail closed
+        k.awgTunnel();
+        const TribeScanRouteArm a = tribeScanArmHalfRoutes(u, 0, k.ops());
+        CHECK(a.result == -1 && k.writes.isEmpty() && k.disk.isEmpty());
+    }
+    {
+        FakeKernel k; // the router from the table when the uplink's gateway is not IPv4
+        k.defaultOff();
+        k.awgTunnel();
+        const TribeScanRouteArm a = tribeScanArmHalfRoutes(u, 0, k.ops());
+        CHECK(a.result == 1 && a.added.size() == 2 && a.added.first().gateway == FakeKernel::kRouter);
+    }
+    {
+        FakeKernel k;
+        TribeScanUplink bad = u;
+        bad.name = QStringLiteral("utun4");
+        const TribeScanRouteArm a = tribeScanArmHalfRoutes(bad, FakeKernel::kRouter, k.ops());
+        CHECK(a.result == 0 && k.writes.isEmpty());
+    }
+
+    // Review N3: the record is an intent log. A kill between ANY two mutations of an arm or a removal leaves nothing of
+    // ours behind once the next service start recovers - and a route of someone else is never touched.
+    for (int kill = 0; kill <= 4; ++kill) {
+        FakeKernel k;
+        k.defaultOff();
+        k.awgTunnel();
+        k.budget = kill; // dies after `kill` mutations of the arm (intent, add, add, ...)
+        tribeScanArmHalfRoutes(u, FakeKernel::kRouter, k.ops());
+        k.budget = -1; // the next service instance
+        tribeScanRecoverHalfRoutes(k.ops());
+        if (k.halves() != 0 || !k.disk.isEmpty())
+            std::fprintf(stderr, "  kill after %d mutations of an arm: halves %d record '%s'\n", kill, k.halves(), k.disk.constData());
+        CHECK(k.halves() == 0 && k.disk.isEmpty());
+    }
+    for (int kill = 0; kill <= 3; ++kill) {
+        FakeKernel k;
+        k.defaultOff();
+        k.awgTunnel();
+        const TribeScanRouteArm a = tribeScanArmHalfRoutes(u, FakeKernel::kRouter, k.ops());
+        CHECK(a.result == 1);
+        k.budget = kill; // dies inside the removal (del, del, record)
+        tribeScanRemoveHalfRoutes(a.added, k.ops());
+        k.budget = -1;
+        tribeScanRecoverHalfRoutes(k.ops());
+        CHECK(k.halves() == 0 && k.disk.isEmpty());
+    }
+    {
+        FakeKernel k; // an Xray session's pair (not recorded) is never removed by a recovery or by our removal
+        k.defaultOff();
+        k.awgTunnel();
+        k.routes << FakeKernel::Route{kTribeScanHalfLow, 1, RTF_UP | RTF_IFSCOPE | RTF_STATIC | RTF_GATEWAY, FakeKernel::kUp, FakeKernel::kRouter};
+        k.routes << FakeKernel::Route{kTribeScanHalfHigh, 1, RTF_UP | RTF_IFSCOPE | RTF_STATIC | RTF_GATEWAY, FakeKernel::kUp, FakeKernel::kRouter};
+        const TribeScanRouteArm a = tribeScanArmHalfRoutes(u, FakeKernel::kRouter, k.ops());
+        CHECK(a.result == 0 && k.writes.isEmpty() && k.disk.isEmpty()); // served: nothing recorded
+        tribeScanRecoverHalfRoutes(k.ops());
+        CHECK(k.halves() == 2);
+    }
+    {
+        FakeKernel k; // the record names a route that someone has since replaced (another gateway): forgotten, kept
+        k.defaultOff();
+        TribeScanHalfRoute rec;
+        rec.dst = kTribeScanHalfLow;
+        rec.gateway = FakeKernel::kRouter;
+        rec.ifindex = FakeKernel::kUp;
+        k.disk = tribeScanHalfRoutesRecord({rec});
+        k.routes << FakeKernel::Route{kTribeScanHalfLow, 1, RTF_UP | RTF_IFSCOPE | RTF_STATIC | RTF_GATEWAY, FakeKernel::kUp, 0xC00002FEu};
+        CHECK_EQ(tribeScanRecoverHalfRoutes(k.ops()), 0);
+        CHECK(k.halves() == 1 && k.disk.isEmpty() && k.writes.isEmpty());
+        k.disk = tribeScanHalfRoutesRecord({rec}); // ... or gone (a reboot): forgotten
+        k.routes.clear();
+        CHECK_EQ(tribeScanRecoverHalfRoutes(k.ops()), 0);
+        CHECK(k.disk.isEmpty());
+        k.disk = "garbage\n"; // an unreadable record: nothing of it can be told ours
+        CHECK_EQ(tribeScanRecoverHalfRoutes(k.ops()), 0);
+        CHECK(k.disk.isEmpty());
+    }
+    {
+        // Round mac-D3: an Xray session's own pair (RouterMac::routeAddXray, scoped to the uplink via its router). The
+        // service is killed under that session: its record names the pair, the next service start removes it - before,
+        // the pair waited for a later Xray session's stop.
+        const QList<TribeScanHalfRoute> xr = tribeXrayHalfRoutes(FakeKernel::kUp, QStringLiteral("192.0.2.1"));
+        CHECK(xr.size() == 2 && xr.at(0).dst == kTribeScanHalfLow && xr.at(1).dst == kTribeScanHalfHigh);
+        CHECK(xr.at(0).gateway == FakeKernel::kRouter && xr.at(0).ifindex == FakeKernel::kUp);
+        CHECK(tribeXrayHalfRoutes(FakeKernel::kUp, QStringLiteral("fe80::1")).isEmpty()); // an IPv6 gateway: no pair
+        CHECK(tribeXrayHalfRoutes(0, QStringLiteral("192.0.2.1")).isEmpty());
+        FakeKernel k;
+        k.defaultOff();
+        for (const TribeScanHalfRoute &r : xr) // what routeAddXray wrote (flags of `route add -net ... -ifscope`)
+            k.routes << FakeKernel::Route{r.dst, 1, RTF_UP | RTF_IFSCOPE | RTF_STATIC | RTF_GATEWAY, r.ifindex, r.gateway};
+        k.disk = tribeScanHalfRoutesRecord(xr); // Xray::startXray recorded it first (tribeXrayRoutesWillBeAdded)
+        CHECK(k.halves() == 2);
+        CHECK_EQ(tribeScanRecoverHalfRoutes(k.ops()), 2); // the service start (clearLeftoverUplinkRoutes)
+        CHECK(k.halves() == 0 && k.disk.isEmpty());
+        // A stop that ran (Xray::stopXray: delete, then the record cleared): nothing for the next start to do.
+        FakeKernel s;
+        s.defaultOff();
+        CHECK_EQ(tribeScanRecoverHalfRoutes(s.ops()), 0);
+        CHECK(s.writes.isEmpty());
+    }
+    {
+        FakeKernel k; // a delete that fails stays recorded and is retried by the next recovery
+        k.defaultOff();
+        k.awgTunnel();
+        const TribeScanRouteArm a = tribeScanArmHalfRoutes(u, FakeKernel::kRouter, k.ops());
+        k.deleteError.insert(kTribeScanHalfLow, EPERM);
+        const QList<TribeScanHalfRoute> left = tribeScanRemoveHalfRoutes(a.added, k.ops());
+        CHECK(left.size() == 1 && left.first().dst == kTribeScanHalfLow);
+        CHECK(tribeScanParseHalfRoutesRecord(k.disk) == left && k.halves() == 1);
+        k.deleteError.clear();
+        CHECK_EQ(tribeScanRecoverHalfRoutes(k.ops()), 1);
+        CHECK(k.halves() == 0 && k.disk.isEmpty());
+    }
+#endif
+
+    // The host: the routes live exactly as long as the scan's pf exemption, and go first when the uplink moves.
+    fake::engine().reset();
+    Harness h;
+    CHECK_EQ(h.routeClears.load(), 1); // crash recovery at start: the routes a previous instance recorded
+    const auto progress = [](const QByteArray &msg, const QByteArray &) -> QByteArray {
+        const QJsonObject o = obj(msg);
+        const QString id = o.value(QLatin1String("scan_id")).toString();
+        if (o.value(QLatin1String("action")).toString() == QLatin1String("scan_start"))
+            return QStringLiteral("{\"type\":\"scan_ack\",\"scan_id\":\"%1\",\"accepted\":1,\"mem_mb\":9}").arg(id).toUtf8();
+        return QStringLiteral("{\"type\":\"scan_progress\",\"scan_id\":\"%1\",\"seq\":3,\"phase\":\"done\",\"items\":[],"
+                              "\"bytes_spent\":1,\"done\":true,\"final\":true}")
+            .arg(id)
+            .toUtf8();
+    };
+    fake::engine().reply = progress;
+    QByteArray r;
+    // Not needed (the VPN off, an Xray session): no route is written or deleted.
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("rt0")), &r), 0);
+    CHECK_EQ(h.send(R"({"action":"scan_poll","scan_id":"rt0","since":0})", &r), 0);
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("routes:")), 0);
+
+    TribeScanRouteArm need;
+    need.result = 1;
+    TribeScanHalfRoute lo;
+    lo.dst = kTribeScanHalfLow;
+    lo.gateway = 0xC0000201u;
+    lo.ifindex = 7;
+    TribeScanHalfRoute hiR = lo;
+    hiR.dst = kTribeScanHalfHigh;
+    need.added = {lo, hiR};
+    h.setRouteArm(need);
+    // Needed (AmneziaWG up): pf first, then the routes, then the engine; the final reply removes both.
+    fake::engine().reset();
+    fake::engine().reply = progress;
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("rt1")), &r), 0);
+    CHECK(scanDecodeReply(r).kind == ScanHostReplyKind::Ack);
+    CHECK_EQ(h.send(R"({"action":"scan_poll","scan_id":"rt1","since":0})", &r), 0);
+    QList<QString> order = fake::engine().orderSnapshot();
+    const QList<QString> want1 = {QStringLiteral("arm:en7"), QStringLiteral("routes:arm:7"), QStringLiteral("scan_message:scan_start"),
+                                  QStringLiteral("scan_message:scan_poll"), QStringLiteral("routes:disarm:2"), QStringLiteral("disarm")};
+    if (order != want1)
+        std::fprintf(stderr, "  routes order: %s\n", qPrintable(order.join(QLatin1Char(' '))));
+    CHECK_EQ(order, want1);
+
+    // A tunnel change ends the scan: the engine stops, then its routes and its exemption go.
+    fake::engine().reset();
+    fake::engine().reply = progress;
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("rt2")), &r), 0);
+    tribeScanBeforeTunnelChange("awg_deactivate");
+    order = fake::engine().orderSnapshot();
+    const QList<QString> want2 = {QStringLiteral("arm:en7"), QStringLiteral("routes:arm:7"), QStringLiteral("scan_message:scan_start"),
+                                  QStringLiteral("stop_all:2000"), QStringLiteral("routes:disarm:2"), QStringLiteral("disarm")};
+    if (order != want2)
+        std::fprintf(stderr, "  routes order: %s\n", qPrintable(order.join(QLatin1Char(' '))));
+    CHECK_EQ(order, want2);
+
+    // The uplink moves under a scan: its routes lead to a router it may no longer have - they go at once, once.
+    fake::engine().reset();
+    fake::engine().reply = progress;
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("rt3")), &r), 0);
+    // A failed route-table read under the scan (round mac-D2): no path fact - the scan's routes stay.
+    {
+        TribeScanUplink unreadable;
+        unreadable.unreadable = true;
+        h.setUplink(unreadable);
+        h.host->notePathEvent(false);
+        h.host->notePathEvent(true);
+        CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("routes:disarm:")), 0);
+        h.setUplink(phys());
+    }
+    TribeScanUplink moved = phys();
+    moved.gateway = QStringLiteral("192.0.2.254");
+    h.setUplink(moved);
+    h.host->notePathEvent(false);
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("routes:disarm:2")), 1);
+    h.host->notePathEvent(false); // nothing moved since
+    CHECK_EQ(h.send(R"({"action":"scan_poll","scan_id":"rt3","since":0})", &r), 0);
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("routes:disarm:")), 1);
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("disarm")), 1); // the exemption at the final
+    h.setUplink(phys());
+
+    // A scan replaced by the next start: the old routes go before the new arm.
+    fake::engine().reset();
+    fake::engine().reply = [](const QByteArray &msg, const QByteArray &) {
+        return QStringLiteral("{\"type\":\"scan_ack\",\"scan_id\":\"%1\",\"accepted\":1,\"mem_mb\":9}")
+            .arg(obj(msg).value(QLatin1String("scan_id")).toString())
+            .toUtf8();
+    };
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("rt4a")), &r), 0);
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("rt4b")), &r), 0);
+    order = fake::engine().orderSnapshot();
+    const QList<QString> want4 = {QStringLiteral("arm:en7"), QStringLiteral("routes:arm:7"), QStringLiteral("scan_message:scan_start"),
+                                  QStringLiteral("arm:en7"), QStringLiteral("routes:disarm:2"), QStringLiteral("routes:arm:7"),
+                                  QStringLiteral("scan_message:scan_start")};
+    if (order != want4)
+        std::fprintf(stderr, "  routes order: %s\n", qPrintable(order.join(QLatin1Char(' '))));
+    CHECK_EQ(order, want4);
+    tribeScanBeforeTunnelChange("xray_stop"); // rt4b ends
+    // ... and a scan the app never closes loses them at its deadline with its exemption.
+    QList<std::function<void()>> fires;
+    h.host->setDisarmTimerForTest([&](qint64, std::function<void()> fire) { fires << std::move(fire); });
+    fake::engine().reset();
+    fake::engine().reply = [](const QByteArray &, const QByteArray &) { return QByteArray(R"({"type":"scan_ack","scan_id":"rt5","accepted":1,"mem_mb":9})"); };
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("rt5"), 1000), &r), 0);
+    CHECK(waitFor([&]() { return fires.size() == 1; }));
+    if (!fires.isEmpty())
+        fires.last()();
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("routes:disarm:2")), 1);
+    h.host->setDisarmTimerForTest(nullptr);
+
+    // Needed but not in force: the no-uplink refusal, the engine never asked, the exemption armed for it removed.
+    TribeScanRouteArm fail;
+    fail.result = -1;
+    h.setRouteArm(fail);
+    fake::engine().reset();
+    fake::engine().reply = progress;
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("rt6")), &r), 0);
+    CHECK_EQ(r, QByteArray(R"({"error":"bad_request","detail":"host_options.bind_interface"})"));
+    order = fake::engine().orderSnapshot();
+    CHECK_EQ(countOf(order, QStringLiteral("scan_message:")), 0);
+    CHECK(order.size() >= 3 && order.at(0) == QStringLiteral("arm:en7") && order.at(1) == QStringLiteral("routes:arm:7")
+          && order.at(2) == QStringLiteral("disarm"));
+
+    // Review N2: a target without a pinned route - the scan never runs (nothing could be stored as "not working");
+    // what was armed for it goes. Same for an add of the running scan.
+    h.setRouteArm(need);
+    {
+        QMutexLocker l(&h.uplinkMutex);
+        h.unrouted = {0xCB007109u}; // 203.0.113.9: the request's entry
+    }
+    fake::engine().reset();
+    fake::engine().reply = progress;
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("rt6b")), &r), 0);
+    CHECK_EQ(r, QByteArray(R"({"error":"bad_request","detail":"host_options.bind_interface"})"));
+    order = fake::engine().orderSnapshot();
+    CHECK_EQ(countOf(order, QStringLiteral("scan_message:")), 0);
+    CHECK(order.size() >= 4 && order.at(0) == QStringLiteral("arm:en7") && order.at(1) == QStringLiteral("routes:arm:7")
+          && order.at(2) == QStringLiteral("routes:disarm:2") && order.at(3) == QStringLiteral("disarm"));
+    {
+        QMutexLocker l(&h.uplinkMutex);
+        h.unrouted.clear();
+    }
+    fake::engine().reset();
+    fake::engine().reply = progress;
+    h.clock += 2000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("rt6c")), &r), 0); // routed: runs
+    CHECK(scanDecodeReply(r).kind == ScanHostReplyKind::Ack);
+    {
+        QMutexLocker l(&h.uplinkMutex);
+        h.unrouted = {0xC6336414u}; // an added provider's entry 198.51.100.20
+    }
+    const QByteArray addMsg =
+        R"({"action":"scan_add","scan_id":"rt6c","candidates":[{"id":"p1","kind":"xray_full","entry":{"ip":"198.51.100.20","port":443}}]})";
+    CHECK_EQ(h.send(addMsg, &r), 0);
+    CHECK_EQ(r, QByteArray(R"({"error":"bad_request","detail":"host_options.bind_interface"})"));
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("scan_message:scan_add")), 0);
+    {
+        QMutexLocker l(&h.uplinkMutex);
+        h.unrouted.clear();
+    }
+    CHECK_EQ(h.send(addMsg, &r), 0);
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("scan_message:scan_add")), 1);
+    tribeScanBeforeTunnelChange("awg_deactivate");
+    CHECK(tribeScanInspectRequest(addMsg).entryIps == (QList<quint32>{0xC6336414u}));
+    CHECK(tribeScanInspectRequest(startRequest(QStringLiteral("x"))).entryIps == (QList<quint32>{0xCB007109u}));
+
+    // Shutdown with a scan's routes in place: they go.
+    h.setRouteArm(need);
+    fake::engine().reset();
+    fake::engine().reply = progress;
+    h.clock += 20000;
+    CHECK_EQ(h.send(startRequest(QStringLiteral("rt7")), &r), 0);
+    h.host->shutdown();
+    CHECK_EQ(countOf(fake::engine().orderSnapshot(), QStringLiteral("routes:disarm:2")), 1);
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -1321,6 +2081,7 @@ int main(int argc, char **argv)
     generation();
     awgHost();
     teardownTests();
+    uplinkRoutes();
     childKill();
     logInjection();
     logPrivacy(vectors);

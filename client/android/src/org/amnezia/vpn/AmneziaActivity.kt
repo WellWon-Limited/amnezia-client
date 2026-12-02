@@ -224,6 +224,11 @@ class AmneziaActivity : QtActivity() {
                 // AVPN (android3 runs a, f): what was given before the bind, in order
                 startIntentAccepted = false // review R3: from here the messenger reaches this service
                 serviceCommands.onBound().forEach(::sendServiceCommand)
+                // AVPN (emulator round 26.11.2026, D5): a notification grant given before this bind
+                if (notificationGrantForService) {
+                    notificationGrantForService = false
+                    vpnServiceMessenger.send(Action.NOTIFICATION_PERMISSION_GRANTED)
+                }
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
@@ -450,6 +455,14 @@ class AmneziaActivity : QtActivity() {
         super.onResume()
         isActivityResumed = true
         Log.d(TAG, "Resume Amnezia activity")
+        // AVPN (emulator round 2, 26.11, F3): a notification permission granted outside a dialog of this activity
+        // (Android's app info while the app lived, or while only the service ran) reaches the running service once
+        // per activity; it is idempotent there (enableNotification).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notificationToldGranted &&
+            isNotificationPermissionGranted()
+        ) {
+            tellServiceNotificationGranted()
+        }
         if (qtInitialized.isCompleted) {
             QtAndroidController.onActivityResumed()
         }
@@ -564,6 +577,18 @@ class AmneziaActivity : QtActivity() {
         unregisterBroadcastReceiver(notificationStateReceiver)
         notificationStateReceiver = null
         mainScope.cancel()
+        // AVPN (emulator round 2, 26.11, F1): a destroy for good (not for a configuration change - the same test as Qt's
+        // m_retainNonConfigurationInstance) ends the UI process here, before Qt's teardown: QtActivityBase.onDestroy's
+        // terminateQtNativeApplication froze 1 swipe in 3 in a wait between this thread, Qt's main loop and the render
+        // thread (android_controller.cpp onActivityFinalDestroy). Qt ends the process after that teardown anyway
+        // (System.exit); the tunnel runs in its own service process. Without the native half: Qt's teardown, as before.
+        if (!isChangingConfigurations) {
+            try {
+                QtAndroidController.onActivityFinalDestroy() // does not return
+            } catch (e: UnsatisfiedLinkError) {
+                Log.w(TAG, "No native onActivityFinalDestroy: $e")
+            }
+        }
         super.onDestroy()
     }
 
@@ -588,6 +613,15 @@ class AmneziaActivity : QtActivity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         Log.d(TAG, "Process permission result, code: ${actionCodeToString(requestCode)}, " +
                 "permissions: ${permissions.contentToString()}, results: ${grantResults.contentToString()}")
+        // AVPN (emulator round 2, 26.11, F3): a notification grant from ANY dialog (the in-app question's, the Settings
+        // switch's, or one of another request code) reaches the running session: the service decided at its start that
+        // there was no notification to show, and a grant made while it runs was lost (no notification while connected).
+        val notifications = permissions.indexOf(Manifest.permission.POST_NOTIFICATIONS)
+        if (notifications >= 0 && notifications < grantResults.size &&
+            grantResults[notifications] == PackageManager.PERMISSION_GRANTED
+        ) {
+            tellServiceNotificationGranted()
+        }
         permissionRequestHandlers[requestCode]?.let { handler ->
             if (grantResults.isNotEmpty()) {
                 if (grantResults[0] == PackageManager.PERMISSION_GRANTED) handler.onSuccess()
@@ -712,19 +746,21 @@ class AmneziaActivity : QtActivity() {
 
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     private fun showNotificationPermissionDialog(onChecked: () -> Unit) {
-        // AVPN (Android permission prompt): this dialog (and the system one behind "Yes") also stands between the
-        // tap and the tunnel start: the engine's clock pauses for it like for the VPN dialog; one report at its end.
-        reportPermissionPrompt(PROMPT_PENDING)
-        val done: () -> Unit = {
-            reportPermissionPrompt(PROMPT_GRANTED)
-            onChecked()
-        }
+        // AVPN (emulator round 26.11.2026, D5): asked after the tunnel start (start()), so this dialog no longer stands
+        // between the tap and the tunnel: no permission-prompt report, the engine's clock runs (c2ff72b32 paused it here
+        // too; the VPN dialog keeps its pause). A grant reaches the running service (onRequestPermissionsResult).
+        // Emulator round 2 (F3): every leg of an attempt calls start(), so a question shown but not yet answered was shown
+        // again by the next leg (three in the round). It is asked once: marked asked the moment it is shown, and its
+        // answer is respected. The Tribe UI has no other door to this permission (the vanilla Settings switch is not
+        // reachable: PageStart.qml avpnNav, Dev.qml amneziaMode has no runtime entry), so the question ends only by its
+        // two buttons - Back or a tap outside it cannot turn a slip of the finger into a permanent «No».
+        Prefs.save(PREFS_NOTIFICATION_PERMISSION_ASKED, true)
         AlertDialog.Builder(this)
             .setTitle(R.string.notificationDialogTitle)
             .setMessage(R.string.notificationDialogMessage)
             .setNegativeButton(R.string.no) { _, _ ->
                 Prefs.save(PREFS_NOTIFICATION_PERMISSION_ASKED, true)
-                done()
+                onChecked()
             }
             .setPositiveButton(R.string.yes) { _, _ ->
                 val saveAsked: () -> Unit = {
@@ -734,16 +770,33 @@ class AmneziaActivity : QtActivity() {
                     Manifest.permission.POST_NOTIFICATIONS,
                     CHECK_NOTIFICATION_PERMISSION_ACTION_CODE,
                     PermissionRequestHandler(
-                        onSuccess = saveAsked,
+                        onSuccess = saveAsked, // the grant reaches the service in onRequestPermissionsResult
                         onFail = saveAsked,
-                        onAny = done
+                        onAny = onChecked
                     )
                 )
             }
-            // AVPN: a dialog dismissed outside its buttons used to leave the connect hanging; it now counts as "No"
-            // for this tap (asked again next time) so the pause always ends.
-            .setOnCancelListener { done() }
+            // AVPN (F3): only the two buttons end it (asked once - see above)
+            .setCancelable(false)
             .show()
+    }
+
+    // AVPN (emulator round 26.11.2026, D5): the service was started before the person answered, so it decided at its start
+    // that there is no notification to keep fresh. A grant tells it the way the vanilla Settings request does
+    // (requestNotificationPermission: enableNotification in the service); a grant given before the bind waits for it,
+    // as the start/stop commands do. A denial needs nothing: the service runs and Android hides the notification.
+    private var notificationGrantForService = false
+    // Emulator round 2 (F3): the running service has been told of the grant in this activity's life (onResume).
+    private var notificationToldGranted = false
+
+    private fun tellServiceNotificationGranted() {
+        notificationToldGranted = true
+        if (isServiceConnected) vpnServiceMessenger.send(Action.NOTIFICATION_PERMISSION_GRANTED)
+        else notificationGrantForService = true
+        mainScope.launch {
+            qtInitialized.await()
+            QtAndroidController.onNotificationStateChanged()
+        }
     }
 
     @MainThread
@@ -895,9 +948,14 @@ class AmneziaActivity : QtActivity() {
         Log.v(TAG, "Start VPN")
         mainScope.launch {
             checkVpnPermission {
-                checkNotificationPermission {
-                    startVpn(vpnConfig)
-                }
+                // AVPN (emulator round 26.11.2026, D5): the tunnel starts right after the VPN consent; the notification
+                // question comes after it and only shows or hides the service's notification. Upstream asked it first,
+                // so the first connect waited for its answer (71 s in the round) while the screen said «trying 1 of 6».
+                // Android's rule: an app does not need POST_NOTIFICATIONS to start a foreground service (it must still
+                // give the notification object); a denial hides the notification from the drawer, the service runs.
+                // Every later connect already took this path: the question is asked once.
+                startVpn(vpnConfig)
+                checkNotificationPermission {}
             }
         }
     }

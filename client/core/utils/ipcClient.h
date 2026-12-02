@@ -16,7 +16,17 @@ public:
     static IpcClient& Instance();
 
     static QSharedPointer<IpcInterfaceReplica> Interface();
+    // AVPN (round mac-B review M1): this thread's replica only when it is valid right now - never waits. Interface()
+    // calls waitForSource(), a nested event loop: a protocol's or a replica's callback must not run one (queued calls
+    // of other threads run inside it and may destroy the caller's own objects).
+    static QSharedPointer<IpcInterfaceReplica> InterfaceIfReady();
     static QSharedPointer<IpcProcessInterfaceReplica> CreatePrivilegedProcess();
+    // AVPN (round mac-E2): the replica's own fact - the service's IPC contract differs from this app's
+    // (QRemoteObjectReplica::SignatureMismatch: a service of another build). Non-blocking; this thread's replica.
+    static bool interfaceIncompatible();
+    // A replica that met a mismatched service never recovers in place, not even acquired again on its node (device E2):
+    // the app restarts itself after curing it (AvpnEngineQml::restartForServiceUpdate). This thread's replica is valid.
+    static bool interfaceValid();
 
     template <typename Func>
     static auto withInterface(Func func)

@@ -10,6 +10,7 @@
 #include "IScanHost.h" // kScanHostOnThisBuild / scannerSwitchOn - the Scanner exists only with a probe host on this build
 #include <QHash>
 #include <QPair>
+#include <QSettings> // round mac-E3: the one-shot restart-connect record
 #include <QRegularExpression>
 #include <QString>
 #include <QStringList>
@@ -226,8 +227,10 @@ inline ReconcileGate reconcileGate(const TeardownLatch &latch, ObservedTunnel s,
 //                   nothing: that is the end of OUR stop, not a loss (the attempt's result already decided the request).
 //                   Before, the view stayed transitional forever: reconcile waited for a terminal, and both the uplink's
 //                   return and a tap did nothing;
-//  Nothing        - the views agree, or the snapshot is in between (its terminal state comes as an event).
-enum class AndroidStatusAction { Nothing, Adopt, Disconnected, ConfirmOwnStop, StopIt };
+//  Nothing        - the views agree, or the snapshot is in between (its terminal state comes as an event);
+//  TakeOver       - F2 entry c (androidRebuildStatusDecision): the service holds an unfinished tunnel (CONNECTING or
+//                   RECONNECTING) no attempt of ours owns - stop it with our own stop, then the ordinary connect.
+enum class AndroidStatusAction { Nothing, Adopt, Disconnected, ConfirmOwnStop, StopIt, TakeOver };
 inline AndroidStatusAction androidStatusAction(bool serviceConnected, bool serviceDisconnected, bool engineConnected,
                                                ObservedTunnel facadeView, bool attemptRunning)
 {
@@ -253,6 +256,42 @@ inline AndroidStatusAction androidStatusDecision(bool serviceConnected, bool ser
     if (a == AndroidStatusAction::Adopt && adoptObservedTunnel(ourStopPending, wantConnected) == ObservedTunnelAdoption::StopIt)
         return AndroidStatusAction::StopIt;
     return a;
+}
+
+// Emulator round 4, case d (Android): a status snapshot of the session the engine holds feeds the one native-state entry
+// (applyNativeState) exactly as the live edge does - only when it says something the view does not (a known state that
+// differs): the screen, the health gate and the rebuild's bound then agree whichever entry saw it first.
+inline bool snapshotFeedsView(bool stateKnown, bool sameAsView)
+{
+    return stateKnown && !sameAsView;
+}
+// A sight of an unfinished state (Reconnecting, or Connecting of a held session) is a NEW rebuild - its bound starts afresh -
+// when the view was not already unfinished: the live edge from Connected, or a snapshot that found the view Connected.
+// The same rebuild seen by both entries (a snapshot and then its edge after the re-bind, or the reverse) is one rebuild.
+inline bool rebuildSightIsNew(bool viewWasUnfinished)
+{
+    return !viewWasUnfinished;
+}
+
+// Emulator rounds of 26.11 (F2, entry c - Android): a snapshot says the service holds an UNFINISHED tunnel - RECONNECTING
+// (its rebuild after a network change) or CONNECTING (a start whose UI process is gone: the person swiped the app away
+// during the first connect, round 3) - that no attempt of ours owns: the engine holds nothing and no attempt runs. The
+// screen showed "off" while the system VPN carried nothing, with no Stop to press. The rule does not ask for the service's
+// session metadata: it is set when a start is launched (before its first handshake) and is never cleared, so it would
+// only say the config carried our metadata - a start from the tile, Always-on or a redelivered intent holds the same dead
+// interface, and the take-over needs none of it (the ordinary connect issues its own config). The engine
+// cannot know how old that tunnel is, so it takes the session over instead of waiting on it, by the Adopt rule's
+// person's-will test (adoptObservedTunnel): the will that adopts a CONNECTED service takes this one over - our stop, then
+// the ordinary connect (TakeOver); the will that stops a CONNECTED service the person did not want stops this one
+// (StopIt). Everything else: Nothing (a session the engine holds has its rebuild bound, ServiceEngine::noteLiveRebuild;
+// a running attempt owns the tunnel). androidStatusAction (CONNECTED) is untouched.
+inline AndroidStatusAction androidRebuildStatusDecision(bool serviceUnfinished, bool engineConnected, bool attemptRunning,
+                                                        bool ourStopPending, bool wantConnected)
+{
+    if (!serviceUnfinished || engineConnected || attemptRunning)
+        return AndroidStatusAction::Nothing;
+    return adoptObservedTunnel(ourStopPending, wantConnected) == ObservedTunnelAdoption::StopIt ? AndroidStatusAction::StopIt
+                                                                                               : AndroidStatusAction::TakeOver;
 }
 
 inline bool reconcileActionable(ObservedTunnel s, const TeardownLatch &latch)
@@ -1160,6 +1199,19 @@ inline bool componentLossFresh(bool flagged, qint64 lostMs, qint64 nowMs)
 {
     return flagged && lostMs > 0 && nowMs - lostMs < kComponentLossTtlMs;
 }
+// Round mac-D3: one loss of a component can end the session in two terminal states - an Xray session whose service is
+// gone reports Disconnected and then Error 603, 8 ms apart (device: the first was classified Component, the second
+// External, which dropped the intent). The mark explains the whole drop: every terminal state is judged by it within
+// its bound, and the tunnel moving again (a start: Preparing / Connecting / Connected) ends the drop and consumes it.
+// terminalState: Disconnected or Error. An AmneziaWG daemon loss (one Disconnected) is judged as before.
+inline bool componentLossExplains(bool &flagged, qint64 lostMs, qint64 nowMs, bool terminalState, bool tunnelStarts)
+{
+    if (tunnelStarts) {
+        flagged = false;
+        return false;
+    }
+    return terminalState && componentLossFresh(flagged, lostMs, nowMs);
+}
 
 inline void mergeRttSample(QHash<QString, int> &cache, const QString &nodeId, int rttMs)
 {
@@ -1777,14 +1829,73 @@ struct MacServicePlan {
     bool act = false;
     bool needInstall = false;
     bool outdatedOnly = false;
+    bool required = false; // round mac-E2: the running service cannot work with this app - no connect without the update
 };
-inline MacServicePlan macServicePlan(bool installed, bool running, bool outdated, bool upgradeDeclined)
+// Round mac-E2: the service is a part of the app. A service that is merely older but compatible keeps the wave-3 rule
+// (offered once per session, a decline connects through it). An INCOMPATIBLE one - the IPC replica's own fact,
+// QRemoteObjectReplica::SignatureMismatch (IpcClient::interfaceIncompatible), never a version string - cannot carry a
+// connect at all: its replacement is required, a decline is never remembered (the next Connect asks again).
+inline MacServicePlan macServicePlan(bool installed, bool running, bool outdated, bool upgradeDeclined, bool incompatible = false)
 {
     MacServicePlan p;
-    p.outdatedOnly = installed && running && outdated;
-    p.needInstall = !installed || (outdated && !(p.outdatedOnly && upgradeDeclined));
+    p.required = installed && running && incompatible;
+    p.outdatedOnly = installed && running && outdated && !p.required;
+    p.needInstall = !installed || p.required || (outdated && !(p.outdatedOnly && upgradeDeclined));
     p.act = !running || p.needInstall;
     return p;
+}
+// What the start does after the confirmation the plan asked for: Install (accepted - the existing install path, the
+// connect goes on by itself after it), ConnectWithOld (a compatible older service declined - wave 3), StayOff (no
+// service, or an incompatible one, declined - the app stays off with one honest line).
+// Round mac-E3: an install that cured an INCOMPATIBLE service ends with the app restarting itself - a new process is the
+// only state in which every replica on every thread is provably new (device E2: a replica that met the old service never
+// recovers in place, not even acquired again on its node). A compatible older service replaced: no restart (its replica
+// reconnects by itself, as after a service kill). A failed or declined install: nothing to restart for.
+inline bool restartAfterServiceInstall(bool installOk, bool wasIncompatible) { return installOk && wasIncompatible; }
+// The person's request crosses that restart as ONE one-shot record: written just before the restart, TAKEN (read and
+// removed in one step) at the next launch, honoured only while fresh (kRestartConnectFreshMs of wall time) and once the
+// service answers compatible. Missing, stale, future-dated, already taken or still incompatible -> dropped silently: the
+// app stays off and only the next Connect asks again - a second restart can only follow a second accepted install.
+constexpr qint64 kRestartConnectFreshMs = 60000;
+struct RestartConnectRecord {
+    qint64 writtenMs = 0; // wall clock
+    QString kind;         // "connect" (Connect with the current choice) | "row" (a Scanner row's exact request)
+    QString row;
+    bool valid() const
+    {
+        return writtenMs > 0 && (kind == QLatin1String("connect") || (kind == QLatin1String("row") && !row.isEmpty()));
+    }
+};
+inline void writeRestartConnect(QSettings &st, const RestartConnectRecord &r)
+{
+    st.setValue(QStringLiteral("AvpnRestartConnect/writtenMs"), r.writtenMs);
+    st.setValue(QStringLiteral("AvpnRestartConnect/kind"), r.kind);
+    st.setValue(QStringLiteral("AvpnRestartConnect/row"), r.row);
+    st.sync();
+}
+inline RestartConnectRecord takeRestartConnect(QSettings &st)
+{
+    RestartConnectRecord r;
+    r.writtenMs = st.value(QStringLiteral("AvpnRestartConnect/writtenMs"), 0).toLongLong();
+    r.kind = st.value(QStringLiteral("AvpnRestartConnect/kind")).toString();
+    r.row = st.value(QStringLiteral("AvpnRestartConnect/row")).toString();
+    st.remove(QStringLiteral("AvpnRestartConnect")); // taken: a second launch finds nothing
+    st.sync();
+    return r;
+}
+enum class RestartConnectStep { Honour, Drop };
+inline RestartConnectStep restartConnectStep(const RestartConnectRecord &r, qint64 nowWallMs, bool serviceCompatible)
+{
+    if (!r.valid() || nowWallMs < r.writtenMs || nowWallMs - r.writtenMs > kRestartConnectFreshMs || !serviceCompatible)
+        return RestartConnectStep::Drop;
+    return RestartConnectStep::Honour;
+}
+enum class MacServiceStep { Install, ConnectWithOld, StayOff };
+inline MacServiceStep macServiceStepAfterConfirm(const MacServicePlan &p, bool accepted)
+{
+    if (accepted)
+        return MacServiceStep::Install;
+    return p.outdatedOnly ? MacServiceStep::ConnectWithOld : MacServiceStep::StayOff;
 }
 // The Scanner's tap must never cost the user the tunnel (§32): the installer replaces and restarts the root
 // service (tribe-svc-install.sh bootstraps it again), which ends a live tunnel - so an install / update runs from the
@@ -1882,9 +1993,30 @@ inline QString endpointHost(const QString &endpoint)
 // нода удалена/пересоздана или сменился порт/протокол): нода с id подсказки, иначе первая нода
 // того же хоста (тот же сервер — та же страна). -1 — такого сервера в пуле нет, карточка
 // показывает адрес сессии. Только показ: identity движка (health/failover) это НЕ меняет.
+// hintProto (round mac-C, review N4; the macOS daemon's adoption passes it): the session's transport is KNOWN, and the
+// card names only a row of that very identity - the same id and transport, or the same full endpoint and transport.
+// A host-only guess named another listener over a live tunnel (an AmneziaWG session on A:51820 whose row left the pool
+// while an Xray row on A:443 stayed showed «Xray»); without a row of its identity the card shows the session itself
+// («Текущий сервер» with the session's transport). Empty = the old rule (id, then host) - other platforms.
 inline int hintedPoolRow(const QList<NodeDebugRow> &pool, const QString &hintNodeId,
-                         const QString &hintEndpoint)
+                         const QString &hintEndpoint, const QString &hintProto = QString())
 {
+    const auto protoOfRow = [](const NodeDebugRow &r) { return r.proto.isEmpty() ? QStringLiteral("awg") : r.proto; };
+    if (!hintProto.isEmpty()) {
+        int hit = -1;
+        int hits = 0;
+        for (int i = 0; i < pool.size(); ++i) {
+            if (protoOfRow(pool.at(i)) != hintProto)
+                continue;
+            if (!hintNodeId.isEmpty() && pool.at(i).nodeId == hintNodeId)
+                return i;
+            if (!hintEndpoint.isEmpty() && pool.at(i).endpoint == hintEndpoint) {
+                hit = i;
+                ++hits;
+            }
+        }
+        return hits == 1 ? hit : -1; // two rows of one endpoint and transport: no guess either
+    }
     if (!hintNodeId.isEmpty())
         for (int i = 0; i < pool.size(); ++i)
             if (pool.at(i).nodeId == hintNodeId)

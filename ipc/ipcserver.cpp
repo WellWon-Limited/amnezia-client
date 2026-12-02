@@ -32,6 +32,15 @@ IpcServer::IpcServer(QObject *parent) : IpcInterfaceSource(parent)
     connect(this, &IpcServer::wakeup, this, [this]() { m_scanHost.notePathEvent(true); });
 }
 
+#ifndef Q_OS_WIN
+IpcServer::~IpcServer()
+{
+    // AVPN: the descriptors' sockets close as m_processes goes; that is not a lost client (the service's
+    // shutdown is unchanged: launchd/systemd end the children with the job).
+    m_closing = true;
+}
+#endif
+
 int IpcServer::createPrivilegedProcess()
 {
 #ifdef MZ_DEBUG
@@ -50,12 +59,23 @@ int IpcServer::createPrivilegedProcess()
     }
 
     // Make sure any connections are handed to QtRO
-    QObject::connect(pd.localServer.data(), &QLocalServer::newConnection, this, [pd]() {
+    QObject::connect(pd.localServer.data(), &QLocalServer::newConnection, this, [this, pd]() {
         qDebug() << "IpcServer new connection";
+        QLocalSocket *socket = pd.localServer->nextPendingConnection();
         if (pd.serverNode) {
-            pd.serverNode->addHostSideConnection(pd.localServer->nextPendingConnection());
+            pd.serverNode->addHostSideConnection(socket);
             pd.serverNode->enableRemoting(pd.ipcProcess.data());
         }
+#ifndef Q_OS_WIN
+        // AVPN (macOS/Linux): this connection controls the child; when the last one closes (the client stopped
+        // it, quit or crashed) the child is not left running with nobody able to stop it.
+        if (socket) {
+            IpcServerProcess *process = pd.ipcProcess.data();
+            process->controllerConnected();
+            QObject::connect(socket, &QLocalSocket::disconnected, this,
+                             [this, process]() { onProcessControllerLost(process); }, Qt::SingleShotConnection);
+        }
+#endif
     });
 
     QObject::connect(pd.serverNode.data(), &QRemoteObjectHost::error, this,
@@ -67,6 +87,46 @@ int IpcServer::createPrivilegedProcess()
 
     return m_localpid;
 }
+
+#ifndef Q_OS_WIN
+// AVPN (macOS quit/crash with own Xray up, 24.11.2026): a tun2socks whose client went away without stopping it
+// (the app crashed, or quit while its VpnConnection thread could no longer reach the service) leaves the Xray
+// session of that client behind: the core, the kill switch, the resolvers, the routes and the TUN device - on
+// the owner's Mac for hours after a crash, with no app to show or stop it and the next start failing on the
+// busy device. The session cannot be adopted by the next launch (the GUI owns its control: the tun2socks
+// replica, the routes, DNS and the kill switch are set from there), so it ends the way XrayProtocol::stop ends
+// it - in the same order, then what VpnConnection does on Disconnected. disableKillSwitch keeps a strict kill
+// switch (KillSwitch::disableKillSwitch). A client that stops its session asks for the end (terminate/close)
+// before it lets the replica go, so this runs only for a lost client.
+void IpcServer::onProcessControllerLost(IpcServerProcess *process)
+{
+    if (m_closing)
+        return;
+    // AVPN (review F2): only a child of the session that is still open ends it; an older client's child (a newer
+    // xrayStart came first) is ended alone and never touches the newer session's state.
+    const avpn::LostControllerStep step = avpn::decideLostController(
+            process->controllerLost(), process->program() == amnezia::PermittedProcess::Tun2Socks,
+            process->xrayGeneration(), avpn::XraySessionLedger::service());
+    if (step == avpn::LostControllerStep::Nothing)
+        return;
+    const bool xraySession = step == avpn::LostControllerStep::EndSessionThenChild;
+    if (xraySession) {
+        qWarning() << "IpcServer: tun2socks lost its client without a stop - ending its Xray session";
+        disableKillSwitch();
+        StartRoutingIpv6();
+        restoreResolvers();
+        const QString device = process->tunDevice();
+        if (!device.isEmpty())
+            deleteTun(device);
+        xrayStop();
+    }
+    process->endChild(); // after the teardown, as XrayProtocol::stop ends it
+    if (xraySession) {
+        clearSavedRoutes();
+        flushDns();
+    }
+}
+#endif
 
 int IpcServer::routeAddList(const QString &gw, const QStringList &ips)
 {
@@ -164,7 +224,14 @@ bool IpcServer::createTun(const QString &dev, const QString &subnet)
     qDebug() << "IpcServer::createTun";
 #endif
 
-    return Router::createTun(dev, subnet);
+    const bool created = Router::createTun(dev, subnet);
+#ifdef Q_OS_MACOS
+    // AVPN (pf state ownership): a tun brought up for the session being built; the session's kill switch
+    // takes it and passes only it (KillSwitch::tunnelCreated, killswitch.h).
+    if (created)
+        KillSwitch::instance()->tunnelCreated(dev);
+#endif
+    return created;
 }
 
 bool IpcServer::deleteTun(const QString &dev)
@@ -301,6 +368,12 @@ bool IpcServer::disableKillSwitch()
     return KillSwitch::instance()->disableKillSwitch();
 }
 
+// AVPN (round mac-D3): the app's lease on the intent (killswitch.h setHold). Touches pf only to lift a held block.
+bool IpcServer::setKillSwitchHold(int ttlMs, const QStringList &controlPlaneAddrs)
+{
+    return KillSwitch::instance()->setHold(ttlMs, controlPlaneAddrs);
+}
+
 bool IpcServer::enablePeerTraffic(const QJsonObject &configStr)
 {
 #ifdef MZ_DEBUG
@@ -327,6 +400,9 @@ bool IpcServer::xrayStart(const QString& cfg)
 #endif
 
     m_scanHost.stopAllBeforeTunnelChange("xray_start"); // AVPN (Scanner)
+#ifndef Q_OS_WIN
+    avpn::XraySessionLedger::service().onCoreStart(); // AVPN (review F2): a new session from here on
+#endif
     return Xray::getInstance().startXray(cfg);
 }
 
@@ -337,6 +413,9 @@ bool IpcServer::xrayStop()
 #endif
 
     m_scanHost.stopAllBeforeTunnelChange("xray_stop"); // AVPN (Scanner)
+#ifndef Q_OS_WIN
+    avpn::XraySessionLedger::service().onCoreStop(); // AVPN (review F2): the session is over
+#endif
     return Xray::getInstance().stopXray();
 }
 

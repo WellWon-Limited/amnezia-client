@@ -159,6 +159,7 @@ void UpstreamLeaseClient::acquire(quint64 requestId, const QString &profileId, L
         return;
     }
     auto answered = std::make_shared<bool>(false);
+    const qint64 sentAtMs = QDateTime::currentMSecsSinceEpoch(); // round mac-D2: the answer's time in the log
     m_acquiresOut.insert(requestId, profileId); // until its HTTP request ends (it outlives the attempt's wait)
     QTimer::singleShot(waitMs, r, [this, requestId, answered, waitMs, hedged, target]() {
         if (*answered)
@@ -175,7 +176,7 @@ void UpstreamLeaseClient::acquire(quint64 requestId, const QString &profileId, L
         if (onAcquire)
             onAcquire(requestId, classifyAcquireReply(0, {}, {}, m_pubKeyHex));
     });
-    connect(r, &QNetworkReply::finished, this, [this, r, requestId, answered, route, profileId, target]() {
+    connect(r, &QNetworkReply::finished, this, [this, r, requestId, answered, route, profileId, target, sentAtMs]() {
         r->deleteLater();
         m_acquiresOut.remove(requestId);
         noteHostOutcome(target, r); // the host rule (UpstreamLeaseWire.h::upstreamDirectBase)
@@ -185,6 +186,15 @@ void UpstreamLeaseClient::acquire(quint64 requestId, const QString &profileId, L
         // Lab 14.11 D1: an answer of our server (any status, any body) never starts from the standby pack.
         const bool fromTribeApi = upstreamFromTribeApi(r->rawHeader(QByteArray(kUpstreamTribeApiHeader)));
         const AcquireReply reply = classifyAcquireReply(status, body, sig, m_pubKeyHex, fromTribeApi);
+        // Round mac-D2: every seat request's answer in the log - its HTTP status, kind and time only (no lease id,
+        // host or token); a seat could not be told acquired from the log before.
+        qInfo().noquote() << QStringLiteral("avpn upstream: seat request answered status=%1 kind=%2 in %3 ms%4")
+                                 .arg(status)
+                                 .arg(QLatin1String(reply.kind == LeaseReplyKind::Granted   ? "granted"
+                                                    : reply.kind == LeaseReplyKind::Refused ? "refused"
+                                                                                           : "failed"))
+                                 .arg(QDateTime::currentMSecsSinceEpoch() - sentAtMs)
+                                 .arg(*answered ? QStringLiteral(" (after the attempt moved on)") : QString());
         // Round 12 R2: the server's floor for the start orders, from ANY answer that carries it (also a late one of an older start).
         if (const qint64 floorOrder = upstreamOrderFloorOf(reply); floorOrder >= 0 && onSessionOrderFloor)
             onSessionOrderFloor(floorOrder);
@@ -333,6 +343,8 @@ void UpstreamLeaseClient::flushHeld(bool tunnelDown)
 void UpstreamLeaseClient::sendRelease(quint64 requestId, const QString &leaseId, const UpstreamMeter &meter,
                                       const LeaseRoute &route, int attempt, qint64 spacedMs, quint64 bgKey)
 {
+    if (requestId)
+        m_releasesOpen.insert(requestId); // round mac-D2: open until it is answered, given up or withdrawn
     const LeaseTarget target = targetFor(route);
     const QString &base = target.base;
     const QString bearer = !route.renewToken.isEmpty() ? route.renewToken : (m_token ? m_token() : QString());
@@ -351,6 +363,7 @@ void UpstreamLeaseClient::sendRelease(quint64 requestId, const QString &leaseId,
         armTimeout(r, kUpstreamReleaseTimeoutMs);
     }
     if (!r) {
+        m_releasesOpen.remove(requestId);
         QTimer::singleShot(0, this, [this, requestId]() {
             if (onReleaseDone)
                 onReleaseDone(requestId, false); // not sendable: never reached the server
@@ -374,6 +387,7 @@ void UpstreamLeaseClient::sendRelease(quint64 requestId, const QString &leaseId,
         switch (next.kind) {
         case UpstreamReleaseTry::Resend:
             if (releaseWanted && !releaseWanted(requestId)) { // taken back by a newer start of the profile
+                m_releasesOpen.remove(requestId);
                 qInfo() << "avpn upstream: seat release withdrawn by a newer start - not resent";
                 if (bgKey)
                     avpn::bgtask::end(avpn::bgtask::Reason::Release, bgKey, avpn::bgtask::EndWhy::Settled);
@@ -388,6 +402,7 @@ void UpstreamLeaseClient::sendRelease(quint64 requestId, const QString &leaseId,
                 avpn::bgtask::begin(avpn::bgtask::Reason::Release, key);
                 QTimer::singleShot(next.delayMs, this, [this, requestId, leaseId, meter, route, attempt, spacedMs, next, key]() {
                     if (releaseWanted && !releaseWanted(requestId)) {
+                        m_releasesOpen.remove(requestId);
                         avpn::bgtask::end(avpn::bgtask::Reason::Release, key, avpn::bgtask::EndWhy::Settled);
                         return;
                     }
@@ -396,6 +411,10 @@ void UpstreamLeaseClient::sendRelease(quint64 requestId, const QString &leaseId,
             }
             return;
         case UpstreamReleaseTry::Answered:
+            // Round mac-D2: a release the server answered, in the log (status and tries only): a freed seat was
+            // silent before - only resends and give-ups were logged.
+            qInfo().noquote() << QStringLiteral("avpn upstream: seat release answered status=%1 tries=%2").arg(status).arg(attempt + 1);
+            m_releasesOpen.remove(requestId);
             if (bgKey)
                 avpn::bgtask::end(avpn::bgtask::Reason::Release, bgKey, avpn::bgtask::EndWhy::Settled);
             if (onReleaseDone)
@@ -404,6 +423,7 @@ void UpstreamLeaseClient::sendRelease(quint64 requestId, const QString &leaseId,
         case UpstreamReleaseTry::NotConfirmed:
             qWarning().noquote() << QStringLiteral("avpn upstream: seat release gave up status=%1 net_error=%2 tries=%3 - left to the server's TTL")
                                         .arg(status).arg(int(r->error())).arg(attempt + 1);
+            m_releasesOpen.remove(requestId);
             if (bgKey)
                 avpn::bgtask::end(avpn::bgtask::Reason::Release, bgKey, avpn::bgtask::EndWhy::Settled);
             if (onReleaseDone)

@@ -258,8 +258,10 @@ inline UpstreamEarlyRetry decideUpstreamEarlyRetry(bool notYet, int retriesSoFar
 // the engine's normal user stop: the lease is released with its final report (the existing 1.5 s bound) and
 // the tunnel goes down, so the seat is free at once and no unaccounted provider session outlives the GUI that
 // owns its lease. Closing or hiding the window, minimising, app nap and sleep never quit the process -
-// nothing changes. Own nodes (AWG, own Xray) keep BUG-6 / CONNECT-INVARIANTS §19: the service holds the
-// tunnel after the GUI quits. A restart for a self-update or a rollback is not a quit (the new copy adopts
+// nothing changes. Own AmneziaWG keeps BUG-6 / CONNECT-INVARIANTS §19: the service holds the tunnel after
+// the GUI quits. An own Xray session (and an upstream one past this bound) is ended by ~AmneziaApplication on
+// macOS - the app controls it and no launch can adopt it (24.11.2026); a lost client is ended by the service
+// (IpcServer::onProcessControllerLost). A restart for a self-update or a rollback is not a quit (the new copy adopts
 // the session by its lease record). A crash or a force kill cannot run this: the seat is freed at TTL and the
 // next start adopts the session by the lease record (point 9) - no watchdog for it.
 enum class AppExitKind {
@@ -279,23 +281,46 @@ inline bool upstreamQuitEndsSession(AppExitKind kind, bool upstreamNodesOn, bool
 struct UpstreamQuitHooks {
     std::function<void()> userStop;               // the engine's normal user stop (release, then stop)
     std::function<bool()> stopped;                // the stop reached the service (tunnel Disconnected)
+    std::function<bool()> releaseSettled;         // round mac-D2: no seat release held or unanswered (none = settled)
     std::function<void(int)> pump;                // run the event loop for up to N ms
     std::function<qint64()> nowMs;                // a monotonic clock
     std::function<void(const QString &)> journal; // the reliability journal
 };
 
-// Runs the quit path when it applies (returns true) and waits at most boundMs for the stop - then the exit
-// goes on regardless (a quit never hangs, a logout is never held beyond the bound). Not applicable: nothing
-// is called at all (the quit is byte-for-byte the one before).
+// Runs the quit path when it applies (returns true) and waits at most boundMs for the stop AND the seat's release -
+// then the exit goes on regardless (a quit never hangs, a logout is never held beyond the bound). The release is sent
+// when the stop is confirmed, so a wait for the stop alone ended as the release went out and the exit cut it off: the
+// seat stayed paid until its lease TTL (device round D2, macOS). Not applicable: nothing is called at all (the quit
+// is byte-for-byte the one before).
+// Review of 2af7b3a52 (finding 3, round mac-D3): no session left to end, but a seat's release not settled yet (the
+// person stopped a provider session a moment before the quit; the release waits for its answer or its retry). The exit
+// waits for it within the same bound, whatever the tunnel state; nothing pending - no wait (an own-node quit is the one
+// before). Hide never exits the process.
+inline bool upstreamQuitWaitsForRelease(AppExitKind kind, bool upstreamNodesOn, const UpstreamQuitHooks &h)
+{
+    return kind != AppExitKind::Hide && upstreamNodesOn && h.releaseSettled && !h.releaseSettled();
+}
+
 inline bool runUpstreamQuit(AppExitKind kind, bool upstreamNodesOn, bool upstreamSession, const UpstreamQuitHooks &h,
                             int boundMs = kUpstreamQuitStopBoundMs)
 {
-    if (!upstreamQuitEndsSession(kind, upstreamNodesOn, upstreamSession))
-        return false;
+    if (!upstreamQuitEndsSession(kind, upstreamNodesOn, upstreamSession)) {
+        if (!upstreamQuitWaitsForRelease(kind, upstreamNodesOn, h))
+            return false;
+        h.journal(QStringLiteral("upstream quit waits for a seat release"));
+        const qint64 until = h.nowMs() + qMax(0, boundMs);
+        while (!h.releaseSettled()) {
+            const qint64 left = until - h.nowMs();
+            if (left <= 0)
+                break;
+            h.pump(int(qMin<qint64>(50, left)));
+        }
+        return true;
+    }
     h.journal(QStringLiteral("upstream session ended on app quit"));
     h.userStop();
     const qint64 until = h.nowMs() + qMax(0, boundMs);
-    while (!h.stopped()) {
+    while (!(h.stopped() && (!h.releaseSettled || h.releaseSettled()))) {
         const qint64 left = until - h.nowMs();
         if (left <= 0)
             break;

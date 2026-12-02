@@ -5,9 +5,13 @@
 #include "wireguardutilsmacos.h"
 
 #include <errno.h>
+
+#include <algorithm>  // AVPN (round mac-B): std::clamp
 #include <net/route.h>
 
 #include <QByteArray>
+#include <QDeadlineTimer>  // AVPN (round mac-B): the UAPI waits
+#include <QElapsedTimer>  // AVPN (round mac-B review M3): their measured length
 #include <QDir>
 #include <QFile>
 #include <QLocalSocket>
@@ -21,7 +25,14 @@
 constexpr const int WG_TUN_PROC_TIMEOUT = 15000; // AVPN: было 5000 — мало для первого старта amneziawg-go под демоном (создание utun + проверка подписи) → таймаут → демон убивал процесс
 // AVPN (волна-3): 15 с нужны только старту процесса/ожиданию имени utun; UAPI и остановка — свои
 // короткие бюджеты (раньше 15 с на UAPI + 15+15 с terminate/kill = глухая блокировка потока демона до 30 с).
-constexpr const int WG_UAPI_TIMEOUT = 2000;
+// AVPN (round mac-B review M3): every wait below blocks the daemon's only thread, which also serves the app's IPC and
+// the Scanner's host. Measured on the test Mac (MacBook Air M2, macOS 26.6, 30 activations, the first one right after
+// the service was reinstalled): amneziawg-go started in 4-6 ms, its interface named 105-109 ms after the start, UAPI
+// set answered in <= 1 ms, no UAPI get >= 200 ms. Bounds: the name 2 s (~18x the worst seen), a UAPI command 1 s; the
+// process start keeps 15 s for the cold first exec seen before (comment above) - the only long wait left, once per
+// install. The waits journal "[tunnel wait] ..." lines (wireguardutilsmacos.cpp addInterface / uapiCommand / deleteInterface).
+constexpr const int WG_TUN_NAME_TIMEOUT = 2000;
+constexpr const int WG_UAPI_TIMEOUT = 1000;
 constexpr const int WG_TUN_STOP_TIMEOUT = 3000;
 constexpr const int WG_TUN_KILL_TIMEOUT = 2000;
 constexpr const char* WG_RUNTIME_DIR = "/var/run/amneziawg"; // AVPN: ДОЛЖЕН совпадать с зашитым в amneziawg-go каталогом UAPI-сокета (/var/run/amneziawg), иначе waitForTunnelName не находит <ifname>.sock → таймаут. Изоляция от upstream сохраняется: у официальной Amnezia wireguard-go = /var/run/wireguard
@@ -93,12 +104,16 @@ bool WireguardUtilsMacos::addInterface(const InterfaceConfig& config) {
 
   QDir appPath(QCoreApplication::applicationDirPath());
   QStringList wgArgs = {"-f", "utun"};
+  // AVPN (round mac-B review M3): how long the daemon's only thread waits for the tunnel process (journal line below)
+  QElapsedTimer waitTimer;
+  waitTimer.start();
   m_tunnel.start(appPath.filePath("amneziawg-go"), wgArgs);
   if (!m_tunnel.waitForStarted(WG_TUN_PROC_TIMEOUT)) {
     logger.error() << "Unable to start tunnel process due to timeout";
     m_tunnel.kill();
     return false;
   }
+  const qint64 startedMs = waitTimer.elapsed();
 
   m_ifname = waitForTunnelName(wgNameFile);
   if (m_ifname.isNull()) {
@@ -107,6 +122,7 @@ bool WireguardUtilsMacos::addInterface(const InterfaceConfig& config) {
     return false;
   }
   logger.debug() << "Created wireguard interface" << m_ifname;
+  logger.info() << "[tunnel wait] process started" << startedMs << "ms, interface name" << waitTimer.elapsed() << "ms";
 
   // Start the routing table monitor.
   m_rtmonitor = new MacosRouteMonitor(m_ifname, this);
@@ -228,11 +244,14 @@ bool WireguardUtilsMacos::deleteInterface() {
   }
 
   // Attempt to terminate gracefully.
+  QElapsedTimer stopTimer; // AVPN (round mac-B review M3)
+  stopTimer.start();
   m_tunnel.terminate();
   if (!m_tunnel.waitForFinished(WG_TUN_STOP_TIMEOUT)) {
     m_tunnel.kill();
     m_tunnel.waitForFinished(WG_TUN_KILL_TIMEOUT);
   }
+  logger.info() << "[tunnel wait] process ended" << stopTimer.elapsed() << "ms";
 
   // Garbage collect.
   QDir wgRuntimeDir(WG_RUNTIME_DIR);
@@ -455,14 +474,19 @@ bool WireguardUtilsMacos::excludeLocalNetworks(const QList<IPAddress>& routes) {
   return result;
 }
 
+// AVPN (round mac-B, test Mac 25.11.2026: six service crashes, SIGSEGV at 0x8 in QIODevice::readAll under
+// DaemonLocalServerConnection::readData, during rapid AmneziaWG connect/stop). The waits below spun the daemon's event
+// loop (upstream: QCoreApplication::processEvents) inside the client connection's readData -> parseCommand ->
+// activate / status. A client that closed its socket meanwhile (Stop right after Connect: the app's controller is
+// gone) had its connection deleted inside that loop (deleteLater on the socket's disconnected), and readData went on
+// with freed memory. The waits block on the UAPI socket / the tunnel process instead (waitForReadyRead,
+// waitForFinished) against a deadline - no event is dispatched inside a client's command, so a connection is
+// destroyed only after its command returned. Bounded by WG_UAPI_TIMEOUT and WG_TUN_NAME_TIMEOUT (measured, see above).
 QString WireguardUtilsMacos::uapiCommand(const QString& command) {
   QLocalSocket socket;
-  QTimer uapiTimeout;
+  QDeadlineTimer uapiDeadline(WG_UAPI_TIMEOUT);
   QDir wgRuntimeDir(WG_RUNTIME_DIR);
   QString wgSocketFile = wgRuntimeDir.filePath(m_ifname + ".sock");
-
-  uapiTimeout.setSingleShot(true);
-  uapiTimeout.start(WG_UAPI_TIMEOUT);
 
   socket.connectToServer(wgSocketFile, QIODevice::ReadWrite);
   if (!socket.waitForConnected(WG_UAPI_TIMEOUT)) {
@@ -477,17 +501,26 @@ QString WireguardUtilsMacos::uapiCommand(const QString& command) {
     message.append('\n');
   }
   socket.write(message);
+  socket.waitForBytesWritten(int(std::max<qint64>(1, uapiDeadline.remainingTime())));
 
+  QElapsedTimer uapiTimer; // AVPN (round mac-B review M3): the wait's real length (journal: set commands, slow gets)
+  uapiTimer.start();
   QByteArray reply;
   while (!reply.contains("\n\n")) {
-    if (!uapiTimeout.isActive()) {
+    if (uapiDeadline.hasExpired()) {
       logger.error() << "UAPI command timed out";
       return QString();
     }
-    QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+    socket.waitForReadyRead(int(std::clamp<qint64>(uapiDeadline.remainingTime(), 1, 100)));
     reply.append(socket.readAll());
+    if (socket.state() != QLocalSocket::ConnectedState && socket.bytesAvailable() == 0 && !reply.contains("\n\n")) {
+      logger.error() << "UAPI socket closed before the reply";
+      return QString();
+    }
   }
 
+  if (!command.startsWith(QLatin1String("get=")) || uapiTimer.elapsed() >= 200)
+    logger.info() << "[tunnel wait] uapi" << command.section(QLatin1Char('='), 0, 0) << uapiTimer.elapsed() << "ms";
   return QString::fromUtf8(reply).trimmed();
 }
 
@@ -505,14 +538,16 @@ int WireguardUtilsMacos::uapiErrno(const QString& reply) {
   return EINVAL;
 }
 
+// AVPN (round mac-B): waits on the tunnel process (waitForFinished: returns at once when it exits), never in the event
+// loop - see uapiCommand.
 QString WireguardUtilsMacos::waitForTunnelName(const QString& filename) {
-  QTimer timeout;
-  timeout.setSingleShot(true);
-  timeout.start(WG_TUN_PROC_TIMEOUT);
+  QDeadlineTimer deadline(WG_TUN_NAME_TIMEOUT);
 
   QFile file(filename);
-  while ((m_tunnel.state() == QProcess::Running) && timeout.isActive()) {
-    QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+  while ((m_tunnel.state() == QProcess::Running) && !deadline.hasExpired()) {
+    if (m_tunnel.waitForFinished(100)) {
+      break;
+    }
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
       continue;
     }
@@ -534,31 +569,11 @@ QString WireguardUtilsMacos::waitForTunnelName(const QString& filename) {
 
 void WireguardUtilsMacos::applyFirewallRules(FirewallParams& params)
 {
-  // double-check + ensure our firewall is installed and enabled. This is necessary as
-  // other software may disable pfctl before re-enabling with their own rules (e.g other VPNs)
-  if (!MacOSFirewall::isInstalled()) MacOSFirewall::install();
-
-  MacOSFirewall::ensureRootAnchorPriority();
-  MacOSFirewall::setAnchorEnabled(QStringLiteral("000.allowLoopback"), true);
-  MacOSFirewall::setAnchorEnabled(QStringLiteral("100.blockAll"), params.blockAll);
-  MacOSFirewall::setAnchorEnabled(QStringLiteral("110.allowNets"), params.allowNets);
-  MacOSFirewall::setAnchorTable(QStringLiteral("110.allowNets"), params.allowNets,
-                                QStringLiteral("allownets"), params.allowAddrs);
-
-  MacOSFirewall::setAnchorEnabled(QStringLiteral("120.blockNets"), params.blockNets);
-  MacOSFirewall::setAnchorTable(QStringLiteral("120.blockNets"), params.blockNets,
-                                QStringLiteral("blocknets"), params.blockAddrs);
-
-  // AVPN (волна-3): пропускать наружу только СВОЙ utun. Статический файл пропускал utun0–utun30 —
-  // трафик, ушедший в чужой VPN (см. монитор маршрутов), kill switch не ловил.
-  if (!m_ifname.isEmpty())
-    MacOSFirewall::setAnchorWithRules(QStringLiteral("200.allowVPN"), true,
-                                      { QStringLiteral("pass out on %1 flags any no state").arg(m_ifname) });
-  else
-    MacOSFirewall::setAnchorEnabled(QStringLiteral("200.allowVPN"), true);
-  MacOSFirewall::setAnchorEnabled(QStringLiteral("250.blockIPv6"), true);
-  MacOSFirewall::setAnchorEnabled(QStringLiteral("290.allowDHCP"), true);
-  MacOSFirewall::setAnchorEnabled(QStringLiteral("300.allowLAN"), true);
-  MacOSFirewall::setAnchorEnabled(QStringLiteral("310.blockDNS"), true);
-  MacOSFirewall::setAnchorTable(QStringLiteral("310.blockDNS"), true, QStringLiteral("dnsaddr"), params.dnsServers);
+  // AVPN (pf state ownership, macospfanchors.h): the kill-switch session of this tunnel - opened in
+  // KillSwitch (closed by deleteInterface -> disableKillSwitch), every tribe/* anchor written by one call.
+  // 200.allowVPN passes only this tunnel's utun (wave 3: the static file passed utun0-utun30, so traffic
+  // routed into a foreign VPN was not caught). The AmneziaWG kill switch never passes the service's group
+  // (400.allowPIA off): an earlier Xray session's pass is not inherited.
+  params.allowPIA = false;
+  KillSwitch::instance()->openTunnelSession(params, m_ifname);
 }

@@ -15,7 +15,8 @@
 
 #include <QDebug>                       // AVPN awg31-xray-v1: qWarning при фильтрации wg-quick ключей
 #include <QJsonArray>                   // AVPN split-DNS: список RU-суффиксов в корень cfg
-#include <QSettings>                    // AVPN RU-direct: чтение тумблера AvpnBypass/masterOn для DNS-override
+#include <QSettings>                    // AVPN RU-direct: the switches of the RU split (BypassMaster.h, dnsMaskOn) for the DNS override
+#include "BypassMaster.h"              // AVPN «Доступ к сайтам РФ»: the one decision of the effective value
 #include "TuningStore.h"                // AVPN backend-first (T20): server-tunable пороги
 #include "ConnectTunables.h"            // AVPN: клампованные handshake-пороги (ревью 2026-07-11)
 #include "core/utils/constants/configKeys.h" // AVPN seamless roaming: ключи roam* в корень cfg
@@ -353,7 +354,7 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
     // Значения в КОРЕНЬ cfg остаются СТРОКАМИ, где были строками (JSONDecoder-грабля iOS).
     const avpn::BypassLists bl = avpn::BypassListStore::get();
 
-    // AVPN RU-direct (единый «Доступ к сайтам РФ», AvpnBypass/masterOn, default ON): DNS = РУССКИЙ резолвер
+    // AVPN RU-direct (единый «Доступ к сайтам РФ», its effective value: BypassMaster.h): DNS = РУССКИЙ резолвер
     // (Яндекс 77.88.8.8/.1 ∈ 77.88.0.0/18 ⊂ рунет → уходит МИМО туннеля вместе с рунетом → residential-
     // резолвер). Иначе DNS шёл бы на дефолтный 1.1.1.1 через загранузел, и инфра-сервисы со своим
     // авторитативным DNS (Госуслуги/VK/Кинопоиск) палили бы «нероссийский резолвер» → мягкое «возможно VPN».
@@ -368,7 +369,10 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
     {
         QSettings s;
         const bool ruNode = node.countryCode.compare(QStringLiteral("RU"), Qt::CaseInsensitive) == 0;
-        const bool masterOn = s.value(QStringLiteral("AvpnBypass/masterOn"), true).toBool();
+        // the mode's SITE routes (BypassMaster.h bypassSitesOn: the switch and a non-zero route budget) - the same
+        // predicate as the seed's (round 59 review, finding 2: up() turned the split back on with the switch alone and
+        // re-sent the list the store held from an earlier seed). Off Android and on Android 12 and lower = the switch.
+        const bool sitesOn = avpn::bypassSitesOn(s);
         // AVPN (звонки, 2026-07-03): dnsMaskOn — саб-опция «RU-DNS маскировка» (дефолт ВКЛ). Измерено:
         // Яндекс-DNS-на-всё с загран-egress выдаёт RU-гео edge → WhatsApp-инфра 131мс vs 75мс честного
         // гео (+75%) — страдают звонки/realtime. Поэтому:
@@ -383,7 +387,7 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         // туннель-движке даёт macOS-качество (стелс И честный гео сразу) — при нём маска не нужна
         // и НЕ применяется (тумблер маскировки остаётся в UI, просто игнорируется при dnsFwd=ON).
         const bool dnsFwdOn = s.value(QStringLiteral("AvpnBypass/dnsFwd"), true).toBool();
-        if (!ruNode && masterOn && dnsMaskOn && !dnsFwdOn) {
+        if (!ruNode && sitesOn && dnsMaskOn && !dnsFwdOn) {
 #if defined(Q_OS_MACOS) && !defined(MACOS_NE)
             splitDns = true; // DNS ноды (1.1.1.1) не подменяем — RU-суффиксы уйдут на Яндекс через демона
 #else
@@ -409,7 +413,7 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         // applyRuBypassSplit (объединяет оба набора по тем же тумблерам).
         if (m_appStore) {
             const bool liAutoOn = s.value(QStringLiteral("AvpnBypass/liAutoOn"), true).toBool();
-            bool splitOn = (masterOn || liAutoOn) && !ruNode;
+            bool splitOn = (sitesOn || liAutoOn) && !ruNode;
 #if !defined(Q_OS_IOS) && !defined(Q_OS_ANDROID) && !defined(MACOS_NE)
             // AVPN awg31-xray-v1: десктопный XrayProtocol::setupRouting умеет ТОЛЬКО VpnAllSites
             // (VpnAllExceptSites для xray на десктопе апстримом не реализован — с ним маршруты в tun
@@ -1111,6 +1115,19 @@ void VpnConnectionTunnelControl::cancelUpstreamPrepare()
         return;
     qInfo() << "avpn upstream: the seat taken for" << m_upOwner.nodeId() << "is not needed any more";
     applyUpstreamEvents(m_upOwner.disconnect(upstreamClockMs()));
+}
+
+void VpnConnectionTunnelControl::abandonUpstreamStartsForExit()
+{
+    if (!m_upOwner.startNotUp())
+        return; // nothing, or a session whose tunnel is up (the quit's stop ends it)
+    qInfo() << "avpn upstream: the app is exiting - the start of" << m_upOwner.nodeId() << "is not up: abandoned, its seat goes back";
+    applyUpstreamEvents(m_upOwner.abandonForExit(upstreamClockMs()));
+}
+
+bool VpnConnectionTunnelControl::upstreamRequestsSettled() const
+{
+    return m_upOwner.requestsOutstanding() == 0 && (!m_leaseClient || m_leaseClient->releasesSettled());
 }
 
 void VpnConnectionTunnelControl::upstreamTunnelUp()
