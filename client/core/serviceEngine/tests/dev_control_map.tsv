@@ -12,7 +12,10 @@ showPage	sig:requestServerPicker	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	
 showPage	sig:requestScanner	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	signal requestScanner()	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	onClicked: { Haptic.play("light"); root.requestScanner() }
 showPage	sig:requestScanner	client/ui/qml/Tribe/Pages/PageServersTribe.qml	signal requestScanner()	client/ui/qml/Tribe/Pages/PageServersTribe.qml	onClicked: { Haptic.play("light"); root.requestScanner() }
 cmdChoose	js:tapRow	client/ui/qml/Tribe/Pages/PageServersTribe.qml	function tapRow(entry) {	client/ui/qml/Tribe/Pages/PageServersTribe.qml	onClicked: root.tapRow(row.d)
-cmdAuto	js:tapAuto	client/ui/qml/Tribe/Pages/PageServersTribe.qml	function tapAuto() {	client/ui/qml/Tribe/Pages/PageServersTribe.qml	onClicked: root.tapAuto()
+# cmdAuto: the «Авто (быстрейший)» card is gone from the server panel (owner, plan 18.6); the command keeps the page's
+# tapAuto() (its path to the host: the chain row root.pickAuto() below) - no button makes it, so its button column is
+# the function itself
+cmdAuto	js:tapAuto	client/ui/qml/Tribe/Pages/PageServersTribe.qml	function tapAuto() {	client/ui/qml/Tribe/Pages/PageServersTribe.qml	function tapAuto() {
 cmdMode	js:tapMode	client/ui/qml/Tribe/Pages/PageServersTribe.qml	function tapMode(key) {	client/ui/qml/Tribe/components/TribeTransportSelector.qml	onClicked: root.tapSegment(segment.modelData.key)
 cmdScanSelect	js:select	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	function select(sc) {	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	onClicked: root.select(scope)
 cmdScanStart	js:action	client/ui/qml/Tribe/components/TribeScanBar.qml	function action() {	client/ui/qml/Tribe/components/TribeScanBar.qml	onPressed: root.pressAction = root.action()
