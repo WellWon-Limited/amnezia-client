@@ -181,8 +181,9 @@ class Xray : Protocol() {
             // the directory lacks fails the start by name (§22.13) before the tunnel exists.
             val geoDir = installGeoData(xrayJsonConfigString)
 
-            tunnelCounters.reset(counterSource)
             tunInterface = DEFAULT_TUN_INTERFACE
+            // AND-81: the baseline is the read before establish() - the interface counter is not 0 there.
+            readTunnelBytes().let { (key, raw) -> tunnelCounters.reset(raw, key) }
             start(xrayConfig, xrayJsonConfigString, geoDir, vpnBuilder, protect)
             goLimitBytes = xrayConfig.maxMemory
         } catch (e: Throwable) {
@@ -423,18 +424,21 @@ class Xray : Protocol() {
             ?.takeIf { it.isNotBlank() } ?: DEFAULT_TUN_INTERFACE
     }
 
-    private fun sampleTunnelBytes(): XrayTunnelCounters.Bytes {
-        val raw = when (counterSource) {
-            XrayTunnelCounters.Source.INTERFACE -> {
-                val iface = tunInterface
-                XrayTunnelCounters.Bytes(TrafficStats.getRxBytes(iface), TrafficStats.getTxBytes(iface))
-            }
-            XrayTunnelCounters.Source.UID -> {
-                val uid = Process.myUid()
-                XrayTunnelCounters.Bytes(TrafficStats.getUidRxBytes(uid), TrafficStats.getUidTxBytes(uid))
-            }
+    // The raw OS read of this session's source and its key (the interface name, or "uid").
+    private fun readTunnelBytes(): Pair<String, XrayTunnelCounters.Bytes> = when (counterSource) {
+        XrayTunnelCounters.Source.INTERFACE -> {
+            val iface = tunInterface
+            iface to XrayTunnelCounters.Bytes(TrafficStats.getRxBytes(iface), TrafficStats.getTxBytes(iface))
         }
-        return tunnelCounters.record(raw)
+        XrayTunnelCounters.Source.UID -> {
+            val uid = Process.myUid()
+            "uid" to XrayTunnelCounters.Bytes(TrafficStats.getUidRxBytes(uid), TrafficStats.getUidTxBytes(uid))
+        }
+    }
+
+    private fun sampleTunnelBytes(): XrayTunnelCounters.Bytes {
+        val (key, raw) = readTunnelBytes()
+        return tunnelCounters.record(raw, key)
     }
 
     // One per-outbound read of the core running in THIS process (another process has its own Go runtime).

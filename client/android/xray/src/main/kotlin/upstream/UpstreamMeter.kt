@@ -33,34 +33,49 @@ object UpstreamMeterPlan {
         }
 }
 
-// Tunnel interface counters. API >= 31: TrafficStats.getRx/TxBytes(iface) of the tun interface - they
-// start at 0 when the interface is created (establish()), so they are "since tunnel start" as they are.
-// Below 31 the interface read does not exist: the app UID's own counters (the encrypted bytes the core
-// sends to the provider plus this app's other traffic) minus a baseline taken when this object is built -
-// an approximation, reported as "tunnel" like the rest. UNSUPPORTED (-1) = no read.
+// Tunnel interface counters, minus a baseline taken when this meter is built (lease start). API >= 31:
+// TrafficStats.getRx/TxBytes(iface) of the tun interface. These do NOT start at 0 at establish(): the system
+// sums every interface that carried this name since boot (each past tun0 keeps its index in the netstats map),
+// so a raw read is "all tunnels named tun0 since boot" - AND-81, 02.12.2026: first reports of 325-430 MB for
+// 1-5 minute sessions. Below 31 the interface read does not exist: the app UID's own counters (the encrypted
+// bytes the core sends to the provider plus this app's other traffic), monotonic since boot - an
+// approximation, reported as "tunnel" like the rest. Both are monotonic, so one rule serves both: the read at
+// build time is the baseline; when that read fails (UNSUPPORTED = -1), the first valid read later is. A raw
+// value is never reported as it is. Thread-safe.
 class TunnelInterfaceMeter internal constructor(
     private val read: () -> UpstreamByteTotals?,
-    private val baseline: UpstreamByteTotals?,
+    baseline: UpstreamByteTotals?,
 ) : UpstreamMeter {
 
-    constructor(iface: String = DEFAULT_IFACE) : this(platformReader(iface), platformBaseline())
+    private var base: UpstreamByteTotals? = baseline
 
+    constructor(iface: String = DEFAULT_IFACE) : this(platformReader(iface))
+
+    private constructor(read: () -> UpstreamByteTotals?) : this(read, read())
+
+    @Synchronized
     override fun totals(scope: UpstreamMeterScope, tags: List<String>): UpstreamByteTotals? {
         val now = read() ?: return null
-        val base = baseline ?: return now
+        val b = base ?: run {
+            base = now // no baseline at lease start: this first valid read is the start
+            return UpstreamByteTotals(0, 0)
+        }
         // A counter below its baseline (reset by the system): read as restarted from 0.
         return UpstreamByteTotals(
-            if (now.rx >= base.rx) now.rx - base.rx else now.rx,
-            if (now.tx >= base.tx) now.tx - base.tx else now.tx,
+            if (now.rx >= b.rx) now.rx - b.rx else now.rx,
+            if (now.tx >= b.tx) now.tx - b.tx else now.tx,
         )
     }
 
     companion object {
         const val DEFAULT_IFACE = "tun0"
 
-        // Test seam: any reader, with or without a baseline.
+        // Test seam: any reader; null baseline = the first valid read becomes the baseline.
         internal fun forTest(baseline: UpstreamByteTotals?, read: () -> UpstreamByteTotals?) =
             TunnelInterfaceMeter(read, baseline)
+
+        // Test seam of the production constructor: the baseline is the reader's own read at build time.
+        internal fun startingNow(read: () -> UpstreamByteTotals?) = TunnelInterfaceMeter(read)
 
         internal fun valid(rx: Long, tx: Long): UpstreamByteTotals? =
             if (rx < 0 || tx < 0) null else UpstreamByteTotals(rx, tx) // TrafficStats.UNSUPPORTED = -1
@@ -72,11 +87,5 @@ class TunnelInterfaceMeter internal constructor(
                 val uid = Process.myUid()
                 ({ valid(TrafficStats.getUidRxBytes(uid), TrafficStats.getUidTxBytes(uid)) })
             }
-
-        private fun platformBaseline(): UpstreamByteTotals? {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return null
-            val uid = Process.myUid()
-            return valid(TrafficStats.getUidRxBytes(uid), TrafficStats.getUidTxBytes(uid)) ?: UpstreamByteTotals(0, 0)
-        }
     }
 }

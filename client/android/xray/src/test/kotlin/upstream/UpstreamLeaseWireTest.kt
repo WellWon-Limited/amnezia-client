@@ -134,8 +134,20 @@ class UpstreamLeaseWireTest {
         raw = null
         assertNull(uid.totals(UpstreamMeterScope.TUNNEL, emptyList()), "no read")
         assertNull(TunnelInterfaceMeter.valid(-1, 5), "TrafficStats.UNSUPPORTED")
-        val iface = TunnelInterfaceMeter.forTest(null) { UpstreamByteTotals(77, 7) }
-        assertEquals(UpstreamByteTotals(77, 7), iface.totals(UpstreamMeterScope.TUNNEL, emptyList()), "tun0 counters as they are")
+        // AND-81: the tun0 read sums every past tun0 since boot - never reported as it is.
+        var tun: UpstreamByteTotals? = UpstreamByteTotals(325_000_000, 9_000_000)
+        val iface = TunnelInterfaceMeter.startingNow { tun }
+        tun = UpstreamByteTotals(345_000_000, 9_500_000) // 20 MB of this lease before its first report
+        assertEquals(UpstreamByteTotals(20_000_000, 500_000), iface.totals(UpstreamMeterScope.TUNNEL, emptyList()), "first report = this lease's bytes, from the read at build time")
+        tun = UpstreamByteTotals(345_001_000, 9_500_100)
+        assertEquals(UpstreamByteTotals(20_001_000, 500_100), iface.totals(UpstreamMeterScope.TUNNEL, emptyList()))
         assertFalse(iface.proxyAvailable, "the tunnel meter never claims proxy")
+        tun = null
+        val late = TunnelInterfaceMeter.startingNow { tun }
+        assertNull(late.totals(UpstreamMeterScope.TUNNEL, emptyList()), "no read at build time, none now")
+        tun = UpstreamByteTotals(400_000_000, 7_000_000)
+        assertEquals(UpstreamByteTotals(0, 0), late.totals(UpstreamMeterScope.TUNNEL, emptyList()), "no baseline at build time: the first valid read is it")
+        tun = UpstreamByteTotals(400_001_000, 7_000_100)
+        assertEquals(UpstreamByteTotals(1000, 100), late.totals(UpstreamMeterScope.TUNNEL, emptyList()))
     }
 }

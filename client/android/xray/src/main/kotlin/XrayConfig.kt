@@ -395,27 +395,37 @@ object XrayGeoAssets {
 // Engine contract (CONNECT-INVARIANTS §17.1): rx/tx are cumulative from tunnel start and never go back;
 // VpnProtocol::setBytesChanged diffs them as unsigned values, so a smaller value would wrap.
 // Source, fixed per session by API level (the same choice as utils/net/TrafficStats.kt and the lease
-// lane's TunnelInterfaceMeter): INTERFACE = TrafficStats.getRx/TxBytes(iface), API 31+, the interface is
-// created by establish() and counts from 0; UID = the app UID's counters below 31 (monotonic since boot,
-// so the first valid sample is the baseline; an approximation: the core's encrypted bytes plus the app's
-// own traffic). A negative read (TrafficStats.UNSUPPORTED) changes nothing; a counter that went back was
-// restarted by the system and counts from 0 again. Thread-safe.
+// lane's TunnelInterfaceMeter): INTERFACE = TrafficStats.getRx/TxBytes(iface), API 31+; UID = the app UID's
+// counters below 31 (an approximation: the core's encrypted bytes plus the app's own traffic). Neither starts
+// at 0 for this session: the interface read sums every interface that carried the name since boot (AND-81,
+// 02.12.2026 - a first report of 325-430 MB for a 1-5 minute session, because the old rule took 0 as the
+// interface baseline), the UID read counts since boot. So reset() takes the read made just before
+// establish() as the baseline, and when that read failed, the first valid sample is. Each sample names its
+// source (the interface name, or "uid"): a sample of another source than the last one only re-baselines -
+// its counter is a different sum. A negative read (TrafficStats.UNSUPPORTED) changes nothing; a counter
+// that went back was restarted by the system and counts from 0 again. Thread-safe.
 class XrayTunnelCounters {
     enum class Source { INTERFACE, UID }
 
     data class Bytes(val rx: Long, val tx: Long) {
+        val valid: Boolean
+            get() = rx >= 0 && tx >= 0
+
         companion object {
             val ZERO = Bytes(0L, 0L)
         }
     }
 
-    private var last: Bytes? = Bytes.ZERO
+    private var last: Bytes? = null
+    private var lastKey: String = ""
     private var total = Bytes.ZERO
 
-    // A fresh tunnel start, before establish(): totals back to zero.
+    // A fresh tunnel start, before establish(): totals back to zero; `baseline` = the raw read of `key` now
+    // (null or invalid = the first valid sample becomes the baseline).
     @Synchronized
-    fun reset(source: Source) {
-        last = if (source == Source.INTERFACE) Bytes.ZERO else null
+    fun reset(baseline: Bytes?, key: String) {
+        last = baseline?.takeIf { it.valid }
+        lastKey = key
         total = Bytes.ZERO
     }
 
@@ -423,11 +433,13 @@ class XrayTunnelCounters {
     fun totals(): Bytes = total
 
     @Synchronized
-    fun record(raw: Bytes?): Bytes {
-        if (raw == null || raw.rx < 0 || raw.tx < 0) return total
+    fun record(raw: Bytes?, key: String): Bytes {
+        if (raw == null || !raw.valid) return total
         val previous = last
+        val sameKey = key == lastKey
         last = raw
-        if (previous == null) return total
+        lastKey = key
+        if (previous == null || !sameKey) return total
         val drx = if (raw.rx >= previous.rx) raw.rx - previous.rx else raw.rx
         val dtx = if (raw.tx >= previous.tx) raw.tx - previous.tx else raw.tx
         total = Bytes(total.rx + drx, total.tx + dtx)

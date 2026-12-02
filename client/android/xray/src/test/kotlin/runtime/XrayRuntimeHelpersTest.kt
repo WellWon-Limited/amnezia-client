@@ -20,35 +20,63 @@ class XrayRuntimeHelpersTest {
     // ---- counters ----
 
     @Test
-    fun interfaceCountersStartAtZeroAndAccumulate() {
+    fun interfaceCountersCountFromTheReadBeforeEstablish() {
+        // AND-81 (02.12.2026, Android 16): TrafficStats.getRxBytes("tun0") sums every past tun0 since boot. The old
+        // rule took 0 as the interface baseline, so the first sample reported all of it (325 MB after 64 s).
+        val history = Bytes(325_000_000, 9_000_000)
         val c = XrayTunnelCounters()
-        c.reset(XrayTunnelCounters.Source.INTERFACE)
+        c.reset(history, "tun0")
         assertEquals(Bytes(0, 0), c.totals())
-        assertEquals(Bytes(1000, 200), c.record(Bytes(1000, 200)), "tun counters count from establish()")
-        assertEquals(Bytes(1500, 260), c.record(Bytes(1500, 260)))
-        assertEquals(Bytes(1500, 260), c.record(Bytes(-1, -1)), "UNSUPPORTED changes nothing")
-        assertEquals(Bytes(1500, 260), c.record(null))
-        assertEquals(Bytes(1600, 300), c.record(Bytes(1600, 300)))
+        assertEquals(Bytes(1000, 200), c.record(Bytes(325_001_000, 9_000_200), "tun0"), "only this session's bytes")
+        assertEquals(Bytes(1500, 260), c.record(Bytes(325_001_500, 9_000_260), "tun0"))
+        assertEquals(Bytes(1500, 260), c.record(Bytes(-1, -1), "tun0"), "UNSUPPORTED changes nothing")
+        assertEquals(Bytes(1500, 260), c.record(null, "tun0"))
+        assertEquals(Bytes(1600, 300), c.record(Bytes(325_001_600, 9_000_300), "tun0"))
     }
 
     @Test
-    fun uidCountersBaselineOnTheFirstSample() {
+    fun noBaselineBeforeEstablishMeansTheFirstSampleIsIt() {
+        for (baseline in listOf<Bytes?>(null, Bytes(-1, -1), Bytes(5, -1))) {
+            val c = XrayTunnelCounters()
+            c.reset(baseline, "tun0")
+            assertEquals(Bytes(0, 0), c.record(Bytes(400_000_000, 7_000_000), "tun0"), "never the raw history ($baseline)")
+            assertEquals(Bytes(500, 100), c.record(Bytes(400_000_500, 7_000_100), "tun0"))
+        }
+    }
+
+    @Test
+    fun uidCountersCountFromTheBaseline() {
         val c = XrayTunnelCounters()
-        c.reset(XrayTunnelCounters.Source.UID)
-        assertEquals(Bytes(0, 0), c.record(Bytes(9_000_000, 4_000_000)), "since-boot counters: first read is the baseline")
-        assertEquals(Bytes(500, 100), c.record(Bytes(9_000_500, 4_000_100)))
-        assertEquals(Bytes(500, 100), c.record(Bytes(9_000_500, -1)), "one direction unsupported = no read")
+        c.reset(Bytes(9_000_000, 4_000_000), "uid")
+        assertEquals(Bytes(500, 100), c.record(Bytes(9_000_500, 4_000_100), "uid"))
+        assertEquals(Bytes(500, 100), c.record(Bytes(9_000_500, -1), "uid"), "one direction unsupported = no read")
+        val late = XrayTunnelCounters()
+        late.reset(null, "uid")
+        assertEquals(Bytes(0, 0), late.record(Bytes(9_000_000, 4_000_000), "uid"), "since-boot counters: first read is the baseline")
+        assertEquals(Bytes(500, 100), late.record(Bytes(9_000_500, 4_000_100), "uid"))
+    }
+
+    @Test
+    fun anotherInterfaceNameOnlyRebaselines() {
+        // establish() may give the tunnel another name than the default the baseline was read for: its counter is
+        // a different sum, so the first sample of the new name is its baseline, never a step.
+        val c = XrayTunnelCounters()
+        c.reset(Bytes(325_000_000, 9_000_000), "tun0")
+        assertEquals(Bytes(0, 0), c.record(Bytes(12_000_000, 1_000_000), "tun1"))
+        assertEquals(Bytes(700, 70), c.record(Bytes(12_000_700, 1_000_070), "tun1"))
+        assertEquals(Bytes(700, 70), c.record(Bytes(325_000_000, 9_000_000), "tun0"), "a late read of the old name")
+        assertEquals(Bytes(800, 80), c.record(Bytes(325_000_100, 9_000_010), "tun0"))
     }
 
     @Test
     fun aCounterThatWentBackRestartedFromZero() {
         val c = XrayTunnelCounters()
-        c.reset(XrayTunnelCounters.Source.INTERFACE)
-        c.record(Bytes(1000, 1000))
-        assertEquals(Bytes(1300, 1050), c.record(Bytes(300, 50)), "never a negative step (unsigned wrap in C++)")
+        c.reset(Bytes.ZERO, "tun0")
+        c.record(Bytes(1000, 1000), "tun0")
+        assertEquals(Bytes(1300, 1050), c.record(Bytes(300, 50), "tun0"), "never a negative step (unsigned wrap in C++)")
         var last = c.totals()
         listOf(Bytes(10, 10), Bytes(5, 5), Bytes(0, 0), Bytes(7, 1)).forEach { raw ->
-            val now = c.record(raw)
+            val now = c.record(raw, "tun0")
             assertTrue(now.rx >= last.rx && now.tx >= last.tx, "monotonic")
             last = now
         }
@@ -57,11 +85,11 @@ class XrayRuntimeHelpersTest {
     @Test
     fun resetStartsANewSession() {
         val c = XrayTunnelCounters()
-        c.reset(XrayTunnelCounters.Source.INTERFACE)
-        c.record(Bytes(5000, 5000))
-        c.reset(XrayTunnelCounters.Source.INTERFACE)
+        c.reset(Bytes(100, 100), "tun0")
+        c.record(Bytes(5000, 5000), "tun0")
+        c.reset(Bytes(5000, 5000), "tun0")
         assertEquals(Bytes(0, 0), c.totals())
-        assertEquals(Bytes(10, 20), c.record(Bytes(10, 20)))
+        assertEquals(Bytes(10, 20), c.record(Bytes(5010, 5020), "tun0"))
     }
 
     // ---- UPSTREAM_STATUS change rule ----
