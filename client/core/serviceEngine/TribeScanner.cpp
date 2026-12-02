@@ -1283,8 +1283,13 @@ void TribeScanner::onStartReply(const HostAsk &ask, const ScanStartRequest &req,
     const bool running = scanRunning(ask.binding);
     // The iOS extension cannot read the live AmneziaWG peer: it refuses a start WITH awg_mini sessions before its
     // engine. Once (never a loop): the same start without them; they end «Не проверено».
-    if (attempt == HostAttempt::First && scanAwgLivePeerUnknown(r) && scanHasAwg(req.candidates) && running) {
-        retryStartWithoutAwg(ask, req);
+    // The same once for a start WITH awg_mini sessions refused for memory (owner 02.12, «сканер не срабатывает»: beside
+    // a provider's Xray core the iOS extension refused every start memory, every tap the same, until the tunnel went
+    // down; the start without the sessions runs in the app's own engine): the AmneziaWG sessions are what the tunnel's
+    // process cannot afford, the rest of the scan does not need it. Refused again: the start's failure (host_memory).
+    if (attempt == HostAttempt::First && scanHasAwg(req.candidates) && running
+        && (scanAwgLivePeerUnknown(r) || r.error == ScanHostError::Memory)) {
+        retryStartWithoutAwg(ask, req, scanAwgLivePeerUnknown(r) ? QStringLiteral("awg_live_peer_unknown") : QStringLiteral("host_memory"));
         return;
     }
     if (attempt != HostAttempt::NotNowRetry && scanHostNotNow(r) && running) {
@@ -1306,7 +1311,7 @@ void TribeScanner::onStartReply(const HostAsk &ask, const ScanStartRequest &req,
     machineStartNotTaken(id, r.error, scanHostFailureDetail(r));
 }
 
-void TribeScanner::retryStartWithoutAwg(const HostAsk &ask, const ScanStartRequest &req)
+void TribeScanner::retryStartWithoutAwg(const HostAsk &ask, const ScanStartRequest &req, const QString &reason)
 {
     ScanStartRequest again = req;
     again.candidates.clear();
@@ -1316,11 +1321,11 @@ void TribeScanner::retryStartWithoutAwg(const HostAsk &ask, const ScanStartReque
             dropped << c.id;
         else
             again.candidates << c;
-    emitLog(QStringLiteral("host start: awg sessions refused (live peer unknown), again without %1").arg(dropped.size()));
+    emitLog(QStringLiteral("host start: awg sessions refused (%1), again without %2").arg(reason).arg(dropped.size()));
     const QString id = ask.hostScanId;
     for (const QString &probe : dropped) {
         const QString target = m_m.scanId();
-        hostEvent("candidate_refused", target, m_m.candidateRefused(probe, QStringLiteral("awg_live_peer_unknown"), now()));
+        hostEvent("candidate_refused", target, m_m.candidateRefused(probe, reason, now()));
     }
     // Those refusals may have ended the scan (its freeze then settled the refused start at zero): no retry then.
     if (!m_hostScans.contains(id) || !scanRunning(ask.binding))

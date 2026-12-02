@@ -156,8 +156,44 @@ static void testRouting()
     check(iosAppScanRouteStart(s, true) == IosAppScanRoute::RefuseLivePeerUnknown, "the refuse switch still refuses");
     s.awgBesideTunnelRefuse = false;
     s.extensionRunning = true;
+    s.livePeer = IosLivePeer::Known;
     check(iosAppScanRouteStart(s, true) == IosAppScanRoute::Extension,
-          "the extension answers: it keeps awg_mini beside the tunnel (it knows the current peer)");
+          "the extension answers beside an AmneziaWG tunnel: it keeps awg_mini (it knows the CURRENT peer)");
+    s.livePeer = IosLivePeer::Unknown;
+    check(iosAppScanRouteStart(s, true) == IosAppScanRoute::Extension,
+          "the extension answers beside a tunnel this process did not start: it keeps awg_mini");
+    // Owner 02.12 («сканер не срабатывает, только перезапуск»): device journals 21.11 22:06 and 26.11 05:33, 05:33:53
+    // (iPhone 64), 26.11 13:07 (iPhone 63) - a provider's Xray session this app connected, Scan tapped: the start with
+    // awg_mini went to the extension and came back error/memory every time (route=extension, NE "reply=error/memory",
+    // the app engine had 3 GB). Beside a non-AmneziaWG tunnel of this process there is no peer to avoid: in the app.
+    s.livePeer = IosLivePeer::NotAwg;
+    check(iosAppScanRouteStart(s, true) == IosAppScanRoute::App,
+          "awg_mini beside this app's own Xray / provider tunnel with the extension running: in the app, never the extension");
+    {
+        IosAppScanState j; // the journals' state of 26.11 05:33:22 (iPhone 64): tunnel up, extension up, path unsatisfied
+        j.mode = IosAppScanMode::Always;
+        j.tunnelDown = false;
+        j.extensionRunning = true;
+        j.foreground = true;
+        j.bindIndex = 2;
+        j.pathSatisfied = false;
+        j.livePeer = IosLivePeer::NotAwg;
+        check(iosAppScanRouteStart(j, true) == IosAppScanRoute::App, "device 26.11 05:33: the scan with awg_mini runs in the app");
+        check(iosAppScanRouteStart(j, false) == IosAppScanRoute::App, "device 26.11 05:33: the scan without awg_mini too");
+        check(!iosAppScanAddRefusedAwg(j, true), "device 26.11 05:33: its adds with awg_mini are taken in the app");
+        j.foreground = false;
+        check(iosAppScanRouteStart(j, true) == IosAppScanRoute::Extension, "in the background the extension keeps it");
+        j.foreground = true;
+        j.bindIndex = 0;
+        check(iosAppScanRouteStart(j, true) == IosAppScanRoute::Extension, "no physical interface to bind: the extension");
+        j.bindIndex = 2;
+        j.awgBesideTunnelRefuse = true;
+        check(iosAppScanRouteStart(j, true) == IosAppScanRoute::RefuseLivePeerUnknown,
+              "the refuse switch refuses awg_mini beside any tunnel (the retry without AWG runs in the app)");
+        j.awgBesideTunnelRefuse = false;
+        j.mode = IosAppScanMode::BeforeTunnel;
+        check(iosAppScanRouteStart(j, true) == IosAppScanRoute::Extension, "before_tunnel keeps every scan beside a tunnel in the extension");
+    }
     s.extensionRunning = false;
     s.livePeer = IosLivePeer::Unknown;
     s.foreground = false;

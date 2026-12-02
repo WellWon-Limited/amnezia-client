@@ -121,7 +121,7 @@ if [ "${1:-}" = "--mutate" ]; then
     "speed-token-not-fetched@@TribeScanner.cpp@@    if (tokenOk) {\n        run(token);\n        return;\n    }@@    if (true) {\n        run(token);\n        return;\n    }"
     "speed-without-live-tunnel@@TribeScanner.cpp@@    if (!c.working())\n        return fail(\"no_tunnel\");@@"
     "speed-digest-trusted@@ScanApiClient.cpp@@                     && d.bodySha256Hex.toLower() == tribeProbeExpectedSha256Hex(rq.nonce, rq.bytes);@@;"
-    "awg-live-peer-as-failure@@TribeScanner.cpp@@    if (attempt == HostAttempt::First && scanAwgLivePeerUnknown(r) && scanHasAwg(req.candidates) && running) {@@    if (false) {"
+    "awg-live-peer-as-failure@@TribeScanner.cpp@@    if (attempt == HostAttempt::First && scanHasAwg(req.candidates) && running\n        && (scanAwgLivePeerUnknown(r) || r.error == ScanHostError::Memory)) {@@    if (false) {"
     "awg-live-peer-retry-keeps-awg@@TribeScanner.cpp@@        if (c.kind == ScanProbeKind::AwgMini)\n            dropped << c.id;\n        else\n            again.candidates << c;@@        again.candidates << c;"
     "manifest-failure-worst-case@@TribeScanner.cpp@@        dispatch(m_m.manifestUnavailable(r.reason, t, r.bytes));@@        dispatch(m_m.manifestUnavailable(r.reason, t));"
     "manifest-404-as-service-off@@ScanApiClient.cpp@@            run->result.reason = QStringLiteral(\"scanner_off\");@@            run->result.reason = QStringLiteral(\"service_off\");"
@@ -169,6 +169,8 @@ if [ "${1:-}" = "--mutate" ]; then
     "left-epoch-forgotten@@TribeScanner.cpp@@        m_hostGenLeft << m_hostGen;\n@@"
     "held-start-stopped-kept-held@@TribeScanner.cpp@@        it->state = HostStart::Refused; // the held retry is never sent now\n@@"
     "cache-identity-from-reporting-key@@TribeScanner.cpp@@scanNetIdentity(f, n.key), f.gatewayHash)@@n.key, f.gatewayHash)"
+    "awg-memory-not-retried@@TribeScanner.cpp@@        && (scanAwgLivePeerUnknown(r) || r.error == ScanHostError::Memory)) {@@        && scanAwgLivePeerUnknown(r)) {"
+    "awg-memory-reason-lost@@TribeScanner.cpp@@scanAwgLivePeerUnknown(r) ? QStringLiteral(\"awg_live_peer_unknown\") : QStringLiteral(\"host_memory\")@@QStringLiteral(\"awg_live_peer_unknown\")"
   )
   caught=0; missed=0; broken=0
   printf '%-38s %s\n' "mutation" "result"
