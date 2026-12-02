@@ -496,7 +496,10 @@ void UpstreamLeaseClient::runProbe(const ProbeRequest &pr, std::function<void(co
     auto facts = std::make_shared<UpstreamProbeFacts>();
     facts->bytesRequested = pr.bytes;
     facts->nonce = pr.nonce;
-    if (!m_nam || pr.base.isEmpty() || pr.scanToken.isEmpty() || pr.bytes <= 0) {
+    // AVPN android probe process: the scan's own network manager when it names one; a cancelled request never goes out.
+    QNetworkAccessManager *const nam = pr.nam ? pr.nam : m_nam.data();
+    const bool cancelled = pr.cancel && *pr.cancel;
+    if (!nam || cancelled || pr.base.isEmpty() || pr.scanToken.isEmpty() || pr.bytes <= 0) {
         QTimer::singleShot(0, this, [facts, done]() {
             if (done)
                 done(*facts);
@@ -522,7 +525,7 @@ void UpstreamLeaseClient::runProbe(const ProbeRequest &pr, std::function<void(co
     // The body is hashed byte for byte: no transparent decompression, no cache.
     req.setRawHeader(QByteArrayLiteral("Accept-Encoding"), QByteArrayLiteral("identity"));
     req.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
-    QNetworkReply *r = m_nam->get(req);
+    QNetworkReply *r = nam->get(req);
     armTimeout(r, qMax(1000, pr.timeoutMs));
     if (pr.onStarved && pr.firstByteShareMs >= 0)
         watchFirstByte(r, pr.firstByteShareMs, pr.onStarved);
@@ -568,7 +571,13 @@ void UpstreamLeaseClient::runProbe(const ProbeRequest &pr, std::function<void(co
         else
             boundBuffer();
     };
-    auto drain = [r, facts, live, cap, wireCap, countHeaders, left, cut, boundBuffer]() {
+    const std::shared_ptr<const bool> cancel = pr.cancel;
+    auto drain = [r, facts, live, cap, wireCap, countHeaders, left, cut, boundBuffer, cancel]() {
+        if (cancel && *cancel) { // AVPN android probe process: the Scanner's screen closed - abort, read nothing more
+            if (r->isRunning())
+                r->abort();
+            return;
+        }
         countHeaders();
         for (;;) {
             if (facts->cutAtCap)

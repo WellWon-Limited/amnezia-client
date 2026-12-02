@@ -6,6 +6,7 @@ import Qt5Compat.GraphicalEffects as Fx
 import ".."              // Theme
 import "../components" // TribeFlag (круглый флаг по country_code) и др.
 import "../../Controls2" // PageType
+import "../ScanReplacePick.js" as ScanReplacePick
 
 // AVPN: Connect-экран (звёздное небо + горы во всю ширину + орб-сфера). Горы full-bleed и
 // заходят на нижнюю часть круга. Синий = Theme.accent (#7ca2d0, финал). UI: переписан 2026-06.
@@ -117,7 +118,8 @@ PageType {
     signal requestServerPicker()  // AVPN: страница выбора сервера (замена шторки TribeNodeSheet)
     signal requestSupportChat(string draft)  // AVPN (store-flow 2026-07-11): CTA мобилок → чат с черновиком
     signal requestDoctor()        // AVPN (Доктор v1): кнопка «Доктор» → попап диагностики (хост PageStart)
-    signal requestScanner()       // AVPN (Scanner): the home button «Сканер» -> PageScannerTribe (host PageStart)
+    signal requestScanner()       // AVPN (Scanner): the home button «Сканер» -> PageScannerTribe, which scans at once (owner 02.12; host PageStart)
+    signal requestScannerPage()   // AVPN (Scanner): the server card -> PageScannerTribe on its choice, no scan (owner 02.12)
 
     // AVPN: центр уведомлений — счётчик непрочитанных. Реальные пуши (#9) идут через мост
     // AvpnPush (APNs/FCM → C++ → QML). В dev-превью моста нет → фолбэк 2 (mock-бейдж).
@@ -242,15 +244,38 @@ PageType {
     // «Заменить сервер» (refreshBtn): a live connection -> the next live node (rotateNext, CONNECT-INVARIANTS §11);
     // off or an ended attempt -> the server choice; busy -> nothing. One function, so a test harness presses exactly
     // this button. Returns what it did.
+    // Owner 02.12, with the Scanner on: a live connection -> the background scan picks a proven server that is not the
+    // live one, else the next one of the list (ScanReplace.qml, §32 p. 13); off -> the Scanner page scans (the server
+    // choice is the Scanner). The decision: ScanReplacePick.pressAction.
     function onReplaceServerClicked() {
-        if (!root.hasEngine) return "no_engine"
-        if (TribeEngine.busy) return "busy"
-        if (!root.isOn) {
+        const a = ScanReplacePick.pressAction({
+            hasEngine: root.hasEngine, busy: root.hasEngine && TribeEngine.busy === true, running: ScanReplace.running,
+            isOn: root.isOn, scanner: ScanSwitches.scanner, hasScanner: typeof TribeScanner !== "undefined" })
+        if (a === "server_choice")
             root.requestServerPicker()
-            return "server_choice"
+        else if (a === "scanner_scan")
+            root.requestScanner()
+        else if (a === "scan_replace" && !ScanReplace.start())
+            return "busy"
+        else if (a === "rotate_next")
+            TribeEngine.rotateNext()   // round-robin на следующую живую ноду (заворот) // AVPN
+        return a
+    }
+    // The server card's tap (owner 02.12): with the Scanner on it opens the Scanner page on its choice (no scan; the
+    // old server list stays one tap away there, «Все серверы»); Scanner off - the server list, as before. Without a
+    // subscription the tap only retries it now (complaint 2026-09-29). Returns what it did.
+    function onServerCardClicked() {
+        if (root.subOfflineNow) {
+            Haptic.play("light")
+            TribeEngine.kickBootstrap()
+            return "retry_subscription"
         }
-        TribeEngine.rotateNext()   // round-robin на следующую живую ноду (заворот) // AVPN
-        return "rotate_next"
+        if (ScanSwitches.scanner) {
+            root.requestScannerPage()
+            return "scanner"
+        }
+        root.requestServerPicker()
+        return "server_choice"
     }
 
     function onOrbClicked() {
@@ -1204,12 +1229,10 @@ PageType {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: {
-                    // AVPN (жалоба 2026-09-29): без подписки список серверов пуст — тап = «повторить
-                    // сейчас» (kickBootstrap поджимает таймер ретрая), а не переход в пустой пикер.
-                    if (root.subOfflineNow) { Haptic.play("light"); TribeEngine.kickBootstrap(); return }
-                    root.requestServerPicker()
-                }
+                // AVPN (жалоба 2026-09-29): без подписки список серверов пуст — тап = «повторить
+                // сейчас» (kickBootstrap поджимает таймер ретрая), а не переход в пустой пикер.
+                // Owner 02.12: with the Scanner on the card opens the Scanner (onServerCardClicked).
+                onClicked: root.onServerCardClicked()
             }
         }
 
@@ -1417,7 +1440,7 @@ PageType {
                     scale: 20/24; transformOrigin: Item.Center
                     preferredRendererType: Shape.CurveRenderer
                     RotationAnimation on rotation {
-                        running: root.hasEngine && TribeEngine.busy && !Theme.motion.reduceMotion
+                        running: ((root.hasEngine && TribeEngine.busy) || ScanReplace.running) && !Theme.motion.reduceMotion
                         from: 0; to: 360; duration: 900; loops: Animation.Infinite
                     }
                     ShapePath { strokeColor: root.blueAccent; fillColor: "transparent"; strokeWidth: 2
@@ -1435,7 +1458,11 @@ PageType {
                     // (=== true — гард на старый бинарь без свойства). // AVPN
                     // AVPN awg31-xray-v1: verifying — отдельная фаза («трафик ещё не подтверждён»),
                     // она приходит УЖЕ после подъёма туннеля, поэтому проверяется первой.
-                    text: !(root.hasEngine && TribeEngine.busy) ? qsTr("Заменить сервер")
+                    // Owner 02.12 (Scanner on): the background scan of «Заменить сервер» and its move say so until the
+                    // engine's own busy texts take over (ScanReplace.qml)
+                    text: ScanReplace.state === "scanning" ? ScanTexts.replaceScanning
+                          : (ScanReplace.state === "switching" && !(root.hasEngine && TribeEngine.busy)) ? ScanTexts.replaceSwitching
+                          : !(root.hasEngine && TribeEngine.busy) ? qsTr("Заменить сервер")
                           // our own stop is no server pick (device round 3: «Подбираем сервер…» while disconnecting)
                           // R5 (device round 4): one state source with the orb - our own stop only (engineOwnStopping)
                           : root.engineOwnStopping ? qsTr("Отключаемся…")

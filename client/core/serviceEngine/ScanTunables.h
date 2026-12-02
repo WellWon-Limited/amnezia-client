@@ -6,7 +6,7 @@
 // key that is absent uses the compiled default, a value outside the range is clamped, a non-finite one
 // falls back to the default; the clamp lives here, in code, so an operator typo cannot switch a rule off.
 //
-// Four groups of keys:
+// Five groups of keys:
 //  1. published since contract 1.5.0 (src/tribe_backend/config.py SCAN_CLIENT_NUMBERS, incl. the plan's G5
 //     numbers): defaults and ranges copied from the server's own clamps;
 //  2. the AWG probe's numbers (awg-probe-plan.md §6.1), published since contract 1.6.0;
@@ -15,7 +15,9 @@
 //     ignores them since the Scanner's connection step left it, 19.11);
 //  4. the worst-case costs of the one allowance (clamps x0.5..x4 of the default; scan_cost_config_bytes x0.5..x32,
 //     19.11) and the freeze / drain
-//     waits (plan v2.2 §2.2b), published since contract 1.7.0.
+//     waits (plan v2.2 §2.2b), published since contract 1.7.0;
+//  5. the Android probe process (android-scan-process-plan.md v3 §3.7): scan_cellular_linger_s, read only under the
+//     policy flag cellularLinger (off everywhere else: the number then decides nothing).
 // Every default and clamp equals the server's (checked against config.py of 1.7.0; scan_stage2_stall_after_bytes
 // 16384 -> 4096 on 16.11 on both sides, lab seam S2); the compiled values are the fallback for a manifest that
 // lacks a key.
@@ -86,6 +88,8 @@ struct ScanTunables {
     int costNetinfoBytes = 10240;
     int freezeAckMs = 1000;
     int drainMs = 2000;
+    // 5. the Android probe process (android-scan-process-plan.md v3 §3.7)
+    int cellularLingerS = 30;
 
     static ScanTunables fromNumbers(const QMap<QString, double> &numbers);
     static ScanTunables fromJson(const QJsonObject &numbers);
@@ -94,7 +98,7 @@ struct ScanTunables {
 // The single authoritative table of the Scanner's numbers: key, field, default, min, max, unit, group, meaning.
 // The default is the compiled fallback for an absent key (and the value the server should publish); min..max
 // is the clamp applied here whatever the server sends. Groups by the contract that published them: 1 (1.5.0),
-// 2 the AWG probe (1.6.0), 3 and 4 (1.7.0).
+// 2 the AWG probe (1.6.0), 3 and 4 (1.7.0), 5 the Android probe process (with the backend's switch key).
 struct ScanTunableSpec {
     const char *key;
     int ScanTunables::*field;
@@ -163,6 +167,7 @@ inline const QList<ScanTunableSpec> &scanTunableTable()
         {"scan_cost_netinfo_bytes", &ScanTunables::costNetinfoBytes, 10240, 5120, 40960, "bytes", 4, "worst case of one direct access attempt of the probe host (reserved by the host inside its grant)"},
         {"scan_freeze_ack_ms", &ScanTunables::freezeAckMs, 1000, 200, 5000, "ms", 4, "wait for the host's freeze ack; none -> the whole host grant is charged"},
         {"scan_drain_ms", &ScanTunables::drainMs, 2000, 500, 10000, "ms", 4, "wait for the final totals after the freeze ack; none -> the ack's spent + reserved are charged"},
+        {"scan_cellular_linger_s", &ScanTunables::cellularLingerS, 30, 0, 120, "s", 5, "app requests this long after the default network left cellular are still admitted and charged as cellular (Android probe process only)"},
     };
     return t;
 }

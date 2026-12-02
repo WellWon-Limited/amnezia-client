@@ -5,7 +5,7 @@ import ".."   // Theme, ScanTexts, Haptic
 
 // AVPN: the Scanner's pinned bottom bar (artboard vpn-scanner-kit.js scanFoot, plan §1.2/§1.3): the hint line, then
 // ONE full-width action button. `bar` is the ScanView bar JSON (ScanMachine.h): button stop | retry | retry_in_s |
-// retry_in_min | connect_and_scan, button_enabled, button_value, hint none | cellular_budget_hour, scope_countries.
+// retry_in_min | connect_and_scan, button_enabled, button_value, hint none | cellular_budget_hour | device_budget_hour (Android), scope_countries.
 // Owner 24.11: the country menu left of the button is gone - the Scanner opens on its country choice (the page's
 // «Выбор»), so the bar serves both views of the page:
 //  - choosing (one screen, owner 24.11 evening: a row tap only selects): the page says what a press does with the
@@ -82,7 +82,7 @@ Item {
     readonly property bool gated: counting
     // the gate said in words, the hint style of the bar (the choice view and the empty state of a country)
     readonly property string gateText: !counting ? ""
-        : kind === "retry_in_min" ? ScanTexts.hourLimit
+        : kind === "retry_in_min" ? (bar.hint === "device_budget_hour" ? ScanTexts.deviceHourLimit : ScanTexts.hourLimit)
         : ScanTexts.rescanInS.arg(remaining)
     // the choice: the hour's limit always (the countdown alone does not say why); the pause only under «Показать
     // результат» (the button does not say it); the result: the view's hint
@@ -91,6 +91,7 @@ Item {
                                                    : "")
         : fallback ? ScanTexts.fallbackHint
         : bar.hint === "cellular_budget_hour" ? ScanTexts.hourLimit
+        : bar.hint === "device_budget_hour" ? ScanTexts.deviceHourLimit // Android probe process: the device's hour
         : ""
     // The result's Scan button (owner 19.11: one button, one meaning - it scans the chosen scope); its countdown says
     // the same («Сканировать через N с|мин»). The page's empty and blocked states reuse it.
@@ -115,7 +116,9 @@ Item {
         else root.retryTapped()
     }
 
-    implicitHeight: col.implicitHeight + Theme.space.sm + Theme.space.lg
+    // owner 02.12: the same gap above the button (or its hint) and below it, to the bottom menu's edge - one token for both
+    readonly property real edgeGap: Theme.space.md
+    implicitHeight: col.implicitHeight + 2 * edgeGap
 
     ColumnLayout {
         id: col
@@ -124,7 +127,7 @@ Item {
         anchors.top: parent.top
         anchors.leftMargin: Theme.space.xl
         anchors.rightMargin: Theme.space.xl
-        anchors.topMargin: Theme.space.sm
+        anchors.topMargin: root.edgeGap
         spacing: Theme.space.sm
 
         Text {
