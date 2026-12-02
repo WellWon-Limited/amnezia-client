@@ -14,7 +14,9 @@
 //                    Disconnected / Error) it goes to the extension; in-app scans stop when a tunnel starts
 //   always         - default: in-app while the app is in front; awg_mini beside a tunnel goes to the extension
 //                    (only it knows the live AmneziaWG peer, CONNECT-INVARIANTS §32 p. 3a), or is refused
-//                    awg_live_peer_unknown while the extension does not answer (the coordinator retries without AWG)
+//                    awg_live_peer_unknown while the extension does not answer (the coordinator retries without AWG);
+//                    beside a non-AmneziaWG tunnel this process started (Xray, a provider) it stays in the app
+//                    (no peer to avoid; the extension has no memory beside an Xray core)
 // In every mode the in-app scans stop when the app leaves the foreground (iOS suspends the process; a probe
 // frozen mid-flight would report a false timeout).
 //
@@ -225,6 +227,13 @@ inline IosAppScanRoute iosAppScanRouteStart(const IosAppScanState &s, bool hasAw
     if (s.mode == IosAppScanMode::BeforeTunnel)
         return IosAppScanRoute::Extension;
     if (hasAwgMini) { // the live AmneziaWG peer must be known (§32 p. 3a): the extension's, or the one this app started
+        // The tunnel this process started is not AmneziaWG (an Xray node, a provider's profile): there is no live
+        // AmneziaWG peer to keep the sessions off, so the scan runs here, never in the extension. Owner 02.12 («сканер
+        // не срабатывает, только перезапуск»), device journals 21.11 and 26.11 (iPhone 64, 63): beside a provider's
+        // Xray core the extension refused every such start for memory (its ~50 MB went to the core), tap after tap,
+        // while this process had gigabytes. An AmneziaWG tunnel keeps the extension: only it knows its CURRENT peer.
+        if (s.livePeer == IosLivePeer::NotAwg && iosAppScanAwgBesideTunnelInApp(s))
+            return IosAppScanRoute::App;
         if (s.extensionRunning && !s.awgBesideTunnelRefuse)
             return IosAppScanRoute::Extension;
         return iosAppScanAwgBesideTunnelInApp(s) ? IosAppScanRoute::App : IosAppScanRoute::RefuseLivePeerUnknown;

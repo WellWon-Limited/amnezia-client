@@ -635,7 +635,7 @@ private:
     bool scanRunning(const ScanBinding &b) const;
     void sendStart(const HostAsk &ask, const ScanStartRequest &req, HostAttempt attempt);
     void onStartReply(const HostAsk &ask, const ScanStartRequest &req, HostAttempt attempt, const QByteArray &reply);
-    void retryStartWithoutAwg(const HostAsk &ask, const ScanStartRequest &req);
+    void retryStartWithoutAwg(const HostAsk &ask, const ScanStartRequest &req, const QString &reason);
     void sendAdd(const HostAsk &ask, const QList<ScanHostCandidate> &cands, HostAttempt attempt);
     void onAddReply(const HostAsk &ask, const QList<ScanHostCandidate> &cands, HostAttempt attempt, const QByteArray &reply);
     void refuseAdd(const HostAsk &ask, const QString &reason);

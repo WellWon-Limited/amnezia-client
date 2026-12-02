@@ -564,6 +564,7 @@ struct FakeHost : IScanHost {
     qint64 loseScansAt = -1;      // the host forgets every scan from this clock time on (unknown_scan)
     bool capsGen = false;         // the caps reply carries the host's element ("gen", as the iOS extension)
     int awgLivePeerUnknown = 0;   // 1: starts / adds WITH awg_mini are refused (live peer unknown); 2: every start
+    bool memoryIfAwg = false;     // starts WITH awg_mini are refused for memory (the iOS extension beside an Xray core)
     QHash<QString, Outcome> outcomes;
     int latency = 5;
     int stopAlls = 0;
@@ -882,6 +883,8 @@ struct FakeHost : IScanHost {
                 hasAwg = hasAwg || c.kind == ScanProbeKind::AwgMini;
             if ((awgLivePeerUnknown == 1 && hasAwg) || awgLivePeerUnknown == 2)
                 return QByteArrayLiteral("{\"error\":\"internal\",\"detail\":\"awg_live_peer_unknown\"}");
+            if (memoryIfAwg && hasAwg)
+                return QByteArrayLiteral("{\"error\":\"memory\",\"mem_mb\":42,\"need_mb\":12}");
             if (!refuseStart.isEmpty())
                 return scanCompact(refuseDetail.isEmpty() ? QJsonObject{{"error", refuseStart}}
                                                           : QJsonObject{{"error", refuseStart}, {"detail", refuseDetail}});
@@ -2616,6 +2619,64 @@ static void caseAwgLivePeerUnknown()
     CHECK_EQ(t->host.count("scan_start"), 2);
     CHECK_EQ(t->phase(), QStringLiteral("no_scan"));
     CHECK(!t->s->machine().draining());
+}
+
+// Owner 02.12 («сканер не срабатывает, приходится закрыть приложение»): beside a provider's Xray core the iOS extension
+// refused every start WITH AmneziaWG sessions for memory (device journals 21.11, 26.11: route=extension, NE
+// "reply=error/memory"), the screen said host_memory, and every «Сканировать» sent the same start into the same refusal
+// until the tunnel went down. The sessions are what the tunnel's process cannot afford: the start goes once more without
+// them (the in-app host runs it in the app's own engine), they end «Не проверено» host_memory, the rest is scanned.
+static void caseAwgMemoryRetry()
+{
+    g_case = QStringLiteral("awg_memory_retry");
+    std::unique_ptr<World> w(awgWorld(true));
+    w->host.memoryIfAwg = true;
+    w->liveOn(QStringLiteral("4:xray"));
+    w->start();
+    w->s->open();
+    w->run(20000);
+    CHECK_EQ(w->host.count("scan_start"), 2);
+    const QJsonObject *firstStart = nullptr;
+    for (const QJsonObject &r : w->host.requests)
+        if (!firstStart && r.value("action").toString() == QLatin1String("scan_start"))
+            firstStart = &r;
+    CHECK(firstStart && !candidateIn(firstStart, "20").isEmpty()); // the first start carried the AmneziaWG session
+    CHECK(candidateIn(w->host.lastRequest("scan_start"), "20").isEmpty());
+    CHECK(!candidateIn(w->host.lastRequest("scan_start"), "5:xray").isEmpty());
+    CHECK_EQ(w->phase(), QStringLiteral("done"));
+    CHECK(w->rowFlag(QStringLiteral("20"), "unverified"));
+    CHECK_EQ(w->row(QStringLiteral("5:xray")).value("state").toString(), QStringLiteral("works"));
+    bool reasonLogged = false;
+    for (const QString &l : w->logs)
+        reasonLogged = reasonLogged || l == QStringLiteral("host start: awg sessions refused (host_memory), again without 1");
+    CHECK(reasonLogged);
+    CHECK_EQ(w->s->machine().lastSummary().value("not_verified_reasons").toObject().value("host_memory").toInt(), 1);
+    CHECK(!w->s->machine().draining());
+    CHECK(w->logsClean());
+
+    g_case = QStringLiteral("awg_memory_retry_refused_again");
+    std::unique_ptr<World> t(awgWorld(true));
+    t->host.refuseStart = QStringLiteral("memory"); // every start: one retry only, then the start's failure (J3)
+    t->liveOn(QStringLiteral("4:xray"));
+    t->start();
+    t->s->open();
+    t->run(20000);
+    CHECK_EQ(t->host.count("scan_start"), 2);
+    CHECK_EQ(t->phase(), QStringLiteral("no_scan"));
+    CHECK_EQ(t->s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("host_memory"));
+    CHECK(t->s->view().value("bar").toMap().value("button").toString() != QStringLiteral("retry_in_s"));
+    CHECK(!t->s->machine().draining());
+
+    g_case = QStringLiteral("awg_memory_retry_next_tap");
+    // The next «Сканировать» on the same tunnel is not a dead tap: it starts again, the same one retry, the same result.
+    t->host.refuseStart.clear();
+    t->host.memoryIfAwg = true;
+    t->run(2000);
+    t->s->retry();
+    t->run(20000);
+    CHECK_EQ(t->host.count("scan_start"), 4);
+    CHECK_EQ(t->phase(), QStringLiteral("done"));
+    CHECK_EQ(t->row(QStringLiteral("5:xray")).value("state").toString(), QStringLiteral("works"));
 }
 
 // probe.base_ips: the engine's addresses of the probe base's host, else one bounded resolution per scan,
@@ -5630,6 +5691,7 @@ int main(int argc, char **argv)
     caseScannerOff();
     caseAwgMini();
     caseAwgLivePeerUnknown();
+    caseAwgMemoryRetry();
     caseBaseIps();
     caseReportRefused();
     caseSpeedSample();
