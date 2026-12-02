@@ -22,13 +22,17 @@ function movable(row) {
 }
 
 // The first movable row in the machine's order (its ranking: the list as it stands on the screen), "" = none.
-// liveNodeId: the engine's live node, never the target even when its row lacks the «current» flag.
-function pickRow(view, liveNodeId) {
+// liveNodeId: the engine's live node, never the target even when its row lacks the «current» flag. tried: rows this run
+// already tapped (a row the engine refused - e.g. a provider row this build cannot pin - is not tapped twice).
+function pickRow(view, liveNodeId, tried) {
     const rows = view && Array.isArray(view.rows) ? view.rows : []
     const live = String(liveNodeId || "")
-    for (let i = 0; i < rows.length; ++i)
-        if (movable(rows[i]) && (live === "" || String(rows[i].id) !== live))
-            return String(rows[i].id)
+    const skip = Array.isArray(tried) ? tried : []
+    for (let i = 0; i < rows.length; ++i) {
+        const id = String(rows[i] ? rows[i].id : "")
+        if (movable(rows[i]) && (live === "" || id !== live) && skip.indexOf(id) === -1)
+            return id
+    }
     return ""
 }
 
@@ -45,7 +49,7 @@ function scanning(view) {
 // liveOn: the engine still holds the live connection the press was about (state connected, not busy) - else the
 // person stopped or moved it meanwhile, or the engine is healing it: the run ends without a move (a row tap would
 // connect a VPN the person switched off; rotateNext over an engine's own switch would race it).
-function step(view, liveNodeId, ranScan, liveOn) {
+function step(view, liveNodeId, ranScan, liveOn, tried) {
     if (scanning(view))
         return { act: "wait", id: "" }
     if (liveOn === false)
@@ -55,11 +59,12 @@ function step(view, liveNodeId, ranScan, liveOn) {
         if (!(ago >= 0 && ago <= 1))
             return { act: "fallback", id: "" }
     }
-    const id = pickRow(view, liveNodeId)
+    const id = pickRow(view, liveNodeId, tried)
     return id !== "" ? { act: "pick", id: id } : { act: "fallback", id: "" }
 }
 
-// The machine took the tap: the row now connects (or is already the connected one).
+// The machine took the tap: the row now connects (or is already the connected one). After the engine refused the row
+// (TribeScanner.connectRefused: the pin failed before the tunnel was touched) the row is no longer connecting.
 function rowTaken(view, id) {
     const rows = view && Array.isArray(view.rows) ? view.rows : []
     for (let i = 0; i < rows.length; ++i) {
@@ -68,6 +73,15 @@ function rowTaken(view, id) {
         const s = String(rows[i].state || "")
         return s === "connecting" || s === "connected"
     }
+    return false
+}
+
+// The tapped row reached «Подключено» (the engine's move is done even if it never showed busy).
+function rowConnected(view, id) {
+    const rows = view && Array.isArray(view.rows) ? view.rows : []
+    for (let i = 0; i < rows.length; ++i)
+        if (String(rows[i].id) === String(id))
+            return String(rows[i].state || "") === "connected"
     return false
 }
 

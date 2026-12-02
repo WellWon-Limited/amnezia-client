@@ -64,6 +64,13 @@ QtObject {
            "still connected: pick")
         eq(Pick.step(view("reach", []), "de1", true, false).act, "wait", "a scan still runs: wait, whatever the VPN does")
 
+        eq(Pick.pickRow(view("done", [live, row("up:1", "works"), row("ee2", "works")]), "de1", ["up:1"]), "ee2",
+           "a row this run already tapped (the engine refused it) is not tapped again: the next one")
+        eq(Pick.step(view("done", [live, row("up:1", "works")]), "de1", true, true, ["up:1"]), { act: "fallback", id: "" },
+           "every proven row refused: the list's next server")
+        eq(Pick.rowConnected(view("done", [row("ee2", "connected", ["current"])]), "ee2"), true, "the tapped row is connected")
+        eq(Pick.rowConnected(view("done", [row("ee2", "connecting", ["verifying"])]), "ee2"), false, "still connecting")
+
         // ---- the machine took the tap ----
         eq(Pick.rowTaken(view("done", [row("ee2", "connecting", ["verifying", "current"])]), "ee2"), true, "taken: connecting")
         eq(Pick.rowTaken(view("done", [row("ee2", "connected", ["current"])]), "ee2"), true, "taken: connected")
