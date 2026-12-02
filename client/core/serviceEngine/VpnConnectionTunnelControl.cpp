@@ -203,6 +203,14 @@ VpnConnectionTunnelControl::VpnConnectionTunnelControl(VpnConnection *conn, QObj
     connect(AndroidController::instance(), &AndroidController::handshakeUpdated, this,
             [this](qint64 hsEpochSec) { updateHandshakeEpoch(m_stats, hsEpochSec); },
             Qt::QueuedConnection);
+    // AVPN (AND-76): the AmneziaWG service's stall verdict (TribeDataStall.kt, the iOS extension's data_stall_s) with
+    // the wall-clock time of the counter read it was judged on - read only by the AmneziaWG probe rule, while fresh.
+    connect(AndroidController::instance(), &AndroidController::dataStallChanged, this,
+            [this](qint64 seconds, qint64 measuredAtMs) {
+                m_stats.dataStallSec = seconds;
+                m_stats.dataStallAtMs = measuredAtMs;
+            },
+            Qt::QueuedConnection);
 #endif
 }
 

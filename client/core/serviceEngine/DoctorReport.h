@@ -10,6 +10,7 @@
 
 #include "CountryNames.h"
 
+#include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -30,12 +31,50 @@ namespace doctor {
 // Статус стадии для UI и отчёта.
 enum StageStatus { Skip = -1, Ok = 0, Warn = 1, Bad = 2 };
 
+// AVPN (02.12.2026, Doctor in the person's language): one piece of a stage's note - its Russian source template (marked
+// for lupdate with QT_TRANSLATE_NOOP, context "TribeDoctor") and the arguments that fill %1, %2, ... in order.
+struct NotePart {
+    QString tpl;
+    QStringList args;
+};
+
 struct StageResult {
     QString id;              // connect|servers|services|speed
     int status = Ok;         // StageStatus
-    QString note;            // короткая человеческая строка для UI
+    QString note;            // короткая человеческая строка: по-русски (отчёт поддержке, тесты)
     QJsonObject data;        // сырые факты стадии (в отчёт)
+    QList<NotePart> noteParts; // the same note, piece by piece, for the screen in the person's language (shownNote)
 };
+
+inline QString fillNote(const QString &tpl, const QStringList &args)
+{
+    QString s = tpl;
+    for (const QString &a : args)
+        s = s.arg(a);
+    return s;
+}
+// The note of a stage: the Russian text goes to the report (support reads it), the template to the screen.
+inline void setNote(StageResult &r, const char *tpl, const QStringList &args = {})
+{
+    r.noteParts = {NotePart{QString::fromUtf8(tpl), args}};
+    r.note = fillNote(r.noteParts.first().tpl, args);
+}
+inline void addNote(StageResult &r, const char *tpl, const QStringList &args = {})
+{
+    r.noteParts.append(NotePart{QString::fromUtf8(tpl), args});
+    r.note += fillNote(r.noteParts.last().tpl, args);
+}
+// What the screen shows: every piece translated (the app's translator; without one - the Russian source), then filled.
+// A note set directly (no pieces) is shown as it is.
+inline QString shownNote(const StageResult &r)
+{
+    if (r.noteParts.isEmpty())
+        return r.note;
+    QString out;
+    for (const NotePart &p : r.noteParts)
+        out += fillNote(QCoreApplication::translate("TribeDoctor", p.tpl.toUtf8().constData()), p.args);
+    return out;
+}
 
 // numbers.diag_stage_timeout_ms: кламп 5с..60с (сторож фазы; стадия дольше — гасится с честным
 // вердиктом, диагностика продолжается).
@@ -89,36 +128,36 @@ inline StageResult networkStage(int captive, const QString &netType, const QStri
     if (wlForced >= 0) r.data.insert(QStringLiteral("wl_forced"), wlForced == 1);
     if (lanIpv6 >= 0)  r.data.insert(QStringLiteral("ipv6_lan"), lanIpv6 == 1);
 
-    const QString netRu = netType == QLatin1String("cellular")
-            ? (cellGen.isEmpty() ? QStringLiteral("сотовая")
-                                 : QStringLiteral("сотовая %1").arg(cellGen.toUpper()))
-            : netType == QLatin1String("wifi")     ? QStringLiteral("Wi-Fi")
-            : netType == QLatin1String("ethernet") ? QStringLiteral("проводная")
-                                                   : QString();
     if (captive == 1) {
         r.status = Bad;
-        r.note = QStringLiteral("Сеть требует входа — откройте браузер и залогиньтесь");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сеть требует входа — откройте браузер и залогиньтесь"));
         return r;
     }
     if (wlForced == 1) {
         r.status = Bad;
-        r.note = QStringLiteral("Оператор ограничивает интернет («белые списки»)");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Оператор ограничивает интернет («белые списки»)"));
         return r;
     }
     const bool slowGen = cellGen == QLatin1String("2g") || cellGen == QLatin1String("3g");
     if (slowGen) {
         r.status = Warn;
-        r.note = QStringLiteral("Сеть %1 — медленно само по себе, не из-за VPN")
-                     .arg(cellGen.toUpper());
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сеть %1 — медленно само по себе, не из-за VPN"), {cellGen.toUpper()});
         return r;
     }
     r.status = Ok;
-    r.note = netRu.isEmpty() ? QStringLiteral("Сеть доступна")
-                             : QStringLiteral("Сеть: %1").arg(netRu);
+    if (netType == QLatin1String("cellular"))
+        cellGen.isEmpty() ? setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сеть: сотовая"))
+                          : setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сеть: сотовая %1"), {cellGen.toUpper()});
+    else if (netType == QLatin1String("wifi"))
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сеть: Wi-Fi"));
+    else if (netType == QLatin1String("ethernet"))
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сеть: проводная"));
+    else
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сеть доступна"));
     if (roaming == 1)
-        r.note += QStringLiteral(" (роуминг)");
+        addNote(r, QT_TRANSLATE_NOOP("TribeDoctor", " (роуминг)"));
     if (lanIpv6 == 1)
-        r.note += QStringLiteral(" · IPv6 отключён на время VPN");
+        addNote(r, QT_TRANSLATE_NOOP("TribeDoctor", " · IPv6 отключён на время VPN"));
     return r;
 }
 
@@ -135,13 +174,13 @@ inline StageResult connectStage(bool couldConnect, bool dataFlows, qint64 handsh
     r.data.insert(QStringLiteral("handshake_age_sec"), double(handshakeAgeSec));
     if (!couldConnect) {
         r.status = Bad;
-        r.note = QStringLiteral("Не удалось подключиться к VPN");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Не удалось подключиться к VPN"));
     } else if (!dataFlows) {
         r.status = Bad;
-        r.note = QStringLiteral("Подключено, но данные не проходят");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Подключено, но данные не проходят"));
     } else {
         r.status = Ok;
-        r.note = QStringLiteral("VPN подключён — интернет работает");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "VPN подключён — интернет работает"));
     }
     return r;
 }
@@ -313,17 +352,19 @@ inline StageResult serverStage(const QString &displayName, const QString &countr
     if (!displayName.isEmpty()) r.data.insert(QStringLiteral("region"), displayName);
     if (!countryCode.isEmpty()) r.data.insert(QStringLiteral("country_code"), countryCode.toUpper());
     r.data.insert(QStringLiteral("rtt_ms"), rttMs);
-    const QString where = displayName.isEmpty() ? QStringLiteral("Сервер")
-                                                : QStringLiteral("Сервер: %1").arg(displayName);
+    const bool named = !displayName.isEmpty();
+    const QString ms = QString::number(rttMs);
     if (rttMs < 0) {
         r.status = Ok;
-        r.note = where;
+        named ? setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сервер: %1"), {displayName}) : setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сервер"));
     } else if (rttMs >= warnMs) {
         r.status = Warn;
-        r.note = QStringLiteral("%1 — далеко (~%2 мс)").arg(where).arg(rttMs);
+        named ? setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сервер: %1 — далеко (~%2 мс)"), {displayName, ms})
+              : setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сервер — далеко (~%1 мс)"), {ms});
     } else {
         r.status = Ok;
-        r.note = QStringLiteral("%1 · ~%2 мс").arg(where).arg(rttMs);
+        named ? setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сервер: %1 · ~%2 мс"), {displayName, ms})
+              : setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сервер · ~%1 мс"), {ms});
     }
     return r;
 }
@@ -343,18 +384,18 @@ inline StageResult servicesStage(int works, int total, const QStringList &blocke
 
     if (whitelistActive) {
         r.status = Bad;
-        r.note = QStringLiteral("Оператор ограничивает интернет («белые списки»)");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Оператор ограничивает интернет («белые списки»)"));
         return r;
     }
     if (total <= 0) {
         r.status = Skip;
-        r.note = QStringLiteral("Сервисы не проверены");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сервисы не проверены"));
     } else if (!blocked.isEmpty()) {
         r.status = Bad;
-        r.note = QStringLiteral("Недоступно: %1").arg(blocked.join(QStringLiteral(", ")));
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Недоступно: %1"), {blocked.join(QStringLiteral(", "))});
     } else {
         r.status = Ok;
-        r.note = QStringLiteral("Мессенджеры и видео работают");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Мессенджеры и видео работают"));
     }
     return r;
 }
@@ -392,21 +433,21 @@ inline StageResult speedStage(double downMbit, int idleRttMs, int loadedRttMs,
     if (directMbit >= 0) r.data.insert(QStringLiteral("direct_mbit"), directMbit);
     if (downMbit < 0) {         // стадия не мерялась (обрыв/таймаут)
         r.status = Skip;
-        r.note = QStringLiteral("Замер скорости не выполнен");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Замер скорости не выполнен"));
         return r;
     }
     if (collapsed) {
         r.status = Bad;
-        r.note = directMbit >= 8.0
-            ? QStringLiteral("Скорость VPN обрезается после первых секунд (напрямую сеть быстрая)")
-            : QStringLiteral("Скорость обрывается после первых секунд — похоже на ограничение оператора");
+        directMbit >= 8.0
+            ? setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Скорость VPN обрезается после первых секунд (напрямую сеть быстрая)"))
+            : setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Скорость обрывается после первых секунд — похоже на ограничение оператора"));
         return r;
     }
     const bool slow = downMbit < 5.0;
     if (slow && directMbit >= 0 && directMbit < 5.0) {
         r.status = Warn;
-        r.note = QStringLiteral("Сеть медленная и без VPN (%1 Мбит/с) — дело не в VPN")
-                     .arg(QString::number(directMbit, 'f', 1));
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сеть медленная и без VPN (%1 Мбит/с) — дело не в VPN"),
+                {QString::number(directMbit, 'f', 1)});
         return r;
     }
     // «Пухнет» — только при БОЛИ в абсолюте: loaded RTT >= 400мс (звонок разваливается)
@@ -416,19 +457,16 @@ inline StageResult speedStage(double downMbit, int idleRttMs, int loadedRttMs,
                        && double(loadedRttMs) / double(idleRttMs) > 2.5;
     if (slow && bloat) {
         r.status = Bad;
-        r.note = QStringLiteral("Скорость низкая, задержка под нагрузкой растёт");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Скорость низкая, задержка под нагрузкой растёт"));
     } else if (slow) {
         r.status = Warn;
-        r.note = QStringLiteral("Скорость ниже комфортной (%1 Мбит/с)")
-                     .arg(QString::number(downMbit, 'f', 1));
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Скорость ниже комфортной (%1 Мбит/с)"), {QString::number(downMbit, 'f', 1)});
     } else if (bloat) {
         r.status = Warn;
-        r.note = QStringLiteral("Канал «пухнет» под нагрузкой (%1 Мбит/с)")
-                     .arg(QString::number(downMbit, 'f', 1));
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Канал «пухнет» под нагрузкой (%1 Мбит/с)"), {QString::number(downMbit, 'f', 1)});
     } else {
         r.status = Ok;
-        r.note = QStringLiteral("Скорость в порядке: %1 Мбит/с")
-                     .arg(QString::number(downMbit, 'f', 1));
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Скорость в порядке: %1 Мбит/с"), {QString::number(downMbit, 'f', 1)});
     }
     return r;
 }
@@ -450,7 +488,7 @@ inline StageResult speedStageSkippedNoConnection()
 {
     StageResult r = speedStage(-1, 0, 0);
     r.data.insert(QStringLiteral("skipped"), QStringLiteral("no_connection"));
-    r.note = QStringLiteral("Скорость не проверялась — нет рабочего подключения");
+    setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Скорость не проверялась — нет рабочего подключения"));
     return r;
 }
 
@@ -459,14 +497,25 @@ inline StageResult speedStageSkippedNoConnection()
 // путём — сплит обязан вести их напрямую. names/oks — параллельные списки проверенных сайтов.
 // enabled=false — тумблер «Доступ к сайтам РФ» выключен: честный Skip с причиной (раньше фаза
 // молча пропускалась и поддержка не видела, что сплит у клиента не включён вовсе).
+// AVPN (02.12.2026): enabled=true, sitesDirect=false - the switch is on, but this device sends no site routes directly
+// (Android 13+ at route budget 0: only the listed Russian apps leave the tunnel - CONNECT-INVARIANTS §36 p. 6). Nothing
+// to check, and the switch is NOT off: Skip with the same words as the switch card (round 59: «Российские приложения —
+// напрямую, сайты РФ — через VPN.»). Was (owner 02.12): «"Доступ к сайтам РФ" выключен» while the switch was on.
 inline StageResult ruSplitStage(const QStringList &names, const QList<bool> &oks,
-                                bool enabled = true)
+                                bool enabled = true, bool sitesDirect = true)
 {
     StageResult r; r.id = QStringLiteral("rusplit");
     if (!enabled) {
         r.status = Skip;
         r.data.insert(QStringLiteral("enabled"), false);
-        r.note = QStringLiteral("«Доступ к сайтам РФ» выключен — не проверялся");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "«Доступ к сайтам РФ» выключен — не проверялся"));
+        return r;
+    }
+    if (!sitesDirect) {
+        r.status = Skip;
+        r.data.insert(QStringLiteral("enabled"), true);
+        r.data.insert(QStringLiteral("sites_direct"), false);
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Российские приложения — напрямую, сайты РФ — через VPN"));
         return r;
     }
     QStringList bad;
@@ -480,16 +529,16 @@ inline StageResult ruSplitStage(const QStringList &names, const QList<bool> &oks
     if (!bad.isEmpty()) r.data.insert(QStringLiteral("failed"), QJsonArray::fromStringList(bad));
     if (names.isEmpty()) {
         r.status = Skip;
-        r.note = QStringLiteral("Сайты РФ не проверялись");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сайты РФ не проверялись"));
     } else if (bad.isEmpty()) {
         r.status = Ok;
-        r.note = QStringLiteral("Сайты РФ открываются напрямую");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сайты РФ открываются напрямую"));
     } else if (ok > 0) {
         r.status = Warn;
-        r.note = QStringLiteral("Не открылись: %1").arg(bad.join(QStringLiteral(", ")));
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Не открылись: %1"), {bad.join(QStringLiteral(", "))});
     } else {
         r.status = Bad;
-        r.note = QStringLiteral("Сайты РФ недоступны — проблема с «Доступом к сайтам РФ»");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Сайты РФ недоступны — проблема с «Доступом к сайтам РФ»"));
     }
     return r;
 }
@@ -524,20 +573,20 @@ inline StageResult altNodesStage(const QStringList &names, const QList<bool> &ok
     if (!switchedTo.isEmpty()) r.data.insert(QStringLiteral("switched_to"), switchedTo);
     if (names.isEmpty()) {
         r.status = Skip;
-        r.note = QStringLiteral("Другие серверы не проверялись");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Другие серверы не проверялись"));
     } else if (!switchedTo.isEmpty()) {
         r.status = Ok;
-        r.note = QStringLiteral("Переключил на %1 — там работает").arg(switchedTo);
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Переключил на %1 — там работает"), {switchedTo});
     } else if (!good.isEmpty()) {
         r.status = Ok;
-        r.note = QStringLiteral("Работает: %1").arg(good.join(QStringLiteral(", ")));
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Работает: %1"), {good.join(QStringLiteral(", "))});
     } else if (!shaky.isEmpty()) {
         r.status = Warn;
-        r.note = QStringLiteral("Нестабильно: %1 — данные пропадают через ~%2 c после подключения")
-                     .arg(shaky.join(QStringLiteral(", "))).arg(20);
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Нестабильно: %1 — данные пропадают через ~%2 c после подключения"),
+                {shaky.join(QStringLiteral(", ")), QString::number(20)});
     } else {
         r.status = Bad;
-        r.note = QStringLiteral("Другие серверы тоже недоступны — похоже, дело в вашей сети");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Другие серверы тоже недоступны — похоже, дело в вашей сети"));
     }
     return r;
 }
@@ -552,22 +601,32 @@ inline bool hasProblem(const QList<StageResult> &stages)
 
 // Главная человеческая строка для финала попапа: худшая стадия; при отсутствии проблем —
 // с оговоркой, если часть проверок пропущена (Skip) — не врём «всё работает» вслепую.
-inline QString humanSummary(const QList<StageResult> &stages)
+// AVPN (02.12.2026): shown=true - the same line in the person's language (the popup's doctorSummary); false - Russian
+// (the report and the support thread).
+inline QString humanSummary(const QList<StageResult> &stages, bool shown = false)
 {
     const StageResult *worst = nullptr;
     bool anySkip = false, anyOk = false;
     for (const auto &s : stages) {
-        if (s.status == Skip) { anySkip = true; continue; }
+        if (s.status == Skip) {
+            // AVPN (02.12.2026): the RU-sites stage skipped by the person's choice or by this device's design (switch
+            // off, or apps-only) is not a check that "did not finish"
+            const bool byDesign = s.id == QLatin1String("rusplit")
+                                  && (!s.data.value(QStringLiteral("enabled")).toBool(true)
+                                      || !s.data.value(QStringLiteral("sites_direct")).toBool(true));
+            if (!byDesign)
+                anySkip = true;
+            continue;
+        }
         if (s.status == Ok) anyOk = true;
         if (!worst || s.status > worst->status) worst = &s;
     }
     if (worst && (worst->status == Warn || worst->status == Bad))
-        return worst->note;
-    if (!anyOk)
-        return QStringLiteral("Диагностика выполнена");
-    if (anySkip)
-        return QStringLiteral("Основное работает — часть проверок не завершилась");
-    return QStringLiteral("Всё работает — VPN подключён, интернет доступен");
+        return shown ? shownNote(*worst) : worst->note;
+    const char *line = !anyOk  ? QT_TRANSLATE_NOOP("TribeDoctor", "Диагностика выполнена")
+                       : anySkip ? QT_TRANSLATE_NOOP("TribeDoctor", "Основное работает — часть проверок не завершилась")
+                                 : QT_TRANSLATE_NOOP("TribeDoctor", "Всё работает — VPN подключён, интернет доступен");
+    return shown ? QCoreApplication::translate("TribeDoctor", line) : QString::fromUtf8(line);
 }
 
 // Человекочитаемое резюме для МЕНЕДЖЕРА поддержки (текст-сообщение в тред: сырой diag.log
@@ -637,7 +696,7 @@ inline StageResult connectStageNoVpn()
     r.status = Skip;
     r.data.insert(QStringLiteral("could_connect"), false);
     r.data.insert(QStringLiteral("skipped"), QStringLiteral("vpn_off"));
-    r.note = QStringLiteral("VPN не подключён — подключение не проверялось");
+    setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "VPN не подключён — подключение не проверялось"));
     return r;
 }
 
@@ -647,7 +706,7 @@ inline StageResult stageSkippedNoVpn(const QString &id)
     StageResult r; r.id = id;
     r.status = Skip;
     r.data.insert(QStringLiteral("skipped"), QStringLiteral("vpn_off"));
-    r.note = QStringLiteral("Не проверялось — VPN не подключён");
+    setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Не проверялось — VPN не подключён"));
     return r;
 }
 
@@ -667,15 +726,15 @@ inline StageResult speedStageFromSample(bool ok, qint64 bytes, qint64 ms, bool d
         if (error == QLatin1String("transport")) {
             r.status = Warn;
             r.data.insert(QStringLiteral("error"), QStringLiteral("transport"));
-            r.note = QStringLiteral("Замер скорости не удался — сервер не ответил на загрузку");
+            setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Замер скорости не удался — сервер не ответил на загрузку"));
             return r;
         }
         const QString code = (error == QLatin1String("busy") || error == QLatin1String("no_base") || error == QLatin1String("no_token")
                               || error == QLatin1String("budget"))
                                  ? error : QStringLiteral("other");
         r.data.insert(QStringLiteral("skipped"), code);
-        r.note = code == QLatin1String("budget") ? QStringLiteral("Скорость не проверялась — лимит трафика в мобильной сети")
-                                                 : QStringLiteral("Скорость не проверялась");
+        code == QLatin1String("budget") ? setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Скорость не проверялась — лимит трафика в мобильной сети"))
+                                        : setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Скорость не проверялась"));
         return r;
     }
     if (!digestOk || bytes <= 0 || ms <= 0) {
@@ -684,7 +743,7 @@ inline StageResult speedStageFromSample(bool ok, qint64 bytes, qint64 ms, bool d
         r.data.insert(QStringLiteral("method"), QStringLiteral("probe"));
         r.data.insert(QStringLiteral("error"), QStringLiteral("digest"));
         r.data.insert(QStringLiteral("bytes"), double(qMax<qint64>(0, bytes)));
-        r.note = QStringLiteral("Замер скорости прервался — данные пришли не полностью");
+        setNote(r, QT_TRANSLATE_NOOP("TribeDoctor", "Замер скорости прервался — данные пришли не полностью"));
         return r;
     }
     const double mbit = double(bytes) * 8.0 / double(ms) / 1000.0;

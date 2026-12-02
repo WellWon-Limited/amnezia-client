@@ -173,6 +173,17 @@ bool AndroidController::initialize()
             s_reportsTunnelBuild.store(true); // android2 V2: the engine's legs are local until their own "built"
         }
     }
+    // AVPN (AND-76): the AmneziaWG service's stall verdict with every statistics update; optional the same way (without
+    // it the AmneziaWG death rule has the handshake age only, as before).
+    {
+        const JNINativeMethod stallMethods[] = {
+            {"onDataStall", "(JJ)V", reinterpret_cast<void *>(onDataStall)},
+        };
+        if (!env.registerNativeMethods(QT_ANDROID_CONTROLLER_CLASS, stallMethods, 1)) {
+            env.checkAndClearExceptions(QJniEnvironment::OutputMode::Silent);
+            qWarning() << "AndroidController: no onDataStall in the Kotlin half - no AmneziaWG stall verdict";
+        }
+    }
     // AVPN (android2 P7): the identity of the session the service runs, with every STATUS / STATUS_CHANGED; optional
     // the same way (without it an adopted session's identity stays unknown, as before).
     {
@@ -773,6 +784,15 @@ void AndroidController::onStatisticsUpdate(JNIEnv *env, jobject thiz, jlong rxBy
     emit AndroidController::instance()->statisticsUpdated((quint64) rxBytes, (quint64) txBytes);
     // AVPN: возраст хендшейка наружу (<=0 → 0 «неизвестно») — serviceEngine HealthLoop DEAD-детект.
     emit AndroidController::instance()->handshakeUpdated(lastHandshakeSec > 0 ? (qint64) lastHandshakeSec : 0);
+}
+
+// static
+void AndroidController::onDataStall(JNIEnv *env, jobject thiz, jlong dataStallSec, jlong measuredAtMs) // AVPN (AND-76)
+{
+    Q_UNUSED(env);
+    Q_UNUSED(thiz);
+    emit AndroidController::instance()->dataStallChanged(dataStallSec >= 0 ? (qint64) dataStallSec : -1,
+                                                         (qint64) measuredAtMs);
 }
 
 // static

@@ -2780,6 +2780,265 @@ Puedes adjuntar una foto o un video.</translation>
     </message>
 </context>
 <context>
+    <name>TribeDoctor</name>
+    <message>
+        <location filename="../../core/serviceEngine/DoctorReport.h" line="+133"/>
+        <source>Сеть требует входа — откройте браузер и залогиньтесь</source>
+        <translation>La red requiere iniciar sesión: abre el navegador e inicia sesión</translation>
+    </message>
+    <message>
+        <location line="+5"/>
+        <location line="+249"/>
+        <source>Оператор ограничивает интернет («белые списки»)</source>
+        <translation>Tu operador restringe internet («listas blancas»)</translation>
+    </message>
+    <message>
+        <location line="-243"/>
+        <source>Сеть %1 — медленно само по себе, не из-за VPN</source>
+        <translation>Red %1: lenta por sí misma, no por la VPN</translation>
+    </message>
+    <message>
+        <location line="+5"/>
+        <source>Сеть: сотовая</source>
+        <translation>Red: móvil</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сеть: сотовая %1</source>
+        <translation>Red: móvil %1</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Сеть: Wi-Fi</source>
+        <translation>Red: Wi-Fi</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Сеть: проводная</source>
+        <translation>Red: por cable</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Сеть доступна</source>
+        <translation>Red disponible</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source> (роуминг)</source>
+        <translation> (roaming)</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source> · IPv6 отключён на время VPN</source>
+        <translation> · IPv6 desactivado mientras la VPN está activa</translation>
+    </message>
+    <message>
+        <location line="+17"/>
+        <source>Не удалось подключиться к VPN</source>
+        <translation>No se pudo conectar a la VPN</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Подключено, но данные не проходят</source>
+        <translation>Conectado, pero los datos no pasan</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>VPN подключён — интернет работает</source>
+        <translation>VPN conectada: internet funciona</translation>
+    </message>
+    <message>
+        <location line="+176"/>
+        <source>Сервер: %1</source>
+        <translation>Servidor: %1</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Сервер</source>
+        <translation>Servidor</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Сервер: %1 — далеко (~%2 мс)</source>
+        <translation>Servidor: %1: lejano (~%2 ms)</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сервер — далеко (~%1 мс)</source>
+        <translation>Servidor: lejano (~%1 ms)</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Сервер: %1 · ~%2 мс</source>
+        <translation>Servidor: %1 · ~%2 ms</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сервер · ~%1 мс</source>
+        <translation>Servidor · ~%1 ms</translation>
+    </message>
+    <message>
+        <location line="+25"/>
+        <source>Сервисы не проверены</source>
+        <translation>No se comprobaron los servicios</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Недоступно: %1</source>
+        <translation>No disponible: %1</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Мессенджеры и видео работают</source>
+        <translation>Mensajería y vídeo funcionan</translation>
+    </message>
+    <message>
+        <location line="+38"/>
+        <source>Замер скорости не выполнен</source>
+        <translation>No se realizó la prueba de velocidad</translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Скорость VPN обрезается после первых секунд (напрямую сеть быстрая)</source>
+        <translation>La velocidad de la VPN cae tras los primeros segundos (sin ella la red es rápida)</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Скорость обрывается после первых секунд — похоже на ограничение оператора</source>
+        <translation>La velocidad cae tras los primeros segundos: parece una restricción del operador</translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Сеть медленная и без VPN (%1 Мбит/с) — дело не в VPN</source>
+        <translation>La red es lenta también sin VPN (%1 Mbps): no es culpa de la VPN</translation>
+    </message>
+    <message>
+        <location line="+11"/>
+        <source>Скорость низкая, задержка под нагрузкой растёт</source>
+        <translation>Velocidad baja, la latencia crece con carga</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Скорость ниже комфортной (%1 Мбит/с)</source>
+        <translation>Velocidad por debajo de lo cómodo (%1 Mbps)</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Канал «пухнет» под нагрузкой (%1 Мбит/с)</source>
+        <translation>El enlace se satura con carga (%1 Mbps)</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Скорость в порядке: %1 Мбит/с</source>
+        <translation>Velocidad correcta: %1 Mbps</translation>
+    </message>
+    <message>
+        <location line="+22"/>
+        <source>Скорость не проверялась — нет рабочего подключения</source>
+        <translation>No se comprobó la velocidad: no hay conexión que funcione</translation>
+    </message>
+    <message>
+        <location line="+20"/>
+        <source>«Доступ к сайтам РФ» выключен — не проверялся</source>
+        <translation>«Acceso a sitios rusos» está desactivado: no se comprobó</translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>Российские приложения — напрямую, сайты РФ — через VPN</source>
+        <translation>Las apps rusas se conectan directamente; los sitios rusos van por la VPN</translation>
+    </message>
+    <message>
+        <location line="+14"/>
+        <source>Сайты РФ не проверялись</source>
+        <translation>No se comprobaron los sitios rusos</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Сайты РФ открываются напрямую</source>
+        <translation>Los sitios rusos se abren directamente</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Не открылись: %1</source>
+        <translation>No se abrieron: %1</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Сайты РФ недоступны — проблема с «Доступом к сайтам РФ»</source>
+        <translation>Los sitios rusos no están disponibles: problema con «Acceso a sitios rusos»</translation>
+    </message>
+    <message>
+        <location line="+35"/>
+        <source>Другие серверы не проверялись</source>
+        <translation>No se comprobaron otros servidores</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Переключил на %1 — там работает</source>
+        <translation>Cambiado a %1: allí funciona</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Работает: %1</source>
+        <translation>Funciona: %1</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Нестабильно: %1 — данные пропадают через ~%2 c после подключения</source>
+        <translation>Inestable: %1: los datos se cortan ~%2 s después de conectar</translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>Другие серверы тоже недоступны — похоже, дело в вашей сети</source>
+        <translation>Otros servidores tampoco están disponibles: parece cosa de tu red</translation>
+    </message>
+    <message>
+        <location line="+37"/>
+        <source>Диагностика выполнена</source>
+        <translation>Diagnóstico completado</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Основное работает — часть проверок не завершилась</source>
+        <translation>Lo esencial funciona: algunas comprobaciones no terminaron</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Всё работает — VPN подключён, интернет доступен</source>
+        <translation>Todo funciona: la VPN está conectada e internet disponible</translation>
+    </message>
+    <message>
+        <location line="+71"/>
+        <source>VPN не подключён — подключение не проверялось</source>
+        <translation>La VPN no está conectada: no se comprobó la conexión</translation>
+    </message>
+    <message>
+        <location line="+10"/>
+        <source>Не проверялось — VPN не подключён</source>
+        <translation>No se comprobó: la VPN no está conectada</translation>
+    </message>
+    <message>
+        <location line="+20"/>
+        <source>Замер скорости не удался — сервер не ответил на загрузку</source>
+        <translation>La prueba de velocidad falló: el servidor no respondió a la descarga</translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>Скорость не проверялась — лимит трафика в мобильной сети</source>
+        <translation>No se comprobó la velocidad: límite de datos móviles</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Скорость не проверялась</source>
+        <translation>No se comprobó la velocidad</translation>
+    </message>
+    <message>
+        <location line="+9"/>
+        <source>Замер скорости прервался — данные пришли не полностью</source>
+        <translation>La prueba de velocidad se interrumpió: los datos llegaron incompletos</translation>
+    </message>
+</context>
+<context>
     <name>TribeDoctorSheet</name>
     <message>
         <location filename="../../ui/qml/Tribe/components/TribeDoctorSheet.qml" line="+111"/>
@@ -3306,7 +3565,7 @@ Puedes adjuntar una foto o un video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+4957"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5007"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Etiqueta «%1»: medición SIN nuestro túnel. Primero apaga Tribe VPN.</translation>
     </message>
@@ -3406,7 +3665,7 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Reporte enviado al desarrollador ✓</translation>
     </message>
     <message>
-        <location line="-3330"/>
+        <location line="-3373"/>
         <source>Предыдущей версии для возврата нет</source>
         <translation>No hay una versión anterior a la que volver</translation>
     </message>
@@ -3422,12 +3681,12 @@ Puedes adjuntar una foto o un video.</translation>
     </message>
     <message>
         <location line="+163"/>
-        <location line="+4851"/>
+        <location line="+4894"/>
         <source>Готово, перезапускаем приложение…</source>
         <translation>Listo, reiniciando la aplicación…</translation>
     </message>
     <message>
-        <location line="-4831"/>
+        <location line="-4874"/>
         <source>Обновление внутри приложения тут недоступно</source>
         <translation>Las actualizaciones dentro de la aplicación no están disponibles aquí</translation>
     </message>
@@ -3503,12 +3762,12 @@ Puedes adjuntar una foto o un video.</translation>
     </message>
     <message>
         <location line="+1"/>
-        <location line="+4285"/>
+        <location line="+4328"/>
         <source>В выбранном режиме нет ни одного сервера — включите режим «Авто»</source>
         <translation>No hay ningún servidor en el modo elegido: active el modo «Auto»</translation>
     </message>
     <message>
-        <location line="-4282"/>
+        <location line="-4325"/>
         <source>Нет сети — подключитесь, когда она появится</source>
         <translation>Sin red: conéctese cuando vuelva</translation>
     </message>
@@ -3523,7 +3782,7 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>No se encontró ningún servidor que funcione en esta red: revise la red e inténtelo de nuevo</translation>
     </message>
     <message>
-        <location line="+560"/>
+        <location line="+603"/>
         <source>Отправляем…</source>
         <translation>Enviando…</translation>
     </message>
@@ -3665,8 +3924,8 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Este servidor no está disponible ahora: conectando otro</translation>
     </message>
     <message>
-        <location line="-4306"/>
-        <location line="+4318"/>
+        <location line="-4349"/>
+        <location line="+4361"/>
         <source>Нет сети — подключимся, когда она появится</source>
         <translation>Sin red: nos conectaremos cuando vuelva</translation>
     </message>

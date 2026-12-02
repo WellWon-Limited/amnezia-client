@@ -152,8 +152,18 @@ class AmneziaActivity : QtActivity() {
 
                     ServiceEvent.STATISTICS_UPDATE -> {
                         // AVPN: + lastHandshakeSec (3-й компонент Statistics) → в C++ для DEAD-детекта.
-                        msg.data?.getStatistics()?.let { (rxBytes, txBytes, lastHandshakeSec) ->
+                        msg.data?.getStatistics()?.let { statistics ->
+                            val (rxBytes, txBytes, lastHandshakeSec) = statistics
                             QtAndroidController.onStatisticsUpdate(rxBytes, txBytes, lastHandshakeSec)
+                            // AVPN (AND-76): the AmneziaWG service's stall verdict with the time of its counter read
+                            // (measuredAtMs 0: no verdict - Xray). Guarded like the other optional natives.
+                            if (statistics.measuredAtMs > 0) {
+                                try {
+                                    QtAndroidController.onDataStall(statistics.dataStallSec, statistics.measuredAtMs)
+                                } catch (e: UnsatisfiedLinkError) {
+                                    Log.w(TAG, "No native onDataStall: $e")
+                                }
+                            }
                         }
                     }
 

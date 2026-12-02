@@ -2780,6 +2780,265 @@ You can attach a photo or video.</translation>
     </message>
 </context>
 <context>
+    <name>TribeDoctor</name>
+    <message>
+        <location filename="../../core/serviceEngine/DoctorReport.h" line="+133"/>
+        <source>Сеть требует входа — откройте браузер и залогиньтесь</source>
+        <translation>The network requires sign-in — open a browser and log in</translation>
+    </message>
+    <message>
+        <location line="+5"/>
+        <location line="+249"/>
+        <source>Оператор ограничивает интернет («белые списки»)</source>
+        <translation>Your carrier restricts the internet (“whitelists”)</translation>
+    </message>
+    <message>
+        <location line="-243"/>
+        <source>Сеть %1 — медленно само по себе, не из-за VPN</source>
+        <translation>%1 network — slow by itself, not because of the VPN</translation>
+    </message>
+    <message>
+        <location line="+5"/>
+        <source>Сеть: сотовая</source>
+        <translation>Network: mobile</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сеть: сотовая %1</source>
+        <translation>Network: mobile %1</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Сеть: Wi-Fi</source>
+        <translation>Network: Wi-Fi</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Сеть: проводная</source>
+        <translation>Network: wired</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Сеть доступна</source>
+        <translation>Network available</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source> (роуминг)</source>
+        <translation> (roaming)</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source> · IPv6 отключён на время VPN</source>
+        <translation> · IPv6 is off while the VPN is on</translation>
+    </message>
+    <message>
+        <location line="+17"/>
+        <source>Не удалось подключиться к VPN</source>
+        <translation>Could not connect to the VPN</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Подключено, но данные не проходят</source>
+        <translation>Connected, but no data gets through</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>VPN подключён — интернет работает</source>
+        <translation>VPN connected — the internet works</translation>
+    </message>
+    <message>
+        <location line="+176"/>
+        <source>Сервер: %1</source>
+        <translation>Server: %1</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Сервер</source>
+        <translation>Server</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Сервер: %1 — далеко (~%2 мс)</source>
+        <translation>Server: %1 — far away (~%2 ms)</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сервер — далеко (~%1 мс)</source>
+        <translation>Server — far away (~%1 ms)</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Сервер: %1 · ~%2 мс</source>
+        <translation>Server: %1 · ~%2 ms</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Сервер · ~%1 мс</source>
+        <translation>Server · ~%1 ms</translation>
+    </message>
+    <message>
+        <location line="+25"/>
+        <source>Сервисы не проверены</source>
+        <translation>Services were not checked</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Недоступно: %1</source>
+        <translation>Unavailable: %1</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Мессенджеры и видео работают</source>
+        <translation>Messengers and video work</translation>
+    </message>
+    <message>
+        <location line="+38"/>
+        <source>Замер скорости не выполнен</source>
+        <translation>Speed test was not run</translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Скорость VPN обрезается после первых секунд (напрямую сеть быстрая)</source>
+        <translation>VPN speed drops after the first seconds (the network is fast without it)</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Скорость обрывается после первых секунд — похоже на ограничение оператора</source>
+        <translation>Speed drops after the first seconds — looks like a carrier restriction</translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Сеть медленная и без VPN (%1 Мбит/с) — дело не в VPN</source>
+        <translation>The network is slow without the VPN too (%1 Mbps) — not the VPN’s fault</translation>
+    </message>
+    <message>
+        <location line="+11"/>
+        <source>Скорость низкая, задержка под нагрузкой растёт</source>
+        <translation>Low speed, latency grows under load</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Скорость ниже комфортной (%1 Мбит/с)</source>
+        <translation>Speed is below comfortable (%1 Mbps)</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Канал «пухнет» под нагрузкой (%1 Мбит/с)</source>
+        <translation>The link bloats under load (%1 Mbps)</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Скорость в порядке: %1 Мбит/с</source>
+        <translation>Speed is fine: %1 Mbps</translation>
+    </message>
+    <message>
+        <location line="+22"/>
+        <source>Скорость не проверялась — нет рабочего подключения</source>
+        <translation>Speed was not checked — no working connection</translation>
+    </message>
+    <message>
+        <location line="+20"/>
+        <source>«Доступ к сайтам РФ» выключен — не проверялся</source>
+        <translation>“Access to Russian sites” is off — not checked</translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>Российские приложения — напрямую, сайты РФ — через VPN</source>
+        <translation>Russian apps connect directly; Russian sites go through the VPN</translation>
+    </message>
+    <message>
+        <location line="+14"/>
+        <source>Сайты РФ не проверялись</source>
+        <translation>Russian sites were not checked</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Сайты РФ открываются напрямую</source>
+        <translation>Russian sites open directly</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Не открылись: %1</source>
+        <translation>Did not open: %1</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Сайты РФ недоступны — проблема с «Доступом к сайтам РФ»</source>
+        <translation>Russian sites are unavailable — a problem with “Access to Russian sites”</translation>
+    </message>
+    <message>
+        <location line="+35"/>
+        <source>Другие серверы не проверялись</source>
+        <translation>Other servers were not checked</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Переключил на %1 — там работает</source>
+        <translation>Switched to %1 — it works there</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Работает: %1</source>
+        <translation>Works: %1</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Нестабильно: %1 — данные пропадают через ~%2 c после подключения</source>
+        <translation>Unstable: %1 — data stops ~%2 s after connecting</translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>Другие серверы тоже недоступны — похоже, дело в вашей сети</source>
+        <translation>Other servers are unavailable too — looks like your network</translation>
+    </message>
+    <message>
+        <location line="+37"/>
+        <source>Диагностика выполнена</source>
+        <translation>Diagnostics complete</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Основное работает — часть проверок не завершилась</source>
+        <translation>The essentials work — some checks did not finish</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Всё работает — VPN подключён, интернет доступен</source>
+        <translation>Everything works — the VPN is connected and the internet is available</translation>
+    </message>
+    <message>
+        <location line="+71"/>
+        <source>VPN не подключён — подключение не проверялось</source>
+        <translation>The VPN is not connected — the connection was not checked</translation>
+    </message>
+    <message>
+        <location line="+10"/>
+        <source>Не проверялось — VPN не подключён</source>
+        <translation>Not checked — the VPN is not connected</translation>
+    </message>
+    <message>
+        <location line="+20"/>
+        <source>Замер скорости не удался — сервер не ответил на загрузку</source>
+        <translation>Speed test failed — the server did not answer the download</translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>Скорость не проверялась — лимит трафика в мобильной сети</source>
+        <translation>Speed was not checked — mobile data limit</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Скорость не проверялась</source>
+        <translation>Speed was not checked</translation>
+    </message>
+    <message>
+        <location line="+9"/>
+        <source>Замер скорости прервался — данные пришли не полностью</source>
+        <translation>Speed test was cut off — the data arrived incomplete</translation>
+    </message>
+</context>
+<context>
     <name>TribeDoctorSheet</name>
     <message>
         <location filename="../../ui/qml/Tribe/components/TribeDoctorSheet.qml" line="+111"/>
@@ -3306,7 +3565,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+4957"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5007"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Label «%1» — measurement WITHOUT our tunnel. Turn off Tribe VPN first.</translation>
     </message>
@@ -3406,7 +3665,7 @@ You can attach a photo or video.</translation>
         <translation>Report sent to developer ✓</translation>
     </message>
     <message>
-        <location line="-3330"/>
+        <location line="-3373"/>
         <source>Предыдущей версии для возврата нет</source>
         <translation>There is no previous version to go back to</translation>
     </message>
@@ -3422,12 +3681,12 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+163"/>
-        <location line="+4851"/>
+        <location line="+4894"/>
         <source>Готово, перезапускаем приложение…</source>
         <translation>Done, restarting the app…</translation>
     </message>
     <message>
-        <location line="-4831"/>
+        <location line="-4874"/>
         <source>Обновление внутри приложения тут недоступно</source>
         <translation>In-app updates are not available here</translation>
     </message>
@@ -3503,12 +3762,12 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+1"/>
-        <location line="+4285"/>
+        <location line="+4328"/>
         <source>В выбранном режиме нет ни одного сервера — включите режим «Авто»</source>
         <translation>There is no server in the selected mode — switch to “Auto”</translation>
     </message>
     <message>
-        <location line="-4282"/>
+        <location line="-4325"/>
         <source>Нет сети — подключитесь, когда она появится</source>
         <translation>No network — connect when it is back</translation>
     </message>
@@ -3523,7 +3782,7 @@ You can attach a photo or video.</translation>
         <translation>No working server was found on this network — check the network and try again</translation>
     </message>
     <message>
-        <location line="+560"/>
+        <location line="+603"/>
         <source>Отправляем…</source>
         <translation>Sending…</translation>
     </message>
@@ -3665,8 +3924,8 @@ You can attach a photo or video.</translation>
         <translation>This server is unavailable right now — connecting another one</translation>
     </message>
     <message>
-        <location line="-4306"/>
-        <location line="+4318"/>
+        <location line="-4349"/>
+        <location line="+4361"/>
         <source>Нет сети — подключимся, когда она появится</source>
         <translation>No network — we will connect when it is back</translation>
     </message>

@@ -1676,7 +1676,8 @@ bool ServiceEngine::feedProbeResult(bool ok)
 }
 
 // tribe.17 (device round 24.11 B1): the extension's stall verdict, while fresh (HealthLoop::freshDataStall: at most 5 s
-// old); -1 on every platform but iOS with a tribe.17 extension (TunnelStats::dataStallSec), where this is the rule of 141.
+// old); -1 on every platform but iOS with a tribe.17 extension and Android's AmneziaWG service (AND-76, TribeDataStall.kt)
+// (TunnelStats::dataStallSec), where this is the rule of 141.
 // K1 (air-D): never longer than what was observed on this network (an extension before tribe.19 does not restart its
 // verdict at a roam). One reading for the live probe's corroboration and the facade's thaw check (T1, review C5).
 qint64 ServiceEngine::freshDataStallSec(qint64 nowEpoch) const

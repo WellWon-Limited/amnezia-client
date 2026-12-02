@@ -17,6 +17,8 @@ struct TunnelStats {
     // while its stall ladder sees a stall right now, how long the path has gone without data that proved it; 0 = not
     // stalled now. -1 = unknown: every other platform, an extension before tribe.17, Xray. `dataStallAtMs` = when the
     // status request was sent (wall clock, ms; tribe.18: never the apply time; a reading is used only while fresh).
+    // AVPN (AND-76): Android fills the same pair from its AmneziaWG service (TribeDataStall.kt; the time = the counter
+    // read the verdict was judged on, pushed with every statistics update).
     // Read only by the AmneziaWG probe rule.
     qint64 dataStallSec = -1;
     qint64 dataStallAtMs = 0;
