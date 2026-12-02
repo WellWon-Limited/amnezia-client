@@ -64,6 +64,8 @@ PageType {
         Qt.inputMethod.hide()   // смена вкладки с открытой клавиатурой: спрятать ЯВНО,
                                 // иначе imeHeight мог застрять и навбар не возвращался
         avpnBottomNav.currentIndex = index
+        if (lockSheet.opened)   // AVPN two tiers: a tab switch leaves the Premium sheet (it lives above every page)
+            lockSheet.close()
         if (index === 1)
             tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageSupportTribe.qml")
         else if (index === 2)
@@ -913,6 +915,12 @@ PageType {
             if (!root.announceLinkWait) return
             root.announceLinkWait = false
             Qt.openUrlExternally(url)
+        }
+        // AVPN two tiers: developer builds' tier patch («dev_sheet», the test rig) opens the Premium sheet; a release
+        // build never sends the key
+        function onTierAccessChanged() {
+            const s = String(TribeEngine.tierAccess.devSheet || "")
+            if (s !== "" && !lockSheet.opened) lockSheet.show(s)
         }
         // AVPN two tiers (plan 18.12): Premium -> Basic while «Доступ к сайтам РФ» is on - once, the top shade (the toast
         // with the scanner switch off); the switch is kept and the mode returns by itself after a payment

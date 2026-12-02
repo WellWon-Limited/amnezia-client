@@ -236,6 +236,7 @@ PageType {
     // CTA и update-баннер подавлены (гейты ниже), подпись у орба объясняет причину.
     readonly property bool whitelistModeNow: root.hasEngine && TribeEngine.whitelistMode === true
     readonly property bool subExpired: root.hasEngine && !root.whitelistModeNow && (root.transferredAwayNow
+                              || root.tierAccess.devExpired === true   // developer builds' tier patch only (test rig)
                               || root.subMissingNow
                               || (TribeEngine.daysLeft >= 0 && (!root.subActive
                               || (TribeEngine.daysLeft === 0)

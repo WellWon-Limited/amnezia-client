@@ -1855,6 +1855,8 @@ private:
 #ifdef AVPN_DEV_TOOLS
     QByteArray                   m_lastTierBody;      // the dev tier patch re-applies on top of it (noteTierAccess)
     QDateTime                    m_devTierStamp;
+    bool                         m_devExpired = false; // the patch's dev_expired / dev_sheet (tierAccess map)
+    QString                      m_devSheet;
 #endif
     int                          m_pendingRedeemAttempts = 0; // AVPN: ретраи redeemTransfer, пока движок занят bootstrap'ом (холодный старт по диплинку)
     QString                      m_pendingRedeemToken;        // AVPN: токен с уже запланированным busy-ретраем (второй таймер не плодим)

@@ -207,7 +207,8 @@ const QStringList &personCommands()
 {
     static const QStringList l{QStringLiteral("connect"), QStringLiteral("stop"), QStringLiteral("replace"), QStringLiteral("nav"),
                                QStringLiteral("servers"), QStringLiteral("choose"), QStringLiteral("auto"),
-                               QStringLiteral("mode"), QStringLiteral("scan.open"), QStringLiteral("scan.select"),
+                               QStringLiteral("mode"), QStringLiteral("country"), QStringLiteral("scan.open"),
+                               QStringLiteral("scan.select"),
                                QStringLiteral("scan.start"), QStringLiteral("scan.stop"), QStringLiteral("scan.rows"),
                                QStringLiteral("scan.connect"), QStringLiteral("scan.back"), QStringLiteral("window.show"),
                                QStringLiteral("quit")};
@@ -217,7 +218,7 @@ const QStringList &personCommands()
 const QStringList &actionCommands()
 {
     static const QStringList l{QStringLiteral("connect"), QStringLiteral("stop"), QStringLiteral("replace"), QStringLiteral("nav"),
-                               QStringLiteral("choose"), QStringLiteral("auto"), QStringLiteral("mode"),
+                               QStringLiteral("choose"), QStringLiteral("auto"), QStringLiteral("mode"), QStringLiteral("country"),
                                QStringLiteral("scan.open"), QStringLiteral("scan.select"), QStringLiteral("scan.start"),
                                QStringLiteral("scan.stop"), QStringLiteral("scan.connect"), QStringLiteral("scan.back"),
                                QStringLiteral("window.show"), QStringLiteral("quit")};
@@ -430,6 +431,7 @@ void App::handle(const QString &cmd, const QJsonObject &args, QObject *ctx, cons
     else if (cmd == QLatin1String("choose")) r = cmdChoose(args, &err);
     else if (cmd == QLatin1String("auto")) r = cmdAuto(&err);
     else if (cmd == QLatin1String("mode")) r = cmdMode(args, &err);
+    else if (cmd == QLatin1String("country")) r = cmdCountry(args, &err);
     else if (cmd == QLatin1String("scan.open")) r = cmdScanOpen(&err);
     else if (cmd == QLatin1String("scan.select")) r = cmdScanSelect(args, &err);
     else if (cmd == QLatin1String("scan.start")) r = cmdScanStart(&err);
@@ -447,7 +449,7 @@ void App::handle(const QString &cmd, const QJsonObject &args, QObject *ctx, cons
 QJsonObject App::cmdHelp()
 {
     QJsonArray c;
-    for (const char *n : {"help", "state", "connect", "stop", "replace", "nav", "servers", "choose", "auto", "mode", "scan.open",
+    for (const char *n : {"help", "state", "connect", "stop", "replace", "nav", "servers", "choose", "auto", "mode", "country", "scan.open",
                           "scan.select", "scan.start", "scan.stop", "scan.rows", "scan.connect", "scan.back",
                           "window.show", "shot", "mark", "wait", "quit"})
         c << QString::fromLatin1(n);
@@ -858,6 +860,20 @@ QJsonObject App::cmdMode(const QJsonObject &args, QString *err)
         return {};
     return {{QStringLiteral("tapped"), outcome.toString()}, {QStringLiteral("mode_before"), before},
             {QStringLiteral("mode_after"), prop(page, "transportMode").toString()}};
+}
+
+// The server panel's level (two tiers, plan 18.11): key "" = the countries, a country code, "whitelist" - the country
+// row's tap (PageServersTribe.tapCountry).
+QJsonObject App::cmdCountry(const QJsonObject &args, QString *err)
+{
+    const QString key = args.value(QStringLiteral("key")).toString();
+    QObject *page = showPage(QStringLiteral("servers"), err);
+    if (!page)
+        return {};
+    QVariant outcome;
+    if (!js(page, "tapCountry", {key}, &outcome, err))
+        return {};
+    return {{QStringLiteral("tapped"), outcome.toString()}, {QStringLiteral("level"), prop(page, "scopeKey").toString()}};
 }
 
 // ---- Scanner -----------------------------------------------------------------------------------------------------

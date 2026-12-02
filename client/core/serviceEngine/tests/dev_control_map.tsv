@@ -16,6 +16,7 @@ cmdChoose	js:tapRow	client/ui/qml/Tribe/Pages/PageServersTribe.qml	function tapR
 # tapAuto() (its path to the host: the chain row root.pickAuto() below) - no button makes it, so its button column is
 # the function itself
 cmdAuto	js:tapAuto	client/ui/qml/Tribe/Pages/PageServersTribe.qml	function tapAuto() {	client/ui/qml/Tribe/Pages/PageServersTribe.qml	function tapAuto() {
+cmdCountry	js:tapCountry	client/ui/qml/Tribe/Pages/PageServersTribe.qml	function tapCountry(key) {	client/ui/qml/Tribe/Pages/PageServersTribe.qml	onClicked: root.tapCountry(countryItem.modelData)
 cmdMode	js:tapMode	client/ui/qml/Tribe/Pages/PageServersTribe.qml	function tapMode(key) {	client/ui/qml/Tribe/components/TribeTransportSelector.qml	onClicked: root.tapSegment(segment.modelData.key)
 cmdScanSelect	js:select	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	function select(sc) {	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	onClicked: root.select(scope)
 cmdScanStart	js:action	client/ui/qml/Tribe/components/TribeScanBar.qml	function action() {	client/ui/qml/Tribe/components/TribeScanBar.qml	onPressed: root.pressAction = root.action()

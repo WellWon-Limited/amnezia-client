@@ -773,6 +773,9 @@ PageType {
 
                         ColumnLayout {
                             Layout.fillWidth: true
+                            // the column takes what the flag and the signal leave - its badges never push the signal out
+                            Layout.preferredWidth: 0
+                            Layout.minimumWidth: 0
                             spacing: 3
                             Text {
                                 Layout.fillWidth: true
@@ -792,10 +795,21 @@ PageType {
                             // AVPN two tiers (plan 18.5): one badge row - [Premium] first (our Premium server only),
                             // then the transports, then ONLINE
                             RowLayout {
+                                id: badgeRow
                                 Layout.alignment: Qt.AlignLeft
+                                Layout.maximumWidth: parent.width
+                                clip: true
                                 spacing: Theme.space.xs
                                 visible: row.d.premium === true || row.d.badges.length > 0
                                          || (row.d.isCurrent && root.onlineNow)
+                                // the connected row: [Premium] [the protocol in use] [ONLINE] - the badge row of the home
+                                // card (owner 02.12); the location's other protocol would push ONLINE out of the row
+                                readonly property bool onlineRow: row.d.isCurrent && root.onlineNow
+                                readonly property bool anyActive: {
+                                    for (let i = 0; i < row.d.badges.length; ++i)
+                                        if (row.d.badges[i].active) return true
+                                    return false
+                                }
                                 TribePremiumBadge {
                                     visible: row.d.premium === true
                                     small: true
@@ -804,6 +818,7 @@ PageType {
                                     model: row.d.badges
                                     delegate: TribeTransportBadge {
                                         required property var modelData
+                                        visible: !badgeRow.onlineRow || !badgeRow.anyActive || modelData.active
                                         transport: modelData.proto
                                         version: modelData.version
                                         active: modelData.active

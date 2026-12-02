@@ -11426,6 +11426,8 @@ void AvpnEngineQml::noteTierAccess(const QByteArray &body, bool live)
     {
         QFile f(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/tribe-dev-tier.json"));
         const QJsonDocument patch = f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.read(256 * 1024)) : QJsonDocument();
+        m_devExpired = false;
+        m_devSheet.clear();
         if (patch.isObject()) {
             const QJsonObject p = patch.object();
             for (const char *k : {"tier", "access", "locked_nodes"})
@@ -11435,6 +11437,8 @@ void AvpnEngineQml::noteTierAccess(const QByteArray &body, bool live)
             for (const QJsonValue &v : p.value(QStringLiteral("premium_node_ids")).toArray())
                 mark.insert(v.toString());
             const bool allOwn = p.value(QStringLiteral("premium_own")).toBool(false);
+            m_devExpired = p.value(QStringLiteral("dev_expired")).toBool(false);
+            m_devSheet = p.value(QStringLiteral("dev_sheet")).toString();
             QJsonArray nodes = root.value(QStringLiteral("nodes")).toArray();
             for (int i = 0; i < nodes.size(); ++i) {
                 QJsonObject o = nodes.at(i).toObject();
@@ -11559,6 +11563,12 @@ QVariantMap AvpnEngineQml::tierAccess() const
     m[QStringLiteral("servers")] = t.statsServers >= 0 ? t.statsServers : int(locations.size());
     m[QStringLiteral("countries")] = t.statsCountries >= 0 ? t.statsCountries : int(countries.size());
     m[QStringLiteral("statsFromServer")] = t.statsServers >= 0;
+#ifdef AVPN_DEV_TOOLS
+    // developer builds only (the test rig, tribe-dev-tier.json): "dev_expired" shows the screens of an ended access,
+    // "dev_sheet" opens the Premium sheet ("locked" | "ru" | "ended") - a release build has neither key
+    m[QStringLiteral("devExpired")] = m_devExpired;
+    m[QStringLiteral("devSheet")] = m_devSheet;
+#endif
     return m;
 }
 
