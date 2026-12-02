@@ -677,6 +677,8 @@ void AndroidScanHost::installDevAutorun(TribeScanner *scanner)
             return;
         }
         qInfo().noquote() << "[avpn scan-autorun] show enabled" << sc->enabled() << "waited_tries" << *tries;
+        if (!sc->enabled())
+            return; // no Scanner on this device now (its switches): nothing to show or press
         sc->show();
         if (scanAfterS > 0)
             QTimer::singleShot(scanAfterS * 1000, sc.data(), [sc, scope, snapshot]() {
