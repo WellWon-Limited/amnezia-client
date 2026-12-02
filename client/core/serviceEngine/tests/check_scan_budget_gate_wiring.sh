@@ -20,10 +20,18 @@ has() { printf '%s\n' "$1" | grep -F -- "$2" > /dev/null; }
 M="$(code "$SE/ScanMachine.h")"
 flat="$(printf '%s\n' "$M" | tr -s ' \n' ' ')"
 gate="$(printf '%s\n' "$M" | awk '/ScanBudgetDecision budgetBlocked\(qint64 now\) const/{f=1} f{print} f&&/^    }$/{exit}' | tr -s ' \n' ' ')"
-has "$gate" 'return decideScanStart(m_ledger, now, m_net.kind, startNeed(lastProjectionFor(m_net.kind)), m_manifest.manifest.deviceBytesPerHour, m_t);' \
-    || bad "B1: the gate must be the start rule over the last projection"
-stored="$(printf '%s\n' "$flat" | grep -bo '(m_scanNet.kind == ScanNetKind::Cellular ? m_lastProjectionCell : m_lastProjectionOther) = plan.projectedBytes;' | head -1 | cut -d: -f1)"
-judged="$(printf '%s\n' "$flat" | grep -bo 'decideScanStart(m_ledger, now, m_scanNet.kind, startNeed(plan.projectedBytes), m_manifest.manifest.deviceBytesPerHour, m_t)' | head -1 | cut -d: -f1)"
+# The admission kind (Android Scanner v2, review of 145): the network's own kind unless splitPathBudget (the Android
+# probe process), so off Android the gate and the start judge exactly m_net.kind / m_scanNet.kind as before.
+has "$gate" 'const ScanNetKind kind = admissionKind(m_net, now);' \
+    && has "$gate" 'return decideScanStart(m_ledger, now, kind, startNeed(lastProjectionFor(kind)), m_manifest.manifest.deviceBytesPerHour, m_t);' \
+    || bad "B1: the gate must be the start rule over the last projection of the admission kind"
+adm="$(printf '%s\n' "$M" | awk '/ScanNetKind admissionKind\(const ScanNetwork &n, qint64 now\) const/{f=1} f{print} f&&/^    }$/{exit}' | tr -s ' \n' ' ')"
+has "$adm" 'if (!m_policy.splitPathBudget) return n.kind;' \
+    || bad "B1: without splitPathBudget the admission kind must be the network's own kind"
+has "$flat" 'ScanNetKind admitKind = admissionKind(m_scanNet, now); if (m_policy.splitPathBudget && m_scanNet.hostKind == ScanNetKind::Unknown) admitKind = ScanNetKind::Cellular;' \
+    || bad "B2: the start's admission kind must be admissionKind of the scan's network (cellular only under splitPathBudget)"
+stored="$(printf '%s\n' "$flat" | grep -bo '(admitKind == ScanNetKind::Cellular ? m_lastProjectionCell : m_lastProjectionOther) = plan.projectedBytes;' | head -1 | cut -d: -f1)"
+judged="$(printf '%s\n' "$flat" | grep -bo 'decideScanStart(m_ledger, now, admitKind, startNeed(plan.projectedBytes), m_manifest.manifest.deviceBytesPerHour, m_t)' | head -1 | cut -d: -f1)"
 [ -n "$stored" ] && [ -n "$judged" ] && [ "$stored" -lt "$judged" ] || bad "B2: the start must store its projection before it judges, by the same rule"
 printf '%s\n' "$M" | grep -q 'decideScanBudget(' && bad "B3: the machine must judge the allowance only through decideScanStart"
 [ "$(printf '%s\n' "$M" | grep -c 'decideScanStart(')" = "2" ] || bad "B3: the gate and the start are the only judges"
