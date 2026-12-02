@@ -2,7 +2,10 @@
 // клампы, humanSummary, сборка отчёта. Запуск: tests/build_doctor_check.sh (только QtCore).
 #include "../DoctorReport.h"
 
+#include <QCoreApplication>
+#include <QFileInfo>
 #include <QJsonDocument>
+#include <QTranslator>
 #include <cstdio>
 
 static int g_fail = 0;
@@ -294,6 +297,45 @@ int main()
           "rusplit: тумблер выключен -> Skip (не Bad)");
     CHECK(ruSplitStage({}, {}, /*enabled=*/false).note.contains(QStringLiteral("выключен")),
           "rusplit: причина Skip — «выключен» видна поддержке");
+    // AVPN (02.12.2026): the switch on, no site routes (Android 13+, budget 0) - not "off": apps-only, Skip
+    {
+        const StageResult appsOnly = ruSplitStage({}, {}, /*enabled=*/true, /*sitesDirect=*/false);
+        CHECK(appsOnly.status == Skip, "rusplit: apps-only -> Skip (nothing to check, not a problem)");
+        CHECK(!appsOnly.note.contains(QStringLiteral("выключен")), "rusplit: apps-only never says the switch is off");
+        CHECK(appsOnly.note == QStringLiteral("Российские приложения — напрямую, сайты РФ — через VPN"),
+              "rusplit: apps-only uses the switch card's words");
+        CHECK(appsOnly.data.value(QStringLiteral("enabled")).toBool()
+                  && !appsOnly.data.value(QStringLiteral("sites_direct")).toBool(true),
+              "rusplit: apps-only report facts enabled=true sites_direct=false");
+        CHECK(ruSplitStage({}, {}, /*enabled=*/false, /*sitesDirect=*/false).data.value(QStringLiteral("enabled")).toBool(true) == false,
+              "rusplit: the switch off stays off whatever the routes");
+    }
+    // AVPN (02.12.2026): the screen's note is the same template translated (no translator here: the Russian source) -
+    // with arguments filled in order, appended pieces kept; the Russian note (report) is unchanged.
+    {
+        const StageResult sp = speedStage(24.0, 40, 90);
+        CHECK(shownNote(sp) == sp.note && sp.note == QStringLiteral("Скорость в порядке: 24.0 Мбит/с"),
+              "doctor i18n: shown note = filled template");
+        const StageResult srv = serverStage(QStringLiteral("Латвия"), QStringLiteral("LV"), 900);
+        CHECK(srv.note == QStringLiteral("Сервер: Латвия — далеко (~900 мс)") && shownNote(srv) == srv.note,
+              "doctor i18n: two arguments in order");
+        const StageResult net = networkStage(0, QStringLiteral("cellular"), QStringLiteral("lte"), 0, 1, 0,
+                                             QString(), 1);
+        CHECK(net.note == QStringLiteral("Сеть: сотовая LTE (роуминг) · IPv6 отключён на время VPN")
+                  && shownNote(net) == net.note && net.noteParts.size() == 3,
+              "doctor i18n: appended pieces");
+        StageResult plain; plain.note = QStringLiteral("x");
+        CHECK(shownNote(plain) == QStringLiteral("x"), "doctor i18n: a note without pieces is shown as it is");
+        QList<StageResult> st; st << sp << srv;
+        CHECK(humanSummary(st, true) == humanSummary(st), "doctor i18n: shown summary = report summary without a translator");
+        // the RU stage skipped by choice / by design is not "some checks did not finish"
+        QList<StageResult> ok2; ok2 << connectStage(true, true, 5) << ruSplitStage({}, {}, true, false) << speedStage(30.0, 30, 60);
+        CHECK(humanSummary(ok2).startsWith(QStringLiteral("Всё работает")), "doctor: apps-only RU stage keeps «всё работает»");
+        QList<StageResult> ok3; ok3 << connectStage(true, true, 5) << ruSplitStage({}, {}, false) << speedStage(30.0, 30, 60);
+        CHECK(humanSummary(ok3).startsWith(QStringLiteral("Всё работает")), "doctor: switch-off RU stage keeps «всё работает»");
+        QList<StageResult> ok4; ok4 << connectStage(true, true, 5) << speedStageFromSample(false, 0, -1, false, QStringLiteral("budget"));
+        CHECK(humanSummary(ok4).startsWith(QStringLiteral("Основное работает")), "doctor: a real skip still says some checks did not finish");
+    }
 
     // сборка отчёта
     {
@@ -511,6 +553,36 @@ int main()
             one << r;
             CHECK(checkReportValid(buildCheckReport(one, {}, {})), "speed sample: the stage passes schema 5");
         }
+    }
+
+    // AVPN (02.12.2026, owner: Doctor results in Russian on an English UI): with the app's English translator (the
+    // committed tribe_en.qm) the screen's notes and summary are English, the report's stay Russian.
+    {
+        int argc = 1;
+        char arg0[] = "doctor_report_check";
+        char *argv[] = {arg0, nullptr};
+        QCoreApplication app(argc, argv);
+        QTranslator en;
+        const QString qm = QFileInfo(QString::fromUtf8(__FILE__)).absolutePath()
+                           + QStringLiteral("/../../../translations/tribe/tribe_en.qm");
+        CHECK(en.load(qm) && QCoreApplication::installTranslator(&en), "doctor i18n: tribe_en.qm loads");
+        const StageResult apps = ruSplitStage({}, {}, true, false);
+        CHECK(shownNote(apps) == QStringLiteral("Russian apps connect directly; Russian sites go through the VPN"),
+              "doctor i18n: apps-only note in English");
+        CHECK(apps.note.contains(QStringLiteral("Российские")), "doctor i18n: the report keeps Russian");
+        const StageResult srv = serverStage(QStringLiteral("Latvia 1"), QStringLiteral("LV"), 900);
+        CHECK(shownNote(srv) == QStringLiteral("Server: Latvia 1 — far away (~900 ms)"), "doctor i18n: arguments after translation");
+        const StageResult net = networkStage(0, QStringLiteral("cellular"), QStringLiteral("lte"), 0, 1, 0, QString(), 1);
+        CHECK(shownNote(net) == QStringLiteral("Network: mobile LTE (roaming) · IPv6 is off while the VPN is on"),
+              "doctor i18n: appended pieces in English");
+        QList<StageResult> okStages; okStages << connectStage(true, true, 5) << speedStage(30.0, 30, 60);
+        CHECK(humanSummary(okStages, true) == QStringLiteral("Everything works — the VPN is connected and the internet is available")
+                  && humanSummary(okStages).startsWith(QStringLiteral("Всё работает")),
+              "doctor i18n: summary shown in English, report summary Russian");
+        QList<StageResult> bad; bad << connectStage(true, false, 5);
+        CHECK(humanSummary(bad, true) == QStringLiteral("Connected, but no data gets through"),
+              "doctor i18n: the worst stage's note in English as the summary");
+        QCoreApplication::removeTranslator(&en);
     }
 
     if (g_fail) { std::printf(">>> ПРОВАЛОВ: %d\n", g_fail); return 1; }

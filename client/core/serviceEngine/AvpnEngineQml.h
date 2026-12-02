@@ -688,7 +688,8 @@ public:
     int doctorPercent() const { return m_docPercent; }
     QVariantList doctorStages() const;             // [{id,status,note,country_code}] для попапа
     QVariantMap doctorAltProgress() const;         // see Q_PROPERTY doctorAltProgress
-    QString doctorSummary() const { return m_docSummary; }
+    // AVPN (02.12.2026): the popup's line in the person's language; m_docSummary (Russian) goes to the report and journal
+    QString doctorSummary() const { return m_docSummary.isEmpty() ? QString() : doctor::humanSummary(m_docStages, /*shown=*/true); }
     bool doctorHasProblem() const { return m_docHasProblem; } // есть Bad/Warn → слать в поддержку
 
     // AVPN (панель администратора): история последних замеров по меткам (QSettings AvpnBench/*) —

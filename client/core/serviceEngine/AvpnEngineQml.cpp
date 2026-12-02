@@ -12388,13 +12388,16 @@ void AvpnEngineQml::docStartRuSplit()
     }
     // Выключенный «Доступ к сайтам РФ» — честный Skip с причиной (раньше фаза молча
     // пропускалась, и поддержка не видела, что сплит у клиента вовсе не включён).
+    bool modeOn = false;
     bool masterOn = false;
     {
         QSettings st;
+        modeOn = avpn::bypassMasterOn(st);  // the switch itself (AVPN 02.12.2026: the stage tells off from apps-only)
         masterOn = avpn::bypassSitesOn(st); // the site routes (round 59 review, finding 2)
     }
     if (!masterOn) {
-        docStageDone(doctor::ruSplitStage({}, {}, /*enabled=*/false));
+        // the switch on with no site routes (Android 13+, budget 0): only the Russian apps go directly - not "off"
+        docStageDone(doctor::ruSplitStage({}, {}, /*enabled=*/modeOn, /*sitesDirect=*/false));
         return;
     }
     // Корпус server-driven — ЕДИНЫЙ ключ lists.rusplit_watch с дозорным RuSplitSentinel
@@ -12971,7 +12974,7 @@ QVariantList AvpnEngineQml::doctorStages() const
         QVariantMap m;
         m.insert(QStringLiteral("id"), s.id);
         m.insert(QStringLiteral("status"), s.status);
-        m.insert(QStringLiteral("note"), s.note);
+        m.insert(QStringLiteral("note"), doctor::shownNote(s)); // AVPN (02.12.2026): in the person's language
         // серверная стадия несёт country_code/region/rtt — попап рисует «Сервер: [флаг] Страна · мс»
         const QString cc = s.data.value(QStringLiteral("country_code")).toString();
         if (!cc.isEmpty()) {
