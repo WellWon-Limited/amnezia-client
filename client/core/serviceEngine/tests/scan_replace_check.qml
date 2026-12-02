@@ -3,6 +3,7 @@
 // exit code = the number of failed checks.
 import QtQuick
 import "../../../ui/qml/Tribe/ScanReplacePick.js" as Pick
+import "../../../ui/qml/Tribe/ScanPageRules.js" as Rules
 
 QtObject {
     property int failed: 0
@@ -102,11 +103,55 @@ QtObject {
         eq(press({}), "scan_replace", "connected, Scanner on: the background scan")
         eq(press({ scanner: false }), "rotate_next", "connected, Scanner off: the list's next server, as before")
         eq(press({ hasScanner: false }), "rotate_next", "connected, no coordinator in this binary: as before")
-        eq(press({ isOn: false }), "scanner_scan", "off, Scanner on: the Scanner page scans")
+        eq(press({ isOn: false }), "scanner_open", "off, Scanner on: the Scanner page opens on its choice (no scan)")
         eq(press({ isOn: false, scanner: false }), "server_choice", "off, Scanner off: the server list, as before")
         eq(press({ busy: true }), "busy", "the engine is busy: nothing")
         eq(press({ running: true }), "busy", "a replace run is under way: nothing")
         eq(press({ hasEngine: false }), "no_engine", "no engine: nothing")
+
+        // ---- the Scanner page (owner 02.12, after 145): the rings, the way home ----
+        function R(o) {
+            const x = { scanning: false, choosing: true, chooseAction: "scan", gated: false, barKind: "retry", retryEnabled: true }
+            for (const k in o) x[k] = o[k]
+            return Rules.ringsAction(x)
+        }
+        eq(R({}), "scan", "rings on the choice: «Сканировать»")
+        eq(R({ scanning: true }), "none", "rings while a scan runs: nothing (the bar says «Остановить»)")
+        eq(R({ gated: true }), "wait", "rings in the 30 s pause / the hour: the wait message, never silence")
+        eq(R({ choosing: false, gated: true }), "wait", "rings on a result in the pause: the wait message")
+        eq(R({ chooseAction: "show", gated: true }), "wait", "rings when only «Показать результат» is possible: the wait message")
+        eq(R({ chooseAction: "connect" }), "connect", "rings with the VPN off and no auto-connect: say what the button says")
+        eq(R({ choosing: false }), "rescan", "rings after a finished scan (10 available): scan again")
+        eq(R({ choosing: false, barKind: "connect_and_scan" }), "connect", "rings on a result with the VPN off: say so")
+        eq(R({ choosing: false, retryEnabled: false }), "wait", "rings when the bar's button is disabled: the wait message")
+
+        const vr = function (rows, phase) { return { phase: phase || "done", rows: rows } }
+        const before = vr([row("de1", "connected", ["current"]), row("ee2", "works")])
+        eq(Rules.liveRow(before), "de1", "the live row")
+        eq(Rules.rowConnectDone(vr([row("de1", "connected", ["current"]), row("ee2", "connecting", ["verifying"])]), "de1", true), false,
+           "the tapped row still connects: stay")
+        eq(Rules.rowConnectDone(vr([row("de1", "works"), row("ee2", "connected", ["current"])]), "de1", true), true,
+           "the tapped row connected: home")
+        eq(Rules.rowConnectDone(vr([row("de1", "works"), row("ee2", "connected", ["current"])]), "de1", false), false,
+           "no attempt seen since the tap: stay")
+        eq(Rules.rowConnectDone(vr([row("de1", "connected", ["current"]), row("ee2", "failed", ["dimmed"])]), "de1", true), false,
+           "the chain failed, the old server still live: stay on the Scanner")
+        eq(Rules.rowConnectDone(vr([row("ee2", "connected", ["current"])], "reach"), "", true), false, "a scan runs: stay")
+        eq(Rules.rowConnectDone(vr([row("ee2", "connected", ["current"])]), "", true), true, "VPN was off, the row connected: home")
+        eq(Rules.anyConnecting(vr([row("ee2", "connecting")])), true, "a row connects")
+
+        function H(o) {
+            const x = { cameBack: true, connected: true, busy: false, scanning: false, rowConnecting: false, replaceRunning: false }
+            for (const k in o) x[k] = o[k]
+            return Rules.homeOnReturn(x)
+        }
+        eq(H({}), true, "back from the background, connected, idle: home")
+        eq(H({ connected: false }), false, "not connected: stay")
+        eq(H({ scanning: true }), false, "a scan runs: never interrupted")
+        eq(H({ rowConnecting: true }), false, "a row connects: never interrupted")
+        eq(H({ busy: true }), false, "the engine connects or switches: stay")
+        eq(H({ replaceRunning: true }), false, "«Заменить сервер» runs: stay")
+        eq(H({ cameBack: false }), false, "not back from the background: stay")
 
         console.log("scan_replace_check: " + (failed ? failed + " of " + checks + " checks FAILED" : "OK (" + checks + " checks)"))
         Qt.exit(failed)

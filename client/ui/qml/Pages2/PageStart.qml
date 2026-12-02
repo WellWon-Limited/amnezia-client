@@ -76,11 +76,11 @@ PageType {
 
     // AVPN (Scanner): open the Scanner page (non-tab, back to `origin`: home | servers | chat). Only while the
     // `scanner` switch is on. (The full check no longer opens it: it runs from Support, variant B 18.11.)
-    // scan (owner 02.12): the Scanner buttons - its radar icon - open it AND scan (PageScannerTribe.scanOnOpen); the
-    // server card and the coordinator's own opening show the choice without a scan.
-    function openScanner(origin, scan) {
+    // Owner 02.12 (after 145): every entry opens the country choice WITHOUT a scan - only the page's rings and
+    // «Сканировать» scan.
+    function openScanner(origin) {
         if (!ScanSwitches.scanner) return
-        tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageScannerTribe.qml", { origin: origin, scanOnOpen: scan === true })
+        tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageScannerTribe.qml", { origin: origin })
     }
     function currentPageIs(name) {
         return tabBarStackView.currentItem && String(tabBarStackView.currentItem.objectName).indexOf(name) !== -1
@@ -189,12 +189,12 @@ PageType {
                 doctorSheet.show()
             }
         }
-        // AVPN (Scanner): «Сканер» (home) / «Запустить сканер» (servers) - open and scan (owner 02.12)
+        // AVPN (Scanner): «Сканер» (home) / «Запустить сканер» (servers) - the choice, no scan (owner 02.12, after 145)
         function onRequestScanner() {
-            root.openScanner(root.currentPageIs("PageServersTribe.qml") ? "servers" : "home", true)
+            root.openScanner(root.currentPageIs("PageServersTribe.qml") ? "servers" : "home")
         }
         // AVPN (Scanner): the home server card - the Scanner page on its choice, no scan (owner 02.12)
-        function onRequestScannerPage() { root.openScanner("home", false) }
+        function onRequestScannerPage() { root.openScanner("home") }
         // AVPN in-app Legal: Privacy/Terms внутри приложения (кэш+fallback, без выброса в браузер)
         function onRequestLegalDoc(doc) { tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageLegalTribe.qml", { docKey: doc }) }
         // AVPN: онбординг пройден («Приступим») → запоминаем и уводим на Connect

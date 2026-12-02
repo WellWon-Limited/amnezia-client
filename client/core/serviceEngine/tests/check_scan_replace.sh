@@ -6,8 +6,14 @@
 #      (Qt's `qml`, offscreen);
 #   B  where they are wired - each line fails if its call site is reverted:
 #      N1 the card's tap goes through onServerCardClicked: Scanner on -> requestScannerPage, off -> requestServerPicker;
-#      N2 the Scanner buttons (requestScanner) open the page with scanOnOpen, the card without; the page scans on open
-#         through its own scanSelected (the button's press) and only when the button would scan;
+#      N2 (owner 02.12, after 145) every entry - the card, «Сканер», «Запустить сканер» - opens the choice without a
+#         scan: no scanOnOpen anywhere, onCompleted never calls scanSelected / retry;
+#      P1 the rings are a Scan button in every state but a running scan: ringsTap() decides by ScanPageRules.ringsAction
+#         (scan / rescan / a wait message in the bar's own words);
+#      P2 a row tap goes through the page's tapRow (it remembers the live row); the page goes home once that attempt
+#         ended connected (ScanPageRules.rowConnectDone) - the return home timer goes HOME (root.back), not to origin;
+#      P3 back from the background while connected and idle -> home (ScanPageRules.homeOnReturn);
+#      P4 a connecting row shows TribeBorderRunner (the light along the border), reduced motion honoured;
 #      N3 the choice keeps the server list reachable («Все серверы» -> requestServerPicker);
 #      R1 «Заменить сервер» decides by ScanReplacePick.pressAction; scan_replace starts ScanReplace;
 #      R2 ScanReplace moves only through the machine's row tap (TribeScanner.tapRow) or the engine's rotateNext - never
@@ -44,6 +50,19 @@ if [ "${1:-}" = "--mutate" ]; then
       "F3-errors-not-swallowed@@ui/qml/Pages2/PageStart.qml@@            if (ScanReplace.swallowError(message))\n                return\n@@"
       "F3-swallows-the-move@@ui/qml/Tribe/ScanReplace.qml@@if (state !== \"switching\" || pickedId === \"\" || sawBusy)@@if (state !== \"switching\" || pickedId === \"\")"
       "bar-gaps-unequal@@ui/qml/Tribe/components/TribeScanBar.qml@@anchors.topMargin: root.edgeGap@@anchors.topMargin: Theme.space.sm"
+      "button-scans-on-open@@ui/qml/Pages2/PageStart.qml@@        function onRequestScannerPage() { root.openScanner(\"home\") }@@        function onRequestScannerPage() { root.openScanner(\"home\", true) }"
+      "page-scans-on-open@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@        ScanReplace.pageOpened()   // this page owns the scan screen while it is open@@        ScanReplace.pageOpened(); scanSelected()"
+      "rings-dead-after-result@@ui/qml/Tribe/ScanPageRules.js@@    return o.retryEnabled === false ? \"wait\" : \"rescan\"@@    return \"none\""
+      "rings-silent-in-pause@@ui/qml/Tribe/ScanPageRules.js@@    if (o.gated)\n        return \"wait\"@@    if (o.gated)\n        return \"none\""
+      "rings-scan-while-scanning@@ui/qml/Tribe/ScanPageRules.js@@    if (o.scanning)\n        return \"none\"@@"
+      "row-bypasses-page@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@gap: resultCol.spacing\n                                onRowTapped: (rid) => root.tapRow(rid)@@gap: resultCol.spacing\n                                onRowTapped: (rid) => TribeScanner.tapRow(rid)"
+      "home-on-failed-chain@@ui/qml/Tribe/ScanPageRules.js@@    return live !== \"\" && live !== String(liveBefore || \"\")@@    return true"
+      "home-during-connect@@ui/qml/Tribe/ScanPageRules.js@@    if (!sawAttempt || scanning(view) || anyConnecting(view))@@    if (!sawAttempt)"
+      "return-to-origin@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@        onTriggered: root.goHome()@@        onTriggered: root.goBack()"
+      "resume-interrupts-scan@@ui/qml/Tribe/ScanPageRules.js@@ && !o.scanning && !o.rowConnecting@@"
+      "resume-on-inactive@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@if (st === Qt.ApplicationSuspended || st === Qt.ApplicationHidden) {@@if (st !== Qt.ApplicationActive) {"
+      "light-missing@@ui/qml/Tribe/components/TribeScanRow.qml@@        running: row.rowState === \"connecting\"@@        running: false"
+      "light-ignores-reduced-motion@@ui/qml/Tribe/components/TribeBorderRunner.qml@@running: runner.running && !runner.still && runner.visible@@running: runner.running && runner.visible"
       "card-opens-old-list@@ui/qml/Tribe/Pages/PageConnectTribe.qml@@            root.requestScannerPage()\n            return \"scanner\"@@            root.requestServerPicker()\n            return \"scanner\""
     )
     caught=0; missed=0
@@ -90,11 +109,36 @@ card="$(body_of 'function onServerCardClicked() {' "$CONNECT")"
 has "$card" 'root.requestScannerPage()' && has "$card" 'root.requestServerPicker()' && has "$card" 'if (ScanSwitches.scanner)' \
     || bad "N1: the card's tap must open the Scanner with the switch on, the server list without"
 has "$(code "$CONNECT")" 'onClicked: root.onServerCardClicked()' || bad "N1: the card's MouseArea must call onServerCardClicked()"
-has "$(body_of 'function onRequestScanner() {' "$START")" '"servers" : "home", true)' || bad "N2: the Scanner buttons open the page with a scan"
-has "$(code "$START")" 'function onRequestScannerPage() { root.openScanner("home", false) }' || bad "N2: the card opens the page without a scan"
-has "$(body_of 'function openScanner(origin, scan) {' "$START")" 'scanOnOpen: scan === true' || bad "N2: openScanner hands scanOnOpen to the page"
-has "$(code "$SCANNER")" 'if (scanOnOpen && choosing && chooseAction === "scan")' || bad "N2: the page scans on open only when its button would scan"
-has "$(code "$SCANNER")" 'scanSelected()' || bad "N2: the page scans through its own scanSelected()"
+has "$(code "$START")" 'function onRequestScannerPage() { root.openScanner("home") }' || bad "N2: the card opens the page without a scan"
+has "$(body_of 'function onRequestScanner() {' "$START")" 'root.openScanner(root.currentPageIs("PageServersTribe.qml") ? "servers" : "home")' \
+    || bad "N2: «Сканер» / «Запустить сканер» open the page without a scan"
+grep -rq 'scanOnOpen' "$CLIENT/ui/qml" && bad "N2: no entry may open the Scanner with a scan (scanOnOpen)"
+opened="$(body_of 'Component.onCompleted: {' "$SCANNER")"
+printf '%s\n' "$opened" | grep -qE 'scanSelected\(|retry\(|connectAndScan\(' && bad "N2: opening the page never scans"
+# P1-P4
+has "$(code "$SCANNER")" 'import "../ScanPageRules.js" as Rules' || bad "P1: the page decides by ScanPageRules.js"
+rings="$(code "$SCANNER" | awk '/objectName: "scannerRingsTap"/{on=1} on{print} on && /onClicked/{exit}')"
+has "$rings" 'enabled: !root.scanning' && has "$rings" 'onClicked: root.ringsTap()' || bad "P1: the rings take taps in every state but a running scan"
+rt="$(body_of 'function ringsTap() {' "$SCANNER")"
+has "$rt" 'Rules.ringsAction(' && has "$rt" 'if (a === "scan") scanSelected()' && has "$rt" 'else if (a === "rescan") retryScan()' \
+    && has "$rt" 'bar.gateText' || bad "P1: ringsTap scans, rescans or says why it cannot (the bar's words)"
+[ "$(code "$SCANNER" | grep -c 'onRowTapped: (rid) => root.tapRow(rid)')" = 2 ] || bad "P2: both row slots tap through the page's tapRow"
+code "$SCANNER" | grep -q 'onRowTapped: (rid) => { if (root.hasScanner) TribeScanner.tapRow' && bad "P2: a row must not bypass the page's tapRow"
+has "$(body_of 'function tapRow(rid) {' "$SCANNER")" 'rowLiveBefore = Rules.liveRow(view)' || bad "P2: the tap remembers the live row"
+has "$(body_of 'function followRowTap() {' "$SCANNER")" 'Rules.rowConnectDone(view, rowLiveBefore, rowSawAttempt)' || bad "P2: home once the attempt ended connected"
+has "$(code "$SCANNER")" 'function onViewChanged() { root.syncRows(); root.followRowTap() }' || bad "P2: every view change follows the tap"
+has "$(code "$SCANNER" | awk '/id: returnHomeTimer/{on=1} on{print} on && /onTriggered/{exit}')" 'onTriggered: root.goHome()' || bad "P2: the return goes home, not to the page it came from"
+has "$(body_of 'function goHome() {' "$SCANNER")" 'root.back()' || bad "P2: goHome is the home screen (back)"
+has "$(code "$SCANNER")" 'if (Rules.homeOnReturn({ cameBack: true,' || bad "P3: back from the background decides by homeOnReturn"
+has "$(code "$SCANNER")" 'if (st === Qt.ApplicationSuspended || st === Qt.ApplicationHidden) {' || bad "P3: only a real background counts (never Inactive)"
+ROW="$(code "$T/components/TribeScanRow.qml")"
+has "$ROW" 'running: row.rowState === "connecting"' && has "$ROW" 'TribeBorderRunner {' || bad "P4: a connecting row shows the light along its border"
+RUN="$(code "$T/components/TribeBorderRunner.qml")"
+has "$RUN" 'readonly property bool still: Theme.motion.reduceMotion' && has "$RUN" 'running: runner.running && !runner.still && runner.visible' \
+    || bad "P4: the light honours reduced motion"
+has "$RUN" 'Theme.color.accent' && has "$RUN" 'Theme.color.accentGlow' || bad "P4: the light uses the accent tokens"
+grep -qF '<file>Tribe/ScanPageRules.js</file>' "$QRC" && grep -qF '<file>Tribe/components/TribeBorderRunner.qml</file>' "$QRC" \
+    || bad "Q1: ScanPageRules.js and TribeBorderRunner.qml are in qml.qrc"
 has "$(body_of 'function openServerList() {' "$SCANNER")" 'root.requestServerPicker()' || bad "N3: «Все серверы» opens the server list"
 has "$(code "$SCANNER")" 'onClicked: root.openServerList()' || bad "N3: the «Все серверы» row calls openServerList()"
 

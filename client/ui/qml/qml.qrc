@@ -94,6 +94,7 @@
         <file>Tribe/ScanSwitches.qml</file>
         <file>Tribe/ScanReplace.qml</file>
         <file>Tribe/ScanReplacePick.js</file>
+        <file>Tribe/ScanPageRules.js</file>
         <file>Tribe/UpdateSwitches.qml</file>
         <file>Tribe/ServerListOrder.js</file>
         <file>Tribe/components/TribeButton.qml</file>
@@ -127,6 +128,7 @@
         <file>Tribe/components/TribeLabelBadge.qml</file>
         <file>Tribe/components/TribeTransportBadge.qml</file>
         <file>Tribe/components/TribeScanRow.qml</file>
+        <file>Tribe/components/TribeBorderRunner.qml</file>
         <file>Tribe/components/TribeSupportCheckBar.qml</file>
         <file>Tribe/components/TribeCountryMenu.qml</file>
         <file>Tribe/components/TribeScanBar.qml</file>

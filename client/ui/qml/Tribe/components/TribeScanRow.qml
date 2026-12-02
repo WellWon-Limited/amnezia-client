@@ -77,6 +77,16 @@ Rectangle {
     Accessible.role: Accessible.Button
     Accessible.name: label + ", " + badgeText
 
+    // owner 02.12: the row the person tapped shows a light running along its border while it connects (until
+    // «Подключено» or «Не удалось»); reduced motion - a steady accent border
+    TribeBorderRunner {
+        objectName: "scanRowConnectingLight"
+        anchors.fill: parent
+        z: 3
+        radius: row.radius
+        running: row.rowState === "connecting"
+    }
+
     RowLayout {
         anchors.fill: parent
         anchors.leftMargin: Theme.space.md
