@@ -926,7 +926,7 @@ static void scannerSwitchesAbsentIsToday()
 }
 
 // The Scanner exists only where this build has a probe host (IScanHost.h kScanHostOnThisBuild; android1 D5, owner
-// 16.11: Android shows no Scanner until its probe process ships). Without one every switch the server publishes reads
+// 16.11; Android's host is its probe process, gated at run time by its process mode). Without one every switch the server publishes reads
 // off - no entry point, the Doctor sheet reachable, as with the server switch off.
 static void scannerNeedsProbeHost()
 {
@@ -939,10 +939,10 @@ static void scannerNeedsProbeHost()
     CHECK(!noHost.scanner && noHost.doctorSheet);
     CHECK(scannerSwitchesFrom(flag, true).scanner);
     CHECK(!scannerSwitchOn(true, false) && !scannerSwitchOn(false, true) && scannerSwitchOn(true, true));
-#if defined(Q_OS_ANDROID) || defined(MACOS_NE)
+#if defined(MACOS_NE)
     CHECK(!kScanHostOnThisBuild);
 #else
-    CHECK(kScanHostOnThisBuild); // iOS, macOS service build, Windows, Linux: unchanged
+    CHECK(kScanHostOnThisBuild); // iOS, macOS service build, Windows, Linux, Android (its probe process; gated at run time)
 #endif
 }
 

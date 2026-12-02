@@ -56,7 +56,7 @@ PageType {
     // NoScan: every reason of the coordinator's vocabulary is mapped in ScanTexts.noScan() (one table): "list" = the
     // last result + the bar with the view's buttons; "blocked" = «Скан сейчас невозможен» (figures 21-26): the reason's
     // icon in the rings, title, text, one action, the last result below, no bar
-    readonly property var block: noScan ? ScanTexts.noScan(reason) : ({ layout: "list" })
+    readonly property var block: noScan ? ScanTexts.noScan(reason, barView) : ({ layout: "list" })
     readonly property bool blocked: block.layout === "blocked"
     // desktop service states (24, 25): the engine's existing service step (TribeEngine.scannerEnsureService(), the end
     // scannerEnsureServiceFinished(ok, detail)); the button says what the tap really does - TribeEngine.

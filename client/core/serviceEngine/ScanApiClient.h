@@ -65,6 +65,9 @@ public:
         QByteArray body;
         qint64 maxBytes = -1;   // hard cut of everything this request may transfer (counted as below); -1 none
         int timeoutMs = 15000;
+        // AVPN android probe process (ownNamPerScan, android-scan-process-plan.md §3.7): the network manager this
+        // request goes out on - the scan's own one; nullptr (default) = the layer's own, as before.
+        QNetworkAccessManager *nam = nullptr;
     };
     struct Response {
         int status = 0;                       // 0 = no complete HTTP answer (transport, timeout, cut)
@@ -96,6 +99,19 @@ qint64 scanHttpRequestBytes(const IScanHttp::Request &r);
 // Inflates a gzip body (RFC 1952, one member) into *out; false for anything else or for more than maxOut bytes.
 inline constexpr qint64 kScanInflateMaxBytes = 8 * 1024 * 1024; // above 12 configs of the 256 KiB profile cap
 bool scanGunzip(const QByteArray &in, qint64 maxOut, QByteArray *out);
+
+// AVPN android probe process (ownNamPerScan, android-scan-process-plan.md §3.7): a fresh network manager for ONE scan
+// with the settings of the app's (proxy, redirect policy, transfer timeout, HSTS, auto-delete) - never its
+// connections. A proxy FACTORY of the app's manager is not copied (it is owned there); none is set in this app.
+QNetworkAccessManager *scanNetworkManagerLike(const QNetworkAccessManager *engine, QObject *parent);
+// Retire a scan's network manager: abortNow = its replies are aborted (the next turn of the event loop, never from
+// inside a caller's send) and it is deleted - a network change or a tunnel transition: nothing of the scan may ride a
+// connection of the old path. abortNow = false = the scan's app side closed: nothing new goes out on it, the requests
+// already sent (the release of seats, the outcomes) finish, it is deleted once idle (each reply is bounded by its
+// own timeout).
+void scanRetireNetworkManager(QNetworkAccessManager *nam, bool abortNow);
+// A manager made for one request after the screen closed (review R4): retired as soon as nothing runs on it.
+void scanRetireNetworkManagerWhenIdle(QNetworkAccessManager *nam);
 
 // The production layer: the app's QNAM (its edge / connection-cache handling covers these requests), the
 // request bound by armTimeout, the answer counted as it arrives and aborted the moment the count would pass
@@ -204,6 +220,12 @@ public:
     void setProbeRunner(ProbeRunner runner) { m_probe = std::move(runner); }
     // Production wiring: an UpstreamLeaseClient on the app's QNAM provides runProbe.
     void setNetworkManager(QNetworkAccessManager *nam);
+    // AVPN android probe process (ownNamPerScan, plan §3.7): the network manager of the SCAN's requests (manifest +
+    // token, probe-batch, release, outcomes, both parts of the live-tunnel probe), asked per request; nullptr / unset
+    // (default) = the app's, as before. Not used by fetchToken alone, netinfo and the speed sample (the Doctor's check
+    // is not charged to the scan).
+    using RequestNetworkManager = std::function<QNetworkAccessManager *()>;
+    void setRequestNetworkManager(RequestNetworkManager f) { m_requestNam = std::move(f); }
 
     // --- manifest + token ----------------------------------------------------------------------------------
     struct Manifest {
@@ -220,7 +242,10 @@ public:
         qint64 tokenExpiresAtMs = 0; // wall clock; 0 = unknown
     };
     // costBytes = the machine's reservation for the manifest + token pair (the cut of BOTH requests together).
-    void fetchManifest(const QString &networkKey, qint64 costBytes, qint64 nowMs, std::function<void(const Manifest &)> done);
+    // `cancel` (review R4): set once the screen closed - no further step of the chain starts (the token after a 304,
+    // the refetch after a newer revision); the run then ends with reason "cancelled" and its real bytes.
+    void fetchManifest(const QString &networkKey, qint64 costBytes, qint64 nowMs, std::function<void(const Manifest &)> done,
+                       std::shared_ptr<bool> cancel = nullptr);
     // POST /v1/scan/token alone (the Doctor's speed sample without a scan): token "" = refused / failed.
     void fetchToken(qint64 costBytes, qint64 nowMs, std::function<void(const QString &token, qint64 expiresAtMs, qint64 bytes)> done);
     // The tunnel_api_base of the stored manifest of a network key ("" = none / not verified).
@@ -297,8 +322,12 @@ public:
     // Two GETs on one connection (warm, then the data body) via runProbe; the digest is computed here
     // (tribeProbeExpectedSha256Hex), never taken from a header. The answer is a data ITEM of the contract
     // (ScanProbeFacts) whatever happened: no base / token / runner = error "config" (no verdict).
+    // cancel (appSideOnlyWhenOpen, android-scan-process-plan.md §3.5): once set, the data request is never launched
+    // (the answer is error "cancelled", the warm request's bytes as read) and a request in flight is aborted at its
+    // next read. Empty (default) = as before.
     void liveProbe(const QString &base, const QString &scanToken, const QString &profileId, int warmBytes, int bytes,
-                   qint64 costBytes, int timeoutMs, std::function<void(const ScanProbeFacts &)> done);
+                   qint64 costBytes, int timeoutMs, std::function<void(const ScanProbeFacts &)> done,
+                   std::shared_ptr<const bool> cancel = {});
     // ONE sized GET /v1/probe through the live tunnel (the Doctor's speed sample): the digest computed here.
     struct SpeedFacts {
         int httpStatus = 0;
@@ -356,6 +385,8 @@ private:
     std::function<QString()> m_deviceToken;
     ProbeRunner m_probe;
     UpstreamLeaseClient *m_lease = nullptr; // runProbe provider in the app
+    RequestNetworkManager m_requestNam;     // ownNamPerScan: the scan's manager (unset = the app's)
+    QNetworkAccessManager *requestNam() const { return m_requestNam ? m_requestNam() : nullptr; }
 };
 
 // The store key of the list of network keys with a stored manifest (for revision drops).

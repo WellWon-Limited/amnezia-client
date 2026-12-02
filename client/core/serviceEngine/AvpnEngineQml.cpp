@@ -255,6 +255,13 @@ public:
         if (m_inner)
             m_inner->stopAll();
     }
+    // AVPN android probe process (plan §3.5, §3.7): the coordinator's wish and the host's pin, relayed as they are.
+    void setWanted(bool wanted) override
+    {
+        if (m_inner)
+            m_inner->setWanted(wanted && m_enabled);
+    }
+    ScanNetKind pathKind() const override { return (m_enabled && m_inner) ? m_inner->pathKind() : ScanNetKind::Unknown; }
 
 private:
     void ensure()
@@ -439,6 +446,7 @@ struct NetKindInputs {
     bool hasApp = false;
     ScanNetSource app;
     QString gatewayHash; // macOS path monitor only ("" = none)
+    QString defaultKind; // Android probe process: ScanAppNetwork default_kind ("" elsewhere)
 };
 
 static NetKindInputs netKindInputs()
@@ -452,7 +460,7 @@ static NetKindInputs netKindInputs()
 #elif defined(Q_OS_ANDROID)
     // AVPN Scanner (lane A3): the app process's element and the physical kind of the UNDERLYING network (the VPN
     // network excluded, NetworkState.kt ScanAppNetwork); the platform medium is the fallback only.
-    in.hasApp = AndroidScanHost::appGeneration(in.app, &in.pathKind);
+    in.hasApp = AndroidScanHost::appGeneration(in.app, &in.pathKind, &in.defaultKind);
 #else
     // macOS desktop: the authoritative nw_path_monitor (utun/ipsec/ppp excluded; under the Mac's own VPN its kind
     // comes from the route table's physical default route); the QNetworkInformation fallback of the other
@@ -486,6 +494,15 @@ ScanNetFacts ScanEngineAdapter::network() const
     if (in.hasApp)
         f.appSources << in.app;
     f.gatewayHash = in.gatewayHash;
+#if defined(Q_OS_ANDROID)
+    if (AndroidScanHost::processMode()) {
+        // AVPN android probe process (plan §3.7): the app path that app requests are charged to = the system default
+        // PHYSICAL network (default_kind; "unknown" until the best-matching callback fired on API 31+ counts as
+        // cellular - the core's rule). The host path's kind is the scan process's pin (IScanHost::pathKind).
+        f.hasAppPath = true;
+        f.appPathKind = scanNetKindFrom(in.defaultKind);
+    }
+#endif
     // The Scanner's cache identity: the physical network of the path engine (the path ledger's key, the source of the
     // network generation) - never the reporting key, which gains the access ASN on the same network (scanNetIdentity).
     f.localKey = m_e->m_engine.network().local;
@@ -520,10 +537,13 @@ bool ScanEngineAdapter::awgProbeInput(const QString &nodeId, ScanAwgNodeInput &o
 void ScanEngineAdapter::fillManifestInput(ScanManifestInput &in) const
 {
     const DebugSnapshot s = m_e->m_engine.debugSnapshot();
+    QSet<QString> connectable; // provider profiles this device can connect to (a supported upstream node of the pool)
     for (const NodeDebugRow &r : s.pool) {
         if (r.upstream) {
             const QString pid = r.nodeId.startsWith(QLatin1String("up:")) ? r.nodeId.mid(3) : r.nodeId;
             in.upstreamNames.insert(pid, rowLabel(s, r));
+            if (r.transportSupported)
+                connectable.insert(pid);
             continue;
         }
         if (!r.transportSupported)
@@ -556,6 +576,19 @@ void ScanEngineAdapter::fillManifestInput(ScanManifestInput &in) const
     // coordinator (knownHostIps / its own resolution).
     in.awgAddressKnown = !m_e->m_engine.subscription().address.isEmpty() && !m_e->m_engine.clientKeys().privateKey.isEmpty();
     in.awgProbeIpKnown = !knownIpsForHost(m_e->m_apiHostIpsByHost, QUrl(m_e->m_baseUrl).host()).isEmpty();
+#if defined(Q_OS_ANDROID)
+    // AVPN android probe process (plan §3.2): a provider profile this device cannot connect to (no supported upstream
+    // node in the pool: Xray or upstream nodes not offered here) is not probed - a row it could never be tapped into.
+    if (AndroidScanHost::processMode()) {
+        QList<ScanManifestUpstream> keep;
+        for (const ScanManifestUpstream &u : in.manifest.upstream)
+            if (connectable.contains(u.profileId))
+                keep << u;
+        in.manifest.upstream = keep;
+    }
+#else
+    Q_UNUSED(connectable);
+#endif
 }
 
 // SECRET: the probe config of an own path. xray_full = the exact core config the tunnel would get;
@@ -625,8 +658,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     };
     m_scanNotifier.notify = [this]() { m_scanner->networkChanged(); };
     m_scanNotifier.journal = [this](const QString &line) { reliabilityEvent(line); };
-    m_scanSwitches = scannerSwitchesFrom([](const QString &k, bool d) { return avpn::TuningStore::flag(k, d); },
-                                         kScanHostOnThisBuild);
+    m_scanSwitches = scanSwitchesNow();
 
     // dev/E2E: переопределение control plane (напр. http://127.0.0.1:48480 — локальный бэкенд)
     const QByteArray envUrl = qgetenv("AVPN_API_URL");
@@ -1946,6 +1978,17 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         connect(guiApp, &QGuiApplication::applicationStateChanged, this,
                 [this](Qt::ApplicationState st) {
                     const qint64 now = QDateTime::currentMSecsSinceEpoch();
+#if defined(Q_OS_ANDROID)
+                    // AVPN android probe process (plan §3.5): Hidden / Suspended closes the Scanner's screen
+                    // (remembered: its scan stopped and settled, the scan process released); the front opens it
+                    // again. Inactive is NOT the background - the VPN-permission dialog makes the app Inactive.
+                    if (m_scanner && m_scanSwitches.scanner && AndroidScanHost::processMode()) {
+                        if (st == Qt::ApplicationSuspended || st == Qt::ApplicationHidden)
+                            m_scanner->suspendForBackground();
+                        else if (st == Qt::ApplicationActive)
+                            m_scanner->resumeFromBackground();
+                    }
+#endif
                     if (st == Qt::ApplicationSuspended || st == Qt::ApplicationHidden) {
 #ifdef Q_OS_IOS
                         // AVPN (iOS data watch, 141; §5.5 step 1): the first transition to background -
@@ -6256,6 +6299,14 @@ void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnSto
         if (!dropping)
             resolveApiCarveHostsStillMissing();
     }
+#if defined(Q_OS_ANDROID)
+    // AVPN android probe process (plan §3.7, amendment A-2): the tunnel came up or went down - the scan's own network
+    // manager is replaced (no scan request rides a connection of the old path), and on (re-)establishment the
+    // tunnel's outer path is noted: cellular when the default network is cellular or unknown (conservative).
+    if (m_scanner && AndroidScanHost::processMode() && s != m_lastTunnelState
+        && (s == Vpn::Connected || m_lastTunnelState == Vpn::Connected))
+        m_scanner->tunnelTransition(s == Vpn::Connected, scanDefaultNetworkCellularOrUnknown());
+#endif
     // AVPN (фикс-волна 2026-09-22, A1/A9): состояние движка ДО колбэка — Error/Disconnected посреди
     // СВОЕГО свитча/failover движка не является внешним обрывом (решение ниже).
     const QString engineStateBefore = m_engine.debugSnapshot().state;
@@ -8431,6 +8482,11 @@ void AvpnEngineQml::attachScanner(TribeScanner *scanner)
     };
     scanner->configureApi(m_nam, [this]() { return m_baseUrl; }, [this]() { return m_configPubKeyHex; },
                           [this]() { return authToken(); });
+#if defined(Q_OS_ANDROID)
+    // AVPN android probe process (plan §3.7, ownNamPerScan): each scan's own network manager, with the app manager's
+    // settings (never its connections); the coordinator replaces and retires it.
+    scanner->setNetworkManagerFactory([this](QObject *parent) { return avpn::scanNetworkManagerLike(m_nam, parent); });
+#endif
     connect(scanner, &TribeScanner::shadeChanged, this, &AvpnEngineQml::shadeChanged);
     // The server switched the Scanner off (404 of a scan endpoint): fetch /v1/config now (at most once a minute) so
     // the entry points and the page go away with the refreshed switches, not 15 minutes later.
@@ -8486,10 +8542,22 @@ void AvpnEngineQml::shadeTapped()
         m_scanner->tapShade();
 }
 
+// The Scanner's client switches now: the server's switches AND a probe host on this build (kScanHostOnThisBuild). AVPN
+// android probe process (owner 16.11, 02.12): Android's probe host is its own process :tribeScan, which exists only in
+// process mode (features.scanner_android_probe_process on and Xray offered on Android) - otherwise every switch reads
+// off and Android shows the Doctor, exactly as the public build.
+ScannerSwitches AvpnEngineQml::scanSwitchesNow()
+{
+    bool hostOnBuild = kScanHostOnThisBuild;
+#if defined(Q_OS_ANDROID)
+    hostOnBuild = hostOnBuild && AndroidScanHost::processModeWanted();
+#endif
+    return scannerSwitchesFrom([](const QString &k, bool d) { return avpn::TuningStore::flag(k, d); }, hostOnBuild);
+}
+
 void AvpnEngineQml::scanApplySwitches(const char *why)
 {
-    const ScannerSwitches next = scannerSwitchesFrom([](const QString &k, bool d) { return avpn::TuningStore::flag(k, d); },
-                                                     kScanHostOnThisBuild);
+    const ScannerSwitches next = scanSwitchesNow();
     const bool changedSwitches = next != m_scanSwitches;
     const bool wasOn = m_scanSwitches.scanner;
     m_scanSwitches = next;
@@ -12729,6 +12797,25 @@ QString AvpnEngineQml::diagCarrierAuto() const
 
 // AVPN (волна UX Доктора 07-22): авто-тип сети для интро-шагов. БЕЗ ручного фолбэка — по нему
 // интро решает, задавать ли вопрос «какой у вас интернет» (авто знает → не спрашиваем).
+#if defined(Q_OS_ANDROID)
+// AVPN android probe process (amendment A-2): was the default network cellular when the tunnel's outer transport was
+// (re-)established? ScanAppNetwork's default_kind while it runs (process mode reads it without starting it), else
+// the platform medium; unknown counts as cellular (over-charged, never under-charged).
+bool AvpnEngineQml::scanDefaultNetworkCellularOrUnknown() const
+{
+    ScanNetSource app;
+    QString kind, defaultKind;
+    if (AndroidScanHost::appGeneration(app, &kind, &defaultKind)) {
+        if (defaultKind == QLatin1String("wifi") || defaultKind == QLatin1String("ethernet"))
+            return false;
+        if (defaultKind == QLatin1String("cellular"))
+            return true;
+    }
+    const QString medium = doctorNetType();
+    return !(medium == QLatin1String("wifi") || medium == QLatin1String("ethernet"));
+}
+#endif
+
 QString AvpnEngineQml::doctorNetType() const
 {
     static const bool niLoaded = QNetworkInformation::loadDefaultBackend();

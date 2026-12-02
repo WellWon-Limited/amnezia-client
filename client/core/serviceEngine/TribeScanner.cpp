@@ -8,6 +8,9 @@
 #include <algorithm>
 #include "UpstreamVerdict.h" // upstreamUnverifiableStrictTuned
 #include "XrayProfileSanitizer.h" // upstreamProfileCheck: the connect's profile rule
+#ifdef Q_OS_ANDROID
+#include "AndroidScanHost.h" // AVPN android probe process: the mode and the known caps of each mode
+#endif
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -201,6 +204,8 @@ TribeScanner::TribeScanner(const Deps &d, QObject *parent)
     }
     m_api = new ScanApiClient(m_http, m_store, this);
     m_api->log = [this](const QString &line) { emitLog(QStringLiteral("api ") + line); };
+    // ownNamPerScan: every scan request asks for the scan's own manager (nullptr while the flag is off = the app's).
+    m_api->setRequestNetworkManager([this]() { return scanNetworkManager(); });
     QPointer<TribeScanner> self(this);
     m_timer->onFire = [self]() {
         if (self)
@@ -213,6 +218,11 @@ TribeScanner::TribeScanner(const Deps &d, QObject *parent)
     m_doctorLegacy = TuningStore::flag(QLatin1String(kDoctorLegacyFlag), false);
     m_connectOnOpen = scanConnectOnOpenFlag();
     m_returnHome = TuningStore::flag(QLatin1String(kScannerReturnHomeFlag), false);
+#ifdef Q_OS_ANDROID
+    // AVPN android probe process (owner 16.11): on Android the Scanner exists only in process mode - the first
+    // refreshSwitches() (the engine's attach) reads the mode and enables it; nothing before that.
+    m_enabled = false;
+#endif
     if (m_host) {
         m_host->onAvailabilityChanged = [self]() {
             if (self)
@@ -321,6 +331,10 @@ void TribeScanner::afterStep()
     syncTunnelFacts();
     refreshView();
     driveRecords(); // a step may have settled, handed over or untracked a host scan; re-arms the timer
+    if (m_policy.lateHostJoin) {
+        maybeJoinHost();    // a scan began (or went on) while the host was already there
+        updateHostWanted(); // needed while the screen is open or host work is not settled
+    }
 }
 
 // S6 in the machine's one verdict per row (device round air-C, D1: the facade turned a row «Не удалось» after the
@@ -555,6 +569,8 @@ ScanNetwork TribeScanner::buildNetwork() const
     n.sources = f.appSources;
     if (m_hostGenFolded)
         n.sources << m_hostGen;
+    if (m_hostGenFolded && m_host)
+        n.hostKind = m_host->pathKind(); // Unknown on every host but the Android scan process
     n.fingerprint = scanNetFingerprint(QLatin1String(scanNetKindName(f.kind)), scanNetIdentity(f, n.key), f.gatewayHash);
     n.radio = f.kind != ScanNetKind::Cellular ? QString() : !f.radio.isEmpty() ? f.radio : m_radio ? m_radio() : QString();
     return n;
@@ -650,6 +666,7 @@ void TribeScanner::loadCachedStubs(const QString &cacheKey)
 
 void TribeScanner::notifyNetwork()
 {
+    noteAppPathNow();
     const ScanNetwork n = buildNetwork();
     if (n == m_lastNet)
         return;
@@ -660,6 +677,10 @@ void TribeScanner::notifyNetwork()
                 .arg(cachedFor(n).present()));
     const ScanPhase before = m_m.phase();
     dispatch(m_m.networkChanged(n, cachedWithStubs(n), now()));
+    // ownNamPerScan (Android probe process): no request of the scan rides a connection opened on the old path (the new
+    // scan, if any, got a fresh manager while the step ran; the old one's replies are aborted).
+    if (m_scanNam && m_scanNamBinding != scanNamBinding())
+        retireScanNam(true, "network_change");
     // «Сеть сменилась — проверяем заново» (artboard): only for the person's running scan the change restarted on
     // the new network. A finished result is never rescanned by itself (owner 19.11): no shade then. A scan still
     // preparing just retargets: silent.
@@ -726,6 +747,8 @@ void TribeScanner::hostAvailabilityChanged()
     const ScanHostAvailability av = m_host ? m_host->availability() : ScanHostAvailability::Unavailable;
     emitLog(QStringLiteral("host %1 %2").arg(QLatin1String(scanHostAvailabilityName(av)), m_host ? m_host->unavailableReason() : QString()));
     if (av == ScanHostAvailability::Available) {
+        m_releaseRequested = false;
+        maybeJoinHost(); // lateHostJoin: before a held manifest goes on (no byte grant before the join)
         // A manifest held for a connecting host goes on once the caps of the host are in.
         if (!m_held.requestId.isEmpty()) {
             QPointer<TribeScanner> self(this);
@@ -746,8 +769,30 @@ void TribeScanner::hostAvailabilityChanged()
     // may have moved unreported - the machine freezes (unanswered here) and settles with the whole grant
     // after scan_freeze_ack_ms, bounded.
     const QString sid = m_m.scanId();
-    if (m_hostScans.contains(sid) && (m_m.phase() == ScanPhase::Reach || m_m.phase() == ScanPhase::Data))
-        dispatch(m_m.hostFailed(sid, hostUnavailableError(), now()));
+    if (m_hostScans.contains(sid) && (m_m.phase() == ScanPhase::Reach || m_m.phase() == ScanPhase::Data)) {
+        if (m_policy.forwardHostReason) // the host's own reason: host_vpn_blocked, not a generic failure (plan §3.8, F5)
+            dispatch(m_m.hostFailed(sid, hostUnavailableError(), now(), true,
+                                    scanProcessHostDetail(m_host ? m_host->unavailableReason() : QString())));
+        else
+            dispatch(m_m.hostFailed(sid, hostUnavailableError(), now()));
+    }
+    // forwardHostReason: a process host that refuses for now (another VPN applies to Tribe, Tribe's own tunnel is
+    // switching) has not left the network - once the scan it failed is over its element leaves quietly, and the
+    // screen keeps saying why (host_vpn_blocked) instead of «network changed».
+    const bool refusing = m_policy.forwardHostReason && m_host && !scanProcessHostDetail(m_host->unavailableReason()).isEmpty();
+    if (m_hostGenFolded && m_policy.silentHostRelease && !scanPhaseScanning(m_m.phase())
+        && ((m_releaseRequested && hostQuiet()) || refusing)) {
+        // Our own release (nothing scanning, every record settled) or a refusal: the element leaves without a network
+        // change.
+        m_hostGenFolded = false;
+        // The tuple without the element (not re-read: the app's monitor stops with the release too).
+        ScanNetwork n = m_lastNet;
+        n.sources.removeAll(m_hostGen);
+        n.hostKind = ScanNetKind::Unknown;
+        m_lastNet = n;
+        emitLog(QStringLiteral("host released: its element left the tuple"));
+        dispatch(m_m.networkSourceReleased(n, cachedFor(n), now()));
+    }
     if (m_hostGenFolded) { // the source vanished
         m_hostGenFolded = false;
         notifyNetwork();
@@ -769,10 +814,20 @@ bool TribeScanner::hostGenerationNow(ScanNetSource &out) const
 
 void TribeScanner::hostGenerationChanged()
 {
+    // Review R3 (splitPathBudget): the host's pin kind is part of the tuple - the running scan's host charge learns
+    // the kind the host really pinned first, then a kind-only change (the same element) is a network change too.
+    if (m_policy.splitPathBudget && m_host)
+        m_m.hostPinKind(m_host->pathKind());
     ScanNetSource g;
-    if (hostGenerationNow(g))
+    if (!m_hostGenFolded && m_policy.lateHostJoin && hostGenerationNow(g)) {
+        maybeJoinHost();
+        return;
+    }
+    if (hostGenerationNow(g)) {
         foldHostGen(g, false);
-    else if (m_hostGenFolded) {
+        if (m_policy.splitPathBudget && m_hostGenFolded && m_host && m_host->pathKind() != m_lastNet.hostKind)
+            notifyNetwork(); // the same element, another pin kind
+    } else if (m_hostGenFolded) {
         m_hostGenFolded = false; // the source vanished
         notifyNetwork();
     }
@@ -808,6 +863,11 @@ void TribeScanner::queryCaps(std::function<void()> then)
             ScanHostCaps caps = r.caps;
             if (self->m_awgWithheld && self->m_host)
                 caps.maxAwgConcurrent = qMax(caps.maxAwgConcurrent, self->m_host->knownCaps().maxAwgConcurrent);
+            // lateHostJoin = a host bound on demand (the Android scan process): it probes beside any tunnel and with
+            // the VPN off, so the Scanner never connects or cancels a connect for it (S3, plan §3.11) - whatever an
+            // older engine's caps answer says.
+            if (self->m_policy.lateHostJoin)
+                caps.needsVpn = false;
             // The host's path element outside a scan rides in the caps reply ("gen", iOS extension). A late caps
             // answer may carry an element older than the joined one: foldHostGen never moves the tuple back.
             const QJsonValue g = QJsonDocument::fromJson(reply).object().value(QLatin1String("gen"));
@@ -863,6 +923,10 @@ void TribeScanner::doRequestManifest(const ScanAction &a)
     m_manifests.insert(a.requestId, pm);
     const QString id = a.requestId;
     QPointer<TribeScanner> self(this);
+    if (m_policy.ownNamPerScan) // review R4: closing the screen stops the chain's next step
+        m_manifestCancel = std::make_shared<bool>(false);
+    else
+        m_manifestCancel.reset();
     m_api->fetchManifest(a.networkKey, a.costBytes, now(), [self, id](const ScanApiClient::Manifest &r) {
         if (!self)
             return;
@@ -872,7 +936,7 @@ void TribeScanner::doRequestManifest(const ScanAction &a)
         it->result = r;
         it->manifestDone = true;
         self->manifestComplete(id);
-    });
+    }, m_manifestCancel);
     // The host's caps of this scan (iOS reports the composite capability per scan): asked beside the manifest.
     queryCaps([self, id]() {
         if (!self)
@@ -892,6 +956,24 @@ void TribeScanner::manifestComplete(const QString &id)
         return;
     const ScanApiClient::Manifest r = it->result;
     m_manifests.erase(it);
+    if (r.reason == QLatin1String("cancelled")) {
+        // review R4: the screen closed during the chain - nothing more of it; only its real bytes are reported.
+        dispatch(m_m.appRequestDone(id, r.bytes, now()));
+        return;
+    }
+    if (id == m_manifestReqId && !r.ok && m_policy.forwardHostReason && r.reason == QLatin1String("manifest_unavailable")
+        && m_host && m_host->availability() == ScanHostAvailability::Unavailable
+        && m_host->unavailableReason() == QLatin1String("connecting")) {
+        // Q3 (lead 16.11): the manifest failed on the network while the probe process is still being reached - a
+        // blocked network (another app's lockdown, another VPN) fails both. Held under the same bound as a good
+        // manifest: the host's answer names the screen (host_vpn_blocked), else the failure as today.
+        emitLog(QStringLiteral("manifest failure held: host connecting"));
+        m_held = PendingManifest{id, true, true, r};
+        m_heldIps.clear();
+        m_heldUntil = now() + m_m.tunables().stopMs;
+        reschedule();
+        return;
+    }
     if (id != m_manifestReqId || !r.ok) {
         deliverManifest(id, r, QStringList());
         return;
@@ -935,6 +1017,8 @@ void TribeScanner::finishResolve(const QStringList &ips)
 
 void TribeScanner::continueManifest(const QString &id, const ScanApiClient::Manifest &r, const QStringList &baseIps)
 {
+    if (m_policy.lateHostJoin && !m_hostGenFolded)
+        maybeJoinHost(); // no byte grant before the join: a host that is there joins now (else it is held below)
     if (id == m_manifestReqId && r.ok && m_host && m_host->availability() == ScanHostAvailability::Unavailable
         && m_host->unavailableReason() == QLatin1String("connecting")) {
         // The desktop service is still being reached (the first seconds after the app started): the scan waits
@@ -971,7 +1055,8 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
     }
     if (r.ok && m_host && m_host->availability() == ScanHostAvailability::Unavailable) {
         // A desktop host that cannot take the scan: no start is sent; the screen says why.
-        const QString reason = scanUnavailableNoScanReason(m_host->unavailableReason());
+        const QString reason = m_policy.forwardHostReason ? scanProcessNoScanReason(m_host->unavailableReason())
+                                                          : scanUnavailableNoScanReason(m_host->unavailableReason());
         emitLog(QStringLiteral("host unavailable: %1").arg(reason));
         dispatch(m_m.manifestUnavailable(reason, t, r.bytes));
     } else if (r.ok) {
@@ -1003,6 +1088,7 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
         m_active.tokenExpiresAtMs = r.tokenExpiresAtMs;
         if (!m_shade.visible() && m_shade.pendingCount() == 0)
             m_shade = ShadeQueue(shadeTimingFrom(r.view.numbers));
+        noteAppPathNow(); // splitPathBudget: the admission below sees the app path as it is now
         dispatch(m_m.manifestReady(in, t));
     } else {
         if (r.reason == QLatin1String("scanner_off")) {
@@ -1012,7 +1098,16 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
             emitLog(QStringLiteral("scanner switched off by the server: no requests until the switches change"));
             emit serverSwitchedOff();
         }
-        dispatch(m_m.manifestUnavailable(r.reason, t, r.bytes)); // the request's real bytes (never its worst case)
+        QString reason = r.reason;
+        if (m_policy.forwardHostReason && reason == QLatin1String("manifest_unavailable") && m_host
+            && m_host->availability() == ScanHostAvailability::Unavailable) {
+            // Q3: the network failed AND the probe process says another VPN / a block applies to Tribe (or, R5, there is
+            // no network at all): that is why.
+            const QString why = scanProcessNoScanReason(m_host->unavailableReason());
+            if (why == QLatin1String("host_vpn_blocked") || why == QLatin1String("host_no_network"))
+                reason = why;
+        }
+        dispatch(m_m.manifestUnavailable(reason, t, r.bytes)); // the request's real bytes (never its worst case)
     }
     dispatch(m_m.appRequestDone(id, r.bytes, now())); // idempotent after manifestReady; the real bytes otherwise
 }
@@ -1141,7 +1236,7 @@ void TribeScanner::doStartHost(const ScanAction &a)
     HostRecord rec;
     rec.start = ask;
     rec.grant = req.maxBytes;
-    rec.cellular = m_lastNet.kind == ScanNetKind::Cellular;
+    rec.cellular = m_policy.splitPathBudget ? m_m.hostPathCellular(t) : m_lastNet.kind == ScanNetKind::Cellular;
     m_records.insert(a.scanId, rec);
     sendStart(ask, req, HostAttempt::First);
     if (m_nextPollAt < 0)
@@ -2083,6 +2178,8 @@ void TribeScanner::doLiveProbe(const ScanAction &a)
     const QString nodeId = a.nodeId;
     const QString reqId = a.requestId;
     const ScanBinding asked = bindingNow();
+    m_liveCancel = std::make_shared<bool>(false); // appSideOnlyWhenOpen: set when the screen closes
+    const std::shared_ptr<const bool> cancel = m_liveCancel;
     QPointer<TribeScanner> self(this);
     m_api->liveProbe(base, m_active.token, profileId, a.warmBytes, a.bytes, a.costBytes, m_m.tunables().stage2TotalMs,
                      [self, nodeId, reqId, asked](const ScanProbeFacts &f) {
@@ -2095,7 +2192,8 @@ void TribeScanner::doLiveProbe(const ScanAction &a)
                          else
                              self->emitLog(QStringLiteral("stale live probe dropped"));
                          self->dispatch(self->m_m.appRequestDone(reqId, f.spentBytes > 0 ? f.spentBytes : -1, self->now()));
-                     });
+                     },
+                     cancel);
 }
 
 void TribeScanner::doShade(const ShadeRequest &r)
@@ -2138,6 +2236,10 @@ void TribeScanner::open(bool withCheck)
         afterStep();
         return;
     }
+    m_suspendedOpen = false;
+    m_opening = true; // no release in between (the report queue's step below runs before the screen is open)
+    if (m_policy.lateHostJoin)
+        renewHostWish(); // first: the app's own monitor starts (seeded) before the network is read below
     ScanNetSource g;
     if (!m_hostGenFolded && hostGenerationNow(g)) {
         m_hostGenFolded = true; // the host's element joins the tuple here, before anything is measured
@@ -2150,9 +2252,11 @@ void TribeScanner::open(bool withCheck)
     o.withCheck = withCheck;
     o.connectOnOpen = m_connectOnOpen;
     m_lastNet = o.network;
+    noteAppPathNow();
     emitLog(QStringLiteral("open with_check=%1").arg(withCheck));
     fetchPoolIfStale();
     dispatch(m_m.reportQueueState(m_engine->reportQueueFull(), now()));
+    m_opening = false;
     dispatch(m_m.opened(o, now()));
 }
 
@@ -2167,6 +2271,12 @@ void TribeScanner::show()
         afterStep();
         return;
     }
+    // Android probe process (lateHostJoin): the page wants the host as open() does - the scan process is bound and the
+    // app's own monitor starts (seeded) before the network is read below, so «Сканировать» finds it ready.
+    m_suspendedOpen = false;
+    m_opening = true;
+    if (m_policy.lateHostJoin)
+        renewHostWish();
     ScanNetSource g;
     if (!m_hostGenFolded && hostGenerationNow(g)) {
         m_hostGenFolded = true;
@@ -2178,18 +2288,43 @@ void TribeScanner::show()
     o.cached = cachedWithStubs(o.network);
     o.connectOnOpen = m_connectOnOpen;
     m_lastNet = o.network;
+    noteAppPathNow();
     emitLog(QStringLiteral("show (no scan) cached=%1").arg(o.cached.present()));
     fetchPoolIfStale(); // the scope menu lists the whole pool before any scan
     dispatch(m_m.reportQueueState(m_engine->reportQueueFull(), now()));
+    m_opening = false;
     dispatch(m_m.shown(o, now()));
 }
 
-void TribeScanner::close() { dispatch(m_m.closed(now())); }
+void TribeScanner::close()
+{
+    m_suspendedOpen = false;
+    closeScreen();
+}
+
+void TribeScanner::closeScreen()
+{
+    dispatch(m_m.closed(now()));
+    // appSideOnlyWhenOpen: the live probe's data request is never launched now (one in flight is aborted).
+    if (m_policy.appSideOnlyWhenOpen && m_liveCancel)
+        *m_liveCancel = true;
+    // ownNamPerScan: the scan's app side is over - what close just sent (seats, outcomes) finishes on it, then it goes.
+    // Review R4: the manifest chain in flight starts no next step; requests that must still go out (a seat release
+    // after a late batch answer) use the closing manager while it lives - none is made for the closed screen.
+    if (m_manifestCancel)
+        *m_manifestCancel = true;
+    if (m_scanNam) {
+        m_closingNam = m_scanNam;
+        retireScanNam(false, "closed");
+    }
+}
 void TribeScanner::stop() { dispatch(m_m.stopTapped(now())); }
 void TribeScanner::retry()
 {
     if (m_serverOff)
         return; // the server's switch is off: no retry loop of requests
+    renewHostWish();  // lateHostJoin: the user's retry renews the wish (no automatic rebind after a loss)
+    noteAppPathNow();
     dispatch(m_m.retryTapped(now()));
 }
 
@@ -2260,7 +2395,7 @@ void TribeScanner::releaseStaleLeases(const QStringList &leaseIds)
     for (int k = 0; k < leaseIds.size(); k += kScanProbeBatchMax) {
         const QStringList part = leaseIds.mid(k, kScanProbeBatchMax);
         QPointer<TribeScanner> self(this);
-        const bool cellular = m_lastNet.kind == ScanNetKind::Cellular;
+        const bool cellular = m_policy.splitPathBudget ? m_m.appRequestCellular(now()) : m_lastNet.kind == ScanNetKind::Cellular;
         m_api->releaseLeases(part, m_m.tunables().costApiBytes, [self, cellular](qint64 bytes) {
             if (self && bytes > 0)
                 self->chargeOutsideScan(bytes, cellular);
@@ -2285,7 +2420,7 @@ void TribeScanner::reportCheckRefused(const QString &reportId, const QString &re
 bool TribeScanner::admitOutsideScan(qint64 cost, bool *cellularOut)
 {
     const qint64 t = now();
-    const bool cellular = m_lastNet.kind == ScanNetKind::Cellular;
+    const bool cellular = m_policy.splitPathBudget ? m_m.appRequestCellular(t) : m_lastNet.kind == ScanNetKind::Cellular;
     *cellularOut = cellular;
     const ScanBudgetLedger &l = m_m.ledger();
     if (cellular && l.leftInHour(t, m_m.tunables().budgetCellularBytesPerHour, true) < cost)
@@ -2432,8 +2567,27 @@ void TribeScanner::reportQueueChanged() { dispatch(m_m.reportQueueState(m_engine
 
 void TribeScanner::refreshSwitches()
 {
-    // no probe host on this build (Android in this branch): the Scanner does not exist, as for the engine
-    const bool en = scannerSwitchOn(TuningStore::flag(QLatin1String(kScannerFlag), false), kScanHostOnThisBuild);
+    // no probe host on this build (macOS NE): the Scanner does not exist, as for the engine
+    bool en = scannerSwitchOn(TuningStore::flag(QLatin1String(kScannerFlag), false), kScanHostOnThisBuild);
+#ifdef Q_OS_ANDROID
+    // AVPN android probe process (android-scan-process-plan.md §3.1, owner 16.11 / 02.12): the mode is read live here,
+    // before the early return below (it can move while these switches do not). A scan that runs is stopped and settled
+    // on the host it runs on first; then the flags, the known caps and the host's own ON / OFF order
+    // (AndroidScanModeSwitch). On Android the Scanner exists only in process mode (else the Doctor, as the public build).
+    const bool process = AndroidScanHost::processModeWanted();
+    if (process != m_processMode) {
+        if (scanPhaseScanning(m_m.phase())) {
+            closeScreen();
+            emit closeScreenRequested();
+        }
+        m_processMode = process;
+        setPolicy(ScanProcessPolicy::all(process));
+        m_m.setCaps(androidScanKnownCaps(process));
+        emitLog(QStringLiteral("android probe process %1").arg(process ? QStringLiteral("on") : QStringLiteral("off")));
+    }
+    AndroidScanHost::refreshMode();
+    en = en && process;
+#endif
     const bool legacy = TuningStore::flag(QLatin1String(kDoctorLegacyFlag), false);
     const bool coo = scanConnectOnOpenFlag();
     const bool home = TuningStore::flag(QLatin1String(kScannerReturnHomeFlag), false);
@@ -2456,5 +2610,171 @@ void TribeScanner::refreshSwitches()
 }
 
 void TribeScanner::noteUpstreamRevision(qint64 revision) { m_api->dropManifestsBelowRevision(revision); }
+
+// --- the Android probe process (TribeScanner.h rules; android-scan-process-plan.md v3) ---------------------------------
+
+void TribeScanner::setPolicy(const ScanProcessPolicy &p)
+{
+    if (p == m_policy)
+        return;
+    if (scanPhaseScanning(m_m.phase()))
+        closeScreen(); // flags flip only between scans: the running one is stopped and settled first
+    m_policy = p;
+    m_m.setPolicy(p);
+    if (!p.ownNamPerScan && m_scanNam)
+        retireScanNam(true, "policy");
+    m_hostWantedSent = false;
+    m_releaseRequested = false;
+    emitLog(QStringLiteral("policy %1").arg(p.any() ? QStringLiteral("process") : QStringLiteral("off")));
+    afterStep();
+}
+
+// What the scan's manager is made for: the scan, the network and the tunnel it rides (a change of any is a new one).
+QString TribeScanner::scanNamBinding() const
+{
+    return m_m.scanId() + QLatin1Char('|') + m_lastNet.generation() + QLatin1Char('|') + QString::number(m_tunnelEpoch);
+}
+
+QNetworkAccessManager *TribeScanner::scanNetworkManager()
+{
+    if (!m_policy.ownNamPerScan || !m_namFactory)
+        return nullptr; // the app's manager, as before
+    if (!m_m.screenOpen() && !m_opening) {
+        // Review R4: the screen is closed - its survivors (seat release, outcomes) go on the manager retired at close;
+        // gone already (nothing ran on it any more): one for this request, retired as soon as it is idle. While close
+        // itself runs (the release and outcomes it sends), the scan's manager is not retired yet: that one.
+        if (m_scanNam)
+            return m_scanNam.data();
+        if (m_closingNam)
+            return m_closingNam.data();
+        QNetworkAccessManager *survivor = m_namFactory(this);
+        ++m_namsMade;
+        emitLog(QStringLiteral("scan network manager %1 (closed screen: one request)").arg(m_namsMade));
+        if (onNetworkManager)
+            onNetworkManager(survivor);
+        m_closingNam = survivor;
+        scanRetireNetworkManagerWhenIdle(survivor);
+        return survivor;
+    }
+    const QString binding = scanNamBinding();
+    if (m_scanNam && binding == m_scanNamBinding)
+        return m_scanNam.data();
+    if (m_scanNam)
+        retireScanNam(true, "identity"); // another scan, network or tunnel
+    m_scanNam = m_namFactory(this);
+    m_scanNamBinding = binding;
+    ++m_namsMade;
+    emitLog(QStringLiteral("scan network manager %1").arg(m_namsMade));
+    if (onNetworkManager)
+        onNetworkManager(m_scanNam.data());
+    return m_scanNam.data();
+}
+
+void TribeScanner::retireScanNam(bool abortNow, const char *why)
+{
+    QNetworkAccessManager *nam = m_scanNam.data();
+    m_scanNam.clear();
+    m_scanNamBinding.clear();
+    if (!nam)
+        return;
+    emitLog(QStringLiteral("scan network manager retired: %1").arg(QLatin1String(why)));
+    scanRetireNetworkManager(nam, abortNow);
+}
+
+void TribeScanner::tunnelTransition(bool established, bool cellularOrUnknown)
+{
+    ++m_tunnelEpoch; // the scan's next request gets a fresh manager on the new path
+    if (established)
+        m_m.noteTunnelPath(cellularOrUnknown); // amendment A-2: the tunnel's outer path (read under splitPathBudget)
+    if (m_scanNam)
+        retireScanNam(true, "tunnel");
+}
+
+void TribeScanner::suspendForBackground()
+{
+    if (!m_m.screenOpen() || m_suspendedOpen)
+        return;
+    emitLog(QStringLiteral("suspend: the app left the front with the screen open"));
+    m_suspendedOpen = true;
+    closeScreen(); // closed(): the scan is cancelled, its seats released, the host frozen
+}
+
+void TribeScanner::resumeFromBackground()
+{
+    if (!m_suspendedOpen)
+        return;
+    m_suspendedOpen = false;
+    // Scanner v2 (owner 19.11): no scan starts unless the person presses «Сканировать» - the front shows the page again
+    // (its stored result, the host wanted), the scan the background stopped is not restarted by itself.
+    emitLog(QStringLiteral("resume: the screen shows again (no scan)"));
+    show();
+}
+
+// lateHostJoin (plan §3.4): the host became Available (or a scan began) while the scan connects or prepares - its
+// element joins the tuple now, without a new manifest request; outside those phases it joins at the next open().
+void TribeScanner::maybeJoinHost()
+{
+    if (!m_policy.lateHostJoin || m_hostGenFolded)
+        return;
+    if (m_m.phase() != ScanPhase::Preparing && m_m.phase() != ScanPhase::Connecting)
+        return;
+    ScanNetSource g;
+    if (!hostGenerationNow(g))
+        return;
+    m_hostGenFolded = true;
+    setHostGen(g);
+    const ScanNetwork n = buildNetwork();
+    m_lastNet = n;
+    emitLog(QStringLiteral("host joined the tuple"));
+    dispatch(m_m.networkSourceJoined(n, cachedFor(n), now()));
+}
+
+bool TribeScanner::hostQuiet() const
+{
+    if (scanPhaseScanning(m_m.phase()) || m_m.draining() || pollsActive() > 0 || !m_notNow.isEmpty())
+        return false;
+    for (const HostRecord &r : m_records)
+        if (r.ours && !r.settled)
+            return false;
+    return true;
+}
+
+void TribeScanner::setHostWanted(bool want)
+{
+    if (!m_host || (m_hostWantedSent && want == m_hostWanted))
+        return;
+    m_hostWantedSent = true;
+    m_hostWanted = want;
+    m_releaseRequested = !want;
+    emitLog(want ? QStringLiteral("host wanted") : QStringLiteral("host released"));
+    m_host->setWanted(want);
+}
+
+// lateHostJoin: a user-driven open / retry renews the wish while the host is not Available (after a loss the host
+// side binds again only on a renewed wish - never by itself); otherwise the wish only follows changes.
+void TribeScanner::renewHostWish()
+{
+    if (!m_policy.lateHostJoin || !m_host)
+        return;
+    if (m_host->availability() != ScanHostAvailability::Available)
+        m_hostWantedSent = false;
+    setHostWanted(true);
+}
+
+// splitPathBudget: the app path's kind as the engine sees it now (Android probe process: default_kind).
+void TribeScanner::noteAppPathNow()
+{
+    if (!m_policy.splitPathBudget)
+        return;
+    const ScanNetFacts f = m_engine->network();
+    m_m.noteAppPath(f.hasAppPath, f.appPathKind, now());
+}
+
+// Needed while the screen is open and the app in front, or while host work is not settled (bounded: the records'
+// own bounds); else released.
+void TribeScanner::updateHostWanted()
+{
+    setHostWanted((m_m.screenOpen() && !m_suspendedOpen) || m_opening || !hostQuiet());
+}
 
 } // namespace avpn

@@ -174,6 +174,13 @@ QtObject {
     readonly property string stoppedLine: qsTr("Скан остановлен")                           // the line under the rings after «Остановить» (what was found stays)
     readonly property string stoppedAgo: qsTr("Скан остановлен · %1")                     // the same with the result's age («только что», «3 мин назад»)
     readonly property string poolWait: qsTr("Список стран пока не загружен — можно проверить все страны сразу.") // the choice before the pool answers (NO FRAME)
+    // Android probe process (android-scan-process-plan.md v3 §5 Q3, 16.11): AWAITING THE OWNER'S WORDING (NO FRAME)
+    readonly property string otherVpnTitle: qsTr("Проверка недоступна")                     // title, NoScan host_vpn_blocked: another VPN applies to Tribe (or another app's lockdown), button «Повторить»
+    readonly property string otherVpnText: qsTr("Другой VPN не пускает проверку мимо себя. Подключение к Tribe работает как обычно.") // text, the same state
+    readonly property string nothingTitle: qsTr("Здесь пока нечего проверить")               // title, NoScan nothing_to_check: nothing this device can probe; the card «Ваше подключение» stays, no button
+    readonly property string nothingText: qsTr("Сканер проверяет серверы Xray и провайдеров — для этого устройства их пока нет. Подключение работает как обычно.") // text, the same state
+    readonly property string noNetworkTitle: qsTr("Нет связи")                                // title, NoScan host_no_network (review R5): the device has no network at all, button «Повторить»; the home screen's existing wording reused (PageConnectTribe)
+    readonly property string deviceHourLimit: qsTr("Лимит сканов на этот час исчерпан")        // hint over the button / the blocked text, bar hint device_budget_hour: the device's hourly allowance on any network (Android), the button «Повторить через N мин»
     // ELSEWHERE: «Не удалось сохранить отчёт на устройстве — он не отправлен» - chat toast, TribeSupportChat.cpp (queue lane)
     // NO FRAME, existing texts reused (no new wording; listed so the owner sees every fallback):
     //  - stage «preparing» (manifest requested): stageReachShort without the counts + an indeterminate bar
@@ -211,7 +218,22 @@ QtObject {
     // icon, title, text, ONE action, the last result below, no bar. action: retry (the bar's button: «Повторить» /
     // its countdown exactly as the view says) | retryNow («Повторить», always enabled) | gotIt | ensureService
     // (TribeEngine.scannerEnsureService(), see serviceState()).
-    function noScan(reason) {
+    // Android probe process (lead 16.11, Q2): a budget wait is told as one - the blocked text names the hour that
+    // blocks (the device's on any network, or the cellular one), the button counts the minutes; never «try again in a
+    // minute» next to «Повторить через 60 мин». `bar` = the view's bar (hint, button); other platforms: as before.
+    function noScan(reason, bar) {
+        const r = noScanState(reason)
+        if (Qt.platform.os !== "android" || !bar || bar.button !== "retry_in_min")
+            return r
+        const why = bar.hint === "device_budget_hour" ? t.deviceHourLimit : t.hourLimit
+        if (reason === "budget")
+            return { layout: r.layout, icon: r.icon, title: why, text: bar.hint === "device_budget_hour" ? "" : r.text,
+                     action: r.action, actionText: r.actionText, primary: r.primary }
+        if (r.layout === "blocked" && r.action === "retry")
+            return { layout: r.layout, icon: "clock", title: r.title, text: why, action: r.action, primary: r.primary }
+        return r
+    }
+    function noScanState(reason) {
         const engine = { layout: "blocked", icon: "alert-circle", title: t.engineTitle, text: t.engineText,
                          action: "retry", primary: true }
         switch (reason) {
@@ -231,6 +253,12 @@ QtObject {
             return { layout: "blocked", icon: "refresh", title: t.serviceUpdateTitle, action: "ensureService", primary: true }
         case "host_kill_switch":        // state 26 (desktop): the kill switch could not be opened for the probes
             return { layout: "blocked", icon: "lock", title: t.killSwitchTitle, text: "", action: "retry", primary: true }
+        case "host_vpn_blocked":        // NO FRAME (Android probe process): another VPN applies to Tribe; «Повторить» as the view says
+            return { layout: "blocked", icon: "shield-x", title: t.otherVpnTitle, text: t.otherVpnText, action: "retry", primary: true }
+        case "nothing_to_check":        // NO FRAME (Android probe process): nothing to probe here - not «nothing works»; no button
+            return { layout: "blocked", icon: "radar", title: t.nothingTitle, text: t.nothingText, action: "none", primary: true }
+        case "host_no_network":         // NO FRAME (Android probe process, review R5): no physical network at all - not a failure
+            return { layout: "blocked", icon: "wifi", title: t.noNetworkTitle, text: "", action: "retry", primary: true }
         case "host_busy":               // NO FRAME: the host's "not now" - the tunnel is switching; «Повторить» at once
         case "host_tunnel_changed":
         case "host_stop_pending":

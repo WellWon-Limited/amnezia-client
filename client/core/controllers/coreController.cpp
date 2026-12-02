@@ -333,6 +333,9 @@ void CoreController::initControllers()
 #if defined(Q_OS_IOS) && defined(AVPN_IOS_APP_SCAN_HOST) && defined(AVPN_DEV_TOOLS)
         avpn::IosHybridScanHost::installAutorun(tribeScanner); // AVPN: debug run without UI taps (control file)
 #endif
+#if defined(Q_OS_ANDROID) && defined(AVPN_DEV_TOOLS)
+        avpn::AndroidScanHost::installDevAutorun(tribeScanner); // AVPN: the emulator's run without UI taps (control file)
+#endif
 #if defined(AVPN_PATH_PROBER_FACADE) && ((defined(Q_OS_IOS) && defined(AVPN_IOS_APP_SCAN_HOST)) \
     || (!defined(Q_OS_IOS) && !defined(Q_OS_ANDROID) && !defined(MACOS_NE)))
         // AVPN path engine stage 2: the race's probe host over the Scanner's pipeline (ScanPathProber.h) - iOS only with

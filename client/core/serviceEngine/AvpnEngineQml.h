@@ -1931,6 +1931,10 @@ private:
     void noteUserStart();        // the user-start bookkeeping shared by start() and connectToNode()
     void noteIntentChange();     // every action on the intent moves m_intentSerial (start/stop/pin/auto/rotate)
     void scanApplySwitches(const char *why);
+    static ScannerSwitches scanSwitchesNow(); // AVPN: the client switches; Android: only in probe-process mode
+#if defined(Q_OS_ANDROID)
+    bool scanDefaultNetworkCellularOrUnknown() const; // AVPN android probe process: amendment A-2's fact
+#endif
     void scanSyncState();        // live status -> coordinator, the row tap's chain, the own connect latch
     void scanNotifyNetwork();
     void scanStartReportCheck(const QString &reportId, const QJsonObject &report, bool withConnection);

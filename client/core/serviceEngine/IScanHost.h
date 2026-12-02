@@ -52,12 +52,13 @@ enum class ScanHostAvailability {
 // The one capability fact behind every Scanner entry point (home «Сканер» and its round button, the server list's
 // «Запустить сканер», the Support check, the coordinator's own opening): this build has a probe host the Scanner can
 // scan with. iOS: the tunnel extension / in-app host; macOS (service build), Windows, Linux: the root service's host.
-// Android: no - the in-tunnel host of release 140 probes only inside an Xray tunnel, and the owner decided (16.11) that
-// Android shows the Scanner only with its own probe process (scanner_android_probe_process, plan «процесс проб
-// Android»), which this build does not have; Android keeps the Doctor, as the public build. The macOS NE build: no host.
+// Android: yes since the probe process :tribeScan (plan «процесс проб Android», owner 16.11 and 02.12: Android works like
+// iOS) - but only in its process mode (features.scanner_android_probe_process on and Xray offered on Android): the
+// engine and the coordinator add that runtime gate on Android (AvpnEngineQml::scanSwitchesNow, TribeScanner::
+// refreshSwitches); with it off Android keeps the Doctor, as the public build. The macOS NE build: no host.
 // Without a host the Scanner does not exist on this build, whatever the server's switch says (scannerSwitchOn).
 inline constexpr bool kScanHostOnThisBuild =
-#if defined(Q_OS_ANDROID) || defined(MACOS_NE)
+#if defined(MACOS_NE)
     false;
 #else
     true;
@@ -119,6 +120,15 @@ public:
     // Best effort, no reply: end every scan this app started on the host (the Scanner switched off, the app
     // quits). Never touches the tunnel.
     virtual void stopAll() = 0;
+
+    // AVPN android probe process (android-scan-process-plan.md §3.5): the coordinator says whether it needs the host
+    // now (the screen open and the app in front, or host work not settled yet) - called only under the policy flag
+    // lateHostJoin, only on a change. A host that runs on demand (the Android scan process) binds / unbinds by it;
+    // every other host ignores it (default). Never touches the tunnel.
+    virtual void setWanted(bool wanted) { Q_UNUSED(wanted); }
+    // The physical network the host's probe sockets are pinned to while Available (splitPathBudget: what its bytes
+    // are charged to); Unknown = not said (every host but the Android scan process): the app path's rule applies.
+    virtual ScanNetKind pathKind() const { return ScanNetKind::Unknown; }
 
     // Set by the coordinator; the host calls them on the GUI thread when availability() or generation()
     // changed (a missing callback is never called).
