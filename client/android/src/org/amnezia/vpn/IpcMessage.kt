@@ -56,8 +56,14 @@ enum class Action : IpcMessage {
     // MSG_UPSTREAM_LEASE_SET; always answered with UPSTREAM_STATUS to replyTo.
     UPSTREAM_LEASE_SET,
     // AVPN (Scanner, lane A3): one tribe-scan-v1 message of the app (MSG_SCAN_ID, MSG_SCAN_REQUEST); always answered
-    // with ServiceEvent.SCAN_REPLY carrying the same id, to replyTo.
-    SCAN_MESSAGE
+    // with ServiceEvent.SCAN_REPLY carrying the same id, to replyTo. AVPN (Scanner on Android, scan process): to
+    // :tribeScan it also carries MSG_SCAN_OWN_TUNNEL.
+    SCAN_MESSAGE,
+    // AVPN (Scanner on Android; plan android-scan-process-plan.md v3 §3.6, wire android-scan-process-wire.md §1): the
+    // tunnel service's flag "in-tunnel scan host wanted" (MSG_SCAN_IN_TUNNEL_HOST); stored by the service, applied
+    // without touching the tunnel, always answered with ServiceEvent.SCAN_HOST_STATE carrying "in_tunnel", to
+    // replyTo. Appended LAST: the enum is ordinal-coded.
+    SCAN_IN_TUNNEL_HOST
 }
 
 // AVPN (upstream nodes, android-ipc-contract.md sections 2-3): Bundle string keys.
@@ -81,6 +87,12 @@ const val MSG_SESSION_METADATA = "SESSION_METADATA"
 const val TUNNEL_BUILDING = TribeStart.BUILDING
 const val TUNNEL_BUILT = TribeStart.BUILT
 const val TUNNEL_NOT_STARTED = TribeStart.NOT_STARTED
+
+// AVPN (Scanner on Android, wire android-scan-process-wire.md §1): Boolean "in-tunnel host wanted" (true = open it,
+// release 140; false = closed) on Action.SCAN_IN_TUNNEL_HOST, Action.CONNECT and the tunnel service's start intent;
+// String own-tunnel state "up" | "changing" | "down" on every SCAN_MESSAGE to the scan process.
+const val MSG_SCAN_IN_TUNNEL_HOST = "SCAN_IN_TUNNEL_HOST"
+const val MSG_SCAN_OWN_TUNNEL = "SCAN_OWN_TUNNEL"
 
 fun <T> T.packToMessage(): Message
     where T : Enum<T>, T : IpcMessage = Message.obtain().also { it.what = ordinal }
