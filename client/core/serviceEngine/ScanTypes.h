@@ -284,16 +284,102 @@ struct ScanNetwork {
     QString fingerprint;
     QString radio;                // cellular radio generation "5g" | "lte" | "3g" | "2g" ("" = unknown / not cellular);
                                   // shown only (view.net_radio), never part of the network's identity
+    // The physical network the probe host's sockets are pinned to (Android probe process, plan
+    // android-scan-process-plan.md §3.7): what the host's bytes are charged to under splitPathBudget. Unknown on
+    // every other host (and before the host joined): the app path's rule applies, exactly as before.
+    ScanNetKind hostKind = ScanNetKind::Unknown;
 
     QString generation() const { return scanNetGeneration(sources); }
     // The same network: what a list, a cached result and current evidence belong to.
     bool sameNetwork(const ScanNetwork &o) const
     {
-        return kind == o.kind && fingerprint == o.fingerprint && generation() == o.generation();
+        return kind == o.kind && fingerprint == o.fingerprint && hostKind == o.hostKind && generation() == o.generation();
     }
     // Anything new at all (the reporting key included): a notice worth handing to the machine.
     bool operator==(const ScanNetwork &o) const { return sameNetwork(o) && key == o.key; }
     bool operator!=(const ScanNetwork &o) const { return !(*this == o); }
+};
+
+// The same network as far as the user can tell (kind, operator key, weak fingerprint): what the S6 cooldown is kept
+// on under keepCooldownOnSameIdentity (a new monitor epoch alone is not another network for the manual cooldown).
+inline bool scanNetworkSameIdentity(const ScanNetwork &a, const ScanNetwork &b)
+{
+    return a.kind == b.kind && a.key == b.key && a.fingerprint == b.fingerprint;
+}
+
+// `to` = `from` plus exactly one source element and nothing else changed (identity, the other elements): the probe
+// host's element joining the tuple (lateHostJoin). `added` = that element.
+inline bool scanNetworkSourceAdded(const ScanNetwork &from, const ScanNetwork &to, ScanNetSource *added = nullptr)
+{
+    if (!scanNetworkSameIdentity(from, to) || to.sources.size() != from.sources.size() + 1)
+        return false;
+    QList<ScanNetSource> rest = to.sources;
+    for (const ScanNetSource &s : from.sources) {
+        const int i = rest.indexOf(s);
+        if (i < 0)
+            return false;
+        rest.removeAt(i);
+    }
+    if (rest.size() != 1)
+        return false;
+    if (added)
+        *added = rest.first();
+    return true;
+}
+
+// The android probe process's policy (plan android-scan-process-plan.md v3 §3.1, amendment A-2). Every flag defaults
+// to false = the behaviour of release 140 on every platform; they are set together, only under Q_OS_ANDROID, while
+// the client switch features.scanner_android_probe_process puts the Scanner into process mode.
+//   lateHostJoin               the host's element joins the strict tuple when the host becomes Available during
+//                              Connecting / Preparing (event networkSourceJoined, no new manifest); no byte grant
+//                              before the join; the host is wanted only while needed (IScanHost::setWanted)
+//   silentHostRelease          a release the coordinator asked for (nothing scanning, records settled) leaves the
+//                              tuple through networkSourceReleased - not a network change
+//   forwardHostReason          the host's own reason becomes the failure detail (host_vpn_blocked, ...), also for an
+//                              availability loss in flight; never service_off for this host
+//   nothingToCheck             a plan with no probe and no «Не проверено» candidate is NoScan nothing_to_check before
+//                              any reservation, live probe or cooldown
+//   keepCooldownOnSameIdentity the manual cooldown survives a network change of the same kind, key and fingerprint
+//   appSideOnlyWhenOpen        light checks and the live-tunnel probe start only while the screen is open; the live
+//                              probe's data request is not launched after the screen closed (cancel token)
+//   splitPathBudget            host bytes are charged by the host's pinned network (ScanNetwork.hostKind), every app
+//                              request by its own path when it is sent (separate ledger entries)
+//   cellularLinger             an app request within scan_cellular_linger_s after the default network left cellular
+//                              is still admitted and charged as cellular
+//   ownNamPerScan              one network manager per scan (created with the scan's identity, replaced on every
+//                              network change and tunnel transition, retired with the scan)
+struct ScanProcessPolicy {
+    bool lateHostJoin = false;
+    bool silentHostRelease = false;
+    bool forwardHostReason = false;
+    bool nothingToCheck = false;
+    bool keepCooldownOnSameIdentity = false;
+    bool appSideOnlyWhenOpen = false;
+    bool splitPathBudget = false;
+    bool cellularLinger = false;
+    bool ownNamPerScan = false;
+
+    // Every flag in one position (process mode on = all on; off = all off, release 140).
+    static ScanProcessPolicy all(bool on)
+    {
+        ScanProcessPolicy p;
+        p.lateHostJoin = p.silentHostRelease = p.forwardHostReason = p.nothingToCheck = p.keepCooldownOnSameIdentity
+            = p.appSideOnlyWhenOpen = p.splitPathBudget = p.cellularLinger = p.ownNamPerScan = on;
+        return p;
+    }
+    bool any() const
+    {
+        return lateHostJoin || silentHostRelease || forwardHostReason || nothingToCheck || keepCooldownOnSameIdentity
+               || appSideOnlyWhenOpen || splitPathBudget || cellularLinger || ownNamPerScan;
+    }
+    bool operator==(const ScanProcessPolicy &o) const
+    {
+        return lateHostJoin == o.lateHostJoin && silentHostRelease == o.silentHostRelease
+               && forwardHostReason == o.forwardHostReason && nothingToCheck == o.nothingToCheck
+               && keepCooldownOnSameIdentity == o.keepCooldownOnSameIdentity && appSideOnlyWhenOpen == o.appSideOnlyWhenOpen
+               && splitPathBudget == o.splitPathBudget && cellularLinger == o.cellularLinger && ownNamPerScan == o.ownNamPerScan;
+    }
+    bool operator!=(const ScanProcessPolicy &o) const { return !(*this == o); }
 };
 
 // An IP literal (IPv4 dotted quad or an IPv6 form); anything else is not dialled without DNS.

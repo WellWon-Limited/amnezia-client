@@ -66,6 +66,19 @@
 //  - Persistence (IScanStore): ledger "avpn/scanBudget" (restored at construction), cached results per
 //    network key + weak fingerprint under "avpn/scanCache/<16 hex>" (index "avpn/scanCacheIndex", <= 8), the
 //    stored manifests (ScanApiClient).
+//  - The Android probe process (android-scan-process-plan.md v3 + amendments A-1, A-2): every rule below is behind a
+//    ScanProcessPolicy flag (ScanTypes.h), all off = release 140; setPolicy() sets them together, only under
+//    Q_OS_ANDROID while process mode is on (refreshSwitches). lateHostJoin: the host is wanted only while needed
+//    (IScanHost::setWanted: the screen open and the app in front, or host work not settled), its element joins in
+//    Preparing / Connecting (networkSourceJoined, no second manifest) and the manifest waits for the join (no byte
+//    grant before it); silentHostRelease: a release the coordinator asked for, with nothing scanning and every record
+//    settled, leaves through networkSourceReleased; forwardHostReason: the host's reason is the failure detail
+//    (host_vpn_blocked, host_tunnel_changed, else host_internal - never service_off), also for an availability loss
+//    in flight; ownNamPerScan: one network manager per scan (setNetworkManagerFactory), replaced (its replies
+//    aborted) on every network change and tunnel transition, released with the screen; appSideOnlyWhenOpen: the
+//    live probe's data request is never launched after the screen closed (cancel token); splitPathBudget: host
+//    records are charged by the host's pin, outside-scan requests by their own path (ScanMachine).
+//    suspendForBackground() / resumeFromBackground(): Hidden / Suspended = closed(), remembered; front = open().
 // Upstream Amnezia has no counterpart.
 #pragma once
 
@@ -76,8 +89,10 @@
 
 #include <QHash>
 #include <QJsonObject>
+#include <QNetworkAccessManager>
 #include <QObject>
 #include <QPair>
+#include <QPointer>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -87,14 +102,13 @@
 #include <QJsonArray>
 #include <memory>
 
-class QNetworkAccessManager;
 class QTimer;
 
 namespace avpn {
 
 // The device's network now (plan §2.11, §2.11a), from the engine lane.
 struct ScanNetFacts {
-    ScanNetKind kind = ScanNetKind::Unknown;
+    ScanNetKind kind = ScanNetKind::Unknown;            // the app path: the default physical network
     QString reportingKey = QStringLiteral("unknown"); // upstreamNetworkKey(...): the only key that leaves the device
     QString gatewayHash;                               // optional local hash of gateway / subnet ("" = none)
     QList<ScanNetSource> appSources;                   // the app process's path monitor element(s)
@@ -102,6 +116,11 @@ struct ScanNetFacts {
                                                        // (the engine's own network observation; display only)
     QString localKey;                                  // the PHYSICAL network as the path engine knows it
                                                        // (path/NetworkKey.h local key; "" = none observed). Local only.
+    // AVPN android probe process (android-scan-process-plan.md §3.7; ScanAppNetwork default_kind): the path app requests
+    // are admitted and charged by when it is not `kind` (the tuple's identity). hasAppPath false (every other platform):
+    // `kind`, as before. appPathKind Unknown = not known yet (API 31+ before the best-matching callback): cellular.
+    bool hasAppPath = false;
+    ScanNetKind appPathKind = ScanNetKind::Unknown;
 };
 
 // The network the Scanner keys its cached results by (the input of the weak fingerprint): the physical network the
@@ -283,6 +302,24 @@ QString scanCacheStoreKey(const QString &fingerprint);
 // "" = no token.
 QString scanPoolOwnerTag(const QString &deviceToken);
 
+// forwardHostReason (android-scan-process-plan.md §3.8): the process host's reason as the failure detail - the causes
+// the screen names (vpn_blocked -> host_vpn_blocked, tunnel_changed -> host_tunnel_changed, and review R5: no_network
+// -> host_no_network, the device has no physical network at all); every other reason (connecting past the hold,
+// network_bind, scan_process, unknown) is the generic host_internal.
+inline QString scanProcessHostDetail(const QString &hostReason)
+{
+    if (hostReason == QLatin1String("vpn_blocked") || hostReason == QLatin1String("tunnel_changed")
+        || hostReason == QLatin1String("no_network"))
+        return hostReason;
+    return QString();
+}
+// The NoScan reason of an Unavailable process host before a start: never service_off (that is the desktop service).
+inline QString scanProcessNoScanReason(const QString &hostReason)
+{
+    const QString d = scanProcessHostDetail(hostReason);
+    return d.isEmpty() ? QStringLiteral("host_internal") : QStringLiteral("host_") + d;
+}
+
 class TribeScanner : public QObject
 {
     Q_OBJECT
@@ -382,6 +419,37 @@ public:
     void reportQueueChanged();
     void refreshSwitches();
     void noteUpstreamRevision(qint64 revision);
+
+    // --- the Android probe process (TribeScanner.h rules, android-scan-process-plan.md v3) -----------------------
+    // The policy flags (ScanTypes.h), all at once; default all off (release 140). Flipped only between scans: a scan
+    // that runs is stopped and settled first, inside the same step.
+    void setPolicy(const ScanProcessPolicy &p);
+    const ScanProcessPolicy &policy() const { return m_policy; }
+    // ownNamPerScan: makes the network manager of one scan (AvpnEngineQml: a copy of the app's settings,
+    // scanNetworkManagerLike). Without it (or the flag off) every request uses the app's manager, as before.
+    using NetworkManagerFactory = std::function<QNetworkAccessManager *(QObject *parent)>;
+    void setNetworkManagerFactory(NetworkManagerFactory f) { m_namFactory = std::move(f); }
+    // The current scan's manager (created when first asked for the scan's identity: scan id + network + tunnel
+    // epoch), or nullptr when ownNamPerScan is off / no factory. The engine's light check «Сайты» asks for it.
+    QNetworkAccessManager *scanNetworkManager();
+    // The engine's own tunnel came up or went down (any real transition): the scan's manager is replaced (its replies
+    // aborted); established = connected now, cellularOrUnknown = the default network then (amendment A-2).
+    void tunnelTransition(bool established, bool cellularOrUnknown);
+    // The app went to the background (Hidden / Suspended, never Inactive) / came back. suspend = closed() with the
+    // screen remembered as open; resume = open() again (a new scan, or the cooldown state).
+    // Android: the host freeze goes to :tribeScan at once (JNI), but Qt stops this process's event loop right after
+    // the Suspended notification (no android.app.background_running), so the steps that need the loop - the seat
+    // release request, the stop after the freeze ack, setWanted(false) - wait for the foreground. Checked on the
+    // emulator 16.11: the release issued here never reached the stand (status 0 on return); making it leave would
+    // need a nested event loop or an HTTP path off this thread, which this lane does not add. So: :tribeScan is ended
+    // by the client's 5 s backstop (ScanServiceBinding.BACKSTOP_MS) - gone within about 6 s of going to the
+    // background - and the probe seats expire on the server (60 s), by design.
+    void suspendForBackground();
+    void resumeFromBackground();
+    bool suspended() const { return m_suspendedOpen; }
+    // Tests / journal: managers made so far; every new one (the tap the facade test checks the requests against).
+    int networkManagersMade() const { return m_namsMade; }
+    std::function<void(QNetworkAccessManager *)> onNetworkManager;
 
     // --- introspection (tests, journal) --------------------------------------------------------------------
     const ScanMachine &machine() const { return m_m; }
@@ -595,6 +663,15 @@ private:
     void fetchPoolIfStale();
     void doShade(const ShadeRequest &r);
     void applyShadeStep(const ShadeStep &s);
+    void closeScreen();                       // closed(): the screen's app side ends (close / suspend)
+    void maybeJoinHost();                     // lateHostJoin
+    void setHostWanted(bool want);            // lateHostJoin: IScanHost::setWanted, only on a change
+    void renewHostWish();                     // lateHostJoin: a user's open / retry renews it while the host is not there
+    void noteAppPathNow();                    // splitPathBudget: the app path's kind, read again
+    void updateHostWanted();
+    bool hostQuiet() const;                   // nothing scanning, no host scan or record left to settle
+    void retireScanNam(bool abortNow, const char *why);
+    QString scanNamBinding() const;
     void pollHost();
     void onPollReply(const HostAsk &ask, const QByteArray &reply);
     void deliverProgress(ScanHostProgress p, const HostAsk &ask, const QString &startToken);
@@ -674,7 +751,27 @@ private:
     std::function<QString()> m_radio;
     QHash<QString, HostScan> m_hostScans;    // host scan id -> its state
     QHash<QString, Lease> m_leases;          // candidate id -> its probe lease
+    // --- the Android probe process ----------------------------------------------------------------------------------
+    ScanProcessPolicy m_policy;              // all off = release 140
+    bool m_processMode = false;              // Android: features.scanner_android_probe_process and Xray offered
+    NetworkManagerFactory m_namFactory;
+    QPointer<QNetworkAccessManager> m_scanNam; // ownNamPerScan: the current scan's manager
+    QPointer<QNetworkAccessManager> m_closingNam; // review R4: the manager retired at close (its survivors run on it)
+    std::shared_ptr<bool> m_manifestCancel;    // review R4: the open manifest chain's cancel flag (set at close)
+    QString m_scanNamBinding;                // scan id | network generation | tunnel epoch it was made for
+    quint64 m_tunnelEpoch = 0;
+    int m_namsMade = 0;
+    std::shared_ptr<bool> m_liveCancel;      // appSideOnlyWhenOpen: the live probe in flight (set on close)
+    bool m_suspendedOpen = false;            // the screen was open when the app went to the background
+    bool m_hostWanted = false;
+    bool m_hostWantedSent = false;
+    bool m_opening = false;                  // inside open(): the host stays wanted through its intermediate steps
+    bool m_releaseRequested = false;         // the host's last availability loss follows our own setWanted(false)
+
+    // Declared after the members above on purpose: destroyed first - its destructor releases seats through the API
+    // client, whose request path reads the probe-process members (requestNam -> scanNetworkManager).
     std::unique_ptr<ScanSeatBatch> m_seatBatch; // the scan's probe-seat batch (its seats not released one by one go with it)
+
 };
 
 } // namespace avpn

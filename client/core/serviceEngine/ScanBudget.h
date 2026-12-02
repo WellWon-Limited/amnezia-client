@@ -168,6 +168,7 @@ struct ScanBudgetDecision {
     qint64 capBytes = -1;     // most this scan may spend; -1 = no cap
     qint64 retryInMs = 0;     // blocked: when the scan can start (-1 = not within an hour)
     bool hourly = false;      // blocked by an hourly budget (the «через N мин» button)
+    bool cellularHour = false; // ... and the cellular hour is one of them (else only the device hour blocks)
 };
 
 // projectedBytes = the schedule's projection (ScanPlan). deviceBytesPerHour = manifest device budget
@@ -196,6 +197,7 @@ inline ScanBudgetDecision decideScanBudget(const ScanBudgetLedger &ledger, qint6
         if (need > 0 && left < need) {
             const qint64 wait = ledger.msUntilLeft(nowMs, hourCap, need, true);
             block(wait < 0 ? kScanHourMs : wait);
+            d.cellularHour = true;
         }
     }
     if (deviceBytesPerHour > 0) {
@@ -221,6 +223,48 @@ inline ScanBudgetDecision decideScanStart(const ScanBudgetLedger &ledger, qint64
                                           qint64 deviceBytesPerHour, const ScanTunables &t)
 {
     return decideScanBudget(ledger, nowMs, net, needBytes, deviceBytesPerHour, t);
+}
+
+// --- per-path charging (Android probe process, android-scan-process-plan.md v3 §3.7, amendment A-2) -------------
+// Only under the policy flag splitPathBudget (ScanTypes.h ScanProcessPolicy); with it off every request of a scan is
+// charged by the one network kind, exactly as before.
+//  - appCellularAt(t): the app path (the system default physical network) is cellular, or (cellularLinger) t is
+//    within scan_cellular_linger_s after the default network was SEEN leaving cellular - a connection opened on
+//    cellular may still carry a request sent right after the switch.
+//  - A request that rides Tribe's own tunnel (the tunnel is up) is attributed to the tunnel's outer path:
+//    tunnelPathCellular = the default network was cellular when the tunnel's current outer transport was
+//    established (unknown counts as cellular). While it holds the request is cellular whatever the default network
+//    and the linger say. It never makes a request NON-cellular: the tunnel may have moved to cellular without being
+//    re-established (roaming), so the app path's own rule still applies (over-charged, never under-charged).
+struct ScanAppPath {
+    ScanNetKind defaultKind = ScanNetKind::Unknown; // the default physical network now (ScanNetwork.kind)
+    qint64 leftCellularAtMs = -1;                   // when the default network left cellular (-1 = never seen)
+    bool linger = false;                            // policy cellularLinger
+    int lingerS = 30;                               // scan_cellular_linger_s (clamped 0..120 by ScanTunables)
+    bool tunnelUp = false;                          // the request rides Tribe's own tunnel
+    bool tunnelPathCellular = true;                 // amendment A-2 (unknown = cellular)
+};
+
+inline bool scanAppCellularAt(const ScanAppPath &p, qint64 nowMs)
+{
+    if (p.defaultKind == ScanNetKind::Cellular)
+        return true;
+    return p.linger && p.leftCellularAtMs >= 0 && nowMs < p.leftCellularAtMs + qint64(qMax(0, p.lingerS)) * 1000;
+}
+
+inline bool scanAppRequestCellular(const ScanAppPath &p, qint64 nowMs)
+{
+    if (p.tunnelUp && p.tunnelPathCellular)
+        return true;
+    return scanAppCellularAt(p, nowMs);
+}
+
+// The host's bytes: by the network its sockets are pinned to; a host that did not say (Unknown) follows the app path.
+inline bool scanHostPathCellular(ScanNetKind hostKind, bool appPathCellular)
+{
+    if (hostKind == ScanNetKind::Unknown)
+        return appPathCellular;
+    return hostKind == ScanNetKind::Cellular;
 }
 
 // Whole minutes for the «Повторить через N мин» button (at least 1 while blocked).
