@@ -1194,7 +1194,7 @@
         <translation>Acceso a sitios rusos — disponible en el plan Premium</translation>
     </message>
     <message>
-        <location line="+204"/>
+        <location line="+208"/>
         <source>Нет сети — подключимся, когда она появится</source>
         <translation>Sin red: nos conectaremos cuando vuelva</translation>
     </message>
@@ -1246,7 +1246,7 @@
         <translation>Conectado, pero el tráfico no pasa</translation>
     </message>
     <message>
-        <location line="-929"/>
+        <location line="-933"/>
         <source>обещанный день до %1 в %2</source>
         <translation>día prometido hasta el %1 a las %2</translation>
     </message>
@@ -1286,12 +1286,7 @@
         <translation>Sin conexión</translation>
     </message>
     <message>
-        <location line="-83"/>
-        <source>Доступ закончился в %1 — VPN отключится %2 в %3</source>
-        <translation>El acceso terminó a las %1 — la VPN se apagará el %2 a las %3</translation>
-    </message>
-    <message>
-        <location line="+83"/>
+        <location line="+0"/>
         <source>Загрузка…</source>
         <translation>Cargando…</translation>
     </message>
@@ -1301,7 +1296,7 @@
         <translation>Las apps rusas se conectan directamente; los sitios rusos van por la VPN.</translation>
     </message>
     <message>
-        <location line="+231"/>
+        <location line="+235"/>
         <source>Ищем рабочий сервер — пробуем %1 из %2</source>
         <translation>Buscando un servidor que funcione: probando %1 de %2</translation>
     </message>
@@ -1326,7 +1321,12 @@
         <translation>Abrir el Escáner: encontrar un servidor que funcione</translation>
     </message>
     <message>
-        <location line="+30"/>
+        <location line="-1088"/>
+        <source>Доступ закончился в %1 — VPN до %2, %3</source>
+        <translation>El acceso terminó a las %1 — VPN hasta el %2, %3</translation>
+    </message>
+    <message>
+        <location line="+1118"/>
         <source>Сервер</source>
         <translation>Servidor</translation>
     </message>

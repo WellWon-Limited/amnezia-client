@@ -1194,7 +1194,7 @@
         <translation>Access to Russian sites — available on the Premium plan</translation>
     </message>
     <message>
-        <location line="+204"/>
+        <location line="+208"/>
         <source>Нет сети — подключимся, когда она появится</source>
         <translation>No network — we will connect when it is back</translation>
     </message>
@@ -1246,7 +1246,7 @@
         <translation>Connected, but traffic is not getting through</translation>
     </message>
     <message>
-        <location line="-929"/>
+        <location line="-933"/>
         <source>обещанный день до %1 в %2</source>
         <translation>promised day until %1 at %2</translation>
     </message>
@@ -1286,12 +1286,7 @@
         <translation>No connection</translation>
     </message>
     <message>
-        <location line="-83"/>
-        <source>Доступ закончился в %1 — VPN отключится %2 в %3</source>
-        <translation>Access ended at %1 — VPN turns off on %2 at %3</translation>
-    </message>
-    <message>
-        <location line="+83"/>
+        <location line="+0"/>
         <source>Загрузка…</source>
         <translation>Loading…</translation>
     </message>
@@ -1301,7 +1296,7 @@
         <translation>Russian apps connect directly; Russian sites go through the VPN.</translation>
     </message>
     <message>
-        <location line="+231"/>
+        <location line="+235"/>
         <source>Ищем рабочий сервер — пробуем %1 из %2</source>
         <translation>Looking for a working server — trying %1 of %2</translation>
     </message>
@@ -1326,7 +1321,12 @@
         <translation>Open the Scanner - find a working server</translation>
     </message>
     <message>
-        <location line="+30"/>
+        <location line="-1088"/>
+        <source>Доступ закончился в %1 — VPN до %2, %3</source>
+        <translation>Access ended at %1 — VPN until %2, %3</translation>
+    </message>
+    <message>
+        <location line="+1118"/>
         <source>Сервер</source>
         <translation>Server</translation>
     </message>
