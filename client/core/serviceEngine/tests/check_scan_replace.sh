@@ -14,7 +14,14 @@
 #         pinAndReconnect / switchToNode / connectToNode of its own, never a timer;
 #      R3 the page hands the scan screen over (pageOpened / pageClosing before close);
 #      B1 the scan bar: one gap above and below (edgeGap, a Theme token);
+#      F1 (release 145 review) a scan that reached its end and proved no other server keeps the live one - the shade
+#         replace_keep, finish("kept"), no rotateNext;
+#      F2 only a refusal at the start decides at once (refusedAtStart); Stop / back on the Scanner page end the run
+#         (personStopped) - a cancelled or suspended scan never moves (the decisions: A);
+#      F3 PageStart.onError asks ScanReplace.swallowError first; it swallows only inside the tap chain (switching, a
+#         row tapped, the engine not busy yet);
 #      Q1 ScanReplace.qml and ScanReplacePick.js are in qml.qrc and the singleton in qmldir.
+# --mutate: each mutation below is applied to the source in place (restored after), and this check must fail on it.
 # Run by the check sweep (every check_*.sh of this directory).
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -22,6 +29,42 @@ CLIENT="$(cd "$HERE/../../.." && pwd)"
 QT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}"
 T="$CLIENT/ui/qml/Tribe"
 QRC="$CLIENT/ui/qml/qml.qrc"
+if [ "${1:-}" = "--mutate" ]; then
+    MUT=(
+      "current-row-target@@ui/qml/Tribe/ScanReplacePick.js@@const blocked = [\"current\", @@const blocked = ["
+      "refused-row-retapped@@ui/qml/Tribe/ScanReplacePick.js@@ && skip.indexOf(id) === -1@@"
+      "stale-result-trusted@@ui/qml/Tribe/ScanReplacePick.js@@if (!ended || !(ago >= 0 && ago <= 1))@@if (!ended)"
+      "F1-keep-becomes-fallback@@ui/qml/Tribe/ScanReplacePick.js@@: { act: \"keep\", id: \"\" }@@: { act: \"fallback\", id: \"\" }"
+      "F1-keep-falls-through@@ui/qml/Tribe/ScanReplace.qml@@                finish(\"kept\")@@                break"
+      "F2-cancelled-scan-falls-back@@ui/qml/Tribe/ScanReplacePick.js@@phase === \"no_scan\" ? \"fallback\" : \"cancel\"@@phase === \"no_scan\" ? \"fallback\" : \"fallback\""
+      "F2-never-ran-moves@@ui/qml/Tribe/ScanReplacePick.js@@    } else {\n        return { act: \"cancel\", id: \"\" }\n    }@@    }"
+      "F2-refusal-decided-later@@ui/qml/Tribe/ScanReplace.qml@@        refusedAtStart = !ranScan@@        refusedAtStart = true"
+      "F2-stop-not-told@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@        ScanReplace.personStopped()   // F2: «Остановить»@@        // F2: «Остановить»"
+      "F2-back-not-told@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@        if (scanning) ScanReplace.personStopped()@@        if (false) ScanReplace.personStopped()"
+      "F3-errors-not-swallowed@@ui/qml/Pages2/PageStart.qml@@            if (ScanReplace.swallowError(message))\n                return\n@@"
+      "F3-swallows-the-move@@ui/qml/Tribe/ScanReplace.qml@@if (state !== \"switching\" || pickedId === \"\" || sawBusy)@@if (state !== \"switching\" || pickedId === \"\")"
+      "bar-gaps-unequal@@ui/qml/Tribe/components/TribeScanBar.qml@@anchors.topMargin: root.edgeGap@@anchors.topMargin: Theme.space.sm"
+      "card-opens-old-list@@ui/qml/Tribe/Pages/PageConnectTribe.qml@@            root.requestScannerPage()\n            return \"scanner\"@@            root.requestServerPicker()\n            return \"scanner\""
+    )
+    caught=0; missed=0
+    for m in "${MUT[@]}"; do
+        name="${m%%@@*}"; rest="${m#*@@}"; rel="${rest%%@@*}"; rest="${rest#*@@}"; from="${rest%%@@*}"; to="${rest#*@@}"
+        f="$CLIENT/$rel"; bk="$(mktemp /tmp/scan-replace-mut.XXXXXX)"; cp "$f" "$bk"
+        if ! python3 -I - "$f" "$from" "$to" <<'PY'
+import sys
+p, a, b = sys.argv[1], sys.argv[2].encode().decode('unicode_escape').encode('latin-1').decode('utf-8'), sys.argv[3].encode().decode('unicode_escape').encode('latin-1').decode('utf-8')
+s = open(p, encoding='utf-8').read()
+if s.count(a) != 1:
+    sys.exit(1)
+open(p, 'w', encoding='utf-8').write(s.replace(a, b))
+PY
+        then echo "MUTATION $name: anchor not found once - BROKEN"; rm -f "$bk"; missed=$((missed + 1)); continue; fi
+        if bash "$0" >/dev/null 2>&1; then echo "MUTATION $name: MISSED"; missed=$((missed + 1)); else echo "MUTATION $name: caught"; caught=$((caught + 1)); fi
+        cp "$bk" "$f"; rm -f "$bk"
+    done
+    echo "check_scan_replace --mutate: $caught caught, $missed missed or broken"
+    [ "$missed" -eq 0 ]; exit $?
+fi
 fail=0
 bad() { echo "FAIL: $1"; fail=1; }
 code() { grep -v '^[[:space:]]*//' "$1" || true; }
@@ -68,6 +111,20 @@ has "$destr" 'ScanReplace.pageClosing()' || bad "R3: the page tells the run it l
 [ "$(printf '%s\n' "$destr" | grep -n 'ScanReplace.pageClosing()' | cut -d: -f1)" -lt "$(printf '%s\n' "$destr" | grep -n 'TribeScanner.close()' | cut -d: -f1)" ] 2>/dev/null \
     || bad "R3: pageClosing() comes before TribeScanner.close()"
 has "$(code "$SCANNER")" 'ScanReplace.pageOpened()' || bad "R3: the page takes the scan screen over (pageOpened)"
+
+# F1 / F2 / F3
+keep="$(printf '%s\n' "$SR" | awk '/if \(d.act === "keep"\)/{on=1} on{print} on && /return/{exit}')"
+has "$keep" 'TribeScanner.showShade("info", "replace_keep", [])' && has "$keep" 'finish("kept")' \
+    || bad "F1: a scan that proved no other server keeps the live one (replace_keep, finish(\"kept\"))"
+has "$keep" 'rotateNext' && bad "F1: keeping the live server never rotates"
+has "$SR" 'refusedAtStart = !ranScan' && has "$SR" '        if (refusedAtStart)' || bad "F2: only a refusal at the start decides at once"
+has "$(body_of 'function personStopped() {' "$T/ScanReplace.qml")" 'finish("cancelled")' || bad "F2: personStopped ends the run without a move"
+has "$(body_of 'function stopScan() {' "$SCANNER")" 'ScanReplace.personStopped()' || bad "F2: «Остановить» tells the run"
+has "$(body_of 'function showChoice() {' "$SCANNER")" 'if (scanning) ScanReplace.personStopped()' || bad "F2: back from a running scan tells the run"
+onerr="$(body_of 'function onError(message) {' "$START")"
+[ "$(printf '%s\n' "$onerr" | sed -n 2p | tr -d ' ')" = "if(ScanReplace.swallowError(message))" ] || bad "F3: PageStart.onError asks ScanReplace.swallowError first"
+has "$(body_of 'function swallowError(message) {' "$T/ScanReplace.qml")" 'if (state !== "switching" || pickedId === "" || sawBusy)' \
+    || bad "F3: only errors inside the tap chain (switching, a row tapped, the engine not busy yet) are swallowed"
 
 BAR="$(code "$T/components/TribeScanBar.qml")"
 has "$BAR" 'readonly property real edgeGap: Theme.space.' && has "$BAR" 'implicitHeight: col.implicitHeight + 2 * edgeGap' \

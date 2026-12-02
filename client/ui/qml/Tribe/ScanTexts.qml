@@ -192,7 +192,8 @@ QtObject {
     readonly property string allServers: qsTr("Все серверы")                                // the choice's last row: the old server list
     readonly property string replaceScanning: qsTr("Ищем рабочий сервер…")                  // «Заменить сервер» while its background scan runs
     readonly property string replaceSwitching: qsTr("Переключаем сервер…")                 // the same button once the scan picked, before the engine's own texts
-    readonly property string replaceFallback: qsTr("Сканер не нашёл другой рабочий сервер — переключаем на следующий из списка") // shade, info: nothing proven besides the live one
+    readonly property string replaceFallback: qsTr("Сканер сейчас не может проверить серверы — переключаем на следующий из списка") // shade, info: «Заменить сервер» when no scan could run (pause, hour's limit, no service)
+    readonly property string replaceKeep: qsTr("Другие серверы сейчас у вас не отвечают — остаёмся на текущем") // shade, info: the scan ran and proved no other server (release 145 review F1)
     // NEWTEXTS-END
 
     // States 24 / 25 by what the button really does (TribeEngine.scannerServiceAction(), read when the state is
@@ -350,6 +351,7 @@ QtObject {
         case "report_check_not_saved": return t.checkNotSaved
         case "report_check_rejected": return t.checkRejected
         case "replace_fallback": return t.replaceFallback
+        case "replace_keep": return t.replaceKeep
         }
         return ""
     }

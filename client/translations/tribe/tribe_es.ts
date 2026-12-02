@@ -2327,8 +2327,13 @@ Puedes adjuntar una foto o un video.</translation>
     </message>
     <message>
         <location line="+1"/>
-        <source>Сканер не нашёл другой рабочий сервер — переключаем на следующий из списка</source>
-        <translation>El escáner no encontró otro servidor que funcione: cambiamos al siguiente de la lista</translation>
+        <source>Сканер сейчас не может проверить серверы — переключаем на следующий из списка</source>
+        <translation>El escáner no puede comprobar los servidores ahora: cambiamos al siguiente de la lista</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Другие серверы сейчас у вас не отвечают — остаёмся на текущем</source>
+        <translation>Ahora no te responde ningún otro servidor: seguimos en el actual</translation>
     </message>
     <message>
         <location line="+106"/>
@@ -2337,7 +2342,7 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>en</translation>
     </message>
     <message>
-        <location line="-197"/>
+        <location line="-198"/>
         <source>Подключаться к VPN можно как обычно, а Сканеру нужна обновлённая служба.</source>
         <translation>Puede conectarse a la VPN como siempre, pero el escáner necesita el servicio actualizado.</translation>
     </message>

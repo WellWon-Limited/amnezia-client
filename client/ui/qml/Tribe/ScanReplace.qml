@@ -8,16 +8,23 @@ import "ScanReplacePick.js" as Pick
 // is rebuilt on every tab switch; the run is not). The press starts it (PageConnectTribe.onReplaceServerClicked):
 //   scanning  - the Scanner's own scan of the whole pool in the background (TribeScanner.show() as the page does,
 //               chooseCountry(""), retry()); the home button says «Ищем рабочий сервер…»;
-//   switching - the scan ended: the first proven row of the machine's order that is not the live connection gets the
-//               machine's row tap (TribeScanner.tapRow -> ConnectRow -> AvpnEngineQml::connectToNode, the same path as
-//               a row tapped on the Scanner page, with its next-row chain); nothing usable (an empty result, a scan the
-//               machine refused - the 30 s pause, the hour's budget, no service) -> the shade says so and the engine's
-//               regular «Заменить сервер» moves to the next server of the list (TribeEngine.rotateNext, never the
-//               live one). A row the engine refuses before touching the tunnel (TribeScanner.connectRefused - e.g. a
-//               provider row this build cannot pin) is skipped for the next proven row; none left - the same fallback.
-//               The button says «Переключаем сервер…» until the engine's own busy texts take over;
-//   idle      - the engine is done (or never went busy). The VPN stopped or switching by the time the scan ended
-//               (the orb, the engine's own healing): the run ends without a move - it never connects by itself.
+//   switching - the scan reached its end: the first proven row of the machine's order that is not the live connection
+//               gets the machine's row tap (TribeScanner.tapRow -> ConnectRow -> AvpnEngineQml::connectToNode, the same
+//               path as a row tapped on the Scanner page, with its next-row chain). A row the engine refuses before
+//               touching the tunnel (TribeScanner.connectRefused - e.g. a provider row this build cannot pin) is skipped
+//               for the next proven row, silently (its error is swallowed, swallowError). The button says «Переключаем
+//               сервер…» until the engine's own busy texts take over;
+//   kept      - the scan reached its end and proved no other server: the live one stays, the shade says so (F1, never
+//               a node the scan did not prove);
+//   fallback  - only a scan that could not run (the machine refused the retry at once - the 30 s pause, the hour's
+//               budget, no service, no manifest - with no fresh result; or a NoScan after the start): the shade says
+//               so and the engine's regular «Заменить сервер» moves to the list's next server (rotateNext, never the
+//               live one);
+//   cancelled - nothing moves: the scan was cancelled or suspended (Stop / back / leaving the Scanner page,
+//               personStopped / pageClosing; Android's suspendForBackground), or the VPN was stopped or is switching
+//               when the scan ends (the orb, the engine's own healing) - the run never connects by itself (F2).
+// One message per press (F3): the engine's errors for rows it refused inside the tap chain are swallowed; the run's
+// own shade (kept / fallback) or the engine's error of the final move is the one the person sees.
 // No timer: the scan's own deadline (scan_stop_ms) ends it. The Scanner page owns the scan screen while it is open
 // (pageOpened / pageClosing); leaving the page while the run scans cancels the run with the scan - nothing moves.
 // Decisions: ScanReplacePick.js (pure, tests/check_scan_replace.sh). CONNECT-INVARIANTS §32 p. 13.
@@ -32,7 +39,9 @@ QtObject {
     property bool pageOpen: false           // the Scanner page is on screen: it owns the scan screen
     property bool sawBusy: false            // switching: the engine went busy for the move
     property bool ranScan: false            // scanning: the machine ran this run's scan (its phase was a scan's)
-    property string lastOutcome: ""         // pick | fallback | cancelled | refused (tests, journal)
+    property bool refusedAtStart: false     // the machine refused this run's retry() at once (no scan ran)
+    property int swallowed: 0               // the engine's errors for refused rows this press kept silent (F3)
+    property string lastOutcome: ""         // pick | kept | fallback | cancelled (tests, journal)
     property string pickedId: ""            // switching: the row tapped, until the engine answers
     property var tried: []                  // rows this run tapped (never twice)
     readonly property bool engineBusy: hasEngine && TribeEngine.busy === true
@@ -49,6 +58,8 @@ QtObject {
             return false
         state = "scanning"
         ranScan = false
+        refusedAtStart = false
+        swallowed = 0
         lastOutcome = ""
         tried = []
         pickedId = ""
@@ -60,8 +71,11 @@ QtObject {
         TribeScanner.chooseCountry("")
         TribeScanner.retry()
         ranScan = Pick.scanning(TribeScanner.view)
-        // a scan the machine refused at once (the pause, the budget, the server's switch) never ran: decide now
-        Qt.callLater(run.evaluate)
+        // a scan the machine refused at once (the pause, the budget, no service, the server's switch) never ran: decide
+        // now, from what the machine shows - later an idle phase means a cancelled scan, never a refusal
+        refusedAtStart = !ranScan
+        if (refusedAtStart)
+            decide()
         return true
     }
 
@@ -73,16 +87,24 @@ QtObject {
         decide()
     }
 
-    // The scan ended (or the engine refused the row tapped before): tap the next proven row, else the list's next server.
-    // A row the machine does not take at once is skipped; one the engine refuses later comes back here (onViewChanged).
+    // The scan ended (or the engine refused the row tapped before): tap the next proven row, else keep the live server -
+    // or, when no scan could run, the list's next server. A row the machine does not take at once is skipped; one the
+    // engine refuses later comes back here (onViewChanged).
     function decide() {
         for (;;) {
             const liveOn = TribeEngine.state === "connected" && !engineBusy
-            const d = Pick.step(TribeScanner.view, liveNodeId(), ranScan, liveOn, tried)
+            const d = Pick.step(TribeScanner.view, { live: liveNodeId(), ranScan: ranScan, refusedAtStart: refusedAtStart,
+                                                     liveOn: liveOn, tried: tried })
             if (d.act === "wait")
                 return
             if (d.act === "cancel") {    // the person stopped or moved the VPN meanwhile: nothing moves
                 finish("cancelled")
+                return
+            }
+            if (d.act === "keep") {      // F1: the scan proved no other server - the live one stays
+                if (typeof TribeScanner.showShade === "function")
+                    TribeScanner.showShade("info", "replace_keep", [])
+                finish("kept")
                 return
             }
             if (d.act === "fallback")
@@ -101,7 +123,7 @@ QtObject {
         }
         state = "switching"
         pickedId = ""
-        lastOutcome = tried.length > 0 ? "refused" : "fallback"
+        lastOutcome = "fallback"
         sawBusy = engineBusy
         if (typeof TribeScanner.showShade === "function")
             TribeScanner.showShade("info", "replace_fallback", [])
@@ -128,6 +150,20 @@ QtObject {
         state = "idle"
         pickedId = ""
         releaseScreen()
+    }
+
+    // F3: an engine error while the run taps rows (before the engine went busy for one) belongs to a refused row - the run
+    // goes on to the next row or keeps the live server, and says so once. PageStart.onError asks here first.
+    function swallowError(message) {
+        if (state !== "switching" || pickedId === "" || sawBusy)
+            return false
+        swallowed += 1
+        return true
+    }
+    // F2: the person pressed «Остановить» or went back on the Scanner page while this run's scan ran: nothing moves
+    function personStopped() {
+        if (state === "scanning")
+            finish("cancelled")
     }
 
     function retryAfterRefusal() {

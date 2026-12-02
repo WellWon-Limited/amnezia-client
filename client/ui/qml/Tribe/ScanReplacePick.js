@@ -41,26 +41,39 @@ function scanning(view) {
     return p === "preparing" || p === "connecting" || p === "reach" || p === "data"
 }
 
-// What the run does with the view now: wait while the scan runs (its own deadline ends it - no timer of ours);
-// once it ended (done, empty, refused, stopped) move to the best row, or fall back to the regular list.
-// ranScan: this run saw its scan run. Without it (the machine refused the retry: the 30 s pause after the last scan,
-// the hour's budget) the rows on the screen are an earlier scan's - taken only while that check is at most a minute
-// old (view.checked_ago_min), never an older result or the network's cache.
-// liveOn: the engine still holds the live connection the press was about (state connected, not busy) - else the
-// person stopped or moved it meanwhile, or the engine is healing it: the run ends without a move (a row tap would
-// connect a VPN the person switched off; rotateNext over an engine's own switch would race it).
-function step(view, liveNodeId, ranScan, liveOn, tried) {
+// What the run does with the view now (release 145 review, F1/F2):
+//   wait     - a scan runs (its own deadline ends it - no timer of ours);
+//   cancel   - nothing moves: the person stopped or moved the VPN meanwhile (liveOn false), or this run's scan was
+//              cancelled or suspended before it finished (phase idle: Stop / back / leaving the Scanner page, Android's
+//              suspendForBackground), or the scan never started and was not refused either;
+//   pick     - a scan that reached its end (done, a stopped scan's partial result, empty) proved a row: tap it;
+//   keep     - that scan proved no other row (only the live one, failures, «Не проверено», rows the engine refused):
+//              stay on the live server and say so - never a node the scan did not prove (F1);
+//   fallback - the scan could not run (refused at the start: the 30 s pause, the hour's budget, no service, no
+//              manifest; or a NoScan after the start) and no fresh result says anything: the list's next server.
+// o = { live: the engine's live node id, ranScan: this run's scan ran, refusedAtStart: the machine refused this run's
+// retry() at once, liveOn: the engine still holds the live connection (connected, not busy), tried: rows tapped }.
+// A result the run did not scan itself (refused at the start) counts only while its check is at most a minute old
+// (view.checked_ago_min).
+function step(view, o) {
     if (scanning(view))
         return { act: "wait", id: "" }
-    if (liveOn === false)
+    if (o.liveOn === false)
         return { act: "cancel", id: "" }
-    if (!ranScan) {
+    const phase = view ? String(view.phase || "idle") : "idle"
+    const ended = phase === "done" || phase === "empty"
+    if (o.ranScan) {
+        if (!ended)
+            return { act: phase === "no_scan" ? "fallback" : "cancel", id: "" }
+    } else if (o.refusedAtStart) {
         const ago = view ? Number(view.checked_ago_min ?? -1) : -1
-        if (!(ago >= 0 && ago <= 1))
+        if (!ended || !(ago >= 0 && ago <= 1))
             return { act: "fallback", id: "" }
+    } else {
+        return { act: "cancel", id: "" }
     }
-    const id = pickRow(view, liveNodeId, tried)
-    return id !== "" ? { act: "pick", id: id } : { act: "fallback", id: "" }
+    const id = pickRow(view, o.live, o.tried)
+    return id !== "" ? { act: "pick", id: id } : { act: "keep", id: "" }
 }
 
 // The machine took the tap: the row now connects (or is already the connected one). After the engine refused the row
