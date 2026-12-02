@@ -16,6 +16,8 @@ import org.amnezia.vpn.protocol.VpnException
 import org.amnezia.vpn.protocol.VpnStartException
 import org.amnezia.vpn.util.LibraryLoader.loadSharedLibrary
 import org.amnezia.vpn.util.Log
+import org.amnezia.vpn.util.TribeDataStall
+import org.amnezia.vpn.util.TribeServiceTraffic
 import org.amnezia.vpn.util.asSequence
 import org.amnezia.vpn.util.net.InetEndpoint
 import org.amnezia.vpn.util.net.InetNetwork
@@ -39,11 +41,17 @@ open class Wireguard : Protocol() {
     protected open val ifName: String = "amn0"
     private lateinit var scope: CoroutineScope
     private var statusJob: Job? = null
+    // AVPN (AND-76): the stall verdict of this tunnel handle (TribeDataStall.kt) - a new handle, a new one. Fed by every
+    // statistics read; the service reads statistics as its one sampler (AmneziaVpnService.launchSendingStatistics).
+    @Volatile
+    private var dataStall: TribeDataStall? = null
+    private var dataStallLogged = false // AVPN (AND-76): one log line per stall episode, at its start and its end
 
     override val statistics: Statistics
         get() {
             if (tunnelHandle == -1) return Statistics.EMPTY_STATISTICS
             val config = GoBackend.awgGetConfig(tunnelHandle) ?: return Statistics.EMPTY_STATISTICS
+            val readAtMs = System.currentTimeMillis() // AVPN (AND-76): the wall clock of this counter read
             return Statistics.build {
                 var optsCount = 0
                 config.splitToSequence("\n").forEach { line ->
@@ -59,8 +67,30 @@ open class Wireguard : Protocol() {
                     }
                     if (optsCount == 3) return@forEach
                 }
+                // AVPN (AND-76): the counters of this read feed the session's stall verdict, sent with them
+                dataStall?.let { stall ->
+                    stall.observe(readAtMs, rxBytes, txBytes, lastHandshakeSec)
+                    val verdict = stall.verdictSec(readAtMs)
+                    setDataStallSec(verdict)
+                    setMeasuredAtMs(readAtMs)
+                    if (stall.isStalledNow != dataStallLogged) {
+                        dataStallLogged = stall.isStalledNow
+                        Log.i(TAG, "Tribe data stall: " + (if (dataStallLogged) "stalled, no data for ${verdict}s" else "data again"))
+                    }
+                }
             }
         }
+
+    // AVPN (AND-76): the session's own traffic (handshakes with their junk, keepalives) is never demand.
+    private fun newDataStall(config: WireguardConfig): TribeDataStall =
+        TribeDataStall(
+            TribeServiceTraffic.fromConfig(
+                jc = config.jc, jmax = config.jmax, s1 = config.s1, s4 = config.s4,
+                specialJunk = listOf(config.i1, config.i2, config.i3, config.i4, config.i5),
+                contentPaddingAddition = config.contentPaddingAddition, randomTrailers = config.randomTrailers,
+                mtu = config.mtu, persistentKeepalive = config.persistentKeepalive
+            )
+        )
 
     override fun internalInit() {
         if (!isInitialized) loadSharedLibrary(context, "wg-go")
@@ -186,6 +216,7 @@ open class Wireguard : Protocol() {
             }
             Log.i(TAG, "awg-go backend ${GoBackend.awgVersion()}")
             tunnelHandle = GoBackend.awgTurnOn(ifName, tunFd.detachFd(), config.toWgUserspaceString())
+            dataStall = if (tunnelHandle >= 0) newDataStall(config) else null // AVPN (AND-76)
         }
 
         if (tunnelHandle < 0) {
@@ -248,6 +279,7 @@ open class Wireguard : Protocol() {
         statusJob = null
         val handleToClose = tunnelHandle
         tunnelHandle = -1
+        dataStall = null // AVPN (AND-76)
         GoBackend.awgTurnOff(handleToClose)
     }
 

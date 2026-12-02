@@ -55,6 +55,7 @@ import org.amnezia.vpn.protocol.VpnStartException
 import org.amnezia.vpn.protocol.putStatistics
 import org.amnezia.vpn.protocol.putStatus
 import org.amnezia.vpn.protocol.xray.UpstreamStatusChange
+import org.amnezia.vpn.protocol.wireguard.Wireguard
 import org.amnezia.vpn.protocol.xray.Xray
 import org.amnezia.vpn.util.LoadLibraryException
 import org.amnezia.vpn.util.Log
@@ -82,6 +83,9 @@ private const val PREFS_CONFIG_KEY = "LAST_CONF"
 private const val PREFS_SERVER_NAME = "LAST_SERVER_NAME"
 private const val PREFS_SERVER_INDEX = "LAST_SERVER_INDEX"
 private const val STATISTICS_SENDING_TIMEOUT = 1000L // AVPN: restored for the Xray path (decision A-5)
+// AVPN (AND-76): the AmneziaWG session's counters are read every 5 s while no activity is registered (the app is in the
+// background), so the stall verdict covers the time the app was away (the iOS extension: every 1-5 s)
+private const val AWG_BACKGROUND_SAMPLE_TIMEOUT = 5000L
 private const val TRAFFIC_STATS_UPDATE_TIMEOUT = 1000L
 private const val DISCONNECT_TIMEOUT = 5000L
 private const val STOP_SERVICE_TIMEOUT = 5000L
@@ -109,7 +113,7 @@ open class AmneziaVpnService : VpnService() {
     private var connectionJob: Job? = null
     private var disconnectionJob: Job? = null
     private var trafficStatsUpdateJob: Job? = null
-    private var statisticsSendingJob: Job? = null // AVPN: Xray path only (decision A-5)
+    private var statisticsSendingJob: Job? = null // AVPN: Xray (decision A-5) and AmneziaWG (AND-76) paths
     private lateinit var networkState: NetworkState
     private lateinit var trafficStats: TrafficStats
     private var controlReceiver: BroadcastReceiver? = null
@@ -127,6 +131,14 @@ open class AmneziaVpnService : VpnService() {
     private val xrayProtocol: Xray?
         get() = when (vpnProto) {
             VpnProto.XRAY, VpnProto.SSXRAY -> vpnProto?.protocol as? Xray
+            else -> null
+        }
+
+    // AVPN (AND-76, revises decision A-5 for AmneziaWG): the AmneziaWG / WireGuard protocol object of this session, or
+    // null - its statistics carry the tunnel-side stall verdict (Wireguard.statistics, TribeDataStall).
+    private val awgProtocol: Wireguard?
+        get() = when (vpnProto) {
+            VpnProto.AWG, VpnProto.WIREGUARD -> vpnProto?.protocol as? Wireguard
             else -> null
         }
 
@@ -172,7 +184,8 @@ open class AmneziaVpnService : VpnService() {
                     Action.UNREGISTER_CLIENT -> {
                         clientMessengers.remove(msg.replyTo)?.let {
                             Log.d(TAG, "Messenger client '${it.name}' was unregistered")
-                            if (it.name == ACTIVITY_MESSENGER_NAME && !isActivityConnected) stopSendingStatistics()
+                            // AVPN (AND-76): Xray stops; AmneziaWG goes on sampling at the background pace
+                            if (it.name == ACTIVITY_MESSENGER_NAME && !isActivityConnected) launchSendingStatistics()
                         }
                     }
 
@@ -459,7 +472,7 @@ open class AmneziaVpnService : VpnService() {
                 when (protocolState) {
                     CONNECTED -> {
                         networkState.bindNetworkListener()
-                        if (isActivityConnected) launchSendingStatistics()
+                        launchSendingStatistics() // AVPN (AND-76): it decides by protocol and activity
                         launchTrafficStatsUpdate()
                     }
 
@@ -487,29 +500,36 @@ open class AmneziaVpnService : VpnService() {
         }
     }
 
-    // AVPN (decision A-5): the upstream statistics sender, restored for the Xray protocol only - the engine's
+    // AVPN (decision A-5): the upstream statistics sender, restored for the Xray protocol - the engine's
     // health loop needs rx/tx (CONNECT-INVARIANTS §17.1: cumulative since tunnel start; the Xray protocol
     // reads the tunnel interface counters). Every second while connected and the activity is registered,
-    // to the activity only (the one STATISTICS_UPDATE consumer). Never for AWG/WireGuard/OpenVPN: their
-    // behaviour stays as before (no sender at all).
+    // to the activity only (the one STATISTICS_UPDATE consumer).
+    // AVPN (AND-76, 02.12.2026; revises A-5 for AmneziaWG/WireGuard): the same sender for an AmneziaWG session - its
+    // statistics carry rx/tx, the handshake time and the tunnel-side stall verdict (Wireguard.statistics,
+    // TribeDataStall), the inputs the engine's AmneziaWG death rule had on every platform but Android (B2b: a dead
+    // session without a network change never failed over). It also runs while no activity is registered, every
+    // AWG_BACKGROUND_SAMPLE_TIMEOUT, sending nothing: the verdict then covers the time the app was away, and the first
+    // sample after the activity registers again (sent at once) is what the app judges on its return. OpenVPN: no sender.
     @MainThread
     private fun launchSendingStatistics() {
         stopSendingStatistics()
-        val xray = xrayProtocol ?: return
-        if (!isConnected || !isActivityConnected) return
+        if (!isConnected) return
+        val xray = xrayProtocol
+        val awg = awgProtocol
+        val protocol = xray ?: awg ?: return
+        if (xray != null && !isActivityConnected) return
         statisticsSendingJob = mainScope.launch {
             while (true) {
-                val statistics = xray.statistics
-                clientMessengers.values
-                    .filter { it.name == ACTIVITY_MESSENGER_NAME }
-                    .forEach { messenger ->
-                        messenger.send {
-                            ServiceEvent.STATISTICS_UPDATE.packToMessage {
-                                putStatistics(statistics)
-                            }
+                val statistics = protocol.statistics
+                val activities = clientMessengers.values.filter { it.name == ACTIVITY_MESSENGER_NAME }
+                activities.forEach { messenger ->
+                    messenger.send {
+                        ServiceEvent.STATISTICS_UPDATE.packToMessage {
+                            putStatistics(statistics)
                         }
                     }
-                delay(STATISTICS_SENDING_TIMEOUT)
+                }
+                delay(if (activities.isNotEmpty()) STATISTICS_SENDING_TIMEOUT else AWG_BACKGROUND_SAMPLE_TIMEOUT)
             }
         }
     }

@@ -107,6 +107,9 @@ signals:
     void statisticsUpdated(quint64 rxBytes, quint64 txBytes);
     // AVPN: возраст WG-хендшейка (unix sec, 0 = нет/неизвестно) — для DEAD-детекта serviceEngine.
     void handshakeUpdated(qint64 lastHandshakeEpochSec);
+    // AVPN (AND-76): the AmneziaWG service's stall verdict (TribeDataStall.kt: -1 unknown, 0 not stalled now, else seconds
+    // without data that proved the path) and the wall-clock ms of the counter read it was judged on. Optional native.
+    void dataStallChanged(qint64 dataStallSec, qint64 measuredAtMs);
     void fileOpened(QString uri);
     void configImported(QString config);
     void importConfigFromOutside(QString config);
@@ -170,6 +173,7 @@ private:
     static void onUpstreamStatus(JNIEnv *env, jobject thiz, jstring json); // AVPN (release C), optional native
     static void onScanReply(JNIEnv *env, jobject thiz, jlong id, jstring reply); // AVPN (Scanner A3), optional
     static void onScanHostState(JNIEnv *env, jobject thiz, jstring json);        // AVPN (Scanner A3), optional
+    static void onDataStall(JNIEnv *env, jobject thiz, jlong dataStallSec, jlong measuredAtMs); // AVPN (AND-76), optional
 
     template <typename Ret, typename ...Args>
     static auto callActivityMethod(const char *methodName, const char *signature, Args &&...args);

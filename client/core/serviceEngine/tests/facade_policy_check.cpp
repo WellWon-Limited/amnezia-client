@@ -2142,8 +2142,40 @@ static void t1ThawStallCheck()
     CHECK(judgeThawStall(x) == ThawStallJudgement::Disarm);  // awg_probe_dead_stall_s off
 }
 
+// AND-76 (Android): the service's stall verdict starts the data check once per stall episode, at the threshold
+static void and76StallWatch()
+{
+    StallWatchInput in;
+    in.stallSec = 20;
+    in.awgConnected = true;
+    in.intentOn = true;
+    in.idle = true;
+    in.thresholdSec = 20;
+    CHECK(judgeStallWatch(in) == StallWatchJudgement::Check);        // at the threshold: the data check
+    StallWatchInput x = in;
+    x.stallSec = 19;
+    CHECK(judgeStallWatch(x) == StallWatchJudgement::Wait);          // below: wait, nothing judged yet
+    x = in; x.episodeJudged = true; x.stallSec = 600;
+    CHECK(judgeStallWatch(x) == StallWatchJudgement::Wait);          // one check per episode
+    x = in; x.stallSec = 0; x.episodeJudged = true;
+    CHECK(judgeStallWatch(x) == StallWatchJudgement::EpisodeOver);   // data again (or idle): the next stall is new
+    x = in; x.stallSec = -1;
+    CHECK(judgeStallWatch(x) == StallWatchJudgement::Wait);          // unknown / stale: changes nothing
+    x = in; x.networkGrace = true;
+    CHECK(judgeStallWatch(x) == StallWatchJudgement::Wait);          // a network change is healed / no uplink
+    x = in; x.idle = false;
+    CHECK(judgeStallWatch(x) == StallWatchJudgement::Wait);          // an attempt, a check, a stop runs
+    x = in; x.intentOn = false;
+    CHECK(judgeStallWatch(x) == StallWatchJudgement::Wait);
+    x = in; x.awgConnected = false;
+    CHECK(judgeStallWatch(x) == StallWatchJudgement::Wait);          // Xray, a provider, not connected
+    x = in; x.thresholdSec = 0;
+    CHECK(judgeStallWatch(x) == StallWatchJudgement::Wait);          // awg_probe_dead_stall_s = 0: off
+}
+
 int main()
 {
+    and76StallWatch();
     f2cStatusTakesOverARebuild();
     t1NotificationStartIsAdopted();
     s1ExactRowWinsOverTheMode();

@@ -753,6 +753,37 @@ inline ThawStallJudgement judgeThawStall(const ThawStallCheckInput &in)
     return ThawStallJudgement::Disarm; // the first status after the return said no: judged
 }
 
+// AND-76 (Android, 02.12.2026): the AmneziaWG service judges its own counters every second (TribeDataStall.kt, the iOS
+// extension's data_stall_s) and sends the verdict with every statistics update. As soon as that verdict - read as the
+// live probe's corroboration reads it (fresh: ServiceEngine::freshDataStallSec) - reaches awg_probe_dead_stall_s, the
+// existing data check of the live session starts (the entry the iOS data watch uses when its extension reports no data:
+// ServiceEngine::reenterVerifying -> startDataPathVerification); its failure is a lost live session (failover in Auto,
+// an exact choice ends with its honest failure). Once per stall episode: an episode ends only when the verdict says 0
+// (data flows, or nobody sends); -1 (unknown, stale) changes nothing. Not while a network change is healed, not without
+// a physical uplink, not while anything else runs. Was (emulator, release 144): a blocked node noticed only on the next
+// network change, ~5 min later; the live probe alone needs 4 failures ~10-15 s apart plus the handshake's 135 s.
+// The same judgement covers a return from the background: the service keeps judging while the app is away.
+enum class StallWatchJudgement { EpisodeOver, Wait, Check };
+struct StallWatchInput {
+    qint64 stallSec = -1;        // the verdict as freshDataStallSec reads it (-1 unknown / stale, 0 not stalled now)
+    bool episodeJudged = false;  // this stall episode already started its check
+    bool networkGrace = false;   // the health loop's grace after a network change, or no physical uplink
+    bool awgConnected = false;   // the engine Connected on an own AmneziaWG session, the platform tunnel Connected
+    bool intentOn = false;       // the person's intent is on
+    bool idle = false;           // no own start / stop / teardown latch / attempt / data check / pause in progress
+    int thresholdSec = 0;        // awg_probe_dead_stall_s (0 = off)
+};
+inline StallWatchJudgement judgeStallWatch(const StallWatchInput &in)
+{
+    if (in.stallSec == 0)
+        return StallWatchJudgement::EpisodeOver; // data flows or nobody sends: the next stall is a new episode
+    if (in.stallSec < 0 || in.episodeJudged || in.thresholdSec <= 0)
+        return StallWatchJudgement::Wait;
+    if (in.awgConnected && in.intentOn && in.idle && !in.networkGrace && in.stallSec >= in.thresholdSec)
+        return StallWatchJudgement::Check;
+    return StallWatchJudgement::Wait;
+}
+
 inline bool whitelistTriggerFromAttempt(int legStartFailures, bool attemptEndedNothingProven)
 {
     return legStartFailures > 0 || attemptEndedNothingProven;

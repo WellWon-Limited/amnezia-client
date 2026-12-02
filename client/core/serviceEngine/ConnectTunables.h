@@ -255,9 +255,21 @@ inline int awgProbeDeadHandshakeAgeSTuned()
 // complete. 45 s = the extension's own ladder first: its engine restart comes about 15 s after a roam that brought
 // back only a burst, and data must last 10 s after it to count; the network-change grace (20 s) is kept on top.
 // 0 = off (the handshake age alone, as in 141).
+// AVPN (AND-76, 02.12.2026): on Android the verdict comes from the AmneziaWG service (TribeDataStall.kt), and there is no
+// ladder below the app to wait for (no fresh port, no soft restart - CONNECT-INVARIANTS §23 p. 9): the built-in default is
+// the floor, 20 s (= the network-change grace, which still holds the verdict after a change). A server value applies as
+// everywhere.
+inline int awgProbeDeadStallDefaultS()
+{
+#if defined(Q_OS_ANDROID)
+    return 20;
+#else
+    return 45;
+#endif
+}
 inline int awgProbeDeadStallSTuned()
 {
-    const int v = qBound(0, int(TuningStore::numberOr(QStringLiteral("awg_probe_dead_stall_s"), 45)), 600);
+    const int v = qBound(0, int(TuningStore::numberOr(QStringLiteral("awg_probe_dead_stall_s"), awgProbeDeadStallDefaultS())), 600);
     return v == 0 ? 0 : qMax(20, v);
 }
 

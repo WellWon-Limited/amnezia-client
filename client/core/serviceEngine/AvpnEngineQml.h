@@ -1123,6 +1123,7 @@ private:
     void endScanRowRequest(const QString &node, const char *why); // S1: the one end of a Scanner row's request
     void endScanRowRequestNotStarted(); // S1 rule 2: an attempt that never started ends the row's request, no verdict
     void checkStalledTunnelAfterThaw(qint64 stallSec, qint64 requestSentMs); // T1: the first status after a return
+    void onAndroidDataStall(qint64 stallSec, qint64 measuredAtMs); // AND-76: the service's verdict -> one check per episode
     qint64 m_verifyWallStartMs = 0;  // R1: wall clock at the start of the data check
     quint64 m_verifyNetGen = 0;      // the network generation at the start of the data check
     qint64 m_verifyRxStart = -1;     // R1: the tunnel's receive counter then (-1 = unknown)
@@ -1517,6 +1518,7 @@ private:
     quint64                     m_judgedAttempt = 0;   // the attempt whose result syncAttempt judged last (startRefusal)
     quint64                     m_notStartedAttempt = 0; // S1 rule 2: the attempt that ended inside connect()
     qint64                      m_thawStallArmedMs = 0;   // T1: the real return the one stall judgement is armed for
+    bool                        m_stallEpisodeJudged = false; // AND-76 (Android): this stall episode started its check
     // K3: после liveSessionFound ждём реальный статус профиля ограниченно (без вечного m_busy);
     // Disconnected/Error до Connected — не внешний обрыв, а сорвавшийся Connect (повтор старта).
     bool                        m_liveSessionPending = false;

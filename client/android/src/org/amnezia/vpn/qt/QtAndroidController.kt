@@ -34,6 +34,10 @@ object QtAndroidController {
     external fun onNotificationStateChanged()
     external fun onVpnStateChanged(stateCode: Int)
     external fun onStatisticsUpdate(rxBytes: Long, txBytes: Long, lastHandshakeSec: Long) // AVPN: + handshake
+    // AVPN (AND-76): the AmneziaWG service's stall verdict (-1 unknown, 0 not stalled now, else seconds without data that
+    // proved the path) and the wall-clock time of the counter read it was judged on. Registered by
+    // AndroidController::initialize as an optional native "(JJ)V".
+    external fun onDataStall(dataStallSec: Long, measuredAtMs: Long)
     // AVPN (upstream nodes, android-ipc-contract.md section 3): {"upstream":{...}} of the Xray service,
     // registered by AndroidController::initialize as "(Ljava/lang/String;)V".
     external fun onUpstreamStatus(json: String)

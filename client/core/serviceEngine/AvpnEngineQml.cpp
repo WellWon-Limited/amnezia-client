@@ -1470,6 +1470,13 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
             },
             Qt::QueuedConnection);
 #endif
+#ifdef Q_OS_ANDROID
+    // AVPN (AND-76): the AmneziaWG service's stall verdict with every statistics update (every second on screen, the
+    // first one at once after a return) - judged by onAndroidDataStall; no timer of its own
+    connect(AndroidController::instance(), &AndroidController::dataStallChanged, this,
+            [this](qint64 seconds, qint64 measuredAtMs) { onAndroidDataStall(seconds, measuredAtMs); },
+            Qt::QueuedConnection);
+#endif
 #if defined(Q_OS_IOS) || defined(MACOS_NE)
     connect(IosController::Instance(), &IosController::sessionMetadataChanged, this,
             [this](const QVariantMap &metadata) {
@@ -4344,6 +4351,49 @@ void AvpnEngineQml::checkStalledTunnelAfterThaw(qint64 stallSec, qint64 requestS
     reliabilityEvent(QStringLiteral("thaw_stall_check node=%1 stall_s=%2 threshold_s=%3 thaw_ago_ms=%4")
                          .arg(m_engine.currentNodeId()).arg(in.stallSec).arg(in.thresholdSec)
                          .arg(QDateTime::currentMSecsSinceEpoch() - in.armedForThawMs));
+    refreshDataFlowing();
+    startDataPathVerification();
+    emit changed();
+}
+#endif
+
+#ifdef Q_OS_ANDROID
+// AND-76 (02.12.2026): the Android AmneziaWG service's stall verdict (TribeDataStall.kt) starts the existing data check of
+// the live session once per stall episode, as soon as it reaches awg_probe_dead_stall_s (DebugSnapshot.h judgeStallWatch)
+// - the entry the iOS data watch uses (reenterVerifying -> startDataPathVerification); a failed check is a lost live
+// session (verifyFailed -> loseLiveSession). The live probe's own rule (feedProbeResult) stays as the second reader.
+void AvpnEngineQml::onAndroidDataStall(qint64 stallSec, qint64 measuredAtMs)
+{
+    const qint64 nowEpoch = QDateTime::currentSecsSinceEpoch();
+    avpn::TunnelStats reply;
+    reply.dataStallSec = stallSec;
+    reply.dataStallAtMs = measuredAtMs;
+    avpn::StallWatchInput in;
+    in.stallSec = m_engine.freshDataStallSec(nowEpoch, reply);
+    in.episodeJudged = m_stallEpisodeJudged;
+    // the service judges its counters without a path state of its own: no physical uplink = no judgement of the tunnel
+    in.networkGrace = m_engine.inNetworkGrace(nowEpoch) || !uplinkUp();
+    in.awgConnected = m_engine.state() == avpn::EngineState::Connected && m_lastTunnelState == Vpn::Connected
+                      && !m_engine.currentNodeId().isEmpty() && !m_engine.currentNodeIsXray()
+                      && !m_engine.currentNodeIsUpstream();
+    in.intentOn = m_wantConnected;
+    in.idle = m_op == Op::None && !m_opInFlight && !m_engine.attemptRunning() && !m_engine.isVerifying()
+              && !ownStopping() && !m_latch.awaitingStopConfirm && !m_latch.needStatusBeforeStart && !m_paused;
+    in.thresholdSec = avpn::awgProbeDeadStallSTuned();
+    switch (avpn::judgeStallWatch(in)) {
+    case avpn::StallWatchJudgement::EpisodeOver:
+        m_stallEpisodeJudged = false;
+        return;
+    case avpn::StallWatchJudgement::Wait:
+        return;
+    case avpn::StallWatchJudgement::Check:
+        break;
+    }
+    m_stallEpisodeJudged = true; // one check per episode
+    if (!m_engine.reenterVerifying())
+        return;
+    reliabilityEvent(QStringLiteral("stall_check node=%1 stall_s=%2 threshold_s=%3")
+                         .arg(m_engine.currentNodeId()).arg(in.stallSec).arg(in.thresholdSec));
     refreshDataFlowing();
     startDataPathVerification();
     emit changed();
