@@ -64,6 +64,8 @@ PageType {
         Qt.inputMethod.hide()   // смена вкладки с открытой клавиатурой: спрятать ЯВНО,
                                 // иначе imeHeight мог застрять и навбар не возвращался
         avpnBottomNav.currentIndex = index
+        if (lockSheet.opened)   // AVPN two tiers: a tab switch leaves the Premium sheet (it lives above every page)
+            lockSheet.close()
         if (index === 1)
             tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageSupportTribe.qml")
         else if (index === 2)
@@ -138,6 +140,9 @@ PageType {
             else
                 PageController.showNotificationMessage(text)
         }
+        // AVPN two tiers (plan 18.4): a locked server, the locked «Доступ к сайтам РФ» or a row while access is over -
+        // the global Premium sheet (TribeLockSheet below)
+        function onRequestPremiumSheet(reason) { root.openPremiumSheet(reason) }
         // AVPN: админ-вход (Dev.adminMode) → просмотр пула нод (#5)
         function onRequestAdminServers() { tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageLocationsTribe.qml") }
         // AVPN (server picker): страница выбора сервера (замена шторки TribeNodeSheet)
@@ -858,6 +863,30 @@ PageType {
         z: 185   // под объявлениями/transferInResult; поверх вкладок и навигации
     }
 
+    // AVPN two tiers (plan 18.4, lab card «lock-sheet»): the Premium sheet - one global host for every page (the server
+    // panel, the Scanner, the home card), above the tabs and below the announcements (190); the bottom nav stays usable
+    // under it (the sheet's destruction contract covers a tab switch). Its one gold button opens the cabinet through
+    // the one-time web link (cabinetLinkReady below, guarded by premiumLinkWait).
+    property bool premiumLinkWait: false
+    function openPremiumSheet(reason) {
+        const ta = typeof TribeEngine !== "undefined" ? TribeEngine.tierAccess : undefined
+        if (!ta || ta.ui !== true) return   // features.tiers_ui off: no Premium sheet
+        // access over (locked_nodes also come then; grace = ended, the tunnel only holds): the sheet says so
+        const st = String(ta.state || "")
+        lockSheet.show(st === "expired" || st === "grace" ? "ended" : reason)
+    }
+    TribeLockSheet {
+        id: lockSheet
+        anchors.fill: parent
+        safeTop: Math.max(PageController.safeAreaTopMargin, SafeArea.margins.top)
+        bottomInset: avpnBottomNav.visible ? avpnBottomNav.height : 0
+        onCtaRequested: {
+            if (typeof TribeEngine === "undefined" || root.premiumLinkWait) return
+            root.premiumLinkWait = true
+            TribeEngine.requestCabinetLink("renew")
+        }
+    }
+
     // AVPN (Scanner): the one top shade of the app (TribeShadeHost; plan scanner-client-plan.md §4) — above the
     // Doctor (185), announcements (190) and the transfer result (200); nothing shows with `scanner` off
     TribeShadeHost {
@@ -884,9 +913,30 @@ PageType {
         ignoreUnknownSignals: true
         function onAnnouncementsChanged() { announceShowTimer.restart() }
         function onCabinetLinkReady(url) {
+            if (root.premiumLinkWait) {   // AVPN two tiers: the Premium sheet's gold button
+                root.premiumLinkWait = false
+                lockSheet.close()
+                Qt.openUrlExternally(url)
+                return
+            }
             if (!root.announceLinkWait) return
             root.announceLinkWait = false
             Qt.openUrlExternally(url)
+        }
+        // AVPN two tiers: developer builds' tier patch («dev_sheet», the test rig) opens the Premium sheet; a release
+        // build never sends the key
+        function onTierAccessChanged() {
+            const s = String(TribeEngine.tierAccess.devSheet || "")
+            if (s !== "" && !lockSheet.opened) root.openPremiumSheet(s)
+        }
+        // AVPN two tiers (plan 18.12): Premium -> Basic while «Доступ к сайтам РФ» is on - once, the top shade (the toast
+        // with the scanner switch off); the switch is kept and the mode returns by itself after a payment
+        function onRuDirectRevoked() {
+            const text = lockSheet.ruRevokedText   // the string lives in the Tribe layer (translated)
+            if (ScanSwitches.scanner)
+                scanShade.enqueue("info", text)
+            else
+                PageController.showNotificationMessage(text)
         }
     }
     Timer {

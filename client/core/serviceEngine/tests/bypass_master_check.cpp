@@ -61,12 +61,52 @@ static void store()
     CHECK(!bypassMasterOn(again));
 }
 
+// AVPN two tiers (plan 2026-12-02-premium-tiers.md 18.12): «Доступ к сайтам РФ» is a Premium right. The mode in force is
+// the switch AND the right; the right absent (an older server) = allowed; the switch is never touched by the right.
+static void tierRight()
+{
+    CHECK(ruDirectAllowedValue(std::nullopt));
+    CHECK(ruDirectAllowedValue(true));
+    CHECK(!ruDirectAllowedValue(false));
+    CHECK(bypassModeValue(true, true));
+    CHECK(!bypassModeValue(true, false));   // Basic with the switch on: the whole tunnel
+    CHECK(!bypassModeValue(false, true));
+    CHECK(kRuDirectKey == QStringLiteral("AvpnTier/ruDirect"));
+
+    QTemporaryDir dir;
+    CHECK(dir.isValid());
+    QSettings s(dir.filePath(QStringLiteral("t.ini")), QSettings::IniFormat);
+    CHECK(ruDirectAllowed(s) && bypassModeOn(s) && bypassSitesOn(s)); // nothing stored: as before the tiers
+    s.setValue(kRuDirectKey, false);
+    CHECK(!ruDirectAllowed(s));
+    CHECK(bypassMasterOn(s));     // the switch is kept (masterOn preserved)
+    CHECK(!bypassModeOn(s));
+    CHECK(!bypassSitesOn(s));     // every consumer of the site routes follows the right
+    s.setValue(kRuDirectKey, true);
+    CHECK(bypassModeOn(s) && bypassSitesOn(s)); // after a payment the mode comes back by itself
+    s.remove(kRuDirectKey);
+    CHECK(bypassModeOn(s));
+
+    // a fresh right: re-apply only when the mode in force changes with the switch on; one notice per downgrade
+    RuDirectChange c = decideRuDirectChange(true, false, true, false);
+    CHECK(c.reapply && c.notify && !c.clearNotice);
+    c = decideRuDirectChange(true, false, true, true);           // already told: no second notice
+    CHECK(c.reapply && !c.notify);
+    c = decideRuDirectChange(true, false, false, false);         // the switch off: nothing to change, nothing to say
+    CHECK(!c.reapply && !c.notify);
+    c = decideRuDirectChange(false, true, true, true);           // paid again: the split comes back, the notice re-arms
+    CHECK(c.reapply && !c.notify && c.clearNotice);
+    c = decideRuDirectChange(true, true, true, false);           // no change
+    CHECK(!c.reapply && !c.notify && !c.clearNotice);
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     value();
     sitesOn();
     store();
+    tierRight();
     if (g_fail == 0)
         std::printf("bypass_master_check: OK\n");
     return g_fail == 0 ? 0 : 1;

@@ -2,7 +2,6 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Layouts
-import QtQuick.Shapes
 
 import ".."              // Theme
 import "../components"
@@ -24,6 +23,26 @@ import "../ServerListOrder.js" as ServerListOrder
 // engine keys each as a location of its own (never merged with ours); provider country rows come after ours in
 // the engine's order (tier, then pool order), white-list rows after them. Flag off: no such row exists.
 // No measurement (owner's register, 11.11): «—» and the bars' idle track - never a health guess drawn as signal.
+// AVPN two tiers (plan 18.11, lab card premium-tiers frames 06/07/08 «srv-all», «srv-de-premium», «srv-de-base»): the
+// panel is laid out as the Scanner. No search and no «Авто (быстрейший)» card (owner 18.6: the protocol is the mode,
+// the fastest server is «Заменить сервер» and the Scanner). Two levels on one page:
+//  - the countries (scopeKey ""): «ВСЕ СТРАНЫ · N СЕРВЕРОВ», one row per country (flag, name, «N серверов», chevron),
+//    no badges; a country appears once (our rows and provider country rows of one code together), the white-list
+//    profiles are one entry «Белые списки». A count holds the country's rows as listed before plus the servers this
+//    device's tier does not open (TribeEngine.tierAccess.lockedNodes): Basic still sees the country of our servers.
+//    Order: «Белые списки» first (as in the country menu and the artboard), then by count (most servers first), a tie
+//    by the place of the country's first row in the row order; the order is kept while the page is on screen by the
+//    rows' own rule (ServerListOrder.keepShownOrder: a new country goes last, a country that left is dropped).
+//    The mode selector stays above the countries (the protocol choice must stay reachable; a deviation from the
+//    artboard, reported to the owner).
+//  - a country (scopeKey = its code, "whitelist"): «<СТРАНА> · N СЕРВЕРОВ», its rows exactly as the rows before (same
+//    order rule, same tap, same figures) with one badge row [Premium][transports][ONLINE], then its locked servers
+//    (TribeLockedRow, a tap asks the host for the Premium sheet). Back (header, edge swipe, Android Back) returns to
+//    the countries; from the countries it leaves the page.
+// The foot (scanner switch on): the country button (TribeCountryMenu: «Все страны», «Белые списки», the countries
+// with counts - a choice moves the panel to that level) and «Сканировать» (primary, radar) = requestScanner().
+// The desktop test rig (its servers / choose / mode commands) reads shownKeys / rowsByKey as before: on the countries
+// level shownKeys holds every row (the list of rows is not drawn there), on a country only that country's rows.
 PageType {
     id: root
 
@@ -37,6 +56,8 @@ PageType {
     signal requestScanner()
     // a short notice for the host (PageStart: the top shade, or the toast with the scanner switch off)
     signal pageNotice(string text)
+    // AVPN two tiers (plan 18.4): a locked server was tapped - the host (PageStart) opens the global Premium sheet
+    signal requestPremiumSheet(string reason)
 
 
     // iOS: PageController.safeArea* только для Android → max с SafeArea (как PageNotificationsTribe)
@@ -105,7 +126,36 @@ PageType {
     readonly property bool listTouched: list.moving || list.dragging || pressedKey !== ""
     readonly property var emptyRow: ({ key: "", cc: "", name: "", nodeId: "", region: "", rtt: -1, bars: -1, upstream: false,
                                        group: 0, badges: [], disabled: false, modeOnly: false, reason: "",
-                                       attemptFailed: false, isCurrent: false, isChosen: false })
+                                       attemptFailed: false, isCurrent: false, isChosen: false, premium: false,
+                                       country: "", countryName: "" })
+
+    // ── the two levels (plan 18.11) ──
+    // "" = the countries; a country code, "whitelist" (the white-list profiles) or "??" (rows without a country code)
+    property string scopeKey: ""
+    // our servers this device's tier does not open (Basic): [{ key, name, countryCode, region, proto, location, hostId }];
+    // an older server or binary has none - the panel is then the same for everyone
+    readonly property var lockedNodes: {
+        if (!hasEngine || TribeEngine.tierAccess === undefined || TribeEngine.tierAccess === null)
+            return []
+        const l = TribeEngine.tierAccess.lockedNodes
+        return (l && l.length !== undefined) ? l : []
+    }
+    onLockedNodesChanged: rebuildCountries(false)
+    property var countryKeys: []        // the countries level's model: country keys in the order on screen
+    property var countryByKey: ({})     // country key -> { key, cc, whitelist, name, count } (values in place)
+    property string countryJson: ""
+    property int levelTotal: 0          // every row of the list + every locked server
+    property int whitelistCount: 0
+    property var menuCountries: []      // TribeCountryMenu.countries: [{ cc, count, name }] in the countries' order
+    property var lockedShown: []        // the locked servers of the country on screen: [{ key, name, cc }]
+    readonly property var emptyCountry: ({ key: "", cc: "", whitelist: false, name: "", count: 0 })
+    readonly property var scopeEntry: root.countryByKey[root.scopeKey] || root.emptyCountry
+    readonly property int levelCount: root.scopeKey === "" ? root.levelTotal : root.scopeEntry.count
+    // the section label: «ВСЕ СТРАНЫ · 222 СЕРВЕРА» / «ГЕРМАНИЯ · 19 СЕРВЕРОВ» (the Scanner's words, upper case)
+    readonly property string levelLabel: ScanTexts.scopeTitle
+                                         .arg(root.scopeKey === "" ? ScanTexts.allCountries
+                                                                   : (root.scopeEntry.name || root.scopeKey))
+                                         .arg(ScanTexts.servers(root.levelCount)).toUpperCase()
 
     function matchesQuery(r, q) {
         return q === "" || r.name.toLowerCase().includes(q) || r.cc.toLowerCase().includes(q)
@@ -143,19 +193,26 @@ PageType {
         if (!ServerListOrder.sameOrder(order, root.orderKeys))
             root.orderKeys = order
         applyQuery()
+        rebuildCountryLevel()
     }
-    function applyQuery() {
+    // a row of the level on screen: every row on the countries level (the test channel lists them all), else the rows
+    // of the chosen country
+    function inScope(r) {
+        return root.scopeKey === "" || r.country === root.scopeKey
+    }
+    // fromTop: the level changed - the list starts at its top (else the scroll position is kept)
+    function applyQuery(fromTop) {
         const q = root.query.trim().toLowerCase()
         const shown = []
         for (let i = 0; i < root.orderKeys.length; ++i) {
             const r = root.rowsByKey[root.orderKeys[i]]
-            if (r !== undefined && root.matchesQuery(r, q))
+            if (r !== undefined && root.inScope(r) && root.matchesQuery(r, q))
                 shown.push(root.orderKeys[i])
         }
         if (ServerListOrder.sameOrder(shown, root.shownKeys))
             return
         const top = list.originY - list.topMargin
-        const offset = list.contentY - top
+        const offset = fromTop === true ? 0 : list.contentY - top
         root.shownKeys = shown
         if (offset > 0) {
             // a new array resets the view to the top: put it back where the person left it (clamped to the end)
@@ -163,6 +220,142 @@ PageType {
             list.contentY = list.originY - list.topMargin + Math.min(offset, end)
         }
     }
+    // The countries level from the rows in their order on screen and the locked servers (called where the row order is
+    // applied, so it waits for a release the same way). Values update in place (countryByKey); the order of the
+    // countries changes only when a country comes or goes (keepShownOrder), never under a finger.
+    function rebuildCountryLevel() {
+        const byKey = {}
+        const firstAt = {}
+        const names = {}      // country key -> the names of its rows (the fallback of the country's name)
+        let total = 0
+        const add = function(k, at) {
+            if (byKey[k] !== undefined)
+                return
+            byKey[k] = { key: k, cc: (k === "whitelist" || k === "??") ? "" : k, whitelist: k === "whitelist",
+                         name: "", count: 0 }
+            firstAt[k] = at
+            names[k] = []
+        }
+        for (let i = 0; i < root.orderKeys.length; ++i) {
+            const r = root.rowsByKey[root.orderKeys[i]]
+            if (r === undefined)
+                continue
+            const k = r.country || "??"
+            add(k, i)
+            byKey[k].count += 1
+            if (byKey[k].name === "" && r.countryName)
+                byKey[k].name = r.countryName
+            names[k].push(r.name)
+            total += 1
+        }
+        const shownLocked = []
+        for (let j = 0; j < root.lockedNodes.length; ++j) {
+            const n = root.lockedNodes[j]
+            if (!n)
+                continue
+            const cc = String(n.countryCode || "").toUpperCase()
+            const k = /^[A-Z]{2}$/.test(cc) ? cc : "??"
+            add(k, root.orderKeys.length + j)
+            byKey[k].count += 1
+            const name = String(n.name || cc)
+            names[k].push(name)
+            total += 1
+            if (k === root.scopeKey)
+                shownLocked.push({ key: String(n.key || ("lock:" + j)), name: name, cc: cc })
+        }
+        let scanNames = null   // the Scanner's names, read once and only when a country has no name of its own
+        for (const k in byKey)
+            if (byKey[k].name === "") {
+                if (scanNames === null)
+                    scanNames = root.scannerCountryNames()
+                byKey[k].name = root.countryNameFor(k, names[k], scanNames)
+            }
+        const sorted = Object.keys(byKey).sort(function(a, b) {
+            if ((a === "whitelist") !== (b === "whitelist"))
+                return a === "whitelist" ? -1 : 1
+            return (byKey[b].count - byKey[a].count) || (firstAt[a] - firstAt[b])
+        })
+        const json = JSON.stringify(byKey)
+        if (json !== root.countryJson) {
+            root.countryJson = json
+            root.countryByKey = byKey
+        }
+        const order = ServerListOrder.keepShownOrder(root.countryKeys, sorted)
+        if (!ServerListOrder.sameOrder(order, root.countryKeys))
+            root.countryKeys = order
+        root.levelTotal = total
+        root.whitelistCount = byKey["whitelist"] !== undefined ? byKey["whitelist"].count : 0
+        const menu = []
+        for (let m = 0; m < order.length; ++m)
+            if (order[m] !== "whitelist" && order[m] !== "??")
+                menu.push({ cc: order[m], count: byKey[order[m]].count, name: byKey[order[m]].name })
+        if (JSON.stringify(menu) !== JSON.stringify(root.menuCountries))
+            root.menuCountries = menu
+        if (JSON.stringify(shownLocked) !== JSON.stringify(root.lockedShown))
+            root.lockedShown = shownLocked
+    }
+    // the Scanner's country names (its view names every pool country, TribeScanner.cpp): code -> name
+    function scannerCountryNames() {
+        const out = {}
+        if (typeof TribeScanner === "undefined" || !TribeScanner.view || !TribeScanner.view.bar)
+            return out
+        const bar = TribeScanner.view.bar
+        const lists = [bar.countries || [], bar.scope_countries || []]
+        for (let l = 0; l < lists.length; ++l)
+            for (let i = 0; i < lists[l].length; ++i) {
+                const c = lists[l][i]
+                const cc = c ? String(c.cc || "").toUpperCase() : ""
+                if (cc !== "" && c.name && out[cc] === undefined)
+                    out[cc] = String(c.name)
+            }
+        return out
+    }
+    // A country's name: the engine's (nodePool countryName, when the binary gives it - taken in rebuildCountryLevel),
+    // else the Scanner's, else the name its rows share without the ordinal («Германия 1», «Германия 2» -> «Германия»),
+    // else the code.
+    function countryNameFor(k, rowNames, scanNames) {
+        if (k === "whitelist")
+            return ScanTexts.whitelists
+        if (scanNames && scanNames[k] !== undefined)
+            return scanNames[k]
+        const seen = {}
+        let best = "", bestN = 0
+        for (let i = 0; i < (rowNames || []).length; ++i) {
+            const base = String(rowNames[i] || "").replace(/\s+\d+$/, "").trim()
+            if (base === "")
+                continue
+            seen[base] = (seen[base] || 0) + 1
+            if (seen[base] > bestN) {
+                best = base
+                bestN = seen[base]
+            }
+        }
+        return best !== "" ? best : k
+    }
+    // The level on screen: "" = the countries, else a country key (a country row, the country menu; the test channel
+    // can call it too). Returns what it did.
+    function setScope(k) {
+        const next = String(k || "")
+        if (next === root.scopeKey)
+            return "same"
+        root.scopeKey = next
+        root.applyQuery(true)
+        root.rebuildCountryLevel()     // the locked servers of the new level
+        list.positionViewAtBeginning()
+        return next === "" ? "countries" : "country"
+    }
+    // header back, the edge swipe, Android Back / Escape (PageStart.onEscapePressed -> systemBack): a country goes
+    // back to the countries, the countries leave the page (to Connect, as the header's back always did)
+    function navBack() {
+        if (root.scopeKey !== "") {
+            root.setScope("")
+            return "countries"
+        }
+        root.back()
+        return "back"
+    }
+    function systemBack() { navBack() }
+
     // Review R50 5: the waiting order follows once the release has been delivered - Qt emits pressedChanged before
     // clicked, and a new model array destroys the delegate whose onClicked was about to run (the tap was lost).
     function followWaitingOrder() {
@@ -291,7 +484,13 @@ PageType {
                        // binaries): the last connect attempt through this row on THIS network failed
                        attemptFailed: best.lastAttemptFailed === true,
                        isCurrent: isCur,
-                       isChosen: isChosen })
+                       isChosen: isChosen,
+                       // AVPN two tiers: our Premium server (nodePool premium; absent on an older binary = none);
+                       // a provider row never
+                       premium: !isUp && best.premium === true,
+                       // the countries level: one entry per code, the white-list profiles one entry of their own
+                       country: isWl ? "whitelist" : (/^[A-Z]{2}$/.test(cc) ? cc : "??"),
+                       countryName: isWl ? "" : String(best.countryName || "") })
         }
         out.sort(function(a, b) {
             if (a.disabled !== b.disabled) return a.disabled ? 1 : -1   // серые — вниз
@@ -355,6 +554,16 @@ PageType {
         if (!root.showTransportSelector) return "hidden"
         return transportSelector.tapSegment(key)
     }
+    // a country row: its servers (the second level)
+    function tapCountry(key) {
+        Haptic.play("selection")
+        return root.setScope(key)
+    }
+    // a locked server (Basic): the Premium sheet, never a pin (the device has no key there)
+    function tapLocked(entry) {
+        root.requestPremiumSheet("locked")
+        return "premium_sheet"
+    }
 
     onQueryChanged: applyQuery()                  // the search filters the order on screen, never re-sorts it
     // AVPN awg31-xray-v1: смена режима меняет серые строки - the person's own act: a fresh sort (grey rows go down)
@@ -385,8 +594,8 @@ PageType {
         }
     }
 
-    // свайп слева-направо = «назад» (жалоба 2026-07-11)
-    TribeEdgeBack { onTriggered: root.back() }
+    // свайп слева-направо = «назад» (жалоба 2026-07-11); on a country - back to the countries
+    TribeEdgeBack { onTriggered: root.navBack() }
 
     // Замер RTT всех нод при открытии (async ICMP; при connected — no-op, показываем кэш).
     Component.onCompleted: {
@@ -410,146 +619,19 @@ PageType {
             showBack: true
             // ТОЛЬКО root.back() → PageStart вернёт на Connect. НЕ PageController.closePage()
             // (страница открыта через replace, depth<=1 → closePage прячет окно).
-            onBackClicked: root.back()
-            rightItem: Text {
-                anchors.verticalCenter: parent.verticalCenter
-                text: qsTr("Локаций: %1").arg(root.shownKeys.length)
-                color: Theme.color.text3
-                font.family: Theme.font.body
-                font.pixelSize: Theme.font.caption
-                font.weight: Theme.font.wSemibold
-            }
-        }
-
-        // ── поиск ──
-        TribeField {
-            id: searchField
-            Layout.fillWidth: true
-            Layout.leftMargin: Theme.space.xl
-            Layout.rightMargin: Theme.space.xl
-            Layout.topMargin: Theme.space.md
-            placeholderText: qsTr("Поиск страны")
-            leftPadding: Theme.space.xl + Theme.space.lg
-            onTextChanged: root.query = text
-            Shape {
-                width: 18; height: 18
-                anchors.left: parent.left
-                anchors.leftMargin: Theme.space.md
-                anchors.verticalCenter: parent.verticalCenter
-                preferredRendererType: Shape.CurveRenderer
-                ShapePath {
-                    strokeColor: Theme.color.text3; strokeWidth: 1.8
-                    fillColor: "transparent"
-                    capStyle: ShapePath.RoundCap
-                    PathSvg { path: "M8.25 3a5.25 5.25 0 1 0 0 10.5a5.25 5.25 0 1 0 0-10.5M12.4 12.4L15.5 15.5" }
-                }
-            }
-        }
-
-        // ── карточка «Авто (быстрейший)» ──
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.leftMargin: Theme.space.xl
-            Layout.rightMargin: Theme.space.xl
-            Layout.topMargin: Theme.space.md
-            implicitHeight: 70
-            radius: Theme.radius.lg
-            color: root.autoMode ? Theme.color.chipSelected : Theme.color.surface1
-            border.width: 1
-            border.color: root.autoMode ? Theme.color.accent : Theme.color.border
-            Behavior on color { ColorAnimation { duration: Theme.motion.fast } }
-            Behavior on border.color { ColorAnimation { duration: Theme.motion.fast } }
-
-            RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: Theme.space.lg
-                anchors.rightMargin: Theme.space.lg
-                spacing: Theme.space.md
-
-                Rectangle {
-                    Layout.preferredWidth: 42
-                    Layout.preferredHeight: 42
-                    radius: Theme.radius.md
-                    gradient: Gradient {
-                        GradientStop { position: 0; color: Theme.color.gradTop }
-                        GradientStop { position: 1; color: Theme.color.gradBottom }
-                    }
-                    Shape {
-                        anchors.centerIn: parent
-                        width: 22; height: 22
-                        preferredRendererType: Shape.CurveRenderer
-                        ShapePath {
-                            strokeColor: "transparent"
-                            fillColor: Theme.color.bg800
-                            PathSvg { path: "M13 2L4.5 13.5H11L9.5 22L19 10.5H12.5Z" }
-                        }
-                        transform: Scale { xScale: 22 / 24; yScale: 22 / 24 }
-                    }
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 2
-                    Text {
-                        Layout.fillWidth: true
-                        // One text in every state, as the approved artboard's «Авто» card (kit autoCard): the
-                        // former switch on lastSelectionMeasured flipped the card on every engine selection
-                        // (device test of 142).
-                        text: qsTr("Авто (быстрейший)")
-                        textFormat: Text.PlainText
-                        elide: Text.ElideRight
-                        color: Theme.color.text1
-                        font.family: Theme.font.display
-                        font.pixelSize: Theme.font.bodyM
-                        font.weight: Theme.font.wBold
-                    }
-                    Text {
-                        Layout.fillWidth: true
-                        text: qsTr("Сервис подберёт быстрейший узел")
-                        textFormat: Text.PlainText
-                        elide: Text.ElideRight
-                        color: Theme.color.text2
-                        font.family: Theme.font.body
-                        font.pixelSize: Theme.font.caption
-                    }
-                }
-
-                Rectangle {
-                    Layout.preferredWidth: 22
-                    Layout.preferredHeight: 22
-                    radius: Theme.radius.pill
-                    color: root.autoMode ? Theme.color.accent : Theme.color.surface3
-                    Behavior on color { ColorAnimation { duration: Theme.motion.fast } }
-                    Shape {
-                        anchors.centerIn: parent
-                        width: 12; height: 12
-                        visible: root.autoMode
-                        preferredRendererType: Shape.CurveRenderer
-                        ShapePath {
-                            strokeColor: Theme.color.bg800; strokeWidth: 2.6
-                            fillColor: "transparent"
-                            capStyle: ShapePath.RoundCap; joinStyle: ShapePath.RoundJoin
-                            PathSvg { path: "M5 12.5L9.5 17L19 7" }
-                        }
-                        transform: Scale { xScale: 12 / 24; yScale: 12 / 24 }
-                    }
-                }
-            }
-            MouseArea {
-                anchors.fill: parent
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.tapAuto()
-            }
+            // A country goes back to the countries first (navBack); the countries call root.back().
+            onBackClicked: root.navBack()
         }
 
         // ── AVPN awg31-xray-v1: режим транспорта («Авто / Amnezia / Xray») ──
         // Видим только когда есть из чего выбирать (в пуле больше одного транспорта) или когда
         // ручной режим уже включён — из него надо уметь выйти. Движок — авторитет: он может
         // отклонить режим (тост от фасада) и сам решает, переподнимать ли туннель.
+        // Plan 18.11: on the countries level only (the artboard has no selector; kept so the protocol stays reachable).
         Text {
-            visible: root.showTransportSelector
+            visible: root.showTransportSelector && root.scopeKey === ""
             Layout.leftMargin: Theme.space.xl
-            Layout.topMargin: Theme.space.lg
+            Layout.topMargin: Theme.space.md
             text: qsTr("РЕЖИМ СОЕДИНЕНИЯ")
             color: Theme.color.text3
             font.family: Theme.font.body
@@ -560,7 +642,7 @@ PageType {
 
         TribeTransportSelector {
             id: transportSelector
-            visible: root.showTransportSelector
+            visible: root.showTransportSelector && root.scopeKey === ""
             Layout.fillWidth: true
             Layout.leftMargin: Theme.space.xl
             Layout.rightMargin: Theme.space.xl
@@ -575,7 +657,7 @@ PageType {
         // AVPN (Scanner, artboard 16.11): with the `scanner` switch on the hint under the mode is removed (the
         // mode is visible anyway); switch off = as before
         Text {
-            visible: root.showTransportSelector && !ScanSwitches.scanner
+            visible: root.showTransportSelector && !ScanSwitches.scanner && root.scopeKey === ""
             Layout.fillWidth: true
             Layout.leftMargin: Theme.space.xl
             Layout.rightMargin: Theme.space.xl
@@ -592,38 +674,71 @@ PageType {
             font.pixelSize: Theme.font.caption
         }
 
-        // ── заголовок секции ── (bottomMargin нет: воздух под лейблом — контент-инсет списка,
-        // скроллится с ним; рамочный зазор давал мёртвую полосу при прокрутке — паттерн 2026-07-10) // AVPN
-        Text {
-            Layout.leftMargin: Theme.space.xl
-            Layout.topMargin: Theme.space.lg
-            text: root.query.trim().length > 0 ? qsTr("РЕЗУЛЬТАТЫ") : qsTr("ВСЕ ЛОКАЦИИ")
-            color: Theme.color.text3
-            font.family: Theme.font.body
-            font.pixelSize: Theme.font.caption
-            font.weight: Theme.font.wSemibold
-            font.letterSpacing: Theme.font.trackCaption * Theme.font.caption
-        }
-
-        // ── список стран (обёртка Item: empty-state НЕ ребёнок ListView — дети Flickable
-        // репарентятся в contentItem, чья высота при пустой модели 0 → centerIn ненадёжен) ──
+        // ── the level on screen: the countries (countryList) or a country's servers (list). The section label is the
+        // lists' header and scrolls with them (artboard .sec-label.in-list: 4 above, the row gap 8 under it). Wrapper
+        // Item: the empty state is NOT a child of a ListView (Flickable children are reparented into contentItem,
+        // whose height is 0 with an empty model -> centerIn is unreliable) ──
         Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.leftMargin: Theme.space.xl
             Layout.rightMargin: Theme.space.xl
 
+            Component {
+                id: sectionLabel
+                Item {
+                    width: parent ? parent.width : 0
+                    height: root.levelCount > 0 ? labelText.implicitHeight + Theme.space.xs + Theme.space.sm : 0
+                    visible: root.levelCount > 0
+                    Text {
+                        id: labelText
+                        y: Theme.space.xs
+                        width: parent.width
+                        text: root.levelLabel
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        color: Theme.color.text3
+                        font.family: Theme.font.body
+                        font.pixelSize: Theme.font.caption
+                        font.weight: Theme.font.wSemibold
+                        font.letterSpacing: Theme.font.trackCaption * Theme.font.caption
+                    }
+                }
+            }
+
+            // ── a country's servers: the rows as before (one row = one location), then its locked servers ──
             ListView {
                 id: list
                 anchors.fill: parent
+                visible: root.scopeKey !== ""
                 clip: true
-                topMargin: Theme.space.sm   // воздух под лейблом — скроллится со списком
+                topMargin: Theme.space.sm   // воздух над лейблом — скроллится со списком
                 // AVPN (Scanner): air under the last row inside the scroll, above the pinned button
                 bottomMargin: ScanSwitches.scanner ? Theme.space.lg : 0
                 spacing: Theme.space.sm
+                header: sectionLabel
                 // the order on screen (location keys); a row's values come from root.rowsByKey in place
                 model: root.shownKeys
                 boundsBehavior: Flickable.StopAtBounds
+
+                // AVPN two tiers (artboard srv-de-base, kit lockedRow without the protocol): the servers of this country
+                // the device's tier does not open - in place below the rows, a tap asks for the Premium sheet
+                footer: Column {
+                    width: list.width
+                    topPadding: (list.count > 0 && root.lockedShown.length > 0) ? Theme.space.sm : 0
+                    spacing: Theme.space.sm
+                    Repeater {
+                        model: root.lockedShown
+                        delegate: TribeLockedRow {
+                            id: lockedItem
+                            required property var modelData
+                            width: list.width
+                            label: lockedItem.modelData.name
+                            countryCode: lockedItem.modelData.cc
+                            onTapped: root.tapLocked(lockedItem.modelData)
+                        }
+                    }
+                }
 
                 delegate: Rectangle {
                     id: row
@@ -658,6 +773,9 @@ PageType {
 
                         ColumnLayout {
                             Layout.fillWidth: true
+                            // the column takes what the flag and the signal leave - its badges never push the signal out
+                            Layout.preferredWidth: 0
+                            Layout.minimumWidth: 0
                             spacing: 3
                             Text {
                                 Layout.fillWidth: true
@@ -674,14 +792,33 @@ PageType {
                             // подсвечен акцентом; неподдерживаемый клиентом — приглушён.
                             // (Заменило одиночную пилюлю версии AWG; заодно чинит «3.1» — версия
                             // теперь приходит строкой, а не сравнивается с "2"/"3".)
+                            // AVPN two tiers (plan 18.5): one badge row - [Premium] first (our Premium server only),
+                            // then the transports, then ONLINE
                             RowLayout {
+                                id: badgeRow
                                 Layout.alignment: Qt.AlignLeft
+                                Layout.maximumWidth: parent.width
+                                clip: true
                                 spacing: Theme.space.xs
-                                visible: row.d.badges.length > 0
+                                visible: row.d.premium === true || row.d.badges.length > 0
+                                         || (row.d.isCurrent && root.onlineNow)
+                                // the connected row: [Premium] [the protocol in use] [ONLINE] - the badge row of the home
+                                // card (owner 02.12); the location's other protocol would push ONLINE out of the row
+                                readonly property bool onlineRow: row.d.isCurrent && root.onlineNow
+                                readonly property bool anyActive: {
+                                    for (let i = 0; i < row.d.badges.length; ++i)
+                                        if (row.d.badges[i].active) return true
+                                    return false
+                                }
+                                TribePremiumBadge {
+                                    visible: row.d.premium === true
+                                    small: true
+                                }
                                 Repeater {
                                     model: row.d.badges
                                     delegate: TribeTransportBadge {
                                         required property var modelData
+                                        visible: !badgeRow.onlineRow || !badgeRow.anyActive || modelData.active
                                         transport: modelData.proto
                                         version: modelData.version
                                         active: modelData.active
@@ -773,12 +910,107 @@ PageType {
                 }
             }
 
-            // пустые состояния: пул не загружен / поиск без результатов (сиблинг ListView —
+            // ── the countries (artboard ptCountryRow): flag 38, name, «N серверов», chevron; no badges ──
+            ListView {
+                id: countryList
+                anchors.fill: parent
+                visible: root.scopeKey === ""
+                clip: true
+                topMargin: Theme.space.sm
+                bottomMargin: ScanSwitches.scanner ? Theme.space.lg : 0
+                spacing: Theme.space.sm
+                boundsBehavior: Flickable.StopAtBounds
+                header: sectionLabel
+                // the countries in the order on screen; a country's values come from root.countryByKey in place
+                model: root.countryKeys
+
+                delegate: Rectangle {
+                    id: countryItem
+                    required property string modelData   // the country key
+                    readonly property var c: root.countryByKey[countryItem.modelData] || root.emptyCountry
+                    width: ListView.view.width
+                    implicitHeight: Theme.scan.rowHeight
+                    radius: Theme.radius.lg
+                    color: countryTap.pressed ? Theme.color.surface2 : Theme.color.surface1
+                    border.width: 1
+                    border.color: countryTap.pressed ? Theme.color.border2 : Theme.color.border
+                    Behavior on color { ColorAnimation { duration: Theme.motion.fast } }
+
+                    Accessible.role: Accessible.Button
+                    Accessible.name: countryItem.c.name + ", " + ScanTexts.servers(countryItem.c.count)
+                    Accessible.onPressAction: root.tapCountry(countryItem.modelData)
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: Theme.space.md
+                        anchors.rightMargin: Theme.space.lg
+                        spacing: Theme.space.md
+
+                        TribeFlag {
+                            Layout.preferredWidth: Theme.scan.flag
+                            Layout.preferredHeight: Theme.scan.flag
+                            code: countryItem.c.cc
+                            fallback: globeTile
+                            whitelist: countryItem.c.whitelist === true
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.badge.stackGap
+                            Text {
+                                Layout.fillWidth: true
+                                text: countryItem.c.name
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                color: Theme.color.text1
+                                font.family: Theme.font.display
+                                font.pixelSize: Theme.font.bodyS + 1
+                                font.weight: Theme.font.wBold
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: ScanTexts.servers(countryItem.c.count)
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                color: Theme.color.text3
+                                font.family: Theme.font.body
+                                font.pixelSize: Theme.font.caption
+                            }
+                        }
+
+                        TribeStrokeIcon {
+                            Layout.preferredWidth: 18
+                            Layout.preferredHeight: 18
+                            icon: "chevron-right"
+                            tint: Theme.color.text3
+                            weight: 2
+                        }
+                    }
+
+                    MouseArea {
+                        id: countryTap
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        // a pressed country holds the order too (root.listTouched via pressedKey)
+                        onPressedChanged: {
+                            if (pressed)
+                                root.pressedKey = "country:" + countryItem.modelData
+                            else if (root.pressedKey === "country:" + countryItem.modelData)
+                                root.pressedKey = ""
+                        }
+                        Component.onDestruction: if (root.pressedKey === "country:" + countryItem.modelData) root.pressedKey = ""
+                        onClicked: root.tapCountry(countryItem.modelData)
+                    }
+                }
+            }
+
+            // пустые состояния: пул не загружен / в стране не осталось серверов (сиблинг ListView —
             // центрируется по вьюпорту, не по нулевому contentItem)
             Column {
                 anchors.centerIn: parent
                 width: parent.width - 2 * Theme.space.xl
-                visible: list.count === 0
+                visible: root.scopeKey === "" ? countryList.count === 0
+                                              : (list.count === 0 && root.lockedShown.length === 0)
                 spacing: Theme.space.md
                 // AVPN (жалоба 2026-09-29): подписка ещё не пришла и попытки проваливаются —
                 // честное «нет связи» + ручной повтор вместо вечного «загружаются».
@@ -813,22 +1045,81 @@ PageType {
             }
         }
 
-        // AVPN (Scanner, artboard «Экран выбора сервера»): «Запустить сканер» pinned on its own band above the
-        // nav (border-top, bg800, padding 12 / 24 / 16), TribeButton primary full width with the radar icon
-        Rectangle {
+        // the room of the pinned foot (scanBand below: it sits over the page's tap-outside catcher of the country menu)
+        Item {
             visible: ScanSwitches.scanner
             Layout.fillWidth: true
-            Layout.preferredHeight: scanButton.implicitHeight + Theme.space.md + Theme.space.lg
-            color: Theme.color.bg800
-            Rectangle { width: parent.width; height: 1; color: Theme.color.border }
+            Layout.preferredHeight: scanBand.height
+        }
+    }
+
+    // a TAP outside the open country menu closes it; a swipe outside does nothing (the catcher holds the touch so the
+    // list under the menu does not scroll) - the Scanner's pattern for this menu
+    MouseArea {
+        anchors.fill: parent
+        z: 5
+        visible: countryMenu.opened
+        TapHandler {
+            gesturePolicy: TapHandler.DragThreshold
+            onTapped: countryMenu.close()
+        }
+    }
+
+    // AVPN (plan 18.11, artboard scanFoot + .scan-foot.even): the foot as the Scanner's - the country button (fixed slot,
+    // Theme.scan.menuButtonMax) and «Сканировать» (primary, radar), the same gap above and below (space.md), bg800 with
+    // a hairline on top. Scanner switch off: no band (as before).
+    Rectangle {
+        id: scanBand
+        visible: ScanSwitches.scanner
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        z: 10
+        height: Theme.scan.barHeight + 2 * Theme.space.md
+        color: Theme.color.bg800
+        Rectangle { width: parent.width; height: 1; color: Theme.color.border }
+
+        RowLayout {
+            id: bandRow
+            anchors.fill: parent
+            anchors.leftMargin: Theme.space.xl
+            anchors.rightMargin: Theme.space.xl
+            anchors.topMargin: Theme.space.md
+            anchors.bottomMargin: Theme.space.md
+            spacing: Theme.space.md
+
+            TribeCountryMenu {
+                id: countryMenu
+                Layout.preferredWidth: implicitWidth
+                Layout.preferredHeight: Theme.scan.barHeight
+                countries: root.menuCountries
+                total: root.levelTotal
+                whitelist: root.whitelistCount
+                selected: root.scopeKey === "??" ? "" : root.scopeKey
+                // menu bottom = 4 px under the band's top edge (artboard .mn bottom: calc(100% - 4px))
+                menuLift: Theme.space.md - 4
+                // up to Theme.scan.menuButtonMax, never squeezing «Сканировать» below its own text (360 px phones)
+                maxButtonWidth: Math.max(Theme.scan.barHeight * 2,
+                                         Math.min(Theme.scan.menuButtonMax,
+                                                  bandRow.width - bandRow.spacing - scanButton.textNeed))
+                // owner 02.12 (lab .dd.fixed): one width - the widest entry's (172), narrowed only on small screens
+                fixedWidth: maxButtonWidth
+                onChosen: (cc) => root.setScope(cc)
+            }
+
             TribeButton {
                 id: scanButton
-                x: Theme.space.xl
-                y: Theme.space.md
-                width: parent.width - 2 * Theme.space.xl
+                // the label plus 12 px a side (implicitWidth carries TribeButton's own 24 a side)
+                readonly property real textNeed: Math.ceil(implicitWidth - 2 * Theme.space.xl + 2 * Theme.space.md)
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredHeight: Theme.scan.barHeight
+                padding: 0
+                leftPadding: Theme.space.lg
+                rightPadding: Theme.space.lg
                 variant: "primary"
                 strokeIcon: "radar"
-                text: ScanTexts.serversButton
+                text: ScanTexts.scanScope
                 onClicked: { Haptic.play("light"); root.requestScanner() }
             }
         }

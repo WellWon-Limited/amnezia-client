@@ -120,6 +120,69 @@ PageType {
     signal requestDoctor()        // AVPN (Доктор v1): кнопка «Доктор» → попап диагностики (хост PageStart)
     signal requestScanner()       // AVPN (Scanner): the home button «Сканер» -> PageScannerTribe on its choice, no scan (owner 02.12, after 145)
     signal requestScannerPage()   // AVPN (Scanner): the server card -> PageScannerTribe on its choice, no scan (owner 02.12)
+    signal requestPremiumSheet(string reason) // AVPN two tiers: the global Premium sheet (PageStart) - "ru" | "ended"
+    signal pageNotice(string text)            // a short notice: PageStart shows the top shade (the toast with the scanner off)
+
+    // ── AVPN two tiers (plan docs/plans/2026-12-02-premium-tiers.md, contract 1.23.0; TribeEngine.tierAccess) ──
+    // Every field comes from the server; an older server sends none and this page is as before: no tier line, the old
+    // gold CTA, no promised day, «Доступ к сайтам РФ» follows the switch alone.
+    readonly property var tierAccess: (hasEngine && TribeEngine.tierAccess) ? TribeEngine.tierAccess : ({})
+    readonly property bool tierKnown: tierAccess.known === true
+    readonly property string tierKind: String(tierAccess.tier || "")
+    readonly property var accessCta: tierAccess.cta || ({})
+    readonly property var promisedDay: tierAccess.promisedDay || ({})
+    readonly property bool accessPromised: String(tierAccess.state || "") === "promised"
+    // «Доступ к сайтам РФ» is a Premium right (18.12): locked only when the server says false; the switch is kept
+    readonly property bool ruLocked: hasEngine && TribeEngine.ruDirectAllowed === false
+    function isoDate(iso) {
+        if (!iso) return null
+        const d = new Date(String(iso))
+        return isNaN(d.getTime()) ? null : d
+    }
+    // contract 1.23.1: the server's text of the tier line (access.plan_label) first; else the trial mark (access.trial -
+    // the trial runs on premium), else the tier. An older server: «Premium» / «Basic».
+    readonly property bool onTrial: tierAccess.trial === true
+    readonly property string tierName: String(tierAccess.planLabel || "") !== "" ? String(tierAccess.planLabel)
+                                       : onTrial ? qsTr("Пробный Premium")
+                                       : tierKind === "basic" ? "Basic" : "Premium"
+    // «до 14.01.2027»; the promised day: «обещанный день до 04.12 в 14:05»
+    readonly property string tierDetail: {
+        if (accessPromised) {
+            const p = isoDate(promisedDay.activeUntil || tierAccess.endsAt)
+            return p ? qsTr("обещанный день до %1 в %2").arg(Qt.formatDateTime(p, "dd.MM")).arg(Qt.formatDateTime(p, "HH:mm"))
+                     : qsTr("обещанный день")
+        }
+        const d = isoDate((onTrial && tierAccess.trialEndsAt) || tierAccess.endsAt || (hasEngine ? TribeEngine.subExpiresAt : ""))
+        return d ? qsTr("до %1").arg(Qt.formatDateTime(d, "dd.MM.yyyy")) : ""
+    }
+    // features.tiers_ui (/v1/config, default false) draws the tier line, badges, locks and the Premium sheet
+    readonly property bool tiersUi: tierAccess.ui === true
+    readonly property bool showTierLine: tiersUi && tierKnown && subLoadedNow && !subExpired
+    // the end of access said honestly (lab section 6): the grace hour while the tunnel holds, then the moment it ended
+    readonly property string accessCaption: {
+        const st = String(tierAccess.state || "")
+        const end = isoDate(tierAccess.endsAt)
+        if (!end) return ""
+        if (st === "grace") {
+            const g = isoDate(tierAccess.graceUntil)
+            if (!g)
+                return qsTr("Доступ закончился в %1").arg(Qt.formatDateTime(end, "HH:mm"))
+            // a grace that ends on another day (24 h for builds before the short grace) says its date
+            return g.toDateString() === end.toDateString()
+                   ? qsTr("Доступ закончился в %1 — VPN отключится в %2").arg(Qt.formatDateTime(end, "HH:mm")).arg(Qt.formatDateTime(g, "HH:mm"))
+                   : qsTr("Доступ закончился в %1 — VPN до %2, %3").arg(Qt.formatDateTime(end, "HH:mm"))
+                         .arg(Qt.formatDateTime(g, "dd.MM")).arg(Qt.formatDateTime(g, "HH:mm"))
+        }
+        if (st === "expired")
+            return qsTr("Доступ закончился %1 в %2").arg(Qt.formatDateTime(end, "dd.MM")).arg(Qt.formatDateTime(end, "HH:mm"))
+        return ""
+    }
+    // «Обещанный платёж — ещё 1 день» (plan 3, 18.7; contract 1.23.0): drawn only when the server says available and
+    // features.promised_day is on; its words come from the server (access.promised_day.label / note)
+    readonly property bool showPromise: subExpired && promisedDay.available === true && tierAccess.promisedDayOn === true
+    readonly property bool promiseBusy: hasEngine && TribeEngine.promisedDayBusy === true
+    // the server's renewal button (access.cta): the same words on every platform; absent - today's gold CTA
+    readonly property bool serverCta: accessCta.present === true
 
     // AVPN: центр уведомлений — счётчик непрочитанных. Реальные пуши (#9) идут через мост
     // AvpnPush (APNs/FCM → C++ → QML). В dev-превью моста нет → фолбэк 2 (mock-бейдж).
@@ -174,6 +237,7 @@ PageType {
     // CTA и update-баннер подавлены (гейты ниже), подпись у орба объясняет причину.
     readonly property bool whitelistModeNow: root.hasEngine && TribeEngine.whitelistMode === true
     readonly property bool subExpired: root.hasEngine && !root.whitelistModeNow && (root.transferredAwayNow
+                              || root.tierAccess.devExpired === true   // developer builds' tier patch only (test rig)
                               || root.subMissingNow
                               || (TribeEngine.daysLeft >= 0 && (!root.subActive
                               || (TribeEngine.daysLeft === 0)
@@ -190,7 +254,8 @@ PageType {
     function fmtTrafficLeft() {
         if (!hasEngine) return "3.2 GB"                // dev-превью: литеральный фолбэк
         if (!subLoadedNow) return subOfflineNow ? qsTr("Нет связи") : qsTr("Загрузка…")
-        if (!(trafficLimitB > 0)) return "∞"           // безлимит (подписка загружена, лимит 0)
+        // безлимит (подписка загружена, лимит 0): «UNLIM» (owner 02.12, plan 18.8 - also the trial)
+        if (!(trafficLimitB > 0)) return "UNLIM"
         var leftB = Math.max(0, trafficLimitB - trafficUsedB)
         if (isNaN(leftB)) return "∞"
         var gib = leftB / 1073741824                   // 1024³
@@ -224,6 +289,7 @@ PageType {
         // + 56 (кольцо 32 + зазор lg) — база на 72 ниже старой (76)
         var orbBase = safeTop + 16 + 40 + 24 + 68 + 56
         var captionBottom = orbBase + 256 + 30 + 18   // орб + отступ подписи + высота подписи
+                            + (root.showTierLine ? root.tierLineRoom : 0)   // AVPN two tiers: the tier line under it
         var maxShift = bottomBlock.y - captionBottom - 24
         // прежний целевой сдвиг (~20% высоты − 44) уменьшен ещё на 72 — ровно настолько сцену
         // уже опустил баннер сверху (итого −116)
@@ -237,7 +303,10 @@ PageType {
     readonly property real sceneRoom: bottomBlock.y - (autoVpnCard.y + autoVpnCard.height)
                                       - (32 + Theme.space.lg) - orb.height - 30
                                       - connectCaption.implicitHeight - 16
+                                      - (root.showTierLine ? root.tierLineRoom : 0)
     readonly property real sceneDeficit: isMobile ? Math.max(0, -sceneRoom) : 0
+    // AVPN two tiers (lab section 1): the caption rises by 18 and the tier line (24) stands 10 under it - 16 more below
+    readonly property real tierLineRoom: 10 + 24 - 18
     readonly property real sceneOrbSqueeze: Math.min(sceneDeficit, 32 + Theme.space.lg - 16)
     readonly property real sceneCaptionSqueeze: Math.min(sceneDeficit - sceneOrbSqueeze, 30 - 16)
 
@@ -338,6 +407,25 @@ PageType {
             root.ctaLinking = false
             Qt.openUrlExternally(url)
         }
+        // AVPN two tiers: the promised day's answer - a short notice; on "ok" the engine fetches the subscription again
+        // and the screen follows it (the access block, the tier line «обещанный день до …»)
+        function onPromisedDayFinished(outcome) {
+            if (outcome === "ok") {
+                Haptic.play("success")
+                root.pageNotice(qsTr("Обещанный день включён — можно подключаться"))
+                return
+            }
+            Haptic.play("error")
+            // contract 1.23.0: 409 not_expired | debt_unpaid | cooldown | fingerprint_cooldown | no_fingerprint |
+            // traffic_exhausted | ip_limit | capacity | already_granted; 403 blocked | brand; 404 disabled
+            root.pageNotice(outcome === "network" ? qsTr("Нет связи с Tribe — попробуйте ещё раз")
+                            : (outcome === "cooldown" || outcome === "fingerprint_cooldown" || outcome === "already_granted")
+                              ? qsTr("Обещанный день уже был — снова можно позже")
+                            : outcome === "debt_unpaid" ? qsTr("Прошлый обещанный день ещё не оплачен")
+                            : outcome === "not_expired" ? qsTr("Доступ ещё действует")
+                            : outcome === "capacity" ? qsTr("Сейчас все места заняты — попробуйте через несколько минут")
+                            : qsTr("Обещанный день сейчас недоступен"))
+        }
         // AVPN (sub-grace): движок сам погасил туннель — подписка истекла и грейс прошёл.
         // Готовый механизм тостов страницы; подпись у орба дублирует причину (subEnforcedStopNow).
         function onSubscriptionEnforcedStop() {
@@ -399,6 +487,7 @@ PageType {
     component AutoVpnIcon: Item {
         id: avIcon
         property bool active: true
+        property bool locked: false   // AVPN two tiers: Basic - the ball dimmed to .55 (lab card «ru-access»)
         // круглая подложка — РОВНО по контуру шара (совпадающие круги); видна когда шар притушен.
         // Сам Item остаётся 52×52 для выравнивания 1:1 с иконкой карточки сервера
         Rectangle {
@@ -414,7 +503,7 @@ PageType {
             id: ruBall
             width: 2 * Math.round(avIcon.width * 0.87 / 2); height: width
             anchors.centerIn: parent
-            opacity: avIcon.active ? 1.0 : 0.4
+            opacity: avIcon.locked ? 0.55 : (avIcon.active ? 1.0 : 0.4)
             Behavior on opacity { NumberAnimation { duration: Theme.motion.normal } }
             layer.enabled: true
             layer.effect: Fx.OpacityMask {
@@ -670,9 +759,11 @@ PageType {
                 width: 52; height: 52
                 anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                 active: root.ruAccessOn
+                locked: root.ruLocked
             }
             TribeToggle {
                 id: avCardToggle
+                visible: !root.ruLocked   // AVPN two tiers: Basic - the lock below instead of the switch (the switch is kept)
                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                 checked: root.ruAccessOn
                 // тост при переключении убран (реш. 2026-07-02) — состояние видно по текстовке баннера
@@ -683,8 +774,49 @@ PageType {
                     checked = Qt.binding(function() { return root.ruAccessOn })
                 }
             }
+            // AVPN two tiers (plan 18.12, lab card «ru-access»): «Доступ к сайтам РФ» is a Premium right - on Basic a lock in a
+            // 40 circle instead of the switch, «Доступно в тарифе Premium» in gold, a tap opens the Premium sheet. The stored
+            // switch is not touched: after a payment the mode comes back by itself.
+            Rectangle {
+                id: avCardLock
+                visible: root.ruLocked
+                width: 40; height: 40
+                radius: Theme.radius.pill
+                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                color: Theme.color.glass
+                border.width: 1; border.color: Theme.color.border
+                TribeStrokeIcon {
+                    anchors.centerIn: parent
+                    width: 19; height: 19
+                    icon: "lock"
+                    tint: Theme.color.text2
+                    weight: 2
+                }
+            }
+            Column {
+                visible: root.ruLocked
+                anchors.left: avCardIcon.right; anchors.leftMargin: Theme.space.md
+                anchors.right: avCardLock.left; anchors.rightMargin: Theme.space.sm
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 0
+                Text {
+                    width: parent.width
+                    text: qsTr("Доступ к сайтам РФ")
+                    color: "white"; elide: Text.ElideRight
+                    fontSizeMode: Text.HorizontalFit; minimumPixelSize: 10
+                    font.family: Theme.font.display; font.pixelSize: 16; font.weight: Theme.font.wBold
+                }
+                Text {
+                    width: parent.width
+                    text: qsTr("Доступно в тарифе Premium")
+                    color: Theme.color.cta; elide: Text.ElideRight
+                    fontSizeMode: Text.HorizontalFit; minimumPixelSize: 9
+                    font.family: Theme.font.body; font.pixelSize: 11
+                }
+            }
             Column {
                 id: avCardTexts
+                visible: !root.ruLocked
                 // отступы уже (md/sm, не lg/md) — обе текстовки влезают без обрезки // AVPN
                 anchors.left: avCardIcon.right; anchors.leftMargin: Theme.space.md
                 anchors.right: avCardToggle.left; anchors.rightMargin: Theme.space.sm
@@ -720,6 +852,15 @@ PageType {
                     font.family: Theme.font.body; font.pixelSize: 11
                 }
             }
+        }
+        // AVPN two tiers: on Basic the whole card opens the Premium sheet (no switch to press)
+        MouseArea {
+            anchors.fill: parent
+            visible: root.ruLocked
+            cursorShape: Qt.PointingHandCursor
+            Accessible.role: Accessible.Button
+            Accessible.name: qsTr("Доступ к сайтам РФ — доступно в тарифе Premium")
+            onClicked: { Haptic.play("selection"); if (root.tiersUi) root.requestPremiumSheet("ru") }
         }
     }
 
@@ -902,11 +1043,20 @@ PageType {
     Text {
         id: connectCaption
         anchors.horizontalCenter: parent.horizontalCenter
+        // AVPN two tiers: a long line (the end of access with the grace's date) wraps inside the page margins instead
+        // of running past the window's edges
+        width: Math.min(implicitWidth, root.width - 2 * Theme.space.xl)
+        wrapMode: Text.WordWrap
         // мобайл: чуть ниже орба; десктоп: ровно на lg ВЫШЕ карточки — тот же зазор, что чипы↔карточка // AVPN
         anchors.top: root.isMobile ? orb.bottom : undefined
-        anchors.topMargin: 30 - root.sceneCaptionSqueeze
+        anchors.topMargin: 30 - root.sceneCaptionSqueeze - (root.showTierLine ? 18 : 0)
         anchors.bottom: root.isMobile ? undefined : bottomBlock.top
-        anchors.bottomMargin: Theme.space.lg
+        anchors.bottomMargin: Theme.space.lg + (root.showTierLine ? tierLine.height + 10 : 0)
+        // AVPN two tiers: the end of access said honestly (accessCaption) - only where the caption would say the plain
+        // on / off line, never over a phase of the connection
+        readonly property bool accessShown: root.accessCaption !== "" && !root.waitingNet && !root.verifyingNow
+                                            && !root.nextPathNow && !root.whitelistModeNow && !root.engineOwnStopping
+                                            && !root.showBusy
         z: 30; horizontalAlignment: Text.AlignHCenter
         // AVPN (sub-grace): движок сам отключил по истечению подписки → показываем причину
         // (CTA «Продлить доступ» уже есть ниже — subExpired ведёт на золотую кнопку).
@@ -930,6 +1080,7 @@ PageType {
                                  : root.attemptTotalNow > 1 ? qsTr("Ищем рабочий сервер — пробуем %1 из %2")
                                                                   .arg(root.attemptCheckedNow).arg(root.attemptTotalNow)
                                  : qsTr("Подключаемся…"))
+              : connectCaption.accessShown ? root.accessCaption
               : root.isOn ? (root.noNetHeld ? qsTr("Нет сети — VPN продолжит, когда сеть вернётся")
                              : root.liveDeadNow ? qsTr("Подключено, трафик не проходит")
                                                 : qsTr("Защита активна — ваше соединение безопасно"))
@@ -937,7 +1088,25 @@ PageType {
                                                      : qsTr("Подключиться — нажмите кнопку выше"))
         color: (root.whitelistModeNow || root.nextPathNow || (root.isOn && root.liveDeadNow && !root.noNetHeld))
                ? Theme.color.warning : root.slate400
+        // AVPN two tiers: the end of access is said in the warning tone
+        Binding on color { when: connectCaption.accessShown; value: Theme.color.warning }
         font.family: Theme.font.body; font.pixelSize: Theme.font.monoData; font.weight: Theme.font.wMedium
+    }
+
+    // AVPN two tiers (plan 1.2, lab section 1): the tier under the caption - «Premium · до 14.01.2027», «Пробный Premium ·
+    // до …», «Basic · до …», «Premium · обещанный день до 04.12 в 14:05». Only when the server sends the tier.
+    TribeTierLine {
+        id: tierLine
+        visible: root.showTierLine
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.top: root.isMobile ? connectCaption.bottom : undefined
+        anchors.topMargin: 10
+        anchors.bottom: root.isMobile ? undefined : bottomBlock.top
+        anchors.bottomMargin: Theme.space.lg
+        z: 30
+        kind: root.tierKind
+        name: root.tierName
+        detail: root.tierDetail
     }
 
     // ── низ: карточка сервера + кнопка обновить (z30 — выше основания гор) ──
@@ -1029,38 +1198,16 @@ PageType {
                                                  infoCol.dead, Number(TribeEngine.liveRttMs), Number(TribeEngine.liveBars),
                                                  root.curNode.measuredRttMs === undefined ? -1 : Number(root.curNode.measuredRttMs))
                         : ({ ms: -1, bars: -1, failed: false })
-                    readonly property real cellH: onlineBadge.implicitHeight
+                    readonly property real cellH: Theme.badge.height
 
                     Item {
                         id: cluster
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        width: (sigCol.visible ? sigCol.width : 0)
-                               + (badgeCol.visible ? badgeCol.width : 0)
-                               + (sigCol.visible && badgeCol.visible ? Theme.space.sm : 0)
+                        // AVPN two tiers (owner 02.12): ONLINE left the cluster for the badge row under the name
+                        // ([Premium] [protocol] [ONLINE]); the cluster is the signal alone
+                        width: sigCol.visible ? sigCol.width : 0
                         height: 2 * infoCol.cellH + Theme.badge.stackGap
-
-                        // ── ONLINE (на линии палочек) ──
-                        Column {
-                            id: badgeCol
-                            visible: root.dataFlowingNow
-                            anchors.right: sigCol.visible ? sigCol.left : parent.right
-                            anchors.rightMargin: sigCol.visible ? Theme.space.sm : 0
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: Theme.badge.stackGap
-                            Item {
-                                width: onlineBadge.implicitWidth; height: infoCol.cellH
-                                TribeLabelBadge {
-                                    id: onlineBadge
-                                    anchors.right: parent.right
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    label: qsTr("ONLINE")
-                                    fg: Theme.color.connected
-                                    fill: Theme.color.badgeOn
-                                }
-                            }
-                            Item { width: onlineBadge.implicitWidth; height: infoCol.cellH } // линия мс
-                        }
 
                         // ── палочки (верх) и мс (низ) — на линиях бейджей ──
                         Column {
@@ -1075,7 +1222,8 @@ PageType {
                                 LoadBars {
                                     id: topBars
                                     anchors.right: parent.right
-                                    anchors.verticalCenter: parent.verticalCenter
+                                    // owner 02.12: the bars stand on the base line of their cell, as in every list
+                                    anchors.bottom: parent.bottom
                                     // мёртвая связь → красные; своя нода — живая проба (мин. 1), провайдерская —
                                     // цифра сканера или пустой трек (nodeFigure). // AVPN
                                     failed: infoCol.fig.failed === true
@@ -1160,11 +1308,21 @@ PageType {
                             // EFFECTIVE visibility (it includes this row's), so the row reading it was a binding loop
                             // that also kept the row hidden when the protocol came after it (android1 D3, shot 29)
                             readonly property bool hasProto: root.shownProto.length > 0
+                            // AVPN two tiers (owner 02.12): one badge row under the name - [Premium] [protocol] [ONLINE],
+                            // small badges so the row fits beside the signal; no «Авто» caption
+                            readonly property bool premium: root.curNode.hasNode && root.curNode.premium === true
                             width: parent.width
-                            visible: hasProto || subText.text.length > 0
+                            visible: hasProto || premium || root.dataFlowingNow || subText.text.length > 0
                             spacing: Theme.space.sm
+                            TribePremiumBadge {
+                                id: premiumBadge
+                                small: true
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: subRow.premium
+                            }
                             TribeLabelBadge {
                                 id: protoBadge
+                                small: true
                                 anchors.verticalCenter: parent.verticalCenter
                                 visible: subRow.hasProto
                                 readonly property bool xray: root.shownProto === "xray"
@@ -1177,13 +1335,26 @@ PageType {
                                 fg: xray ? Theme.color.xray : Theme.color.accent
                                 fill: xray ? Theme.color.badgeXray : Theme.color.badgeAccent
                             }
+                            // «Данные идут» (5.1.108, dataFlowing) - the same ONLINE as the server list, now in the row
+                            TribeLabelBadge {
+                                id: onlineBadge
+                                small: true
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: root.dataFlowingNow
+                                label: qsTr("ONLINE")
+                                fg: Theme.color.connected
+                                fill: Theme.color.badgeOn
+                            }
                             Text {
                                 id: subText
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: subRow.width - (subRow.hasProto ? protoBadge.width + subRow.spacing : 0)
+                                                    - (premiumBadge.visible ? premiumBadge.width + subRow.spacing : 0)
+                                                    - (onlineBadge.visible ? onlineBadge.width + subRow.spacing : 0)
                                 visible: text.length > 0
                                 elide: Text.ElideRight
-                                text: root.curNode.hasNode ? (root.curNode.auto === true && !root.choiceElsewhere ? qsTr("Авто") : "")
+                                // owner 02.12 (plan 18.6): no «Авто» under the server's name
+                                text: root.curNode.hasNode ? ""
                                       : !root.subLoadedNow ? (root.subOfflineNow ? qsTr("Повторяем автоматически")
                                                                                  : qsTr("Секунду…"))
                                       // one text in Auto, as the Auto card of the server list (U4/V5)
@@ -1243,7 +1414,8 @@ PageType {
         // тап перепроверяет только когда подключены. // AVPN
         TribeServiceChips {
             width: parent.width
-            visible: root.hasEngine
+            // AVPN two tiers (lab section 6): while access is over the chips give way to the promised day's button
+            visible: root.hasEngine && !root.showPromise
                      && TribeEngine.serviceStatus !== undefined && TribeEngine.serviceStatus.length > 0
             opacity: root.isOn ? 1.0 : 0.4   // не подключены → серые/неактивные
             model: root.hasEngine ? TribeEngine.serviceStatus : []
@@ -1285,10 +1457,40 @@ PageType {
         // иначе      → кнопка «Обновить подключение» (ротация ноды).
         // ────────────────────────────────────────────────────────────────────
 
+        // AVPN two tiers (plan 3, 18.7; lab section 6): «Обещанный платёж — ещё 1 день» - a button in the frame of the
+        // scene buttons above the gold one, the same words on every platform. The server decides whether it is offered
+        // (access.promised_day); the answer comes as promisedDayFinished (Connections above).
+        TribePromisedDayButton {
+            width: parent.width
+            visible: root.showPromise
+            mode: root.promiseBusy ? "run" : "ready"
+            title: String(root.promisedDay.label || "")
+            note: String(root.promisedDay.note || "")
+            onClicked: if (root.hasEngine) TribeEngine.requestPromisedDay()
+        }
+
+        // AVPN two tiers (plan 18.3, owner 02.12): the server's renewal button (access.cta) - «Как продлить доступ» and
+        // «Тарифы и оплата — на сайте tribevpn.com», the same on every platform including iPhone; it opens the cabinet
+        // through the one-time web link (as the desktop's button always did). kind "info" = the same words, no action
+        // (the App Store fallback without a release). Without access.cta the gold button below is today's.
+        TribeGoldCta {
+            width: parent.width
+            visible: root.subExpired && root.serverCta
+            text: String(root.accessCta.label || "") !== "" ? String(root.accessCta.label) : qsTr("Как продлить доступ")
+            note: String(root.accessCta.note || "") !== "" ? String(root.accessCta.note) : qsTr("Тарифы и оплата — на сайте tribevpn.com")
+            interactive: String(root.accessCta.kind || "") !== "info"
+            onClicked: {
+                if (!root.hasEngine || root.ctaLinking) return
+                Haptic.play("medium")
+                root.ctaLinking = true
+                TribeEngine.requestCabinetLink("renew")   // the answer comes in onCabinetLinkReady (ctaLinking)
+            }
+        }
+
         // ЗОЛОТАЯ CTA «Обновить ключ» — в личный кабинет с JWT-авторизацией (триал исчерпан). // AVPN
         Rectangle {
             id: ctaBtn
-            visible: root.subExpired
+            visible: root.subExpired && !root.serverCta   // AVPN two tiers: the server's button replaces it
             width: parent.width; height: 52; radius: Theme.radius.lg
             gradient: Gradient {
                 GradientStop { position: 0.0; color: ctaMa.pressed ? Theme.color.ctaDeep : Theme.color.cta }

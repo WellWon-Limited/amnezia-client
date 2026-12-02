@@ -25,6 +25,7 @@
 #include "VpnConnectionTunnelControl.h"
 #include "UpstreamEngine.h"  // AVPN upstream nodes: verdict / network key / status rules (pure)
 #include "WhoamiVerdict.h"   // plan v3 step 5: honest "Connected" (GET /v1/whoami verdict)
+#include "TierAccess.h"      // AVPN two tiers (contract 1.23.0): tier, access block, locked nodes (pure)
 
 #include "core/protocols/vpnProtocol.h" // AVPN: Vpn::ConnectionState
 #include "core/utils/errorCodes.h"      // AVPN: amnezia::ErrorCode
@@ -286,6 +287,20 @@ class AvpnEngineQml : public QObject {
     // 13+ at N = 0, where the apps layer alone works): the main screen's caption says so. The budget can change with the
     // server's number (and a developer build's control file): notified with the value.
     Q_PROPERTY(bool bypassSitesDirect READ bypassSitesDirect NOTIFY bypassMasterOnChanged)
+    // AVPN two tiers (plan 2026-12-02-premium-tiers.md 18.12): the tier's right to «Доступ к сайтам РФ» - the server's
+    // access.features.ru_direct, stored (BypassMaster.h kRuDirectKey), true when the server sends none. The card shows
+    // a lock when false; the switch (bypassMasterOn) is kept and the mode returns by itself with the right.
+    Q_PROPERTY(bool ruDirectAllowed READ ruDirectAllowed NOTIFY bypassMasterOnChanged)
+    // AVPN two tiers (contract 1.23.1, TierAccess.h): one map for the UI - { ui (features.tiers_ui), promisedDayOn
+    // (features.promised_day), known, tier: premium|basic|"", hasAccess, state, endsAt, graceUntil, ruDirect,
+    // ruDirectKnown, ruDirectReason, cta: { present, label, note, kind }, promisedDay: { present, available, reason,
+    // nextAvailableAt, activeUntil, debtDays, label, note }, hasStats, servers, countries, ownServers, trial,
+    // trialEndsAt, planLabel,
+    // lockedNodes: [ { key, name, countryCode, region, proto, location, hostId } ] }. Every field absent on an older
+    // server: known false, no cta, no promised day, no locked nodes - the screens behave as before.
+    Q_PROPERTY(QVariantMap tierAccess READ tierAccess NOTIFY tierAccessChanged)
+    // «Обещанный платёж»: POST /v1/subscription/promised-day in flight (the button shows its progress line)
+    Q_PROPERTY(bool promisedDayBusy READ promisedDayBusy NOTIFY tierAccessChanged)
     Q_PROPERTY(bool selfUpdateBusy READ selfUpdateBusy NOTIFY selfUpdateChanged)
     Q_PROPERTY(bool selfUpdateBackground READ selfUpdateBackground NOTIFY selfUpdateChanged)
     Q_PROPERTY(QString selfUpdateStage READ selfUpdateStage NOTIFY selfUpdateChanged)
@@ -847,6 +862,19 @@ public:
     // только по кнопке «Продлить» ВНУТРИ кабинета). Параметр уходит в URL как &intent=…, читает web.
     Q_INVOKABLE void requestCabinetLink(const QString &intent = QString());
 
+    // AVPN two tiers: see Q_PROPERTY tierAccess / ruDirectAllowed / promisedDayBusy above.
+    QVariantMap tierAccess() const;
+    bool ruDirectAllowed() const;
+    bool promisedDayBusy() const { return m_promisedDayBusy; }
+    bool tiersUi() const; // /v1/config features.tiers_ui (default false)
+    // A node of our own Premium servers (subscription nodes[].tier, TierAccess.h): the [Premium] badge of the Scanner rows
+    // (the server list and the card read nodePool / currentNode .premium). False on an older server.
+    Q_INVOKABLE bool nodePremium(const QString &nodeId) const;
+    // «Обещанный платёж — ещё 1 день» (plan section 3): POST /v1/subscription/promised-day { operation_id } - one id per
+    // press, reused by retries for 10 minutes (TierAccess.h). Async; the answer comes as promisedDayFinished(outcome):
+    // "ok" | the server's 409/403 code | "network". On "ok" the subscription is fetched again.
+    Q_INVOKABLE void requestPromisedDay();
+
     // AVPN (Task 9 — APNs): зарегистрировать push device token на бэке (POST /v1/devices/push-token,
     // Bearer = authToken()). body {token, platform:"ios", environment, app_version}. АСИНХРОННО (как
     // refreshAccount, без nested loop). environment: "sandbox"|"production" (TestFlight/Debug vs App
@@ -996,6 +1024,12 @@ signals:
     void selfUpdateChanged();
     void autoUpdateChanged();
     void bypassMasterOnChanged();
+    // AVPN two tiers: the tier / access block / locked nodes / promised-day progress changed (Q_PROPERTY tierAccess)
+    void tierAccessChanged();
+    // AVPN two tiers: the answer of requestPromisedDay ("ok" | code | "network")
+    void promisedDayFinished(const QString &outcome);
+    // AVPN two tiers (18.12): Premium -> Basic while «Доступ к сайтам РФ» is on - the one-time top shade (PageStart)
+    void ruDirectRevoked();
     void rollbackNoticeChanged();
     void changed();
     void error(const QString &message);
@@ -1814,6 +1848,20 @@ private:
     bool                         m_wakeRestartPending = false;
     int                          m_wakeTries = 0;
     bool                         m_transferredAway = false; // AVPN: 410 transferred (подписка уехала на другое устройство)
+    // AVPN two tiers (contract 1.23.0): the last parsed tier / access block and our Premium node ids (nodes[].tier) of
+    // the subscription in force - display only, the pool is the engine's. Fed by every parsed body (LKG, bootstrap,
+    // refresh) through noteTierAccess; "live" re-applies the RU split when the tier's right changes.
+    avpn::TierAccess             m_tierAccess;
+    QSet<QString>                m_premiumNodeIds;
+    bool                         m_promisedDayBusy = false;
+    void noteTierAccess(const QByteArray &body, bool live);
+#ifdef AVPN_DEV_TOOLS
+    QByteArray                   m_lastTierBody;      // the dev tier patch re-applies on top of it (noteTierAccess)
+    QDateTime                    m_devTierStamp;
+    bool                         m_devExpired = false; // the patch's dev_expired / dev_sheet (tierAccess map)
+    bool                         m_devForceUi = false; // a patch is present: features.tiers_ui / promised_day on
+    QString                      m_devSheet;
+#endif
     int                          m_pendingRedeemAttempts = 0; // AVPN: ретраи redeemTransfer, пока движок занят bootstrap'ом (холодный старт по диплинку)
     QString                      m_pendingRedeemToken;        // AVPN: токен с уже запланированным busy-ретраем (второй таймер не плодим)
     QString                      m_lastRedeemedToken;         // AVPN: успешно принятый токен — дедуп повторных сканов того же QR (иначе 401-тост поверх успеха)

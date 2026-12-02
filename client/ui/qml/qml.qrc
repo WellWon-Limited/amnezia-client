@@ -126,6 +126,12 @@
         <file>Tribe/components/TribeIncidentBanner.qml</file>
         <file>Tribe/components/TribeTransportSelector.qml</file>
         <file>Tribe/components/TribeLabelBadge.qml</file>
+        <file>Tribe/components/TribePremiumBadge.qml</file>
+        <file>Tribe/components/TribeLockedRow.qml</file>
+        <file>Tribe/components/TribeGoldCta.qml</file>
+        <file>Tribe/components/TribeLockSheet.qml</file>
+        <file>Tribe/components/TribePromisedDayButton.qml</file>
+        <file>Tribe/components/TribeTierLine.qml</file>
         <file>Tribe/components/TribeTransportBadge.qml</file>
         <file>Tribe/components/TribeScanRow.qml</file>
         <file>Tribe/components/TribeBorderRunner.qml</file>

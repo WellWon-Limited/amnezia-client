@@ -16,6 +16,7 @@
 //                    key's values from rowsByKey: the order taken at open, ServerListOrder.js) - opened first if needed.
 //   choose {id|row}  PageServersTribe.tapRow(row values) - the row's tap; auto = tapAuto() (the «Авто» card);
 //   mode {value}     PageServersTribe.tapMode(value) -> TribeTransportSelector.tapSegment (the segment's tap).
+//   country {key}    PageServersTribe.tapCountry(key) - a country row's tap (the panel's level; "" = the countries).
 //   scan.*           the Scanner page (one screen: the scope choice, then the result) and its one pinned button:
 //                    select {scope} = the scope row's tap, PageScannerTribe.select(scope) - the selection only, on the
 //                    choice; start = the button pressed for what it says now (TribeScanBar action() + fire(): the
@@ -98,6 +99,7 @@ private:
     QJsonObject cmdChoose(const QJsonObject &args, QString *err);
     QJsonObject cmdAuto(QString *err);
     QJsonObject cmdMode(const QJsonObject &args, QString *err);
+    QJsonObject cmdCountry(const QJsonObject &args, QString *err);
     QJsonObject cmdScanOpen(QString *err);
     QJsonObject cmdScanSelect(const QJsonObject &args, QString *err);
     QJsonObject cmdScanStart(QString *err);

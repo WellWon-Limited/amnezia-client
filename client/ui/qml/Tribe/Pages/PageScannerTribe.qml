@@ -41,6 +41,9 @@ PageType {
     signal back()                 // -> home (PageStart.goAvpnTab(0))
     signal requestServerPicker()  // -> the servers page it was opened from
     signal requestTab(int index)  // -> the chat (tab 1) it was opened from
+    // plan 18.4/18.13: a locked row (our server this device's tier does not open) was tapped - PageStart opens the
+    // global Premium sheet (TribeLockSheet); reason "locked"
+    signal requestPremiumSheet(string reason)
 
     property string origin: "home"        // "home" | "servers" | "chat"
 
@@ -421,6 +424,8 @@ PageType {
         target: typeof TribeEngine !== "undefined" ? TribeEngine : null
         ignoreUnknownSignals: true
         function onScannerReturnHomeRequested() { if (!returnHomeTimer.running) returnHomeTimer.start() }
+        // two tiers: the Premium marks (nodePremium) and the locked servers (tierAccess.lockedNodes) came or changed
+        function onTierAccessChanged() { root.syncRows() }
     }
     // the server switched the Scanner off while the page is open (scanner_off, then scannerEnabled false): leave
     readonly property bool scannerOn: ScanSwitches.scanner
@@ -451,8 +456,18 @@ PageType {
             bars: Number(r.bars || 0), ms: r.ms === undefined ? -1 : Number(r.ms),
             fromCache: f.cache === true, dimmed: f.dimmed === true, tappable: f.not_tappable !== true,
             verifying: f.verifying === true, current: f.current === true,
-            unverified: f.unverified === true, liveUnverified: f.live_unverified === true, crowd: f.crowd === true
+            unverified: f.unverified === true, liveUnverified: f.live_unverified === true, crowd: f.crowd === true,
+            premium: premiumOf(String(r.id || ""))
         }
+    }
+    // plan 18.5: our own Premium server wears [Premium] first on its badge line; a provider row ("up:" id) never. An
+    // older binary without nodePremium: no badge.
+    function premiumOf(id) {
+        if (id === "" || id.indexOf("up:") === 0)
+            return false
+        if (typeof TribeEngine === "undefined" || typeof TribeEngine.nodePremium !== "function")
+            return false
+        return TribeEngine.nodePremium(id) === true
     }
     // The list is the machine's (ScanMachine.h syncList, owner 19.11): between two builds of it (view.list_build) its
     // rows only join its END - a row keeps its index until the list is built again (page open, a scope change, a new
@@ -489,6 +504,82 @@ PageType {
         liveIndex = live
         allCache = src.length > 0 && cacheAll
         anyCrowd = crowd
+        placeLocked()
+    }
+
+    // ── locked rows (plan 18.13): Basic sees our servers IN PLACE among the result's rows, each after the last row of
+    // its country (else at the end), with [Premium] [transport] and a lock - no ping, no figure (the device has no key
+    // there; the list comes from the server without addresses: TribeEngine.tierAccess.lockedNodes). They live in their
+    // own model, never in rowsModel: the machine's diffing (syncRows), liveFirst / liveIndex, otherCount («ДОСТУПНЫ
+    // СЕЙЧАС», «Сканировать снова») and the rings' count (view.available) never see them. The result rows only take a
+    // shift (the locked rows placed before them) into their y. Only on a result with rows of its own; never on the
+    // choice. An older server or binary (no lockedNodes): nothing changes.
+    ListModel { id: lockedModel }
+    property var lockedShift: []          // result row index -> locked rows placed before it
+    readonly property bool lockedOn: !emptyResult && otherCount > 0
+    onLockedOnChanged: placeLocked()
+    onScopeChanged: placeLocked()
+    function shiftAt(i) { return (i >= 0 && i < lockedShift.length) ? lockedShift[i] : 0 }
+    // the locked servers of a scope: «Все страны» - all, a country - that country's, the white lists - none
+    function lockedFor(sc) {
+        const ta = typeof TribeEngine !== "undefined" ? TribeEngine.tierAccess : undefined
+        const raw = ta ? ta.lockedNodes : undefined
+        const n = (raw && raw.length) ? raw.length : 0
+        const out = []
+        if (sc === "whitelist")
+            return out
+        const want = sc.toUpperCase()
+        for (let i = 0; i < n; ++i) {
+            const x = raw[i]
+            if (!x) continue
+            const cc = String(x.countryCode || "").toUpperCase()
+            if (want === "" || cc === want)
+                out.push({ key: String(x.key || ("lock:" + i)), name: String(x.name || cc), cc: cc,
+                           proto: String(x.proto || "awg") })
+        }
+        return out
+    }
+    function placeLocked() {
+        const want = lockedOn ? lockedFor(scope) : []
+        const n = rowsModel.count
+        const lastOf = {}
+        for (let i = 0; i < n; ++i) {
+            const cc = String(rowsModel.get(i).cc || "").toUpperCase()
+            if (cc !== "") lastOf[cc] = i
+        }
+        const byAfter = {}
+        for (let k = 0; k < want.length; ++k) {
+            const a = lastOf[want[k].cc] !== undefined ? lastOf[want[k].cc] : n - 1
+            if (!byAfter[a]) byAfter[a] = []
+            byAfter[a].push(k)
+        }
+        // the merged order: every result row, then the locked rows anchored after it (in the server's order)
+        const shift = []
+        let p = 0
+        for (let i = 0; i < n; ++i) {
+            shift.push(p - i)
+            ++p
+            const after = byAfter[i] || []
+            for (let j = 0; j < after.length; ++j)
+                want[after[j]].pos = p++
+        }
+        if (n === 0)
+            want.length = 0
+        if (shift.join(",") !== lockedShift.join(","))
+            lockedShift = shift
+        // the model keeps the server's order: a moved row changes only its pos (its slot slides), a changed set rebuilds
+        let same = lockedModel.count === want.length
+        for (let k = 0; same && k < want.length; ++k)
+            same = lockedModel.get(k).key === want[k].key
+        if (!same) {
+            lockedModel.clear()
+            for (let k = 0; k < want.length; ++k)
+                lockedModel.append(want[k])
+            return
+        }
+        for (let k = 0; k < want.length; ++k)
+            if (!sameItem(want[k], lockedModel.get(k)))
+                lockedModel.set(k, want[k])
     }
 
     // the choice's selected row brought into the list's view (Back from a result of a country far down the list left it
@@ -901,7 +992,8 @@ PageType {
                         readonly property real pitch: Theme.scan.rowHeight + resultCol.spacing
                         visible: rowsModel.count > 0
                         width: parent.width
-                        height: Math.max(0, rowsModel.count * pitch - resultCol.spacing)
+                        // + the locked rows placed among them (plan 18.13; none on an older server)
+                        height: Math.max(0, (rowsModel.count + lockedModel.count) * pitch - resultCol.spacing)
                         // the lines under the rows (wait line, legend, «Найти ещё») slide with the list's growth
                         Behavior on height {
                             enabled: !Theme.motion.reduceMotion
@@ -912,11 +1004,21 @@ PageType {
                             delegate: ScanRowSlot {
                                 liveSlot: false
                                 liveFirst: false
+                                shift: root.shiftAt(index)
                                 scanning: root.scanning
                                 rowWidth: rowsBox.width
                                 pitch: rowsBox.pitch
                                 gap: resultCol.spacing
                                 onRowTapped: (rid) => root.tapRow(rid)
+                            }
+                        }
+                        Repeater {
+                            model: lockedModel
+                            delegate: LockedSlot {
+                                rowWidth: rowsBox.width
+                                pitch: rowsBox.pitch
+                                gap: resultCol.spacing
+                                onRowTapped: root.requestPremiumSheet("locked")
                             }
                         }
                     }
@@ -1216,6 +1318,7 @@ PageType {
         property bool liveFirst: false
         property int liveAt: 0          // the live slot shows the model's row at this index (the result: 0 while liveFirst)
         property bool scanning: false
+        property int shift: 0           // the result: locked rows placed before this row (plan 18.13)
         property real rowWidth: 0
         property real pitch: 0
         property real gap: 0
@@ -1224,7 +1327,12 @@ PageType {
                                               : !(liveFirst && index === 0)
         width: rowWidth
         height: Theme.scan.rowHeight
-        y: liveSlot ? 0 : (index - (liveFirst ? 1 : 0)) * pitch
+        y: liveSlot ? 0 : (index - (liveFirst ? 1 : 0) + shift) * pitch
+        // a row's index never changes; only a locked row placed before it moves it - it slides one pitch
+        Behavior on y {
+            enabled: !slot.liveSlot && !Theme.motion.reduceMotion
+            NumberAnimation { duration: Theme.motion.normal; easing.type: Easing.OutCubic }
+        }
         visible: mine
         Loader {
             anchors.fill: parent
@@ -1262,10 +1370,48 @@ PageType {
                     liveUnverified: slot.model.liveUnverified ?? false
                     unverified: slot.model.unverified ?? false
                     crowd: slot.model.crowd ?? false
+                    premium: slot.model.premium ?? false
                     whitelist: slot.model.cc === ""
                     onTapped: slot.rowTapped(slot.model.rid ?? "")
                 }
             }
+        }
+    }
+
+    // One locked row of the result (plan 18.13, TribeLockedRow): our server this device's tier does not open, at its
+    // place among the rows (the model's pos), with the rows' arrive animation; a tap asks for the Premium sheet.
+    component LockedSlot: Item {
+        id: lslot
+        required property var model
+        property real rowWidth: 0
+        property real pitch: 0
+        property real gap: 0
+        signal rowTapped()
+        width: rowWidth
+        height: Theme.scan.rowHeight
+        // pos counts the live row of a liveFirst result too (it stands in its own slot above): the same offset as
+        // ScanRowSlot's
+        y: ((lslot.model.pos ?? 0) - (root.liveFirst ? 1 : 0)) * pitch
+        Behavior on y {
+            enabled: !Theme.motion.reduceMotion
+            NumberAnimation { duration: Theme.motion.normal; easing.type: Easing.OutCubic }
+        }
+        opacity: Theme.motion.reduceMotion ? 1 : 0
+        Component.onCompleted: if (!Theme.motion.reduceMotion) lockedArrive.start()
+        ParallelAnimation {
+            id: lockedArrive
+            NumberAnimation { target: lslot; property: "opacity"; from: 0; to: 1; duration: Theme.motion.normal; easing.type: Easing.OutCubic }
+            NumberAnimation { target: lockedLift; property: "y"; from: lslot.gap; to: 0; duration: Theme.motion.normal; easing.type: Easing.OutCubic }
+        }
+        TribeLockedRow {
+            objectName: "scannerLockedRow"
+            anchors.fill: parent
+            transform: Translate { id: lockedLift }
+            label: lslot.model.name ?? ""
+            countryCode: lslot.model.cc ?? ""
+            transport: lslot.model.proto ?? ""
+            whitelist: (lslot.model.cc ?? "") === ""
+            onTapped: lslot.rowTapped()
         }
     }
 

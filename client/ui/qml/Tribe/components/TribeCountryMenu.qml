@@ -26,6 +26,8 @@ Item {
     property string selected: ""        // "" = «Все страны»
     property real menuLift: 4
     property real maxButtonWidth: Theme.scan.menuButtonMax   // the bar narrows it on small screens
+    // owner 02.12 (lab .dd.fixed): > 0 = the button keeps this width (the widest entry), the label left-aligned
+    property real fixedWidth: 0
     readonly property bool opened: panel.opened
     signal chosen(string cc)
 
@@ -71,7 +73,8 @@ Item {
     Rectangle {
         id: btn
         height: Theme.scan.barHeight
-        width: Math.min(root.maxButtonWidth, Math.ceil(btnRow.implicitWidth) + Theme.space.md + 10)
+        width: root.fixedWidth > 0 ? root.fixedWidth
+                                   : Math.min(root.maxButtonWidth, Math.ceil(btnRow.implicitWidth) + Theme.space.md + 10)
         radius: Theme.radius.md
         color: panel.opened ? Theme.color.chipSelected : Theme.color.surface1
         border.width: 1
