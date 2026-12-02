@@ -1514,6 +1514,10 @@ static void checkBlameRule()
     CHECK(avpn::checkFailureBlame(true, 7000, 4000, true, 0, true) == CheckBlame::Path);         // within the stretch grace
     CHECK(avpn::checkFailureBlame(true, 4500, 4000, true, 0, false) == CheckBlame::NetworkChanged); // began on another network
     CHECK(avpn::checkFailureBlame(false, 4500, 4000, true, 0, false) == CheckBlame::NoNetwork);     // no network outranks it
+    // Windows 143 (PC 30.11): no request of the check reached our adapter - not the node's; the default keeps the rule
+    CHECK(avpn::checkFailureBlame(true, 4500, 4000, true, 0, true, false) == CheckBlame::NotRouted);
+    CHECK(avpn::checkFailureBlame(true, 4500, 4000, true, 90000, true, false) == CheckBlame::NotRouted);
+    CHECK(avpn::checkFailureBlame(true, 4500, 4000, true, 100, true, true) == CheckBlame::Path);
 }
 
 static void whitelistTriggerFromOwner()

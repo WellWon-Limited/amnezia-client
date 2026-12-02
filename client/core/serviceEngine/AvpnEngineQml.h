@@ -1125,7 +1125,10 @@ private:
     void checkStalledTunnelAfterThaw(qint64 stallSec, qint64 requestSentMs); // T1: the first status after a return
     qint64 m_verifyWallStartMs = 0;  // R1: wall clock at the start of the data check
     quint64 m_verifyNetGen = 0;      // the network generation at the start of the data check
-    qint64 m_verifyRxStart = -1;     // R1: the tunnel's receive counter then (-1 = unknown)       // (c) of 18.11: a Scanner network notice waits for our tunnel to settle
+    qint64 m_verifyRxStart = -1;     // R1: the tunnel's receive counter then (-1 = unknown)
+    // Windows (143, PC 30.11): did a request of this data check leave while the system routed this app into our adapter
+    // (UplinkMonitor::vpnDefault)? -1 = not judged (other platforms, provider checks, no source), 0 = none yet, 1 = one did.
+    int m_verifyAppPath = -1;       // (c) of 18.11: a Scanner network notice waits for our tunnel to settle
     void guardedStart();   // поднять туннель (startFlow→connect→up): op-in-flight + сторож
     // опустить туннель (requestStop+down): op-in-flight + сторож. why — кто гасит (reliability-кольцо,
     // отчёты); keepEngineSwitch — повтор прерванного свитча движка: цель/бюджет лечения/стрик

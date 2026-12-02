@@ -9211,6 +9211,12 @@ void AvpnEngineQml::verifyAttempt(int epoch)
     const int transferTimeout = int(remaining < 1500 ? 1500 : (remaining > 4000 ? 4000 : remaining));
     req.setTransferTimeout(transferTimeout);
     QNetworkReply *r = m_nam->head(req);
+#if defined(Q_OS_WIN)
+    // Windows (143, PC 30.11): a tiebreak sent while the system routed this app into our adapter is a request of
+    // this check that reached the tunnel (checkFailureBlame NotRouted otherwise).
+    if (m_verifyAppPath == 0 && avpn::UplinkMonitor::instance()->refreshVpnDefault() == 1)
+        m_verifyAppPath = 1;
+#endif
     const qint64 armedMono = m_verifyClock.elapsed();
     const qint64 armedWall = QDateTime::currentMSecsSinceEpoch();
     connect(r, &QNetworkReply::finished, this, [this, r, epoch, transferTimeout, armedMono, armedWall]() {
@@ -9320,7 +9326,8 @@ void AvpnEngineQml::finishVerify(int epoch, bool ok, const QString &failReason)
         const qint64 rxDelta = (st.valid && m_verifyRxStart >= 0) ? st.rxBytes - m_verifyRxStart : -1;
         const avpn::CheckBlame blame = avpn::checkFailureBlame(
             uplinkUp(), QDateTime::currentMSecsSinceEpoch() - m_verifyWallStartMs, m_engine.dataCheckMs(),
-            st.valid && m_verifyRxStart >= 0, rxDelta, m_engine.network().generation == m_verifyNetGen);
+            st.valid && m_verifyRxStart >= 0, rxDelta, m_engine.network().generation == m_verifyNetGen,
+            /*appPathEntered=*/m_verifyAppPath != 0); // Windows: no request reached our adapter = not the node's
         if (blame != avpn::CheckBlame::Path) {
             reliabilityEvent(QStringLiteral("check_not_attributable blame=%1 node=%2 rx_delta=%3 reason=%4")
                                  .arg(QLatin1String(avpn::checkBlameName(blame)), m_engine.currentNodeId())
@@ -9388,6 +9395,7 @@ void AvpnEngineQml::startDataPathVerification()
     // R1: what the attribution gate of a failure needs - the wall clock and the tunnel's receive counter at the start
     m_verifyWallStartMs = QDateTime::currentMSecsSinceEpoch();
     m_verifyNetGen = m_engine.network().generation; // a check judges the network it began on (checkFailureBlame)
+    m_verifyAppPath = -1; // judged only by the whoami check on Windows (startWhoamiVerification)
     {
         const avpn::TunnelStats st = m_tunnel.readStats();
         m_verifyRxStart = st.valid ? st.rxBytes : -1;
@@ -9414,7 +9422,7 @@ void AvpnEngineQml::startWhoamiVerification()
     m_pathCheck = QStringLiteral("checking");
     qInfo() << "[avpn whoami] tunnel up on" << m_engine.currentNodeId() << m_engine.currentNodeProto()
             << "— checking the data path";
-#if defined(Q_OS_ANDROID)
+#if defined(Q_OS_ANDROID) || defined(Q_OS_WIN)
     // Phone 26.11 (the data check with split routes): the service says CONNECTED on the handshake, ~0.1 s after the
     // interface exists, but Android makes the VPN network usable for this app's sockets only after it has installed the
     // network's routes - +0.2-0.3 s with 8 routes, +0.6-1.2 s with 500, +2.1-3.1 s with 1000 (ConnectivityService
@@ -9422,18 +9430,31 @@ void AvpnEngineQml::startWhoamiVerification()
     // be final "no data" within ~1.4 s - the node marked dead. The first request now waits for the system's own report
     // (UplinkMonitor::vpnDefault: the app's default network is the VPN), bounded inside the attempt owner's grace
     // (whoamiUsableWaitMs), and the check's window starts then; a try sent before it anyway is "not yet" (whoamiNext).
+    // Windows (5.1.113 (143), PC 30.11.2026): the same wait on the same bound. The service says connected on the first
+    // handshake (the tunnel service's own socket, which the kill switch always lets out); this app's sockets enter the
+    // TribeVPN adapter only once Windows routes them there with a usable source address - until then the kill switch
+    // refused them on this machine (Qt 99 in ~20 ms, 0 bytes) and the node was written "no data". vpnDefault() is
+    // that fact read from the system (UplinkMonitor.cpp, WinAppPath.h); refreshVpnDefault() reads it now (Android:
+    // the last report, unchanged).
     {
         auto *uplink = avpn::UplinkMonitor::instance();
+        uplink->refreshVpnDefault();
+#if defined(Q_OS_WIN)
+        if (uplink->vpnDefault() != -2)
+            m_verifyAppPath = uplink->vpnDefault() == 1 ? 1 : 0; // this check is judged by where its requests went
+#endif
         const int waitMs = avpn::whoamiUsableWaitMs(m_engine.checkGraceMs());
         if ((uplink->vpnDefault() == 0 || uplink->vpnDefault() == -1) && waitMs > 0) {
             auto *hold = new QObject(this); // one wait: the system's report or the bound, whichever comes first
-            const auto go = [this, epoch, hold](const char *why) {
+            const auto go = [this, epoch, hold, uplink](const char *why) {
                 if (hold->property("done").toBool())
                     return;
                 hold->setProperty("done", true);
                 hold->deleteLater();
+                const QString path = uplink->appPathReason(); // Windows: the fact that held it ("" elsewhere)
                 reliabilityEvent(QStringLiteral("check_waited_usable why=%1 ms=%2")
-                                     .arg(QLatin1String(why)).arg(m_verifyClock.elapsed()));
+                                     .arg(QLatin1String(why)).arg(m_verifyClock.elapsed())
+                                 + (path.isEmpty() ? QString() : QStringLiteral(" path=") + path));
                 m_verifyClock.start(); // the check's window starts when the network is usable (or at the bound)
                 whoamiAttempt(epoch);
             };
@@ -9507,8 +9528,21 @@ void AvpnEngineQml::whoamiAttempt(int epoch)
     QNetworkReply *r = m_nam->get(req);
     // Android (phone 26.11): sent before the system made our VPN network this app's default - its answer is "not yet"
     bool sentBeforeUsable = false;
+    QString pathNote; // Windows: " path=<fact>" for the journal ("" elsewhere)
 #if defined(Q_OS_ANDROID)
     sentBeforeUsable = avpn::UplinkMonitor::instance()->vpnDefault() == 0 || avpn::UplinkMonitor::instance()->vpnDefault() == -1;
+#elif defined(Q_OS_WIN)
+    // Windows (143, PC 30.11): sent before the system routed this app into our adapter - "not yet" the same way; the
+    // journal names the fact that did not hold (WinAppPath.h).
+    {
+        auto *uplink = avpn::UplinkMonitor::instance();
+        const int vd = uplink->refreshVpnDefault();
+        sentBeforeUsable = vd == 0 || vd == -1;
+        if (vd != -2)
+            pathNote = QStringLiteral(" path=") + uplink->appPathReason();
+        if (vd == 1 && m_verifyAppPath == 0)
+            m_verifyAppPath = 1;
+    }
 #endif
     // S3 (device round 5): judged by progress, not by a hard per-request cut. The first byte must come within the
     // whoami share (`left`); once bytes flow, the request lives while they keep coming (no gap longer than
@@ -9552,7 +9586,7 @@ void AvpnEngineQml::whoamiAttempt(int epoch)
     const qint64 armedWall = QDateTime::currentMSecsSinceEpoch();
     const bool otherEdge = base != m_baseUrl;
     connect(r, &QNetworkReply::finished, this,
-            [this, r, epoch, nonce, rx, drain, t0, armedWall, left, otherEdge, sentBeforeUsable]() {
+            [this, r, epoch, nonce, rx, drain, t0, armedWall, left, otherEdge, sentBeforeUsable, pathNote]() {
         r->deleteLater();
         drain();
         if (epoch != m_verifyEpoch || !m_engine.isVerifying())
@@ -9584,7 +9618,7 @@ void AvpnEngineQml::whoamiAttempt(int epoch)
                 .arg(m_verifyClock.elapsed() - t0)
                 .arg(m_verifyAttempts)
                 .arg(otherEdge ? QStringLiteral("other") : QStringLiteral("active"))
-            + QStringLiteral(" sent_ms=%1 usable=%2").arg(t0).arg(sentBeforeUsable ? 0 : 1);
+            + QStringLiteral(" sent_ms=%1 usable=%2").arg(t0).arg(sentBeforeUsable ? 0 : 1) + pathNote;
         // Review N2: cut before a decisive answer and the timer fired late (monotonic or wall clock -
         // the latter also covers device sleep) = the app was suspended mid-request: no evidence.
         // Not counted as a sent request; Connected without the mark; memory and streak untouched.

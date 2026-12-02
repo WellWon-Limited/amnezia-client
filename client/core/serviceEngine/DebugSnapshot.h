@@ -582,7 +582,11 @@ inline int trafficSyncTicks(int configuredTicks, bool uiActive)
 // changed while the check ran (review of the live-loss report, R25: a re-check of a live session begun on Wi-Fi that
 // ended on the mobile network a moment later was written as the mobile network's "no data") - a check judges the
 // network it ran on, and a check that spans two describes neither.
-enum class CheckBlame { Path, NoNetwork, Suspended, ControlPlane, NetworkChanged };
+// NotRouted (Windows 5.1.113 (143), PC 30.11.2026): no request of the check was sent while the system routed this
+// app's traffic into our adapter (UplinkMonitor::vpnDefault, WinAppPath.h) - the requests were refused on this
+// machine before they reached the tunnel, so they say nothing about the node. The caller passes appPathEntered =
+// true where that fact has no source (every platform but Windows): the rule is unchanged there.
+enum class CheckBlame { Path, NoNetwork, Suspended, ControlPlane, NetworkChanged, NotRouted };
 inline const char *checkBlameName(CheckBlame b)
 {
     switch (b) {
@@ -591,13 +595,14 @@ inline const char *checkBlameName(CheckBlame b)
     case CheckBlame::Suspended: return "suspended";
     case CheckBlame::ControlPlane: return "control_plane";
     case CheckBlame::NetworkChanged: return "network_changed";
+    case CheckBlame::NotRouted: return "not_routed";
     }
     return "";
 }
 inline constexpr qint64 kCheckStretchGraceMs = 3000;
 inline constexpr qint64 kCheckTunnelRxProofBytes = 4096;
 inline CheckBlame checkFailureBlame(bool uplinkUp, qint64 wallElapsedMs, qint64 budgetMs, bool statsValid,
-                                    qint64 rxDeltaBytes, bool sameNetwork)
+                                    qint64 rxDeltaBytes, bool sameNetwork, bool appPathEntered = true)
 {
     if (!uplinkUp)
         return CheckBlame::NoNetwork;
@@ -605,6 +610,8 @@ inline CheckBlame checkFailureBlame(bool uplinkUp, qint64 wallElapsedMs, qint64 
         return CheckBlame::NetworkChanged;
     if (wallElapsedMs > budgetMs + kCheckStretchGraceMs)
         return CheckBlame::Suspended;
+    if (!appPathEntered)
+        return CheckBlame::NotRouted;
     if (statsValid && rxDeltaBytes >= kCheckTunnelRxProofBytes)
         return CheckBlame::ControlPlane;
     return CheckBlame::Path;

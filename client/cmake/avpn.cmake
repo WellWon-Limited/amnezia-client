@@ -100,6 +100,7 @@ list(APPEND HEADERS
     ${AVPN_SE}/JournalPolicy.h
     ${AVPN_SE}/TribeJournal.h
     ${AVPN_SE}/UplinkMonitor.h
+    ${AVPN_SE}/WinAppPath.h
     ${AVPN_SE}/SignedContext.h
     ${AVPN_SE}/UpstreamNode.h
     ${AVPN_SE}/UpstreamLeaseWire.h
