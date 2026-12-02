@@ -255,6 +255,8 @@ struct Server {
     int leaseSerial = 0;
     QStringList releasedLeases;
     int cancelReleases = 0; // the next N probe-seat releases are cut by our own tunnel transition (canceled, no answer)
+    int cancelEachRelease = 0; // every release (by its body) is cut this many times first: both resets of a row connect
+    QHash<QByteArray, int> releaseCuts;
     QList<int> releaseStatuses; // the next probe-seat releases are answered with these statuses (nothing released); the API's answers: they carry its mark
     int foreignReleaseBodyBytes = 0; // the size of each foreign answer's body: what a blocking proxy's page costs on the wire
     QList<int> foreignReleaseStatuses; // ... answered by a blocking proxy instead: no X-Tribe-Api mark, nothing released (round 12 R5)
@@ -405,6 +407,11 @@ struct Server {
             if (cancelReleases > 0) {
                 --cancelReleases;
                 out.canceled = true; // status 0: never reached the server
+                return out;
+            }
+            if (releaseCuts.value(r.body) < cancelEachRelease) {
+                ++releaseCuts[r.body];
+                out.canceled = true; // a reset of the connect that followed cut this send
                 return out;
             }
             const QJsonObject rel = QJsonDocument::fromJson(r.body).object();
@@ -1565,7 +1572,7 @@ static void caseCellularBudget()
     const qint64 grant = st ? qint64(st->value("max_bytes").toDouble(-1)) : -1;
     const qint64 a = t.budgetScanBytes; // a fresh hour: A = scan_budget_scan_bytes
     const qint64 slice = m.resp.bytes + t.costTunnelProbeBytes + t.costOutcomesBytes
-                         + t.costBatchBytes + t.costApiBytes;
+                         + t.costBatchBytes + scanSeatReleaseAllowance(t.costApiBytes); // the release chain (02.12)
     CHECK_EQ(grant, a - slice);
 
     const FakeHttp::Sent b = w.http.last("/v1/upstream/lease/probe-batch");
@@ -4302,6 +4309,51 @@ static int logIndexOf(const World &w, const QString &part)
     return -1;
 }
 
+// Owner 02.12, macmini 12:52:12 (5.1.114 dev): a row tapped as the scan ended - the connect it started reset the app's
+// API connections (old tunnel down, new tunnel up), the scan's seat release was cut, its resend was cut at the release's
+// own byte budget (one send's room: "gave_up=1 tries=2") and six provider seats stayed held ~60 s. The release has the
+// whole chain's room now (ScanBudget.h kScanSeatReleaseSends): cut twice, it still lands - with no help from the batch
+// owner's release by operation id (the scanner lives on), and the person's row connect goes on.
+static void caseReleaseAfterRowTapAtScanEnd()
+{
+    g_case = QStringLiteral("release_after_row_tap_at_scan_end");
+    World w;
+    w.liveOn(QStringLiteral("4:xray")); // the VPN is on: a row connect resets the API twice (down, then up)
+    w.start();
+    w.s->open();
+    w.server.cancelEachRelease = 2; // both resets of the connect (old tunnel down, new one up) cut each release once
+    w.run(20000);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+    w.s->tapRow(QStringLiteral("5:xray"));
+    CHECK_EQ(w.engine.rowCalls.size(), 1);
+    QStringList granted;
+    for (const QStringList &l : std::as_const(w.server.opLeases))
+        granted << l;
+    CHECK(!granted.isEmpty());
+    const auto allReleased = [&w, &granted]() {
+        for (const QString &l : granted)
+            if (!w.server.releasedLeases.contains(l))
+                return false;
+        return true;
+    };
+    QElapsedTimer t; // the release's resends wait on real timers (seatReleaseNext spacing: 300, 600 ms)
+    t.start();
+    while (!allReleased() && t.elapsed() < 8000) {
+        w.run(50);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    }
+    CHECK(!w.server.releaseCuts.isEmpty());
+    for (auto it = w.server.releaseCuts.constBegin(); it != w.server.releaseCuts.constEnd(); ++it)
+        CHECK_EQ(it.value(), 2); // every release was cut twice and still landed
+    CHECK(allReleased());
+    CHECK(w.server.releasedOps.isEmpty()); // released by its lease ids, not by the owner's operation-id fallback
+    bool gaveUp = false;
+    for (const QString &l : w.logs)
+        gaveUp = gaveUp || (l.contains(QLatin1String("probe_release")) && l.contains(QLatin1String("gave_up=1")));
+    CHECK(!gaveUp);
+    CHECK(w.logsClean());
+}
+
 // Owner 02.12 (every platform like iOS: a row on the screen is a row a tap can connect). macmini 12:46:14 (5.1.114 dev
 // build without the service's geo sums): the Scanner listed and probed provider rows, the tap was refused
 // "unsupported_proto: node up:53a6... proto 'xray'". Windows without xray_client_windows the same for every provider row.
@@ -4463,7 +4515,7 @@ static void caseBatchOperation()
                     wire += sn.resp.bytes;
                 }
             CHECK(idle == 1);
-            CHECK(firstCut == scanSeatReleaseAllowance(apiBytes)); // 2 x 5 120 for the tuned number, 2 x 10 240 for the default
+            CHECK(firstCut == scanSeatReleaseAllowance(apiBytes)); // 3 x 5 120 for the tuned number, 3 x 10 240 for the default (kScanSeatReleaseSends)
             CHECK(releaseBytes >= 0 && releaseBytes <= scanSeatReleaseAllowance(apiBytes) && wire <= scanSeatReleaseAllowance(apiBytes));
         }
     }
@@ -5826,6 +5878,7 @@ int main(int argc, char **argv)
     QCoreApplication app(argc, argv);
     caseScanCanceledRetryRule();
     caseReleaseSurvivesTransition();
+    caseReleaseAfterRowTapAtScanEnd();
     caseUnconnectableProviders();
     caseBatchOperation();
     caseFullScan();

@@ -1528,15 +1528,15 @@ static void machineRules()
         wb.nodes = only;
         wb.out = allWork(wb.nodes);
         // A = 300000: the manifest's worst case (280576) fits; after its real 20480 the app slice holds the
-        // batch 12288 + one release 10240 + outcomes 16384 -> the host's grant 240608: 2 leg probes (83968 B
-        // each), not 3
+        // batch 12288 + the release chain 30720 (kScanSeatReleaseSends = 3 sends of 10240, 02.12) + outcomes 16384
+        // -> the host's grant 220128: 2 leg probes (83968 B each), not 3
         wb.numbers.insert(QStringLiteral("scan_budget_scan_bytes"), 300000);
         ScanMachine m(wb.caps);
         m.opened(openOf(wb, QString(), false), kT0);
         const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(wb)), kT0 + 50);
         const ScanAction *b = s.find(ScanActionKind::RequestProbeBatch);
         CHECK(b && b->ids.size() == 2);
-        CHECK(m.capBytes() == 240608 && m.hostGrant() == 240608); // the rest «Не проверено» (the result: the list shows them at the end)
+        CHECK(m.capBytes() == 220128 && m.hostGrant() == 220128); // the rest «Не проверено» (the result: the list shows them at the end)
         {
             int nv = 0;
             for (const ScanRowView &r : m.result(kT0 + 50))
@@ -2200,7 +2200,8 @@ static void planV22()
         CHECK(mr && mr->costBytes == 270336 + 10240 && !mr->requestId.isEmpty()); // reserved before it is sent
         const ScanStep s = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 50);
         const ScanAction *a = s.find(ScanActionKind::StartHostScan);
-        CHECK(a && a->maxBytes == 1430528 && m.hostGrant() == 1430528 && m.allowanceBytes() == 1572864); // no light-check share
+        // the release chain reserves kScanSeatReleaseSends sends (02.12): 20480 more than one send
+        CHECK(a && a->maxBytes == 1410048 && m.hostGrant() == 1410048 && m.allowanceBytes() == 1572864); // no light-check share
         CHECK(a && a->limits.netinfoCostBytes == 10240);
         const ScanAction *b = s.find(ScanActionKind::RequestProbeBatch);
         CHECK(b && !b->includeConfig && b->costBytes == 12288); // cellular: never include_config
@@ -2386,7 +2387,8 @@ static void planV22()
         CHECK(!r1.has(ScanActionKind::ReleaseProbeLeases)); // no room: deferred
         const ScanStep stop = m.stopTapped(kT0 + 700);
         const ScanAction *fin = stop.find(ScanActionKind::ReleaseProbeLeases);
-        CHECK(fin && fin->ids.size() == 2 && fin->ids.contains(b->ids.at(0)) && fin->costBytes == 10240); // both, on the reserved slot
+        // both, on the reserved slot: the whole chain's allowance (02.12: one send's room gave the seats up after a cut send)
+        CHECK(fin && fin->ids.size() == 2 && fin->ids.contains(b->ids.at(0)) && fin->costBytes == scanSeatReleaseAllowance(10240));
         CHECK(m.allowanceUsed() <= m.allowanceBytes());
     }
     // the server's cost of one access attempt reaches the host's limits
