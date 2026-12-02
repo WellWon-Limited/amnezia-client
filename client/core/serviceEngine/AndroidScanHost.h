@@ -314,6 +314,14 @@ public:
     // Process mode wanted by the switches now (features.scanner, features.scanner_android_probe_process, Xray offered
     // on Android: NodeRotation.h::xrayClientSupported) - a pure read.
     static bool processModeWanted();
+#ifdef AVPN_DEV_TOOLS
+    // Development builds only (AVPN_DEV_TOOLS; never a release build): the iOS autorun's twin for the emulator, whose
+    // host-GPU window of this app is blank. Documents/tribe-scan-autorun.json {"autorun_s": n (0 = off), "scan_after_s":
+    // m (0 = page only), "scope": "", "close_after_s": k} - n s after start the Scanner page is shown (show()), m s
+    // later «Сканировать» (retry()), the view is logged every 5 s ("[avpn scan-autorun]"), and the page is closed
+    // after k s. Nothing else; the tunnel is never touched.
+    static void installDevAutorun(class TribeScanner *scanner);
+#endif
     // Apply it: the AndroidScanModeSwitch order between the two hosts (JNI to TribeScanServiceClient). Returns the
     // mode. Called by TribeScanner::refreshSwitches (every config apply); idempotent.
     static bool refreshMode();

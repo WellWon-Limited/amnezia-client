@@ -2271,6 +2271,12 @@ void TribeScanner::show()
         afterStep();
         return;
     }
+    // Android probe process (lateHostJoin): the page wants the host as open() does - the scan process is bound and the
+    // app's own monitor starts (seeded) before the network is read below, so «Сканировать» finds it ready.
+    m_suspendedOpen = false;
+    m_opening = true;
+    if (m_policy.lateHostJoin)
+        renewHostWish();
     ScanNetSource g;
     if (!m_hostGenFolded && hostGenerationNow(g)) {
         m_hostGenFolded = true;
@@ -2282,9 +2288,11 @@ void TribeScanner::show()
     o.cached = cachedWithStubs(o.network);
     o.connectOnOpen = m_connectOnOpen;
     m_lastNet = o.network;
+    noteAppPathNow();
     emitLog(QStringLiteral("show (no scan) cached=%1").arg(o.cached.present()));
     fetchPoolIfStale(); // the scope menu lists the whole pool before any scan
     dispatch(m_m.reportQueueState(m_engine->reportQueueFull(), now()));
+    m_opening = false;
     dispatch(m_m.shown(o, now()));
 }
 
@@ -2696,8 +2704,10 @@ void TribeScanner::resumeFromBackground()
     if (!m_suspendedOpen)
         return;
     m_suspendedOpen = false;
-    emitLog(QStringLiteral("resume: the screen opens again"));
-    open(false);
+    // Scanner v2 (owner 19.11): no scan starts unless the person presses «Сканировать» - the front shows the page again
+    // (its stored result, the host wanted), the scan the background stopped is not restarted by itself.
+    emitLog(QStringLiteral("resume: the screen shows again (no scan)"));
+    show();
 }
 
 // lateHostJoin (plan §3.4): the host became Available (or a scan began) while the scan connects or prepares - its

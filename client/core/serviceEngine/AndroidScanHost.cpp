@@ -31,6 +31,13 @@
 
 #include "NodeRotation.h" // xrayClientSupported(): Xray offered on Android
 #include "TuningStore.h"
+#ifdef AVPN_DEV_TOOLS
+#include "TribeScanner.h" // installDevAutorun (development builds only)
+#include <QFile>
+#include <QJsonArray>
+#include <QPointer>
+#include <QStandardPaths>
+#endif
 #include "platforms/android/android_controller.h"
 
 #include <QCoreApplication>
@@ -627,5 +634,75 @@ bool AndroidScanHost::appGeneration(ScanNetSource &out, QString *kind, QString *
     out = s;
     return true;
 }
+
+#ifdef AVPN_DEV_TOOLS
+void AndroidScanHost::installDevAutorun(TribeScanner *scanner)
+{
+    const QString path = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)
+                         + QStringLiteral("/tribe-scan-autorun.json");
+    QFile f(path);
+    if (!scanner || !f.open(QIODevice::ReadOnly))
+        return;
+    const QJsonObject c = QJsonDocument::fromJson(f.read(4096)).object();
+    const int autorunS = qBound(0, c.value(QLatin1String("autorun_s")).toInt(0), 600);
+    const int scanAfterS = qBound(0, c.value(QLatin1String("scan_after_s")).toInt(0), 600);
+    const int closeAfterS = qBound(10, c.value(QLatin1String("close_after_s")).toInt(90), 900);
+    const QString scope = c.value(QLatin1String("scope")).toString();
+    qInfo().noquote() << "[avpn scan-autorun] armed autorun_s" << autorunS << "scan_after_s" << scanAfterS
+                      << "close_after_s" << closeAfterS << "scope" << scope << "file" << path;
+    if (autorunS <= 0)
+        return;
+    QPointer<TribeScanner> sc(scanner);
+    auto snapshot = [sc](const char *when) {
+        if (!sc)
+            return;
+        const QVariantMap v = sc->view();
+        QStringList rows;
+        for (const QVariant &r : v.value(QStringLiteral("rows")).toList()) {
+            const QVariantMap m = r.toMap();
+            rows << m.value(QStringLiteral("id")).toString() + QLatin1Char('=') + m.value(QStringLiteral("state")).toString();
+        }
+        qInfo().noquote() << "[avpn scan-autorun] view" << when << "phase" << v.value(QStringLiteral("phase")).toString()
+                          << "reason" << v.value(QStringLiteral("empty")).toMap().value(QStringLiteral("reason")).toString()
+                          << "verified" << v.value(QStringLiteral("verified")).toInt() << "rows" << rows.join(QLatin1Char(' '))
+                          << "screen_open" << sc->screenOpen() << "process_mode" << processMode();
+    };
+    auto tries = std::make_shared<int>(0);
+    auto attempt = std::make_shared<std::function<void()>>();
+    *attempt = [sc, tries, attempt, scanAfterS, closeAfterS, scope, snapshot]() {
+        if (!sc)
+            return;
+        if (!sc->enabled() && ++*tries < 60) { // wait for /v1/config, up to 2 min
+            QTimer::singleShot(2000, sc.data(), *attempt);
+            return;
+        }
+        qInfo().noquote() << "[avpn scan-autorun] show enabled" << sc->enabled() << "waited_tries" << *tries;
+        sc->show();
+        if (scanAfterS > 0)
+            QTimer::singleShot(scanAfterS * 1000, sc.data(), [sc, scope, snapshot]() {
+                if (!sc)
+                    return;
+                snapshot("before_scan");
+                if (!scope.isEmpty())
+                    sc->chooseCountry(scope);
+                qInfo().noquote() << "[avpn scan-autorun] scan (retry)";
+                sc->retry();
+            });
+        auto ticker = new QTimer(sc.data());
+        QObject::connect(ticker, &QTimer::timeout, sc.data(), [snapshot]() { snapshot("tick"); });
+        ticker->start(5000);
+        QTimer::singleShot(closeAfterS * 1000, sc.data(), [sc, ticker, snapshot]() {
+            if (!sc)
+                return;
+            ticker->stop();
+            ticker->deleteLater();
+            snapshot("close");
+            qInfo().noquote() << "[avpn scan-autorun] close";
+            sc->close();
+        });
+    };
+    QTimer::singleShot(autorunS * 1000, scanner, *attempt);
+}
+#endif
 
 } // namespace avpn

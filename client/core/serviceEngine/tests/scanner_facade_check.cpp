@@ -5188,6 +5188,9 @@ static void caseProcessHostLifecycle()
         w.run(30000); // past the cooldown
         w.s->resumeFromBackground();
         CHECK(!w.s->suspended() && w.s->screenOpen() && w.host.wantedCalls.last() == true);
+        w.run(5000);
+        CHECK_EQ(manifestCalls(w), 1); // Scanner v2: the front shows the page again, no scan without «Сканировать»
+        w.s->retry();                  // «Сканировать»
         w.run(20000);
         CHECK_EQ(manifestCalls(w), 2); // a new scan, joined on the new process element
         CHECK_EQ(w.phase(), QStringLiteral("done"));
@@ -5197,6 +5200,48 @@ static void caseProcessHostLifecycle()
         w.s->close();
         w.s->resumeFromBackground();
         CHECK(!w.s->screenOpen());
+    }
+}
+
+// Scanner v2's page open (show(): no scan, owner 19.11) in process mode: the host is wanted before the network is read
+// (the scan process binds while the person chooses), nothing of a scan is requested; «Сканировать» then scans on it.
+static void caseProcessShowWantsHost()
+{
+    for (const bool on : {true, false}) {
+        g_case = on ? QStringLiteral("process_show_wants_host") : QStringLiteral("process_show_wants_host_flags_off");
+        World w(capsAndroidProcess());
+        w.host.onDemand = true;
+        w.host.avail = ScanHostAvailability::Unavailable;
+        w.host.reason = QStringLiteral("connecting");
+        w.host.pinKind = ScanNetKind::Wifi;
+        w.start();
+        if (on)
+            w.s->setPolicy(ScanProcessPolicy::all(true));
+        bool wantedAtEveryRead = true;
+        w.engine.onNetworkRead = [&w, &wantedAtEveryRead]() {
+            if (w.host.wantedCalls.isEmpty() || !w.host.wantedCalls.last())
+                wantedAtEveryRead = false;
+        };
+        w.s->show();
+        w.engine.onNetworkRead = nullptr;
+        w.run(3000);
+        CHECK_EQ(manifestCalls(w), 0);
+        CHECK_EQ(w.host.count("scan_start"), 0);
+        if (!on) {
+            CHECK(w.host.wantedCalls.isEmpty()); // every other platform: no on-demand host
+            continue;
+        }
+        CHECK(wantedAtEveryRead);
+        CHECK(w.s->screenOpen() && !w.host.wantedCalls.isEmpty() && w.host.wantedCalls.last());
+        w.s->retry(); // «Сканировать»
+        w.run(20000);
+        CHECK_EQ(manifestCalls(w), 1);
+        CHECK_EQ(w.host.count("scan_start"), 1);
+        CHECK_EQ(w.phase(), QStringLiteral("done"));
+        CHECK(scanNetSourceOf(w.s->lastNetwork().sources, QStringLiteral("scan_service")) != nullptr);
+        w.s->close();
+        w.run(3000);
+        CHECK(w.host.wantedCalls.last() == false); // released with the page
     }
 }
 
@@ -5597,6 +5642,7 @@ int main(int argc, char **argv)
     caseProcessOwnNam();
     caseProcessCancelLive();
     caseLiveProbeCancelToken();
+    caseProcessShowWantsHost();
     caseProcessHostLifecycle();
     caseScanNamSettings();
     caseProcessRecordByPin();
