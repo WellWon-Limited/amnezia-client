@@ -465,16 +465,20 @@ XR="$IOS/PacketTunnelProvider+Xray.swift"
     || bad "E8: the Xray statistics line is written only by the statistics tick (which writes it only with the file log on)"
 
 # ---- A1: Q_OS_IOS around every new call in the facade ----------------------------------------------------
+# AND-76 (02.12.2026): the one exception is reenterVerifying under Q_OS_ANDROID - the Android stall watch
+# (onAndroidDataStall, A9) enters Verifying the same way; every other data-watch call stays iOS-only.
 outside="$(awk '
-    /^[[:space:]]*#if(def)?[[:space:]].*Q_OS_IOS/ && !/!defined|ifndef/ { stack[++depth] = 1; next }
-    /^[[:space:]]*#if/ { stack[++depth] = 0; next }
-    /^[[:space:]]*#(else|elif)/ { if (depth > 0) stack[depth] = 0; next }
+    /^[[:space:]]*#if(def)?[[:space:]].*Q_OS_IOS/ && !/!defined|ifndef/ { stack[++depth] = 1; andr[depth] = 0; next }
+    /^[[:space:]]*#ifdef[[:space:]]+Q_OS_ANDROID/ { stack[++depth] = 0; andr[depth] = 1; next }
+    /^[[:space:]]*#if/ { stack[++depth] = 0; andr[depth] = 0; next }
+    /^[[:space:]]*#(else|elif)/ { if (depth > 0) { stack[depth] = 0; andr[depth] = 0 } next }
     /^[[:space:]]*#endif/ { if (depth > 0) depth--; next }
     /^[[:space:]]*\/\// { next }
     /^(void|bool) AvpnEngineQml::/ { next }
     /writeTunnelWatchPlan\(|setupTunnelWatchResume\(|tickTunnelWatchFreeze\(|tunnelWatchFrozen\(|deferWhileTunnelWatchFrozen\(|m_watchResume|noteAppBackground\(|reenterVerifying\(|requestStatusSnapshot\(|writeTunnelWatchPlanFile\(|&IosController::tunnelWatchSnapshot|&IosController::onDemandBackgroundEvent/ {
-        ios = 0
-        for (i = 1; i <= depth; i++) if (stack[i]) ios = 1
+        ios = 0; android = 0
+        for (i = 1; i <= depth; i++) { if (stack[i]) ios = 1; if (andr[i]) android = 1 }
+        if (android && $0 ~ /m_engine\.reenterVerifying\(\)/) next
         if (!ios) print NR ": " $0
     }' "$FACADE")"
 [ -z "$outside" ] || bad "A1: a data-watch call in the facade is outside Q_OS_IOS:
@@ -620,9 +624,12 @@ order "$resume_h" 'if (watchVerdictForgetsNode(w.verdict))' 'm_ops.forgetNode(no
 callers="$(grep -ln 'reenterVerifying()' "$ENGINE"/*.cpp "$ENGINE"/*.h "$IOS"/*.mm 2>/dev/null | xargs -n1 basename | sort | tr '\n' ' ')"
 [ "$callers" = "AvpnEngineQml.cpp ServiceEngine.cpp ServiceEngine.h TunnelWatchResume.h " ] || bad "A9: reenterVerifying is referenced from: $callers"
 [ "$(count "$ENGINE/TunnelWatchResume.h" 'm_ops.reenterVerifying()')" = "1" ] || bad "A9: the hand-over asks for the engine's consent at one place"
-[ "$(count "$FACADE" 'm_engine.reenterVerifying()')" = "2" ] || bad "A9: the facade must call reenterVerifying from the hand-over's op and the thaw's stall check only"
+# AND-76 (02.12.2026): the third caller is the Android stall watch (onAndroidDataStall, check_android_data_stall_wiring.sh S7)
+[ "$(count "$FACADE" 'm_engine.reenterVerifying()')" = "3" ] || bad "A9: the facade must call reenterVerifying from the hand-over's op, the thaw's stall check and the Android stall watch only"
 has "$(code "$FACADE" | awk '/^void AvpnEngineQml::checkStalledTunnelAfterThaw\(/{f=1} f{print} f&&/^}$/{exit}')" 'm_engine.reenterVerifying()' \
     || bad "A9: the second caller must be the thaw's stall check"
+has "$(code "$FACADE" | awk '/^void AvpnEngineQml::onAndroidDataStall\(/{f=1} f{print} f&&/^}$/{exit}')" 'm_engine.reenterVerifying()' \
+    || bad "A9: the third caller must be the Android stall watch"
 
 # ---- X1: one registry of numbers, the same bounds on both sides ----------------------------------------------------
 # The app clamps a server number (ConnectTunables.h) and the extension clamps it again (fromPlan):
