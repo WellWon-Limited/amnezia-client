@@ -2283,32 +2283,32 @@ You can attach a photo or video.</translation>
     <message>
         <location line="+3"/>
         <source>Проверка недоступна</source>
-        <translation type="unfinished"></translation>
+        <translation>Check unavailable</translation>
     </message>
     <message>
         <location line="+1"/>
         <source>Другой VPN не пускает проверку мимо себя. Подключение к Tribe работает как обычно.</source>
-        <translation type="unfinished"></translation>
+        <translation>Another VPN does not let the check bypass it. Your Tribe connection works as usual.</translation>
     </message>
     <message>
         <location line="+1"/>
         <source>Здесь пока нечего проверить</source>
-        <translation type="unfinished"></translation>
+        <translation>Nothing to check here yet</translation>
     </message>
     <message>
         <location line="+1"/>
         <source>Сканер проверяет серверы Xray и провайдеров — для этого устройства их пока нет. Подключение работает как обычно.</source>
-        <translation type="unfinished"></translation>
+        <translation>The Scanner checks Xray and provider servers — this device has none yet. Your connection works as usual.</translation>
     </message>
     <message>
         <location line="+1"/>
         <source>Нет связи</source>
-        <translation type="unfinished">No connection</translation>
+        <translation>No connection</translation>
     </message>
     <message>
         <location line="+1"/>
         <source>Лимит сканов на этот час исчерпан</source>
-        <translation type="unfinished"></translation>
+        <translation>The scan limit for this hour is used up</translation>
     </message>
     <message>
         <location line="+9"/>

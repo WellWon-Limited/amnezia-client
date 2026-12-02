@@ -2283,32 +2283,32 @@ Puedes adjuntar una foto o un video.</translation>
     <message>
         <location line="+3"/>
         <source>Проверка недоступна</source>
-        <translation type="unfinished"></translation>
+        <translation>Comprobación no disponible</translation>
     </message>
     <message>
         <location line="+1"/>
         <source>Другой VPN не пускает проверку мимо себя. Подключение к Tribe работает как обычно.</source>
-        <translation type="unfinished"></translation>
+        <translation>Otra VPN no deja que la comprobación pase por fuera de ella. Tu conexión a Tribe funciona como siempre.</translation>
     </message>
     <message>
         <location line="+1"/>
         <source>Здесь пока нечего проверить</source>
-        <translation type="unfinished"></translation>
+        <translation>Aquí todavía no hay nada que comprobar</translation>
     </message>
     <message>
         <location line="+1"/>
         <source>Сканер проверяет серверы Xray и провайдеров — для этого устройства их пока нет. Подключение работает как обычно.</source>
-        <translation type="unfinished"></translation>
+        <translation>El escáner comprueba los servidores Xray y de proveedores; este dispositivo todavía no tiene ninguno. Tu conexión funciona como siempre.</translation>
     </message>
     <message>
         <location line="+1"/>
         <source>Нет связи</source>
-        <translation type="unfinished">Sin conexión</translation>
+        <translation>Sin conexión</translation>
     </message>
     <message>
         <location line="+1"/>
         <source>Лимит сканов на этот час исчерпан</source>
-        <translation type="unfinished"></translation>
+        <translation>Se agotó el límite de escaneos de esta hora</translation>
     </message>
     <message>
         <location line="+9"/>
