@@ -24,6 +24,7 @@
 #include <QString>
 
 #include <functional>
+#include <memory>
 
 class QNetworkAccessManager;
 class QNetworkReply;
@@ -140,6 +141,13 @@ public:
         // own-server check (whoami) has - starving / receiving again go to onStarved. Unset (the Scanner): none.
         qint64 firstByteShareMs = -1;
         std::function<void(bool)> onStarved;
+        // AVPN android probe process (android-scan-process-plan.md §3.7, ownNamPerScan): the network manager this
+        // request goes out on - the scan's own one; nullptr (default) = the client's, as before.
+        QNetworkAccessManager *nam = nullptr;
+        // §3.5 (appSideOnlyWhenOpen): set once the request must no longer go out (the Scanner's screen closed). A
+        // request whose flag is already set is not launched (answered like an unconfigured one: status 0); one in
+        // flight is aborted at its next read. Empty (default) = no cancel, as before.
+        std::shared_ptr<const bool> cancel;
     };
     void runProbe(const ProbeRequest &req, std::function<void(const UpstreamProbeFacts &)> done);
 
