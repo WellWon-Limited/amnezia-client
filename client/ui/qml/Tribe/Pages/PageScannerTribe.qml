@@ -209,6 +209,7 @@ PageType {
     // row is brought into view (device round air-C, D7)
     function showChoice() {
         stopPending = false
+        if (scanning) ScanReplace.personStopped()   // F2: a background «Заменить сервер» scan stops with it, nothing moves
         if (scanning && hasScanner) TribeScanner.stop()
         list.contentY = 0
         pane = "choose"
@@ -219,6 +220,7 @@ PageType {
     property bool stopPending: false
     function stopScan() {
         if (!hasScanner) return
+        ScanReplace.personStopped()   // F2: «Остановить» also ends a background «Заменить сервер» run - nothing moves
         stopPending = true
         TribeScanner.stop()
     }

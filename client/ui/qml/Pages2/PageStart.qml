@@ -809,6 +809,10 @@ PageType {
         // page (warning tone, as a failed connect in the Scanner artboard), with the switch off the top toast as
         // before for notices. Neither blocks the screen.
         function onError(message) {
+            // AVPN (Scanner, release 145 review F3): a row the engine refused inside «Заменить сервер»'s tap chain is
+            // silent - the run says once what came of the press (ScanReplace.swallowError)
+            if (ScanReplace.swallowError(message))
+                return
             if (ScanSwitches.scanner)
                 scanShade.enqueue("warning", message)
             else
