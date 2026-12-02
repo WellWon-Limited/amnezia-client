@@ -286,7 +286,7 @@ void TribeScanner::configureApi(QNetworkAccessManager *nam, std::function<QStrin
     ScanPoolView storedPool;
     if (!owner.isEmpty() && stored.value(QLatin1String("owner")).toString() == owner && scanPoolFromJson(stored, storedPool)) {
         m_poolOwner = owner;
-        m_m.poolReady(storedPool, now());
+        m_m.poolReady(scanPoolOnDevice(storedPool, !m_engine || m_engine->providerStubsRunnable()), now());
     } else {
         m_store->remove(QLatin1String(kScanPoolStoreKey));
     }
@@ -594,7 +594,14 @@ ScanCachedResult TribeScanner::cachedFor(const ScanNetwork &n) const
 ScanCachedResult TribeScanner::cachedWithStubs(const ScanNetwork &n)
 {
     loadCachedStubs(scanCacheStoreKey(n.fingerprint));
-    return cachedFor(n);
+    ScanCachedResult c = cachedFor(n);
+    // Owner 02.12: a stored provider row this device cannot connect now is not shown (its tap would be refused).
+    const int dropped = scanDropUnconnectableRows(c, [this](const QString &profileId) {
+        return m_engine->providerRowConnectable(profileId);
+    });
+    if (dropped > 0)
+        emitLog(QStringLiteral("cached providers not connectable here: %1 hidden").arg(dropped));
+    return c;
 }
 
 QHash<QString, int> TribeScanner::listFigures() const
@@ -1063,6 +1070,15 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
         ScanManifestInput in;
         in.manifest = r.view;
         m_engine->fillManifestInput(in);
+        // Owner 02.12 (every platform like iOS): a provider row the engine would not pin (macOS without the service's
+        // geo pair, Windows without its Xray switch, upstream_nodes off) is never probed nor shown - its tap would be
+        // refused (unsupported_proto) after its seat was spent.
+        for (const ScanManifestUpstream &u : in.manifest.upstream)
+            if (!m_engine->providerRowConnectable(u.profileId))
+                in.unconnectableProviders.insert(u.profileId);
+        if (!in.unconnectableProviders.isEmpty())
+            emitLog(QStringLiteral("manifest providers not connectable here: %1 of %2")
+                        .arg(in.unconnectableProviders.size()).arg(in.manifest.upstream.size()));
         in.access = ScanAccess(); // the host's own attempt of THIS scan is the only access evidence (§2.11)
         in.apiBytes = r.bytes;
         in.awgMiniEnabled = scanAwgMiniFlag();
@@ -2105,8 +2121,15 @@ void TribeScanner::doCandidates(const ScanAction &a)
             while (self->m_batchStubOrder.size() > kScanBatchStubsMax)
                 self->m_batchStubs.remove(self->m_batchStubOrder.takeFirst());
             ScanCandidatesView v = r.view;
-            for (const ScanManifestUpstream &u : v.upstream)
+            for (const ScanManifestUpstream &u : v.upstream) {
                 v.upstreamNames.insert(u.profileId, self->m_engine->providerRowName(u));
+                // asked AFTER the offer above: the engine judges the stub it now holds (owner 02.12)
+                if (!self->m_engine->providerRowConnectable(u.profileId))
+                    v.unconnectableProviders.insert(u.profileId);
+            }
+            if (!v.unconnectableProviders.isEmpty())
+                self->emitLog(QStringLiteral("candidates providers not connectable here: %1 of %2")
+                                  .arg(v.unconnectableProviders.size()).arg(v.upstream.size()));
             self->dispatch(self->m_m.candidatesReady(id, v, r.bytes, self->now()));
         } else {
             const QString reason = r.status == 404 ? QStringLiteral("unsupported") : r.reason; // the manifest answered: 404 = no endpoint
@@ -2163,7 +2186,8 @@ void TribeScanner::fetchPoolIfStale()
             record.insert(QStringLiteral("owner"), owner);
             self->m_store->write(QLatin1String(kScanPoolStoreKey), QJsonDocument(record).toJson(QJsonDocument::Compact));
             self->m_poolOwner = owner;
-            self->dispatch(self->m_m.poolReady(p.view, self->now()));
+            self->dispatch(self->m_m.poolReady(
+                scanPoolOnDevice(p.view, !self->m_engine || self->m_engine->providerStubsRunnable()), self->now()));
         }
         else if (p.status == 404)
             self->m_poolUnsupported = true;

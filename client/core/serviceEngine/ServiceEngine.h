@@ -237,6 +237,12 @@ public:
     static constexpr int kMaxScanOffered = 48;
     int offerScanNodes(const QJsonArray &nodes);
     QList<SubscriptionNode> scanOfferedNodes();
+    // The Scanner's one question before it shows a provider row (owner 02.12: every platform like iOS - a row on the
+    // screen is a row a tap can connect): would setPinnedNode take the profile's node "up:<profileId>"? A node the engine
+    // holds (a subscription stub, a standby or an offered row): exactly isSupportedProtoNode, the rule of the pin's
+    // unsupported_proto. A profile the engine does not hold yet (a cached batch row, offered again before its connect):
+    // the platform's half of that rule (NodeRotation.h::upstreamStubRunnableHere).
+    bool providerRowConnectable(const QString &profileId) const;
     QList<path::PathCandidate> pathPoolForTest() const { return pathPool(); }
     const QList<SubscriptionNode> &subscriptionNodes() const { return m_pool.nodes(); }
     const QList<SubscriptionNode> &candidateNodes() const { return m_merged; }

@@ -1417,17 +1417,17 @@ static void caseCosts()
     check(w.prober.costs().xray < c.xray, "one connection costs less than the burst");
 
     // Device round 19.11 + prod after gzip (PR #639): a one-profile batch answer with its config is 7.3-12.6 KB on the
-    // wire (the HTTP layer counts wire bytes). At 32 KiB per config a provider probe is 117 760 B (two release sends, ScanBudget.h kScanSeatReleaseSends): one own Xray probe
-    // (116 736 B) and one provider probe fit one cellular race (262 144 B) together; at the old 256 KiB price
-    // (347 136 B) a provider never took part on cellular.
+    // wire (the HTTP layer counts wire bytes). At 32 KiB per config a provider probe is 128 000 B (three release sends since
+    // 02.12, ScanBudget.h kScanSeatReleaseSends): one own Xray probe (116 736 B) and one provider probe fit one cellular race
+    // (262 144 B) together; at the old 256 KiB price (357 376 B) a provider never took part on cellular.
     const path::PathRace::Costs d = ScanPathProber::raceCosts(ScanTunables(), kScanXrayBurstParts);
-    check(d.provider == 117760 && d.xray == 116736, "the compiled prices: provider 117 760 B, own Xray 116 736 B");
+    check(d.provider == 128000 && d.xray == 116736, "the compiled prices: provider 128 000 B, own Xray 116 736 B");
     check(d.xray + d.provider <= path::RaceTimings().cellularMaxBytes, "one own Xray and one provider probe fit one cellular race");
     check(d.providerTail == qint64(kScanSeatReleaseSends) * ScanTunables().costApiBytes && d.providerTail < d.provider,
-          "round 16 F3: a finished provider probe holds its release budget (two sends) - the part of its bound still to spend");
+          "round 16 F3: a finished provider probe holds its release budget (three sends) - the part of its bound still to spend");
     check(d.xray + d.provider + d.awg <= path::RaceTimings().cellularMaxBytes, "cellular: Xray + provider + AmneziaWG fit the first tick");
     const ScanTunables old = ScanTunables::fromNumbers({{QStringLiteral("scan_cost_config_bytes"), 262144}});
-    check(old.costConfigBytes == 262144 && ScanPathProber::raceCosts(old, kScanXrayBurstParts).provider == 347136,
+    check(old.costConfigBytes == 262144 && ScanPathProber::raceCosts(old, kScanXrayBurstParts).provider == 357376,
           "a server that still publishes 256 KiB is taken as published (inside the client's range)");
     check(ScanTunables::fromNumbers({{QStringLiteral("scan_cost_config_bytes"), 8192}}).costConfigBytes == 16384,
           "the floor: 16 KiB");

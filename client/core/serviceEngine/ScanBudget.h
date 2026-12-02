@@ -36,11 +36,15 @@
 namespace avpn {
 
 inline constexpr qint64 kScanTlsOverheadBytes = 8192;
-// A race probe's seat release has room for this many sends (review pass 13, R2: one byte budget for the whole chain). One
-// send already counts about one scan_cost_api_bytes (the TLS estimate), and the first send is often cancelled by the very
-// tunnel transition that follows a race - with room for one send only the probe seat would be left to its TTL after most
-// connects. The probe's reservation in the race cap (ScanPathProber.cpp, raceCostsOf) counts the same number.
-inline constexpr int kScanSeatReleaseSends = 2;
+// A seat release chain has room for this many sends (review pass 13, R2: one byte budget for the whole chain). One
+// send already counts about one scan_cost_api_bytes (the TLS estimate), and a connect right after the probes resets the
+// app's API connections TWICE - the old tunnel down, the new one up (AvpnEngineQml::applyNativeState, newApiGeneration):
+// each reset can cut one send, the third one lands. With room for one send (the Scanner's own release before 02.12:
+// macmini 12:52:12, a row tapped as the scan ended - cut at the old tunnel's Disconnected, its resend then cut at the
+// byte budget, "gave_up=1 tries=2") or two, the seats stayed held ~60 s on the provider's subscription. The same number
+// for every chain: the race's probe seat (ScanPathProber.cpp raceCostsOf), the batch owner's release by operation id
+// and the Scanner's ReleaseProbeLeases (ScanMachine::releaseIds and its "release" reservation).
+inline constexpr int kScanSeatReleaseSends = 3;
 // The ONE number for a seat release chain: what it may spend in all and what the race holds for it (PathRace::Costs::providerTail).
 inline constexpr long long scanSeatReleaseAllowance(int costApiBytes) { return static_cast<long long>(kScanSeatReleaseSends) * costApiBytes; }
 inline constexpr qint64 kScanReachCostBytes = 512;

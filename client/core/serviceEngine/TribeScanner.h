@@ -232,6 +232,19 @@ public:
     {
         Q_UNUSED(subscriptionNodes);
     }
+    // Owner 02.12 (every platform like iOS): the Scanner shows only provider rows a tap can connect. Would the engine's
+    // pin take this profile's node now (ServiceEngine::providerRowConnectable: the pin's own unsupported_proto rule;
+    // a profile the engine does not hold yet - the platform's half of it)? Asked for every provider row of a manifest,
+    // a candidates batch (after offerScanNodes) and a cached result; false = the row is left out of the scan
+    // (exclusion "not_connectable") and out of the cached list. The default (an engine without the hook) keeps all.
+    virtual bool providerRowConnectable(const QString &profileId) const
+    {
+        Q_UNUSED(profileId);
+        return true;
+    }
+    // Can this platform run provider profiles at all now (NodeRotation.h::upstreamStubRunnableHere)? false = the
+    // server's pool counts (the scope menu) carry no provider rows on this device. Default: yes.
+    virtual bool providerStubsRunnable() const { return true; }
     // The ONLY three ways to the tunnel (CONNECT-INVARIANTS §32).
     virtual void userConnectForScan() = 0;
     virtual void cancelPendingConnect() = 0;

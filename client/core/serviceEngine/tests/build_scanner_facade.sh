@@ -203,6 +203,10 @@ if [ "${1:-}" = "--mutate" ]; then
     "process-retire-deletes-under-survivor@@ScanApiClient.cpp@@        QMetaObject::invokeMethod(\n            nam,\n            [nam, running]() {\n                if (!running())\n                    scanDestroyNetworkManager(nam);\n            },\n            Qt::QueuedConnection);@@        if (!running())\n            scanDestroyNetworkManager(nam);"
     "process-nam-deleted-on-gui-thread@@ScanApiClient.cpp@@    nam->moveToThread(apiRetirementThread());\n    nam->deleteLater();@@    nam->deleteLater();"
     "process-nam-deleted-with-held-replies@@ScanApiClient.cpp@@    if (!left.isEmpty()) {@@    if (false) {"
+    "manifest-unconnectable-kept@@TribeScanner.cpp@@            if (!m_engine->providerRowConnectable(u.profileId))\n                in.unconnectableProviders.insert(u.profileId);@@            ;"
+    "candidates-unconnectable-kept@@TribeScanner.cpp@@                    v.unconnectableProviders.insert(u.profileId);@@                    ;"
+    "cached-unconnectable-shown@@TribeScanner.cpp@@        return m_engine->providerRowConnectable(profileId);@@        return true;"
+    "pool-providers-counted@@TribeScanner.cpp@@                scanPoolOnDevice(p.view, !self->m_engine || self->m_engine->providerStubsRunnable()), self->now()));@@                p.view, self->now()));"
     "awg-memory-not-retried@@TribeScanner.cpp@@        && (scanAwgLivePeerUnknown(r) || r.error == ScanHostError::Memory)) {@@        && scanAwgLivePeerUnknown(r)) {"
     "awg-memory-reason-lost@@TribeScanner.cpp@@scanAwgLivePeerUnknown(r) ? QStringLiteral(\"awg_live_peer_unknown\") : QStringLiteral(\"host_memory\")@@QStringLiteral(\"awg_live_peer_unknown\")"
   )

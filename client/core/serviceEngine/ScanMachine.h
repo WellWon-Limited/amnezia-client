@@ -341,6 +341,9 @@ struct ScanManifestInput {
     QStringList probeBaseIps;             // IP literals of the probe base's host (scan_start probe.base_ips)
     bool strictUnverifiable = false;      // features.upstream_unverifiable_strict: true = no proof by exclusion
     qint64 apiBytes = -1;                 // what the manifest / token requests really transferred (-1 unknown)
+    QSet<QString> unconnectableProviders; // profile ids the device cannot connect (IScanEngine::providerRowConnectable,
+                                          // filled by the coordinator; a candidates batch adds its own): never probed,
+                                          // never a row (plan exclusion "not_connectable")
 };
 
 enum class ScanReportDelivery { Sent, Queued };
@@ -1301,6 +1304,7 @@ public:
             m_serverExhausted = c.exhausted || fresh == 0;
             m_manifest.manifest.nodes = c.nodes;
             m_manifest.manifest.upstream = c.upstream;
+            m_manifest.unconnectableProviders += c.unconnectableProviders;
             for (auto it = c.upstreamNames.constBegin(); it != c.upstreamNames.constEnd(); ++it)
                 if (!it.value().isEmpty())
                     m_manifest.upstreamNames.insert(it.key(), it.value());
@@ -2490,10 +2494,11 @@ private:
     }
 
     // The app side of one scan at its worst cases (plan §2.2b table): manifest + token, probe-batch (without
-    // configs) + one release, the live-tunnel probe, the outcome batch.
+    // configs) + the release chain (kScanSeatReleaseSends sends: its reservation, 02.12), the live-tunnel probe, the
+    // outcome batch.
     qint64 appWorstCase() const
     {
-        return qint64(m_t.costManifestBytes) + m_t.costApiBytes + m_t.costBatchBytes + m_t.costApiBytes
+        return qint64(m_t.costManifestBytes) + m_t.costApiBytes + m_t.costBatchBytes + scanSeatReleaseAllowance(m_t.costApiBytes)
                + m_t.costTunnelProbeBytes + m_t.costOutcomesBytes;
     }
 
@@ -3140,6 +3145,7 @@ private:
         ScanPlanInput in;
         in.manifest = m_manifest.manifest;
         in.ownNodes = m_manifest.ownNodes;
+        in.unconnectableProviders = m_manifest.unconnectableProviders;
         in.current = m_current;
         in.caps = m_caps;
         // The scan's admission kind (the network's kind unless splitPathBudget: cellular when either path is). Q2: under
@@ -3251,7 +3257,7 @@ private:
                 m_batchConfig = false;
                 batchReserved = reserveApp(QStringLiteral("batch"), m_t.costBatchBytes);
             }
-            if (batchReserved && !reserveApp(QStringLiteral("release"), m_t.costApiBytes)) {
+            if (batchReserved && !reserveApp(QStringLiteral("release"), scanSeatReleaseAllowance(m_t.costApiBytes))) {
                 unreserveApp(QStringLiteral("batch"));
                 batchReserved = false;
             }
@@ -3778,7 +3784,9 @@ private:
             ScanAction r = act(ScanActionKind::ReleaseProbeLeases);
             r.ids = all.mid(k, kScanProbeBatchMax);
             const QString what = finalRelease && k == 0 ? QStringLiteral("release") : QStringLiteral("release_mid");
-            if (!sendApp(what, m_t.costApiBytes, m_last, s, r)) {
+            // the whole chain's allowance (ScanBudget.h kScanSeatReleaseSends): a send cut by the connect a tap starts
+            // must leave room for the resends seatReleaseNext makes - one send's room gave the seat up (macmini 02.12)
+            if (!sendApp(what, scanSeatReleaseAllowance(m_t.costApiBytes), m_last, s, r)) {
                 if (!finalRelease)
                     m_releaseDeferred << r.ids;
                 continue; // after the final one: the seat lapses with its 60 s lease
