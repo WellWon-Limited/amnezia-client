@@ -89,6 +89,21 @@ static void accessBlock()
     CHECK(!parseTierAccess(obj(R"({"access":{"stats":{"servers":12}}})")).hasStats); // countries missing: no figures
 }
 
+// contract 1.23.1: the trial mark, its end and the server's tier-line text; absent = not on trial, no server text
+static void trialMark()
+{
+    const TierAccess t = parseTierAccess(obj(R"({"tier":"premium","access":{"state":"active","tier":"premium",
+        "trial":true,"trial_ends_at":"2027-01-17T12:00:00Z","plan_label":"Пробный Premium"}})"));
+    CHECK(t.tier == Tier::Premium && t.trial);
+    CHECK(t.trialEndsAt == QStringLiteral("2027-01-17T12:00:00Z"));
+    CHECK(t.planLabel == QStringLiteral("Пробный Premium"));
+    const TierAccess paid = parseTierAccess(obj(R"({"access":{"tier":"premium","trial":false,"trial_ends_at":null,"plan_label":"Premium"}})"));
+    CHECK(!paid.trial && paid.trialEndsAt.isEmpty() && paid.planLabel == QStringLiteral("Premium"));
+    const TierAccess older = parseTierAccess(obj(R"({"access":{"tier":"premium"}})"));
+    CHECK(!older.trial && older.trialEndsAt.isEmpty() && older.planLabel.isEmpty());
+    CHECK(!parseTierAccess(obj(R"({"access":{"trial":"yes"}})")).trial); // a wrong type reads as absent
+}
+
 static void nodeTier()
 {
     CHECK(nodeTierIsPremium(obj(R"({"tier":"premium"})")));
@@ -135,6 +150,7 @@ int main()
     tiers();
     accessBlock();
     nodeTier();
+    trialMark();
     promisedDay();
     if (g_fail == 0)
         std::printf("tier_access_check: OK\n");

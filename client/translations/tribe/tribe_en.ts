@@ -1084,7 +1084,7 @@
 <context>
     <name>PageConnectTribe</name>
     <message>
-        <location filename="../../ui/qml/Tribe/Pages/PageConnectTribe.qml" line="+263"/>
+        <location filename="../../ui/qml/Tribe/Pages/PageConnectTribe.qml" line="+267"/>
         <source>12 дн.</source>
         <translation>12 d</translation>
     </message>
@@ -1286,7 +1286,12 @@
         <translation>No connection</translation>
     </message>
     <message>
-        <location line="+0"/>
+        <location line="-110"/>
+        <source>Пробный Premium</source>
+        <translation>Premium trial</translation>
+    </message>
+    <message>
+        <location line="+110"/>
         <source>Загрузка…</source>
         <translation>Loading…</translation>
     </message>
@@ -4260,7 +4265,7 @@ You can attach a photo or video.</translation>
         <translation>Auto</translation>
     </message>
     <message>
-        <location line="+831"/>
+        <location line="+835"/>
         <source>Сначала войдите или подключитесь</source>
         <translation>Sign in or connect first</translation>
     </message>

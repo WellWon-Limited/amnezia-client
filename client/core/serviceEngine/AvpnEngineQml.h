@@ -291,9 +291,11 @@ class AvpnEngineQml : public QObject {
     // access.features.ru_direct, stored (BypassMaster.h kRuDirectKey), true when the server sends none. The card shows
     // a lock when false; the switch (bypassMasterOn) is kept and the mode returns by itself with the right.
     Q_PROPERTY(bool ruDirectAllowed READ ruDirectAllowed NOTIFY bypassMasterOnChanged)
-    // AVPN two tiers (contract 1.23.0, TierAccess.h): one map for the UI - { known, tier: premium|basic|trial|"",
-    // hasAccess, state, endsAt, graceUntil, ruDirect, ruDirectKnown, ruDirectReason, cta: { present, label, note, kind,
-    // planId }, promisedDay: { present, available, reason, nextAvailableAt, activeUntil, debtDays }, servers, countries,
+    // AVPN two tiers (contract 1.23.1, TierAccess.h): one map for the UI - { ui (features.tiers_ui), promisedDayOn
+    // (features.promised_day), known, tier: premium|basic|"", hasAccess, state, endsAt, graceUntil, ruDirect,
+    // ruDirectKnown, ruDirectReason, cta: { present, label, note, kind }, promisedDay: { present, available, reason,
+    // nextAvailableAt, activeUntil, debtDays, label, note }, hasStats, servers, countries, ownServers, trial,
+    // trialEndsAt, planLabel,
     // lockedNodes: [ { key, name, countryCode, region, proto, location, hostId } ] }. Every field absent on an older
     // server: known false, no cta, no promised day, no locked nodes - the screens behave as before.
     Q_PROPERTY(QVariantMap tierAccess READ tierAccess NOTIFY tierAccessChanged)

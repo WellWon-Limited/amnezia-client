@@ -16,6 +16,8 @@
 //   access.cta                 { label, note, kind: "web_link" | "info" }
 //   access.promised_day        { available, reason, next_available_at, active_until, debt_days, label, note }
 //   access.stats               { servers, countries, own_servers }             the lock sheet's tiles
+//   access.trial, access.trial_ends_at, access.plan_label                      1.23.1: the free trial (on Premium),
+//                                                                              its end, the server's tier-line text
 //   locked_nodes[]             { host_id, location, label, country_code, region, proto, tier_required }
 //   nodes[].tier               "premium" | "base"
 
@@ -96,6 +98,9 @@ struct TierAccess {
     int statsServers = 0;
     int statsCountries = 0;
     int statsOwnServers = 0;
+    bool trial = false;                // 1.23.1: the key is on its free trial (tier is premium then)
+    QString trialEndsAt;               // 1.23.1: the trial's end (empty when not on trial)
+    QString planLabel;                 // 1.23.1: the server's text of the tier line («Пробный Premium» / «Premium» / «Basic»)
     QList<LockedNode> lockedNodes;
 };
 
@@ -157,6 +162,9 @@ inline TierAccess parseTierAccess(const QJsonObject &root)
             out.promisedDay.label = str(p, "label");
             out.promisedDay.note = str(p, "note");
         }
+        out.trial = a.value(QStringLiteral("trial")).toBool(false);
+        out.trialEndsAt = out.trial ? str(a, "trial_ends_at") : QString();
+        out.planLabel = str(a, "plan_label");
         const QJsonValue sv = a.value(QStringLiteral("stats"));
         if (sv.isObject()) {
             const QJsonObject st = sv.toObject();

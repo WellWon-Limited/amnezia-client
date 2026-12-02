@@ -11563,6 +11563,10 @@ QVariantMap AvpnEngineQml::tierAccess() const
     m[QStringLiteral("servers")] = t.statsServers;
     m[QStringLiteral("countries")] = t.statsCountries;
     m[QStringLiteral("ownServers")] = t.statsOwnServers;
+    // 1.23.1: the trial mark and the server's text of the tier line
+    m[QStringLiteral("trial")] = t.trial;
+    m[QStringLiteral("trialEndsAt")] = t.trialEndsAt;
+    m[QStringLiteral("planLabel")] = t.planLabel;
     // locked_nodes: a showcase only (never connectable, never pinged), drawn with features.tiers_ui
     QVariantList locked;
     QSet<QString> lockedKeys;

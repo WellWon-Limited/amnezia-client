@@ -139,8 +139,12 @@ PageType {
         const d = new Date(String(iso))
         return isNaN(d.getTime()) ? null : d
     }
-    // contract 1.23.0: premium | base (the trial is premium - the contract has no trial mark)
-    readonly property string tierName: tierKind === "basic" ? "Basic" : "Premium"
+    // contract 1.23.1: the server's text of the tier line (access.plan_label) first; else the trial mark (access.trial -
+    // the trial runs on premium), else the tier. An older server: «Premium» / «Basic».
+    readonly property bool onTrial: tierAccess.trial === true
+    readonly property string tierName: String(tierAccess.planLabel || "") !== "" ? String(tierAccess.planLabel)
+                                       : onTrial ? qsTr("Пробный Premium")
+                                       : tierKind === "basic" ? "Basic" : "Premium"
     // «до 14.01.2027»; the promised day: «обещанный день до 04.12 в 14:05»
     readonly property string tierDetail: {
         if (accessPromised) {
@@ -148,7 +152,7 @@ PageType {
             return p ? qsTr("обещанный день до %1 в %2").arg(Qt.formatDateTime(p, "dd.MM")).arg(Qt.formatDateTime(p, "HH:mm"))
                      : qsTr("обещанный день")
         }
-        const d = isoDate(tierAccess.endsAt || (hasEngine ? TribeEngine.subExpiresAt : ""))
+        const d = isoDate((onTrial && tierAccess.trialEndsAt) || tierAccess.endsAt || (hasEngine ? TribeEngine.subExpiresAt : ""))
         return d ? qsTr("до %1").arg(Qt.formatDateTime(d, "dd.MM.yyyy")) : ""
     }
     // features.tiers_ui (/v1/config, default false) draws the tier line, badges, locks and the Premium sheet
