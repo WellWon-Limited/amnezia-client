@@ -130,6 +130,35 @@ QNetworkAccessManager *scanNetworkManagerLike(const QNetworkAccessManager *engin
     return n;
 }
 
+// N1 (check_net_reset_wiring.sh, review of 145): a scan's own manager is destroyed the way an API generation is
+// (NetAwait.h TribeNetworkAccessManager::retire): ~QNetworkAccessManager joins its HTTP thread, and on the GUI thread that
+// join would make the screen wait for the HTTP thread. So, once no request of it runs: its finished replies go first
+// (on this thread, as they went with the manager before), and when none is left the manager is moved to the retirement
+// thread and deleted there. Called on the manager's own (GUI) thread only.
+static void scanDestroyNetworkManager(QNetworkAccessManager *nam)
+{
+    if (nam->property("tribeScanNamRetired").toBool())
+        return;
+    const QList<QNetworkReply *> left = nam->findChildren<QNetworkReply *>(Qt::FindDirectChildrenOnly);
+    if (!left.isEmpty()) {
+        for (QNetworkReply *r : left) {
+            if (r->property("tribeScanNamWatched").toBool())
+                continue;
+            r->setProperty("tribeScanNamWatched", true);
+            // destroyed() comes while the reply is still the manager's child: look again on the next turn
+            QObject::connect(r, &QObject::destroyed, nam, [nam]() {
+                QMetaObject::invokeMethod(nam, [nam]() { scanDestroyNetworkManager(nam); }, Qt::QueuedConnection);
+            });
+            r->deleteLater();
+        }
+        return;
+    }
+    nam->setProperty("tribeScanNamRetired", true);
+    nam->setParent(nullptr); // a child cannot change threads
+    nam->moveToThread(apiRetirementThread());
+    nam->deleteLater();
+}
+
 void scanRetireNetworkManager(QNetworkAccessManager *nam, bool abortNow)
 {
     if (!nam)
@@ -149,13 +178,13 @@ void scanRetireNetworkManager(QNetworkAccessManager *nam, bool abortNow)
                 for (QNetworkReply *r : nam->findChildren<QNetworkReply *>())
                     if (r->isRunning())
                         r->abort(); // its owner counts the bytes actually read (and repeats where it does)
-                nam->deleteLater();
+                scanDestroyNetworkManager(nam);
             },
             Qt::QueuedConnection);
         return;
     }
     if (!running()) {
-        nam->deleteLater();
+        scanDestroyNetworkManager(nam);
         return;
     }
     // Re-checked queued (review R4): a request a finished reply's owner sends at once on this manager (a seat release
@@ -165,7 +194,7 @@ void scanRetireNetworkManager(QNetworkAccessManager *nam, bool abortNow)
             nam,
             [nam, running]() {
                 if (!running())
-                    nam->deleteLater();
+                    scanDestroyNetworkManager(nam);
             },
             Qt::QueuedConnection);
     });

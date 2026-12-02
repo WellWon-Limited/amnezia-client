@@ -19,11 +19,15 @@
 #include <QMultiMap>
 #include <QNetworkAccessManager>
 #include <QNetworkProxy>
+#include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPointer>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QThread>
 #include <QTimer>
+#include <atomic>
+#include <memory>
 #include <QHostAddress>
 
 #include <openssl/evp.h>
@@ -4834,6 +4838,48 @@ static void flushDeletes()
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 }
 
+// N1 (review of 145): a retired scan manager is destroyed on the retirement thread (NetAwait.h), never on this (GUI)
+// thread, whose ~QNetworkAccessManager would join the HTTP thread. Watches one manager: where it was destroyed.
+// Pumps until every given manager is gone (or 3 s): retired managers die on the retirement thread, a moment later.
+static bool waitNamsGone(const QList<QPointer<QNetworkAccessManager>> &nams)
+{
+    QElapsedTimer t;
+    t.start();
+    const auto allGone = [&nams]() {
+        for (const auto &n : nams)
+            if (!n.isNull())
+                return false;
+        return true;
+    };
+    while (!allGone() && t.elapsed() < 3000) {
+        flushDeletes();
+        QThread::msleep(5);
+    }
+    return allGone();
+}
+
+struct NamDeathWatch {
+    std::shared_ptr<std::atomic<QThread *>> where = std::make_shared<std::atomic<QThread *>>(nullptr);
+    explicit NamDeathWatch(QObject *nam)
+    {
+        auto w = where;
+        QObject::connect(nam, &QObject::destroyed, nam, [w]() { w->store(QThread::currentThread()); }, Qt::DirectConnection);
+    }
+    // Pumps this thread's events until the manager is gone (or 3 s); true = gone, and not on this thread.
+    bool goneOffThisThread() const
+    {
+        QElapsedTimer t;
+        t.start();
+        while (!where->load() && t.elapsed() < 3000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            QThread::msleep(5);
+        }
+        QThread *const w = where->load();
+        return w != nullptr && w != QThread::currentThread();
+    }
+};
+
 // lateHostJoin (§3.4): the manifest waits for the host (no byte grant before it); the host's element joins while the
 // scan prepares, without a second manifest; a change of it after the join cancels and restarts the scan.
 static void caseProcessLateJoin()
@@ -5045,7 +5091,7 @@ static void caseProcessOwnNam()
         w.engine.net.appSources[0].counter = 2;
         w.s->networkChanged();
         flushDeletes();
-        CHECK(made.size() == 2 && made.value(0).isNull());
+        CHECK(made.size() == 2 && waitNamsGone({made.value(0)}));
         const QString second = QStringLiteral("scan-nam-2");
         CHECK(w.http.sent.size() > firstSent);
         for (int i = firstSent; i < w.http.sent.size(); ++i)
@@ -5056,7 +5102,7 @@ static void caseProcessOwnNam()
         const int liveBeforeTunnel = int(w.liveNams.size());
         w.s->tunnelTransition(true, false);
         flushDeletes();
-        CHECK(made.value(1).isNull());
+        CHECK(waitNamsGone({made.value(1)}));
         w.run(20000);
         CHECK_EQ(w.phase(), QStringLiteral("done"));
         CHECK(w.http.sent.size() > beforeTunnel && made.size() >= 3);
@@ -5071,9 +5117,8 @@ static void caseProcessOwnNam()
         w.s->close();
         w.run(100);
         flushDeletes();
-        CHECK(last.isNull());
-        for (const auto &n : made)
-            CHECK(n.isNull()); // nothing of a scan's managers outlives it
+        CHECK(waitNamsGone({last}));
+        CHECK(waitNamsGone(made)); // nothing of a scan's managers outlives it
     }
     // a network change with nothing sent after it (the result is shown, the screen open): retired all the same
     g_case = QStringLiteral("process_own_nam_change_while_shown");
@@ -5095,7 +5140,7 @@ static void caseProcessOwnNam()
     r.s->networkChanged();
     flushDeletes();
     CHECK_EQ(int(r.http.sent.size()), sent); // nothing went out after the change...
-    CHECK(shown.isNull());                   // ...and the manager of the old path is gone
+    CHECK(waitNamsGone({shown}));            // ...and the manager of the old path is gone (on the retirement thread)
 }
 
 // appSideOnlyWhenOpen (§3.5): the screen closes while the live probe's warm request is in flight - its data request
@@ -5496,6 +5541,7 @@ static void caseRetiredNamKeepsItsSurvivor()
             second = true;
         });
     });
+    const NamDeathWatch death(nam.data());
     scanRetireNetworkManager(nam.data(), false); // retired while the first runs
     QElapsedTimer t;
     t.start();
@@ -5503,12 +5549,7 @@ static void caseRetiredNamKeepsItsSurvivor()
         QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
     CHECK(first && second);
     CHECK_EQ(got2.status, 200); // not aborted by a deletion under it
-    t.restart();
-    while (nam && t.elapsed() < 2000) {
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
-        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-    }
-    CHECK(nam.isNull()); // then it went
+    CHECK(death.goneOffThisThread()); // then it went - on the retirement thread
 }
 
 // The scan's manager copies the app manager's settings (never its connections); retiring it.
@@ -5529,14 +5570,25 @@ static void caseScanNamSettings()
           && n->isStrictTransportSecurityEnabled() && n->autoDeleteReplies());
     QNetworkAccessManager *d = scanNetworkManagerLike(nullptr, &owner);
     CHECK(d != nullptr && d->parent() == &owner && d->proxy().type() == QNetworkAccessManager().proxy().type());
-    QPointer<QNetworkAccessManager> pn(n), pd(d);
+    QPointer<QNetworkAccessManager> pd(d);
+    const NamDeathWatch dn(n), dd(d);
     scanRetireNetworkManager(n, false); // idle: goes
-    flushDeletes();
-    CHECK(pn.isNull());
+    CHECK(dn.goneOffThisThread());     // N1: destroyed on the retirement thread, not here
     scanRetireNetworkManager(d, true); // queued: never from inside the caller's own step
-    CHECK(!pd.isNull());
-    flushDeletes();
-    CHECK(pd.isNull());
+    CHECK(!pd.isNull() && !dd.where->load());
+    CHECK(dd.goneOffThisThread());
+    // a finished reply still held when the manager retires goes first, here; then the manager, there
+    QNetworkAccessManager *h = scanNetworkManagerLike(nullptr, &owner);
+    QPointer<QNetworkReply> held(h->get(QNetworkRequest(QUrl(QStringLiteral("http://127.0.0.1:1/x")))));
+    QElapsedTimer t;
+    t.start();
+    while (held && held->isRunning() && t.elapsed() < 3000)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    CHECK(held && !held->isRunning());
+    const NamDeathWatch dh(h), dr(held.data());
+    scanRetireNetworkManager(h, false);
+    CHECK(dh.goneOffThisThread());
+    CHECK(held.isNull() && dr.where->load() == QThread::currentThread()); // the reply went here, before the move
 }
 
 
