@@ -216,10 +216,21 @@ public:
     static void postVpnDefault(bool vpn);
 #endif
     int vpnDefault() const { return m_vpnDefault; }
+    // Windows (5.1.113 (143), PC 30.11.2026): vpnDefault() = this app's traffic enters our TribeVPN adapter (the system's
+    // best route for an ordinary socket goes out the adapter with a Preferred source address; WinAppPath.h). Read from
+    // the system on every route / address / interface change of interest and here on demand: refreshVpnDefault() reads
+    // it now (and tells a change). Elsewhere it returns the last report unchanged. appPathReason(): the first fact that
+    // does not hold ("usable" when all do; "" off Windows) - for the journal.
+#if defined(Q_OS_WIN)
+    int refreshVpnDefault();
+#else
+    int refreshVpnDefault() { return m_vpnDefault; }
+#endif
+    QString appPathReason() const { return m_appPathReason; }
 
 signals:
     void changed(bool up);
-    void vpnDefaultChanged(bool vpn); // Android only: vpnDefault() moved between 0 and 1
+    void vpnDefaultChanged(bool vpn); // Android and Windows: vpnDefault() moved between 0 and 1
     void pathChanged(); // AVPN Scanner: pathCounter() or the path facts moved
 
 private:
@@ -231,8 +242,13 @@ private:
     bool startPhysical();
     void startVpnDefault();
 #endif
+#if defined(Q_OS_WIN)
+    void startAppPath();
+    void *m_appPathNotify[3] = {nullptr, nullptr, nullptr}; // interface, address, route change registrations
+#endif
 
-    int m_vpnDefault = -2; // no source off Android
+    int m_vpnDefault = -2; // no source off Android and Windows
+    QString m_appPathReason; // Windows: WinAppPath.h winAppPathName of the last reading
     bool m_up = true;
     bool m_authoritative = false;
     bool m_physicalUp = false; // fallback only: fallbackPhysicalUp() of the last reading
