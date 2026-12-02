@@ -341,6 +341,9 @@ struct ScanManifestInput {
     QStringList probeBaseIps;             // IP literals of the probe base's host (scan_start probe.base_ips)
     bool strictUnverifiable = false;      // features.upstream_unverifiable_strict: true = no proof by exclusion
     qint64 apiBytes = -1;                 // what the manifest / token requests really transferred (-1 unknown)
+    QSet<QString> unconnectableProviders; // profile ids the device cannot connect (IScanEngine::providerRowConnectable,
+                                          // filled by the coordinator; a candidates batch adds its own): never probed,
+                                          // never a row (plan exclusion "not_connectable")
 };
 
 enum class ScanReportDelivery { Sent, Queued };
@@ -1301,6 +1304,7 @@ public:
             m_serverExhausted = c.exhausted || fresh == 0;
             m_manifest.manifest.nodes = c.nodes;
             m_manifest.manifest.upstream = c.upstream;
+            m_manifest.unconnectableProviders += c.unconnectableProviders;
             for (auto it = c.upstreamNames.constBegin(); it != c.upstreamNames.constEnd(); ++it)
                 if (!it.value().isEmpty())
                     m_manifest.upstreamNames.insert(it.key(), it.value());
@@ -3140,6 +3144,7 @@ private:
         ScanPlanInput in;
         in.manifest = m_manifest.manifest;
         in.ownNodes = m_manifest.ownNodes;
+        in.unconnectableProviders = m_manifest.unconnectableProviders;
         in.current = m_current;
         in.caps = m_caps;
         // The scan's admission kind (the network's kind unless splitPathBudget: cellular when either path is). Q2: under

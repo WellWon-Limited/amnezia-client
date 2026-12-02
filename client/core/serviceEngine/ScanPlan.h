@@ -84,6 +84,10 @@ struct ScanPlanInput {
     bool scoreOrder = false;                // a /v1/scan/candidates batch: the server's order - crowd score first across
                                             // tiers (own and provider mixed), then tier and rank (contract 1.14.0)
     QMap<QString, QString> upstreamNames;   // profile_id -> display name (UpstreamNode.h::upstreamDisplayName)
+    QSet<QString> unconnectableProviders;   // profile ids this device's engine would not pin (IScanEngine::
+                                            // providerRowConnectable): excluded "not_connectable", like an own node
+                                            // outside the pool ("not_in_pool") - the Scanner never shows a row a tap
+                                            // cannot connect (owner 02.12: every platform like iOS)
     bool awgMiniEnabled = false;            // features.scanner_awg_mini (scanAwgMiniFlag), compiled default off
     bool awgProbeIpKnown = false;           // the app resolved the API's IP (the RU-split carve-out set)
     bool awgAddressKnown = true;            // the device's own tunnel address is known (awg_mini needs it as
@@ -386,6 +390,10 @@ inline ScanPlan buildScanPlan(const ScanPlanInput &in)
             }
             if (in.skip.contains(id)) {
                 exclude(id, "shown");
+                continue;
+            }
+            if (in.unconnectableProviders.contains(u.profileId)) {
+                exclude(id, "not_connectable"); // joins the judged set: «Найти ещё» never asks for it again
                 continue;
             }
             // The provider's own balancer is an Auto candidate only, never a Scanner row (contract 1.10.0; the

@@ -682,6 +682,8 @@ struct ScanCandidatesView {
     QJsonArray providerNodes;      // the provider rows' `node` objects (SECRET-free stub nodes: no config)
     QHash<int, int> freeSeats;     // provider tier -> probe seats free now
     QMap<QString, QString> upstreamNames; // profile_id -> display name (the coordinator's, IScanEngine::providerRowName)
+    QSet<QString> unconnectableProviders; // profile ids of this batch the device cannot connect (the coordinator's,
+                                          // IScanEngine::providerRowConnectable): excluded "not_connectable"
 };
 
 inline bool scanCandidatesFromJson(const QJsonObject &o, ScanCandidatesView &out, QString *error = nullptr)
@@ -751,6 +753,18 @@ struct ScanPoolView {
     int whitelist = 0;
     qint64 upstreamRevision = 0;
 };
+
+// The server's pool as this device can use it: with provider profiles not runnable here (IScanEngine::
+// providerStubsRunnable) the scope menu counts only own rows and offers no white-list scope (its rows are providers).
+inline ScanPoolView scanPoolOnDevice(ScanPoolView p, bool providersRunnable)
+{
+    if (providersRunnable)
+        return p;
+    for (ScanPoolView::Country &c : p.countries)
+        c.provider = 0;
+    p.whitelist = 0;
+    return p;
+}
 
 inline bool scanPoolFromJson(const QJsonObject &o, ScanPoolView &out)
 {
@@ -943,6 +957,27 @@ struct ScanCachedResult {
     std::vector<ScanCachedResult> otherScopes;
     bool present() const { return savedAtMs > 0 && !networkKey.isEmpty(); }
 };
+
+// Owner 02.12 (every platform like iOS: a row on the screen is a row a tap can connect): the cached result without its
+// provider rows this device cannot connect now (connectable(profileId), IScanEngine::providerRowConnectable) - a gate
+// that closed since the scan (macOS: the service's geo pair, Windows: no Xray, the kill switch) must not leave rows
+// whose tap the engine refuses (unsupported_proto). Own rows and failures stay. Returns how many rows went.
+template <typename Connectable>
+inline int scanDropUnconnectableRows(ScanCachedResult &c, const Connectable &connectable)
+{
+    int dropped = 0;
+    const auto prune = [&dropped, &connectable](QList<ScanCachedRow> &rows) {
+        for (int i = int(rows.size()) - 1; i >= 0; --i)
+            if (rows.at(i).origin == ScanOrigin::Upstream && !connectable(rows.at(i).profileId)) {
+                rows.removeAt(i);
+                ++dropped;
+            }
+    };
+    prune(c.rows);
+    for (ScanCachedResult &o : c.otherScopes)
+        prune(o.rows);
+    return dropped;
+}
 
 // What one cached result keeps: every row the list showed (the series' batches of 10 each), bounded. A series of
 // «Найти ещё» is limited by the server's `seen` cap (512); the cache keeps the first 120 rows of the list (12 batches)

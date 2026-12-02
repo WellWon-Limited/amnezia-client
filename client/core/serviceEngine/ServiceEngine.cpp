@@ -211,6 +211,12 @@ int ServiceEngine::offerScanNodes(const QJsonArray &nodes)
     return int(m_scanOffered.size());
 }
 
+bool ServiceEngine::providerRowConnectable(const QString &profileId) const
+{
+    const SubscriptionNode *n = findNode(upstreamNodeIdFor(profileId));
+    return n ? isSupportedProtoNode(*n) : upstreamStubRunnableHere();
+}
+
 QList<SubscriptionNode> ServiceEngine::scanOfferedNodes()
 {
     if (upstreamRevision() != m_scanOfferedRevision) {

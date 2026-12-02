@@ -164,6 +164,16 @@ inline bool isSupportedProto(const QString &proto)
     return false;
 }
 
+// Can this device run a provider profile at all (a stub: proto xray, no xray_params, an upstream block)? The
+// platform's half of isSupportedProtoNode for a stub, without the stub itself: the Xray gate of this platform
+// (xray_client, the platform switch of Android / Windows, the runtime), the kill switch upstream_nodes and the
+// platform's own upstream input (macOS / Windows: the cut geo pair next to the service). The Scanner asks it for a
+// provider row whose stub the engine does not hold yet (ServiceEngine::providerRowConnectable).
+inline bool upstreamStubRunnableHere()
+{
+    return isSupportedProto(QStringLiteral("xray")) && upstreamNodesEnabled() && upstreamPlatformRuntimeReady().load();
+}
+
 // xray-нода пригодна только с валидными xray_params (парсер их гарантирует; страховка для DTO,
 // собранных мимо парсера / стейл-LKG).
 inline bool isSupportedProtoNode(const SubscriptionNode &n)
@@ -173,7 +183,7 @@ inline bool isSupportedProtoNode(const SubscriptionNode &n)
     // AVPN upstream nodes: a stub (no xray, an upstream block) runs on the same Xray engine, so it needs
     // xray_client above AND its own kill switch upstream_nodes, read at every choice.
     if (isXrayProto(n.proto) && !n.xray.has_value())
-        return n.upstream.has_value() && upstreamNodesEnabled() && upstreamPlatformRuntimeReady().load()
+        return n.upstream.has_value() && upstreamStubRunnableHere()
                // a profile routing by a geo tag the build does not ship is never offered (device-side
                // check; a pack-sourced candidate has no list - the extension's own start check covers it)
                && upstreamGeoSupported(*n.upstream, upstreamBuildGeoTags());

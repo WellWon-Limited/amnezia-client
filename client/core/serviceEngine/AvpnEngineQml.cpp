@@ -333,6 +333,12 @@ public:
         m_e->syncStandbyCandidates();
         m_e->reliabilityEvent(QStringLiteral("scan_nodes_offered rows=%1 kept=%2").arg(subscriptionNodes.size()).arg(kept));
     }
+    // Owner 02.12 (every platform like iOS): the pin's own rule, asked before a provider row is shown.
+    bool providerRowConnectable(const QString &profileId) const override
+    {
+        return m_e->m_engine.providerRowConnectable(profileId);
+    }
+    bool providerStubsRunnable() const override { return avpn::upstreamStubRunnableHere(); }
 
     bool rowFailedInTunnelHere(const QString &rowId) const override
     {
@@ -537,13 +543,10 @@ bool ScanEngineAdapter::awgProbeInput(const QString &nodeId, ScanAwgNodeInput &o
 void ScanEngineAdapter::fillManifestInput(ScanManifestInput &in) const
 {
     const DebugSnapshot s = m_e->m_engine.debugSnapshot();
-    QSet<QString> connectable; // provider profiles this device can connect to (a supported upstream node of the pool)
     for (const NodeDebugRow &r : s.pool) {
         if (r.upstream) {
             const QString pid = r.nodeId.startsWith(QLatin1String("up:")) ? r.nodeId.mid(3) : r.nodeId;
             in.upstreamNames.insert(pid, rowLabel(s, r));
-            if (r.transportSupported)
-                connectable.insert(pid);
             continue;
         }
         if (!r.transportSupported)
@@ -576,19 +579,9 @@ void ScanEngineAdapter::fillManifestInput(ScanManifestInput &in) const
     // coordinator (knownHostIps / its own resolution).
     in.awgAddressKnown = !m_e->m_engine.subscription().address.isEmpty() && !m_e->m_engine.clientKeys().privateKey.isEmpty();
     in.awgProbeIpKnown = !knownIpsForHost(m_e->m_apiHostIpsByHost, QUrl(m_e->m_baseUrl).host()).isEmpty();
-#if defined(Q_OS_ANDROID)
-    // AVPN android probe process (plan §3.2): a provider profile this device cannot connect to (no supported upstream
-    // node in the pool: Xray or upstream nodes not offered here) is not probed - a row it could never be tapped into.
-    if (AndroidScanHost::processMode()) {
-        QList<ScanManifestUpstream> keep;
-        for (const ScanManifestUpstream &u : in.manifest.upstream)
-            if (connectable.contains(u.profileId))
-                keep << u;
-        in.manifest.upstream = keep;
-    }
-#else
-    Q_UNUSED(connectable);
-#endif
+    // A provider profile this device cannot connect to is left out by the coordinator on EVERY platform now
+    // (TribeScanner::deliverManifest, providerRowConnectable; owner 02.12) - the Android probe process's own filter of
+    // plan §3.2 was the only one before, and macOS / Windows listed rows the pin then refused (unsupported_proto).
 }
 
 // SECRET: the probe config of an own path. xray_full = the exact core config the tunnel would get;

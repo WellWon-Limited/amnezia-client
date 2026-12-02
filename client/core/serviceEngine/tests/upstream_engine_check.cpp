@@ -2287,6 +2287,63 @@ static void scanOfferedRows()
     TuningStore::set({}, {}, {}, {});
 }
 
+// Owner 02.12 (every platform like iOS). macmini 12:46:14 (5.1.114 dev build, no tribe-svc-geo.sha256 in the bundle:
+// upstreamPlatformRuntimeReady false): the Scanner listed provider rows and the pin refused the tap
+// "unsupported_proto: node up:53a6... proto 'xray'". The Scanner now asks providerRowConnectable before it shows a
+// provider row: for a stub the engine holds it IS the pin's rule, in every position of the gates (xray_client, the
+// kill switch upstream_nodes, the platform's runtime / geo input); for a profile the engine does not hold yet it is
+// the platform's half of that rule.
+static void providerRowPinParity()
+{
+    const QString pid = QStringLiteral("aaaaaaaaaaaaaaa0");
+    for (int bits = 0; bits < 8; ++bits) {
+        const bool xrayClient = bits & 1, upstreamOn = bits & 2, runtime = bits & 4;
+        TuningStore::set({}, {{QStringLiteral("upstream_nodes"), true}, {QStringLiteral("xray_client"), true}}, {}, {});
+        upstreamPlatformRuntimeReady().store(true);
+        ServiceEngine e;
+        FakeTunnel tun;
+        e.setTunnel(&tun);
+        QString err;
+        CHECK(e.loadSubscription(body(realisticPool()), err)); // delivered while everything was on
+        CHECK(e.nodeById(upstreamNodeIdFor(pid)) != nullptr);
+        // then a gate closes (a config without the switch, the service's geo pair gone, Windows without Xray)
+        TuningStore::set({}, {{QStringLiteral("upstream_nodes"), upstreamOn}, {QStringLiteral("xray_client"), xrayClient}}, {}, {});
+        upstreamPlatformRuntimeReady().store(runtime);
+        const bool shown = e.providerRowConnectable(pid);
+        QString pinErr;
+        const bool pinned = e.setPinnedNode(upstreamNodeIdFor(pid), pinErr);
+        CHECK(shown == pinned);                                         // a row on the screen is a row the pin takes
+        CHECK(shown == (xrayClient && upstreamOn && runtime));
+        CHECK(pinned || pinErr.startsWith(QLatin1String("unsupported_proto")));
+        // a profile the engine does not hold (a cached batch row, offered again before its connect): the platform's half
+        CHECK(e.providerRowConnectable(QStringLiteral("eeeeeeeeeeeeeee7")) == upstreamStubRunnableHere());
+        CHECK(upstreamStubRunnableHere() == (xrayClient && upstreamOn && runtime));
+    }
+    { // a stub that routes by a geo tag this build does not ship: held, never shown, never pinned
+        TuningStore::set({}, {{QStringLiteral("upstream_nodes"), true}, {QStringLiteral("xray_client"), true}}, {}, {});
+        upstreamPlatformRuntimeReady().store(true);
+        QJsonObject odd = stubNode(QStringLiteral("fffffffffffffff1"), 1, 0);
+        QJsonObject up = odd.value("upstream").toObject();
+        up.insert("required_geo", QJsonArray{"geosite:not-in-the-build"});
+        odd.insert("upstream", up);
+        QJsonArray pool = realisticPool();
+        pool << odd;
+        ServiceEngine e;
+        FakeTunnel tun;
+        e.setTunnel(&tun);
+        QString err;
+        CHECK(e.loadSubscription(body(pool), err));
+        QString pinErr;
+        const bool pinned = e.setPinnedNode(QStringLiteral("up:fffffffffffffff1"), pinErr);
+        CHECK(!pinned);
+        if (e.nodeById(QStringLiteral("up:fffffffffffffff1")))
+            CHECK(!e.providerRowConnectable(QStringLiteral("fffffffffffffff1")));
+        CHECK(e.providerRowConnectable(pid)); // the others stay
+    }
+    TuningStore::set({}, {}, {}, {});
+    upstreamPlatformRuntimeReady().store(true);
+}
+
 // --- T1 for provider legs (lead 142): one starving rule for own and provider data checks ---------------------
 // The provider leg's data check (the sized probe through the provider, UpstreamLeaseClient::runProbe) carries the
 // same first-byte watch as the own-server check (whoami): no first byte past kWhoamiFirstByteShareMs = starving,
@@ -5917,6 +5974,7 @@ int main(int argc, char **argv)
     exitAbandonsStart();
     earlyRefusals();
     scanOfferedRows();
+    providerRowPinParity();
     quitEndsUpstreamSession();
     picker16AndNotices();
     flagOffIdentical();

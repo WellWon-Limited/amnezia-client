@@ -175,6 +175,13 @@ struct FakeEngine : IScanEngine {
     QString liveBase;
     bool queueFull = false;
 
+    // Owner 02.12 (macOS / Windows listed provider rows the pin then refused): the engine's pin rule per profile and the
+    // platform's provider gate (IScanEngine::providerRowConnectable / providerStubsRunnable).
+    QSet<QString> unconnectable;
+    bool stubsRunnable = true;
+    bool providerRowConnectable(const QString &profileId) const override { return !unconnectable.contains(profileId); }
+    bool providerStubsRunnable() const override { return stubsRunnable; }
+
     bool names = false; // providerRowName: the app's naming of provider rows (false = none, the server's label)
     QString providerRowName(const ScanManifestUpstream &u) const override
     {
@@ -4287,6 +4294,133 @@ static void caseReleaseSurvivesTransition()
     }
 }
 
+static int logIndexOf(const World &w, const QString &part)
+{
+    for (int i = 0; i < w.logs.size(); ++i)
+        if (w.logs.at(i).contains(part))
+            return i;
+    return -1;
+}
+
+// Owner 02.12 (every platform like iOS: a row on the screen is a row a tap can connect). macmini 12:46:14 (5.1.114 dev
+// build without the service's geo sums): the Scanner listed and probed provider rows, the tap was refused
+// "unsupported_proto: node up:53a6... proto 'xray'". Windows without xray_client_windows the same for every provider row.
+// The coordinator asks the engine's pin rule (providerRowConnectable) for every provider row of the manifest, of a
+// candidates batch and of a cached result; the pool's counts drop the providers when the platform cannot run them.
+static void caseUnconnectableProviders()
+{
+    g_case = QStringLiteral("unconnectable_providers");
+    const auto providerRows = [](const World &w) {
+        QStringList out;
+        for (const QVariant &r : w.rows())
+            if (r.toMap().value("id").toString().startsWith(QLatin1String("up:")))
+                out << r.toMap().value("id").toString();
+        out.sort();
+        return out;
+    };
+    const auto askedSeats = [](const World &w) {
+        QStringList out;
+        for (const FakeHttp::Sent &sn : w.http.sent)
+            if (QUrl(sn.req.url).path() == QLatin1String("/v1/upstream/lease/probe-batch"))
+                for (const QJsonValue &v : QJsonDocument::fromJson(sn.req.body).object().value("profile_ids").toArray())
+                    out << v.toString();
+        return out;
+    };
+    const auto hostProbed = [](const World &w, const QString &id) {
+        for (const QJsonObject &rq : w.host.requests)
+            for (const QJsonValue &c : rq.value("candidates").toArray())
+                if (c.toObject().value("id").toString() == id)
+                    return true;
+        return false;
+    };
+    { // the manifest: one profile the pin would refuse - never asked a seat, never probed, never a row
+        World w;
+        w.engine.unconnectable = {kPids.at(1)};
+        w.start();
+        w.s->open();
+        w.run(20000);
+        CHECK_EQ(w.phase(), QStringLiteral("done"));
+        const QStringList seats = askedSeats(w);
+        CHECK(seats.contains(kPids.at(0)) && seats.contains(kPids.at(2)) && !seats.contains(kPids.at(1)));
+        CHECK(!hostProbed(w, QStringLiteral("up:") + kPids.at(1)));
+        CHECK(providerRows(w) == QStringList({QStringLiteral("up:") + kPids.at(0), QStringLiteral("up:") + kPids.at(2)}));
+        CHECK(logIndexOf(w, QStringLiteral("manifest providers not connectable here: 1 of 3")) >= 0);
+    }
+    { // no provider runs here (Windows without its Xray switch): no seat asked at all, own rows only
+        World w;
+        w.engine.unconnectable = QSet<QString>(kPids.begin(), kPids.end());
+        w.start();
+        w.s->open();
+        w.run(20000);
+        CHECK_EQ(w.phase(), QStringLiteral("done"));
+        CHECK_EQ(w.http.count("/v1/upstream/lease/probe-batch"), 0);
+        CHECK(providerRows(w).isEmpty());
+        CHECK(w.rows().size() >= 8); // the own rows are untouched
+    }
+    { // a cached result: its provider row is hidden once the pin would refuse it (a gate closed since the scan)
+        World w;
+        w.start();
+        w.s->open();
+        w.run(20000);
+        QStringList before = providerRows(w);
+        CHECK(before.size() >= 2);
+        const QString gone = before.value(0);
+        w.s->close();
+        w.s.reset();
+        w.clock.t += 60000;
+        w.engine.unconnectable = {gone.mid(3)};
+        w.start();
+        w.s->show();
+        w.run(3000);
+        before.removeAll(gone);
+        CHECK(!before.isEmpty() && providerRows(w) == before);
+        CHECK(logIndexOf(w, QStringLiteral("cached providers not connectable here: 1 hidden")) >= 0);
+        w.s->close();
+    }
+    { // a candidates batch (1.14.0): asked AFTER the offer; the refused row is never probed nor shown
+        World w;
+        w.server.scopeApi = true;
+        w.server.numbers.insert(QStringLiteral("scan_stop_works"), 2);
+        QJsonObject extra = w.server.upstream.at(0).toObject();
+        extra.insert("profile_id", "abcdefabcdefabcd");
+        w.server.extraUpstream << extra;
+        w.host.outcomes.insert(QStringLiteral("up:abcdefabcdefabcd"), Outcome{true, 90, 500});
+        w.engine.unconnectable = {QStringLiteral("abcdefabcdefabcd")};
+        w.start();
+        w.s->open();
+        w.run(20000);
+        w.clock.t += 31000;
+        w.s->findMore();
+        w.run(20000);
+        CHECK(w.server.candidateRequests.size() == 1);
+        CHECK(!w.engine.offered.isEmpty()); // offered first: the engine judges the stub it holds
+        CHECK(!hostProbed(w, QStringLiteral("up:abcdefabcdefabcd")));
+        CHECK(!askedSeats(w).contains(QStringLiteral("abcdefabcdefabcd")));
+        CHECK(!providerRows(w).contains(QStringLiteral("up:abcdefabcdefabcd")));
+        CHECK(logIndexOf(w, QStringLiteral("candidates providers not connectable here: 1")) >= 0);
+        w.s->close();
+    }
+    { // the pool: providers this platform cannot run are not counted in the scope menu (no white-list scope either)
+        for (const bool runnable : {true, false}) {
+            World w;
+            w.server.scopeApi = true;
+            w.poolOnOpen = true;
+            w.engine.stubsRunnable = runnable;
+            w.start();
+            w.s->show();
+            w.run(5000);
+            CHECK_EQ(w.http.count("/v1/scan/pool"), 1);
+            const QJsonObject bar = w.s->viewJson().value(QStringLiteral("bar")).toObject();
+            bool fi = false;
+            for (const QJsonValue &c : bar.value("scope_countries").toArray())
+                fi = fi || c.toObject().value("cc").toString() == QLatin1String("FI");
+            CHECK(fi == runnable); // FI has provider rows only
+            CHECK(!bar.value("scope_countries").toArray().isEmpty()); // DE / NL: own rows
+            w.s->close();
+        }
+    }
+}
+
 // Contract 1.15.0 (device round 19.11: the race's batch was cut as a tunnel came up, its seats stayed until their
 // TTL). The batch's operation id is made before the first send; a send our own transition cut goes again with the
 // same id and gets the same seats; only an answer echoing the id is used; whatever the owner never saw is released by
@@ -5692,6 +5826,7 @@ int main(int argc, char **argv)
     QCoreApplication app(argc, argv);
     caseScanCanceledRetryRule();
     caseReleaseSurvivesTransition();
+    caseUnconnectableProviders();
     caseBatchOperation();
     caseFullScan();
     caseFullProbeProfileRule();
