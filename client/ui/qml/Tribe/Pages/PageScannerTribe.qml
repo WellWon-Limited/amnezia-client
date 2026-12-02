@@ -6,6 +6,7 @@ import QtQuick.Layouts
 import ".."              // Theme, ScanTexts, ScanSwitches, Haptic
 import "../components"
 import "../../Controls2" // PageType
+import "../ScanPageRules.js" as Rules
 
 // AVPN: the Scanner («Сканер») - ONE screen (owner 24.11, the same on every platform):
 //  - header (owner 25.11): back arrow, the title right after it («Сканер» on the choice, the scope's name on its
@@ -42,11 +43,6 @@ PageType {
     signal requestTab(int index)  // -> the chat (tab 1) it was opened from
 
     property string origin: "home"        // "home" | "servers" | "chat"
-    // owner 02.12: opened by a Scanner button (its radar icon) - the page scans at once, as its own «Сканировать» of
-    // «Все страны» would (scanSelected: refused silently during the pause / the hour, the button then counts down);
-    // opened by the home server card - the choice, no scan. Never a connect of its own: «Подключиться и проверить» stays
-    // the person's press.
-    property bool scanOnOpen: false
 
     readonly property real safeTop: Math.max(PageController.safeAreaTopMargin, SafeArea.margins.top)
     readonly property bool hasScanner: typeof TribeScanner !== "undefined"
@@ -331,8 +327,9 @@ PageType {
         // check, the background scan of «Заменить сервер») is shown as it goes
         pane = scanning ? "result" : "choose"
         ScanReplace.pageOpened()   // this page owns the scan screen while it is open
-        if (scanOnOpen && choosing && chooseAction === "scan")
-            scanSelected()
+        // owner 02.12 (after 145): every entry (the card, «Сканер», «Запустить сканер») opens the choice WITHOUT a scan;
+        // only the rings and «Сканировать» scan. (145 scanned on open from the buttons whenever no pause held it - the
+        // «sometimes» the owner saw.)
     }
     // leaving the screen = closed(): a running scan stops, a pending connect the scan started is cancelled (S19); a
     // background replace run that was scanning ends with it (nothing moves)
@@ -345,7 +342,7 @@ PageType {
         target: root.hasScanner ? TribeScanner : null
         ignoreUnknownSignals: true
         function onCloseScreenRequested() { root.goBack() }
-        function onViewChanged() { root.syncRows() }
+        function onViewChanged() { root.syncRows(); root.followRowTap() }
     }
 
     // scanner_return_home (server switch, default off): the engine decides WHEN (scannerReturnHomeRequested: the
@@ -353,7 +350,72 @@ PageType {
     Timer {
         id: returnHomeTimer
         interval: 1000
-        onTriggered: root.goBack()
+        onTriggered: root.goHome()
+    }
+    // the home screen (owner 02.12: after a row's successful connect, and back from the background while connected) -
+    // never the page it was opened from
+    function goHome() {
+        if (leaving) return
+        leaving = true
+        root.back()
+    }
+    // ── a row tap (the list's rows and the live row): the machine connects it; once that attempt ends on a connected
+    // row (the tapped one or the next of its chain) the page goes home after 1 s (owner 02.12, every build - not only
+    // with the server switch scanner_return_home). A failed chain stays here.
+    property bool rowTapPending: false
+    property string rowLiveBefore: ""
+    property bool rowSawAttempt: false
+    function tapRow(rid) {
+        if (!hasScanner) return
+        rowLiveBefore = Rules.liveRow(view)
+        rowSawAttempt = false
+        rowTapPending = true
+        TribeScanner.tapRow(rid)
+    }
+    function followRowTap() {
+        if (!rowTapPending) return
+        if (Rules.anyConnecting(view) || Rules.liveRow(view) !== rowLiveBefore)
+            rowSawAttempt = true
+        if (Rules.rowConnectDone(view, rowLiveBefore, rowSawAttempt)) {
+            rowTapPending = false
+            if (!returnHomeTimer.running) returnHomeTimer.start()
+        }
+    }
+    // ── back from the background (owner 02.12): connected and nothing under way here -> the home screen ──
+    property bool wentAway: false
+    Connections {
+        target: Qt.application
+        function onStateChanged() {
+            const st = Qt.application.state
+            if (st === Qt.ApplicationSuspended || st === Qt.ApplicationHidden) {
+                root.wentAway = true
+                return
+            }
+            if (st !== Qt.ApplicationActive || !root.wentAway) return
+            root.wentAway = false
+            if (Rules.homeOnReturn({ cameBack: true,
+                                     connected: typeof TribeEngine !== "undefined" && TribeEngine.state === "connected",
+                                     busy: typeof TribeEngine !== "undefined" && TribeEngine.busy === true,
+                                     scanning: root.scanning, rowConnecting: Rules.anyConnecting(root.view),
+                                     replaceRunning: ScanReplace.running }))
+                root.goHome()
+        }
+    }
+    // ── the rings: the page's second Scan button (owner 02.12: «кружочки» scan - also after a finished scan; a tap that
+    // cannot scan now says why with the bar's own words instead of doing nothing) ──
+    function ringsTap() {
+        const a = Rules.ringsAction({ scanning: scanning, choosing: choosing, chooseAction: chooseAction,
+                                       gated: bar.gated, barKind: bar.kind, retryEnabled: bar.retryEnabled })
+        if (a === "none") return a
+        Haptic.play("light")
+        if (a === "scan") scanSelected()
+        else if (a === "rescan") retryScan()
+        else ringsSay(a === "connect" ? ScanTexts.fallbackHint : (bar.gateText !== "" ? bar.gateText : ScanTexts.pauseText))
+        return a
+    }
+    function ringsSay(text) {
+        if (hasScanner && typeof TribeScanner.showShade === "function")
+            TribeScanner.showShade("info", "notice", [text])
     }
     Connections {
         target: typeof TribeEngine !== "undefined" ? TribeEngine : null
@@ -549,15 +611,14 @@ PageType {
                         showGlyph: root.ringMode === "scan" || root.ringMode === "idle"
                         tappable: false
                     }
-                    // owner 02.12: the radar on the choice is a Scan button too - the same press as «Сканировать» of
-                    // the selected scope (nothing while that button would not scan: the pause, «Показать результат»,
-                    // «Подключиться и проверить»)
+                    // owner 02.12: the rings are a Scan button in every state but a running scan - the choice's
+                    // «Сканировать», a result's «Сканировать снова»; when no scan can start the tap says why (ringsTap)
                     MouseArea {
                         objectName: "scannerRingsTap"
                         anchors.fill: parent
-                        enabled: root.choosing && root.chooseAction === "scan" && !root.scanGated
+                        enabled: !root.scanning
                         cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                        onClicked: { Haptic.play("light"); root.scanSelected() }
+                        onClicked: root.ringsTap()
                     }
                     Column {
                         anchors.centerIn: parent
@@ -652,7 +713,7 @@ PageType {
                                 rowWidth: chooseLive.width
                                 pitch: Theme.scan.rowHeight + chooseCol.spacing
                                 gap: chooseCol.spacing
-                                onRowTapped: (rid) => { if (root.hasScanner) TribeScanner.tapRow(rid) }
+                                onRowTapped: (rid) => root.tapRow(rid)
                             }
                         }
                     }
@@ -855,7 +916,7 @@ PageType {
                                 rowWidth: rowsBox.width
                                 pitch: rowsBox.pitch
                                 gap: resultCol.spacing
-                                onRowTapped: (rid) => { if (root.hasScanner) TribeScanner.tapRow(rid) }
+                                onRowTapped: (rid) => root.tapRow(rid)
                             }
                         }
                     }

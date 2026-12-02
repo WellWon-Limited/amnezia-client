@@ -118,7 +118,7 @@ PageType {
     signal requestServerPicker()  // AVPN: страница выбора сервера (замена шторки TribeNodeSheet)
     signal requestSupportChat(string draft)  // AVPN (store-flow 2026-07-11): CTA мобилок → чат с черновиком
     signal requestDoctor()        // AVPN (Доктор v1): кнопка «Доктор» → попап диагностики (хост PageStart)
-    signal requestScanner()       // AVPN (Scanner): the home button «Сканер» -> PageScannerTribe, which scans at once (owner 02.12; host PageStart)
+    signal requestScanner()       // AVPN (Scanner): the home button «Сканер» -> PageScannerTribe on its choice, no scan (owner 02.12, after 145)
     signal requestScannerPage()   // AVPN (Scanner): the server card -> PageScannerTribe on its choice, no scan (owner 02.12)
 
     // AVPN: центр уведомлений — счётчик непрочитанных. Реальные пуши (#9) идут через мост
@@ -245,7 +245,7 @@ PageType {
     // off or an ended attempt -> the server choice; busy -> nothing. One function, so a test harness presses exactly
     // this button. Returns what it did.
     // Owner 02.12, with the Scanner on: a live connection -> the background scan picks a proven server that is not the
-    // live one, else the next one of the list (ScanReplace.qml, §32 p. 13); off -> the Scanner page scans (the server
+    // live one, else the next one of the list (ScanReplace.qml, §32 p. 13); off -> the Scanner page, no scan (the server
     // choice is the Scanner). The decision: ScanReplacePick.pressAction.
     function onReplaceServerClicked() {
         const a = ScanReplacePick.pressAction({
@@ -253,7 +253,7 @@ PageType {
             isOn: root.isOn, scanner: ScanSwitches.scanner, hasScanner: typeof TribeScanner !== "undefined" })
         if (a === "server_choice")
             root.requestServerPicker()
-        else if (a === "scanner_scan")
+        else if (a === "scanner_open")
             root.requestScanner()
         else if (a === "scan_replace" && !ScanReplace.start())
             return "busy"

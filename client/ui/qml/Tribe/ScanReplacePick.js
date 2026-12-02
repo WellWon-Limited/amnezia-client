@@ -101,7 +101,7 @@ function rowConnected(view, id) {
 // The «Заменить сервер» press (PageConnectTribe.onReplaceServerClicked). o = { hasEngine, busy, running, isOn,
 // scanner, hasScanner }:
 //   busy          - a connect / switch / stop or a replace run is under way: nothing;
-//   scanner_scan  - VPN off, Scanner on: the Scanner page opens and scans (the server choice is the Scanner now;
+//   scanner_open  - VPN off, Scanner on: the Scanner page opens on its choice, no scan (the server choice is the Scanner;
 //                   the button never connects by itself - device round 142, air-C);
 //   server_choice - VPN off, Scanner off: the server list, as before;
 //   scan_replace  - connected, Scanner on: the background scan picks the next server (ScanReplace.qml);
@@ -112,6 +112,6 @@ function pressAction(o) {
     if (o.busy || o.running)
         return "busy"
     if (!o.isOn)
-        return o.scanner ? "scanner_scan" : "server_choice"
+        return o.scanner ? "scanner_open" : "server_choice"
     return (o.scanner && o.hasScanner) ? "scan_replace" : "rotate_next"
 }

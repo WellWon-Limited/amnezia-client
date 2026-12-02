@@ -19,7 +19,7 @@ cmdScanStart	js:action	client/ui/qml/Tribe/components/TribeScanBar.qml	function 
 cmdScanStart	js:fire	client/ui/qml/Tribe/components/TribeScanBar.qml	function fire(a) {	client/ui/qml/Tribe/components/TribeScanBar.qml	if (a === root.action()) root.fire(a)
 cmdScanStop	js:action	client/ui/qml/Tribe/components/TribeScanBar.qml	function action() {	client/ui/qml/Tribe/components/TribeScanBar.qml	onPressed: root.pressAction = root.action()
 cmdScanStop	js:fire	client/ui/qml/Tribe/components/TribeScanBar.qml	function fire(a) {	client/ui/qml/Tribe/components/TribeScanBar.qml	if (a === root.action()) root.fire(a)
-cmdScanConnect	cpp:tapRow	client/core/serviceEngine/TribeScanner.h	Q_INVOKABLE void tapRow(const QString &id);	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	onRowTapped: (rid) => { if (root.hasScanner) TribeScanner.tapRow(rid) }
+cmdScanConnect	cpp:tapRow	client/core/serviceEngine/TribeScanner.h	Q_INVOKABLE void tapRow(const QString &id);	client/ui/qml/Tribe/Pages/PageScannerTribe.qml	TribeScanner.tapRow(rid)
 cmdScanBack	cpp:keyPressEvent	client/ui/controllers/qml/pageController.h	void keyPressEvent(Qt::Key key);	client/ui/qml/main2.qml	PageController.keyPressEvent(event.key)
 cmdWindowShow	sig:raiseMainWindow	client/ui/controllers/qml/pageController.h	void raiseMainWindow();	client/core/controllers/coreSignalHandlers.cpp	&NotificationHandler::raiseRequested, m_coreController->m_pageController, &PageController::raiseMainWindow
 cmdQuit	quit:quit	client/core/serviceEngine/DevControlInstall.cpp	env.quit = [] { QCoreApplication::quit(); };	client/ui/utils/systemTrayNotificationHandler.cpp	[&](){ qApp->quit(); }
@@ -27,7 +27,7 @@ cmdQuit	quit:quit	client/core/serviceEngine/DevControlInstall.cpp	env.quit = [] 
 chain	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	const decision = String(TribeEngine.orbTap())
 chain	client/ui/qml/Pages2/PageStart.qml	onActivated: function(index) { root.goAvpnTab(index) }
 chain	client/ui/qml/Pages2/PageStart.qml	function onRequestServerPicker() { tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageServersTribe.qml") }
-chain	client/ui/qml/Pages2/PageStart.qml	root.openScanner(root.currentPageIs("PageServersTribe.qml") ? "servers" : "home", true)
+chain	client/ui/qml/Pages2/PageStart.qml	root.openScanner(root.currentPageIs("PageServersTribe.qml") ? "servers" : "home")
 chain	client/ui/qml/Tribe/Pages/PageServersTribe.qml	root.pickNode(entry.nodeId)
 chain	client/ui/qml/Tribe/Pages/PageServersTribe.qml	root.pickAuto()
 chain	client/ui/qml/Tribe/Pages/PageServersTribe.qml	return transportSelector.tapSegment(key)
