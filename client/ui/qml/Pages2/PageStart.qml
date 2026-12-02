@@ -145,8 +145,9 @@ PageType {
         function onRequestPremiumSheet(reason) {
             const ta = typeof TribeEngine !== "undefined" ? TribeEngine.tierAccess : undefined
             if (!ta || ta.ui !== true) return   // features.tiers_ui off: no Premium sheet
-            // access over (locked_nodes also come then): the sheet says so
-            lockSheet.show(String(ta.state || "") === "expired" ? "ended" : reason)
+            // access over (locked_nodes also come then; grace = ended, the tunnel only holds): the sheet says so
+            const st = String(ta.state || "")
+            lockSheet.show(st === "expired" || st === "grace" ? "ended" : reason)
         }
         // AVPN: админ-вход (Dev.adminMode) → просмотр пула нод (#5)
         function onRequestAdminServers() { tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageLocationsTribe.qml") }

@@ -161,8 +161,13 @@ PageType {
         if (!end) return ""
         if (st === "grace") {
             const g = isoDate(tierAccess.graceUntil)
-            return g ? qsTr("Доступ закончился в %1 — VPN отключится в %2").arg(Qt.formatDateTime(end, "HH:mm")).arg(Qt.formatDateTime(g, "HH:mm"))
-                     : qsTr("Доступ закончился в %1").arg(Qt.formatDateTime(end, "HH:mm"))
+            if (!g)
+                return qsTr("Доступ закончился в %1").arg(Qt.formatDateTime(end, "HH:mm"))
+            // a grace that ends on another day (24 h for builds before the short grace) says its date
+            return g.toDateString() === end.toDateString()
+                   ? qsTr("Доступ закончился в %1 — VPN отключится в %2").arg(Qt.formatDateTime(end, "HH:mm")).arg(Qt.formatDateTime(g, "HH:mm"))
+                   : qsTr("Доступ закончился в %1 — VPN отключится %2 в %3").arg(Qt.formatDateTime(end, "HH:mm"))
+                         .arg(Qt.formatDateTime(g, "dd.MM")).arg(Qt.formatDateTime(g, "HH:mm"))
         }
         if (st === "expired")
             return qsTr("Доступ закончился %1 в %2").arg(Qt.formatDateTime(end, "dd.MM")).arg(Qt.formatDateTime(end, "HH:mm"))
