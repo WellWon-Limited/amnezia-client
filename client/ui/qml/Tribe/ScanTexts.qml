@@ -43,6 +43,8 @@ QtObject {
     readonly property string rowNotVerified: qsTr("Не проверено")
     readonly property string rowConnecting: qsTr("Подключение…")
     readonly property string rowConnected: qsTr("Подключено")
+    // owner 02.12 (plan 18.5): the connected row reads ONLINE everywhere, as the home card and the server list
+    readonly property string rowOnline: qsTr("ONLINE")
     readonly property string rowFailed: qsTr("Не удалось")
     readonly property string ms: qsTr("%1 мс")
     readonly property string msApprox: qsTr("~%1 мс")

@@ -9,10 +9,11 @@ import ".."   // Theme, ScanTexts, Haptic
 // Owner 24.11: the country menu left of the button is gone - the Scanner opens on its country choice (the page's
 // «Выбор»), so the bar serves both views of the page:
 //  - choosing (one screen, owner 24.11 evening: a row tap only selects): the page says what a press does with the
-//    selected scope (`chooseAction`): scan - «Сканировать» (primary; during the 30 s pause or the cellular hour its
-//    countdown, disabled, the hour's hint over it); show - «Показать результат» (no scan can run now and the scope
+//    selected scope (`chooseAction`): scan - «Сканировать» (primary with the radar, plan 18.11; during the 30 s
+//    pause or the cellular hour its countdown, disabled, the hour's hint over it); show - «Показать результат» (no scan can run now and the scope
 //    has a fresh result; the hint says why it does not scan); connect - «Подключиться и проверить»;
-//  - the result: «Остановить» while scanning, then «Сканировать снова» / its countdown, «Подключиться и проверить».
+//  - the result: «Остановить» (ghost) while scanning, then «Сканировать снова» / its countdown (primary with the radar,
+//    owner 02.12 / plan 18.11), «Подключиться и проверить» (primary).
 // The countdown lives INSIDE the bar: a 1 s Timer rewrites only the texts from the end time (the view's
 // cooldown_ends_at_ms against its now_ms; minutes and a view without them: now + button_value at arrival), so the
 // screen is not rebuilt every second; at zero the button is enabled again (the machine re-checks the cooldown).
@@ -153,8 +154,13 @@ Item {
             padding: 0
             leftPadding: Theme.space.lg
             rightPadding: Theme.space.lg
-            variant: root.choosing ? "primary"
-                     : root.kind === "stop" ? "ghost" : (root.fallback ? "primary" : "glass")
+            // owner 02.12 (plan 18.11): every press that scans - the choice's «Сканировать», the result's «Сканировать
+            // снова» and its countdown - is the blue primary button with the Scanner's radar; «Остановить» stays ghost,
+            // «Подключиться и проверить» and «Показать результат» primary without the icon
+            readonly property bool scans: root.choosing ? root.chooseAction === "scan"
+                                                        : (root.kind !== "stop" && !root.fallback)
+            variant: root.kind === "stop" && !root.choosing ? "ghost" : "primary"
+            strokeIcon: scans ? "radar" : ""
             text: root.choosing ? (root.chooseAction === "show" ? ScanTexts.showResult
                                    : root.chooseAction === "connect" ? ScanTexts.connectAndScan
                                    : root.retryText)

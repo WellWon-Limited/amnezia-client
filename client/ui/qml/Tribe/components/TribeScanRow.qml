@@ -4,10 +4,10 @@ import QtQuick.Layouts
 import ".."   // Theme, ScanTexts, Haptic
 
 // AVPN: one row of the Scanner (artboard vpn-scanner-kit.js scanRow, kit spec «Строка Сканера»): the server-list
-// row of PageServersTribe (66, radius 16, flag 38, name Manrope 15/700) with the small state badge
-// (TribeLabelBadge) next to the name, the transport badge + speed word / reason + the crowd mark under it, and the
-// speed class as LoadBars (5 / 3 / 2 / 0) over the ms. Values come from the ScanView row JSON (ScanMachine.h
-// scanRowViewToJson): state, speed, bars, ms, flags cache / dimmed / verifying / current / unverified /
+// row of PageServersTribe (66, radius 16, flag 38, name Manrope 15/700); under the name ONE badge line
+// [Premium] [transport] [state] (plan 18.5: the Premium badge first, our Premium servers only) + the live check's
+// line + the crowd mark, and the speed class as LoadBars (5 / 3 / 2 / 0) over the ms. Values come from the ScanView
+// row JSON (ScanMachine.h scanRowViewToJson): state, speed, bars, ms, flags cache / dimmed / verifying / current / unverified /
 // live_unverified / crowd / not_tappable. The row never reorders itself: the list owns the order.
 Rectangle {
     id: row
@@ -28,6 +28,7 @@ Rectangle {
     property bool unverified: false       // «Не проверено»
     property bool crowd: false            // «работает у других в вашей сети»
     property bool whitelist: false        // a row without a country = the white-list scope: its own flag (white disc, black globe)
+    property bool premium: false          // our own Premium server (TribeEngine.nodePremium); provider rows never
     signal tapped()
 
     readonly property bool live: rowState === "connecting" || rowState === "connected"
@@ -41,19 +42,19 @@ Rectangle {
     readonly property string badgeText: available ? ScanTexts.rowWorks
         : rowState === "not_verified" ? ScanTexts.rowNotVerified
         : rowState === "connecting" ? ScanTexts.rowConnecting
-        : rowState === "connected" ? ScanTexts.rowConnected
+        : rowState === "connected" ? ScanTexts.rowOnline
         : ScanTexts.rowFailed
-    // Owner, device test of 142: «Доступно» in the accent blue (outline), the one connected row a FILLED
-    // «Подключено» on the only highlighted row - "available" and "connected now" cannot be confused. Owner 18.11:
-    // the filled «Подключено» is green (Theme.color.connected, the connection-status tone), «Доступно» stays blue.
+    // Owner, device test of 142: «Доступно» in the accent blue (outline); the one connected row is the only
+    // highlighted row. Owner 02.12 (plan 18.5): it reads ONLINE like the home card and the server list - the outlined
+    // green badge (Theme.color.connected on badgeOn), never the filled «Подключено».
     readonly property bool connectedNow: rowState === "connected"
     readonly property color badgeFg: available ? Theme.color.accent
-        : connectedNow ? Theme.color.bg800
+        : connectedNow ? Theme.color.connected
         : rowState === "connecting" ? Theme.color.warning
         : rowState === "failed" ? Theme.color.danger
         : Theme.color.text3
     readonly property color badgeFill: available ? Theme.color.badgeAccent
-        : connectedNow ? Theme.color.connected
+        : connectedNow ? Theme.color.badgeOn
         : rowState === "connecting" ? Theme.color.badgeWarn
         : rowState === "failed" ? Theme.color.badgeOff
         : Theme.color.glass
@@ -75,7 +76,7 @@ Rectangle {
     Behavior on opacity { NumberAnimation { duration: Theme.motion.fast } }
 
     Accessible.role: Accessible.Button
-    Accessible.name: label + ", " + badgeText
+    Accessible.name: label + (premium ? ", Premium" : "") + ", " + badgeText
 
     // owner 02.12: the row the person tapped shows a light running along its border while it connects (until
     // «Подключено» or «Не удалось»); reduced motion - a steady accent border
@@ -128,6 +129,12 @@ Rectangle {
                 id: subLine
                 Layout.fillWidth: true
                 spacing: Theme.space.xs
+                // plan 18.5: [Premium] opens the line, before the transport and the state
+                TribePremiumBadge {
+                    id: premiumBadge
+                    visible: row.premium
+                    small: true
+                }
                 TribeTransportBadge {
                     id: transportBadge
                     transport: row.transport
@@ -142,7 +149,6 @@ Rectangle {
                     label: row.badgeText
                     fg: row.badgeFg
                     fill: row.badgeFill
-                    filled: row.connectedNow
                 }
                 Text {
                     visible: row.subText !== ""
