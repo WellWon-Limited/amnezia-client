@@ -320,7 +320,8 @@ PageType {
     // place of the plain idle caption («Подключиться — нажмите кнопку выше» / «Защита активна — ваше соединение
     // безопасно»); every phase or warning caption keeps the slot and the tier line waits. While the tier is known the
     // slot keeps the pill's height for the caption too, so a phase change never moves the orb or the card.
-    readonly property bool plainCaption: !waitingNet && !showBusy && !whitelistModeNow && !engineOwnStopping
+    readonly property bool plainCaption: !waitingNet && !showBusy && !verifyingNow && !nextPathNow
+                                         && !whitelistModeNow && !engineOwnStopping
                                          && !connectCaption.accessShown
                                          && (isOn ? (!noNetHeld && !liveDeadNow) : !subEnforcedStopNow)
     readonly property bool tierInSlot: showTierLine && plainCaption
