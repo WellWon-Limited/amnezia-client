@@ -37,6 +37,9 @@ public:
     // them before it stages a silent update (WinUpdatePolicy.h). Empty until a fresh config is applied.
     QByteArray freshSignedBody() const { return m_fresh ? m_signedBody : QByteArray(); }
     QByteArray freshSignature() const { return m_fresh ? m_signedSig : QByteArray(); }
+    // Grows with every body applied from the network: "a config newer than the one I had" for the
+    // re-check right before the hand-off (the service accepts only a body signed minutes ago).
+    quint64 signedBodySerial() const { return m_signedSerial; }
 #endif
     bool isPinned() const { return m_pinned; }
     // The edge requests go to: the session edge while a tunnel carries requests (EdgeWalk.h::apiSessionEdgeFor), else
@@ -181,6 +184,7 @@ private:
 #if defined(Q_OS_WIN)
     QByteArray   m_signedBody;   // AVPN (release 148): see freshSignedBody()
     QByteArray   m_signedSig;
+    quint64      m_signedSerial = 0;
 #endif
     QStringList  m_bakedEdges;
     RemoteConfig m_config;

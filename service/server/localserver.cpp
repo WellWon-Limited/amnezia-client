@@ -181,11 +181,14 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
             m_isRemotingEnabled = true;
             m_serverNode.enableRemoting(&m_ipcServer);
             m_serverNode.enableRemoting(m_ipcServer.scanHost()); // AVPN (Scanner): IpcScanInterface
-#ifdef Q_OS_WIN
-            m_serverNode.enableRemoting(&m_updateHost); // AVPN (release 148): IpcUpdateInterface
-#endif
         }
     });
+
+#ifdef Q_OS_WIN
+    // AVPN (release 148): the silent self-update endpoint - a named pipe of its own, not a QtRO source:
+    // the service must know which client is connected (tribe_update_win.h).
+    m_updateHost.listen();
+#endif
 
     // Init Mozilla Wireguard Daemon
     if (!server.initialize()) {

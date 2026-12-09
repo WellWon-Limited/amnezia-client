@@ -96,11 +96,23 @@ jobs:
         }
         Add-Content -Path $env:GITHUB_ENV -Value 'AVPN_API_URL=http://127.0.0.1:9'
 
+    # Silent update runner (release 148), its decisions without an installer: what it copies, restores,
+    # keeps and deletes on every way out (the copy of the previous installation survives a failed restore,
+    # every refusal relaunches the app). Windows PowerShell 5.1 - the version the runner runs under as SYSTEM.
+    - name: 'Silent update runner checks'
+      shell: powershell
+      timeout-minutes: 5
+      run: |
+        & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File deploy\tribe\tribe-update-runner.tests.ps1
+        if ($LASTEXITCODE -ne 0) { throw "runner checks failed ($LASTEXITCODE)" }
+
     # Смоук инсталлера: обновление поверх версии с сайта, переустановка, удаление, имя TribeVPN.exe;
     # служба оригинальной Amnezia рядом не трогается. Красный шаг = exe НЕ выкладывать на /dl/.
+    # Release 148: + the silent update as SYSTEM - refusal, rollback, a failed restore that keeps the copy
+    # and its retry, then the real update.
     - name: 'Installer smoke test'
       shell: pwsh
-      timeout-minutes: 45
+      timeout-minutes: 60
       run: |
         $exe = (Get-ChildItem deploy/build/*_windows_x64.exe | Select-Object -First 1).FullName
         ./deploy/tribe/windows-installer-smoke.ps1 -Installer $exe

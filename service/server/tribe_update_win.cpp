@@ -15,8 +15,10 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QProcess>
-#include <QRegularExpression>
+#include <QTimer>
 
 #include <windows.h>
 
@@ -24,12 +26,18 @@
 #include <sddl.h>
 
 #include <iterator>
+#include <memory>
+#include <string>
 
 namespace avpn {
 
 namespace {
 
 using WinUpdate::Code;
+
+constexpr int kRequestReadMs = 15000; // a connection that has not sent its request by then is dropped
+constexpr int kMaxConnections = 8;    // at once; the app opens one at a time
+constexpr int kMaxBurnedIds = 256;
 
 QString systemDir()
 {
@@ -91,55 +99,160 @@ bool ensureProtectedDir(const QString &path)
     return ok;
 }
 
-struct Caller
+// The calling thread acts as the pipe's client from the constructor to end() / the destructor.
+// A thread that cannot return to the service's own identity must not go on: the process ends and
+// the service manager starts it again.
+class AsPipeClient
 {
-    QString sid;
-    QString image;
-    DWORD session = 0;
+public:
+    explicit AsPipeClient(HANDLE pipe) : m_on(ImpersonateNamedPipeClient(pipe) != 0) {}
+    ~AsPipeClient() { end(); }
+    AsPipeClient(const AsPipeClient &) = delete;
+    AsPipeClient &operator=(const AsPipeClient &) = delete;
+    bool on() const { return m_on; }
+    void end()
+    {
+        if (!m_on)
+            return;
+        m_on = false;
+        if (!RevertToSelf())
+            qFatal("[update] RevertToSelf failed, error %lu", static_cast<unsigned long>(GetLastError()));
+    }
+
+private:
+    bool m_on = false;
 };
 
-// Who runs the app process guiPid: its user SID, session and image (never trusted for anything but
-// "whose session gets the app back").
-bool callerOf(qint64 pid, Caller *out)
+// Who is on the other end of the pipe. sid and session come from the client's token and cannot be
+// chosen by the client; pid is what the pipe recorded at connect and only names the process the
+// runner waits for (it is checked against the same token below, never trusted alone).
+struct Peer
 {
-    if (pid <= 0 || pid > 0xFFFFFFFFLL)
+    QString sid;
+    DWORD session = 0;
+    DWORD pid = 0;
+    QString image;
+};
+
+bool sidText(PSID sid, QString *out)
+{
+    LPWSTR text = nullptr;
+    if (!sid || !ConvertSidToStringSidW(sid, &text))
         return false;
-    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, DWORD(pid));
+    *out = QString::fromWCharArray(text);
+    LocalFree(text);
+    return true;
+}
+
+bool tokenUserSid(HANDLE token, QString *out)
+{
+    DWORD len = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &len);
+    if (len == 0)
+        return false;
+    QByteArray buf(int(len), Qt::Uninitialized);
+    if (!GetTokenInformation(token, TokenUser, buf.data(), len, &len))
+        return false;
+    return sidText(reinterpret_cast<const TOKEN_USER *>(buf.constData())->User.Sid, out);
+}
+
+// The user, session and image of process pid.
+bool processIdentity(DWORD pid, QString *sid, DWORD *session, QString *image)
+{
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!proc)
         return false;
     bool ok = false;
-    wchar_t image[MAX_PATH * 2] = {};
-    DWORD imageLen = DWORD(std::size(image));
-    if (QueryFullProcessImageNameW(proc, 0, image, &imageLen))
-        out->image = QString::fromWCharArray(image, int(imageLen));
+    wchar_t path[MAX_PATH * 2] = {};
+    DWORD pathLen = DWORD(std::size(path));
+    if (QueryFullProcessImageNameW(proc, 0, path, &pathLen))
+        *image = QString::fromWCharArray(path, int(pathLen));
     HANDLE token = nullptr;
     if (OpenProcessToken(proc, TOKEN_QUERY, &token)) {
-        DWORD len = 0;
-        GetTokenInformation(token, TokenUser, nullptr, 0, &len);
-        QByteArray buf(int(len), Qt::Uninitialized);
-        if (len > 0 && GetTokenInformation(token, TokenUser, buf.data(), len, &len)) {
-            const auto *tu = reinterpret_cast<const TOKEN_USER *>(buf.constData());
-            LPWSTR sidText = nullptr;
-            if (ConvertSidToStringSidW(tu->User.Sid, &sidText)) {
-                out->sid = QString::fromWCharArray(sidText);
-                LocalFree(sidText);
-                ok = true;
-            }
-        }
+        ok = tokenUserSid(token, sid);
         CloseHandle(token);
     }
     CloseHandle(proc);
-    if (ok && !ProcessIdToSessionId(DWORD(pid), &out->session))
-        ok = false;
-    return ok;
+    return ok && ProcessIdToSessionId(pid, session);
 }
 
-// A local absolute file path ("C:\..."), never UNC or a device path: SYSTEM must not open a network
-// share on the caller's behalf (that would hand out the machine account's credentials).
-bool localPath(const QString &path)
+// The identity of the connected pipe client. Call after the request was read from the pipe.
+bool peerOf(HANDLE pipe, Peer *out, QString *why)
 {
-    static const QRegularExpression re(QStringLiteral("^[A-Za-z]:[\\\\/][^\\x00-\\x1f]*$"));
-    return re.match(path).hasMatch() && !path.contains(QLatin1String("..")) && QFileInfo(path).suffix().compare(QLatin1String("exe"), Qt::CaseInsensitive) == 0;
+    {
+        AsPipeClient as(pipe);
+        if (!as.on()) {
+            *why = QStringLiteral("cannot impersonate the pipe client");
+            return false;
+        }
+        HANDLE token = nullptr;
+        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
+            *why = QStringLiteral("no client token");
+            return false;
+        }
+        DWORD len = 0;
+        SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+        const bool gotLevel = GetTokenInformation(token, TokenImpersonationLevel, &level, sizeof(level), &len);
+        const bool gotSession = GetTokenInformation(token, TokenSessionId, &out->session, sizeof(out->session), &len);
+        const bool gotSid = tokenUserSid(token, &out->sid);
+        CloseHandle(token);
+        // Below "impersonation" the service could not open the caller's file as the caller.
+        if (!gotLevel || !gotSession || !gotSid || level < SecurityImpersonation) {
+            *why = QStringLiteral("client token unusable");
+            return false;
+        }
+    }
+    ULONG pid = 0;
+    if (!GetNamedPipeClientProcessId(pipe, &pid) || pid == 0) {
+        *why = QStringLiteral("no client process");
+        return false;
+    }
+    out->pid = pid;
+    QString procSid;
+    DWORD procSession = 0;
+    if (!processIdentity(pid, &procSid, &procSession, &out->image) || procSid != out->sid || procSession != out->session) {
+        *why = QStringLiteral("client process does not match the client token");
+        return false;
+    }
+    return true;
+}
+
+// Opens the caller's installer AS THE CALLER - with the caller's rights, the caller's view of links
+// and drive letters, the caller's network identity - never as LocalSystem; the last component is
+// not followed if it is a reparse point. Then proves on the handle (not on the path text) that this
+// is a plain file on a local drive. INVALID_HANDLE_VALUE = refused, *why says where.
+HANDLE openCallerInstaller(HANDLE pipe, const QString &path, qint64 *size, QString *why)
+{
+    HANDLE file = INVALID_HANDLE_VALUE;
+    {
+        AsPipeClient as(pipe);
+        if (!as.on()) {
+            *why = QStringLiteral("cannot impersonate the pipe client");
+            return INVALID_HANDLE_VALUE;
+        }
+        const std::wstring p = QDir::toNativeSeparators(path).toStdWString();
+        // Readers only while it is copied; FILE_FLAG_OPEN_REPARSE_POINT: a link here is opened itself.
+        file = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    }
+    if (file == INVALID_HANDLE_VALUE) {
+        *why = QStringLiteral("installer not readable by the caller");
+        return INVALID_HANDLE_VALUE;
+    }
+    BY_HANDLE_FILE_INFORMATION info = {};
+    wchar_t finalPath[2048] = {};
+    const DWORD n = GetFinalPathNameByHandleW(file, finalPath, DWORD(std::size(finalPath)), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    const DWORD notAFile = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE;
+    if (GetFileType(file) != FILE_TYPE_DISK || !GetFileInformationByHandle(file, &info) || (info.dwFileAttributes & notAFile)) {
+        *why = QStringLiteral("installer is a link, a directory or a device");
+    } else if (n == 0 || n >= DWORD(std::size(finalPath)) || !WinUpdate::finalPathLocal(QString::fromWCharArray(finalPath, int(n)))) {
+        *why = QStringLiteral("installer is not on a local drive");
+    } else {
+        *size = (qint64(info.nFileSizeHigh) << 32) | qint64(info.nFileSizeLow);
+        return file;
+    }
+    CloseHandle(file);
+    return INVALID_HANDLE_VALUE;
 }
 
 bool writeFile(const QString &path, const QByteArray &bytes)
@@ -192,40 +305,152 @@ QString TribeUpdateHost::stageRoot()
     return systemDir() + QStringLiteral("\\config\\systemprofile\\AppData\\Local\\TribeVPN\\update");
 }
 
-TribeUpdateHost::TribeUpdateHost(QObject *parent) : IpcUpdateInterfaceSimpleSource(parent)
+TribeUpdateHost::TribeUpdateHost(QObject *parent) : QObject(parent) {}
+
+bool TribeUpdateHost::listen()
 {
-    setUpdateIpcVersion(WinUpdate::kIpcVersion);
-    setLastUpdateResult(readFirstLine(stageRoot() + QStringLiteral("\\result.txt")));
+    if (m_server)
+        return m_server->isListening();
+    m_server = new QLocalServer(this);
+    // Every local user may connect (as to the main IPC socket); what a connection may do is decided
+    // per request from the client's token and the signed body.
+    m_server->setSocketOptions(QLocalServer::WorldAccessOption);
+    QObject::connect(m_server, &QLocalServer::newConnection, this, [this]() { onNewConnection(); });
+    if (!m_server->listen(QString::fromLatin1(WinUpdate::kPipeName))) {
+        qWarning() << "[update] no update endpoint:" << m_server->errorString();
+        return false;
+    }
+    return true;
 }
 
-int TribeUpdateHost::updateStage(const QString &installerPath, const QByteArray &signedBody, const QByteArray &sigB64,
-                                 qint64 guiPid)
+void TribeUpdateHost::onNewConnection()
 {
-    const auto answer = [](Code c, const QString &why) {
+    while (QLocalSocket *socket = m_server->nextPendingConnection()) {
+        if (m_connections >= kMaxConnections) {
+            socket->abort();
+            socket->deleteLater();
+            continue;
+        }
+        ++m_connections;
+        QObject::connect(socket, &QObject::destroyed, this, [this]() { --m_connections; });
+        QObject::connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
+        auto *deadline = new QTimer(socket);
+        deadline->setSingleShot(true);
+        QObject::connect(deadline, &QTimer::timeout, socket, [socket]() { socket->abort(); });
+        deadline->start(kRequestReadMs);
+        auto buffer = std::make_shared<QByteArray>();
+        auto served = std::make_shared<bool>(false);
+        QObject::connect(socket, &QLocalSocket::readyRead, this, [this, socket, deadline, buffer, served]() {
+            if (*served) {
+                socket->readAll(); // one request per connection
+                return;
+            }
+            buffer->append(socket->readAll());
+            QJsonObject message;
+            const int got = WinUpdate::takeFrame(*buffer, &message);
+            if (got == 0 && buffer->size() <= WinUpdate::kMaxFrameBytes + 4)
+                return;
+            *served = true;
+            if (got <= 0) {
+                // not from inside the socket's own signal
+                QMetaObject::invokeMethod(socket, [socket]() { socket->abort(); }, Qt::QueuedConnection);
+                return;
+            }
+            // The answer may take minutes (copy + hash); the deadline for an idle peer starts over
+            // and then only bounds how long the answer may sit unread.
+            deadline->stop();
+            const QByteArray answer = WinUpdate::frameOf(serve(socket, message));
+            if (socket->state() != QLocalSocket::ConnectedState)
+                return; // the caller left; what was committed stays committed and is asked by id
+            socket->write(answer);
+            socket->flush();
+            deadline->start(kRequestReadMs);
+            socket->disconnectFromServer();
+        });
+    }
+}
+
+void TribeUpdateHost::burn(const QString &requestId)
+{
+    if (m_burned.contains(requestId))
+        return;
+    m_burned.append(requestId);
+    while (m_burned.size() > kMaxBurnedIds)
+        m_burned.removeFirst();
+}
+
+// Read from the files at the moment of the question: the runner writes its verdict after it has
+// restarted this service, so nothing read earlier can be the answer.
+WinUpdate::Status TribeUpdateHost::statusOf(const QString &requestId) const
+{
+    const QString root = stageRoot();
+    WinUpdate::StageRecord record;
+    QFile st(root + QStringLiteral("\\stage.json"));
+    if (st.open(QIODevice::ReadOnly))
+        record = WinUpdate::parseStageRecord(st.readAll());
+    return WinUpdate::durableStatus(record, WinUpdate::parseRunResult(readFirstLine(root + QStringLiteral("\\result.txt"))),
+                                    requestId, QDateTime::currentSecsSinceEpoch());
+}
+
+QJsonObject TribeUpdateHost::serve(QLocalSocket *socket, const QJsonObject &message)
+{
+    const WinUpdate::Request rq = WinUpdate::parseRequest(message);
+    switch (rq.op) {
+    case WinUpdate::Op::Status: {
+        const WinUpdate::Status st = statusOf(rq.id);
+        // "Not committed" must stay true after it was said: this id is never staged from now on.
+        if (!rq.id.isEmpty() && st.state == WinUpdate::State::Unknown)
+            burn(rq.id);
+        return WinUpdate::answerOf(Code::Staged, st);
+    }
+    case WinUpdate::Op::Stage: {
+        const Code code = stage(rq, socket);
+        WinUpdate::Status st;
+        st.requestId = rq.id;
+        if (code == Code::Staged)
+            st = statusOf(rq.id);
+        return WinUpdate::answerOf(code, st);
+    }
+    case WinUpdate::Op::Invalid:
+        break;
+    }
+    qWarning() << "[update] malformed request dropped";
+    return WinUpdate::answerOf(Code::BadRequest, WinUpdate::Status());
+}
+
+WinUpdate::Code TribeUpdateHost::stage(const WinUpdate::Request &rq, QLocalSocket *socket)
+{
+    const auto answer = [&rq](Code c, const QString &why) {
         if (c == Code::Staged)
-            qInfo() << "[update] staged:" << why;
+            qInfo() << "[update] staged" << rq.id << why;
         else
-            qWarning() << "[update] refused, code" << int(c) << why;
-        return int(c);
+            qWarning() << "[update] refused" << rq.id << "code" << int(c) << why;
+        return c;
     };
+    if (m_burned.contains(rq.id))
+        return answer(Code::BadRequest, QStringLiteral("the caller gave this request up"));
 
-    // 1. Trust: the production key, the offer from the signed body only.
-    WinUpdate::Offer offer;
-    const Code verdict = WinUpdate::verifySignedOffer(QString::fromLatin1(kConfigProdPubKeyHex), signedBody, sigB64,
-                                                      QStringLiteral(APP_VERSION), &offer);
-    if (verdict != Code::Staged)
-        return answer(verdict, QStringLiteral("offer"));
-
-    // 2. The request itself.
-    if (!localPath(installerPath))
-        return answer(Code::BadRequest, QStringLiteral("installer path"));
-    Caller caller;
-    if (!callerOf(guiPid, &caller) || caller.session == 0 || !WinUpdate::interactiveUserSid(caller.sid))
-        return answer(Code::BadRequest, QStringLiteral("caller process"));
+    // 1. Who asks: the connected pipe client, by its token. Nothing in the request says it.
+    const HANDLE pipe = reinterpret_cast<HANDLE>(socket->socketDescriptor());
+    Peer peer;
+    QString why;
+    if (!pipe || pipe == INVALID_HANDLE_VALUE || !peerOf(pipe, &peer, &why))
+        return answer(Code::BadRequest, QStringLiteral("caller: ") + why);
+    if (peer.session == 0 || !WinUpdate::interactiveUserSid(peer.sid))
+        return answer(Code::BadRequest, QStringLiteral("caller is not a person in a desktop session: ") + peer.sid);
     const QString installDir = QDir::toNativeSeparators(QCoreApplication::applicationDirPath());
     const QString appExe = installDir + QStringLiteral("\\AmneziaVPN.exe");
-    if (QDir::toNativeSeparators(caller.image).compare(appExe, Qt::CaseInsensitive) != 0)
-        return answer(Code::BadRequest, QStringLiteral("caller is not this installation's app: ") + caller.image);
+    if (QDir::toNativeSeparators(peer.image).compare(appExe, Qt::CaseInsensitive) != 0)
+        return answer(Code::BadRequest, QStringLiteral("caller is not this installation's app: ") + peer.image);
+
+    // 2. Trust: the production key, the offer from the signed body only, signed recently.
+    WinUpdate::Offer offer;
+    const Code verdict = WinUpdate::verifySignedOffer(QString::fromLatin1(kConfigProdPubKeyHex), rq.body, rq.sig,
+                                                      QStringLiteral(APP_VERSION), QDateTime::currentSecsSinceEpoch(), &offer);
+    if (verdict != Code::Staged)
+        return answer(verdict, QStringLiteral("offer"));
+    if (!WinUpdate::installerPathText(rq.path))
+        return answer(Code::BadRequest, QStringLiteral("installer path"));
 
     // 3. One at a time.
     const QString root = stageRoot();
@@ -233,22 +458,27 @@ int TribeUpdateHost::updateStage(const QString &installerPath, const QByteArray 
     {
         QFile st(root + QStringLiteral("\\stage.json"));
         if (st.open(QIODevice::ReadOnly)) {
-            const qint64 stagedAt = QJsonDocument::fromJson(st.readAll()).object().value(QLatin1String("stagedAt")).toVariant().toLongLong();
+            const WinUpdate::StageRecord prev = WinUpdate::parseStageRecord(st.readAll());
             const WinUpdate::RunResult last = WinUpdate::parseRunResult(readFirstLine(root + QStringLiteral("\\result.txt")));
             // "installing" holds the rollback copy: only the runner (or its boot trigger) may end it.
-            if (last.status == WinUpdate::RunStatus::Installing)
+            if (!WinUpdate::stageReplaceable(last.status))
                 return answer(Code::Busy, QStringLiteral("an install is not finished"));
-            const bool finished = last.stagedAt == stagedAt && last.status != WinUpdate::RunStatus::None;
-            if (WinUpdate::stageBusy(stagedAt, now) && !finished)
+            const bool finished = prev.valid && last.status != WinUpdate::RunStatus::None && last.requestId == prev.requestId
+                                  && last.stagedAt == prev.stagedAt;
+            if (WinUpdate::stageBusy(prev.stagedAt, now) && !finished)
                 return answer(Code::Busy, QStringLiteral("a stage is in progress"));
         }
     }
 
-    // 4. The SYSTEM-only directory, fresh for this stage.
+    // 4. The SYSTEM-only directory, fresh for this stage - except the rollback copy of the previous
+    //    installation, which only the runner may remove (after a health check, or when it has made
+    //    a newer complete copy).
     const QString parent = QFileInfo(root).absolutePath();
     if (!ensureProtectedDir(parent) || !ensureProtectedDir(root))
         return answer(Code::FileError, QStringLiteral("stage directory"));
     for (const QString &name : QDir(root).entryList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System)) {
+        if (WinUpdate::stageEntryKept(name))
+            continue;
         const QString p = root + QLatin1Char('\\') + name;
         if (QFileInfo(p).isDir() && !QFileInfo(p).isSymLink())
             QDir(p).removeRecursively();
@@ -256,30 +486,47 @@ int TribeUpdateHost::updateStage(const QString &installerPath, const QByteArray 
             QFile::remove(p);
     }
 
-    // 5. Copy once, hash the copy.
+    // 5. Copy once by the handle opened as the caller, hash the copy.
     const QString copy = root + QStringLiteral("\\TribeVPN-Setup.exe");
     {
-        QFile src(installerPath);
-        if (!src.open(QIODevice::ReadOnly) || src.size() <= 0 || src.size() > WinUpdate::kMaxInstallerBytes)
-            return answer(Code::FileError, QStringLiteral("installer unreadable or too large"));
-        QFile dst(copy);
-        if (!dst.open(QIODevice::WriteOnly | QIODevice::Truncate))
-            return answer(Code::FileError, QStringLiteral("cannot write the copy"));
-        QCryptographicHash hash(QCryptographicHash::Sha256);
-        qint64 total = 0;
-        while (!src.atEnd()) {
-            const QByteArray chunk = src.read(1 << 20);
-            if (chunk.isEmpty() && src.error() != QFileDevice::NoError)
-                break;
-            total += chunk.size();
-            if (total > WinUpdate::kMaxInstallerBytes || dst.write(chunk) != chunk.size()) {
-                dst.close();
-                QFile::remove(copy);
-                return answer(Code::FileError, QStringLiteral("copy failed"));
-            }
-            hash.addData(chunk);
+        qint64 size = 0;
+        const HANDLE src = openCallerInstaller(pipe, rq.path, &size, &why);
+        if (src == INVALID_HANDLE_VALUE)
+            return answer(Code::FileError, why);
+        if (size <= 0 || size > WinUpdate::kMaxInstallerBytes) {
+            CloseHandle(src);
+            return answer(Code::FileError, QStringLiteral("installer empty or too large"));
         }
+        QFile dst(copy);
+        if (!dst.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            CloseHandle(src);
+            return answer(Code::FileError, QStringLiteral("cannot write the copy"));
+        }
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        QByteArray chunk(1 << 20, Qt::Uninitialized);
+        qint64 total = 0;
+        bool copied = true;
+        for (;;) {
+            DWORD got = 0;
+            if (!ReadFile(src, chunk.data(), DWORD(chunk.size()), &got, nullptr)) {
+                copied = false;
+                break;
+            }
+            if (got == 0)
+                break;
+            total += got;
+            if (total > WinUpdate::kMaxInstallerBytes || dst.write(chunk.constData(), qint64(got)) != qint64(got)) {
+                copied = false;
+                break;
+            }
+            hash.addData(QByteArrayView(chunk.constData(), qsizetype(got)));
+        }
+        CloseHandle(src);
         dst.close();
+        if (!copied) {
+            QFile::remove(copy);
+            return answer(Code::FileError, QStringLiteral("copy failed"));
+        }
         const QString got = QString::fromLatin1(hash.result().toHex());
         if (!WinUpdate::sha256Equal(got, offer.sha256)) {
             QFile::remove(copy);
@@ -287,48 +534,66 @@ int TribeUpdateHost::updateStage(const QString &installerPath, const QByteArray 
         }
     }
 
-    // 6. What the runner needs; all of it decided here, none of it from the caller but the SID.
-    const QJsonObject stage{{QStringLiteral("version"), WinUpdate::marketingVersion(offer.version)},
-                            {QStringLiteral("sha256"), offer.sha256},
-                            {QStringLiteral("guiPid"), guiPid},
-                            {QStringLiteral("userSid"), caller.sid},
-                            {QStringLiteral("stagedAt"), now},
-                            {QStringLiteral("installDir"), installDir},
-                            {QStringLiteral("fromVersion"), QStringLiteral(APP_VERSION)}};
+    // 6. What the runner needs; all of it decided here. The person (SID, session, process) is the
+    //    pipe client found in step 1.
+    const QJsonObject stageJson{{QStringLiteral("requestId"), rq.id},
+                                {QStringLiteral("version"), WinUpdate::marketingVersion(offer.version)},
+                                {QStringLiteral("sha256"), offer.sha256},
+                                {QStringLiteral("guiPid"), qint64(peer.pid)},
+                                {QStringLiteral("userSid"), peer.sid},
+                                {QStringLiteral("sessionId"), qint64(peer.session)},
+                                {QStringLiteral("stagedAt"), now},
+                                {QStringLiteral("installDir"), installDir},
+                                {QStringLiteral("fromVersion"), QStringLiteral(APP_VERSION)}};
     QFile runnerSrc(QStringLiteral(":/tribe/tribe-update-runner.ps1"));
-    if (!runnerSrc.open(QIODevice::ReadOnly))
+    if (!runnerSrc.open(QIODevice::ReadOnly)) {
+        QFile::remove(copy);
         return answer(Code::FileError, QStringLiteral("runner resource missing"));
+    }
     const QString runner = root + QStringLiteral("\\runner.ps1");
     const QString powershell = systemDir() + QStringLiteral("\\WindowsPowerShell\\v1.0\\powershell.exe");
+    const QString explorer = windowsDir() + QStringLiteral("\\explorer.exe");
     const QString taskXml = root + QStringLiteral("\\task.xml");
-    if (!writeFile(root + QStringLiteral("\\stage.json"), QJsonDocument(stage).toJson(QJsonDocument::Compact))
-        || !writeFile(runner, runnerSrc.readAll())
+    const QString stageFile = root + QStringLiteral("\\stage.json");
+    if (!writeFile(runner, runnerSrc.readAll())
         || !writeFile(taskXml, utf16Bom(WinUpdate::runnerTaskXml(powershell, runner, root)))
         || !writeFile(root + QStringLiteral("\\relaunch.xml"),
-                      utf16Bom(WinUpdate::relaunchTaskXml(caller.sid, windowsDir() + QStringLiteral("\\explorer.exe"),
-                                                          appExe, installDir)))) {
+                      utf16Bom(WinUpdate::relaunchTaskXml(peer.sid, explorer, appExe, installDir)))
+        || !writeFile(root + QStringLiteral("\\download.xml"),
+                      utf16Bom(WinUpdate::downloadTaskXml(peer.sid, explorer, offer.storeUrl)))) {
         QFile::remove(copy);
         return answer(Code::FileError, QStringLiteral("stage files"));
     }
 
-    // 7. The one-shot SYSTEM task: not a child of this service, so it outlives the installer stopping us.
+    // 7. Commit. The copy and the hash took time: the authorization must still be current NOW, and
+    //    the caller must not have given the request up meanwhile. stage.json makes it committed;
+    //    it is taken back if the task cannot be started.
+    if (!WinUpdate::offerFresh(offer.issuedAt, QDateTime::currentSecsSinceEpoch()) || m_burned.contains(rq.id)) {
+        QFile::remove(copy);
+        return answer(Code::Stale, QStringLiteral("authorization expired before the commit"));
+    }
+    if (!writeFile(stageFile, QJsonDocument(stageJson).toJson(QJsonDocument::Compact))) {
+        QFile::remove(stageFile);
+        QFile::remove(copy);
+        return answer(Code::FileError, QStringLiteral("stage record"));
+    }
+    // The one-shot SYSTEM task: not a child of this service, so it outlives the installer stopping us.
     const QString schtasks = systemDir() + QStringLiteral("\\schtasks.exe");
     const QString task = QString::fromLatin1(WinUpdate::kRunnerTaskName);
     QString out;
     int rc = runTool(schtasks, {QStringLiteral("/Create"), QStringLiteral("/TN"), task, QStringLiteral("/XML"), taskXml,
                                 QStringLiteral("/F")}, &out);
-    if (rc != 0) {
-        QFile::remove(copy);
-        return answer(Code::TaskError, QStringLiteral("create %1: %2").arg(rc).arg(out));
+    if (rc == 0) {
+        rc = runTool(schtasks, {QStringLiteral("/Run"), QStringLiteral("/TN"), task}, &out);
+        if (rc != 0)
+            runTool(schtasks, {QStringLiteral("/Delete"), QStringLiteral("/TN"), task, QStringLiteral("/F")});
     }
-    rc = runTool(schtasks, {QStringLiteral("/Run"), QStringLiteral("/TN"), task}, &out);
     if (rc != 0) {
-        runTool(schtasks, {QStringLiteral("/Delete"), QStringLiteral("/TN"), task, QStringLiteral("/F")});
+        QFile::remove(stageFile);
         QFile::remove(copy);
-        return answer(Code::TaskError, QStringLiteral("run %1: %2").arg(rc).arg(out));
+        return answer(Code::TaskError, QStringLiteral("task %1: %2").arg(rc).arg(out));
     }
-    setLastUpdateResult(QString());
-    return answer(Code::Staged, QStringLiteral("%1 -> %2 for %3").arg(QStringLiteral(APP_VERSION), offer.version, caller.sid));
+    return answer(Code::Staged, QStringLiteral("%1 -> %2 for %3").arg(QStringLiteral(APP_VERSION), offer.version, peer.sid));
 }
 
 } // namespace avpn

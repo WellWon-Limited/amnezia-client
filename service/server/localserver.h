@@ -15,7 +15,7 @@
 
 #ifdef Q_OS_WIN
 #include "windows/daemon/windowsdaemon.h"
-#include "tribe_update_win.h" // AVPN (release 148): silent self-update, IpcUpdateInterface
+#include "tribe_update_win.h" // AVPN (release 148): silent self-update, its own named pipe
 #endif
 
 #ifdef Q_OS_LINUX

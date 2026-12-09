@@ -3,27 +3,29 @@
 #include "avpn_selfupdate_win.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDebug>
 #include <QDir>
 #include <QFile>
+#include <QLocalSocket>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
-#include <QRemoteObjectNode>
-#include <QRemoteObjectPendingCall>
 #include <QStandardPaths>
 #include <QTimer>
 
 #include <iterator>
-
-#include "ipc.h"
-#include "rep_ipc_update_interface_replica.h"
+#include <memory>
 
 namespace avpn {
 
 namespace {
-constexpr int kReplicaWaitMs = 10000;   // the service answers in well under a second when it has the interface
+constexpr int kProbeMs = 10000;         // the service answers in well under a second when it has the endpoint
+constexpr int kFreshConfigMs = 25000;   // the config asked again before the hand-off
 constexpr int kStageReplyMs = 120000;   // copy + hash of ~120 MB + Task Scheduler, generous
+constexpr int kReconcileRounds = 6;     // a stage request without an answer: its status is asked this many times
+constexpr int kReconcileAskMs = 20000;
+constexpr int kReconcileGapMs = 10000;
 constexpr int kRetryDelayMs[] = {2000, 5000};
 
 QString winTr(const char *text)
@@ -47,45 +49,54 @@ QString WinSelfUpdate::workDir() const
     return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + QStringLiteral("/update");
 }
 
-void WinSelfUpdate::ensureReplica()
+// One request, one answer, one connection to the service's update pipe. done(false, ..) = no such
+// pipe (an older service), a broken connection or no answer within timeoutMs. The request carries
+// nothing about this process: the service reads who we are from the connection itself.
+void WinSelfUpdate::call(const QJsonObject &request, int timeoutMs, std::function<void(bool, const WinUpdate::Answer &)> done)
 {
-    if (m_rep)
-        return;
-    m_node = std::make_unique<QRemoteObjectNode>();
-    m_node->connectToNode(QUrl(QStringLiteral("local:") + amnezia::getIpcServiceUrl()));
-    m_rep.reset(m_node->acquire<IpcUpdateInterfaceReplica>());
-}
-
-bool WinSelfUpdate::replicaReady() const
-{
-    return m_rep && m_rep->isReplicaValid() && m_rep->updateIpcVersion() >= WinUpdate::kIpcVersion;
-}
-
-// then(true) once the service's update interface answers; then(false) when it has none (older service,
-// SignatureMismatch) or no service answers within timeoutMs.
-void WinSelfUpdate::whenReplicaReady(std::function<void(bool)> then, int timeoutMs)
-{
-    ensureReplica();
-    if (replicaReady()) {
-        QTimer::singleShot(0, this, [then] { then(true); });
-        return;
-    }
-    auto *ctx = new QObject(this);
-    auto done = std::make_shared<bool>(false);
-    auto finish = [ctx, done, then](bool ok) {
-        if (*done)
+    auto *socket = new QLocalSocket(this);
+    auto buffer = std::make_shared<QByteArray>();
+    auto finished = std::make_shared<bool>(false);
+    const auto finish = [socket, finished, done](bool answered, const WinUpdate::Answer &answer) {
+        if (*finished)
             return;
-        *done = true;
-        ctx->deleteLater();
-        then(ok);
+        *finished = true;
+        const auto callback = done; // this closure dies with the socket's connections
+        socket->disconnect();
+        // Closed from the event loop: this runs inside the socket's own signals (also inside connectToServer).
+        QMetaObject::invokeMethod(socket, [socket]() {
+            socket->abort();
+            socket->deleteLater();
+        }, Qt::QueuedConnection);
+        callback(answered, answer);
     };
-    connect(m_rep.get(), &QRemoteObjectReplica::stateChanged, ctx, [this, finish](QRemoteObjectReplica::State s) {
-        if (s == QRemoteObjectReplica::SignatureMismatch)
-            finish(false);
-        else if (replicaReady())
-            finish(true);
+    const auto read = [socket, buffer, finish](bool last) {
+        if (socket->isOpen())
+            buffer->append(socket->readAll());
+        QJsonObject message;
+        const int got = WinUpdate::takeFrame(*buffer, &message);
+        if (got == 0 && !last)
+            return;
+        const WinUpdate::Answer answer = got > 0 ? WinUpdate::parseAnswer(message) : WinUpdate::Answer();
+        finish(answer.valid, answer);
+    };
+    connect(socket, &QLocalSocket::connected, socket, [socket, request]() {
+        socket->write(WinUpdate::frameOf(request));
+        socket->flush();
     });
-    QTimer::singleShot(timeoutMs, ctx, [this, finish] { finish(replicaReady()); });
+    connect(socket, &QLocalSocket::readyRead, socket, [read]() { read(false); });
+    connect(socket, &QLocalSocket::disconnected, socket, [read]() { read(true); });
+    connect(socket, &QLocalSocket::errorOccurred, socket, [read](QLocalSocket::LocalSocketError) { read(true); });
+    QTimer::singleShot(timeoutMs, socket, [finish]() { finish(false, WinUpdate::Answer()); });
+    socket->connectToServer(QString::fromLatin1(WinUpdate::kPipeName));
+}
+
+void WinSelfUpdate::queryStatus(const QString &requestId, std::function<void(bool, const WinUpdate::Status &)> done,
+                                int timeoutMs)
+{
+    call(WinUpdate::statusRequest(requestId), timeoutMs, [done](bool answered, const WinUpdate::Answer &answer) {
+        done(answered && answer.code == WinUpdate::Code::Staged, answer.status);
+    });
 }
 
 void WinSelfUpdate::fail(WinUpdate::Code code, bool deferred)
@@ -102,6 +113,7 @@ void WinSelfUpdate::fail(WinUpdate::Code code, bool deferred)
         m_file = nullptr;
     }
     m_running = false;
+    m_handedOff = false;
     m_deferred = deferred;
     qWarning() << "[selfupdate-win] failed, code" << int(code) << (deferred ? "(deferred)" : "");
     emit failed(WinUpdate::codeText(code), int(code));
@@ -109,7 +121,7 @@ void WinSelfUpdate::fail(WinUpdate::Code code, bool deferred)
 
 void WinSelfUpdate::cancel()
 {
-    if (m_running)
+    if (m_running && !m_handedOff)
         fail(WinUpdate::Code::Download, /*deferred=*/true);
 }
 
@@ -120,21 +132,23 @@ void WinSelfUpdate::start(const Request &rq)
     m_rq = rq;
     m_running = true;
     m_deferred = false;
+    m_handedOff = false;
     m_attempt = 0;
     const quint64 gen = ++m_generation;
     emit progress(winTr("Готовим обновление…"));
-    // An older service has no update interface: find out before downloading ~120 MB.
-    whenReplicaReady([this, gen](bool ok) {
+    // An older service has no update pipe: find out before downloading ~120 MB. The empty id asks for
+    // the last status and commits to nothing.
+    queryStatus(QString(), [this, gen](bool answered, const WinUpdate::Status &) {
         if (gen != m_generation || !m_running)
             return;
-        if (!ok) {
+        if (!answered) {
             fail(WinUpdate::Code::ServiceOld);
             return;
         }
         qInfo() << "[selfupdate-win] downloading" << m_rq.offer.url << "->" << m_rq.offer.version;
         emit progress(winTr("Скачиваем обновление…"));
         beginDownload();
-    }, kReplicaWaitMs);
+    }, kProbeMs);
 }
 
 void WinSelfUpdate::beginDownload()
@@ -245,52 +259,107 @@ void WinSelfUpdate::handOff(const QString &path)
         return;
     }
     emit progress(winTr("Проверяем и устанавливаем…"));
+    // The download took minutes. The server may have switched the update off or recalled this version
+    // meanwhile, and the service accepts only a body signed minutes ago: ask the config again and go
+    // on only if it still offers exactly the file we hold.
     const quint64 gen = m_generation;
-    whenReplicaReady([this, gen, path](bool ok) {
-        if (gen != m_generation || !m_running)
+    auto answered = std::make_shared<bool>(false);
+    const auto withConfig = [this, gen, path, answered](const QByteArray &body, const QByteArray &signature) {
+        if (*answered)
             return;
-        if (!ok) {
+        *answered = true;
+        if (gen != m_generation || !m_running) {
             QFile::remove(path);
-            fail(WinUpdate::Code::ServiceOld);
             return;
         }
-        QRemoteObjectPendingReply<int> r =
-            m_rep->updateStage(path, m_rq.signedBody, m_rq.signature, QCoreApplication::applicationPid());
-        auto *w = new QRemoteObjectPendingCallWatcher(r, this);
-        auto *timeout = new QTimer(w);
-        timeout->setSingleShot(true);
-        connect(timeout, &QTimer::timeout, w, [this, w, gen, path] {
-            w->deleteLater();
-            if (gen != m_generation)
-                return;
+        const WinUpdate::Offer now = WinUpdate::parseOffer(body);
+        WinUpdate::Code verdict = WinUpdate::Code::Stale; // no answer from the server in time
+        if (!body.isEmpty() && !signature.isEmpty()) {
+            verdict = WinUpdate::judgeOfferNow(now, m_rq.ownVersion, QDateTime::currentSecsSinceEpoch());
+            if (verdict == WinUpdate::Code::Staged && !WinUpdate::sameInstaller(now, m_rq.offer))
+                verdict = WinUpdate::Code::Stale; // another target now: the next attempt downloads that one
+        }
+        if (verdict != WinUpdate::Code::Staged) {
+            qWarning() << "[selfupdate-win] the config asked again does not authorize this file, code" << int(verdict);
             QFile::remove(path);
-            fail(WinUpdate::Code::TaskError);
-        });
-        timeout->start(kStageReplyMs);
-        connect(w, &QRemoteObjectPendingCallWatcher::finished, this, [this, w, gen, path](QRemoteObjectPendingCallWatcher *) {
-            w->deleteLater();
-            if (gen != m_generation)
-                return;
-            const int code = w->error() == QRemoteObjectPendingCall::NoError ? w->returnValue().toInt()
-                                                                              : int(WinUpdate::Code::ServiceOld);
-            qInfo() << "[selfupdate-win] service answered" << code;
-            if (code != int(WinUpdate::Code::Staged)) {
-                QFile::remove(path);
-                fail(WinUpdate::Code(code));
-                return;
-            }
-            // The service holds its own verified copy now; ours goes. running() stays true: the app quits
-            // next and the card keeps showing the install instead of the "Update" button.
+            fail(verdict, /*deferred=*/verdict == WinUpdate::Code::Stale);
+            return;
+        }
+        stage(path, body, signature);
+    };
+    if (!m_rq.freshConfig) {
+        withConfig(QByteArray(), QByteArray());
+        return;
+    }
+    QTimer::singleShot(kFreshConfigMs, this, [withConfig]() { withConfig(QByteArray(), QByteArray()); });
+    m_rq.freshConfig(withConfig);
+}
+
+void WinSelfUpdate::stage(const QString &path, const QByteArray &body, const QByteArray &signature)
+{
+    const QString id = WinUpdate::newRequestId();
+    // From here the outcome belongs to the service: it is learned by this id, now or at the next start.
+    m_handedOff = true;
+    if (m_rq.aboutToStage)
+        m_rq.aboutToStage(id);
+    const quint64 gen = m_generation;
+    call(WinUpdate::stageRequest(id, path, body, signature), kStageReplyMs,
+         [this, gen, path, id](bool answered, const WinUpdate::Answer &answer) {
+             if (gen != m_generation)
+                 return;
+             if (!answered) {
+                 // No answer is not a refusal: the service may have committed (it starts the task before
+                 // it answers). Ask by id before anything else is offered to the person.
+                 qWarning() << "[selfupdate-win] no answer to the stage request" << id << "- asking its status";
+                 reconcile(id, path, 0);
+                 return;
+             }
+             qInfo() << "[selfupdate-win] service answered" << int(answer.code);
+             QFile::remove(path); // the service holds its own verified copy, or refused ours
+             if (answer.code != WinUpdate::Code::Staged) {
+                 fail(answer.code);
+                 return;
+             }
+             // running() stays true: the app quits next and the card keeps showing the install instead
+             // of the "Update" button.
+             ++m_generation;
+             emit installed();
+         });
+}
+
+void WinSelfUpdate::reconcile(const QString &requestId, const QString &path, int round)
+{
+    const quint64 gen = m_generation;
+    queryStatus(requestId, [this, gen, requestId, path, round](bool answered, const WinUpdate::Status &status) {
+        if (gen != m_generation)
+            return;
+        switch (WinUpdate::reconcileUnanswered(answered, status)) {
+        case WinUpdate::Reconcile::Committed:
+            qInfo() << "[selfupdate-win] request" << requestId << "is committed:" << WinUpdate::stateName(status.state);
             QFile::remove(path);
             ++m_generation;
             emit installed();
-        });
-    }, kReplicaWaitMs);
-}
-
-void WinSelfUpdate::fetchLastResult(std::function<void(const QString &)> done)
-{
-    whenReplicaReady([this, done](bool ok) { done(ok ? m_rep->lastUpdateResult() : QString()); }, 20000);
+            return;
+        case WinUpdate::Reconcile::NotCommitted:
+            // The service has not committed this id and, having been asked, never will.
+            QFile::remove(path);
+            fail(WinUpdate::Code::TaskError);
+            return;
+        case WinUpdate::Reconcile::Unconfirmed:
+            break;
+        }
+        if (round + 1 < kReconcileRounds) {
+            QTimer::singleShot(kReconcileGapMs, this, [this, gen, requestId, path, round]() {
+                if (gen == m_generation)
+                    reconcile(requestId, path, round + 1);
+            });
+            return;
+        }
+        // Still nothing. A request that is read late must not find the file; the durable record stays
+        // and the next start asks again. No download link: an install may be running as SYSTEM.
+        QFile::remove(path);
+        fail(WinUpdate::Code::Unconfirmed);
+    }, kReconcileAskMs);
 }
 
 } // namespace avpn

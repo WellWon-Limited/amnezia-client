@@ -215,7 +215,7 @@ if(NOT IOS AND NOT ANDROID AND NOT MACOS_NE)
 endif()
 
 # AVPN (release 148): Windows silent self-update, the app half - download + hand-off to the service's
-# QtRO source IpcUpdateInterface (ipc/ipc_update_interface.rep). Pure decisions: WinUpdatePolicy.h.
+# update pipe (WinUpdatePolicy.h kPipeName, QLocalSocket). Pure decisions: WinUpdatePolicy.h.
 if(WIN32)
     list(APPEND HEADERS
         ${AVPN_SE}/WinUpdatePolicy.h
@@ -223,7 +223,6 @@ if(WIN32)
     )
     list(APPEND SOURCES ${CMAKE_CURRENT_LIST_DIR}/../platforms/windows/avpn_selfupdate_win.cpp)
     list(APPEND AVPN_ENGINE_SRC ${CMAKE_CURRENT_LIST_DIR}/../platforms/windows/avpn_selfupdate_win.cpp)
-    qt_add_repc_replicas(${PROJECT} ${CMAKE_CURRENT_LIST_DIR}/../../ipc/ipc_update_interface.rep)
 endif()
 
 # AVPN Scanner (lane A3, plan §2.5): the Android probe host over AndroidController's scan channel to the Xray

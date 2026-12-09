@@ -1885,10 +1885,13 @@ private:
 #if defined(Q_OS_WIN)
     // AVPN (release 148): silent self-update through the service (platforms/windows/avpn_selfupdate_win.cpp).
     void    startWindowsSelfUpdate(bool background);
-    void    winUpdateAfterLaunch();            // reconnect, desktop shortcut, the runner's result notice
+    void    winUpdateAfterLaunch();            // only with a durable hand-off record: reconnect, desktop shortcut
+    void    winUpdateSettle(int round);        // ... and the outcome of that hand-off by its request id
+    bool    winHandOffUnsettled() const;       // the durable record of a hand-off is still there
     void    openDownloadLink();
     bool    m_winUpdateWired = false;
     bool    m_winUpdateRefused = false;        // the service said "never in this run" (old service, no offer)
+    bool    m_winSettling = false;             // winUpdateSettle's question chain is running
 #endif
     void    maybeAutoUpdate();
     void    launchGuardFlushReport();

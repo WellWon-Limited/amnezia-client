@@ -74,3 +74,21 @@ QT_ROOT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}" bash "$HERE/build_facade_policy.sh"
 QT_ROOT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}" bash "$HERE/build_mac_service_diag.sh"
 bash "$HERE/check_mac_service_contract_wiring.sh"
 bash "$HERE/../../../../deploy/tribe/tests/tribe_svc_install_check.sh"
+
+# Release 148 (Windows silent self-update, review round): the shared decisions by behaviour (the service's trust and
+# recency rule, the wire of the update pipe, the durable status of a request, what the app may do with it), their
+# wiring in the Windows-only code, the approximate Windows compile of that code (WINDOWS_APPROX=1; skipped without
+# it) and the runner's decisions over a temp directory (PowerShell; CI runs them on Windows PowerShell 5.1).
+# (their passing lines are not printed; the exit code is the command's own, never a pipe's)
+quiet() { # <command...>: prints everything on failure, only the non-OK lines on success
+  local log; log="$(mktemp "${TMPDIR:-/tmp}/avpn_win_update.XXXXXX")"
+  if "$@" > "$log" 2>&1; then grep -v '^OK' "$log" || true; rm -f -- "${log:?}"; else cat "$log"; rm -f -- "${log:?}"; return 1; fi
+}
+QT_ROOT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}" quiet bash "$HERE/build_win_update_policy.sh"
+"$HERE/check_win_update_wiring.sh"
+"$HERE/check_win_update_compile.sh"
+if command -v "${PWSH:-pwsh}" > /dev/null; then
+  quiet "${PWSH:-pwsh}" -NoProfile -File "$HERE/../../../../deploy/tribe/tribe-update-runner.tests.ps1"
+else
+  echo "silent update runner checks: skipped (no pwsh here; tribe-windows.yml runs them)"
+fi

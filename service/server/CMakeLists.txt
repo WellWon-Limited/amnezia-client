@@ -412,9 +412,10 @@ target_sources(${PROJECT} PRIVATE
 qt_add_repc_sources(${PROJECT} ${CMAKE_CURRENT_LIST_DIR}/../../ipc/ipc_scan_interface.rep)
 
 # AVPN (release 148): Windows silent self-update - the privileged half (tribe_update_win.{h,cpp}) behind its
-# own QtRO source IpcUpdateInterface, remoted next to IpcInterface (localserver.cpp). It verifies the signed
-# /v1/config body itself (Ed25519Verify.cpp, the same key header as the app) and writes the runner script
-# compiled in here into a SYSTEM-only directory. Pure decisions: client/core/serviceEngine/WinUpdatePolicy.h.
+# own named pipe (WinUpdatePolicy.h kPipeName; started in localserver.cpp), where it reads the caller from the
+# connected client's token. It verifies the signed /v1/config body itself (Ed25519Verify.cpp, the same key
+# header as the app) and writes the runner script compiled in here into a SYSTEM-only directory.
+# Pure decisions: client/core/serviceEngine/WinUpdatePolicy.h.
 if(WIN32)
     target_sources(${PROJECT} PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}/tribe_update_win.h
@@ -424,7 +425,6 @@ if(WIN32)
         ${CMAKE_CURRENT_LIST_DIR}/../../client/core/serviceEngine/Ed25519Verify.h
         ${CMAKE_CURRENT_LIST_DIR}/../../client/core/serviceEngine/Ed25519Verify.cpp
     )
-    qt_add_repc_sources(${PROJECT} ${CMAKE_CURRENT_LIST_DIR}/../../ipc/ipc_update_interface.rep)
     qt_add_resources(${PROJECT} "tribe_update_runner"
         PREFIX "/tribe"
         BASE ${CMAKE_SOURCE_DIR}/deploy/tribe
