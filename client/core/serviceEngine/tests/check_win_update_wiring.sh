@@ -9,14 +9,25 @@
 #       request and the app's code carry no pid / SID, and there is no QtRO update interface left;
 #   W3  the installer is opened as the caller, without following a reparse point, checked on the handle and read
 #       by that handle (no open of the caller's path as LocalSystem);
-#   W4  authorization is current at commit: the signed body is judged with the clock on arrival and its age is
-#       checked again after the copy, before the task starts;
-#   W5  the status is read from the files when asked (nothing kept from service start), an uncommitted id that
-#       was asked about is burned, and a new stage never deletes the copy of the previous installation;
-#   W6  the app: an unanswered stage request is asked by id, the download link is opened only behind
-#       fallbackLinkAfter, an unconfirmed hand-off keeps its record, a second hand-off is not started over an
-#       unsettled one, and an update that did not install opens the download page after the relaunch;
-#   W7  the app asks the config again before the hand-off and hands over THAT body.
+#   W4  authorization is the server's word at commit time: a stage request commits nothing and ends with a
+#       one-time challenge; only the commit request writes the stage record and starts the task, after
+#       judgeCommit (the server's signed answer to that challenge, monotonic time, the same caller); no wall
+#       clock takes part in the acceptance;
+#   W5  the status is read from the files when asked (nothing kept from service start); there is ONE pending
+#       challenge and no list of given-up ids: a status question about its id ends it, a commit with another id
+#       does not touch it; the stage record is written beside and renamed in; a record that cannot be read is
+#       told apart from no record; a new stage never deletes the copies of the previous installation;
+#   W6  the app: nothing is committed before its own commit request, an unanswered commit is asked by id and
+#       every state has its own outcome - the app quits only behind quitForRunner, a finished run is settled in
+#       place; the download link is opened only behind fallbackLinkAfter, an unconfirmed hand-off keeps its
+#       record, a second hand-off is not started over an unsettled one, and an update that did not install opens
+#       the download page;
+#   W7  the app asks /v1/config with the service's challenge and hands over THAT body, checked to repeat the
+#       challenge and to name the downloaded file;
+#   W8  a new stage starts only over an installation proven healthy (the service's gate, before anything in the
+#       stage directory is touched);
+#   W9  the pipe is the service's own (first instance, DACL without the create-instance right, no QLocalServer),
+#       and the app proves who serves it before it writes, and takes only answers about its own request.
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLIENT="$(cd "$HERE/../../.." && pwd)"
@@ -74,35 +85,77 @@ imp="$(at "$opener" 'AsPipeClient as(pipe);')"; open="$(at "$opener" 'CreateFile
 
 # ---- W4 ----
 stage="$(printf '%s\n' "$SVC" | sed -n '/^WinUpdate::Code TribeUpdateHost::stage(/,/^}/p')"
-has "$stage" 'QStringLiteral(APP_VERSION), QDateTime::currentSecsSinceEpoch(), &offer);' || bad "W4: the offer must be judged with the service's clock"
+commit="$(printf '%s\n' "$SVC" | sed -n '/^WinUpdate::Code TribeUpdateHost::commit(/,/^}/p')"
+[ -n "$stage" ] && [ -n "$commit" ] || bad "W4: the service must have a stage and a commit step"
+for clock in 'currentSecsSinceEpoch(), &offer' 'offerFresh' 'judgeOfferNow' 'kOfferMaxAgeSecs'; do
+    has "$SVC$POLICY$APP" "$clock" && bad "W4: a wall-clock acceptance is back ($clock)"
+done
+has "$stage" 'writeFileDurable' && bad "W4: the stage step must not write the stage record"
+has "$stage" 'QStringLiteral("/Run")' && bad "W4: the stage step must not start the task"
+has "$stage" 'schtasks' && bad "W4: the stage step must not touch Task Scheduler"
 hash="$(at "$stage" 'WinUpdate::sha256Equal(got, offer.sha256)')"
-fresh="$(at "$stage" '!WinUpdate::offerFresh(offer.issuedAt, QDateTime::currentSecsSinceEpoch())')"
-record="$(at "$stage" 'writeFile(stageFile,')"
-run="$(at "$stage" 'QStringLiteral("/Run")')"
-{ [ "$hash" -gt 0 ] && [ "$fresh" -gt "$hash" ] && [ "$record" -gt "$fresh" ] && [ "$run" -gt "$record" ]; } \
-    || bad "W4: order must be hash -> freshness again -> stage record -> task start (got $hash $fresh $record $run)"
-peer="$(at "$stage" 'peerOf(pipe, &peer, &why)')"; verify="$(at "$stage" 'WinUpdate::verifySignedOffer(')"
+made="$(at "$stage" 'm_challenge.nonce = newNonce();')"
+{ [ "$hash" -gt 0 ] && [ "$made" -gt "$hash" ]; } || bad "W4: the challenge is made after the copy was verified (got $hash $made)"
+has "$stage" 'm_challenge.madeAtMs = qint64(GetTickCount64());' || bad "W4: the challenge is timed by the monotonic clock"
+has "$stage" 'return answer(Code::Challenged,' || bad "W4: the stage step ends with the challenge"
+has "$SVC" 'QRandomGenerator::system()->fillRange(words);' || bad "W4: the challenge comes from the system's cryptographic generator"
+peer="$(at "$stage" 'callerOf(socket, appExe, &peer, &why)')"; verify="$(at "$stage" 'WinUpdate::verifySignedOffer(')"
 { [ "$peer" -gt 0 ] && [ "$verify" -gt "$peer" ]; } || bad "W4: the caller is established before anything else"
+takes="$(at "$commit" 'WinUpdate::commitTakes(m_challenge, rq.id)')"
+taken="$(at "$commit" 'WinUpdate::takeChallenge(m_challenge)')"
+who="$(at "$commit" 'callerOf(socket,')"
+judge="$(at "$commit" 'WinUpdate::judgeCommit(taken, rq.id, peer, QString::fromLatin1(kConfigProdPubKeyHex), rq.body, rq.sig,')"
+record="$(at "$commit" 'writeFileDurable(stageFile,')"
+run="$(at "$commit" 'QStringLiteral("/Run")')"
+{ [ "$takes" -gt 0 ] && [ "$taken" -gt "$takes" ] && [ "$who" -gt "$taken" ] && [ "$judge" -gt "$who" ] && [ "$record" -gt "$judge" ] && [ "$run" -gt "$record" ]; } \
+    || bad "W4: commit order must be: its challenge -> taken -> caller -> judgeCommit -> stage record -> task start (got $takes $taken $who $judge $record $run)"
+has "$commit" 'QStringLiteral(APP_VERSION), qint64(GetTickCount64()));' || bad "W4: the commit is timed by the same monotonic clock"
+flat "$commit" | grep -F 'if (verdict != Code::Staged) { QFile::remove(copy); return answer(verdict,' > /dev/null \
+    || bad "W4: a refused commit must start nothing and drop the copy"
 
 # ---- W5 ----
 has "$SVC" 'setLastUpdateResult' && bad "W5: a status kept from service start is back"
 ctor="$(printf '%s\n' "$SVC" | grep -F 'TribeUpdateHost::TribeUpdateHost(QObject *parent)')"
 has "$ctor" 'TribeUpdateHost::TribeUpdateHost(QObject *parent) : QObject(parent) {}' || bad "W5: the host's constructor must read nothing"
 status="$(printf '%s\n' "$SVC" | sed -n '/^WinUpdate::Status TribeUpdateHost::statusOf(/,/^}/p')"
-has "$status" 'stage.json' || bad "W5: the status must read stage.json when asked"
+has "$status" 'readStageRecord(root)' || bad "W5: the status must read stage.json when asked"
 has "$status" 'result.txt' || bad "W5: the status must read result.txt when asked"
-flat "$SVC" | grep -F 'if (!rq.id.isEmpty() && st.state == WinUpdate::State::Unknown) burn(rq.id);' > /dev/null \
-    || bad "W5: an uncommitted id that was asked about must be burned"
-has "$stage" 'if (m_burned.contains(rq.id))' || bad "W5: a burned id must be refused"
-flat "$stage" | grep -F 'if (WinUpdate::stageEntryKept(name)) continue;' > /dev/null \
-    || bad "W5: a new stage must not delete the copy of the previous installation"
+for gone in 'm_burned' 'kMaxBurnedIds' 'burn('; do
+    has "$SVC$(code "$REPO/service/server/tribe_update_win.h")" "$gone" && bad "W5: the in-memory list of given-up ids is back ($gone)"
+done
+flat "$SVC" | grep -F 'if (WinUpdate::statusQuestionEnds(m_challenge, rq.id)) endChallenge(' > /dev/null \
+    || bad "W5: a status question about the pending id must end its challenge"
+has "$(code "$REPO/service/server/tribe_update_win.h")" 'WinUpdate::Challenge m_challenge;' || bad "W5: the service holds one pending challenge"
+flat "$commit" | grep -F 'if (!WinUpdate::commitTakes(m_challenge, rq.id)) return answer(Code::BadRequest,' > /dev/null \
+    || bad "W5: a commit with another id must not touch the pending challenge"
+reader="$(printf '%s\n' "$SVC" | sed -n '/^WinUpdate::StageRecord readStageRecord(/,/^}/p')"
+has "$reader" 'return WinUpdate::unreadableStageRecord();' || bad "W5: a stage record that cannot be opened must be told apart from none"
+durable="$(printf '%s\n' "$SVC" | sed -n '/^bool writeFileDurable(/,/^}/p')"
+has "$durable" 'FlushFileBuffers(f)' || bad "W5: the stage record must be flushed to disk"
+has "$durable" 'MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH' || bad "W5: the stage record must be renamed into place"
+flat "$stage" | grep -F 'if (WinUpdate::stageEntryKept(name) || WinUpdate::stageEntryKeptUntilCommit(name)) continue;' > /dev/null \
+    || bad "W5: a stage request must delete neither the copies of the previous installation nor the last request's record"
+gone="$(at "$commit" 'QFile::remove(resultFile)')"
+{ [ "$gone" -gt "$judge" ] && [ "$record" -gt "$gone" ]; } || bad "W5: the last result is replaced only by an accepted commit, before its stage record (got $judge $gone $record)"
 
 # ---- W6 ----
-flat "$APP" | grep -F 'if (!answered) {' > /dev/null || bad "W6: an unanswered stage request must be told apart from a refusal"
-has "$APP" 'reconcile(id, path, 0);' || bad "W6: an unanswered stage request must be asked by its id"
+has "$APP" 'reconcile(requestId, 0);' || bad "W6: an unanswered commit request must be asked by its id"
 has "$APP" 'fail(WinUpdate::Code::Unconfirmed);' || bad "W6: no answer at all must end as unconfirmed"
 has "$APP" 'fail(WinUpdate::Code::TaskError);' && [ "$(printf '%s\n' "$APP" | grep -cF 'fail(WinUpdate::Code::TaskError);')" = "1" ] \
     || bad "W6: 'not staged' may be said only after the service answered 'not committed'"
+rec="$(printf '%s\n' "$APP" | sed -n '/^void WinSelfUpdate::reconcile(/,/^}/p')"
+flat "$rec" | grep -F 'if (WinUpdate::quitForRunner(outcome)) {' > /dev/null || bad "W6: the app may quit for the runner only behind quitForRunner"
+[ "$(printf '%s\n' "$APP" | grep -cF 'emit committed();')" = "2" ] || bad "W6: 'committed' (the app quits) has exactly two sources: the commit answer and quitForRunner"
+flat "$rec" | grep -F 'if (WinUpdate::settledInProcess(outcome)) {' > /dev/null || bad "W6: a finished run must be settled in place"
+has "$rec" 'emit settled(WinUpdate::stateName(status.state), status.version, status.detail);' || bad "W6: a finished run must reach the engine with its own state"
+has "$rec" 'WinUpdate::Reconcile::Committed' && bad "W6: 'every non-unknown state = committed' is back"
+has "$APPH" 'void installed();' && bad "W6: the signal that made the app quit for every state is back"
+stageApp="$(printf '%s\n' "$APP" | sed -n '/^void WinSelfUpdate::stage(/,/^}/p')"
+has "$stageApp" 'aboutToCommit' && bad "W6: the durable record belongs to the commit, not to the stage request"
+has "$stageApp" 'fail(WinUpdate::Code::NoAnswer);' || bad "W6: an unanswered stage request ends as 'no answer' (nothing was committed)"
+commitApp="$(printf '%s\n' "$APP" | sed -n '/^void WinSelfUpdate::commit(/,/^}/p')"
+rec1="$(at "$commitApp" 'm_rq.aboutToCommit(requestId);')"; sent="$(at "$commitApp" 'call(WinUpdate::commitRequest(requestId, body, signature)')"
+{ [ "$rec1" -gt 0 ] && [ "$sent" -gt "$rec1" ]; } || bad "W6: the durable record must be written before the commit request leaves"
 flat "$ENGINE" | grep -F 'if (avpn::WinUpdate::fallbackLinkAfter(c)) openDownloadLink();' > /dev/null \
     || bad "W6: the download link after a failure must be behind fallbackLinkAfter"
 flat "$ENGINE" | grep -F 'if (c != avpn::WinUpdate::Code::Unconfirmed) {' > /dev/null || bad "W6: an unconfirmed hand-off must keep its record"
@@ -111,17 +164,66 @@ flat "$ENGINE" | grep -F 'bool AvpnEngineQml::winHandOffUnsettled() const { retu
     > /dev/null || bad "W6: 'unsettled' must mean the durable record is there"
 has "$ENGINE" '|| selfUpdateBusy() || winHandOffUnsettled())' || bad "W6: no background attempt over an unsettled hand-off"
 flat "$ENGINE" | grep -F 'if (!rec.background) openDownloadLink();' > /dev/null \
-    || bad "W6: an update that did not install must open the download page after the relaunch"
-has "$ENGINE" 'rq.aboutToStage = [this, target = offer.version, background](const QString &requestId) {' \
-    || bad "W6: the durable record must be written before the request leaves"
+    || bad "W6: an update that did not install must open the download page"
+has "$ENGINE" 'rq.aboutToCommit = [this, target = offer.version, background](const QString &requestId) {' \
+    || bad "W6: the durable record must be written by the engine before the commit"
+quit="$(printf '%s\n' "$ENGINE" | sed -n '/connect(up, &avpn::WinSelfUpdate::committed, this/,/^        });/p')"
+has "$quit" 'QCoreApplication::quit' || bad "W6: 'committed' is what makes the app quit"
+settled="$(printf '%s\n' "$ENGINE" | sed -n '/connect(up, &avpn::WinSelfUpdate::settled, this/,/^        });/p')"
+has "$settled" 'winUpdateApply(winPendingRecord(st), /*answered=*/true, status);' || bad "W6: a finished run must get the outcome of its own state"
+has "$settled" 'quit' && bad "W6: a finished run must not make the app quit"
 
 # ---- W7 ----
-has "$ENGINE" 'm_configSvc->refreshIfStale(0);' || bad "W7: the config must be asked again before the hand-off"
-has "$APP" 'm_rq.freshConfig(withConfig);' || bad "W7: the hand-off must wait for the config asked again"
-has "$APP" 'WinUpdate::judgeOfferNow(now, m_rq.ownVersion, QDateTime::currentSecsSinceEpoch())' || bad "W7: the new body must be judged now"
-has "$APP" '!WinUpdate::sameInstaller(now, m_rq.offer)' || bad "W7: the new body must still name the downloaded file"
-has "$APP" 'stage(path, body, signature);' || bad "W7: the body handed over must be the one asked again"
+has "$ENGINE" 'm_configSvc->fetchUpdateAuthorization(nonce, answer);' || bad "W7: the config must be asked with the service's challenge"
+has "$(code "$CLIENT/core/serviceEngine/ConfigService.cpp")" 'query.addQueryItem(QStringLiteral("windows_update_nonce"), nonce);' \
+    || bad "W7: the challenge travels as ?windows_update_nonce="
+auth="$(printf '%s\n' "$APP" | sed -n '/^void WinSelfUpdate::authorize(/,/^}/p')"
+has "$auth" 'm_rq.authorize(nonce, withConfig);' || bad "W7: the commit must wait for the server's answer to the challenge"
+has "$auth" 'now.nonce != nonce || !WinUpdate::sameInstaller(now, m_rq.offer)' || bad "W7: the answer must repeat the challenge and still name the downloaded file"
+has "$auth" 'commit(requestId, body, signature);' || bad "W7: the body handed over must be the server's answer to the challenge"
+has "$stageApp" 'authorize(id, answer.nonce);' || bad "W7: the challenge comes from the service's answer to the stage request"
 has "$APPH" 'signedBody' && bad "W7: the body from the start of the download must not be kept for the hand-off"
+
+# ---- W8 ----
+gate="$(at "$stage" 'WinUpdate::stageGate(last.status, retainedBackup, WinUpdate::installationHealthy(installFacts(installDir)))')"
+wipe="$(at "$stage" 'WinUpdate::stageEntryKept(name)')"
+{ [ "$gate" -gt 0 ] && [ "$wipe" -gt "$gate" ]; } || bad "W8: the health gate must stand before anything in the stage directory is touched (got $gate $wipe)"
+has "$stage" 'return answer(Code::Unhealthy,' || bad "W8: an installation not proven healthy must be refused"
+has "$stage" 'stageReplaceable' && bad "W8: 'a new stage after any finished one' is back"
+facts="$(printf '%s\n' "$SVC" | sed -n '/^WinUpdate::InstallFacts installFacts(/,/^}/p')"
+has "$facts" 'f.appVersion = fileVersionOf(app);' || bad "W8: the app's version is read from the file on disk"
+has "$facts" 'f.serviceVersion = QStringLiteral(APP_VERSION);' || bad "W8: ... and compared with the running service's own"
+grep -qF 'version' "$REPO/service/server/CMakeLists.txt" && grep -qE 'target_link_libraries\(\$\{PROJECT\} PRIVATE version\)' "$REPO/service/server/CMakeLists.txt" \
+    || bad "W8: the service must link version.lib (GetFileVersionInfoW)"
+
+# ---- W9 ----
+has "$SVC" 'QLocalServer' && bad "W9: the update pipe must not be a QLocalServer (no first-instance flag, world DACL)"
+has "$SVC" 'WorldAccessOption' && bad "W9: the world-access pipe is back"
+listener="$(printf '%s\n' "$SVC" | sed -n '/^bool TribeUpdateHost::openListener(/,/^}/p')"
+has "$listener" '(holdingInstance ? 0 : FILE_FLAG_FIRST_PIPE_INSTANCE)' || bad "W9: the pipe must be created as the first instance of its name"
+has "$listener" 'QString::fromLatin1(WinUpdate::kPipeSddl)' || bad "W9: the pipe must be created with the policy's DACL"
+has "$listener" 'PIPE_REJECT_REMOTE_CLIENTS' || bad "W9: remote clients must be rejected"
+flat "$SVC" | grep -F 'if (openListener(/*holdingInstance=*/false)) return true; m_pipe->reopen->start(); return false; }' > /dev/null \
+    || bad "W9: listen() must create the FIRST instance (and only ask again as the first)"
+event="$(printf '%s\n' "$SVC" | sed -n '/^void TribeUpdateHost::onPipeEvent(/,/^}/p')"
+next="$(at "$event" 'openListener(/*holdingInstance=*/true)')"; adopt="$(at "$event" 'adopt(connected);')"
+{ [ "$next" -gt 0 ] && [ "$adopt" -gt "$next" ]; } || bad "W9: the next instance is created while the connected one is still open"
+[ "$(printf '%s\n' "$SVC" | grep -cF 'openListener(/*holdingInstance=*/true)')" = "1" ] || bad "W9: only the connect event may create a non-first instance"
+opener="$(printf '%s\n' "$APP" | sed -n '/^HANDLE openServicePipe(/,/^}/p')"
+has "$opener" 'GENERIC_READ | FILE_WRITE_DATA, 0, nullptr, OPEN_EXISTING,' || bad "W9: the app opens the pipe without the create-instance right"
+has "$opener" 'GENERIC_WRITE' && ! has "$opener" 'never GENERIC_WRITE' && bad "W9: the app must not ask for GENERIC_WRITE"
+has "$opener" 'SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION' || bad "W9: the app states the impersonation level it gives"
+has "$opener" 'WinUpdate::serverIsTribeService(facts)' || bad "W9: the app must prove who serves the pipe"
+sfacts="$(printf '%s\n' "$APP" | sed -n '/^WinUpdate::ServerFacts serverFacts(/,/^}/p')"
+has "$sfacts" 'GetNamedPipeServerProcessId(pipe, &serverPid)' || bad "W9: the server process comes from the pipe"
+has "$sfacts" 'QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO' || bad "W9: the service's process comes from the service manager"
+has "$sfacts" 'QueryServiceConfigW(service, config, needed, &needed)' || bad "W9: the service's binary and account come from the service manager"
+callApp="$(printf '%s\n' "$APP" | sed -n '/^void WinSelfUpdate::call(/,/^}/p')"
+open="$(at "$callApp" 'openServicePipe(&why)')"; write="$(at "$callApp" 'socket->write(WinUpdate::frameOf(request));')"
+{ [ "$open" -gt 0 ] && [ "$write" -gt "$open" ]; } || bad "W9: nothing is written before the server is proven"
+has "$callApp" 'connectToServer' && bad "W9: the app must not connect by name without the proof"
+has "$APP" 'connectToServer' && bad "W9: the app must not connect by name without the proof"
+has "$callApp" 'finish(WinUpdate::answerFor(answer, askedId), answer);' || bad "W9: an answer counts only for the request that was asked about"
 
 [ "$fail" -eq 0 ] && echo "win update wiring: OK"
 exit "$fail"

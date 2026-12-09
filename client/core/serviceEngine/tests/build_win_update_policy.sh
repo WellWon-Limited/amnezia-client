@@ -6,7 +6,7 @@ QT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}"
 SSL="${OPENSSL_ROOT:-$(brew --prefix openssl@3)}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../../../.." && pwd)"
-OUT=/tmp/avpn_win_update_policy_check
+OUT="${AVPN_CHECK_OUT:-${TMPDIR:-/tmp}/avpn_win_update_policy_check}"
 clang++ -std=c++17 -fPIC -Wall -Wextra -Wno-unused-parameter \
   -I"$QT/lib/QtCore.framework/Headers" -I"$SSL/include" \
   -F"$QT/lib" \

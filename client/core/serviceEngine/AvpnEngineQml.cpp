@@ -3061,13 +3061,15 @@ void AvpnEngineQml::startAndroidSelfUpdate()
 #if defined(Q_OS_WIN)
 // ── AVPN (release 148): Windows silent self-update ──────────────────────────────────────────────
 // Design: ~/avpn-build/rel-147/plans/windows-selfupdate.md. The app downloads the installer named by
-// the fresh signed config, asks the config again, and Tribe-service (which reads the caller from the pipe
-// connection) verifies the signature, its recency and its own copy and starts a one-shot SYSTEM runner
-// (deploy/tribe/tribe-update-runner.ps1) that keeps a full copy of the installation and puts it back if
-// the new one is not healthy; the runner relaunches the app in the person's session.
+// the fresh signed config and hands it to Tribe-service (which reads the caller from the pipe connection
+// and verifies the signature and its own copy). The service answers with a one-time challenge; the app
+// asks /v1/config with it and the service starts its one-shot SYSTEM runner only on that answer - the
+// server's word of that moment (deploy/tribe/tribe-update-runner.ps1 keeps a full copy of the installation
+// and puts it back if the new one is not healthy; it relaunches the app in the person's session).
 // Every hand-off has a request id and a durable record here (QSettings AvpnWinUpdate/pending*): the
-// download link is opened only when the service refused or said the id was never committed; after the
-// relaunch the record is settled against the service's durable status (winUpdateAfterLaunch).
+// download link is opened only when the service refused or said the id was never committed; the record is
+// settled against the service's durable status - after the relaunch (winUpdateAfterLaunch) or, when the
+// runner's last word reaches this very process, at once (winUpdateApply); each state has its own outcome.
 namespace {
 const QString kWinPendingId = QStringLiteral("AvpnWinUpdate/pendingId");
 const QString kWinPendingTarget = QStringLiteral("AvpnWinUpdate/pendingTarget");
@@ -3169,7 +3171,26 @@ void AvpnEngineQml::startWindowsSelfUpdate(bool background)
             m_selfUpdateTarget.clear();
             emit selfUpdateChanged();
         });
-        connect(up, &avpn::WinSelfUpdate::installed, this, [this]() {
+        connect(up, &avpn::WinSelfUpdate::settled, this, [this](const QString &state, const QString &version, const QString &detail) {
+            // The commit got no answer and the service, asked by id, says the runner has already FINISHED
+            // (it closed nothing of ours, or its relaunch is behind us). Nothing quits: the outcome of that
+            // state is shown now, exactly as the next start would show it.
+            m_selfUpdateBackground = false;
+            m_selfUpdateTunnelCancel = false;
+            m_selfUpdateStage.clear();
+            m_selfUpdatePercent = -1;
+            m_selfUpdateTarget.clear();
+            QSettings st;
+            st.remove(QStringLiteral("AvpnWinUpdate/reconnectTarget"));
+            st.sync();
+            avpn::WinUpdate::Status status;
+            status.state = avpn::WinUpdate::stateFromName(state);
+            status.version = version;
+            status.detail = detail;
+            winUpdateApply(winPendingRecord(st), /*answered=*/true, status);
+            emit selfUpdateChanged();
+        });
+        connect(up, &avpn::WinSelfUpdate::committed, this, [this]() {
             // The runner takes it from here: it waits for this process to end, installs, checks, rolls back
             // if needed and starts the app again in this session.
             QSettings st;
@@ -3212,29 +3233,25 @@ void AvpnEngineQml::startWindowsSelfUpdate(bool background)
     avpn::WinSelfUpdate::Request rq;
     rq.offer = offer;
     rq.ownVersion = QStringLiteral(APP_VERSION);
-    // The config asked again right before the hand-off: the body the service gets was signed seconds ago
-    // (it refuses an older one), and a switch turned off or a version recalled during the download stops here.
-    rq.freshConfig = [this](avpn::WinSelfUpdate::ConfigAnswer answer) {
+    // What the service is shown as the offer: this run's signed config as it is after the download.
+    rq.currentConfig = [this](QByteArray *body, QByteArray *signature) {
+        if (!m_configSvc)
+            return;
+        *body = m_configSvc->freshSignedBody();
+        *signature = m_configSvc->freshSignature();
+    };
+    // The server's word at the moment of the install: /v1/config asked with the service's one-time
+    // challenge. A switch turned off or a version recalled - a second ago or during the download - stops
+    // here, and no answer recorded earlier can stand in for this one.
+    rq.authorize = [this](const QString &nonce, avpn::WinSelfUpdate::ConfigAnswer answer) {
         if (!m_configSvc) {
             answer(QByteArray(), QByteArray());
             return;
         }
-        const quint64 before = m_configSvc->signedBodySerial();
-        auto *wait = new QObject(this);
-        connect(m_configSvc, &avpn::ConfigService::configApplied, wait, [this, wait, before, answer]() {
-            if (m_configSvc->signedBodySerial() == before)
-                return; // a re-announce of the config we already had
-            wait->deleteLater();
-            answer(m_configSvc->freshSignedBody(), m_configSvc->freshSignature());
-        });
-        QTimer::singleShot(20000, wait, [wait, answer]() {
-            wait->deleteLater();
-            answer(QByteArray(), QByteArray());
-        });
-        m_configSvc->refreshIfStale(0);
+        m_configSvc->fetchUpdateAuthorization(nonce, answer);
     };
-    // The durable record of this hand-off, written before the request leaves the app.
-    rq.aboutToStage = [this, target = offer.version, background](const QString &requestId) {
+    // The durable record of this hand-off, written before the commit request leaves the app.
+    rq.aboutToCommit = [this, target = offer.version, background](const QString &requestId) {
         QSettings st;
         st.setValue(kWinPendingId, requestId);
         st.setValue(kWinPendingTarget, target);
@@ -3338,24 +3355,34 @@ void AvpnEngineQml::winUpdateSettle(int round)
             return;
         }
         m_winSettling = false;
-        if (action == avpn::WinUpdate::LaunchAction::None || action == avpn::WinUpdate::LaunchAction::Wait)
-            return; // still undecided: the record stays for the next question
-        QSettings s;
-        winForgetPending(s);
-        reliabilityEvent(QStringLiteral("selfupdate_win result state=%1 answered=%2 target=%3 detail=%4")
-                             .arg(avpn::WinUpdate::stateName(status.state)).arg(answered ? 1 : 0).arg(rec.target, status.detail.left(160)));
-        if (action == avpn::WinUpdate::LaunchAction::NoticeAndLink) {
-            const QString notice = avpn::WinUpdate::statusNotice(status, rec.target, QStringLiteral(APP_VERSION));
-            // This version did not take: no more silent attempts for it (the button still works).
-            s.setValue(QStringLiteral("AvpnUpdate/attempts_") + rec.target, 3);
-            s.setValue(QStringLiteral("AvpnUpdate/notice"), notice);
-            m_rollbackNotice = notice;
-            emit rollbackNoticeChanged();
-            if (!rec.background)
-                openDownloadLink();
-        }
-        s.sync();
+        winUpdateApply(rec, answered, status);
     });
+}
+
+// What a known status of the recorded request means for the person (WinUpdatePolicy.h afterLaunch): the
+// record is forgotten when the outcome is final; an update that did not install leaves the notice, ends the
+// silent attempts for that version and - when the person had tapped "Update" - opens the download page.
+void AvpnEngineQml::winUpdateApply(const avpn::WinUpdate::PendingRecord &rec, bool answered, const avpn::WinUpdate::Status &status)
+{
+    const avpn::WinUpdate::LaunchAction action = avpn::WinUpdate::afterLaunch(
+        rec, answered, status, QStringLiteral(APP_VERSION), QDateTime::currentSecsSinceEpoch());
+    if (action == avpn::WinUpdate::LaunchAction::None || action == avpn::WinUpdate::LaunchAction::Wait)
+        return; // still undecided: the record stays for the next question
+    QSettings s;
+    winForgetPending(s);
+    reliabilityEvent(QStringLiteral("selfupdate_win result state=%1 answered=%2 target=%3 detail=%4")
+                         .arg(avpn::WinUpdate::stateName(status.state)).arg(answered ? 1 : 0).arg(rec.target, status.detail.left(160)));
+    if (action == avpn::WinUpdate::LaunchAction::NoticeAndLink) {
+        const QString notice = avpn::WinUpdate::statusNotice(status, rec.target, QStringLiteral(APP_VERSION));
+        // This version did not take: no more silent attempts for it (the button still works).
+        s.setValue(QStringLiteral("AvpnUpdate/attempts_") + rec.target, 3);
+        s.setValue(QStringLiteral("AvpnUpdate/notice"), notice);
+        m_rollbackNotice = notice;
+        emit rollbackNoticeChanged();
+        if (!rec.background)
+            openDownloadLink();
+    }
+    s.sync();
 }
 #endif
 

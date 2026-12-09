@@ -53,6 +53,12 @@ class QNetworkAccessManager;
 
 namespace avpn {
 
+#if defined(Q_OS_WIN)
+namespace WinUpdate { // AVPN (Windows silent self-update): WinUpdatePolicy.h
+struct PendingRecord;
+struct Status;
+} // namespace WinUpdate
+#endif
 class QualityProbe; // AVPN: app-layer RTT-проба через туннель (QualityProbe.h)
 struct BypassLists; // AVPN Android userspace split: the seed's snapshot (BypassListTypes.h)
 class ServiceProbe; // AVPN: проба доступности сервисов (Telegram/YouTube) через туннель (ServiceProbe.h)
@@ -1887,6 +1893,8 @@ private:
     void    startWindowsSelfUpdate(bool background);
     void    winUpdateAfterLaunch();            // only with a durable hand-off record: reconnect, desktop shortcut
     void    winUpdateSettle(int round);        // ... and the outcome of that hand-off by its request id
+    void    winUpdateApply(const avpn::WinUpdate::PendingRecord &rec, bool answered,
+                           const avpn::WinUpdate::Status &status); // each final state's own outcome
     bool    winHandOffUnsettled() const;       // the durable record of a hand-off is still there
     void    openDownloadLink();
     bool    m_winUpdateWired = false;

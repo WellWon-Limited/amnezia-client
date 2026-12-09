@@ -9,7 +9,7 @@
 // anchor is the sha256 in the Ed25519-signed /v1/config body (urls.windows_exe_sha256); the
 // service checks the signature itself with the compiled-in production key, hashes ITS OWN copy
 // of the file in a SYSTEM-only directory and never takes a path or an argument to execute from
-// the caller (the IPC socket is open to any local user).
+// the caller (the update pipe accepts every interactive user of the PC).
 //
 // Invariants (any violation = nothing runs, the old installation is not touched):
 //   1. The offer comes only from a body signed by the production config key; a lease-style body
@@ -21,16 +21,32 @@
 //   4. The installed result is accepted only when the new version is really there and its service
 //      runs; otherwise the runner puts the previous installation back (tribe-update-runner.ps1).
 //      The copy of the previous installation is deleted only after a new or restored installation
-//      passed the health check - never after a failed restore.
-//   5. Authorization is CURRENT at commit time: the signed body carries the server's sign time
-//      (numbers.windows_update_issued_at) and the service refuses a body older than
-//      kOfferMaxAgeSecs by its own clock, so a switched-off or recalled offer dies within minutes
-//      whatever the caller replays. The app asks for the config again right before the hand-off.
+//      passed the health check - never after a failed restore. An update starts only over an
+//      installation proven healthy (stageGate here, the runner's own check before its copy), so a
+//      copy is never taken of a damaged installation; a newer copy takes the place of a kept one by
+//      rename and the kept one stays beside it until a health check passed.
+//   5. Authorization is the SERVER'S WORD AT COMMIT TIME, not a clock reading: after its copy is
+//      verified the service makes a one-time challenge (128 random bits), the app asks
+//      /v1/config?windows_update_nonce=<challenge> and the service starts the task only on a body
+//      signed by the production key that repeats the challenge, still offers the same file, and
+//      arrives within kChallengeMaxAgeMs of MONOTONIC time. A body recorded earlier - a second
+//      before a recall or a year - repeats no challenge of this service: it cannot be replayed, and
+//      the PC's wall clock (which a rollback could bend) plays no part in the acceptance.
 //   6. The caller is whoever is on the other end of the pipe (impersonation token of the connected
 //      named-pipe client), never a field of the request; the installer file is opened as that
 //      caller, without following a reparse point, and copied by handle.
 //   7. Every request has an id and a durable status in the SYSTEM-only stage directory; the app
-//      offers the manual download only after the service said this id was NOT committed.
+//      offers the manual download only after the service said this id was NOT committed. That
+//      answer is final by construction: a commit needs the one pending challenge the service
+//      holds, and a status question about its id (like a service restart) ends that challenge -
+//      there is no list of given-up ids to overflow or to lose. A stage record that is there but
+//      cannot be read is "indeterminate", never "not committed".
+//   8. The pipe is the service's own: created with FILE_FLAG_FIRST_PIPE_INSTANCE (a name somebody
+//      else holds = no update endpoint), its DACL lets SYSTEM do everything and interactive users
+//      only connect, read and write - not create instances (kPipeSddl). The app checks, before it
+//      writes a byte, that the process serving its connection is the Tribe service the service
+//      manager runs from this installation (serverIsTribeService) and that every answer names the
+//      request it asked about (answerFor).
 
 #include "Ed25519Verify.h"
 
@@ -56,14 +72,30 @@ constexpr qsizetype kMaxSignedBodyBytes = 1024 * 1024;
 // connection (the wire section below). Not QtRO: the service must know WHO is connected, and only
 // a pipe of its own gives it the client's token (ImpersonateNamedPipeClient).
 inline constexpr char kPipeName[] = "TribeUpdateV1";
+inline QString pipePath()
+{
+    return QStringLiteral("\\\\.\\pipe\\") + QLatin1String(kPipeName);
+}
 // One request or answer: 4 bytes big-endian length + compact JSON. The signed body travels as
 // base64 (<= 4/3 MB), so 2 MB bounds a frame.
 constexpr qsizetype kMaxFrameBytes = 2 * 1024 * 1024;
-// The signed body is an authorization only while this fresh by the SERVICE's clock (invariant 5).
-// A clock that runs behind may see the sign time in the future by at most kOfferFutureSkewSecs;
-// a recalled offer therefore dies at most kOfferMaxAgeSecs + kOfferFutureSkewSecs after the recall.
-constexpr qint64 kOfferMaxAgeSecs = 10 * 60;
-constexpr qint64 kOfferFutureSkewSecs = 5 * 60;
+// The service's challenge is answered within this much MONOTONIC time or not at all (invariant 5):
+// one request to /v1/config and the way back over the pipe. This, not minutes of wall clock, is
+// how long after the server's word the task may still start.
+constexpr qint64 kChallengeMaxAgeMs = 120 * 1000;
+// The update pipe's security descriptor (invariant 8): owner SYSTEM; SYSTEM - everything;
+// interactive users (S-1-5-4) - 0x12019b = FILE_GENERIC_READ | FILE_GENERIC_WRITE without
+// FILE_APPEND_DATA (0x4), which on a pipe is FILE_CREATE_PIPE_INSTANCE: they talk to the service's
+// instances and cannot add one of their own. Nobody else - no service account, no network logon.
+inline constexpr char kPipeSddl[] = "O:SYG:SYD:P(A;;GA;;;SY)(A;;0x12019b;;;IU)";
+constexpr quint32 kPipeCreateInstanceRight = 0x0004;
+// What the app asks for when it opens the pipe: GENERIC_READ | FILE_WRITE_DATA. Never GENERIC_WRITE:
+// that includes the create-instance right the DACL withholds, and the open would be denied.
+// The service as the service manager knows it, and the files a healthy installation has.
+inline constexpr char kServiceName[] = "Tribe-service";
+inline constexpr char kServiceExe[] = "Tribe-service.exe";
+inline constexpr char kAppExe[] = "AmneziaVPN.exe";
+inline constexpr char kMaintenanceExe[] = "maintenancetool.exe";
 // The runner refuses a stage older than this (tribe-update-runner.ps1: never install unasked long
 // after the tap); a stage this old with no result means the task never ran.
 constexpr qint64 kRunnerStartLimitSecs = 30 * 60;
@@ -80,8 +112,11 @@ inline constexpr char kFeatureKey[] = "windows_self_update";
 inline constexpr char kUrlKey[] = "windows_exe_url";
 inline constexpr char kShaKey[] = "windows_exe_sha256";
 // numbers.<key>: unix seconds at which the server signed this body (present only while the switch
-// is on; backend routers/config.py). No sign time = no offer.
+// is on; backend routers/config.py). No sign time = no offer (a server that knows nothing of the
+// update authorization). It is recorded, never compared with the PC's clock.
 inline constexpr char kIssuedAtKey[] = "windows_update_issued_at";
+// Root key of a body asked with ?windows_update_nonce=<challenge>: the challenge repeated back.
+inline constexpr char kNonceKey[] = "windows_update_nonce";
 // The page the person downloads the installer from when the silent path gives up.
 inline constexpr char kStoreUrlKey[] = "store_windows";
 inline constexpr char kStoreUrlDefault[] = "https://tribevpn.com/dl/TribeVPN.exe";
@@ -172,8 +207,23 @@ struct Offer
     QString url;            // urls.windows_exe_url
     QString sha256;         // urls.windows_exe_sha256 (lower-case when valid)
     qint64 issuedAt = 0;    // numbers.windows_update_issued_at (unix seconds; 0 = absent or not a time)
+    QString nonce;          // windows_update_nonce: the challenge this body answers ("" = none, or malformed)
     QString storeUrl;       // urls.store_windows when it is an https page of ours, else the default
 };
+
+// The id the app gives every hand-off: 128 random bits, 32 lower-case hex (newRequestId).
+inline bool requestIdValid(const QString &id)
+{
+    static const QRegularExpression re(QStringLiteral("^[0-9a-f]{32}$"));
+    return re.match(id).hasMatch();
+}
+
+// A challenge of the service, as it travels: 128 random bits, 32 lower-case hex.
+inline bool nonceValid(const QString &nonce)
+{
+    static const QRegularExpression re(QStringLiteral("^[0-9a-f]{32}$"));
+    return re.match(nonce).hasMatch();
+}
 
 // The download page: https on tribevpn.com only (it is opened in the person's browser by a task
 // the service writes - never an arbitrary link).
@@ -226,17 +276,10 @@ inline Offer parseOffer(const QByteArray &body)
         if (d >= 1577836800.0 && d <= 4102444800.0 && d == double(qint64(d)))
             o.issuedAt = qint64(d);
     }
+    const QJsonValue nonce = root.value(QLatin1String(kNonceKey));
+    if (nonce.isString() && nonceValid(nonce.toString()))
+        o.nonce = nonce.toString();
     return o;
-}
-
-// Is a body signed at issuedAtSecs still an authorization at nowSecs (invariant 5)?
-inline bool offerFresh(qint64 issuedAtSecs, qint64 nowSecs)
-{
-    if (issuedAtSecs <= 0 || nowSecs <= 0)
-        return false;
-    if (issuedAtSecs > nowSecs)
-        return issuedAtSecs - nowSecs <= kOfferFutureSkewSecs;
-    return nowSecs - issuedAtSecs <= kOfferMaxAgeSecs;
 }
 
 // Two offers name the same installer (the app downloaded one and re-asked the config before the
@@ -259,10 +302,13 @@ enum class Code : int {
     TaskError = 6,     // Task Scheduler refused the task
     Busy = 7,          // another stage is in progress
     BadRequest = 8,    // malformed request (size, path, caller process)
-    Stale = 9,         // the signed body is not a current authorization (too old, or no sign time)
+    Stale = 9,         // the body is not the server's answer to the pending challenge (or came too late)
+    Unhealthy = 10,    // the installation is not proven healthy: nothing is installed over it
+    Challenged = 11,   // verified and copied; the answer carries the challenge and a commit must follow
     Unconfirmed = 102, // app side only: the service did not say whether the request was committed
     ServiceOld = 100,  // app side only: the service has no update interface (older build)
     Download = 101,    // app side only: the download failed
+    NoAnswer = 103,    // app side only: no answer to the STAGE request - nothing is committed without our commit
 };
 
 inline bool versionBlocked(const QStringList &blocked, const QString &version)
@@ -288,19 +334,11 @@ inline Code judgeOffer(const Offer &o, const QString &ownVersion)
     return Code::Staged;
 }
 
-// ... and is it an authorization NOW (the service's clock; the app uses it before the hand-off)?
-inline Code judgeOfferNow(const Offer &o, const QString &ownVersion, qint64 nowSecs)
-{
-    const Code c = judgeOffer(o, ownVersion);
-    if (c != Code::Staged)
-        return c;
-    return offerFresh(o.issuedAt, nowSecs) ? Code::Staged : Code::Stale;
-}
-
-// The service's whole trust decision on a request: size, signature, offer, freshness. out = the
-// offer. A genuine body recorded earlier (switch still on, target not yet recalled) is Stale.
+// Is a signed body an installable offer: size, signature of the production key, the offer in it.
+// out = the offer. This says WHAT may be installed; whether it may be installed NOW is the
+// challenge's business (judgeCommit) - no clock is read here.
 inline Code verifySignedOffer(const QString &pubKeyHex, const QByteArray &body, const QByteArray &sigB64,
-                              const QString &ownVersion, qint64 nowSecs, Offer *out = nullptr)
+                              const QString &ownVersion, Offer *out = nullptr)
 {
     if (body.isEmpty() || body.size() > kMaxSignedBodyBytes || sigB64.isEmpty() || sigB64.size() > 256)
         return Code::BadRequest;
@@ -309,7 +347,82 @@ inline Code verifySignedOffer(const QString &pubKeyHex, const QByteArray &body, 
     const Offer o = parseOffer(body);
     if (out)
         *out = o;
-    return judgeOfferNow(o, ownVersion, nowSecs);
+    return judgeOffer(o, ownVersion);
+}
+
+// ── the challenge (invariant 5) ─────────────────────────────────────────────────────────────
+// The service holds at most ONE: made after the installer copy was verified, taken (ended) by the
+// first commit that names its id - accepted or not -, by a status question about its id, by the
+// next stage request, and gone with the service's memory at a restart.
+
+// Who is on the other end of the pipe (service side; token and pipe, never the request).
+struct Caller
+{
+    QString sid;
+    quint32 session = 0;
+    quint32 pid = 0;
+    QString image;
+};
+
+inline bool sameCaller(const Caller &a, const Caller &b)
+{
+    return !a.sid.isEmpty() && a.sid == b.sid && a.session == b.session && a.pid != 0 && a.pid == b.pid
+        && a.image.compare(b.image, Qt::CaseInsensitive) == 0;
+}
+
+struct Challenge
+{
+    QString id;          // the request it belongs to
+    QString nonce;       // what the server must repeat
+    qint64 madeAtMs = 0; // monotonic (GetTickCount64 in the service)
+    Offer offer;         // what the stage request's signed body offered: the file that was copied
+    Caller caller;       // who staged it
+    bool live() const { return !id.isEmpty() && nonceValid(nonce); }
+};
+
+// Only a commit that names the pending request reaches its challenge: a commit with any other id
+// (somebody else's guess) changes nothing.
+inline bool commitTakes(const Challenge &slot, const QString &id)
+{
+    return slot.live() && requestIdValid(id) && id == slot.id;
+}
+
+// Taking ends it: whatever the commit's verdict, the same challenge never serves a second one.
+inline Challenge takeChallenge(Challenge &slot)
+{
+    const Challenge taken = slot;
+    slot = Challenge();
+    return taken;
+}
+
+// A status question about the pending request's id ends its challenge, so "not committed" stays
+// true after it was said (invariant 7). The empty id ("the last request") ends nothing.
+inline bool statusQuestionEnds(const Challenge &slot, const QString &askedId)
+{
+    return slot.live() && !askedId.isEmpty() && askedId == slot.id;
+}
+
+// The service's decision on a commit request. taken = takeChallenge(slot); nowMs = the same
+// monotonic clock as taken.madeAtMs. Staged = write the stage record and start the task.
+inline Code judgeCommit(const Challenge &taken, const QString &id, const Caller &caller, const QString &pubKeyHex,
+                        const QByteArray &body, const QByteArray &sigB64, const QString &ownVersion, qint64 nowMs)
+{
+    // Never staged, ended by a status question or another stage, used once, or lost in a restart.
+    if (!taken.live() || id != taken.id)
+        return Code::BadRequest;
+    if (!sameCaller(taken.caller, caller))
+        return Code::BadRequest;
+    if (nowMs < taken.madeAtMs || nowMs - taken.madeAtMs > kChallengeMaxAgeMs)
+        return Code::Stale;
+    Offer now;
+    const Code c = verifySignedOffer(pubKeyHex, body, sigB64, ownVersion, &now);
+    if (c != Code::Staged)
+        return c; // the switch is off now, the version is recalled, or this is not our server's body
+    if (now.nonce != taken.nonce)
+        return Code::Stale; // a genuine body, but not the answer to THIS challenge: recorded earlier
+    if (!sameInstaller(now, taken.offer))
+        return Code::Stale; // the server offers another file now than the one that was copied
+    return Code::Staged;
 }
 
 // A stage written at stagedAtSecs blocks a new one while younger than kStageBusySecs (a clock
@@ -339,7 +452,8 @@ inline bool backgroundInstallAllowed(bool wantConnected, bool tunnelDown, bool i
 // link until the next start).
 inline bool permanentRefusal(Code c)
 {
-    return c == Code::ServiceOld || c == Code::BadSignature || c == Code::NoOffer || c == Code::NotNewer;
+    return c == Code::ServiceOld || c == Code::BadSignature || c == Code::NoOffer || c == Code::NotNewer
+        || c == Code::Unhealthy;
 }
 
 // The person's connect crosses the relaunch: only to the version that was being installed and
@@ -355,12 +469,6 @@ inline bool reconnectAfterUpdate(const QString &recordTarget, qint64 writtenSecs
 // ── the runner's result (result.txt in the SYSTEM-only stage directory) ─────────────────────────
 // One line: "<status> <version> <stagedAtSecs> <requestId> <detail...>". status: ok | rolled_back |
 // failed | refused | installing.
-
-inline bool requestIdValid(const QString &id)
-{
-    static const QRegularExpression re(QStringLiteral("^[0-9a-f]{32}$"));
-    return re.match(id).hasMatch();
-}
 
 // 128 random bits, 32 lower-case hex. Made by the app for every hand-off.
 inline QString newRequestId()
@@ -417,15 +525,26 @@ inline RunResult parseRunResult(const QString &line)
 
 struct StageRecord
 {
+    bool present = false; // there is a stage.json (readable or not)
     bool valid = false;
     QString requestId;
     QString version;
     qint64 stagedAt = 0;
 };
 
+// What the service found: no file at all = StageRecord(); a file it could not open =
+// unreadableStageRecord(); otherwise parseStageRecord(its bytes).
+inline StageRecord unreadableStageRecord()
+{
+    StageRecord r;
+    r.present = true;
+    return r;
+}
+
 inline StageRecord parseStageRecord(const QByteArray &json)
 {
     StageRecord r;
+    r.present = true;
     const QJsonObject o = QJsonDocument::fromJson(json).object();
     r.requestId = o.value(QLatin1String("requestId")).toString();
     r.version = o.value(QLatin1String("version")).toString();
@@ -436,6 +555,7 @@ inline StageRecord parseStageRecord(const QByteArray &json)
 
 enum class State {
     Unknown,    // the service has NOT committed this id (and, once asked, never will)
+    Indeterminate, // there is a stage record the service cannot read: maybe this id, maybe committed
     Staged,     // committed, the runner has not reported yet
     Installing, // the runner holds the rollback copy and runs the installer
     Ok,         // the new version is installed and healthy
@@ -467,17 +587,20 @@ inline QString stateName(State s)
     case State::RolledBack: return QStringLiteral("rolled_back");
     case State::Failed: return QStringLiteral("failed");
     case State::Refused: return QStringLiteral("refused");
+    case State::Indeterminate: return QStringLiteral("indeterminate");
     case State::Unknown: break;
     }
     return QStringLiteral("unknown");
 }
 
+// A name this build does not know (a newer service) is "indeterminate", never "not committed":
+// only the literal "unknown" lets the app offer the manual download.
 inline State stateFromName(const QString &n)
 {
     for (State s : {State::Staged, State::Installing, State::Ok, State::RolledBack, State::Failed, State::Refused})
         if (n == stateName(s))
             return s;
-    return State::Unknown;
+    return n == stateName(State::Unknown) ? State::Unknown : State::Indeterminate;
 }
 
 // askedId empty = "the last request, whoever made it" (never used to decide a fallback).
@@ -485,6 +608,13 @@ inline Status durableStatus(const StageRecord &stage, const RunResult &result, c
 {
     Status st;
     st.requestId = askedId;
+    if (stage.present && !stage.valid) {
+        // Something was committed and its record cannot be read: whose it is cannot be told, so
+        // nobody is told "not committed" - no download link next to a possible SYSTEM install.
+        st.state = State::Indeterminate;
+        st.detail = QStringLiteral("the stage record cannot be read");
+        return st;
+    }
     if (!stage.valid || (!askedId.isEmpty() && askedId != stage.requestId))
         return st;
     st.requestId = stage.requestId;
@@ -515,27 +645,71 @@ inline Status durableStatus(const StageRecord &stage, const RunResult &result, c
     return st;
 }
 
-// A new stage may replace the files of the last one except while the runner installs: then the
-// rollback copy is in use and only the runner (or its boot trigger) may end that state.
-inline bool stageReplaceable(RunStatus last)
+// ── may a new stage start (invariant 4) ─────────────────────────────────────────────────────
+// What the service sees of its own installation, read natively at the moment of the request.
+struct InstallFacts
 {
-    return last != RunStatus::Installing;
+    bool appExe = false;          // <install dir>\AmneziaVPN.exe is there
+    bool serviceExe = false;      // ... Tribe-service.exe
+    bool maintenanceTool = false; // ... maintenancetool.exe
+    QString appVersion;           // the version resource of AmneziaVPN.exe
+    QString serviceVersion;       // APP_VERSION of the running service
+};
+
+// Complete, and the app on disk is the very build of the service that runs from this folder. (That
+// the service is registered from here and runs is given: it is the process asking. The caller is
+// this installation's running app - step 1 of the stage request.)
+inline bool installationHealthy(const InstallFacts &f)
+{
+    return f.appExe && f.serviceExe && f.maintenanceTool && !marketingVersion(f.appVersion).isEmpty()
+        && compareVersions(f.appVersion, f.serviceVersion) == 0;
+}
+
+enum class StageGate {
+    Open,       // a new stage may replace the files of the last one
+    Installing, // the runner holds the rollback copy: only it (or its boot trigger) may end that state
+    Unhealthy,  // nothing is installed over an installation that is not proven healthy
+};
+
+// last = the runner's last word; retainedBackup = a copy of a previous installation is still kept
+// (a restore failed, or a run was cut). A failed or rolled-back update, or a kept copy, blocks every
+// new update until the installation is proven healthy - and so does an unhealthy installation with
+// no history at all: the runner would take its rollback copy of damaged files.
+inline StageGate stageGate(RunStatus last, bool retainedBackup, bool healthy)
+{
+    Q_UNUSED(retainedBackup); // named for the reader and the tests: no history lifts the health condition
+    if (last == RunStatus::Installing)
+        return StageGate::Installing;
+    return healthy ? StageGate::Open : StageGate::Unhealthy;
 }
 
 // The names in the stage directory a new stage never deletes: the rollback copy of the previous
-// installation and what belongs to it (previous, previous-reg, previous-version.txt, ...). Only the
-// runner removes them: after a health check passed, or when a newer complete copy replaced them.
+// installation the runner uses (previous), the one it is building (previous.new), the one kept from
+// before (previous.old) and what belongs to them (previous-restore-attempts.txt). Only the runner
+// removes or renames them: after a health check passed.
 inline bool stageEntryKept(const QString &name)
 {
     return name.startsWith(QLatin1String("previous"), Qt::CaseInsensitive);
 }
 
+// ... and the durable record of the LAST request stays until a commit replaces it: a stage request
+// commits nothing, so if its commit never comes (the server said no, the app gave up) everything
+// that was known - the last result, a failed restore waiting for its boot retry - is as it was.
+inline bool stageEntryKeptUntilCommit(const QString &name)
+{
+    return name.compare(QLatin1String("stage.json"), Qt::CaseInsensitive) == 0
+        || name.compare(QLatin1String("result.txt"), Qt::CaseInsensitive) == 0;
+}
+
 // ── the wire (one request per connection on \\.\pipe\TribeUpdateV1) ──────────────────────────
 // request: {"op":"stage","id":<32 hex>,"path":<installer>,"body":<base64>,"sig":<X-Tribe-Sig>}
+//          {"op":"commit","id":<32 hex>,"body":<base64>,"sig":<X-Tribe-Sig>}
 //          {"op":"status","id":<32 hex or "">}
-// answer:  {"code":<Code>,"state":..,"id":..,"version":..,"stagedAt":..,"detail":..}
-// A status question about an id the service has not committed BURNS the id: a stage request with
-// it that arrives later is refused. So "unknown" is a final answer the app can act on.
+// answer:  {"code":<Code>,"state":..,"id":..,"version":..,"stagedAt":..,"detail":..,"nonce":..}
+// stage  -> Challenged + nonce: the file is copied and verified, NOTHING is committed.
+// commit -> Staged: body = /v1/config asked with that nonce; the task is started.
+// A status question about the id of the pending challenge ends the challenge, so a commit that
+// arrives later is refused: "unknown" is a final answer the app can act on.
 
 inline QByteArray frameOf(const QJsonObject &o)
 {
@@ -565,7 +739,7 @@ inline int takeFrame(QByteArray &buffer, QJsonObject *out)
     return 1;
 }
 
-enum class Op { Invalid, Stage, Status };
+enum class Op { Invalid, Stage, Commit, Status };
 
 struct Request
 {
@@ -581,6 +755,14 @@ inline QJsonObject stageRequest(const QString &id, const QString &path, const QB
     return QJsonObject{{QStringLiteral("op"), QStringLiteral("stage")},
                        {QStringLiteral("id"), id},
                        {QStringLiteral("path"), path},
+                       {QStringLiteral("body"), QString::fromLatin1(body.toBase64())},
+                       {QStringLiteral("sig"), QString::fromLatin1(sig)}};
+}
+
+inline QJsonObject commitRequest(const QString &id, const QByteArray &body, const QByteArray &sig)
+{
+    return QJsonObject{{QStringLiteral("op"), QStringLiteral("commit")},
+                       {QStringLiteral("id"), id},
                        {QStringLiteral("body"), QString::fromLatin1(body.toBase64())},
                        {QStringLiteral("sig"), QString::fromLatin1(sig)}};
 }
@@ -601,27 +783,29 @@ inline Request parseRequest(const QJsonObject &o)
             r.op = Op::Status;
         return r;
     }
-    if (op != QLatin1String("stage") || !requestIdValid(r.id))
+    const bool stage = op == QLatin1String("stage"), commit = op == QLatin1String("commit");
+    if ((!stage && !commit) || !requestIdValid(r.id))
         return r;
     r.path = o.value(QLatin1String("path")).toString();
     const QByteArray b64 = o.value(QLatin1String("body")).toString().toLatin1();
     const auto decoded = QByteArray::fromBase64Encoding(b64, QByteArray::AbortOnBase64DecodingErrors);
     r.sig = o.value(QLatin1String("sig")).toString().toLatin1();
-    if (decoded.decodingStatus != QByteArray::Base64DecodingStatus::Ok || r.path.isEmpty())
+    if (decoded.decodingStatus != QByteArray::Base64DecodingStatus::Ok || (stage && r.path.isEmpty()))
         return r;
     r.body = decoded.decoded;
-    r.op = Op::Stage;
+    r.op = stage ? Op::Stage : Op::Commit;
     return r;
 }
 
-inline QJsonObject answerOf(Code code, const Status &st)
+inline QJsonObject answerOf(Code code, const Status &st, const QString &nonce = QString())
 {
     return QJsonObject{{QStringLiteral("code"), int(code)},
                        {QStringLiteral("state"), stateName(st.state)},
                        {QStringLiteral("id"), st.requestId},
                        {QStringLiteral("version"), st.version},
                        {QStringLiteral("stagedAt"), st.stagedAt},
-                       {QStringLiteral("detail"), st.detail.left(300)}};
+                       {QStringLiteral("detail"), st.detail.left(300)},
+                       {QStringLiteral("nonce"), nonce}};
 }
 
 struct Answer
@@ -629,6 +813,7 @@ struct Answer
     bool valid = false;
     Code code = Code::BadRequest;
     Status status;
+    QString nonce; // with Code::Challenged: what /v1/config must repeat
 };
 
 inline Answer parseAnswer(const QJsonObject &o)
@@ -643,7 +828,62 @@ inline Answer parseAnswer(const QJsonObject &o)
     a.status.version = o.value(QLatin1String("version")).toString();
     a.status.stagedAt = o.value(QLatin1String("stagedAt")).toVariant().toLongLong();
     a.status.detail = o.value(QLatin1String("detail")).toString();
+    const QString nonce = o.value(QLatin1String("nonce")).toString();
+    if (nonceValid(nonce))
+        a.nonce = nonce;
     return a;
+}
+
+// An answer counts only when it names the request that was asked about (invariant 8): whatever
+// else arrives on the connection is no answer. askedId empty = the probe for "the last request".
+inline bool answerFor(const Answer &a, const QString &askedId)
+{
+    return a.valid && (askedId.isEmpty() || a.status.requestId == askedId);
+}
+
+// ── who serves the pipe (invariant 8, app side) ─────────────────────────────────────────────
+// What the app reads before it writes its request: the process id of the pipe's server end and
+// what the service manager says of Tribe-service. The service manager's database can be changed
+// by administrators only, and asking it needs no rights an ordinary app lacks.
+struct ServerFacts
+{
+    quint32 pipeServerPid = 0;  // GetNamedPipeServerProcessId
+    bool serviceRunning = false; // QueryServiceStatusEx: SERVICE_RUNNING
+    quint32 servicePid = 0;      // ... its process id
+    QString serviceBinary;       // QueryServiceConfig lpBinaryPathName, as registered (may be quoted)
+    QString serviceAccount;      // ... lpServiceStartName
+    QString expectedBinary;      // <this app's folder>\Tribe-service.exe
+    bool imageKnown = false;     // the server process could be opened (not required: it is SYSTEM's)
+    QString image;               // ... its image path
+};
+
+// The executable of a service's registered command line: the quoted part, or up to the first
+// argument; native separators.
+inline QString serviceBinaryPath(const QString &commandLine)
+{
+    QString s = commandLine.trimmed();
+    if (s.startsWith(QLatin1Char('"'))) {
+        const qsizetype end = s.indexOf(QLatin1Char('"'), 1);
+        s = end > 0 ? s.mid(1, end - 1) : QString();
+    } else {
+        const qsizetype exe = s.indexOf(QLatin1String(".exe"), 0, Qt::CaseInsensitive);
+        s = exe > 0 ? s.left(exe + 4) : QString();
+    }
+    return s.replace(QLatin1Char('/'), QLatin1Char('\\'));
+}
+
+inline bool serverIsTribeService(const ServerFacts &f)
+{
+    if (f.pipeServerPid == 0 || !f.serviceRunning || f.servicePid != f.pipeServerPid)
+        return false; // the pipe is served by some other process than the running Tribe-service
+    const QString expected = QString(f.expectedBinary).replace(QLatin1Char('/'), QLatin1Char('\\'));
+    if (expected.isEmpty() || serviceBinaryPath(f.serviceBinary).compare(expected, Qt::CaseInsensitive) != 0)
+        return false; // a Tribe-service of another installation
+    if (f.serviceAccount.compare(QLatin1String("LocalSystem"), Qt::CaseInsensitive) != 0)
+        return false;
+    if (f.imageKnown && QString(f.image).replace(QLatin1Char('/'), QLatin1Char('\\')).compare(expected, Qt::CaseInsensitive) != 0)
+        return false;
+    return true;
 }
 
 // A local absolute file path ("C:\..."), never UNC, a device path or one with "..": the text
@@ -665,25 +905,55 @@ inline bool finalPathLocal(const QString &finalPath)
 
 // ── the app's side of invariant 7 ───────────────────────────────────────────────────────────
 
-// The stage request got no answer in time. The app asks the status of its id (which burns an
-// uncommitted id) and acts on the answer; it never guesses.
+// The commit request got no answer in time. The app asks the status of its id (which ends the
+// pending challenge of an uncommitted id) and acts on the answer; it never guesses. Every state has
+// its own outcome: the app quits only while the runner still has the update to do.
 enum class Reconcile {
-    Committed,    // the service has it: behave as "staged" (quit, the runner relaunches the app)
+    InProgress,   // committed, the runner is at work: quit so it can install; it relaunches the app
+    Installed,    // the runner is done and the new version is on disk
+    RolledBack,   // the runner is done: the new version failed, the previous one is back
+    Refused,      // the runner is done: it changed nothing
+    Failed,       // the runner is done: neither version is healthy, the copy is kept
     NotCommitted, // the service will never run it: nothing changed, the download link is safe
-    Unconfirmed,  // no answer at all: maybe committed - no link, no second installer, ask at next start
+    Unconfirmed,  // no usable answer: maybe committed - no link, no second installer, ask at next start
 };
 
 inline Reconcile reconcileUnanswered(bool statusAnswered, const Status &st)
 {
     if (!statusAnswered)
         return Reconcile::Unconfirmed;
-    return st.state == State::Unknown ? Reconcile::NotCommitted : Reconcile::Committed;
+    switch (st.state) {
+    case State::Unknown: return Reconcile::NotCommitted;
+    case State::Indeterminate: return Reconcile::Unconfirmed;
+    case State::Staged:
+    case State::Installing: return Reconcile::InProgress;
+    case State::Ok: return Reconcile::Installed;
+    case State::RolledBack: return Reconcile::RolledBack;
+    case State::Refused: return Reconcile::Refused;
+    case State::Failed: return Reconcile::Failed;
+    }
+    return Reconcile::Unconfirmed;
+}
+
+// The app quits "for the runner" only while the runner still has work that needs it closed and
+// will start it again. A finished run already had its relaunch: quitting then leaves no app.
+inline bool quitForRunner(Reconcile r)
+{
+    return r == Reconcile::InProgress;
+}
+
+// The runner's last word reached this very process (no relaunch in between): the same outcome the
+// next start would show.
+inline bool settledInProcess(Reconcile r)
+{
+    return r == Reconcile::Installed || r == Reconcile::RolledBack || r == Reconcile::Refused || r == Reconcile::Failed;
 }
 
 // The manual download is offered for a failure code only when nothing can be running as SYSTEM.
 inline bool fallbackLinkAfter(Code c)
 {
-    return c != Code::Staged && c != Code::Unconfirmed && c != Code::NotNewer && c != Code::Busy;
+    return c != Code::Staged && c != Code::Challenged && c != Code::Unconfirmed && c != Code::NotNewer
+        && c != Code::Busy;
 }
 
 // The app's durable record of a hand-off (QSettings AvpnWinUpdate/pending*). It is written right
@@ -722,6 +992,7 @@ inline LaunchAction afterLaunch(const PendingRecord &rec, bool answered, const S
         return LaunchAction::NoticeAndLink;
     case State::Staged:
     case State::Installing:
+    case State::Indeterminate:
         return expired ? LaunchAction::Forget : LaunchAction::Wait;
     case State::Unknown:
         break;
@@ -875,6 +1146,7 @@ inline QString statusNotice(const Status &st, const QString &target, const QStri
     case State::Ok:
     case State::Staged:
     case State::Installing:
+    case State::Indeterminate:
         return QString();
     case State::RolledBack:
         return QCoreApplication::translate("AvpnWinUpdate",

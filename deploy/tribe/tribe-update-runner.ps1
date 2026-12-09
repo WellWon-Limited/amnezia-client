@@ -8,15 +8,23 @@
 # is not a child of Tribe-service, so the installer stopping that service does not stop this script.
 #
 # Safety by construction:
-#   1. Nothing is touched before a full copy of the installation (+ its uninstall registry keys and
-#      Start menu shortcut) exists and there is enough disk space.
+#   1. Nothing is touched before the installation that is there now passed the health check AND a
+#      full copy of it (+ its uninstall registry keys and Start menu shortcut) is on disk and there
+#      is enough disk space. So a copy is never taken of a damaged installation: every copy this
+#      script keeps is known-good.
 #   2. The new installation is accepted only if AmneziaVPN.exe has the target version, the service
 #      binaries are there and Tribe-service runs from this folder; otherwise the copy is restored and
 #      the service re-registered (status rolled_back), or, if even that fails, status failed.
 #   3. The copy of the previous installation is removed ONLY after a new or restored installation
 #      passed the health check (status ok / rolled_back). After a failed restore it stays where it is,
-#      the task stays registered and the restore is tried again at the next boots; a newer copy
-#      replaces an old one only once it is complete.
+#      the task stays registered and the restore is tried again at the next boots.
+#   3a. A newer copy never overwrites a kept one. It is built beside it (previous.new), flushed to
+#      disk, marked complete, and only then takes the name by two renames: the kept copy steps aside
+#      (previous -> previous.old), the new one takes its place (previous.new -> previous). The kept
+#      copy is deleted only with the rest, after a health check. A power cut at any point leaves at
+#      least one complete copy, and the next run puts it back under the name (RecoverBackup).
+#      While a copy is kept and the installation is NOT healthy, nothing new is installed: the status
+#      stays failed and the restore of the kept copy keeps its boot retries.
 #   4. A reboot in the middle brings the task back (boot trigger): status "installing" is finished
 #      (verify or roll back) instead of being left half-done.
 #   5. The app is closed before anything can be refused, and every way out of a run that the person
@@ -48,14 +56,16 @@ $RestoreBootRetries = 2
 $LogFile = Join-Path $StageDir 'runner.log'
 $ResultFile = Join-Path $StageDir 'result.txt'
 $Installer = Join-Path $StageDir 'TribeVPN-Setup.exe'
-# Everything named previous* is the rollback copy; the service never deletes these names.
-$Previous = Join-Path $StageDir 'previous'
-$PreviousReg = Join-Path $StageDir 'previous-reg'
-$PreviousLink = Join-Path $StageDir 'previous-startmenu.lnk'
-$PreviousVersionFile = Join-Path $StageDir 'previous-version.txt'
-$PreviousNew = Join-Path $StageDir 'previous.new'
-$PreviousRegNew = Join-Path $StageDir 'previous.new-reg'
-$PreviousLinkNew = Join-Path $StageDir 'previous.new-startmenu.lnk'
+# Everything named previous* is a rollback copy; the service never deletes these names. A copy is ONE
+# folder, so that it changes its name in one rename:
+#   <copy>\files\          the installation, mirrored
+#   <copy>\reg\*.reg       its uninstall registry keys
+#   <copy>\startmenu.lnk   its Start menu shortcut (when there was one)
+#   <copy>\version.txt     the version it holds
+#   <copy>\complete        written last, after everything above was flushed to disk
+$Previous = Join-Path $StageDir 'previous'          # the copy a restore uses
+$PreviousNew = Join-Path $StageDir 'previous.new'   # being built; never used for a restore
+$PreviousOld = Join-Path $StageDir 'previous.old'   # the copy kept from before, until a health check passed
 $RestoreAttemptsFile = Join-Path $StageDir 'previous-restore-attempts.txt'
 
 $script:Version = '0.0.0'
@@ -94,6 +104,33 @@ function Wait-Secs([int]$Seconds) { Start-Sleep -Seconds $Seconds }  # seam
 
 function StartMenuLink {
     return (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\TribeVPN.lnk')
+}
+
+# Every file under $Dir is on disk, not in a cache, when this returns $true (FlushFileBuffers through
+# FileStream.Flush($true)). A read-only file is opened for the flush and gets its attribute back.
+function Sync-Tree([string]$Dir) {  # seam
+    try {
+        foreach ($file in @(Get-ChildItem -LiteralPath $Dir -Recurse -File -Force)) {
+            $readOnly = $file.IsReadOnly
+            if ($readOnly) { $file.IsReadOnly = $false }
+            try {
+                $stream = [System.IO.File]::Open($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read)
+                try { $stream.Flush($true) } finally { $stream.Dispose() }
+            } finally {
+                if ($readOnly) { $file.IsReadOnly = $true }
+            }
+        }
+        return $true
+    } catch {
+        Log "flush of $Dir failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# One rename inside the stage directory (the same volume): the folder has the old name or the new
+# one, never half of each.
+function Move-Dir([string]$From, [string]$To) {  # seam
+    [System.IO.Directory]::Move($From, $To)
 }
 
 # --- seams: the only functions that reach outside the stage directory and the install folder ---
@@ -272,39 +309,78 @@ function RemoveIfThere([string[]]$Paths) {
     }
 }
 
-# A copy of the previous installation that a restore can use.
-function BackupUsable {
-    return ((Test-Path -LiteralPath (Join-Path $Previous 'AmneziaVPN.exe')) -and
-            (Test-Path -LiteralPath (Join-Path $Previous 'Tribe-service.exe')))
+# A copy of a previous installation that a restore can use: finished (its marker is written after the
+# flush) and with the two executables in it.
+function BackupUsable([string]$Copy = $Previous) {
+    return ((Test-Path -LiteralPath (Join-Path $Copy 'complete')) -and
+            (Test-Path -LiteralPath (Join-Path $Copy 'files\AmneziaVPN.exe')) -and
+            (Test-Path -LiteralPath (Join-Path $Copy 'files\Tribe-service.exe')))
 }
 
-# 1. Full copy of what works now. Any failure here = refused, nothing touched. The copy is built
-#    beside an older one (kept from a restore that failed) and replaces it only when complete.
+# The version a copy holds ('' = not stamped).
+function BackupVersion([string]$Copy = $Previous) {
+    $file = Join-Path $Copy 'version.txt'
+    if (-not (Test-Path -LiteralPath $file)) { return '' }
+    return ([string](Get-Content -LiteralPath $file -Raw)).Trim()
+}
+
+# After a power cut in the middle of Backup: whatever was being built is dropped (it never took the
+# name, so nothing relies on it), and if the name is empty the kept copy takes it back. At every
+# moment of Backup's rotation at least one complete copy exists, so this always finds one if there
+# was one.
+function RecoverBackup {
+    RemoveIfThere @($PreviousNew)
+    if (-not (BackupUsable $Previous) -and (BackupUsable $PreviousOld)) {
+        RemoveIfThere @($Previous)   # an unfinished or empty leftover under the name
+        if (-not (Test-Path -LiteralPath $Previous)) {
+            Move-Dir $PreviousOld $Previous
+            Log 'the kept copy of the previous installation took its name back (a run was cut in the middle)'
+        }
+    }
+}
+
+# 1. Full copy of what works now (the caller has just proven it healthy). Any failure here = refused,
+#    nothing touched. The copy is built beside a kept one and takes the name by rename; the kept one
+#    steps aside and is deleted only by DropBackup.
 function Backup {
-    RemoveIfThere @($PreviousNew, $PreviousRegNew, $PreviousLinkNew)
-    New-Item -ItemType Directory -Path $PreviousRegNew -Force | Out-Null
-    $rc = Invoke-Mirror $script:InstallDir $PreviousNew 2 1
+    RemoveIfThere @($PreviousNew)
+    if (Test-Path -LiteralPath $PreviousNew) { return 'an unfinished backup could not be removed' }
+    New-Item -ItemType Directory -Path (Join-Path $PreviousNew 'reg') -Force | Out-Null
+    $rc = Invoke-Mirror $script:InstallDir (Join-Path $PreviousNew 'files') 2 1
     Log "backup robocopy -> $rc"
     if ($rc -ge 8) { return "backup copy failed ($rc)" }
     foreach ($name in @('AmneziaVPN.exe', 'Tribe-service.exe')) {
-        if (-not (Test-Path -LiteralPath (Join-Path $PreviousNew $name))) { return 'backup copy incomplete' }
+        if (-not (Test-Path -LiteralPath (Join-Path $PreviousNew "files\$name"))) { return 'backup copy incomplete' }
     }
     $i = 0
     foreach ($key in @(UninstallKeys)) {
-        $file = Join-Path $PreviousRegNew ('{0}.reg' -f $i)
+        $file = Join-Path $PreviousNew ('reg\{0}.reg' -f $i)
         if ((Invoke-Reg @('export', $key, $file, '/y')) -ne 0) { return "registry export failed: $key" }
         Log "exported $key"
         $i++
     }
     $link = StartMenuLink
-    if (Test-Path -LiteralPath $link) { Copy-Item -LiteralPath $link -Destination $PreviousLinkNew -Force }
-    # Complete: now, and only now, it takes the place of an older copy.
-    RemoveIfThere @($Previous, $PreviousReg, $PreviousLink, $RestoreAttemptsFile)
-    if ((Test-Path -LiteralPath $Previous) -or (Test-Path -LiteralPath $PreviousReg)) { return 'old backup could not be replaced' }
-    Move-Item -LiteralPath $PreviousNew -Destination $Previous
-    Move-Item -LiteralPath $PreviousRegNew -Destination $PreviousReg
-    if (Test-Path -LiteralPath $PreviousLinkNew) { Move-Item -LiteralPath $PreviousLinkNew -Destination $PreviousLink }
-    Set-Content -LiteralPath $PreviousVersionFile -Value $script:PreviousVersion -Encoding ASCII
+    if (Test-Path -LiteralPath $link) { Copy-Item -LiteralPath $link -Destination (Join-Path $PreviousNew 'startmenu.lnk') -Force }
+    Set-Content -LiteralPath (Join-Path $PreviousNew 'version.txt') -Value $script:PreviousVersion -Encoding ASCII
+    # On disk before it may take the name; the marker is the last thing written and is flushed too.
+    if (-not (Sync-Tree $PreviousNew)) { return 'backup could not be written to disk' }
+    Set-Content -LiteralPath (Join-Path $PreviousNew 'complete') -Value $script:RequestId -Encoding ASCII
+    if (-not (Sync-Tree $PreviousNew)) { return 'backup could not be written to disk' }
+
+    # The rotation: two renames, nothing deleted that a restore could still need.
+    if (BackupUsable $Previous) {
+        # The copy kept from before becomes "the one before": an older one of those goes now, while
+        # the kept copy still holds the name.
+        RemoveIfThere @($PreviousOld)
+        if (Test-Path -LiteralPath $PreviousOld) { return 'the copy before the kept one could not be removed' }
+        Move-Dir $Previous $PreviousOld
+    } else {
+        RemoveIfThere @($Previous)   # an unfinished or empty leftover is no copy
+        if (Test-Path -LiteralPath $Previous) { return 'an unusable old backup could not be removed' }
+    }
+    Move-Dir $PreviousNew $Previous
+    [void](Sync-Tree $Previous)   # pushes the renames to disk with the marker's flush
+    RemoveIfThere @($RestoreAttemptsFile)   # the retries counted for the copy that stepped aside
     return ''
 }
 
@@ -314,6 +390,7 @@ function Backup {
 function Rollback([string]$Why) {
     Log "rollback: $Why"
     if (-not (BackupUsable)) { WriteResult 'failed' "no usable copy of the previous installation; $Why"; return }
+    $script:PreviousVersion = BackupVersion
     WaitForInstallerTools
     StopInstalled
     # A mirror, not "delete, then copy": the install folder is never emptied before its content is back.
@@ -322,7 +399,7 @@ function Rollback([string]$Why) {
         # the copy back "fails" with the services already stopped and unregistered.
         $rc = 16
     } else {
-        $rc = Invoke-Mirror $Previous $script:InstallDir 3 2
+        $rc = Invoke-Mirror (Join-Path $Previous 'files') $script:InstallDir 3 2
     }
     Log "restore robocopy -> $rc"
     if ($rc -ge 8) { WriteResult 'failed' "restore copy failed ($rc); $Why"; return }
@@ -331,13 +408,14 @@ function Rollback([string]$Why) {
         RemoveUninstallKey $key
         Log "removed uninstall key $key"
     }
-    Get-ChildItem -LiteralPath $PreviousReg -Filter '*.reg' -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ChildItem -LiteralPath (Join-Path $Previous 'reg') -Filter '*.reg' -ErrorAction SilentlyContinue | ForEach-Object {
         $rcReg = Invoke-Reg @('import', $_.FullName)
         Log "reg import $($_.Name) -> $rcReg"
     }
     $link = StartMenuLink
-    if ((Test-Path -LiteralPath $PreviousLink) -and -not (Test-Path -LiteralPath $link)) {
-        Copy-Item -LiteralPath $PreviousLink -Destination $link -Force -ErrorAction SilentlyContinue
+    $savedLink = Join-Path $Previous 'startmenu.lnk'
+    if ((Test-Path -LiteralPath $savedLink) -and -not (Test-Path -LiteralPath $link)) {
+        Copy-Item -LiteralPath $savedLink -Destination $link -Force -ErrorAction SilentlyContinue
     }
     RegisterService
     if (InstallHealthy $script:PreviousVersion) {
@@ -347,15 +425,14 @@ function Rollback([string]$Why) {
     }
 }
 
-# The copy of the previous installation goes ONLY here, and only for a status that was written
-# after a health check passed.
+# The copies of previous installations go ONLY here (the one a restore uses and the one kept from
+# before it), and only for a status that was written after a health check passed.
 function DropBackup([string]$Status) {
     if ($Status -ne 'ok' -and $Status -ne 'rolled_back') {
         Log "backup kept (status '$Status')"
         return
     }
-    RemoveIfThere @($Previous, $PreviousReg, $PreviousLink, $PreviousVersionFile, $RestoreAttemptsFile,
-                    $PreviousNew, $PreviousRegNew, $PreviousLinkNew)
+    RemoveIfThere @($Previous, $PreviousOld, $PreviousNew, $RestoreAttemptsFile)
 }
 
 # Puts something in front of the person again: the app (it then asks the service what happened and
@@ -403,9 +480,8 @@ function Invoke-Runner {
         $script:StagedAt = [long]$stage.stagedAt
         $script:RequestId = [string]$stage.requestId
         $script:InstallDir = ([string]$stage.installDir).TrimEnd('\')
-        if (Test-Path -LiteralPath $PreviousVersionFile) {
-            $script:PreviousVersion = [string](Get-Content -LiteralPath $PreviousVersionFile -Raw).Trim()
-        }
+        RecoverBackup   # a run cut in the middle of a backup: the complete copy is back under its name
+        $script:PreviousVersion = BackupVersion
 
         $status = ReadResultStatus
         if ($status -eq 'installing') {
@@ -446,11 +522,17 @@ function Invoke-Runner {
         # The service hashed this copy already; check again right before running it.
         $hash = (Get-FileHash -LiteralPath $Installer -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($hash -ne ([string]$stage.sha256).ToLowerInvariant()) { throw [System.Exception]::new('refused:installer hash changed') }
-        foreach ($name in @('AmneziaVPN.exe', 'Tribe-service.exe', 'maintenancetool.exe')) {
-            if (-not (Test-Path -LiteralPath (Join-Path $script:InstallDir $name))) { throw [System.Exception]::new("refused:$name not installed") }
+
+        # Nothing is installed over - and no rollback copy is taken of - an installation that is not
+        # proven healthy NOW: complete, of a readable version, its service registered from this folder
+        # and running. With a copy kept from an earlier failed restore the verdict stays "failed": the
+        # kept copy is the last known-good one, it is not touched, and its restore keeps its retries.
+        $installed = InstalledVersion
+        if (-not (Marketing $installed) -or -not (InstallHealthy $installed)) {
+            if (BackupUsable) { throw [System.Exception]::new('failed:the installation is not healthy; the kept copy of the previous installation stays') }
+            throw [System.Exception]::new('refused:the installation is not healthy')
         }
-        $script:PreviousVersion = InstalledVersion
-        if (-not (Marketing $script:PreviousVersion)) { throw [System.Exception]::new('refused:installed version unreadable') }
+        $script:PreviousVersion = $installed
 
         $installSize = (Get-ChildItem -LiteralPath $script:InstallDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
         $need = [long]$installSize * 2 + (Get-Item -LiteralPath $Installer).Length + 300MB
@@ -480,6 +562,8 @@ function Invoke-Runner {
         Log "error: $msg"
         if ($msg.StartsWith('refused:')) {
             WriteResult 'refused' $msg.Substring(8)
+        } elseif ($msg.StartsWith('failed:')) {
+            WriteResult 'failed' $msg.Substring(7)
         } elseif ((ReadResultStatus) -eq 'installing') {
             try { Rollback "runner error: $msg" } catch { WriteResult 'failed' "runner error: $msg" }
         } elseif (-not (ReadResultStatus)) {

@@ -1,8 +1,10 @@
 // Unit check for avpn::WinUpdate (Windows silent self-update, release 148): link guard, hash text,
 // versions, the offer in the signed config body, the service's trust decision (signature with a
-// key generated here - never a real key) and its recency rule, the wire of the update pipe, the
-// durable status of a request and what the app may do with it, the runner result line and the
-// Task Scheduler XML. Standalone (QtCore + libcrypto), no Windows, no network.
+// key generated here - never a real key), the one-time challenge that makes the server's word
+// current at commit time (no clock), the wire of the update pipe, who may serve and use the pipe,
+// the durable status of a request and each state's own outcome in the app, the gate of a new stage
+// (health of the installation), the runner result line and the Task Scheduler XML.
+// Standalone (QtCore + libcrypto), no Windows, no network.
 // Run: build_win_update_policy.sh
 #include "../ConfigPubKey.h"
 #include "../WinUpdatePolicy.h"
@@ -18,6 +20,13 @@
 #include <openssl/evp.h>
 
 static int g_fail = 0;
+#define CHECK_QUIET(cond)                                                                           \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::printf("FAIL %s\n", #cond);                                                       \
+            ++g_fail;                                                                              \
+        }                                                                                          \
+    } while (0)
 #define CHECK(cond, name)                                                                          \
     do {                                                                                           \
         if (cond) {                                                                                \
@@ -63,11 +72,13 @@ static const qint64 kIssued = 1796840000;
 static const qint64 kNow = kIssued + 60;
 static const QString kId = QStringLiteral("0123456789abcdef0123456789abcdef");
 static const QString kOtherId = QStringLiteral("ffffffffffffffffffffffffffffffff");
+static const QString kNonce = QStringLiteral("a1b2c3d4e5f60718293a4b5c6d7e8f90");
+static const QString kOtherNonce = QStringLiteral("00112233445566778899aabbccddeeff");
 
 static QByteArray configBody(bool switchOn = true, const QString &version = QStringLiteral("5.1.118"),
                              const QString &url = QStringLiteral("https://tribevpn.com/dl/TribeVPN-5.1.118-148.exe"),
                              const QString &sha = kSha, const QStringList &blocked = {}, bool asLease = false,
-                             qint64 issuedAt = kIssued)
+                             qint64 issuedAt = kIssued, const QString &nonce = QString())
 {
     QJsonObject features{{QStringLiteral("windows_self_update"), switchOn}, {QStringLiteral("xray_client"), true}};
     QJsonObject urls{{QStringLiteral("store_windows"), QStringLiteral("https://tribevpn.com/dl/TribeVPN.exe")},
@@ -87,6 +98,8 @@ static QByteArray configBody(bool switchOn = true, const QString &version = QStr
                      {QStringLiteral("blocked_versions"), QJsonObject{{QStringLiteral("windows"), bl}}}};
     if (asLease)
         root.insert(QStringLiteral("type"), QStringLiteral("upstream_lease"));
+    if (!nonce.isEmpty())
+        root.insert(QStringLiteral("windows_update_nonce"), nonce);
     return QJsonDocument(root).toJson(QJsonDocument::Compact);
 }
 
@@ -178,54 +191,140 @@ int main()
         const QByteArray body = configBody();
         const QByteArray sig = key.sign(body);
         Offer out;
-        CHECK(verifySignedOffer(key.pubHex(), body, sig, "5.1.117.147", kNow, &out) == Code::Staged, "signed valid offer staged");
+        CHECK(verifySignedOffer(key.pubHex(), body, sig, "5.1.117.147", &out) == Code::Staged, "signed valid offer staged");
         CHECK(out.sha256 == kSha, "verified offer handed out");
         CHECK(out.issuedAt == kIssued, "verified offer carries the server's sign time");
-        CHECK(verifySignedOffer(key.pubHex(), body, other.sign(body), "5.1.117.147", kNow) == Code::BadSignature,
+        CHECK(verifySignedOffer(key.pubHex(), body, other.sign(body), "5.1.117.147") == Code::BadSignature,
               "foreign key refused");
         QByteArray tampered = body;
         tampered.replace(kSha.toLatin1(), QByteArray(64, 'f'));
-        CHECK(verifySignedOffer(key.pubHex(), tampered, sig, "5.1.117.147", kNow) == Code::BadSignature,
+        CHECK(verifySignedOffer(key.pubHex(), tampered, sig, "5.1.117.147") == Code::BadSignature,
               "tampered sha refused (signature over exact bytes)");
-        CHECK(verifySignedOffer(key.pubHex(), body, QByteArray(), "5.1.117.147", kNow) == Code::BadRequest, "no signature refused");
-        CHECK(verifySignedOffer(key.pubHex(), QByteArray(), sig, "5.1.117.147", kNow) == Code::BadRequest, "empty body refused");
-        CHECK(verifySignedOffer(key.pubHex(), QByteArray(kMaxSignedBodyBytes + 1, ' '), sig, "5.1.117", kNow) == Code::BadRequest,
+        CHECK(verifySignedOffer(key.pubHex(), body, QByteArray(), "5.1.117.147") == Code::BadRequest, "no signature refused");
+        CHECK(verifySignedOffer(key.pubHex(), QByteArray(), sig, "5.1.117.147") == Code::BadRequest, "empty body refused");
+        CHECK(verifySignedOffer(key.pubHex(), QByteArray(kMaxSignedBodyBytes + 1, ' '), sig, "5.1.117") == Code::BadRequest,
               "oversized body refused before verifying");
         const QByteArray lease = configBody(true, "5.1.118", "https://tribevpn.com/dl/x-1.exe", kSha, {}, true);
-        CHECK(verifySignedOffer(key.pubHex(), lease, key.sign(lease), "5.1.117", kNow) == Code::NoOffer,
+        CHECK(verifySignedOffer(key.pubHex(), lease, key.sign(lease), "5.1.117") == Code::NoOffer,
               "genuinely signed lease body is not an offer");
         const QByteArray old = configBody(true, "5.1.116");
-        CHECK(verifySignedOffer(key.pubHex(), old, key.sign(old), "5.1.117.147", kNow) == Code::NotNewer,
+        CHECK(verifySignedOffer(key.pubHex(), old, key.sign(old), "5.1.117.147") == Code::NotNewer,
               "replay of an older genuine offer refused");
-        CHECK(verifySignedOffer(QString::fromLatin1(avpn::kConfigProdPubKeyHex), body, sig, "5.1.117", kNow) == Code::BadSignature,
+        CHECK(verifySignedOffer(QString::fromLatin1(avpn::kConfigProdPubKeyHex), body, sig, "5.1.117") == Code::BadSignature,
               "production key does not accept a test signature");
 
-        // F2: authorization is current at commit time. The SAME genuine body and signature that
-        // staged a minute after signing are refused once the server could have changed its mind:
-        // the operator switched the update off or recalled 5.1.118 after this body was signed.
-        CHECK(verifySignedOffer(key.pubHex(), body, sig, "5.1.117.147", kIssued + kOfferMaxAgeSecs) == Code::Staged,
-              "a body at the age limit still authorizes");
-        CHECK(verifySignedOffer(key.pubHex(), body, sig, "5.1.117.147", kIssued + kOfferMaxAgeSecs + 1) == Code::Stale,
-              "a genuine body older than the limit is not an authorization (recalled / switched-off offer replayed)");
-        CHECK(verifySignedOffer(key.pubHex(), body, sig, "5.1.117.147", kIssued + 86400) == Code::Stale,
-              "yesterday's genuine offer is refused");
-        CHECK(verifySignedOffer(key.pubHex(), body, sig, "5.1.117.147", kIssued - kOfferFutureSkewSecs) == Code::Staged,
-              "a clock a little behind the server still accepts");
-        CHECK(verifySignedOffer(key.pubHex(), body, sig, "5.1.117.147", kIssued - kOfferFutureSkewSecs - 1) == Code::Stale,
-              "a body from the far future is refused (a clock set back cannot stretch the window)");
-        CHECK(verifySignedOffer(key.pubHex(), body, sig, "5.1.117.147", 0) == Code::Stale, "no clock: refused");
+        // F2: no clock decides. The same genuine body is an offer whatever time it is - WHEN it may be
+        // installed is the challenge's business (the block below), never a reading of the PC's clock.
+        CHECK(verifySignedOffer(key.pubHex(), body, sig, "5.1.117.147") == Code::Staged,
+              "a genuine offer is an offer: no wall clock is asked (it could be set back)");
         const QByteArray unstamped = configBody(true, "5.1.118", "https://tribevpn.com/dl/TribeVPN-5.1.118-148.exe", kSha, {}, false, 0);
-        CHECK(verifySignedOffer(key.pubHex(), unstamped, key.sign(unstamped), "5.1.117.147", kNow) == Code::NoOffer,
+        CHECK(verifySignedOffer(key.pubHex(), unstamped, key.sign(unstamped), "5.1.117.147") == Code::NoOffer,
               "a genuine body without a sign time never authorizes an install");
         // the current answer of the server after a recall / switch-off, fresh and genuine:
         const QByteArray recalled = configBody(true, "5.1.118", "https://tribevpn.com/dl/TribeVPN-5.1.118-148.exe", kSha, {"5.1.118"});
-        CHECK(verifySignedOffer(key.pubHex(), recalled, key.sign(recalled), "5.1.117.147", kNow) == Code::NotNewer,
+        CHECK(verifySignedOffer(key.pubHex(), recalled, key.sign(recalled), "5.1.117.147") == Code::NotNewer,
               "the current body of a recalled version is refused");
         const QByteArray off = configBody(false);
-        CHECK(verifySignedOffer(key.pubHex(), off, key.sign(off), "5.1.117.147", kNow) == Code::NoOffer,
+        CHECK(verifySignedOffer(key.pubHex(), off, key.sign(off), "5.1.117.147") == Code::NoOffer,
               "the current body with the switch off is refused");
         CHECK(QString::fromLatin1(avpn::kConfigProdPubKeyHex) != QString::fromLatin1(avpn::kConfigDevPubKeyHex),
               "dev and prod keys differ");
+    }
+
+    // --- F2: the server's word at commit time - the one-time challenge, monotonic time, no wall clock ---
+    {
+        TestKey key("tribe-win-update-test-key");
+        const QString url = QStringLiteral("https://tribevpn.com/dl/TribeVPN-5.1.118-148.exe");
+        const auto answerTo = [&](const QString &nonce, bool switchOn = true, const QStringList &blocked = {},
+                                  const QString &version = QStringLiteral("5.1.118"), const QString &sha = kSha,
+                                  qint64 issuedAt = kIssued) {
+            return configBody(switchOn, version, version == QLatin1String("5.1.118") ? url : QStringLiteral("https://tribevpn.com/dl/TribeVPN-5.1.119-149.exe"),
+                              sha, blocked, false, issuedAt, nonce);
+        };
+        const Caller app{QStringLiteral("S-1-5-21-1-2-3-1001"), 2, 4242, QStringLiteral("C:\\Program Files\\TribeVPN\\AmneziaVPN.exe")};
+        const qint64 t0 = 5000000; // monotonic milliseconds, unrelated to any date
+        Challenge made;
+        made.id = kId;
+        made.nonce = kNonce;
+        made.madeAtMs = t0;
+        made.offer = parseOffer(configBody());
+        made.caller = app;
+        const auto commit = [&](const Challenge &taken, const QByteArray &body, qint64 nowMs, const QString &id = kId,
+                                const Caller &caller = Caller{QStringLiteral("S-1-5-21-1-2-3-1001"), 2, 4242,
+                                                              QStringLiteral("c:\\program files\\tribevpn\\amneziavpn.exe")}) {
+            return judgeCommit(taken, id, caller, key.pubHex(), body, key.sign(body), "5.1.117.147", nowMs);
+        };
+        CHECK(parseOffer(answerTo(kNonce)).nonce == kNonce, "the challenge is read back from the signed body");
+        CHECK(parseOffer(configBody()).nonce.isEmpty(), "an ordinary config body repeats no challenge");
+        QByteArray upper = answerTo(kNonce);
+        upper.replace(kNonce.toLatin1(), kNonce.toUpper().toLatin1());
+        CHECK(parseOffer(upper).nonce.isEmpty(), "a malformed challenge in a body is no challenge");
+        CHECK(nonceValid(kNonce) && !nonceValid(kNonce.left(31)) && !nonceValid(QString()) && !nonceValid(kNonce.toUpper()),
+              "a challenge is 32 lower-case hex");
+        CHECK(made.live() && !Challenge().live(), "a made challenge is live, an empty slot is not");
+
+        CHECK(commit(made, answerTo(kNonce), t0 + 3000) == Code::Staged,
+              "the server's answer to THIS challenge, seconds later: the task may start");
+        // THE recall case of the review: a genuine body signed a moment BEFORE the recall. It answers no
+        // challenge of this service, so it authorizes nothing - however fresh its sign time looks.
+        CHECK(commit(made, configBody(true, "5.1.118", url, kSha, {}, false, kIssued), t0 + 3000) == Code::Stale,
+              "a genuine body issued just before a recall (no challenge in it) does not authorize");
+        CHECK(commit(made, answerTo(kOtherNonce), t0 + 3000) == Code::Stale,
+              "a genuine answer to ANOTHER challenge (recorded from an earlier attempt) does not authorize");
+        // What the server says to our challenge after the recall / the switch-off:
+        CHECK(commit(made, answerTo(kNonce, /*switchOn=*/false), t0 + 3000) == Code::NoOffer,
+              "switched off meanwhile: the server's answer to the challenge refuses");
+        CHECK(commit(made, answerTo(kNonce, true, {QStringLiteral("5.1.118")}), t0 + 3000) == Code::NotNewer,
+              "recalled meanwhile: the server's answer to the challenge refuses");
+        CHECK(commit(made, answerTo(kNonce, true, {}, QStringLiteral("5.1.119")), t0 + 3000) == Code::Stale,
+              "the server offers another version now: the copied file is not installed");
+        CHECK(commit(made, answerTo(kNonce, true, {}, QStringLiteral("5.1.118"), QString(64, QLatin1Char('a'))), t0 + 3000) == Code::Stale,
+              "the server names another hash now: the copied file is not installed");
+        // Monotonic time bounds the answer; the wall clock is not an input at all.
+        CHECK(commit(made, answerTo(kNonce), t0 + kChallengeMaxAgeMs) == Code::Staged, "an answer at the limit is in time");
+        CHECK(commit(made, answerTo(kNonce), t0 + kChallengeMaxAgeMs + 1) == Code::Stale, "an answer after the limit is too late");
+        CHECK(commit(made, answerTo(kNonce), t0 - 1) == Code::Stale, "time that ran backwards refuses");
+        CHECK(kChallengeMaxAgeMs <= 5 * 60 * 1000, "the server's word is at most minutes old when the task starts");
+        CHECK(commit(made, answerTo(kNonce, true, {}, QStringLiteral("5.1.118"), kSha, kIssued - 86400 * 365), t0 + 3000) == Code::Staged
+                  && commit(made, answerTo(kNonce, true, {}, QStringLiteral("5.1.118"), kSha, kIssued + 86400 * 365), t0 + 3000) == Code::Staged,
+              "the sign time is not compared with any clock: a PC clock a year off, or set back, changes nothing");
+        // Signature and identity.
+        const QByteArray good = answerTo(kNonce);
+        TestKey other("some-other-key");
+        CHECK(judgeCommit(made, kId, app, key.pubHex(), good, other.sign(good), "5.1.117.147", t0 + 3000) == Code::BadSignature,
+              "an answer signed by another key does not authorize");
+        CHECK(commit(made, good, t0 + 3000, kOtherId) == Code::BadRequest, "a commit for another id finds no challenge");
+        CHECK(commit(made, good, t0 + 3000, kId, Caller{QStringLiteral("S-1-5-21-1-2-3-1002"), 2, 4242, app.image}) == Code::BadRequest,
+              "a commit from another person than the one who staged is refused");
+        CHECK(commit(made, good, t0 + 3000, kId, Caller{app.sid, 3, 4242, app.image}) == Code::BadRequest, "... from another session");
+        CHECK(commit(made, good, t0 + 3000, kId, Caller{app.sid, 2, 4243, app.image}) == Code::BadRequest, "... from another process");
+        CHECK(commit(made, good, t0 + 3000, kId, Caller{app.sid, 2, 4242, QStringLiteral("C:\\Temp\\AmneziaVPN.exe")}) == Code::BadRequest,
+              "... from another program");
+        // One challenge, used once.
+        Challenge slot = made;
+        CHECK(!commitTakes(slot, kOtherId) && slot.live(), "a commit with another id (a guess) does not touch the pending challenge");
+        CHECK(commitTakes(slot, kId), "the commit that names the pending request reaches its challenge");
+        const Challenge taken = takeChallenge(slot);
+        CHECK(taken.live() && !slot.live(), "taking the challenge empties the slot");
+        CHECK(commit(taken, good, t0 + 3000) == Code::Staged && !commitTakes(slot, kId)
+                  && commit(takeChallenge(slot), good, t0 + 3000) == Code::BadRequest,
+              "the same answer cannot commit twice: the challenge is used once");
+        CHECK(commit(Challenge(), good, t0 + 3000) == Code::BadRequest,
+              "no pending challenge (never staged, or the service restarted): nothing commits");
+        // F4: cancellation is the end of the challenge - no list, nothing to evict, nothing a restart loses.
+        slot = made;
+        CHECK(!statusQuestionEnds(slot, QString()) && !statusQuestionEnds(slot, kOtherId),
+              "a status question about another id, or 'the last one', ends nothing");
+        CHECK(statusQuestionEnds(slot, kId), "a status question about the pending id ends its challenge");
+        slot = Challenge(); // what the service does then
+        CHECK(commit(takeChallenge(slot), good, t0 + 3000) == Code::BadRequest,
+              "after 'not committed' was said, a commit of that id that arrives later is refused");
+        for (int i = 0; i < 1000; ++i)
+            CHECK_QUIET(!statusQuestionEnds(slot, newRequestId()) && !slot.live());
+        CHECK(commit(takeChallenge(slot), good, t0 + 3000) == Code::BadRequest,
+              "a thousand questions about other ids later the given-up request is still refused (no list to overflow)");
+        CHECK(!fallbackLinkAfter(Code::Challenged) && fallbackLinkAfter(Code::NoAnswer) && fallbackLinkAfter(Code::Unhealthy),
+              "no link while only prepared; a link when the stage got no answer or the installation is not healthy");
     }
 
     // --- the server's sign time and the app's re-check before the hand-off ---
@@ -243,12 +342,7 @@ int main()
               "a sign time before 2020 is not a time");
         CHECK(judgeOffer(parseOffer(configBody(true, "5.1.118", "https://tribevpn.com/dl/x-1.exe", kSha, {}, false, 0)), "5.1.117")
                   == Code::NoOffer, "no sign time: the app does not even start a download");
-        CHECK(offerFresh(kIssued, kIssued) && offerFresh(kIssued, kIssued + kOfferMaxAgeSecs), "fresh inside the window");
-        CHECK(!offerFresh(kIssued, kIssued + kOfferMaxAgeSecs + 1), "stale past the window");
-        CHECK(!offerFresh(0, kNow) && !offerFresh(kIssued, 0), "no time on either side: not fresh");
         const Offer a = parseOffer(configBody());
-        CHECK(judgeOfferNow(a, "5.1.117", kNow) == Code::Staged, "the app's re-check passes a fresh offer");
-        CHECK(judgeOfferNow(a, "5.1.117", kNow + 3600) == Code::Stale, "the app's re-check refuses the body it had at start");
         CHECK(sameInstaller(a, parseOffer(configBody(true, "5.1.118", "https://tribevpn.com/dl/TribeVPN-5.1.118-148.exe", kSha, {},
                                                      false, kIssued + 500))),
               "the config asked again names the same installer");
@@ -326,6 +420,15 @@ int main()
         const StageRecord stage = parseStageRecord(stageJson);
         CHECK(stage.valid && stage.requestId == kId && stage.stagedAt == kIssued, "stage record parsed");
         CHECK(!parseStageRecord("{}").valid && !parseStageRecord("junk").valid, "a broken stage record is no record");
+        // F4: a record that is THERE but cannot be read is not "nothing committed".
+        CHECK(stage.present && parseStageRecord("junk").present && unreadableStageRecord().present && !StageRecord().present,
+              "a stage file that exists is present, readable or not");
+        for (const StageRecord &broken : {parseStageRecord("junk"), parseStageRecord("{}"), unreadableStageRecord()}) {
+            const Status st = durableStatus(broken, RunResult(), kId, kNow);
+            CHECK(st.state == State::Indeterminate, "an unreadable stage record: indeterminate, never 'unknown'");
+            CHECK(reconcileUnanswered(true, st) == Reconcile::Unconfirmed, "... so the app offers no download link next to a possible install");
+            CHECK(durableStatus(broken, RunResult(), QString(), kNow).state == State::Indeterminate, "... also for 'the last request'");
+        }
         const auto line = [](const char *status, const QString &id = kId, qint64 at = kIssued) {
             return parseRunResult(QStringLiteral("%1 5.1.118 %2 %3 why").arg(QLatin1String(status)).arg(at).arg(id));
         };
@@ -350,18 +453,55 @@ int main()
         CHECK(durableStatus(stage, RunResult(), QString(), kNow).requestId == kId, "an empty id asks for the last request");
         CHECK(stateTerminal(State::Ok) && stateTerminal(State::RolledBack) && stateTerminal(State::Failed)
                   && stateTerminal(State::Refused), "final states");
-        CHECK(!stateTerminal(State::Staged) && !stateTerminal(State::Installing) && !stateTerminal(State::Unknown),
-              "states that are not final");
-        for (State st : {State::Unknown, State::Staged, State::Installing, State::Ok, State::RolledBack, State::Failed, State::Refused})
+        CHECK(!stateTerminal(State::Staged) && !stateTerminal(State::Installing) && !stateTerminal(State::Unknown)
+                  && !stateTerminal(State::Indeterminate), "states that are not final");
+        for (State st : {State::Unknown, State::Indeterminate, State::Staged, State::Installing, State::Ok, State::RolledBack,
+                         State::Failed, State::Refused})
             CHECK(stateFromName(stateName(st)) == st, "state name round trip");
-        CHECK(stateFromName(QStringLiteral("whatever")) == State::Unknown, "an unknown state name reads unknown");
+        CHECK(stateFromName(QStringLiteral("whatever")) == State::Indeterminate && stateFromName(QString()) == State::Indeterminate,
+              "a state name this build does not know is indeterminate - never 'not committed'");
 
-        // F4: the stage request got no answer. Only a status answer decides; silence is not a refusal.
+        // F3 / F4: the commit request got no answer. Only a status answer decides; silence is not a
+        // refusal - and every state has its OWN outcome: the app quits only while the runner still works.
         Status committed;
         committed.state = State::Staged;
-        CHECK(reconcileUnanswered(true, committed) == Reconcile::Committed, "the service holds the id: committed (no fallback)");
+        CHECK(reconcileUnanswered(true, committed) == Reconcile::InProgress, "the service holds the id: in progress (no fallback)");
         committed.state = State::Installing;
-        CHECK(reconcileUnanswered(true, committed) == Reconcile::Committed, "installing: committed");
+        CHECK(reconcileUnanswered(true, committed) == Reconcile::InProgress, "installing: in progress");
+        CHECK(quitForRunner(Reconcile::InProgress), "in progress: the app quits so the runner can install and relaunch it");
+        const auto outcome = [](State state) {
+            Status st;
+            st.state = state;
+            return reconcileUnanswered(true, st);
+        };
+        CHECK(outcome(State::Ok) == Reconcile::Installed && outcome(State::RolledBack) == Reconcile::RolledBack
+                  && outcome(State::Refused) == Reconcile::Refused && outcome(State::Failed) == Reconcile::Failed,
+              "every final state of the runner has its own outcome");
+        for (State finalState : {State::Ok, State::RolledBack, State::Refused, State::Failed}) {
+            CHECK(!quitForRunner(outcome(finalState)),
+                  "a finished run never makes the app quit: its relaunch is behind us, quitting would leave no app");
+            CHECK(settledInProcess(outcome(finalState)), "a finished run is settled in this process");
+        }
+        CHECK(!quitForRunner(Reconcile::NotCommitted) && !quitForRunner(Reconcile::Unconfirmed) && !settledInProcess(Reconcile::InProgress)
+                  && !settledInProcess(Reconcile::NotCommitted) && !settledInProcess(Reconcile::Unconfirmed),
+              "not committed / unconfirmed neither quit nor settle");
+        // ... and what the engine then shows is what the next start would show for that state:
+        {
+            PendingRecord rec;
+            rec.id = kId;
+            rec.target = QStringLiteral("5.1.118");
+            rec.at = kIssued;
+            Status st;
+            st.state = State::Refused;
+            CHECK(afterLaunch(rec, true, st, "5.1.117.147", kNow) == LaunchAction::NoticeAndLink, "refused in this process: notice and link, no quit");
+            st.state = State::RolledBack;
+            CHECK(afterLaunch(rec, true, st, "5.1.117.147", kNow) == LaunchAction::NoticeAndLink, "rolled back in this process: notice and link");
+            st.state = State::Ok;
+            CHECK(afterLaunch(rec, true, st, "5.1.117.147", kNow) == LaunchAction::Done, "installed: the record is settled");
+            st.state = State::Indeterminate;
+            CHECK(afterLaunch(rec, true, st, "5.1.117.147", kNow) == LaunchAction::Wait, "indeterminate: the record stays, asked again");
+            CHECK(afterLaunch(rec, true, st, "5.1.117.147", kIssued + kPendingKeepSecs + 1) == LaunchAction::Forget, "... until nothing can run any more");
+        }
         CHECK(reconcileUnanswered(true, Status()) == Reconcile::NotCommitted, "the service does not hold the id: not committed");
         CHECK(reconcileUnanswered(false, Status()) == Reconcile::Unconfirmed, "no status answer either: unconfirmed, never 'failed'");
         CHECK(reconcileUnanswered(false, committed) == Reconcile::Unconfirmed, "an unanswered question proves nothing");
@@ -461,6 +601,16 @@ int main()
         bad = rq;
         bad.remove(QStringLiteral("path"));
         CHECK(parseRequest(bad).op == Op::Invalid, "a stage request without a path is refused");
+        // the commit request: id + the server's answer to the challenge, nothing else
+        const QJsonObject cq = commitRequest(kId, body, QByteArrayLiteral("c2ln"));
+        CHECK(cq.keys() == QStringList({QStringLiteral("body"), QStringLiteral("id"), QStringLiteral("op"), QStringLiteral("sig")}),
+              "the commit request is exactly op, id, body, sig");
+        const Request commitParsed = parseRequest(cq);
+        CHECK(commitParsed.op == Op::Commit && commitParsed.id == kId && commitParsed.body == body && commitParsed.path.isEmpty(),
+              "the commit request survives the wire and carries no path");
+        bad = cq;
+        bad.insert(QStringLiteral("id"), QString());
+        CHECK(parseRequest(bad).op == Op::Invalid, "a commit request without an id is refused");
         CHECK(parseRequest(statusRequest(kId)).op == Op::Status, "status request by id");
         CHECK(parseRequest(statusRequest(QString())).op == Op::Status, "status request for the last one");
         CHECK(parseRequest(statusRequest(QStringLiteral("zz"))).op == Op::Invalid, "status request with a bad id is refused");
@@ -479,6 +629,19 @@ int main()
                   && ans.status.stagedAt == kIssued && ans.status.detail == QLatin1String("installer exit 1"),
               "the answer survives the wire");
         CHECK(!parseAnswer(QJsonObject()).valid, "an answer without a code is no answer");
+        CHECK(ans.nonce.isEmpty(), "an ordinary answer carries no challenge");
+        Status prepared;
+        prepared.requestId = kId;
+        const Answer challenged = parseAnswer(answerOf(Code::Challenged, prepared, kNonce));
+        CHECK(challenged.valid && challenged.code == Code::Challenged && challenged.nonce == kNonce && challenged.status.state == State::Unknown,
+              "the answer to a stage request carries the challenge and commits nothing");
+        CHECK(parseAnswer(answerOf(Code::Challenged, prepared, QStringLiteral("not-a-nonce"))).nonce.isEmpty(), "a malformed challenge is none");
+        // F5: an answer counts only when it names the request that was asked about.
+        CHECK(answerFor(ans, kId) && answerFor(challenged, kId), "an answer about the asked request counts");
+        CHECK(!answerFor(ans, kOtherId), "an answer about another request is no answer (whoever sent it)");
+        CHECK(answerFor(ans, QString()), "the probe for 'the last request' takes whatever request the service names");
+        CHECK(!answerFor(Answer(), kId) && !answerFor(Answer(), QString()), "no answer is no answer");
+        CHECK(pipePath() == QLatin1String("\\\\.\\pipe\\TribeUpdateV1"), "the pipe's full name");
         CHECK(QString::fromLatin1(kPipeName) == QLatin1String("TribeUpdateV1"), "pipe name");
     }
 
@@ -507,16 +670,128 @@ int main()
     }
 
     // --- F1: what a new stage may delete in the stage directory ---
-    CHECK(stageEntryKept(QStringLiteral("previous")) && stageEntryKept(QStringLiteral("previous-reg"))
-              && stageEntryKept(QStringLiteral("previous-version.txt")) && stageEntryKept(QStringLiteral("previous-startmenu.lnk"))
-              && stageEntryKept(QStringLiteral("previous-restore-attempts.txt")) && stageEntryKept(QStringLiteral("Previous.new")),
-          "a new stage never deletes the copy of the previous installation or what belongs to it");
+    CHECK(stageEntryKept(QStringLiteral("previous")) && stageEntryKept(QStringLiteral("previous.new"))
+              && stageEntryKept(QStringLiteral("previous.old")) && stageEntryKept(QStringLiteral("previous-restore-attempts.txt"))
+              && stageEntryKept(QStringLiteral("Previous.new")),
+          "a new stage never deletes a copy of the previous installation or what belongs to it");
     CHECK(!stageEntryKept(QStringLiteral("stage.json")) && !stageEntryKept(QStringLiteral("result.txt"))
               && !stageEntryKept(QStringLiteral("TribeVPN-Setup.exe")) && !stageEntryKept(QStringLiteral("runner.ps1")),
           "the files of the last stage are replaced");
-    CHECK(!stageReplaceable(RunStatus::Installing), "no new stage while the runner installs");
-    CHECK(stageReplaceable(RunStatus::Failed) && stageReplaceable(RunStatus::Ok) && stageReplaceable(RunStatus::None),
-          "a new stage after any finished one");
+    CHECK(stageEntryKeptUntilCommit(QStringLiteral("stage.json")) && stageEntryKeptUntilCommit(QStringLiteral("result.txt"))
+              && stageEntryKeptUntilCommit(QStringLiteral("Result.TXT")),
+          "a stage request that is never committed leaves the last request's record (and a failed restore's retry) as it was");
+    CHECK(!stageEntryKeptUntilCommit(QStringLiteral("TribeVPN-Setup.exe")) && !stageEntryKeptUntilCommit(QStringLiteral("runner.ps1"))
+              && !stageEntryKeptUntilCommit(QStringLiteral("previous")), "... and only that record");
+
+    // --- F1: a new stage starts only over an installation proven healthy ---
+    {
+        InstallFacts good;
+        good.appExe = good.serviceExe = good.maintenanceTool = true;
+        good.appVersion = QStringLiteral("5.1.117.147");
+        good.serviceVersion = QStringLiteral("5.1.117.147");
+        CHECK(installationHealthy(good), "complete, app and service of one build: healthy");
+        InstallFacts f = good;
+        f.serviceExe = false;
+        CHECK(!installationHealthy(f), "a missing service binary: not healthy");
+        f = good;
+        f.appExe = false;
+        CHECK(!installationHealthy(f), "a missing app: not healthy");
+        f = good;
+        f.maintenanceTool = false;
+        CHECK(!installationHealthy(f), "a missing maintenance tool (no uninstall, no rollback registration): not healthy");
+        f = good;
+        f.appVersion = QStringLiteral("5.1.118.148");
+        CHECK(!installationHealthy(f), "the app on disk is another build than the running service (a half-done install): not healthy");
+        f = good;
+        f.appVersion = QString();
+        CHECK(!installationHealthy(f), "an app whose version cannot be read: not healthy");
+        CHECK(!installationHealthy(InstallFacts()), "no facts: not healthy");
+
+        CHECK(stageGate(RunStatus::Installing, false, true) == StageGate::Installing
+                  && stageGate(RunStatus::Installing, true, false) == StageGate::Installing, "no new stage while the runner installs");
+        // The review's case: the last restore failed and its copy is kept.
+        CHECK(stageGate(RunStatus::Failed, true, false) == StageGate::Unhealthy,
+              "after a failed restore, with the installation not healthy: no new update");
+        CHECK(stageGate(RunStatus::Failed, true, true) == StageGate::Open,
+              "after a failed restore, once the installation is proven healthy: updates may go on");
+        CHECK(stageGate(RunStatus::RolledBack, false, false) == StageGate::Unhealthy && stageGate(RunStatus::RolledBack, false, true) == StageGate::Open,
+              "after a rollback the same condition");
+        CHECK(stageGate(RunStatus::None, true, false) == StageGate::Unhealthy,
+              "a kept copy with the result wiped (a newer stage) is still blocked while not healthy");
+        for (RunStatus last : {RunStatus::None, RunStatus::Ok, RunStatus::Refused, RunStatus::RolledBack, RunStatus::Failed}) {
+            CHECK(stageGate(last, false, false) == StageGate::Unhealthy, "no history lifts the health condition");
+            CHECK(stageGate(last, true, true) == StageGate::Open && stageGate(last, false, true) == StageGate::Open,
+                  "a healthy installation may be updated after any finished run");
+        }
+        CHECK(permanentRefusal(Code::Unhealthy), "not healthy: the button opens the link until the next start");
+    }
+
+    // --- F5: the pipe - who may use it, who may add instances, who serves it ---
+    {
+        const QString sddl = QString::fromLatin1(kPipeSddl);
+        CHECK(sddl.startsWith(QLatin1String("O:SYG:SYD:P")), "the pipe is owned by SYSTEM and inherits no ACE");
+        const QRegularExpression ace(QStringLiteral("\\(A;;([^;]*);;;([A-Z]+)\\)"));
+        QStringList who;
+        quint32 userMask = 0;
+        for (QRegularExpressionMatchIterator it = ace.globalMatch(sddl); it.hasNext();) {
+            const QRegularExpressionMatch m = it.next();
+            who << m.captured(2);
+            if (m.captured(2) == QLatin1String("IU"))
+                userMask = m.captured(1).toUInt(nullptr, 16);
+        }
+        CHECK(who == QStringList({QStringLiteral("SY"), QStringLiteral("IU")}) && sddl.count(QLatin1Char('(')) == 2,
+              "exactly two entries: SYSTEM and interactive users - no Everyone, no network, no service accounts");
+        CHECK(userMask != 0 && (userMask & kPipeCreateInstanceRight) == 0,
+              "interactive users cannot create an instance of the pipe (no FILE_CREATE_PIPE_INSTANCE = FILE_APPEND_DATA)");
+        CHECK((userMask & 0x1) && (userMask & 0x2) && (userMask & 0x80) && (userMask & 0x100000),
+              "interactive users can read, write, read attributes and wait");
+        CHECK((userMask & (0x10000000u | 0x40000000u | 0x00040000u | 0x00080000u | 0x00010000u)) == 0,
+              "interactive users get no generic-all / generic-write, cannot change the DACL or the owner, cannot delete");
+        CHECK(!sddl.contains(QLatin1String("WD")) && !sddl.contains(QLatin1String("AU")) && !sddl.contains(QLatin1String("GW")),
+              "no world, no authenticated users, no generic write");
+
+        ServerFacts ok;
+        ok.pipeServerPid = 1234;
+        ok.serviceRunning = true;
+        ok.servicePid = 1234;
+        ok.serviceBinary = QStringLiteral("\"C:\\Program Files\\TribeVPN\\Tribe-service.exe\"");
+        ok.serviceAccount = QStringLiteral("LocalSystem");
+        ok.expectedBinary = QStringLiteral("C:\\Program Files\\TribeVPN\\Tribe-service.exe");
+        CHECK(serverIsTribeService(ok), "the pipe is served by the running Tribe-service of this installation");
+        ServerFacts f = ok;
+        f.pipeServerPid = 4321;
+        CHECK(!serverIsTribeService(f), "a pipe served by another process (it took the name first) is not the service");
+        f = ok;
+        f.pipeServerPid = 0;
+        f.servicePid = 0;
+        CHECK(!serverIsTribeService(f), "no server process id: not the service");
+        f = ok;
+        f.serviceRunning = false;
+        CHECK(!serverIsTribeService(f), "the service is not running: whoever serves the pipe is not it");
+        f = ok;
+        f.serviceBinary = QStringLiteral("\"C:\\Users\\x\\Tribe-service.exe\"");
+        CHECK(!serverIsTribeService(f), "a Tribe-service registered from another folder is not this installation's");
+        f = ok;
+        f.serviceAccount = QStringLiteral(".\\somebody");
+        CHECK(!serverIsTribeService(f), "a service that does not run as LocalSystem is not it");
+        f = ok;
+        f.expectedBinary.clear();
+        CHECK(!serverIsTribeService(f), "nothing to compare with: refused");
+        f = ok;
+        f.imageKnown = true;
+        f.image = QStringLiteral("C:\\Users\\x\\fake.exe");
+        CHECK(!serverIsTribeService(f), "where the process can be looked at, its image must be the service binary");
+        f.image = QStringLiteral("c:/program files/tribevpn/tribe-service.exe");
+        CHECK(serverIsTribeService(f), "... compared without case and separator differences");
+        f = ok;
+        f.serviceBinary = QStringLiteral("C:\\TribeVPN\\Tribe-service.exe -arg");
+        f.expectedBinary = QStringLiteral("C:\\TribeVPN\\Tribe-service.exe");
+        CHECK(serverIsTribeService(f), "an unquoted command line with arguments is read up to its .exe");
+        CHECK(serviceBinaryPath(QStringLiteral("\"C:\\a b\\Tribe-service.exe\" -x")) == QLatin1String("C:\\a b\\Tribe-service.exe")
+                  && serviceBinaryPath(QStringLiteral("\"unterminated")).isEmpty() && serviceBinaryPath(QString()).isEmpty(),
+              "the service's registered command line: the quoted executable, or nothing");
+        CHECK(QString::fromLatin1(kServiceName) == QLatin1String("Tribe-service"), "the service name the app asks the service manager about");
+    }
 
     // --- Task Scheduler XML ---
     {
@@ -588,21 +863,33 @@ int main()
         const QString dropBody = ps.mid(drop, dropEnd - drop);
         CHECK(dropBody.contains(QLatin1String("if ($Status -ne 'ok' -and $Status -ne 'rolled_back') {")),
               "DropBackup acts only on a status written after a health check");
+        CHECK(dropBody.contains(QLatin1String("RemoveIfThere @($Previous, $PreviousOld, $PreviousNew, $RestoreAttemptsFile)")),
+              "DropBackup is where the copies go");
         const qsizetype backup = ps.indexOf(QLatin1String("function Backup {"));
         const qsizetype backupEnd = ps.indexOf(QLatin1String("\n}\n"), backup);
-        int deletions = 0;
-        for (qsizetype at = ps.indexOf(QLatin1String("$Previous,")); at >= 0; at = ps.indexOf(QLatin1String("$Previous,"), at + 1)) {
-            ++deletions;
-            CHECK((at > drop && at < dropEnd) || (at > backup && at < backupEnd),
-                  "the copy of the previous installation is removed only in DropBackup or replaced in Backup");
-        }
-        CHECK(deletions == 2, "exactly two places name $Previous for removal");
+        CHECK(backup > 0 && backupEnd > backup, "runner has Backup");
+        const QString backupBody = ps.mid(backup, backupEnd - backup);
+        // F1 at source level: flushed, then the kept copy steps aside, then the new one takes the name.
+        const qsizetype flush = backupBody.indexOf(QLatin1String("if (-not (Sync-Tree $PreviousNew))"));
+        const qsizetype aside = backupBody.indexOf(QLatin1String("Move-Dir $Previous $PreviousOld"));
+        const qsizetype takes = backupBody.indexOf(QLatin1String("Move-Dir $PreviousNew $Previous"));
+        CHECK(flush > 0 && aside > flush && takes > aside, "Backup: flush to disk -> the kept copy steps aside -> the new copy takes the name");
+        CHECK(backupBody.contains(QLatin1String("if (BackupUsable $Previous) {")) && !backupBody.contains(QLatin1String("Copy-Item -LiteralPath $PreviousNew")),
+              "Backup: a usable kept copy is renamed, never overwritten or deleted");
+        CHECK(ps.contains(QLatin1String("(Test-Path -LiteralPath (Join-Path $Copy 'complete'))")),
+              "a copy counts only with its marker, written after the flush");
+        const qsizetype health = ps.indexOf(QLatin1String("-not (InstallHealthy $installed)"));
+        const qsizetype takesCopy = ps.indexOf(QLatin1String("$why = Backup"));
+        CHECK(health > 0 && takesCopy > health, "the installation is proven healthy before a copy of it is taken");
+        CHECK(ps.contains(QLatin1String("if (BackupUsable) { throw [System.Exception]::new('failed:")),
+              "an unhealthy installation with a kept copy stays 'failed' (the kept copy keeps its restore)");
+        CHECK(ps.contains(QLatin1String("RecoverBackup")), "a run cut in the middle of a backup is recovered at the next start");
         CHECK(!ps.contains(QLatin1String("function Cleanup")), "the unconditional Cleanup is gone");
         CHECK(!ps.contains(QLatin1String("Remove-Item -LiteralPath $script:InstallDir")),
               "the install folder is never emptied before the restore");
         // F5 at source level: the app is closed before the first refusal can be thrown.
         const qsizetype close = ps.indexOf(QLatin1String("CloseApp ([int]$stage.guiPid)"));
-        const qsizetype firstRefusal = ps.indexOf(QLatin1String("throw [System.Exception]::new('refused:"));
+        const qsizetype firstRefusal = ps.indexOf(QLatin1String("throw [System.Exception]::new('"));
         CHECK(close > 0 && firstRefusal > close, "the app is closed before any check can refuse");
         CHECK(ps.contains(QLatin1String("download.xml")) && ps.contains(QLatin1String("relaunch.xml")),
               "runner relaunches the app or, without a working app, opens the download page");

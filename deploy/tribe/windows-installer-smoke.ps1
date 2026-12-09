@@ -202,12 +202,19 @@ function WaitRunner($label, [string[]]$pending = @('installing'), [int]$cycles =
     return $status
 }
 function RunnerTaskThere() { return [bool](Get-ScheduledTask -TaskPath '\TribeVPN\' -TaskName 'Update' -ErrorAction SilentlyContinue) }
-function BackupThere() { return (Test-Path (Join-Path $stageRoot 'previous\AmneziaVPN.exe')) }
+# A complete copy of the previous installation: one folder, the installation under files\, the marker last.
+function BackupThere() {
+    return (Test-Path (Join-Path $stageRoot 'previous\files\AmneziaVPN.exe')) -and (Test-Path (Join-Path $stageRoot 'previous\complete'))
+}
 
 # -SimulateFailure: the install "fails" after it ran (rollback). -SimulateRestoreFailure: ... and the copy back
 # "fails" too (status failed, the copy must stay). -BadHash: the stage names another sha256 (refusal).
-function RunSilentUpdate($label, $file, $version, [switch]$SimulateFailure, [switch]$SimulateRestoreFailure, [switch]$BadHash) {
-    if (Test-Path $stageRoot) { Remove-Item $stageRoot -Recurse -Force }
+# -KeepCopies: a new stage the way the service makes it over an earlier one - everything goes except the
+# copies of the previous installation (previous*).
+function RunSilentUpdate($label, $file, $version, [switch]$SimulateFailure, [switch]$SimulateRestoreFailure, [switch]$BadHash, [switch]$KeepCopies) {
+    if ($KeepCopies -and (Test-Path $stageRoot)) {
+        Get-ChildItem -LiteralPath $stageRoot -Force | Where-Object { $_.Name -notlike 'previous*' } | Remove-Item -Recurse -Force
+    } elseif (Test-Path $stageRoot) { Remove-Item $stageRoot -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
     Copy-Item $file (Join-Path $stageRoot 'TribeVPN-Setup.exe') -Force
     Copy-Item $runnerSrc (Join-Path $stageRoot 'runner.ps1') -Force
@@ -282,7 +289,14 @@ Step 'Тихое обновление (SYSTEM): сбой установки и �
 $r = RunSilentUpdate 'сбой восстановления' $setup $newVersion -SimulateFailure -SimulateRestoreFailure
 Check ($r -eq 'failed') "сбой восстановления: статус failed (получили '$r')"
 Check (BackupThere) 'сбой восстановления: копия прежней установки на месте'
-Remove-Item (Join-Path $stageRoot 'simulate-restore-failure') -Force
+# A new update over the damaged installation (its services are stopped and unregistered) with the copy
+# kept: nothing is installed, no copy is taken of the damaged files, the kept copy and its retry stay.
+$keptStamp = (Get-Item (Join-Path $stageRoot 'previous\complete')).LastWriteTimeUtc
+$r = RunSilentUpdate 'обновление поверх сбоя' $setup $newVersion -KeepCopies
+Check ($r -eq 'failed') "обновление поверх сбоя: статус failed, новая установка не начата (получили '$r')"
+Check ((BackupThere) -and ((Get-Item (Join-Path $stageRoot 'previous\complete')).LastWriteTimeUtc -eq $keptStamp)) 'обновление поверх сбоя: сохранённая копия та же, не заменена копией повреждённой установки'
+Check (-not (Test-Path (Join-Path $stageRoot 'previous.new'))) 'обновление поверх сбоя: недостроенной копии нет'
+Check ((Marketing (InstalledFileVersion)) -ne (Marketing $newVersion)) 'обновление поверх сбоя: новая версия не поставлена'
 & schtasks.exe /Run /TN '\TribeVPN\Update' | Out-Host   # what the boot trigger does after a restart
 $r = WaitRunner 'повтор восстановления' @('installing', 'failed') 30   # the run starts from "failed"
 Check ($r -eq 'rolled_back') "повтор восстановления: статус rolled_back (получили '$r')"

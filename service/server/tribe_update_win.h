@@ -4,37 +4,46 @@
 // client/core/serviceEngine/WinUpdatePolicy.h (tests/build_win_update_policy.sh); the runner it starts:
 // deploy/tribe/tribe-update-runner.ps1 (compiled in as :/tribe/tribe-update-runner.ps1).
 //
-// The endpoint is a named pipe of its own (\\.\pipe\TribeUpdateV1, WinUpdatePolicy.h "the wire"), open to
-// every local user like the main IPC socket, one request per connection. It is NOT a QtRO source: QtRO
-// does not say which connection called, and this service must know who is on the other end.
+// The endpoint is a named pipe of its own (\\.\pipe\TribeUpdateV1, WinUpdatePolicy.h "the wire"), one
+// request per connection. It is NOT a QtRO source (QtRO does not say which connection called) and NOT a
+// QLocalServer: the service creates the pipe itself, so that
+//   0. THE PIPE IS OURS: the first instance is created with FILE_FLAG_FIRST_PIPE_INSTANCE - a name that
+//      another process already holds means no update endpoint at all, never a shared one - and every
+//      later instance is created while this process still holds one. The DACL (WinUpdate::kPipeSddl)
+//      lets SYSTEM do everything and interactive users connect, read and write; nobody else gets in,
+//      and nobody but SYSTEM can add an instance of the name.
 //   1. WHO: the impersonation token of the connected pipe client (ImpersonateNamedPipeClient) gives the
 //      person's SID and session; the client's process id comes from the pipe too. Nothing in the request
 //      names the caller.
 //   2. WHAT: the Ed25519 signature of the caller's config body with the compiled-in PRODUCTION key
 //      (ConfigPubKey.h; the dev key is never accepted here), the offer taken from that body only,
-//      strictly newer than this service's own APP_VERSION, not blocked, and SIGNED RECENTLY: a body
-//      older than WinUpdate::kOfferMaxAgeSecs by this machine's clock is refused, checked on arrival
-//      and again right before the task starts. A switched-off or recalled offer cannot be replayed.
-//   3. THE FILE: opened as the caller (their rights and links, never SYSTEM's), without following a
+//      strictly newer than this service's own APP_VERSION, not blocked.
+//   3. OVER WHAT: nothing is staged over an installation that is not proven healthy (its files, and the
+//      app on disk being the build of this running service), whatever the last update's result was.
+//   4. THE FILE: opened as the caller (their rights and links, never SYSTEM's), without following a
 //      reparse point, proven on the handle to be a plain file on a local drive, read once by that
 //      handle into a SYSTEM-only directory (protected DACL: SYSTEM + Administrators); the COPY is
 //      hashed against the signed sha256; mismatch = deleted.
-//   4. COMMIT: stage.json (with the request id), the runner script and the Task Scheduler definitions
-//      are written there and the one-shot SYSTEM task "\TribeVPN\Update" is registered and started.
-//      From stage.json on the request is committed; its status is answered from the files at the
-//      moment of the question. A status question about an id that is not committed burns that id.
+//   5. WHEN: a stage request commits nothing. It ends with a one-time challenge; the commit request must
+//      bring /v1/config asked with that challenge - signed by the production key, repeating the
+//      challenge, still offering the copied file - within WinUpdate::kChallengeMaxAgeMs of monotonic time
+//      and from the same caller. So the task starts on the server's word of seconds ago: a recalled or
+//      switched-off offer cannot be replayed, and the PC's clock is not asked.
+//   6. COMMIT: stage.json (with the request id; written beside and renamed in, flushed) and the one-shot
+//      SYSTEM task "\TribeVPN\Update". From stage.json on the request is committed; its status is answered
+//      from the files at the moment of the question. There is one pending challenge at most; a status
+//      question about its id, the next stage request and a service restart end it - "not committed"
+//      cannot turn into "committed" later.
 // The service never installs anything itself: the installer stops this service first thing.
 #pragma once
 
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
-#include <QStringList>
 
 #include "../../client/core/serviceEngine/WinUpdatePolicy.h"
 
 QT_BEGIN_NAMESPACE
-class QLocalServer;
 class QLocalSocket;
 QT_END_NAMESPACE
 
@@ -44,8 +53,10 @@ class TribeUpdateHost : public QObject
 {
 public:
     explicit TribeUpdateHost(QObject *parent = nullptr);
+    ~TribeUpdateHost() override;
 
-    // Starts listening on the update pipe. false = no update endpoint (the app keeps the download link).
+    // Creates the update pipe and waits for clients. false = no update endpoint (the name is taken by
+    // another process, or the pipe cannot be made): the app keeps the download link.
     bool listen();
 
     // %SystemRoot%\System32\config\systemprofile\AppData\Local\TribeVPN\update (SYSTEM's own profile:
@@ -53,15 +64,21 @@ public:
     static QString stageRoot();
 
 private:
-    void onNewConnection();
-    QJsonObject serve(QLocalSocket *socket, const QJsonObject &message);
-    WinUpdate::Code stage(const WinUpdate::Request &rq, QLocalSocket *socket);
-    WinUpdate::Status statusOf(const QString &requestId) const;
-    void burn(const QString &requestId);
+    struct Pipe; // the Win32 side of the listener (tribe_update_win.cpp)
 
-    QLocalServer *m_server = nullptr;
+    bool openListener(bool holdingInstance);
+    void onPipeEvent();
+    void adopt(void *connectedPipe);
+    QJsonObject serve(QLocalSocket *socket, const QJsonObject &message);
+    WinUpdate::Code stage(const WinUpdate::Request &rq, QLocalSocket *socket, QString *nonce);
+    WinUpdate::Code commit(const WinUpdate::Request &rq, QLocalSocket *socket);
+    WinUpdate::Status statusOf(const QString &requestId) const;
+    void endChallenge(const QString &why);
+
+    Pipe *m_pipe = nullptr;
     int m_connections = 0;
-    QStringList m_burned; // ids the caller gave up on before they were committed (newest last)
+    WinUpdate::Challenge m_challenge; // the one pending challenge (WinUpdatePolicy.h "the challenge")
+    QJsonObject m_pendingStage;       // what stage.json says once m_challenge is committed
 };
 
 } // namespace avpn

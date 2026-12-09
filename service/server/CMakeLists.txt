@@ -430,6 +430,8 @@ if(WIN32)
         BASE ${CMAKE_SOURCE_DIR}/deploy/tribe
         FILES ${CMAKE_SOURCE_DIR}/deploy/tribe/tribe-update-runner.ps1
     )
+    # GetFileVersionInfoW / VerQueryValueW: the version of the app on disk, for the health gate of a new stage.
+    target_link_libraries(${PROJECT} PRIVATE version)
 endif()
 
 add_custom_command(TARGET ${PROJECT} POST_BUILD

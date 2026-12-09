@@ -111,7 +111,7 @@ fi
 
 if [ "${WINDOWS_APPROX:-0}" = "1" ]; then
   QTM="${QT_MAC:-$HOME/Qt/6.11.1/macos}"
-  SHIM_W="$(mktemp -d /tmp/tribe-win-qt.XXXXXX)"
+  SHIM_W="$(mktemp -d "${TMPDIR:-/tmp}/tribe-win-qt.XXXXXX")"
   for m in $QT_MODULES; do
     if [ -d "$QTM/lib/$m.framework/Headers" ]; then ln -s "$QTM/lib/$m.framework/Headers" "$SHIM_W/$m"
     elif [ -d "$QTM/include/$m" ]; then ln -s "$QTM/include/$m" "$SHIM_W/$m"; fi
