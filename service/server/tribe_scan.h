@@ -85,6 +85,7 @@
 
 #include "core/serviceEngine/ScanNetworkGeneration.h"
 #include "rep_ipc_scan_interface_source.h"
+#include "xraysessionroutes.h" // AVPN (release 148): SessionRoute
 
 class QObject;
 class QSocketNotifier;
@@ -337,6 +338,15 @@ QList<TribeScanHalfRoute> tribeXrayHalfRoutes(int ifindex, const QString &gatewa
 bool tribeXrayRoutesWillBeAdded(const QString &ifname, const QString &gateway);
 void tribeXrayRoutesDeleted();
 QList<TribeScanHalfRoute> tribeScanParseHalfRoutesRecord(const QByteArray &record);
+// Release 148: the routes an Xray session places through the service (RU ranges on the uplink gateway, its tunnel and
+// resolver routes) - owned by the service's session, xraysessionroutes.h (IpcServer). Their record (intent log, the
+// same durable write as above), and the table's unscoped IPv4 routes the owner checks before an add (a prefix already
+// there is never the session's) and the recovery compares the record with. Record I/O and the table: "" / empty outside macOS.
+inline constexpr char kTribeXraySessionRoutesRecord[] = "/Library/Application Support/TribeVPN/scan/xray-session-routes";
+QByteArray tribeXraySessionRoutesRead();
+bool tribeXraySessionRoutesWrite(const QByteArray &bytes);
+QList<SessionRoute> tribeUnscopedRoutes(const QByteArray &dump); // dump = a NET_RT_DUMP of AF_INET; gateway 0 = none
+bool tribeUnscopedRoutesNow(QList<SessionRoute> &out);           // false: the table was not read
 
 // The probe children of this process (macOS; the engine spawns `<binary> probe` per AmneziaWG session):
 //  - tribeScanParseProcArgs: argv from a KERN_PROCARGS2 buffer (argc, exec path, padding, argv...);

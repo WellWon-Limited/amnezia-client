@@ -205,7 +205,7 @@ void XrayProtocol::failSession(ErrorCode error)
 #ifdef Q_OS_MACOS
 // AVPN (release 147, review round 2 F3): a split session that started without an IPv4 uplink gateway is a full tunnel;
 // the service's next network change places its RU ranges on the gateway that network brings (once; still none - the
-// next change). The ranges are the session's: VpnConnection's Disconnected / Error clears them with the rest.
+// next change). The ranges are the session's: the service removes them at its end (release 148, xraysessionroutes.h).
 void XrayProtocol::avpnPlacePendingBypass(quint64 session)
 {
     if (m_session != session || !m_avpnBypassPending)
@@ -523,8 +523,11 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                 // AVPN (release 147, RU split on every transport): the macOS service's Xray session with the RU split
                 // (VpnAllExceptSites) is a full tunnel plus the RU ranges on the physical gateway - the way the
                 // AmneziaWG daemon excludes them. Before 147 this mode put no route into the tunnel at all, so the
-                // engine forced the split off for desktop Xray. The routes are this session's: VpnConnection's
-                // Disconnected / Error clears them (clearSavedRoutes), as does the service when the client is lost.
+                // engine forced the split off for desktop Xray. The routes are this session's in the service
+                // (release 148, service/server/xraysessionroutes.h): recorded there, removed at the session's end
+                // (xrayStop - stop, quit, a lost client; or a start over a session that never stopped) and at the next
+                // service start after a service that died under it. VpnConnection's clearSavedRoutes is no longer the
+                // only end: on Quit it never left the app.
                 const bool avpnFullTunnelRoutes = m_routeMode == amnezia::RouteMode::VpnAllSites
                         || m_routeMode == amnezia::RouteMode::VpnAllExceptSites;
 #else

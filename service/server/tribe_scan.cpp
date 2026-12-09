@@ -241,10 +241,10 @@ QByteArray dumpInetRoutes()
 
 // The ownership record (tribe_scan.h): read whole; written durably - a temporary file, fsync, rename, then the
 // directory synced - so a record that says "about to add" is on disk before the RTM_ADD (review N3). "" removes it.
-QByteArray readRecordAt(const char *file)
+QByteArray readRecordAt(const char *file, qint64 maxBytes = 4096)
 {
     QFile f(QString::fromLatin1(file));
-    return f.open(QIODevice::ReadOnly) ? f.read(4096) : QByteArray();
+    return f.open(QIODevice::ReadOnly) ? f.read(maxBytes) : QByteArray();
 }
 
 bool writeRecordAt(const char *file, const QByteArray &bytes)
@@ -1695,6 +1695,69 @@ void tribeXrayRoutesDeleted()
 {
 #ifdef Q_OS_MACOS
     writeRecordAt(kTribeXrayRoutesRecord, QByteArray());
+#endif
+}
+
+// Release 148 (xraysessionroutes.h): the session routes' record - up to kSessionRoutesMax lines of ~28 bytes.
+QByteArray tribeXraySessionRoutesRead()
+{
+#ifdef Q_OS_MACOS
+    return readRecordAt(kTribeXraySessionRoutesRecord, qint64(kSessionRoutesMax) * 32);
+#else
+    return QByteArray();
+#endif
+}
+
+bool tribeXraySessionRoutesWrite(const QByteArray &bytes)
+{
+#ifdef Q_OS_MACOS
+    return writeRecordAt(kTribeXraySessionRoutesRecord, bytes);
+#else
+    (void)bytes;
+    return false;
+#endif
+}
+
+// The table's unscoped IPv4 routes, one per prefix as the kernel keys them: what `route add -net <dst> <gw> <mask>` /
+// `route add -host <dst> <gw>` (RouterMac) leave, and every other unscoped route that would make such an add fail
+// (EEXIST) - a user's static route, an interface route (gateway 0: no IPv4 gateway). Scoped routes (the scan's and the
+// Xray core's pairs, the system's per-interface defaults) live in their own key space; cloned routes are replaced by an
+// add; the default route is never a session route.
+QList<SessionRoute> tribeUnscopedRoutes(const QByteArray &dump)
+{
+    QList<SessionRoute> out;
+#ifdef Q_OS_MACOS
+    forEachDumpRoute(dump, [&](const DumpRoute &r) {
+        if (!(r.h.rtm_flags & RTF_UP) || (r.h.rtm_flags & (RTF_IFSCOPE | RTF_WASCLONED)))
+            return;
+        quint32 mask = 0xFFFFFFFFu;
+        if (!(r.h.rtm_flags & RTF_HOST))
+            mask = r.haveMask ? r.mask : 0u;
+        int prefix = 0;
+        while (prefix < 32 && (mask & (0x80000000u >> prefix)))
+            ++prefix;
+        if (prefix == 0 || sessionRouteMask(prefix) != mask)
+            return; // the default route, or a mask that is not a prefix
+        const quint32 gw = (r.h.rtm_flags & RTF_GATEWAY) && r.gwInet ? r.gw : 0u;
+        out << SessionRoute{ r.dst & mask, prefix, gw };
+    });
+#else
+    (void)dump;
+#endif
+    return out;
+}
+
+bool tribeUnscopedRoutesNow(QList<SessionRoute> &out)
+{
+    out.clear();
+#ifdef Q_OS_MACOS
+    const QByteArray dump = dumpInetRoutes();
+    if (dump.isEmpty())
+        return false; // the dump failed (a live table always holds the loopback routes)
+    out = tribeUnscopedRoutes(dump);
+    return true;
+#else
+    return false;
 #endif
 }
 } // namespace avpn

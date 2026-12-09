@@ -54,3 +54,9 @@ cd "$HERE"
 "$HERE/check_ru_split_wiring.sh"
 bash "$HERE/build_xray_protocol_end.sh"
 QT_ROOT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}" bash "$HERE/build_rusentinel_check.sh"
+
+# Release 148 (Mac mini 09.12: Quit under own Xray left the 8,674 RU ranges on the physical gateway): the routes of an
+# Xray session are the macOS service session's - every end of a session removes them, a service start recovers a dead
+# instance's (service/server/xraysessionroutes.h by behaviour; its call sites in the service).
+QT_ROOT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}" bash "$HERE/../../../../service/server/tests/build_xray_session_routes.sh"
+"$HERE/check_mac_xray_routes_owner_wiring.sh"

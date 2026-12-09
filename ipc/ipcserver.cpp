@@ -23,8 +23,44 @@
 #endif
 
 
-IpcServer::IpcServer(QObject *parent) : IpcInterfaceSource(parent)
+#ifdef Q_OS_MACOS
+#include <QTimer>
+
+#include "../client/core/utils/constants/protocolConstants.h"
+
+namespace {
+// AVPN (release 148, xraysessionroutes.h): the owner's hands - RouterMac's list, the live table, the durable record,
+// and the service's event loop for the start's recovery (`context` = the IpcServer: no step outlives it).
+avpn::XraySessionRoutes::Ops sessionRouteOps(QObject *context)
 {
+    avpn::XraySessionRoutes::Ops ops;
+    ops.add = [](const QString &gw, const QStringList &ips) { return Router::routeAddList(gw, ips); };
+    ops.clear = [] { return Router::clearSavedRoutes(); };
+    ops.remove = [](const avpn::SessionRoute &r) { return Router::routeDeleteList(r.gatewayText(), { r.cidr() }) > 0; };
+    ops.table = avpn::tribeUnscopedRoutesNow;
+    ops.endsWithTunnel = [](quint32 gw) {
+        return gw == QHostAddress(QString::fromLatin1(amnezia::protocols::xray::defaultLocalAddr)).toIPv4Address();
+    };
+    ops.recordRead = avpn::tribeXraySessionRoutesRead;
+    ops.recordWrite = avpn::tribeXraySessionRoutesWrite;
+    ops.later = [context](std::function<void()> step) { QTimer::singleShot(0, context, std::move(step)); };
+    return ops;
+}
+} // namespace
+#endif
+
+IpcServer::IpcServer(QObject *parent)
+    : IpcInterfaceSource(parent)
+#ifdef Q_OS_MACOS
+    , m_sessionRoutes(sessionRouteOps(this))
+#endif
+{
+#ifdef Q_OS_MACOS
+    // AVPN (release 148): a previous instance died under an Xray session (killed, crashed, replaced by an update) - the
+    // routes it recorded and that are still in the table via the recorded gateway go, off this constructor: in
+    // batches on the event loop (IPC answers between them); a session's first route call finishes it first.
+    m_sessionRoutes.startRecovery();
+#endif
     connect(&m_pingHelper, &PingHelper::connectionLose, this, &IpcServer::connectionLose);
     // AVPN (Scanner): the service's NetworkWatcher feeds the probe host's path generation too
     // (localserver.cpp forwards it into these signals); a wake-up = the path was down meanwhile.
@@ -134,7 +170,11 @@ int IpcServer::routeAddList(const QString &gw, const QStringList &ips)
     qDebug() << "IpcServer::routeAddList";
 #endif
 
+#ifdef Q_OS_MACOS
+    return m_sessionRoutes.add(gw, ips); // AVPN (release 148): recorded as the session's, then added
+#else
     return Router::routeAddList(gw, ips);
+#endif
 }
 
 bool IpcServer::clearSavedRoutes()
@@ -143,7 +183,11 @@ bool IpcServer::clearSavedRoutes()
     qDebug() << "IpcServer::clearSavedRoutes";
 #endif
 
+#ifdef Q_OS_MACOS
+    return m_sessionRoutes.clear(); // AVPN (release 148): removed, the record with them - never an open session's
+#else
     return Router::clearSavedRoutes();
+#endif
 }
 
 bool IpcServer::routeDeleteList(const QString &gw, const QStringList &ips)
@@ -400,6 +444,11 @@ bool IpcServer::xrayStart(const QString& cfg)
 #endif
 
     m_scanHost.stopAllBeforeTunnelChange("xray_start"); // AVPN (Scanner)
+#ifdef Q_OS_MACOS
+    // AVPN (release 148): a session that never stopped ends here (Xray::startXray closes its core) - its routes with it,
+    // before the new session places its own.
+    m_sessionRoutes.onCoreStart(avpn::XraySessionLedger::service().open);
+#endif
 #ifndef Q_OS_WIN
     avpn::XraySessionLedger::service().onCoreStart(); // AVPN (review F2): a new session from here on
 #endif
@@ -416,7 +465,15 @@ bool IpcServer::xrayStop()
 #ifndef Q_OS_WIN
     avpn::XraySessionLedger::service().onCoreStop(); // AVPN (review F2): the session is over
 #endif
+#ifdef Q_OS_MACOS
+    const bool stopped = Xray::getInstance().stopXray();
+    // AVPN (release 148): the session's end, whoever ended it (the app's stop, its quit, the lost-client teardown) -
+    // its routes end here. On Quit the app's own clearSavedRoutes never left the process (xraysessionroutes.h).
+    m_sessionRoutes.onCoreStop();
+    return stopped;
+#else
     return Xray::getInstance().stopXray();
+#endif
 }
 
 // AVPN

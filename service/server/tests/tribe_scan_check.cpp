@@ -1867,6 +1867,67 @@ static void uplinkRoutes()
         CHECK(s.writes.isEmpty());
     }
     {
+        // Release 148 (xraysessionroutes.h): the table the session routes' owner reads - before an add, and for the
+        // service-start recovery - the unscoped IPv4 routes, `route add -net/-host` (RouterMac) ones among them, with
+        // the kernel's trimmed masks.
+        const auto entry = [](int flags, int index, quint32 dst, quint32 gw, int prefix) {
+            const auto inet = [](quint32 a) {
+                sockaddr_in s{};
+                s.sin_len = sizeof(s);
+                s.sin_family = AF_INET;
+                s.sin_addr.s_addr = htonl(a);
+                return QByteArray(reinterpret_cast<const char *>(&s), sizeof(s));
+            };
+            QByteArray body = inet(dst) + inet(gw);
+            int addrs = RTA_DST | RTA_GATEWAY;
+            if (!(flags & RTF_HOST)) { // the kernel trims a mask after its last non-zero byte
+                const quint32 m = prefix == 0 ? 0u : 0xFFFFFFFFu << (32 - prefix);
+                int bytes = 0;
+                for (int i = 0; i < 4; ++i)
+                    if ((m >> (24 - 8 * i)) & 0xFF)
+                        bytes = i + 1;
+                QByteArray mask(bytes ? 8 : 4, '\0');
+                mask[0] = char(4 + bytes);
+                for (int i = 0; i < bytes; ++i)
+                    mask[4 + i] = char((m >> (24 - 8 * i)) & 0xFF);
+                body += mask;
+                addrs |= RTA_NETMASK;
+            }
+            rt_msghdr h{};
+            h.rtm_version = RTM_VERSION;
+            h.rtm_type = RTM_GET;
+            h.rtm_flags = flags | RTF_UP;
+            h.rtm_index = u_short(index);
+            h.rtm_addrs = addrs;
+            h.rtm_msglen = u_short(sizeof(h) + size_t(body.size()));
+            return QByteArray(reinterpret_cast<const char *>(&h), sizeof(h)) + body;
+        };
+        const quint32 gw = 0xC0A80001u; // 192.168.0.1
+        QByteArray dump;
+        dump += entry(RTF_GATEWAY | RTF_STATIC, FakeKernel::kUp, 0, gw, 0);                              // the default
+        dump += entry(RTF_GATEWAY | RTF_STATIC | RTF_IFSCOPE, FakeKernel::kUp, 0, gw, 1);                // a scoped half
+        dump += entry(RTF_GATEWAY | RTF_STATIC, FakeKernel::kUp, 0x5FA70000u, gw, 16);                   // 95.167.0.0/16
+        dump += entry(RTF_GATEWAY | RTF_STATIC, FakeKernel::kUp, 0x02380000u, gw, 13);                   // 2.56.0.0/13
+        dump += entry(RTF_GATEWAY | RTF_STATIC | RTF_HOST, FakeKernel::kUp, 0x4D580808u, gw, 32);        // 77.88.8.8 host
+        dump += entry(RTF_GATEWAY | RTF_STATIC, FakeKernel::kUp, 0x0A000000u, 0x0A210002u, 8);           // via the tun gw
+        // Review F1 (a prefix already in the table is never the session's): an interface route blocks an add as well -
+        // it is in the table with no gateway; a cloned host route is replaced by an add - it is not.
+        dump += entry(RTF_STATIC | RTF_CLONING, FakeKernel::kUp, 0xC0A80000u, 0xC0A8000Au, 24);          // en0's subnet
+        dump += entry(RTF_GATEWAY | RTF_HOST | RTF_WASCLONED, FakeKernel::kUp, 0x08080808u, gw, 32);     // cloned 8.8.8.8
+        const QList<SessionRoute> live = tribeUnscopedRoutes(dump);
+        CHECK_EQ(int(live.size()), 5);
+        CHECK(live.contains(SessionRoute{ 0xC0A80000u, 24, 0 }));
+        CHECK(live.contains(SessionRoute{ 0x5FA70000u, 16, gw }));
+        CHECK(live.contains(SessionRoute{ 0x02380000u, 13, gw }));
+        CHECK(live.contains(SessionRoute{ 0x4D580808u, 32, gw }));
+        CHECK(live.contains(SessionRoute{ 0x0A000000u, 8, 0x0A210002u }));
+        // What RouterMac was asked for is what the table shows: the record and the table speak the same routes.
+        const QList<SessionRoute> asked = sessionRoutesOf(QStringLiteral("192.168.0.1"),
+                                                          { QStringLiteral("95.167.0.0/16"), QStringLiteral("2.56.0.0/13"),
+                                                            QStringLiteral("77.88.8.8") });
+        CHECK_EQ(int(sessionRoutesToRecover(asked, live).size()), 3);
+    }
+    {
         FakeKernel k; // a delete that fails stays recorded and is retried by the next recovery
         k.defaultOff();
         k.awgTunnel();
