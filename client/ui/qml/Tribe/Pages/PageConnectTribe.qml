@@ -116,7 +116,6 @@ PageType {
     signal requestNotifications()
     signal requestAdminServers()  // AVPN: админ-просмотр пула нод (только Dev.adminMode)
     signal requestServerPicker()  // AVPN: страница выбора сервера (замена шторки TribeNodeSheet)
-    signal requestSupportChat(string draft)  // AVPN (store-flow 2026-07-11): CTA мобилок → чат с черновиком
     signal requestDoctor()        // AVPN (Доктор v1): кнопка «Доктор» → попап диагностики (хост PageStart)
     signal requestScanner()       // AVPN (Scanner): the home button «Сканер» -> PageScannerTribe on its choice, no scan (owner 02.12, after 145)
     signal requestScannerPage()   // AVPN (Scanner): the server card -> PageScannerTribe on its choice, no scan (owner 02.12)
@@ -206,10 +205,24 @@ PageType {
     // AVPN (store-flow, 2026-07-09): store-сборка (-DTRIBE_STORE_BUILD=ON) — золотая CTA ведёт
     // НЕ в web-кабинет, а в Настройки на карточку «Активировать ключ» (+ чат поддержки там же).
     readonly property bool storeBuild:    root.hasEngine && TribeEngine.storeBuild === true
-    // Решение владельца 2026-07-11: на iOS/Android оплата ТОЛЬКО через чат поддержки (все сборки) —
-    // золотая CTA открывает чат с черновиком «Хочу продлить доступ» (отправляет юзер САМ, автоответчик
-    // бэка отвечает персональной ссылкой). Web-кабинет из приложения — только desktop.
-    readonly property bool mobilePlatform: Qt.platform.os === "ios" || Qt.platform.os === "android"
+    // AVPN (payment, owner 09.12, release 147): every renewal button on every platform opens the web cabinet
+    // through the one-time web link (POST /v1/cabinet/web-link, intent=renew) - the mobile route to the support
+    // chat with a draft (owner 11.07) is gone. One path: the server's access.cta when present (kind "info" = words
+    // only, a Play build always gets it), else the gold button below; a store build without the server's word goes
+    // to Settings (no payment surface). ctaLinking guards a double tap until cabinetLinkReady (always emitted,
+    // a failure or 403 brings the fallback URL).
+    function openRenewal() {
+        if (root.ctaLinking) return
+        if (!(root.hasEngine && typeof TribeEngine.requestCabinetLink === "function")) {
+            // dev preview without the engine: the bare cabinet in the system language; the domain is
+            // TribeEngine.cabinetUrl (server-driven urls.cabinet), the literal only without the engine
+            Qt.openUrlExternally((root.hasEngine ? TribeEngine.cabinetUrl : "https://tribevpn.com/account")
+                                 + "?intent=renew&lang=" + Qt.locale().name.split("_")[0])
+            return
+        }
+        root.ctaLinking = true
+        TribeEngine.requestCabinetLink("renew")   // the answer always comes in onCabinetLinkReady
+    }
     // AVPN: триал/подписка исчерпаны → монетизационный CTA «Получить ключ» вместо ротации.
     // Исчерпан, если: подписка неактивна, ИЛИ дней не осталось (0), ИЛИ лимит трафика выбран.
     // Гейт daysLeft >= 0: ПОКА данные не загружены (пустой снапшот, daysLeft = -1) CTA не показываем —
@@ -1480,10 +1493,9 @@ PageType {
             note: String(root.accessCta.note || "") !== "" ? String(root.accessCta.note) : qsTr("Тарифы и оплата — на сайте tribevpn.com")
             interactive: String(root.accessCta.kind || "") !== "info"
             onClicked: {
-                if (!root.hasEngine || root.ctaLinking) return
+                if (root.ctaLinking) return
                 Haptic.play("medium")
-                root.ctaLinking = true
-                TribeEngine.requestCabinetLink("renew")   // the answer comes in onCabinetLinkReady (ctaLinking)
+                root.openRenewal()
             }
         }
 
@@ -1511,17 +1523,12 @@ PageType {
                 }
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    // мобилки: CTA ведёт в чат — текст честный вопрос (он же уходит черновиком);
-                    // desktop: кнопка открывает кабинет — повелительная форма.
+                    // the button opens the cabinet on every platform (owner 09.12) - the imperative form everywhere.
                     // AVPN backend-first-3 (Task 7): текст server-driven (TribeEngine.hotTexts,
                     // strings.cta_*_<lang> через localizedOr) — фолбэк = прежний вкомпиленный qsTr.
                     text: root.ctaTrafficOnly
-                          ? (root.mobilePlatform
-                             ? ((root.hasEngine && TribeEngine.hotTexts["cta_how_traffic"]) ? TribeEngine.hotTexts["cta_how_traffic"] : qsTr("Как продлить трафик?"))
-                             : ((root.hasEngine && TribeEngine.hotTexts["cta_renew_traffic"]) ? TribeEngine.hotTexts["cta_renew_traffic"] : qsTr("Продлить трафик")))
-                          : (root.mobilePlatform
-                             ? ((root.hasEngine && TribeEngine.hotTexts["cta_how_access"]) ? TribeEngine.hotTexts["cta_how_access"] : qsTr("Как продлить доступ?"))
-                             : ((root.hasEngine && TribeEngine.hotTexts["cta_renew_access"]) ? TribeEngine.hotTexts["cta_renew_access"] : qsTr("Продлить доступ")))
+                          ? ((root.hasEngine && TribeEngine.hotTexts["cta_renew_traffic"]) ? TribeEngine.hotTexts["cta_renew_traffic"] : qsTr("Продлить трафик"))
+                          : ((root.hasEngine && TribeEngine.hotTexts["cta_renew_access"]) ? TribeEngine.hotTexts["cta_renew_access"] : qsTr("Продлить доступ"))
                     color: Theme.color.bg900
                     font.family: Theme.font.body; font.pixelSize: Theme.font.bodyM; font.weight: Theme.font.wBold
                 }
@@ -1529,41 +1536,14 @@ PageType {
             MouseArea {
                 id: ctaMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                 onClicked: {
-                    // AVPN (store-flow 2026-07-11): iOS/Android — оплата ТОЛЬКО через чат поддержки
-                    // (все сборки, единый UX с полиси сторов): черновик «Хочу продлить доступ»
-                    // отправляет юзер сам → автоответчик бэка присылает персональную ссылку.
-                    if (root.mobilePlatform) {
-                        // черновик = текст кнопки (кнопка-вопрос отправляет ровно этот вопрос) —
-                        // поэтому тот же hotTexts-оверрайд, что у надписи (Task 7), иначе инвариант
-                        // «уходит ровно этот вопрос» ломался бы при серверном тексте;
-                        // «продл»/«renew»/«renov» распознаёт интент-гейт автоответчика (PR #298)
-                        root.requestSupportChat(root.ctaTrafficOnly
-                                                ? ((root.hasEngine && TribeEngine.hotTexts["cta_how_traffic"]) ? TribeEngine.hotTexts["cta_how_traffic"] : qsTr("Как продлить трафик?"))
-                                                : ((root.hasEngine && TribeEngine.hotTexts["cta_how_access"]) ? TribeEngine.hotTexts["cta_how_access"] : qsTr("Как продлить доступ?")))
-                        return
-                    }
-                    // Desktop store-сборок нет, но контракт сохраняем: НИКАКИХ платёжных переходов.
+                    // Store builds (Google Play / App Store) have no payment surface: Settings, the «Активировать
+                    // ключ» card. Everything else - the one path (openRenewal): the one-time web link, intent=renew.
+                    // Оплата — ВНЕШНИЙ сайт (Apple §10: в апке нет цен/IAP); wl-токен вместо JWT в query. // AVPN
                     if (root.storeBuild) {
                         root.requestSettings()
                         return
                     }
-                    // Оплата — ВНЕШНИЙ сайт (Apple §10: в апке нет цен/IAP). Одноразовый web-link
-                    // (POST /v1/cabinet/web-link, авто-логин, TTL ~90с) вместо JWT в query —
-                    // долгоживущий токен не светится в истории браузера/логах. Устройство вшито в сам
-                    // wl-токен (дни зачислятся на ЭТО устройство). Ошибка/нет движка → голый кабинет. // AVPN
-                    if (root.hasEngine && typeof TribeEngine.requestCabinetLink === "function") {
-                        if (root.ctaLinking) return
-                        root.ctaLinking = true
-                        // intent=renew: с золотой CTA кабинет сразу выдвигает шит тарифов
-                        // (из «Управлять подпиской» в Настройках — чистый ЛК, без intent). // AVPN
-                        TribeEngine.requestCabinetLink("renew")  // ответ всегда придёт в onCabinetLinkReady
-                    } else {
-                        // без движка язык приложения недоступен — берём язык системы (сайт провалидирует);
-                        // домен — TribeEngine.cabinetUrl (server-driven urls.cabinet), литерал ТОЛЬКО
-                        // в dev-превью без движка. // AVPN backend-first (Task 9)
-                        Qt.openUrlExternally((root.hasEngine ? TribeEngine.cabinetUrl : "https://tribevpn.com/account")
-                                             + "?intent=renew&lang=" + Qt.locale().name.split("_")[0])
-                    }
+                    root.openRenewal()
                 }
             }
         }

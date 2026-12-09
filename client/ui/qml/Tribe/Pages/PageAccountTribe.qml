@@ -75,10 +75,13 @@ PageType {
     // POST /v1/cabinet/web-link) и открытие web-кабинета во ВНЕШНЕМ браузере (НЕ webview — §3.1.1).
     // В store-сборке кнопки НЕТ (compile-time, см. storeBuild) — бейдж-инфо подписки остаётся,
     // путь продления = карточка «Активировать ключ» + чат поддержки (store-flow).
-    // Решение владельца 2026-07-11: на iOS/Android кнопки веб-кабинета НЕТ ни в какой сборке
-    // (оплата на мобилках — только через чат поддержки, store-flow); десктоп — как раньше.
-    readonly property bool mobilePlatform: Qt.platform.os === "ios" || Qt.platform.os === "android"
-    readonly property bool manageSubEnabled: !root.storeBuild && !root.mobilePlatform
+    // AVPN (payment, owner 09.12, release 147): the button is on every platform (iOS and Android too - the mobile
+    // chat-only rule of 11.07 is gone). Hidden when the server's renewal button says "info" (access.cta.kind: the
+    // App Store fallback tiers_cta_kind_<platform>, always on a Google Play build) - words only, no cabinet link.
+    readonly property var accessCta: (root.hasEngine && TribeEngine.tierAccess && TribeEngine.tierAccess.cta)
+                                     ? TribeEngine.tierAccess.cta : ({})
+    readonly property bool ctaInfoOnly: root.accessCta.present === true && String(root.accessCta.kind || "") === "info"
+    readonly property bool manageSubEnabled: !root.storeBuild && !root.ctaInfoOnly
     property bool cabinetLinking: false   // loading кнопки; сбрасывается в onCabinetLinkReady (приходит всегда)
 
     // Язык приложения → веб-страницы (ЛК/legal) открываются на нём же (i18n сайта, 2026-07-07).
