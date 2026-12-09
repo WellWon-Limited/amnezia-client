@@ -94,6 +94,12 @@ public:
     // queued VpnConnection::setConnectionState(Error) - no new state anywhere.
     void configureUpstream(QNetworkAccessManager *nam, std::function<QString()> directBase,
                            const QString &pubKeyHex, std::function<QString()> token);
+    // Review round 2 of the RU split (F1): the facts of a provider session's tunnel API hosts against the seeded ranges,
+    // asked right before every provider connect (the engine owns the carve, the lookups and the seed). Unset = Clear.
+    void setRuSplitApiHostGate(std::function<avpn::RuSplitApiHosts(const QStringList &tunnelApiBases)> gate)
+    {
+        m_ruSplitApiHostGate = std::move(gate);
+    }
     void setUpstreamStartFailureSink(std::function<void(const QString &, const QString &)> sink)
     {
         m_upStartFailureSink = std::move(sink);
@@ -205,7 +211,8 @@ private slots:
 private:
     bool invokeConnect(const QJsonObject &cfg, const QString &serverId, amnezia::DockerContainer container);
     TunnelResult upUpstream(const Subscription &sub, const SubscriptionNode &node);
-    avpn::RuSplitDecision applyRuSplit(const SubscriptionNode &node, bool xray, bool provider); // release 147
+    // release 147; apiHostsClear: review round 2, F1 (ruSplitApiHostsCheck of the provider session's tunnel API hosts)
+    avpn::RuSplitDecision applyRuSplit(const SubscriptionNode &node, bool xray, bool provider, bool apiHostsClear = true);
     void applyUpstreamEvents(const QVector<UpstreamOwnerEvent> &events);
     void bringUpUpstream(const UpstreamOwnerEvent &e);
     void failUpstreamStart(const QString &code, const QString &detail = QString());
@@ -238,6 +245,7 @@ private:
     avpn::RuSplitDecision m_upRuSplit;             // release 147: the RU split of that session (RuSplitPolicy.h)
     std::optional<StandbyPack> m_standbyPack;
     std::function<void(const QString &, const QString &)> m_upStartFailureSink;
+    std::function<avpn::RuSplitApiHosts(const QStringList &)> m_ruSplitApiHostGate; // review round 2, F1
 };
 
 } // namespace avpn

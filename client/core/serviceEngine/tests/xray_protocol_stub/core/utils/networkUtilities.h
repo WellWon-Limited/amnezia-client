@@ -9,7 +9,13 @@ class NetworkUtilities
 {
 public:
     static QString getIPAddress(const QString &host) { return host; }
-    static QPair<QString, QNetworkInterface> getGatewayAndIface() { return { QStringLiteral("192.0.2.254"), QNetworkInterface() }; }
+    // The uplink gateway the lookups return; a test changes it to play a network change (release 147, review round 2 F3).
+    static QString &testGateway()
+    {
+        static QString gw = QStringLiteral("192.0.2.254");
+        return gw;
+    }
+    static QPair<QString, QNetworkInterface> getGatewayAndIface() { return { testGateway(), QNetworkInterface() }; }
     static int AdapterIndexTo(const QHostAddress &) { return -1; }
 };
 #endif

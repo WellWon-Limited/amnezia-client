@@ -125,11 +125,15 @@ public:
         return pid;
     }
     QList<QPair<QString, QStringList>> routeAdds; // release 147: every routeAddList (gateway, ranges)
+    // release 147, review round 2 F2: the count a routeAddList answers (default: every route placed)
+    std::function<int(const QString &, const QStringList &)> routeAddAnswer;
     int routeAddList(const QString &gw, const QStringList &ips) override
     {
         routeAdds.append({ gw, ips });
-        return note("routeAddList"), int(ips.size());
+        note("routeAddList");
+        return routeAddAnswer ? routeAddAnswer(gw, ips) : int(ips.size());
     }
+    void playNetworkChanged() { emit networkChanged(); } // release 147, review round 2 F3
     bool clearSavedRoutes() override { return note("clearSavedRoutes"); }
     bool routeDeleteList(const QString &, const QStringList &) override { return note("routeDeleteList"); }
     bool flushDns() override { return note("flushDns"); }
@@ -326,8 +330,15 @@ static void serviceGone(FakeService &svc)
 //   E7  split: the 8 tunnel routes via the tun gateway, then the IPv4 ranges (IPv6 dropped, duplicates once) via the
 //       uplink gateway, and the session reaches Connected;
 //   E8  full tunnel (splitTunnelType 0): the 8 tunnel routes only - exactly as before 147;
-//   E9  split with an empty list: the tunnel routes, no bypass call, the start goes on.
-static QList<QPair<QString, QStringList>> routesOfStart(FakeService &svc, const QJsonObject &cfg)
+//   E9  split with an empty list: the tunnel and resolver routes, no bypass call, the start goes on.
+// Review round 2 of the RU split:
+//   E10 (F2) the resolvers' host routes into the tunnel come before the RU ranges (E7's order); they failed -> no RU
+//       ranges at all, the session is a full tunnel and still reaches Connected;
+//   E11 (F3) the uplink gateway is gone between construction and the routing (a network change during the start): no
+//       RU ranges on the old gateway - full tunnel; the next network change places them on the new gateway, once; a
+//       network change after the session ended places nothing.
+static QList<QPair<QString, QStringList>> routesOfStart(FakeService &svc, const QJsonObject &cfg,
+                                                        const std::function<void(XrayProtocol *)> &whileConnected = {})
 {
     svc.createTunOk = true;
     svc.failCreateProcess = false;
@@ -339,6 +350,8 @@ static QList<QPair<QString, QStringList>> routesOfStart(FakeService &svc, const 
         return {};
     tun->writeErr(kStackLine);
     CHECK(waitFor([&]() { return proto->connectionState() == Vpn::ConnectionState::Connected; }));
+    if (whileConnected)
+        whileConnected(proto.get());
     const auto adds = svc.routeAdds;
     proto->stop();
     pump(100);
@@ -356,15 +369,92 @@ static void ruSplitRoutes(FakeService &svc)
     split.insert(amnezia::configKey::splitTunnelType, 2);
     split.insert(amnezia::configKey::splitTunnelSites,
                  QJsonArray{ "95.167.0.0/16", "94.25.0.0/16", "2a02:6b8::/32", "95.167.0.0/16", "77.88.8.0/24" });
+    const QStringList dnsHosts = { "1.1.1.1", "1.0.0.1" }; // protocolConfig's dns1 / dns2
+    const QStringList ruRanges = { "95.167.0.0/16", "94.25.0.0/16", "77.88.8.0/24" };
     auto adds = routesOfStart(svc, split);
-    CHECK(adds.size() == 2);
-    if (adds.size() == 2) {
+    CHECK(adds.size() == 3);
+    if (adds.size() == 3) {
         CHECK(adds[0].first == tunGw && adds[0].second == tunnel);
-        CHECK(adds[1].first == uplinkGw);
-        CHECK(adds[1].second == (QStringList{ "95.167.0.0/16", "94.25.0.0/16", "77.88.8.0/24" }));
+        CHECK(adds[1].first == tunGw && adds[1].second == dnsHosts); // F2: the resolvers into the tunnel, first
+        CHECK(adds[2].first == uplinkGw);
+        CHECK(adds[2].second == ruRanges);
     }
     std::fprintf(stderr, "E7 RU split: %lld route calls, bypass ranges %lld via %s\n", (long long)adds.size(),
-                 adds.size() == 2 ? (long long)adds[1].second.size() : -1LL, qPrintable(uplinkGw));
+                 adds.size() == 3 ? (long long)adds[2].second.size() : -1LL, qPrintable(uplinkGw));
+
+    // E10 (F2): the resolvers' routes failed -> no RU range is placed; the session is a full tunnel
+    svc.routeAddAnswer = [&](const QString &gw, const QStringList &ips) {
+        return gw == tunGw && ips == dnsHosts ? 1 : int(ips.size());
+    };
+    adds = routesOfStart(svc, split);
+    svc.routeAddAnswer = nullptr;
+    CHECK(adds.size() == 2);
+    if (adds.size() == 2)
+        CHECK(adds[0].second == tunnel && adds[1].second == dnsHosts);
+    for (const auto &a : adds)
+        CHECK(a.first != uplinkGw);
+    std::fprintf(stderr, "E10 resolvers' routes failed: %lld route calls, none via the uplink\n", (long long)adds.size());
+
+    // E11 (F3): the gateway of the construction is gone at the routing - no ranges on it; the next network change
+    // places them on the new gateway, once
+    const QString newGw = QStringLiteral("198.51.100.1");
+    QList<QPair<QString, QStringList>> afterChange;
+    int afterSecondChange = -1;
+    {
+        svc.createTunOk = true;
+        svc.failCreateProcess = false;
+        svc.routeAdds.clear();
+        NetworkUtilities::testGateway() = uplinkGw;
+        auto proto = std::make_unique<XrayProtocol>(split); // constructed on the old network
+        NetworkUtilities::testGateway() = QString();          // the network goes during the start
+        FakeProcess *tun = startTun(svc, proto.get());
+        CHECK(tun != nullptr);
+        if (tun) {
+            tun->writeErr(kStackLine);
+            CHECK(waitFor([&]() { return proto->connectionState() == Vpn::ConnectionState::Connected; }));
+            adds = svc.routeAdds;
+            CHECK(adds.size() == 2); // the tunnel and the resolvers only
+            for (const auto &a : adds)
+                CHECK(a.first == tunGw);
+            svc.playNetworkChanged(); // a change that still brings no IPv4 gateway: nothing yet
+            pump(200);
+            CHECK(svc.routeAdds.size() == 2);
+            NetworkUtilities::testGateway() = newGw;
+            svc.playNetworkChanged();
+            CHECK(waitFor([&]() { return svc.routeAdds.size() == 3; }, 3000));
+            afterChange = svc.routeAdds.mid(2);
+            CHECK(afterChange.size() == 1 && afterChange[0].first == newGw && afterChange[0].second == ruRanges);
+            svc.playNetworkChanged(); // placed once
+            pump(200);
+            afterSecondChange = int(svc.routeAdds.size());
+            CHECK(afterSecondChange == 3);
+        }
+        proto->stop();
+        pump(100);
+    }
+    // a session that ended without a gateway: a later network change places nothing
+    {
+        svc.routeAdds.clear();
+        NetworkUtilities::testGateway() = QString();
+        auto proto = std::make_unique<XrayProtocol>(split);
+        FakeProcess *tun = startTun(svc, proto.get());
+        CHECK(tun != nullptr);
+        if (tun) {
+            tun->writeErr(kStackLine);
+            CHECK(waitFor([&]() { return proto->connectionState() == Vpn::ConnectionState::Connected; }));
+        }
+        proto->stop();
+        pump(100);
+        const int before = int(svc.routeAdds.size());
+        NetworkUtilities::testGateway() = newGw;
+        svc.playNetworkChanged();
+        pump(300);
+        CHECK(int(svc.routeAdds.size()) == before);
+    }
+    NetworkUtilities::testGateway() = uplinkGw;
+    std::fprintf(stderr, "E11 gateway gone at the start: ranges after the change via %s (%lld calls), total %d\n",
+                 afterChange.isEmpty() ? "-" : qPrintable(afterChange[0].first), (long long)afterChange.size(),
+                 afterSecondChange);
 
     QJsonObject full = protocolConfig();
     full.insert(amnezia::configKey::splitTunnelType, 0);
@@ -376,7 +466,10 @@ static void ruSplitRoutes(FakeService &svc)
     empty.insert(amnezia::configKey::splitTunnelType, 2);
     empty.insert(amnezia::configKey::splitTunnelSites, QJsonArray{ "2a02:6b8::/32" });
     adds = routesOfStart(svc, empty);
-    CHECK(adds.size() == 1 && adds[0].first == tunGw && adds[0].second == tunnel);
+    // the tunnel routes and the resolvers' (the split mode places them itself), no bypass call
+    CHECK(adds.size() == 2 && adds[0].first == tunGw && adds[0].second == tunnel);
+    if (adds.size() == 2)
+        CHECK(adds[1].first == tunGw && adds[1].second == dnsHosts);
     std::fprintf(stderr, "E9 split without IPv4 ranges: %lld route call(s), the start goes on\n", (long long)adds.size());
 }
 

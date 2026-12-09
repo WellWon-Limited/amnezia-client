@@ -65,6 +65,12 @@ int main()
     CHECK(roundSpanTooLong(1000000, 999000), "span: the wall clock went back -> dropped (no verdict on a broken clock)");
     CHECK(!roundSpanTooLong(0, 5000000), "span: no recorded start -> nothing to judge");
 
+    // Release 147, review round 2 (F5): the mobile app states -> suspend / resume of the check
+    CHECK(appStateEdge(Qt::ApplicationActive) == AppStateEdge::Resume, "app state: Active -> resume");
+    CHECK(appStateEdge(Qt::ApplicationSuspended) == AppStateEdge::Suspend, "app state: Suspended -> suspend");
+    CHECK(appStateEdge(Qt::ApplicationHidden) == AppStateEdge::Suspend, "app state: Hidden -> suspend");
+    CHECK(appStateEdge(Qt::ApplicationInactive) == AppStateEdge::None, "app state: Inactive (switcher) -> nothing");
+
     // Release 147: the session facts of a report (transport, node kind, the split's mechanism)
     const QJsonObject provider{{QStringLiteral("proto"), QStringLiteral("xray")}, {QStringLiteral("upstream"), true},
                                {QStringLiteral("split_on"), true}, {QStringLiteral("split_mech"), QStringLiteral("routes")},

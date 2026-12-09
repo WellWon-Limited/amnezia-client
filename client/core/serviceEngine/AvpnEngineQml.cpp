@@ -751,6 +751,9 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                 noticeUpstreamLeft(code);
         });
     });
+    // RU split review round 2 (F1): a provider start asks, right before its connect, whether its tunnel API hosts are
+    // outside the ranges it will install (ruSplitApiHostGate).
+    m_tunnel.setRuSplitApiHostGate([this](const QStringList &bases) { return ruSplitApiHostGate(bases); });
     connect(&m_tunnel, &avpn::VpnConnectionTunnelControl::upstreamLeaveRequested, this,
             [this](const QString &code, const QString &detail) {
                 QTimer::singleShot(0, this, [this, code, detail]() { onUpstreamLeave(code, detail); });
@@ -940,9 +943,10 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
 #if defined(Q_OS_IOS) || defined(Q_OS_ANDROID)
     if (auto *guiApp = qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
         connect(guiApp, &QGuiApplication::applicationStateChanged, m_ruSentinel, [this](Qt::ApplicationState st) {
-            if (st == Qt::ApplicationActive)
+            const auto edge = avpn::rusentinel::appStateEdge(st);
+            if (edge == avpn::rusentinel::AppStateEdge::Resume)
                 m_ruSentinel->noteResumed();
-            else if (st == Qt::ApplicationSuspended || st == Qt::ApplicationHidden)
+            else if (edge == avpn::rusentinel::AppStateEdge::Suspend)
                 m_ruSentinel->noteSuspended();
         });
     }
@@ -2851,6 +2855,54 @@ void AvpnEngineQml::carveTunnelApiHost(const QString &base)
     const QString host = QUrl(base).host();
     if (!host.isEmpty() && !m_apiCarveHostsAsked.contains(host.toLower()))
         resolveApiCarveHosts({host});
+}
+
+// RU split review round 2 (F1): the carve above is asynchronous (a lookup, then the next seed) - a lease whose
+// tunnel_api_base host differs from the standby pack's, or a pack whose lookup is still in flight, would otherwise reach
+// a provider start with its address inside an installed RU range, and the session's first /v1/probe (every platform) or
+// renewal (macOS) would leave outside the tunnel. Asked by VpnConnectionTunnelControl::bringUpUpstream right before the
+// connect: every host joins the carve list; with all addresses known the seed is brought up to date (applyRuBypassSplit
+// reseeds only when apiCarveIps() changed - its stamp) and the store's list - exactly what this start installs - is
+// checked (ruSplitApiHostsCheck). Unresolved or still inside a range: that session starts as a full tunnel; the lookup
+// asked here serves the next start.
+avpn::RuSplitApiHosts AvpnEngineQml::ruSplitApiHostGate(const QStringList &bases)
+{
+    QList<QStringList> ipsPerHost;
+    QStringList missing, askAgain;
+    for (const QString &base : bases) {
+        const QString host = QUrl(base).host().toLower();
+        if (host.isEmpty())
+            continue;
+        const bool askedBefore = m_apiCarveHostsAsked.contains(host);
+        carveTunnelApiHost(base); // a literal is recorded at once; a new name is looked up
+        const QStringList ips = m_apiHostIpsByHost.value(host);
+        if (ips.isEmpty()) {
+            missing << host;
+            if (askedBefore)
+                askAgain << host; // an earlier answer was dropped (not public) or has not come
+        }
+        ipsPerHost << ips;
+    }
+    if (!missing.isEmpty()) {
+        if (!askAgain.isEmpty())
+            resolveApiCarveHosts(askAgain);
+        reliabilityEvent(QStringLiteral("rusplit_api_host state=unresolved hosts=%1").arg(missing.size()));
+        return avpn::RuSplitApiHosts::Unresolved;
+    }
+    if (ipsPerHost.isEmpty() || !m_store)
+        return avpn::RuSplitApiHosts::Clear;
+    applyRuBypassSplit();
+    QStringList ranges;
+    const QVariantMap sites = m_store->vpnSites(amnezia::RouteMode::VpnAllExceptSites);
+    for (auto it = sites.cbegin(); it != sites.cend(); ++it) {
+        ranges << it.key();
+        ranges << SecureAppSettingsRepository::siteIpList(it.value());
+    }
+    const avpn::RuSplitApiHosts st = avpn::ruSplitApiHostsCheck(ipsPerHost, ranges);
+    if (st != avpn::RuSplitApiHosts::Clear)
+        reliabilityEvent(QStringLiteral("rusplit_api_host state=%1 hosts=%2")
+                             .arg(avpn::ruSplitApiHostsName(st)).arg(ipsPerHost.size()));
+    return st;
 }
 
 void AvpnEngineQml::rebuildApiCarveOut()

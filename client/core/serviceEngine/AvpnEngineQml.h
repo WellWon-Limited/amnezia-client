@@ -1443,6 +1443,8 @@ private:
     void resolveApiCarveHosts(const QStringList &hosts);
     // Release 147 (F6): the host of a provider session's tunnel_api_base joins the carve list (§14.5).
     void carveTunnelApiHost(const QString &base);
+    // RU split review round 2 (F1): a provider start's tunnel API hosts against the ranges it installs (bringUpUpstream).
+    avpn::RuSplitApiHosts ruSplitApiHostGate(const QStringList &bases);
     // Device round air-I review F4: the hosts asked before without a public address yet, asked again (api_reset owner).
     void resolveApiCarveHostsStillMissing();
     // ЕДИНЫЙ список carve-IP (вкомпиленный фолбэк + m_apiHostIps) — для выреза И для стампа сева

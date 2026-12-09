@@ -716,7 +716,8 @@ void VpnConnectionTunnelControl::configureUpstream(QNetworkAccessManager *nam, s
 // Release 147 (RuSplitPolicy.h): the RU-split decision of one start and its store write - the one place every start
 // passes (own AmneziaWG and Xray in up(), provider Xray in upUpstream / bringUpUpstream). The list itself is the seed
 // of applyRuBypassSplit (never_bypass filtered, the control plane and tunnel API hosts carved out, §14.5).
-avpn::RuSplitDecision VpnConnectionTunnelControl::applyRuSplit(const SubscriptionNode &node, bool xray, bool provider)
+avpn::RuSplitDecision VpnConnectionTunnelControl::applyRuSplit(const SubscriptionNode &node, bool xray, bool provider,
+                                                               bool apiHostsClear)
 {
     const QSettings s;
     avpn::RuSplitInputs in;
@@ -726,11 +727,13 @@ avpn::RuSplitDecision VpnConnectionTunnelControl::applyRuSplit(const Subscriptio
     in.xray = xray;
     in.provider = provider;
     in.platform = avpn::ruSplitPlatformHere();
+    in.apiHostsClear = apiHostsClear;
     const avpn::RuSplitDecision d = avpn::ruSplitDecide(in);
     if (m_appStore) {
-        if (d.on())
+        const avpn::RuSplitStoreWrite w = avpn::ruSplitStoreWrite(d);
+        if (w.setExceptSites)
             m_appStore->setRouteMode(amnezia::RouteMode::VpnAllExceptSites);
-        m_appStore->setSitesSplitTunnelingEnabled(d.on());
+        m_appStore->setSitesSplitTunnelingEnabled(w.splitEnabled);
     }
     return d;
 }
@@ -966,8 +969,24 @@ void VpnConnectionTunnelControl::bringUpUpstream(const UpstreamOwnerEvent &e)
     m_lastConfigReport.insert(QStringLiteral("stage"), e.provisional ? QStringLiteral("provisional")
                                                                        : QStringLiteral("granted"));
     // Release 147: the RU split of this start, decided again right before the connect (see upUpstream).
-    m_upRuSplit = applyRuSplit(m_upStub, /*xray=*/true, /*provider=*/true);
+    // Review round 2 (F1): the session's tunnel API hosts - the lease's tunnel_api_base and, for a provisional start, the
+    // standby pack entry's - must be outside the ranges this start installs: its first /v1/probe (every platform) and
+    // its renewals (macOS) are app sockets to that host. The engine's gate carves them into the seed when their
+    // addresses are known; a host still unresolved (a lease host the pack did not name, a lookup in flight) or one
+    // still inside a range starts this session as a full tunnel (split_off=api_host). The next start decides anew.
+    QStringList apiBases;
+    for (const QString &b : { m_upOwner.tunnelApiBase(), m_upOwner.sessionTunnelBase() }) {
+        if (!b.isEmpty() && !apiBases.contains(b))
+            apiBases << b;
+    }
+    const avpn::RuSplitApiHosts apiHosts =
+            m_ruSplitApiHostGate && !apiBases.isEmpty() ? m_ruSplitApiHostGate(apiBases) : avpn::RuSplitApiHosts::Clear;
+    m_upRuSplit = applyRuSplit(m_upStub, /*xray=*/true, /*provider=*/true, apiHosts == avpn::RuSplitApiHosts::Clear);
+    if (m_upRuSplit.off == avpn::RuSplitOff::ApiHost)
+        qWarning().noquote() << "avpn upstream: RU split off for this session - tunnel API host"
+                             << avpn::ruSplitApiHostsName(apiHosts);
     avpn::insertRuSplitReport(m_lastConfigReport, m_upRuSplit);
+    m_lastConfigReport.insert(QStringLiteral("split_api_host"), avpn::ruSplitApiHostsName(apiHosts));
     m_lastConfigReport.insert(QStringLiteral("ru_node"), avpn::ruExitOf(m_upStub.countryCode));
     m_lastConfigReport.insert(QStringLiteral("split_dns"), false);
     m_lastConfigReport.insert(QStringLiteral("dns_fwd"), false);

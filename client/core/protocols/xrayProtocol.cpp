@@ -65,14 +65,26 @@ static QStringList avpnXrayBypassRanges(const QJsonObject &rawConfig)
 }
 
 // AVPN (release 147): the IPv4 gateway of the uplink now (the service pins the core's sockets to the same default-route
-// interface at xrayStart); the one taken at construction when the lookup gives none or an IPv6 one.
-static QString avpnXrayUplinkGateway(const QString &atConstruction)
+// interface at xrayStart). Review round 2 (F3): never an older one - the gateway taken at construction belongs to the
+// network of that moment, and a network change during the start would put the RU ranges on a gateway that is gone. No
+// IPv4 gateway now = no RU ranges now (the session is a full tunnel); the next network change places them
+// (avpnPlacePendingBypass), as the AmneziaWG daemon's route monitor does.
+static QString avpnXrayUplinkGateway()
 {
-    for (const QString &gw : { NetworkUtilities::getGatewayAndIface().first, atConstruction }) {
-        if (QHostAddress(gw).protocol() == QAbstractSocket::IPv4Protocol)
-            return gw;
+    const QString gw = NetworkUtilities::getGatewayAndIface().first;
+    return QHostAddress(gw).protocol() == QAbstractSocket::IPv4Protocol ? gw : QString();
+}
+
+// AVPN (release 147, review round 2 F2): the session's resolvers as host routes - the addresses updateResolvers set on
+// the tun (dns1, dns2 unless the Amnezia DNS). IPv4 only (RouterMac).
+static QStringList avpnXrayDnsHosts(const QList<QHostAddress> &dns)
+{
+    QStringList out;
+    for (const QHostAddress &a : dns) {
+        if (a.protocol() == QAbstractSocket::IPv4Protocol && !out.contains(a.toString()))
+            out << a.toString();
     }
-    return QString();
+    return out;
 }
 #endif
 
@@ -190,6 +202,32 @@ void XrayProtocol::failSession(ErrorCode error)
         setLastError(error);
 }
 
+#ifdef Q_OS_MACOS
+// AVPN (release 147, review round 2 F3): a split session that started without an IPv4 uplink gateway is a full tunnel;
+// the service's next network change places its RU ranges on the gateway that network brings (once; still none - the
+// next change). The ranges are the session's: VpnConnection's Disconnected / Error clears them with the rest.
+void XrayProtocol::avpnPlacePendingBypass(quint64 session)
+{
+    if (m_session != session || !m_avpnBypassPending)
+        return;
+    const QString uplinkGw = avpnXrayUplinkGateway();
+    if (uplinkGw.isEmpty())
+        return;
+    m_avpnBypassPending = false;
+    QObject::disconnect(m_avpnNetworkChanged);
+    const QStringList ranges = avpnXrayBypassRanges(m_rawConfig);
+    const QPointer<XrayProtocol> self(this);
+    IpcClient::withInterface([&](QSharedPointer<IpcInterfaceReplica> iface) {
+        auto bypass = iface->routeAddList(uplinkGw, ranges);
+        const bool done = bypass.waitForFinished();
+        if (!self || m_session != session)
+            return;
+        qInfo().noquote() << "[xray] RU split: ranges on the uplink gateway after a network change"
+                          << (done ? bypass.returnValue() : -1) << "of" << ranges.size();
+    });
+}
+#endif
+
 bool XrayProtocol::endSession(bool reportDisconnected)
 {
     // AVPN (macOS quit and crash 24.11.2026): the session ends here, first of all for its own continuations
@@ -199,6 +237,10 @@ bool XrayProtocol::endSession(bool reportDisconnected)
     // Disconnected; it used to stop the core twice.
     ++m_session;
     const bool tearDown = std::exchange(m_sessionOpen, false);
+#ifdef Q_OS_MACOS
+    m_avpnBypassPending = false; // AVPN (release 147, F3): no RU ranges for a session that is over
+    QObject::disconnect(m_avpnNetworkChanged);
+#endif
     if (m_tun2socksReader) {
         m_tun2socksReader->stop();
         m_tun2socksReader->deleteLater();
@@ -502,13 +544,33 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                 // AVPN (release 147): the RU ranges, more specific than every tunnel route above, leave by the
                 // physical gateway. A failure here never fails the start: a range without its route simply stays in
                 // the tunnel (today's full tunnel), and the line says how many were placed.
+                // Review round 2 (F2): the resolvers' host routes into the tunnel come FIRST and are checked - a
+                // resolver inside an RU range (77.88.8.8) would otherwise answer foreign names past the tunnel from
+                // the moment the ranges are in until Connected. They failed: no RU ranges, the session stays a full
+                // tunnel. (VpnConnection's Connected no longer adds them for this mode.)
                 if (m_routeMode == amnezia::RouteMode::VpnAllExceptSites) {
                     if (ended()) return ErrorCode::NoError; // AVPN
+                    const QStringList dnsHosts = avpnXrayDnsHosts(m_dnsServers);
+                    bool dnsInTunnel = true;
+                    if (!dnsHosts.isEmpty()) {
+                        auto dnsRoutes = iface->routeAddList(m_vpnGateway, dnsHosts);
+                        const bool done = dnsRoutes.waitForFinished();
+                        if (ended()) return ErrorCode::NoError; // AVPN
+                        dnsInTunnel = done && dnsRoutes.returnValue() == dnsHosts.size();
+                    }
                     const QStringList ranges = avpnXrayBypassRanges(m_rawConfig);
-                    const QString uplinkGw = avpnXrayUplinkGateway(m_routeGateway);
-                    if (ranges.isEmpty() || uplinkGw.isEmpty()) {
-                        qWarning().noquote() << "[xray] RU split: no routes placed - ranges" << ranges.size()
-                                             << (uplinkGw.isEmpty() ? "no IPv4 uplink gateway" : "");
+                    const QString uplinkGw = avpnXrayUplinkGateway();
+                    if (!dnsInTunnel) {
+                        qWarning().noquote() << "[xray] RU split: off for this session - the resolvers' tunnel routes failed";
+                    } else if (ranges.isEmpty()) {
+                        qWarning().noquote() << "[xray] RU split: no routes placed - no IPv4 ranges";
+                    } else if (uplinkGw.isEmpty()) {
+                        // F3: full tunnel now; the next network change places the ranges on the gateway it brings.
+                        qWarning().noquote() << "[xray] RU split: no IPv4 uplink gateway - full tunnel until the next network change";
+                        m_avpnBypassPending = true;
+                        QObject::disconnect(m_avpnNetworkChanged);
+                        m_avpnNetworkChanged = QObject::connect(iface.data(), &IpcInterfaceReplica::networkChanged, this,
+                                                                [this, session]() { avpnPlacePendingBypass(session); });
                     } else {
                         auto bypass = iface->routeAddList(uplinkGw, ranges);
                         const bool done = bypass.waitForFinished();

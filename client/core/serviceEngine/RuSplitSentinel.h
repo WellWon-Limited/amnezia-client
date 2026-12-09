@@ -123,6 +123,21 @@ inline bool roundSpanTooLong(qint64 startWallMs, qint64 nowWallMs)
     return startWallMs > 0 && (nowWallMs - startWallMs > kRoundBudgetMs || nowWallMs < startWallMs);
 }
 
+// Release 147 (review round 2, F5): what an application state means for the check on iOS / Android - the app leaves the
+// foreground (Suspended, Hidden) -> suspend; it comes back (Active) -> resume; Inactive (the app switcher, a system
+// sheet) changes nothing. The engine's applicationStateChanged hook (mobile only; a hidden desktop window is normal).
+enum class AppStateEdge { None, Suspend, Resume };
+
+inline AppStateEdge appStateEdge(Qt::ApplicationState st)
+{
+    switch (st) {
+    case Qt::ApplicationActive: return AppStateEdge::Resume;
+    case Qt::ApplicationSuspended:
+    case Qt::ApplicationHidden: return AppStateEdge::Suspend;
+    default: return AppStateEdge::None;
+    }
+}
+
 // The session a report is about (release 147): transport, own or provider node, and the RU split's mechanism - from the
 // tunnel control's config report of the running start (VpnConnectionTunnelControl::lastConfigReport). Empty report
 // (no start of this process yet, e.g. an adopted session) -> "unknown" facts, never a guess.
