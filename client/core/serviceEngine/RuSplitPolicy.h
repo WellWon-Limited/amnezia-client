@@ -10,7 +10,10 @@
 // excludedRoutes, Android budgeted routes + the apps layer, macOS service routes on the physical gateway). The provider
 // profile's own Xray routing is never edited (review round 1 of the plan: an in-core rule inside a provider profile
 // meets its domain-first routing, DNS rules, bridge re-entry, geoip:private and tag names - F3/F4/F5/F7/F13).
-// Windows Xray stays full tunnel (its kill switch would need the chunked WFP permits of BUG-12 for ~8,700 ranges).
+// Release 148 (plan rel-148/plans/win-ru-split.md): Windows Xray takes the routes too - the service seeds the RU ranges
+// after the tunnel is up in chunks (WFP permit, then the exclusion route), the way Windows AmneziaWG does since BUG-12
+// (core/protocols/xrayWinRuSplit.h, service/server/xrayrusplit_win.cpp). Only an "other desktop" (Linux: no Xray client)
+// has no route mechanism for Xray.
 // Pure, header-only; unit tests/ru_split_policy_check.cpp.
 
 #include <QHostAddress>
@@ -27,7 +30,7 @@ enum class RuSplitPlatform { AppleNe, Android, MacService, WindowsService, Other
 enum class RuSplitMech { Off, SystemRoutes };
 // Why the split is off: Switches = neither "Доступ к сайтам РФ" (with its right and route budget) nor Li Auto;
 // RuExit = the exit is Russian (full tunnel through Russia reaches RU sites anyway); Platform = this platform has no
-// route mechanism for this transport (Windows / other desktop Xray); ApiHost = a provider session's tunnel API host is
+// route mechanism for this transport (Xray on an other desktop; Windows has one since 148); ApiHost = a provider session's tunnel API host is
 // not known to be outside the ranges about to be installed (review round 2, F1: ruSplitApiHostsCheck).
 enum class RuSplitOff { None, Switches, RuExit, Platform, ApiHost };
 
@@ -86,7 +89,7 @@ inline RuSplitDecision ruSplitDecide(const RuSplitInputs &in)
         d.off = RuSplitOff::RuExit;
         return d;
     }
-    if (in.xray && (in.platform == RuSplitPlatform::WindowsService || in.platform == RuSplitPlatform::OtherDesktop)) {
+    if (in.xray && in.platform == RuSplitPlatform::OtherDesktop) {
         d.off = RuSplitOff::Platform;
         return d;
     }

@@ -54,3 +54,6 @@ cd "$HERE"
 "$HERE/check_ru_split_wiring.sh"
 bash "$HERE/build_xray_protocol_end.sh"
 QT_ROOT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}" bash "$HERE/build_rusentinel_check.sh"
+# Release 148: the RU split of the Windows Xray session - the client's config shaping, the service's reading of the
+# ranges and the chunked seeding (WFP permit, then the exclusion route); its wiring is check_ru_split_wiring.sh R9.
+QT_ROOT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}" bash "$HERE/build_win_xray_ru_split.sh"

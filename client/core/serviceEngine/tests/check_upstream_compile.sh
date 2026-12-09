@@ -12,6 +12,8 @@
 #   WINDOWS_APPROX=1 (release C) additionally runs an APPROXIMATE Windows pass: zig c++ (clang, mingw
 #     target x86_64-windows-gnu, mingw headers) with the macOS Qt headers. NOT MSVC and NOT the Windows Qt
 #     build: it only catches C++ errors inside our Q_OS_WIN branches; the real proof is the CI MSVC build.
+#     Since release 148 it also passes the Windows service TUs of the Xray session's RU split (xrayrusplit_win.cpp,
+#     killswitch.cpp, ipcserver.cpp, localserver.cpp).
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLIENT="$(cd "$HERE/../../.." && pwd)"
@@ -154,6 +156,29 @@ SHIM
       echo "Windows (approximate, mingw) syntax OK: ${tu#$CLIENT/}"
     else
       echo "Windows (approximate, mingw) syntax FAIL: ${tu#$CLIENT/}"; grep -v warning /tmp/upstream_compile_windows_err.txt | grep -m 12 "error"; fail=1
+    fi
+  done
+  # Release 148 (RU split of the Windows Xray session): the service TUs it touches. The QtRO source headers are generated
+  # here by Qt's repc from THIS checkout's .rep files; -fms-extensions only lets an upstream MSVC-ism of
+  # wireguardutilswindows.h through (an extra member qualification).
+  ROOT="$(cd "$CLIENT/.." && pwd)"
+  REPC="$QTM/libexec/repc"
+  mkdir -p "$SHIM_W/gen" "$SHIM_W/QtWidgets"
+  [ -d "$QTM/lib/QtWidgets.framework/Headers" ] && rm -d "$SHIM_W/QtWidgets" && ln -s "$QTM/lib/QtWidgets.framework/Headers" "$SHIM_W/QtWidgets"
+  for r in "$ROOT"/ipc/*.rep; do
+    "$REPC" -i rep -o source "$r" "$SHIM_W/gen/rep_$(basename "$r" .rep)_source.h" >/dev/null 2>&1 || { echo "repc failed: $r"; fail=1; }
+  done
+  SVC_INC="-I$SHIM_W/gen -I$SHIM_W/QtWidgets -I$ROOT/service/server -I$ROOT/ipc -I$CLIENT/daemon -I$CLIENT/platforms \
+    -I$CLIENT/platforms/windows -I$CLIENT/platforms/windows/daemon -I$BUILD_DIR/service/server \
+    -I$BUILD_DIR/3rd/qtkeychain/qtkeychain -idirafter $MAIN_CLIENT/../ipc"
+  for tu in "$ROOT/service/server/xrayrusplit_win.cpp" "$ROOT/service/server/killswitch.cpp" "$ROOT/ipc/ipcserver.cpp" \
+      "$ROOT/service/server/localserver.cpp"; do
+    # shellcheck disable=SC2086
+    if eval zig c++ -target x86_64-windows-gnu -std=gnu++17 -fms-extensions $W_DEF -DWIN32_LEAN_AND_MEAN $W_INC $SVC_INC $CLIENT_INC \
+        -c -o "\"$SHIM_W/out.obj\"" -Wno-deprecated-declarations "\"$tu\"" 2>/tmp/upstream_compile_windows_err.txt; then
+      echo "Windows service (approximate, mingw) syntax OK: ${tu#$ROOT/}"
+    else
+      echo "Windows service (approximate, mingw) syntax FAIL: ${tu#$ROOT/}"; grep -v warning /tmp/upstream_compile_windows_err.txt | grep -m 12 "error"; fail=1
     fi
   done
   rm -rf -- "${SHIM_W:?}"

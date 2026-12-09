@@ -29,6 +29,8 @@ static const QString tunName = "tun2";
 #endif
 
 #ifdef Q_OS_WIN
+#include "core/protocols/xrayWinRuSplit.h" // AVPN (release 148): the RU split of a Windows Xray session
+
 // AVPN (upstream nodes, release C): the envelope of an upstream (provider) node says so in
 // tribeSessionMetadata.upstream (serviceEngine XrayConfigBuilder::buildUpstream).
 static bool avpnUpstreamSession(const QJsonObject &rawConfig)
@@ -78,6 +80,21 @@ static QString avpnXrayUplinkGateway()
 // AVPN (release 147, review round 2 F2): the session's resolvers as host routes - the addresses updateResolvers set on
 // the tun (dns1, dns2 unless the Amnezia DNS). IPv4 only (RouterMac).
 static QStringList avpnXrayDnsHosts(const QList<QHostAddress> &dns)
+{
+    QStringList out;
+    for (const QHostAddress &a : dns) {
+        if (a.protocol() == QAbstractSocket::IPv4Protocol && !out.contains(a.toString()))
+            out << a.toString();
+    }
+    return out;
+}
+#endif
+
+#ifdef Q_OS_WIN
+// AVPN (release 148, plan rel-148/plans/win-ru-split.md): the session's resolvers as /32 host routes into the tunnel -
+// placed before the service seeds any RU range, so a resolver inside a range (77.88.8.8) never answers past the tunnel
+// (the macOS round 2 F2 rule). IPv4 only (RouterWin).
+static QStringList avpnXrayWinDnsHosts(const QList<QHostAddress> &dns)
 {
     QStringList out;
     for (const QHostAddress &a : dns) {
@@ -508,6 +525,12 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                     if (vpnAdapterIndex != -1) {
                         QJsonObject config = m_rawConfig;
                         config.insert("vpnServer", m_remoteAddress);
+#ifdef Q_OS_WIN
+                        // AVPN (release 148): the full-tunnel shape in the split mode too - the Windows kill switch
+                        // calls allowAllTraffic() for any split type != 0; the RU ranges' permits are the service's
+                        // chunked seeding (xrayWinRuSplit.h).
+                        config = avpn::winxray::killSwitchConfig(config);
+#endif
 
                         auto enableKillSwitch = IpcClient::Interface()->enableKillSwitch(config, vpnAdapterIndex);
                         if (!enableKillSwitch.waitForFinished() || !enableKillSwitch.returnValue()) {
@@ -525,6 +548,12 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                 // AmneziaWG daemon excludes them. Before 147 this mode put no route into the tunnel at all, so the
                 // engine forced the split off for desktop Xray. The routes are this session's: VpnConnection's
                 // Disconnected / Error clears them (clearSavedRoutes), as does the service when the client is lost.
+                const bool avpnFullTunnelRoutes = m_routeMode == amnezia::RouteMode::VpnAllSites
+                        || m_routeMode == amnezia::RouteMode::VpnAllExceptSites;
+#elif defined(Q_OS_WIN)
+                // AVPN (release 148, plan rel-148/plans/win-ru-split.md): the Windows service's Xray session with the RU
+                // split is a full tunnel plus the RU ranges the service seeds after enablePeerTraffic (exclusion routes
+                // on the uplink, the AmneziaWG mechanism) - before 148 the engine forced the split off here.
                 const bool avpnFullTunnelRoutes = m_routeMode == amnezia::RouteMode::VpnAllSites
                         || m_routeMode == amnezia::RouteMode::VpnAllExceptSites;
 #else
@@ -581,6 +610,23 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                 }
 #endif
 
+#ifdef Q_OS_WIN
+                // AVPN (release 148): the split mode's resolvers into the tunnel FIRST and checked; failed -> no RU ranges
+                // go to the service below (the session stays a full tunnel). VpnConnection's Connected no longer adds
+                // them for this mode (it did, after the fact, for every Windows session).
+                bool avpnWinDnsInTunnel = true;
+                if (m_routeMode == amnezia::RouteMode::VpnAllExceptSites) {
+                    if (ended()) return ErrorCode::NoError; // AVPN
+                    const QStringList dnsHosts = avpnXrayWinDnsHosts(m_dnsServers);
+                    if (!dnsHosts.isEmpty()) {
+                        auto dnsRoutes = iface->routeAddList(m_vpnGateway, dnsHosts);
+                        const bool done = dnsRoutes.waitForFinished();
+                        if (ended()) return ErrorCode::NoError; // AVPN
+                        avpnWinDnsInTunnel = done && dnsRoutes.returnValue() == dnsHosts.size();
+                    }
+                }
+#endif
+
                 if (ended()) return ErrorCode::NoError; // AVPN
                 auto StopRoutingIpv6 = iface->StopRoutingIpv6();
                 if (!StopRoutingIpv6.waitForFinished() || !StopRoutingIpv6.returnValue()) {
@@ -596,6 +642,15 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                     config.insert("vpnAdapterIndex", vpnAdapterIndex);
                     config.insert("vpnGateway", m_vpnGateway);
                     config.insert("vpnServer", m_remoteAddress);
+                    // AVPN (release 148): the full-tunnel shape (no synchronous permit loop in the service) plus the
+                    // session's IPv4 RU ranges under their own key: the service seeds them after this call returns, in
+                    // chunks - WFP permit, then the exclusion route (Daemon's BUG-12 path). No ranges = full tunnel.
+                    const QStringList avpnRanges = avpnWinDnsInTunnel ? avpn::winxray::bypassRanges(m_rawConfig) : QStringList();
+                    if (!avpnWinDnsInTunnel)
+                        qWarning().noquote() << "[xray] RU split: off for this session - the resolvers' tunnel routes failed";
+                    else if (m_routeMode == amnezia::RouteMode::VpnAllExceptSites)
+                        qInfo().noquote() << "[xray] RU split: ranges handed to the service for the uplink" << avpnRanges.size();
+                    config = avpn::winxray::peerTrafficConfig(config, avpnRanges);
 
                     auto enablePeerTraffic = iface->enablePeerTraffic(config);
                     if (!enablePeerTraffic.waitForFinished() || !enablePeerTraffic.returnValue()) {

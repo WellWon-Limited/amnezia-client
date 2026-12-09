@@ -1,9 +1,10 @@
 // Release 147 (plan rel-147/plans/ru-split-all-transports.md, review round 1): RuSplitPolicy.h - the one RU-split
 // decision of a start for own AmneziaWG, own Xray and provider Xray on every platform.
 //   P1  the full table: RU sites x Li Auto x RU exit x transport x own/provider x API hosts clear x platform (240 cases: a provider session is Xray) against the rule
-//       written out here independently: on <=> (sites || Li Auto) && !RU exit && !(Xray on Windows / other desktop);
+//       written out here independently: on <=> (sites || Li Auto) && !RU exit && !(Xray on an other desktop);
 //   P2  the named cases of the diagnosis and the review (provider sessions no longer forced off, desktop Xray on the
-//       macOS service, Basic with Li Auto only = F14, whitelist/auto stubs without a country = F2, Windows Xray);
+//       macOS service, Basic with Li Auto only = F14, whitelist/auto stubs without a country = F2, Windows Xray - routes
+//       since release 148, plan rel-148/plans/win-ru-split.md; only Linux Xray has none);
 //   P3  the report facts (split_on keeps its meaning; split_mech, split_off, sites_direct, liauto_direct).
 // Review round 2:
 //   P4  (F1) a provider session's tunnel API hosts against the seeded ranges (ruSplitApiHostsCheck): unresolved or inside
@@ -58,8 +59,7 @@ static void fullTable()
         for (RuSplitPlatform p : platforms) {
             ++cases;
             const RuSplitDecision d = decide(sites, li, ru, xray, provider, p, apiClear);
-            const bool noRoutesForXray =
-                    xray && (p == RuSplitPlatform::WindowsService || p == RuSplitPlatform::OtherDesktop);
+            const bool noRoutesForXray = xray && p == RuSplitPlatform::OtherDesktop; // Windows: routes since 148
             const bool expectOn = (sites || li) && !ru && !noRoutesForXray && apiClear;
             CHECK(d.on() == expectOn);
             CHECK((d.mech == RuSplitMech::SystemRoutes) == expectOn); // the OS routes are the only mechanism
@@ -109,10 +109,21 @@ static void namedCases()
     d = decide(true, true, true, true, true, RuSplitPlatform::MacService);
     CHECK(!d.on() && d.off == RuSplitOff::RuExit);
     CHECK(!decide(true, true, true, false, false, RuSplitPlatform::Android).on());
-    // Windows: provider Xray stays full tunnel (no route mechanism for Xray there); AmneziaWG keeps its split
+    // Windows (release 148): provider and own Xray take the routes like AmneziaWG (the service's chunked seeding,
+    // xrayWinRuSplit.h); before 148 they were full tunnel (split_off=platform) and zakupki.gov.ru hung there
     d = decide(true, true, false, true, true, RuSplitPlatform::WindowsService);
-    CHECK(!d.on() && d.off == RuSplitOff::Platform);
+    CHECK(d.mech == RuSplitMech::SystemRoutes && d.off == RuSplitOff::None && d.sitesDirect);
+    d = decide(true, true, false, true, false, RuSplitPlatform::WindowsService);
+    CHECK(d.mech == RuSplitMech::SystemRoutes && d.sitesDirect);
     CHECK(decide(true, true, false, false, false, RuSplitPlatform::WindowsService).on());
+    // Windows Basic with Li Auto only, RU exit, and the API host gate hold there as everywhere
+    d = decide(false, true, false, true, true, RuSplitPlatform::WindowsService);
+    CHECK(d.on() && !d.sitesDirect && d.liAutoDirect);
+    CHECK(decide(true, true, true, true, true, RuSplitPlatform::WindowsService).off == RuSplitOff::RuExit);
+    CHECK(decide(true, true, false, true, true, RuSplitPlatform::WindowsService, false).off == RuSplitOff::ApiHost);
+    // only an other desktop (Linux, no Xray client) has no route mechanism for Xray
+    d = decide(true, true, false, true, true, RuSplitPlatform::OtherDesktop);
+    CHECK(!d.on() && d.off == RuSplitOff::Platform);
 
     // F2: the exit is Russian only when the node says "RU" (any case); a whitelist / auto stub has no country
     CHECK(ruExitOf(QStringLiteral("RU")) && ruExitOf(QStringLiteral("ru")) && ruExitOf(QStringLiteral("Ru")));
@@ -152,7 +163,8 @@ static void apiHosts()
     CHECK(ruSplitApiHostsCheck({ { "95.167.245.92" } }, {}) == RuSplitApiHosts::Clear);
 
     // the decision: anything but Clear starts the provider session as a full tunnel, on every platform with routes
-    for (RuSplitPlatform p : { RuSplitPlatform::AppleNe, RuSplitPlatform::Android, RuSplitPlatform::MacService }) {
+    for (RuSplitPlatform p : { RuSplitPlatform::AppleNe, RuSplitPlatform::Android, RuSplitPlatform::MacService,
+                               RuSplitPlatform::WindowsService }) {
         const RuSplitDecision d = decide(true, true, false, true, true, p, /*apiHostsClear=*/false);
         CHECK(!d.on() && d.off == RuSplitOff::ApiHost && !d.sitesDirect && !d.liAutoDirect);
         CHECK(!ruSplitStoreWrite(d).splitEnabled);
@@ -202,7 +214,7 @@ static void reportFacts()
     CHECK(r.value(QStringLiteral("liauto_direct")).toBool());
     CHECK(r.value(QStringLiteral("proto")).toString() == QLatin1String("xray")); // the rest of the report is kept
 
-    insertRuSplitReport(r, decide(true, true, false, true, true, RuSplitPlatform::WindowsService));
+    insertRuSplitReport(r, decide(true, true, false, true, true, RuSplitPlatform::OtherDesktop));
     CHECK(!r.value(QStringLiteral("split_on")).toBool());
     CHECK(r.value(QStringLiteral("split_mech")).toString() == QLatin1String("off"));
     CHECK(r.value(QStringLiteral("split_off")).toString() == QLatin1String("platform"));

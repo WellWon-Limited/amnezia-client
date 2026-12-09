@@ -257,6 +257,17 @@ void VpnConnection::onConnectionStateChanged(Vpn::ConnectionState state)
                     if (avpnXrayOwnsSplit ? !avpnXrayPlacedDns : (!m_appSettingsRepository->isSitesSplitTunnelingEnabled() || m_appSettingsRepository->routeMode() != amnezia::RouteMode::VpnAllExceptSites)) {
                         iface->routeAddList(m_vpnProtocol->vpnGateway(), QStringList() << dns1 << dns2);
                     }
+#elif defined(Q_OS_WIN)
+                    // AVPN (release 148, plan rel-148/plans/win-ru-split.md): a Windows Xray session's RU ranges are seeded
+                    // by the service after enablePeerTraffic (XrayProtocol::setupRouting, xrayWinRuSplit.h); in its split
+                    // mode it also placed its resolvers' tunnel routes before them. The generic branch below would add
+                    // the sites through RouterWin a second time and route the session's display server past the tunnel.
+                    // Every other Windows protocol: as before.
+                    const bool avpnXrayOwnsSplit = dynamic_cast<XrayProtocol *>(m_vpnProtocol.data()) != nullptr;
+                    const bool avpnXrayPlacedDns = avpnXrayOwnsSplit
+                            && m_vpnConfiguration.value(configKey::splitTunnelType).toInt() == int(amnezia::RouteMode::VpnAllExceptSites);
+                    if (!avpnXrayPlacedDns)
+                        iface->routeAddList(m_vpnProtocol->vpnGateway(), QStringList() << dns1 << dns2);
 #else
                     const bool avpnXrayOwnsSplit = false;
                     iface->routeAddList(m_vpnProtocol->vpnGateway(), QStringList() << dns1 << dns2);
