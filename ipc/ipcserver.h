@@ -66,7 +66,8 @@ private:
     avpn::TribeScanHost m_scanHost{avpn::tribeScanServiceDeps()}; // AVPN (Scanner)
 #ifdef Q_OS_MACOS
     // AVPN (release 148): the routes the app places through this service belong to the service's Xray session and end
-    // with it (service/server/xraysessionroutes.h); built in the constructor, which recovers a previous instance's.
+    // with it (service/server/xraysessionroutes.h); built in the constructor, which starts the recovery of a previous
+    // instance's (run on the event loop).
     avpn::XraySessionRoutes m_sessionRoutes;
 #endif
 

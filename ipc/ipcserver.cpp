@@ -24,16 +24,26 @@
 
 
 #ifdef Q_OS_MACOS
+#include <QTimer>
+
+#include "../client/core/utils/constants/protocolConstants.h"
+
 namespace {
-// AVPN (release 148, xraysessionroutes.h): the owner's hands - RouterMac's list and the durable record.
-avpn::XraySessionRoutes::Ops sessionRouteOps()
+// AVPN (release 148, xraysessionroutes.h): the owner's hands - RouterMac's list, the live table, the durable record,
+// and the service's event loop for the start's recovery (`context` = the IpcServer: no step outlives it).
+avpn::XraySessionRoutes::Ops sessionRouteOps(QObject *context)
 {
     avpn::XraySessionRoutes::Ops ops;
     ops.add = [](const QString &gw, const QStringList &ips) { return Router::routeAddList(gw, ips); };
     ops.clear = [] { return Router::clearSavedRoutes(); };
     ops.remove = [](const avpn::SessionRoute &r) { return Router::routeDeleteList(r.gatewayText(), { r.cidr() }) > 0; };
+    ops.table = avpn::tribeUnscopedRoutesNow;
+    ops.endsWithTunnel = [](quint32 gw) {
+        return gw == QHostAddress(QString::fromLatin1(amnezia::protocols::xray::defaultLocalAddr)).toIPv4Address();
+    };
     ops.recordRead = avpn::tribeXraySessionRoutesRead;
     ops.recordWrite = avpn::tribeXraySessionRoutesWrite;
+    ops.later = [context](std::function<void()> step) { QTimer::singleShot(0, context, std::move(step)); };
     return ops;
 }
 } // namespace
@@ -42,14 +52,14 @@ avpn::XraySessionRoutes::Ops sessionRouteOps()
 IpcServer::IpcServer(QObject *parent)
     : IpcInterfaceSource(parent)
 #ifdef Q_OS_MACOS
-    , m_sessionRoutes(sessionRouteOps())
+    , m_sessionRoutes(sessionRouteOps(this))
 #endif
 {
 #ifdef Q_OS_MACOS
     // AVPN (release 148): a previous instance died under an Xray session (killed, crashed, replaced by an update) - the
-    // routes it recorded and that are still in the table via the recorded gateway go now, before any session starts.
-    if (const int removed = m_sessionRoutes.recover(avpn::tribeUnscopedGatewayRoutesNow()); removed > 0)
-        qInfo() << "[xray] routes of an earlier service instance's session removed:" << removed;
+    // routes it recorded and that are still in the table via the recorded gateway go, off this constructor: in
+    // batches on the event loop (IPC answers between them); a session's first route call finishes it first.
+    m_sessionRoutes.startRecovery();
 #endif
     connect(&m_pingHelper, &PingHelper::connectionLose, this, &IpcServer::connectionLose);
     // AVPN (Scanner): the service's NetworkWatcher feeds the probe host's path generation too
@@ -174,7 +184,7 @@ bool IpcServer::clearSavedRoutes()
 #endif
 
 #ifdef Q_OS_MACOS
-    return m_sessionRoutes.clear(); // AVPN (release 148): removed, the record with them
+    return m_sessionRoutes.clear(); // AVPN (release 148): removed, the record with them - never an open session's
 #else
     return Router::clearSavedRoutes();
 #endif

@@ -1867,8 +1867,9 @@ static void uplinkRoutes()
         CHECK(s.writes.isEmpty());
     }
     {
-        // Release 148 (xraysessionroutes.h): the table the service-start recovery compares the session record with - the
-        // unscoped IPv4 gateway routes `route add -net/-host` leaves (RouterMac), with the kernel's trimmed masks.
+        // Release 148 (xraysessionroutes.h): the table the session routes' owner reads - before an add, and for the
+        // service-start recovery - the unscoped IPv4 routes, `route add -net/-host` (RouterMac) ones among them, with
+        // the kernel's trimmed masks.
         const auto entry = [](int flags, int index, quint32 dst, quint32 gw, int prefix) {
             const auto inet = [](quint32 a) {
                 sockaddr_in s{};
@@ -1909,8 +1910,13 @@ static void uplinkRoutes()
         dump += entry(RTF_GATEWAY | RTF_STATIC, FakeKernel::kUp, 0x02380000u, gw, 13);                   // 2.56.0.0/13
         dump += entry(RTF_GATEWAY | RTF_STATIC | RTF_HOST, FakeKernel::kUp, 0x4D580808u, gw, 32);        // 77.88.8.8 host
         dump += entry(RTF_GATEWAY | RTF_STATIC, FakeKernel::kUp, 0x0A000000u, 0x0A210002u, 8);           // via the tun gw
-        const QList<SessionRoute> live = tribeUnscopedGatewayRoutes(dump);
-        CHECK_EQ(int(live.size()), 4);
+        // Review F1 (a prefix already in the table is never the session's): an interface route blocks an add as well -
+        // it is in the table with no gateway; a cloned host route is replaced by an add - it is not.
+        dump += entry(RTF_STATIC | RTF_CLONING, FakeKernel::kUp, 0xC0A80000u, 0xC0A8000Au, 24);          // en0's subnet
+        dump += entry(RTF_GATEWAY | RTF_HOST | RTF_WASCLONED, FakeKernel::kUp, 0x08080808u, gw, 32);     // cloned 8.8.8.8
+        const QList<SessionRoute> live = tribeUnscopedRoutes(dump);
+        CHECK_EQ(int(live.size()), 5);
+        CHECK(live.contains(SessionRoute{ 0xC0A80000u, 24, 0 }));
         CHECK(live.contains(SessionRoute{ 0x5FA70000u, 16, gw }));
         CHECK(live.contains(SessionRoute{ 0x02380000u, 13, gw }));
         CHECK(live.contains(SessionRoute{ 0x4D580808u, 32, gw }));

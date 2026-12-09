@@ -1718,16 +1718,17 @@ bool tribeXraySessionRoutesWrite(const QByteArray &bytes)
 #endif
 }
 
-// What `route add -net <dst> <gw> <mask>` / `route add -host <dst> <gw>` (RouterMac) leave in the table: an IPv4
-// gateway route without an interface scope. Scoped routes (the scan's and the Xray core's pairs, the system's
-// per-interface defaults) and the default route are never a session route.
-QList<SessionRoute> tribeUnscopedGatewayRoutes(const QByteArray &dump)
+// The table's unscoped IPv4 routes, one per prefix as the kernel keys them: what `route add -net <dst> <gw> <mask>` /
+// `route add -host <dst> <gw>` (RouterMac) leave, and every other unscoped route that would make such an add fail
+// (EEXIST) - a user's static route, an interface route (gateway 0: no IPv4 gateway). Scoped routes (the scan's and the
+// Xray core's pairs, the system's per-interface defaults) live in their own key space; cloned routes are replaced by an
+// add; the default route is never a session route.
+QList<SessionRoute> tribeUnscopedRoutes(const QByteArray &dump)
 {
     QList<SessionRoute> out;
 #ifdef Q_OS_MACOS
     forEachDumpRoute(dump, [&](const DumpRoute &r) {
-        if (!(r.h.rtm_flags & RTF_UP) || !(r.h.rtm_flags & RTF_GATEWAY) || (r.h.rtm_flags & (RTF_IFSCOPE | RTF_WASCLONED))
-            || !r.gwInet || r.gw == 0)
+        if (!(r.h.rtm_flags & RTF_UP) || (r.h.rtm_flags & (RTF_IFSCOPE | RTF_WASCLONED)))
             return;
         quint32 mask = 0xFFFFFFFFu;
         if (!(r.h.rtm_flags & RTF_HOST))
@@ -1737,7 +1738,8 @@ QList<SessionRoute> tribeUnscopedGatewayRoutes(const QByteArray &dump)
             ++prefix;
         if (prefix == 0 || sessionRouteMask(prefix) != mask)
             return; // the default route, or a mask that is not a prefix
-        out << SessionRoute{ r.dst & mask, prefix, r.gw };
+        const quint32 gw = (r.h.rtm_flags & RTF_GATEWAY) && r.gwInet ? r.gw : 0u;
+        out << SessionRoute{ r.dst & mask, prefix, gw };
     });
 #else
     (void)dump;
@@ -1745,12 +1747,17 @@ QList<SessionRoute> tribeUnscopedGatewayRoutes(const QByteArray &dump)
     return out;
 }
 
-QList<SessionRoute> tribeUnscopedGatewayRoutesNow()
+bool tribeUnscopedRoutesNow(QList<SessionRoute> &out)
 {
+    out.clear();
 #ifdef Q_OS_MACOS
-    return tribeUnscopedGatewayRoutes(dumpInetRoutes());
+    const QByteArray dump = dumpInetRoutes();
+    if (dump.isEmpty())
+        return false; // the dump failed (a live table always holds the loopback routes)
+    out = tribeUnscopedRoutes(dump);
+    return true;
 #else
-    return {};
+    return false;
 #endif
 }
 } // namespace avpn

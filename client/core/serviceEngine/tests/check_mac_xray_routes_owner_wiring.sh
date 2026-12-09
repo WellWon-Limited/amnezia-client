@@ -8,8 +8,11 @@
 #   O3  a start over a session that never stopped ends that session's routes before the core starts;
 #   O4  the service's xrayStop - the end of every session: the app's stop, its quit, the lost-client teardown - removes
 #       them (before: only the app's unwaited clearSavedRoutes did, and on Quit it never left the app);
-#   O5  the service start recovers a previous instance's record against the live table; the owner's hands are RouterMac
-#       and the durable record, which is its own file (the scan's and the Xray pair's recoveries never read it);
+#   O5  the service start recovers a previous instance's record against the live table - off the constructor, in steps
+#       on the service's event loop (review F4: 8,674 serial deletions held the service's start); the owner's hands are
+#       RouterMac, the live table (read before every add: a prefix already there is never the session's, review F1),
+#       the session tunnel's gateway (its routes go with the utun - placed even without a record, review F2) and the
+#       durable record, which is its own file (the scan's and the Xray pair's recoveries never read it);
 #   O6  the lost-client teardown still ends its session through xrayStop;
 #   O7  XrayProtocol places the RU ranges only through routeAddList (the recorded path).
 # Run by the check sweep (every check_*.sh of this directory) and by build_check.sh.
@@ -34,7 +37,7 @@ clr="$(body "$IPC" 'bool IpcServer::clearSavedRoutes()')"
 start="$(body "$IPC" 'bool IpcServer::xrayStart(const QString& cfg)')"
 stop="$(body "$IPC" 'bool IpcServer::xrayStop()')"
 lost="$(body "$IPC" 'void IpcServer::onProcessControllerLost(IpcServerProcess *process)')"
-ops="$(body "$IPC" 'avpn::XraySessionRoutes::Ops sessionRouteOps()')"
+ops="$(body "$IPC" 'avpn::XraySessionRoutes::Ops sessionRouteOps(QObject *context)')"
 
 # ---- O1 / O2 -------------------------------------------------------------------------------------------
 has "$(code "$IPCH")" 'avpn::XraySessionRoutes m_sessionRoutes;' || bad "O1: IpcServer has no owner of the session's routes"
@@ -64,8 +67,12 @@ ended=$(at "$stop" 'm_sessionRoutes.onCoreStop();')
 has "$stop" 'return stopped;' || bad "O4: xrayStop no longer answers the core stop's result"
 
 # ---- O5 ------------------------------------------------------------------------------------------------
-has "$ctor" ', m_sessionRoutes(sessionRouteOps())' || bad "O5: the owner is not built with the service's hands"
-has "$ctor" 'm_sessionRoutes.recover(avpn::tribeUnscopedGatewayRoutesNow())' || bad "O5: the service start does not recover a previous instance's routes"
+has "$ctor" ', m_sessionRoutes(sessionRouteOps(this))' || bad "O5: the owner is not built with the service's hands"
+has "$ctor" 'm_sessionRoutes.startRecovery();' || bad "O5: the service start does not recover a previous instance's routes"
+! has "$ctor" 'finishRecovery' || bad "O5: the constructor runs the recovery to its end (the service's start waits for it)"
+has "$ops" 'QTimer::singleShot(0, context, std::move(step))' || bad "O5: the recovery's steps do not run on the service's event loop"
+has "$ops" 'ops.table = avpn::tribeUnscopedRoutesNow;' || bad "O5: the owner does not read the live table"
+has "$ops" 'amnezia::protocols::xray::defaultLocalAddr' || bad "O5: the owner does not know the session tunnel's gateway"
 has "$ops" 'Router::routeAddList(gw, ips)' || bad "O5: the owner does not add through RouterMac"
 has "$ops" 'Router::clearSavedRoutes()' || bad "O5: the owner does not clear through RouterMac"
 has "$ops" 'Router::routeDeleteList(r.gatewayText(), { r.cidr() })' || bad "O5: the recovery does not delete through RouterMac"
@@ -77,8 +84,9 @@ has "$(body "$SCAN" 'QByteArray tribeXraySessionRoutesRead()')" 'readRecordAt(kT
     || bad "O5: the record is not read from its own file"
 has "$(body "$SCAN" 'bool tribeXraySessionRoutesWrite(const QByteArray &bytes)')" 'writeRecordAt(kTribeXraySessionRoutesRecord, bytes)' \
     || bad "O5: the record is not written durably to its own file"
-has "$(body "$SCAN" 'QList<SessionRoute> tribeUnscopedGatewayRoutesNow()')" 'tribeUnscopedGatewayRoutes(dumpInetRoutes())' \
-    || bad "O5: the recovery does not read the live table"
+tableNow="$(body "$SCAN" 'bool tribeUnscopedRoutesNow(QList<SessionRoute> &out)')"
+has "$tableNow" 'const QByteArray dump = dumpInetRoutes();' && has "$tableNow" 'out = tribeUnscopedRoutes(dump);' \
+    && has "$tableNow" 'return false;' || bad "O5: the live table is not read, or a failed read is not reported"
 [ "$(code "$SCAN" | grep -cF 'kTribeXraySessionRoutesRecord')" = "2" ] || bad "O5: the session record is used outside its reader and writer"
 
 # ---- O6 ------------------------------------------------------------------------------------------------
