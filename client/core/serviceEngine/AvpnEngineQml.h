@@ -1352,6 +1352,9 @@ private:
     // Release 148: the service is installed but does not run after the wait - the repair dialog (one confirmation, then
     // the bundled installer with one administrator password); false = declined (errOut: the honest line).
     bool offerServiceRepair(QString *errOut);
+    // Release 149: may this tap still see the repair offer? true notes it (once per tap, DebugSnapshot.h
+    // MacServiceRepairLatch); false is journalled - the caller ends with its honest line instead of a second dialog.
+    bool takeServiceRepairOffer(const char *origin);
     // Release 148: the service's not-running reason (MacServiceInstaller.h macServiceDiag) as one log line and journal
     // event - the crash report's log tail and diag.log carry it.
     void logServiceDiag(const char *why);
@@ -1850,6 +1853,10 @@ private:
     bool                         m_svcInstalling = false;
     bool                         m_svcInstallInFlight = false;
     bool                         m_svcUpgradeDeclined = false;     // волна-3: отказ от обновления работающей службы — раз за сессию
+    // Release 149 (macOS desktop): the person's taps (Connect, a Scanner row, the Scanner's service button) and the one
+    // repair offer per tap (DebugSnapshot.h MacServiceRepairLatch).
+    quint64                      m_svcTapGen = 0;
+    avpn::MacServiceRepairLatch  m_svcRepairLatch;
     // AVPN (macOS wake-реконнект): состояние wake-операции. wakeProbing — дедуп пробы живости
     // (wakeup+networkChanged летят пачкой); wakeRestartPending — наш рестарт в полёте, ретраи по
     // reachabilityChanged восстанавливают намерение (это НЕ авто-коннект §13 — операция наша);

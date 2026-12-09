@@ -5,6 +5,7 @@
 #include "MacServiceInstaller.h"
 #include "MacServiceDiag.h"
 #include "MacUpstreamGeo.h"
+#include <QDateTime>
 #include <QDebug>
 #include <QFile>
 #include <QProcess>
@@ -61,8 +62,58 @@ static QString readTrimmed(NSString *path)
 bool macServiceRepairDue()
 {
     @autoreleasepool {
-        return readTrimmed(@"/Library/PrivilegedHelperTools/TribeVPN/VERSION") == QLatin1String(kMacServicePendingMarker);
+        return macServiceMarkerIsPending(readTrimmed(@"/Library/PrivilegedHelperTools/TribeVPN/VERSION")); // "pending[:token]"
     }
+}
+
+// launchd's facts about the job: `launchctl print` of the system domain answers an unprivileged reader (read only).
+static LaunchdJobFacts launchdFactsNow()
+{
+    QProcess p;
+    p.start(QStringLiteral("/bin/launchctl"), {QStringLiteral("print"), QStringLiteral("system/Tribe-service")});
+    const bool finished = p.waitForFinished(3000);
+    if (!finished)
+        p.kill();
+    return parseLaunchdPrint(QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError()),
+                             finished ? p.exitCode() : -1, finished && p.exitStatus() == QProcess::NormalExit);
+}
+
+static MacServiceStartPhase startPhaseNow()
+{
+    const LaunchdJobFacts launchd = launchdFactsNow();
+    qint64 ageMs = -1;
+    if (launchd.pid > 0) {
+        QProcess ps;
+        ps.start(QStringLiteral("/bin/ps"), {QStringLiteral("-o"), QStringLiteral("etime="), QStringLiteral("-p"),
+                                             QString::number(launchd.pid)});
+        if (ps.waitForFinished(3000) && ps.exitCode() == 0)
+            ageMs = parsePsElapsedMs(QString::fromUtf8(ps.readAllStandardOutput()));
+        else
+            ps.kill();
+    }
+    const QMap<QString, QString> start =
+        parseMacServiceState(readMacServiceOwnFile(QString::fromLatin1(kMacServiceStartFile), 8192, /*owner=*/0));
+    // review F2: a job loaded with no pid yet is Starting while the installer's own record is within the window
+    const QMap<QString, QString> install =
+        parseMacServiceState(readMacServiceOwnFile(QString::fromLatin1(kMacServiceInstallFile), 8192, /*owner=*/0));
+    return macServiceStartPhase(launchd, ageMs, start, macServiceInstallAgeMs(install, QDateTime::currentMSecsSinceEpoch()));
+}
+
+MacServicePendingState macServicePendingNow()
+{
+    MacServicePendingState s;
+    s.repairDue = macServiceRepairDue();
+    if (!s.repairDue)
+        return s;
+    s.phase = startPhaseNow();
+    s.repairDue = macServiceRepairDue(); // healed while the phase was read (the service heals before its ready record)
+    s.starting = s.repairDue && s.phase == MacServiceStartPhase::Starting;
+    return s;
+}
+
+bool macServiceSettled()
+{
+    return macServiceRunning() && !macServiceRepairDue();
 }
 
 QJsonObject macServiceDiag()
@@ -73,15 +124,7 @@ QJsonObject macServiceDiag()
         const QString installedMarker = readTrimmed(@"/Library/PrivilegedHelperTools/TribeVPN/VERSION");
         const bool installed = macServiceInstalled();
         const bool running = macServiceRunning();
-        // launchd's facts: `launchctl print` of the system domain answers an unprivileged reader (read only).
-        QProcess p;
-        p.start(QStringLiteral("/bin/launchctl"), {QStringLiteral("print"), QStringLiteral("system/Tribe-service")});
-        const bool finished = p.waitForFinished(3000);
-        if (!finished)
-            p.kill();
-        const LaunchdJobFacts launchd = parseLaunchdPrint(
-            QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError()),
-            finished ? p.exitCode() : -1, finished && p.exitStatus() == QProcess::NormalExit);
+        const LaunchdJobFacts launchd = launchdFactsNow();
         // Review F4: read only, and only root's own regular files (never through a symlink or a hard link) - a file
         // planted by someone else never reaches the support reports (MacServiceDiag.h readMacServiceOwnFile).
         auto readFile = [](const char *path, qint64 cap) {

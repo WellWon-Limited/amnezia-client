@@ -7,6 +7,8 @@
 #include <QString>
 #include <QStringList>
 
+#include "MacServiceDiag.h" // release 149: MacServiceStartPhase
+
 namespace avpn {
 
 // The service's own amneziawg-go of the LIVE tunnel (wireguardutilsmacos.cpp: `<dir>/amneziawg-go -f utun`), as one
@@ -48,6 +50,22 @@ bool macServiceOutdated();
 // it before it stops the old service and replaces it with the bundled marker only after the new service said ready).
 // DebugSnapshot.h macServicePlan(repairDue): the installer runs again («Починить службу»).
 bool macServiceRepairDue();
+
+// Release 149: the "pending" marker and the service's start phase, read in the order that is safe against the service
+// healing its marker meanwhile ("pending", then the phase, then "pending" again: the service heals before it records
+// ready). starting = "pending" while the service launchd runs is still within its start window (MacServiceDiag.h
+// macServiceStartPhase): the app waits for it, never offers the repair. Runs `launchctl print` and `ps` only when the
+// marker is "pending".
+struct MacServicePendingState {
+    bool repairDue = false;
+    bool starting = false;
+    MacServiceStartPhase phase = MacServiceStartPhase::NotRunning;
+};
+MacServicePendingState macServicePendingNow();
+
+// Release 149: the service runs and its install is settled (the marker is not "pending") - what the step after the
+// service worker proceeds on (DebugSnapshot.h macServiceAfterWorker).
+bool macServiceSettled();
 
 // Release 148: why the service is not answering, without root (MacServiceDiag.h): the marker, the installer's and the
 // service's records, launchd's job facts (`launchctl print system/Tribe-service`, unprivileged) and the installer log's

@@ -1938,6 +1938,44 @@ static void scannerServicePlan()
     CHECK(QLatin1String(macServiceActionName(true, true, true, false)) == QLatin1String("update"));
     CHECK(QLatin1String(macServiceActionName(true, true, false, false)) == QLatin1String("none"));
 
+    // Release 149 (5.1.118 on a slow Mac): "pending" while the service launchd runs is still within its start window is
+    // a start in progress. No repair dialog, no installer: the worker waits while the service heals its own marker.
+    for (int m = 0; m < 4; ++m) {
+        const bool running = m & 1, declined = m & 2;
+        const MacServicePlan st = macServicePlan(true, running, /*outdated=*/true, declined, /*incompatible=*/false,
+                                                 /*repairDue=*/true, /*starting=*/true);
+        CHECK(st.waitStart && st.act && !st.repair && !st.needInstall && !st.outdatedOnly);
+        CHECK(macServiceTapAllowed(st, /*vpnOnOrComing=*/true)); // a wait never costs a tunnel
+        CHECK(QLatin1String(macServiceActionName(true, running, true, true, true)) == QLatin1String("start"));
+    }
+    // ... the start that failed or ran past its window (starting false): the repair, as in release 148.
+    CHECK(macServicePlan(true, true, true, false, false, true, /*starting=*/false).repair);
+    // ... an incompatible running service is still required, whatever its marker says.
+    const MacServicePlan incStarting = macServicePlan(true, true, true, false, /*incompatible=*/true, true, true);
+    CHECK(incStarting.required && incStarting.needInstall && !incStarting.waitStart);
+    // ... "starting" means nothing without "pending" or without the service installed.
+    CHECK(!macServicePlan(true, true, false, false, false, /*repairDue=*/false, /*starting=*/true).act);
+    CHECK(macServicePlan(false, false, true, false, false, true, true).needInstall);
+    // The worker's wait ended: healed and running -> on, without an install (runningNow = runs and not "pending").
+    CHECK(macServiceAfterWorker(/*ranInstaller=*/false, /*ok=*/true, /*settledNow=*/true) == MacServiceAfterStep::Proceed);
+    // ... still "pending" when the wait gave up (runs but never healed): the repair is offered - once.
+    CHECK(macServiceAfterWorker(false, false, /*settledNow=*/false) == MacServiceAfterStep::OfferRepair);
+
+    // Release 149: the repair is offered at most once per person's tap - a second step of the same tap (the after-worker
+    // offer, an automatic reconnect, a reconcile) never shows the dialog again; a new tap may.
+    MacServiceRepairLatch latch;
+    quint64 tap = 0;
+    CHECK(latch.allowed(tap)); // an offer before any tap (a reconnect at launch): once
+    latch.note(tap);
+    CHECK(!latch.allowed(tap));
+    ++tap; // the person taps Connect
+    CHECK(latch.allowed(tap));
+    latch.note(tap);
+    CHECK(!latch.allowed(tap)); // the installer failed, a reconnect or the worker's step asks again: refused
+    CHECK(!latch.allowed(tap));
+    ++tap; // a new tap
+    CHECK(latch.allowed(tap));
+
     // Round mac-E3: the trigger - only an install that cured an INCOMPATIBLE service restarts the app.
     CHECK(restartAfterServiceInstall(/*installOk=*/true, /*wasIncompatible=*/true));
     CHECK(!restartAfterServiceInstall(true, false));  // a compatible older service replaced: no restart

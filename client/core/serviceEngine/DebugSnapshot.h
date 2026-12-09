@@ -1869,6 +1869,7 @@ struct MacServicePlan {
     bool outdatedOnly = false;
     bool required = false; // round mac-E2: the running service cannot work with this app - no connect without the update
     bool repair = false;   // release 148: an install did not finish (the marker says "pending") - the installer runs again
+    bool waitStart = false; // release 149: "pending" while the service is still within its start window - wait for it
 };
 // Round mac-E2: the service is a part of the app. A service that is merely older but compatible keeps the wave-3 rule
 // (offered once per session, a decline connects through it). An INCOMPATIBLE one - the IPC replica's own fact,
@@ -1878,17 +1879,33 @@ struct MacServicePlan {
 // macServiceRepairDue): an install stopped the old service and never proved the new one (interrupted, bootstrap refused,
 // the service did not start or did not answer). That service is never "older but working": its install runs again, a
 // decline is never remembered and never connects through it.
+// Release 149 (5.1.118 on a slow Mac): starting = the service launchd runs is still within its start window
+// (MacServiceInstaller.h macServicePendingNow; MacServiceDiag.h macServiceStartPhase). "pending" then is a start in
+// progress, not a broken install: no repair dialog, no installer - the service worker waits (macServiceWaitStep) while
+// the service heals its own marker at its first ready (MacServiceDiag.h healMacServiceMarker). "pending" is not
+// "outdated" either (it never equals the bundled marker). An incompatible running service is still required.
 inline MacServicePlan macServicePlan(bool installed, bool running, bool outdated, bool upgradeDeclined, bool incompatible = false,
-                                     bool repairDue = false)
+                                     bool repairDue = false, bool starting = false)
 {
     MacServicePlan p;
-    p.repair = installed && repairDue;
     p.required = installed && running && incompatible;
-    p.outdatedOnly = installed && running && outdated && !p.required && !p.repair;
-    p.needInstall = !installed || p.required || p.repair || (outdated && !(p.outdatedOnly && upgradeDeclined));
-    p.act = !running || p.needInstall;
+    p.waitStart = installed && repairDue && starting && !p.required;
+    p.repair = installed && repairDue && !p.waitStart;
+    p.outdatedOnly = installed && running && outdated && !p.required && !p.repair && !p.waitStart;
+    p.needInstall = !installed || p.required || p.repair
+        || (outdated && !p.waitStart && !(p.outdatedOnly && upgradeDeclined));
+    p.act = !running || p.needInstall || p.waitStart;
     return p;
 }
+// Release 149: the repair (its dialog, then the installer with the Mac's password) is offered at most once per
+// person's tap (Connect, a Scanner row, the Scanner's service button): an automatic reconnect, a reconcile or a second
+// step of the same tap never asks again - «Починить службу» twice in a row for the same install only after a new tap.
+// tapGen grows with every such tap (AvpnEngineQml noteUserStart / scannerEnsureService).
+struct MacServiceRepairLatch {
+    quint64 offeredAt = ~quint64(0); // the tap that saw the offer; none yet
+    bool allowed(quint64 tapGen) const { return offeredAt != tapGen; }
+    void note(quint64 tapGen) { offeredAt = tapGen; }
+};
 // Release 148: what follows the service step's worker (startSvcWorker). The wait path (installed, current, not
 // running: launchd is given ~5 s) used to go on to the connect whatever it found; the connect then waited again on the
 // next reconcile, every 5 s, for ever (device 205: the orb spun, the Scanner's button stayed in its busy state) - the
@@ -1985,12 +2002,13 @@ inline bool macServiceTapAllowed(const MacServicePlan &p, bool vpnOnOrComing)
 // finish, or installed and current but not running - launchd is given up to ~5 s, then the bundled installer runs with
 // one administrator password: «Починить службу»; it was "start", a wait that could never load a job launchd does not
 // hold), "none" (running and current).
-inline const char *macServiceActionName(bool installed, bool running, bool outdated, bool repairDue = false)
+// Release 149: "pending" while the service is still starting reads "start" (its tap waits, no password sentence).
+inline const char *macServiceActionName(bool installed, bool running, bool outdated, bool repairDue = false, bool starting = false)
 {
     if (!installed)
         return "install";
     if (repairDue)
-        return "repair";
+        return starting ? "start" : "repair";
     if (outdated)
         return "update";
     if (!running)

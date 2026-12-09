@@ -7167,6 +7167,9 @@ void AvpnEngineQml::noteUserStart()
     m_graceStopInFlight = false;
     // Намерение: хотим быть онлайн (к авто/закреплённой ноде). Факт догонит reconcile() из терминала.
     m_wantConnected = true;
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    ++m_svcTapGen; // release 149: a new tap may see the service repair offer once (MacServiceRepairLatch)
+#endif
     syncIntent(); // I1: the intent value is set (wanted on)
     m_startOrigin = StartOrigin::User; // plan v3 step 5: network memory may be read and written
     m_waitUplink = false;
@@ -7447,12 +7450,28 @@ void AvpnEngineQml::guardedStart()
     // Round mac-E2: an incompatible service (the replica's SignatureMismatch) must be replaced before any connect -
     // no attempt, no leg, no seat request is started over it (DebugSnapshot.h::macServicePlan).
     // Release 148: an install that did not finish (the installer's "pending" marker) is repaired, never connected through.
+    // Release 149: unless the service is still within its start window - then the worker waits for it (plan.waitStart),
+    // and the service heals the marker itself at its first ready; the repair is offered at most once per tap.
+    const avpn::MacServicePendingState pend = avpn::macServicePendingNow();
     const avpn::MacServicePlan plan = avpn::macServicePlan(avpn::macServiceInstalled(), avpn::macServiceRunning(),
                                                            avpn::macServiceOutdated(), m_svcUpgradeDeclined,
-                                                           IpcClient::interfaceIncompatible(), avpn::macServiceRepairDue());
+                                                           IpcClient::interfaceIncompatible(), pend.repairDue, pend.starting);
     const bool outdatedOnly = plan.outdatedOnly;
     const bool needInstall = plan.needInstall;
+    if (pend.repairDue)
+        reliabilityEvent(QStringLiteral("svc_pending phase=%1 plan=%2")
+                             .arg(QLatin1String(avpn::macServiceStartPhaseName(pend.phase)),
+                                  plan.waitStart ? QStringLiteral("wait_start") : QStringLiteral("repair")));
     if (plan.act) {
+        if (needInstall && plan.repair && !takeServiceRepairOffer("connect")) {
+            // Release 149: this tap already saw the repair offer - no second dialog without a new tap.
+            m_wantConnected = false;
+            m_startPrepared = false;
+            reliabilityEvent(QStringLiteral("intent_off why=svc_repair_already_offered"));
+            emit error(tr("Служба VPN установлена, но не запустилась"));
+            emit changed();
+            return;
+        }
         if (needInstall) {
             QString cerr;
             const bool accepted = avpn::macInstallServiceConfirm(&cerr, plan.required, plan.repair);
@@ -7600,9 +7619,34 @@ void AvpnEngineQml::startSvcWorker(bool needInstall, std::function<void(bool, co
             // Release 148: ok = it runs now. A wait that finds nothing no longer goes on to the connect (which waited
             // again on the next reconcile, every 5 s, for ever - device 205): the caller offers the repair
             // (DebugSnapshot.h macServiceAfterWorker).
-            for (int i = 0; i < 16 && !avpn::macServiceRunning(); ++i)
-                QThread::msleep(300);
-            ok = avpn::macServiceRunning();
+            // Release 149: one tested step per poll (MacServiceDiag.h macServiceWaitStep): a service still within its
+            // start window behind a "pending" marker is waited for (up to kMacServiceStartWindowMs, progress in the
+            // log) while it heals its marker at its first ready; a settled marker, not running - launchd's ~5 s.
+            QElapsedTimer waited;
+            waited.start();
+            qint64 nextNoteMs = 5000;
+            for (;;) {
+                const avpn::MacServicePendingState pend = avpn::macServicePendingNow();
+                const avpn::MacServiceWaitStep step =
+                    avpn::macServiceWaitStep(avpn::macServiceRunning(), pend.repairDue, pend.phase, waited.elapsed());
+                if (step != avpn::MacServiceWaitStep::Wait) {
+                    ok = step == avpn::MacServiceWaitStep::Done;
+                    if (pend.repairDue || waited.elapsed() >= 5000)
+                        qInfo().noquote() << QStringLiteral("[svc] wait ended after %1 ms: %2 phase=%3 pending=%4")
+                                                 .arg(waited.elapsed()).arg(ok ? QStringLiteral("ready") : QStringLiteral("gave_up"))
+                                                 .arg(QLatin1String(avpn::macServiceStartPhaseName(pend.phase)))
+                                                 .arg(pend.repairDue ? 1 : 0);
+                    break;
+                }
+                if (waited.elapsed() >= nextNoteMs) {
+                    qInfo().noquote() << QStringLiteral("[svc] waiting for the service to start: %1 s phase=%2 pending=%3")
+                                             .arg(waited.elapsed() / 1000)
+                                             .arg(QLatin1String(avpn::macServiceStartPhaseName(pend.phase)))
+                                             .arg(pend.repairDue ? 1 : 0);
+                    nextNoteMs += 5000;
+                }
+                QThread::msleep(pend.repairDue ? 500 : 300);
+            }
             if (!ok)
                 ierr = QStringLiteral("not_running");
         }
@@ -7685,6 +7729,17 @@ bool AvpnEngineQml::offerServiceRepair(QString *errOut)
     return avpn::macInstallServiceConfirm(errOut, /*required=*/false, /*repair=*/true);
 }
 
+bool AvpnEngineQml::takeServiceRepairOffer(const char *origin)
+{
+    if (!m_svcRepairLatch.allowed(m_svcTapGen)) {
+        reliabilityEvent(QStringLiteral("svc_repair not_offered origin=%1 why=already_offered_this_tap tap=%2")
+                             .arg(QLatin1String(origin)).arg(m_svcTapGen));
+        return false;
+    }
+    m_svcRepairLatch.note(m_svcTapGen);
+    return true;
+}
+
 void AvpnEngineQml::logServiceDiag(const char *why)
 {
     const QString line = avpn::macServiceDiagLine(avpn::macServiceDiag());
@@ -7708,11 +7763,13 @@ void AvpnEngineQml::finishSvcInstall(bool ok, const QString &err, bool ranInstal
     // Release 148 (DebugSnapshot.h macServiceAfterWorker): the wait for launchd found nothing -> the repair, asked once
     // here while the person still wants the connection; the installer itself failed -> one honest line, no loop.
     // Review F3: runningNow is checked here, at decision time - a service that came up after the worker's last poll
-    // runs, and the connect goes on without a repair.
-    const avpn::MacServiceAfterStep after = avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceRunning());
+    // runs, and the connect goes on without a repair. Release 149: "runs" is macServiceSettled - it runs and its marker is
+    // no longer "pending" (healed by the service at its ready); the repair is offered at most once per tap (a tap that
+    // already saw it ends with the honest line below).
+    const avpn::MacServiceAfterStep after = avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled());
     if (after != avpn::MacServiceAfterStep::Proceed)
         logServiceDiag(ranInstaller ? "connect_install_failed" : "connect_wait");
-    if (after == avpn::MacServiceAfterStep::OfferRepair && m_wantConnected) {
+    if (after == avpn::MacServiceAfterStep::OfferRepair && m_wantConnected && takeServiceRepairOffer("connect")) {
         QString cerr;
         if (offerServiceRepair(&cerr)) { // m_svcInstallInFlight stays set across the dialog
             reliabilityEvent(QStringLiteral("svc_repair accepted origin=connect"));
@@ -8837,8 +8894,9 @@ void AvpnEngineQml::scanServiceDone(const QString &result, const QString &messag
 QString AvpnEngineQml::scannerServiceAction() const
 {
 #if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    const avpn::MacServicePendingState pend = avpn::macServicePendingNow(); // release 149: "pending" while starting reads "start"
     return QLatin1String(macServiceActionName(avpn::macServiceInstalled(), avpn::macServiceRunning(), avpn::macServiceOutdated(),
-                                              avpn::macServiceRepairDue()));
+                                              pend.repairDue, pend.starting));
 #else
     return QStringLiteral("unsupported");
 #endif
@@ -8853,12 +8911,17 @@ void AvpnEngineQml::scannerEnsureService()
         scanServiceDone(QStringLiteral("busy"), QString());
         return;
     }
+    ++m_svcTapGen; // release 149: the person's tap - it may see the repair offer once (MacServiceRepairLatch)
     const bool installed = avpn::macServiceInstalled(), running = avpn::macServiceRunning(), outdated = avpn::macServiceOutdated();
-    const bool repairDue = avpn::macServiceRepairDue(); // release 148: an install that did not finish
+    // Release 148: an install that did not finish; release 149: unless the service is still starting (then: wait).
+    const avpn::MacServicePendingState pend = avpn::macServicePendingNow();
+    const bool repairDue = pend.repairDue;
     // The explicit tap asks again even when the update was declined on Connect in this session.
     const MacServicePlan plan = macServicePlan(installed, running, outdated, /*upgradeDeclined=*/false,
-                                               IpcClient::interfaceIncompatible(), repairDue); // round mac-E2
-    reliabilityEvent(QStringLiteral("scan_service action=%1").arg(QLatin1String(macServiceActionName(installed, running, outdated, repairDue))));
+                                               IpcClient::interfaceIncompatible(), repairDue, pend.starting); // round mac-E2
+    reliabilityEvent(QStringLiteral("scan_service action=%1 phase=%2")
+                         .arg(QLatin1String(macServiceActionName(installed, running, outdated, repairDue, pend.starting)),
+                              QLatin1String(avpn::macServiceStartPhaseName(pend.phase))));
     if (!plan.act) {
         scanServiceDone(QStringLiteral("ok"), QString());
         return;
@@ -8870,6 +8933,8 @@ void AvpnEngineQml::scannerEnsureService()
     }
     if (plan.needInstall) {
         QString cerr;
+        if (plan.repair)
+            takeServiceRepairOffer("scanner"); // a fresh tap: always allowed; noted, so its own wait never asks again
         if (!avpn::macInstallServiceConfirm(&cerr, /*required=*/false, plan.repair)) { // the same dialog as on Connect
             if (plan.outdatedOnly)
                 m_svcUpgradeDeclined = true; // Connect then does not ask again in this session (as its own refusal)
@@ -8892,10 +8957,14 @@ void AvpnEngineQml::finishScannerSvc(bool ok, const QString &err, bool ranInstal
     // Release 148: «Починить службу» = the wait for launchd, then (nothing runs) the bundled installer - one tap, one
     // confirmation, one administrator password (DebugSnapshot.h macServiceAfterWorker). The button stays busy throughout.
     // Review F3: the decision re-checks the service now (a service that came up after the worker's last poll runs).
-    const avpn::MacServiceAfterStep after = avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceRunning());
+    // Release 149: "runs" = macServiceSettled (runs, marker not "pending"); the repair at most once per tap - a tap that
+    // already saw it ends as a failed start (the honest line), never as a second dialog.
+    avpn::MacServiceAfterStep after = avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled());
     if (after != avpn::MacServiceAfterStep::Proceed)
         logServiceDiag(ranInstaller ? "scanner_install_failed" : "scanner_wait");
     QString cerr;
+    if (after == avpn::MacServiceAfterStep::OfferRepair && !takeServiceRepairOffer("scanner"))
+        after = avpn::MacServiceAfterStep::Fail;
     if (after == avpn::MacServiceAfterStep::OfferRepair) {
         if (offerServiceRepair(&cerr)) { // m_svcInstallInFlight / m_scanSvcBusy stay set across the dialog
             reliabilityEvent(QStringLiteral("svc_repair accepted origin=scanner"));
