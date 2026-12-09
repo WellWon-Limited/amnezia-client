@@ -17,6 +17,7 @@
 #include <QJsonArray>                   // AVPN split-DNS: список RU-суффиксов в корень cfg
 #include <QSettings>                    // AVPN RU-direct: the switches of the RU split (BypassMaster.h, dnsMaskOn) for the DNS override
 #include "BypassMaster.h"              // AVPN «Доступ к сайтам РФ»: the one decision of the effective value
+#include "RuSplitPolicy.h"             // release 147: the RU split on every transport (one decision, OS routes only)
 #include "TuningStore.h"                // AVPN backend-first (T20): server-tunable пороги
 #include "ConnectTunables.h"            // AVPN: клампованные handshake-пороги (ревью 2026-07-11)
 #include "core/utils/constants/configKeys.h" // AVPN seamless roaming: ключи roam* в корень cfg
@@ -372,8 +373,8 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
     // резолвер и так российский (сплит на РФ-ноде выключается здесь же, ниже).
     SubscriptionNode primary = node;   // мутабельная копия (DNS-override под РФ-доступ)
     bool splitDns = false;             // AVPN split-DNS: поля в корень cfg (macOS-демон)
-    bool splitOnFact = false;          // AVPN bench v5: факт сева сплита — в tunnel.config отчёта
     bool ruNodeFact = false;
+    avpn::RuSplitDecision ruSplit;     // release 147: the split's mechanism and its reason, for the report
     {
         QSettings s;
         const bool ruNode = node.countryCode.compare(QStringLiteral("RU"), Qt::CaseInsensitive) == 0;
@@ -419,22 +420,11 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         // (masterOn) ИЛИ Li Auto (liAutoOn, default ВКЛ). На РФ-ноде сплит всё равно ВЫКЛ (full-tunnel через
         // РФ-egress — и рунет, и Li Auto тогда и так идут через российский IP). Список к этому моменту засеян
         // applyRuBypassSplit (объединяет оба набора по тем же тумблерам).
-        if (m_appStore) {
-            const bool liAutoOn = s.value(QStringLiteral("AvpnBypass/liAutoOn"), true).toBool();
-            bool splitOn = (sitesOn || liAutoOn) && !ruNode;
-#if !defined(Q_OS_IOS) && !defined(Q_OS_ANDROID) && !defined(MACOS_NE)
-            // AVPN awg31-xray-v1: десктопный XrayProtocol::setupRouting умеет ТОЛЬКО VpnAllSites
-            // (VpnAllExceptSites для xray на десктопе апстримом не реализован — с ним маршруты в tun
-            // не ставятся вовсе = чёрная дыра). Для xray на macOS-демоне — строго full-tunnel;
-            // RU-байпас на xray-транспорте десктопа — следующая волна. iOS NE xray split держит.
-            if (xrayNode)
-                splitOn = false;
-#endif
-            if (splitOn)
-                m_appStore->setRouteMode(amnezia::RouteMode::VpnAllExceptSites);
-            m_appStore->setSitesSplitTunnelingEnabled(splitOn);
-            splitOnFact = splitOn;
-        }
+        // Release 147 (RuSplitPolicy.h): the one decision for every transport - own AmneziaWG, own Xray (the macOS
+        // service included: XrayProtocol::setupRouting puts the RU ranges on the physical gateway) and provider Xray
+        // (upUpstream / bringUpUpstream). Windows Xray stays full tunnel (split_off=platform).
+        if (m_appStore)
+            ruSplit = applyRuSplit(node, xrayNode, /*provider=*/false);
         ruNodeFact = ruNode;
     }
 
@@ -453,7 +443,7 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
                 xcfg.insert(QStringLiteral("xray_tunables"), tun);
         }
         m_lastConfigReport = XrayConfigBuilder::reportSummary(sub, primary);
-        m_lastConfigReport.insert(QStringLiteral("split_on"), splitOnFact);
+        avpn::insertRuSplitReport(m_lastConfigReport, ruSplit); // split_on, split_mech, split_off, sites/liauto_direct
         m_lastConfigReport.insert(QStringLiteral("ru_node"), ruNodeFact);
         m_lastConfigReport.insert(QStringLiteral("split_dns"), false);
         m_lastConfigReport.insert(QStringLiteral("dns_fwd"), false);
@@ -464,6 +454,10 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
             xcfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));
 #endif
         m_lastConfigReport.insert(QStringLiteral("userspace_split"), xcfg.contains(QStringLiteral("directSplit")));
+        // Release 147: an own Xray start on iOS with the flag carries the list as the core's rule of OUR config (never a
+        // provider's) - the report names it; the extension falls back to the routes when the list file is not written.
+        if (ruSplit.on() && xcfg.contains(QStringLiteral("directSplit")))
+            m_lastConfigReport.insert(QStringLiteral("split_mech"), QStringLiteral("core"));
         // D2 (release 141): the session's identity goes with every start, Xray as AmneziaWG (NodeRotation.h)
         xcfg.insert(QStringLiteral("tribeSessionMetadata"), ownSessionMetadata(primary));
 #if defined(Q_OS_IOS)
@@ -592,7 +586,7 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
     // AVPN bench v5 (tunnel.config): снапшот того, что РЕАЛЬНО уходит в туннель (primary — уже с
     // dns-override, эффективные mtu/dns из reportSummary) + факты сева этого подъёма.
     m_lastConfigReport = AwgConfigBuilder::reportSummary(sub, primary);
-    m_lastConfigReport.insert(QStringLiteral("split_on"), splitOnFact);
+    avpn::insertRuSplitReport(m_lastConfigReport, ruSplit); // release 147: split_on and the mechanism's facts
     m_lastConfigReport.insert(QStringLiteral("ru_node"), ruNodeFact);
     m_lastConfigReport.insert(QStringLiteral("split_dns"), splitDns);
     m_lastConfigReport.insert(QStringLiteral("dns_fwd"), cfg.contains(QStringLiteral("dnsFwdOn")));
@@ -719,17 +713,44 @@ void VpnConnectionTunnelControl::configureUpstream(QNetworkAccessManager *nam, s
         m_leaseClient->configure(nam, std::move(directBase), pubKeyHex, std::move(token));
 }
 
+// Release 147 (RuSplitPolicy.h): the RU-split decision of one start and its store write - the one place every start
+// passes (own AmneziaWG and Xray in up(), provider Xray in upUpstream / bringUpUpstream). The list itself is the seed
+// of applyRuBypassSplit (never_bypass filtered, the control plane and tunnel API hosts carved out, §14.5).
+avpn::RuSplitDecision VpnConnectionTunnelControl::applyRuSplit(const SubscriptionNode &node, bool xray, bool provider,
+                                                               bool apiHostsClear)
+{
+    const QSettings s;
+    avpn::RuSplitInputs in;
+    in.sitesOn = avpn::bypassSitesOn(s);
+    in.liAutoOn = s.value(QStringLiteral("AvpnBypass/liAutoOn"), true).toBool();
+    in.ruExit = avpn::ruExitOf(node.countryCode);
+    in.xray = xray;
+    in.provider = provider;
+    in.platform = avpn::ruSplitPlatformHere();
+    in.apiHostsClear = apiHostsClear;
+    const avpn::RuSplitDecision d = avpn::ruSplitDecide(in);
+    if (m_appStore) {
+        const avpn::RuSplitStoreWrite w = avpn::ruSplitStoreWrite(d);
+        if (w.setExceptSites)
+            m_appStore->setRouteMode(amnezia::RouteMode::VpnAllExceptSites);
+        m_appStore->setSitesSplitTunnelingEnabled(w.splitEnabled);
+    }
+    return d;
+}
+
 TunnelResult VpnConnectionTunnelControl::upUpstream(const Subscription &sub, const SubscriptionNode &node)
 {
     if (!upstreamNodesEnabled())
         return TunnelResult::fail(QStringLiteral("upstream nodes are switched off"));
     if (!m_leaseClient || !m_leaseClient->configured())
         return TunnelResult::fail(QStringLiteral("upstream lease client not configured"));
-    // splitTunnelType 0 on every platform (contract §1): the profile routes RU/direct itself;
-    // appendSplitTunnelingConfig in connectToVpn reads this flag from the store (queued, after us).
-    if (m_appStore)
-        m_appStore->setSitesSplitTunnelingEnabled(false);
+    // Release 147 (RuSplitPolicy.h, review round 1 of the plan): a provider session takes the same RU-split decision as
+    // an own one - the provider profiles do not route RU direct themselves (09.12: 208 of 224 enabled profiles need
+    // no RU geo, 198 send the catch-all to the proxy). The mechanism is the OS routes only; the profile's own routing
+    // is never edited. Decided here for the report of the acquire and again in bringUpUpstream right before the
+    // connect (a reseed while the seat is acquired writes the store too); appendSplitTunnelingConfig reads the store.
     m_upStub = node;
+    m_upRuSplit = applyRuSplit(node, /*xray=*/true, /*provider=*/true);
     m_lastUpProto = QStringLiteral("xray");
     m_stats = TunnelStats{};
 #if AVPN_UPSTREAM_GUI_OWNER
@@ -752,6 +773,7 @@ TunnelResult VpnConnectionTunnelControl::upUpstream(const Subscription &sub, con
         m_upOwner.setOptions(o);
     }
     m_lastConfigReport = XrayConfigBuilder::reportSummaryUpstream(node, false, meterScopeName(m_upOwner.options().scope));
+    avpn::insertRuSplitReport(m_lastConfigReport, m_upRuSplit);
     if (m_upOwner.preparedUsable(node.nodeId, upstreamClockMs())) {
         // Seat first: the seat was acquired (and the profile checked) while the old tunnel still worked.
         m_lastConfigReport.insert(QStringLiteral("stage"), QStringLiteral("prepared"));
@@ -946,7 +968,26 @@ void VpnConnectionTunnelControl::bringUpUpstream(const UpstreamOwnerEvent &e)
                                                                   meterScopeName(m_upOwner.options().scope));
     m_lastConfigReport.insert(QStringLiteral("stage"), e.provisional ? QStringLiteral("provisional")
                                                                        : QStringLiteral("granted"));
-    m_lastConfigReport.insert(QStringLiteral("split_on"), false);
+    // Release 147: the RU split of this start, decided again right before the connect (see upUpstream).
+    // Review round 2 (F1): the session's tunnel API hosts - the lease's tunnel_api_base and, for a provisional start, the
+    // standby pack entry's - must be outside the ranges this start installs: its first /v1/probe (every platform) and
+    // its renewals (macOS) are app sockets to that host. The engine's gate carves them into the seed when their
+    // addresses are known; a host still unresolved (a lease host the pack did not name, a lookup in flight) or one
+    // still inside a range starts this session as a full tunnel (split_off=api_host). The next start decides anew.
+    QStringList apiBases;
+    for (const QString &b : { m_upOwner.tunnelApiBase(), m_upOwner.sessionTunnelBase() }) {
+        if (!b.isEmpty() && !apiBases.contains(b))
+            apiBases << b;
+    }
+    const avpn::RuSplitApiHosts apiHosts =
+            m_ruSplitApiHostGate && !apiBases.isEmpty() ? m_ruSplitApiHostGate(apiBases) : avpn::RuSplitApiHosts::Clear;
+    m_upRuSplit = applyRuSplit(m_upStub, /*xray=*/true, /*provider=*/true, apiHosts == avpn::RuSplitApiHosts::Clear);
+    if (m_upRuSplit.off == avpn::RuSplitOff::ApiHost)
+        qWarning().noquote() << "avpn upstream: RU split off for this session - tunnel API host"
+                             << avpn::ruSplitApiHostsName(apiHosts);
+    avpn::insertRuSplitReport(m_lastConfigReport, m_upRuSplit);
+    m_lastConfigReport.insert(QStringLiteral("split_api_host"), avpn::ruSplitApiHostsName(apiHosts));
+    m_lastConfigReport.insert(QStringLiteral("ru_node"), avpn::ruExitOf(m_upStub.countryCode));
     m_lastConfigReport.insert(QStringLiteral("split_dns"), false);
     m_lastConfigReport.insert(QStringLiteral("dns_fwd"), false);
     m_lastUpProto = QStringLiteral("xray");

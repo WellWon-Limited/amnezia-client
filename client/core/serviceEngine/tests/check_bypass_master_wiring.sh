@@ -131,7 +131,10 @@ has "$seed" 'const bool sitesOn = avpn::bypassSitesOn(masterOn, routeBudget);' &
 has "$(code "$HERE/../BypassMaster.h" | tr -s ' \n' ' ')" 'inline bool bypassSitesOn(bool modeOn, int routeBudget) { return modeOn && routeBudget != 0; }' \
     || bad "B9: the site routes' predicate must be the switch and a non-zero budget"
 vtc="$(code "$VTC")"
-has "$vtc" 'bool splitOn = (sitesOn || liAutoOn) && !ruNode;' && has "$vtc" 'if (!ruNode && sitesOn && dnsMaskOn && !dnsFwdOn) {' \
+# release 147: the split itself is decided by RuSplitPolicy.h::ruSplitDecide (unit ru_split_policy_check) from the
+# same predicate, for every transport (check_ru_split_wiring.sh)
+has "$vtc" 'in.sitesOn = avpn::bypassSitesOn(s);' && has "$vtc" 'ruSplit = applyRuSplit(node, xrayNode, /*provider=*/false);' \
+    && has "$vtc" 'if (!ruNode && sitesOn && dnsMaskOn && !dnsFwdOn) {' \
     || bad "B9: up() must decide the split and the DNS by the site routes' predicate"
 has "$eng" '[] { return avpn::bypassSitesOn(); },' || bad "B9: the RU-sites check must follow the site routes"
 [ "$(count "$eng" 'masterOn = avpn::bypassSitesOn(st);')" -eq 2 ] || bad "B9: the Doctor's two RU stages must follow the site routes"

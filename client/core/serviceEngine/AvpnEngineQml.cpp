@@ -751,6 +751,9 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                 noticeUpstreamLeft(code);
         });
     });
+    // RU split review round 2 (F1): a provider start asks, right before its connect, whether its tunnel API hosts are
+    // outside the ranges it will install (ruSplitApiHostGate).
+    m_tunnel.setRuSplitApiHostGate([this](const QStringList &bases) { return ruSplitApiHostGate(bases); });
     connect(&m_tunnel, &avpn::VpnConnectionTunnelControl::upstreamLeaveRequested, this,
             [this](const QString &code, const QString &detail) {
                 QTimer::singleShot(0, this, [this, code, detail]() { onUpstreamLeave(code, detail); });
@@ -933,6 +936,21 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         [] { return avpn::bypassSitesOn(); },
         this);
     connect(m_ruSentinel, &RuSplitSentinel::sitesStateChanged, this, &AvpnEngineQml::changed);
+    // Release 147 (diagnosis 09.12): every report names the session it is about (transport, own or provider node, the
+    // RU split's mechanism), and a round that spans a suspension or a sleep is dropped, never reported.
+    m_ruSentinel->setSessionFacts([this] { return avpn::rusentinel::sessionFactsFrom(m_tunnel.lastConfigReport()); });
+    m_ruSentinel->setJournal([this](const QString &line) { reliabilityEvent(line); });
+#if defined(Q_OS_IOS) || defined(Q_OS_ANDROID)
+    if (auto *guiApp = qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
+        connect(guiApp, &QGuiApplication::applicationStateChanged, m_ruSentinel, [this](Qt::ApplicationState st) {
+            const auto edge = avpn::rusentinel::appStateEdge(st);
+            if (edge == avpn::rusentinel::AppStateEdge::Resume)
+                m_ruSentinel->noteResumed();
+            else if (edge == avpn::rusentinel::AppStateEdge::Suspend)
+                m_ruSentinel->noteSuspended();
+        });
+    }
+#endif
     connect(this, &AvpnEngineQml::changed, this, [this] {
         const QString st = state();
         if (m_ruSentinel)
@@ -2826,6 +2844,67 @@ void AvpnEngineQml::rebuildApiCarveOut(QMap<QString, QStringList> &sites) const
 // открытия. Для текущих edge маршрут от выреза не зависит (IP api.tribevpn.com — во вкомпиленном
 // фолбэке apiCarveIps(), vpn.wellwon.hk вне RU-префиксов), поэтому перезапуск ничего не давал.
 // Инвариант держит tests/check_edge_switch_no_restart.sh.
+// Release 147 (review round 1 of the RU-split plan, F6; §14.5): a provider session now carries the RU split, so the
+// host of its tunnel_api_base (lease renewal on macOS, the seat's data check /v1/probe on every platform) must never be
+// sent past the tunnel by an RU range - the operator may point it at any host (app_config.tunnel_api_base). Its
+// addresses join the control plane's carve list (cumulative, never the tunnel touched); the seed stamp covers
+// apiCarveIps(), so the next start reseeds without them. The pack comes before any provider start, so the session
+// it serves is normally seeded with the carve already.
+void AvpnEngineQml::carveTunnelApiHost(const QString &base)
+{
+    const QString host = QUrl(base).host();
+    if (!host.isEmpty() && !m_apiCarveHostsAsked.contains(host.toLower()))
+        resolveApiCarveHosts({host});
+}
+
+// RU split review round 2 (F1): the carve above is asynchronous (a lookup, then the next seed) - a lease whose
+// tunnel_api_base host differs from the standby pack's, or a pack whose lookup is still in flight, would otherwise reach
+// a provider start with its address inside an installed RU range, and the session's first /v1/probe (every platform) or
+// renewal (macOS) would leave outside the tunnel. Asked by VpnConnectionTunnelControl::bringUpUpstream right before the
+// connect: every host joins the carve list; with all addresses known the seed is brought up to date (applyRuBypassSplit
+// reseeds only when apiCarveIps() changed - its stamp) and the store's list - exactly what this start installs - is
+// checked (ruSplitApiHostsCheck). Unresolved or still inside a range: that session starts as a full tunnel; the lookup
+// asked here serves the next start.
+avpn::RuSplitApiHosts AvpnEngineQml::ruSplitApiHostGate(const QStringList &bases)
+{
+    QList<QStringList> ipsPerHost;
+    QStringList missing, askAgain;
+    for (const QString &base : bases) {
+        const QString host = QUrl(base).host().toLower();
+        if (host.isEmpty())
+            continue;
+        const bool askedBefore = m_apiCarveHostsAsked.contains(host);
+        carveTunnelApiHost(base); // a literal is recorded at once; a new name is looked up
+        const QStringList ips = m_apiHostIpsByHost.value(host);
+        if (ips.isEmpty()) {
+            missing << host;
+            if (askedBefore)
+                askAgain << host; // an earlier answer was dropped (not public) or has not come
+        }
+        ipsPerHost << ips;
+    }
+    if (!missing.isEmpty()) {
+        if (!askAgain.isEmpty())
+            resolveApiCarveHosts(askAgain);
+        reliabilityEvent(QStringLiteral("rusplit_api_host state=unresolved hosts=%1").arg(missing.size()));
+        return avpn::RuSplitApiHosts::Unresolved;
+    }
+    if (ipsPerHost.isEmpty() || !m_store)
+        return avpn::RuSplitApiHosts::Clear;
+    applyRuBypassSplit();
+    QStringList ranges;
+    const QVariantMap sites = m_store->vpnSites(amnezia::RouteMode::VpnAllExceptSites);
+    for (auto it = sites.cbegin(); it != sites.cend(); ++it) {
+        ranges << it.key();
+        ranges << SecureAppSettingsRepository::siteIpList(it.value());
+    }
+    const avpn::RuSplitApiHosts st = avpn::ruSplitApiHostsCheck(ipsPerHost, ranges);
+    if (st != avpn::RuSplitApiHosts::Clear)
+        reliabilityEvent(QStringLiteral("rusplit_api_host state=%1 hosts=%2")
+                             .arg(avpn::ruSplitApiHostsName(st)).arg(ipsPerHost.size()));
+    return st;
+}
+
 void AvpnEngineQml::rebuildApiCarveOut()
 {
     resolveApiCarveHosts({QUrl(m_baseUrl).host()});
@@ -7861,6 +7940,8 @@ void AvpnEngineQml::enterSystemSleep()
                          .arg(int(m_wantConnected)).arg(int(m_lastTunnelState)).arg(m_engine.debugSnapshot().state)
                          .arg(int(m_engine.attemptRunning())));
     qInfo() << "[sleep] the system goes to sleep - the engine starts, probes and restarts nothing until a full wake";
+    if (m_ruSentinel)
+        m_ruSentinel->noteSuspended(); // release 147: no RU-sites round across the sleep
     // The attempt owner: its clock stands, a running check is void, no next leg (AttemptOwner.h "System asleep").
     m_engine.setSystemAwake(false);
     ++m_verifyEpoch;         // the data check in flight is dropped (the owner runs it again on the awake edge)
@@ -7910,6 +7991,9 @@ void AvpnEngineQml::leaveSystemSleep()
     // 5. The intent once: a start or a restart that was held.
     if (e.reconcile)
         QTimer::singleShot(0, this, [this]() { reconcile(); });
+    // 6. Release 147: the RU-sites check starts over from the wake (20 s, then its interval from now).
+    if (m_ruSentinel)
+        m_ruSentinel->noteResumed();
     emit changed();
 }
 #endif // Q_OS_MACOS && !MACOS_NE (the system's sleep)
@@ -13430,6 +13514,7 @@ void AvpnEngineQml::upstreamVerifyAttempt(int epoch)
         nonce += QByteArray::number(QRandomGenerator::system()->generate(), 16).rightJustified(8, '0');
     avpn::UpstreamLeaseClient::ProbeRequest pr;
     pr.base = m_tunnel.upstreamTunnelApiBase();
+    carveTunnelApiHost(pr.base); // release 147: the lease's own base (an override differs from the pack's only rarely)
     if (pr.base.isEmpty()) // older lease without tunnel_api_base: the alternate edge (never the Xray entry, R5)
         pr.base = avpn::whoamiBaseUrl(m_baseUrl, true, !qgetenv("AVPN_API_URL").isEmpty());
     pr.path = grant.path;
@@ -13686,6 +13771,7 @@ void AvpnEngineQml::loadStandbyPackFromDisk()
         return;
     }
     m_tunnel.setStandbyPack(p.pack); // the age is judged at every bring-up (standbyCandidateFor)
+    carveTunnelApiHost(p.pack.tunnelApiBase); // release 147: a provider session's API host stays in the tunnel
     m_standbyEntries = int(p.pack.entries.size());
     m_standbyFetchedWallMs = st.fetchedWallMs;
     m_standbyNetKey = st.networkKey;
@@ -13757,6 +13843,7 @@ void AvpnEngineQml::maybeRefreshStandby(const char *why, bool force)
             m_standbyEntries = int(p.pack.entries.size());
             m_standbyNetKey = key;
             m_tunnel.setStandbyPack(p.pack);
+            carveTunnelApiHost(p.pack.tunnelApiBase); // release 147: a provider session's API host stays in the tunnel
             syncStandbyCandidates();
             reliabilityEvent(QStringLiteral("upstream_standby entries=%1 net=%2 why=%3").arg(m_standbyEntries).arg(key, reason));
             if (avpn::upstreamRevisionNeedsRefresh(p.pack.upstreamRevision, m_engine.upstreamRevision(), m_upstreamRefreshAskedRev)) {

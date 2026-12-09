@@ -1,0 +1,158 @@
+#!/bin/bash
+# Release 147 (RU split on every transport; plan rel-147/plans/ru-split-all-transports.md, review round 1). The rule is
+# pure and tested by behaviour (build_ru_split_policy.sh, build_xray_protocol_end.sh E7-E9, build_rusentinel_check.sh).
+# What is checked here is that every start goes through it and nothing goes around it:
+#   R1  up(), upUpstream() and bringUpUpstream() all take the decision (applyRuSplit -> ruSplitDecide); bringUpUpstream
+#       takes it before the connect; no forced split-off is left for provider sessions or for desktop Xray;
+#   R2  the provider profile's own Xray routing is never edited: no RU rule, no `tribe-direct` outbound, no directSplit
+#       in the provider bring-up (the OS routes are the only mechanism - review F3/F4/F5/F7/F13);
+#   R3  the macOS service's Xray session places the tunnel routes in the split mode too and the RU ranges on the
+#       uplink gateway; VpnConnection's generic branch leaves an Xray session's split alone and keeps its resolvers in
+#       the tunnel;
+#   R4  the RU list reaches every mechanism only through the seeded store (appendSplitTunnelingConfig): the tunnel
+#       control never reads ru_prefixes / the bypass snapshot's CIDRs for the split;
+#   R5  the tunnel API host of provider sessions joins the carve list (F6) at both standby pack installs and the
+#       seat's data check;
+#   R6  the RU-sites check: session facts, journal, suspend/resume on iOS/Android app state and on the macOS sleep;
+#   R7  the Scanner's probe hosts never take the RU-split decision (a scan never touches the tunnel's routes).
+# Review round 2 of the code:
+#   R1  (F1) bringUpUpstream asks the engine's API host gate with the lease's and the provisional base before the
+#       decision, and the decision takes its answer; the engine's gate reseeds, then checks the store's list;
+#   R3  (F2) the resolvers' tunnel routes come before the RU ranges and gate them; (F3) no gateway fallback;
+#   R6  (F5) the mobile hooks are checked inside their own iOS/Android block (the macOS sleep handlers no longer
+#       satisfy them);
+#   R8  (F4) Android: a provider Xray session reaches the same routes and apps layer as AmneziaWG - one seed for every
+#       transport, the same store write, appendSplitTunnelingConfig for every connect, Xray.kt applies the routes for
+#       every session and changes the apps list only by keeping its own package in the tunnel; a large envelope goes
+#       by file whatever the protocol (binder limit).
+# Run by the check sweep (every check_*.sh of this directory).
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CLIENT="$(cd "$HERE/../../.." && pwd)"
+SE="$HERE/.."
+fail=0
+bad() { echo "FAIL: $1"; fail=1; }
+code() { grep -v '^[[:space:]]*//' "$1" || true; }
+has() { printf '%s\n' "$1" | grep -F -- "$2" > /dev/null; }
+count() { printf '%s\n' "$1" | grep -cF -- "$2" || true; }
+body() { code "$1" | awk -v sig="$2" 'index($0, sig) == 1 { on = 1 } on { print } on && /^}$/ { exit }'; }
+before() { printf '%s\n' "$1" | awk -v a="$2" -v b="$3" 'index($0, a) && !sa { sa = NR } index($0, b) && !sb { sb = NR } END { exit !(sa && sb && sa < sb) }'; }
+
+VTC="$SE/VpnConnectionTunnelControl.cpp"
+ENG="$SE/AvpnEngineQml.cpp"
+XP="$CLIENT/core/protocols/xrayProtocol.cpp"
+VC="$CLIENT/vpnConnection.cpp"
+
+# ---- R1 ----
+up="$(body "$VTC" 'TunnelResult VpnConnectionTunnelControl::up(')"
+upu="$(body "$VTC" 'TunnelResult VpnConnectionTunnelControl::upUpstream(')"
+bring="$(body "$VTC" 'void VpnConnectionTunnelControl::bringUpUpstream(')"
+apply="$(body "$VTC" 'avpn::RuSplitDecision VpnConnectionTunnelControl::applyRuSplit(')"
+[ -n "$up" ] && [ -n "$upu" ] && [ -n "$bring" ] && [ -n "$apply" ] || bad "R1: up / upUpstream / bringUpUpstream / applyRuSplit not found"
+has "$up" 'ruSplit = applyRuSplit(node, xrayNode, /*provider=*/false);' || bad "R1: up() must take the decision for own nodes"
+has "$upu" 'm_upRuSplit = applyRuSplit(node, /*xray=*/true, /*provider=*/true);' || bad "R1: upUpstream() must take the decision"
+has "$bring" 'm_upRuSplit = applyRuSplit(m_upStub, /*xray=*/true, /*provider=*/true, apiHosts == avpn::RuSplitApiHosts::Clear);' \
+    || bad "R1: bringUpUpstream() must take the decision with the API host gate's answer (F1)"
+before "$bring" 'm_upRuSplit = applyRuSplit(' 'invokeConnect(xcfg' || bad "R1: bringUpUpstream() decides before the connect"
+has "$bring" 'm_upOwner.tunnelApiBase(), m_upOwner.sessionTunnelBase()' \
+    || bad "R1 (F1): the gate is asked for the lease's and the provisional (standby pack) base"
+before "$bring" 'm_ruSplitApiHostGate(apiBases)' 'm_upRuSplit = applyRuSplit(' || bad "R1 (F1): the API host gate is asked before the decision"
+has "$apply" 'in.apiHostsClear = apiHostsClear;' && has "$apply" 'avpn::ruSplitStoreWrite(d)' \
+    || bad "R1: applyRuSplit passes the gate's answer and writes the store by ruSplitStoreWrite"
+has "$apply" 'avpn::ruSplitDecide(in)' && has "$apply" 'in.sitesOn = avpn::bypassSitesOn(s);' \
+    && has "$apply" 'in.ruExit = avpn::ruExitOf(node.countryCode);' && has "$apply" 'in.platform = avpn::ruSplitPlatformHere();' \
+    || bad "R1: applyRuSplit must decide by RuSplitPolicy.h from bypassSitesOn and the node's country"
+[ "$(count "$(code "$VTC")" 'setSitesSplitTunnelingEnabled(')" -eq 1 ] || bad "R1: the store's split flag is written only by applyRuSplit"
+has "$upu$bring" 'setSitesSplitTunnelingEnabled(false)' && bad "R1: a provider session must not force the split off"
+has "$(code "$VTC")" 'splitOn = false' && bad "R1: no forced split-off is left (desktop Xray)"
+has "$bring" '"split_on"), false' && bad "R1: the provider report must carry the decision, not a constant"
+
+# ---- R2 ----
+has "$bring" 'directSplit' && bad "R2: the provider bring-up must not put our list into the provider core"
+for f in "$VTC" "$SE/XrayConfigBuilder.cpp" "$SE/XrayProfileSanitizer.h"; do
+  has "$(code "$f")" 'tribe-direct' && bad "R2: $(basename "$f") must not add a tribe-direct rule to an Xray config"
+done
+true
+
+# ---- R3 ----
+xp="$(code "$XP")"
+has "$xp" '|| m_routeMode == amnezia::RouteMode::VpnAllExceptSites;' || bad "R3: the macOS split mode must place the tunnel routes too"
+has "$xp" 'iface->routeAddList(uplinkGw, ranges);' && has "$xp" 'avpnXrayBypassRanges(m_rawConfig)' \
+    || bad "R3: the RU ranges go on the uplink gateway from the session's splitTunnelSites"
+vc="$(code "$VC")"
+has "$vc" 'const bool avpnXrayOwnsSplit = dynamic_cast<XrayProtocol *>(m_vpnProtocol.data()) != nullptr;' \
+    && has "$vc" 'if (!avpnXrayOwnsSplit && m_appSettingsRepository->isSitesSplitTunnelingEnabled()) {' \
+    && has "$vc" 'if (avpnXrayOwnsSplit ? !avpnXrayPlacedDns : (' \
+    || bad "R3: VpnConnection must leave an Xray session's split routes (and its split-mode resolver routes) to XrayProtocol"
+setup="$(body "$XP" 'ErrorCode XrayProtocol::setupRouting(')"
+before "$setup" 'iface->routeAddList(m_vpnGateway, dnsHosts);' 'iface->routeAddList(uplinkGw, ranges);' \
+    || bad "R3 (F2): the resolvers' tunnel routes come before the RU ranges"
+has "$setup" 'dnsInTunnel = done && dnsRoutes.returnValue() == dnsHosts.size();' && has "$setup" 'if (!dnsInTunnel) {' \
+    || bad "R3 (F2): the resolvers' routes are checked and gate the RU ranges"
+has "$xp" 'avpnXrayUplinkGateway(m_routeGateway)' && bad "R3 (F3): no fallback to the gateway of the construction"
+has "$setup" '&IpcInterfaceReplica::networkChanged' || bad "R3 (F3): no gateway at the start -> the next network change places the ranges"
+
+# ---- R4 ----
+vtc="$(code "$VTC")"
+for t in 'ru_prefixes' 'bl.ruCidrs' 'kRuPrefixes'; do
+  has "$vtc" "$t" && bad "R4: the tunnel control must not read the RU list ($t) - only the seeded store"
+done
+true
+
+# ---- R5 ----
+eng="$(code "$ENG")"
+[ "$(count "$eng" 'carveTunnelApiHost(p.pack.tunnelApiBase);')" -eq 2 ] || bad "R5: both standby pack installs carve the tunnel API host"
+has "$eng" 'carveTunnelApiHost(pr.base);' || bad "R5: the seat's data check carves its base"
+has "$(body "$ENG" 'void AvpnEngineQml::carveTunnelApiHost(')" 'resolveApiCarveHosts({host});' || bad "R5: the carve goes through resolveApiCarveHosts"
+
+# ---- R6 ----
+has "$eng" 'm_ruSentinel->setSessionFacts(' && has "$eng" 'avpn::rusentinel::sessionFactsFrom(m_tunnel.lastConfigReport())' \
+    || bad "R6: the RU-sites check gets the running session's facts"
+has "$eng" 'm_ruSentinel->setJournal(' || bad "R6: the RU-sites check journals dropped rounds"
+has "$(body "$ENG" 'void AvpnEngineQml::enterSystemSleep()')" 'm_ruSentinel->noteSuspended();' || bad "R6: sleep suspends the RU-sites check"
+has "$(body "$ENG" 'void AvpnEngineQml::leaveSystemSleep()')" 'm_ruSentinel->noteResumed();' || bad "R6: the wake resumes the RU-sites check"
+# F5: the mobile hooks inside their own block (the macOS sleep handlers above carry the same two calls)
+mobile="$(code "$ENG" | awk '/^#if defined\(Q_OS_IOS\) \|\| defined\(Q_OS_ANDROID\)/ { on = 1; buf = "" } on { buf = buf $0 "\n" } on && /^#endif/ { on = 0; if (index(buf, "applicationStateChanged") && index(buf, "m_ruSentinel")) { printf "%s", buf } }')"
+[ -n "$mobile" ] || bad "R6 (F5): the RU-sites check's iOS/Android applicationStateChanged hook is missing"
+has "$mobile" 'avpn::rusentinel::appStateEdge(st)' && has "$mobile" 'm_ruSentinel->noteResumed();' \
+    && has "$mobile" 'm_ruSentinel->noteSuspended();' \
+    || bad "R6 (F5): the mobile hook suspends and resumes the RU-sites check by rusentinel::appStateEdge"
+sen="$(code "$SE/RuSplitSentinel.cpp")"
+has "$sen" 'rusentinel::roundSpanTooLong(m_roundStartWallMs, QDateTime::currentMSecsSinceEpoch())' || bad "R6: a round longer than its budget is dropped"
+has "$sen" 'rusentinel::withSessionFacts(o,' || bad "R6: the report carries the session facts"
+
+# ---- R5 (F1): the engine's API host gate ----
+has "$eng" 'm_tunnel.setRuSplitApiHostGate(' || bad "R5 (F1): the engine installs the API host gate"
+gate="$(body "$ENG" 'avpn::RuSplitApiHosts AvpnEngineQml::ruSplitApiHostGate(')"
+has "$gate" 'return avpn::RuSplitApiHosts::Unresolved;' || bad "R5 (F1): an unresolved host is reported as such"
+before "$gate" 'applyRuBypassSplit();' 'avpn::ruSplitApiHostsCheck(ipsPerHost, ranges)' \
+    && has "$gate" 'm_store->vpnSites(amnezia::RouteMode::VpnAllExceptSites)' \
+    || bad "R5 (F1): the gate reseeds first, then checks the store's list (what the start installs)"
+
+# ---- R7 ----
+hits=$(cd "$SE" && grep -lE 'applyRuSplit|ruSplitDecide' ScanHost*.* TribeScanner*.* IosAppScanHost*.* 2>/dev/null || true)
+[ -z "$hits" ] || bad "R7: the Scanner's hosts must not take the RU-split decision: $hits"
+
+# ---- R8 (F4): Android provider Xray = AmneziaWG's routes and apps ----
+seed="$(body "$ENG" 'void AvpnEngineQml::applyRuBypassSplit()')"
+[ -n "$seed" ] || bad "R8: applyRuBypassSplit not found"
+for t in 'xray' 'Xray' 'upstream' 'provider'; do
+  has "$seed" "$t" && bad "R8: the seed must not depend on the transport ($t) - one list for every session"
+done
+connectBody="$(body "$VC" 'void VpnConnection::connectToVpn(')"
+printf '%s\n' "$connectBody" | grep -qE '^    appendSplitTunnelingConfig\(\);$' \
+    || bad "R8: connectToVpn appends the split config for every connect (not under a protocol branch)"
+XK="$CLIENT/android/xray/src/main/kotlin/Xray.kt"
+xk="$(grep -v '^[[:space:]]*//' "$XK" || true)"
+printf '%s\n' "$xk" | awk '/configSplitTunneling\(config\)/ { found = 1; if ($0 ~ /if *\(/ || prev ~ /if *\(.*\)[[:space:]]*$/) bad = 1 } NF { prev = $0 } END { exit !(found && !bad) }' \
+    || bad "R8: Xray.kt applies the site routes for every session (provider included)"
+has "$xk" 'if (upstreamSession) UpstreamAppSplit.withOwnPackageInTunnel(config, context.packageName) else config' \
+    || bad "R8: a provider session's apps layer differs only by keeping this app in the tunnel"
+grep -qF 'fun excludeListLosesTheOwnPackage()' "$CLIENT/android/xray/src/test/kotlin/runtime/XrayRuntimeHelpersTest.kt" \
+    || bad "R8: the own-package rule of a provider session keeps its unit test (the bypass apps list is otherwise unchanged)"
+AA="$CLIENT/android/src/org/amnezia/vpn/AmneziaActivity.kt"
+[ "$(grep -cF 'if (vpnConfig.length > TribeConfigFile.INLINE_LIMIT)' "$AA")" -ge 2 ] \
+    || bad "R8: a large envelope (the seeded routes plus a provider profile) goes by file on both start paths"
+
+[ "$fail" -eq 0 ] && echo "ru split wiring: OK"
+exit "$fail"

@@ -46,6 +46,13 @@ private:
     // AVPN: the session failed - end it, then report the error if this object is still alive. The only way a
     // step of this file ends a session it is running in.
     void failSession(ErrorCode error);
+#ifdef Q_OS_MACOS
+    // AVPN (release 147, RU split review round 2 F3): a split session without an IPv4 uplink gateway at its start gets
+    // its RU ranges at the service's next network change.
+    void avpnPlacePendingBypass(quint64 session);
+    bool m_avpnBypassPending = false;
+    QMetaObject::Connection m_avpnNetworkChanged;
+#endif
 
     // AVPN: start() and stop() each begin a new value; a continuation of an older one is dropped.
     quint64 m_session = 0;

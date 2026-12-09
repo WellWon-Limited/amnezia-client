@@ -50,6 +50,31 @@ void RuSplitSentinel::onTunnelStateChanged(const QString &state)
     m_wasConnected = up;
 }
 
+void RuSplitSentinel::noteSuspended()
+{
+    if (m_suspended)
+        return;
+    m_suspended = true;
+    m_kick.stop();
+    if (m_inFlight && m_journal)
+        m_journal(QStringLiteral("rusplit_round_dropped reason=suspend"));
+    ++m_gen; // the round in flight is void
+    m_inFlight = false;
+}
+
+void RuSplitSentinel::noteResumed()
+{
+    if (!m_suspended)
+        return;
+    m_suspended = false;
+    if (!m_wasConnected)
+        return;
+    const int hours = rusentinel::clampIntervalHours(
+        TuningStore::numberOr(QStringLiteral("rusplit_watch_interval_h"), 6));
+    m_interval.start(hours * 3600 * 1000); // restarted from now: an overdue tick does not fire at the wake
+    scheduleRun(20000);
+}
+
 void RuSplitSentinel::scheduleRun(int delayMs)
 {
     m_kick.start(delayMs);
@@ -57,7 +82,7 @@ void RuSplitSentinel::scheduleRun(int delayMs)
 
 void RuSplitSentinel::runProbes()
 {
-    if (m_inFlight || !m_nam)
+    if (m_inFlight || !m_nam || m_suspended)
         return;
     if (!TuningStore::flag(QStringLiteral("rusplit_sentinel"), true))
         return; // kill-switch с бэка
@@ -69,6 +94,7 @@ void RuSplitSentinel::runProbes()
     m_pending = 0;
     m_tunnelAlive = false;
     m_inFlight = true;
+    m_roundStartWallMs = QDateTime::currentMSecsSinceEpoch();
     const int gen = ++m_gen;
 
     for (const QString &entry : raw) {
@@ -110,6 +136,12 @@ void RuSplitSentinel::finishRound()
         rep->deleteLater();
         if (gen != m_gen) return;
         m_inFlight = false;
+        // Release 147: a round that crossed a sleep or a suspension the engine did not see - no state change, no report.
+        if (rusentinel::roundSpanTooLong(m_roundStartWallMs, QDateTime::currentMSecsSinceEpoch())) {
+            if (m_journal)
+                m_journal(QStringLiteral("rusplit_round_dropped reason=span"));
+            return;
+        }
         const int code = rep->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         m_tunnelAlive = (rep->error() == QNetworkReply::NoError && code > 0);
         {
@@ -158,14 +190,14 @@ void RuSplitSentinel::finishRound()
             return;
         QJsonObject o;
         o.insert(QStringLiteral("type"), rusentinel::reportType(failureTransition));
-        o.insert(QStringLiteral("schema"), 1);
         o.insert(QStringLiteral("targets"), targets);
         o.insert(QStringLiteral("tunnel_alive"), m_tunnelAlive);
         if (m_netType) {
             const QString nt = m_netType();
             if (!nt.isEmpty()) o.insert(QStringLiteral("net_type"), nt);
         }
-        m_submit(o);
+        // release 147: transport, node kind and the split's mechanism of the session (schema 2)
+        m_submit(rusentinel::withSessionFacts(o, m_sessionFacts ? m_sessionFacts() : rusentinel::sessionFactsFrom({})));
     });
 }
 

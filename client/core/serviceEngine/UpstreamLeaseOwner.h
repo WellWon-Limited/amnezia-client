@@ -456,6 +456,9 @@ public:
     // for an adopted session: the record's). Empty = not known.
     const QJsonObject &stubWire() const { return m_stubWire; }
     QString tunnelApiBase() const { return m_machine.route().apiBase; }
+    // The base the running session's requests use through the tunnel: the lease's tunnel_api_base, or the standby pack
+    // entry's for a provisional session (RU split review round 2, F1: both must be outside the installed ranges).
+    QString sessionTunnelBase() const { return tunnelBase(); }
 
     // Contract §1 upstream_lease for the envelope / the hand-over. expires_in_ms is relative to now.
     QJsonObject leaseJson(qint64 nowMs) const
