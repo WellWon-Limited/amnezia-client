@@ -20,6 +20,7 @@
 
 #ifdef Q_OS_WIN
     #include "tapcontroller_win.h"
+    #include "xrayrusplit_win.h" // AVPN (release 148): the RU split of the Xray session
 #endif
 
 
@@ -181,6 +182,9 @@ bool IpcServer::clearSavedRoutes()
 {
 #ifdef MZ_DEBUG
     qDebug() << "IpcServer::clearSavedRoutes";
+#endif
+#ifdef Q_OS_WIN
+    XrayRuSplitWin::instance().stop("routes cleared"); // AVPN (release 148): the session's RU routes go with its routes
 #endif
 
 #ifdef Q_OS_MACOS
@@ -449,6 +453,9 @@ bool IpcServer::xrayStart(const QString& cfg)
     // before the new session places its own.
     m_sessionRoutes.onCoreStart(avpn::XraySessionLedger::service().open);
 #endif
+#ifdef Q_OS_WIN
+    XrayRuSplitWin::instance().stop("xray start"); // AVPN (release 148): a new core = a new session
+#endif
 #ifndef Q_OS_WIN
     avpn::XraySessionLedger::service().onCoreStart(); // AVPN (review F2): a new session from here on
 #endif
@@ -462,6 +469,9 @@ bool IpcServer::xrayStop()
 #endif
 
     m_scanHost.stopAllBeforeTunnelChange("xray_stop"); // AVPN (Scanner)
+#ifdef Q_OS_WIN
+    XrayRuSplitWin::instance().stop("xray stop"); // AVPN (release 148): the session's RU ranges end with it
+#endif
 #ifndef Q_OS_WIN
     avpn::XraySessionLedger::service().onCoreStop(); // AVPN (review F2): the session is over
 #endif

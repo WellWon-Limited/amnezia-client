@@ -15,6 +15,7 @@
 
 #ifdef Q_OS_WIN
     #include "tapcontroller_win.h"
+    #include "xrayrusplit_win.h" // AVPN (release 148): the RU split of the Xray session
 #endif
 
 namespace {
@@ -54,6 +55,11 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
     connect(&m_networkWatcher, &NetworkWatcher::networkChanged, &m_ipcServer, &IpcServer::networkChanged);
     connect(&m_networkWatcher, &NetworkWatcher::wakeup, &m_ipcServer, &IpcServer::wakeup);
     KillSwitch::instance()->init();
+#ifdef Q_OS_WIN
+    // AVPN (release 148): exclusion routes a crashed service left (an Xray session's RU split or AmneziaWG's) - its WFP
+    // filters went with the process (dynamic session), its routes stay until purged by signature.
+    XrayRuSplitWin::purgeOrphansAtServiceStart();
+#endif
 
 #ifdef Q_OS_LINUX
     // Signal handling for a proper shutdown.
@@ -71,6 +77,8 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
     // Signal handling for a proper shutdown.
     QObject::connect(qApp, &QCoreApplication::aboutToQuit,
                      []() { WindowsDaemon::instance()->deactivate(); });
+    // AVPN (release 148): the Xray session's RU split leaves with the service.
+    QObject::connect(qApp, &QCoreApplication::aboutToQuit, []() { XrayRuSplitWin::instance().stop("service quit"); });
 #endif
 }
 

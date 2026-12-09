@@ -37,6 +37,7 @@ static bool isValidIpOrCidr(const QString &value) {
 #ifdef Q_OS_WIN
     #include "../client/platforms/windows/daemon/windowsfirewall.h"
     #include "../client/platforms/windows/daemon/windowsdaemon.h"
+    #include "xrayrusplit_win.h" // AVPN (release 148): the RU split of the Xray session
 #endif
 
 #ifdef Q_OS_LINUX
@@ -212,6 +213,9 @@ bool KillSwitch::disableKillSwitch() {
 #endif
 
 #ifdef Q_OS_WIN
+    // AVPN (release 148): the Xray session's RU split ends with its kill switch - the first step of every Xray stop
+    // (XrayProtocol::endSession) - so no RU permit outlives the session under a strict block.
+    XrayRuSplitWin::instance().stop("kill switch off");
     if (isStrictKillSwitchEnabled()) {
         return disableAllTraffic();
     }
@@ -352,12 +356,23 @@ bool KillSwitch::enablePeerTraffic(const QJsonObject &configStr) {
     }
 
     // killSwitch toggle
-    if (QVariant(configStr.value(amnezia::configKey::killSwitchOption).toString()).toBool()) {
-        WindowsFirewall::create(this)->enablePeerTraffic(config);
+    // AVPN (release 148, review F3): the peer transaction's result is kept - a refused one must not get RU permits and
+    // routes seeded on top of it (the firewall has turned the kill switch off by then; the session stays as 147 had it).
+    const bool avpnKillSwitch = QVariant(configStr.value(amnezia::configKey::killSwitchOption).toString()).toBool();
+    bool avpnPeerFirewallOk = true;
+    if (avpnKillSwitch) { // AVPN
+        avpnPeerFirewallOk = WindowsFirewall::create(this)->enablePeerTraffic(config); // AVPN: result kept
     }
 
     WindowsDaemon::instance()->prepareActivation(config, inetAdapterIndex);
     WindowsDaemon::instance()->activateSplitTunnel(config, vpnAdapterIndex);
+
+    // AVPN (release 148, plan rel-148/plans/win-ru-split.md): an Xray session's IPv4 RU ranges (the client's
+    // avpn::winxray::rangesKey(); splitTunnelType is the full-tunnel shape, so nothing above loops over them) are
+    // seeded after this call returns, in chunks: the WFP permit (kill switch on), then the exclusion route. A session
+    // without the key (full tunnel, OpenVPN, an older client) ends the previous one only; a refused peer transaction
+    // seeds nothing (F3).
+    XrayRuSplitWin::instance().startSession(configStr, vpnAdapterIndex, avpnKillSwitch, avpnPeerFirewallOk);
 #endif
     return true;
 }

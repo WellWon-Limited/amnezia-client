@@ -421,7 +421,6 @@ bool WindowsFirewall::disablePeerTraffic(const QString& pubkey) {
   logger.info() << "Disabling traffic for peer" << pubkey;
   for (const auto& filterID : m_peerRules.values(pubkey)) {
     FwpmFilterDeleteById0(m_sessionHandle, filterID);
-    m_peerRules.remove(pubkey, filterID);
   }
 
   // Commit!
@@ -431,6 +430,9 @@ bool WindowsFirewall::disablePeerTraffic(const QString& pubkey) {
                    << result;
     return false;
   }
+  // AVPN (release 148, review F4): the peer's filters are forgotten only once their deletion is committed - a refused
+  // commit keeps them tracked, so a retry (XrayRuSplitWin's next stop) still finds and removes them.
+  m_peerRules.remove(pubkey);
   return true;
 }
 

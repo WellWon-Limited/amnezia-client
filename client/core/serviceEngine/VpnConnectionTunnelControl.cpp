@@ -422,7 +422,8 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         // applyRuBypassSplit (объединяет оба набора по тем же тумблерам).
         // Release 147 (RuSplitPolicy.h): the one decision for every transport - own AmneziaWG, own Xray (the macOS
         // service included: XrayProtocol::setupRouting puts the RU ranges on the physical gateway) and provider Xray
-        // (upUpstream / bringUpUpstream). Windows Xray stays full tunnel (split_off=platform).
+        // (upUpstream / bringUpUpstream). Windows Xray too since 148: the service seeds the ranges after the tunnel is up
+        // (core/protocols/xrayWinRuSplit.h).
         if (m_appStore)
             ruSplit = applyRuSplit(node, xrayNode, /*provider=*/false);
         ruNodeFact = ruNode;
