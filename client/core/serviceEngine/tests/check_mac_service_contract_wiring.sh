@@ -25,6 +25,12 @@
 #      finishes proceed on macServiceSettled (runs, marker not "pending"); the repair is offered at most once per tap
 #      (MacServiceRepairLatch through takeServiceRepairOffer, the tap counted in noteUserStart and the Scanner's tap);
 #      the service heals "pending" at its first ready - after its ready probe listens, before its "ready" record.
+#   C8 (release 149 review) F1 the heal and the "ready" record wait for the service's own ready round trip through its
+#      event loop (MacServiceSelfProbe.h), never right after the probe listens; F2 a job loaded with no pid yet is
+#      Starting while the installer's record is within the window (the app reads that record into the phase); F3 the
+#      install's token: the installer writes "pending:<token>" and the same token into VERSION.staged, the service
+#      reads the staged token at its start and heals only over it (compare-and-swap), the app reads "pending:<token>"
+#      as pending.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../../.." && pwd)"
@@ -91,13 +97,13 @@ be="$(body "$ENG" 'QJsonObject AvpnEngineQml::benchExtra() const')"
 if printf '%s\n' "$be" | grep -qF 'macServiceDiag'; then bad "C5: benchExtra (read per probe) runs the service diagnostics"; fi
 grep -qF 'else if (c >= 3 && c <= 6)' "$MSI" && grep -qF 'QStringLiteral("Служба VPN установлена, но не запустилась")' "$MSI" \
   || bad "C5: the installer's exit statuses are not mapped to an honest line"
-grep -qF 'readTrimmed(@"/Library/PrivilegedHelperTools/TribeVPN/VERSION") == QLatin1String(kMacServicePendingMarker)' "$MSI" \
+grep -qF 'return macServiceMarkerIsPending(readTrimmed(@"/Library/PrivilegedHelperTools/TribeVPN/VERSION"));' "$MSI" \
   || bad "C5: the pending marker is not read"
 grep -qF 'button returned of (display dialog \"Служба VPN приложения «Tribe VPN» установлена, но не запускается. ' "$MSI" \
   || bad "C5: no repair dialog"
 ls_="$(body "$SVC" 'LocalServer::LocalServer(QObject *parent) : QObject(parent),')"
 a=$(printf '%s\n' "$ls_" | grep -nF 'm_server->listen(amnezia::getIpcServiceUrl())' | head -1 | cut -d: -f1)
-b=$(printf '%s\n' "$ls_" | grep -nF 'avpnStartRecord("ready", avpnProbeUp ? avpnHealMarker() : QString());' | head -1 | cut -d: -f1)
+b=$(printf '%s\n' "$ls_" | grep -nF 'avpnSelfProbeThenReady(this);' | head -1 | cut -d: -f1)
 [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ] || bad "C5: the service's ready record is not written after it listens"
 has "$ls_" 'avpnStartRecord("listen_failed", m_server->errorString());' || bad "C5: a failed listen leaves no reason"
 # C6 (release 148 review)
@@ -112,7 +118,7 @@ for b in "$fs" "$fsc"; do
 done
 # F1: the ready probe - served after the daemon initialised, root-only, answering with the pid while the IPC listens.
 a=$(printf '%s\n' "$ls_" | grep -nF 'if (!server.initialize()) {' | head -1 | cut -d: -f1)
-b=$(printf '%s\n' "$ls_" | grep -nF 'avpnServeReadyProbe(this, m_server.data());' | head -1 | cut -d: -f1)
+b=$(printf '%s\n' "$ls_" | grep -nF 'if (avpnServeReadyProbe(this, m_server.data()))' | head -1 | cut -d: -f1)
 [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ] || bad "C6/F1: the ready probe is not served after the daemon initialised"
 pr="$(body "$SVC" 'bool avpnServeReadyProbe(QObject *owner, QLocalServer *ipc)')"
 has "$pr" 'probe->setSocketOptions(QLocalServer::UserAccessOption);' || bad "C6/F1: the ready probe is not root-only"
@@ -157,5 +163,30 @@ grep -qF 'STAGED="$DEST/VERSION.staged"' "$INST" && grep -qF 'kMacServiceStagedN
   && grep -qF 'kMacServiceInstallDir[] = "/Library/PrivilegedHelperTools/TribeVPN";' "$DIAG" && grep -qF 'DEST="$R/Library/PrivilegedHelperTools/TribeVPN"' "$INST" \
   || bad "C7: the installer and the service do not name the same staged marker"
 grep -qF 'WAIT_READY_S=60' "$INST" && grep -qF 'kMacServiceStartWindowMs = 60000;' "$DIAG" || bad "C7: the installer's bound and the app's start window differ"
+# C8 (release 149 review)
+# F1: the heal only from the own round trip's verdict; the constructor never heals or records ready itself on macOS.
+spr="$(body "$SVC" 'void avpnSelfProbeThenReady(QObject *owner)')"
+has "$spr" 'avpn::macServiceSelfProbe(owner, QString::fromLatin1(avpn::kMacServiceReadyProbe), ::getpid(), 10000,' \
+  && has "$spr" 'avpnStartRecord("ready", served ? avpnHealMarker() : detail);' || bad "C8/F1: the heal does not wait for the service's own ready round trip"
+[ "$(grep -c 'avpnHealMarker()' "$SVC")" = 2 ] || bad "C8/F1: avpnHealMarker is called outside the round trip's verdict"
+if printf '%s\n' "$ls_" | grep -qF 'avpnHealMarker'; then bad "C8/F1: the constructor heals before its event loop served a request"; fi
+a=$(printf '%s\n' "$ls_" | grep -nF 'if (avpnServeReadyProbe(this, m_server.data()))' | head -1 | cut -d: -f1)
+b=$(printf '%s\n' "$ls_" | grep -nF 'avpnSelfProbeThenReady(this);' | head -1 | cut -d: -f1)
+[ -n "$a" ] && [ -n "$b" ] && [ "$b" = $((a + 1)) ] || bad "C8/F1: the round trip does not follow the probe's listen"
+SP="$ROOT/client/core/serviceEngine/MacServiceSelfProbe.h"
+grep -qF 'const bool served = macServiceSelfProbeServed(line, pid);' "$SP" || bad "C8/F1: the round trip's verdict is not the tested one"
+# F2: the phase knows the installer's record
+spn="$(body "$MSI" 'static MacServiceStartPhase startPhaseNow()')"
+has "$spn" 'return macServiceStartPhase(launchd, ageMs, start, macServiceInstallAgeMs(install, QDateTime::currentMSecsSinceEpoch()));' \
+  && has "$spn" 'readMacServiceOwnFile(QString::fromLatin1(kMacServiceInstallFile), 8192, /*owner=*/0)' || bad "C8/F2: the start phase does not read the installer's record"
+# F3: one token from the installer to the service's compare-and-swap
+grep -qF 'write_marker "pending:$INSTALL_TOKEN"' "$INST" && grep -qF '"marker=$NEW_VERSION"$'"'"'\n'"'"'"token=$INSTALL_TOKEN"' "$INST" \
+  || bad "C8/F3: the installer does not write the same token into VERSION and VERSION.staged"
+grep -qF 'kMacServicePendingPrefix[] = "pending:";' "$DIAG" || bad "C8/F3: the app and the service do not name the token's prefix"
+nb="$(body "$SVC" 'void avpnNoteBinaryAtStart()')"
+has "$nb" 'g_avpnInstallTokenAtStart = avpn::macServiceStagedToken(QString::fromLatin1(avpn::kMacServiceInstallDir), /*owner=*/0);' \
+  || bad "C8/F3: the service does not take its install's token at its start"
+has "$hm" 'g_avpnBinaryInodeAtStart, g_avpnInstallTokenAtStart,' || bad "C8/F3: the heal is not tied to the install's token"
+grep -qF 'macServiceRenameExcl(newPath, markerPath)' "$DIAG" || bad "C8/F3: the heal's commit is not a compare-and-swap"
 [ "$fail" = 0 ] && echo "check_mac_service_contract_wiring: ok"
 exit "$fail"

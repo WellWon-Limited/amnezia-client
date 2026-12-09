@@ -5,6 +5,7 @@
 #include "MacServiceInstaller.h"
 #include "MacServiceDiag.h"
 #include "MacUpstreamGeo.h"
+#include <QDateTime>
 #include <QDebug>
 #include <QFile>
 #include <QProcess>
@@ -61,7 +62,7 @@ static QString readTrimmed(NSString *path)
 bool macServiceRepairDue()
 {
     @autoreleasepool {
-        return readTrimmed(@"/Library/PrivilegedHelperTools/TribeVPN/VERSION") == QLatin1String(kMacServicePendingMarker);
+        return macServiceMarkerIsPending(readTrimmed(@"/Library/PrivilegedHelperTools/TribeVPN/VERSION")); // "pending[:token]"
     }
 }
 
@@ -92,7 +93,10 @@ static MacServiceStartPhase startPhaseNow()
     }
     const QMap<QString, QString> start =
         parseMacServiceState(readMacServiceOwnFile(QString::fromLatin1(kMacServiceStartFile), 8192, /*owner=*/0));
-    return macServiceStartPhase(launchd, ageMs, start);
+    // review F2: a job loaded with no pid yet is Starting while the installer's own record is within the window
+    const QMap<QString, QString> install =
+        parseMacServiceState(readMacServiceOwnFile(QString::fromLatin1(kMacServiceInstallFile), 8192, /*owner=*/0));
+    return macServiceStartPhase(launchd, ageMs, start, macServiceInstallAgeMs(install, QDateTime::currentMSecsSinceEpoch()));
 }
 
 MacServicePendingState macServicePendingNow()

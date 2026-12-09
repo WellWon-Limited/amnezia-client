@@ -24,6 +24,7 @@
 #include <QStringList>
 
 #include <fcntl.h>
+#include <stdio.h> // renamex_np (release 149)
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -34,6 +35,15 @@ inline constexpr char kMacServiceStartFile[] = "/Library/Application Support/Tri
 inline constexpr char kMacServiceInstallFile[] = "/Library/Application Support/TribeVPN/install-state";
 inline constexpr char kMacServiceInstallLog[] = "/Library/Application Support/TribeVPN/install.log";
 inline constexpr char kMacServicePendingMarker[] = "pending";
+// Release 149 (review F3): an install's "pending" names its generation - "pending:<token>" (tribe-svc-install.sh writes
+// it, and VERSION.staged carries the same token). A bare "pending" is an installer from before 149. Both read as an
+// install that did not prove its service (macServiceMarkerKind, MacServiceInstaller.mm macServiceRepairDue).
+inline constexpr char kMacServicePendingPrefix[] = "pending:";
+inline bool macServiceMarkerIsPending(const QString &m)
+{
+    const QString t = m.trimmed();
+    return t == QLatin1String(kMacServicePendingMarker) || t.startsWith(QLatin1String(kMacServicePendingPrefix));
+}
 // Review F1 (release 148): the service's ready probe - a root-only Unix socket in the state directory, served by the
 // service only after its IPC socket listens and its daemon initialised (service/server/localserver.cpp). The installer
 // sends one line kMacServiceReadyRequest and accepts only "ready pid=<launchd's pid>" (tribe-svc-install.sh
@@ -93,7 +103,7 @@ inline QString macServiceMarkerKind(const QString &installed, const QString &bun
     const QString i = installed.trimmed(), b = bundled.trimmed();
     if (i.isEmpty())
         return QStringLiteral("missing");
-    if (i == QLatin1String(kMacServicePendingMarker))
+    if (macServiceMarkerIsPending(i))
         return QStringLiteral("pending");
     if (b.isEmpty())
         return QStringLiteral("unknown");
@@ -319,8 +329,10 @@ inline QJsonObject macServiceDiagJson(const QString &markerKind, bool installed,
 // start window instead of offering the repair (macServiceStartPhase, macServiceWaitStep).
 inline constexpr char kMacServiceInstallDir[] = "/Library/PrivilegedHelperTools/TribeVPN";
 inline constexpr char kMacServiceMarkerName[] = "VERSION";
-// The installer's staged marker: "the files in kMacServiceInstallDir are this payload" - written after every file is
-// replaced and before the bootstrap, removed before "pending" is written and after the bundled marker.
+// The installer's staged marker: "the files in kMacServiceInstallDir are this payload of this install" - written after
+// every file is replaced and before the bootstrap, removed before "pending:<token>" is written and after the bundled
+// marker. Its format (review F3): `marker=<the payload's marker>` and `token=<the install's token>` lines
+// (parseMacServiceStaged); the token is the one in VERSION's "pending:<token>".
 inline constexpr char kMacServiceStagedName[] = "VERSION.staged";
 inline constexpr char kMacServiceBinaryName[] = "Tribe-service";
 // The bound of a first start, shared by the installer (WAIT_READY_S) and the app's wait.
@@ -341,15 +353,53 @@ inline bool macServiceMarkerValid(const QString &m)
     return true;
 }
 
-// The heal's decision (pure): the marker to write, or empty. Only "pending" is healed, only by the instance launchd
-// started from the installed binary that is still in place (the installer replaces it with a new inode before it stages
-// a new payload: an older instance never heals over newer files), and only to the staged marker of that payload.
-inline QString macServiceHealTarget(const QString &installed, const QString &staged, bool launchedByLaunchd, bool sameBinary)
+// An install's generation token (tribe-svc-install.sh: 24 hex digits from /dev/urandom): 8-64 ASCII letters or digits.
+inline bool macServiceTokenValid(const QString &t)
 {
-    if (installed.trimmed() != QLatin1String(kMacServicePendingMarker) || !launchedByLaunchd || !sameBinary)
+    if (t.size() < 8 || t.size() > 64)
+        return false;
+    for (const QChar c : t)
+        if (!(c.isLetterOrNumber() && c.unicode() < 128))
+            return false;
+    return true;
+}
+
+// VERSION.staged: the payload's marker and the install's token, both valid, or nothing (an installer from before the
+// token, a damaged or hostile file).
+struct MacServiceStaged {
+    QString marker;
+    QString token;
+};
+inline MacServiceStaged parseMacServiceStaged(const QByteArray &bytes)
+{
+    const QMap<QString, QString> m = parseMacServiceState(bytes.left(512));
+    MacServiceStaged s{m.value(QStringLiteral("marker")), m.value(QStringLiteral("token"))};
+    if (!macServiceMarkerValid(s.marker) || !macServiceTokenValid(s.token))
+        return MacServiceStaged{};
+    return s;
+}
+// The token of the install whose payload is staged in `dir` (an `owner`'s own file only), empty when none: the service
+// reads it once at its start (service/server/localserver.cpp) - the install that started this instance.
+inline QString macServiceStagedToken(const QString &dir, uint owner)
+{
+    return parseMacServiceStaged(
+               readMacServiceOwnFile(dir + QLatin1Char('/') + QLatin1String(kMacServiceStagedName), 512, owner))
+        .token;
+}
+
+// The heal's decision (pure): the marker to write, or empty. Only this instance's own install is healed - VERSION reads
+// exactly "pending:<token>" with the token this instance saw staged at its start, and the staged marker still carries
+// that token (review F3: a newer install has another token, so a stale instance never commits over it). Only by the
+// instance launchd started from the installed binary that is still in place (the installer replaces it with a new inode
+// before it stages a new payload), and only to the staged marker of that payload.
+inline QString macServiceHealTarget(const QString &installed, const MacServiceStaged &staged, const QString &token,
+                                    bool launchedByLaunchd, bool sameBinary)
+{
+    if (!launchedByLaunchd || !sameBinary || !macServiceTokenValid(token))
         return QString();
-    const QString s = staged.trimmed();
-    return macServiceMarkerValid(s) ? s : QString();
+    if (installed.trimmed() != QLatin1String(kMacServicePendingPrefix) + token || staged.token != token)
+        return QString();
+    return macServiceMarkerValid(staged.marker) ? staged.marker : QString();
 }
 
 // The inode of a regular file (lstat: a symlink is not the file), 0 when there is none.
@@ -361,57 +411,107 @@ inline quint64 macServiceFileInode(const QString &path)
     return quint64(st.st_ino);
 }
 
-// The service's own heal at its first ready (service/server/localserver.cpp, after its ready probe listens: the same
-// proof the installer accepts). dir = kMacServiceInstallDir (a test: a temporary one); owner = root (a test: its user) -
-// both files are read only when they are that owner's own regular files (readMacServiceOwnFile). The marker is written
-// like the installer writes it (a temporary file renamed over VERSION, 0644) after "pending" is read once more, and the
-// staged marker is removed. `why` names the outcome for the service's log: healed, not_pending, not_launchd,
-// binary_replaced, no_staged, write_failed.
+// rename(2) that never replaces anything: false when `to` exists (macOS renamex_np, RENAME_EXCL).
+inline bool macServiceRenameExcl(const QString &from, const QString &to)
+{
+    return ::renamex_np(QFile::encodeName(from).constData(), QFile::encodeName(to).constData(), RENAME_EXCL) == 0;
+}
+
+// The service's own heal (service/server/localserver.cpp: only after its own ready round trip - its event loop served
+// its ready probe, review F1). dir = kMacServiceInstallDir (a test: a temporary one); owner = root (a test: its user) -
+// every file is read only when it is that owner's own regular file (readMacServiceOwnFile); token = the one this
+// instance saw staged at its start (macServiceStagedToken).
+// The commit is a compare-and-swap on the install's token (review F3), never a check and then a write: the new marker is
+// written complete under this process's own name; VERSION is taken away by an atomic rename; it is checked to be
+// exactly this install's "pending:<token>" (and the staged marker still this install's); the new marker is put in place
+// with RENAME_EXCL, which fails if anyone (a newer installer's "pending:<its token>") wrote VERSION meanwhile - then the
+// taken file is dropped and the newer one stays. A taken file that is not ours is put back the same way (never over a
+// newer one). The installer's own writes (mv -f) always win. For the microseconds between the take and the commit
+// VERSION is absent (a reader sees "missing" once); a crash right there leaves it absent - the app then offers the
+// install, which writes it again.
+// The staged marker is removed only while it is still this install's. `why` names the outcome for the service's log:
+// healed, not_pending, other_install, not_launchd, binary_replaced, no_staged, superseded, write_failed.
 struct MacServiceHeal {
     bool healed = false;
     QString marker;
     QString why;
 };
-inline MacServiceHeal healMacServiceMarker(const QString &dir, uint owner, quint64 binaryInodeAtStart, bool launchedByLaunchd)
+inline MacServiceHeal healMacServiceMarker(const QString &dir, uint owner, quint64 binaryInodeAtStart, const QString &token,
+                                           bool launchedByLaunchd)
 {
     MacServiceHeal h;
     const QString markerPath = dir + QLatin1Char('/') + QLatin1String(kMacServiceMarkerName);
     const QString stagedPath = dir + QLatin1Char('/') + QLatin1String(kMacServiceStagedName);
+    const QString self = QString::number(qint64(::getpid()));
+    const QString takenPath = markerPath + QStringLiteral(".taken.") + self;
+    const QString newPath = markerPath + QStringLiteral(".heal.") + self;
+    const QString stagedTakenPath = stagedPath + QStringLiteral(".taken.") + self;
     auto readMarker = [owner](const QString &p) { return QString::fromUtf8(readMacServiceOwnFile(p, 256, owner)).trimmed(); };
+    auto readStaged = [owner](const QString &p) { return parseMacServiceStaged(readMacServiceOwnFile(p, 512, owner)); };
+    auto unlinkPath = [](const QString &p) { ::unlink(QFile::encodeName(p).constData()); };
+    auto putBack = [&](const QString &taken, const QString &to) { // never over what was written there meanwhile
+        if (!macServiceRenameExcl(taken, to))
+            unlinkPath(taken);
+    };
+    const QString mine = QLatin1String(kMacServicePendingPrefix) + token;
+
     const QString installed = readMarker(markerPath);
-    if (installed != QLatin1String(kMacServicePendingMarker)) {
+    if (!macServiceMarkerIsPending(installed)) {
         h.why = QStringLiteral("not_pending");
+        return h;
+    }
+    if (!macServiceTokenValid(token) || installed != mine) {
+        h.why = QStringLiteral("other_install");
         return h;
     }
     const bool sameBinary = binaryInodeAtStart != 0
         && macServiceFileInode(dir + QLatin1Char('/') + QLatin1String(kMacServiceBinaryName)) == binaryInodeAtStart;
-    const QString staged = readMarker(stagedPath);
-    const QString target = macServiceHealTarget(installed, staged, launchedByLaunchd, sameBinary);
+    const QString target = macServiceHealTarget(installed, readStaged(stagedPath), token, launchedByLaunchd, sameBinary);
     if (target.isEmpty()) {
         h.why = !launchedByLaunchd ? QStringLiteral("not_launchd")
               : !sameBinary        ? QStringLiteral("binary_replaced")
                                    : QStringLiteral("no_staged");
         return h;
     }
-    QSaveFile f(markerPath);
+    // the new marker, complete, 0644, under this process's own name
+    unlinkPath(newPath);
+    const int fd = ::open(QFile::encodeName(newPath).constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     const QByteArray bytes = target.toUtf8() + '\n';
-    if (!f.open(QIODevice::WriteOnly) || f.write(bytes) != bytes.size()) {
-        f.cancelWriting();
+    const bool written = fd >= 0 && ::write(fd, bytes.constData(), size_t(bytes.size())) == ssize_t(bytes.size())
+        && ::fchmod(fd, 0644) == 0 && ::fsync(fd) == 0;
+    if (fd >= 0)
+        ::close(fd);
+    if (!written) {
+        unlinkPath(newPath);
         h.why = QStringLiteral("write_failed");
         return h;
     }
-    if (readMarker(markerPath) != QLatin1String(kMacServicePendingMarker)) { // an installer moved on meanwhile
-        f.cancelWriting();
-        h.why = QStringLiteral("not_pending");
+    // compare-and-swap: take, check, commit only where nothing was written meanwhile
+    if (::rename(QFile::encodeName(markerPath).constData(), QFile::encodeName(takenPath).constData()) != 0) {
+        unlinkPath(newPath);
+        h.why = QStringLiteral("superseded");
         return h;
     }
-    if (!f.commit()) {
-        h.why = QStringLiteral("write_failed");
+    if (readMarker(takenPath) != mine || readStaged(stagedPath).token != token) {
+        putBack(takenPath, markerPath);
+        unlinkPath(newPath);
+        h.why = QStringLiteral("superseded");
         return h;
     }
-    QFile::setPermissions(markerPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup
-                                          | QFileDevice::ReadOther);
-    QFile::remove(stagedPath);
+    if (!macServiceRenameExcl(newPath, markerPath)) { // a newer install wrote VERSION after the take: it stays
+        unlinkPath(newPath);
+        unlinkPath(takenPath);
+        h.why = QStringLiteral("superseded");
+        return h;
+    }
+    unlinkPath(takenPath);
+    // the staged marker goes only while it is still this install's
+    if (::rename(QFile::encodeName(stagedPath).constData(), QFile::encodeName(stagedTakenPath).constData()) == 0) {
+        if (readStaged(stagedTakenPath).token == token)
+            unlinkPath(stagedTakenPath);
+        else
+            putBack(stagedTakenPath, stagedPath);
+    }
     h.healed = true;
     h.marker = target;
     h.why = QStringLiteral("healed");
@@ -447,24 +547,48 @@ inline qint64 parsePsElapsedMs(const QString &etime)
     return (days * 86400 + secs) * 1000;
 }
 
+// The age of the install in progress, from the installer's own record (install-state): its stage says it is replacing
+// the files or waiting for the new instance ("replacing", "starting") and its time is known - else -1. A clock that went
+// back by more than 5 s reads as unknown.
+inline qint64 macServiceInstallAgeMs(const QMap<QString, QString> &install, qint64 nowMs)
+{
+    const QString stage = install.value(QStringLiteral("stage"));
+    if (stage != QLatin1String("replacing") && stage != QLatin1String("starting"))
+        return -1;
+    bool ok = false;
+    const qint64 t = install.value(QStringLiteral("time")).toLongLong(&ok);
+    if (!ok || t <= 0)
+        return -1;
+    const qint64 age = nowMs - t * 1000;
+    return age < -5000 ? -1 : qMax<qint64>(0, age);
+}
+
 // Where the service launchd runs is in its start, from facts an unprivileged app can read:
-//   NotRunning - launchd does not run it and never saw it exit (not loaded, or not started yet);
+//   NotRunning - launchd does not run it and never saw it exit (not loaded, or not started yet), and no install is
+//                within its start window;
 //   Starting   - it runs, its own record has not said ready or given up, and it is younger than the window
-//                (an unknown age counts as young: the caller's own wait is bounded by the same window);
+//                (an unknown age counts as young: the caller's own wait is bounded by the same window); or (review F2)
+//                launchd holds the job loaded with no pid yet and never saw it exit while the installer's own record
+//                (installAgeMs, macServiceInstallAgeMs) is younger than the window - launchd is scheduling its first
+//                start, the very beginning of the window, not a broken install;
 //   Ready      - its own record (the record's pid = launchd's) says ready;
 //   Failed     - launchd saw the job exit or die (a KeepAlive service never exits by itself; after an install the job
 //                is fresh), its record says listen_failed / daemon_init_failed, or it ran past the window silent.
 enum class MacServiceStartPhase { NotRunning, Starting, Ready, Failed };
 inline MacServiceStartPhase macServiceStartPhase(const LaunchdJobFacts &l, qint64 pidAgeMs, const QMap<QString, QString> &start,
-                                                 qint64 windowMs = kMacServiceStartWindowMs)
+                                                 qint64 installAgeMs = -1, qint64 windowMs = kMacServiceStartWindowMs)
 {
     if (!l.known)
         return MacServiceStartPhase::NotRunning;
     const bool exited = !l.lastSignal.isEmpty()
         || (!l.lastExit.isEmpty() && !l.lastExit.startsWith(QLatin1String("(never")));
     const bool running = l.loaded && l.state == QLatin1String("running") && l.pid > 0;
-    if (!running)
-        return exited ? MacServiceStartPhase::Failed : MacServiceStartPhase::NotRunning;
+    if (!running) {
+        if (exited)
+            return MacServiceStartPhase::Failed;
+        return l.loaded && installAgeMs >= 0 && installAgeMs < windowMs ? MacServiceStartPhase::Starting
+                                                                       : MacServiceStartPhase::NotRunning;
+    }
     if (exited)
         return MacServiceStartPhase::Failed;
     const QString stage = start.value(QStringLiteral("pid")) == QString::number(l.pid) ? start.value(QStringLiteral("stage"))

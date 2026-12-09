@@ -27,6 +27,10 @@
 #   I14 staged marker  - release 149: VERSION.staged (the service's own heal of "pending", MacServiceDiag.h
 #                        healMacServiceMarker) names the payload exactly while "pending" waits for a ready: written
 #                        after the files and before the bootstrap, absent before "pending" and after the marker.
+#   I15 install token  - release 149 review F3: "pending" is "pending:<token>" (24 hex digits), VERSION.staged carries
+#                        the same token, and every install has its own token (a stale service's compare-and-swap can
+#                        never match a newer install).
+# "pending" below = this install's "pending:<token>" (pending_ok).
 # TRIBE_SVC_INSTALLER - another installer to check (a mutation run); default: the one next to this directory.
 # Exit status = number of failed checks. Run directly; read the status without a pipe.
 set -u
@@ -42,8 +46,8 @@ aline=$(grep -n '^wait_ready; rc=\$?' "$INSTALLER" | cut -d: -f1)
   || bad "static: the bundled marker is not written last (after wait_ready)"
 # I14 (static): the staged marker - removed before "pending", written after the last file and before the bootstrap.
 srm=$(grep -n '^rm -f "\$STAGED"' "$INSTALLER" | head -1 | cut -d: -f1)
-pend=$(grep -n '^write_marker pending' "$INSTALLER" | cut -d: -f1)
-swr=$(grep -n '^write_file "\$STAGED" "\$NEW_VERSION"' "$INSTALLER" | cut -d: -f1)
+pend=$(grep -nF 'write_marker "pending:$INSTALL_TOKEN"' "$INSTALLER" | head -1 | cut -d: -f1)
+swr=$(grep -nF 'write_file "$STAGED" "marker=$NEW_VERSION"'"\$'\\n'"'"token=$INSTALL_TOKEN"' "$INSTALLER" | head -1 | cut -d: -f1)
 frm=$(grep -n 'mv "\$DEST/Frameworks.new" "\$DEST/Frameworks"' "$INSTALLER" | head -1 | cut -d: -f1)
 boot=$(grep -n 'launchctl bootstrap system' "$INSTALLER" | head -1 | cut -d: -f1)
 [ -n "$srm" ] && [ -n "$pend" ] && [ -n "$swr" ] && [ -n "$frm" ] && [ -n "$boot" ] \
@@ -113,6 +117,12 @@ run() { # scenario [tarball]
   WAIT_S=3; SETUP=""
 }
 marker() { tr -d '[:space:]' < "$ROOT/Library/PrivilegedHelperTools/TribeVPN/VERSION" 2>/dev/null; }
+# review F3: VERSION is this install's "pending:<token>", and a staged marker present carries the same token
+staged_val() { sed -n "s/^$1=//p" "$ROOT/Library/PrivilegedHelperTools/TribeVPN/VERSION.staged" 2>/dev/null | head -1; }
+pending_ok() {
+  printf '%s\n' "$(marker)" | grep -qE '^pending:[0-9a-f]{24}$' || return 1
+  [ ! -e "$ROOT/Library/PrivilegedHelperTools/TribeVPN/VERSION.staged" ] || [ "pending:$(staged_val token)" = "$(marker)" ]
+}
 state() { sed -n "s/^$1=//p" "$ROOT/$STATE_REL/install-state" 2>/dev/null | head -1; }
 calls() { cat "$FD/calls" 2>/dev/null; }
 
@@ -157,14 +167,14 @@ first_boot=$(calls | grep -n '^bootstrap ' | head -1 | cut -d: -f1)
 # I3
 run bootstrap_fail
 [ "$RC" = 3 ] || bad "I3: exit $RC (want 3)"
-[ "$(marker)" = pending ] || bad "I3: VERSION '$(marker)' (want pending)"
+pending_ok || bad "I3: VERSION '$(marker)' (want pending:<token>)"
 [ "$(state stage)" = bootstrap_failed ] || bad "I3: stage '$(state stage)'"
 state detail | grep -qF 'Input/output error' || bad "I3: the launchd error is not in install-state"
 
 # I4
 run not_started
 [ "$RC" = 4 ] || bad "I4: exit $RC (want 4)"
-[ "$(marker)" = pending ] || bad "I4: VERSION '$(marker)' (want pending)"
+pending_ok || bad "I4: VERSION '$(marker)' (want pending:<token>)"
 [ "$(state stage)" = not_started ] || bad "I4: stage '$(state stage)'"
 state detail | grep -qF 'Segmentation fault: 11' || bad "I4: launchd's last signal is not in install-state"
 
@@ -172,21 +182,26 @@ state detail | grep -qF 'Segmentation fault: 11' || bad "I4: launchd's last sign
 # must end within 2.5 s, so a run that waited out any part of the timeout cannot pass.
 WAIT_S=10 run listen_failed
 [ "$RC" = 5 ] || bad "I5: exit $RC (want 5)"
-[ "$(marker)" = pending ] || bad "I5: VERSION '$(marker)' (want pending)"
+pending_ok || bad "I5: VERSION '$(marker)' (want pending:<token>)"
 state detail | grep -qF 'listen_failed' || bad "I5: the service's reason is not in install-state"
 [ "$ELAPSED_MS" -lt 2500 ] || bad "I5: ${ELAPSED_MS} ms - the installer waited instead of ending at the service's own reason"
 
 # I6
 run stale_record
 [ "$RC" = 5 ] || bad "I6: exit $RC (want 5: another pid's answer proves nothing)"
-[ "$(marker)" = pending ] || bad "I6: VERSION '$(marker)'"
+pending_ok || bad "I6: VERSION '$(marker)'"
 
 # I7 - review F1
 run socket_only
 [ "$RC" = 5 ] || bad "I7: exit $RC (want 5: a fresh socket path without an answer proves nothing)"
-[ "$(marker)" = pending ] || bad "I7: VERSION '$(marker)' (want pending)"
-staged="$(tr -d '[:space:]' 2>/dev/null < "$ROOT/Library/PrivilegedHelperTools/TribeVPN/VERSION.staged")"
-[ "$staged" = newmarker147 ] || bad "I14: VERSION.staged '$staged' while pending (want the payload's marker for the service's heal)"
+pending_ok || bad "I7: VERSION '$(marker)' (want pending:<token>)"
+[ "$(staged_val marker)" = newmarker147 ] || bad "I14: VERSION.staged marker '$(staged_val marker)' while pending (want the payload's marker for the service's heal)"
+[ "pending:$(staged_val token)" = "$(marker)" ] || bad "I15: VERSION.staged token '$(staged_val token)' is not VERSION's '$(marker)'"
+TOKEN_I7="$(marker)"
+
+# I15 - every install its own token
+run socket_only
+pending_ok && [ "$(marker)" != "$TOKEN_I7" ] || bad "I15: two installs share the token '$(marker)'"
 
 # I8: killed mid-install (by PID: our own child)
 prepare interrupted; fd="$FD"
@@ -200,7 +215,7 @@ for _ in $(seq 1 100); do [ -f "$fd/at_bootstrap" ] && break; sleep 0.1; done
 kill -KILL "$ipid" 2>/dev/null; wait "$ipid" 2>/dev/null
 # the fake "bootstrap" still sleeps under the killed installer: end it by its recorded PID
 [ -f "$fd/fake_pid" ] && kill "$(cat "$fd/fake_pid")" 2>/dev/null
-[ "$(marker)" = pending ] || bad "I8: VERSION after an interrupted install '$(marker)' (want pending: never 'installed, current')"
+pending_ok || bad "I8: VERSION after an interrupted install '$(marker)' (want pending:<token>: never 'installed, current')"
 
 # I9
 mkdir -p "$WORK/badpay"; cp -R "$PAY/." "$WORK/badpay/"; rm -f "$WORK/badpay/tun2socks"
@@ -214,7 +229,7 @@ calls | grep -q '^bootout' && bad "I9: a refused payload stopped the old service
 # I10 - review F1: a listening IPC socket and a "ready" record, but no answer to the round trip
 run ready_silent
 [ "$RC" = 5 ] || bad "I10: exit $RC (want 5: a listener and a record without an answer prove nothing)"
-[ "$(marker)" = pending ] || bad "I10: VERSION '$(marker)' (want pending)"
+pending_ok || bad "I10: VERSION '$(marker)' (want pending:<token>)"
 
 # I11 - review F4: a symlink where the log belongs (into a file of the "user") and a hard link to another file: the
 # installer never writes through either; the log it keeps is its own regular file.
@@ -244,7 +259,7 @@ grep -qF 'ждём готовности Tribe-service' "$FD/out" || bad "I12: no
 # I13 - release 149: a crash at start ends the wait at once, never waited out to the bound.
 WAIT_S="" run crash_start
 [ "$RC" = 4 ] || bad "I13: exit $RC after a crash at start (want 4)"
-[ "$(marker)" = pending ] || bad "I13: VERSION '$(marker)' (want pending)"
+pending_ok || bad "I13: VERSION '$(marker)' (want pending:<token>)"
 [ "$(state stage)" = crashed ] || bad "I13: install-state stage '$(state stage)' (want crashed)"
 state detail | grep -qF 'Abort trap: 6' || bad "I13: launchd's signal is not in install-state"
 [ "$ELAPSED_MS" -lt 5000 ] || bad "I13: ${ELAPSED_MS} ms - the installer waited instead of ending at the crash"

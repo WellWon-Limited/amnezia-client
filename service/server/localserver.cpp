@@ -24,6 +24,7 @@
     #include <unistd.h>
 
     #include "../../client/core/serviceEngine/MacServiceDiag.h" // AVPN (release 148): the start record, the ready probe
+    #include "../../client/core/serviceEngine/MacServiceSelfProbe.h" // AVPN (release 149, review F1): the own round trip
 #endif
 
 namespace {
@@ -85,32 +86,50 @@ bool avpnServeReadyProbe(QObject *owner, QLocalServer *ipc)
     return true;
 }
 
-// AVPN (release 149): the installed binary's inode when this instance started (0: not the installed service - a
-// build run from elsewhere never heals). The installer replaces the binary with a new inode before it stages a new
-// payload, so an older instance that reaches its ready late never heals over newer files.
+// AVPN (release 149): what this instance was started from - the installed binary's inode (0: not the installed service,
+// a build run from elsewhere never heals; the installer replaces the binary with a new inode before it stages a new
+// payload) and the token of the install staged at its start (review F3: VERSION.staged; the heal commits only over
+// "pending:<that token>", so an older instance never commits over a newer install's marker).
 quint64 g_avpnBinaryInodeAtStart = 0;
+QString g_avpnInstallTokenAtStart;
 void avpnNoteBinaryAtStart()
 {
     const QString installed = QString::fromLatin1(avpn::kMacServiceInstallDir) + QLatin1Char('/')
         + QString::fromLatin1(avpn::kMacServiceBinaryName);
-    if (QCoreApplication::applicationFilePath() == installed)
-        g_avpnBinaryInodeAtStart = avpn::macServiceFileInode(installed);
+    if (QCoreApplication::applicationFilePath() != installed)
+        return;
+    g_avpnBinaryInodeAtStart = avpn::macServiceFileInode(installed);
+    g_avpnInstallTokenAtStart = avpn::macServiceStagedToken(QString::fromLatin1(avpn::kMacServiceInstallDir), /*owner=*/0);
 }
 
 // AVPN (release 149): this instance's first ready completes an install its installer did not see through (a slow first
-// start outlived the installer's wait, or the installer was cut short after the bootstrap): "pending" becomes the
-// payload's staged marker (MacServiceDiag.h healMacServiceMarker) - no new install, no administrator password. Called
-// only after the ready probe listens (the proof the installer accepts), before the "ready" record (the app reads the
-// marker after the record). Returns the record's detail.
+// start outlived the installer's wait, or the installer was cut short after the bootstrap): "pending:<token>" becomes
+// the payload's staged marker (MacServiceDiag.h healMacServiceMarker, a compare-and-swap on the token) - no new install,
+// no administrator password. Called only from avpnSelfProbeThenReady once this instance's event loop has served its own
+// ready request (review F1), before the "ready" record (the app reads the marker after the record). Returns the
+// record's detail.
 QString avpnHealMarker()
 {
     const avpn::MacServiceHeal h = avpn::healMacServiceMarker(QString::fromLatin1(avpn::kMacServiceInstallDir), /*owner=*/0,
-                                                              g_avpnBinaryInodeAtStart, ::getppid() == 1);
+                                                              g_avpnBinaryInodeAtStart, g_avpnInstallTokenAtStart,
+                                                              ::getppid() == 1);
     if (h.healed)
         qInfo() << "[svc] install completed at the service's first ready: VERSION" << h.marker;
     else if (h.why != QLatin1String("not_pending"))
         qWarning() << "[svc] VERSION stays pending:" << h.why;
-    return h.healed ? QStringLiteral("healed_marker=") + h.marker : QString();
+    return h.healed ? QStringLiteral("healed_marker=") + h.marker : QStringLiteral("heal=") + h.why;
+}
+
+// AVPN (release 149, review F1): the "ready" record and the heal wait for a real round trip - this instance asks its own
+// ready probe "ready?" over the socket, on this event loop (MacServiceSelfProbe.h); only "ready pid=<this pid>" heals.
+// No answer within 10 s, another answer or an error: the record still says ready (the IPC listens, the daemon
+// initialised), with the reason, and "pending" stays for the app's repair.
+void avpnSelfProbeThenReady(QObject *owner)
+{
+    avpn::macServiceSelfProbe(owner, QString::fromLatin1(avpn::kMacServiceReadyProbe), ::getpid(), 10000,
+                              [](bool served, const QString &detail) {
+                                  avpnStartRecord("ready", served ? avpnHealMarker() : detail);
+                              });
 }
 #endif
 } // namespace
@@ -176,10 +195,13 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
                      []() { MacOSDaemon::instance()->deactivate(); });
 #endif
 #ifdef Q_OS_MACOS
-    // AVPN (release 148, review F1): listening, daemon initialised. Release 149: then "pending" is healed (the probe is
-    // the proof), then the record - the app reads the marker after it sees "ready".
-    const bool avpnProbeUp = avpnServeReadyProbe(this, m_server.data());
-    avpnStartRecord("ready", avpnProbeUp ? avpnHealMarker() : QString());
+    // AVPN (release 148, review F1): listening, daemon initialised. Release 149 (review F1): the heal and the "ready"
+    // record wait for this instance's own ready round trip through its event loop (avpnSelfProbeThenReady) - the app
+    // reads the marker after it sees "ready". A probe that cannot listen: the record at once, no heal.
+    if (avpnServeReadyProbe(this, m_server.data()))
+        avpnSelfProbeThenReady(this);
+    else
+        avpnStartRecord("ready", QStringLiteral("probe=not_listening"));
 #else
     avpnStartRecord("ready"); // AVPN (release 148): the app's diagnostics (the installer's proof is the probe above)
 #endif

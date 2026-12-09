@@ -108,13 +108,20 @@ write_file() { # path value - tmp + mv, 0644 (never a half-written file)
   printf '%s\n' "$2" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$1" || { rm -f "$tmp"; return 1; }
 }
 write_marker() { write_file "$DEST/VERSION" "$1"; } # the installed marker
-# AVPN (release 149): the staged marker (MacServiceDiag.h kMacServiceStagedName) - "the files in DEST are this payload".
-# Written once every file is replaced, just before the bootstrap; removed before "pending" is written and after the
-# bundled marker. It lets the new service heal "pending" itself when this installer is gone before the service said
-# ready (a slow first start): the service writes VERSION from it at its own first ready, only when VERSION still reads
-# "pending", launchd started it and its binary is the one installed (MacServiceDiag.h healMacServiceMarker). The marker
-# is still written only after a proven ready - by this installer or by the service itself.
+# AVPN (release 149): the staged marker (MacServiceDiag.h kMacServiceStagedName) - "the files in DEST are this payload
+# of this install". Written once every file is replaced, just before the bootstrap; removed before "pending" is written
+# and after the bundled marker. It lets the new service heal "pending" itself when this installer is gone before the
+# service said ready (a slow first start): the service writes VERSION from it after its own first ready round trip, only
+# when VERSION still reads this install's "pending:<token>", launchd started it and its binary is the one installed
+# (MacServiceDiag.h healMacServiceMarker). The marker is still written only after a proven ready - by this installer or
+# by the service itself.
+# Review F3: every install has its own generation token. VERSION reads "pending:$INSTALL_TOKEN" and VERSION.staged
+# carries the same token (`marker=` and `token=` lines); the service commits only over its own install's token, by a
+# compare-and-swap (rename + RENAME_EXCL), so an older service can never overwrite a newer install's "pending".
 STAGED="$DEST/VERSION.staged"
+INSTALL_TOKEN="$(od -An -N12 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+[ "${#INSTALL_TOKEN}" = 24 ] || INSTALL_TOKEN="$(date +%s)x$$x${RANDOM}${RANDOM}" # never empty, never shared
+INSTALL_TOKEN="$(printf '%s' "$INSTALL_TOKEN" | tr -cd '0-9A-Za-z')"
 # AVPN: маркер версии демона (хэш бинарей) — приложение сверяет и переустанавливает при отличии
 # (иначе апдейт логики демона не доезжал бы до юзеров с уже установленным демоном). Нет файла в
 # tarball (старая сборка) → метка "legacy", чтобы след. апдейт всё равно триггернул замену.
@@ -124,7 +131,7 @@ NEW_VERSION=""
 
 mkdir -p "$DEST" || { echo "не удалось создать каталоги службы"; exit 1; }
 rm -f "$STAGED" # a previous install's staged marker never names these files
-write_marker pending || { echo "не удалось записать маркер pending"; exit 1; }
+write_marker "pending:$INSTALL_TOKEN" || { echo "не удалось записать маркер pending"; exit 1; }
 record_state replacing
 
 # AVPN (инцидент 5.1.92, 2026-09-25): замена бинарей поверх РАБОТАЮЩЕГО демона через `cp -f` пишет
@@ -185,7 +192,7 @@ chown root:wheel "$PLIST"; chmod 644 "$PLIST"
 # names it «служба установлена, но не запустилась», never «нет прав администратора» (MacServiceInstaller.mm) - and
 # its reason in the installer's record; the marker stays "pending", so the app offers the repair.
 launchctl enable "system/${LABEL}" 2>/dev/null || true
-write_file "$STAGED" "$NEW_VERSION" || { echo "не удалось записать VERSION.staged"; record_state replace_failed VERSION.staged; exit 7; }
+write_file "$STAGED" "marker=$NEW_VERSION"$'\n'"token=$INSTALL_TOKEN" || { echo "не удалось записать VERSION.staged"; record_state replace_failed VERSION.staged; exit 7; }
 rm -f "$START_RECORD" "$PROBE" # a record or probe of the previous instance never proves the new one
 boot_err=""
 for attempt in 1 2 3; do
