@@ -234,6 +234,10 @@ private final class FakeCore: @unchecked Sendable {
     var leaseEnded = false
     var pathUsable = true
     var duringStart: (() -> Void)?
+    var duringPathCheck: (() -> Void)?       // inside ops.pathUsable: between an attempt's look and its claim
+    var duringClassify: (() -> Void)?        // inside ops.classify: between a fault's look and its bookkeeping
+    var parkStarts = false                   // a start does not answer until the test releases it
+    private var parked: [() -> Void] = []
 
     private(set) var tunnel: UInt64 = 0      // the ticket of the tunnel session the engine serves (0 = none)
 
@@ -255,11 +259,15 @@ private final class FakeCore: @unchecked Sendable {
                 lock.lock()
                 starts += 1
                 let result: Error? = results.isEmpty ? nil : results.removeFirst()
+                let park = parkStarts
+                if park { parked.append { done(result) } }
                 lock.unlock()
+                guard !park else { return }
                 duringStart?()
                 done(result)
             },
-            classify: { error in
+            classify: { [self] error in
+                duringClassify?()
                 switch error as? FakeError {
                 case .unreadable: return .deterministic
                 case .superseded: return .superseded
@@ -271,7 +279,7 @@ private final class FakeCore: @unchecked Sendable {
             leaseEnded: { [self] in leaseEnded },
             waitEarlierRun: { },
             setReasserting: { [self] on in lock.lock(); reasserting.append(on); lock.unlock() },
-            pathUsable: { [self] in pathUsable },
+            pathUsable: { [self] in duringPathCheck?(); return pathUsable },
             now: { [self] in lock.lock(); defer { lock.unlock() }; return clock },
             after: { [self] delay, item in lock.lock(); scheduled.append((delay, item)); lock.unlock() },
             record: { [self] event, fields in lock.lock(); records.append((event, fields)); lock.unlock() },
@@ -291,16 +299,35 @@ private final class FakeCore: @unchecked Sendable {
     private var firedIndexes = Set<Int>()
     /// Fires the last scheduled attempt (the clock moves by its delay), cancelled or not - as a timer already on its
     /// way to the queue would.
-    func fireLast() {
+    /// `onQueue: false` = the callback runs on the caller's thread, so that what the test lands inside it may wait
+    /// for the queue.
+    func fireLast(onQueue: Bool = true) {
         lock.lock()
         guard let last = scheduled.last else { lock.unlock(); return }
         clock += last.delay
         fired += 1
         firedIndexes.insert(scheduled.count - 1)
         lock.unlock()
-        queue.sync { last.item.perform() }
+        if onQueue { queue.sync { last.item.perform() } } else { last.item.perform() }
         drain()
     }
+    /// Every timer ever handed to the scheduler comes due (the cancelled ones do nothing, as on a real queue).
+    func fireAll() {
+        lock.lock()
+        let all = scheduled.map { $0.item }
+        lock.unlock()
+        for item in all { queue.sync { item.perform() } }
+        drain()
+    }
+    /// The oldest parked start answers.
+    func releaseStart() {
+        lock.lock()
+        let answer = parked.isEmpty ? nil : parked.removeFirst()
+        lock.unlock()
+        answer?()
+    }
+    /// Everything the operations were asked to do so far: starts, stops, journal records, timers handed over.
+    var asked: [Int] { lock.lock(); defer { lock.unlock() }; return [starts, stops, records.count, scheduled.count] }
     func count(_ event: String, _ key: String, _ value: String) -> Int {
         lock.lock(); defer { lock.unlock() }
         return records.filter { $0.event == event && "\($0.fields[key] ?? "")" == value }.count
@@ -721,6 +748,357 @@ private func testEngineDropsEventsOfAnotherTunnelSession() {
     }
 }
 
+// MARK: - review round 3 (F2, F10): a stop and the next start between a look and the change
+
+/// stopTunnel of the session served, startTunnel of the next one, its core up.
+private func replace(_ c: FakeCore) {
+    c.engine.reset(ops: nil)
+    c.begin()
+    c.engine.noteCoreStarted(tunnel: c.tunnel)
+}
+
+private final class Landed { var done = false }
+
+/// Lands `action` once, right before the engine's next check-and-act section named `section` - after whatever the
+/// caller looked at last, before anything is changed.
+@discardableResult
+private func land(_ c: FakeCore, before section: String, _ action: @escaping () -> Void) -> Landed {
+    let landed = Landed()
+    c.engine.testHookBeforeSection = { [unowned c] name in
+        guard name == section else { return }
+        c.engine.testHookBeforeSection = nil
+        landed.done = true
+        action()
+    }
+    return landed
+}
+
+// F2: session A is being put into hold; A is stopped and B started after the last look at A's ticket and before
+// the hold is written. B is not held, keeps its own pending work, and nothing is stopped or journaled for it.
+private func testEngineHoldOfAReplacedSession() {
+    // A's failed start asked by iOS (unreadable profile), on the engine's queue; B has an attempt waiting for a path.
+    do {
+        let c = FakeCore()
+        let a = c.tunnel
+        c.engine.noteCoreStarted(tunnel: a)
+        var b = XrayCoreRecoveryLedger()
+        var asked: [Int] = []
+        let landed = land(c, before: "hold") {
+            replace(c)
+            c.pathUsable = false
+            c.engine.uplinkChanged { _ in }
+            b = c.engine.ledgerSnapshot
+            asked = c.asked
+        }
+        let unreadable = XrayStartOutcome.failed(error: FakeError.unreadable, settingsAppliedByThisStart: true, generation: 7)
+        c.engine.answerStart(unreadable, tunnel: a, keepTunnel: true, osStart: true,
+                             classify: { ($0 as? FakeError) == .unreadable ? .deterministic : .transient },
+                             generationCurrent: { _ in true }, stopping: { false }, log: { _ in }, answer: { _ in })
+        c.drain()
+        expect(landed.done && c.tunnel != a, "F2 fault: B replaced A between the look and the hold")
+        expect(!c.engine.held && !c.engine.engineDown && c.engine.ledgerSnapshot == b,
+               "F2 fault: A's failed start held B (held \(c.engine.held), ledger \(c.engine.ledgerSnapshot))")
+        expect(c.engine.hasPendingAttempt, "F2 fault: A's hold cleared the attempt B has waiting")
+        expect(c.asked == asked && c.count("xray_core_recovery", "result", "hold") == 0,
+               "F2 fault: A's hold stopped a core or was journaled after B began (\(c.asked) vs \(asked))")
+        c.pathUsable = true
+        c.engine.pathBecameUsable()
+        c.drain()
+        expect(c.starts == 1 && !c.engine.hasPendingAttempt, "F2 fault: B's own waiting attempt runs (starts \(c.starts))")
+    }
+    // A's in-place restart is refused for good (the driver's hold); B is recovering with a timer of its own.
+    do {
+        let c = FakeCore()
+        let a = c.tunnel
+        c.engine.noteCoreStarted(tunnel: a)
+        c.parkStarts = true
+        c.fail(next: [FakeError.unreadable])
+        c.engine.uplinkChanged { _ in } // A's restart, its start not answered yet
+        var b = XrayCoreRecoveryLedger()
+        var asked: [Int] = []
+        let landed = land(c, before: "hold") {
+            c.parkStarts = false
+            replace(c)
+            c.fail(next: [FakeError.transient, FakeError.transient])
+            c.engine.uplinkChanged { _ in }
+            c.drain() // B: two failed attempts, the next one in 2 s
+            b = c.engine.ledgerSnapshot
+            asked = c.asked
+        }
+        c.releaseStart() // A's start answers "unreadable"
+        c.drain()
+        expect(landed.done && c.tunnel != a && c.live == [2], "F2 restart: B replaced A and waits 2 s (\(c.live))")
+        expect(!c.engine.held && c.engine.ledgerSnapshot == b, "F2 restart: A's hold landed on B (held \(c.engine.held))")
+        expect(c.engine.hasPendingAttempt && c.asked == asked, "F2 restart: A's hold cancelled B's timer or stopped its core")
+        c.fail(next: [])
+        c.fireLast()
+        expect(!c.engine.engineDown && c.starts == 4, "F2 restart: B's own timer recovers it (starts \(c.starts))")
+    }
+}
+
+// F10: session A's attempt is being admitted; A is stopped and B started after the attempt's look and before it
+// claims "in flight" (or the deferred slot). Nothing is claimed for B - A's completion would never release it.
+private func testEngineAttemptOfAReplacedSession() {
+    // No test seam here: B begins while the attempt asks for the path (the engine's own call between look and claim).
+    do {
+        let c = FakeCore()
+        let a = c.tunnel
+        c.engine.noteCoreStarted(tunnel: a)
+        var b = XrayCoreRecoveryLedger()
+        c.duringPathCheck = { c.duringPathCheck = nil; replace(c); b = c.engine.ledgerSnapshot }
+        var answers = 0
+        c.engine.uplinkChanged { _ in answers += 1 }
+        c.drain()
+        expect(c.tunnel != a && answers == 1, "F10 path: B replaced A inside the attempt's admission; the caller was answered")
+        expect(c.starts == 0 && c.stops == 0, "F10 path: A's attempt ran after its session was replaced (starts \(c.starts))")
+        expect(c.engine.restartAllowed(), "F10 path: B is marked busy by an attempt of A that nothing will release")
+        expect(c.engine.ledgerSnapshot == b, "F10 path: A's attempt was counted in B's schedule")
+        c.engine.uplinkChanged { _ in }
+        c.drain()
+        expect(c.starts == 1 && c.engine.restartAllowed(), "F10 path: B's own restart runs and ends (starts \(c.starts))")
+    }
+    // The same on an unusable path: the attempt A left waiting is not B's to run.
+    do {
+        let c = FakeCore()
+        let a = c.tunnel
+        c.engine.noteCoreStarted(tunnel: a)
+        c.duringPathCheck = { c.duringPathCheck = nil; replace(c); c.pathUsable = false }
+        c.engine.uplinkChanged { _ in }
+        c.drain()
+        expect(c.tunnel != a && !c.engine.hasPendingAttempt, "F10 no path: A's attempt was left waiting in B")
+        expect(c.count("xray_core_recovery", "result", "wait_path") == 0, "F10 no path: journaled for B")
+        c.pathUsable = true
+        c.engine.pathBecameUsable()
+        c.drain()
+        expect(c.starts == 0, "F10 no path: the next usable path ran A's attempt in B")
+    }
+    // Every way into an attempt, B landing right before the claim: after a fault, from the schedule, from a path
+    // that became usable, on an uplink change.
+    for source in ["fault", "timer", "path", "uplink"] {
+        let c = FakeCore()
+        let a = c.tunnel
+        c.engine.noteCoreStarted(tunnel: a)
+        if source == "timer" || source == "path" { // A waits 2 s for its next attempt
+            c.fail(next: [FakeError.transient])
+            c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: a)
+            c.drain()
+            c.fail(next: [])
+        }
+        if source == "path" { // ... which comes due without a path
+            c.pathUsable = false
+            c.fireLast()
+            c.pathUsable = true
+        }
+        var b = XrayCoreRecoveryLedger()
+        var asked: [Int] = []
+        let landed = land(c, before: "attempt") { replace(c); b = c.engine.ledgerSnapshot; asked = c.asked }
+        switch source {
+        case "fault": c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: a)
+        case "timer": c.fireLast()
+        case "path": c.engine.pathBecameUsable()
+        default: c.engine.uplinkChanged { _ in }
+        }
+        c.drain()
+        expect(landed.done && c.tunnel != a, "F10 \(source): B replaced A right before the claim")
+        expect(c.asked == asked, "F10 \(source): A's attempt ran in B (\(c.asked) vs \(asked))")
+        expect(c.engine.restartAllowed() && !c.engine.hasPendingAttempt && c.engine.ledgerSnapshot == b,
+               "F10 \(source): B was left busy, waiting or counted for A's attempt")
+    }
+    // The completion of A's attempt arrives while B's own attempt is in flight: B stays in flight until ITS start
+    // answers, and A's "started" is not B's.
+    do {
+        let c = FakeCore()
+        let a = c.tunnel
+        c.engine.noteCoreStarted(tunnel: a)
+        c.parkStarts = true
+        c.engine.uplinkChanged { _ in } // A's restart, not answered
+        replace(c)
+        var bAnswered = false
+        c.engine.uplinkChanged { _ in bAnswered = true } // B's restart, not answered
+        let b = c.engine.ledgerSnapshot
+        expect(c.starts == 2 && !c.engine.restartAllowed(), "F10 completion: both starts are out, B is in flight")
+        c.releaseStart() // A's start came up
+        c.drain()
+        expect(!c.engine.restartAllowed() && !bAnswered, "F10 completion: A's completion released B's attempt in flight")
+        expect(c.engine.ledgerSnapshot == b && c.count("xray_core_recovery", "result", "connected") == 0,
+               "F10 completion: A's start was noted as B's")
+        c.releaseStart() // B's start came up
+        c.drain()
+        expect(c.engine.restartAllowed() && bAnswered && c.tunnel != a, "F10 completion: B's own completion releases it")
+    }
+}
+
+// F10: the timer of the schedule. A timer is installed only in the session it was asked for; a callback that
+// already runs when its slot is taken from it - by the next session or by a newer timer - starts nothing and
+// leaves the slot to its owner.
+private func testEngineTimerOfAReplacedSession() {
+    // B begins after A's look and before A's timer takes the slot: it is never handed to the scheduler.
+    do {
+        let c = FakeCore()
+        let a = c.tunnel
+        c.engine.noteCoreStarted(tunnel: a)
+        c.fail(next: [FakeError.transient])
+        var b = XrayCoreRecoveryLedger()
+        let landed = land(c, before: "schedule") { replace(c); b = c.engine.ledgerSnapshot }
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: a) // a young core: one attempt, then 2 s
+        c.drain()
+        expect(landed.done && c.tunnel != a && c.starts == 1, "F10 timer: B replaced A before A's timer was installed")
+        expect(c.delays.isEmpty && !c.engine.hasPendingAttempt, "F10 timer: A's timer sits in B's slot (\(c.delays))")
+        expect(c.engine.ledgerSnapshot == b && c.engine.restartAllowed() && c.count("xray_core_recovery", "result", "retry") == 0,
+               "F10 timer: A's retry was counted or journaled for B")
+        c.fireAll()
+        expect(c.starts == 1, "F10 timer: a timer of A started B's core")
+    }
+    // A's timer came due and its callback runs; B begins and gets a timer of its own before the callback acts.
+    do {
+        let c = FakeCore()
+        let a = c.tunnel
+        c.engine.noteCoreStarted(tunnel: a)
+        c.fail(next: [FakeError.transient])
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: a)
+        c.drain()
+        expect(c.live == [2], "A waits 2 s")
+        var b = XrayCoreRecoveryLedger()
+        var asked: [Int] = []
+        let landed = land(c, before: "timer") {
+            replace(c)
+            c.fail(next: [FakeError.transient, FakeError.transient])
+            c.engine.uplinkChanged { _ in }
+            c.drain() // B: two failed attempts, its own 2 s timer
+            c.fail(next: [])
+            b = c.engine.ledgerSnapshot
+            asked = c.asked
+        }
+        c.fireLast(onQueue: false)
+        expect(landed.done && c.tunnel != a, "F10 callback: B replaced A inside A's timer callback")
+        expect(c.engine.hasPendingAttempt && c.live == [2], "F10 callback: A's callback took B's timer slot (\(c.live))")
+        expect(c.asked == asked && c.engine.ledgerSnapshot == b, "F10 callback: A's callback attempted in B (\(c.asked) vs \(asked))")
+        c.fireLast()
+        expect(!c.engine.engineDown && !c.engine.hasPendingAttempt, "F10 callback: B's own timer recovers it")
+    }
+    // The same session: the callback runs, an uplink change attempts at once and installs the next timer (5 s). The
+    // first callback is no longer the slot's owner: no second attempt, the 5 s timer stays.
+    do {
+        let c = FakeCore()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
+        c.advance(60)
+        c.fail(next: Array(repeating: FakeError.transient as Error?, count: 10))
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel)
+        c.drain()
+        expect(c.starts == 2 && c.live == [2], "two immediate attempts, then 2 s")
+        let landed = land(c, before: "timer") { c.engine.uplinkChanged { _ in } }
+        c.fireLast()
+        expect(landed.done && c.starts == 3, "F10 superseded: one attempt for the uplink change, none for the callback it replaced (starts \(c.starts))")
+        expect(c.engine.hasPendingAttempt && c.live == [5] && c.delays == [2, 5],
+               "F10 superseded: the replaced callback gave away the newer timer's slot (\(c.live), \(c.delays))")
+        c.fail(next: [])
+        c.fireLast()
+        expect(c.starts == 4 && !c.engine.engineDown && !c.engine.hasPendingAttempt, "F10 superseded: the 5 s timer runs once")
+    }
+}
+
+// The bookkeeping of a fault (same class as F2): B begins while A's fault is being classified - after the fault's
+// look at its ticket. A's fault is not counted against B and does not restart B's core. No test seam.
+private func testEngineFaultOfAReplacedSession() {
+    for error in [FakeError.transient, FakeError.unreadable] {
+        let c = FakeCore()
+        let a = c.tunnel
+        c.engine.noteCoreStarted(tunnel: a)
+        var b = XrayCoreRecoveryLedger()
+        c.duringClassify = { c.duringClassify = nil; replace(c); b = c.engine.ledgerSnapshot }
+        c.engine.fault(cause: "os_start", error: error, tunnel: a)
+        c.drain()
+        expect(c.tunnel != a && c.engine.ledgerSnapshot == b && !c.engine.held,
+               "a fault of A (\(error)) was counted against B, begun while it was classified (\(c.engine.ledgerSnapshot))")
+        expect(c.starts == 0 && c.stops == 0 && c.delays.isEmpty && c.count("xray_core_fault", "cause", "os_start") == 0,
+               "a fault of A (\(error)) restarted, stopped or journaled B (starts \(c.starts), stops \(c.stops))")
+    }
+}
+
+// Every check-and-act section the engine has, one at a time: session A lives through a script that reaches all of
+// them, and B replaces A right before the i-th one. Whatever of A arrives from there on - the rest of the call it
+// landed in, late faults, late "started", every timer A ever installed - changes nothing of B, asks the operations
+// for nothing more, and B then restarts its core as a fresh session does.
+private func testEngineReplacedBeforeEverySection() {
+    typealias Step = (ofA: Bool, run: (FakeCore, UInt64) -> Void)
+    let t = FakeError.transient
+    let script: [Step] = [
+        (true, { c, a in c.engine.noteCoreStarted(tunnel: a) }),
+        (true, { c, a in // a stable core dies: two immediate attempts fail, 2 s
+            c.advance(60)
+            c.fail(next: [t, t, t])
+            c.engine.fault(cause: "hev_exit", error: t, tunnel: a)
+        }),
+        (true, { c, _ in c.fireLast() }),                             // the 2 s attempt fails: 5 s
+        (true, { c, _ in c.pathUsable = false; c.fireLast() }),       // the 5 s attempt comes due without a path
+        (false, { c, _ in c.pathUsable = true; c.engine.pathBecameUsable() }), // ... and runs: connected
+        (false, { c, _ in // a planned restart of a stable core fails; the path goes away before the second immediate attempt
+            c.advance(60)
+            c.fail(next: [t])
+            c.duringStart = { c.duringStart = nil; c.pathUsable = false }
+            c.engine.uplinkChanged { _ in }
+        }),
+        (false, { c, _ in // the path is back: the owed attempt is refused for good - hold
+            c.pathUsable = true
+            c.fail(next: [FakeError.unreadable])
+            c.engine.pathBecameUsable()
+        }),
+        (true, { c, a in // what may still arrive of A
+            c.engine.fault(cause: "hev_exit", error: FakeError.unreadable, tunnel: a)
+            c.engine.fault(cause: "hev_exit", error: t, tunnel: a)
+            c.engine.noteCoreStarted(tunnel: a)
+            c.drain()
+            c.fireAll()
+        }),
+    ]
+    // The script alone: which sections it passes through, in order.
+    var sections: [String] = []
+    do {
+        let c = FakeCore()
+        c.engine.testHookBeforeSection = { sections.append($0) }
+        for step in script { step.run(c, c.tunnel); c.drain() }
+        expect(c.engine.held && c.starts == 6, "the script ends in hold after six starts (starts \(c.starts))")
+    }
+    let all: Set<String> = ["started", "uplink", "core_lost", "path", "hold", "schedule", "timer", "attempt", "fault",
+                            "may_restart", "wait_path", "attempt_done"]
+    expect(Set(sections) == all, "the script reaches every section of the engine: missing \(all.subtracting(sections)), unknown \(Set(sections).subtracting(all))")
+    for index in sections.indices {
+        let c = FakeCore()
+        let a = c.tunnel
+        var seen = 0
+        var replaced = false
+        var b = XrayCoreRecoveryLedger()
+        var asked: [Int] = []
+        c.engine.testHookBeforeSection = { [unowned c] _ in
+            defer { seen += 1 }
+            guard seen == index else { return }
+            c.engine.testHookBeforeSection = nil
+            replaced = true
+            replace(c)
+            b = c.engine.ledgerSnapshot
+            asked = c.asked
+        }
+        for step in script where step.ofA || !replaced { // "now" events after the replacement would be B's own
+            step.run(c, a)
+            c.drain()
+        }
+        let at = "section \(index) (\(sections[index]))"
+        expect(replaced && c.tunnel != a && c.engine.serves(c.tunnel), "\(at): B replaced A")
+        expect(c.engine.ledgerSnapshot == b && !c.engine.held, "\(at): A changed B's ledger (\(c.engine.ledgerSnapshot))")
+        expect(!c.engine.hasPendingAttempt, "\(at): A left a timer or a waiting attempt in B")
+        expect(c.engine.restartAllowed(), "\(at): A left B busy")
+        expect(c.asked == asked, "\(at): A stopped, started, journaled or scheduled after B began (\(c.asked) vs \(asked))")
+        c.pathUsable = true
+        c.duringStart = nil
+        c.fail(next: [])
+        var answer: Error?? = .none
+        c.engine.uplinkChanged { answer = .some($0) }
+        c.drain()
+        expect(c.starts == asked[0] + 1 && answer.map { $0 == nil } == true && !c.engine.engineDown,
+               "\(at): B's own restart did not run as a fresh session's")
+    }
+}
+
 // The answer to a start (the function the provider calls), over the fake core.
 private func testAnswerStart() {
     func run(_ outcome: XrayStartOutcome, keep: Bool, os: Bool, current: Bool = true, stopping: Bool = false,
@@ -790,6 +1168,11 @@ enum XrayCoreRecoveryTests {
         testEngineHoldAndGate()
         testEngineNoAttemptWithoutAPath()
         testEngineDropsEventsOfAnotherTunnelSession()
+        testEngineHoldOfAReplacedSession()
+        testEngineAttemptOfAReplacedSession()
+        testEngineTimerOfAReplacedSession()
+        testEngineFaultOfAReplacedSession()
+        testEngineReplacedBeforeEverySection()
         testAnswerStart()
         if failures > 0 {
             print("XrayCoreRecoveryTests: \(failures) of \(checks) checks FAILED")

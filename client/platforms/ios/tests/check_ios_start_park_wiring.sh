@@ -34,6 +34,9 @@
 #       only; stopTunnel (and a new startTunnel) ends the tunnel session before the stop's generation move; a hev
 #       exit and a start's outcome reach the recovery with the ticket of the tunnel session they happened in. The
 #       restart of a session without the key presents no ticket (build 146).
+#   P12 (build 147, review round 3 F2 / F10) the recovery engine changes what it keeps for a session in two places
+#       only: `reset` replaces it whole, `inSession` compares the ticket and changes it in one critical section;
+#       every attempt, timer and hold names the tunnel session it was decided for.
 # Run by the check sweep (every check_*.sh of this directory).
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -312,7 +315,29 @@ has "$(code "$REC")" 'fault(cause: "os_start", error: error, tunnel: tunnel)' ||
 has "$roam" 'self.startXray(preservingCounters: true, completionHandler: done)' \
     || bad "P11: the restart of a session without the key presents no ticket (build 146)"
 
+# ---- P12 (build 147, review round 3 F2 / F10: the ticket is compared where the session's state is changed) ----
+LIFE="$IOS/XraySocketCallbackLifecycle.swift"
+sect="$(sbody "$LIFE" 'private func inSession<T>(')"
+before "$sect" 'lock.lock()' 'guard ticket != 0, ticket == tunnel, ops != nil else { return nil }' \
+    && before "$sect" 'guard ticket != 0, ticket == tunnel, ops != nil else { return nil }' 'return body(&session)' \
+    || bad "P12: inSession compares the ticket under the lock, before the change"
+[ "$(printf '%s\n' "$sect" | grep -c 'lock.unlock()')" = "1" ] && has "$sect" 'defer { lock.unlock() }' \
+    || bad "P12: inSession holds the lock from the comparison to the end of the change"
+[ "$(printf '%s\n' "$engine" | grep -c '&session')" = "1" ] || bad "P12: the session's state is handed out for a change in one place (inSession)"
+[ "$(printf '%s\n' "$engine" | grep -cE '^[[:space:]]+session = Session\(\)[[:space:]]*$')" = "1" ] \
+    && has "$(sbody "$LIFE" 'func reset(ops newOps: Ops?, tunnel ticket: UInt64 = 0) {')" 'session = Session()' \
+    || bad "P12: the session's state is replaced whole in one place (reset)"
+if printf '%s\n' "$engine" | grep -E 'session\.[A-Za-z.?]+ (=|\+=|-=) |session\.ledger\.note' > /dev/null; then
+    bad "P12: the engine writes the session's state outside reset and inSession"
+fi
+has "$engine" 'private func attempt(cause: String, reassert: Bool, token: UInt64, completion: ((Error?) -> Void)?) {' \
+    && has "$engine" 'let claim = inSession(token, "attempt")' || bad "P12: an attempt claims its slot for the tunnel session it was decided for"
+has "$engine" 'guard s.pending?.mark === mark else { return nil }' || bad "P12: a timer's callback acts only while the slot is its own"
+for call in 'inSession(token, "hold")' 'inSession(token, "schedule")' 'inSession(token, "timer")' 'inSession(token, "attempt_done")' 'inSession(ticket, "core_lost")'; do
+    has "$engine" "$call" || bad "P12: $call - the change is made for the ticket the caller came with"
+done
+
 if [ "$fail" -ne 0 ]; then
     exit 1
 fi
-echo "ios start park wiring: OK (P1 controller, P2 facade, P3 extension + app log, P4 owner + engine, P5 hev stop + renewer, P6 roam restart + keep-tunnel gate, P7 settings kept, P8 no self-cancel with the key, P9 provider OS start refused, P10 fault hook not in release, P11 one tunnel-session identity)"
+echo "ios start park wiring: OK (P1 controller, P2 facade, P3 extension + app log, P4 owner + engine, P5 hev stop + renewer, P6 roam restart + keep-tunnel gate, P7 settings kept, P8 no self-cancel with the key, P9 provider OS start refused, P10 fault hook not in release, P11 one tunnel-session identity, P12 recovery state changed under its ticket)"
