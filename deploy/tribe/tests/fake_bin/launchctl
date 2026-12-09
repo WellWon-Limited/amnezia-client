@@ -18,14 +18,26 @@ case "${1:-}" in
     # the new service instance (pid 4242) starts and does what the real one does
     case "$FAKE_SCENARIO" in
       listen_failed) printf 'stage=listen_failed\npid=4242\ndetail=QLocalServer::listen: Address in use\n' > "$FAKE_START_RECORD" ;;
-      ok|bootstrap_once|stale_record|socket_only|ready_silent)
+      crash_start) printf 'stage=starting\npid=4242\ntime_ms=1\n' > "$FAKE_START_RECORD" ;;
+      ok|bootstrap_once|stale_record|socket_only|ready_silent|slow_ready)
         python3 -I "${FAKE_SERVICE:?}" "$FAKE_SCENARIO" "$FAKE_PROBE" "$FAKE_START_RECORD" "$FAKE_SOCK" \
           </dev/null >/dev/null 2>&1 &
         echo "$!" > "$S/svc_pid" ;;
     esac
     exit 0 ;;
   print)
+    p=$(( $(cat "$S/prints" 2>/dev/null || echo 0) + 1 )); echo "$p" > "$S/prints"
     case "$FAKE_SCENARIO" in
+      crash_start)
+        # release 149: the new instance runs for the first two looks, then dies at start (launchd waits its throttle
+        # before the next spawn and remembers the signal)
+        if [ "$p" -le 2 ]; then
+          printf 'system/Tribe-service = {\n\tactive count = 1\n\tstate = running\n\tpid = 4242\n\truns = 1\n'
+          printf '\tlast exit code = (never exited)\n}\n'
+        else
+          printf 'system/Tribe-service = {\n\tactive count = 0\n\tstate = spawn scheduled\n\truns = 1\n'
+          printf '\tlast exit code = (never exited)\n\tlast terminating signal = Abort trap: 6\n}\n'
+        fi ;;
       not_started)
         printf 'system/Tribe-service = {\n\tactive count = 0\n\tstate = not running\n\truns = 3\n'
         printf '\tlast exit code = (never exited)\n\tlast terminating signal = Segmentation fault: 11\n}\n' ;;

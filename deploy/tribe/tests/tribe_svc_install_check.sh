@@ -19,6 +19,14 @@
 #   I10 ready_silent   - review F1: the IPC socket listens and a "ready" record exists, but the probe is never
 #                        answered (a daemon that did not initialise): exit 5, "pending";
 #   I11 planted log    - review F4: a symlink and a hard link where the log belongs are never written through.
+#   I12 slow_ready     - release 149: the new instance says "starting" for 20 s, then answers ready (a slow Intel Mac's
+#                        first start; release 148 gave up after ~11 s and left "pending"): exit 0, VERSION = the
+#                        bundled marker, progress lines in the log - with the installer's own bound (no test override);
+#   I13 crash_start    - release 149: launchd sees the new job die at start (its terminating signal): exit 4 at once
+#                        (well under the 60 s bound), stage crashed with the signal, VERSION "pending";
+#   I14 staged marker  - release 149: VERSION.staged (the service's own heal of "pending", MacServiceDiag.h
+#                        healMacServiceMarker) names the payload exactly while "pending" waits for a ready: written
+#                        after the files and before the bootstrap, absent before "pending" and after the marker.
 # TRIBE_SVC_INSTALLER - another installer to check (a mutation run); default: the one next to this directory.
 # Exit status = number of failed checks. Run directly; read the status without a pipe.
 set -u
@@ -29,9 +37,18 @@ bad() { echo "FAIL: $*"; fail=$((fail + 1)); }
 if [ "$(id -u)" = 0 ]; then echo "FAIL: never run this check as root (the installer would act on the real system)"; exit 1; fi
 # Static: the bundled marker is written once, after the proof (wait_answer), never before the bootstrap.
 mline=$(grep -n 'write_marker "\$NEW_VERSION"' "$INSTALLER" | cut -d: -f1)
-aline=$(grep -n '^if ! wait_answer; then' "$INSTALLER" | cut -d: -f1)
+aline=$(grep -n '^wait_ready; rc=\$?' "$INSTALLER" | cut -d: -f1)
 [ "$(grep -c 'write_marker "\$NEW_VERSION"' "$INSTALLER")" = 1 ] && [ -n "$aline" ] && [ "$mline" -gt "$aline" ] \
-  || bad "static: the bundled marker is not written last (after wait_answer)"
+  || bad "static: the bundled marker is not written last (after wait_ready)"
+# I14 (static): the staged marker - removed before "pending", written after the last file and before the bootstrap.
+srm=$(grep -n '^rm -f "\$STAGED"' "$INSTALLER" | head -1 | cut -d: -f1)
+pend=$(grep -n '^write_marker pending' "$INSTALLER" | cut -d: -f1)
+swr=$(grep -n '^write_file "\$STAGED" "\$NEW_VERSION"' "$INSTALLER" | cut -d: -f1)
+frm=$(grep -n 'mv "\$DEST/Frameworks.new" "\$DEST/Frameworks"' "$INSTALLER" | head -1 | cut -d: -f1)
+boot=$(grep -n 'launchctl bootstrap system' "$INSTALLER" | head -1 | cut -d: -f1)
+[ -n "$srm" ] && [ -n "$pend" ] && [ -n "$swr" ] && [ -n "$frm" ] && [ -n "$boot" ] \
+  && [ "$srm" -lt "$pend" ] && [ "$frm" -lt "$swr" ] && [ "$swr" -lt "$boot" ] \
+  || bad "static I14: VERSION.staged is not removed before pending and written between the files and the bootstrap"
 grep -qE 'cp[^|]*"\$SRC/VERSION"[^|]*"\$DEST/VERSION"' "$INSTALLER" && bad "static: VERSION is still copied from the payload directly"
 grep -qF '/tmp/tribe-svc-install.log' "$INSTALLER" && bad "static: the installer still logs to the shared /tmp path"
 
@@ -121,6 +138,7 @@ BIN="$ROOT/Library/PrivilegedHelperTools/TribeVPN/Tribe-service"
 [ "$(cat <&9)" = old-binary ] || bad "I1: the old binary's open file changed (written in place)"
 exec 9<&-
 ls "$ROOT/$STATE_REL"/.install-stamp.* >/dev/null 2>&1 && bad "I1: a stamp file was left behind"
+[ -e "$ROOT/Library/PrivilegedHelperTools/TribeVPN/VERSION.staged" ] && bad "I14: VERSION.staged left behind after the marker"
 LOG="$ROOT/$STATE_REL/install.log"
 [ -f "$LOG" ] && [ ! -L "$LOG" ] && grep -qF 'Tribe-service установлен' "$LOG" || bad "I1: the installer log is not in the state directory"
 [ -f "$LOG" ] && [ "$(stat -f %Lp "$LOG")" = 644 ] || bad "I1: the installer log is not 644"
@@ -167,6 +185,8 @@ run stale_record
 run socket_only
 [ "$RC" = 5 ] || bad "I7: exit $RC (want 5: a fresh socket path without an answer proves nothing)"
 [ "$(marker)" = pending ] || bad "I7: VERSION '$(marker)' (want pending)"
+staged="$(tr -d '[:space:]' 2>/dev/null < "$ROOT/Library/PrivilegedHelperTools/TribeVPN/VERSION.staged")"
+[ "$staged" = newmarker147 ] || bad "I14: VERSION.staged '$staged' while pending (want the payload's marker for the service's heal)"
 
 # I8: killed mid-install (by PID: our own child)
 prepare interrupted; fd="$FD"
@@ -211,6 +231,23 @@ plant_dir_link() { mkdir -p "$ROOT/Library/Application Support" "$WORK/elsewhere
 SETUP=plant_dir_link run ok
 [ -d "$ROOT/$STATE_REL" ] && [ ! -L "$ROOT/$STATE_REL" ] || bad "I11: the state directory is still a symlink"
 [ -z "$(ls -A "$WORK/elsewhere")" ] || bad "I11: the installer wrote through a symlinked state directory"
+
+# I12 - release 149: a slow first start (ready after 20 s) with the installer's own bound (WAIT_S empty = no override).
+WAIT_S="" run slow_ready
+[ "$RC" = 0 ] || bad "I12: exit $RC after a slow start (want 0: the service came up within the bound): $(tail -2 "$FD/out")"
+[ "$(marker)" = newmarker147 ] || bad "I12: VERSION '$(marker)' after a slow start (want the bundled marker, no repair)"
+[ "$(state stage)" = ok ] || bad "I12: install-state stage '$(state stage)' (want ok)"
+[ "$ELAPSED_MS" -ge 19000 ] || bad "I12: ${ELAPSED_MS} ms - the slow service cannot have answered that early"
+grep -qF 'ждём готовности Tribe-service' "$FD/out" || bad "I12: no progress line while the service was starting"
+[ -e "$ROOT/Library/PrivilegedHelperTools/TribeVPN/VERSION.staged" ] && bad "I12: VERSION.staged left behind"
+
+# I13 - release 149: a crash at start ends the wait at once, never waited out to the bound.
+WAIT_S="" run crash_start
+[ "$RC" = 4 ] || bad "I13: exit $RC after a crash at start (want 4)"
+[ "$(marker)" = pending ] || bad "I13: VERSION '$(marker)' (want pending)"
+[ "$(state stage)" = crashed ] || bad "I13: install-state stage '$(state stage)' (want crashed)"
+state detail | grep -qF 'Abort trap: 6' || bad "I13: launchd's signal is not in install-state"
+[ "$ELAPSED_MS" -lt 5000 ] || bad "I13: ${ELAPSED_MS} ms - the installer waited instead of ending at the crash"
 
 [ "$fail" = 0 ] && echo "tribe_svc_install_check: ok"
 exit "$fail"

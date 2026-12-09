@@ -8,7 +8,8 @@ import socket
 import sys
 import time
 
-LIFETIME_S = 20
+LIFETIME_S = 45
+SLOW_READY_S = 20  # release 149: slow_ready - a first start as slow as an old Intel Mac's
 scenario, probe, record, ipc = sys.argv[1:5]
 deadline = time.monotonic() + LIFETIME_S
 
@@ -62,7 +63,14 @@ def serve(sock, reply):
         c.close()
 
 
-if scenario in ("ok", "bootstrap_once"):
+if scenario == "slow_ready":
+    # starting for SLOW_READY_S (the record says so, no probe yet), then ready like the real service
+    write_record("starting", 4242)
+    time.sleep(SLOW_READY_S)
+    s = bind(probe, True)
+    write_record("ready", 4242)
+    serve(s, b"ready pid=4242\n")
+elif scenario in ("ok", "bootstrap_once"):
     s = bind(probe, True)
     write_record("ready", 4242)
     serve(s, b"ready pid=4242\n")

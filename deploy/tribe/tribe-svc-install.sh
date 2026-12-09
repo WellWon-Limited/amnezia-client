@@ -16,13 +16,17 @@ export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 # pkill) come first, and the waits may be shortened. As root (the app's `do shell script ... with administrator
 # privileges`) none of these is read.
 R=""
-WAIT_DAEMON_S=15 # launchd holds the job running with a stable pid
-WAIT_ANSWER_S=10 # then the new instance says ready
+# AVPN (release 149): one generous bound for the new instance to answer ready (MacServiceDiag.h
+# kMacServiceStartWindowMs - the app's start window is the same 60 s). Release 148 gave it ~11 s (15 s for launchd, then
+# 10 s for the answer): the Mac mini's first start took 4.1-5.7 s, a slow Intel Mac can miss that window and leave
+# "pending" behind a service that then comes up. A real failure (launchd saw the new job exit or crash, the service's
+# own listen_failed / daemon_init_failed) still ends the wait at once.
+WAIT_READY_S=60
+PROGRESS_S=5 # a progress line in the log every 5 s of the wait
 if [ "$(id -u)" != 0 ]; then
   R="${TRIBE_SVC_TEST_ROOT:?not root: the installer needs administrator rights (test mode: TRIBE_SVC_TEST_ROOT)}"
   export PATH="${TRIBE_SVC_TEST_BIN:?test mode: TRIBE_SVC_TEST_BIN}:$PATH"
-  WAIT_DAEMON_S="${TRIBE_SVC_TEST_WAIT_S:-$WAIT_DAEMON_S}"
-  WAIT_ANSWER_S="${TRIBE_SVC_TEST_WAIT_S:-$WAIT_ANSWER_S}"
+  WAIT_READY_S="${TRIBE_SVC_TEST_WAIT_S:-$WAIT_READY_S}"
 fi
 OWNER_UID="$(id -u)" # root (the test mode: its own user) - the only owner trusted in the state directory
 
@@ -99,10 +103,18 @@ record_state() { # stage [detail] - the installer's record for the app (key=valu
     && chmod 644 "$tmp" && mv -f "$tmp" "$INSTALL_STATE" || rm -f "$tmp"
   return 0
 }
-write_marker() { # the installed marker, tmp + mv (never a half-written VERSION)
-  local tmp="$DEST/VERSION.new.$$"
-  printf '%s\n' "$1" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$DEST/VERSION" || { rm -f "$tmp"; return 1; }
+write_file() { # path value - tmp + mv, 0644 (never a half-written file)
+  local tmp="$1.new.$$"
+  printf '%s\n' "$2" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$1" || { rm -f "$tmp"; return 1; }
 }
+write_marker() { write_file "$DEST/VERSION" "$1"; } # the installed marker
+# AVPN (release 149): the staged marker (MacServiceDiag.h kMacServiceStagedName) - "the files in DEST are this payload".
+# Written once every file is replaced, just before the bootstrap; removed before "pending" is written and after the
+# bundled marker. It lets the new service heal "pending" itself when this installer is gone before the service said
+# ready (a slow first start): the service writes VERSION from it at its own first ready, only when VERSION still reads
+# "pending", launchd started it and its binary is the one installed (MacServiceDiag.h healMacServiceMarker). The marker
+# is still written only after a proven ready - by this installer or by the service itself.
+STAGED="$DEST/VERSION.staged"
 # AVPN: маркер версии демона (хэш бинарей) — приложение сверяет и переустанавливает при отличии
 # (иначе апдейт логики демона не доезжал бы до юзеров с уже установленным демоном). Нет файла в
 # tarball (старая сборка) → метка "legacy", чтобы след. апдейт всё равно триггернул замену.
@@ -111,6 +123,7 @@ NEW_VERSION=""
 [ -n "$NEW_VERSION" ] && [ "$NEW_VERSION" != pending ] || NEW_VERSION="legacy"
 
 mkdir -p "$DEST" || { echo "не удалось создать каталоги службы"; exit 1; }
+rm -f "$STAGED" # a previous install's staged marker never names these files
 write_marker pending || { echo "не удалось записать маркер pending"; exit 1; }
 record_state replacing
 
@@ -172,6 +185,7 @@ chown root:wheel "$PLIST"; chmod 644 "$PLIST"
 # names it «служба установлена, но не запустилась», never «нет прав администратора» (MacServiceInstaller.mm) - and
 # its reason in the installer's record; the marker stays "pending", so the app offers the repair.
 launchctl enable "system/${LABEL}" 2>/dev/null || true
+write_file "$STAGED" "$NEW_VERSION" || { echo "не удалось записать VERSION.staged"; record_state replace_failed VERSION.staged; exit 7; }
 rm -f "$START_RECORD" "$PROBE" # a record or probe of the previous instance never proves the new one
 boot_err=""
 for attempt in 1 2 3; do
@@ -190,37 +204,33 @@ if [ -n "$boot_err" ]; then
   exit 3
 fi
 # AVPN 5.1.109: bootstrap уже запускает демон (RunAtLoad). Прежний `kickstart -k` УБИВАЛ этот свежий
-# экземпляр (SIGTERM через ~16 мс), launchd откладывал повторный запуск на 10 с (throttle), а
-# приложение после установщика ждёт демона ~5 с → «Служба VPN установлена, но не запустилась» на
-# обновлении службы (системный журнал 2026-11-10 17:21:52 UTC). kickstart без -k запускает службу,
-# только если она не запущена. Затем ждём (с потолком 15 с), пока launchd держит службу в state =
-# running с тем же pid секундой позже; приложение следом проверяет процесс (macServiceRunning).
+# экземпляр (SIGTERM через ~16 мс), launchd откладывал повторный запуск на 10 с (throttle). kickstart без -k запускает
+# службу, только если она не запущена.
 launchctl kickstart "system/${LABEL}" 2>/dev/null || true
-# pid и state берём у launchd (а не pgrep -x): если bootout вернулся раньше, чем старый процесс
-# вышел, pgrep посчитал бы старый экземпляр новым. Секундой позже pid обязан быть тем же.
-daemon_pid() {
-  launchctl print "system/${LABEL}" 2>/dev/null \
-    | awk '$1=="state" && s=="" {s=$3} $1=="pid" && p=="" {p=$3} END {if (s=="running" && p!="") print p}' || true
+# AVPN (release 149): one wait for the new instance, up to WAIT_READY_S, told apart into three outcomes:
+#   ready    - a round trip to the instance launchd runs: "ready?" over its ready probe (a root-only socket in the state
+#              directory, served only after its IPC socket listens AND its daemon initialised - service/server/
+#              localserver.cpp) answered "ready pid=<launchd's pid>" (release 148 review F1: a file is never the proof);
+#   failed   - at once, never waited out: launchd saw this fresh job exit or die (its last exit code / terminating signal
+#              - the job was booted out and bootstrapped again just above, so a new job has never exited; a KeepAlive
+#              service never exits by itself), launchd runs another pid than the one it started (a restart), or the
+#              service's start record for that pid says why it gave up (listen_failed, daemon_init_failed);
+#   starting - anything else: the wait goes on, with a progress line every PROGRESS_S seconds.
+# pid and state come from launchd (not pgrep -x): an old instance still exiting is never taken for the new one.
+LD_OUT=""; LD_STATE=""; LD_PID=""; LD_RUNS=""; LD_EXIT=""; LD_SIGNAL=""
+ld_key() { # key - the job's own value (the first occurrence: nested dictionaries repeat "state")
+  printf '%s\n' "$LD_OUT" | awk -F' = ' -v k="$1" '{ key = $1; sub(/^[ \t]+/, "", key) } key == k { print $2; exit }'
 }
-DAEMON_PID=""
-wait_daemon() {
-  local deadline=$((SECONDS + WAIT_DAEMON_S)) pid
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    pid="$(daemon_pid)"
-    if [ -n "$pid" ]; then
-      sleep 1
-      [ "$(daemon_pid)" = "$pid" ] && { DAEMON_PID="$pid"; echo "Tribe-service запущен (pid $pid)."; return 0; }
-    else
-      sleep 0.5
-    fi
-  done
-  return 1
+read_launchd() {
+  LD_OUT="$(launchctl print "system/${LABEL}" 2>/dev/null)" || LD_OUT=""
+  LD_STATE="$(ld_key state)"; LD_PID="$(ld_key pid)"; LD_RUNS="$(ld_key runs)"
+  LD_EXIT="$(ld_key 'last exit code')"; LD_SIGNAL="$(ld_key 'last terminating signal')"
 }
-# AVPN (release 148, review F1): "answered" = a round trip to the new instance - the request "ready?" over its ready
-# probe (a root-only socket in the state directory) and the answer "ready pid=<launchd's pid>". The service serves the
-# probe only after its IPC socket listens AND its daemon initialised (service/server/localserver.cpp); a file is never
-# the proof: neither a socket path (the real service listens before its daemon init can fail) nor a "ready" record.
-# The start record still ends the wait at once when that pid says why it gave up (listen_failed, daemon_init_failed).
+ld_exited() { # this fresh job has exited or died at least once
+  [ -n "$LD_SIGNAL" ] && return 0
+  [ -n "$LD_EXIT" ] && [ "${LD_EXIT#(never}" = "$LD_EXIT" ]
+}
+ld_facts() { echo "state=${LD_STATE:-?} pid=${LD_PID:--} runs=${LD_RUNS:--} last_exit=${LD_EXIT:--} signal=${LD_SIGNAL:--}"; }
 START_STAGE=""; START_DETAIL=""
 read_start() {
   START_STAGE=""; START_DETAIL=""
@@ -237,32 +247,56 @@ probe_ready() { # one round trip; 0 = the instance launchd runs answered ready
   PROBE_REPLY="$(printf 'ready?\n' | nc -w 2 -U "$PROBE" 2>/dev/null | head -1 | tr -d '\r')"
   [ "$PROBE_REPLY" = "ready pid=$DAEMON_PID" ]
 }
-wait_answer() {
-  local deadline=$((SECONDS + WAIT_ANSWER_S))
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    if read_start; then
-      case "$START_STAGE" in
-        listen_failed|daemon_init_failed) return 1 ;;
-      esac
+DAEMON_PID=""; FAIL_STAGE=""; FAIL_DETAIL=""
+wait_ready() { # 0 ready; 4 never running / crashed (FAIL_STAGE); 5 running, no answer or its own reason
+  local t0=$SECONDS deadline=$((SECONDS + WAIT_READY_S)) note=$((SECONDS + PROGRESS_S)) pid
+  record_state starting
+  while :; do
+    read_launchd
+    pid=""; [ "$LD_STATE" = running ] && pid="$LD_PID"
+    if [ -n "$pid" ] && [ -z "$DAEMON_PID" ]; then
+      DAEMON_PID="$pid"
+      echo "Tribe-service запущен (pid $pid), ждём готовности (до $WAIT_READY_S с)."
     fi
-    probe_ready && return 0
+    if ld_exited || { [ -n "$pid" ] && [ "$pid" != "$DAEMON_PID" ]; }; then
+      FAIL_STAGE="$([ -n "$DAEMON_PID" ] && echo crashed || echo not_started)"
+      FAIL_DETAIL="$(ld_facts) first_pid=${DAEMON_PID:--}"
+      return 4
+    fi
+    if [ -n "$DAEMON_PID" ]; then
+      if read_start; then
+        case "$START_STAGE" in
+          listen_failed|daemon_init_failed) return 5 ;;
+        esac
+      fi
+      probe_ready && return 0
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      if [ -n "$DAEMON_PID" ]; then return 5; fi
+      FAIL_STAGE=not_started; FAIL_DETAIL="$(ld_facts)"
+      return 4
+    fi
+    if [ "$SECONDS" -ge "$note" ]; then
+      echo "ждём готовности Tribe-service: $((SECONDS - t0)) с из $WAIT_READY_S ($(ld_facts) start=${START_STAGE:-нет записи})"
+      note=$((note + PROGRESS_S))
+    fi
     sleep 0.5
   done
-  return 1
 }
-if ! wait_daemon; then
-  echo "ОШИБКА: Tribe-service не запустился за 15 с после bootstrap — состояние launchd ниже"
-  st="$(launchctl print "system/${LABEL}" 2>&1 | head -40)"
-  printf '%s\n' "$st"
-  record_state not_started "$(printf '%s\n' "$st" | grep -E 'state = |runs = |last exit code = |last terminating signal = ' | head -4)"
+wait_ready; rc=$?
+if [ "$rc" = 4 ]; then
+  echo "ОШИБКА: Tribe-service не запустился ($FAIL_STAGE) — состояние launchd ниже"
+  printf '%s\n' "$LD_OUT" | head -40
+  record_state "$FAIL_STAGE" "$FAIL_DETAIL"
   exit 4
 fi
-if ! wait_answer; then
+if [ "$rc" != 0 ]; then
   echo "ОШИБКА: Tribe-service (pid $DAEMON_PID) запущен, но не ответил на проверку готовности: ${START_STAGE:-нет записи} ${START_DETAIL} ${PROBE_REPLY:+ответ: $PROBE_REPLY}"
   record_state no_answer "${START_STAGE:-no_start_record} ${START_DETAIL} probe=${PROBE_REPLY:-none}"
   exit 5
 fi
 write_marker "$NEW_VERSION" || { echo "ОШИБКА: не удалось записать VERSION"; record_state marker_failed; exit 6; }
+rm -f "$STAGED"
 record_state ok
 echo "Tribe-service установлен (pid $DAEMON_PID, $NEW_VERSION)."
 exit 0
