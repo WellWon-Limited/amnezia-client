@@ -723,7 +723,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // Release C (lane P1): the Xray runtime (tun2socks.exe, amnezia_xray.dll, wintun.dll) and the cut geo pair
     // with its manifest next to Tribe-service.exe, in the install dir the GUI shares (XrayPlatformGate.h).
     // Checked once: on Windows the installer replaces these files with the app closed (no in-app service
-    // install as on macOS). Without features.xray_client_windows neither input is read by any decision.
+    // install as on macOS). Without features.xray_client_windows_v2 (5.1.117+) neither input is read by any decision.
     {
         const QString installDir = QCoreApplication::applicationDirPath();
         avpn::xrayPlatformRuntimeReady().store(avpn::windowsXrayRuntimePresentIn(installDir));

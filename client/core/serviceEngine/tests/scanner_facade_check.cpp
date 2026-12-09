@@ -4356,7 +4356,7 @@ static void caseReleaseAfterRowTapAtScanEnd()
 
 // Owner 02.12 (every platform like iOS: a row on the screen is a row a tap can connect). macmini 12:46:14 (5.1.114 dev
 // build without the service's geo sums): the Scanner listed and probed provider rows, the tap was refused
-// "unsupported_proto: node up:53a6... proto 'xray'". Windows without xray_client_windows the same for every provider row.
+// "unsupported_proto: node up:53a6... proto 'xray'". Windows without xray_client_windows_v2 the same for every provider row.
 // The coordinator asks the engine's pin rule (providerRowConnectable) for every provider row of the manifest, of a
 // candidates batch and of a cached result; the pool's counts drop the providers when the platform cannot run them.
 static void caseUnconnectableProviders()

@@ -75,8 +75,8 @@ int main(int argc, char **argv)
     QCoreApplication app(argc, argv);
     constexpr avpn::XrayPlatform p = avpn::xrayBuildPlatform();
     const bool apple = p == avpn::XrayPlatform::Apple;
-    const char *ownKey = p == avpn::XrayPlatform::Android ? "xray_client_android" : "xray_client_windows";
-    const char *otherKey = p == avpn::XrayPlatform::Android ? "xray_client_windows" : "xray_client_android";
+    const char *ownKey = p == avpn::XrayPlatform::Android ? "xray_client_android" : "xray_client_windows_v2";
+    const char *otherKey = p == avpn::XrayPlatform::Android ? "xray_client_windows_v2" : "xray_client_android";
 
     struct Scenario {
         const char *name;
@@ -96,6 +96,8 @@ int main(int argc, char **argv)
         {"own switch false", "{\"features\":{" + base + ",\"" + ownKey + "\":false}}", true, apple},
         // The other platform's switch never opens this one.
         {"other platform's switch", "{\"features\":{" + base + ",\"" + otherKey + "\":true}}", true, apple},
+        // Release 147: the key Windows 5.1.110-5.1.116 read opens nothing in this build (the version floor).
+        {"legacy windows key", "{\"features\":{" + base + ",\"xray_client_windows\":true}}", true, apple},
     };
     for (const Scenario &s : scenarios) {
         const Outcome o = coldStart(s.body, s.runtime);

@@ -122,7 +122,7 @@ inline std::atomic<bool> &upstreamPlatformRuntimeReady()
 }
 
 // Release C (lane P1): Android and Windows join behind their OWN server switch (xray_client_android /
-// xray_client_windows, compiled default false) on top of xray_client and the platform runtime
+// xray_client_windows_v2, compiled default false) on top of xray_client and the platform runtime
 // (XrayPlatformGate.h::decideXrayClientSupported). iOS/macOS read exactly what they read before; with
 // the new switch absent Android/Windows stay without Xray, as before. Upstream nodes keep their own
 // switches on top (isSupportedProtoNode).
