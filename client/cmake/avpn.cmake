@@ -81,6 +81,7 @@ list(APPEND HEADERS
     ${AVPN_SE}/AvpnShareBridge.h
     ${AVPN_SE}/ConfigTypes.h
     ${AVPN_SE}/Ed25519Verify.h
+    ${AVPN_SE}/ConfigPubKey.h
     ${AVPN_SE}/ConfigStore.h
     ${AVPN_SE}/EdgeWalk.h
     ${AVPN_SE}/ConfigCachePolicy.h
@@ -211,6 +212,18 @@ if(NOT IOS AND NOT ANDROID AND NOT MACOS_NE)
     list(APPEND SOURCES ${AVPN_SE}/DaemonScanHost.cpp)
     list(APPEND AVPN_ENGINE_SRC ${AVPN_SE}/DaemonScanHost.cpp)
     qt_add_repc_replicas(${PROJECT} ${CMAKE_CURRENT_LIST_DIR}/../../ipc/ipc_scan_interface.rep)
+endif()
+
+# AVPN (release 148): Windows silent self-update, the app half - download + hand-off to the service's
+# QtRO source IpcUpdateInterface (ipc/ipc_update_interface.rep). Pure decisions: WinUpdatePolicy.h.
+if(WIN32)
+    list(APPEND HEADERS
+        ${AVPN_SE}/WinUpdatePolicy.h
+        ${CMAKE_CURRENT_LIST_DIR}/../platforms/windows/avpn_selfupdate_win.h
+    )
+    list(APPEND SOURCES ${CMAKE_CURRENT_LIST_DIR}/../platforms/windows/avpn_selfupdate_win.cpp)
+    list(APPEND AVPN_ENGINE_SRC ${CMAKE_CURRENT_LIST_DIR}/../platforms/windows/avpn_selfupdate_win.cpp)
+    qt_add_repc_replicas(${PROJECT} ${CMAKE_CURRENT_LIST_DIR}/../../ipc/ipc_update_interface.rep)
 endif()
 
 # AVPN Scanner (lane A3, plan §2.5): the Android probe host over AndroidController's scan channel to the Xray

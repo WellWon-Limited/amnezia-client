@@ -1,0 +1,23 @@
+#include <QtCore>
+
+// AVPN (release 148): Windows silent self-update - the privileged half in Tribe-service
+// (service/server/tribe_update_win.{h,cpp}), the app half in client/platforms/windows/avpn_selfupdate_win.cpp,
+// the shared pure decisions in client/core/serviceEngine/WinUpdatePolicy.h. A SEPARATE source next to
+// IpcInterface on the same socket (as IpcScanInterface): an older service has none and the app keeps
+// today's "open the download link"; a change here never changes IpcInterface's signature.
+// Remoted by the Windows service only.
+class IpcUpdateInterface
+{
+    // 1 = this file. A shape change changes the QtRO signature (SignatureMismatch = treated as absent).
+    PROP(int updateIpcVersion = 1 READONLY);
+    // The last runner result line ("<status> <version> <stagedAt> <detail>", WinUpdatePolicy.h
+    // parseRunResult), read by the service at start; empty = none.
+    PROP(QString lastUpdateResult READONLY);
+
+    // The socket is open to every local user: the service trusts nothing here. It verifies the
+    // Ed25519 signature of signedBody with the compiled-in production key, takes the offer only from
+    // that body, copies installerPath into a SYSTEM-only directory and hashes the COPY against the
+    // signed sha256, then starts the one-shot SYSTEM task. guiPid only names whose session gets the
+    // app back after the install. Returns WinUpdatePolicy.h Code (0 = staged).
+    SLOT( int updateStage(const QString &installerPath, const QByteArray &signedBody, const QByteArray &sigB64, qint64 guiPid) );
+};

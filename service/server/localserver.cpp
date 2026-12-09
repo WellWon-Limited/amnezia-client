@@ -181,6 +181,9 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
             m_isRemotingEnabled = true;
             m_serverNode.enableRemoting(&m_ipcServer);
             m_serverNode.enableRemoting(m_ipcServer.scanHost()); // AVPN (Scanner): IpcScanInterface
+#ifdef Q_OS_WIN
+            m_serverNode.enableRemoting(&m_updateHost); // AVPN (release 148): IpcUpdateInterface
+#endif
         }
     });
 

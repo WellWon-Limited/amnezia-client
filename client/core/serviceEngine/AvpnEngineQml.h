@@ -275,7 +275,9 @@ class AvpnEngineQml : public QObject {
     // AVPN (реш. владельца 2026-09-02): на десктопном macOS кнопка «Обновить» ставит новую версию
     // сама (скачивание нашего dmg + проверка подписи/нотаризации/версии). На остальных платформах
     // false — UI открывает страницу загрузки/стор, как раньше.
-    Q_PROPERTY(bool canSelfUpdate READ canSelfUpdate CONSTANT)
+    // AVPN (release 148): on Windows it depends on the fresh signed config and on the service's answer,
+    // so it notifies (other platforms never emit canSelfUpdateChanged: unchanged for them).
+    Q_PROPERTY(bool canSelfUpdate READ canSelfUpdate NOTIFY canSelfUpdateChanged)
     // AVPN (self-update v2, реш. владельца 2026-09-22): тихая установка рекомендованной версии
     // при выключенном туннеле (тумблер, default ON; QSettings AvpnSettings/autoUpdate), ход
     // установки для UI (стадия + процент скачивания), отозванная сервером текущая версия
@@ -536,15 +538,16 @@ public:
     Q_INVOKABLE QString configUrl(const QString &key, const QString &def) const;
     int     updateState() const { return m_updateState; }
     QString storeUrl() const;
-#if defined(Q_OS_ANDROID)
+#if defined(Q_OS_ANDROID) || defined(Q_OS_WIN)
     // AVPN (2026-11-16): the site APK (oss flavor) updates itself; Play builds go to the store.
+    // AVPN (release 148): Windows - only with a fresh signed offer (WinUpdatePolicy.h appEligible).
     bool canSelfUpdate() const;
 #else
     bool canSelfUpdate() const { return avpn::SelfUpdate::isSupported(); }
 #endif
     bool autoUpdate() const;
     Q_INVOKABLE void setAutoUpdate(bool on);
-#if defined(Q_OS_ANDROID)
+#if defined(Q_OS_ANDROID) || defined(Q_OS_WIN)
     bool selfUpdateBusy() const;
 #else
     bool selfUpdateBusy() const { return m_selfUpdate && m_selfUpdate->running(); }
@@ -1043,6 +1046,7 @@ signals:
     void selfUpdateFailed(const QString &reason);
     void selfUpdateInstalled();
     void selfUpdateChanged();
+    void canSelfUpdateChanged(); // AVPN (release 148): emitted on Windows only
     void autoUpdateChanged();
     void bypassMasterOnChanged();
     // AVPN two tiers: the tier / access block / locked nodes / promised-day progress changed (Q_PROPERTY tierAccess)
@@ -1877,6 +1881,14 @@ private:
 #if defined(Q_OS_ANDROID)
     void    startAndroidSelfUpdate();          // AVPN (2026-11-16): site APK, always on the person's tap
     bool    m_androidUpdateWired = false;
+#endif
+#if defined(Q_OS_WIN)
+    // AVPN (release 148): silent self-update through the service (platforms/windows/avpn_selfupdate_win.cpp).
+    void    startWindowsSelfUpdate(bool background);
+    void    winUpdateAfterLaunch();            // reconnect, desktop shortcut, the runner's result notice
+    void    openDownloadLink();
+    bool    m_winUpdateWired = false;
+    bool    m_winUpdateRefused = false;        // the service said "never in this run" (old service, no offer)
 #endif
     void    maybeAutoUpdate();
     void    launchGuardFlushReport();

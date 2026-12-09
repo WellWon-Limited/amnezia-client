@@ -171,6 +171,94 @@ Step 'Чистая установка из файла с именем TribeVPN.e
 Check ((Install $asOldName) -eq 0) 'установка из TribeVPN.exe не зависает на «TribeVPN is active»'
 CheckInstalledFresh 'после установки из TribeVPN.exe'
 
+# Silent self-update (release 148): the same path Tribe-service starts - the one-shot SYSTEM task runs
+# deploy/tribe/tribe-update-runner.ps1 in session 0 over the installed published version. The service's
+# own checks (signature, hash of its copy) are unit-tested on the Mac (WinUpdatePolicy.h); here the stage
+# is written the way tribe_update_win.cpp writes it, then the real task, runner and installer run as SYSTEM.
+$stageRoot = Join-Path $env:SystemRoot 'System32\config\systemprofile\AppData\Local\TribeVPN\update'
+$runnerSrc = Join-Path $PSScriptRoot 'tribe-update-runner.ps1'
+
+function InstalledFileVersion() {
+    $exe = Join-Path $installDir 'AmneziaVPN.exe'
+    if (Test-Path $exe) { return [string](Get-Item $exe).VersionInfo.FileVersion }
+    return ''
+}
+function Marketing($v) { if (-not $v) { return '' }; $p = $v -split '\.'; return ($p[0..2] -join '.') }
+
+function RunSilentUpdate($label, $file, $version, [switch]$SimulateFailure) {
+    if (Test-Path $stageRoot) { Remove-Item $stageRoot -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+    Copy-Item $file (Join-Path $stageRoot 'TribeVPN-Setup.exe') -Force
+    Copy-Item $runnerSrc (Join-Path $stageRoot 'runner.ps1') -Force
+    if ($SimulateFailure) { Set-Content (Join-Path $stageRoot 'simulate-failure') 'ci' }
+    $stage = @{ version = (Marketing $version); sha256 = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant();
+                guiPid = 0; userSid = ''; stagedAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); installDir = $installDir }
+    ($stage | ConvertTo-Json -Compress) | Set-Content (Join-Path $stageRoot 'stage.json') -Encoding ascii
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $runner = Join-Path $stageRoot 'runner.ps1'
+    $taskArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$runner&quot; -StageDir &quot;$stageRoot&quot;"
+    $xml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled>
+    <Hidden>true</Hidden><ExecutionTimeLimit>PT1H</ExecutionTimeLimit></Settings>
+  <Actions Context="Author"><Exec><Command>$ps</Command><Arguments>$taskArgs</Arguments></Exec></Actions>
+</Task>
+"@
+    $xmlFile = Join-Path $stageRoot 'task.xml'
+    [System.IO.File]::WriteAllText($xmlFile, $xml, [System.Text.Encoding]::Unicode)
+    & schtasks.exe /Create /TN '\TribeVPN\Update' /XML $xmlFile /F | Out-Host
+    & schtasks.exe /Run /TN '\TribeVPN\Update' | Out-Host
+    $result = Join-Path $stageRoot 'result.txt'
+    $status = ''
+    for ($i = 0; $i -lt 180; $i++) {
+        Start-Sleep -Seconds 10
+        if (Test-Path $result) { $status = ((Get-Content $result -Raw).Trim() -split '\s+')[0] }
+        if ($status -and $status -ne 'installing') { break }
+    }
+    Start-Sleep -Seconds 20  # the runner cleans up and deletes its task after writing the result
+    Write-Host "${label}: result = $(if (Test-Path $result) { (Get-Content $result -Raw).Trim() })"
+    if (Test-Path (Join-Path $stageRoot 'runner.log')) { Get-Content (Join-Path $stageRoot 'runner.log') | Out-Host }
+    Check (-not (Get-ScheduledTask -TaskPath '\TribeVPN\' -TaskName 'Update' -ErrorAction SilentlyContinue)) "${label}: one-shot task removed"
+    $s0 = @(Get-Process -Name AmneziaVPN -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq 0 })
+    Check ($s0.Count -eq 0) "${label}: no app left running as SYSTEM in session 0"
+    Check (-not (Test-Path (Join-Path $stageRoot 'previous'))) "${label}: rollback copy cleaned up"
+    return $status
+}
+
+Step 'Тихое обновление (SYSTEM, задача планировщика): опубликованная версия -> сбой установки -> откат'
+$newVersion = InstalledFileVersion
+Check ((Uninstall) -eq 0) 'удаление перед проверкой тихого обновления'
+Start-Sleep -Seconds 3
+Check ((Install $published) -eq 0) 'опубликованная версия ставится заново'
+& sc.exe start Tribe-service | Out-Host
+Start-Sleep -Seconds 3
+$oldVersion = InstalledFileVersion
+Write-Host "published $oldVersion, built $newVersion"
+$r = RunSilentUpdate 'откат' $setup $newVersion -SimulateFailure
+Check ($r -eq 'rolled_back') "откат: статус rolled_back (получили '$r')"
+Check ((Marketing (InstalledFileVersion)) -eq (Marketing $oldVersion)) "откат: снова опубликованная версия $oldVersion (стоит $(InstalledFileVersion))"
+Check ((Get-Service Tribe-service -ErrorAction SilentlyContinue).Status -eq 'Running') 'откат: служба Tribe-service работает'
+Check (Test-Path $maintenance) 'откат: maintenancetool.exe на месте'
+CheckXrayPayload 'после отката'
+CheckAmneziaIntact 'после отката'
+
+Step 'Тихое обновление (SYSTEM): опубликованная версия -> новая сборка'
+$r = RunSilentUpdate 'обновление' $setup $newVersion
+Check ($r -eq 'ok') "тихое обновление: статус ok (получили '$r')"
+Check ((Marketing (InstalledFileVersion)) -eq (Marketing $newVersion)) "тихое обновление: стоит $newVersion (стоит $(InstalledFileVersion))"
+Check ((Get-Service Tribe-service -ErrorAction SilentlyContinue).Status -eq 'Running') 'тихое обновление: служба Tribe-service работает'
+CheckInstalledFresh 'после тихого обновления'
+
+Step 'Удаление после тихого обновления (метаданные IFW записаны от SYSTEM)'
+Check ((Uninstall) -eq 0) 'удаление после тихого обновления прошло'
+Start-Sleep -Seconds 3
+Check (-not (ServiceExists 'Tribe-service')) 'после тихого обновления: служба снята при удалении'
+Check (-not (Test-Path $maintenance)) 'после тихого обновления: папка установки очищена'
+
 Step 'Итог'
 if ($failures.Count -gt 0) {
     Write-Host "Провалено проверок: $($failures.Count)"
