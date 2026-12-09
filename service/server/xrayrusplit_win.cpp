@@ -27,12 +27,6 @@ XrayRuSplitWin &XrayRuSplitWin::instance()
 
 XrayRuSplitWin::XrayRuSplitWin()
 {
-    // One chunk per event-loop turn, as Daemon's m_exclusionSeedTimer: IPC calls and the route monitor's notifications
-    // run between two chunks (§15: a chunk is shorter than the 250 ms poll of the AmneziaWG handshake).
-    m_timer.setSingleShot(true);
-    m_timer.setInterval(0);
-    connect(&m_timer, &QTimer::timeout, this, &XrayRuSplitWin::tick);
-
     avpn::winxray::SeederOps ops;
     ops.beginBulk = [this]() {
         if (m_monitor)
@@ -47,20 +41,31 @@ XrayRuSplitWin::XrayRuSplitWin()
         return fw && fw->allowExcludedTrafficChunk(chunk, avpn::winxray::permitKey());
     };
     ops.route = [this](const QString &range) { return m_monitor && m_monitor->addExclusionRoute(IPAddress(range)); };
+    // Review F4: the removal's result is the Seeder's - a refused one keeps the permits tracked for the next stop.
     ops.removePermits = []() {
         WindowsFirewall *fw = WindowsFirewall::create(KillSwitch::instance());
-        if (fw)
-            fw->disablePeerTraffic(avpn::winxray::permitKey());
+        return fw && fw->disablePeerTraffic(avpn::winxray::permitKey());
     };
     ops.removeRoutes = [this]() { dropMonitor(); };
     m_seeder = std::make_unique<avpn::winxray::Seeder>(std::move(ops));
+    // One chunk per event-loop turn, as Daemon's m_exclusionSeedTimer: IPC calls and the route monitor's notifications
+    // run between two chunks (§15: a chunk is shorter than the 250 ms poll of the AmneziaWG handshake). A shot queued
+    // before a stop or a new session is stale and does nothing (review F6, SeederLoop).
+    m_loop = std::make_unique<avpn::winxray::SeederLoop>(
+            *m_seeder, [this](std::function<void()> fn) { QTimer::singleShot(0, this, std::move(fn)); },
+            [this]() { finished(); });
 }
 
-void XrayRuSplitWin::startSession(const QJsonObject &config, int vpnAdapterIndex, bool killSwitch)
+void XrayRuSplitWin::startSession(const QJsonObject &config, int vpnAdapterIndex, bool killSwitch, bool peerFirewallOk)
 {
     stop("new session");
     if (!config.contains(avpn::winxray::rangesKey()))
         return;
+    if (!avpn::winxray::seedAllowed(killSwitch, peerFirewallOk)) {
+        // Review F3: the kill switch's peer transaction was refused - no RU permit or route on top of it.
+        qWarning() << "[xray] RU split: the kill switch's peer filters were refused - no range seeded, full tunnel";
+        return;
+    }
     const QStringList ranges = avpn::winxray::acceptRanges(config);
     if (ranges.isEmpty()) {
         qWarning() << "[xray] RU split: the ranges were refused (not IPv4 CIDRs or too many) - full tunnel";
@@ -79,17 +84,13 @@ void XrayRuSplitWin::startSession(const QJsonObject &config, int vpnAdapterIndex
     qInfo().noquote() << "[xray] RU split: seeding" << ranges.size() << "ranges on the uplink, kill switch permits"
                       << (killSwitch ? "on" : "off");
     if (m_seeder->start(ranges, killSwitch))
-        m_timer.start();
+        m_loop->kick();
     else
         dropMonitor();
 }
 
-void XrayRuSplitWin::tick()
+void XrayRuSplitWin::finished()
 {
-    if (m_seeder->tick()) {
-        m_timer.start();
-        return;
-    }
     if (!m_seeder->active())
         return;
     const qint64 ms = QDateTime::currentMSecsSinceEpoch() - m_startedMs;
@@ -103,14 +104,16 @@ void XrayRuSplitWin::tick()
 
 void XrayRuSplitWin::stop(const char *why)
 {
-    m_timer.stop();
-    if (!m_seeder->active() && !m_monitor)
+    // A session, its routes or permits a refused removal left (F4: asked again here, at every session end and start).
+    if (!m_seeder->active() && !m_monitor && !m_seeder->permitsHeld())
         return;
     const int routed = m_seeder->routed();
     const int pending = m_seeder->pending();
-    m_seeder->stop(); // closes the bulk window, removes the permits, then the routes (dropMonitor)
+    m_seeder->stop(); // ends the generation (a queued shot is stale), closes the bulk window, removes permits and routes
     dropMonitor();
     qInfo().noquote() << "[xray] RU split: session ended -" << why << "- routes removed" << routed << "pending" << pending;
+    if (m_seeder->permitsHeld())
+        qWarning().noquote() << "[xray] RU split: the permits' removal was refused - kept, asked again at the next session end or start";
 }
 
 void XrayRuSplitWin::dropMonitor()

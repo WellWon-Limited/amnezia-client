@@ -9,12 +9,21 @@
 //       routes (§15), no permit without the kill switch, one bulk window closed at the end, the counts;
 //   W4  the Seeder's session end: a stop mid-seed (no tick after it, the window closed, the permits then the routes
 //       removed), a new start ends the previous session, stop twice = once, a refused permit stops the seeding (no route
-//       without its permit) but stop() still cleans the session.
+//       without its permit) but stop() still cleans the session;
+//   W5  (review F3) no seeding on top of a refused kill-switch peer transaction;
+//   W6  (review F4) a refused permit removal keeps the permits tracked: the next stop (and a new start) asks again,
+//       only a committed removal forgets them;
+//   W7  (review F6) the event-loop driver: a tick shot queued before a stop / a new start is delivered after it and
+//       does nothing - no chunk of the new session, no second chain of ticks - through a queue the test delivers and
+//       through the real QTimer::singleShot(0) path.
 // Run: tests/build_win_xray_ru_split.sh (QtCore + QtNetwork, no network access).
 #include "core/protocols/xrayWinRuSplit.h"
 
+#include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QTimer>
 
 #include <cstdio>
 
@@ -134,6 +143,8 @@ struct FakeSystem {
     bool bulkOpen = false;
     int bulkOpens = 0;
     int refuseChunk = -1; // the n-th permit chunk (0-based) is refused
+    int refuseUnpermits = 0; // this many permit removals are refused (the WFP transaction failed)
+    int unpermitCalls = 0;
     int permitChunks = 0;
     bool routeBeforePermit = false;
     bool routeOutsideBulk = false;
@@ -160,7 +171,17 @@ struct FakeSystem {
             routes.insert(r);
             return true;
         };
-        o.removePermits = [this]() { permits.clear(); log << QStringLiteral("unpermit"); };
+        o.removePermits = [this]() {
+            ++unpermitCalls;
+            if (refuseUnpermits > 0) {
+                --refuseUnpermits;
+                log << QStringLiteral("unpermit refused");
+                return false;
+            }
+            permits.clear();
+            log << QStringLiteral("unpermit");
+            return true;
+        };
         o.removeRoutes = [this]() { routes.clear(); log << QStringLiteral("unroute"); };
         return o;
     }
@@ -280,12 +301,122 @@ static void sessionEnd()
     }
 }
 
-int main()
+static void peerFirewallGate()
 {
+    CHECK(seedAllowed(/*killSwitch=*/false, /*peerFirewallOk=*/true));
+    CHECK(seedAllowed(false, false)); // no kill switch: no peer transaction to wait for
+    CHECK(seedAllowed(true, true));
+    CHECK(!seedAllowed(true, false)); // refused peer filters: nothing seeded on top
+}
+
+static void permitRemovalRefused()
+{
+    const QStringList seed = seedOf(300);
+    {
+        FakeSystem sys;
+        Seeder s(sys.ops());
+        s.start(seed, true);
+        runToEnd(s);
+        CHECK(sys.permits.size() == 300 && s.permitsHeld());
+        sys.refuseUnpermits = 1;
+        s.stop(); // the removal is refused: the permits stay tracked, the routes go anyway
+        CHECK(sys.permits.size() == 300 && s.permitsHeld() && !s.active());
+        CHECK(sys.routes.isEmpty());
+        s.stop(); // the next stop asks again
+        CHECK(sys.unpermitCalls == 2 && sys.permits.isEmpty() && !s.permitsHeld());
+        s.stop(); // removed: never asked again
+        CHECK(sys.unpermitCalls == 2);
+    }
+    {
+        // a new session after a refused removal asks for it first and keeps asking until it is committed
+        FakeSystem sys;
+        Seeder s(sys.ops());
+        s.start(seed, true);
+        runToEnd(s);
+        sys.refuseUnpermits = 2;
+        s.stop();
+        CHECK(s.permitsHeld());
+        CHECK(s.start(seed.mid(0, 10), true)); // asks (refused again) and starts
+        CHECK(sys.unpermitCalls == 2 && s.permitsHeld());
+        runToEnd(s);
+        s.stop(); // removes the old and the new permits under the one key
+        CHECK(sys.unpermitCalls == 3 && sys.permits.isEmpty() && !s.permitsHeld());
+    }
+}
+
+static void staleTicks()
+{
+    const QStringList a = seedOf(1000);
+    const QStringList b = seedOf(2000).mid(1000, 200); // disjoint from a
+    {
+        // a queue the test delivers: the shot of session A arrives after B started
+        FakeSystem sys;
+        Seeder s(sys.ops());
+        QList<std::function<void()>> queue;
+        int finished = 0;
+        SeederLoop loop(s, [&queue](std::function<void()> fn) { queue << std::move(fn); }, [&finished]() { ++finished; });
+        CHECK(s.start(a, true));
+        loop.kick();
+        CHECK(queue.size() == 1);
+        s.stop();
+        CHECK(s.start(b, true));
+        loop.kick();
+        CHECK(queue.size() == 2);
+        const int permitsBefore = sys.permitChunks;
+        queue.takeFirst()(); // A's stale shot
+        CHECK(sys.permitChunks == permitsBefore && s.pending() == 200 && queue.size() == 1);
+        int turns = 0;
+        while (!queue.isEmpty() && turns < 100) {
+            queue.takeFirst()();
+            ++turns;
+            CHECK(queue.size() <= 1); // one chain of ticks
+        }
+        CHECK(turns == (200 + kChunkSize - 1) / kChunkSize && finished == 1);
+        CHECK(sys.routes.size() == 200 && s.routed() == 200);
+        bool anyA = false;
+        for (const QString &r : a)
+            anyA = anyA || sys.routes.contains(r);
+        CHECK(!anyA); // no range of the ended session
+        s.stop();
+    }
+    {
+        // the real path: QTimer::singleShot(0) on the event loop, as the service binds it
+        FakeSystem sys;
+        Seeder s(sys.ops());
+        QObject ctx;
+        int finished = 0;
+        SeederLoop loop(s, [&ctx](std::function<void()> fn) { QTimer::singleShot(0, &ctx, std::move(fn)); },
+                        [&finished]() { ++finished; });
+        CHECK(s.start(a, true));
+        loop.kick();                  // A's shot is queued
+        s.stop();                     // ... the session ends before it runs
+        CHECK(s.start(b, true));
+        loop.kick();                  // B's own shot
+        QElapsedTimer t;
+        t.start();
+        while (t.elapsed() < 2000 && (finished == 0 || t.elapsed() < 200))
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        CHECK(finished == 1); // a second chain would end a second time
+        CHECK(sys.permitChunks == (200 + kChunkSize - 1) / kChunkSize);
+        CHECK(sys.routes.size() == 200 && s.routed() == 200 && s.pending() == 0);
+        bool anyA = false;
+        for (const QString &r : a)
+            anyA = anyA || sys.routes.contains(r);
+        CHECK(!anyA); // no range of the ended session
+        s.stop();
+    }
+}
+
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
     clientShaping();
     serviceReading();
     seeding();
     sessionEnd();
+    peerFirewallGate();
+    permitRemovalRefused();
+    staleTicks();
     if (g_failed) {
         std::fprintf(stderr, "win_xray_ru_split_check: %d of %d checks FAILED\n", g_failed, g_checks);
         return 1;

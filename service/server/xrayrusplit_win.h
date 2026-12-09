@@ -10,7 +10,8 @@
 // The decision itself is the client's (RuSplitPolicy.h); the seeding state machine is avpn::winxray::Seeder.
 //
 // The session ends with stop(): xrayStart (a new core), xrayStop, clearSavedRoutes (the client's Disconnected / Error),
-// the next enablePeerTraffic and the service's quit - its ticks cancelled, its permits and routes removed. A crashed
+// the next enablePeerTraffic and the service's quit - its queued ticks made stale, its permits and routes removed (a
+// refused permit removal is kept and asked again at every later stop). A crashed
 // service leaves no filter (the WFP session is dynamic); its routes are purged at the next service start.
 
 #include <QObject>
@@ -30,7 +31,8 @@ public:
 
     // From KillSwitch::enablePeerTraffic (Windows): a new session's ranges (none = no split; the previous session ends
     // either way). vpnAdapterIndex = the session's tun adapter (its exclusion routes never point into it).
-    void startSession(const QJsonObject &config, int vpnAdapterIndex, bool killSwitch);
+    // peerFirewallOk = WindowsFirewall::enablePeerTraffic committed (true without the kill switch): refused -> no seeding.
+    void startSession(const QJsonObject &config, int vpnAdapterIndex, bool killSwitch, bool peerFirewallOk);
     void stop(const char *why);
 
     // The service's start: the exclusion routes a crashed service left (AmneziaWG's or Xray's - one signature) go.
@@ -38,12 +40,12 @@ public:
 
 private:
     XrayRuSplitWin();
-    void tick();
+    void finished();
     void dropMonitor();
 
-    QTimer m_timer;
     WindowsRouteMonitor *m_monitor = nullptr;
     std::unique_ptr<avpn::winxray::Seeder> m_seeder;
+    std::unique_ptr<avpn::winxray::SeederLoop> m_loop;
     qint64 m_startedMs = 0;
 };
 

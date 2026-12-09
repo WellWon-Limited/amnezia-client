@@ -79,6 +79,11 @@ inline QJsonObject peerTrafficConfig(QJsonObject config, const QStringList &rang
     return config;
 }
 
+// Whether the service may seed a session's ranges once enablePeerTraffic has run (review F3): with the kill switch on
+// only if WindowsFirewall::enablePeerTraffic committed the session's peer filters. A refused peer transaction (the
+// firewall has already turned the kill switch off by then) seeds nothing - the session stays a full tunnel, as 147.
+inline bool seedAllowed(bool killSwitch, bool peerFirewallOk) { return !killSwitch || peerFirewallOk; }
+
 // The service's reading of the key (IPC input): IPv4 addresses or CIDRs from /kMinPrefix to /32 only, duplicates once.
 // Anything else in the list, or more than kMaxRanges entries, refuses the whole list - the session stays a full tunnel.
 inline QStringList acceptRanges(const QJsonObject &config)
@@ -114,7 +119,7 @@ struct SeederOps {
     std::function<void()> endBulk;                      // WindowsRouteMonitor::endBulkExclusion
     std::function<bool(const QStringList &)> permit;    // WindowsFirewall::allowExcludedTrafficChunk(chunk, permitKey())
     std::function<bool(const QString &)> route;         // WindowsRouteMonitor::addExclusionRoute
-    std::function<void()> removePermits;                // WindowsFirewall::disablePeerTraffic(permitKey())
+    std::function<bool()> removePermits;                // WindowsFirewall::disablePeerTraffic(permitKey()): committed?
     std::function<void()> removeRoutes;                 // the session's route monitor flushed and deleted
 };
 
@@ -122,6 +127,9 @@ struct SeederOps {
 // says whether another is due; the last chunk closes the window. stop() ends the session whatever its state: no tick
 // after it, the window closed, its permits and routes removed. A refused permit ends the seeding (the routes so far keep
 // their permits; the rest stays in the tunnel - fail-closed, §15) but not the session: stop() still cleans it.
+// A refused permit removal (review F4) keeps the permits tracked: every later stop() - and so every start() - asks
+// again until the removal is committed. Every stop() also ends the session's generation: a tick scheduled before it
+// is stale (SeederLoop).
 class Seeder
 {
 public:
@@ -176,15 +184,16 @@ public:
     void stop()
     {
         const bool had = m_session;
+        ++m_generation;
         m_pending.clear();
         closeBulk();
-        if (m_anyPermit)
-            m_ops.removePermits();
+        // Only a committed removal forgets the permits (F4): a refused one is asked again at the next stop.
+        if (m_anyPermit && m_ops.removePermits())
+            m_anyPermit = false;
         if (had)
             m_ops.removeRoutes();
         m_session = false;
         m_permits = false;
-        m_anyPermit = false;
         m_refused = false;
         m_total = 0;
         m_routed = 0;
@@ -192,6 +201,8 @@ public:
     }
 
     bool active() const { return m_session; }
+    bool permitsHeld() const { return m_anyPermit; } // permits placed and not yet removed (a refused removal included)
+    quint64 generation() const { return m_generation; }
     bool seeding() const { return m_session && !m_pending.isEmpty(); }
     bool refused() const { return m_refused; }
     int total() const { return m_total; }
@@ -218,6 +229,45 @@ private:
     int m_total = 0;
     int m_routed = 0;
     int m_permitted = 0;
+    quint64 m_generation = 0;
+};
+
+// Drives a Seeder on the event loop: one chunk per 0 ms single shot, as Daemon's m_exclusionSeedTimer (§15: IPC calls
+// and the route monitor's notifications run between two chunks). Every shot carries the generation of the session
+// that scheduled it (review F6): a shot that outlived its session - a stop or a new start came first - does nothing,
+// so it neither seeds the next session nor starts a second chain of ticks beside that session's own. The service binds
+// post to QTimer::singleShot(0, ...); the host test binds it to a queue it delivers itself.
+class SeederLoop
+{
+public:
+    using Post = std::function<void(std::function<void()>)>;
+
+    SeederLoop(Seeder &seeder, Post post, std::function<void()> finished)
+        : m_seeder(seeder), m_post(std::move(post)), m_finished(std::move(finished))
+    {
+    }
+
+    // The current session's next chunk on the next event-loop turn.
+    void kick()
+    {
+        const quint64 g = m_seeder.generation();
+        m_post([this, g]() { step(g); });
+    }
+
+private:
+    void step(quint64 g)
+    {
+        if (g != m_seeder.generation())
+            return; // a stale shot of an ended session
+        if (m_seeder.tick())
+            kick();
+        else if (m_finished)
+            m_finished();
+    }
+
+    Seeder &m_seeder;
+    Post m_post;
+    std::function<void()> m_finished;
 };
 
 } // namespace avpn::winxray

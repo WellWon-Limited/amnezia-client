@@ -32,7 +32,11 @@
 #       the ranges under their own key; the service seeds them from enablePeerTraffic (WFP permit, then the exclusion
 #       route of a route monitor bound to the tun adapter) and ends the seeding at the kill switch's end, xrayStart,
 #       xrayStop, clearSavedRoutes and its quit; orphans are purged at the service start; VpnConnection's Windows branch
-#       leaves an Xray split session's DNS and site routes to it.
+#       leaves an Xray split session's DNS and site routes to it - only in that split mode (review F1: "VPN only for
+#       selected sites" keeps its addSitesRoutes); a refused kill-switch peer transaction seeds nothing (F3); a refused
+#       permit removal stays tracked and is asked again, the firewall forgets filters only after a committed delete
+#       (F4); the strict kill switch's end ends the split before its block, unconditionally (F5); the seeding ticks are
+#       generation-guarded single shots (F6).
 # Run by the check sweep (every check_*.sh of this directory).
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -182,16 +186,28 @@ has "$setup" 'avpnWinDnsInTunnel ? avpn::winxray::bypassRanges(m_rawConfig) : QS
 before "$setup" 'config = avpn::winxray::peerTrafficConfig(config, avpnRanges);' 'iface->enablePeerTraffic(config)' \
     || bad "R9: enablePeerTraffic gets the full-tunnel shape plus the ranges key"
 winvc="$(printf '%s\n' "$vc" | awk '/^#elif defined\(Q_OS_WIN\)/ { on = 1 } on { print } on && /^#else/ { exit }')"
-has "$winvc" 'const bool avpnXrayOwnsSplit = dynamic_cast<XrayProtocol *>(m_vpnProtocol.data()) != nullptr;' \
+winvc1="$(printf '%s\n' "$winvc" | tr -s ' \n' ' ')"
+has "$winvc1" 'const bool avpnXrayOwnsSplit = dynamic_cast<XrayProtocol *>(m_vpnProtocol.data()) != nullptr && m_vpnConfiguration.value(configKey::splitTunnelType).toInt() == int(amnezia::RouteMode::VpnAllExceptSites);' \
     && has "$winvc" 'if (!avpnXrayPlacedDns)' \
-    || bad "R9: VpnConnection (Windows) leaves an Xray split session's DNS and site routes to XrayProtocol and the service"
+    || bad "R9 (F1): VpnConnection (Windows) leaves only an Xray RU-split (VpnAllExceptSites) session's DNS and site routes to XrayProtocol and the service"
+has "$vc" 'if (!avpnXrayOwnsSplit && m_appSettingsRepository->isSitesSplitTunnelingEnabled()) {' \
+    || bad "R9 (F1): every other session keeps the upstream site routes (addSitesRoutes)"
 ksPeer="$(body "$KS" 'bool KillSwitch::enablePeerTraffic(')"
 before "$ksPeer" 'activateSplitTunnel(config, vpnAdapterIndex);' 'XrayRuSplitWin::instance().startSession(configStr, vpnAdapterIndex,' \
     || bad "R9: the service seeds the ranges from enablePeerTraffic, after its synchronous work"
+before "$ksPeer" 'avpnPeerFirewallOk = WindowsFirewall::create(this)->enablePeerTraffic(config);' \
+       'XrayRuSplitWin::instance().startSession(configStr, vpnAdapterIndex, avpnKillSwitch, avpnPeerFirewallOk);' \
+    || bad "R9 (F3): the kill switch's peer transaction result reaches the seeder"
+printf '%s\n' "$ksPeer" | grep -qE '^[[:space:]]*WindowsFirewall::create\(this\)->enablePeerTraffic\(config\);' && bad "R9 (F3): the peer transaction's result must not be discarded"
 has "$(body "$KS" 'bool KillSwitch::enableKillSwitch(')" 'XrayRuSplit' && bad "R9: the kill switch's enable must not seed"
 ksOff="$(body "$KS" 'bool KillSwitch::disableKillSwitch(')"
-before "$ksOff" 'XrayRuSplitWin::instance().stop(' 'return WindowsFirewall::create(this)->allowAllTraffic();' \
-    || bad "R9: the kill switch's end ends the RU split first (no RU permit outlives the session under a strict block)"
+ksOffWin="$(printf '%s\n' "$ksOff" | awk '/^#ifdef Q_OS_WIN/ { on = 1 } on { print } on && /^#endif/ { exit }')"
+[ "$(count "$ksOffWin" 'XrayRuSplitWin::instance().stop(')" -eq 1 ] \
+    && printf '%s\n' "$ksOffWin" | grep -qE '^    XrayRuSplitWin::instance\(\)\.stop\(' \
+    && before "$ksOffWin" 'XrayRuSplitWin::instance().stop(' 'if (isStrictKillSwitchEnabled()) {' \
+    && before "$ksOffWin" 'XrayRuSplitWin::instance().stop(' 'return disableAllTraffic();' \
+    && before "$ksOffWin" 'XrayRuSplitWin::instance().stop(' 'return WindowsFirewall::create(this)->allowAllTraffic();' \
+    || bad "R9 (F5): the kill switch's end ends the RU split first, unconditionally, before the strict block and the plain end (no RU permit outlives the session under a strict block)"
 for sig in 'bool IpcServer::xrayStart(' 'bool IpcServer::xrayStop(' 'bool IpcServer::clearSavedRoutes('; do
   has "$(body "$IPCS" "$sig")" 'XrayRuSplitWin::instance().stop(' || bad "R9: $sig must end the RU split session"
 done
@@ -205,6 +221,22 @@ for t in 'avpn::winxray::acceptRanges(config)' 'ConvertInterfaceIndexToLuid(' 'n
          'delete new WindowsRouteMonitor(0, nullptr);'; do
   has "$win" "$t" || bad "R9: xrayrusplit_win.cpp must bind the seeder to the AmneziaWG mechanism ($t)"
 done
+sw="$(body "$WIN" 'void XrayRuSplitWin::startSession(')"
+before "$sw" 'if (!avpn::winxray::seedAllowed(killSwitch, peerFirewallOk)) {' 'new WindowsRouteMonitor(luid.Value, this)' \
+    || bad "R9 (F3): a refused peer transaction seeds nothing"
+has "$win" 'return fw && fw->disablePeerTraffic(avpn::winxray::permitKey());' \
+    || bad "R9 (F4): the permit removal's result goes to the Seeder"
+has "$(body "$WIN" 'void XrayRuSplitWin::stop(')" 'if (!m_seeder->active() && !m_monitor && !m_seeder->permitsHeld())' \
+    || bad "R9 (F4): a stop with permits still held asks for their removal again"
+fwd="$(body "$ROOT/client/platforms/windows/daemon/windowsfirewall.cpp" 'bool WindowsFirewall::disablePeerTraffic(')"
+has "$fwd" 'm_peerRules.remove(pubkey, filterID);' && bad "R9 (F4): the firewall must not forget a peer's filters before the delete is committed"
+before "$fwd" 'result = FwpmTransactionCommit0(m_sessionHandle);' 'm_peerRules.remove(pubkey);' \
+    || bad "R9 (F4): the firewall forgets a peer's filters after the committed delete"
+has "$win" 'm_timer' && bad "R9 (F6): the seeding is driven by SeederLoop (generation-guarded shots), not a reusable timer"
+has "$win" 'QTimer::singleShot(0, this, std::move(fn))' && has "$win" 'm_loop->kick();' \
+    || bad "R9 (F6): the seeding ticks are SeederLoop's single shots"
+grep -qF 'if (g != m_seeder.generation())' "$CLIENT/core/protocols/xrayWinRuSplit.h" \
+    || bad "R9 (F6): a shot of an ended session does nothing"
 grep -qF 'xrayrusplit_win.cpp' "$ROOT/service/server/CMakeLists.txt" || bad "R9: the service builds xrayrusplit_win.cpp on Windows"
 
 [ "$fail" -eq 0 ] && echo "ru split wiring: OK"

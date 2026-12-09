@@ -262,10 +262,11 @@ void VpnConnection::onConnectionStateChanged(Vpn::ConnectionState state)
                     // by the service after enablePeerTraffic (XrayProtocol::setupRouting, xrayWinRuSplit.h); in its split
                     // mode it also placed its resolvers' tunnel routes before them. The generic branch below would add
                     // the sites through RouterWin a second time and route the session's display server past the tunnel.
-                    // Every other Windows protocol: as before.
-                    const bool avpnXrayOwnsSplit = dynamic_cast<XrayProtocol *>(m_vpnProtocol.data()) != nullptr;
-                    const bool avpnXrayPlacedDns = avpnXrayOwnsSplit
+                    // Only that split mode (review F1): an Xray session in any other mode ("VPN only for selected sites"
+                    // included - its sites are this branch's addSitesRoutes) and every other Windows protocol: as 147.
+                    const bool avpnXrayOwnsSplit = dynamic_cast<XrayProtocol *>(m_vpnProtocol.data()) != nullptr
                             && m_vpnConfiguration.value(configKey::splitTunnelType).toInt() == int(amnezia::RouteMode::VpnAllExceptSites);
+                    const bool avpnXrayPlacedDns = avpnXrayOwnsSplit;
                     if (!avpnXrayPlacedDns)
                         iface->routeAddList(m_vpnProtocol->vpnGateway(), QStringList() << dns1 << dns2);
 #else
