@@ -1904,6 +1904,9 @@ static void scannerServicePlan()
     CHECK(macServiceAfterWorker(/*ranInstaller=*/false, /*ok=*/true, /*running=*/true) == MacServiceAfterStep::Proceed);
     CHECK(macServiceAfterWorker(false, false, false) == MacServiceAfterStep::OfferRepair);
     CHECK(macServiceAfterWorker(false, true, false) == MacServiceAfterStep::OfferRepair); // ok of a wait is not "runs"
+    // Review F3: the decision is the fresh check at decision time. A service that came up between the worker's last
+    // poll (ok = false) and the queued callback runs: no repair is offered, the connect goes on.
+    CHECK(macServiceAfterWorker(false, /*ok=*/false, /*runningNow=*/true) == MacServiceAfterStep::Proceed);
     // The installer ran: running -> on; anything else -> one honest failure, never a second install in a loop.
     CHECK(macServiceAfterWorker(true, true, true) == MacServiceAfterStep::Proceed);
     CHECK(macServiceAfterWorker(true, true, false) == MacServiceAfterStep::Fail);
@@ -1920,6 +1923,14 @@ static void scannerServicePlan()
         CHECK(macServiceStepAfterConfirm(pend, true) == MacServiceStep::Install);
         CHECK(QLatin1String(macServiceActionName(true, running, true, true)) == QLatin1String("repair"));
     }
+    // Review F2: a Connect tapped while the Scanner's service step ran waited for that step. It resumes only when the
+    // service runs; a declined repair or a failed installer ends it - resuming would wait again and ask again without a
+    // tap. Nothing is pending without the person's intent.
+    CHECK(macServicePendingConnectAfter(/*wantConnected=*/true, MacServiceAfterStep::Proceed) == MacServicePendingConnect::Resume);
+    CHECK(macServicePendingConnectAfter(true, MacServiceAfterStep::OfferRepair) == MacServicePendingConnect::Cancel); // declined
+    CHECK(macServicePendingConnectAfter(true, MacServiceAfterStep::Fail) == MacServicePendingConnect::Cancel);
+    for (const MacServiceAfterStep a : {MacServiceAfterStep::Proceed, MacServiceAfterStep::OfferRepair, MacServiceAfterStep::Fail})
+        CHECK(macServicePendingConnectAfter(false, a) == MacServicePendingConnect::None);
     // Not installed: "pending" alone (a plist removed by hand) is the plain install.
     CHECK(!macServicePlan(false, false, true, false, false, true).repair);
     CHECK(QLatin1String(macServiceActionName(false, false, true, true)) == QLatin1String("install"));

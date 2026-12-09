@@ -19,9 +19,10 @@
 
 #ifdef Q_OS_MACOS
     #include <QDateTime>
+    #include <QTimer>
     #include <unistd.h>
 
-    #include "../../client/core/serviceEngine/MacServiceDiag.h" // AVPN (release 148): the start record
+    #include "../../client/core/serviceEngine/MacServiceDiag.h" // AVPN (release 148): the start record, the ready probe
 #endif
 
 namespace {
@@ -40,6 +41,48 @@ void avpnStartRecord(const char *stage, const QString &detail = QString())
     Q_UNUSED(detail)
 #endif
 }
+
+#ifdef Q_OS_MACOS
+// AVPN (release 148, review F1): the installer's proof of THIS instance is a round trip, not a file. Started only after
+// the IPC socket listens and the daemon initialised (the end of LocalServer's constructor); it answers one request line
+// "ready?" with "ready pid=<pid>" while the IPC socket still listens (MacServiceDiag.h macServiceReadyReply), on this
+// event loop - the one that serves the app. A root-only socket (UserAccessOption) in the root-owned state directory:
+// no other user can connect or plant it. Best effort: a probe that cannot listen costs the install's proof (the
+// installer then reports "no answer"), never the service.
+void avpnServeReadyProbe(QObject *owner, QLocalServer *ipc)
+{
+    const QString path = QString::fromLatin1(avpn::kMacServiceReadyProbe);
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QLocalServer::removeServer(path); // a previous instance's socket (only root can create one there)
+    auto *probe = new QLocalServer(owner);
+    probe->setSocketOptions(QLocalServer::UserAccessOption);
+    if (!probe->listen(path)) {
+        qWarning() << "[svc] ready probe not listening:" << probe->errorString();
+        delete probe;
+        return;
+    }
+    QObject::connect(probe, &QLocalServer::newConnection, probe, [probe, ipc]() {
+        while (QLocalSocket *s = probe->nextPendingConnection()) {
+            QObject::connect(s, &QLocalSocket::disconnected, s, &QObject::deleteLater);
+            QTimer::singleShot(3000, s, [s]() { // a client that never sends its line
+                s->abort();
+                s->deleteLater();
+            });
+            QObject::connect(s, &QLocalSocket::readyRead, s, [s, ipc]() {
+                if (!s->canReadLine()) {
+                    if (s->bytesAvailable() > 64)
+                        s->abort();
+                    return;
+                }
+                const QByteArray line = s->readLine(64);
+                s->write(avpn::macServiceReadyReply(line, ::getpid(), ipc && ipc->isListening()));
+                s->flush();
+                s->disconnectFromServer();
+            });
+        }
+    });
+}
+#endif
 } // namespace
 
 namespace {
@@ -94,7 +137,10 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
     QObject::connect(qApp, &QCoreApplication::aboutToQuit,
                      []() { MacOSDaemon::instance()->deactivate(); });
 #endif
-    avpnStartRecord("ready"); // AVPN (release 148): listening, daemon initialised - the installer's proof
+#ifdef Q_OS_MACOS
+    avpnServeReadyProbe(this, m_server.data()); // AVPN (release 148, review F1): listening, daemon initialised
+#endif
+    avpnStartRecord("ready"); // AVPN (release 148): the app's diagnostics (the installer's proof is the probe above)
 
 #ifdef Q_OS_WIN
     // Signal handling for a proper shutdown.

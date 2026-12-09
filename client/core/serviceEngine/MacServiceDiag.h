@@ -2,13 +2,15 @@
 // AVPN (macOS desktop, release 148; device 205, 09.12.2026): why the root service Tribe-service is not running, read by
 // the app WITHOUT root, for the support and bug reports. Three sources, all world-readable:
 //   - the installer's record   kMacServiceInstallFile  (deploy/tribe/tribe-svc-install.sh: the stage it reached, the
-//                                                      launchd error), and its log kMacServiceInstallLog;
+//                                                      launchd error), and its log kMacServiceInstallLog (review F4:
+//                                                      in the root-owned state directory, never a shared /tmp path);
 //   - the service's own record kMacServiceStartFile    (service/server/localserver.cpp: starting / ready /
 //                                                      listen_failed / daemon_init_failed, with its pid);
 //   - launchd's job facts      `launchctl print system/Tribe-service` (unprivileged read: loaded, state, runs, last
 //                                                      exit code, last terminating signal).
 // And the installer's marker protocol: VERSION reads "pending" from the moment an install stops the old service until
-// the new one has answered on its IPC socket; only then the bundled version is written (macServiceMarkerKind).
+// the new one has answered its ready probe (kMacServiceReadyProbe, a round trip - review F1); only then the bundled
+// version is written (macServiceMarkerKind). The app reads every file here only through readMacServiceOwnFile.
 // Pure (QtCore only) except writeMacServiceStartRecord (best effort file I/O); tests: tests/mac_service_match_check.cpp.
 // The writer is also compiled into the service (service/server/localserver.cpp includes this header).
 #include <QByteArray>
@@ -21,13 +23,67 @@
 #include <QString>
 #include <QStringList>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace avpn {
 
 inline constexpr char kMacServiceStateDir[] = "/Library/Application Support/TribeVPN";
 inline constexpr char kMacServiceStartFile[] = "/Library/Application Support/TribeVPN/service-start";
 inline constexpr char kMacServiceInstallFile[] = "/Library/Application Support/TribeVPN/install-state";
-inline constexpr char kMacServiceInstallLog[] = "/tmp/tribe-svc-install.log";
+inline constexpr char kMacServiceInstallLog[] = "/Library/Application Support/TribeVPN/install.log";
 inline constexpr char kMacServicePendingMarker[] = "pending";
+// Review F1 (release 148): the service's ready probe - a root-only Unix socket in the state directory, served by the
+// service only after its IPC socket listens and its daemon initialised (service/server/localserver.cpp). The installer
+// sends one line kMacServiceReadyRequest and accepts only "ready pid=<launchd's pid>" (tribe-svc-install.sh
+// probe_ready): a round trip proves the instance, a socket file or a record does not.
+inline constexpr char kMacServiceReadyProbe[] = "/Library/Application Support/TribeVPN/ready.sock";
+inline constexpr char kMacServiceReadyRequest[] = "ready?";
+
+// The probe's answer to one request line: "ready pid=<pid>" while the IPC socket listens, "not_ready pid=<pid>"
+// otherwise, "error unknown_request" for anything else.
+inline QByteArray macServiceReadyReply(const QByteArray &requestLine, qint64 pid, bool ipcListening)
+{
+    if (requestLine.trimmed() != QByteArray(kMacServiceReadyRequest))
+        return QByteArrayLiteral("error unknown_request\n");
+    return (ipcListening ? QByteArrayLiteral("ready pid=") : QByteArrayLiteral("not_ready pid=")) + QByteArray::number(pid)
+        + '\n';
+}
+
+// Review F4: a record or the log of the state directory is read only when it is what its writer left there - a
+// regular file of `owner` (root for the app) with exactly one link, opened without following a symlink and checked on
+// the open descriptor (no swap between the check and the read). Read only; at most the last `cap` bytes. Anything else
+// (a symlink, a hard link, another owner, a directory, missing) reads as nothing.
+inline QByteArray readMacServiceOwnFile(const QString &path, qint64 cap, uint owner, bool *trusted = nullptr)
+{
+    if (trusted)
+        *trusted = false;
+    const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return QByteArray();
+    QByteArray out;
+    struct stat st {};
+    if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == owner && st.st_nlink == 1 && cap > 0) {
+        const qint64 size = qint64(st.st_size);
+        const qint64 from = size > cap ? size - cap : 0;
+        if (::lseek(fd, off_t(from), SEEK_SET) == off_t(from)) {
+            out.resize(qsizetype(size - from));
+            qsizetype got = 0;
+            while (got < out.size()) {
+                const ssize_t n = ::read(fd, out.data() + got, size_t(out.size() - got));
+                if (n <= 0)
+                    break;
+                got += qsizetype(n);
+            }
+            out.truncate(got);
+            if (trusted)
+                *trusted = true;
+        }
+    }
+    ::close(fd);
+    return out;
+}
 
 // The installed marker against this app's bundled one: "missing" (no file: a service from before the markers, or a
 // plist without files), "pending" (an install that did not prove the new service), "current", "other" (older or newer

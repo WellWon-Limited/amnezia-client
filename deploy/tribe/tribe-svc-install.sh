@@ -23,9 +23,47 @@ if [ "$(id -u)" != 0 ]; then
   export PATH="${TRIBE_SVC_TEST_BIN:?test mode: TRIBE_SVC_TEST_BIN}:$PATH"
   WAIT_DAEMON_S="${TRIBE_SVC_TEST_WAIT_S:-$WAIT_DAEMON_S}"
   WAIT_ANSWER_S="${TRIBE_SVC_TEST_WAIT_S:-$WAIT_ANSWER_S}"
-  mkdir -p "$R/tmp"
 fi
-exec > >(tee -a "$R/tmp/tribe-svc-install.log") 2>&1
+OWNER_UID="$(id -u)" # root (the test mode: its own user) - the only owner trusted in the state directory
+
+# AVPN (release 148): the service's state directory (client/core/serviceEngine/MacServiceDiag.h). The installer's own
+# record (install-state) and log (install.log), the service's start record (service-start) and its ready probe
+# (ready.sock) live here, readable by the app without root; the service's journals (scan/: the Scanner's and an Xray
+# session's route records) too. Made root:wheel 755 here, so a service never meets a missing or foreign-owned
+# directory; the service never needs it to start.
+# Review F4 (release 148): root writes here, so nothing in the way is ever followed. A symlink, a non-directory or a
+# directory owned by anyone else where a directory of ours belongs is set aside (renamed, never followed, never
+# deleted) and a fresh root:wheel 755 directory made; the log must be our own regular file with one link (a symlink or a
+# hard link planted there is set aside the same way). The parent (/Library/Application Support) is root's alone, so
+# nothing can be swapped in between the check and the write. The app reads these files read-only and only when they
+# pass the same checks (MacServiceDiag.h readMacServiceOwnFile).
+STATE_DIR="$R/Library/Application Support/TribeVPN"
+INSTALL_STATE="$STATE_DIR/install-state"
+START_RECORD="$STATE_DIR/service-start"
+LOG="$STATE_DIR/install.log"
+PROBE="$STATE_DIR/ready.sock" # MacServiceDiag.h kMacServiceReadyProbe: the new instance's ready probe (root only)
+set_aside() { mv -f "$1" "$1.refused.$(date +%s).$$" 2>/dev/null; }
+own_dir() { # path - our own directory or a failure; never follows what was there
+  if [ -L "$1" ] || { [ -e "$1" ] && { [ ! -d "$1" ] || [ "$(stat -f %u "$1")" != "$OWNER_UID" ]; }; }; then
+    set_aside "$1" || return 1
+  fi
+  mkdir -p "$1" 2>/dev/null || return 1
+  chown root:wheel "$1" 2>/dev/null
+  chmod 755 "$1" || return 1
+  [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -f %u "$1")" = "$OWNER_UID" ]
+}
+own_log() { # the log: our own regular file with one link, 0644, kept under 512 KiB
+  if [ -L "$LOG" ] || { [ -e "$LOG" ] && { [ ! -f "$LOG" ] || [ "$(stat -f '%u %l' "$LOG")" != "$OWNER_UID 1" ]; }; }; then
+    set_aside "$LOG" || return 1
+  fi
+  if [ -f "$LOG" ] && [ "$(stat -f %z "$LOG")" -gt 524288 ]; then mv -f "$LOG" "$LOG.1" || return 1; fi
+  ( umask 022 && : >> "$LOG" ) && chmod 644 "$LOG" && [ -f "$LOG" ] && [ ! -L "$LOG" ]
+}
+if ! own_dir "$STATE_DIR" || ! own_dir "$STATE_DIR/scan" || ! own_log; then
+  echo "ОШИБКА: каталог состояния службы не наш и не может быть создан: $STATE_DIR"
+  exit 1
+fi
+exec > >(tee -a "$LOG") 2>&1
 echo "=== tribe-svc-install $(date) PATH=$PATH ==="
 
 TARBALL="${1:?укажи путь к tribe-svc.tar.gz}"
@@ -36,14 +74,6 @@ tar xzf "$TARBALL" -C "$SRC" || { echo "распаковка не удалась
 LABEL="Tribe-service"; GROUP="tribevpn"
 DEST="$R/Library/PrivilegedHelperTools/TribeVPN"
 PLIST="$R/Library/LaunchDaemons/${LABEL}.plist"
-# AVPN (release 148): the service's state directory (client/core/serviceEngine/MacServiceDiag.h). The installer's own
-# record (install-state) and the service's start record (service-start) live here, readable by the app without root;
-# the service's journals (scan/: the Scanner's and an Xray session's route records) too. Created root:wheel 755 here,
-# so a service never meets a missing or foreign-owned directory; the service never needs it to start.
-STATE_DIR="$R/Library/Application Support/TribeVPN"
-INSTALL_STATE="$STATE_DIR/install-state"
-START_RECORD="$STATE_DIR/service-start"
-SOCK="$R/tmp/local:AvpnIpcInterface" # ipc/ipc.h getIpcServiceUrl(): the service's QtRO socket
 
 [ -x "$SRC/Tribe-service" ] || { echo "нет Tribe-service в tarball"; exit 1; }
 [ -x "$SRC/amneziawg-go" ]  || { echo "нет amneziawg-go в tarball"; exit 1; }
@@ -56,7 +86,7 @@ SOCK="$R/tmp/local:AvpnIpcInterface" # ipc/ipc.h getIpcServiceUrl(): the service
 ( cd "$SRC" && shasum -a 256 -c geo.sha256 ) || { echo "geo-файлы в tarball не совпадают с geo.sha256"; exit 1; }
 
 # AVPN (release 148, device 205 09.12.2026): the install is a transaction with its proof at the end. From the moment
-# the old service is stopped until the new one has said "ready" (its start record, the same pid as launchd's) the
+# the old service is stopped until the new one has answered "ready" (its ready probe, the same pid as launchd's) the
 # installed marker VERSION reads "pending": an install cut short at any point (the app killed, the Mac asleep, a
 # refused bootstrap, a service that does not start or does not listen) leaves a state the app reads as «нужно
 # починить» (MacServiceDiag.h macServiceMarkerKind -> DebugSnapshot.h macServicePlan repairDue), never "installed,
@@ -80,9 +110,7 @@ NEW_VERSION=""
 [ -f "$SRC/VERSION" ] && NEW_VERSION="$(tr -d '[:space:]' < "$SRC/VERSION")"
 [ -n "$NEW_VERSION" ] && [ "$NEW_VERSION" != pending ] || NEW_VERSION="legacy"
 
-mkdir -p "$DEST" "$STATE_DIR/scan" || { echo "не удалось создать каталоги службы"; exit 1; }
-chown root:wheel "$STATE_DIR" "$STATE_DIR/scan" 2>/dev/null || true
-chmod 755 "$STATE_DIR" "$STATE_DIR/scan"
+mkdir -p "$DEST" || { echo "не удалось создать каталоги службы"; exit 1; }
 write_marker pending || { echo "не удалось записать маркер pending"; exit 1; }
 record_state replacing
 
@@ -144,8 +172,7 @@ chown root:wheel "$PLIST"; chmod 644 "$PLIST"
 # names it «служба установлена, но не запустилась», never «нет прав администратора» (MacServiceInstaller.mm) - and
 # its reason in the installer's record; the marker stays "pending", so the app offers the repair.
 launchctl enable "system/${LABEL}" 2>/dev/null || true
-rm -f "$START_RECORD" # a record of the previous instance never proves the new one
-STAMP="$STATE_DIR/.install-stamp.$$"; : > "$STAMP"; sleep 1 # the new socket is newer than this (whole seconds)
+rm -f "$START_RECORD" "$PROBE" # a record or probe of the previous instance never proves the new one
 boot_err=""
 for attempt in 1 2 3; do
   launchctl bootout system "$PLIST" 2>/dev/null || true
@@ -160,7 +187,6 @@ done
 if [ -n "$boot_err" ]; then
   echo "ОШИБКА: bootstrap не прошёл — служба не загружена в launchd"
   record_state bootstrap_failed "$boot_err"
-  rm -f "$STAMP"
   exit 3
 fi
 # AVPN 5.1.109: bootstrap уже запускает демон (RunAtLoad). Прежний `kickstart -k` УБИВАЛ этот свежий
@@ -190,10 +216,11 @@ wait_daemon() {
   done
   return 1
 }
-# AVPN (release 148): "answered" = the new instance itself said ready - its start record (stage=ready with launchd's
-# pid), written after its IPC socket listens and its daemon initialised (service/server/localserver.cpp); without that
-# record, its IPC socket created after this install began. A record of that pid saying why it gave up ends the wait
-# at once with its reason.
+# AVPN (release 148, review F1): "answered" = a round trip to the new instance - the request "ready?" over its ready
+# probe (a root-only socket in the state directory) and the answer "ready pid=<launchd's pid>". The service serves the
+# probe only after its IPC socket listens AND its daemon initialised (service/server/localserver.cpp); a file is never
+# the proof: neither a socket path (the real service listens before its daemon init can fail) nor a "ready" record.
+# The start record still ends the wait at once when that pid says why it gave up (listen_failed, daemon_init_failed).
 START_STAGE=""; START_DETAIL=""
 read_start() {
   START_STAGE=""; START_DETAIL=""
@@ -203,17 +230,22 @@ read_start() {
   START_DETAIL="$(sed -n 's/^detail=//p' "$START_RECORD" | head -1)"
   return 0
 }
+PROBE_REPLY=""
+probe_ready() { # one round trip; 0 = the instance launchd runs answered ready
+  PROBE_REPLY=""
+  [ -S "$PROBE" ] || return 1
+  PROBE_REPLY="$(printf 'ready?\n' | nc -w 2 -U "$PROBE" 2>/dev/null | head -1 | tr -d '\r')"
+  [ "$PROBE_REPLY" = "ready pid=$DAEMON_PID" ]
+}
 wait_answer() {
   local deadline=$((SECONDS + WAIT_ANSWER_S))
   while [ "$SECONDS" -lt "$deadline" ]; do
     if read_start; then
       case "$START_STAGE" in
-        ready) return 0 ;;
         listen_failed|daemon_init_failed) return 1 ;;
       esac
-    elif [ -S "$SOCK" ] && [ "$SOCK" -nt "$STAMP" ]; then
-      return 0
     fi
+    probe_ready && return 0
     sleep 0.5
   done
   return 1
@@ -223,16 +255,13 @@ if ! wait_daemon; then
   st="$(launchctl print "system/${LABEL}" 2>&1 | head -40)"
   printf '%s\n' "$st"
   record_state not_started "$(printf '%s\n' "$st" | grep -E 'state = |runs = |last exit code = |last terminating signal = ' | head -4)"
-  rm -f "$STAMP"
   exit 4
 fi
 if ! wait_answer; then
-  echo "ОШИБКА: Tribe-service (pid $DAEMON_PID) запущен, но не ответил: ${START_STAGE:-нет записи о готовности} ${START_DETAIL}"
-  record_state no_answer "${START_STAGE:-no_ready_record} ${START_DETAIL}"
-  rm -f "$STAMP"
+  echo "ОШИБКА: Tribe-service (pid $DAEMON_PID) запущен, но не ответил на проверку готовности: ${START_STAGE:-нет записи} ${START_DETAIL} ${PROBE_REPLY:+ответ: $PROBE_REPLY}"
+  record_state no_answer "${START_STAGE:-no_start_record} ${START_DETAIL} probe=${PROBE_REPLY:-none}"
   exit 5
 fi
-rm -f "$STAMP"
 write_marker "$NEW_VERSION" || { echo "ОШИБКА: не удалось записать VERSION"; record_state marker_failed; exit 6; }
 record_state ok
 echo "Tribe-service установлен (pid $DAEMON_PID, $NEW_VERSION)."

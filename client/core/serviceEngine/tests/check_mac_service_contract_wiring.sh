@@ -14,6 +14,11 @@
 #      macServicePlan and take the step after the worker from macServiceAfterWorker (a wait that found nothing ->
 #      the repair dialog -> the bundled installer); the installer's exit statuses are honest lines; the reason is
 #      logged and in the reports; the service writes its start record after it listens.
+#   C6 (release 148 review): F1 the service serves its ready probe (root-only, the installer's round trip) only after
+#      its daemon initialised, and the installer, the service and the app name the same probe and log; F2 a declined
+#      repair or a failed installer of the Scanner's step ends a Connect that waited for it (the tested decision),
+#      never resumes it into another wait and prompt; F3 both finishes decide on the service checked at decision time;
+#      F4 the app reads the installer's log and records only through the owner check, never a plain QFile.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../../.." && pwd)"
@@ -89,5 +94,33 @@ a=$(printf '%s\n' "$ls_" | grep -nF 'm_server->listen(amnezia::getIpcServiceUrl(
 b=$(printf '%s\n' "$ls_" | grep -nF 'avpnStartRecord("ready");' | head -1 | cut -d: -f1)
 [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ] || bad "C5: the service's ready record is not written after it listens"
 has "$ls_" 'avpnStartRecord("listen_failed", m_server->errorString());' || bad "C5: a failed listen leaves no reason"
+# C6 (release 148 review)
+# F2: the Scanner's finish ends a waiting Connect through the tested decision, and never resumes it unconditionally.
+has "$fsc" 'const avpn::MacServicePendingConnect pending = avpn::macServicePendingConnectAfter(m_wantConnected, after);' \
+  && has "$fsc" 'if (pending == avpn::MacServicePendingConnect::Cancel) {' && has "$fsc" 'm_wantConnected = false;' \
+  || bad "C6/F2: a declined repair or a failed installer does not end the Connect that waited for the Scanner's step"
+if printf '%s\n' "$fsc" | grep -qF 'if (m_wantConnected)'; then bad "C6/F2: the Scanner's finish still resumes a waiting Connect unconditionally"; fi
+# F3: the decision takes the service's state now, on the main thread, in both finishes (the worker's poll is not it).
+for b in "$fs" "$fsc"; do
+  has "$b" 'avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceRunning());' || bad "C6/F3: a finish decides without a fresh check"
+done
+# F1: the ready probe - served after the daemon initialised, root-only, answering with the pid while the IPC listens.
+a=$(printf '%s\n' "$ls_" | grep -nF 'if (!server.initialize()) {' | head -1 | cut -d: -f1)
+b=$(printf '%s\n' "$ls_" | grep -nF 'avpnServeReadyProbe(this, m_server.data());' | head -1 | cut -d: -f1)
+[ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ] || bad "C6/F1: the ready probe is not served after the daemon initialised"
+pr="$(body "$SVC" 'void avpnServeReadyProbe(QObject *owner, QLocalServer *ipc)')"
+has "$pr" 'probe->setSocketOptions(QLocalServer::UserAccessOption);' || bad "C6/F1: the ready probe is not root-only"
+has "$pr" 'avpn::macServiceReadyReply(line, ::getpid(), ipc && ipc->isListening())' || bad "C6/F1: the probe's answer is not the tested reply"
+DIAG="$ROOT/client/core/serviceEngine/MacServiceDiag.h"
+INST="$ROOT/deploy/tribe/tribe-svc-install.sh"
+grep -qF 'kMacServiceReadyProbe[] = "/Library/Application Support/TribeVPN/ready.sock";' "$DIAG" \
+  && grep -qF 'STATE_DIR="$R/Library/Application Support/TribeVPN"' "$INST" && grep -qF 'PROBE="$STATE_DIR/ready.sock"' "$INST" \
+  || bad "C6/F1: the installer and the service do not name the same ready probe"
+grep -qF 'kMacServiceInstallLog[] = "/Library/Application Support/TribeVPN/install.log";' "$DIAG" && grep -qF 'LOG="$STATE_DIR/install.log"' "$INST" \
+  || bad "C6/F4: the installer and the app do not name the same log in the state directory"
+# F4: read only through the owner check.
+md="$(body "$MSI" 'QJsonObject macServiceDiag()')"
+has "$md" 'return readMacServiceOwnFile(QString::fromLatin1(path), cap, /*owner=*/0);' || bad "C6/F4: the app reads the service's files without the owner check"
+if printf '%s\n' "$md" | grep -qF 'QFile f('; then bad "C6/F4: the app still opens the service's files with a plain QFile"; fi
 [ "$fail" = 0 ] && echo "check_mac_service_contract_wiring: ok"
 exit "$fail"

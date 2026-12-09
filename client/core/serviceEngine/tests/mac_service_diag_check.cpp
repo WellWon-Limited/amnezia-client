@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QTemporaryDir>
 #include <cstdio>
+#include <unistd.h>
 
 using namespace avpn;
 
@@ -145,6 +146,54 @@ static void tail()
     CHECK(macServiceTail(QByteArray(), 5, 100).isEmpty());
 }
 
+// Review F1: the installer's readiness is a round trip - "ready?" over the service's ready probe, answered with the
+// service's own pid only while its IPC socket listens (the probe itself is served only after the daemon initialised).
+static void readyProbe()
+{
+    CHECK(QByteArray(kMacServiceReadyRequest) == "ready?");
+    CHECK(macServiceReadyReply("ready?", 4242, true) == "ready pid=4242\n");
+    CHECK(macServiceReadyReply("ready?\r\n", 4242, true) == "ready pid=4242\n");
+    CHECK(macServiceReadyReply("ready?", 4242, false) == "not_ready pid=4242\n");
+    CHECK(macServiceReadyReply("hello", 4242, true).startsWith("error"));
+    CHECK(macServiceReadyReply(QByteArray(), 4242, true).startsWith("error"));
+    // The probe lives in the root-owned state directory, never in the shared /tmp; its path fits a Unix socket (104).
+    const QByteArray probe(kMacServiceReadyProbe), dir(kMacServiceStateDir);
+    CHECK(probe.startsWith(dir + '/') && probe.size() < 104);
+}
+
+// Review F4: the installer's log is in the root-owned state directory (no fixed shared /tmp path), and the app reads it
+// and the records only as the owner's own regular file with one link - never through a symlink or a hard link.
+static void ownFiles()
+{
+    CHECK(QByteArray(kMacServiceInstallLog).startsWith(QByteArray(kMacServiceStateDir) + '/'));
+    CHECK(!QByteArray(kMacServiceInstallLog).startsWith("/tmp"));
+    QTemporaryDir tmp;
+    CHECK(tmp.isValid());
+    const QString file = tmp.path() + QStringLiteral("/install.log");
+    {
+        QFile f(file);
+        CHECK(f.open(QIODevice::WriteOnly));
+        f.write("line1\nline2\nline3\n");
+    }
+    const uint me = uint(::getuid());
+    bool trusted = false;
+    CHECK(readMacServiceOwnFile(file, 1024, me, &trusted) == "line1\nline2\nline3\n" && trusted);
+    CHECK(readMacServiceOwnFile(file, 6, me, &trusted) == "line3\n" && trusted); // the tail, capped
+    // another owner (the app expects root): refused
+    CHECK(readMacServiceOwnFile(file, 1024, me + 1, &trusted).isEmpty() && !trusted);
+    // a symlink to the very same file: refused (never followed)
+    const QString link = tmp.path() + QStringLiteral("/link.log");
+    CHECK(QFile::link(file, link));
+    CHECK(readMacServiceOwnFile(link, 1024, me, &trusted).isEmpty() && !trusted);
+    // a second hard link: refused (a planted link to another file)
+    const QString hard = tmp.path() + QStringLiteral("/hard.log");
+    CHECK(::link(QFile::encodeName(file).constData(), QFile::encodeName(hard).constData()) == 0);
+    CHECK(readMacServiceOwnFile(file, 1024, me, &trusted).isEmpty() && !trusted);
+    // a directory, a missing file: nothing
+    CHECK(readMacServiceOwnFile(tmp.path(), 1024, me, &trusted).isEmpty() && !trusted);
+    CHECK(readMacServiceOwnFile(tmp.path() + QStringLiteral("/none"), 1024, me, &trusted).isEmpty() && !trusted);
+}
+
 int main()
 {
     markers();
@@ -153,6 +202,8 @@ int main()
     launchd();
     reasons();
     tail();
+    readyProbe();
+    ownFiles();
     if (g_fail) {
         std::printf("mac_service_diag_check: %d FAILED\n", g_fail);
         return 1;

@@ -82,14 +82,10 @@ QJsonObject macServiceDiag()
         const LaunchdJobFacts launchd = parseLaunchdPrint(
             QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError()),
             finished ? p.exitCode() : -1, finished && p.exitStatus() == QProcess::NormalExit);
+        // Review F4: read only, and only root's own regular files (never through a symlink or a hard link) - a file
+        // planted by someone else never reaches the support reports (MacServiceDiag.h readMacServiceOwnFile).
         auto readFile = [](const char *path, qint64 cap) {
-            QFile f(QString::fromLatin1(path));
-            if (!f.open(QIODevice::ReadOnly))
-                return QByteArray();
-            const qint64 size = f.size();
-            if (size > cap)
-                f.seek(size - cap);
-            return f.read(cap);
+            return readMacServiceOwnFile(QString::fromLatin1(path), cap, /*owner=*/0);
         };
         return macServiceDiagJson(macServiceMarkerKind(installedMarker, bundled), installed, running, launchd,
                                   parseMacServiceState(readFile(kMacServiceInstallFile, 8192)),

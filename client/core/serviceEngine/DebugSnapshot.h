@@ -1896,12 +1896,28 @@ inline MacServicePlan macServicePlan(bool installed, bool running, bool outdated
 // nothing -> OfferRepair (the bundled installer, one confirmation, one administrator password - the update's path);
 // the installer itself ran and the service still does not run -> Fail (one honest line; the next tap asks again,
 // never a loop of installs).
+// Review F3: runningNow is the fresh check made at decision time (the caller, on the main thread). For the wait it is
+// the only input: the worker's ok is its last poll, and a service that came up between that poll and the queued
+// callback runs - offering its reinstallation would be wrong. The installer's own verdict still counts: an installer
+// that failed left the "pending" marker, so going on would only ask for the install again.
 enum class MacServiceAfterStep { Proceed, OfferRepair, Fail };
 inline MacServiceAfterStep macServiceAfterWorker(bool ranInstaller, bool ok, bool runningNow)
 {
-    if (ok && runningNow)
-        return MacServiceAfterStep::Proceed;
-    return ranInstaller ? MacServiceAfterStep::Fail : MacServiceAfterStep::OfferRepair;
+    if (!ranInstaller)
+        return runningNow ? MacServiceAfterStep::Proceed : MacServiceAfterStep::OfferRepair;
+    return ok && runningNow ? MacServiceAfterStep::Proceed : MacServiceAfterStep::Fail;
+}
+// Review F2: a Connect tapped while the Scanner's service step ran waited for that step (guardedStart returns while
+// the step is in flight). After it: the service runs -> the Connect resumes; the repair declined (OfferRepair at a
+// terminal point) or the installer failed -> that Connect ends with the honest line. Resuming it would wait for
+// launchd again and offer the same repair (or the install of the "pending" marker) without a tap; nothing asks again
+// until the person taps. No intent -> nothing is pending.
+enum class MacServicePendingConnect { None, Resume, Cancel };
+inline MacServicePendingConnect macServicePendingConnectAfter(bool wantConnected, MacServiceAfterStep after)
+{
+    if (!wantConnected)
+        return MacServicePendingConnect::None;
+    return after == MacServiceAfterStep::Proceed ? MacServicePendingConnect::Resume : MacServicePendingConnect::Cancel;
 }
 // What the start does after the confirmation the plan asked for: Install (accepted - the existing install path, the
 // connect goes on by itself after it), ConnectWithOld (a compatible older service declined - wave 3), StayOff (no
