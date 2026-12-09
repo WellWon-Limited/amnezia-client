@@ -386,27 +386,152 @@ static void testDeadAdoptedSessionJournal()
 }
 
 // On-Demand (2026-09-30): правило — только для доказанно рабочей сессии; любой стоп его снимает.
+// Build 147 (plan ios-ondemand-xray, §27): "proven" is per transport, bound to the profile.
+static avpn_ios::OnDemandSessionFacts xrayFacts()
+{
+    avpn_ios::OnDemandSessionFacts f;
+    f.proto = avpn_ios::OnDemandProto::Xray;
+    f.xrayFlagOn = true;
+    f.keepTunnel = true;
+    f.dataProven = true;
+    f.provenGeneration = "cfg-1";
+    f.sessionGeneration = "cfg-1";
+    return f;
+}
+
+static void testOnDemandEarned()
+{
+    using namespace avpn_ios;
+    // AmneziaWG / WireGuard: by the confirmed handshake alone, as since build 129 - nothing of the Xray
+    // facts matters (switch off, no key, no data proof).
+    OnDemandSessionFacts awg;
+    awg.proto = OnDemandProto::WireGuard;
+    assert(!onDemandEarned(awg) && std::string(onDemandSkipReason(awg)) == "not_proven");
+    awg.handshakeConfirmed = true;
+    assert(onDemandEarned(awg) && std::string(onDemandSkipReason(awg)).empty());
+    awg.upstream = true; // not a WireGuard fact
+    assert(onDemandEarned(awg));
+
+    // Own Xray: every condition is needed.
+    assert(onDemandEarned(xrayFacts()));
+    OnDemandSessionFacts x = xrayFacts();
+    x.xrayFlagOn = false;
+    assert(!onDemandEarned(x) && std::string(onDemandSkipReason(x)) == "flag_off");
+    x = xrayFacts();
+    x.upstream = true; // a provider session: never, whatever else is true
+    assert(!onDemandEarned(x) && std::string(onDemandSkipReason(x)) == "upstream");
+    x.xrayFlagOn = false;
+    assert(std::string(onDemandSkipReason(x)) == "upstream"); // the provider reason is told first
+    x = xrayFacts();
+    x.keepTunnel = false; // connected while the switch was off (or by build 146): the extension would cancel
+    assert(!onDemandEarned(x) && std::string(onDemandSkipReason(x)) == "no_keep_tunnel");
+    x = xrayFacts();
+    x.dataProven = false;
+    assert(!onDemandEarned(x) && std::string(onDemandSkipReason(x)) == "not_proven");
+    x = xrayFacts();
+    x.provenGeneration = "cfg-0"; // the proof of another profile
+    assert(!onDemandEarned(x) && std::string(onDemandSkipReason(x)) == "stale_proof");
+    x = xrayFacts();
+    x.provenGeneration.clear(); // a proof with no profile generation to stand on
+    x.sessionGeneration.clear();
+    assert(!onDemandEarned(x) && std::string(onDemandSkipReason(x)) == "stale_proof");
+    // The handshake flag is not an Xray proof.
+    x = xrayFacts();
+    x.dataProven = false;
+    x.handshakeConfirmed = true;
+    assert(!onDemandEarned(x));
+
+    // The proof, then the first runtime reply of the SAME session: the metadata now carries the extension's
+    // runtime generation in `generation` and the profile's one in `configuration_generation`.
+    assert(configurationGenerationOf("", "cfg-1") == "cfg-1");        // profile metadata
+    assert(configurationGenerationOf("cfg-1", "run-9") == "cfg-1");   // status-reply metadata
+    x = xrayFacts();
+    x.sessionGeneration = configurationGenerationOf("cfg-1", "run-9");
+    assert(onDemandEarned(x));
+    x.sessionGeneration = configurationGenerationOf("cfg-2", "run-10"); // another start of the app
+    assert(!onDemandEarned(x) && std::string(onDemandSkipReason(x)) == "stale_proof");
+
+    // OpenVPN, SSXray: never.
+    OnDemandSessionFacts other = xrayFacts();
+    other.proto = OnDemandProto::Other;
+    other.handshakeConfirmed = true;
+    assert(!onDemandEarned(other) && std::string(onDemandSkipReason(other)) == "profile");
+    assert(!onDemandEarned(OnDemandSessionFacts{}));
+
+    // The freshly loaded profile: the rule is saved only onto the profile that earned it.
+    FreshProfile wg;
+    wg.hasWireGuard = true;
+    assert(freshProfileOnDemandEligible(wg, ""));       // AmneziaWG: as before, no generation asked
+    assert(freshProfileOnDemandEligible(wg, "cfg-1"));
+    FreshProfile ownXray;
+    ownXray.hasXray = true;
+    ownXray.keepTunnel = true;
+    ownXray.generation = "cfg-1";
+    assert(freshProfileOnDemandEligible(ownXray, "cfg-1"));
+    FreshProfile upstreamXray = ownXray;
+    upstreamXray.upstream = true;
+    assert(!freshProfileOnDemandEligible(upstreamXray, "cfg-1"));
+    FreshProfile ovpn;
+    ovpn.hasOpenVpn = true;
+    assert(!freshProfileOnDemandEligible(ovpn, ""));
+    FreshProfile noKey = ownXray;
+    noKey.keepTunnel = false;
+    assert(!freshProfileOnDemandEligible(noKey, "cfg-1"));
+    assert(!freshProfileOnDemandEligible(ownXray, "cfg-0")); // own Xray of another generation
+    assert(!freshProfileOnDemandEligible(ownXray, ""));
+    FreshProfile noGeneration = ownXray;
+    noGeneration.generation.clear();
+    assert(!freshProfileOnDemandEligible(noGeneration, ""));
+    assert(!freshProfileOnDemandEligible(FreshProfile{}, "cfg-1")); // no blob at all
+    FreshProfile xrayWithWg = ownXray; // an Xray blob decides (as restoreSessionMetadata reads the profile)
+    xrayWithWg.hasWireGuard = true;
+    xrayWithWg.keepTunnel = false;
+    assert(!freshProfileOnDemandEligible(xrayWithWg, "cfg-1"));
+
+    // A failed arming is tried again by the status poll: 5 s apart, the third failure is the last.
+    assert(!armRetryDue(0, 0, 100000, 5000));          // nothing failed (never tried / armed / a Skip): no retry
+    assert(!armRetryDue(1, 10000, 14999, 5000));       // 4.999 s after the failed attempt
+    assert(armRetryDue(1, 10000, 15000, 5000));        // 5 s
+    assert(armRetryDue(2, 20000, 26000, 5000));        // the second failure is retried too
+    assert(!armRetryDue(3, 30000, 99000, 5000));       // the third failure is the last
+    assert(!armRetryDue(4, 30000, 99000, 5000));
+    assert(armRetryDue(1, 10000, 9000, 5000));         // the clock went back: retried, the count bounds it
+    assert(!armRetrySpent(0) && !armRetrySpent(2) && armRetrySpent(3) && armRetrySpent(4));
+    assert(!armRetryDue(0, 30000, 99000, 5000));       // a new session resets the count to 0
+    assert(nativeTimings().armRetryGapMs == 5000 && kArmMaxAttempts == 3);
+}
+
 static void testOnDemandPolicy()
 {
     using namespace avpn_ios;
-    // Начало попытки: только живая WireGuard-сессия, без стопа и без уже идущей попытки.
+    // Начало попытки: только живая заслужившая правило сессия, без стопа и без уже идущей попытки.
     assert(shouldStartOnDemandArm(true, true, true, false, false));
     assert(!shouldStartOnDemandArm(false, true, true, false, false)); // нет профиля
     assert(!shouldStartOnDemandArm(true, false, true, false, false)); // сессия уже не Connected
-    assert(!shouldStartOnDemandArm(true, true, false, false, false)); // Xray: расширение само гасит туннель
+    assert(!shouldStartOnDemandArm(true, true, false, false, false)); // the session has not earned the rule
     assert(!shouldStartOnDemandArm(true, true, true, true, false));   // приложение гасит туннель
     assert(!shouldStartOnDemandArm(true, true, true, false, true));   // попытка уже идёт
 
-    // Решение по свежей загрузке.
-    assert(decideOnDemandArm(false, true, true, false, false, false, false) == OnDemandArm::Arm);
-    assert(decideOnDemandArm(false, true, true, false, false, false, true) == OnDemandArm::AlreadyArmed);
-    assert(decideOnDemandArm(true, true, true, false, false, false, false) == OnDemandArm::Skip);  // загрузка не удалась
-    assert(decideOnDemandArm(false, false, true, false, false, false, false) == OnDemandArm::Skip); // новая операция
-    assert(decideOnDemandArm(false, true, false, false, false, false, false) == OnDemandArm::Skip); // сессия упала
-    assert(decideOnDemandArm(false, true, true, true, false, false, false) == OnDemandArm::Skip);   // стоп приложения
-    assert(decideOnDemandArm(false, true, true, false, true, false, false) == OnDemandArm::Skip);   // пауза/выкл из другого процесса
+    // Решение по свежей загрузке (the loaded profile is the one that earned the rule).
+    assert(decideOnDemandArm(false, true, true, false, false, false, true, false) == OnDemandArm::Arm);
+    assert(decideOnDemandArm(false, true, true, false, false, false, true, true) == OnDemandArm::AlreadyArmed);
+    assert(decideOnDemandArm(true, true, true, false, false, false, true, false) == OnDemandArm::Skip);  // загрузка не удалась
+    assert(decideOnDemandArm(false, false, true, false, false, false, true, false) == OnDemandArm::Skip); // новая операция
+    assert(decideOnDemandArm(false, true, false, false, false, false, true, false) == OnDemandArm::Skip); // сессия упала
+    assert(decideOnDemandArm(false, true, true, true, false, false, true, false) == OnDemandArm::Skip);   // стоп приложения
+    assert(decideOnDemandArm(false, true, true, false, true, false, true, false) == OnDemandArm::Skip);   // пауза/выкл из другого процесса
     // Наше снятие ещё не дошло до системы: «уже взведено» в свежей загрузке — старое значение.
-    assert(decideOnDemandArm(false, true, true, false, false, true, true) == OnDemandArm::Skip);
+    assert(decideOnDemandArm(false, true, true, false, false, true, true, true) == OnDemandArm::Skip);
+    // The same eight with a loaded profile that did not earn the rule: Skip in each - never Arm, and a rule
+    // found armed on a foreign profile is not taken as ours.
+    assert(decideOnDemandArm(false, true, true, false, false, false, false, false) == OnDemandArm::Skip);
+    assert(decideOnDemandArm(false, true, true, false, false, false, false, true) == OnDemandArm::Skip);
+    assert(decideOnDemandArm(true, true, true, false, false, false, false, false) == OnDemandArm::Skip);
+    assert(decideOnDemandArm(false, false, true, false, false, false, false, false) == OnDemandArm::Skip);
+    assert(decideOnDemandArm(false, true, false, false, false, false, false, false) == OnDemandArm::Skip);
+    assert(decideOnDemandArm(false, true, true, true, false, false, false, false) == OnDemandArm::Skip);
+    assert(decideOnDemandArm(false, true, true, false, true, false, false, false) == OnDemandArm::Skip);
+    assert(decideOnDemandArm(false, true, true, false, false, true, false, true) == OnDemandArm::Skip);
 
     assert(armNeedsCleanup(false, true));   // взвод сохранился после паузы — снять
     assert(!armNeedsCleanup(false, false));
@@ -432,7 +557,7 @@ static void testOnDemandPolicy()
 
     assert(rearmAfterCancelledStop(false, true, true));
     assert(!rearmAfterCancelledStop(true, true, true));   // стоп выполнен
-    assert(!rearmAfterCancelledStop(false, false, true)); // рукопожатие ещё не подтверждено — взведёт checkStatus
+    assert(!rearmAfterCancelledStop(false, false, true)); // the session has not earned the rule yet - its proof will arm
     assert(!rearmAfterCancelledStop(false, true, false));
 }
 
@@ -590,6 +715,7 @@ static void testUpstreamStatusDecode()
 int main()
 {
     testOnDemandPolicy();
+    testOnDemandEarned();
     testUserspaceSplitPolicy();
     testRetryBudget();
     testDisconnectDecision();

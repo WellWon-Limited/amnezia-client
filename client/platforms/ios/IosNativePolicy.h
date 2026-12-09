@@ -24,6 +24,7 @@ struct NativeTimings {
     int permissionPromptCapMs = 120000;  // потолок ожидания системного диалога «Разрешить VPN»
     int rebindReplyDeadlineMs = 3000;    // K4: нет ответа NE на rebind за 3 с = rebindFinished(false)
     int statusDeadlineMs = 3000;         // владение заявкой status (IosStatusRequest)
+    int armRetryGapMs = 5000;            // On-Demand: a failed arming is tried again no sooner than this (armRetryDue)
 };
 inline NativeTimings &nativeTimings()
 {
@@ -336,23 +337,115 @@ inline bool localStopSupersededByNewSession(const LocalStopInfo &stop, bool obse
 // Так же делают Mullvad и WireGuard для iOS; у апстрима Amnezia правила нет.
 // Попытку взвода начинаем всегда со свежей загрузки профиля: экземпляр менеджера в памяти мог быть
 // загружен до того, как дошло наше же снятие правила, и его onDemandEnabled верить нельзя.
-// Xray-путь не взводим: его расширение само гасит туннель при отказе ядра, iOS поднимала бы заново.
-inline bool shouldStartOnDemandArm(bool haveTunnel, bool sessionConnected, bool wireGuardBased,
+// Build 147 (plan ios-ondemand-xray, CONNECT-INVARIANTS §27): the rule is armed only for a session that is
+// proven to work AND that the saved profile alone can bring back - onDemandEarned() below. An own Xray
+// session qualifies once its extension keeps the tunnel (`keep_tunnel` in the profile metadata, written
+// at connect while features.ios_on_demand_xray is on); a provider (upstream) session never does.
+inline bool shouldStartOnDemandArm(bool haveTunnel, bool sessionConnected, bool sessionEarned,
                                    bool localStopRequested, bool changePending)
 {
-    return haveTunnel && sessionConnected && wireGuardBased && !localStopRequested && !changePending;
+    return haveTunnel && sessionConnected && sessionEarned && !localStopRequested && !changePending;
+}
+
+// The profile's configuration generation: `generation` of the metadata the app wrote into the profile at
+// its start (a fresh UUID per app start). Metadata taken from a status reply carries the extension's
+// runtime generation in `generation` and the profile's one in `configuration_generation` - so the first
+// runtime reply of a session does not look like another session.
+inline std::string configurationGenerationOf(const std::string &configurationGeneration,
+                                             const std::string &generation)
+{
+    return configurationGeneration.empty() ? generation : configurationGeneration;
+}
+
+// What the proof of a session is, per transport.
+//   WireGuard (AmneziaWG / WireGuard): a confirmed handshake - as since build 129.
+//   Xray (own node): data through the exit (the facade's dataFlowing level, §29), noted for the profile
+//     that is current now, the server switch on now, `keep_tunnel` in the profile, not a provider session.
+//   Other (OpenVPN, SSXray): never.
+enum class OnDemandProto { WireGuard, Xray, Other };
+struct OnDemandSessionFacts {
+    OnDemandProto proto = OnDemandProto::Other;
+    bool handshakeConfirmed = false;  // WireGuard: the status poll confirmed a handshake
+    bool xrayFlagOn = false;          // features.ios_on_demand_xray, as the facade last said
+    bool keepTunnel = false;          // profile metadata: keep_tunnel = 1
+    bool upstream = false;            // profile metadata: a provider (upstream) session
+    bool dataProven = false;          // Xray: the facade says data flows through the exit (a level)
+    std::string provenGeneration;     // configuration generation the proof was noted for
+    std::string sessionGeneration;    // configuration generation of the current profile
+};
+
+// "" = earned; otherwise the journal reason (`why=`) the session is not armed for.
+inline const char *onDemandSkipReason(const OnDemandSessionFacts &f)
+{
+    switch (f.proto) {
+    case OnDemandProto::WireGuard:
+        return f.handshakeConfirmed ? "" : "not_proven";
+    case OnDemandProto::Xray:
+        if (f.upstream) return "upstream";
+        if (!f.xrayFlagOn) return "flag_off";
+        if (!f.keepTunnel) return "no_keep_tunnel";
+        if (!f.dataProven) return "not_proven";
+        if (f.provenGeneration.empty() || f.provenGeneration != f.sessionGeneration) return "stale_proof";
+        return "";
+    case OnDemandProto::Other:
+        break;
+    }
+    return "profile";
+}
+
+inline bool onDemandEarned(const OnDemandSessionFacts &f)
+{
+    return onDemandSkipReason(f)[0] == '\0';
+}
+
+// The profile a FRESH load returned: the rule is saved only onto the profile that earned it. A WireGuard
+// profile is eligible as before; an Xray profile only with `keep_tunnel`, without `upstream` and with the
+// very configuration generation the proof was noted for (a replacement by the app itself is already
+// refused by the operation check of decideOnDemandArm).
+struct FreshProfile {
+    bool hasXray = false;
+    bool hasOpenVpn = false;
+    bool hasWireGuard = false;
+    bool keepTunnel = false;
+    bool upstream = false;
+    std::string generation;
+};
+inline bool freshProfileOnDemandEligible(const FreshProfile &p, const std::string &provenGeneration)
+{
+    if (p.hasXray)
+        return p.keepTunnel && !p.upstream && !p.generation.empty() && p.generation == provenGeneration;
+    if (p.hasOpenVpn) return false;
+    return p.hasWireGuard;
+}
+
+// A failed arming (no answer within the deadline, a failed load, a failed save) is tried again by the
+// existing status poll: no sooner than minGapMs after the failed attempt, at most maxAttempts attempts
+// per session (the third failure is the last). `failures` = failed attempts of this session in a row;
+// 0 = nothing to retry (never tried, armed, or skipped by decision - a decision is not retried).
+constexpr int kArmMaxAttempts = 3;
+inline bool armRetryDue(int failures, long long lastAttemptMs, long long nowMs, int minGapMs,
+                        int maxAttempts = kArmMaxAttempts)
+{
+    if (failures <= 0 || failures >= maxAttempts) return false;
+    if (nowMs < lastAttemptMs) return true; // the clock went back: the gap cannot be told, the count bounds it
+    return nowMs - lastAttemptMs >= minGapMs;
+}
+inline bool armRetrySpent(int failures, int maxAttempts = kArmMaxAttempts)
+{
+    return failures >= maxAttempts;
 }
 
 // Решение по СВЕЖЕЙ загрузке. intentOff — в общем состоянии намерение «выкл/пауза» (приложение или
 // команда из другого процесса): взводить нельзя. disarmInFlight — наше снятие ещё не дошло до
 // системы: свежая загрузка покажет старое YES; взвод повторит завершение снятия.
 enum class OnDemandArm { Arm, AlreadyArmed, Skip };
+// freshProfileEligible - the loaded profile is the one that earned the rule (freshProfileOnDemandEligible).
 inline OnDemandArm decideOnDemandArm(bool loadFailed, bool operationStillCurrent, bool sessionConnected,
                                      bool localStopRequested, bool intentOff, bool disarmInFlight,
-                                     bool freshSaysEnabled)
+                                     bool freshProfileEligible, bool freshSaysEnabled)
 {
     if (loadFailed || !operationStillCurrent || !sessionConnected || localStopRequested || intentOff
-        || disarmInFlight)
+        || disarmInFlight || !freshProfileEligible)
         return OnDemandArm::Skip;
     return freshSaysEnabled ? OnDemandArm::AlreadyArmed : OnDemandArm::Arm;
 }
@@ -389,9 +482,9 @@ inline bool stopAfterOnDemandDisarm(bool stopStillWanted, SessionPhase phase)
 
 // Стоп отменён более новым Connect (сессию адоптировали), а правило мы уже сняли: вернуть его
 // доказанно рабочей сессии.
-inline bool rearmAfterCancelledStop(bool stopPerformed, bool handshakeConfirmed, bool sessionConnected)
+inline bool rearmAfterCancelledStop(bool stopPerformed, bool sessionEarned, bool sessionConnected)
 {
-    return !stopPerformed && handshakeConfirmed && sessionConnected;
+    return !stopPerformed && sessionEarned && sessionConnected;
 }
 
 // ---------------------------------------------------------------------------------------------

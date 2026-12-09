@@ -572,6 +572,7 @@ bool IosController::connectVpn(amnezia::Proto proto, const QJsonObject& configur
     [m_serverAddress release];
     m_serverAddress = [configuration.value(configKey::hostName).toString().toNSString() copy];
     m_handshakeConfirmed = false;
+    resetOnDemandProof(true); // build 147 (§27): the new session earns its own rule
     m_shownConnectedBeforeHandshake = false; // AVPN (owner test 06.11): our own start from here on
     m_lastAdoptedDeadCheck.clear(); // AVPN 5.1.109 (review R4): a new session journals its §25 inputs again
     m_handshakeAwaiting = false;
@@ -820,7 +821,7 @@ void IosController::stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop mode)
         }
         NETunnelProviderManager *current = m_currentTunnel;
         const bool connected = current && current.connection.status == NEVPNStatusConnected;
-        if (avpn_ios::rearmAfterCancelledStop(progress->stopPerformed, m_handshakeConfirmed, connected))
+        if (avpn_ios::rearmAfterCancelledStop(progress->stopPerformed, avpn_ios::onDemandEarned(onDemandFacts()), connected))
             armOnDemandForConfirmedSession();
     };
     // Молчание демона не должно съесть стоп: по дедлайну гасим и с ещё взведённым правилом.
@@ -876,35 +877,167 @@ void IosController::stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop mode)
 // On-Demand (2026-09-30): рукопожатие подтверждено — сессия доказанно рабочая, взводим правило
 // «подключать всегда». Дальше системную остановку туннеля (internalError при убийстве
 // nesessionmanager, перезагрузка телефона) iOS чинит сама, без открытия приложения.
+// Build 147 (plan ios-ondemand-xray, §27): "proven" is per transport (avpn_ios::onDemandEarned) - an own
+// Xray session after data through the exit, bound to its profile's configuration generation; the rule is
+// saved only onto the freshly loaded profile that earned it (freshProfileOnDemandEligible); an arming that
+// did not happen (deadline, failed load, failed save) is tried again by the status poll (armRetryDue).
+namespace {
+#if defined(Q_OS_IOS)
+avpn_ios::FreshProfile freshProfileOf(NETunnelProviderManager *tunnel)
+{
+    avpn_ios::FreshProfile p;
+    NSDictionary *provider = ((NETunnelProviderProtocol *)tunnel.protocolConfiguration).providerConfiguration;
+    p.hasXray = provider[@"xray"] != nil;
+    p.hasOpenVpn = provider[@"ovpn"] != nil;
+    p.hasWireGuard = provider[@"wireguard"] != nil;
+    NSDictionary *metadata = provider[@"tribeSessionMetadata"];
+    if ([metadata isKindOfClass:[NSDictionary class]]) {
+        id keep = metadata[@"keep_tunnel"];
+        p.keepTunnel = [keep respondsToSelector:@selector(intValue)] && [keep intValue] == 1;
+        p.upstream = metadata[@"upstream"] != nil;
+        id generation = metadata[@"generation"];
+        if ([generation isKindOfClass:[NSString class]]) p.generation = [(NSString *)generation UTF8String];
+    }
+    return p;
+}
+#endif
+} // namespace
+
+QString IosController::sessionConfigurationGeneration() const
+{
+    return QString::fromStdString(avpn_ios::configurationGenerationOf(
+        m_sessionMetadata.value(QStringLiteral("configuration_generation")).toString().toStdString(),
+        m_sessionMetadata.value(QStringLiteral("generation")).toString().toStdString()));
+}
+
+avpn_ios::OnDemandSessionFacts IosController::onDemandFacts() const
+{
+    avpn_ios::OnDemandSessionFacts f;
+    f.proto = isWireGuardBasedProto(m_proto) ? avpn_ios::OnDemandProto::WireGuard
+              : m_proto == amnezia::Proto::Xray ? avpn_ios::OnDemandProto::Xray
+                                                : avpn_ios::OnDemandProto::Other;
+    f.handshakeConfirmed = m_handshakeConfirmed;
+    f.xrayFlagOn = m_onDemandXrayFlag;
+    f.keepTunnel = m_sessionMetadata.value(QStringLiteral("keep_tunnel")).toInt() == 1;
+    f.upstream = m_sessionMetadata.contains(QStringLiteral("upstream"));
+    f.dataProven = m_dataProven;
+    f.provenGeneration = m_dataProvenGeneration.toStdString();
+    f.sessionGeneration = sessionConfigurationGeneration().toStdString();
+    return f;
+}
+
+void IosController::resetOnDemandProof(bool sessionEnded)
+{
+    m_dataProven = false;
+    m_dataProvenGeneration.clear();
+    m_armFailures = 0;
+    m_armLastAttemptMs = 0;
+    if (sessionEnded) m_lastArmJournal.clear();
+}
+
+void IosController::noteSessionDataProven(bool proven, bool xrayFlagOn)
+{
+    if (QThread::currentThread() != thread()) {
+        QMetaObject::invokeMethod(this, [this, proven, xrayFlagOn] { noteSessionDataProven(proven, xrayFlagOn); },
+                                  Qt::QueuedConnection);
+        return;
+    }
+    m_onDemandXrayFlag = xrayFlagOn;
+    m_dataProven = proven;
+    m_dataProvenGeneration = proven ? sessionConfigurationGeneration() : QString();
+    // Only an Xray session is armed by this proof (AmneziaWG keeps its own trigger: the confirmed
+    // handshake); a rule this process already holds armed is not loaded again on every edge.
+    if (proven && m_proto == amnezia::Proto::Xray && !m_onDemandArmed)
+        armOnDemandForConfirmedSession();
+}
+
+void IosController::noteOnDemandArmFailure()
+{
+    ++m_armFailures;
+    m_armLastAttemptMs = QDateTime::currentMSecsSinceEpoch();
+    journalOnDemandArm("failed", onDemandFacts(), avpn_ios::armRetrySpent(m_armFailures) ? "retry_spent" : "");
+}
+
+void IosController::retryOnDemandArmIfDue()
+{
+#if defined(Q_OS_IOS)
+    if (m_armFailures <= 0 || m_onDemandChangePending) return;
+    if (!avpn_ios::armRetryDue(m_armFailures, m_armLastAttemptMs, QDateTime::currentMSecsSinceEpoch(),
+                               avpn_ios::nativeTimings().armRetryGapMs))
+        return;
+    if (!avpn_ios::onDemandEarned(onDemandFacts())) return; // the proof is gone: nothing to arm now
+    armOnDemandForConfirmedSession();
+#endif
+}
+
+void IosController::journalOnDemandArm(const char *result, const avpn_ios::OnDemandSessionFacts &facts, const char *why)
+{
+    if (facts.proto == avpn_ios::OnDemandProto::Other) return; // never armed, nothing to tell
+    const bool xray = facts.proto == avpn_ios::OnDemandProto::Xray;
+    QString line = QStringLiteral("on_demand_arm result=%1 proto=%2 proof=%3")
+                       .arg(QLatin1String(result), xray ? QStringLiteral("xray") : QStringLiteral("awg"),
+                            xray ? QStringLiteral("data") : QStringLiteral("handshake"));
+    if (why && *why) line += QStringLiteral(" why=%1").arg(QLatin1String(why));
+    if (line == m_lastArmJournal) return; // one line per session and result
+    m_lastArmJournal = line;
+    emit onDemandBackgroundEvent(line);
+}
+
 void IosController::armOnDemandForConfirmedSession()
 {
 #if defined(Q_OS_IOS)
     NETunnelProviderManager *tunnel = m_currentTunnel;
     const bool connected = tunnel && tunnel.connection.status == NEVPNStatusConnected;
-    if (!avpn_ios::shouldStartOnDemandArm(tunnel != nil, connected, isWireGuardBasedProto(m_proto),
-                                          m_localStopRequested, m_onDemandChangePending))
+    const avpn_ios::OnDemandSessionFacts facts = onDemandFacts();
+    const bool earned = avpn_ios::onDemandEarned(facts);
+    if (!avpn_ios::shouldStartOnDemandArm(tunnel != nil, connected, earned,
+                                          m_localStopRequested, m_onDemandChangePending)) {
+        if (tunnel && connected && !earned) journalOnDemandArm("skipped", facts, avpn_ios::onDemandSkipReason(facts));
         return;
+    }
     const uint64_t operation = m_operationGeneration;
     const uint64_t token = ++m_onDemandArmToken;
     m_onDemandChangePending = true;
+    // The generation the proof stands for: the freshly loaded profile must be this very one.
+    const bool xray = facts.proto == avpn_ios::OnDemandProto::Xray;
+    const std::string provenGeneration = facts.provenGeneration;
     // Ответ демона может не прийти (его как раз и убивает jetsam): попытка не должна навсегда
     // запретить следующие.
     QTimer::singleShot(avpn_ios::nativeTimings().reconcileDeadlineMs, this, [this, token] {
         if (token != m_onDemandArmToken || !m_onDemandChangePending) return;
         m_onDemandChangePending = false;
         Avpn_recordLifecycle(QStringLiteral("on_demand_arm_timeout"), QVariantMap());
+        noteOnDemandArmFailure(); // build 147: tried again by the status poll (armRetryDue)
     });
     [tunnel retain];
     [tunnel loadFromPreferencesWithCompletionHandler:^(NSError *loadError) {
         const bool loadFailed = loadError != nil;
-        QMetaObject::invokeMethod(this, [this, tunnel, loadFailed, operation, token] {
+        QMetaObject::invokeMethod(this, [this, tunnel, loadFailed, operation, token, xray, provenGeneration] {
             const bool live = token == m_onDemandArmToken; // иначе попытка списана дедлайном
+            // Build 147: the Xray proof is a level that can drop while the tunnel stays Connected (the
+            // handshake proof ends only with the session) - it must still stand when the load returns.
+            const avpn_ios::OnDemandSessionFacts now = onDemandFacts();
+            const bool stillEarned = !xray || avpn_ios::onDemandEarned(now);
+            const bool freshEligible = !loadFailed
+                    && avpn_ios::freshProfileOnDemandEligible(freshProfileOf(tunnel), provenGeneration);
             const avpn_ios::OnDemandArm decision = avpn_ios::decideOnDemandArm(
                     loadFailed || !live, operation == m_operationGeneration,
                     tunnel.connection.status == NEVPNStatusConnected, m_localStopRequested, onDemandIntentOff(),
-                    m_onDemandDisarmsInFlight > 0, tunnel.onDemandEnabled);
+                    m_onDemandDisarmsInFlight > 0, stillEarned && freshEligible, tunnel.onDemandEnabled);
             if (decision != avpn_ios::OnDemandArm::Arm) {
-                if (decision == avpn_ios::OnDemandArm::AlreadyArmed) m_onDemandArmed = true;
+                if (decision == avpn_ios::OnDemandArm::AlreadyArmed) {
+                    m_onDemandArmed = true;
+                    m_armFailures = 0;
+                    journalOnDemandArm("already", now, "");
+                } else if (live && loadFailed) {
+                    noteOnDemandArmFailure(); // the load itself failed: tried again by the status poll
+                } else if (live) {
+                    m_armFailures = 0; // a decision, not a failure: not retried
+                    if (operation == m_operationGeneration && !stillEarned)
+                        journalOnDemandArm("skipped", now, avpn_ios::onDemandSkipReason(now));
+                    else if (operation == m_operationGeneration && !freshEligible)
+                        journalOnDemandArm("skipped", now, "profile");
+                }
                 if (live) m_onDemandChangePending = false;
                 [tunnel release];
                 return;
@@ -918,10 +1051,19 @@ void IosController::armOnDemandForConfirmedSession()
             [tunnel saveToPreferencesWithCompletionHandler:^(NSError *saveError) {
                 const bool saveFailed = saveError != nil;
                 QMetaObject::invokeMethod(this, [this, tunnel, saveFailed, token] {
-                    if (token == m_onDemandArmToken) m_onDemandChangePending = false;
+                    const bool live = token == m_onDemandArmToken;
+                    if (live) m_onDemandChangePending = false;
                     Avpn_recordLifecycle(saveFailed ? QStringLiteral("on_demand_arm_failed") : QStringLiteral("on_demand_armed"),
                         {{QStringLiteral("session_generation"), m_sessionMetadata.value(QStringLiteral("generation"))}});
                     [tunnel release];
+                    // Build 147: the journal line of this arming, and the retry count (a save answered after
+                    // the deadline was already counted by it; a save that went through ends the retries).
+                    if (!saveFailed) {
+                        m_armFailures = 0;
+                        journalOnDemandArm("armed", onDemandFacts(), "");
+                    } else if (live) {
+                        noteOnDemandArmFailure();
+                    }
                     // AVPN (iOS data watch, 141): the arming the background hold waited for has its result.
                     endBackgroundArmHold(saveFailed ? "not_needed" : "armed", saveFailed ? "save_failed" : "");
                     if (avpn_ios::armNeedsCleanup(saveFailed, onDemandIntentOff()))
@@ -1211,6 +1353,7 @@ void IosController::checkStatus()
         [tunnel release];
         return;
     }
+    retryOnDemandArmIfDue(); // build 147 (§27): a failed arming is tried again on this poll, both transports
 
     const uint64_t gen = m_statusGeneration.load();
     const auto ticket = m_statusRequests.begin(gen);
@@ -1808,6 +1951,8 @@ void IosController::vpnStatusDidChange(void *pNotification)
         } else if (session.status != NEVPNStatusConnected) {
             m_handshakeAwaiting = false;
             m_handshakeConfirmed = false;
+            // build 147 (§27): the Xray proof ends where the handshake proof ends
+            resetOnDemandProof(session.status == NEVPNStatusDisconnected || session.status == NEVPNStatusInvalid);
             m_shownConnectedBeforeHandshake = false; // AVPN (owner test 06.11): the adopted-session flag ends with the session
             m_lastAdoptedDeadCheck.clear(); // AVPN 5.1.109 (review R4): the next session journals its §25 inputs again
             m_handshakeTimer.invalidate();
@@ -1964,18 +2109,23 @@ void IosController::noteAppBackground(bool bgArmFlag, int maxHoldMs)
     const NEVPNStatus st = tunnel ? tunnel.connection.status : NEVPNStatusInvalid;
     const bool sessionUp = st == NEVPNStatusConnecting || st == NEVPNStatusConnected || st == NEVPNStatusReasserting;
     const bool wireGuard = isWireGuardBasedProto(m_proto);
+    // Build 147 (§27): an own Xray session that may be armed waits for its proof the same way. Capability
+    // is read from the profile (the key was written at connect with the switch on, never for a provider).
+    const avpn_ios::OnDemandSessionFacts facts = onDemandFacts();
+    const bool armCapable = wireGuard || (facts.proto == avpn_ios::OnDemandProto::Xray && facts.keepTunnel && !facts.upstream);
+    const bool proofAwaiting = wireGuard ? m_handshakeAwaiting : !avpn_ios::onDemandEarned(facts);
     emit onDemandBackgroundEvent(QString::fromStdString(avpn_ios::describeOnDemandState(
-        m_onDemandArmed, sessionUp, wireGuard, m_onDemandChangePending, m_handshakeAwaiting)));
+        m_onDemandArmed, sessionUp, wireGuard, m_onDemandChangePending, proofAwaiting)));
     if (m_bgArmHeld)
         return; // still holding from the previous transition
     avpn_ios::BgArmInputs in;
     in.flagOn = bgArmFlag;
     in.haveTunnel = tunnel != nil;
     in.sessionUp = sessionUp;
-    in.wireGuardBased = wireGuard;
+    in.armCapable = armCapable;
     in.armed = m_onDemandArmed;
     in.changePending = m_onDemandChangePending;
-    in.handshakeAwaiting = m_handshakeAwaiting;
+    in.proofAwaiting = proofAwaiting;
     in.localStopRequested = m_localStopRequested;
     const avpn_ios::BgArmDecision d = avpn_ios::decideBackgroundArm(in);
     if (d.start != avpn_ios::BgArmStart::Hold) {
@@ -2029,7 +2179,8 @@ void IosController::tickBackgroundArmHold()
     in.armed = m_onDemandArmed && !m_onDemandChangePending; // saved, not only asked for
     in.sessionUp = st == NEVPNStatusConnecting || st == NEVPNStatusConnected || st == NEVPNStatusReasserting;
     in.localStopRequested = m_localStopRequested;
-    in.handshakeAwaiting = m_handshakeAwaiting;
+    in.proofAwaiting = isWireGuardBasedProto(m_proto) ? m_handshakeAwaiting
+                                                       : !avpn_ios::onDemandEarned(onDemandFacts());
     in.changePending = m_onDemandChangePending;
     in.appActive = appIsActive();
     const avpn_ios::BgArmTick t = avpn_ios::decideBackgroundArmTick(in);

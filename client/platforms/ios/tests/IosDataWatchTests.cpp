@@ -274,8 +274,8 @@ static BgArmInputs armInputs()
     in.flagOn = true;
     in.haveTunnel = true;
     in.sessionUp = true;
-    in.wireGuardBased = true;
-    in.handshakeAwaiting = true;
+    in.armCapable = true;
+    in.proofAwaiting = true;
     return in;
 }
 
@@ -295,8 +295,15 @@ static void backgroundArmDecisions()
     in.sessionUp = false;
     CHECK(!std::strcmp(decideBackgroundArm(in).why, "no_session") && decideBackgroundArm(in).start == BgArmStart::NotNeeded, "tunnel down");
     in = armInputs();
-    in.wireGuardBased = false;
-    CHECK(!std::strcmp(decideBackgroundArm(in).why, "xray") && decideBackgroundArm(in).start == BgArmStart::NotNeeded, "Xray is never armed (§27)");
+    in.armCapable = false;
+    CHECK(!std::strcmp(decideBackgroundArm(in).why, "not_capable") && decideBackgroundArm(in).start == BgArmStart::NotNeeded,
+          "a session that can never be armed (a provider session, an Xray session without keep_tunnel, OpenVPN) holds nothing (§27)");
+    // Build 147: an eligible own Xray session awaiting its proof (data through the exit) holds exactly as an
+    // AmneziaWG session awaiting its handshake - the inputs carry no transport, only "capable" and "awaiting".
+    in = armInputs();
+    CHECK(decideBackgroundArm(in).start == BgArmStart::Hold, "an eligible Xray session awaiting its data proof: hold");
+    in.proofAwaiting = false;
+    CHECK(!std::strcmp(decideBackgroundArm(in).why, "arm_decided"), "an Xray session whose proof came and whose arming was decided: nothing to hold");
     in = armInputs();
     in.armed = true;
     CHECK(!std::strcmp(decideBackgroundArm(in).why, "armed") && decideBackgroundArm(in).start == BgArmStart::NotNeeded, "already armed");
@@ -304,7 +311,7 @@ static void backgroundArmDecisions()
     in.localStopRequested = true;
     CHECK(!std::strcmp(decideBackgroundArm(in).why, "stopping") && decideBackgroundArm(in).start == BgArmStart::NotNeeded, "our own stop is under way");
     in = armInputs();
-    in.handshakeAwaiting = false;
+    in.proofAwaiting = false;
     CHECK(!std::strcmp(decideBackgroundArm(in).why, "arm_decided") && decideBackgroundArm(in).start == BgArmStart::NotNeeded,
           "handshake confirmed and the arming already decided (skipped): not re-armed here");
     in.changePending = true;
@@ -316,7 +323,7 @@ static void backgroundArmDecisions()
     t.heldSinceMs = 9000;
     t.maxHoldMs = 25000;
     t.sessionUp = true;
-    t.handshakeAwaiting = true;
+    t.proofAwaiting = true;
     CHECK(decideBackgroundArmTick(t) == BgArmTick::Keep, "still waiting for the handshake");
     BgArmTickInputs armed = t;
     armed.armed = true;
@@ -328,7 +335,7 @@ static void backgroundArmDecisions()
     stopping.localStopRequested = true;
     CHECK(decideBackgroundArmTick(stopping) == BgArmTick::ReleaseNotNeeded, "our stop began");
     BgArmTickInputs decided = t;
-    decided.handshakeAwaiting = false;
+    decided.proofAwaiting = false;
     CHECK(decideBackgroundArmTick(decided) == BgArmTick::ReleaseNotNeeded, "confirmed, arming decided without arming");
     decided.changePending = true;
     CHECK(decideBackgroundArmTick(decided) == BgArmTick::Keep, "the save is in flight: keep");
@@ -355,7 +362,11 @@ static void backgroundArmDecisions()
 
     CHECK(describeOnDemandState(false, true, true, false, true) == "on_demand_state armed=0 session=up proto=awg pending=0 handshake=awaiting", "state line 1");
     CHECK(describeOnDemandState(true, true, true, true, false) == "on_demand_state armed=1 session=up proto=awg pending=1 handshake=done", "state line 2");
-    CHECK(describeOnDemandState(false, true, false, false, false) == "on_demand_state armed=0 session=up proto=xray pending=0 handshake=done", "state line 3");
+    // Build 147: an Xray session prints `proof=` (data through the exit); the AmneziaWG lines above and the
+    // "no session" line below are the lines of build 141 byte for byte.
+    CHECK(describeOnDemandState(false, true, false, false, false) == "on_demand_state armed=0 session=up proto=xray pending=0 proof=done", "state line 3");
+    CHECK(describeOnDemandState(false, true, false, false, true) == "on_demand_state armed=0 session=up proto=xray pending=0 proof=awaiting", "state line 3a");
+    CHECK(describeOnDemandState(true, true, false, true, false) == "on_demand_state armed=1 session=up proto=xray pending=1 proof=done", "state line 3b");
     CHECK(describeOnDemandState(false, false, true, false, false) == "on_demand_state armed=0 session=down proto=- pending=0 handshake=done", "state line 4");
 }
 
