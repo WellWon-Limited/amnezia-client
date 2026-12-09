@@ -30,10 +30,24 @@ xcrun --sdk macosx swiftc -Onone -parse-as-library \
     -o "$WORK_DIR/xray_lifecycle_tests" \
     "$IOS_DIR/TunnelRuntimeStatus.swift" \
     "$IOS_DIR/XraySocketCallbackLifecycle.swift" \
+    "$IOS_DIR/XrayCoreRecovery.swift" \
+    "$IOS_DIR/UpstreamLeaseMachine.swift" \
+    "$IOS_DIR/UpstreamLeaseWire.swift" \
     "$IOS_DIR/IPv4RouteSpec.swift" \
     "$IOS_DIR/IPv6RouteSpec.swift" \
     "$SCRIPT_DIR/XraySocketCallbackLifecycleTests.swift"
 "$WORK_DIR/xray_lifecycle_tests"
+
+# AVPN (build 147, plan ios-ondemand-xray; CONNECT-INVARIANTS §27): the rules of a keep-tunnel Xray session - the
+# recovery table against XrayRoamRestart, the backoff numbers, the ledger, the restart gate, the answer to a start
+# asked by iOS (XrayCoreRecovery.swift) - and the recovery engine over a fake clock and scheduler.
+echo "== 1-recovery хостовый Swift-тест восстановления ядра Xray на месте (keep_tunnel) =="
+xcrun --sdk macosx swiftc -Onone -parse-as-library \
+    -o "$WORK_DIR/xray_core_recovery_tests" \
+    "$IOS_DIR/XraySocketCallbackLifecycle.swift" \
+    "$IOS_DIR/XrayCoreRecovery.swift" \
+    "$SCRIPT_DIR/XrayCoreRecoveryTests.swift"
+"$WORK_DIR/xray_core_recovery_tests"
 
 # AVPN (review R43 F3): the order of startTunnel's and stopTunnel's answers (TunnelStartSlot).
 echo "== 1-slot хостовый Swift-тест порядка ответов старта и стопа =="
@@ -74,9 +88,11 @@ xcrun --sdk macosx swiftc -Onone -parse-as-library \
     -o "$WORK_DIR/scan_bridge_tests" \
     "$IOS_DIR/TribeScanHost.swift" \
     "$IOS_DIR/XraySocketCallbackLifecycle.swift" \
+    "$IOS_DIR/XrayCoreRecovery.swift" \
     "$SCRIPT_DIR/ScanBridgeTests.swift"
 "$WORK_DIR/scan_bridge_tests" "$REPO_ROOT/client/core/serviceEngine/tests/vectors"
 bash "$SCRIPT_DIR/check_ios_scan_wiring.sh"
+bash "$SCRIPT_DIR/check_ios_start_park_wiring.sh" # AVPN (build 147): P6 / P8 / P9 / P10 - the keep-tunnel wiring of the provider
 # The same relay linked with the REAL engine (awg-apple's macOS libwg-go.a from the conan cache; SKIPPED without
 # it): every request vector, the real caps, one local scan bound to lo0 through freeze, cancel and final.
 bash "$SCRIPT_DIR/run_scan_engine_replay.sh"
@@ -132,7 +148,10 @@ for rr in d.values():
     echo "backend-restart callback: package=$HAS_CB conformance=$CONFORMS"
     sed 's/@BUILD_IOS_GROUP_IDENTIFIER@/group.typecheck/' "$IOS_DIR/GroupIdentifier.swift.in" > "$WORK_DIR/GroupIdentifier.swift"
     SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-    xcrun --sdk iphoneos swiftc -typecheck -target arm64-apple-ios16.0 -sdk "$SDK" -swift-version 5 \
+    # AVPN (build 147): twice - as a release compiles it, and with the device verification fault hook
+    # (TRIBE_XRAY_FAULT_HOOK, PacketTunnelProvider+XrayRecovery.swift), so the hook's code cannot rot unseen.
+    for HOOK in "" TRIBE_XRAY_FAULT_HOOK; do
+    xcrun --sdk iphoneos swiftc -typecheck -target arm64-apple-ios16.0 -sdk "$SDK" -swift-version 5 ${HOOK:+-D "$HOOK"} \
         -import-objc-header "$REPO_ROOT/client/ios/networkextension/WireGuardNetworkExtension-Bridging-Header.h" \
         -I "$AWG/include" -I "$WGS/WireGuardKitC" \
         -I "$HEVP/HevSocks5Tunnel.xcframework/ios-arm64/Headers" -F "$OVPN" -module-name NETypecheck \
@@ -155,11 +174,14 @@ for rr in d.values():
         "$IOS_DIR/IPv4RouteSpec.swift" "$IOS_DIR/IPv6RouteSpec.swift" "$IOS_DIR/WGConfig.swift" \
         "$IOS_DIR/XrayConfig.swift" "$IOS_DIR/XrayDirectSplit.swift" "$IOS_DIR/TunnelRuntimeStatus.swift" \
         "$IOS_DIR/XraySocketCallbackLifecycle.swift" "$IOS_DIR/UpstreamLeaseMachine.swift" \
+        "$IOS_DIR/XrayCoreRecovery.swift" "$IOS_DIR/PacketTunnelProvider+XrayRecovery.swift" \
         "$IOS_DIR/UpstreamLeaseWire.swift" "$IOS_DIR/UpstreamLeaseRenewer.swift" \
         "$IOS_DIR/UpstreamProxyMeter.swift" \
         "$IOS_DIR/XrayTunables.swift" "$IOS_DIR/PacketTunnelProvider+Upstream.swift" \
         "$IOS_DIR/TribeScanHost.swift" "$IOS_DIR/PacketTunnelProvider+Scan.swift" \
         "$IOS_DIR/TribeWatchPlan.swift" "$IOS_DIR/TribeDataWatchRuntime.swift" "$IOS_DIR/PacketTunnelProvider+DataWatch.swift"
+    echo "NE typecheck pass: ${HOOK:-release conditions}"
+    done
     echo "NE typecheck passed (awg-apple: $AWG)"
     exit 0
 fi

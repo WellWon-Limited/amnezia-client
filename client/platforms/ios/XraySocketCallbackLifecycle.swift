@@ -320,6 +320,17 @@ enum XrayNetworkSettingsStep: Equatable {
     }
 }
 
+/// Build 147 (plan ios-ondemand-xray, §27): what the restart needs of a keep-tunnel session's recovery
+/// (XrayCoreRecoveryEngine below). nil in the driver = a session without the key: XrayRoamRestart, as build 146.
+struct XrayRecoveryHooks {
+    let deterministic: (Error) -> Bool        // T2: a retry cannot change this failure
+    let noteFault: (Error) -> Int             // counts this failed start; the streak including it
+    let noteStarted: () -> Void               // the core carries traffic again
+    let mayRestart: () -> Bool                // the gate without "in flight": not held, lease not ended, not stopping
+    let scheduleRetry: (TimeInterval) -> Void // `engine_down` from here; the next attempt after the delay
+    let hold: (Error) -> Void                 // the core stays stopped, TUN kept, no retry
+}
+
 /// The restart itself, with the provider's operations injected (the provider and the host test run the same code).
 struct XrayRoamDriver {
     let stopCore: () -> Void                                  // stopXray { }
@@ -328,23 +339,35 @@ struct XrayRoamDriver {
     let sessionStopping: () -> Bool                           // the session's stopTunnel began
     let waitEarlierRun: () -> Void                            // XrayHevRuns.waitIdle, bounded
     let setReasserting: (Bool) -> Void
-    let endTunnel: (Error) -> Void                            // cancelTunnelWithError
+    let endTunnel: (Error) -> Void                            // cancelTunnelWithError (sessions without the key only)
     let log: (String) -> Void
     let queue: DispatchQueue                                  // where a retry runs (never the main queue)
+    var recovery: XrayRecoveryHooks? = nil                    // build 147: a keep-tunnel session never ends its tunnel
 
-    func run(completion: @escaping (Error?) -> Void) {
-        setReasserting(true)
+    /// `reassert` = false: an attempt of the backoff schedule - `engine_down` is already told, the system status
+    /// must not flap every two minutes (the two immediate attempts and every restart without the key reassert).
+    func run(reassert: Bool = true, completion: @escaping (Error?) -> Void) {
+        if reassert { setReasserting(true) }
         stopCore()
-        startCore { finish($0, attempt: 1, completion: completion) }
+        startCore { finish($0, attempt: 1, reasserting: reassert, completion: completion) }
     }
 
-    private func finish(_ error: Error?, attempt: Int, completion: @escaping (Error?) -> Void) {
+    private func finish(_ error: Error?, attempt: Int, reasserting: Bool, completion: @escaping (Error?) -> Void) {
         let kind = error.map(classify) ?? (superseded: false, leaseEnded: false)
-        let next = XrayRoamRestart.next(failed: error != nil, superseded: kind.superseded, leaseEnded: kind.leaseEnded,
-                                        sessionStopping: sessionStopping(), attempt: attempt)
+        let stopping = sessionStopping()
+        var deterministic = false
+        var streak = 0
+        if let recovery, let error, !kind.superseded, !kind.leaseEnded, !stopping {
+            deterministic = recovery.deterministic(error)
+            if !deterministic { streak = recovery.noteFault(error) }
+        }
+        let next = XrayCoreRecovery.next(keepTunnel: recovery != nil, failed: error != nil, superseded: kind.superseded,
+                                         leaseEnded: kind.leaseEnded, sessionStopping: stopping,
+                                         deterministic: deterministic, attempt: attempt, streak: streak)
         switch next {
         case .connected:
-            setReasserting(false)
+            recovery?.noteStarted()
+            if reasserting { setReasserting(false) }
             completion(nil)
         case .superseded:
             log("Tribe roaming (xray): restart \(next) (\(String(describing: error)))")
@@ -355,7 +378,7 @@ struct XrayRoamDriver {
             log("Tribe roaming (xray): restart \(next) (\(String(describing: error))); the app leaves the node")
             setReasserting(false)
             completion(error)
-        case .retry:
+        case .retryNow:
             log("Tribe roaming (xray): in-place restart failed (\(String(describing: error))); once more after the earlier hev returned")
             queue.async {
                 waitEarlierRun()
@@ -363,13 +386,277 @@ struct XrayRoamDriver {
                     completion(error)
                     return
                 }
+                if let recovery, !recovery.mayRestart() { // held or the lease ended while waiting: no start
+                    if reasserting { setReasserting(false) }
+                    completion(error)
+                    return
+                }
                 stopCore()
-                startCore { finish($0, attempt: attempt + 1, completion: completion) }
+                startCore { finish($0, attempt: attempt + 1, reasserting: reasserting, completion: completion) }
             }
+        case .retryAfter(let delay):
+            // Build 147: the tunnel is kept. `reasserting` is cleared although nothing carries traffic (R47 H1b
+            // cleared it only on success): the app polls the status of a Connected tunnel only, and the honest
+            // signal from here is `engine_down` in that reply - the app acts on it (as R50 1 for a lease).
+            log("Tribe roaming (xray): in-place restart failed (\(String(describing: error))); tunnel kept, engine down, next attempt in \(Int(delay)) s")
+            if reasserting { setReasserting(false) }
+            recovery?.scheduleRetry(delay)
+            completion(error)
+        case .hold:
+            log("Tribe roaming (xray): restart refused for a reason a retry cannot change (\(String(describing: error))); holding: core stopped, tunnel kept")
+            if let error { recovery?.hold(error) }
+            if reasserting { setReasserting(false) }
+            completion(error)
         case .endTunnel:
             log("Tribe roaming (xray): in-place restart failed twice (\(String(describing: error))); ending the tunnel")
             completion(error)
             if let error { endTunnel(error) }
+        }
+    }
+}
+
+// AVPN (build 147, plan ios-ondemand-xray §3.2; CONNECT-INVARIANTS §27): the recovery of a keep-tunnel session's
+// core, around the one restart above. One owner of every restart: the planned one on an uplink change (§23.4), the
+// attempt right after a fault, the attempts of the backoff schedule and the kick of a path that became usable all go
+// through `attempt`, behind one gate (`restartAllowed`). Never cancelTunnelWithError. Ends: the core carries traffic
+// again, the session's stop (`reset` cancels the pending attempt; the gate refuses a stopping session), a lease that
+// ended, or hold. The provider injects its operations (PacketTunnelProvider+XrayRecovery.swift); the host test runs
+// this very class over the model (XraySocketCallbackLifecycleTests.swift).
+final class XrayCoreRecoveryEngine {
+    struct Ops {
+        let stopCore: () -> Void
+        let startCore: (@escaping (Error?) -> Void) -> Void
+        let classify: (Error) -> XrayCoreFailureClass
+        let sessionStopping: () -> Bool
+        let leaseEnded: () -> Bool
+        let waitEarlierRun: () -> Void
+        let setReasserting: (Bool) -> Void
+        let pathUsable: () -> Bool                        // satisfied / requiresConnection
+        let now: () -> TimeInterval                       // monotonic seconds
+        let after: (TimeInterval, DispatchWorkItem) -> Void // the pending attempt's timer, on `queue`
+        let record: (String, [String: Any]) -> Void       // journal: xray_core_fault / xray_core_recovery
+        let log: (String) -> Void
+        let queue: DispatchQueue                          // serial; never the main queue
+    }
+
+    private let lock = NSLock()
+    private var ops: Ops?
+    private var ledger = XrayCoreRecoveryLedger()
+    private var inFlight = false
+    private var pending: DispatchWorkItem?
+    private var deferredForPath = false // an attempt came due on an unusable path: the next usable update runs it
+    private var epoch: UInt64 = 0       // moved by reset(): nothing of an earlier session touches this one
+
+    /// A fresh tunnel start, and the session's stop: the pending attempt is cancelled, the bookkeeping starts over.
+    func reset(ops newOps: Ops?) {
+        lock.lock()
+        epoch &+= 1
+        ops = newOps
+        ledger = XrayCoreRecoveryLedger()
+        inFlight = false
+        deferredForPath = false
+        let item = pending
+        pending = nil
+        lock.unlock()
+        item?.cancel()
+    }
+
+    var ledgerSnapshot: XrayCoreRecoveryLedger { lock.lock(); defer { lock.unlock() }; return ledger }
+    var engineDown: Bool { XrayCoreRecovery.engineDown(ledgerSnapshot) }
+    var held: Bool { ledgerSnapshot.held }
+    var hasPendingAttempt: Bool { lock.lock(); defer { lock.unlock() }; return pending != nil || deferredForPath }
+
+    /// The session's first start came up.
+    func noteCoreStarted() {
+        lock.lock()
+        if let ops { ledger.noteStarted(now: ops.now()) }
+        lock.unlock()
+    }
+
+    /// The one gate in front of every restart: not held, lease not ended, session not stopping, no attempt in flight.
+    func restartAllowed() -> Bool {
+        lock.lock()
+        let ops = self.ops
+        let held = ledger.held
+        let flying = inFlight
+        lock.unlock()
+        guard let ops else { return false }
+        return XrayCoreRecovery.restartAllowed(held: held, leaseEnded: ops.leaseEnded(), stopping: ops.sessionStopping(),
+                                               inFlight: flying)
+    }
+
+    /// handle(networkChange:) of a keep-tunnel session: the uplink changed (§23.4). A healthy core restarts at once,
+    /// as in build 146; while recovering the change attempts at once only inside the budget, otherwise the
+    /// schedule stands.
+    func uplinkChanged(completion: @escaping (Error?) -> Void) {
+        guard restartAllowed() else {
+            log("Tribe recovery (xray): restart on the uplink change not allowed (held, lease ended, stopping or in flight)")
+            completion(nil)
+            return
+        }
+        lock.lock()
+        let recovering = ledger.recovering
+        let allowed = ops.map { XrayCoreRecovery.uplinkAttemptAllowed(ledger, now: $0.now()) } ?? false
+        lock.unlock()
+        if recovering && !allowed {
+            log("Tribe recovery (xray): uplink changed while recovering, outside the budget; the schedule stands")
+            completion(nil)
+            return
+        }
+        attempt(cause: "uplink", reassert: !recovering, completion: completion)
+    }
+
+    /// R1 / S3: the core or hev is gone while the session stands (hev returned by itself; a start asked by iOS failed
+    /// after its network settings were applied). `error` nil = a transient fault with nothing to classify.
+    func fault(cause: String, error: Error?) {
+        guard let ops = currentOps() else { return }
+        let token = currentEpoch()
+        ops.queue.async { [self] in
+            guard token == currentEpoch(), !ops.sessionStopping(), !ops.leaseEnded(), !held else { return }
+            if let error, ops.classify(error) == .deterministic {
+                enterHold(cause: cause, error: error, token: token)
+                return
+            }
+            lock.lock()
+            let streak = ledger.noteFault(now: ops.now())
+            let flying = inFlight
+            lock.unlock()
+            ops.record("xray_core_fault", ["cause": cause, "streak": streak, "error": error.map { "\($0)" } ?? "-"])
+            guard !flying else { return } // the attempt in flight ends with its own result and schedules itself
+            let delay = XrayCoreRecoveryPolicy.delay(afterFailure: streak)
+            if delay == 0 {
+                attempt(cause: cause, reassert: true, completion: nil)
+            } else {
+                schedule(delay, token: token)
+            }
+        }
+    }
+
+    /// The path monitor: a usable path runs an attempt that came due while there was none.
+    func pathBecameUsable() {
+        guard let ops = currentOps() else { return }
+        lock.lock()
+        let waiting = deferredForPath
+        lock.unlock()
+        guard waiting else { return }
+        let token = currentEpoch()
+        ops.queue.async { [self] in
+            guard token == currentEpoch() else { return }
+            lock.lock()
+            let still = deferredForPath
+            deferredForPath = false
+            lock.unlock()
+            guard still, restartAllowed() else { return }
+            attempt(cause: "path", reassert: false, completion: nil)
+        }
+    }
+
+    // MARK: - private
+
+    private func currentOps() -> Ops? { lock.lock(); defer { lock.unlock() }; return ops }
+    private func currentEpoch() -> UInt64 { lock.lock(); defer { lock.unlock() }; return epoch }
+    private func log(_ message: String) { currentOps()?.log(message) }
+
+    private func enterHold(cause: String, error: Error, token: UInt64) {
+        guard let ops = currentOps(), token == currentEpoch() else { return }
+        lock.lock()
+        ledger.noteHold()
+        deferredForPath = false
+        let item = pending
+        pending = nil
+        lock.unlock()
+        item?.cancel()
+        ops.stopCore()
+        ops.record("xray_core_recovery", ["result": "hold", "cause": cause, "error": "\(error)"])
+        ops.log("Tribe recovery (xray): HOLD (\(error)): core stopped, tunnel and its settings kept, no retry until the session ends")
+    }
+
+    /// The timer of the backoff schedule: one pending attempt at a time.
+    private func schedule(_ delay: TimeInterval, token: UInt64) {
+        guard let ops = currentOps(), token == currentEpoch() else { return }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, token == self.currentEpoch() else { return }
+            self.lock.lock()
+            self.pending = nil
+            self.lock.unlock()
+            // The gate, whoever asks: in hold, after a lease's end, in a stopping session or beside an attempt in
+            // flight a fired timer starts nothing.
+            guard self.restartAllowed() else { return }
+            guard ops.pathUsable() else {
+                // No usable path: the attempt waits for the path monitor's next usable update instead of burning
+                // the schedule.
+                self.lock.lock()
+                self.deferredForPath = true
+                self.lock.unlock()
+                ops.record("xray_core_recovery", ["result": "wait_path"])
+                return
+            }
+            self.attempt(cause: "timer", reassert: false, completion: nil)
+        }
+        lock.lock()
+        let previous = pending
+        pending = item
+        deferredForPath = false
+        lock.unlock()
+        previous?.cancel()
+        ops.record("xray_core_recovery", ["result": "retry", "delay_s": Int(delay), "streak": ledgerSnapshot.streak])
+        ops.after(delay, item)
+    }
+
+    private func attempt(cause: String, reassert: Bool, completion: ((Error?) -> Void)?) {
+        guard let ops = currentOps() else { completion?(nil); return }
+        let token = currentEpoch()
+        lock.lock()
+        guard !inFlight else { lock.unlock(); completion?(nil); return }
+        inFlight = true
+        ledger.noteAttempt(now: ops.now())
+        deferredForPath = false
+        let item = pending
+        pending = nil
+        lock.unlock()
+        item?.cancel() // this attempt replaces the scheduled one
+        let hooks = XrayRecoveryHooks(
+            deterministic: { ops.classify($0) == .deterministic },
+            noteFault: { [self] error in
+                guard token == currentEpoch() else { return 1 }
+                lock.lock()
+                let streak = ledger.noteFault(now: ops.now())
+                lock.unlock()
+                ops.record("xray_core_fault", ["cause": "restart", "streak": streak, "error": "\(error)"])
+                return streak
+            },
+            noteStarted: { [self] in
+                guard token == currentEpoch() else { return }
+                lock.lock()
+                ledger.noteStarted(now: ops.now())
+                let streak = ledger.streak
+                lock.unlock()
+                ops.record("xray_core_recovery", ["result": "connected", "cause": cause, "streak": streak])
+            },
+            mayRestart: { [self] in
+                token == currentEpoch() && !held && !ops.leaseEnded() && !ops.sessionStopping()
+            },
+            scheduleRetry: { [self] delay in schedule(delay, token: token) },
+            hold: { [self] error in enterHold(cause: cause, error: error, token: token) })
+        let driver = XrayRoamDriver(
+            stopCore: ops.stopCore,
+            startCore: ops.startCore,
+            classify: { error in
+                let kind = ops.classify(error)
+                return (superseded: kind == .superseded, leaseEnded: kind == .leaseEnded || ops.leaseEnded())
+            },
+            sessionStopping: ops.sessionStopping,
+            waitEarlierRun: ops.waitEarlierRun,
+            setReasserting: ops.setReasserting,
+            endTunnel: { _ in }, // never reached with recovery hooks (XrayCoreRecovery.next(keepTunnel: true))
+            log: ops.log,
+            queue: ops.queue,
+            recovery: hooks)
+        driver.run(reassert: reassert) { [self] error in
+            lock.lock()
+            if token == epoch { inFlight = false }
+            lock.unlock()
+            completion?(error)
         }
     }
 }

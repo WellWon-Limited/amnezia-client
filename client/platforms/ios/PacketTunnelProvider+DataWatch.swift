@@ -135,6 +135,12 @@ extension PacketTunnelProvider {
     /// the tunnel itself. nil = an engine runs, or the watch knows nothing: the reply is as before.
     func tribeEngineDownReply() -> Data? {
         guard tribeDataWatch.engineIsDown else { return nil }
+        return tribeEngineDownPayload()
+    }
+
+    /// The one builder of that reply: the AmneziaWG path above and, since build 147, the Xray path while its core is
+    /// being recovered or held (xrayEngineDownReply, PacketTunnelProvider+XrayRecovery.swift).
+    func tribeEngineDownPayload() -> Data? {
         var metadata = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["tribeSessionMetadata"] as? [String: Any] ?? [:]
         metadata["configuration_generation"] = metadata["generation"]
         metadata["generation"] = tribeRuntimeGeneration

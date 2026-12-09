@@ -27,6 +27,7 @@ xcrun --sdk macosx swiftc -Onone -parse-as-library \
     -o "$WORK_DIR/scan_engine_replay" \
     "$IOS_DIR/TribeScanHost.swift" \
     "$IOS_DIR/XraySocketCallbackLifecycle.swift" \
+    "$IOS_DIR/XrayCoreRecovery.swift" \
     "$HERE/ScanEngineReplayTests.swift" \
     "$PKG/lib/libwg-go.a" \
     -Xlinker -framework -Xlinker CoreFoundation -Xlinker -framework -Xlinker Security -Xlinker -lresolv

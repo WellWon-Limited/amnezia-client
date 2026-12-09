@@ -123,6 +123,9 @@ target_sources(${CLIENT_MACOS_NE_TARGET_NAME} PRIVATE
     ${CLIENT_ROOT_DIR}/platforms/ios/XrayConfig.swift
     # AVPN (floor 19.11): the RU split of an own Xray session inside the core (Network-only)
     ${CLIENT_ROOT_DIR}/platforms/ios/XrayDirectSplit.swift
+    # AVPN (build 147, plan ios-ondemand-xray): keep-tunnel recovery of the Xray core - rules (Foundation-only) + provider glue
+    ${CLIENT_ROOT_DIR}/platforms/ios/XrayCoreRecovery.swift
+    ${CLIENT_ROOT_DIR}/platforms/ios/PacketTunnelProvider+XrayRecovery.swift
     # AVPN (этап D3): runtime-статус + жизненный цикл protect-колбэка xray-пути (Foundation-only)
     ${CLIENT_ROOT_DIR}/platforms/ios/TunnelRuntimeStatus.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/XraySocketCallbackLifecycle.swift
