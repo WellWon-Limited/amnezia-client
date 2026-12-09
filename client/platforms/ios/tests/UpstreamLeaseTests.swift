@@ -1089,6 +1089,25 @@ private func testTerminalMemoAfterRenewerGone() {
     expect(memo.status?.state == "terminal" && memo.status?.code == "", "an empty code is still terminal")
 }
 
+// AVPN (build 147, plan ios-ondemand-xray P1; review F3): a provider profile started by iOS itself (no start source)
+// is refused whatever its lease state is; a start that names its source is never refused; an own session (.none)
+// always proceeds.
+private func testOsStartOfProviderProfile() {
+    let plans: [(name: String, plan: UpstreamStartPlan, osStart: UpstreamOsStart)] = [
+        ("none", .none, .proceed),
+        ("pending", .pending(profileId: "p1"), .refuse),
+        ("active", .active(profileId: "p1", lease: lease()), .refuse),
+        ("invalid", .invalid(why: "lease without renew_token"), .refuse),
+    ]
+    for (name, plan, osStart) in plans {
+        expect(UpstreamOsStart.decide(startSource: nil, plan: plan) == osStart, "a start by iOS, plan \(name)")
+        for source in ["app", "app_cold", "siri", "widget", ""] {
+            expect(UpstreamOsStart.decide(startSource: source, plan: plan) == .proceed,
+                   "a start that names its source (\(source)) is never refused, plan \(name)")
+        }
+    }
+}
+
 @main
 struct UpstreamLeaseTestsMain {
     static func main() {
@@ -1119,6 +1138,7 @@ struct UpstreamLeaseTestsMain {
         testRenewerProxyScope()
         testReleaseAfterTerminalRenewal()
         testTerminalMemoAfterRenewerGone()
+        testOsStartOfProviderProfile()
         if failures > 0 {
             fputs("Upstream lease tests: \(failures) of \(checks) checks FAILED\n", stderr)
             exit(1)

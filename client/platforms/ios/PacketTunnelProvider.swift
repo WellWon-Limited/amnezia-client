@@ -79,7 +79,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private let networkChangeQueue = DispatchQueue(label: Constants.processQueueName + ".network-change")
     // AVPN (review R47 H1b): the in-place Xray restart runs here, serially, not on the main queue - its stop waits for
     // hev's run to return (bounded) and must not hold back anything the extension does on main.
-    private let networkChangeApplyQueue = DispatchQueue(label: Constants.processQueueName + ".network-change-apply")
+    let networkChangeApplyQueue = DispatchQueue(label: Constants.processQueueName + ".network-change-apply") // AVPN (build 147): internal - the keep-tunnel recovery runs its attempts on it (PacketTunnelProvider+XrayRecovery.swift)
     private let pathMonitor = NWPathMonitor()
     private var didReceiveInitialPathUpdate = false
     private var currentPath: Network.NWPath?
@@ -145,6 +145,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     // AVPN (device round air-B 24.11): the answer to startTunnel - a stop answers a start still running
     // (TunnelRuntimeStatus.swift, TunnelStartSlot).
     let tribeStartSlot = TunnelStartSlot()
+    // AVPN (build 147, plan ios-ondemand-xray; CONNECT-INVARIANTS §27): the saved profile says
+    // `tribeSessionMetadata.keep_tunnel = 1` (own Xray, features.ios_on_demand_xray on at connect) - this
+    // extension then never ends the tunnel itself: in-place core recovery and hold (XrayCoreRecovery.swift,
+    // PacketTunnelProvider+XrayRecovery.swift). false = every Xray path is the one of build 146.
+    var xrayKeepTunnel = false
+    let xrayRecovery = XrayCoreRecoveryEngine()
 
     func openVPNPacketFlow() -> OpenVPNAdapterPacketFlow {
         openVPNPacketFlowAdapter
@@ -205,6 +211,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                     xrayLog(.info, message: "Tribe roaming (xray): path lost, keeping core and TUN (uplink=\(uplink))")
                     return
                 }
+                // AVPN (build 147, §27): a recovery attempt that came due while there was no usable path runs now
+                // (keep-tunnel sessions only; the restart gate is asked inside).
+                if self.xrayKeepTunnel { self.xrayRecovery.pathBecameUsable() }
                 if uplink == self.xrayAppliedUplinkSignature {
                     xrayLog(.info, message: "Tribe roaming (xray): path back on the same uplink, no restart (uplink=\(uplink))")
                     return
@@ -341,6 +350,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         // Кто поднял туннель: приложение и наши команды передают tribeStartSource, iOS (Настройки,
         // On-Demand после системной остановки) — нет.
         tribeStartSource = options?["tribeStartSource"] as? String // AVPN (build 141, data watch stage 2)
+        xrayKeepTunnel = XrayCoreRecovery.keepTunnel(metadata: metadata) // AVPN (build 147, §27): known before anything is decoded
         let startSource = tribeStartSource ?? "os"
         TribeSharedState.appGroup?.record(source: "ne", event: "start", fields: ["generation": tribeRuntimeGeneration, "configuration_generation": metadata["generation"] ?? "legacy", "node_id": metadata["node_id"] ?? "unknown", "proto": metadata["proto"] ?? "unknown", "start_source": startSource])
 
@@ -396,7 +406,14 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         case .openvpn:
             startOpenVPN(completionHandler: completionHandler)
         case .xray:
-            startXray(completionHandler: completionHandler)
+            // AVPN (build 147, §27): the start reports its stage; a start asked by iOS of a keep-tunnel profile that
+            // failed after this start applied network settings is answered as started and recovers in place
+            // (xrayAnswerStart, PacketTunnelProvider+XrayRecovery.swift). Without the key: the error, as before.
+            let tunnel = xrayBeginRecoverySession()
+            startXray(outcome: { [weak self] outcome in
+                guard let self else { completionHandler(outcome.error); return }
+                self.xrayAnswerStart(outcome, tunnel: tunnel, completionHandler: completionHandler)
+            })
 
         }
     }
@@ -505,6 +522,19 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         if upstreamBlocksCoreRestart {
             xrayLog(.info, message: "Tribe upstream: lease ended, core not restarted on the network change")
             completion(nil)
+            return
+        }
+        // AVPN (build 147, §27; review F5): a keep-tunnel session asks the one gate of every restart (not held, lease
+        // not ended, not stopping, no attempt in flight) and restarts through its recovery - a failed restart never
+        // ends the tunnel (XrayCoreRecoveryEngine.uplinkChanged). The driver below is for sessions without the key.
+        guard !xrayKeepTunnel else {
+            guard xrayRestartAllowed() else {
+                xrayLog(.info, message: "Tribe recovery (xray): core not restarted on the network change (held, stopping or an attempt in flight)")
+                completion(nil)
+                return
+            }
+            xrayLog(.info, message: "Applying network change to xray tunnel (keep-tunnel)")
+            xrayRecovery.uplinkChanged(completion: completion)
             return
         }
         xrayLog(.info, message: "Applying network change to xray tunnel")
@@ -626,6 +656,11 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         pendingNetworkChangeWorkItem?.cancel()
         pendingNetworkChangeWorkItem = nil
         isApplyingNetworkChange = false
+        // AVPN (build 147, §27): a start and a stop end the tunnel session - no in-place restart of it takes a
+        // generation from here (before the stop's own generation move: TunnelRuntimeSession.beginRestart) - and
+        // cancel the pending recovery attempt.
+        xrayRuntimeSession.endTunnel()
+        xrayRecovery.reset(ops: nil)
     }
 }
 
@@ -665,6 +700,12 @@ extension PacketTunnelProvider {
         default: kind = "other"
         }
         return "\(path.status)/\(kind)\(path.isExpensive ? "/exp" : "")"
+    }
+
+    /// AVPN (build 147, §27): a recovery attempt runs only on a usable path (the monitor is private to this file).
+    func xrayCurrentPathUsable() -> Bool {
+        let status = pathMonitor.currentPath.status
+        return status == .satisfied || status == .requiresConnection
     }
 
     /// AVPN (build 141, data watch): the physical interface of the current path, for the request

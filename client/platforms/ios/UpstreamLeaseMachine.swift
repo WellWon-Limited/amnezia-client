@@ -678,3 +678,21 @@ struct UpstreamLeaseMachine {
         return r.overflow ? Int64.max : r.partialValue
     }
 }
+
+// AVPN (build 147, plan ios-ondemand-xray P1; CONNECT-INVARIANTS §27 / §31): a provider profile started by iOS
+// itself - the VPN toggle in Settings, Control Center, an On-Demand rule armed by hand; such a start carries no
+// `tribeStartSource` - is refused before settings, core, hev and renewer, whatever its lease state is. Any stop of a
+// provider session releases its seat and only the app can acquire one (device token, signature check, tiers): the
+// saved profile carries the lease of a stopped session (the server refuses it only at the first renewal) or none at
+// all (a provisional start nobody would hand a lease to while the app is frozen) - provider traffic nobody accounts
+// for. A start by the app or by our commands always names its source and is not touched. Not behind a switch.
+enum UpstreamOsStart: Equatable {
+    case proceed
+    case refuse
+
+    static func decide(startSource: String?, plan: UpstreamStartPlan) -> UpstreamOsStart {
+        guard startSource == nil else { return .proceed }
+        if case .none = plan { return .proceed } // AWG, own Xray: nothing of the upstream lane applies
+        return .refuse
+    }
+}

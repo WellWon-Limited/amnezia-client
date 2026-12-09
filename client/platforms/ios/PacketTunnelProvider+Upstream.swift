@@ -306,7 +306,7 @@ extension PacketTunnelProvider {
 
     // The server ended the lease (not_entitled, over_quota, disabled, lease_gone): stop the core, keep
     // the tunnel interface and hev - traffic stops, nothing leaks around the tunnel, no reconnect and
-    // no On-Demand (never armed for Xray, CONNECT-INVARIANTS §27). The app reads `upstream.state =
+    // no On-Demand (a provider session is never armed, CONNECT-INVARIANTS §27). The app reads `upstream.state =
     // terminal` + code from the next status reply and leaves the node through its dead-session path.
     func upstreamLeaseTerminal(code: String) {
         tribeUpstream.recordTerminal(code: code)

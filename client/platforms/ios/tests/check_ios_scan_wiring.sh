@@ -66,7 +66,8 @@ forbidden = ["xraySocketProtectionFailed", "cancelTunnelWithError", "LibXraySetS
              "xraySocketCallbackRegistry", "xrayProtectCounters", "protectXraySocket", "retireXrayCallback",
              "LibXrayStopXray", "LibXrayRunXray", "stopTunnel(", "startTunnel(", "setTunnelNetworkSettings",
              "reasserting", "stopXray(", "startXray(", "Socks5Tunnel", ".update(tunnelConfiguration",
-             "softRestartBackend", "rebindListenPort", "adapter.stop(", "adapter.start(", "wgSetConfig", "wgTurnO"]
+             "softRestartBackend", "rebindListenPort", "adapter.stop(", "adapter.start(", "wgSetConfig", "wgTurnO",
+             "xrayCoreFault", "xrayRecovery"]
 for name in ["TribeScanHost.swift", "PacketTunnelProvider+Scan.swift"]:
     src = code(read(f"{ios}/{name}"))
     for word in forbidden:

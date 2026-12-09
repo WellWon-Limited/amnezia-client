@@ -466,6 +466,19 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         m_lastConfigReport.insert(QStringLiteral("userspace_split"), xcfg.contains(QStringLiteral("directSplit")));
         // D2 (release 141): the session's identity goes with every start, Xray as AmneziaWG (NodeRotation.h)
         xcfg.insert(QStringLiteral("tribeSessionMetadata"), ownSessionMetadata(primary));
+#if defined(Q_OS_IOS)
+        // Build 147 (plan ios-ondemand-xray, CONNECT-INVARIANTS §27; features.ios_on_demand_xray, off by default):
+        // `keep_tunnel` in the session metadata of an OWN Xray start. The key goes into the saved VPN profile with
+        // the metadata: its extension then never ends the tunnel itself (in-place core recovery, hold), and only
+        // such a profile may get the On-Demand rule. Off = the envelope of build 146 byte for byte. Never for a
+        // provider session (upUpstream) and not for AmneziaWG.
+        if (avpn::TuningStore::flag(QStringLiteral("ios_on_demand_xray"), false)) {
+            QJsonObject meta = xcfg.value(QStringLiteral("tribeSessionMetadata")).toObject();
+            meta.insert(QStringLiteral("keep_tunnel"), 1);
+            xcfg.insert(QStringLiteral("tribeSessionMetadata"), meta);
+            m_lastConfigReport.insert(QStringLiteral("keep_tunnel"), true);
+        }
+#endif
         m_lastUpProto = QStringLiteral("xray");
         // Свежая сессия: статистика xray-пути начинается с нуля (кумулятивы демона/NE — с подъёма).
         m_stats = TunnelStats{};

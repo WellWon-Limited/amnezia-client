@@ -74,6 +74,13 @@ public:
     void requestStatusSnapshot();
     bool writeTunnelWatchPlanFile(const QByteArray &json);
     void noteAppBackground(bool bgArmFlag, int maxHoldMs);
+    // Build 147 (plan ios-ondemand-xray, CONNECT-INVARIANTS §27): the proof of an own Xray session - the
+    // facade's "data flows through the exit" level (it calls this on BOTH edges of dataFlowing: a level, not
+    // an event). The proof is bound to the configuration generation of the profile that is current when it
+    // is noted; a true level starts the arming (onDemandEarned). features.ios_on_demand_xray is not passed:
+    // every decision reads it itself (onDemandFacts), so a switch turned off while the level stays true or
+    // while an arming is in flight is seen (review round 2 F3).
+    void noteSessionDataProven(bool proven);
     // The macOS harness has no UIKit: it says here whether the app is on the screen.
     void setAppActiveProbe(std::function<bool()> probe) { m_appActiveProbe = std::move(probe); }
     // AVPN (review of 136): the facade provides the physical uplink state (UplinkMonitor).
@@ -174,6 +181,8 @@ signals:
     void tunnelEngineDown();
     // AVPN (iOS data watch, build 141): journal lines of the On-Demand arming in the background
     // (on_demand_state ..., on_demand_bg_arm result=...); the facade writes them to the tester journal.
+    // Build 147: every arming decision too - `on_demand_arm result=armed|already|failed|skipped proto=awg|xray
+    // proof=handshake|data [why=...]`, one line per session and result.
     void onDemandBackgroundEvent(const QString &line);
     void disconnectReason(const QString &reason, bool intentional);
     void connectionStateChanged(Vpn::ConnectionState state);
@@ -280,6 +289,14 @@ private:
     // снимается перед любым стопом приложения (см. IosNativePolicy.h).
     void armOnDemandForConfirmedSession();
     void stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop mode);
+    // Build 147 (§27): the facts the arming is decided by (proof per transport, the profile's metadata), the
+    // profile's configuration generation, the retry of a failed arming on the status poll, the journal line.
+    avpn_ios::OnDemandSessionFacts onDemandFacts() const;
+    QString sessionConfigurationGeneration() const;
+    void resetOnDemandProof(bool sessionEnded);
+    void noteOnDemandArmFailure();
+    void retryOnDemandArmIfDue();
+    void journalOnDemandArm(const char *result, const avpn_ios::OnDemandSessionFacts &facts, const char *why);
     // AVPN (ревью REV-2): connectVpn застал свой профиль в Disconnecting — ждём терминал.
     enum class TeardownStep { NotAwaiting, Waiting, StartContinued, LiveFound };
     void beginAwaitTeardown(uint64_t operation);
@@ -354,6 +371,14 @@ private:
     bool m_onDemandChangePending = false;           // On-Demand: идёт load/save взвода
     uint64_t m_onDemandArmToken = 0;                // On-Demand: поколение попытки взвода (дедлайн)
     int m_onDemandDisarmsInFlight = 0;              // On-Demand: снятий правила в полёте
+    // Build 147 (§27): the Xray proof (a level told by the facade) and the profile generation it was noted
+    // for; failed armings of this session in a row and when the last one was tried (armAttemptAllowed); the
+    // last journaled arming line (one per session and result).
+    bool m_dataProven = false;
+    QString m_dataProvenGeneration;
+    int m_armFailures = 0;
+    long long m_armLastAttemptMs = 0;
+    QString m_lastArmJournal;
     avpn_ios::DisconnectReasonGate m_disconnectGate; // AVPN (K2)
     uint64_t m_connectDeadlineToken = 0;            // AVPN (C4)
     bool m_creatingProfile = false;                 // AVPN (C4): ждём save нового профиля

@@ -49,6 +49,18 @@ set_target_properties(${CLIENT_IOS_NE_TARGET_NAME} PROPERTIES
     XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${BUILD_VPN_DEVELOPMENT_TEAM}"
 )
 
+# AVPN (build 147, plan ios-ondemand-xray §9): the device verification fault hook of the keep-tunnel Xray recovery
+# (PacketTunnelProvider+XrayRecovery.swift, `#if TRIBE_XRAY_FAULT_HOOK`). OFF by default and never set by a release
+# script: a build for TestFlight or the store must not contain it (check_ios_start_park_wiring.sh P10). A device
+# round configures with -DTRIBE_XRAY_FAULT_HOOK=ON.
+option(TRIBE_XRAY_FAULT_HOOK "Device verification only: fault injection into the Xray extension" OFF)
+if(TRIBE_XRAY_FAULT_HOOK)
+    message(WARNING "TRIBE_XRAY_FAULT_HOOK is ON: this extension is a device verification build, not a release")
+    set_target_properties(${CLIENT_IOS_NE_TARGET_NAME} PROPERTIES
+        XCODE_ATTRIBUTE_SWIFT_ACTIVE_COMPILATION_CONDITIONS "$(inherited) TRIBE_XRAY_FAULT_HOOK"
+    )
+endif()
+
 find_library(FW_ASSETS_LIBRARY AssetsLibrary)
 find_library(FW_MOBILE_CORE MobileCoreServices)
 find_library(FW_UI_KIT UIKit)
@@ -111,6 +123,9 @@ target_sources(${CLIENT_IOS_NE_TARGET_NAME} PRIVATE
     ${CLIENT_ROOT_DIR}/platforms/ios/XrayConfig.swift
     # AVPN (floor 19.11): the RU split of an own Xray session inside the core (Network-only)
     ${CLIENT_ROOT_DIR}/platforms/ios/XrayDirectSplit.swift
+    # AVPN (build 147, plan ios-ondemand-xray): keep-tunnel recovery of the Xray core - rules (Foundation-only) + provider glue
+    ${CLIENT_ROOT_DIR}/platforms/ios/XrayCoreRecovery.swift
+    ${CLIENT_ROOT_DIR}/platforms/ios/PacketTunnelProvider+XrayRecovery.swift
     # AVPN (этап D3): runtime-статус + жизненный цикл protect-колбэка xray-пути (Foundation-only)
     ${CLIENT_ROOT_DIR}/platforms/ios/TunnelRuntimeStatus.swift
     ${CLIENT_ROOT_DIR}/platforms/ios/XraySocketCallbackLifecycle.swift

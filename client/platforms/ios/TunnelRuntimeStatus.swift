@@ -130,7 +130,71 @@ final class TunnelRuntimeSession {
                       preservingCounters: Bool = false) -> UInt64 {
         lock.lock()
         defer { lock.unlock() }
+        return beginLocked(protocolName: protocolName, sessionId: expectedSessionId,
+                           preservingCounters: preservingCounters)
+    }
+
+    // AVPN (build 147, review round 2 F1 / F2): the TUNNEL session - one startTunnel until its stopTunnel - that the
+    // lifecycle generations belong to, under the same lock as the generation. It is the one identity of everything
+    // that outlives a single start of the core: an in-place restart (the keep-tunnel recovery's attempts) presents
+    // the ticket of the tunnel session it was scheduled for, and a fault is reported with the ticket of the tunnel
+    // session its generation was begun in.
+    //  - a restart is admitted and takes its generation in ONE step (beginRestart): endTunnel() at stopTunnel entry
+    //    comes before the stop's own generation move, so a restart admitted before it is invalidated by that move
+    //    (the stop tears it down under the native gate), and one that comes after it is refused - whenever its
+    //    caller last looked at "is the session stopping". The check used to sit in the caller, apart from the
+    //    generation: a stop that completed between the check and the start left a core running in a stopped tunnel;
+    //  - a restart of an EARLIER tunnel session is refused the same way (the extension's process outlives a tunnel);
+    //  - the restart's own stop of the core (beginRestartStop) is admitted by the same ticket: a restart that lost
+    //    its tunnel session stops nothing either - the core running by then is its replacement's.
+    // Sessions without the key never present a ticket: their path is the one of build 146.
+    private var tunnel: UInt64 = 0           // the ticket of the tunnel session that began last (0 = none yet)
+    private var tunnelOpen = false           // false from endTunnel() until the next beginTunnel()
+    private var generationTunnel: UInt64 = 0 // the tunnel session the current generation was begun in
+
+    /// startTunnel: a new tunnel session. Returns its ticket (never 0, never repeated in the process).
+    @discardableResult
+    func beginTunnel() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        tunnel &+= 1
+        if tunnel == 0 { tunnel = 1 }
+        tunnelOpen = true
+        return tunnel
+    }
+
+    /// stopTunnel entry (and a new startTunnel), before the stop's own generation move: from here no restart of
+    /// this tunnel session is admitted.
+    func endTunnel() {
+        lock.lock()
+        tunnelOpen = false
+        lock.unlock()
+    }
+
+    /// An in-place restart of the core inside tunnel session `ticket` (counters kept, as
+    /// beginSession(preservingCounters: true)). nil = that tunnel session has ended or is not the current one:
+    /// nothing was touched, the caller starts nothing.
+    func beginRestart(tunnel ticket: UInt64, protocolName: String) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard ticket != 0, ticket == tunnel, tunnelOpen else { return nil }
+        return beginLocked(protocolName: protocolName, sessionId: nil, preservingCounters: true)
+    }
+
+    /// fail(generation:) that also says which tunnel session the failed generation was begun in (0 = none was open).
+    /// nil exactly when fail(generation:) would be false.
+    func failReportingTunnel(generation expectedGeneration: UInt64) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == expectedGeneration, state != .failed else { return nil }
+        state = .failed
+        return generationTunnel
+    }
+
+    private func beginLocked(protocolName: String, sessionId expectedSessionId: String?,
+                             preservingCounters: Bool) -> UInt64 {
         generation = nextGeneration(generation)
+        generationTunnel = tunnelOpen ? tunnel : 0
         if let expectedSessionId,
            expectedSessionId == expectedSessionId.lowercased(),
            let uuid = UUID(uuidString: expectedSessionId),
@@ -205,6 +269,21 @@ final class TunnelRuntimeSession {
     func beginStopReportingHev() -> (generation: UInt64, hevRun: UInt64) {
         lock.lock()
         defer { lock.unlock() }
+        return beginStopLocked()
+    }
+
+    /// The stop half of an in-place restart of tunnel session `ticket` (AVPN build 147, review round 2 F1):
+    /// beginStopReportingHev, admitted as beginRestart is - in one step with the generation move. nil = that tunnel
+    /// session has ended or is not the current one: nothing was touched and the caller stops nothing (the core that
+    /// runs now, if any, belongs to another tunnel session).
+    func beginRestartStop(tunnel ticket: UInt64) -> (generation: UInt64, hevRun: UInt64)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard ticket != 0, ticket == tunnel, tunnelOpen else { return nil }
+        return beginStopLocked()
+    }
+
+    private func beginStopLocked() -> (generation: UInt64, hevRun: UInt64) {
         generation = nextGeneration(generation)
         state = .stopping
         let run = hevPhase == .running ? hevRun : 0
