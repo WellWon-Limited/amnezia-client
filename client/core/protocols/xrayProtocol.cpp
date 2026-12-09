@@ -47,6 +47,35 @@ static int avpnUpstreamUplinkIndex(const QString &displayHost)
 }
 #endif
 
+#ifdef Q_OS_MACOS
+// AVPN (release 147, RU split on every transport; CONNECT-INVARIANTS §22 item 9): the session's RU ranges - the
+// splitTunnelSites of a VpnAllExceptSites start (VpnConnection::appendSplitTunnelingConfig: the engine's seed,
+// never_bypass filtered, the control plane and tunnel API hosts carved out). IPv4 only: the session drops IPv6
+// (StopRoutingIpv6) and RouterMac takes IPv4 routes only.
+static QStringList avpnXrayBypassRanges(const QJsonObject &rawConfig)
+{
+    QStringList out;
+    for (const QJsonValue &v : rawConfig.value(amnezia::configKey::splitTunnelSites).toArray()) {
+        const QString r = v.toString().trimmed();
+        if (!r.isEmpty() && !r.contains(QLatin1Char(':')))
+            out << r;
+    }
+    out.removeDuplicates();
+    return out;
+}
+
+// AVPN (release 147): the IPv4 gateway of the uplink now (the service pins the core's sockets to the same default-route
+// interface at xrayStart); the one taken at construction when the lookup gives none or an IPv6 one.
+static QString avpnXrayUplinkGateway(const QString &atConstruction)
+{
+    for (const QString &gw : { NetworkUtilities::getGatewayAndIface().first, atConstruction }) {
+        if (QHostAddress(gw).protocol() == QAbstractSocket::IPv4Protocol)
+            return gw;
+    }
+    return QString();
+}
+#endif
+
 XrayProtocol::XrayProtocol(const QJsonObject &configuration, QObject *parent) : VpnProtocol(configuration, parent)
 {
     m_vpnGateway = amnezia::protocols::xray::defaultLocalAddr;
@@ -448,7 +477,18 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                 }
 
                 if (ended()) return ErrorCode::NoError; // AVPN
-                if (m_routeMode == amnezia::RouteMode::VpnAllSites) {
+#ifdef Q_OS_MACOS
+                // AVPN (release 147, RU split on every transport): the macOS service's Xray session with the RU split
+                // (VpnAllExceptSites) is a full tunnel plus the RU ranges on the physical gateway - the way the
+                // AmneziaWG daemon excludes them. Before 147 this mode put no route into the tunnel at all, so the
+                // engine forced the split off for desktop Xray. The routes are this session's: VpnConnection's
+                // Disconnected / Error clears them (clearSavedRoutes), as does the service when the client is lost.
+                const bool avpnFullTunnelRoutes = m_routeMode == amnezia::RouteMode::VpnAllSites
+                        || m_routeMode == amnezia::RouteMode::VpnAllExceptSites;
+#else
+                const bool avpnFullTunnelRoutes = m_routeMode == amnezia::RouteMode::VpnAllSites;
+#endif
+                if (avpnFullTunnelRoutes) {
                     static const QStringList subnets = { "1.0.0.0/8",  "2.0.0.0/7",  "4.0.0.0/6",  "8.0.0.0/5",
                                                          "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/1" };
 
@@ -458,6 +498,26 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                         return ErrorCode::InternalError;
                     }
                 }
+#ifdef Q_OS_MACOS
+                // AVPN (release 147): the RU ranges, more specific than every tunnel route above, leave by the
+                // physical gateway. A failure here never fails the start: a range without its route simply stays in
+                // the tunnel (today's full tunnel), and the line says how many were placed.
+                if (m_routeMode == amnezia::RouteMode::VpnAllExceptSites) {
+                    if (ended()) return ErrorCode::NoError; // AVPN
+                    const QStringList ranges = avpnXrayBypassRanges(m_rawConfig);
+                    const QString uplinkGw = avpnXrayUplinkGateway(m_routeGateway);
+                    if (ranges.isEmpty() || uplinkGw.isEmpty()) {
+                        qWarning().noquote() << "[xray] RU split: no routes placed - ranges" << ranges.size()
+                                             << (uplinkGw.isEmpty() ? "no IPv4 uplink gateway" : "");
+                    } else {
+                        auto bypass = iface->routeAddList(uplinkGw, ranges);
+                        const bool done = bypass.waitForFinished();
+                        if (ended()) return ErrorCode::NoError; // AVPN
+                        qInfo().noquote() << "[xray] RU split: ranges on the uplink gateway" << (done ? bypass.returnValue() : -1)
+                                          << "of" << ranges.size();
+                    }
+                }
+#endif
 
                 if (ended()) return ErrorCode::NoError; // AVPN
                 auto StopRoutingIpv6 = iface->StopRoutingIpv6();

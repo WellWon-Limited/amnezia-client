@@ -1441,6 +1441,8 @@ private:
     void rebuildApiCarveOut();
     // AVPN (разбор 2026-09-23): IP хостов control plane (все edge-кандидаты) → m_apiHostIps заранее.
     void resolveApiCarveHosts(const QStringList &hosts);
+    // Release 147 (F6): the host of a provider session's tunnel_api_base joins the carve list (§14.5).
+    void carveTunnelApiHost(const QString &base);
     // Device round air-I review F4: the hosts asked before without a public address yet, asked again (api_reset owner).
     void resolveApiCarveHostsStillMissing();
     // ЕДИНЫЙ список carve-IP (вкомпиленный фолбэк + m_apiHostIps) — для выреза И для стампа сева

@@ -7,6 +7,7 @@
 #include "ITunnelControl.h"
 #include "UpstreamLeaseOwner.h"   // AVPN upstream nodes: the app-side lease owner (pure)
 #include "UpstreamStandbyPack.h"
+#include "RuSplitPolicy.h"        // release 147: the RU split decision of a start (pure)
 
 #include "core/utils/containerEnum.h" // AVPN awg31-xray-v1: DockerContainer по proto ноды (unscoped enum — форвард невозможен)
 
@@ -204,6 +205,7 @@ private slots:
 private:
     bool invokeConnect(const QJsonObject &cfg, const QString &serverId, amnezia::DockerContainer container);
     TunnelResult upUpstream(const Subscription &sub, const SubscriptionNode &node);
+    avpn::RuSplitDecision applyRuSplit(const SubscriptionNode &node, bool xray, bool provider); // release 147
     void applyUpstreamEvents(const QVector<UpstreamOwnerEvent> &events);
     void bringUpUpstream(const UpstreamOwnerEvent &e);
     void failUpstreamStart(const QString &code, const QString &detail = QString());
@@ -233,6 +235,7 @@ private:
     UpstreamLeaseClient *m_leaseClient = nullptr;  // owned (QObject child)
     UpstreamLeaseOwner m_upOwner;
     SubscriptionNode m_upStub;                     // the stub of the session being brought up / running
+    avpn::RuSplitDecision m_upRuSplit;             // release 147: the RU split of that session (RuSplitPolicy.h)
     std::optional<StandbyPack> m_standbyPack;
     std::function<void(const QString &, const QString &)> m_upStartFailureSink;
 };

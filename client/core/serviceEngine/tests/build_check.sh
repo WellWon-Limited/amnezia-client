@@ -46,3 +46,11 @@ cd "$HERE"
 "$HERE/check_path_core_compile.sh"
 # ... and wired into the engine: the real ServiceEngine driven as the facade drives it (fake tunnel).
 "$HERE/build_path_integration.sh"
+
+# Release 147 (RU split on every transport): the one decision (RuSplitPolicy.h) by behaviour, its wiring at every start,
+# the macOS service's Xray routes of the split (the real XrayProtocol against a fake service, E7-E9) and the RU-sites
+# check's session facts and dropped rounds.
+"$HERE/build_ru_split_policy.sh"
+"$HERE/check_ru_split_wiring.sh"
+bash "$HERE/build_xray_protocol_end.sh"
+QT_ROOT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}" bash "$HERE/build_rusentinel_check.sh"

@@ -112,6 +112,52 @@ inline bool parseWatchEntry(const QString &entry, QString &name, QString &url)
     return !url.startsWith(QStringLiteral("http")) ? false : !name.isEmpty();
 }
 
+// Release 147 (diagnosis 09.12: the owner's reports came at wake and at app resume): a round whose wall-clock span
+// exceeds its budget crossed a sleep or a suspension - its timeouts say nothing about the RU sites. Budget: the
+// parallel site probes (8 s transfer timeout) + the tunnel check (6 s) + 6 s slack. The wall clock (not a monotonic
+// one) runs during sleep on every platform.
+constexpr qint64 kRoundBudgetMs = 8000 + 6000 + 6000;
+
+inline bool roundSpanTooLong(qint64 startWallMs, qint64 nowWallMs)
+{
+    return startWallMs > 0 && (nowWallMs - startWallMs > kRoundBudgetMs || nowWallMs < startWallMs);
+}
+
+// The session a report is about (release 147): transport, own or provider node, and the RU split's mechanism - from the
+// tunnel control's config report of the running start (VpnConnectionTunnelControl::lastConfigReport). Empty report
+// (no start of this process yet, e.g. an adopted session) -> "unknown" facts, never a guess.
+inline QJsonObject sessionFactsFrom(const QJsonObject &configReport)
+{
+    QJsonObject f;
+    if (configReport.isEmpty()) {
+        f.insert(QStringLiteral("transport"), QStringLiteral("unknown"));
+        f.insert(QStringLiteral("node_kind"), QStringLiteral("unknown"));
+        return f;
+    }
+    const QString proto = configReport.value(QStringLiteral("proto")).toString().toLower();
+    f.insert(QStringLiteral("transport"), proto.contains(QLatin1String("xray")) ? QStringLiteral("xray")
+                                                                                 : QStringLiteral("awg"));
+    f.insert(QStringLiteral("node_kind"), configReport.value(QStringLiteral("upstream")).toBool()
+                                                  ? QStringLiteral("provider") : QStringLiteral("own"));
+    for (const char *k : {"split_on", "split_mech", "split_off", "sites_direct", "liauto_direct", "ru_node"}) {
+        const QString key = QString::fromLatin1(k);
+        if (configReport.contains(key))
+            f.insert(key, configReport.value(key));
+    }
+    return f;
+}
+
+// The report with the session's facts (schema 2). The report's own keys win over a fact of the same name.
+inline QJsonObject withSessionFacts(QJsonObject report, const QJsonObject &facts)
+{
+    for (auto it = facts.constBegin(); it != facts.constEnd(); ++it) {
+        if (!report.contains(it.key()))
+            report.insert(it.key(), it.value());
+    }
+    report.insert(QStringLiteral("schema"), 2);
+    return report;
+}
+
 } // namespace rusentinel
 
 // ── оркестрация (движок владеет, зовёт onTunnelStateChanged из changed()) ─────────────────
@@ -130,6 +176,16 @@ public:
 
     // Дёргается из движка на каждом changed(): сам детектит фронт connected/idle.
     void onTunnelStateChanged(const QString &state);
+
+    // Release 147: the facts of the running session for every report (sessionFactsFrom) and a journal line sink.
+    void setSessionFacts(std::function<QJsonObject()> facts) { m_sessionFacts = std::move(facts); }
+    void setJournal(std::function<void(const QString &)> journal) { m_journal = std::move(journal); }
+    // Release 147: the app is suspended (iOS / Android background) or the system goes to sleep (macOS) - a round in
+    // flight is void (its callbacks are dropped by the generation, as at a disconnect) and no round starts until
+    // noteResumed(); resumed with the tunnel connected -> the interval restarts from now (an overdue tick does not fire
+    // at the wake) and the next round runs after the same 20 s as at the connect edge.
+    void noteSuspended();
+    void noteResumed();
 
     // Scanner variant B (18.11): the last round's answer for the home banner - "ok" (the watched RU sites open),
     // "bad" (at least half of them do not open while the tunnel itself is alive: «Сайты РФ сейчас не открываются»),
@@ -154,6 +210,10 @@ private:
     bool m_wasConnected = false;
     bool m_inFlight = false;
     int  m_gen = 0;      // инвалидация колбэков отменённого раунда
+    bool m_suspended = false;      // release 147: between noteSuspended() and noteResumed()
+    qint64 m_roundStartWallMs = 0; // release 147: the wall-clock start of the round in flight (roundSpanTooLong)
+    std::function<QJsonObject()> m_sessionFacts;
+    std::function<void(const QString &)> m_journal;
 
     struct Probe { QString name; QString cls; };
     QList<Probe> m_round;

@@ -19,6 +19,8 @@
 #include "xrayProtocol.h"
 
 #include "core/utils/constants/configKeys.h"
+#include "core/utils/constants/protocolConstants.h" // release 147: the tun gateway of the routes check
+#include "core/utils/networkUtilities.h"           // release 147: the stand-in uplink gateway
 #include "rep_ipc_interface_source.h"
 #include "rep_ipc_process_interface_source.h"
 
@@ -122,7 +124,12 @@ public:
         hosts.back()->enableRemoting(processes.back().get());
         return pid;
     }
-    int routeAddList(const QString &, const QStringList &ips) override { return note("routeAddList"), int(ips.size()); }
+    QList<QPair<QString, QStringList>> routeAdds; // release 147: every routeAddList (gateway, ranges)
+    int routeAddList(const QString &gw, const QStringList &ips) override
+    {
+        routeAdds.append({ gw, ips });
+        return note("routeAddList"), int(ips.size());
+    }
     bool clearSavedRoutes() override { return note("clearSavedRoutes"); }
     bool routeDeleteList(const QString &, const QStringList &) override { return note("routeDeleteList"); }
     bool flushDns() override { return note("flushDns"); }
@@ -312,6 +319,67 @@ static void serviceGone(FakeService &svc)
                  int(proto->lastError()));
 }
 
+// Release 147 (RU split on every transport, CONNECT-INVARIANTS §22 item 9): the macOS service's Xray session with the
+// split (splitTunnelType 2 = VpnAllExceptSites, the engine's seeded list in splitTunnelSites) is a full tunnel plus the
+// RU ranges on the physical gateway. Before 147 this mode placed NO route into the tunnel (the reason the engine
+// forced the split off for desktop Xray).
+//   E7  split: the 8 tunnel routes via the tun gateway, then the IPv4 ranges (IPv6 dropped, duplicates once) via the
+//       uplink gateway, and the session reaches Connected;
+//   E8  full tunnel (splitTunnelType 0): the 8 tunnel routes only - exactly as before 147;
+//   E9  split with an empty list: the tunnel routes, no bypass call, the start goes on.
+static QList<QPair<QString, QStringList>> routesOfStart(FakeService &svc, const QJsonObject &cfg)
+{
+    svc.createTunOk = true;
+    svc.failCreateProcess = false;
+    svc.routeAdds.clear();
+    auto proto = std::make_unique<XrayProtocol>(cfg);
+    FakeProcess *tun = startTun(svc, proto.get());
+    CHECK(tun != nullptr);
+    if (!tun)
+        return {};
+    tun->writeErr(kStackLine);
+    CHECK(waitFor([&]() { return proto->connectionState() == Vpn::ConnectionState::Connected; }));
+    const auto adds = svc.routeAdds;
+    proto->stop();
+    pump(100);
+    return adds;
+}
+
+static void ruSplitRoutes(FakeService &svc)
+{
+    static const QStringList tunnel = { "1.0.0.0/8",  "2.0.0.0/7",  "4.0.0.0/6",  "8.0.0.0/5",
+                                        "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/1" };
+    const QString tunGw = amnezia::protocols::xray::defaultLocalAddr;
+    const QString uplinkGw = NetworkUtilities::getGatewayAndIface().first; // the stand-in's 192.0.2.254
+
+    QJsonObject split = protocolConfig();
+    split.insert(amnezia::configKey::splitTunnelType, 2);
+    split.insert(amnezia::configKey::splitTunnelSites,
+                 QJsonArray{ "95.167.0.0/16", "94.25.0.0/16", "2a02:6b8::/32", "95.167.0.0/16", "77.88.8.0/24" });
+    auto adds = routesOfStart(svc, split);
+    CHECK(adds.size() == 2);
+    if (adds.size() == 2) {
+        CHECK(adds[0].first == tunGw && adds[0].second == tunnel);
+        CHECK(adds[1].first == uplinkGw);
+        CHECK(adds[1].second == (QStringList{ "95.167.0.0/16", "94.25.0.0/16", "77.88.8.0/24" }));
+    }
+    std::fprintf(stderr, "E7 RU split: %lld route calls, bypass ranges %lld via %s\n", (long long)adds.size(),
+                 adds.size() == 2 ? (long long)adds[1].second.size() : -1LL, qPrintable(uplinkGw));
+
+    QJsonObject full = protocolConfig();
+    full.insert(amnezia::configKey::splitTunnelType, 0);
+    adds = routesOfStart(svc, full);
+    CHECK(adds.size() == 1 && adds[0].first == tunGw && adds[0].second == tunnel);
+    std::fprintf(stderr, "E8 full tunnel: %lld route call(s), as before\n", (long long)adds.size());
+
+    QJsonObject empty = protocolConfig();
+    empty.insert(amnezia::configKey::splitTunnelType, 2);
+    empty.insert(amnezia::configKey::splitTunnelSites, QJsonArray{ "2a02:6b8::/32" });
+    adds = routesOfStart(svc, empty);
+    CHECK(adds.size() == 1 && adds[0].first == tunGw && adds[0].second == tunnel);
+    std::fprintf(stderr, "E9 split without IPv4 ranges: %lld route call(s), the start goes on\n", (long long)adds.size());
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -331,6 +399,7 @@ int main(int argc, char **argv)
     failureAlive(svc);
     destructorQuiet(svc);
     serviceGone(svc);
+    ruSplitRoutes(svc);
 
     if (g_failed) {
         std::fprintf(stderr, "xray_protocol_end_check: %d of %d checks FAILED\n", g_failed, g_checks);

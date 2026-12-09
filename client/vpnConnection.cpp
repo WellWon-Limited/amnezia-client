@@ -246,14 +246,20 @@ void VpnConnection::onConnectionStateChanged(Vpn::ConnectionState state)
                     QString dns2 = m_vpnConfiguration.value(configKey::dns2).toString();
 
 #ifdef Q_OS_MACOS
-                    if (!m_appSettingsRepository->isSitesSplitTunnelingEnabled() || m_appSettingsRepository->routeMode() != amnezia::RouteMode::VpnAllExceptSites) {
+                    // AVPN (release 147, RU split on every transport): an Xray session places its own split routes in
+                    // XrayProtocol::setupRouting (full tunnel + the RU ranges on the physical gateway) before it reports
+                    // Connected; here it only keeps its resolvers in the tunnel, split or not, as the AmneziaWG path
+                    // does - the generic branch below would send them and the RU ranges a second time past the tunnel.
+                    const bool avpnXrayOwnsSplit = dynamic_cast<XrayProtocol *>(m_vpnProtocol.data()) != nullptr;
+                    if (avpnXrayOwnsSplit || !m_appSettingsRepository->isSitesSplitTunnelingEnabled() || m_appSettingsRepository->routeMode() != amnezia::RouteMode::VpnAllExceptSites) {
                         iface->routeAddList(m_vpnProtocol->vpnGateway(), QStringList() << dns1 << dns2);
                     }
 #else
+                    const bool avpnXrayOwnsSplit = false;
                     iface->routeAddList(m_vpnProtocol->vpnGateway(), QStringList() << dns1 << dns2);
 #endif
 
-                    if (m_appSettingsRepository->isSitesSplitTunnelingEnabled()) {
+                    if (!avpnXrayOwnsSplit && m_appSettingsRepository->isSitesSplitTunnelingEnabled()) { // AVPN: avpnXrayOwnsSplit
                         iface->routeDeleteList(m_vpnProtocol->vpnGateway(), QStringList() << "0.0.0.0");
                         RouteMode routeMode = m_appSettingsRepository->routeMode();
                         if (routeMode == amnezia::RouteMode::VpnOnlyForwardSites) {
