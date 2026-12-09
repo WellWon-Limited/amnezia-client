@@ -64,3 +64,10 @@ QT_ROOT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}" bash "$HERE/../../../../service/serv
 # Release 148: the RU split of the Windows Xray session - the client's config shaping, the service's reading of the
 # ranges and the chunked seeding (WFP permit, then the exclusion route); its wiring is check_ru_split_wiring.sh R9.
 QT_ROOT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}" bash "$HERE/build_win_xray_ru_split.sh"
+
+# Release 148 (device 205, 09.12): the macOS service install is a transaction (the marker last, after the new service
+# said ready), a service that does not run is repaired (never waited on in a loop), and its reason reaches the reports.
+QT_ROOT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}" bash "$HERE/build_facade_policy.sh"
+QT_ROOT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}" bash "$HERE/build_mac_service_diag.sh"
+bash "$HERE/check_mac_service_contract_wiring.sh"
+bash "$HERE/../../../../deploy/tribe/tests/tribe_svc_install_check.sh"

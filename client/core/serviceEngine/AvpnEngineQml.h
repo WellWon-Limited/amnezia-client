@@ -1343,10 +1343,18 @@ private:
 #if defined(Q_OS_MACOS) && !defined(MACOS_NE)
     // AVPN (beachball-фикс): финиш фоновой установки root-демона (главный поток, queued из worker).
     // ok → reconcile() продолжает старт (намерение живо); fail → error + счёт попытки.
-    void finishSvcInstall(bool ok, const QString &err);
+    // ranInstaller (release 148): the worker ran the bundled installer (else it only waited for launchd) - the step
+    // after it is DebugSnapshot.h macServiceAfterWorker (a wait that found nothing offers the repair).
+    void finishSvcInstall(bool ok, const QString &err, bool ranInstaller);
     // The privileged part of the service step in a background QThread (shared by Connect and the Scanner).
     void startSvcWorker(bool needInstall, std::function<void(bool, const QString &)> done);
-    void finishScannerSvc(bool ok, const QString &err);
+    void finishScannerSvc(bool ok, const QString &err, bool ranInstaller);
+    // Release 148: the service is installed but does not run after the wait - the repair dialog (one confirmation, then
+    // the bundled installer with one administrator password); false = declined (errOut: the honest line).
+    bool offerServiceRepair(QString *errOut);
+    // Release 148: the service's not-running reason (MacServiceInstaller.h macServiceDiag) as one log line and journal
+    // event - the crash report's log tail and diag.log carry it.
+    void logServiceDiag(const char *why);
     // 5.1.108: Xray is supported only when the installed service carries tun2socks
     // (MacServiceInstaller::macXrayRuntimePresent -> NodeRotation.h::xrayPlatformRuntimeReady).
     // Called at construction and on every start after the service check/install.

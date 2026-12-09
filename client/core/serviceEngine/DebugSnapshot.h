@@ -1868,19 +1868,56 @@ struct MacServicePlan {
     bool needInstall = false;
     bool outdatedOnly = false;
     bool required = false; // round mac-E2: the running service cannot work with this app - no connect without the update
+    bool repair = false;   // release 148: an install did not finish (the marker says "pending") - the installer runs again
 };
 // Round mac-E2: the service is a part of the app. A service that is merely older but compatible keeps the wave-3 rule
 // (offered once per session, a decline connects through it). An INCOMPATIBLE one - the IPC replica's own fact,
 // QRemoteObjectReplica::SignatureMismatch (IpcClient::interfaceIncompatible), never a version string - cannot carry a
 // connect at all: its replacement is required, a decline is never remembered (the next Connect asks again).
-inline MacServicePlan macServicePlan(bool installed, bool running, bool outdated, bool upgradeDeclined, bool incompatible = false)
+// Release 148 (device 205, 09.12): repairDue = the installed marker is the installer's "pending" (MacServiceInstaller.h
+// macServiceRepairDue): an install stopped the old service and never proved the new one (interrupted, bootstrap refused,
+// the service did not start or did not answer). That service is never "older but working": its install runs again, a
+// decline is never remembered and never connects through it.
+inline MacServicePlan macServicePlan(bool installed, bool running, bool outdated, bool upgradeDeclined, bool incompatible = false,
+                                     bool repairDue = false)
 {
     MacServicePlan p;
+    p.repair = installed && repairDue;
     p.required = installed && running && incompatible;
-    p.outdatedOnly = installed && running && outdated && !p.required;
-    p.needInstall = !installed || p.required || (outdated && !(p.outdatedOnly && upgradeDeclined));
+    p.outdatedOnly = installed && running && outdated && !p.required && !p.repair;
+    p.needInstall = !installed || p.required || p.repair || (outdated && !(p.outdatedOnly && upgradeDeclined));
     p.act = !running || p.needInstall;
     return p;
+}
+// Release 148: what follows the service step's worker (startSvcWorker). The wait path (installed, current, not
+// running: launchd is given ~5 s) used to go on to the connect whatever it found; the connect then waited again on the
+// next reconcile, every 5 s, for ever (device 205: the orb spun, the Scanner's button stayed in its busy state) - the
+// app has no unprivileged way to load a job launchd does not hold. Now: the service runs -> Proceed; the wait found
+// nothing -> OfferRepair (the bundled installer, one confirmation, one administrator password - the update's path);
+// the installer itself ran and the service still does not run -> Fail (one honest line; the next tap asks again,
+// never a loop of installs).
+// Review F3: runningNow is the fresh check made at decision time (the caller, on the main thread). For the wait it is
+// the only input: the worker's ok is its last poll, and a service that came up between that poll and the queued
+// callback runs - offering its reinstallation would be wrong. The installer's own verdict still counts: an installer
+// that failed left the "pending" marker, so going on would only ask for the install again.
+enum class MacServiceAfterStep { Proceed, OfferRepair, Fail };
+inline MacServiceAfterStep macServiceAfterWorker(bool ranInstaller, bool ok, bool runningNow)
+{
+    if (!ranInstaller)
+        return runningNow ? MacServiceAfterStep::Proceed : MacServiceAfterStep::OfferRepair;
+    return ok && runningNow ? MacServiceAfterStep::Proceed : MacServiceAfterStep::Fail;
+}
+// Review F2: a Connect tapped while the Scanner's service step ran waited for that step (guardedStart returns while
+// the step is in flight). After it: the service runs -> the Connect resumes; the repair declined (OfferRepair at a
+// terminal point) or the installer failed -> that Connect ends with the honest line. Resuming it would wait for
+// launchd again and offer the same repair (or the install of the "pending" marker) without a tap; nothing asks again
+// until the person taps. No intent -> nothing is pending.
+enum class MacServicePendingConnect { None, Resume, Cancel };
+inline MacServicePendingConnect macServicePendingConnectAfter(bool wantConnected, MacServiceAfterStep after)
+{
+    if (!wantConnected)
+        return MacServicePendingConnect::None;
+    return after == MacServiceAfterStep::Proceed ? MacServicePendingConnect::Resume : MacServicePendingConnect::Cancel;
 }
 // What the start does after the confirmation the plan asked for: Install (accepted - the existing install path, the
 // connect goes on by itself after it), ConnectWithOld (a compatible older service declined - wave 3), StayOff (no
@@ -1944,16 +1981,20 @@ inline bool macServiceTapAllowed(const MacServicePlan &p, bool vpnOnOrComing)
     return !(p.needInstall && vpnOnOrComing);
 }
 // What the Scanner's button would do now (QML text): "install" (no service), "update" (installed, other than
-// this app's: older or newer - the app installs its own bundled one), "start" (installed, current, not running:
-// launchd is given up to ~5 s), "none" (running and current).
-inline const char *macServiceActionName(bool installed, bool running, bool outdated)
+// this app's: older or newer - the app installs its own bundled one), "repair" (release 148: an install that did not
+// finish, or installed and current but not running - launchd is given up to ~5 s, then the bundled installer runs with
+// one administrator password: «Починить службу»; it was "start", a wait that could never load a job launchd does not
+// hold), "none" (running and current).
+inline const char *macServiceActionName(bool installed, bool running, bool outdated, bool repairDue = false)
 {
     if (!installed)
         return "install";
+    if (repairDue)
+        return "repair";
     if (outdated)
         return "update";
     if (!running)
-        return "start";
+        return "repair";
     return "none";
 }
 

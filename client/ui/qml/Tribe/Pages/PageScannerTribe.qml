@@ -64,7 +64,7 @@ PageType {
     readonly property bool blocked: block.layout === "blocked"
     // desktop service states (24, 25): the engine's existing service step (TribeEngine.scannerEnsureService(), the end
     // scannerEnsureServiceFinished(ok, detail)); the button says what the tap really does - TribeEngine.
-    // scannerServiceAction() (install | start | update | none | unsupported), read when the state is shown (it reads
+    // scannerServiceAction() (install | repair | update | none | unsupported), read when the state is shown (it reads
     // files and processes: never in a binding). Without the API: «Повторить» as the view says.
     readonly property bool isServiceReason: reason === "service_off" || reason === "service_old" || reason === "service_mismatch"
     readonly property bool hasEnsure: typeof TribeEngine !== "undefined" && typeof TribeEngine.scannerEnsureService === "function"

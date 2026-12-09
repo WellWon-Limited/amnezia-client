@@ -3,7 +3,10 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #include "MacServiceInstaller.h"
+#include "MacServiceDiag.h"
 #include "MacUpstreamGeo.h"
+#include <QDebug>
+#include <QFile>
 #include <QProcess>
 #include <QThread>
 
@@ -44,6 +47,50 @@ bool macServiceOutdated()
         if (inst == nil || inst.length == 0)
             return true;
         return ![bundled isEqualToString:inst];
+    }
+}
+
+static QString readTrimmed(NSString *path)
+{
+    NSString *v = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (v == nil)
+        return QString();
+    return QString::fromNSString([v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]);
+}
+
+bool macServiceRepairDue()
+{
+    @autoreleasepool {
+        return readTrimmed(@"/Library/PrivilegedHelperTools/TribeVPN/VERSION") == QLatin1String(kMacServicePendingMarker);
+    }
+}
+
+QJsonObject macServiceDiag()
+{
+    @autoreleasepool {
+        NSString *res = [[NSBundle mainBundle] pathForResource:@"tribe-svc" ofType:@"version"];
+        const QString bundled = res ? readTrimmed(res) : QString();
+        const QString installedMarker = readTrimmed(@"/Library/PrivilegedHelperTools/TribeVPN/VERSION");
+        const bool installed = macServiceInstalled();
+        const bool running = macServiceRunning();
+        // launchd's facts: `launchctl print` of the system domain answers an unprivileged reader (read only).
+        QProcess p;
+        p.start(QStringLiteral("/bin/launchctl"), {QStringLiteral("print"), QStringLiteral("system/Tribe-service")});
+        const bool finished = p.waitForFinished(3000);
+        if (!finished)
+            p.kill();
+        const LaunchdJobFacts launchd = parseLaunchdPrint(
+            QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError()),
+            finished ? p.exitCode() : -1, finished && p.exitStatus() == QProcess::NormalExit);
+        // Review F4: read only, and only root's own regular files (never through a symlink or a hard link) - a file
+        // planted by someone else never reaches the support reports (MacServiceDiag.h readMacServiceOwnFile).
+        auto readFile = [](const char *path, qint64 cap) {
+            return readMacServiceOwnFile(QString::fromLatin1(path), cap, /*owner=*/0);
+        };
+        return macServiceDiagJson(macServiceMarkerKind(installedMarker, bundled), installed, running, launchd,
+                                  parseMacServiceState(readFile(kMacServiceInstallFile, 8192)),
+                                  parseMacServiceState(readFile(kMacServiceStartFile, 8192)),
+                                  macServiceTail(readFile(kMacServiceInstallLog, 16384), 20, 2000));
     }
 }
 
@@ -106,14 +153,21 @@ QString macForeignVpnName()
     return QString();
 }
 
-bool macInstallServiceConfirm(QString *errOut, bool required)
+bool macInstallServiceConfirm(QString *errOut, bool required, bool repair)
 {
     @autoreleasepool {
         // ГЛАВНЫЙ поток. NSAppleScript IN-PROCESS → диалог идёт от «Tribe VPN» (а не «osascript»);
         // display dialog крутит СВОЙ модальный цикл и качает события — окно приложения живое.
         // Пароль здесь НЕ спрашиваем — привилегированная часть ушла в macInstallServiceRun (фон).
         // Round mac-E2: an incompatible running service - the same dialog, worded as required (no "connect anyway").
-        NSString *src = required
+        // Release 148: the repair of a service that is installed but does not start (or whose install did not finish) -
+        // the same bundled installer and password; its own button names the action.
+        NSString *src = repair
+            ? @"button returned of (display dialog \"Служба VPN приложения «Tribe VPN» установлена, но не запускается. "
+               "Приложение переустановит её — сейчас потребуется пароль администратора Mac.\" "
+               "with title \"Починить службу Tribe VPN\" buttons {\"Отмена\", \"Починить службу\"} "
+               "default button \"Починить службу\" with icon note)"
+            : required
             ? @"button returned of (display dialog \"Эта версия «Tribe VPN» работает только с обновлённой системной "
                "службой VPN — без обновления подключиться нельзя. Сейчас потребуется пароль администратора Mac.\" "
                "with title \"Обновление службы Tribe VPN\" buttons {\"Отмена\", \"Продолжить\"} "
@@ -126,9 +180,11 @@ bool macInstallServiceConfirm(QString *errOut, bool required)
         NSAppleScript *as = [[NSAppleScript alloc] initWithSource:src];
         NSAppleEventDescriptor *res = [as executeAndReturnError:&asErr];
         // -128 = отмена; любой другой исход без «Продолжить» трактуем так же.
-        if (asErr != nil || res == nil || ![[res stringValue] isEqualToString:@"Продолжить"]) {
+        NSString *go = repair ? @"Починить службу" : @"Продолжить";
+        if (asErr != nil || res == nil || ![[res stringValue] isEqualToString:go]) {
             if (errOut)
-                *errOut = required ? QStringLiteral("Без обновления службы VPN подключиться нельзя")
+                *errOut = repair     ? QStringLiteral("Без службы VPN подключиться нельзя")
+                        : required ? QStringLiteral("Без обновления службы VPN подключиться нельзя")
                                    : QStringLiteral("Установка службы VPN отменена");
             return false;
         }
@@ -172,11 +228,24 @@ bool macInstallServiceRun(QString *errOut)
         NSAppleScript *as = [[NSAppleScript alloc] initWithSource:src];
         [as executeAndReturnError:&asErr];
         if (asErr != nil) {
-            // -128 = пользователь отменил промпт пароля.
+            // -128 = пользователь отменил промпт пароля. Release 148: a positive number is the installer's own exit
+            // status (`do shell script` reports it as the error number): 3 bootstrap refused, 4 not started, 5 started
+            // but never said ready, 6 marker not written - the service is installed and does not run (the marker
+            // stays "pending": the next tap repairs); 7 / 1 - the files were not replaced. Never «нет прав
+            // администратора» for those: the password was accepted.
             NSNumber *code = asErr[@"NSAppleScriptErrorNumber"];
-            if (errOut) *errOut = (code.intValue == -128)
-                ? QStringLiteral("Установка службы VPN отменена")
-                : QStringLiteral("Не удалось установить службу VPN (нет прав администратора)");
+            const int c = code.intValue;
+            if (errOut) {
+                if (c == -128)
+                    *errOut = QStringLiteral("Установка службы VPN отменена");
+                else if (c >= 3 && c <= 6)
+                    *errOut = QStringLiteral("Служба VPN установлена, но не запустилась");
+                else if (c == 1 || c == 7)
+                    *errOut = QStringLiteral("Не удалось установить службу VPN");
+                else
+                    *errOut = QStringLiteral("Не удалось установить службу VPN (нет прав администратора)");
+            }
+            qWarning() << "[svc] installer failed code=" << c;
             return false;
         }
 
