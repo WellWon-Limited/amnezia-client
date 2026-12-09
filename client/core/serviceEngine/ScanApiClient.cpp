@@ -563,6 +563,26 @@ void ScanApiClient::sendOnScanManager(IScanHttp::Request rq, IScanHttp::DoneFn d
     m_http->send(rq, std::move(done));
 }
 
+void ScanApiClient::probeOnScanManager(const ProbeRunner &runner, UpstreamLeaseClient::ProbeRequest rq,
+                                       std::function<void(const UpstreamProbeFacts &)> done)
+{
+    const ScanNamRef nam = requestNam(); // now: this send's manager, read inside the runner's call only
+    if (nam.named() && !nam) {
+        // A named manager that is gone (retired since) is no manager: not run - the runner's nullptr would be the app's
+        // manager - and answered as a request our own transition cut (no HTTP answer), never from inside this call.
+        UpstreamProbeFacts f;
+        f.bytesRequested = rq.bytes;
+        f.nonce = rq.nonce;
+        QTimer::singleShot(0, this, [done, f]() {
+            if (done)
+                done(f);
+        });
+        return;
+    }
+    rq.nam = nam.get();
+    runner(rq, std::move(done));
+}
+
 void ScanApiClient::emitLog(const QString &line) const
 {
     if (log)
@@ -984,7 +1004,7 @@ void ScanApiClient::fetchCandidates(const QString &networkKey, const QString &sc
     rq.body = QJsonDocument(body).toJson(QJsonDocument::Compact);
     rq.maxBytes = costBytes;
     QPointer<ScanApiClient> self(this);
-    m_http->send(rq, [self, done](const IScanHttp::Response &r) {
+    sendOnScanManager(rq, [self, done](const IScanHttp::Response &r) { // a request of the scan (review F2, rel 148)
         Candidates c;
         c.bytes = r.bytes;
         c.status = r.status;
@@ -1396,9 +1416,8 @@ void ScanApiClient::liveProbe(const QString &probeBase, const QString &scanToken
     data.nonce = scanProbeNonce();
     QPointer<ScanApiClient> self(this);
     ProbeRunner runner = m_probe;
-    // ownNamPerScan: the scan's own manager as it is now (nullptr = the app's), read inside the runner's call only.
-    warm.nam = requestNam().get();
-    runner(warm, [self, runner, data, costBytes, done, cancel](const UpstreamProbeFacts &w) {
+    // ownNamPerScan: each of the two requests names the scan's manager as it is at its own send (probeOnScanManager).
+    probeOnScanManager(runner, warm, [self, runner, data, costBytes, done, cancel](const UpstreamProbeFacts &w) {
         ScanProbeFacts f;
         f.stage = ScanStage::Data;
         f.bytesRequested = data.bytes;
@@ -1430,11 +1449,21 @@ void ScanApiClient::liveProbe(const QString &probeBase, const QString &scanToken
                 done(f);
             return;
         }
+        if (!self) {
+            // The scan's client is gone: nothing can name the scan's manager now - the data request is never launched
+            // (without a name it would go on the app's manager); no verdict.
+            f.error = ScanProbeError::Cancelled;
+            f.durationMs = w.elapsedMs >= 0 ? int(w.elapsedMs) : -1;
+            f.spentBytes = w.wireBytes + base;
+            if (done)
+                done(f);
+            return;
+        }
         UpstreamLeaseClient::ProbeRequest second = data;
-        second.nam = self ? self->requestNam().get() : nullptr; // the scan's manager NOW (replaced on a tunnel transition)
         if (data.maxWireBytes >= 0)
             second.maxWireBytes = qMax<qint64>(0, data.maxWireBytes - w.wireBytes);
-        runner(second, [self, w, data, f, costBytes, done](const UpstreamProbeFacts &d) mutable {
+        // the scan's manager NOW (replaced on a tunnel transition)
+        self->probeOnScanManager(runner, second, [self, w, data, f, costBytes, done](const UpstreamProbeFacts &d) mutable {
             f.httpStatus = d.httpStatus;
             f.rttMs = d.ttfbMs >= 0 ? int(d.ttfbMs) : -1;
             f.t64Ms = (d.elapsedMs >= 0 && d.ttfbMs >= 0) ? int(d.elapsedMs - d.ttfbMs) : -1;

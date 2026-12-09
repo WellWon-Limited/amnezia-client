@@ -2719,6 +2719,13 @@ void TribeScanner::tunnelTransition(bool established, bool cellularOrUnknown)
         m_m.noteTunnelPath(cellularOrUnknown); // amendment A-2: the tunnel's outer path (read under splitPathBudget)
     if (m_scanNam)
         retireScanNam(true, "tunnel");
+    // Review F1 (rel 148): the manager the closed screen's survivors drain on rides the old path too - retired with the
+    // scan's; a late request of the closed screen gets one of its own on the new path (scanNetworkManager).
+    if (QNetworkAccessManager *const closing = m_closingNam.get()) {
+        emitLog(QStringLiteral("scan network manager retired: tunnel (closed screen)"));
+        scanRetireNetworkManager(closing, true);
+    }
+    m_closingNam.clear();
 }
 
 void TribeScanner::suspendForBackground()

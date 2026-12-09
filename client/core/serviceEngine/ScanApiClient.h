@@ -431,6 +431,11 @@ private:
     // THE way a request of the scan goes out (manifest, token, probe-batch, release, outcomes - first sends and resends):
     // on the scan's manager as it is at this moment. The request a resend keeps never names one (ScanNamRef).
     void sendOnScanManager(IScanHttp::Request rq, IScanHttp::DoneFn done);
+    // The same rule for the live probe's two requests (review F3, rel 148): the runner's ProbeRequest::nam is a plain
+    // pointer whose nullptr means the app's manager, so a named reference is never reduced to it - a request naming a
+    // manager that is gone is not run at all and ends as one our own transition cut.
+    void probeOnScanManager(const ProbeRunner &runner, UpstreamLeaseClient::ProbeRequest rq,
+                            std::function<void(const UpstreamProbeFacts &)> done);
 };
 
 // The store key of the list of network keys with a stored manifest (for revision drops).
