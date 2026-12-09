@@ -23,6 +23,7 @@
 #include <QSaveFile>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
@@ -117,6 +118,33 @@ bool scanGunzip(const QByteArray &in, qint64 maxOut, QByteArray *out)
     return true;
 }
 
+// The life mark of a scan manager (ScanNamRef): a plain child object of it, made with its first reference. It dies on
+// this thread only - deleted here when the manager's life ends (scanNamEndLife), or with the manager when its parent
+// deletes it - so a QPointer of the mark is exact where a QPointer of the manager (destroyed on the retirement thread)
+// is not.
+static constexpr char kScanNamLifeMark[] = "tribeScanNamLife";
+static constexpr char kScanNamLifeOver[] = "tribeScanNamLifeOver"; // property: no reference is made of it any more
+
+ScanNamRef::ScanNamRef(QNetworkAccessManager *nam) : m_nam(nam)
+{
+    if (!nam || nam->thread() != QThread::currentThread() || nam->property(kScanNamLifeOver).toBool())
+        return;
+    QObject *mark = nam->findChild<QObject *>(QLatin1String(kScanNamLifeMark), Qt::FindDirectChildrenOnly);
+    if (!mark) {
+        mark = new QObject(nam);
+        mark->setObjectName(QLatin1String(kScanNamLifeMark));
+    }
+    m_life = mark;
+}
+
+// The manager's life ends: every ScanNamRef of it reads null from here on (this thread, now), and none is made again.
+static void scanNamEndLife(QNetworkAccessManager *nam)
+{
+    nam->setProperty(kScanNamLifeOver, true);
+    QObject *const mark = nam->findChild<QObject *>(QLatin1String(kScanNamLifeMark), Qt::FindDirectChildrenOnly);
+    delete mark; // here and now (never deleteLater): the references read null before this returns
+}
+
 QNetworkAccessManager *scanNetworkManagerLike(const QNetworkAccessManager *engine, QObject *parent)
 {
     auto *n = new QNetworkAccessManager(parent);
@@ -139,6 +167,9 @@ static void scanDestroyNetworkManager(QNetworkAccessManager *nam)
 {
     if (nam->property("tribeScanNamRetired").toBool())
         return;
+    // Its replies are taken down from here and it leaves this thread: nothing may name it any more (ScanNamRef) - a
+    // request started on it now would lose its reply without an answer, and after the move it is not ours to touch.
+    scanNamEndLife(nam);
     const QList<QNetworkReply *> left = nam->findChildren<QNetworkReply *>(Qt::FindDirectChildrenOnly);
     if (!left.isEmpty()) {
         for (QNetworkReply *r : left) {
@@ -170,6 +201,9 @@ void scanRetireNetworkManager(QNetworkAccessManager *nam, bool abortNow)
         return false;
     };
     if (abortNow) {
+        // Nothing names it from this moment (ScanNamRef): what its aborted requests' owners send again - at once or on
+        // a timer - goes out on the scan's manager of that moment, and nothing new starts on this one.
+        scanNamEndLife(nam);
         // Queued: an abort finishes the reply synchronously, and its owner must never be re-entered from inside
         // another request's send (IScanHttp: done never from inside send()).
         QMetaObject::invokeMethod(
@@ -221,11 +255,15 @@ void ScanQnamHttp::send(const Request &asked, DoneFn done)
     if (!hasEncoding)
         rq.headers << qMakePair(QByteArrayLiteral("Accept-Encoding"), QByteArrayLiteral("gzip"));
     const qint64 sentBytes = scanHttpRequestBytes(rq);
-    QNetworkAccessManager *const nam = rq.nam ? rq.nam : m_nam.data(); // ownNamPerScan: the scan's own manager
+    // ownNamPerScan: the scan's own manager when the request names one. A named manager that is gone (retired since) is
+    // no manager: the request is not sent - on the app's manager neither - and ends as one our own transition cut.
+    QNetworkAccessManager *const nam = rq.nam.named() ? rq.nam.get() : m_nam.data();
     if (!nam || rq.url.isEmpty() || (rq.maxBytes >= 0 && sentBytes > rq.maxBytes)) {
-        QTimer::singleShot(0, this, [done, rq, sentBytes]() {
+        const bool managerGone = rq.nam.named() && !nam;
+        QTimer::singleShot(0, this, [done, rq, sentBytes, managerGone]() {
             Response r;
             r.cut = rq.maxBytes >= 0 && sentBytes > rq.maxBytes;
+            r.canceled = managerGone && !r.cut;
             r.bytes = 0; // nothing was sent
             if (done)
                 done(r);
@@ -519,6 +557,12 @@ void ScanApiClient::setNetworkManager(QNetworkAccessManager *nam)
 
 QString ScanApiClient::base() const { return trimBase(m_apiBase ? m_apiBase() : QString()); }
 
+void ScanApiClient::sendOnScanManager(IScanHttp::Request rq, IScanHttp::DoneFn done)
+{
+    rq.nam = requestNam(); // now: this send's manager (a resend never inherits the one of the try before)
+    m_http->send(rq, std::move(done));
+}
+
 void ScanApiClient::emitLog(const QString &line) const
 {
     if (log)
@@ -667,7 +711,6 @@ void ScanApiClient::manifestGet(std::shared_ptr<ManifestRun> run, bool condition
         return;
     }
     IScanHttp::Request rq;
-    rq.nam = requestNam();
     QUrl url(b + QStringLiteral("/v1/scan/manifest"));
     QUrlQuery q;
     q.addQueryItem(QStringLiteral("network_key"), scanNetworkKeyValid(run->networkKey) ? run->networkKey : QStringLiteral("unknown"));
@@ -678,7 +721,7 @@ void ScanApiClient::manifestGet(std::shared_ptr<ManifestRun> run, bool condition
         rq.headers << qMakePair(QByteArrayLiteral("If-None-Match"), run->stored.etag);
     rq.maxBytes = run->left();
     QPointer<ScanApiClient> self(this);
-    m_http->send(rq, [self, run, conditional](const IScanHttp::Response &r) {
+    sendOnScanManager(rq, [self, run, conditional](const IScanHttp::Response &r) {
         if (!self)
             return;
         run->spent += r.bytes;
@@ -752,13 +795,12 @@ bool ScanApiClient::retryCanceled(std::shared_ptr<ManifestRun> run, const IScanH
 void ScanApiClient::manifestToken(std::shared_ptr<ManifestRun> run)
 {
     IScanHttp::Request rq;
-    rq.nam = requestNam();
     rq.method = QByteArrayLiteral("POST");
     rq.url = base() + QStringLiteral("/v1/scan/token");
     rq.headers << qMakePair(QByteArrayLiteral("Authorization"), bearer(m_deviceToken ? m_deviceToken() : QString()));
     rq.maxBytes = run->left();
     QPointer<ScanApiClient> self(this);
-    m_http->send(rq, [self, run](const IScanHttp::Response &r) {
+    sendOnScanManager(rq, [self, run](const IScanHttp::Response &r) {
         if (!self)
             return;
         run->spent += r.bytes;
@@ -1008,7 +1050,6 @@ std::unique_ptr<ScanSeatBatch> ScanApiClient::probeBatch(const QStringList &prof
     for (const QString &p : ids)
         arr << p;
     IScanHttp::Request rq;
-    rq.nam = requestNam();
     rq.method = QByteArrayLiteral("POST");
     rq.url = b + QStringLiteral("/v1/upstream/lease/probe-batch");
     rq.headers << qMakePair(QByteArrayLiteral("Authorization"), bearer(token))
@@ -1024,7 +1065,7 @@ void ScanApiClient::sendBatch(std::shared_ptr<ScanSeatBatch::State> st, IScanHtt
 {
     rq.maxBytes = st->cost < 0 ? -1 : qMax<qint64>(0, st->cost - st->spent); // the batch's cut covers every send
     QPointer<ScanApiClient> self(this);
-    m_http->send(rq, [self, st, rq, attempt](const IScanHttp::Response &r) {
+    sendOnScanManager(rq, [self, st, rq, attempt](const IScanHttp::Response &r) {
         st->spent += r.bytes;
         const bool again = st->owned && scanRetryCanceledRequest(r.status, r.canceled, attempt)
                            && (st->cost < 0 || st->cost - st->spent > 0);
@@ -1158,7 +1199,6 @@ void ScanApiClient::releaseLeases(const QStringList &leaseIds, qint64 costBytes,
         return;
     }
     IScanHttp::Request rq;
-    rq.nam = requestNam();
     rq.method = QByteArrayLiteral("POST");
     rq.url = b + QStringLiteral("/v1/upstream/lease/probe-batch/release");
     rq.headers << qMakePair(QByteArrayLiteral("Authorization"), bearer(token))
@@ -1189,7 +1229,7 @@ void ScanApiClient::sendRelease(const IScanHttp::Request &rq, int leases, int at
     IScanHttp::Request cur = rq;
     if (rq.maxBytes >= 0)
         cur.maxBytes = qMax<qint64>(0, rq.maxBytes - spent);
-    m_http->send(cur, [self, rq, leases, attempt, spent, spacedMs, done, bgKey](const IScanHttp::Response &r) {
+    sendOnScanManager(cur, [self, rq, leases, attempt, spent, spacedMs, done, bgKey](const IScanHttp::Response &r) {
         const qint64 total = spent + r.bytes;
         if (!self) {
             if (bgKey)
@@ -1264,14 +1304,13 @@ void ScanApiClient::sendOutcomes(const QString &networkKey, const QList<ScanOutc
             return;
         }
         IScanHttp::Request rq;
-        rq.nam = self->requestNam();
         rq.method = QByteArrayLiteral("POST");
         rq.url = b + QStringLiteral("/v1/telemetry/path-outcomes");
         rq.headers << qMakePair(QByteArrayLiteral("Authorization"), bearer(token))
                    << qMakePair(QByteArrayLiteral("Content-Type"), QByteArrayLiteral("application/json"));
         rq.body = QJsonDocument(batches.at(i)).toJson(QJsonDocument::Compact);
         rq.maxBytes = costBytes < 0 ? -1 : costBytes - *spent;
-        self->m_http->send(rq, [self, spent, next, i, done](const IScanHttp::Response &r) {
+        self->sendOnScanManager(rq, [self, spent, next, i, done](const IScanHttp::Response &r) {
             *spent += r.bytes;
             if (self)
                 self->emitLog(QStringLiteral("outcomes status=%1 bytes=%2").arg(r.status).arg(r.bytes));
@@ -1347,17 +1386,18 @@ void ScanApiClient::liveProbe(const QString &probeBase, const QString &scanToken
     warm.nonce = scanProbeNonce();
     warm.profileId = profileIdValid(profileId) ? profileId : QString();
     warm.timeoutMs = timeoutMs;
-    warm.nam = requestNam(); // ownNamPerScan: the scan's own manager (nullptr = the app's)
     warm.cancel = cancel;
     // The allowance is enforced on the wire (review F2): one TLS estimate, then the warm request may use the
     // rest, the data request what the warm one left; what is reported is what was read, never clamped.
     const qint64 wireLeft = costBytes < 0 ? -1 : qMax<qint64>(0, costBytes - kScanTlsOverheadBytes);
     warm.maxWireBytes = wireLeft;
-    UpstreamLeaseClient::ProbeRequest data = warm;
+    UpstreamLeaseClient::ProbeRequest data = warm; // kept for the second request: names no manager (ScanNamRef)
     data.bytes = bytes;
     data.nonce = scanProbeNonce();
     QPointer<ScanApiClient> self(this);
     ProbeRunner runner = m_probe;
+    // ownNamPerScan: the scan's own manager as it is now (nullptr = the app's), read inside the runner's call only.
+    warm.nam = requestNam().get();
     runner(warm, [self, runner, data, costBytes, done, cancel](const UpstreamProbeFacts &w) {
         ScanProbeFacts f;
         f.stage = ScanStage::Data;
@@ -1391,7 +1431,7 @@ void ScanApiClient::liveProbe(const QString &probeBase, const QString &scanToken
             return;
         }
         UpstreamLeaseClient::ProbeRequest second = data;
-        second.nam = self ? self->requestNam() : nullptr; // the scan's manager NOW (replaced on a tunnel transition)
+        second.nam = self ? self->requestNam().get() : nullptr; // the scan's manager NOW (replaced on a tunnel transition)
         if (data.maxWireBytes >= 0)
             second.maxWireBytes = qMax<qint64>(0, data.maxWireBytes - w.wireBytes);
         runner(second, [self, w, data, f, costBytes, done](const UpstreamProbeFacts &d) mutable {

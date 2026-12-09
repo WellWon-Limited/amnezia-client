@@ -6,6 +6,7 @@
 // proves the production QNAM layer cuts an answer at its reservation.
 // Build + run: tests/build_scanner_facade.sh (--mutate: the coordinator rule breaks, each must fail here).
 
+#include "../NetAwait.h" // apiRetirementThread: where a retired scan manager is destroyed
 #include "../ScanApiClient.h"
 #include "../TribeScanner.h"
 
@@ -22,6 +23,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPointer>
+#include <QSemaphore>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QThread>
@@ -525,7 +527,7 @@ struct FakeHttp : IScanHttp {
             bytes = r.maxBytes;
         }
         resp.bytes = bytes;
-        sent << Sent{r, resp, r.nam ? r.nam->objectName() : QString()};
+        sent << Sent{r, resp, r.nam ? r.nam.get()->objectName() : QString()};
         totalBytes += bytes;
         const QString path = QUrl(r.url).path();
         const int lat = path == QLatin1String("/v1/scan/manifest") ? server->manifestLatency
@@ -5044,6 +5046,25 @@ static bool waitNamsGone(const QList<QPointer<QNetworkAccessManager>> &nams)
     return allGone();
 }
 
+// Holds the retirement thread busy while it lives: a manager handed over for destruction provably still exists (a
+// QPointer of it reads non-null) - the window in which ~QNetworkAccessManager joins its HTTP thread on a device.
+struct RetirementHold {
+    std::shared_ptr<QSemaphore> leave = std::make_shared<QSemaphore>();
+    RetirementHold()
+    {
+        auto entered = std::make_shared<QSemaphore>();
+        auto *onThread = new QObject;
+        onThread->moveToThread(apiRetirementThread());
+        QMetaObject::invokeMethod(onThread, [entered, leave = leave, onThread]() {
+            entered->release();
+            leave->acquire();
+            onThread->deleteLater();
+        }, Qt::QueuedConnection);
+        entered->acquire();
+    }
+    ~RetirementHold() { leave->release(); }
+};
+
 struct NamDeathWatch {
     std::shared_ptr<std::atomic<QThread *>> where = std::make_shared<std::atomic<QThread *>>(nullptr);
     explicit NamDeathWatch(QObject *nam)
@@ -5260,10 +5281,10 @@ static void caseProcessOwnNam()
         CHECK(firstSent >= 2 && !w.liveProbes.isEmpty());
         if (!on) {
             for (const FakeHttp::Sent &x : w.http.sent)
-                CHECK(x.req.nam == nullptr); // release 140: the app's manager
+                CHECK(!x.req.nam.named()); // release 140: the app's manager
             for (const auto &lp : w.liveProbes)
                 CHECK(lp.nam == nullptr);
-            CHECK(made.isEmpty() && w.s->scanNetworkManager() == nullptr);
+            CHECK(made.isEmpty() && !w.s->scanNetworkManager().named());
             continue;
         }
         CHECK_EQ(made.size(), 1);
@@ -5709,7 +5730,7 @@ static void caseRetiredNamKeepsItsSurvivor()
     QPointer<QNetworkAccessManager> nam(new QNetworkAccessManager(&owner));
     ScanQnamHttp http(nullptr);
     IScanHttp::Request rq;
-    rq.nam = nam.data();
+    rq.nam = ScanNamRef(nam.data());
     rq.url = QStringLiteral("http://127.0.0.1:%1/v1/upstream/lease/probe-batch").arg(srv.serverPort());
     rq.maxBytes = 100000;
     rq.timeoutMs = 5000;
@@ -5720,7 +5741,7 @@ static void caseRetiredNamKeepsItsSurvivor()
         if (!nam)
             return;
         IScanHttp::Request r2 = rq; // the survivor, sent at once from the answer
-        r2.nam = nam.data();
+        r2.nam = ScanNamRef(nam.data());
         r2.url = QStringLiteral("http://127.0.0.1:%1/v1/upstream/lease/probe-batch/release").arg(srv.serverPort());
         http.send(r2, [&](const IScanHttp::Response &r) {
             got2 = r;
@@ -5736,6 +5757,246 @@ static void caseRetiredNamKeepsItsSurvivor()
     CHECK(first && second);
     CHECK_EQ(got2.status, 200); // not aborted by a deletion under it
     CHECK(death.goneOffThisThread()); // then it went - on the retirement thread
+}
+
+// Device round of 09.12 (Redmi, Android 16, 5.1.117 build 147, process mode; 19:47:45 SIGBUS in QNetworkAccessManager::post
+// <- ScanQnamHttp::send <- ScanApiClient::sendRelease <- QTimer): the "Replace server" tap brought a tunnel up while a seat release was
+// in flight; the transition retired the scan's manager (its replies aborted, then deleted on the retirement thread), the release
+// answered "canceled" and its resend, 300 ms later, posted on the manager the FIRST send had named. The rule (ScanNamRef): a
+// request of the scan names its manager when it is sent - every send, the resends too - so the resend goes out on the scan's
+// manager of that moment (the new path), never on the retired one and never on the app's. The same for a probe batch's resend
+// (1500 ms). The production layers on real managers.
+static void caseResendAfterManagerRetired()
+{
+    for (const bool batch : {false, true}) {
+        g_case = batch ? QStringLiteral("batch_resend_after_manager_retired") : QStringLiteral("release_resend_after_manager_retired");
+        QTcpServer srv;
+        CHECK(srv.listen(QHostAddress::LocalHost, 0));
+        int requests = 0;
+        QObject::connect(&srv, &QTcpServer::newConnection, [&srv, &requests, batch]() {
+            while (QTcpSocket *c = srv.nextPendingConnection()) {
+                QObject::connect(c, &QTcpSocket::readyRead, c, [c, &requests, batch]() {
+                    if (!c->readAll().contains("\r\n\r\n"))
+                        return;
+                    if (++requests == 1)
+                        return; // the first try: no answer - the transition below cuts it
+                    c->write(batch ? "HTTP/1.1 404 Not Found\r\nX-Tribe-Api: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                   : "HTTP/1.1 204 No Content\r\nX-Tribe-Api: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    c->disconnectFromHost();
+                });
+            }
+        });
+        QObject owner;
+        QNetworkAccessManager app; // the app's manager: nothing of the scan may ride it
+        int onApp = 0, onFirst = 0, onSecond = 0;
+        QObject::connect(&app, &QNetworkAccessManager::finished, &app, [&onApp]() { ++onApp; });
+        auto *first = new QNetworkAccessManager(&owner);
+        QObject::connect(first, &QNetworkAccessManager::finished, first, [&onFirst]() { ++onFirst; });
+        const NamDeathWatch death(first);
+        ScanNamRef current(first);
+        const ScanNamRef firstRef = current;
+        int asked = 0;
+        bool firstGoneAtResend = false;
+        ScanQnamHttp http(&app);
+        MemStore store;
+        ScanApiClient api(&http, &store);
+        QStringList logs;
+        api.log = [&logs](const QString &l) { logs << l; };
+        const QString base = QStringLiteral("http://127.0.0.1:%1").arg(srv.serverPort());
+        api.configure([base]() { return base; }, []() { return QStringLiteral("00"); }, []() { return QStringLiteral("device-token"); });
+        api.setRequestNetworkManager([&current, &asked, &firstGoneAtResend, &death]() {
+            if (++asked == 2)
+                firstGoneAtResend = death.where->load() != nullptr;
+            return current;
+        });
+        bool done = false;
+        QString failCode;
+        std::unique_ptr<ScanSeatBatch> seats;
+        if (batch)
+            seats = api.probeBatch({QStringLiteral("0123456789abcdef")}, false, 400000, 400000, [&](const ScanApiClient::Batch &b) {
+                done = true;
+                failCode = b.failCode;
+            });
+        else
+            api.releaseLeases({QStringLiteral("LEASEIDLEASEIDLEASEIDLEASEID9101")}, 100000, [&done](qint64) { done = true; });
+        CHECK_EQ(asked, 1);
+        QElapsedTimer t;
+        t.start();
+        while (requests < 1 && t.elapsed() < 3000)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        CHECK_EQ(requests, 1);
+        // The tunnel transition, as TribeScanner::tunnelTransition + the next scanNetworkManager(): the scan's manager is
+        // retired (its replies aborted), what goes out from now on has a fresh one.
+        auto *second = new QNetworkAccessManager(&owner);
+        QObject::connect(second, &QNetworkAccessManager::finished, second, [&onSecond]() { ++onSecond; });
+        current = ScanNamRef(second);
+        scanRetireNetworkManager(first, true);
+        CHECK(firstRef.named() && !firstRef); // nothing names the retired one from this moment (its abort is still queued)
+        CHECK(death.goneOffThisThread());     // the cut try ended and its manager went...
+        CHECK(!done && onFirst == 1);
+        t.restart();
+        while (!done && t.elapsed() < 6000)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        CHECK(done);
+        CHECK_EQ(requests, 2); // the resend reached the server...
+        CHECK_EQ(onSecond, 1); // ...on the scan's manager of that moment,
+        CHECK_EQ(asked, 2);    // asked for again at the resend
+        CHECK(firstGoneAtResend); // (the device's order: the first try's manager was deleted before the resend's timer),
+        CHECK_EQ(onApp, 0);    // never on the app's
+        bool resent = false;
+        for (const QString &l : logs)
+            resent = resent || l.contains(QLatin1String("canceled=1 resend=1"));
+        CHECK(resent);
+        if (batch)
+            CHECK_EQ(failCode, QStringLiteral("disabled")); // the resend's own answer (404) decided, not the cut
+        seats.reset();
+    }
+}
+
+// ScanNamRef: the one way a scan manager is named. It reads null on this thread from the moment the manager is not to be
+// used - retired with its replies aborted (before the queued abort runs), its destruction begun (while the object still
+// exists on the retirement thread: a QPointer of it does not see that), or deleted by its parent - and a request that names a
+// manager which is gone is not sent at all: not on the app's manager either, answered as cut by our own transition.
+static void caseScanNamRef()
+{
+    g_case = QStringLiteral("scan_nam_ref");
+    QObject owner;
+    CHECK(!ScanNamRef().named() && !ScanNamRef() && ScanNamRef().get() == nullptr); // unnamed = the app's manager
+    { // retired with its replies aborted: null before the call returns; none is made of it afterwards
+        auto *n = new QNetworkAccessManager(&owner);
+        const ScanNamRef a(n), b(n);
+        CHECK(a.get() == n && b.get() == n && a.named());
+        const NamDeathWatch death(n);
+        scanRetireNetworkManager(n, true);
+        CHECK(!death.where->load());            // still here: its abort and destruction are queued
+        CHECK(!a && !b && a.named());           // and nothing names it any more
+        CHECK(!ScanNamRef(n) && ScanNamRef(n).named());
+        CHECK(death.goneOffThisThread());
+    }
+    { // retired idle: its destruction begins inside the call - null at once, while the object still exists over there
+        auto *n = new QNetworkAccessManager(&owner);
+        const ScanNamRef a(n);
+        const QPointer<QNetworkAccessManager> plain(n);
+        const NamDeathWatch death(n);
+        {
+            const RetirementHold hold;
+            scanRetireNetworkManager(n, false);
+            CHECK(!plain.isNull() && !death.where->load()); // a QPointer still reads it (the device's window)
+            CHECK(!a && a.named());                         // the reference does not
+        }
+        CHECK(death.goneOffThisThread());
+    }
+    { // retired with a request running: usable until that one ended (review R4), then null
+        QTcpServer srv;
+        CHECK(srv.listen(QHostAddress::LocalHost, 0));
+        QList<QPointer<QTcpSocket>> held;
+        QObject::connect(&srv, &QTcpServer::newConnection, [&srv, &held]() {
+            while (QTcpSocket *c = srv.nextPendingConnection())
+                held << QPointer<QTcpSocket>(c);
+        });
+        auto *n = new QNetworkAccessManager(&owner);
+        const ScanNamRef a(n);
+        QPointer<QNetworkReply> running(n->get(QNetworkRequest(QUrl(QStringLiteral("http://127.0.0.1:%1/x").arg(srv.serverPort())))));
+        QObject::connect(running.data(), &QNetworkReply::finished, running.data(), &QObject::deleteLater);
+        const NamDeathWatch death(n);
+        scanRetireNetworkManager(n, false);
+        QElapsedTimer t;
+        t.start();
+        while ((held.isEmpty() || !held.first() || held.first()->bytesAvailable() == 0) && t.elapsed() < 3000)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        CHECK(!held.isEmpty() && a.get() == n); // its request runs: the survivors may still use it
+        for (const auto &c : held)
+            if (c) {
+                c->write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                c->disconnectFromHost();
+            }
+        CHECK(death.goneOffThisThread());
+        CHECK(!a);
+    }
+    { // deleted by its parent, on this thread
+        auto *parent = new QObject;
+        auto *n = new QNetworkAccessManager(parent);
+        const ScanNamRef a(n);
+        CHECK(a.get() == n);
+        delete parent;
+        CHECK(!a && a.named());
+    }
+    { // a request naming a manager that is gone: not sent on anything, cut by our own transition, answered queued
+        QTcpServer srv;
+        CHECK(srv.listen(QHostAddress::LocalHost, 0));
+        int connections = 0;
+        QObject::connect(&srv, &QTcpServer::newConnection, [&srv, &connections]() {
+            while (QTcpSocket *c = srv.nextPendingConnection()) {
+                ++connections;
+                c->abort();
+            }
+        });
+        QNetworkAccessManager app;
+        ScanQnamHttp http(&app);
+        auto *n = new QNetworkAccessManager(&owner);
+        IScanHttp::Request rq;
+        rq.nam = ScanNamRef(n);
+        rq.url = QStringLiteral("http://127.0.0.1:%1/v1/upstream/lease/probe-batch/release").arg(srv.serverPort());
+        rq.maxBytes = 100000;
+        const NamDeathWatch death(n);
+        scanRetireNetworkManager(n, true);
+        int answers = 0;
+        IScanHttp::Response got;
+        got.status = -1;
+        http.send(rq, [&](const IScanHttp::Response &r) {
+            ++answers;
+            got = r;
+        });
+        CHECK_EQ(answers, 0); // never from inside send()
+        CHECK(app.findChildren<QNetworkReply *>().isEmpty()); // nothing went out on the app's manager
+        QElapsedTimer t;
+        t.start();
+        while (answers == 0 && t.elapsed() < 3000)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        CHECK_EQ(answers, 1);
+        CHECK(got.status == 0 && got.canceled && !got.cut && got.bytes == 0);
+        CHECK(death.goneOffThisThread());
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        CHECK_EQ(connections, 0);
+        CHECK(app.findChildren<QNetworkReply *>().isEmpty());
+    }
+}
+
+// The closed screen (review R4) never hands out a manager whose destruction began: after close the closing manager is handed
+// to the retirement thread - while it still exists there (held), the next request of the closed screen (a seat release after a
+// late answer) gets a manager of its own, never that one.
+static void caseProcessClosedScreenNeverRetiredNam()
+{
+    g_case = QStringLiteral("process_closed_screen_never_retired_nam");
+    World w(capsAndroidProcess());
+    w.host.gen = kScanServiceGen;
+    w.host.genKnown = true;
+    w.start();
+    QList<QPointer<QNetworkAccessManager>> made;
+    w.s->onNetworkManager = [&made](QNetworkAccessManager *n) { made << QPointer<QNetworkAccessManager>(n); };
+    w.s->setNetworkManagerFactory([](QObject *parent) { return new QNetworkAccessManager(parent); });
+    w.s->setPolicy(ScanProcessPolicy::all(true));
+    w.s->open();
+    w.run(20000);
+    CHECK_EQ(w.phase(), QStringLiteral("done"));
+    const ScanNamRef beforeClose = w.s->scanNetworkManager(); // the shown scan's manager
+    CHECK(beforeClose && !made.isEmpty());
+    const QPointer<QNetworkAccessManager> closing(beforeClose.get());
+    const int madeAtClose = int(made.size());
+    {
+        const RetirementHold hold;
+        w.s->close(); // nothing of it in flight: its destruction begins here
+        CHECK(!closing.isNull());             // it still exists (on the retirement thread, held)...
+        CHECK(!beforeClose);                  // ...and nothing names it
+        const ScanNamRef survivor = w.s->scanNetworkManager(); // what a late request of the closed screen would get
+        CHECK(survivor && survivor.get() != closing.data());
+        CHECK_EQ(int(made.size()), madeAtClose + 1); // one of its own
+        const ScanNamRef again = w.s->scanNetworkManager();
+        CHECK(again.get() == survivor.get());       // the same one while it lives
+    }
+    w.run(100);
+    flushDeletes();
+    CHECK(waitNamsGone(made));
 }
 
 // The scan's manager copies the app manager's settings (never its connections); retiring it.
@@ -5951,6 +6212,9 @@ int main(int argc, char **argv)
     caseProcessPinKindMove();
     caseProcessCloseDuringManifestChain();
     caseRetiredNamKeepsItsSurvivor();
+    caseResendAfterManagerRetired();
+    caseScanNamRef();
+    caseProcessClosedScreenNeverRetiredNam();
     caseProcessAppPath();
     caseProcessRenewAfterLoss();
     caseProcessNeverConnects();

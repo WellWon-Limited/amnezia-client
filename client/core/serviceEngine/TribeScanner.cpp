@@ -2664,50 +2664,52 @@ QString TribeScanner::scanNamBinding() const
     return m_m.scanId() + QLatin1Char('|') + m_lastNet.generation() + QLatin1Char('|') + QString::number(m_tunnelEpoch);
 }
 
-QNetworkAccessManager *TribeScanner::scanNetworkManager()
+ScanNamRef TribeScanner::scanNetworkManager()
 {
     if (!m_policy.ownNamPerScan || !m_namFactory)
-        return nullptr; // the app's manager, as before
+        return ScanNamRef(); // the app's manager, as before
     if (!m_m.screenOpen() && !m_opening) {
         // Review R4: the screen is closed - its survivors (seat release, outcomes) go on the manager retired at close;
-        // gone already (nothing ran on it any more): one for this request, retired as soon as it is idle. While close
-        // itself runs (the release and outcomes it sends), the scan's manager is not retired yet: that one.
+        // gone already (nothing ran on it any more: its reference reads null from the moment its destruction began):
+        // one for this request, retired as soon as it is idle. While close itself runs (the release and outcomes it
+        // sends), the scan's manager is not retired yet: that one.
         if (m_scanNam)
-            return m_scanNam.data();
+            return m_scanNam;
         if (m_closingNam)
-            return m_closingNam.data();
+            return m_closingNam;
         QNetworkAccessManager *survivor = m_namFactory(this);
         ++m_namsMade;
         emitLog(QStringLiteral("scan network manager %1 (closed screen: one request)").arg(m_namsMade));
         if (onNetworkManager)
             onNetworkManager(survivor);
-        m_closingNam = survivor;
+        m_closingNam = ScanNamRef(survivor);
         scanRetireNetworkManagerWhenIdle(survivor);
-        return survivor;
+        return m_closingNam;
     }
     const QString binding = scanNamBinding();
     if (m_scanNam && binding == m_scanNamBinding)
-        return m_scanNam.data();
+        return m_scanNam;
     if (m_scanNam)
         retireScanNam(true, "identity"); // another scan, network or tunnel
-    m_scanNam = m_namFactory(this);
+    QNetworkAccessManager *made = m_namFactory(this);
+    m_scanNam = ScanNamRef(made);
     m_scanNamBinding = binding;
     ++m_namsMade;
     emitLog(QStringLiteral("scan network manager %1").arg(m_namsMade));
     if (onNetworkManager)
-        onNetworkManager(m_scanNam.data());
-    return m_scanNam.data();
+        onNetworkManager(made);
+    return m_scanNam;
 }
 
 void TribeScanner::retireScanNam(bool abortNow, const char *why)
 {
-    QNetworkAccessManager *nam = m_scanNam.data();
+    QNetworkAccessManager *nam = m_scanNam.get();
     m_scanNam.clear();
     m_scanNamBinding.clear();
     if (!nam)
         return;
     emitLog(QStringLiteral("scan network manager retired: %1").arg(QLatin1String(why)));
-    scanRetireNetworkManager(nam, abortNow);
+    scanRetireNetworkManager(nam, abortNow); // every reference of it reads null once it is not to be used (ScanNamRef)
 }
 
 void TribeScanner::tunnelTransition(bool established, bool cellularOrUnknown)

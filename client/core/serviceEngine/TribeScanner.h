@@ -443,8 +443,10 @@ public:
     using NetworkManagerFactory = std::function<QNetworkAccessManager *(QObject *parent)>;
     void setNetworkManagerFactory(NetworkManagerFactory f) { m_namFactory = std::move(f); }
     // The current scan's manager (created when first asked for the scan's identity: scan id + network + tunnel
-    // epoch), or nullptr when ownNamPerScan is off / no factory. The engine's light check «Сайты» asks for it.
-    QNetworkAccessManager *scanNetworkManager();
+    // epoch), or an unnamed reference when ownNamPerScan is off / no factory (= the app's manager). Asked at every
+    // send of a scan request (ScanApiClient::sendOnScanManager); a manager that was retired is never handed out
+    // again (ScanNamRef: its reference reads null from that moment, on this thread).
+    ScanNamRef scanNetworkManager();
     // The engine's own tunnel came up or went down (any real transition): the scan's manager is replaced (its replies
     // aborted); established = connected now, cellularOrUnknown = the default network then (amendment A-2).
     void tunnelTransition(bool established, bool cellularOrUnknown);
@@ -768,8 +770,10 @@ private:
     ScanProcessPolicy m_policy;              // all off = release 140
     bool m_processMode = false;              // Android: features.scanner_android_probe_process and Xray offered
     NetworkManagerFactory m_namFactory;
-    QPointer<QNetworkAccessManager> m_scanNam; // ownNamPerScan: the current scan's manager
-    QPointer<QNetworkAccessManager> m_closingNam; // review R4: the manager retired at close (its survivors run on it)
+    // ScanNamRef, never a QPointer: a scan manager is destroyed on the retirement thread, where a QPointer of it still
+    // reads non-null while its destructor runs (device round 09.12).
+    ScanNamRef m_scanNam;    // ownNamPerScan: the current scan's manager
+    ScanNamRef m_closingNam; // review R4: the manager retired at close (its survivors run on it until it goes)
     std::shared_ptr<bool> m_manifestCancel;    // review R4: the open manifest chain's cancel flag (set at close)
     QString m_scanNamBinding;                // scan id | network generation | tunnel epoch it was made for
     quint64 m_tunnelEpoch = 0;
