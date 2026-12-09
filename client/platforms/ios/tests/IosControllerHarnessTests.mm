@@ -2236,6 +2236,13 @@ struct ArmEvents {
     bool has(const char *line) const { return count(line) > 0; }
 };
 
+// features.ios_on_demand_xray as the server says it now: the controller reads it from the store at every
+// arming decision (review round 2 F3). The scenarios below start with the switch on (connectedOwnXray).
+static void setXrayOnDemandSwitch(bool on)
+{
+    avpn::TuningStore::set({}, {{QStringLiteral("ios_on_demand_xray"), on}});
+}
+
 // The own-node Xray envelope as VpnConnectionTunnelControl builds it: `keep_tunnel` in the session metadata
 // only while features.ios_on_demand_xray is on at the connect.
 static QJsonObject ownXrayConfig(bool keepTunnel)
@@ -2263,6 +2270,7 @@ static NSString *profileGeneration(NETunnelProviderManager *m)
 // A started own Xray session, Connected, the system's rule store modelled (rule off after the start).
 static NETunnelProviderManager *connectedOwnXray(HarnessSession **session, bool keepTunnel = true)
 {
+    setXrayOnDemandSwitch(true);
     HarnessSession *s = nullptr;
     NETunnelProviderManager *m = startXrayConnect(ownXrayConfig(keepTunnel), &s);
     s.statusReply = xrayStatusReply();
@@ -2291,7 +2299,7 @@ static void test_on_demand_xray_armed_after_data_proof()
     startStatusPoll(&poll);
     spin(150);
     CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0, "an Xray session was armed before its data proof");
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(120);
     CHECK(m.isOnDemandEnabled && g_sysOnDemand == 1, "the proven own Xray session is not armed");
     CHECK(m.onDemandRules.count == 1 && [m.onDemandRules.firstObject isKindOfClass:[NEOnDemandRuleConnect class]], "no connect rule");
@@ -2300,8 +2308,8 @@ static void test_on_demand_xray_armed_after_data_proof()
     // A level, not an event: the facade drops and raises it again - the armed rule is neither loaded nor saved again.
     const size_t saves = g_nativeLog.size();
     const int loads = g_instanceLoads;
-    IosController::Instance()->noteSessionDataProven(false, true);
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(false);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(200);
     CHECK(g_nativeLog.size() == saves && g_instanceLoads == loads, "an armed rule was loaded or saved again on the next edge");
     CHECK(m.isOnDemandEnabled, "losing the proof later removed the rule (it must stay, as for AmneziaWG)");
@@ -2313,7 +2321,7 @@ static void test_on_demand_xray_not_armed_before_proof()
     ArmEvents events;
     QTimer poll;
     startStatusPoll(&poll);
-    IosController::Instance()->noteSessionDataProven(false, true); // the facade: connected, no data through the exit yet
+    IosController::Instance()->noteSessionDataProven(false); // the facade: connected, no data through the exit yet
     spin(400);
     CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0, "armed without the data proof");
     CHECK(g_nativeLog.size() == 1, "something was saved without a proof");
@@ -2326,7 +2334,7 @@ static void test_on_demand_xray_not_armed_without_keep_tunnel()
     CHECK(providerConfig(m)[@"tribeSessionMetadata"][@"keep_tunnel"] == nil, "keep_tunnel in a profile connected without the switch");
     ArmEvents events;
     const int loads = g_instanceLoads;
-    IosController::Instance()->noteSessionDataProven(true, true); // the switch came on after this connect
+    IosController::Instance()->noteSessionDataProven(true); // the switch came on after this connect
     spin(200);
     CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0, "a profile whose extension would cancel the tunnel was armed");
     CHECK(g_instanceLoads == loads && g_nativeLog.size() == 1, "the profile was loaded or saved for an arming that cannot happen");
@@ -2342,7 +2350,8 @@ static void test_on_demand_xray_not_armed_flag_off()
     QTimer poll;
     startStatusPoll(&poll);
     const int loads = g_instanceLoads;
-    IosController::Instance()->noteSessionDataProven(true, false);
+    setXrayOnDemandSwitch(false);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(400);
     CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0, "armed with the switch off");
     CHECK(g_instanceLoads == loads && g_nativeLog.size() == 1, "the profile was touched with the switch off");
@@ -2357,7 +2366,7 @@ static void test_xray_proof_before_first_status_reply_arms()
     HarnessSession *s = nullptr;
     NETunnelProviderManager *m = connectedOwnXray(&s);
     s.statusReply = nil; // the extension has not answered anything yet
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(120);
     CHECK(m.isOnDemandEnabled && g_sysOnDemand == 1, "the proof that came before the first status reply did not arm");
 }
@@ -2367,16 +2376,16 @@ static void test_xray_proof_lost_before_load_does_not_arm()
     NETunnelProviderManager *m = connectedOwnXray(nullptr);
     ArmEvents events;
     g_instanceLoadDelayMs = 100;
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(30);
-    IosController::Instance()->noteSessionDataProven(false, true); // the live probe went dead while the load was in flight
+    IosController::Instance()->noteSessionDataProven(false); // the live probe went dead while the load was in flight
     spin(300);
     CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0, "armed although the proof was gone when the fresh load returned");
     CHECK(g_nativeLog.size() == 1, "the rule was saved without a standing proof");
     CHECK(events.has("on_demand_arm result=skipped proto=xray proof=data why=not_proven"), "the lost proof is not journaled");
     // The next proof arms as usual (the skipped attempt is not a failure and left nothing pending).
     g_instanceLoadDelayMs = 5;
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(120);
     CHECK(m.isOnDemandEnabled && g_sysOnDemand == 1, "the next proof did not arm");
 }
@@ -2394,7 +2403,7 @@ static void test_xray_arm_timeout_retried_while_online_stays_true()
     startStatusPoll(&poll);
     g_instanceLoadDrop = 1;
     const int loads = g_instanceLoads;
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(100);
     CHECK(g_instanceLoads == loads + 1 && !m.isOnDemandEnabled, "the first attempt did not go out or armed without an answer");
     NSMutableDictionary *runtime = [[xrayStatusReply() mutableCopy] autorelease];
@@ -2422,7 +2431,7 @@ static void test_xray_arm_retry_stops_after_three()
     startStatusPoll(&poll);
     g_instanceLoadDrop = 100;
     const int loads = g_instanceLoads;
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(2200); // three attempts: each a 200 ms deadline, 150 ms apart at least
     CHECK(g_instanceLoads == loads + 3, "not exactly three attempts per session");
     CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0, "armed without an answer of the system");
@@ -2465,7 +2474,7 @@ static void test_xray_profile_replaced_by_xray_b_during_load_not_armed()
         proto.providerConfiguration = pc;
         manager.protocolConfiguration = proto;
     };
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(200);
     g_onInstanceLoad = nullptr;
     CHECK([profileGeneration(m) isEqual:@"xray-b-generation"], "the model did not replace the profile");
@@ -2473,8 +2482,102 @@ static void test_xray_profile_replaced_by_xray_b_during_load_not_armed()
     CHECK(events.count("on_demand_arm result=skipped proto=xray proof=data why=profile") == 1, "why=profile not journaled once");
 }
 
+// Review round 2 (F5). Nothing of the app replaced the profile, but the fresh load returned a WireGuard profile
+// where the Xray session's proof was earned: the rule is not saved onto a profile that showed no handshake.
+static void test_xray_profile_replaced_by_wireguard_during_load_not_armed()
+{
+    NETunnelProviderManager *m = connectedOwnXray(nullptr);
+    ArmEvents events;
+    g_onInstanceLoad = [](NETunnelProviderManager *manager) {
+        NETunnelProviderProtocol *proto = (NETunnelProviderProtocol *)manager.protocolConfiguration;
+        NSMutableDictionary *pc = [[proto.providerConfiguration mutableCopy] autorelease];
+        [pc removeObjectForKey:@"xray"];
+        pc[@"wireguard"] = [NSData data];
+        NSMutableDictionary *md = [[pc[@"tribeSessionMetadata"] mutableCopy] autorelease];
+        md[@"generation"] = @"wireguard-b-generation";
+        [md removeObjectForKey:@"keep_tunnel"];
+        pc[@"tribeSessionMetadata"] = md;
+        proto.providerConfiguration = pc;
+        manager.protocolConfiguration = proto;
+    };
+    IosController::Instance()->noteSessionDataProven(true);
+    spin(200);
+    g_onInstanceLoad = nullptr;
+    CHECK(providerConfig(m)[@"xray"] == nil && providerConfig(m)[@"wireguard"] != nil, "the model did not replace the profile");
+    CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0 && g_nativeLog.size() == 1,
+          "an Xray session's data proof armed a WireGuard profile that showed no handshake");
+    CHECK(events.count("on_demand_arm result=skipped proto=xray proof=data why=profile") == 1, "why=profile not journaled once");
+}
+
+// Review round 2 (F3). The switch is turned off on the server while the facade's level stays true (no edge
+// comes) and the arming's fresh load is in flight: the rule is not saved. The same for a retry of a failed
+// arming. Turned on again, the poll's retry arms - the switch is read at every decision.
+static void test_xray_switch_off_during_arming_does_not_arm()
+{
+    NETunnelProviderManager *m = connectedOwnXray(nullptr);
+    ArmEvents events;
+    QTimer poll;
+    startStatusPoll(&poll);
+    g_instanceLoadDelayMs = 100;
+    const int loads = g_instanceLoads;
+    IosController::Instance()->noteSessionDataProven(true);
+    spin(30);
+    CHECK(g_instanceLoads == loads + 1, "the arming's load did not go out");
+    setXrayOnDemandSwitch(false); // rolled back; dataFlowing stays true, so the facade says nothing
+    spin(300);
+    CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0 && g_nativeLog.size() == 1,
+          "the rule was saved although the switch was off when the fresh load returned");
+    CHECK(events.count("on_demand_arm result=skipped proto=xray proof=data why=flag_off") == 1, "why=flag_off not journaled once");
+    spin(400);
+    CHECK(g_instanceLoads == loads + 1, "a skipped arming was tried again with the switch off");
+    // A failed arming whose retry comes due after the roll-back: not tried while the switch is off.
+    g_instanceLoadDelayMs = 5;
+    setXrayOnDemandSwitch(true);
+    g_instanceLoadDrop = 1;
+    IosController::Instance()->noteSessionDataProven(false);
+    IosController::Instance()->noteSessionDataProven(true);
+    spin(60);
+    CHECK(g_instanceLoads == loads + 2, "the next proof's attempt did not go out");
+    setXrayOnDemandSwitch(false);
+    spin(700); // the deadline (200 ms), the gap (150 ms), many polls
+    CHECK(g_instanceLoads == loads + 2 && !m.isOnDemandEnabled && g_sysOnDemand == 0, "a failed arming was retried with the switch off");
+    setXrayOnDemandSwitch(true);
+    spin(300);
+    CHECK(g_instanceLoads == loads + 3 && m.isOnDemandEnabled && g_sysOnDemand == 1, "the switch back on: the poll's retry did not arm");
+}
+
+// Review round 2 (F8). The system answers no load. After the three attempts of the session, new edges of the
+// facade's level (the live probe flaps) start no fourth one; and before the gap passed an edge starts none.
+static void test_xray_new_proof_edge_does_not_pass_the_retry_limit()
+{
+    NETunnelProviderManager *m = connectedOwnXray(nullptr);
+    ArmEvents events;
+    QTimer poll;
+    startStatusPoll(&poll);
+    g_instanceLoadDrop = 100;
+    const int loads = g_instanceLoads;
+    IosController::Instance()->noteSessionDataProven(true);
+    spin(230); // the first attempt's deadline (200 ms) passed: one failure, the gap (150 ms) has just begun
+    CHECK(g_instanceLoads == loads + 1, "precondition: one attempt, written off by its deadline");
+    IosController::Instance()->noteSessionDataProven(false);
+    IosController::Instance()->noteSessionDataProven(true);
+    spin(40);
+    CHECK(g_instanceLoads == loads + 1, "a new edge tried again before the gap passed");
+    spin(2200);
+    CHECK(g_instanceLoads == loads + 3, "not exactly three attempts per session");
+    CHECK(events.count("on_demand_arm result=failed proto=xray proof=data why=retry_spent") == 1, "retry_spent not journaled once");
+    for (int i = 0; i < 4; ++i) {
+        IosController::Instance()->noteSessionDataProven(false);
+        IosController::Instance()->noteSessionDataProven(true);
+        spin(260);
+    }
+    CHECK(g_instanceLoads == loads + 3, "a new rising edge of the data proof went past the retry limit");
+    CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0, "armed without an answer of the system");
+}
+
 static void test_on_demand_never_armed_for_provider_session()
 {
+    setXrayOnDemandSwitch(true);
     CHECK(IosController::Instance()->setUpstreamStart(upstreamStart(true)), "valid start refused");
     HarnessSession *s = nullptr;
     // Even if the engine wrote the key by mistake, a provider session is not armed.
@@ -2491,7 +2594,7 @@ static void test_on_demand_never_armed_for_provider_session()
     QTimer poll;
     startStatusPoll(&poll);
     const int loads = g_instanceLoads;
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(400);
     CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0, "a provider session was armed");
     CHECK(g_instanceLoads == loads && g_nativeLog.size() == 1, "the provider profile was loaded or saved for an arming");
@@ -2504,7 +2607,7 @@ static void test_provider_start_after_armed_xray_saves_rule_off()
 {
     HarnessSession *s = nullptr;
     NETunnelProviderManager *m = connectedOwnXray(&s);
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(120);
     CHECK(g_sysOnDemand == 1, "precondition: the own Xray session is armed");
     IosController::Instance()->disconnectVpn();
@@ -2517,7 +2620,7 @@ static void test_provider_start_after_armed_xray_saves_rule_off()
     spin(300);
     CHECK(s.startCalls == 2 && s.hStatus == NEVPNStatusConnected, "the provider session did not start");
     CHECK(!g_nativeLog.empty() && g_nativeLog.front() == "save:od=0", "the provider start saved the profile with the rule armed");
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(200);
     CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0, "the provider session inherited the rule");
     for (const auto &l : g_nativeLog) CHECK(l != "save:od=1", "the rule was saved for the provider session");
@@ -2528,7 +2631,7 @@ static void test_xray_stale_proof_does_not_arm_new_session()
 {
     HarnessSession *s = nullptr;
     NETunnelProviderManager *m = connectedOwnXray(&s);
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(120);
     CHECK(g_sysOnDemand == 1, "precondition: session A is armed");
     NSString *generationA = [[profileGeneration(m) copy] autorelease];
@@ -2549,7 +2652,7 @@ static void test_xray_stale_proof_does_not_arm_new_session()
     CHECK(g_nativeLog.size() == 1 && g_nativeLog[0] == "save:od=0", "session B's profile was saved for an arming");
     CHECK(events.lines.empty(), "an arming was decided for session B without its proof");
     // Its own proof arms it.
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(120);
     CHECK(m.isOnDemandEnabled && g_sysOnDemand == 1, "session B's own proof did not arm it");
 }
@@ -2558,7 +2661,7 @@ static void test_xray_stop_disarms_before_stop()
 {
     HarnessSession *s = nullptr;
     NETunnelProviderManager *m = connectedOwnXray(&s);
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(120);
     CHECK(g_sysOnDemand == 1, "precondition: armed");
     obs.clear();
@@ -2579,7 +2682,7 @@ static void test_xray_arm_skipped_when_intent_paused()
 {
     NETunnelProviderManager *m = connectedOwnXray(nullptr);
     setIntent("i-pause", "pause");
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(200);
     CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0, "the rule was armed while the intent is pause");
     CHECK(g_nativeLog.size() == 1, "the rule was saved while the intent is pause");
@@ -2590,7 +2693,7 @@ static void test_xray_arm_cleanup_when_pause_lands_during_save()
     HarnessSession *s = nullptr;
     connectedOwnXray(&s);
     g_saveDelayMs = 100;
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(40); // the fresh load returned, the arming's save is in flight
     setIntent("i-pause", "pause");
     s.hStatus = NEVPNStatusDisconnected; // the command "pause" stopped the tunnel itself
@@ -2611,7 +2714,7 @@ static void test_xray_quick_off_on_rearms_adopted_session()
 {
     HarnessSession *s = nullptr;
     NETunnelProviderManager *m = connectedOwnXray(&s);
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(120);
     CHECK(g_sysOnDemand == 1, "precondition: armed");
     g_saveDelayMs = 80;
@@ -2619,7 +2722,7 @@ static void test_xray_quick_off_on_rearms_adopted_session()
     tap.attach();
     obs.clear();
     IosController::Instance()->disconnectVpn();
-    IosController::Instance()->noteSessionDataProven(false, true); // the facade: not Connected any more
+    IosController::Instance()->noteSessionDataProven(false); // the facade: not Connected any more
     spin(20);
     setIntent("i-resume-2", "resume");
     IosController::Instance()->connectVpn(amnezia::Proto::Xray, ownXrayConfig(true));
@@ -2627,7 +2730,7 @@ static void test_xray_quick_off_on_rearms_adopted_session()
     CHECK(s.stopCalls == 0 && obs.live == 1, "the stop ran over the newer Connect or the live session was not adopted");
     CHECK(g_sysOnDemand == 0, "the model: the rule's removal was saved");
     g_saveDelayMs = 5;
-    IosController::Instance()->noteSessionDataProven(true, true); // the adopted session carried data again
+    IosController::Instance()->noteSessionDataProven(true); // the adopted session carried data again
     spin(150);
     CHECK(g_sysOnDemand == 1 && m.isOnDemandEnabled, "the adopted Xray session was left without the rule");
     obs.clear();
@@ -2653,7 +2756,7 @@ static void test_xray_bg_arm_holds_until_data_proof()
               && events.lines[1] == "on_demand_bg_arm hold max_ms=5000", "the Xray state line and the hold are not journaled");
     spin(200);
     CHECK(g_bgEnds == 0 && !m.isOnDemandEnabled, "the hold ended or the rule was armed before the proof");
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(200);
     CHECK(m.isOnDemandEnabled && g_bgBegins == 1 && g_bgEnds == 1, "not armed in the background or the time was not given back");
     CHECK(events.lastStartsWith("on_demand_bg_arm result=armed"), "result=armed not journaled");
@@ -2675,7 +2778,7 @@ static void test_xray_engine_down_reply_reaches_facade_signal()
 {
     HarnessSession *s = nullptr;
     NETunnelProviderManager *m = connectedOwnXray(&s);
-    IosController::Instance()->noteSessionDataProven(true, true);
+    IosController::Instance()->noteSessionDataProven(true);
     spin(120);
     CHECK(g_sysOnDemand == 1, "precondition: armed");
     int told = 0;
@@ -2804,6 +2907,9 @@ static const Test kTests[] = {
     {"xray_arm_retry_stops_after_three", test_xray_arm_retry_stops_after_three},
     {"awg_arm_timeout_retried", test_awg_arm_timeout_retried},
     {"xray_profile_replaced_by_xray_b_during_load_not_armed", test_xray_profile_replaced_by_xray_b_during_load_not_armed},
+    {"xray_profile_replaced_by_wireguard_during_load_not_armed", test_xray_profile_replaced_by_wireguard_during_load_not_armed},
+    {"xray_switch_off_during_arming_does_not_arm", test_xray_switch_off_during_arming_does_not_arm},
+    {"xray_new_proof_edge_does_not_pass_the_retry_limit", test_xray_new_proof_edge_does_not_pass_the_retry_limit},
     {"on_demand_never_armed_for_provider_session", test_on_demand_never_armed_for_provider_session},
     {"provider_start_after_armed_xray_saves_rule_off", test_provider_start_after_armed_xray_saves_rule_off},
     {"xray_stale_proof_does_not_arm_new_session", test_xray_stale_proof_does_not_arm_new_session},

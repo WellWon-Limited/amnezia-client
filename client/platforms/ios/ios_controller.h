@@ -76,9 +76,11 @@ public:
     void noteAppBackground(bool bgArmFlag, int maxHoldMs);
     // Build 147 (plan ios-ondemand-xray, CONNECT-INVARIANTS §27): the proof of an own Xray session - the
     // facade's "data flows through the exit" level (it calls this on BOTH edges of dataFlowing: a level, not
-    // an event) and features.ios_on_demand_xray as of now. The proof is bound to the configuration generation
-    // of the profile that is current when it is noted; a true level starts the arming (onDemandEarned).
-    void noteSessionDataProven(bool proven, bool xrayFlagOn);
+    // an event). The proof is bound to the configuration generation of the profile that is current when it
+    // is noted; a true level starts the arming (onDemandEarned). features.ios_on_demand_xray is not passed:
+    // every decision reads it itself (onDemandFacts), so a switch turned off while the level stays true or
+    // while an arming is in flight is seen (review round 2 F3).
+    void noteSessionDataProven(bool proven);
     // The macOS harness has no UIKit: it says here whether the app is on the screen.
     void setAppActiveProbe(std::function<bool()> probe) { m_appActiveProbe = std::move(probe); }
     // AVPN (review of 136): the facade provides the physical uplink state (UplinkMonitor).
@@ -370,11 +372,10 @@ private:
     uint64_t m_onDemandArmToken = 0;                // On-Demand: поколение попытки взвода (дедлайн)
     int m_onDemandDisarmsInFlight = 0;              // On-Demand: снятий правила в полёте
     // Build 147 (§27): the Xray proof (a level told by the facade) and the profile generation it was noted
-    // for; features.ios_on_demand_xray as the facade last said; failed armings of this session in a row and
-    // when the last one was tried (armRetryDue); the last journaled arming line (one per session and result).
+    // for; failed armings of this session in a row and when the last one was tried (armAttemptAllowed); the
+    // last journaled arming line (one per session and result).
     bool m_dataProven = false;
     QString m_dataProvenGeneration;
-    bool m_onDemandXrayFlag = false;
     int m_armFailures = 0;
     long long m_armLastAttemptMs = 0;
     QString m_lastArmJournal;

@@ -366,7 +366,7 @@ enum class OnDemandProto { WireGuard, Xray, Other };
 struct OnDemandSessionFacts {
     OnDemandProto proto = OnDemandProto::Other;
     bool handshakeConfirmed = false;  // WireGuard: the status poll confirmed a handshake
-    bool xrayFlagOn = false;          // features.ios_on_demand_xray, as the facade last said
+    bool xrayFlagOn = false;          // features.ios_on_demand_xray, read when the facts are taken (never cached)
     bool keepTunnel = false;          // profile metadata: keep_tunnel = 1
     bool upstream = false;            // profile metadata: a provider (upstream) session
     bool dataProven = false;          // Xray: the facade says data flows through the exit (a level)
@@ -398,10 +398,13 @@ inline bool onDemandEarned(const OnDemandSessionFacts &f)
     return onDemandSkipReason(f)[0] == '\0';
 }
 
-// The profile a FRESH load returned: the rule is saved only onto the profile that earned it. A WireGuard
-// profile is eligible as before; an Xray profile only with `keep_tunnel`, without `upstream` and with the
-// very configuration generation the proof was noted for (a replacement by the app itself is already
-// refused by the operation check of decideOnDemandArm).
+// The profile a FRESH load returned: the rule is saved only onto the profile that earned it - of the
+// transport whose proof started this arming (`earnedBy`). A WireGuard profile is eligible for a handshake
+// proof, as before; an Xray profile for a data proof only, with `keep_tunnel`, without `upstream` and with
+// the very configuration generation the proof was noted for (a replacement by the app itself is already
+// refused by the operation check of decideOnDemandArm). Review round 2 (F5): the transport was not asked,
+// so an Xray session's data proof could arm a WireGuard profile found by the fresh load - one that had
+// shown no handshake.
 struct FreshProfile {
     bool hasXray = false;
     bool hasOpenVpn = false;
@@ -410,12 +413,14 @@ struct FreshProfile {
     bool upstream = false;
     std::string generation;
 };
-inline bool freshProfileOnDemandEligible(const FreshProfile &p, const std::string &provenGeneration)
+inline bool freshProfileOnDemandEligible(const FreshProfile &p, OnDemandProto earnedBy,
+                                         const std::string &provenGeneration)
 {
     if (p.hasXray)
-        return p.keepTunnel && !p.upstream && !p.generation.empty() && p.generation == provenGeneration;
+        return earnedBy == OnDemandProto::Xray && p.keepTunnel && !p.upstream && !p.generation.empty()
+               && p.generation == provenGeneration;
     if (p.hasOpenVpn) return false;
-    return p.hasWireGuard;
+    return earnedBy == OnDemandProto::WireGuard && p.hasWireGuard;
 }
 
 // A failed arming (no answer within the deadline, a failed load, a failed save) is tried again by the
@@ -433,6 +438,15 @@ inline bool armRetryDue(int failures, long long lastAttemptMs, long long nowMs, 
 inline bool armRetrySpent(int failures, int maxAttempts = kArmMaxAttempts)
 {
     return failures >= maxAttempts;
+}
+// The one budget in front of EVERY arming attempt of a session, whoever asks for it - the first proof, a
+// new edge of the Xray data level, the status poll's retry, the re-arm after a cancelled stop: nothing
+// failed yet -> go; otherwise the retry rule above (the gap, the third failure is the last). Review round 2
+// (F8): only the poll asked the budget, so every new rising edge of the data level tried once more.
+inline bool armAttemptAllowed(int failures, long long lastAttemptMs, long long nowMs, int minGapMs,
+                              int maxAttempts = kArmMaxAttempts)
+{
+    return failures <= 0 || armRetryDue(failures, lastAttemptMs, nowMs, minGapMs, maxAttempts);
 }
 
 // Решение по СВЕЖЕЙ загрузке. intentOff — в общем состоянии намерение «выкл/пауза» (приложение или

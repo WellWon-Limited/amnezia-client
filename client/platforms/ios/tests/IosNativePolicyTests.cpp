@@ -461,32 +461,46 @@ static void testOnDemandEarned()
     // The freshly loaded profile: the rule is saved only onto the profile that earned it.
     FreshProfile wg;
     wg.hasWireGuard = true;
-    assert(freshProfileOnDemandEligible(wg, ""));       // AmneziaWG: as before, no generation asked
-    assert(freshProfileOnDemandEligible(wg, "cfg-1"));
+    const OnDemandProto byWg = OnDemandProto::WireGuard, byXray = OnDemandProto::Xray, byOther = OnDemandProto::Other;
+    assert(freshProfileOnDemandEligible(wg, byWg, ""));       // AmneziaWG: as before, no generation asked
+    assert(freshProfileOnDemandEligible(wg, byWg, "cfg-1"));
     FreshProfile ownXray;
     ownXray.hasXray = true;
     ownXray.keepTunnel = true;
     ownXray.generation = "cfg-1";
-    assert(freshProfileOnDemandEligible(ownXray, "cfg-1"));
+    assert(freshProfileOnDemandEligible(ownXray, byXray, "cfg-1"));
     FreshProfile upstreamXray = ownXray;
     upstreamXray.upstream = true;
-    assert(!freshProfileOnDemandEligible(upstreamXray, "cfg-1"));
+    assert(!freshProfileOnDemandEligible(upstreamXray, byXray, "cfg-1"));
     FreshProfile ovpn;
     ovpn.hasOpenVpn = true;
-    assert(!freshProfileOnDemandEligible(ovpn, ""));
+    assert(!freshProfileOnDemandEligible(ovpn, byWg, "") && !freshProfileOnDemandEligible(ovpn, byXray, "")
+           && !freshProfileOnDemandEligible(ovpn, byOther, ""));
     FreshProfile noKey = ownXray;
     noKey.keepTunnel = false;
-    assert(!freshProfileOnDemandEligible(noKey, "cfg-1"));
-    assert(!freshProfileOnDemandEligible(ownXray, "cfg-0")); // own Xray of another generation
-    assert(!freshProfileOnDemandEligible(ownXray, ""));
+    assert(!freshProfileOnDemandEligible(noKey, byXray, "cfg-1"));
+    assert(!freshProfileOnDemandEligible(ownXray, byXray, "cfg-0")); // own Xray of another generation
+    assert(!freshProfileOnDemandEligible(ownXray, byXray, ""));
     FreshProfile noGeneration = ownXray;
     noGeneration.generation.clear();
-    assert(!freshProfileOnDemandEligible(noGeneration, ""));
-    assert(!freshProfileOnDemandEligible(FreshProfile{}, "cfg-1")); // no blob at all
+    assert(!freshProfileOnDemandEligible(noGeneration, byXray, ""));
+    assert(!freshProfileOnDemandEligible(FreshProfile{}, byXray, "cfg-1")); // no blob at all
+    assert(!freshProfileOnDemandEligible(FreshProfile{}, byWg, ""));
     FreshProfile xrayWithWg = ownXray; // an Xray blob decides (as restoreSessionMetadata reads the profile)
     xrayWithWg.hasWireGuard = true;
     xrayWithWg.keepTunnel = false;
-    assert(!freshProfileOnDemandEligible(xrayWithWg, "cfg-1"));
+    assert(!freshProfileOnDemandEligible(xrayWithWg, byXray, "cfg-1"));
+    // Review round 2 (F5): the loaded profile must be of the transport whose proof started the arming. An Xray
+    // session's data proof never arms a WireGuard profile (it showed no handshake), a handshake never arms an
+    // Xray profile (it showed no data, whatever its key and generation), and no proof arms for `Other`.
+    assert(!freshProfileOnDemandEligible(wg, byXray, "cfg-1"));
+    assert(!freshProfileOnDemandEligible(wg, byXray, ""));
+    assert(!freshProfileOnDemandEligible(ownXray, byWg, "cfg-1"));
+    assert(!freshProfileOnDemandEligible(wg, byOther, "") && !freshProfileOnDemandEligible(ownXray, byOther, "cfg-1"));
+    FreshProfile keyedXrayWithWg = ownXray; // both blobs: the Xray one decides, for an Xray proof only
+    keyedXrayWithWg.hasWireGuard = true;
+    assert(freshProfileOnDemandEligible(keyedXrayWithWg, byXray, "cfg-1"));
+    assert(!freshProfileOnDemandEligible(keyedXrayWithWg, byWg, "cfg-1"));
 
     // A failed arming is tried again by the status poll: 5 s apart, the third failure is the last.
     assert(!armRetryDue(0, 0, 100000, 5000));          // nothing failed (never tried / armed / a Skip): no retry
@@ -499,6 +513,17 @@ static void testOnDemandEarned()
     assert(!armRetrySpent(0) && !armRetrySpent(2) && armRetrySpent(3) && armRetrySpent(4));
     assert(!armRetryDue(0, 30000, 99000, 5000));       // a new session resets the count to 0
     assert(nativeTimings().armRetryGapMs == 5000 && kArmMaxAttempts == 3);
+    // Review round 2 (F8): the one budget in front of every attempt, whoever asks (a new proof edge included).
+    assert(armAttemptAllowed(0, 0, 100000, 5000));        // nothing failed: the first attempt of a session
+    assert(armAttemptAllowed(0, 99999, 100000, 5000));    // ... whatever the clock says
+    assert(!armAttemptAllowed(1, 10000, 14999, 5000));    // one failure: not sooner than the gap
+    assert(armAttemptAllowed(1, 10000, 15000, 5000));
+    assert(armAttemptAllowed(2, 20000, 26000, 5000));
+    assert(!armAttemptAllowed(3, 30000, 99000, 5000));    // three failures: no attempt, from any caller
+    assert(!armAttemptAllowed(7, 30000, 99000, 5000));
+    for (int failures = 0; failures <= 5; ++failures)
+        for (long long now : {0LL, 4999LL, 5000LL, 900000LL})
+            assert(armAttemptAllowed(failures, 0, now, 5000) == (failures == 0 || armRetryDue(failures, 0, now, 5000)));
 }
 
 static void testOnDemandPolicy()

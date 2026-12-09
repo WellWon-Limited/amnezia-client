@@ -917,7 +917,9 @@ avpn_ios::OnDemandSessionFacts IosController::onDemandFacts() const
               : m_proto == amnezia::Proto::Xray ? avpn_ios::OnDemandProto::Xray
                                                 : avpn_ios::OnDemandProto::Other;
     f.handshakeConfirmed = m_handshakeConfirmed;
-    f.xrayFlagOn = m_onDemandXrayFlag;
+    // The switch as of NOW, from the store the connect read it from when it wrote `keep_tunnel` (review
+    // round 2 F3: it used to be the value the facade passed on the last edge of the data level).
+    f.xrayFlagOn = avpn::TuningStore::flag(QStringLiteral("ios_on_demand_xray"), false);
     f.keepTunnel = m_sessionMetadata.value(QStringLiteral("keep_tunnel")).toInt() == 1;
     f.upstream = m_sessionMetadata.contains(QStringLiteral("upstream"));
     f.dataProven = m_dataProven;
@@ -935,14 +937,12 @@ void IosController::resetOnDemandProof(bool sessionEnded)
     if (sessionEnded) m_lastArmJournal.clear();
 }
 
-void IosController::noteSessionDataProven(bool proven, bool xrayFlagOn)
+void IosController::noteSessionDataProven(bool proven)
 {
     if (QThread::currentThread() != thread()) {
-        QMetaObject::invokeMethod(this, [this, proven, xrayFlagOn] { noteSessionDataProven(proven, xrayFlagOn); },
-                                  Qt::QueuedConnection);
+        QMetaObject::invokeMethod(this, [this, proven] { noteSessionDataProven(proven); }, Qt::QueuedConnection);
         return;
     }
-    m_onDemandXrayFlag = xrayFlagOn;
     m_dataProven = proven;
     m_dataProvenGeneration = proven ? sessionConfigurationGeneration() : QString();
     // Only an Xray session is armed by this proof (AmneziaWG keeps its own trigger: the confirmed
@@ -961,10 +961,9 @@ void IosController::noteOnDemandArmFailure()
 void IosController::retryOnDemandArmIfDue()
 {
 #if defined(Q_OS_IOS)
+    // Nothing failed, or an attempt is in flight: nothing to retry. Whether the retry is due and the session
+    // still earned is decided where every attempt is (armOnDemandForConfirmedSession: armAttemptAllowed).
     if (m_armFailures <= 0 || m_onDemandChangePending) return;
-    if (!avpn_ios::armRetryDue(m_armFailures, m_armLastAttemptMs, QDateTime::currentMSecsSinceEpoch(),
-                               avpn_ios::nativeTimings().armRetryGapMs))
-        return;
     if (!avpn_ios::onDemandEarned(onDemandFacts())) return; // the proof is gone: nothing to arm now
     armOnDemandForConfirmedSession();
 #endif
@@ -995,11 +994,19 @@ void IosController::armOnDemandForConfirmedSession()
         if (tunnel && connected && !earned) journalOnDemandArm("skipped", facts, avpn_ios::onDemandSkipReason(facts));
         return;
     }
+    // Review round 2 (F8): the one budget of a session's arming attempts, here - in front of the load - for
+    // every caller (the first proof, a new edge of the data level, the poll's retry, the re-arm after a
+    // cancelled stop). An attempt it refuses is the poll's to make when it is due (retryOnDemandArmIfDue).
+    if (!avpn_ios::armAttemptAllowed(m_armFailures, m_armLastAttemptMs, QDateTime::currentMSecsSinceEpoch(),
+                                     avpn_ios::nativeTimings().armRetryGapMs))
+        return;
     const uint64_t operation = m_operationGeneration;
     const uint64_t token = ++m_onDemandArmToken;
     m_onDemandChangePending = true;
-    // The generation the proof stands for: the freshly loaded profile must be this very one.
-    const bool xray = facts.proto == avpn_ios::OnDemandProto::Xray;
+    // What the proof stands for: the freshly loaded profile must be of this transport and, for Xray, of this
+    // very generation (review round 2 F5).
+    const avpn_ios::OnDemandProto earnedBy = facts.proto;
+    const bool xray = earnedBy == avpn_ios::OnDemandProto::Xray;
     const std::string provenGeneration = facts.provenGeneration;
     // Ответ демона может не прийти (его как раз и убивает jetsam): попытка не должна навсегда
     // запретить следующие.
@@ -1012,14 +1019,14 @@ void IosController::armOnDemandForConfirmedSession()
     [tunnel retain];
     [tunnel loadFromPreferencesWithCompletionHandler:^(NSError *loadError) {
         const bool loadFailed = loadError != nil;
-        QMetaObject::invokeMethod(this, [this, tunnel, loadFailed, operation, token, xray, provenGeneration] {
+        QMetaObject::invokeMethod(this, [this, tunnel, loadFailed, operation, token, xray, earnedBy, provenGeneration] {
             const bool live = token == m_onDemandArmToken; // иначе попытка списана дедлайном
             // Build 147: the Xray proof is a level that can drop while the tunnel stays Connected (the
             // handshake proof ends only with the session) - it must still stand when the load returns.
             const avpn_ios::OnDemandSessionFacts now = onDemandFacts();
             const bool stillEarned = !xray || avpn_ios::onDemandEarned(now);
             const bool freshEligible = !loadFailed
-                    && avpn_ios::freshProfileOnDemandEligible(freshProfileOf(tunnel), provenGeneration);
+                    && avpn_ios::freshProfileOnDemandEligible(freshProfileOf(tunnel), earnedBy, provenGeneration);
             const avpn_ios::OnDemandArm decision = avpn_ios::decideOnDemandArm(
                     loadFailed || !live, operation == m_operationGeneration,
                     tunnel.connection.status == NEVPNStatusConnected, m_localStopRequested, onDemandIntentOff(),

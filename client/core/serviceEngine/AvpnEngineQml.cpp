@@ -9256,9 +9256,10 @@ void AvpnEngineQml::refreshDataFlowing()
     m_dataFlowing = now;
 #ifdef Q_OS_IOS
     // Build 147 (plan ios-ondemand-xray, CONNECT-INVARIANTS §27): the proof of an own Xray session for the iOS
-    // On-Demand rule is this level - told on BOTH edges, with features.ios_on_demand_xray as of now. The native
-    // side binds it to the profile and decides (avpn_ios::onDemandEarned); with the switch off nothing is armed.
-    IosController::Instance()->noteSessionDataProven(now, featureEnabled(QStringLiteral("ios_on_demand_xray"), false));
+    // On-Demand rule is this level - told on BOTH edges. The native side binds it to the profile, reads
+    // features.ios_on_demand_xray itself at every decision and decides (avpn_ios::onDemandEarned); with the
+    // switch off nothing is armed.
+    IosController::Instance()->noteSessionDataProven(now);
 #endif
     emit dataFlowingChanged();
 }
