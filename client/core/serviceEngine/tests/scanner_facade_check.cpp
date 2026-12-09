@@ -6017,54 +6017,71 @@ static void caseProcessClosedScreenNeverRetiredNam()
 }
 
 // Review F1 (rel 148): the screen closed while a request of the scan still ran on its manager - that manager drains the
-// closed screen's survivors (seat release, outcomes). A tunnel transition then retires it too: its connections belong to the
-// path before the transition, so a late request of the closed screen gets a manager of its own, never that one.
+// closed screen's survivors (seat release, outcomes). Every trigger that retires the scan's manager retires that one too
+// (one function): a tunnel transition and a network change (its connections belong to the old path), the policy turned
+// off. A late request of the closed screen then gets a manager of its own on the new path (none with the policy off).
 static void caseProcessClosingNamRetiredOnTunnel()
 {
-    g_case = QStringLiteral("process_closing_nam_retired_on_tunnel");
-    QTcpServer srv;
-    CHECK(srv.listen(QHostAddress::LocalHost, 0));
-    QList<QPointer<QTcpSocket>> held; // accepted, never answered: the request runs until something aborts it
-    QObject::connect(&srv, &QTcpServer::newConnection, [&srv, &held]() {
-        while (QTcpSocket *c = srv.nextPendingConnection())
-            held << QPointer<QTcpSocket>(c);
-    });
-    World w(capsAndroidProcess());
-    w.host.gen = kScanServiceGen;
-    w.host.genKnown = true;
-    w.start();
-    QList<QPointer<QNetworkAccessManager>> made;
-    w.s->onNetworkManager = [&made](QNetworkAccessManager *n) { made << QPointer<QNetworkAccessManager>(n); };
-    w.s->setNetworkManagerFactory([](QObject *parent) { return new QNetworkAccessManager(parent); });
-    w.s->setPolicy(ScanProcessPolicy::all(true));
-    w.s->open();
-    w.run(20000);
-    CHECK_EQ(w.phase(), QStringLiteral("done"));
-    const ScanNamRef scanRef = w.s->scanNetworkManager();
-    CHECK(scanRef);
-    QNetworkAccessManager *const closing = scanRef.get();
-    const NamDeathWatch death(closing);
-    // a request of the scan still runs on its manager (outcomes in flight) when the screen closes
-    QPointer<QNetworkReply> running(closing->get(QNetworkRequest(QUrl(QStringLiteral("http://127.0.0.1:%1/v1/scan/outcomes").arg(srv.serverPort())))));
-    QElapsedTimer t;
-    t.start();
-    while (held.isEmpty() && t.elapsed() < 3000)
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
-    CHECK(!held.isEmpty() && running && running->isRunning());
-    w.s->close();
-    const ScanNamRef drained = w.s->scanNetworkManager();
-    CHECK(drained.get() == closing); // before the transition: the closed screen's survivors drain on it
-    const int madeBefore = int(made.size());
-    w.s->tunnelTransition(true, false);
-    CHECK(!scanRef && !drained); // retired: nothing names it from this moment
-    const ScanNamRef late = w.s->scanNetworkManager(); // a late seat release of the closed screen
-    CHECK(late && late.get() != closing);
-    CHECK_EQ(int(made.size()), madeBefore + 1); // one of its own, on the new path
-    CHECK(death.goneOffThisThread()); // its running request aborted, the manager gone (on the retirement thread)
-    CHECK(running.isNull());
-    w.run(100);
-    flushDeletes();
-    CHECK(waitNamsGone(made));
+    for (const char *trigger : {"tunnel", "network", "policy"}) {
+        const QString tr = QString::fromLatin1(trigger);
+        g_case = QStringLiteral("process_closing_nam_retired_on_") + tr;
+        QTcpServer srv;
+        CHECK(srv.listen(QHostAddress::LocalHost, 0));
+        QList<QPointer<QTcpSocket>> held; // accepted, never answered: the request runs until something aborts it
+        QObject::connect(&srv, &QTcpServer::newConnection, [&srv, &held]() {
+            while (QTcpSocket *c = srv.nextPendingConnection())
+                held << QPointer<QTcpSocket>(c);
+        });
+        World w(capsAndroidProcess());
+        w.host.gen = kScanServiceGen;
+        w.host.genKnown = true;
+        w.start();
+        QList<QPointer<QNetworkAccessManager>> made;
+        w.s->onNetworkManager = [&made](QNetworkAccessManager *n) { made << QPointer<QNetworkAccessManager>(n); };
+        w.s->setNetworkManagerFactory([](QObject *parent) { return new QNetworkAccessManager(parent); });
+        w.s->setPolicy(ScanProcessPolicy::all(true));
+        w.s->open();
+        w.run(20000);
+        CHECK_EQ(w.phase(), QStringLiteral("done"));
+        const ScanNamRef scanRef = w.s->scanNetworkManager();
+        CHECK(scanRef);
+        QNetworkAccessManager *const closing = scanRef.get();
+        const NamDeathWatch death(closing);
+        // a request of the scan still runs on its manager (outcomes in flight) when the screen closes
+        QPointer<QNetworkReply> running(
+            closing->get(QNetworkRequest(QUrl(QStringLiteral("http://127.0.0.1:%1/v1/scan/outcomes").arg(srv.serverPort())))));
+        QElapsedTimer t;
+        t.start();
+        while (held.isEmpty() && t.elapsed() < 3000)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        CHECK(!held.isEmpty() && running && running->isRunning());
+        w.s->close();
+        const ScanNamRef drained = w.s->scanNetworkManager();
+        CHECK(drained.get() == closing); // before the trigger: the closed screen's survivors drain on it
+        const int madeBefore = int(made.size());
+        if (tr == QLatin1String("tunnel")) {
+            w.s->tunnelTransition(true, false);
+        } else if (tr == QLatin1String("network")) {
+            w.engine.net.appSources[0].counter = 2;
+            w.s->networkChanged();
+        } else {
+            w.s->setPolicy(ScanProcessPolicy::all(false));
+        }
+        CHECK(!scanRef && !drained); // retired: nothing names it from this moment
+        const ScanNamRef late = w.s->scanNetworkManager(); // a late seat release of the closed screen
+        if (tr == QLatin1String("policy")) {
+            CHECK(!late.named()); // the app's manager, as with the flag off
+            CHECK_EQ(int(made.size()), madeBefore);
+        } else {
+            CHECK(late && late.get() != closing);
+            CHECK_EQ(int(made.size()), madeBefore + 1); // one of its own, on the new path
+        }
+        CHECK(death.goneOffThisThread()); // its running request aborted, the manager gone (on the retirement thread)
+        CHECK(running.isNull());
+        w.run(100);
+        flushDeletes();
+        CHECK(waitNamsGone(made));
+    }
 }
 
 // Review F2 (rel 148): the scope's next batch (POST /v1/scan/candidates) is a request of the scan like any other - it goes

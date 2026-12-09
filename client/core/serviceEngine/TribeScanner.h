@@ -686,6 +686,8 @@ private:
     void updateHostWanted();
     bool hostQuiet() const;                   // nothing scanning, no host scan or record left to settle
     void retireScanNam(bool abortNow, const char *why);
+    void retireStaleScanNams(const char *why, bool all = false); // every held scan manager off the current scan/path
+    QString scanNamPath() const;
     QString scanNamBinding() const;
     void pollHost();
     void onPollReply(const HostAsk &ask, const QByteArray &reply);
@@ -774,6 +776,7 @@ private:
     // reads non-null while its destructor runs (device round 09.12).
     ScanNamRef m_scanNam;    // ownNamPerScan: the current scan's manager
     ScanNamRef m_closingNam; // review R4: the manager retired at close (its survivors run on it until it goes)
+    QString m_closingNamPath; // the path m_closingNam rides (scanNamPath at close)
     std::shared_ptr<bool> m_manifestCancel;    // review R4: the open manifest chain's cancel flag (set at close)
     QString m_scanNamBinding;                // scan id | network generation | tunnel epoch it was made for
     quint64 m_tunnelEpoch = 0;
