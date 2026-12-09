@@ -409,10 +409,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             // AVPN (build 147, §27): the start reports its stage; a start asked by iOS of a keep-tunnel profile that
             // failed after this start applied network settings is answered as started and recovers in place
             // (xrayAnswerStart, PacketTunnelProvider+XrayRecovery.swift). Without the key: the error, as before.
-            xrayBeginRecoverySession()
+            let tunnel = xrayBeginRecoverySession()
             startXray(outcome: { [weak self] outcome in
                 guard let self else { completionHandler(outcome.error); return }
-                self.xrayAnswerStart(outcome, completionHandler: completionHandler)
+                self.xrayAnswerStart(outcome, tunnel: tunnel, completionHandler: completionHandler)
             })
 
         }
@@ -656,7 +656,11 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         pendingNetworkChangeWorkItem?.cancel()
         pendingNetworkChangeWorkItem = nil
         isApplyingNetworkChange = false
-        xrayRecovery.reset(ops: nil) // AVPN (build 147, §27): a start and a stop cancel the pending recovery attempt
+        // AVPN (build 147, §27): a start and a stop end the tunnel session - no in-place restart of it takes a
+        // generation from here (before the stop's own generation move: TunnelRuntimeSession.beginRestart) - and
+        // cancel the pending recovery attempt.
+        xrayRuntimeSession.endTunnel()
+        xrayRecovery.reset(ops: nil)
     }
 }
 

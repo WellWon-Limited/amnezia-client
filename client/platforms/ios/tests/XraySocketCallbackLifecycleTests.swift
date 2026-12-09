@@ -390,7 +390,8 @@ private final class ProviderModel: @unchecked Sendable {
     // build 147: a keep-tunnel session (the provider's XrayCoreRecoveryEngine over this model, see `keepTunnel()`)
     let recovery = XrayCoreRecoveryEngine()
     let timers = FakeTimers()
-    var hevExited: (() -> Void)?                   // handleTun2socksExit of a keep-tunnel session
+    var hevExited: ((UInt64) -> Void)?             // handleTun2socksExit of a keep-tunnel session (the fault's tunnel session)
+    private(set) var tunnel: UInt64 = 0            // the tunnel session's ticket (xrayBeginRecoverySession)
     var failStarts: [FakeStartError] = []          // the next core starts fail with these, in order
     private(set) var reassertFlips: [Bool] = []
     private(set) var settingsCalls = 0
@@ -400,6 +401,7 @@ private final class ProviderModel: @unchecked Sendable {
         self.hev = hev
         self.runs = runs
         startAnswer = slot.begin { [system] in system.start($0) } // startTunnel
+        tunnel = session.beginTunnel()                             // xrayBeginRecoverySession (every Xray start)
         renewers.reopen()                                          // beginUpstreamMeter
         generation = session.beginSession(protocolName: "xray")    // startXray
     }
@@ -443,17 +445,39 @@ private final class ProviderModel: @unchecked Sendable {
             session.exitHev(generation: gen)
             runs.exit(run)
             // handleTun2socksExit (build 147): hev returned while its generation is the current one
-            if let hevExited, session.fail(generation: gen) { hevExited() }
+            if let hevExited, let faulted = session.failReportingTunnel(generation: gen) { hevExited(faulted) }
         }
     }
 
-    // stopXray's native part (the gate section)
-    func nativeStop() {
+    // stopXray's native part (the gate section). `restartOf` = the stop half of a keep-tunnel session's in-place
+    // restart: admitted by its tunnel session's ticket, otherwise nothing is stopped.
+    func nativeStop(restartOf ticket: UInt64? = nil) {
         gate.withExclusive {
-            let stopping = session.beginStopReportingHev()
+            let stopping: (generation: UInt64, hevRun: UInt64)
+            if let ticket {
+                guard let admitted = session.beginRestartStop(tunnel: ticket) else { return }
+                stopping = admitted
+            } else {
+                stopping = session.beginStopReportingHev()
+            }
             hevStop = XrayHevStop.execute(run: stopping.hevRun, runs: runs, hev: hev, limitSeconds: stopLimit)
         }
     }
+
+    // the next startTunnel of the same provider (the extension's process outlives a tunnel): a new start slot, the
+    // previous tunnel session ended (cancelPendingNetworkChangeHandling), a new ticket, the recovery reset for it,
+    // startXray's fresh generation, hev
+    func startNextTunnel(keep: Bool = true) {
+        startAnswer = slot.begin { [system] in system.start($0) }
+        session.endTunnel()
+        recovery.reset(ops: nil)
+        tunnel = session.beginTunnel()
+        if keep { keepTunnel() }
+        renewers.reopen()
+        generation = session.beginSession(protocolName: "xray")
+        queueHevWorker()
+    }
+    var beforeRestartStop: (() -> Void)?           // something that lands right before a restart's stop of the core
 
     // stopTunnel -> stopXrayThenReleaseUpstream -> stopXray, then the completion wrapper. Returns how long it took (ms)
     // or nil when it did not return within `bound`.
@@ -462,7 +486,8 @@ private final class ProviderModel: @unchecked Sendable {
         let began = DispatchTime.now()
         DispatchQueue.global().async { [self] in
             _ = slot.stopBegan()
-            recovery.reset(ops: nil) // cancelPendingNetworkChangeHandling (build 147): the pending attempt is cancelled
+            session.endTunnel()      // cancelPendingNetworkChangeHandling (build 147): no restart of this tunnel session
+            recovery.reset(ops: nil) // ... is admitted any more, and the pending attempt is cancelled
             _ = renewers.take()
             nativeStop()
             _ = slot.abortForStop()
@@ -865,9 +890,10 @@ private extension ProviderModel {
 
     // startTunnel of a keep-tunnel profile: xrayBeginRecoverySession()
     func keepTunnel() {
-        hevExited = { [self] in recovery.fault(cause: "hev_exit", error: FakeStartError.hevExit) }
+        hevExited = { [self] faulted in recovery.fault(cause: "hev_exit", error: FakeStartError.hevExit, tunnel: faulted) }
+        let tunnel = self.tunnel
         recovery.reset(ops: XrayCoreRecoveryEngine.Ops(
-            stopCore: { [self] in nativeStop(); duringRestartStop?() },
+            stopCore: { [self] in beforeRestartStop?(); nativeStop(restartOf: tunnel); duringRestartStop?() },
             startCore: { [self] done in
                 stateLock.lock()
                 coreStarts += 1
@@ -876,7 +902,13 @@ private extension ProviderModel {
                 // startXray's guard: a core the lease stopped is never started
                 guard !leaseStopped else { done(FakeStartError.leaseTerminal); return }
                 if let injected { done(injected); return }
-                generation = session.beginSession(protocolName: "xray", preservingCounters: true)
+                // startXray(preservingCounters: true, restartOf: tunnel): admitted only while that tunnel session
+                // is current and not stopping, in one step with the generation move
+                guard let admitted = session.beginRestart(tunnel: tunnel, protocolName: "xray") else {
+                    done(FakeStartError.superseded)
+                    return
+                }
+                generation = admitted
                 queueHevWorker(answer: done)
             },
             classify: { Self.failureClass($0) },
@@ -891,7 +923,7 @@ private extension ProviderModel {
             after: { [timers] delay, item in timers.add(delay, item) },
             record: { _, _ in },
             log: { _ in },
-            queue: roamQueue))
+            queue: roamQueue), tunnel: tunnel)
     }
 
     // handle(networkChange:) of a keep-tunnel session: the lease check, the one gate, the engine
@@ -916,7 +948,7 @@ private extension ProviderModel {
         let stage = XrayStartStage()
         let answer: (XrayStartOutcome) -> Void = { [self] outcome in
             beforeAnswer?()
-            recovery.answerStart(outcome, keepTunnel: keep, osStart: startSource == nil,
+            recovery.answerStart(outcome, tunnel: tunnel, keepTunnel: keep, osStart: startSource == nil,
                                  classify: { Self.failureClass($0) },
                                  generationCurrent: { [session] in session.isCurrent(generation: $0) },
                                  stopping: { [slot] in slot.sessionStopping },
@@ -961,7 +993,7 @@ private func testKeepTunnelRecovery() {
         m.keepTunnel()
         m.queueHevWorker()
         expect(waitUntil(2) { m.hevRunning() }, "K1: A runs")
-        m.recovery.noteCoreStarted()
+        m.recovery.noteCoreStarted(tunnel: m.tunnel)
         usleep(30_000)
         hev.outlivesStopUntil = Date().addingTimeInterval(30)
         let done = DispatchSemaphore(value: 0)
@@ -989,7 +1021,7 @@ private func testKeepTunnelRecovery() {
         m.runMs = 150
         m.queueHevWorker()
         expect(waitUntil(2) { m.hevRunning() && m.hev.runs == 1 }, "K2: A runs")
-        m.recovery.noteCoreStarted()
+        m.recovery.noteCoreStarted(tunnel: m.tunnel)
         m.runMs = 60_000
         expect(waitUntil(3) { m.hev.runs == 2 && m.hevRunning() && !m.reasserting }, "K2: hev runs again after it returned by itself")
         m.drainRoam()
@@ -1005,7 +1037,7 @@ private func testKeepTunnelRecovery() {
         m.keepTunnel()
         m.queueHevWorker()
         expect(waitUntil(2) { m.hevRunning() }, "K3: A runs")
-        m.recovery.noteCoreStarted()
+        m.recovery.noteCoreStarted(tunnel: m.tunnel)
         m.failStarts = [.coreFailed, .coreFailed]
         let done = DispatchSemaphore(value: 0)
         m.roamKeep { _ in done.signal() }
@@ -1026,7 +1058,7 @@ private func testKeepTunnelRecovery() {
         m.keepTunnel()
         m.queueHevWorker()
         expect(waitUntil(2) { m.hevRunning() }, "K4: A runs")
-        m.recovery.noteCoreStarted()
+        m.recovery.noteCoreStarted(tunnel: m.tunnel)
         m.failStarts = [.coreFailed, .coreFailed]
         let done = DispatchSemaphore(value: 0)
         m.roamKeep { _ in done.signal() }
@@ -1049,7 +1081,7 @@ private func testKeepTunnelRecovery() {
         m.keepTunnel()
         m.queueHevWorker()
         expect(waitUntil(2) { m.hevRunning() }, "K5: A runs")
-        m.recovery.noteCoreStarted()
+        m.recovery.noteCoreStarted(tunnel: m.tunnel)
         m.failStarts = [.coreFailed, .coreFailed, .unreadableConfig]
         let done = DispatchSemaphore(value: 0)
         m.roamKeep { _ in done.signal() }
@@ -1066,7 +1098,7 @@ private func testKeepTunnelRecovery() {
         m.timers.advance(600)
         for _ in 0..<3 { m.roamKeep() }
         m.recovery.pathBecameUsable()
-        m.recovery.fault(cause: "hev_exit", error: FakeStartError.hevExit)
+        m.recovery.fault(cause: "hev_exit", error: FakeStartError.hevExit, tunnel: m.tunnel)
         m.drainRoam()
         usleep(100_000)
         expect(m.starts == atHold && m.recovery.held && m.cancels.isEmpty,
@@ -1119,11 +1151,14 @@ private func testKeepTunnelRecovery() {
         m.startXray(startSource: nil, coreError: .coreFailed, beforeAnswer: { [m] in _ = m.slot.stopBegan() })
         m.drainRoam()
         usleep(50_000)
-        expect(!m.system.snapshot().starts.contains("ok"), "K8: never answered as started (\(m.system.snapshot().starts))")
+        // Review round 2 (F9): exactly ONE answer and it is the error - an empty list (the start never answered) or
+        // two errors used to pass "no success among the answers".
+        expect(m.system.snapshot().starts == ["error"], "K8: the start is answered exactly once, with its error (\(m.system.snapshot().starts))")
         expect(m.starts == 1 && !m.hevRunning() && !m.recovery.hasPendingAttempt && m.timers.delays.isEmpty && !m.recovery.held,
                "K8: nothing scheduled, nothing started (starts \(m.starts))")
         _ = m.stop()
-        expect(!m.system.snapshot().starts.contains("ok") && m.system.snapshot().stopped, "K8: the stop won (\(m.system.snapshot().order))")
+        expect(m.system.snapshot().starts == ["error"] && m.system.snapshot().order == ["start:error", "stop"],
+               "K8: the stop won and answered nothing a second time (\(m.system.snapshot().order))")
     }
     // K9 (review F3 / F8). a provider profile started by iOS, with any lease state: the error, with zero meter,
     //     settings, core and hev calls - with or without the key in its metadata.
@@ -1146,6 +1181,93 @@ private func testKeepTunnelRecovery() {
                "K9: the same profile started by the app runs as before")
         _ = app.stop()
         _ = app.workers.wait(timeout: .now() + 3)
+    }
+    // K10 (review round 2 F1). The session's stop runs to its END between a restart's stop of the core and its start
+    //     (the gate was asked before: the session was not stopping then). The restart must start nothing: no
+    //     generation, no hev, no core in a tunnel the system was told is stopped. By the planned restart (a), by the
+    //     second immediate attempt (b) and by an attempt of the schedule (c).
+    for variant in ["planned", "second", "scheduled"] {
+        let m = ProviderModel(hev: ModelHev(native: .scoped))
+        m.keepTunnel()
+        m.queueHevWorker()
+        expect(waitUntil(2) { m.hevRunning() }, "K10 \(variant): A runs")
+        m.recovery.noteCoreStarted(tunnel: m.tunnel)
+        var stopsSeen = 0
+        let stopAt = variant == "planned" ? 1 : variant == "second" ? 2 : 3
+        var stopMs: Double?
+        m.duringRestartStop = { [m] in
+            stopsSeen += 1
+            guard stopsSeen == stopAt else { return }
+            stopMs = m.stop()         // stopTunnel, to its answer, inside the restart
+        }
+        if variant != "planned" { m.failStarts = variant == "second" ? [.coreFailed] : [.coreFailed, .coreFailed] }
+        let done = DispatchSemaphore(value: 0)
+        m.roamKeep { _ in done.signal() }
+        expect(done.wait(timeout: .now() + 5) == .success, "K10 \(variant): the restart ended")
+        if variant == "scheduled" {
+            expect(m.timers.delays == [2] && stopsSeen == 2, "K10 scheduled: two failures, waiting 2 s")
+            m.timers.fireLast(on: m.roamQueue)
+        }
+        m.drainRoam()
+        usleep(150_000)
+        expect(stopsSeen == stopAt && stopMs != nil && m.system.snapshot().stopped, "K10 \(variant): the stop ran inside the restart and was answered")
+        expect(!m.hevRunning() && m.hev.runs == 1 && m.session.snapshot().state != .running && m.session.snapshot().state != .starting,
+               "K10 \(variant): a core was started after the session's stop completed (hev runs \(m.hev.runs), state \(m.session.snapshot().state))")
+        expect(m.workers.wait(timeout: .now() + 3) == .success && m.hev.runs == 1, "K10 \(variant): no hev worker was left behind")
+        expect(m.cancels.isEmpty && !m.recovery.hasPendingAttempt && !m.recovery.held, "K10 \(variant): nothing scheduled, nothing held")
+    }
+    // K12 (review round 2 F1, the stop half). Tunnel session A is stopped and session B started after A's restart
+    //     passed the gate and before it stops the core: the restart of A stops nothing and starts nothing - B's core
+    //     and hev run on, B is not left "connected" without a core.
+    do {
+        let m = ProviderModel(hev: ModelHev(native: .scoped))
+        m.keepTunnel()
+        m.queueHevWorker()
+        expect(waitUntil(2) { m.hevRunning() }, "K12: A runs")
+        m.recovery.noteCoreStarted(tunnel: m.tunnel)
+        let a = m.tunnel
+        var bRunning = false
+        m.beforeRestartStop = { [m] in
+            m.beforeRestartStop = nil
+            _ = m.stop()                 // stopTunnel of A, to its answer
+            m.startNextTunnel()          // startTunnel of B in the same process
+            bRunning = waitUntil(2) { m.hevRunning() && m.hev.runs == 2 }
+            m.recovery.noteCoreStarted(tunnel: m.tunnel)
+        }
+        let done = DispatchSemaphore(value: 0)
+        m.roamKeep { _ in done.signal() }
+        expect(done.wait(timeout: .now() + 8) == .success && bRunning && m.tunnel != a, "K12: B was started inside A's restart")
+        m.drainRoam()
+        usleep(200_000)
+        expect(m.hevRunning() && m.hev.runs == 2 && m.hev.stoppedRuns == 1 && m.session.snapshot().state == .running,
+               "K12: A's restart stopped or restarted B's core (hev running \(m.hevRunning()), runs \(m.hev.runs), stopped \(m.hev.stoppedRuns), state \(m.session.snapshot().state))")
+        expect(!m.recovery.engineDown && !m.recovery.held && !m.recovery.hasPendingAttempt && m.timers.delays.isEmpty && m.recovery.restartAllowed(),
+               "K12: B's recovery was touched by A's restart")
+        expect(m.system.snapshot().starts == ["ok", "ok"], "K12: both starts were answered as started (\(m.system.snapshot().starts))")
+        _ = m.stop()
+        _ = m.workers.wait(timeout: .now() + 3)
+    }
+    // K11 (review round 2 F1 / F2). The process outlives a tunnel: a restart of tunnel session A that reaches its
+    //     start after session B began is refused by its ticket - B's generation is not taken from under B's start.
+    do {
+        let m = ProviderModel(hev: ModelHev(native: .scoped))
+        m.keepTunnel()
+        let a = m.tunnel
+        expect(m.session.beginRestart(tunnel: a, protocolName: "xray") != nil, "K11: a restart of the current tunnel session is admitted")
+        m.session.endTunnel()                                      // startTunnel of B: cancelPendingNetworkChangeHandling
+        let b = m.session.beginTunnel()                            // xrayBeginRecoverySession
+        let generationB = m.session.beginSession(protocolName: "xray")
+        expect(a != b && m.session.beginRestart(tunnel: a, protocolName: "xray") == nil && m.session.isCurrent(generation: generationB),
+               "K11: A's restart took a generation in B's tunnel session")
+        expect(m.session.failReportingTunnel(generation: generationB) == b, "K11: a failure of B's generation names B")
+        expect(m.session.failReportingTunnel(generation: generationB) == nil, "K11: only the first failure of a generation is reported")
+        m.session.endTunnel()
+        expect(m.session.beginRestart(tunnel: b, protocolName: "xray") == nil, "K11: no restart once the stop began")
+        expect(m.session.beginRestart(tunnel: 0, protocolName: "xray") == nil, "K11: no ticket, no restart")
+        // a start that takes its generation after the stop began belongs to no tunnel session: its failure reaches
+        // no recovery
+        let late = m.session.beginSession(protocolName: "xray")
+        expect(m.session.failReportingTunnel(generation: late) == 0, "K11: a generation begun after the stop names no tunnel session")
     }
 }
 

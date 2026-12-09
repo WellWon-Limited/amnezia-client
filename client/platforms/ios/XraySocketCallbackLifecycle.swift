@@ -422,6 +422,12 @@ struct XrayRoamDriver {
 // again, the session's stop (`reset` cancels the pending attempt; the gate refuses a stopping session), a lease that
 // ended, or hold. The provider injects its operations (PacketTunnelProvider+XrayRecovery.swift); the host test runs
 // this very class over the model (XraySocketCallbackLifecycleTests.swift).
+// Review round 2 (F2): the engine serves ONE tunnel session, named by its ticket (TunnelRuntimeSession.beginTunnel,
+// handed over by `reset`). Everything that reports a past event - a fault, the outcome of a start - says which
+// tunnel session it happened in, and an event of another one is dropped: the process outlives a tunnel, and a
+// failed start of session A used to be able to hold or restart its replacement B. The engine's own timers and
+// attempts carry the same ticket. (F6): no attempt, whoever asks, runs without a usable path - it waits for the
+// path monitor's next usable update and spends nothing of the schedule.
 final class XrayCoreRecoveryEngine {
     struct Ops {
         let stopCore: () -> Void
@@ -444,17 +450,18 @@ final class XrayCoreRecoveryEngine {
     private var ledger = XrayCoreRecoveryLedger()
     private var inFlight = false
     private var pending: DispatchWorkItem?
-    private var deferredForPath = false // an attempt came due on an unusable path: the next usable update runs it
-    private var epoch: UInt64 = 0       // moved by reset(): nothing of an earlier session touches this one
+    private var deferred: (cause: String, reassert: Bool)? // an attempt came due on an unusable path: the next usable update runs it
+    private var tunnel: UInt64 = 0      // the tunnel session served (0 = none): nothing of another one touches it
 
-    /// A fresh tunnel start, and the session's stop: the pending attempt is cancelled, the bookkeeping starts over.
-    func reset(ops newOps: Ops?) {
+    /// A fresh tunnel start (its operations and its ticket), and the session's stop (nil): the pending attempt is
+    /// cancelled, the bookkeeping starts over.
+    func reset(ops newOps: Ops?, tunnel ticket: UInt64 = 0) {
         lock.lock()
-        epoch &+= 1
+        tunnel = newOps == nil ? 0 : ticket
         ops = newOps
         ledger = XrayCoreRecoveryLedger()
         inFlight = false
-        deferredForPath = false
+        deferred = nil
         let item = pending
         pending = nil
         lock.unlock()
@@ -464,12 +471,12 @@ final class XrayCoreRecoveryEngine {
     var ledgerSnapshot: XrayCoreRecoveryLedger { lock.lock(); defer { lock.unlock() }; return ledger }
     var engineDown: Bool { XrayCoreRecovery.engineDown(ledgerSnapshot) }
     var held: Bool { ledgerSnapshot.held }
-    var hasPendingAttempt: Bool { lock.lock(); defer { lock.unlock() }; return pending != nil || deferredForPath }
+    var hasPendingAttempt: Bool { lock.lock(); defer { lock.unlock() }; return pending != nil || deferred != nil }
 
-    /// The session's first start came up.
-    func noteCoreStarted() {
+    /// The first start of tunnel session `ticket` came up.
+    func noteCoreStarted(tunnel ticket: UInt64) {
         lock.lock()
-        if let ops { ledger.noteStarted(now: ops.now()) }
+        if let ops, ticket != 0, ticket == tunnel { ledger.noteStarted(now: ops.now()) }
         lock.unlock()
     }
 
@@ -501,24 +508,28 @@ final class XrayCoreRecoveryEngine {
         if recovering && !allowed {
             log("Tribe recovery (xray): uplink changed while recovering, outside the budget; the schedule stands")
             completion(nil)
+            // An attempt of that schedule that came due without a path is still owed: the uplink is back, it runs
+            // (the path handler does not call pathBecameUsable in every mode - xray_restart_on_path_loss).
+            pathBecameUsable()
             return
         }
         attempt(cause: "uplink", reassert: !recovering, completion: completion)
     }
 
-    /// R1 / S3: the core or hev is gone while the session stands (hev returned by itself; a start asked by iOS failed
-    /// after its network settings were applied). `error` nil = a transient fault with nothing to classify.
-    func fault(cause: String, error: Error?) {
-        guard let ops = currentOps() else { return }
-        let token = currentEpoch()
+    /// R1 / S3: the core or hev of tunnel session `ticket` is gone while that session stands (hev returned by itself;
+    /// a start asked by iOS failed after its network settings were applied). `error` nil = a transient fault with
+    /// nothing to classify. A fault of another tunnel session than the one served is dropped (review round 2 F2).
+    func fault(cause: String, error: Error?, tunnel ticket: UInt64) {
+        guard let ops = ops(of: ticket) else { return }
+        let token = ticket
         ops.queue.async { [self] in
-            guard token == currentEpoch(), !ops.sessionStopping(), !ops.leaseEnded(), !held else { return }
+            guard token == currentTunnel(), !ops.sessionStopping(), !ops.leaseEnded(), !held else { return }
             if let error, ops.classify(error) == .deterministic {
                 enterHold(cause: cause, error: error, token: token)
                 return
             }
             lock.lock()
-            let streak = ledger.noteFault(now: ops.now())
+            let streak = ledger.noteCoreLost(now: ops.now())
             let flying = inFlight
             lock.unlock()
             ops.record("xray_core_fault", ["cause": cause, "streak": streak, "error": error.map { "\($0)" } ?? "-"])
@@ -534,34 +545,50 @@ final class XrayCoreRecoveryEngine {
 
     /// The path monitor: a usable path runs an attempt that came due while there was none.
     func pathBecameUsable() {
-        guard let ops = currentOps() else { return }
         lock.lock()
-        let waiting = deferredForPath
+        let ops = self.ops
+        let token = tunnel
+        let waiting = deferred != nil
         lock.unlock()
-        guard waiting else { return }
-        let token = currentEpoch()
+        guard let ops, waiting else { return }
         ops.queue.async { [self] in
-            guard token == currentEpoch() else { return }
+            guard token == currentTunnel() else { return }
             lock.lock()
-            let still = deferredForPath
-            deferredForPath = false
+            let still = deferred
+            deferred = nil
             lock.unlock()
-            guard still, restartAllowed() else { return }
-            attempt(cause: "path", reassert: false, completion: nil)
+            guard let still, restartAllowed() else { return }
+            attempt(cause: still.cause, reassert: still.reassert, completion: nil)
         }
     }
 
     // MARK: - private
 
+    /// Tunnel session `ticket` is the one served now (a keep-tunnel session that has not been stopped or replaced).
+    func serves(_ ticket: UInt64) -> Bool { ops(of: ticket) != nil }
+
     private func currentOps() -> Ops? { lock.lock(); defer { lock.unlock() }; return ops }
-    private func currentEpoch() -> UInt64 { lock.lock(); defer { lock.unlock() }; return epoch }
+    private func currentTunnel() -> UInt64 { lock.lock(); defer { lock.unlock() }; return tunnel }
+    /// The operations of tunnel session `ticket` - nil unless it is the one served now.
+    private func ops(of ticket: UInt64) -> Ops? {
+        lock.lock()
+        defer { lock.unlock() }
+        return ticket != 0 && ticket == tunnel ? ops : nil
+    }
+    /// The served tunnel session and its operations, read together.
+    private func served() -> (ops: Ops, tunnel: UInt64)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let ops, tunnel != 0 else { return nil }
+        return (ops, tunnel)
+    }
     private func log(_ message: String) { currentOps()?.log(message) }
 
     private func enterHold(cause: String, error: Error, token: UInt64) {
-        guard let ops = currentOps(), token == currentEpoch() else { return }
+        guard let ops = ops(of: token) else { return }
         lock.lock()
         ledger.noteHold()
-        deferredForPath = false
+        deferred = nil
         let item = pending
         pending = nil
         lock.unlock()
@@ -573,52 +600,56 @@ final class XrayCoreRecoveryEngine {
 
     /// The timer of the backoff schedule: one pending attempt at a time.
     private func schedule(_ delay: TimeInterval, token: UInt64) {
-        guard let ops = currentOps(), token == currentEpoch() else { return }
+        guard let ops = ops(of: token) else { return }
         let item = DispatchWorkItem { [weak self] in
-            guard let self, token == self.currentEpoch() else { return }
+            guard let self, token == self.currentTunnel() else { return }
             self.lock.lock()
             self.pending = nil
             self.lock.unlock()
             // The gate, whoever asks: in hold, after a lease's end, in a stopping session or beside an attempt in
-            // flight a fired timer starts nothing.
+            // flight a fired timer starts nothing. (No usable path: `attempt` leaves it to the path monitor.)
             guard self.restartAllowed() else { return }
-            guard ops.pathUsable() else {
-                // No usable path: the attempt waits for the path monitor's next usable update instead of burning
-                // the schedule.
-                self.lock.lock()
-                self.deferredForPath = true
-                self.lock.unlock()
-                ops.record("xray_core_recovery", ["result": "wait_path"])
-                return
-            }
             self.attempt(cause: "timer", reassert: false, completion: nil)
         }
         lock.lock()
         let previous = pending
         pending = item
-        deferredForPath = false
+        deferred = nil
         lock.unlock()
         previous?.cancel()
         ops.record("xray_core_recovery", ["result": "retry", "delay_s": Int(delay), "streak": ledgerSnapshot.streak])
         ops.after(delay, item)
     }
 
+    /// Every restart goes through here: the planned one on an uplink change, the one right after a fault, the
+    /// attempts of the schedule, the kick of a usable path. Review round 2 (F6): without a usable path (satisfied /
+    /// requiresConnection) NONE of them runs - the attempt is left to the path monitor's next usable update
+    /// (pathBecameUsable) and nothing of the schedule is spent: not the ledger's attempt, not a failure, not a delay.
+    /// The check used to sit in the timer alone: a hev exit during a loss of connectivity restarted at once.
     private func attempt(cause: String, reassert: Bool, completion: ((Error?) -> Void)?) {
-        guard let ops = currentOps() else { completion?(nil); return }
-        let token = currentEpoch()
+        guard let (ops, token) = served() else { completion?(nil); return }
+        let usable = ops.pathUsable()
         lock.lock()
         guard !inFlight else { lock.unlock(); completion?(nil); return }
-        inFlight = true
-        ledger.noteAttempt(now: ops.now())
-        deferredForPath = false
         let item = pending
         pending = nil
+        guard usable else {
+            deferred = (cause, reassert)
+            lock.unlock()
+            item?.cancel() // the path monitor owns this attempt now
+            ops.record("xray_core_recovery", ["result": "wait_path", "cause": cause])
+            completion?(nil)
+            return
+        }
+        inFlight = true
+        ledger.noteAttempt(now: ops.now())
+        deferred = nil
         lock.unlock()
         item?.cancel() // this attempt replaces the scheduled one
         let hooks = XrayRecoveryHooks(
             deterministic: { ops.classify($0) == .deterministic },
             noteFault: { [self] error in
-                guard token == currentEpoch() else { return 1 }
+                guard token == currentTunnel() else { return 1 }
                 lock.lock()
                 let streak = ledger.noteFault(now: ops.now())
                 lock.unlock()
@@ -626,7 +657,7 @@ final class XrayCoreRecoveryEngine {
                 return streak
             },
             noteStarted: { [self] in
-                guard token == currentEpoch() else { return }
+                guard token == currentTunnel() else { return }
                 lock.lock()
                 ledger.noteStarted(now: ops.now())
                 let streak = ledger.streak
@@ -634,7 +665,16 @@ final class XrayCoreRecoveryEngine {
                 ops.record("xray_core_recovery", ["result": "connected", "cause": cause, "streak": streak])
             },
             mayRestart: { [self] in
-                token == currentEpoch() && !held && !ops.leaseEnded() && !ops.sessionStopping()
+                guard token == currentTunnel(), !held, !ops.leaseEnded(), !ops.sessionStopping() else { return false }
+                // F6: the second immediate attempt waits for a usable path as every other one does.
+                guard ops.pathUsable() else {
+                    lock.lock()
+                    if token == tunnel { deferred = (cause, false) }
+                    lock.unlock()
+                    ops.record("xray_core_recovery", ["result": "wait_path", "cause": cause])
+                    return false
+                }
+                return true
             },
             scheduleRetry: { [self] delay in schedule(delay, token: token) },
             hold: { [self] error in enterHold(cause: cause, error: error, token: token) })
@@ -654,7 +694,7 @@ final class XrayCoreRecoveryEngine {
             recovery: hooks)
         driver.run(reassert: reassert) { [self] error in
             lock.lock()
-            if token == epoch { inFlight = false }
+            if token == tunnel { inFlight = false }
             lock.unlock()
             completion?(error)
         }

@@ -226,7 +226,10 @@ extension PacketTunnelProvider {
     // AVPN (build 147, plan ios-ondemand-xray §3.1; review F8): the start reports its outcome as a value -
     // started, or failed with its stage (did THIS start apply network settings) and the generation it ran under.
     // The (Error?) form of build 146 below wraps it (the in-place restart uses that one).
-    func startXray(preservingCounters: Bool = false,
+    // `restartOf` (review round 2 F1): the in-place restart of a keep-tunnel session names the tunnel session it
+    // belongs to; it takes its generation only while that session is current and not stopping (one step with the
+    // generation move: TunnelRuntimeSession.beginRestart). nil = every other start, as build 146.
+    func startXray(preservingCounters: Bool = false, restartOf restartTunnel: UInt64? = nil,
                    outcome report: @escaping (XrayStartOutcome) -> Void) {
         // A start asked by iOS (Settings, On-Demand: no tribeStartSource) of a keep-tunnel profile: S2 / S2' / S3.
         let keepOsStart = !preservingCounters && tribeStartSource == nil && xrayKeepTunnel
@@ -260,8 +263,20 @@ extension PacketTunnelProvider {
 
         // AVPN (этап D3): новое поколение runtime-сессии — все висящие колбэки прежнего старта
         // (setTunnelNetworkSettings, tun2socks) становятся стейл и игнорируются.
-        let sessionGeneration = xrayRuntimeSession.beginSession(protocolName: "xray",
+        let sessionGeneration: UInt64
+        if let restartTunnel {
+            // AVPN (build 147, review round 2 F1): the tunnel session ended (its stop began, or a newer startTunnel
+            // replaced it) - this restart starts nothing and touches nothing.
+            guard let admitted = xrayRuntimeSession.beginRestart(tunnel: restartTunnel, protocolName: "xray") else {
+                xrayLog(.info, message: "Tribe recovery (xray): in-place restart not admitted - its tunnel session ended")
+                report(.failed(error: XrayErrors.supersededSession, settingsAppliedByThisStart: false, generation: 0))
+                return
+            }
+            sessionGeneration = admitted
+        } else {
+            sessionGeneration = xrayRuntimeSession.beginSession(protocolName: "xray",
                                                                 preservingCounters: preservingCounters)
+        }
         // Счётчики protect живут ровно одну сессию ядра — иначе «сколько дозвонов привязано»
         // смешивает прошлый и текущий старт.
         xrayProtectCounters.reset()
@@ -499,13 +514,17 @@ extension PacketTunnelProvider {
     }
 
     // AVPN (build 147): the start as build 146 called it - only the error.
-    func startXray(preservingCounters: Bool = false,
+    func startXray(preservingCounters: Bool = false, restartOf restartTunnel: UInt64? = nil,
                    completionHandler: @escaping (Error?) -> Void) {
-        startXray(preservingCounters: preservingCounters, outcome: { completionHandler($0.error) })
+        startXray(preservingCounters: preservingCounters, restartOf: restartTunnel,
+                  outcome: { completionHandler($0.error) })
     }
 
-    func stopXray(completionHandler: () -> Void) {
-        stopTribeStatsTimer() // AVPN (build 141): the statistics line of the Xray path
+    // `restartOf` (AVPN build 147, review round 2 F1): the stop half of a keep-tunnel session's in-place restart
+    // names its tunnel session, as the start half does; once that session ended it stops nothing (the generation is
+    // moved only through TunnelRuntimeSession.beginRestartStop). nil = every other stop, as build 146.
+    func stopXray(restartOf restartTunnel: UInt64? = nil, completionHandler: () -> Void) {
+        if restartTunnel == nil { stopTribeStatsTimer() } // AVPN (build 141): the statistics line of the Xray path
         // AVPN (этап D3): снапшот/инвалидация поколения и нативное закрытие — под тем же gate'ом,
         // что оба плеча старта: поздний старт либо целиком успевает раньше и гасится здесь, либо
         // видит новое поколение до того, как тронуть process-global движки.
@@ -517,7 +536,17 @@ extension PacketTunnelProvider {
             // blocking hev quit waited for ever for a hev that never started (24.11). A hev that entered is stopped
             // for its own run and waited for until that run returned (bounded); none entered: no request, no wait
             // (XrayHevStop). The core and callback teardown below are reached on every path, after hev.
-            let stopping = xrayRuntimeSession.beginStopReportingHev()
+            let stopping: (generation: UInt64, hevRun: UInt64)
+            if let restartTunnel {
+                guard let admitted = xrayRuntimeSession.beginRestartStop(tunnel: restartTunnel) else {
+                    xrayLog(.info, message: "Tribe recovery (xray): in-place restart's stop not admitted - its tunnel session ended")
+                    return true
+                }
+                stopping = admitted
+                stopTribeStatsTimer()
+            } else {
+                stopping = xrayRuntimeSession.beginStopReportingHev()
+            }
             let stopGeneration = stopping.generation
             tribeScanStopAllIfUsed(reason: "core_stop") // AVPN (Scanner §2.3): inside the gate, before the core stops
             let hevStop = XrayHevStop.execute(run: stopping.hevRun, runs: XrayHevRuns.shared, hev: LiveHevControl())
@@ -931,11 +960,13 @@ extension PacketTunnelProvider {
     // (beginStop) — молча выходим; выход при живом поколении = мёртвый data-plane при
     // «подключённом» NE — гасим туннель честно, а не ждём DEAD от HealthLoop.
     private func handleTun2socksExit(_ exitCode: Int32, generation: UInt64) {
-        guard xrayRuntimeSession.fail(generation: generation) else { return }
+        // AVPN (build 147, review round 2 F2): with the tunnel session this generation was begun in - the fault is
+        // reported for that session, never for one that replaced it meanwhile.
+        guard let tunnel = xrayRuntimeSession.failReportingTunnel(generation: generation) else { return }
         // AVPN (build 147, R1; §27): a keep-tunnel session restarts the core in place (TUN and settings kept).
         guard !xrayKeepTunnel else {
             xrayLog(.error, message: "Hev socks exited unexpectedly (rc=\(exitCode)); tunnel kept, recovering the core in place")
-            xrayCoreFault("hev_exit", error: XrayErrors.tun2socksExited)
+            xrayCoreFault("hev_exit", error: XrayErrors.tun2socksExited, tunnel: tunnel)
             return
         }
         xrayLog(.error, message: "Hev socks exited unexpectedly (rc=\(exitCode)); cancelling tunnel")

@@ -40,19 +40,24 @@ extension PacketTunnelProvider {
 
     // MARK: - session
 
-    /// startTunnel of an Xray profile: the recovery starts over; only a keep-tunnel session gets its operations
-    /// (without them every entry below does nothing).
-    func xrayBeginRecoverySession() {
-        xrayRecovery.reset(ops: xrayKeepTunnel ? xrayRecoveryOps() : nil)
+    /// startTunnel of an Xray profile: a new tunnel session (its ticket is returned - review round 2 F1 / F2,
+    /// TunnelRuntimeSession.beginTunnel) and the recovery starts over for it; only a keep-tunnel session gets its
+    /// operations (without them every entry below does nothing).
+    func xrayBeginRecoverySession() -> UInt64 {
+        let tunnel = xrayRuntimeSession.beginTunnel()
+        xrayRecovery.reset(ops: xrayKeepTunnel ? xrayRecoveryOps(tunnel: tunnel) : nil, tunnel: tunnel)
         xrayDebugFaultSessionBegan()
+        return tunnel
     }
 
-    private func xrayRecoveryOps() -> XrayCoreRecoveryEngine.Ops {
+    private func xrayRecoveryOps(tunnel: UInt64) -> XrayCoreRecoveryEngine.Ops {
         XrayCoreRecoveryEngine.Ops(
-            stopCore: { [weak self] in self?.stopXray { } },
+            // Both halves of the restart present the ticket of the tunnel session they belong to: the stop and
+            // the start move the generation only while that session is the current one and its stop has not begun.
+            stopCore: { [weak self] in self?.stopXray(restartOf: tunnel) { } },
             startCore: { [weak self] done in
                 guard let self else { done(XrayErrors.supersededSession); return }
-                self.startXray(preservingCounters: true, completionHandler: done)
+                self.startXray(preservingCounters: true, restartOf: tunnel, completionHandler: done)
             },
             classify: { Self.xrayFailureClass($0) },
             sessionStopping: { [weak self] in self?.tribeStartSlot.sessionStopping ?? true },
@@ -80,9 +85,9 @@ extension PacketTunnelProvider {
         xrayRecovery.restartAllowed()
     }
 
-    /// R1: the core or hev is gone while the session stands.
-    func xrayCoreFault(_ cause: String, error: Error) {
-        xrayRecovery.fault(cause: cause, error: error)
+    /// R1: the core or hev of tunnel session `tunnel` is gone while that session stands.
+    func xrayCoreFault(_ cause: String, error: Error, tunnel: UInt64) {
+        xrayRecovery.fault(cause: cause, error: error, tunnel: tunnel)
     }
 
     // MARK: - the answer to startTunnel
@@ -92,9 +97,9 @@ extension PacketTunnelProvider {
     /// network settings (real or hold settings) and nothing superseded or stopped it (XrayCoreRecovery.osStartAnswer);
     /// the failure then goes to the recovery (R-class) or to hold (T2). After stopTunnel began the slot turns any
     /// success into an error anyway - a stop always wins.
-    func xrayAnswerStart(_ outcome: XrayStartOutcome, completionHandler: @escaping (Error?) -> Void) {
+    func xrayAnswerStart(_ outcome: XrayStartOutcome, tunnel: UInt64, completionHandler: @escaping (Error?) -> Void) {
         xrayRecovery.answerStart(
-            outcome, keepTunnel: xrayKeepTunnel, osStart: tribeStartSource == nil,
+            outcome, tunnel: tunnel, keepTunnel: xrayKeepTunnel, osStart: tribeStartSource == nil,
             classify: { Self.xrayFailureClass($0) },
             generationCurrent: { [xrayRuntimeSession] in xrayRuntimeSession.isCurrent(generation: $0) },
             stopping: { [tribeStartSlot] in tribeStartSlot.sessionStopping },

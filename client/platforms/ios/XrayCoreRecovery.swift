@@ -71,11 +71,27 @@ struct XrayCoreRecoveryLedger: Equatable {
         if let good = lastGoodStart, now - good >= XrayCoreRecoveryPolicy.stableRunSeconds { streak = 0 }
     }
 
-    /// A fault: the core or hev is gone, or a restart failed. Returns the streak including this failure.
+    /// A start or restart of the core failed. Returns the streak including this failure.
     @discardableResult
     mutating func noteFault(now: TimeInterval) -> Int {
         settle(now: now)
         streak += 1
+        recovering = true
+        lastGoodStart = nil
+        return streak
+    }
+
+    /// The core or hev is gone while the session stood (R1), or the session's own first start failed after its
+    /// settings (S3). Returns the streak the attempt that follows is scheduled by. Review round 2 (F7): the death of
+    /// a core that had run `stableRunSeconds` is NOT a failure - it is what starts the schedule of plan §3.2 from
+    /// its beginning (an attempt at once, one more after the earlier hev run returned, then 2, 5, 15, ... s); it
+    /// used to be counted as the first failure, which left a stable core a single immediate attempt. A core that
+    /// had not run that long (started and died, or never came up) is one more failure in a row: it keeps climbing
+    /// the delays instead of spinning.
+    @discardableResult
+    mutating func noteCoreLost(now: TimeInterval) -> Int {
+        let stable = lastGoodStart.map { now - $0 >= XrayCoreRecoveryPolicy.stableRunSeconds } ?? false
+        if stable { streak = 0 } else { streak += 1 }
         recovering = true
         lastGoodStart = nil
         return streak
@@ -229,24 +245,27 @@ extension XrayCoreRecoveryEngine {
     /// asked by iOS of a keep-tunnel profile is answered as started when XrayCoreRecovery.osStartAnswer says so; the
     /// failure then goes to hold (T2) or to the recovery (R-class). After stopTunnel began the start slot turns any
     /// success into an error anyway and `fault` starts nothing for a stopping session - a stop always wins.
-    func answerStart(_ outcome: XrayStartOutcome, keepTunnel: Bool, osStart: Bool,
+    /// `tunnel` = the ticket of the tunnel session this start belongs to (review round 2 F2): what follows the
+    /// answer is reported for THAT session, so a replacement that began meanwhile is neither held nor restarted.
+    func answerStart(_ outcome: XrayStartOutcome, tunnel: UInt64, keepTunnel: Bool, osStart: Bool,
                      classify: (Error) -> XrayCoreFailureClass, generationCurrent: (UInt64) -> Bool,
                      stopping: () -> Bool, log: (String) -> Void, answer: (Error?) -> Void) {
         guard case .failed(let error, let settingsApplied, let generation) = outcome else {
-            noteCoreStarted()
+            noteCoreStarted(tunnel: tunnel)
             answer(nil)
             return
         }
         let decision = XrayCoreRecovery.osStartAnswer(
             keepTunnel: keepTunnel, osStart: osStart, settingsAppliedByThisStart: settingsApplied,
             superseded: classify(error) == .superseded,
-            generationCurrent: generation != 0 && generationCurrent(generation), stopping: stopping())
+            generationCurrent: generation != 0 && generationCurrent(generation) && serves(tunnel),
+            stopping: stopping())
         guard decision == .started else {
             answer(error)
             return
         }
         log("Tribe recovery (xray): start asked by the system failed after its settings (\(error)); answered as started, tunnel kept")
         answer(nil)
-        fault(cause: "os_start", error: error)
+        fault(cause: "os_start", error: error, tunnel: tunnel)
     }
 }

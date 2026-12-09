@@ -123,6 +123,24 @@ private func testLedger() {
     p.noteAttempt(now: 4); p.noteStarted(now: 5)
     p.noteAttempt(now: 500) // the uplink changed after 495 s of running
     expect(p.noteFault(now: 501) == 1, "a stable run before a planned restart clears the streak")
+    // Review round 2 (F7): the death of a core. One that ran 60 s is not a failure - the schedule starts from its
+    // beginning (two immediate attempts before the first delay); one that did not is one more failure in a row.
+    var d = XrayCoreRecoveryLedger()
+    d.noteStarted(now: 0)
+    expect(d.noteCoreLost(now: 60) == 0 && d.recovering && !XrayCoreRecovery.engineDown(d), "a stable core's death is not a failure")
+    expect(XrayCoreRecoveryPolicy.delay(afterFailure: 0) == 0, "the attempt after it runs at once")
+    expect(d.noteFault(now: 60.1) == 1 && XrayCoreRecoveryPolicy.delay(afterFailure: 1) == 0 && !XrayCoreRecovery.engineDown(d),
+           "the first failed attempt: once more at once, no engine_down yet")
+    expect(d.noteFault(now: 60.2) == 2 && XrayCoreRecoveryPolicy.delay(afterFailure: 2) == 2 && XrayCoreRecovery.engineDown(d),
+           "the second failed attempt: engine_down, 2 s")
+    d.noteAttempt(now: 62.2); d.noteStarted(now: 62.3)
+    expect(d.noteCoreLost(now: 63.3) == 3, "a core that died 1 s after its start is one more failure in a row")
+    d.noteAttempt(now: 68.3); d.noteStarted(now: 68.4)
+    expect(d.noteCoreLost(now: 128.3) == 4, "59.9 s of running are not a stable run")
+    d.noteAttempt(now: 143.3); d.noteStarted(now: 143.4)
+    expect(d.noteCoreLost(now: 203.4) == 0, "60 s of running: the next death starts the schedule over")
+    var never = XrayCoreRecoveryLedger()
+    expect(never.noteCoreLost(now: 5) == 1, "a core that never came up (S3: the session's own start failed) is the first failure")
     // Hold: engine_down for the rest of the session.
     var h = XrayCoreRecoveryLedger()
     h.noteHold()
@@ -217,9 +235,18 @@ private final class FakeCore: @unchecked Sendable {
     var pathUsable = true
     var duringStart: (() -> Void)?
 
+    private(set) var tunnel: UInt64 = 0      // the ticket of the tunnel session the engine serves (0 = none)
+
     init(withOps: Bool = true) {
-        if withOps { engine.reset(ops: ops()) }
+        if withOps { begin() }
     }
+
+    /// startTunnel: a new tunnel session with its own ticket (TunnelRuntimeSession.beginTunnel in the provider).
+    func begin() {
+        lock.lock(); FakeCore.lastTunnel += 1; tunnel = FakeCore.lastTunnel; lock.unlock()
+        engine.reset(ops: ops(), tunnel: tunnel)
+    }
+    private static var lastTunnel: UInt64 = 0
 
     func ops() -> XrayCoreRecoveryEngine.Ops {
         XrayCoreRecoveryEngine.Ops(
@@ -284,37 +311,51 @@ private func testEngineFaultAndBackoff() {
     // hev returned by itself: one restart at once, reasserting during it, nothing scheduled.
     do {
         let c = FakeCore()
-        c.engine.noteCoreStarted()
-        c.engine.fault(cause: "hev_exit", error: FakeError.transient)
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel)
         c.drain()
         expect(c.starts == 1 && c.stops == 1 && c.reasserting == [true, false], "one restart at once, reasserting on then off: \(c.starts) \(c.reasserting)")
         expect(!c.engine.engineDown && c.delays.isEmpty && !c.engine.hasPendingAttempt, "recovered: no engine_down, nothing scheduled")
         expect(c.count("xray_core_fault", "cause", "hev_exit") == 1 && c.count("xray_core_recovery", "result", "connected") == 1, "journal: the fault and the recovery")
     }
-    // Every restart fails: at once, once more, then engine_down and 2, 5, 15, 30, 60, 120, 120 - never a cancel,
-    // `reasserting` cleared once and not flipped again.
+    // Review round 2 (F7; plan §3.2). hev of a core that had run 60 s returns and every restart fails: an attempt at
+    // once, ONE MORE at once (after the earlier hev run returned), only then engine_down and 2, 5, 15, 30, 60, 120,
+    // 120 - never a cancel, `reasserting` on during the two immediate attempts, cleared once, not flipped again.
     do {
         let c = FakeCore()
-        c.engine.noteCoreStarted()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
+        c.advance(60)
         c.fail(next: Array(repeating: FakeError.transient as Error?, count: 40))
-        c.engine.fault(cause: "hev_exit", error: FakeError.transient)
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel)
         c.drain()
-        expect(c.starts == 1 && c.engine.engineDown && c.delays == [2], "the attempt at once failed: engine_down, next in 2 s (starts \(c.starts), delays \(c.delays))")
+        expect(c.starts == 2 && c.delays == [2], "two immediate attempts before the first delay (starts \(c.starts), delays \(c.delays))")
+        expect(c.engine.engineDown && c.engine.ledgerSnapshot.streak == 2, "engine_down from the second failed attempt (streak \(c.engine.ledgerSnapshot.streak))")
         expect(c.reasserting == [true, false], "reasserting cleared when engine_down begins: \(c.reasserting)")
         for _ in 0..<7 { c.fireLast() }
         expect(c.delays == [2, 5, 15, 30, 60, 120, 120, 120], "the schedule: \(c.delays)")
-        expect(c.starts == 8 && c.engine.engineDown, "one start per fired attempt (\(c.starts)), engine_down throughout")
+        expect(c.starts == 9 && c.engine.engineDown, "one start per fired attempt (\(c.starts)), engine_down throughout")
         expect(c.reasserting == [true, false], "no reasserting flips for the scheduled attempts: \(c.reasserting)")
         // The next attempt works: engine_down gone, nothing pending.
         c.fail(next: [])
         c.fireLast()
-        expect(c.starts == 9 && !c.engine.engineDown && !c.engine.hasPendingAttempt, "the attempt that works ends the recovery")
+        expect(c.starts == 10 && !c.engine.engineDown && !c.engine.hasPendingAttempt, "the attempt that works ends the recovery")
         expect(c.reasserting == [true, false], "a scheduled attempt that connects does not touch reasserting")
+    }
+    // A core that dies before it ran 60 s: its death is itself the first failure in a row - one attempt at once,
+    // then the delays (it climbs instead of spinning).
+    do {
+        let c = FakeCore()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
+        c.advance(59)
+        c.fail(next: Array(repeating: FakeError.transient as Error?, count: 4))
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel)
+        c.drain()
+        expect(c.starts == 1 && c.engine.engineDown && c.delays == [2], "a young core's death counts: one attempt at once, then 2 s (starts \(c.starts), delays \(c.delays))")
     }
     // A planned restart on an uplink change (R2 of the plan: it used to end the tunnel after two failures).
     do {
         let c = FakeCore()
-        c.engine.noteCoreStarted()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
         c.fail(next: [FakeError.transient, FakeError.transient])
         var ended: Error?? = .none
         c.engine.uplinkChanged { ended = .some($0) }
@@ -327,7 +368,7 @@ private func testEngineFaultAndBackoff() {
     // A healthy uplink change: one restart, as in build 146.
     do {
         let c = FakeCore()
-        c.engine.noteCoreStarted()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
         var result: Error?? = .none
         c.engine.uplinkChanged { result = .some($0) }
         c.drain()
@@ -337,22 +378,22 @@ private func testEngineFaultAndBackoff() {
     // The streak clears only after 60 s of a running core.
     do {
         let c = FakeCore()
-        c.engine.noteCoreStarted()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
         c.fail(next: [FakeError.transient])
-        c.engine.fault(cause: "hev_exit", error: FakeError.transient) // streak 1 -> attempt fails -> 2 -> 2 s
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel) // streak 1 -> attempt fails -> 2 -> 2 s
         c.drain()
         c.fireLast()                                                    // connects
         expect(!c.engine.engineDown && c.engine.ledgerSnapshot.streak == 2, "connected, the streak stays")
         c.advance(59)
-        c.engine.fault(cause: "hev_exit", error: FakeError.transient)  // 59 s: streak 3 -> 5 s
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel)  // 59 s: streak 3 -> 5 s
         c.drain()
         expect(c.delays.last == 5 && c.engine.engineDown, "a fault after 59 s climbs on: \(c.delays)")
         c.fireLast()
         c.advance(60)
         let before = c.starts
-        c.engine.fault(cause: "hev_exit", error: FakeError.transient)  // 60 s: streak 1 -> at once
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel)  // 60 s: streak 1 -> at once
         c.drain()
-        expect(c.starts == before + 1 && c.engine.ledgerSnapshot.streak == 1 && !c.engine.engineDown, "after 60 s of running the next fault starts over")
+        expect(c.starts == before + 1 && c.engine.ledgerSnapshot.streak == 0 && !c.engine.engineDown, "after 60 s of running the next fault starts over")
     }
 }
 
@@ -361,9 +402,9 @@ private func testEngineHoldAndGate() {
     // change and a usable path give ZERO core starts.
     do {
         let c = FakeCore()
-        c.engine.noteCoreStarted()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
         c.fail(next: [FakeError.transient, FakeError.unreadable])
-        c.engine.fault(cause: "hev_exit", error: FakeError.transient) // at once: transient -> 2 s
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel) // at once: transient -> 2 s
         c.drain()
         c.fireLast()                                                    // the scheduled attempt: unreadable -> hold
         expect(c.engine.held && c.engine.engineDown && c.starts == 2, "hold after the deterministic failure (starts \(c.starts))")
@@ -375,27 +416,27 @@ private func testEngineHoldAndGate() {
         var uplink: Error?? = .none
         c.engine.uplinkChanged { uplink = .some($0) }
         c.engine.pathBecameUsable()
-        c.engine.fault(cause: "hev_exit", error: FakeError.transient)
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel)
         c.drain()
         expect(c.starts == 2, "after a hold nothing starts the core: \(c.starts)")
         expect(!c.engine.restartAllowed() && uplink.map { $0 == nil } == true, "the gate refuses, the uplink change is answered without a restart")
         expect(c.engine.held && c.engine.engineDown, "hold ends only with the session")
-        c.engine.reset(ops: c.ops())
+        c.begin()
         expect(!c.engine.held && !c.engine.engineDown && c.engine.restartAllowed(), "a new session starts over")
     }
     // A fault that is itself of the T2 class (a start asked by iOS that cannot read the profile): hold at once.
     do {
         let c = FakeCore()
-        c.engine.fault(cause: "os_start", error: FakeError.unreadable)
+        c.engine.fault(cause: "os_start", error: FakeError.unreadable, tunnel: c.tunnel)
         c.drain()
         expect(c.engine.held && c.starts == 0 && c.stops == 1 && c.delays.isEmpty, "hold without a single start or timer")
     }
     // The session's stop during the wait: nothing runs after it.
     do {
         let c = FakeCore()
-        c.engine.noteCoreStarted()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
         c.fail(next: [FakeError.transient])
-        c.engine.fault(cause: "hev_exit", error: FakeError.transient)
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel)
         c.drain()
         expect(c.delays == [2] && c.starts == 1, "waiting for the 2 s attempt")
         c.stopping = true
@@ -403,7 +444,7 @@ private func testEngineHoldAndGate() {
         expect(c.starts == 1, "a stopping session got an attempt")
         c.engine.reset(ops: nil) // stopTunnel: cancelPendingNetworkChangeHandling
         expect(c.live.isEmpty, "the pending attempt is cancelled by the stop")
-        c.engine.fault(cause: "hev_exit", error: FakeError.transient)
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel)
         c.engine.pathBecameUsable()
         c.drain()
         expect(c.starts == 1 && !c.engine.restartAllowed(), "nothing after the stop")
@@ -411,9 +452,9 @@ private func testEngineHoldAndGate() {
     // The lease ended during the wait: no attempt (a provider session has no key; the gate holds anyway).
     do {
         let c = FakeCore()
-        c.engine.noteCoreStarted()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
         c.fail(next: [FakeError.transient])
-        c.engine.fault(cause: "hev_exit", error: FakeError.transient)
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel)
         c.drain()
         c.leaseEnded = true
         c.fireLast()
@@ -425,7 +466,7 @@ private func testEngineHoldAndGate() {
     // A lease that ends inside an attempt: never a retry, reasserting cleared.
     do {
         let c = FakeCore()
-        c.engine.noteCoreStarted()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
         c.fail(next: [FakeError.lease])
         c.engine.uplinkChanged { _ in }
         c.drain()
@@ -434,9 +475,9 @@ private func testEngineHoldAndGate() {
     // No usable path when the attempt comes due: it waits for the path, the schedule is not spent.
     do {
         let c = FakeCore()
-        c.engine.noteCoreStarted()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
         c.fail(next: [FakeError.transient])
-        c.engine.fault(cause: "hev_exit", error: FakeError.transient)
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel)
         c.drain()
         let ledger = c.engine.ledgerSnapshot
         c.pathUsable = false
@@ -455,9 +496,9 @@ private func testEngineHoldAndGate() {
     // An uplink change while recovering: at once inside the budget (2 s gap, 4 per 120 s), else the schedule stands.
     do {
         let c = FakeCore()
-        c.engine.noteCoreStarted()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
         c.fail(next: Array(repeating: FakeError.transient as Error?, count: 40))
-        c.engine.fault(cause: "hev_exit", error: FakeError.transient) // attempt 1 at t0 -> 2 s
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel) // attempt 1 at t0 -> 2 s
         c.drain()
         c.advance(1)
         c.engine.uplinkChanged { _ in }
@@ -479,7 +520,7 @@ private func testEngineHoldAndGate() {
     // One attempt at a time: a restart asked while one is in flight is refused by the gate.
     do {
         let c = FakeCore()
-        c.engine.noteCoreStarted()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
         var allowedInside = true
         var answered = false
         c.duringStart = { [c] in
@@ -495,9 +536,9 @@ private func testEngineHoldAndGate() {
     // A session without the key hands the engine no operations: every entry does nothing.
     do {
         let c = FakeCore(withOps: false)
-        c.engine.fault(cause: "hev_exit", error: FakeError.transient)
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel)
         c.engine.pathBecameUsable()
-        c.engine.noteCoreStarted()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
         var answered = false
         c.engine.uplinkChanged { _ in answered = true }
         c.drain()
@@ -506,13 +547,177 @@ private func testEngineHoldAndGate() {
     // A late answer of the previous session's attempt does not touch the new session.
     do {
         let c = FakeCore()
-        c.engine.noteCoreStarted()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
         c.fail(next: [FakeError.transient, FakeError.transient])
-        c.duringStart = { [c] in c.duringStart = nil; c.engine.reset(ops: c.ops()) } // a new startTunnel lands inside the attempt
+        c.duringStart = { [c] in c.duringStart = nil; c.begin() } // a new startTunnel lands inside the attempt
         c.engine.uplinkChanged { _ in }
         c.drain()
         expect(c.engine.ledgerSnapshot == XrayCoreRecoveryLedger() && c.delays.isEmpty && !c.engine.engineDown,
                "the earlier session's failure was counted against the new one")
+    }
+}
+
+// Review round 2 (F6; plan §3.2 "an attempt runs only on a usable path"): no attempt, whoever asks for it, runs
+// without a usable path - it waits for the path monitor and spends nothing of the schedule.
+private func testEngineNoAttemptWithoutAPath() {
+    // hev returns during a loss of connectivity: nothing is started, nothing counted as an attempt; the path
+    // monitor's next usable update runs the attempt at once, with `reasserting` as the immediate attempt has it.
+    do {
+        let c = FakeCore()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
+        c.advance(60)
+        c.pathUsable = false
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel)
+        c.drain()
+        expect(c.starts == 0 && c.stops == 0 && c.reasserting.isEmpty, "a restart ran without a usable path (starts \(c.starts), stops \(c.stops))")
+        expect(c.engine.hasPendingAttempt && c.delays.isEmpty && c.engine.ledgerSnapshot.attempts.isEmpty && !c.engine.engineDown,
+               "the attempt waits for the path; no attempt, delay or failure is spent")
+        expect(c.count("xray_core_recovery", "result", "wait_path") == 1, "journal: waiting for a path")
+        c.advance(300)
+        c.pathUsable = true
+        c.engine.pathBecameUsable()
+        c.drain()
+        expect(c.starts == 1 && c.reasserting == [true, false] && !c.engine.hasPendingAttempt && !c.engine.engineDown,
+               "the usable path runs the attempt at once (starts \(c.starts), reasserting \(c.reasserting))")
+    }
+    // The same for a start asked by iOS that failed after its settings (S3) while there is no path.
+    do {
+        let c = FakeCore()
+        c.pathUsable = false
+        c.engine.fault(cause: "os_start", error: FakeError.transient, tunnel: c.tunnel)
+        c.drain()
+        expect(c.starts == 0 && c.engine.hasPendingAttempt && c.delays.isEmpty, "S3 without a path: nothing started, nothing scheduled")
+        c.pathUsable = true
+        c.engine.pathBecameUsable()
+        c.drain()
+        expect(c.starts == 1 && !c.engine.engineDown, "the path came: the core is started in place")
+    }
+    // The path goes away between the first immediate attempt and the second: the second waits for the path too.
+    do {
+        let c = FakeCore()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
+        c.advance(60)
+        c.fail(next: [FakeError.transient])
+        c.duringStart = { [c] in c.duringStart = nil; c.pathUsable = false }
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel)
+        c.drain()
+        expect(c.starts == 1 && c.delays.isEmpty && c.engine.hasPendingAttempt && c.engine.ledgerSnapshot.streak == 1,
+               "the second immediate attempt ran without a path (starts \(c.starts), delays \(c.delays))")
+        expect(c.reasserting == [true, false] && c.engine.restartAllowed(), "reasserting is not left on while waiting for a path")
+        c.pathUsable = true
+        c.engine.pathBecameUsable()
+        c.drain()
+        expect(c.starts == 2 && !c.engine.engineDown && !c.engine.hasPendingAttempt, "the path came: the attempt runs")
+    }
+    // A planned restart on an uplink change that finds no usable path waits as well (its completion is answered).
+    do {
+        let c = FakeCore()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
+        c.pathUsable = false
+        var answered = false
+        c.engine.uplinkChanged { _ in answered = true }
+        c.drain()
+        expect(c.starts == 0 && c.stops == 0 && answered && c.engine.hasPendingAttempt, "an uplink restart ran without a usable path")
+        c.pathUsable = true
+        c.engine.pathBecameUsable()
+        c.drain()
+        expect(c.starts == 1 && c.reasserting == [true, false], "it runs, reasserting as a planned restart has it")
+    }
+    // An attempt of the schedule that came due without a path is still owed when the uplink comes back outside
+    // the uplink budget (4 attempts in the last 120 s): the change runs it instead of leaving nothing pending.
+    do {
+        let c = FakeCore()
+        c.engine.noteCoreStarted(tunnel: c.tunnel)
+        c.fail(next: Array(repeating: FakeError.transient as Error?, count: 5))
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel) // attempt 1 -> 2 s
+        c.drain()
+        for _ in 0..<3 { c.fireLast() }                                                  // attempts 2-4 -> 30 s
+        expect(c.starts == 4 && c.delays == [2, 5, 15, 30], "four attempts inside the window (\(c.starts), \(c.delays))")
+        c.pathUsable = false
+        c.fireLast()                                                                     // due without a path
+        expect(c.starts == 4 && c.engine.hasPendingAttempt && c.live.isEmpty, "the due attempt waits for a path")
+        c.pathUsable = true
+        c.engine.uplinkChanged { _ in }
+        c.drain()
+        expect(c.starts == 5, "the uplink came back outside the budget: the owed attempt runs (starts \(c.starts))")
+    }
+    // Hold and stop still win over a waiting attempt.
+    do {
+        let c = FakeCore()
+        c.pathUsable = false
+        c.engine.fault(cause: "os_start", error: FakeError.transient, tunnel: c.tunnel)
+        c.drain()
+        c.engine.reset(ops: nil)
+        c.pathUsable = true
+        c.engine.pathBecameUsable()
+        c.drain()
+        expect(c.starts == 0 && !c.engine.hasPendingAttempt, "an attempt that waited for a path ran after the stop")
+    }
+}
+
+// Review round 2 (F2): what a start or a core of tunnel session A reports late - after session B began in the same
+// process - touches nothing of B: no hold, no core stop, no restart, no ledger entry.
+private func testEngineDropsEventsOfAnotherTunnelSession() {
+    let unreadable = XrayStartOutcome.failed(error: FakeError.unreadable, settingsAppliedByThisStart: true, generation: 7)
+    let transient = XrayStartOutcome.failed(error: FakeError.transient, settingsAppliedByThisStart: true, generation: 7)
+    func classify(_ error: Error) -> XrayCoreFailureClass { (error as? FakeError) == .unreadable ? .deterministic : .transient }
+    // The interleaving of the finding: A's failed OS start is decided "started" (A current, not stopping); A is then
+    // stopped and B started before A's fault is submitted. Here B begins inside A's answer - between the decision
+    // and the fault.
+    for outcome in [unreadable, transient] {
+        let c = FakeCore()
+        let a = c.tunnel
+        var answers = 0
+        c.engine.answerStart(outcome, tunnel: a, keepTunnel: true, osStart: true, classify: classify,
+                             generationCurrent: { _ in true }, stopping: { false }, log: { _ in },
+                             answer: { _ in
+                                 answers += 1
+                                 c.engine.reset(ops: nil) // stopTunnel of A
+                                 c.begin()                // startTunnel of B
+                                 c.engine.noteCoreStarted(tunnel: c.tunnel)
+                             })
+        c.drain()
+        expect(answers == 1 && c.tunnel != a, "A was answered once, B is another tunnel session")
+        expect(!c.engine.held && !c.engine.engineDown && c.starts == 0 && c.stops == 0 && c.delays.isEmpty,
+               "A's failed start held or restarted its replacement B (held \(c.engine.held), starts \(c.starts), stops \(c.stops))")
+        expect(c.engine.ledgerSnapshot.streak == 0 && !c.engine.ledgerSnapshot.recovering, "A's failure was counted against B")
+        expect(c.count("xray_core_fault", "cause", "os_start") == 0, "A's fault was journaled for B")
+    }
+    // Any late report of A: a fault (hev of A returned), a start that came up.
+    do {
+        let c = FakeCore()
+        let a = c.tunnel
+        c.begin()
+        c.engine.fault(cause: "hev_exit", error: FakeError.unreadable, tunnel: a)
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: a)
+        c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: 0)
+        c.drain()
+        expect(!c.engine.held && c.starts == 0 && c.stops == 0 && c.engine.ledgerSnapshot == XrayCoreRecoveryLedger(),
+               "a fault of an earlier tunnel session reached the current one")
+        c.fail(next: [FakeError.transient])
+        c.engine.fault(cause: "os_start", error: FakeError.transient, tunnel: c.tunnel) // B recovering, no core
+        c.drain()
+        let recovering = c.engine.ledgerSnapshot
+        c.engine.noteCoreStarted(tunnel: a)
+        expect(c.engine.ledgerSnapshot == recovering && recovering.recovering, "A's late 'started' marked B's core as running")
+        expect(c.engine.serves(c.tunnel) && !c.engine.serves(a) && !c.engine.serves(0), "the engine serves one tunnel session")
+        // A's failed start decided after B began is not answered as started either.
+        var answer: [String] = []
+        c.engine.answerStart(transient, tunnel: a, keepTunnel: true, osStart: true, classify: classify,
+                             generationCurrent: { _ in true }, stopping: { false }, log: { _ in },
+                             answer: { answer.append($0 == nil ? "started" : "error") })
+        expect(answer == ["error"], "a start of a replaced tunnel session was answered as started: \(answer)")
+    }
+    // The fault is queued for B's predecessor and B begins before the queue runs it.
+    do {
+        let c = FakeCore()
+        let a = c.tunnel
+        c.queue.sync {
+            c.engine.fault(cause: "hev_exit", error: FakeError.unreadable, tunnel: a) // queued behind this block
+            c.begin()
+        }
+        c.drain()
+        expect(!c.engine.held && c.stops == 0 && c.starts == 0, "a fault queued before the replacement began held it")
     }
 }
 
@@ -521,7 +726,7 @@ private func testAnswerStart() {
     func run(_ outcome: XrayStartOutcome, keep: Bool, os: Bool, current: Bool = true, stopping: Bool = false,
              core: FakeCore) -> [String] {
         var answers: [String] = []
-        core.engine.answerStart(outcome, keepTunnel: keep, osStart: os,
+        core.engine.answerStart(outcome, tunnel: core.tunnel, keepTunnel: keep, osStart: os,
                                 classify: { ($0 as? FakeError) == .unreadable ? .deterministic
                                             : ($0 as? FakeError) == .superseded ? .superseded : .transient },
                                 generationCurrent: { _ in current }, stopping: { stopping }, log: { _ in },
@@ -583,6 +788,8 @@ enum XrayCoreRecoveryTests {
         testGateAndAnswers()
         testEngineFaultAndBackoff()
         testEngineHoldAndGate()
+        testEngineNoAttemptWithoutAPath()
+        testEngineDropsEventsOfAnotherTunnelSession()
         testAnswerStart()
         if failures > 0 {
             print("XrayCoreRecoveryTests: \(failures) of \(checks) checks FAILED")

@@ -28,7 +28,12 @@
 #   P9  (build 147, review F3) a provider profile started by iOS is refused in startXray before the meter, the
 #       network settings and the core;
 #   P10 (build 147) the device verification fault hook exists only inside `#if TRIBE_XRAY_FAULT_HOOK`, its CMake
-#       option is OFF by default and no build script switches it on.
+#       option is OFF by default and no build script switches it on;
+#   P11 (build 147, review round 2 F1 / F2) the tunnel session is one identity (TunnelRuntimeSession.beginTunnel):
+#       a keep-tunnel session's in-place restart presents its ticket and takes its generation through beginRestart
+#       only; stopTunnel (and a new startTunnel) ends the tunnel session before the stop's generation move; a hev
+#       exit and a start's outcome reach the recovery with the ticket of the tunnel session they happened in. The
+#       restart of a session without the key presents no ticket (build 146).
 # Run by the check sweep (every check_*.sh of this directory).
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -119,8 +124,8 @@ has "$(code "$OWNER")" 'm_leg.deadline = m_awake + std::max<qint64>(0, m_t.local
 # ---- P5 ----
 XRAY="$IOS/PacketTunnelProvider+Xray.swift"
 UP="$IOS/PacketTunnelProvider+Upstream.swift"
-stopx="$(sbody "$XRAY" 'func stopXray(completionHandler: () -> Void) {')"
-before "$stopx" 'let stopping = xrayRuntimeSession.beginStopReportingHev()' 'XrayHevStop.execute(run: stopping.hevRun, runs: XrayHevRuns.shared, hev: LiveHevControl())' \
+stopx="$(sbody "$XRAY" 'func stopXray(restartOf restartTunnel: UInt64? = nil, completionHandler: () -> Void) {')"
+before "$stopx" 'stopping = xrayRuntimeSession.beginStopReportingHev()' 'XrayHevStop.execute(run: stopping.hevRun, runs: XrayHevRuns.shared, hev: LiveHevControl())' \
     || bad "P5: stopXray must stop the hev run the generation move reported"
 before "$stopx" 'XrayHevStop.execute(run: stopping.hevRun, runs: XrayHevRuns.shared, hev: LiveHevControl())' 'retireXrayCallback(identity: identity, stopCore: true)' \
     || bad "P5: the core and callback teardown come after hev's return"
@@ -207,7 +212,7 @@ before "$prot" 'guard !xrayKeepTunnel else { return }' 'cancelTunnelWithError(Xr
 hevx="$(sbody "$XR" 'private func handleTun2socksExit(_ exitCode: Int32, generation: UInt64) {')"
 before "$hevx" 'guard !xrayKeepTunnel else {' 'cancelTunnelWithError(XrayErrors.tun2socksExited)' \
     || bad "P8: the hev-exit cancel sits behind !xrayKeepTunnel"
-before "$hevx" 'xrayCoreFault("hev_exit", error: XrayErrors.tun2socksExited)' 'cancelTunnelWithError(XrayErrors.tun2socksExited)' \
+before "$hevx" 'xrayCoreFault("hev_exit", error: XrayErrors.tun2socksExited, tunnel: tunnel)' 'cancelTunnelWithError(XrayErrors.tun2socksExited)' \
     || bad "P8: with the key a hev that returned goes to the in-place recovery"
 has "$(sbody "$XR" 'func protectXraySocket(fd: uintptr_t, identity: XraySocketCallbackIdentity) -> Bool {')" \
     'switch XrayCoreRecovery.protectFailureAction(keepTunnel: xrayKeepTunnel) {' || bad "P8: a failed socket bind is decided by protectFailureAction"
@@ -221,8 +226,8 @@ if printf '%s\n' "$engine" | grep -F 'cancelTunnelWithError' > /dev/null; then b
 has "$engine" 'endTunnel: { _ in },' || bad "P8: the recovery engine hands the driver an endTunnel that does nothing"
 start="$(sbody "$PTP" 'override func startTunnel(')"
 has "$start" 'xrayKeepTunnel = XrayCoreRecovery.keepTunnel(metadata: metadata)' || bad "P8: the key is read from the profile's metadata at startTunnel"
-before "$start" 'xrayBeginRecoverySession()' 'startXray(outcome: { [weak self] outcome in' || bad "P8: the recovery starts over before the Xray start"
-has "$start" 'self.xrayAnswerStart(outcome, completionHandler: completionHandler)' || bad "P8: the Xray start is answered through xrayAnswerStart"
+before "$start" 'let tunnel = xrayBeginRecoverySession()' 'startXray(outcome: { [weak self] outcome in' || bad "P8: the recovery starts over before the Xray start"
+has "$start" 'self.xrayAnswerStart(outcome, tunnel: tunnel, completionHandler: completionHandler)' || bad "P8: the Xray start is answered through xrayAnswerStart"
 has "$(sbody "$XR" 'func handleXrayStatusMessage(completionHandler: ((Data?) -> Void)? = nil) {')" 'if let down = xrayEngineDownReply() {' \
     || bad "P8: the Xray status reply says engine_down first"
 has "$(sbody "$RECP" 'func xrayEngineDownReply() -> Data? {')" 'guard xrayKeepTunnel, xrayRecovery.engineDown else { return nil }' \
@@ -265,7 +270,49 @@ for d in "$CLIENT/../scripts" "$CLIENT/../deploy" "$CLIENT/cmake" "$CLIENT/ios" 
     [ -z "$others" ] || bad "P10: a build script names TRIBE_XRAY_FAULT_HOOK (no script may switch it on): $others"
 done
 
+# ---- P11 (build 147, review round 2 F1 / F2: the tunnel session is one identity) ----
+rts="$(code "$RTS")"
+has "$rts" 'guard ticket != 0, ticket == tunnel, tunnelOpen else { return nil }' \
+    || bad "P11: a restart is admitted only for the current tunnel session that is not stopping, under the generation's lock"
+has "$sx" 'guard let admitted = xrayRuntimeSession.beginRestart(tunnel: restartTunnel, protocolName: "xray") else {' \
+    || bad "P11: a restart that names its tunnel session takes its generation through beginRestart"
+[ "$(printf '%s\n' "$sx" | grep -c 'xrayRuntimeSession.beginSession(')" = "1" ] && [ "$(printf '%s\n' "$sx" | grep -c 'xrayRuntimeSession.beginRestart(')" = "1" ] \
+    || bad "P11: startXray takes a generation in exactly two places (a start, a ticketed restart)"
+before "$sx" 'UpstreamOsStart.decide(startSource: tribeStartSource, plan: upstreamPlan) == .refuse' 'xrayRuntimeSession.beginRestart(' \
+    || bad "P11: nothing is begun before the provider-profile refusal"
+has "$stopx" 'guard let admitted = xrayRuntimeSession.beginRestartStop(tunnel: restartTunnel) else {' \
+    || bad "P11: the restart's stop of the core is admitted by its tunnel session's ticket"
+before "$stopx" 'xrayRuntimeSession.beginRestartStop(tunnel: restartTunnel)' 'tribeScanStopAllIfUsed(reason: "core_stop")' \
+    || bad "P11: a restart that lost its tunnel session stops nothing"
+before "$stopx" 'xrayRuntimeSession.beginRestartStop(tunnel: restartTunnel)' 'XrayHevStop.execute(' \
+    || bad "P11: ... not hev either"
+[ "$(printf '%s\n' "$stopx" | grep -c 'xrayRuntimeSession.beginStopReportingHev()')" = "1" ] \
+    || bad "P11: stopXray moves the generation in exactly two places (a stop, a ticketed restart's stop)"
+has "$rts" 'func beginRestartStop(tunnel ticket: UInt64) -> (generation: UInt64, hevRun: UInt64)? {' \
+    || bad "P11: the ticketed stop lives beside the generation"
+recp="$(code "$RECP")"
+has "$recp" 'stopCore: { [weak self] in self?.stopXray(restartOf: tunnel) { } },' \
+    || bad "P11: the keep-tunnel recovery's stop presents its tunnel session's ticket"
+has "$roam" 'stopCore: { [weak self] in self?.stopXray { } },' || bad "P11: the stop of a session without the key presents no ticket (build 146)"
+has "$recp" 'self.startXray(preservingCounters: true, restartOf: tunnel, completionHandler: done)' \
+    || bad "P11: the keep-tunnel recovery's restart presents its tunnel session's ticket"
+[ "$(printf '%s\n' "$recp" | grep -c 'startXray(')" = "1" ] || bad "P11: the recovery glue starts the core in one place"
+begin="$(sbody "$RECP" 'func xrayBeginRecoverySession() -> UInt64 {')"
+before "$begin" 'let tunnel = xrayRuntimeSession.beginTunnel()' 'xrayRecovery.reset(ops: xrayKeepTunnel ? xrayRecoveryOps(tunnel: tunnel) : nil, tunnel: tunnel)' \
+    || bad "P11: the recovery engine serves the tunnel session that just began"
+cancel="$(sbody "$PTP" 'private func cancelPendingNetworkChangeHandling() {')"
+before "$cancel" 'xrayRuntimeSession.endTunnel()' 'xrayRecovery.reset(ops: nil)' || bad "P11: a start and a stop end the tunnel session"
+before "$stop" 'cancelPendingNetworkChangeHandling()' 'stopXrayThenReleaseUpstream(completionHandler: completionHandler)' \
+    || bad "P11: the tunnel session ends before the stop's own generation move"
+has "$hevx" 'guard let tunnel = xrayRuntimeSession.failReportingTunnel(generation: generation) else { return }' \
+    || bad "P11: a hev exit is reported with the tunnel session its generation was begun in"
+has "$(sbody "$RECP" 'func xrayAnswerStart(')" 'outcome, tunnel: tunnel, keepTunnel: xrayKeepTunnel, osStart: tribeStartSource == nil,' \
+    || bad "P11: a start's outcome is answered for its own tunnel session"
+has "$(code "$REC")" 'fault(cause: "os_start", error: error, tunnel: tunnel)' || bad "P11: a failed OS start is a fault of its own tunnel session"
+has "$roam" 'self.startXray(preservingCounters: true, completionHandler: done)' \
+    || bad "P11: the restart of a session without the key presents no ticket (build 146)"
+
 if [ "$fail" -ne 0 ]; then
     exit 1
 fi
-echo "ios start park wiring: OK (P1 controller, P2 facade, P3 extension + app log, P4 owner + engine, P5 hev stop + renewer, P6 roam restart + keep-tunnel gate, P7 settings kept, P8 no self-cancel with the key, P9 provider OS start refused, P10 fault hook not in release)"
+echo "ios start park wiring: OK (P1 controller, P2 facade, P3 extension + app log, P4 owner + engine, P5 hev stop + renewer, P6 roam restart + keep-tunnel gate, P7 settings kept, P8 no self-cancel with the key, P9 provider OS start refused, P10 fault hook not in release, P11 one tunnel-session identity)"
