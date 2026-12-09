@@ -112,7 +112,7 @@ qint64 ConfigService::cachedConfigAgeMin() const
 // of a config request votes in the edge walk and an edge switch does not ask the new edge while a
 // request to the old one is in flight - as before.
 // Release C (lane P1): Android and Windows get the same behaviour only while their own signed switch
-// (xray_client_android / xray_client_windows, default false) is on in the config this service holds and
+// (xray_client_android / xray_client_windows_v2, default false) is on in the config this service holds and
 // the runtime is present (NodeRotation.h::xrayPlatformEnabledBy); iOS/macOS - always, as before.
 static bool xrayPlatformIn(const RemoteConfig &c)
 {

@@ -7,7 +7,7 @@
 // iOS / macOS (the shipped wave): Xray = features.xray_client AND the platform runtime (macOS: tun2socks
 // next to Tribe-service; iOS: always) - exactly as before release C; the new switches are never read.
 // Android / Windows: additionally the platform's OWN server switch (xray_client_android /
-// xray_client_windows, compiled default FALSE, the same features map of /v1/config) AND the platform
+// xray_client_windows_v2 - from 5.1.117; older Windows builds read xray_client_windows -, compiled default FALSE, the same features map of /v1/config) AND the platform
 // runtime. With the new switch absent nothing changes on those platforms (Xray off, as before).
 // Linux and anything else: off.
 //
@@ -44,12 +44,20 @@ constexpr XrayPlatform xrayBuildPlatform()
 #endif
 }
 
+// The switch key Windows builds 5.1.110-5.1.116 read. It stays false for good: those builds must never
+// raise Xray (owner, release 147). Not read by this build.
+inline constexpr char kWindowsXraySwitchLegacy[] = "xray_client_windows";
+// Release 147 (5.1.117): Windows reads a key of its own that older Windows builds do not know. The signed
+// /v1/config is device-independent (no per-version feature floor on the server), so a new key is the
+// version floor: turning it on can never reach 5.1.110-5.1.116, whatever else the operator changes.
+inline constexpr char kWindowsXraySwitch[] = "xray_client_windows_v2";
+
 // The platform's own client switch in features (default FALSE). Empty = the platform has none.
 inline QString xrayPlatformSwitchKey(XrayPlatform p)
 {
     switch (p) {
     case XrayPlatform::Android: return QStringLiteral("xray_client_android");
-    case XrayPlatform::Windows: return QStringLiteral("xray_client_windows");
+    case XrayPlatform::Windows: return QLatin1String(kWindowsXraySwitch);
     case XrayPlatform::Apple:
     case XrayPlatform::Other: break;
     }

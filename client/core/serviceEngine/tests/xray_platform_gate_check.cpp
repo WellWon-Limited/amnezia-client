@@ -71,11 +71,14 @@ static void pureMatrix()
         }
     }
     check(xrayPlatformSwitchKey(XrayPlatform::Android) == QLatin1String("xray_client_android"), "android switch key");
-    check(xrayPlatformSwitchKey(XrayPlatform::Windows) == QLatin1String("xray_client_windows"), "windows switch key");
+    check(xrayPlatformSwitchKey(XrayPlatform::Windows) == QLatin1String("xray_client_windows_v2"), "windows switch key");
+    // Release 147: the key of Windows 5.1.110-5.1.116 never opens this build (the version floor).
+    check(!xrayPlatformSwitchIn({{QLatin1String(kWindowsXraySwitchLegacy), true}}, XrayPlatform::Windows),
+          "legacy windows key is not read");
     check(xrayPlatformSwitchKey(XrayPlatform::Apple).isEmpty(), "apple has no platform switch");
     check(xrayPlatformSwitchKey(XrayPlatform::Other).isEmpty(), "other has no platform switch");
     // The switch is read only under its own platform's key; absent = false (compiled default).
-    const QMap<QString, bool> both{{QStringLiteral("xray_client_android"), true}, {QStringLiteral("xray_client_windows"), true}};
+    const QMap<QString, bool> both{{QStringLiteral("xray_client_android"), true}, {QStringLiteral("xray_client_windows_v2"), true}};
     const QMap<QString, bool> onlyAndroid{{QStringLiteral("xray_client_android"), true}};
     check(xrayPlatformSwitchIn(both, XrayPlatform::Android) && xrayPlatformSwitchIn(both, XrayPlatform::Windows), "both keys read");
     check(!xrayPlatformSwitchIn(onlyAndroid, XrayPlatform::Windows), "android switch never opens windows");
@@ -91,7 +94,7 @@ static void compiledPlatformMatrix()
 {
     constexpr XrayPlatform p = xrayBuildPlatform();
     const QString own = xrayPlatformSwitchKey(p);
-    const QString other = p == XrayPlatform::Android ? QStringLiteral("xray_client_windows")
+    const QString other = p == XrayPlatform::Android ? QStringLiteral("xray_client_windows_v2")
                                                      : QStringLiteral("xray_client_android");
     // bits: 0 xray_client, 1 own switch (Apple: the Android key), 2 the other platform's switch, 3 runtime
     for (int bits = 0; bits < 16; ++bits) {
