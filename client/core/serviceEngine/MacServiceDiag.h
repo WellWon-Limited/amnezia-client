@@ -1,0 +1,279 @@
+#pragma once
+// AVPN (macOS desktop, release 148; device 205, 09.12.2026): why the root service Tribe-service is not running, read by
+// the app WITHOUT root, for the support and bug reports. Three sources, all world-readable:
+//   - the installer's record   kMacServiceInstallFile  (deploy/tribe/tribe-svc-install.sh: the stage it reached, the
+//                                                      launchd error), and its log kMacServiceInstallLog;
+//   - the service's own record kMacServiceStartFile    (service/server/localserver.cpp: starting / ready /
+//                                                      listen_failed / daemon_init_failed, with its pid);
+//   - launchd's job facts      `launchctl print system/Tribe-service` (unprivileged read: loaded, state, runs, last
+//                                                      exit code, last terminating signal).
+// And the installer's marker protocol: VERSION reads "pending" from the moment an install stops the old service until
+// the new one has answered on its IPC socket; only then the bundled version is written (macServiceMarkerKind).
+// Pure (QtCore only) except writeMacServiceStartRecord (best effort file I/O); tests: tests/mac_service_match_check.cpp.
+// The writer is also compiled into the service (service/server/localserver.cpp includes this header).
+#include <QByteArray>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonObject>
+#include <QMap>
+#include <QSaveFile>
+#include <QString>
+#include <QStringList>
+
+namespace avpn {
+
+inline constexpr char kMacServiceStateDir[] = "/Library/Application Support/TribeVPN";
+inline constexpr char kMacServiceStartFile[] = "/Library/Application Support/TribeVPN/service-start";
+inline constexpr char kMacServiceInstallFile[] = "/Library/Application Support/TribeVPN/install-state";
+inline constexpr char kMacServiceInstallLog[] = "/tmp/tribe-svc-install.log";
+inline constexpr char kMacServicePendingMarker[] = "pending";
+
+// The installed marker against this app's bundled one: "missing" (no file: a service from before the markers, or a
+// plist without files), "pending" (an install that did not prove the new service), "current", "other" (older or newer
+// service), "unknown" (this build carries no marker of its own).
+inline QString macServiceMarkerKind(const QString &installed, const QString &bundled)
+{
+    const QString i = installed.trimmed(), b = bundled.trimmed();
+    if (i.isEmpty())
+        return QStringLiteral("missing");
+    if (i == QLatin1String(kMacServicePendingMarker))
+        return QStringLiteral("pending");
+    if (b.isEmpty())
+        return QStringLiteral("unknown");
+    return i == b ? QStringLiteral("current") : QStringLiteral("other");
+}
+
+// One value of a record: one line, printable, at most 300 characters (a record is data from a root file, never trusted
+// to be short or clean).
+inline QString macServiceStateValue(const QString &v)
+{
+    QString out;
+    out.reserve(qMin<qsizetype>(v.size(), 300));
+    for (const QChar c : v) {
+        if (out.size() >= 300)
+            break;
+        out.append(c.isPrint() ? c : QLatin1Char(' '));
+    }
+    return out.trimmed();
+}
+
+// The records' format (both files): `key=value` lines. At most 16 keys of [a-z_] up to 24 characters; anything else is
+// skipped. The first occurrence of a key wins.
+inline QMap<QString, QString> parseMacServiceState(const QByteArray &bytes)
+{
+    QMap<QString, QString> out;
+    const QList<QByteArray> lines = bytes.left(8192).split('\n');
+    for (const QByteArray &raw : lines) {
+        if (out.size() >= 16)
+            break;
+        const int eq = raw.indexOf('=');
+        if (eq <= 0 || eq > 24)
+            continue;
+        const QByteArray key = raw.left(eq).trimmed();
+        bool okKey = !key.isEmpty();
+        for (const char c : key)
+            okKey = okKey && ((c >= 'a' && c <= 'z') || c == '_');
+        if (!okKey || out.contains(QString::fromLatin1(key)))
+            continue;
+        out.insert(QString::fromLatin1(key), macServiceStateValue(QString::fromUtf8(raw.mid(eq + 1))));
+    }
+    return out;
+}
+
+// The service's own start record (written by the service as root; the app reads it).
+inline QByteArray macServiceStartRecord(const QString &stage, const QString &detail, qint64 pid, qint64 nowMs)
+{
+    QByteArray b;
+    b += "stage=" + macServiceStateValue(stage).toUtf8() + '\n';
+    b += "pid=" + QByteArray::number(pid) + '\n';
+    b += "time_ms=" + QByteArray::number(nowMs) + '\n';
+    if (!detail.isEmpty())
+        b += "detail=" + macServiceStateValue(detail).toUtf8() + '\n';
+    return b;
+}
+
+// Best effort and never fatal: a missing or unwritable directory costs the record, never the service's start
+// (the caller ignores the result except for its log line). The directory is created when missing (the installer
+// creates it root:wheel 755 as well); the file is replaced atomically and readable by everyone (0644).
+inline bool writeMacServiceStartRecord(const QString &path, const QByteArray &bytes)
+{
+    const QString dir = QFileInfo(path).absolutePath();
+    if (!QDir().mkpath(dir))
+        return false;
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly))
+        return false;
+    if (f.write(bytes) != bytes.size()) {
+        f.cancelWriting();
+        return false;
+    }
+    if (!f.commit())
+        return false;
+    QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup
+                                    | QFileDevice::ReadOther);
+    return true;
+}
+
+// launchd's facts about the job, from `launchctl print system/Tribe-service` run WITHOUT root. known = the command
+// answered something we can read; loaded = launchd holds the job (exit 113 / "Could not find service" = not loaded).
+// The first occurrence of a key is the job's own (nested dictionaries such as endpoints repeat "state").
+struct LaunchdJobFacts {
+    bool known = false;
+    bool loaded = false;
+    QString state;      // "running", "not running", "spawn scheduled", ...
+    qint64 pid = 0;
+    int runs = -1;
+    QString lastExit;   // "(never exited)", "0", "78: EX_CONFIG", ...
+    QString lastSignal; // "Killed: 9", "Segmentation fault: 11", ...
+};
+inline LaunchdJobFacts parseLaunchdPrint(const QString &out, int exitCode, bool finished)
+{
+    LaunchdJobFacts f;
+    if (!finished)
+        return f;
+    if (exitCode == 113 || out.contains(QLatin1String("Could not find service"))) {
+        f.known = true;
+        return f;
+    }
+    if (exitCode != 0)
+        return f;
+    f.known = true;
+    f.loaded = true;
+    for (const QString &raw : out.split(QLatin1Char('\n'))) {
+        const QString line = raw.trimmed();
+        const int eq = line.indexOf(QLatin1String(" = "));
+        if (eq <= 0)
+            continue;
+        const QString key = line.left(eq);
+        const QString value = macServiceStateValue(line.mid(eq + 3));
+        if (key == QLatin1String("state") && f.state.isEmpty())
+            f.state = value;
+        else if (key == QLatin1String("pid") && f.pid == 0)
+            f.pid = value.toLongLong();
+        else if (key == QLatin1String("runs") && f.runs < 0)
+            f.runs = value.toInt();
+        else if (key == QLatin1String("last exit code") && f.lastExit.isEmpty())
+            f.lastExit = value;
+        else if (key == QLatin1String("last terminating signal") && f.lastSignal.isEmpty())
+            f.lastSignal = value;
+    }
+    return f;
+}
+
+// The last lines of a text (the installer's log), at most maxLines lines and maxBytes bytes, cut at a line start.
+inline QString macServiceTail(const QByteArray &text, int maxLines, int maxBytes)
+{
+    QByteArray t = text;
+    while (t.endsWith('\n'))
+        t.chop(1);
+    QList<QByteArray> lines = t.split('\n');
+    if (lines.size() > maxLines)
+        lines = lines.mid(lines.size() - maxLines);
+    QByteArray out = lines.join('\n');
+    if (out.size() > maxBytes) {
+        out = out.right(maxBytes);
+        const int nl = out.indexOf('\n');
+        if (nl >= 0)
+            out = out.mid(nl + 1);
+    }
+    return QString::fromUtf8(out);
+}
+
+// One word for "why is the service not answering", in the order the facts prove it:
+//   running             - the process runs (the IPC may still be refused - service_off then means the socket);
+//   install_<stage>     - the installer's marker is "pending": the install stopped at <stage> (its record), or
+//   install_interrupted   it never wrote a final stage (killed, the Mac slept or restarted mid-install);
+//   launchd_not_loaded  - launchd does not hold the job (booted out and never bootstrapped again: a restart loads it);
+//   crashed             - launchd's last terminating signal (a crash at start: the signal is in the details);
+//   <service stage>     - the service said why it gave up (listen_failed, daemon_init_failed);
+//   exited              - launchd's last exit code is not 0;
+//   not_running         - nothing above proves more.
+inline QString macServiceStopReason(const QString &markerKind, bool running, const LaunchdJobFacts &launchd,
+                                    const QMap<QString, QString> &install, const QMap<QString, QString> &start)
+{
+    if (markerKind == QLatin1String("pending")) {
+        const QString stage = install.value(QStringLiteral("stage"));
+        if (!stage.isEmpty() && stage != QLatin1String("ok") && stage != QLatin1String("replacing"))
+            return QStringLiteral("install_") + stage;
+        return QStringLiteral("install_interrupted");
+    }
+    if (running)
+        return QStringLiteral("running");
+    if (launchd.known && !launchd.loaded)
+        return QStringLiteral("launchd_not_loaded");
+    if (!launchd.lastSignal.isEmpty())
+        return QStringLiteral("crashed");
+    const QString stage = start.value(QStringLiteral("stage"));
+    if (stage == QLatin1String("listen_failed") || stage == QLatin1String("daemon_init_failed"))
+        return stage;
+    if (!launchd.lastExit.isEmpty() && launchd.lastExit != QLatin1String("0")
+        && !launchd.lastExit.startsWith(QLatin1String("(never")))
+        return QStringLiteral("exited");
+    return QStringLiteral("not_running");
+}
+
+// The report's object (benchExtra "mac_service"; its summary line goes to the app log).
+inline QJsonObject macServiceDiagJson(const QString &markerKind, bool installed, bool running, const LaunchdJobFacts &launchd,
+                                      const QMap<QString, QString> &install, const QMap<QString, QString> &start,
+                                      const QString &installLogTail)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("reason"), macServiceStopReason(markerKind, running, launchd, install, start));
+    o.insert(QStringLiteral("installed"), installed);
+    o.insert(QStringLiteral("running"), running);
+    o.insert(QStringLiteral("marker"), markerKind);
+    QJsonObject l;
+    l.insert(QStringLiteral("known"), launchd.known);
+    if (launchd.known) {
+        l.insert(QStringLiteral("loaded"), launchd.loaded);
+        if (!launchd.state.isEmpty())
+            l.insert(QStringLiteral("state"), launchd.state);
+        if (launchd.pid > 0)
+            l.insert(QStringLiteral("pid"), double(launchd.pid));
+        if (launchd.runs >= 0)
+            l.insert(QStringLiteral("runs"), launchd.runs);
+        if (!launchd.lastExit.isEmpty())
+            l.insert(QStringLiteral("last_exit"), launchd.lastExit);
+        if (!launchd.lastSignal.isEmpty())
+            l.insert(QStringLiteral("last_signal"), launchd.lastSignal);
+    }
+    o.insert(QStringLiteral("launchd"), l);
+    auto toJson = [](const QMap<QString, QString> &m) {
+        QJsonObject j;
+        for (auto it = m.constBegin(); it != m.constEnd(); ++it)
+            j.insert(it.key(), it.value());
+        return j;
+    };
+    if (!install.isEmpty())
+        o.insert(QStringLiteral("install"), toJson(install));
+    if (!start.isEmpty())
+        o.insert(QStringLiteral("start"), toJson(start));
+    if (!installLogTail.isEmpty())
+        o.insert(QStringLiteral("install_log_tail"), installLogTail);
+    return o;
+}
+
+// The same as one log line (the crash report's log tail and diag.log carry it).
+inline QString macServiceDiagLine(const QJsonObject &d)
+{
+    const QJsonObject l = d.value(QStringLiteral("launchd")).toObject();
+    const QJsonObject i = d.value(QStringLiteral("install")).toObject();
+    const QJsonObject s = d.value(QStringLiteral("start")).toObject();
+    return QStringLiteral("reason=%1 marker=%2 running=%3 launchd=%4 state=%5 runs=%6 last_exit=%7 last_signal=%8 "
+                          "install_stage=%9 install_detail=%10 start_stage=%11 start_detail=%12")
+        .arg(d.value(QStringLiteral("reason")).toString(), d.value(QStringLiteral("marker")).toString(),
+             d.value(QStringLiteral("running")).toBool() ? QStringLiteral("1") : QStringLiteral("0"),
+             !l.value(QStringLiteral("known")).toBool() ? QStringLiteral("unknown")
+                 : (l.value(QStringLiteral("loaded")).toBool() ? QStringLiteral("loaded") : QStringLiteral("not_loaded")),
+             l.value(QStringLiteral("state")).toString(QStringLiteral("-")),
+             QString::number(l.value(QStringLiteral("runs")).toInt(-1)),
+             l.value(QStringLiteral("last_exit")).toString(QStringLiteral("-")),
+             l.value(QStringLiteral("last_signal")).toString(QStringLiteral("-")),
+             i.value(QStringLiteral("stage")).toString(QStringLiteral("-")))
+        .arg(i.value(QStringLiteral("detail")).toString(QStringLiteral("-")),
+             s.value(QStringLiteral("stage")).toString(QStringLiteral("-")),
+             s.value(QStringLiteral("detail")).toString(QStringLiteral("-")));
+}
+
+} // namespace avpn

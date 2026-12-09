@@ -3,6 +3,7 @@
 // чтобы пользователю НИКОГДА не нужен был терминал. Ставится через `installer -pkg`
 // с системным промптом администратора (как auto-update в Amnezia, см. mac_installer.sh).
 // Реализация — MacServiceInstaller.mm (компилируется только под macOS-desktop, НЕ NE/iOS).
+#include <QJsonObject>
 #include <QString>
 #include <QStringList>
 
@@ -43,6 +44,16 @@ bool macServiceRunning();
 // файлы). Нужно, чтобы апдейт логики демона (split-DNS и т.п.) сам доезжал через обновление .app.
 bool macServiceOutdated();
 
+// Release 148: an install did not finish - the installed marker reads "pending" (deploy/tribe/tribe-svc-install.sh writes
+// it before it stops the old service and replaces it with the bundled marker only after the new service said ready).
+// DebugSnapshot.h macServicePlan(repairDue): the installer runs again («Починить службу»).
+bool macServiceRepairDue();
+
+// Release 148: why the service is not answering, without root (MacServiceDiag.h): the marker, the installer's and the
+// service's records, launchd's job facts (`launchctl print system/Tribe-service`, unprivileged) and the installer log's
+// tail. Runs processes and reads files: call it on a failure or for a report, never per tick.
+QJsonObject macServiceDiag();
+
 // Установка — ДВЕ фазы (beachball-фикс 2026-07-21: раньше всё было одним блокирующим вызовом на
 // GUI-потоке — на время ввода пароля + распаковки tarball окно «висело» с радужным курсором).
 //
@@ -50,7 +61,9 @@ bool macServiceOutdated();
 // display dialog качает события в своём модальном цикле — окно живое. false = пользователь отменил.
 // required (round mac-E2): the running service cannot work with this app (its IPC contract differs) - the same
 // dialog, worded as required; a decline answers the honest line in errOut.
-bool macInstallServiceConfirm(QString *errOut, bool required = false);
+// repair (release 148): the service is installed but does not start, or its install did not finish - the same dialog
+// worded as a repair («Починить службу»).
+bool macInstallServiceConfirm(QString *errOut, bool required = false, bool repair = false);
 // Фаза 2 — МОЖНО (и нужно) с ФОНОВОГО потока: привилегированный запуск вшитого установщика
 // (NSAppleScript `do shell script … with administrator privileges`; системный промпт пароля рисует
 // SecurityAgent — отдельный процесс, поток вызова ему не важен, атрибуция остаётся «Tribe VPN»).

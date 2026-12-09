@@ -1858,10 +1858,11 @@ static void scannerServicePlan()
     // No service: install (confirm dialog + administrator password + bundled tarball).
     CHECK(macServicePlan(false, false, true, false).needInstall);
     CHECK(QLatin1String(macServiceActionName(false, false, true)) == QLatin1String("install"));
-    // Installed, current, stopped: only wait for launchd.
+    // Installed, current, stopped: first only wait for launchd; the button says what the tap can end in (release 148:
+    // «Починить службу» - the wait, then the installer), never "start", which could not load a job launchd lost.
     const MacServicePlan stopped = macServicePlan(true, false, false, false);
-    CHECK(stopped.act && !stopped.needInstall);
-    CHECK(QLatin1String(macServiceActionName(true, false, false)) == QLatin1String("start"));
+    CHECK(stopped.act && !stopped.needInstall && !stopped.repair);
+    CHECK(QLatin1String(macServiceActionName(true, false, false)) == QLatin1String("repair"));
     // Installed and running but another version (service_old / service_mismatch): the same installer replaces it.
     const MacServicePlan old = macServicePlan(true, true, true, false);
     CHECK(old.act && old.needInstall && old.outdatedOnly);
@@ -1897,6 +1898,34 @@ static void scannerServicePlan()
     CHECK(macServiceStepAfterConfirm(macServicePlan(false, false, true, false, false), false) == MacServiceStep::StayOff);
     // An incompatible service that is not running is not "running and incompatible": the existing install / start rules.
     CHECK(!macServicePlan(true, false, false, false, true).required);
+
+    // Release 148 (device 205, 09.12): installed + current marker + not running. The wait for launchd that finds nothing
+    // offers the repair (the bundled installer) instead of going on to a connect that waited again on every reconcile.
+    CHECK(macServiceAfterWorker(/*ranInstaller=*/false, /*ok=*/true, /*running=*/true) == MacServiceAfterStep::Proceed);
+    CHECK(macServiceAfterWorker(false, false, false) == MacServiceAfterStep::OfferRepair);
+    CHECK(macServiceAfterWorker(false, true, false) == MacServiceAfterStep::OfferRepair); // ok of a wait is not "runs"
+    // The installer ran: running -> on; anything else -> one honest failure, never a second install in a loop.
+    CHECK(macServiceAfterWorker(true, true, true) == MacServiceAfterStep::Proceed);
+    CHECK(macServiceAfterWorker(true, true, false) == MacServiceAfterStep::Fail);
+    CHECK(macServiceAfterWorker(true, false, true) == MacServiceAfterStep::Fail); // the installer said the start failed
+    CHECK(macServiceAfterWorker(true, false, false) == MacServiceAfterStep::Fail);
+    // An install that did not finish (the installer's "pending" marker, written before it stops the old service and
+    // replaced only after the new one answered): always the installer again - running or not, declined or not, and a
+    // decline never connects through it.
+    for (int m = 0; m < 8; ++m) {
+        const bool running = m & 1, declined = m & 2, incompatible = m & 4;
+        const MacServicePlan pend = macServicePlan(true, running, /*outdated=*/true, declined, incompatible, /*repairDue=*/true);
+        CHECK(pend.repair && pend.act && pend.needInstall && !pend.outdatedOnly);
+        CHECK(macServiceStepAfterConfirm(pend, /*accepted=*/false) == MacServiceStep::StayOff);
+        CHECK(macServiceStepAfterConfirm(pend, true) == MacServiceStep::Install);
+        CHECK(QLatin1String(macServiceActionName(true, running, true, true)) == QLatin1String("repair"));
+    }
+    // Not installed: "pending" alone (a plist removed by hand) is the plain install.
+    CHECK(!macServicePlan(false, false, true, false, false, true).repair);
+    CHECK(QLatin1String(macServiceActionName(false, false, true, true)) == QLatin1String("install"));
+    // The old rules are untouched without the marker.
+    CHECK(QLatin1String(macServiceActionName(true, true, true, false)) == QLatin1String("update"));
+    CHECK(QLatin1String(macServiceActionName(true, true, false, false)) == QLatin1String("none"));
 
     // Round mac-E3: the trigger - only an install that cured an INCOMPATIBLE service restarts the app.
     CHECK(restartAfterServiceInstall(/*installOk=*/true, /*wasIncompatible=*/true));

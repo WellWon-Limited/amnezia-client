@@ -1,0 +1,34 @@
+#!/bin/bash
+# Fake launchctl for tribe_svc_install_check.sh (test mode of deploy/tribe/tribe-svc-install.sh): never touches launchd.
+# FAKE_DIR - scratch of this scenario; FAKE_SCENARIO - what launchd and the "service" do; FAKE_START_RECORD / FAKE_SOCK -
+# the service's start record and IPC socket under the test root.
+set -u
+S="${FAKE_DIR:?}"
+echo "$*" >> "$S/calls"
+case "${1:-}" in
+  enable|kickstart|bootout) exit 0 ;;
+  bootstrap)
+    n=$(( $(cat "$S/boots" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$S/boots"
+    case "$FAKE_SCENARIO" in
+      bootstrap_fail) echo "Bootstrap failed: 5: Input/output error" >&2; exit 5 ;;
+      bootstrap_once) [ "$n" = 1 ] && { echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; } ;;
+      interrupted) echo "$$" > "$S/fake_pid"; : > "$S/at_bootstrap"; exec sleep 30 ;;
+    esac
+    # the new service instance (pid 4242) starts and writes what the real one writes
+    case "$FAKE_SCENARIO" in
+      ok|bootstrap_once) printf 'stage=ready\npid=4242\ntime_ms=1\n' > "$FAKE_START_RECORD" ;;
+      listen_failed) printf 'stage=listen_failed\npid=4242\ndetail=QLocalServer::listen: Address in use\n' > "$FAKE_START_RECORD" ;;
+      stale_record) printf 'stage=ready\npid=1111\n' > "$FAKE_START_RECORD" ;;
+      socket_only) python3 -I -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$FAKE_SOCK" ;;
+    esac
+    exit 0 ;;
+  print)
+    case "$FAKE_SCENARIO" in
+      not_started)
+        printf 'system/Tribe-service = {\n\tactive count = 0\n\tstate = not running\n\truns = 3\n'
+        printf '\tlast exit code = (never exited)\n\tlast terminating signal = Segmentation fault: 11\n}\n' ;;
+      *) printf 'system/Tribe-service = {\n\tactive count = 1\n\tstate = running\n\tpid = 4242\n}\n' ;;
+    esac
+    exit 0 ;;
+esac
+exit 0

@@ -17,6 +17,31 @@
     #include "tapcontroller_win.h"
 #endif
 
+#ifdef Q_OS_MACOS
+    #include <QDateTime>
+    #include <unistd.h>
+
+    #include "../../client/core/serviceEngine/MacServiceDiag.h" // AVPN (release 148): the start record
+#endif
+
+namespace {
+// AVPN (release 148, device 205): the service says how its start went, in a file the app reads without root and the
+// installer reads as the proof of the new instance (deploy/tribe/tribe-svc-install.sh wait_answer; MacServiceDiag.h).
+// Best effort: a missing or unwritable directory costs the record, never the start.
+void avpnStartRecord(const char *stage, const QString &detail = QString())
+{
+#ifdef Q_OS_MACOS
+    const QString path = QString::fromLatin1(avpn::kMacServiceStartFile);
+    if (!avpn::writeMacServiceStartRecord(path, avpn::macServiceStartRecord(QString::fromLatin1(stage), detail, ::getpid(),
+                                                                          QDateTime::currentMSecsSinceEpoch())))
+        qWarning() << "[svc] start record not written:" << stage;
+#else
+    Q_UNUSED(stage)
+    Q_UNUSED(detail)
+#endif
+}
+} // namespace
+
 namespace {
 Logger logger("WgDaemonServer");
 }
@@ -24,12 +49,14 @@ Logger logger("WgDaemonServer");
 LocalServer::LocalServer(QObject *parent) : QObject(parent),
     m_ipcServer(this)
 {
+    avpnStartRecord("starting"); // AVPN (release 148)
     // Create the server and listen outside of QtRO
     m_server = QSharedPointer<QLocalServer>(new QLocalServer(this));
     m_server->setSocketOptions(QLocalServer::WorldAccessOption);
 
     if (!m_server->listen(amnezia::getIpcServiceUrl())) {
         qDebug() << QString("Unable to start the server: %1.").arg(m_server->errorString());
+        avpnStartRecord("listen_failed", m_server->errorString()); // AVPN (release 148)
         return;
     }
 
@@ -47,6 +74,7 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
     // Init Mozilla Wireguard Daemon
     if (!server.initialize()) {
         logger.error() << "Failed to initialize the server";
+        avpnStartRecord("daemon_init_failed"); // AVPN (release 148)
         return;
     }
 
@@ -66,6 +94,7 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
     QObject::connect(qApp, &QCoreApplication::aboutToQuit,
                      []() { MacOSDaemon::instance()->deactivate(); });
 #endif
+    avpnStartRecord("ready"); // AVPN (release 148): listening, daemon initialised - the installer's proof
 
 #ifdef Q_OS_WIN
     // Signal handling for a proper shutdown.

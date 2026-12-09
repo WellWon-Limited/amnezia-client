@@ -9,6 +9,11 @@
 #   C3 a replica that met a mismatched service never recovers in place: an install that cured an incompatible service
 #      restarts the app (the self-update restart path) and the person's request crosses it as one one-shot record;
 #   C4 the kill switch lease is not sent while incompatible (it can only fail) and is logged once.
+#   C5 (release 148, device 205) installed + current + not running is repaired, never waited on in a loop: the worker's
+#      wait reports whether the service runs, Connect and the Scanner pass the installer's "pending" marker into
+#      macServicePlan and take the step after the worker from macServiceAfterWorker (a wait that found nothing ->
+#      the repair dialog -> the bundled installer); the installer's exit statuses are honest lines; the reason is
+#      logged and in the reports; the service writes its start record after it listens.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../../.." && pwd)"
@@ -25,17 +30,17 @@ has "$inc" 'rep->state() == QRemoteObjectReplica::SignatureMismatch' || bad "C1:
 if printf '%s\n' "$inc" | grep -qiE 'version|marker'; then bad "C1: the incompatibility compares versions"; fi
 # C2
 gs="$(body "$ENG" 'void AvpnEngineQml::guardedStart()')"
-has "$gs" 'avpn::macServiceOutdated(), m_svcUpgradeDeclined,' && has "$gs" 'IpcClient::interfaceIncompatible());' || bad "C2: Connect does not pass the replica's fact into macServicePlan"
-has "$gs" 'avpn::macInstallServiceConfirm(&cerr, plan.required);' || bad "C2: the dialog is not worded as required for an incompatible service"
+has "$gs" 'avpn::macServiceOutdated(), m_svcUpgradeDeclined,' && has "$gs" 'IpcClient::interfaceIncompatible(), avpn::macServiceRepairDue());' || bad "C2: Connect does not pass the replica's fact into macServicePlan"
+has "$gs" 'avpn::macInstallServiceConfirm(&cerr, plan.required, plan.repair);' || bad "C2: the dialog is not worded as required for an incompatible service"
 has "$gs" 'avpn::macServiceStepAfterConfirm(plan, accepted);' || bad "C2: the step after the dialog is not the tested decision"
-grep -qF 'IpcClient::interfaceIncompatible()); // round mac-E2' "$ENG" || bad "C2: the Scanner's tap does not pass the fact"
+grep -qF 'IpcClient::interfaceIncompatible(), repairDue); // round mac-E2' "$ENG" || bad "C2: the Scanner's tap does not pass the fact"
 grep -qF 'Без обновления службы VPN подключиться нельзя' "$MSI" || bad "C2: no honest line for a declined required update"
 # C3 (round mac-E3): no re-acquire in place (it never recovers); an install that cured an incompatible service restarts
 # the app through the self-update restart path, and the person's request crosses it as the one-shot record
 if grep -qF 'refreshIfMismatched' "$IPC" "$ENG" "$ROOT/client/core/utils/ipcClient.h"; then bad "C3: the replica is still re-acquired in place"; fi
 gs2="$(body "$ENG" 'void AvpnEngineQml::guardedStart()')"
 has "$gs2" 'm_svcInstallCuredIncompatible = needInstall && plan.required;' || bad "C3: the start does not remember that the install cures an incompatible service"
-fs="$(body "$ENG" 'void AvpnEngineQml::finishSvcInstall(bool ok, const QString &err)')"
+fs="$(body "$ENG" 'void AvpnEngineQml::finishSvcInstall(bool ok, const QString &err, bool ranInstaller)')"
 has "$fs" 'if (avpn::restartAfterServiceInstall(ok, curedIncompatible)) {' && has "$fs" 'restartForServiceUpdate();' || bad "C3: the cured install does not restart through the tested trigger"
 rs="$(body "$ENG" 'void AvpnEngineQml::restartForServiceUpdate()')"
 for need in 'avpn::writeRestartConnect(st, r);' 'avpn::SelfUpdate::relaunchAfterExit(QCoreApplication::applicationPid(), app);' \
@@ -52,5 +57,37 @@ b=$(printf '%s\n' "$kh" | grep -nF '"syncKillSwitchHold", Qt::QueuedConnection' 
 [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] || bad "C4: the lease is sent over an incompatible service"
 has "$kh" 'if (!m_svcIncompatibleLogged) {' || bad "C4: the paused lease is not logged once"
 if printf '%s\n' "$kh" | grep -qF 'IpcClient::refresh'; then bad "C4: the paused lease still re-acquires (not quiet)"; fi
+# C5 (release 148)
+SVC="$ROOT/service/server/localserver.cpp"
+sw="$(body "$ENG" 'void AvpnEngineQml::startSvcWorker(bool needInstall, std::function<void(bool, const QString &)> done)')"
+has "$sw" 'ok = avpn::macServiceRunning();' || bad "C5: the wait for launchd does not report whether the service runs"
+has "$gs" 'startSvcWorker(needInstall, [this, needInstall](bool ok, const QString &ierr) { finishSvcInstall(ok, ierr, needInstall); });' \
+  || bad "C5: Connect does not tell the finish whether the installer ran"
+has "$fs" 'avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceRunning());' || bad "C5: Connect's finish is not the tested step"
+has "$fs" 'if (after == avpn::MacServiceAfterStep::OfferRepair && m_wantConnected) {' && has "$fs" 'if (offerServiceRepair(&cerr)) {' \
+  && has "$fs" 'finishSvcInstall(ok2, e2, /*ranInstaller=*/true); });' || bad "C5: Connect does not offer the repair after a failed wait"
+if printf '%s\n' "$fs" | grep -qF 'finishSvcInstall(ok2, e2, /*ranInstaller=*/false)'; then bad "C5: a repair that loops into another wait"; fi
+fsc="$(body "$ENG" 'void AvpnEngineQml::finishScannerSvc(bool ok, const QString &err, bool ranInstaller)')"
+has "$fsc" 'avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceRunning());' && has "$fsc" 'if (offerServiceRepair(&cerr)) {' \
+  && has "$fsc" 'finishScannerSvc(ok2, e2, /*ranInstaller=*/true); });' || bad "C5: the Scanner's tap does not repair after a failed wait"
+grep -qF 'avpn::macServiceRepairDue()));' "$ENG" || bad "C5: the Scanner's button does not know the pending marker"
+osr="$(body "$ENG" 'bool AvpnEngineQml::offerServiceRepair(QString *errOut)')"
+has "$osr" 'avpn::macInstallServiceConfirm(errOut, /*required=*/false, /*repair=*/true);' || bad "C5: the repair dialog is not the repair wording"
+amd="$(body "$ENG" 'static void attachMacServiceDiag(QJsonObject &extra)')"
+has "$amd" 'extra.insert(QStringLiteral("mac_service"), avpn::macServiceDiag());' || bad "C5: the reports do not carry the service's reason"
+[ "$(grep -c 'attachMacServiceDiag(extra); // release 148' "$ENG")" = 2 ] || bad "C5: the Doctor's and the check's reports do not both carry it"
+be="$(body "$ENG" 'QJsonObject AvpnEngineQml::benchExtra() const')"
+if printf '%s\n' "$be" | grep -qF 'macServiceDiag'; then bad "C5: benchExtra (read per probe) runs the service diagnostics"; fi
+grep -qF 'else if (c >= 3 && c <= 6)' "$MSI" && grep -qF 'QStringLiteral("Служба VPN установлена, но не запустилась")' "$MSI" \
+  || bad "C5: the installer's exit statuses are not mapped to an honest line"
+grep -qF 'readTrimmed(@"/Library/PrivilegedHelperTools/TribeVPN/VERSION") == QLatin1String(kMacServicePendingMarker)' "$MSI" \
+  || bad "C5: the pending marker is not read"
+grep -qF 'button returned of (display dialog \"Служба VPN приложения «Tribe VPN» установлена, но не запускается. ' "$MSI" \
+  || bad "C5: no repair dialog"
+ls_="$(body "$SVC" 'LocalServer::LocalServer(QObject *parent) : QObject(parent),')"
+a=$(printf '%s\n' "$ls_" | grep -nF 'm_server->listen(amnezia::getIpcServiceUrl())' | head -1 | cut -d: -f1)
+b=$(printf '%s\n' "$ls_" | grep -nF 'avpnStartRecord("ready");' | head -1 | cut -d: -f1)
+[ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ] || bad "C5: the service's ready record is not written after it listens"
+has "$ls_" 'avpnStartRecord("listen_failed", m_server->errorString());' || bad "C5: a failed listen leaves no reason"
 [ "$fail" = 0 ] && echo "check_mac_service_contract_wiring: ok"
 exit "$fail"

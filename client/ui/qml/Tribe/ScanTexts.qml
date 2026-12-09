@@ -98,11 +98,14 @@ QtObject {
     readonly property string liveChecking: qsTr("проверяем загрузку…")                     // the «Подключено» row before its own check
     readonly property string serviceUpdateTitle: qsTr("Службу Tribe VPN нужно обновить")    // title, state 25 service_old / service_mismatch (16.11)
     // states 24 / 25: the body = the reason's lead + the action's sentence; the button = what the tap really does
-    // (TribeEngine.scannerServiceAction(): install | start | update | none | unsupported), 16.11
+    // (TribeEngine.scannerServiceAction(): install | repair | update | none | unsupported, 16.11; release 148: repair
+    // replaced start - a wait for launchd could not load a job it lost, the user stayed locked out)
     readonly property string serviceLeadOff: qsTr("Сканер проверяет серверы через службу приложения, а она сейчас не запущена.") // text, state 24: action none / unsupported / unknown
     readonly property string serviceLeadMissing: qsTr("Сканер проверяет серверы через службу приложения, а она не установлена.") // text, state 24: action install
     readonly property string serviceLeadStopped: qsTr("Сканер проверяет серверы через службу приложения, а она остановлена.") // text, state 24: action start
     readonly property string serviceLeadOutdated: qsTr("Сканер проверяет серверы через службу приложения, а она устарела.") // text, state 24: action update
+    readonly property string serviceLeadBroken: qsTr("Сканер проверяет серверы через службу приложения, а она не запускается.") // text, state 24: action repair (release 148, NO FRAME)
+    readonly property string serviceRepairPassword: qsTr("Если она не запустится сама, приложение переустановит её — система спросит пароль администратора.") // added after the lead: action repair (release 148, NO FRAME)
     readonly property string serviceLeadOld: qsTr("Подключаться к VPN можно как обычно, а Сканеру нужна обновлённая служба.") // text, state 25 (every action)
     readonly property string servicePassword: qsTr("Система спросит пароль администратора.")  // added after the lead: actions install / update only
     readonly property string serviceReinstall: qsTr("Переустановите приложение его установщиком — служба установится вместе с ним.") // added after the lead: state 24, action unsupported (Windows), no button
@@ -110,6 +113,8 @@ QtObject {
     readonly property string serviceInstall: qsTr("Установить службу")                       // button, action install
     readonly property string serviceStart: qsTr("Запустить службу")                         // button, action start
     readonly property string serviceUpdate: qsTr("Обновить службу")                         // button, action update (state 24 or 25)
+    readonly property string serviceRepair: qsTr("Починить службу")                         // button, action repair (release 148, NO FRAME)
+    readonly property string serviceRepairing: qsTr("Чиним службу…")                        // the same button while it runs (release 148, NO FRAME)
     readonly property string serviceInstalling: qsTr("Устанавливаем службу…")               // the same button while it runs (disabled, like «Проверяем…» of the card)
     readonly property string serviceStarting: qsTr("Запускаем службу…")                    // the same, action start
     readonly property string serviceUpdating: qsTr("Обновляем службу…")                    // the same, action update
@@ -213,6 +218,7 @@ QtObject {
         switch (a) {
         case "install": return { text: lead + " " + t.servicePassword, button: t.serviceInstall, busy: t.serviceInstalling, act: "ensure" }
         case "start": return { text: lead, button: t.serviceStart, busy: t.serviceStarting, act: "ensure" }
+        case "repair": return { text: (old ? lead : t.serviceLeadBroken) + " " + t.serviceRepairPassword, button: t.serviceRepair, busy: t.serviceRepairing, act: "ensure" }
         case "update": return { text: lead + " " + t.servicePassword, button: t.serviceUpdate, busy: t.serviceUpdating, act: "ensure" }
         case "unsupported": return { text: lead + " " + (old ? t.serviceReinstallUpdate : t.serviceReinstall), button: "", busy: "", act: "none" }
         }
