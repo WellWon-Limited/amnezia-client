@@ -524,7 +524,6 @@ extension PacketTunnelProvider {
     // names its tunnel session, as the start half does; once that session ended it stops nothing (the generation is
     // moved only through TunnelRuntimeSession.beginRestartStop). nil = every other stop, as build 146.
     func stopXray(restartOf restartTunnel: UInt64? = nil, completionHandler: () -> Void) {
-        if restartTunnel == nil { stopTribeStatsTimer() } // AVPN (build 141): the statistics line of the Xray path
         // AVPN (этап D3): снапшот/инвалидация поколения и нативное закрытие — под тем же gate'ом,
         // что оба плеча старта: поздний старт либо целиком успевает раньше и гасится здесь, либо
         // видит новое поколение до того, как тронуть process-global движки.
@@ -543,10 +542,13 @@ extension PacketTunnelProvider {
                     return true
                 }
                 stopping = admitted
-                stopTribeStatsTimer()
             } else {
                 stopping = xrayRuntimeSession.beginStopReportingHev()
             }
+            // AVPN (build 141): the statistics line of the Xray path. The one stop of the tick, for every admitted
+            // stop (a plain stop or the stop half of an in-place restart, whose start half starts it again at the
+            // one start site after hev); a restart stop that was not admitted returned above and keeps the tick.
+            stopTribeStatsTimer()
             let stopGeneration = stopping.generation
             tribeScanStopAllIfUsed(reason: "core_stop") // AVPN (Scanner §2.3): inside the gate, before the core stops
             let hevStop = XrayHevStop.execute(run: stopping.hevRun, runs: XrayHevRuns.shared, hev: LiveHevControl())
