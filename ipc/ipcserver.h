@@ -64,6 +64,11 @@ private:
 
     int m_localpid = 0;
     avpn::TribeScanHost m_scanHost{avpn::tribeScanServiceDeps()}; // AVPN (Scanner)
+#ifdef Q_OS_MACOS
+    // AVPN (release 148): the routes the app places through this service belong to the service's Xray session and end
+    // with it (service/server/xraysessionroutes.h); built in the constructor, which recovers a previous instance's.
+    avpn::XraySessionRoutes m_sessionRoutes;
+#endif
 
     struct ProcessDescriptor {
         ProcessDescriptor (QObject *parent = nullptr) {
