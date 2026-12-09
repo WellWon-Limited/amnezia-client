@@ -26,6 +26,7 @@
 //    send our own transition cut is sent again with the SAME id (the server answers the same seats); only an answer
 //    echoing that id is used; the seats belong to a ScanSeatBatch owner that releases them by that id when it goes
 //    (also seats whose answer never came). A new batch = a new owner = a new id.
+//  - The scan's own manager (Android probe process) is named at every send, never kept (ScanNamRef below).
 //  - Byte counts are wire bytes: the HTTP layer asks gzip itself and inflates the answer (QNAM's own decoding
 //    hides the compressed size: its counts are the inflated body, review 19.11).
 // Upstream Amnezia has no counterpart.
@@ -53,6 +54,41 @@ class QNetworkAccessManager;
 
 namespace avpn {
 
+// --- the name of a scan's own network manager -------------------------------------------------------------------
+// ONE rule of the scan's own managers (ownNamPerScan). Device round of 09.12 (Redmi, Android 16, 5.1.117 build 147, process
+// mode): the "Replace server" tap brought a tunnel up while a seat release was in flight; the transition retired the scan's manager,
+// the release ended "canceled" and its resend, 300 ms later, posted on the manager the FIRST send had named - deleted by
+// then: SIGBUS in QNetworkAccessManager::post <- ScanQnamHttp::send <- ScanApiClient::sendRelease <- QTimer.
+// A scan manager is destroyed on ANOTHER thread (the retirement thread, N1), so neither a raw pointer nor a QPointer of it
+// may be kept across a turn of the event loop: a QPointer still reads non-null while ~QNetworkAccessManager runs there.
+//  - Whoever keeps or passes a scan manager holds this reference. It reads null - on the GUI thread, at once - from the
+//    moment the manager is retired with its replies aborted, handed over for destruction (scanRetireNetworkManager), or
+//    deleted by its parent; never later.
+//  - A request gets its reference when it is SENT - every send, the resends too (ScanApiClient::sendOnScanManager): what
+//    waits on a timer holds no manager, and a resend goes out on the scan's manager of that moment (the new path).
+//  - `named()` stays true after the manager went: a request that names a manager which is gone is not sent at all
+//    (ScanQnamHttp) - it never falls back to the app's manager.
+// GUI thread only. Upstream Amnezia has one manager for the app's life (no counterpart).
+class ScanNamRef
+{
+public:
+    ScanNamRef() = default;
+    // Of a manager that lives on this thread and was not retired yet; of any other one: named, and null.
+    explicit ScanNamRef(QNetworkAccessManager *nam);
+    QNetworkAccessManager *get() const { return m_life ? m_nam : nullptr; } // for use in this call only: never kept
+    bool named() const { return m_nam != nullptr; }
+    explicit operator bool() const { return get() != nullptr; }
+    void clear()
+    {
+        m_nam = nullptr;
+        m_life.clear();
+    }
+
+private:
+    QNetworkAccessManager *m_nam = nullptr; // read only while m_life stands
+    QPointer<QObject> m_life;               // the manager's life mark: a child of it on this thread, deleted when its life ends
+};
+
 // --- the HTTP layer (QNAM in the app, a fake in tests) ------------------------------------------------------
 
 class IScanHttp
@@ -66,8 +102,9 @@ public:
         qint64 maxBytes = -1;   // hard cut of everything this request may transfer (counted as below); -1 none
         int timeoutMs = 15000;
         // AVPN android probe process (ownNamPerScan, android-scan-process-plan.md §3.7): the network manager this
-        // request goes out on - the scan's own one; nullptr (default) = the layer's own, as before.
-        QNetworkAccessManager *nam = nullptr;
+        // request goes out on - the scan's own one; unnamed (default) = the layer's own, as before. Named when the request
+        // is sent, never earlier (ScanNamRef; ScanApiClient::sendOnScanManager).
+        ScanNamRef nam;
     };
     struct Response {
         int status = 0;                       // 0 = no complete HTTP answer (transport, timeout, cut)
@@ -109,6 +146,9 @@ QNetworkAccessManager *scanNetworkManagerLike(const QNetworkAccessManager *engin
 // connection of the old path. abortNow = false = the scan's app side closed: nothing new goes out on it, the requests
 // already sent (the release of seats, the outcomes) finish, it is deleted once idle (each reply is bounded by its
 // own timeout).
+// Every ScanNamRef of it reads null before this returns when abortNow, and from the moment its destruction begins
+// otherwise (it may begin inside this call): a request aborted here is sent again by its owner on another manager, and
+// nothing new can start on one whose replies are being taken down.
 void scanRetireNetworkManager(QNetworkAccessManager *nam, bool abortNow);
 // A manager made for one request after the screen closed (review R4): retired as soon as nothing runs on it.
 void scanRetireNetworkManagerWhenIdle(QNetworkAccessManager *nam);
@@ -224,7 +264,8 @@ public:
     // token, probe-batch, release, outcomes, both parts of the live-tunnel probe), asked per request; nullptr / unset
     // (default) = the app's, as before. Not used by fetchToken alone, netinfo and the speed sample (the Doctor's check
     // is not charged to the scan).
-    using RequestNetworkManager = std::function<QNetworkAccessManager *()>;
+    // Asked at every send (ScanNamRef): the answer is never kept past the send it was asked for.
+    using RequestNetworkManager = std::function<ScanNamRef()>;
     void setRequestNetworkManager(RequestNetworkManager f) { m_requestNam = std::move(f); }
 
     // --- manifest + token ----------------------------------------------------------------------------------
@@ -386,7 +427,15 @@ private:
     ProbeRunner m_probe;
     UpstreamLeaseClient *m_lease = nullptr; // runProbe provider in the app
     RequestNetworkManager m_requestNam;     // ownNamPerScan: the scan's manager (unset = the app's)
-    QNetworkAccessManager *requestNam() const { return m_requestNam ? m_requestNam() : nullptr; }
+    ScanNamRef requestNam() const { return m_requestNam ? m_requestNam() : ScanNamRef(); }
+    // THE way a request of the scan goes out (manifest, token, probe-batch, release, outcomes - first sends and resends):
+    // on the scan's manager as it is at this moment. The request a resend keeps never names one (ScanNamRef).
+    void sendOnScanManager(IScanHttp::Request rq, IScanHttp::DoneFn done);
+    // The same rule for the live probe's two requests (review F3, rel 148): the runner's ProbeRequest::nam is a plain
+    // pointer whose nullptr means the app's manager, so a named reference is never reduced to it - a request naming a
+    // manager that is gone is not run at all and ends as one our own transition cut.
+    void probeOnScanManager(const ProbeRunner &runner, UpstreamLeaseClient::ProbeRequest rq,
+                            std::function<void(const UpstreamProbeFacts &)> done);
 };
 
 // The store key of the list of network keys with a stored manifest (for revision drops).

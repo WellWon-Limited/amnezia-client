@@ -142,7 +142,9 @@ public:
         qint64 firstByteShareMs = -1;
         std::function<void(bool)> onStarved;
         // AVPN android probe process (android-scan-process-plan.md §3.7, ownNamPerScan): the network manager this
-        // request goes out on - the scan's own one; nullptr (default) = the client's, as before.
+        // request goes out on - the scan's own one; nullptr (default) = the client's, as before. Read inside
+        // runProbe's own call only: the caller sets it right before that call and keeps no copy with it (a scan
+        // manager dies on another thread: ScanApiClient.h ScanNamRef).
         QNetworkAccessManager *nam = nullptr;
         // §3.5 (appSideOnlyWhenOpen): set once the request must no longer go out (the Scanner's screen closed). A
         // request whose flag is already set is not launched (answered like an unconfigured one: status 0); one in

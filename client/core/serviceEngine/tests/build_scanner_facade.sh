@@ -6,6 +6,7 @@
 # from a public seed, never a real key). No tunnel, no service, no device.
 #   --mutate : every coordinator rule in MUTATIONS is broken one at a time in a copy of its source file; the
 #              checks must fail for each (exit 0 only when every mutation is caught).
+# ASAN=1   : the same under AddressSanitizer (these sources and the test; Qt's own code is not instrumented).
 # QT_ROOT=$HOME/Qt/6.11.1/macos (default).
 set -euo pipefail
 QT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}"
@@ -17,10 +18,14 @@ WORK="$(mktemp -d /tmp/tribe-scanner-facade.XXXXXX)"
 trap 'rm -rf -- "${WORK:?}"' EXIT
 ARCH_FLAGS=()
 [ "$(uname -m)" = "arm64" ] && ARCH_FLAGS=(-include arm_acle.h)
-FLAGS=(-std=c++17 -fPIC ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} -Wall -Wextra -Wno-unused-parameter
+SAN_FLAGS=()
+[ "${ASAN:-0}" = "1" ] && SAN_FLAGS=(-g -fsanitize=address -fno-omit-frame-pointer)
+export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}"
+FLAGS=(-std=c++17 -fPIC ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} ${SAN_FLAGS[@]+"${SAN_FLAGS[@]}"} -Wall -Wextra -Wno-unused-parameter
   -I"$SE" -I"$CLIENT" -I"$QT/include" -I"$QT/lib/QtCore.framework/Headers" -I"$QT/lib/QtNetwork.framework/Headers"
   -I"$SSL/include" -F"$QT/lib")
-LINK=(-F"$QT/lib" -framework QtCore -framework QtNetwork -L"$SSL/lib" -lcrypto -lz -Wl,-rpath,"$QT/lib")
+LINK=(-F"$QT/lib" -framework QtCore -framework QtNetwork -L"$SSL/lib" -lcrypto -lz -Wl,-rpath,"$QT/lib"
+  ${SAN_FLAGS[@]+"${SAN_FLAGS[@]}"})
 
 # Objects that never change between mutations: built once.
 "$QT/libexec/moc" -f"TribeScanner.h" "$SE/TribeScanner.h" -o "$WORK/moc_TribeScanner.cpp"
@@ -180,17 +185,26 @@ if [ "${1:-}" = "--mutate" ]; then
     "process-reason-before-start-service-off@@TribeScanner.cpp@@m_policy.forwardHostReason ? scanProcessNoScanReason(m_host->unavailableReason())@@m_policy.forwardHostReason ? QStringLiteral(\"service_off\")"
     "process-refusal-is-network-change@@TribeScanner.cpp@@        && ((m_releaseRequested && hostQuiet()) || refusing)) {@@        && ((m_releaseRequested && hostQuiet()))) {"
     "process-release-not-silent@@TribeScanner.cpp@@    if (m_hostGenFolded && m_policy.silentHostRelease && !scanPhaseScanning(m_m.phase())@@    if (false && m_hostGenFolded && !scanPhaseScanning(m_m.phase())"
-    "process-shared-nam@@TribeScanner.cpp@@    if (!m_policy.ownNamPerScan || !m_namFactory)\n        return nullptr; // the app's manager, as before@@    if (true)\n        return nullptr; // the app's manager, as before"
-    "process-nam-kept-on-network-change@@TribeScanner.cpp@@    if (m_scanNam && m_scanNamBinding != scanNamBinding())\n        retireScanNam(true, \"network_change\");@@"
-    "process-nam-kept-on-tunnel@@TribeScanner.cpp@@    if (m_scanNam)\n        retireScanNam(true, \"tunnel\");@@"
-    "process-nam-kept-on-close@@TribeScanner.cpp@@    if (m_scanNam) {\n        m_closingNam = m_scanNam;\n        retireScanNam(false, \"closed\");\n    }@@"
+    "process-shared-nam@@TribeScanner.cpp@@    if (!m_policy.ownNamPerScan || !m_namFactory)\n        return ScanNamRef(); // the app's manager, as before@@    if (true)\n        return ScanNamRef(); // the app's manager, as before"
+    "process-nam-kept-on-network-change@@TribeScanner.cpp@@    retireStaleScanNams(\"network_change\");@@"
+    "process-nam-kept-on-tunnel@@TribeScanner.cpp@@    retireStaleScanNams(\"tunnel\");@@"
+    "process-closing-nam-kept@@TribeScanner.cpp@@    scanRetireNetworkManager(closing, true);@@    Q_UNUSED(closing);"
+    "process-closing-nam-kept-on-policy@@TribeScanner.cpp@@        retireStaleScanNams(\"policy\", true);@@        retireStaleScanNams(\"policy\", false);"
+    "process-nam-kept-on-close@@TribeScanner.cpp@@    if (m_scanNam) {\n        m_closingNam = m_scanNam;\n        m_closingNamPath = scanNamPath();\n        retireScanNam(false, \"closed\");\n    }@@"
     "process-live-not-cancelled@@TribeScanner.cpp@@        *m_liveCancel = true;@@        ;"
     "process-suspend-keeps-screen@@TribeScanner.cpp@@    m_suspendedOpen = true;\n    closeScreen();@@    m_suspendedOpen = true;"
     "process-record-by-network-kind@@TribeScanner.cpp@@    rec.cellular = m_policy.splitPathBudget ? m_m.hostPathCellular(t) : m_lastNet.kind == ScanNetKind::Cellular;@@    rec.cellular = m_lastNet.kind == ScanNetKind::Cellular;"
     "process-host-pin-not-in-tuple@@TribeScanner.cpp@@        n.hostKind = m_host->pathKind();@@        ;"
-    "process-manifest-on-app-nam@@ScanApiClient.cpp@@    rq.nam = requestNam();\n    QUrl url(@@    QUrl url("
-    "process-live-on-app-nam@@ScanApiClient.cpp@@    warm.nam = requestNam();@@    ;"
-    "process-data-on-old-nam@@ScanApiClient.cpp@@        second.nam = self ? self->requestNam() : nullptr;@@        ;"
+    "process-manifest-on-app-nam@@ScanApiClient.cpp@@    sendOnScanManager(rq, [self, run, conditional](const IScanHttp::Response &r) {@@    m_http->send(rq, [self, run, conditional](const IScanHttp::Response &r) {"
+    "process-live-on-app-nam@@ScanApiClient.cpp@@    rq.nam = nam.get();\n    runner(rq, std::move(done));@@    rq.nam = nullptr;\n    runner(rq, std::move(done));"
+    "process-data-on-app-nam@@ScanApiClient.cpp@@        self->probeOnScanManager(runner, second, [self@@        runner(second, [self"
+    "process-gone-probe-nam-on-app-manager@@ScanApiClient.cpp@@    if (nam.named() && !nam) {\n        // A named manager that is gone@@    if (false) {\n        // A named manager that is gone"
+    "process-candidates-on-app-nam@@ScanApiClient.cpp@@    sendOnScanManager(rq, [self, done](const IScanHttp::Response &r) { // a request of the scan@@    m_http->send(rq, [self, done](const IScanHttp::Response &r) { // a request of the scan"
+    "process-resend-keeps-first-manager@@ScanApiClient.cpp@@    rq.nam = requestNam(); // now: this send's manager (a resend never inherits the one of the try before)@@    if (!rq.nam.named())\n        rq.nam = requestNam();%%    rq.timeoutMs = 5000;\n    sendRelease(rq, arr.size(), 0, 0, 0, std::move(done));@@    rq.timeoutMs = 5000;\n    rq.nam = requestNam();\n    sendRelease(rq, arr.size(), 0, 0, 0, std::move(done));%%                  .toJson(QJsonDocument::Compact);\n    sendBatch(st, rq, 0);@@                  .toJson(QJsonDocument::Compact);\n    rq.nam = requestNam();\n    sendBatch(st, rq, 0);"
+    "process-aborted-nam-still-named@@ScanApiClient.cpp@@        scanNamEndLife(nam);\n        // Queued: an abort finishes@@        // Queued: an abort finishes"
+    "process-destroyed-nam-still-named@@ScanApiClient.cpp@@    scanNamEndLife(nam);\n    const QList<QNetworkReply *> left@@    const QList<QNetworkReply *> left"
+    "process-gone-nam-on-app-manager@@ScanApiClient.cpp@@    QNetworkAccessManager *const nam = rq.nam.named() ? rq.nam.get() : m_nam.data();@@    QNetworkAccessManager *const nam = rq.nam ? rq.nam.get() : m_nam.data();"
+    "process-gone-nam-not-canceled@@ScanApiClient.cpp@@            r.canceled = managerGone && !r.cut;@@            ;"
     "process-cancel-token-ignored@@ScanApiClient.cpp@@        if (cancel && *cancel) {\n            // appSideOnlyWhenOpen@@        if (false) {\n            // appSideOnlyWhenOpen"
     "process-retire-not-deleting@@ScanApiClient.cpp@@    if (!running()) {\n        scanDestroyNetworkManager(nam);\n        return;\n    }@@    if (!running())\n        return;"
     "process-manifest-failure-not-held@@TribeScanner.cpp@@        emitLog(QStringLiteral(\"manifest failure held: host connecting\"));\n        m_held = PendingManifest{id, true, true, r};@@        emitLog(QStringLiteral(\"manifest failure held: host connecting\"));\n        deliverManifest(id, r, QStringList());\n        return;\n        m_held = PendingManifest{id, true, true, r};"

@@ -686,8 +686,7 @@ void TribeScanner::notifyNetwork()
     dispatch(m_m.networkChanged(n, cachedWithStubs(n), now()));
     // ownNamPerScan (Android probe process): no request of the scan rides a connection opened on the old path (the new
     // scan, if any, got a fresh manager while the step ran; the old one's replies are aborted).
-    if (m_scanNam && m_scanNamBinding != scanNamBinding())
-        retireScanNam(true, "network_change");
+    retireStaleScanNams("network_change");
     // «Сеть сменилась — проверяем заново» (artboard): only for the person's running scan the change restarted on
     // the new network. A finished result is never rescanned by itself (owner 19.11): no shade then. A scan still
     // preparing just retargets: silent.
@@ -2344,6 +2343,7 @@ void TribeScanner::closeScreen()
         *m_manifestCancel = true;
     if (m_scanNam) {
         m_closingNam = m_scanNam;
+        m_closingNamPath = scanNamPath();
         retireScanNam(false, "closed");
     }
 }
@@ -2650,64 +2650,95 @@ void TribeScanner::setPolicy(const ScanProcessPolicy &p)
         closeScreen(); // flags flip only between scans: the running one is stopped and settled first
     m_policy = p;
     m_m.setPolicy(p);
-    if (!p.ownNamPerScan && m_scanNam)
-        retireScanNam(true, "policy");
+    if (!p.ownNamPerScan)
+        retireStaleScanNams("policy", true);
     m_hostWantedSent = false;
     m_releaseRequested = false;
     emitLog(QStringLiteral("policy %1").arg(p.any() ? QStringLiteral("process") : QStringLiteral("off")));
     afterStep();
 }
 
-// What the scan's manager is made for: the scan, the network and the tunnel it rides (a change of any is a new one).
-QString TribeScanner::scanNamBinding() const
+// The path a scan manager's connections ride: the network and the tunnel (a change of either is a new path).
+QString TribeScanner::scanNamPath() const
 {
-    return m_m.scanId() + QLatin1Char('|') + m_lastNet.generation() + QLatin1Char('|') + QString::number(m_tunnelEpoch);
+    return m_lastNet.generation() + QLatin1Char('|') + QString::number(m_tunnelEpoch);
 }
 
-QNetworkAccessManager *TribeScanner::scanNetworkManager()
+// What the scan's manager is made for: the scan and the path it rides (a change of any is a new one).
+QString TribeScanner::scanNamBinding() const
+{
+    return m_m.scanId() + QLatin1Char('|') + scanNamPath();
+}
+
+ScanNamRef TribeScanner::scanNetworkManager()
 {
     if (!m_policy.ownNamPerScan || !m_namFactory)
-        return nullptr; // the app's manager, as before
+        return ScanNamRef(); // the app's manager, as before
     if (!m_m.screenOpen() && !m_opening) {
         // Review R4: the screen is closed - its survivors (seat release, outcomes) go on the manager retired at close;
-        // gone already (nothing ran on it any more): one for this request, retired as soon as it is idle. While close
-        // itself runs (the release and outcomes it sends), the scan's manager is not retired yet: that one.
+        // gone already (nothing ran on it any more: its reference reads null from the moment its destruction began):
+        // one for this request, retired as soon as it is idle. While close itself runs (the release and outcomes it
+        // sends), the scan's manager is not retired yet: that one.
         if (m_scanNam)
-            return m_scanNam.data();
+            return m_scanNam;
         if (m_closingNam)
-            return m_closingNam.data();
+            return m_closingNam;
         QNetworkAccessManager *survivor = m_namFactory(this);
         ++m_namsMade;
         emitLog(QStringLiteral("scan network manager %1 (closed screen: one request)").arg(m_namsMade));
         if (onNetworkManager)
             onNetworkManager(survivor);
-        m_closingNam = survivor;
+        m_closingNam = ScanNamRef(survivor);
+        m_closingNamPath = scanNamPath();
         scanRetireNetworkManagerWhenIdle(survivor);
-        return survivor;
+        return m_closingNam;
     }
     const QString binding = scanNamBinding();
     if (m_scanNam && binding == m_scanNamBinding)
-        return m_scanNam.data();
-    if (m_scanNam)
-        retireScanNam(true, "identity"); // another scan, network or tunnel
-    m_scanNam = m_namFactory(this);
+        return m_scanNam;
+    retireStaleScanNams("identity"); // another scan, network or tunnel
+    QNetworkAccessManager *made = m_namFactory(this);
+    m_scanNam = ScanNamRef(made);
     m_scanNamBinding = binding;
     ++m_namsMade;
     emitLog(QStringLiteral("scan network manager %1").arg(m_namsMade));
     if (onNetworkManager)
-        onNetworkManager(m_scanNam.data());
-    return m_scanNam.data();
+        onNetworkManager(made);
+    return m_scanNam;
 }
 
 void TribeScanner::retireScanNam(bool abortNow, const char *why)
 {
-    QNetworkAccessManager *nam = m_scanNam.data();
+    QNetworkAccessManager *nam = m_scanNam.get();
     m_scanNam.clear();
     m_scanNamBinding.clear();
     if (!nam)
         return;
     emitLog(QStringLiteral("scan network manager retired: %1").arg(QLatin1String(why)));
-    scanRetireNetworkManager(nam, abortNow);
+    scanRetireNetworkManager(nam, abortNow); // every reference of it reads null once it is not to be used (ScanNamRef)
+}
+
+// The one retirement of scan managers on a trigger (tunnel transition, network change, policy off, another scan): every
+// manager the scanner holds - the current scan's and the one the closed screen's survivors drain on - whose scan or path is
+// no longer current (`all`: every one) is retired with its replies aborted. Review F1 (rel 148): the closing manager was
+// retired on none of them, so a late seat release of the closed screen rode the old path; one function, so the two never
+// diverge again. A late request of the closed screen then gets a manager of its own on the new path (scanNetworkManager).
+void TribeScanner::retireStaleScanNams(const char *why, bool all)
+{
+    if (m_scanNam && (all || m_scanNamBinding != scanNamBinding()))
+        retireScanNam(true, why);
+    if (!m_closingNam) {
+        m_closingNam.clear(); // gone already (its destruction began): nothing to retire
+        m_closingNamPath.clear();
+        return;
+    }
+    if (!all && m_closingNamPath == scanNamPath())
+        return; // the same path: the closed screen's survivors keep draining on it
+    QNetworkAccessManager *const closing = m_closingNam.get();
+    m_closingNam.clear();
+    m_closingNamPath.clear();
+    emitLog(QStringLiteral("scan network manager retired: %1 (closed screen)").arg(QLatin1String(why)));
+    scanRetireNetworkManager(closing, true);
 }
 
 void TribeScanner::tunnelTransition(bool established, bool cellularOrUnknown)
@@ -2715,8 +2746,7 @@ void TribeScanner::tunnelTransition(bool established, bool cellularOrUnknown)
     ++m_tunnelEpoch; // the scan's next request gets a fresh manager on the new path
     if (established)
         m_m.noteTunnelPath(cellularOrUnknown); // amendment A-2: the tunnel's outer path (read under splitPathBudget)
-    if (m_scanNam)
-        retireScanNam(true, "tunnel");
+    retireStaleScanNams("tunnel");
 }
 
 void TribeScanner::suspendForBackground()
