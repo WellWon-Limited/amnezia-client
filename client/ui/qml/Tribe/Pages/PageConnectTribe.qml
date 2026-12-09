@@ -301,8 +301,7 @@ PageType {
         // орб теперь под баннером АнтиВПН: header (safeTop+16+40) + отступ lg (24) + баннер (68)
         // + 56 (кольцо 32 + зазор lg) — база на 72 ниже старой (76)
         var orbBase = safeTop + 16 + 40 + 24 + 68 + 56
-        var captionBottom = orbBase + 256 + 30 + 18   // орб + отступ подписи + высота подписи
-                            + (root.showTierLine ? root.tierLineRoom : 0)   // AVPN two tiers: the tier line under it
+        var captionBottom = orbBase + 256 + 30 + root.statusSlotH   // орб + отступ подписи + строка под орбом
         var maxShift = bottomBlock.y - captionBottom - 24
         // прежний целевой сдвиг (~20% высоты − 44) уменьшен ещё на 72 — ровно настолько сцену
         // уже опустил баннер сверху (итого −116)
@@ -315,11 +314,17 @@ PageType {
     // над орбом (до 16), затем отступ подписи (до 16). Большие экраны сюда не попадают (дефицит 0).
     readonly property real sceneRoom: bottomBlock.y - (autoVpnCard.y + autoVpnCard.height)
                                       - (32 + Theme.space.lg) - orb.height - 30
-                                      - connectCaption.implicitHeight - 16
-                                      - (root.showTierLine ? root.tierLineRoom : 0)
+                                      - root.statusSlotH - 16
     readonly property real sceneDeficit: isMobile ? Math.max(0, -sceneRoom) : 0
-    // AVPN two tiers (lab section 1): the caption rises by 18 and the tier line (24) stands 10 under it - 16 more below
-    readonly property real tierLineRoom: 10 + 24 - 18
+    // The line under the orb (owner 09.12): ONE slot, never two lines. The tier line («Пробный Premium · до …») stands in
+    // place of the plain idle caption («Подключиться — нажмите кнопку выше» / «Защита активна — ваше соединение
+    // безопасно»); every phase or warning caption keeps the slot and the tier line waits. While the tier is known the
+    // slot keeps the pill's height for the caption too, so a phase change never moves the orb or the card.
+    readonly property bool plainCaption: !waitingNet && !showBusy && !whitelistModeNow && !engineOwnStopping
+                                         && !connectCaption.accessShown
+                                         && (isOn ? (!noNetHeld && !liveDeadNow) : !subEnforcedStopNow)
+    readonly property bool tierInSlot: showTierLine && plainCaption
+    readonly property real statusSlotH: Math.max(connectCaption.implicitHeight, showTierLine ? tierLine.implicitHeight : 0)
     readonly property real sceneOrbSqueeze: Math.min(sceneDeficit, 32 + Theme.space.lg - 16)
     readonly property real sceneCaptionSqueeze: Math.min(sceneDeficit - sceneOrbSqueeze, 30 - 16)
 
@@ -1052,19 +1057,28 @@ PageType {
         }
     }
 
+    // The slot of the line under the orb. Mobile: under the orb (30, squeezed down to 16 on short screens), but never
+    // closer than 16 to the bottom block - on a screen too short for the orb (iPhone SE, small Android) the line rises
+    // over the mountains instead of sliding under the server card. Desktop: lg above the bottom block.
+    Item {
+        id: statusSlot
+        anchors.left: parent.left; anchors.right: parent.right
+        height: root.statusSlotH
+        y: root.isMobile ? Math.min(orb.y + orb.height + 30 - root.sceneCaptionSqueeze, bottomBlock.y - 16 - height)
+                         : bottomBlock.y - Theme.space.lg - height
+    }
+
     // подпись под орбом (поверх гор)
     Text {
         id: connectCaption
+        visible: !root.tierInSlot
         anchors.horizontalCenter: parent.horizontalCenter
         // AVPN two tiers: a long line (the end of access with the grace's date) wraps inside the page margins instead
         // of running past the window's edges
         width: Math.min(implicitWidth, root.width - 2 * Theme.space.xl)
         wrapMode: Text.WordWrap
-        // мобайл: чуть ниже орба; десктоп: ровно на lg ВЫШЕ карточки — тот же зазор, что чипы↔карточка // AVPN
-        anchors.top: root.isMobile ? orb.bottom : undefined
-        anchors.topMargin: 30 - root.sceneCaptionSqueeze - (root.showTierLine ? 18 : 0)
-        anchors.bottom: root.isMobile ? undefined : bottomBlock.top
-        anchors.bottomMargin: Theme.space.lg + (root.showTierLine ? tierLine.height + 10 : 0)
+        // мобайл: чуть ниже орба; десктоп: ровно на lg ВЫШЕ карточки — тот же зазор, что чипы↔карточка (statusSlot) // AVPN
+        anchors.verticalCenter: statusSlot.verticalCenter
         // AVPN two tiers: the end of access said honestly (accessCaption) - only where the caption would say the plain
         // on / off line, never over a phase of the connection
         readonly property bool accessShown: root.accessCaption !== "" && !root.waitingNet && !root.verifyingNow
@@ -1106,16 +1120,14 @@ PageType {
         font.family: Theme.font.body; font.pixelSize: Theme.font.monoData; font.weight: Theme.font.wMedium
     }
 
-    // AVPN two tiers (plan 1.2, lab section 1): the tier under the caption - «Premium · до 14.01.2027», «Пробный Premium ·
-    // до …», «Basic · до …», «Premium · обещанный день до 04.12 в 14:05». Only when the server sends the tier.
+    // AVPN two tiers (plan 1.2, lab section 1): the tier - «Premium · до 14.01.2027», «Пробный Premium · до …», «Basic ·
+    // до …», «Premium · обещанный день до 04.12 в 14:05». Only when the server sends the tier, and (owner 09.12) in place
+    // of the plain idle caption: a phase or a warning takes the slot back.
     TribeTierLine {
         id: tierLine
-        visible: root.showTierLine
+        visible: root.tierInSlot
         anchors.horizontalCenter: parent.horizontalCenter
-        anchors.top: root.isMobile ? connectCaption.bottom : undefined
-        anchors.topMargin: 10
-        anchors.bottom: root.isMobile ? undefined : bottomBlock.top
-        anchors.bottomMargin: Theme.space.lg
+        anchors.verticalCenter: statusSlot.verticalCenter
         z: 30
         kind: root.tierKind
         name: root.tierName
