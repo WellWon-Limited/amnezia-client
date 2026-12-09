@@ -127,10 +127,13 @@ bool isSaneIfaceName(const QString &name)
 bool Xray::startXray(const QString &cfg)
 {
     qDebug() << "Xray::startXray()";
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
     // AVPN: a start runs only on a closed core. The bindings keep one instance and configure
     // overwrites it without closing it (xraysession.h), so an instance still open here would keep its
     // inbound, its outbound connections and the uplink routes beside the new one.
+    // Release 147 (Windows parity): the same bindings on Windows - a provider switch or a failover that
+    // starts without a stop in between must not leave the previous core running (upstream Amnezia holds
+    // the same rule on every platform: Xray::start stops a running engine first).
     if (m_core.beforeStart() == avpn::XrayCoreSession::StartStep::CloseOpenFirst) {
         qWarning() << "[xray] start: the previous core instance is still open - closing it first";
         stopXray();
@@ -204,7 +207,7 @@ bool Xray::startXray(const QString &cfg)
         amnezia_xray_free(err);
         return false;
     }
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
     m_core.onConfigured(); // AVPN: from here the instance holds features and is closed exactly once
 #endif
 
@@ -229,10 +232,10 @@ bool Xray::stopXray()
     // AVPN: сессия закрыта запросом клиента — статистика дальше не копится.
     m_running = false;
     bool success = true;
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
     // AVPN: one close per instance (xraysession.h). XrayProtocol stops twice (its failover stop, then
     // its destructor); the second close of the same instance made the core answer "inbound: failed to
-    // close all resources" although the first close had succeeded.
+    // close all resources" although the first close had succeeded. Release 147: Windows too.
     const bool closeCore = m_core.beforeStop() == avpn::XrayCoreSession::StopStep::Close;
     if (!closeCore) {
         qDebug() << "[xray] stop: no open core instance - nothing to close";
@@ -246,6 +249,9 @@ bool Xray::stopXray()
             amnezia_xray_free(err);
             success = false;
         }
+#ifdef Q_OS_WIN
+        m_core.onClosed(); // AVPN (release 147): that instance is never closed a second time
+#endif
 #ifdef Q_OS_MACOS
         m_core.onClosed();
         if (success) {
