@@ -103,8 +103,13 @@ open class Wireguard : Protocol() {
     }
 
     override suspend fun startVpn(config: JSONObject, vpnBuilder: Builder, protect: (Int) -> Boolean) {
+        // AVPN (§28-A): a start that asks for the split - a replay of a saved envelope included - reads the list as it is
+        // now, and the RU resolver pair stays only while that list sends it direct (follow-up review of PR #27, R2)
+        directSplitWanted = AwgDirectSplit.wanted(config)
+        if (directSplitWanted && AwgDirectSplit.settleDns(config, AwgDirectSplit.readListFile(context.filesDir))) {
+            Log.i(TAG, "direct_split dns plain: the list does not send the RU resolvers direct")
+        }
         val wireguardConfig = parseConfig(config)
-        directSplitWanted = AwgDirectSplit.wanted(config) // AVPN (§28-A)
         start(wireguardConfig, vpnBuilder, protect)
         this.config = wireguardConfig
     }

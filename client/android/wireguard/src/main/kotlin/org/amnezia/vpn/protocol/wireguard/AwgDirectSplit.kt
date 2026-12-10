@@ -22,6 +22,9 @@ object AwgDirectSplit {
     // What this start applied, for the app's live fact (DirectSplitList.h kDirectSplitAppliedFile,
     // XrayDirectSplit.APPLIED_FILE): "<ranges>\n", > 0 = libwg-go splits them, <= 0 = nothing (all through the tunnel).
     const val APPLIED_FILE = "direct-split-applied.txt"
+    // Follow-up review of PR #27 (R2; DirectSplitList.h kDirectSplitDnsKey, XrayDirectSplit.DNS_FALLBACK_KEY): the resolvers
+    // of a plain start {dns1, dns2}, sent with a start whose RU resolver mask stands only on the split.
+    const val DNS_FALLBACK_KEY = "directSplitDns"
     const val NOT_WANTED = -2
     const val NO_RANGES = -1
 
@@ -36,6 +39,61 @@ object AwgDirectSplit {
             tmp.writeText("$result\n", Charsets.US_ASCII)
             tmp.renameTo(File(filesDir, APPLIED_FILE))
         }.getOrDefault(false)
+    }
+
+    /** The list file as it is now (null = missing or unreadable); read on every start, a replay included - never cached. */
+    fun readListFile(filesDir: File): String? =
+        runCatching { File(filesDir, LIST_FILE).readText(Charsets.US_ASCII) }.getOrNull()
+
+    /**
+     * Follow-up review of PR #27 (R2), the AmneziaWG twin of XrayDirectSplit.settleDns: before the VPN interface takes
+     * dns1/dns2, the RU resolver pair of a mask that stands only on the split is kept only while [listText] (the list this
+     * start reads, the same file libwg-go loads next) sends BOTH resolvers direct; otherwise dns1/dns2 become the plain
+     * resolvers of [DNS_FALLBACK_KEY] - what a start without the split installs. This is the Always-on replay of a saved
+     * envelope after the switch went off: the list is revoked (removed or emptied), so no RU resolver either. A start that
+     * did not ask for the split, or an envelope without the key, is untouched. Returns whether dns1/dns2 were replaced.
+     */
+    fun settleDns(envelope: JSONObject, listText: String?): Boolean {
+        if (!wanted(envelope)) return false
+        val plain = envelope.optJSONObject(DNS_FALLBACK_KEY) ?: return false
+        val plain1 = plain.optString("dns1")
+        if (plain1.isBlank()) return false
+        val masked = listOf(envelope.optString("dns1"), envelope.optString("dns2")).filter { it.isNotBlank() }
+        if (listText != null && masked.isNotEmpty() && masked.all { sendsDirect(listText, it) }) return false
+        envelope.put("dns1", plain1)
+        envelope.put("dns2", plain.optString("dns2").ifBlank { plain1 })
+        return true
+    }
+
+    /** Whether a range of [listText] holds the literal address [addr] - the lines libwg-go's parsePrefixSet accepts. */
+    fun sendsDirect(listText: String, addr: String): Boolean {
+        val a = literal(addr.trim()) ?: return false
+        for (raw in listText.split('\n')) {
+            val line = raw.trim()
+            if (line.isEmpty() || line.startsWith("#")) continue
+            val parts = line.split('/')
+            if (parts.size > 2) continue
+            val net = literal(parts[0]) ?: continue
+            val max = net.size * 8
+            val bits = if (parts.size == 2) parts[1].toIntOrNull()?.takeIf { parts[1].all { c -> c in '0'..'9' } } else max
+            if (bits == null || bits > max || net.size != a.size) continue
+            if ((0 until bits).all { i -> ((net[i / 8].toInt() shr (7 - i % 8)) and 1) == ((a[i / 8].toInt() shr (7 - i % 8)) and 1) })
+                return true
+        }
+        return false
+    }
+
+    // A literal address's bytes (4, or 16; an IPv4-mapped IPv6 address is unmapped, as netip.Unmap); never resolves a name:
+    // dotted IPv4 is parsed here, and InetAddress gets only text with ':' (an IPv6 literal - it never looks such text up).
+    private fun literal(s: String): ByteArray? {
+        if (s.isEmpty() || '%' in s) return null
+        if (':' !in s) {
+            val o = s.split('.')
+            if (o.size != 4 || o.any { it.isEmpty() || it.length > 3 || !it.all { c -> c in '0'..'9' } || it.toInt() > 255 }) return null
+            return ByteArray(4) { o[it].toInt().toByte() }
+        }
+        if (!s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) return null
+        return runCatching { java.net.InetAddress.getByName(s).address }.getOrNull()
     }
 
     /** The libwg-go calls (GoBackend); a seam for the unit tests. */

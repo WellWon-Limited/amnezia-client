@@ -150,4 +150,117 @@ class AwgDirectSplitTest {
             dir.deleteRecursively()
         }
     }
+
+    // ---- follow-up review of PR #27 (R2) / contract Addendum 2: the replay's list and resolvers ----
+
+    // libwg-go's list contract (directsplit.go setDirectSplitFromFile): read on every set; missing, empty or no valid
+    // range = -1. A stand-in that really reads the file, so a replay re-reads what is on disk now.
+    private class FileNative : AwgDirectSplit.Native {
+        override fun set(listPath: String, enabled: Boolean, protector: DirectSplitProtector?): Int {
+            if (!enabled) return 0
+            val text = runCatching { File(listPath).readText() }.getOrNull() ?: return -1
+            val n = text.lines().count { it.isNotBlank() && !it.trim().startsWith("#") }
+            return if (n > 0) n else -1
+        }
+
+        override fun pathChanged(): Int = 0
+        override fun stats(): String? = "tcp=0/0"
+    }
+
+    private fun maskedEnvelope() = JSONObject()
+        .put("protocol", "awg")
+        .put("directSplit", "1")
+        .put("dns1", "77.88.8.8")
+        .put("dns2", "77.88.8.1")
+        .put(AwgDirectSplit.DNS_FALLBACK_KEY, JSONObject().put("dns1", "1.1.1.1").put("dns2", "1.0.0.1"))
+
+    @Test
+    fun rangeCoversAddress() {
+        val list = "# comment\n77.88.8.0/24\n2a02:6b8::/32\nbogus\n10.0.0.1\n"
+        assertTrue(AwgDirectSplit.sendsDirect(list, "77.88.8.8"))
+        assertTrue(AwgDirectSplit.sendsDirect(list, "2a02:6b8::feed:0ff"))
+        assertTrue(AwgDirectSplit.sendsDirect(list, "10.0.0.1"))
+        assertFalse(AwgDirectSplit.sendsDirect(list, "10.0.0.2"))
+        assertFalse(AwgDirectSplit.sendsDirect(list, "1.1.1.1"))
+        assertFalse(AwgDirectSplit.sendsDirect("77.88.8.0/33\n", "77.88.8.8")) // invalid prefix: no range
+        assertFalse(AwgDirectSplit.sendsDirect(list, "yandex.ru")) // a name is never resolved
+    }
+
+    @Test
+    fun maskKeptWhileTheLoadedListSendsTheResolversDirect() {
+        val env = maskedEnvelope()
+        assertFalse(AwgDirectSplit.settleDns(env, "5.0.0.0/8\n77.88.8.0/24\n"))
+        assertEquals("77.88.8.8", env.getString("dns1"))
+        assertEquals("77.88.8.1", env.getString("dns2"))
+        // one resolver outside the list: the pair is not direct - the plain resolvers
+        val half = maskedEnvelope().put("dns2", "8.8.8.8")
+        assertTrue(AwgDirectSplit.settleDns(half, "77.88.8.0/24\n"))
+        assertEquals("1.1.1.1", half.getString("dns1"))
+    }
+
+    @Test
+    fun replayWithoutListGetsThePlainResolvers() {
+        for (list in listOf(null, "", "\n", "# only a comment\n")) {
+            val env = maskedEnvelope()
+            assertTrue(AwgDirectSplit.settleDns(env, list))
+            assertEquals("1.1.1.1", env.getString("dns1"))
+            assertEquals("1.0.0.1", env.getString("dns2"))
+        }
+        val one = maskedEnvelope().put(AwgDirectSplit.DNS_FALLBACK_KEY, JSONObject().put("dns1", "9.9.9.9"))
+        assertTrue(AwgDirectSplit.settleDns(one, null))
+        assertEquals("9.9.9.9", one.getString("dns2")) // dns2 = dns1 when the plain pair has one resolver
+    }
+
+    @Test
+    fun withoutTheFallbackKeyTheResolversStay() {
+        // the mask stands on OS routes (Android <= 12), or no mask at all: nothing changes, list or not
+        val env = maskedEnvelope().apply { remove(AwgDirectSplit.DNS_FALLBACK_KEY) }
+        val before = env.toString()
+        assertFalse(AwgDirectSplit.settleDns(env, null))
+        assertEquals(before, env.toString())
+        // a start that did not ask for the split is never touched
+        val plainStart = maskedEnvelope().put("directSplit", "0")
+        val plainBefore = plainStart.toString()
+        assertFalse(AwgDirectSplit.settleDns(plainStart, null))
+        assertEquals(plainBefore, plainStart.toString())
+    }
+
+    @Test
+    fun alwaysOnReplayAfterSwitchOff() {
+        // Addendum 2: a saved envelope with "directSplit" and the RU pair is replayed by Always-on after the switch went off.
+        // The app revoked the list (removed, or emptied when removal failed); the replay re-reads it like a fresh start:
+        // plain resolvers, libwg-go gets no range (-1), and the applied file says -1 - all traffic through the tunnel.
+        val dir = kotlin.io.path.createTempDirectory("awg-replay").toFile()
+        try {
+            val list = File(dir, AwgDirectSplit.LIST_FILE)
+            val session = AwgDirectSplit.Session(FileNative())
+            // the first start: the list sends the RU resolvers direct
+            list.writeText("77.88.8.0/24\n95.0.0.0/8\n")
+            val first = maskedEnvelope()
+            assertFalse(AwgDirectSplit.settleDns(first, AwgDirectSplit.readListFile(dir)))
+            assertEquals(2, session.begin(AwgDirectSplit.wanted(first), dir) { true })
+            assertTrue(AwgDirectSplit.recordApplied(dir, session.confirmed()))
+            assertEquals("2\n", File(dir, AwgDirectSplit.APPLIED_FILE).readText())
+            session.end()
+            for (revoke in listOf<(File) -> Unit>({ it.delete() }, { it.writeText("") })) {
+                list.writeText("77.88.8.0/24\n95.0.0.0/8\n")
+                revoke(list) // the switch went off
+                val replay = maskedEnvelope() // the same saved envelope
+                assertTrue(AwgDirectSplit.settleDns(replay, AwgDirectSplit.readListFile(dir)))
+                assertEquals("1.1.1.1", replay.getString("dns1"))
+                assertEquals(AwgDirectSplit.NO_RANGES, session.begin(AwgDirectSplit.wanted(replay), dir) { true })
+                assertFalse(session.active)
+                assertTrue(AwgDirectSplit.recordApplied(dir, session.confirmed()))
+                assertEquals("-1\n", File(dir, AwgDirectSplit.APPLIED_FILE).readText())
+            }
+            // the switch back on: the next replay reads the new list - nothing was cached
+            list.writeText("77.88.8.0/24\n")
+            val again = maskedEnvelope()
+            assertFalse(AwgDirectSplit.settleDns(again, AwgDirectSplit.readListFile(dir)))
+            assertEquals(1, session.begin(true, dir) { true })
+            assertEquals(1, session.confirmed())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

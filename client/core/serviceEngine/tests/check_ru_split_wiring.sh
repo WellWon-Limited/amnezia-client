@@ -55,7 +55,9 @@
 #       before awgTurnOn for a new session and records what libwg-go confirmed before the status job runs, resets the
 #       direct flows on a reconnect only after the new TUN is attached, ends the split on every failed start and on stop
 #       after the tunnel is off (review of PR #28); libwg-go's awgTurnOn wraps the TUN (patch 0002), the recipe pins that
-#       patch's digest and the client requires the package version that carries it.
+#       patch's digest and the client requires the package version that carries it. Contract Addendum 2: a Core start
+#       whose RU mask stands on the split alone carries the plain resolvers, and Wireguard.kt settles dns1/dns2 by the
+#       list it reads at that start (a replay included) before the VPN interface takes them.
 # Run by the check sweep (every check_*.sh of this directory).
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -345,16 +347,19 @@ grep -qF 'fun providerSessionIsNeverTouched()' "$CLIENT/android/xray/src/test/ko
 # ---- R13: Android userspace split for own AmneziaWG (lane B) ----
 awgUp="$(printf '%s\n' "$up" | awk '/m_lastUpProto = QStringLiteral\("awg"\);/ { on = 1 } on { print }')"
 awgA="$(andr "$awgUp")"
+WGK="$CLIENT/android/wireguard/src/main/kotlin/org/amnezia/vpn/protocol/wireguard/Wireguard.kt"
+wg="$(code "$WGK")"
 has "$awgA" 'if (ruSplit.mech == avpn::RuSplitMech::Core) {' \
     && has "$awgA" 'cfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));' \
     || bad "R13: up()'s AmneziaWG branch asks for the split only when the decision is Core (Android block)"
-has "$awgA" 'QLatin1String(avpn::kDirectSplitAppliedFile));' \
-    || bad "R13 (PR #28 F2): an AmneziaWG Core start removes the previous applied file"
+has "$awgA" 'cfg.insert(QLatin1String(avpn::kDirectSplitDnsKey), XrayConfigBuilder::envelopeDns(node.dns));' \
+    && has "$awgA" 'if (maskOnlyByCore && primary.dns != node.dns)' \
+    || bad "R13 (Addendum 2, R2): an AmneziaWG Core start whose RU mask stands on the split alone carries the plain resolvers"
+before "$wg" 'AwgDirectSplit.settleDns(config, AwgDirectSplit.readListFile(context.filesDir))' 'val wireguardConfig = parseConfig(config)' \
+    || bad "R13 (Addendum 2, R2): Wireguard.kt settles the resolvers by the list it reads now, before the VPN interface takes them"
 before "$awgUp" 'cfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));' \
     'm_lastConfigReport.insert(QStringLiteral("userspace_split"), cfg.contains(QStringLiteral("directSplit")));' \
     || bad "R13: the AmneziaWG envelope carries the key before the report reads it"
-WGK="$CLIENT/android/wireguard/src/main/kotlin/org/amnezia/vpn/protocol/wireguard/Wireguard.kt"
-wg="$(code "$WGK")"
 has "$wg" 'directSplitWanted = AwgDirectSplit.wanted(config)' \
     && has "$wg" 'AwgDirectSplit.session.begin(directSplitWanted, context.filesDir, protect)' \
     && has "$wg" 'AwgDirectSplit.session.pathChanged()' \
@@ -370,7 +375,8 @@ has "$wg" 'if (!started) endDirectSplit(failedStart = true)' \
 stopv="$(printf '%s\n' "$wg" | awk '/override fun stopVpn\(\)/ { on = 1 } on { print } on && /^    }$/ { exit }')"
 has "$stopv" 'endDirectSplit()' && before "$stopv" '            turnOffVpn()' '        } finally {' \
     || bad "R13 (PR #28 Neon F3): stopVpn turns the tunnel off, then ends the split"
-for t in 'fun switchOffMakesNoNativeCall()' 'fun confirmedOnlyWhenTheEngineWrapsTheTunnel()' 'fun appliedResultIsRecordedForTheApp()'; do
+for t in 'fun switchOffMakesNoNativeCall()' 'fun confirmedOnlyWhenTheEngineWrapsTheTunnel()' 'fun appliedResultIsRecordedForTheApp()' \
+    'fun replayWithoutListGetsThePlainResolvers()' 'fun maskKeptWhileTheLoadedListSendsTheResolversDirect()' 'fun alwaysOnReplayAfterSwitchOff()'; do
     grep -qF "$t" "$CLIENT/android/wireguard/src/test/kotlin/AwgDirectSplitTest.kt" || bad "R13: AwgDirectSplitTest keeps $t"
 done
 P2="$CLIENT/../recipes/awg-android/patches/0002-tribe-userspace-direct-split.patch"

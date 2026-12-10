@@ -424,6 +424,10 @@ static void dnsMaskOnlyByCore()
     const RuSplitDecision core = applied(true, true, true, 0, true, false, true, false, listOf(true, 10858, true, true));
     CHECK(ruDnsMaskOnlyByCore(false, core));
     CHECK(!ruDnsMaskOnlyByCore(true, core)); // OS routes carry the pair: no fallback key (Android <= 12)
+    // lane B: an own AmneziaWG Core start carries the plain resolvers the same way (Wireguard.kt settles them)
+    const RuSplitDecision awgCore = applied(true, true, true, 0, true, false, false, false, listOf(true, 10858, true, true));
+    CHECK(awgCore.mech == RuSplitMech::Core);
+    CHECK(ruDnsMaskOnlyByCore(false, awgCore));
     CHECK(QString::fromLatin1(kDirectSplitDnsKey) == QLatin1String("directSplitDns")); // XrayDirectSplit.kt
 }
 
