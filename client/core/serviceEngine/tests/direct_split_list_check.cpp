@@ -18,6 +18,9 @@
 //   D9  (follow-up F2) the revocation: the file removed, or - the removal refused - emptied (no range readable);
 //   D10 (follow-up R1) a refresh outside a start writes only once the signed list is loaded; the removal always runs;
 //   D11 (follow-up F3) the live fact of an adopted session (no start in this process): the applied file + the mode;
+//   D13 (final follow-up R3) the applied result is read, never remembered: an Always-on replay rewrites the file and the
+//       adopted session's fact follows it (Applied -> -1 -> false), a missing file never keeps an old answer;
+//   D14 (final follow-up F1) Windows: the service's seeding status moves the result both ways once the session has one.
 //   D12 (follow-up R2) the mask that stands only on the core rule (the envelope then carries the plain resolvers) -
 //       never with the switch off or on OS routes.
 // Run: tests/build_direct_split_list.sh (QtCore + QtNetwork, no network).
@@ -384,6 +387,43 @@ static void dnsMaskOnlyByCore()
     CHECK(QString::fromLatin1(kDirectSplitDnsKey) == QLatin1String("directSplitDns")); // XrayDirectSplit.kt
 }
 
+// D13 (final follow-up review R3): what the engine computes on every change / tick from the applied file.
+static void appliedReadEveryTime()
+{
+    const auto file = [](const char *t) { return std::optional<QByteArray>(QByteArray(t)); };
+    const std::optional<QByteArray> none;
+    // an adopted Android session (the UI process restarted): the working split, then an Always-on restart of the tunnel
+    // after the server switched the split off (the list revoked: Xray.kt writes -1 for the replay)
+    RuSplitApplied a = appliedFromFile(file("10808\n"), true);
+    CHECK(a == RuSplitApplied::Applied && liveSitesDirect(QJsonObject(), a, true));
+    a = appliedFromFile(file("-1\n"), true);
+    CHECK(a == RuSplitApplied::NotApplied && !liveSitesDirect(QJsonObject(), a, true)); // the old cache kept Applied
+    // the replay of a start that did not ask (the app removed the file at that start): no file - not direct
+    a = appliedFromFile(none, true);
+    CHECK(a == RuSplitApplied::NotApplied && !liveSitesDirect(QJsonObject(), a, true));
+    a = appliedFromFile(file("garbage"), true);
+    CHECK(a == RuSplitApplied::NotApplied);
+    // a start of this process: no file yet = the tunnel has not reported (Unknown, a core start is not direct yet)
+    QJsonObject core;
+    insertRuSplitReport(core, applied(true, true, true, 0, true, false, true, false, listOf(true, 10858, true, true)));
+    core.insert(QStringLiteral("userspace_split"), true);
+    CHECK(appliedFromFile(none, false) == RuSplitApplied::Unknown);
+    CHECK(!liveSitesDirect(core, appliedFromFile(none, false), true));
+    CHECK(liveSitesDirect(core, appliedFromFile(file("10808\n"), false), true));
+    // ... and the same running start replayed by the system with the list gone: false at the next read
+    CHECK(!liveSitesDirect(core, appliedFromFile(file("-1\n"), false), true));
+    CHECK(appliedFromFile(file("routes\n"), false) == RuSplitApplied::Applied); // iOS routes fallback
+}
+
+// D14 (final follow-up review F1): the Windows poll moves the result with the service's seeding, both ways.
+static void followSeeding()
+{
+    CHECK(followServiceSeeding(RuSplitApplied::Unknown, true) == RuSplitApplied::Unknown);   // no split handed
+    CHECK(followServiceSeeding(RuSplitApplied::NotApplied, true) == RuSplitApplied::Applied); // routes now placed
+    CHECK(followServiceSeeding(RuSplitApplied::Applied, false) == RuSplitApplied::NotApplied); // refused / ended
+    CHECK(followServiceSeeding(RuSplitApplied::NotApplied, false) == RuSplitApplied::NotApplied);
+}
+
 int main()
 {
     listText();
@@ -398,6 +438,8 @@ int main()
     refreshGate();
     adopted();
     dnsMaskOnlyByCore();
+    appliedReadEveryTime();
+    followSeeding();
     std::printf("direct_split_list_check: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

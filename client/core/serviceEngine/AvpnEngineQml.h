@@ -1858,6 +1858,7 @@ private:
     QList<QHostAddress>          m_apiHostIps;
     QHash<QString, QStringList>  m_apiHostIpsByHost;          // AVPN Scanner: the same IPs per host (knownHostIps)
     QStringList                  m_apiCarveHostsAsked;        // review F4: every host resolveApiCarveHosts was asked for
+    void refreshRuSitesDirectNow(const QString &st); // the live fact from the running start's applied result (every change, every tick)
     QString                      m_lastDirectSplitStamp; // AVPN Android userspace split: the stamp of the written list file
     bool                         m_directSplitListsLoaded = false; // R1: the signed list of this process loaded (constructor)
     bool                         m_ruSitesDirectNow = false; // the live «RU sites go direct in this session» (DirectSplitList.h)
