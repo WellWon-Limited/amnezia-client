@@ -208,41 +208,52 @@ open class Wireguard : Protocol() {
             return
         }
 
-        // AVPN (Android userspace RU split, §28-A; AwgDirectSplit.kt): a new session hands the list to libwg-go before
-        // awgTurnOn (no key = no native call); a reconnect (the uplink changed) keeps it and resets the direct TCP flows,
-        // whose outward sockets stayed on the old network.
+        // AVPN (Android userspace RU split, §28-A; AwgDirectSplit.kt): every start that does not succeed ends the split it
+        // began - a throw from buildVpnInterface/establish included (review of PR #28: Astra F7, Neon F7).
+        var started = false
+        try {
+            buildVpnInterface(config, vpnBuilder)
+
+            vpnBuilder.establish().use { tunFd ->
+                if (stopExistingVpn && tunnelHandle != -1) {
+                    turnOffVpn()
+                }
+                if (tunFd == null) {
+                    throw VpnStartException("Create VPN interface: permission not granted or revoked")
+                }
+                // AVPN (§28-A): a new session hands the list to libwg-go right before awgTurnOn (no key = no native
+                // call); a reconnect keeps the split in force
+                if (!stopExistingVpn) {
+                    val ranges = AwgDirectSplit.session.begin(directSplitWanted, context.filesDir, protect)
+                    if (ranges != AwgDirectSplit.NOT_WANTED) Log.i(TAG, "direct_split ranges=$ranges")
+                }
+                Log.i(TAG, "awg-go backend ${GoBackend.awgVersion()}")
+                tunnelHandle = GoBackend.awgTurnOn(ifName, tunFd.detachFd(), config.toWgUserspaceString())
+                dataStall = if (tunnelHandle >= 0) newDataStall(config) else null // AVPN (AND-76)
+            }
+
+            if (tunnelHandle < 0) {
+                tunnelHandle = -1
+                throw VpnStartException("Wireguard tunnel creation error")
+            }
+
+            if (!protect(GoBackend.awgGetSocketV4(tunnelHandle)) || !protect(GoBackend.awgGetSocketV6(tunnelHandle))) {
+                GoBackend.awgTurnOff(tunnelHandle)
+                tunnelHandle = -1
+                throw VpnStartException("Protect VPN interface: permission not granted or revoked")
+            }
+            started = true
+        } finally {
+            if (!started) endDirectSplit(failedStart = true) // AVPN (§28-A); after awgTurnOff where there was a tunnel
+        }
+
+        // AVPN (§28-A): the new TUN is attached now. A reconnect (the uplink changed) resets the direct flows, so the
+        // resets reach the apps through it (review of PR #28, Neon F1); a new session records what libwg-go really
+        // applied for the app's «sites go direct» fact - before the first handshake, so before "connected" (Astra F2).
         if (stopExistingVpn) {
             AwgDirectSplit.session.pathChanged()?.let { Log.i(TAG, "direct_split path_changed reset=$it") }
-        } else {
-            val ranges = AwgDirectSplit.session.begin(directSplitWanted, context.filesDir, protect)
-            if (ranges != AwgDirectSplit.NOT_WANTED) Log.i(TAG, "direct_split ranges=$ranges")
-        }
-
-        buildVpnInterface(config, vpnBuilder)
-
-        vpnBuilder.establish().use { tunFd ->
-            if (stopExistingVpn && tunnelHandle != -1) {
-                turnOffVpn()
-            }
-            if (tunFd == null) {
-                throw VpnStartException("Create VPN interface: permission not granted or revoked")
-            }
-            Log.i(TAG, "awg-go backend ${GoBackend.awgVersion()}")
-            tunnelHandle = GoBackend.awgTurnOn(ifName, tunFd.detachFd(), config.toWgUserspaceString())
-            dataStall = if (tunnelHandle >= 0) newDataStall(config) else null // AVPN (AND-76)
-        }
-
-        if (tunnelHandle < 0) {
-            tunnelHandle = -1
-            endDirectSplit() // AVPN (§28-A)
-            throw VpnStartException("Wireguard tunnel creation error")
-        }
-
-        if (!protect(GoBackend.awgGetSocketV4(tunnelHandle)) || !protect(GoBackend.awgGetSocketV6(tunnelHandle))) {
-            GoBackend.awgTurnOff(tunnelHandle)
-            tunnelHandle = -1
-            endDirectSplit() // AVPN (§28-A)
-            throw VpnStartException("Protect VPN interface: permission not granted or revoked")
+        } else if (directSplitWanted) {
+            AwgDirectSplit.recordApplied(context.filesDir, AwgDirectSplit.session.confirmed())
         }
         launchStatusJob()
     }
@@ -298,18 +309,25 @@ open class Wireguard : Protocol() {
         GoBackend.awgTurnOff(handleToClose)
     }
 
-    // AVPN (§28-A): the session's split ends with it (nothing in force = no native call).
-    private fun endDirectSplit() {
+    // AVPN (§28-A): the session's split ends with it (nothing in force = no native call). A start that asked for it and
+    // failed records "nothing applied", so no older result answers for it.
+    private fun endDirectSplit(failedStart: Boolean = false) {
         AwgDirectSplit.session.end()?.let { Log.i(TAG, "direct_split stats $it") }
+        if (failedStart && directSplitWanted) AwgDirectSplit.recordApplied(context.filesDir, AwgDirectSplit.NO_RANGES)
     }
 
     override fun stopVpn() {
-        endDirectSplit() // AVPN (§28-A)
         if (tunnelHandle == -1) {
+            endDirectSplit() // AVPN (§28-A)
             Log.w(TAG, "Tunnel already down")
             return
         }
-        turnOffVpn()
+        // AVPN (§28-A): the TUN reader stops before the split engine goes (review of PR #28, Neon F3)
+        try {
+            turnOffVpn()
+        } finally {
+            endDirectSplit()
+        }
         state.value = DISCONNECTED
     }
 

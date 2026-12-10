@@ -19,10 +19,24 @@ import org.json.JSONObject
 object AwgDirectSplit {
     const val LIST_FILE = "direct-split.txt" // = avpn::kDirectSplitListFile, XrayDirectSplit.LIST_FILE
     const val ENVELOPE_KEY = "directSplit"
+    // What this start applied, for the app's live fact (DirectSplitList.h kDirectSplitAppliedFile,
+    // XrayDirectSplit.APPLIED_FILE): "<ranges>\n", > 0 = libwg-go splits them, <= 0 = nothing (all through the tunnel).
+    const val APPLIED_FILE = "direct-split-applied.txt"
     const val NOT_WANTED = -2
+    const val NO_RANGES = -1
 
     /** The start asks for the split (AmneziaWG sessions are always our own: no provider session runs AmneziaWG). */
     fun wanted(envelope: JSONObject): Boolean = envelope.optString(ENVELOPE_KEY) == "1"
+
+    /** Writes the applied result of a start that asked for the split; atomic (temp + rename). false = not written. */
+    fun recordApplied(filesDir: File, result: Int): Boolean {
+        if (result == NOT_WANTED) return false
+        return runCatching {
+            val tmp = File(filesDir, "$APPLIED_FILE.tmp")
+            tmp.writeText("$result\n", Charsets.US_ASCII)
+            tmp.renameTo(File(filesDir, APPLIED_FILE))
+        }.getOrDefault(false)
+    }
 
     /** The libwg-go calls (GoBackend); a seam for the unit tests. */
     interface Native {
@@ -44,6 +58,7 @@ object AwgDirectSplit {
         @Volatile
         var active: Boolean = false
             private set
+        private var ranges = NO_RANGES
 
         /**
          * A new session (not a reconnect): when [wanted], hands the list file and [protect] to libwg-go before
@@ -58,7 +73,19 @@ object AwgDirectSplit {
             }
             val ranges = native.set(File(filesDir, LIST_FILE).path, true, DirectSplitProtector { fd -> protect(fd) })
             active = ranges > 0
+            this.ranges = if (active) ranges else NO_RANGES
             return ranges
+        }
+
+        /**
+         * After awgTurnOn: the ranges libwg-go really splits - the list is in force AND its engine wraps a TUN (its
+         * counters exist) - else NO_RANGES. What the app's fact may rely on (review of PR #28, Astra F2).
+         */
+        @Synchronized
+        fun confirmed(): Int {
+            if (!active) return NO_RANGES
+            val stats = native.stats()
+            return if (stats == null || stats == "off") NO_RANGES else ranges
         }
 
         /** The uplink changed (the service's reconnect): the direct TCP flows are reset. null = no split in force. */
@@ -72,6 +99,7 @@ object AwgDirectSplit {
             val stats = native.stats()
             native.set("", false, null)
             active = false
+            ranges = NO_RANGES
             return stats ?: "off"
         }
     }

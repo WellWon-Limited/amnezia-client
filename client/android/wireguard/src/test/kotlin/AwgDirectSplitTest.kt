@@ -14,7 +14,7 @@ import org.json.JSONObject
 // (recipes/awg-android/tests/run_directsplit_tests.sh).
 class AwgDirectSplitTest {
 
-    private class Recorder(var result: Int = 10808) : AwgDirectSplit.Native {
+    private class Recorder(var result: Int = 10808, var engineStats: String? = "tcp=0/3") : AwgDirectSplit.Native {
         val calls = mutableListOf<String>()
         var protector: DirectSplitProtector? = null
         override fun set(listPath: String, enabled: Boolean, protector: DirectSplitProtector?): Int {
@@ -30,7 +30,7 @@ class AwgDirectSplitTest {
 
         override fun stats(): String? {
             calls += "stats"
-            return "tcp=0/3"
+            return engineStats
         }
     }
 
@@ -115,5 +115,39 @@ class AwgDirectSplitTest {
         assertEquals(AwgDirectSplit.NOT_WANTED, session.begin(false, files) { true })
         assertEquals(listOf("stats", "set(,false,false)"), native.calls)
         assertFalse(session.active)
+    }
+
+    @Test
+    fun confirmedOnlyWhenTheEngineWrapsTheTunnel() {
+        // review of PR #28 (Astra F2): the app's fact follows what libwg-go really applied
+        val native = Recorder()
+        val session = AwgDirectSplit.Session(native)
+        assertEquals(AwgDirectSplit.NO_RANGES, session.confirmed()) // nothing begun
+        session.begin(true, files) { true }
+        assertEquals(10808, session.confirmed())
+        native.engineStats = "off" // list set, but no engine wraps a TUN (awgTurnOn did not wrap)
+        assertEquals(AwgDirectSplit.NO_RANGES, session.confirmed())
+        val rejected = AwgDirectSplit.Session(Recorder(result = -1))
+        rejected.begin(true, files) { true }
+        assertEquals(AwgDirectSplit.NO_RANGES, rejected.confirmed()) // libwg-go rejected the list
+        session.end()
+        assertEquals(AwgDirectSplit.NO_RANGES, session.confirmed())
+    }
+
+    @Test
+    fun appliedResultIsRecordedForTheApp() {
+        val dir = kotlin.io.path.createTempDirectory("awg-applied").toFile()
+        try {
+            assertTrue(AwgDirectSplit.recordApplied(dir, 10808))
+            assertEquals("10808\n", File(dir, AwgDirectSplit.APPLIED_FILE).readText()) // directSplitAppliedFrom
+            assertTrue(AwgDirectSplit.recordApplied(dir, AwgDirectSplit.NO_RANGES))
+            assertEquals("-1\n", File(dir, AwgDirectSplit.APPLIED_FILE).readText())
+            assertFalse(AwgDirectSplit.recordApplied(dir, AwgDirectSplit.NOT_WANTED))
+            assertEquals("-1\n", File(dir, AwgDirectSplit.APPLIED_FILE).readText())
+            assertFalse(File(dir, AwgDirectSplit.APPLIED_FILE + ".tmp").exists())
+            assertEquals("direct-split-applied.txt", AwgDirectSplit.APPLIED_FILE) // avpn::kDirectSplitAppliedFile
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

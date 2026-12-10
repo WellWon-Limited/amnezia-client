@@ -9,6 +9,10 @@ kotlin {
 
 android {
     namespace = "org.amnezia.vpn.protocol.wireguard"
+    // AVPN (§28-A): keeps DirectSplitProtector.protect for jni.c if the app is ever minified
+    defaultConfig {
+        consumerProguardFiles("consumer-rules.pro")
+    }
 }
 
 dependencies {
