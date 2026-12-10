@@ -2,21 +2,30 @@
 ; The real installer is the Qt Installer Framework 4.5.2 one (built on Qt 5.15, so it starts on Windows 7) that
 ; CPack makes; it is packed inside this file. This NSIS stub starts on any Windows from XP on, so it can say in
 ; plain words why Tribe cannot be installed on this computer before anything else runs:
-;   Vista/XP, Windows 7 without SP1, 32-bit Windows, a missing KB2533623 (SetDefaultDllDirectories) or, on
-;   Windows 7, a missing KB2670838 Platform Update (Direct3D 11.1, which the Qt Quick window needs).
+;   Vista/XP, Windows 7 without SP1, 32-bit Windows, a missing KB2533623 (SetDefaultDllDirectories), and on
+;   Windows 7 a missing KB2670838 Platform Update (Direct3D 11.1, which the Qt Quick window needs) or a missing
+;   KB4474419 (SHA-2 code signing: without it Windows 7 refuses to load the Wintun network driver, so the app
+;   would install but never connect; this one can be overridden, the detection reads the servicing registry).
 ; On Windows 10/11 it asks first and points to the normal Windows build.
-; Exit codes: the inner installer's code, or 10..15 for the refusals below (CI checks 15 on its runner).
+; It runs elevated (one UAC prompt), so the inner installer starts elevated as well: a non-elevated stub could
+; not start an installer that asks for elevation (ERROR_ELEVATION_REQUIRED).
+; Silent mode (/S): the inner installer runs unattended (IFW "install --accept-licenses --accept-messages
+; --confirm-command"). /ALLOWWIN10 (CI only) answers "yes" to the Windows 10+ question, so a Windows Server
+; runner exercises the real unpack-and-launch path.
+; Exit codes: the inner installer's code; 10..16 for the refusals below (CI checks 15 on its runner); 17 when
+; the inner installer could not be started at all.
 ; makensis /DINNER=<ifw exe> /DOUTFILE=<out exe> /DVERSION=<a.b.c.d> /DICON=<ico> tribe-win7.nsi
 Unicode true
 !include "LogicLib.nsh"
 !include "WinVer.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
 
 Name "Tribe VPN"
 Caption "Tribe VPN"
 OutFile "${OUTFILE}"
 Icon "${ICON}"
-RequestExecutionLevel user
+RequestExecutionLevel admin
 ShowInstDetails nevershow
 VIProductVersion "${VERSION}"
 VIAddVersionKey "ProductName" "Tribe VPN"
@@ -58,8 +67,39 @@ Function .onInit
     ${If} $2 < 0x60002
       !insertmacro Refuse 14 "Не хватает обновления Windows KB2670838 («Обновление платформы для Windows 7»). Без него окно Tribe VPN не сможет отрисоваться. Установите его через «Центр обновления Windows» и запустите установку снова."
     ${EndIf}
+    ; KB4474419 (SHA-2 code signing support). Its servicing package stays registered under
+    ; Component Based Servicing\Packages as Package_for_KB4474419~... (also when it was slipstreamed with DISM).
+    ; No superseding update replaces it: later Windows 7 updates are signed with SHA-2 only and require it.
+    SetRegView 64
+    StrCpy $4 0
+    StrCpy $5 0
+    sha2_loop:
+      EnumRegKey $6 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages" $4
+      StrCmp $6 "" sha2_done
+      StrCpy $7 $6 21
+      StrCmp $7 "Package_for_KB4474419" 0 +3
+        StrCpy $5 1
+        Goto sha2_done
+      IntOp $4 $4 + 1
+      Goto sha2_loop
+    sha2_done:
+    SetRegView 32
+    ${If} $5 = 0
+      MessageBox MB_ICONEXCLAMATION|MB_YESNO|MB_DEFBUTTON2 "Не найдено обновление Windows KB4474419 (поддержка подписи SHA-2). Без него Windows 7 не загрузит сетевой драйвер Tribe VPN: программа установится, но подключиться не сможет.$\r$\n$\r$\nУстановите KB4474419 (а перед ним - KB4490628) через «Центр обновления Windows», перезагрузите компьютер и запустите установку снова.$\r$\n$\r$\nВсё равно установить?" /SD IDNO IDYES sha2_go_on
+      SetErrorLevel 16
+      Quit
+      sha2_go_on:
+    ${EndIf}
+  ${EndIf}
+  StrCpy $8 0
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/ALLOWWIN10" $R1
+  ${IfNot} ${Errors}
+    StrCpy $8 1
   ${EndIf}
   ${If} ${AtLeastWin10}
+  ${AndIf} $8 = 0
     MessageBox MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON2 "На этом компьютере Windows 10 или новее. Для неё есть обычная версия Tribe VPN на tribevpn.com - в ней больше возможностей.$\r$\n$\r$\nВсё равно установить версию для Windows 7?" /SD IDNO IDYES win10_go_on
     SetErrorLevel 15
     Quit
@@ -67,8 +107,16 @@ Function .onInit
   ${EndIf}
 
   InitPluginsDir
-  File "/oname=$PLUGINSDIR\TribeVPN-setup.exe" "${INNER}"
-  ExecWait '"$PLUGINSDIR\TribeVPN-setup.exe"' $0
+  File "/oname=$PLUGINSDIR\TribeVPN-installer.exe" "${INNER}"
+  ClearErrors
+  ${If} ${Silent}
+    ExecWait '"$PLUGINSDIR\TribeVPN-installer.exe" install --accept-licenses --accept-messages --confirm-command' $0
+  ${Else}
+    ExecWait '"$PLUGINSDIR\TribeVPN-installer.exe"' $0
+  ${EndIf}
+  ${If} ${Errors}
+    !insertmacro Refuse 17 "Не удалось запустить установщик Tribe VPN. Скачайте файл заново и запустите его ещё раз; если не поможет - напишите в поддержку на tribevpn.com."
+  ${EndIf}
   SetErrorLevel $0
   Quit
 FunctionEnd
