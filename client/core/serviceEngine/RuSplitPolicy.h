@@ -189,6 +189,14 @@ inline QString ruSplitApiHostsName(RuSplitApiHosts s)
     return QString();
 }
 
+// Review of PR #27 (F4): do the RU sites go direct in this start, for the RU resolver mask (VpnConnectionTunnelControl::up,
+// «RU-DNS маскировка»)? The OS routes (routeSitesOn = bypassSitesOn: the switch and a non-zero route budget), or the core
+// rule of the Android userspace split (Core, the sites in its list). Without Core this is routeSitesOn - as before.
+inline bool ruSitesDirectForDns(bool routeSitesOn, const RuSplitDecision &d)
+{
+    return routeSitesOn || (d.mech == RuSplitMech::Core && d.sitesDirect);
+}
+
 // The store write of a decision (VpnConnectionTunnelControl::applyRuSplit): the split mode and the flag
 // appendSplitTunnelingConfig reads. A function of the decision alone - own and provider sessions with the same
 // decision write the same, so the connect path hands them the same seeded routes and the same apps layer. Core (Android

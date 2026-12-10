@@ -26,9 +26,13 @@
 
 #include <QByteArray>
 #include <QJsonObject>
+#include <QList>
 #include <QSaveFile>
 #include <QString>
 #include <QStringList>
+
+#include <atomic>
+#include <optional>
 
 namespace avpn {
 
@@ -36,6 +40,12 @@ namespace avpn {
 inline const QString kAndroidUserspaceSplitFlag = QStringLiteral("android_userspace_split");
 // The file in the app's files dir (Qt AppDataLocation on Android = Context.getFilesDir(), the dir Xray.kt reads).
 inline constexpr const char *kDirectSplitListFile = "direct-split.txt";
+// What the tunnel really applied for the start that carried directSplit (review of PR #27, F1): written by the tunnel
+// side next to the list - Android: Xray.kt in the files dir; iOS: the extension in the App Group (and the app itself
+// when it fell back to routes). Text: "<ranges>\n" (> 0 = the rule holds that many ranges, <= 0 = nothing applied,
+// everything through the tunnel) or "routes\n" (iOS: the list went as system routes). The app removes it before each
+// such start, so a file present after the start belongs to it.
+inline constexpr const char *kDirectSplitAppliedFile = "direct-split-applied.txt";
 
 // What the last seed wrote (one per process; the GUI thread writes it, the tunnel control reads it on the same thread).
 struct DirectSplitListState {
@@ -109,14 +119,68 @@ inline bool directSplitCoreApplies(bool android, bool flagOn, bool /*xray*/, boo
     return list.written && list.ranges > 0 && list.sites == sitesModeOn && list.liAuto == liAutoOn;
 }
 
-// The live fact "this session sends RU SITES direct" from the running start's config report
-// (VpnConnectionTunnelControl::lastConfigReport, RuSplitPolicy.h insertRuSplitReport): a split mechanism is on and it
-// carries the sites list (sites_direct; Li Auto alone does not count). Empty report (no start of this process, e.g. an
-// adopted session) = false - never a guess. The caller adds "connected".
-inline bool sessionSitesDirect(const QJsonObject &configReport)
+// The applied result of the running start (review of PR #27, F1): the decision before the start is not what runs when
+// the tunnel side could not apply it. Unknown = no report (yet, or the platform has none: the system applies its routes
+// itself); NotApplied = the tunnel runs every RU site through the VPN; Applied = confirmed.
+enum class RuSplitApplied { Unknown, Applied, NotApplied };
+
+// One per process, reset by every start (VpnConnectionTunnelControl::invokeConnect). Writers: macOS/Windows
+// XrayProtocol (in the app process: the ranges placed or not), the engine from the applied file (Android, iOS).
+class RuSplitAppliedStore
 {
-    return configReport.value(QStringLiteral("split_on")).toBool()
-        && configReport.value(QStringLiteral("sites_direct")).toBool();
+public:
+    static void reset() { slot().store(int(RuSplitApplied::Unknown)); }
+    static void set(RuSplitApplied v) { slot().store(int(v)); }
+    static RuSplitApplied get() { return RuSplitApplied(slot().load()); }
+
+private:
+    static std::atomic<int> &slot()
+    {
+        static std::atomic<int> v{int(RuSplitApplied::Unknown)};
+        return v;
+    }
+};
+
+// The applied file's text -> the result: nullopt (no file / empty / unreadable text) = not reported yet.
+inline std::optional<RuSplitApplied> directSplitAppliedFrom(const QByteArray &text)
+{
+    const QByteArray t = text.trimmed();
+    if (t.isEmpty())
+        return std::nullopt;
+    if (t == "routes")
+        return RuSplitApplied::Applied;
+    bool ok = false;
+    const int n = t.split('\n').first().trimmed().toInt(&ok);
+    if (!ok)
+        return std::nullopt;
+    return n > 0 ? RuSplitApplied::Applied : RuSplitApplied::NotApplied;
+}
+
+// The live fact "this session sends RU SITES direct" from the running start's config report
+// (VpnConnectionTunnelControl::lastConfigReport, RuSplitPolicy.h insertRuSplitReport) and its applied result: a split
+// mechanism is on and it carries the sites list (sites_direct; Li Auto alone does not count), and the tunnel side did
+// not report it unapplied. A start that hands the list to the tunnel as a file (userspace_split: the Android core rule,
+// the iOS extension) counts only once the tunnel CONFIRMED it - a list it could not read means everything goes through
+// the VPN. Empty report (no start of this process, e.g. an adopted session) = false - never a guess. The caller adds
+// "connected".
+inline bool sessionSitesDirect(const QJsonObject &configReport, RuSplitApplied applied)
+{
+    if (!(configReport.value(QStringLiteral("split_on")).toBool()
+          && configReport.value(QStringLiteral("sites_direct")).toBool()))
+        return false;
+    if (applied == RuSplitApplied::NotApplied)
+        return false;
+    if (configReport.value(QStringLiteral("userspace_split")).toBool())
+        return applied == RuSplitApplied::Applied;
+    return true;
+}
+
+// Review of PR #27 (F3): where the RU sites go direct for the checks that probe them (the Doctor's RU-sites stage and its
+// direct-speed comparison, the RU-sites check RuSplitSentinel): the OS site routes (bypassSitesOn) or, at a route budget of
+// 0, the running session's live fact (the core rule of the Android userspace split). Off Android = bypassSitesOn.
+inline bool ruSitesProbeDirect(bool routeSitesOn, bool sessionSitesDirectNow)
+{
+    return routeSitesOn || sessionSitesDirectNow;
 }
 
 } // namespace avpn

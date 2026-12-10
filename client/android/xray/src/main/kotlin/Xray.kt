@@ -173,7 +173,11 @@ class Xray : Protocol() {
             val directRanges = XrayDirectSplit.apply(config, xrayJsonConfig, upstreamSession = session != null) {
                 XrayDirectSplit.readListFile(context.filesDir)
             }
-            if (directRanges != XrayDirectSplit.NOT_WANTED) Log.i(TAG, "direct_split ranges=$directRanges")
+            if (directRanges != XrayDirectSplit.NOT_WANTED) {
+                Log.i(TAG, "direct_split ranges=$directRanges")
+                // AVPN (review of PR #27, F1): the app's «sites go direct» fact follows what this start applied
+                XrayDirectSplit.recordApplied(context.filesDir, directRanges)
+            }
             val xrayConfig = parseConfig(config, xrayJsonConfig, upstreamSession = session != null)
 
             var xrayJsonConfigString = xrayJsonConfig.toString()

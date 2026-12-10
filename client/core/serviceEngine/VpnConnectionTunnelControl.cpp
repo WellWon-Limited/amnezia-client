@@ -19,6 +19,8 @@
 #include "BypassMaster.h"              // AVPN «Доступ к сайтам РФ»: the one decision of the effective value
 #include "RuSplitPolicy.h"             // release 147: the RU split on every transport (one decision, OS routes only)
 #include "DirectSplitList.h"           // Android userspace split: the list file's state and the core mechanism's gate
+#include <QFile>                        // Android userspace split: the applied file of the previous start is removed
+#include <QStandardPaths>
 #include "TuningStore.h"                // AVPN backend-first (T20): server-tunable пороги
 #include "ConnectTunables.h"            // AVPN: клампованные handshake-пороги (ревью 2026-07-11)
 #include "core/utils/constants/configKeys.h" // AVPN seamless roaming: ключи roam* в корень cfg
@@ -230,6 +232,7 @@ bool VpnConnectionTunnelControl::invokeConnect(const QJsonObject &cfg, const QSt
     if (!m_conn)
         return false;
     ++m_statsSession; // a new tunnel session: statistics asked on the previous one are stale
+    avpn::RuSplitAppliedStore::reset(); // review of PR #27 (F1): what the tunnel applies is reported for THIS start
 #if defined(Q_OS_ANDROID)
     // android2 V2 (21.11): the engine leg of this start rides in the config to the VPN service, which names it in every
     // build report of the start (TribeStart.kt) - a report of an earlier start is never taken for this leg. The key is
@@ -383,6 +386,14 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         // predicate as the seed's (round 59 review, finding 2: up() turned the split back on with the switch alone and
         // re-sent the list the store held from an earlier seed). Off Android and on Android 12 and lower = the switch.
         const bool sitesOn = avpn::bypassSitesOn(s);
+        // Release 147 (RuSplitPolicy.h): the split's decision of this start (the reasons - below). Taken BEFORE the DNS
+        // choice (review of PR #27, F4 / Neon F1): on Android 13+ the route budget is 0, so sitesOn is false, while an own
+        // Xray start with the userspace split sends the sites direct in the core - the RU resolver mask follows that.
+        if (m_appStore)
+            ruSplit = applyRuSplit(node, xrayNode, /*provider=*/false);
+        // The sites go direct in this start: the OS routes (sitesOn), or the core rule of the Android userspace split.
+        // Without the switch Core is never taken, so the mask is decided exactly as before.
+        const bool maskSites = avpn::ruSitesDirectForDns(sitesOn, ruSplit);
         // AVPN (звонки, 2026-07-03): dnsMaskOn — саб-опция «RU-DNS маскировка» (дефолт ВКЛ). Измерено:
         // Яндекс-DNS-на-всё с загран-egress выдаёт RU-гео edge → WhatsApp-инфра 131мс vs 75мс честного
         // гео (+75%) — страдают звонки/realtime. Поэтому:
@@ -397,7 +408,7 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         // туннель-движке даёт macOS-качество (стелс И честный гео сразу) — при нём маска не нужна
         // и НЕ применяется (тумблер маскировки остаётся в UI, просто игнорируется при dnsFwd=ON).
         const bool dnsFwdOn = s.value(QStringLiteral("AvpnBypass/dnsFwd"), true).toBool();
-        if (!ruNode && sitesOn && dnsMaskOn && !dnsFwdOn) {
+        if (!ruNode && maskSites && dnsMaskOn && !dnsFwdOn) {
 #if defined(Q_OS_MACOS) && !defined(MACOS_NE)
             splitDns = true; // DNS ноды (1.1.1.1) не подменяем — RU-суффиксы уйдут на Яндекс через демона
 #else
@@ -425,8 +436,7 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         // service included: XrayProtocol::setupRouting puts the RU ranges on the physical gateway) and provider Xray
         // (upUpstream / bringUpUpstream). Windows Xray too since 148: the service seeds the ranges after the tunnel is up
         // (core/protocols/xrayWinRuSplit.h).
-        if (m_appStore)
-            ruSplit = applyRuSplit(node, xrayNode, /*provider=*/false);
+        // (The decision itself is taken above, before the DNS choice - review of PR #27, F4.)
         ruNodeFact = ruNode;
     }
 
@@ -458,8 +468,13 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
 #if defined(Q_OS_ANDROID)
         // Android userspace split (§28 on Android): the decision took the core mechanism (applyRuSplit) - Xray.kt reads
         // the list file and puts it into the core's rule (XrayDirectSplit.kt); the store gave the OS no route of it.
-        if (ruSplit.mech == avpn::RuSplitMech::Core)
+        if (ruSplit.mech == avpn::RuSplitMech::Core) {
             xcfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));
+            // review of PR #27 (F1): the tunnel writes what it really applied (Xray.kt); a file of an earlier start
+            // must not answer for this one
+            QFile::remove(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QLatin1Char('/')
+                          + QLatin1String(avpn::kDirectSplitAppliedFile));
+        }
 #endif
         m_lastConfigReport.insert(QStringLiteral("userspace_split"), xcfg.contains(QStringLiteral("directSplit")));
         // Release 147: an own Xray start on iOS with the flag carries the list as the core's rule of OUR config (never a

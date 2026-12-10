@@ -25,6 +25,7 @@ code() { grep -v '^[[:space:]]*//' "$1" || true; }
 has() { printf '%s\n' "$1" | grep -F -- "$2" > /dev/null; }
 count() { printf '%s\n' "$1" | grep -cF -- "$2" || true; }
 body() { code "$1" | awk -v sig="$2" 'index($0, sig) == 1 { on = 1 } on { print } on && /^}$/ { exit }'; }
+before() { printf '%s\n' "$1" | awk -v a="$2" -v b="$3" 'index($0, a) && !sa { sa = NR } index($0, b) && !sb { sb = NR } END { exit !(sa && sb && sa < sb) }'; }
 
 ENG="$HERE/../AvpnEngineQml.cpp"
 HDR="$HERE/../AvpnEngineQml.h"
@@ -97,7 +98,7 @@ has "$(body "$ENG" 'bool AvpnEngineQml::bypassSitesDirect() const')" 'return avp
 has "$(code "$HDR")" 'Q_PROPERTY(bool ruSitesDirectNow READ ruSitesDirectNow NOTIFY bypassMasterOnChanged)' \
     || bad "B7: the engine must expose the live «sites go direct» fact"
 [ "$(count "$eng" 'm_ruSitesDirectNow = direct;')" -eq 1 ] \
-    && has "$eng" 'const bool direct = st == QLatin1String("connected") && avpn::sessionSitesDirect(m_tunnel.lastConfigReport());' \
+    && has "$eng" '&& avpn::sessionSitesDirect(rep, avpn::RuSplitAppliedStore::get());' \
     || bad "B7: the live fact is written once, from the running start's report while connected"
 newcap='Российские сайты работают даже с VPN'
 has "$page" 'readonly property bool ruSitesDirectNow: hasEngine && TribeEngine.ruSitesDirectNow === true' \
@@ -148,11 +149,14 @@ vtc="$(code "$VTC")"
 # release 147: the split itself is decided by RuSplitPolicy.h::ruSplitDecide (unit ru_split_policy_check) from the
 # same predicate, for every transport (check_ru_split_wiring.sh)
 has "$vtc" 'in.sitesOn = avpn::bypassSitesOn(s);' && has "$vtc" 'ruSplit = applyRuSplit(node, xrayNode, /*provider=*/false);' \
-    && has "$vtc" 'if (!ruNode && sitesOn && dnsMaskOn && !dnsFwdOn) {' \
+    && has "$vtc" 'if (!ruNode && maskSites && dnsMaskOn && !dnsFwdOn) {' \
+    && has "$vtc" 'const bool maskSites = avpn::ruSitesDirectForDns(sitesOn, ruSplit);' \
+    && before "$(body "$VTC" 'TunnelResult VpnConnectionTunnelControl::up(')" 'ruSplit = applyRuSplit(node, xrayNode, /*provider=*/false);' 'if (!ruNode && maskSites' \
     || bad "B9: up() must decide the split and the DNS by the site routes' predicate"
-has "$eng" '[this] { return avpn::bypassSitesOn() || m_ruSitesDirectNow; },' \
+has "$eng" '[this] { return avpn::ruSitesProbeDirect(avpn::bypassSitesOn(), m_ruSitesDirectNow); },' \
     || bad "B9: the RU-sites check must follow the site routes (or the session's sites sent direct inside the core)"
-[ "$(count "$eng" 'masterOn = avpn::bypassSitesOn(st);')" -eq 2 ] || bad "B9: the Doctor's two RU stages must follow the site routes"
+[ "$(count "$eng" 'masterOn = avpn::ruSitesProbeDirect(avpn::bypassSitesOn(st), m_ruSitesDirectNow);')" -eq 2 ] \
+    || bad "B9: the Doctor's two RU stages must follow the site routes or the session's core split (PR #27 F3)"
 
 [ "$fail" -eq 0 ] && echo "bypass master wiring: OK"
 exit "$fail"

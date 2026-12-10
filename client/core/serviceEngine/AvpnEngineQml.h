@@ -953,6 +953,7 @@ public:
 #if defined(Q_OS_ANDROID)
     // Android userspace split (DirectSplitList.h): the seed's full list as a file; no-op with the server switch off.
     void rebuildDirectSplitList(bool modeOn, bool liAutoOn, const avpn::BypassLists &bl);
+    void refreshDirectSplitList(); // the same with the inputs read now (switch changes, config applied)
 #endif
     // «Доступ к сайтам РФ», Android layer 1 (RuApps.h): the listed Russian apps excluded from the tunnel while the mode
     // is on, stored as upstream's per-app split; no app excluded while it is off. No-op off Android.

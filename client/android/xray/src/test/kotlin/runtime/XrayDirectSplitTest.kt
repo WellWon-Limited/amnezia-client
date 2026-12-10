@@ -1,5 +1,6 @@
 package org.amnezia.vpn.protocol.xray.runtime
 
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -44,7 +45,8 @@ class XrayDirectSplitTest {
             assertTrue(XrayDirectSplit.isValidRange(ok), "valid: $ok")
         }
         for (bad in listOf("256.1.1.1", "1.2.3", "1.2.3.4/", "1.2.3.4/-1", "01.2.3.4", "1.2.3.4/33", "2a00::/129",
-                           "1::2::3", "2001:db8:0:0:0:0:0:0:1", "fe80::1%wlan0", "ya.ru", "1.2.3.4/8/8", ":::", "12345::")) {
+                           "1::2::3", "2001:db8:0:0:0:0:0:0:1", "fe80::1%wlan0", "ya.ru", "1.2.3.4/8/8", ":::", "12345::",
+                           "\u0661::1", "2a00:\u0660::/29", "\uFF11.2.3.4")) { // non-ASCII digits (Neon F4)
             assertFalse(XrayDirectSplit.isValidRange(bad), "invalid: $bad")
         }
     }
@@ -144,6 +146,24 @@ class XrayDirectSplitTest {
         assertEquals(XrayDirectSplit.NOT_WANTED, n)
         assertFalse(read)
         assertEquals(before, providerCore.toString(), "a provider config is never edited")
+    }
+
+    @Test
+    fun appliedResultIsRecordedForTheApp() {
+        val dir = Files.createTempDirectory("dsplit").toFile()
+        try {
+            val f = java.io.File(dir, XrayDirectSplit.APPLIED_FILE)
+            assertFalse(XrayDirectSplit.recordApplied(dir, XrayDirectSplit.NOT_WANTED), "not wanted: nothing written")
+            assertFalse(f.exists())
+            assertTrue(XrayDirectSplit.recordApplied(dir, 10808))
+            assertEquals("10808\n", f.readText(), "the rule's ranges (DirectSplitList.h directSplitAppliedFrom)")
+            assertTrue(XrayDirectSplit.recordApplied(dir, XrayDirectSplit.NO_RANGES))
+            assertEquals("-1\n", f.readText(), "nothing applied: the app's fact turns false")
+            assertFalse(java.io.File(dir, XrayDirectSplit.APPLIED_FILE + ".tmp").exists(), "atomic: no temp left")
+            assertEquals(XrayDirectSplit.APPLIED_FILE, "direct-split-applied.txt")
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test
