@@ -91,8 +91,22 @@ printf '%s\n' "$onb" | grep -A1 -F '                Rectangle {' \
 # ---- B7 ---- an ordinary switch; the caption where the sites do not go directly
 has "$(code "$HDR")" 'Q_PROPERTY(bool bypassSitesDirect READ bypassSitesDirect NOTIFY bypassMasterOnChanged)' \
     || bad "B7: the engine must expose whether the sites go directly"
-has "$(body "$ENG" 'bool AvpnEngineQml::bypassSitesDirect() const')" 'return avpn::bypassRouteBudgetHere() != 0;' \
-    || bad "B7: the sites go directly unless the route budget is 0"
+has "$(body "$ENG" 'bool AvpnEngineQml::bypassSitesDirect() const')" 'return avpn::bypassRouteBudgetHere() != 0 || m_ruSitesDirectNow;' \
+    || bad "B7: the sites go directly unless the route budget is 0 - or the running session sends them direct (userspace split)"
+# Android userspace split (owner 10.12): the live fact of the running session, one writer (the engine's changed() hook)
+has "$(code "$HDR")" 'Q_PROPERTY(bool ruSitesDirectNow READ ruSitesDirectNow NOTIFY bypassMasterOnChanged)' \
+    || bad "B7: the engine must expose the live «sites go direct» fact"
+[ "$(count "$eng" 'm_ruSitesDirectNow = direct;')" -eq 1 ] \
+    && has "$eng" 'const bool direct = st == QLatin1String("connected") && avpn::sessionSitesDirect(m_tunnel.lastConfigReport());' \
+    || bad "B7: the live fact is written once, from the running start's report while connected"
+newcap='Российские сайты работают даже с VPN'
+has "$page" 'readonly property bool ruSitesDirectNow: hasEngine && TribeEngine.ruSitesDirectNow === true' \
+    && has "$page" ": root.ruAccessOn && root.ruSitesDirectNow ? qsTr(\"${newcap}\")" \
+    || bad "B7: the caption «${newcap}» shows exactly while the running session sends the sites direct"
+for l in en es; do
+    grep -A1 -F "<source>${newcap}</source>" "$CLIENT/translations/tribe/tribe_$l.ts" | grep -q '<translation>[^<]' \
+        || bad "B7: «${newcap}» has no finished $l translation"
+done
 has "$page" 'readonly property bool ruSitesDirect: hasEngine ? TribeEngine.bypassSitesDirect === true : true' \
     || bad "B7: the main screen must read it from the engine"
 tog="$(printf '%s\n' "$page" | awk '/id: avCardToggle/ { on = 1 } on { print } on && /onToggled/ { exit }')"
@@ -136,7 +150,8 @@ vtc="$(code "$VTC")"
 has "$vtc" 'in.sitesOn = avpn::bypassSitesOn(s);' && has "$vtc" 'ruSplit = applyRuSplit(node, xrayNode, /*provider=*/false);' \
     && has "$vtc" 'if (!ruNode && sitesOn && dnsMaskOn && !dnsFwdOn) {' \
     || bad "B9: up() must decide the split and the DNS by the site routes' predicate"
-has "$eng" '[] { return avpn::bypassSitesOn(); },' || bad "B9: the RU-sites check must follow the site routes"
+has "$eng" '[this] { return avpn::bypassSitesOn() || m_ruSitesDirectNow; },' \
+    || bad "B9: the RU-sites check must follow the site routes (or the session's sites sent direct inside the core)"
 [ "$(count "$eng" 'masterOn = avpn::bypassSitesOn(st);')" -eq 2 ] || bad "B9: the Doctor's two RU stages must follow the site routes"
 
 [ "$fail" -eq 0 ] && echo "bypass master wiring: OK"

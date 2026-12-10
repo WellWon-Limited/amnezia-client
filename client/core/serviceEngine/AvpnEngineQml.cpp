@@ -948,7 +948,8 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         [this] { return benchExtra().value(QStringLiteral("net_type")).toString(); },
         // round 59 review, finding 2: the RU-sites check follows the site routes - while RU sites go through the VPN
         // (Android 13+ at N = 0) it neither probes them nor reports their failures
-        [] { return avpn::bypassSitesOn(); },
+        // Android userspace split: also while this session sends the sites direct inside the core (no OS routes)
+        [this] { return avpn::bypassSitesOn() || m_ruSitesDirectNow; },
         this);
     connect(m_ruSentinel, &RuSplitSentinel::sitesStateChanged, this, &AvpnEngineQml::changed);
     // Release 147 (diagnosis 09.12): every report names the session it is about (transport, own or provider node, the
@@ -968,6 +969,16 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
 #endif
     connect(this, &AvpnEngineQml::changed, this, [this] {
         const QString st = state();
+        // The live fact «RU sites go direct in this session» (DirectSplitList.h sessionSitesDirect, every platform): the
+        // main screen's caption, and on Android where the sites go direct without OS routes (the userspace split). Before
+        // the RU-sites check so its connected edge sees the fresh value.
+        {
+            const bool direct = st == QLatin1String("connected") && avpn::sessionSitesDirect(m_tunnel.lastConfigReport());
+            if (direct != m_ruSitesDirectNow) {
+                m_ruSitesDirectNow = direct;
+                emit bypassMasterOnChanged();
+            }
+        }
         if (m_ruSentinel)
             m_ruSentinel->onTunnelStateChanged(st);
         if (m_docPhase == DoctorPhase::Idle) // во время Доктора фаза "doctor" приоритетнее
@@ -10773,7 +10784,12 @@ bool AvpnEngineQml::bypassMasterOn() const
 
 bool AvpnEngineQml::bypassSitesDirect() const
 {
-    return avpn::bypassRouteBudgetHere() != 0;
+    return avpn::bypassRouteBudgetHere() != 0 || m_ruSitesDirectNow;
+}
+
+bool AvpnEngineQml::ruSitesDirectNow() const
+{
+    return m_ruSitesDirectNow;
 }
 
 #if defined(Q_OS_ANDROID)
