@@ -407,23 +407,146 @@ class AwgDirectSplitTest {
 
     @Test
     fun uplinkChangeWhileConnectingIsSeen() {
-        // F4: seeded with the network at the start; the service's listener (bound at CONNECTED) would take the new
-        // network as its baseline and never report the handoff
-        val t = AwgDirectSplit.UplinkTracker()
-        t.seed(100) // Wi-Fi when the session started
-        assertFalse(t.observe(100, true)) // the first callback: the same network
-        assertFalse(t.observe(200, false)) // cellular appears, not yet validated
-        assertTrue(t.observe(200, true)) // validated: the handoff - reset the direct flows
-        assertFalse(t.observe(200, true)) // told once
+        // F4 (follow-up 1): seeded with the network at the start; the service's listener (bound at CONNECTED) would take
+        // the new network as its baseline and never report the handoff
+        val g = AwgDirectSplit.UplinkGate()
+        g.seed(100) // Wi-Fi when the session started
+        assertFalse(g.onNetwork(100)) // the first callback: the same network
+        assertTrue(g.onNetwork(200)) // cellular is the default now - validated or not (final review, Astra F4)
+        assertFalse(g.onNetwork(200)) // told once
         // a handoff before the first callback is still seen, thanks to the seed
-        val early = AwgDirectSplit.UplinkTracker()
+        val early = AwgDirectSplit.UplinkGate()
         early.seed(100)
-        assertTrue(early.observe(200, true))
-        // without a seed the first network is the baseline (NetworkState's rule)
-        val unseeded = AwgDirectSplit.UplinkTracker()
-        assertFalse(unseeded.observe(300, true))
-        assertTrue(unseeded.observe(400, true))
+        assertTrue(early.onNetwork(200))
+        // without a seed the first network is the baseline
+        val unseeded = AwgDirectSplit.UplinkGate()
+        assertFalse(unseeded.onNetwork(300))
+        assertTrue(unseeded.onNetwork(400))
         unseeded.seed(500) // a late seed never moves a known baseline
-        assertFalse(unseeded.observe(400, true))
+        assertFalse(unseeded.onNetwork(400))
+    }
+
+    // ---- final review of PR #28 (Astra follow-up 2, Neon final) ----
+
+    @Test
+    fun unvalidatedOrLostUplinkStillResets() {
+        // Astra F4: Wi-Fi goes, cellular cannot be validated by Android (its check endpoint blocked) but carries RU sites
+        val g = AwgDirectSplit.UplinkGate()
+        g.seed(100)
+        assertTrue(g.onNetwork(200)) // no VALIDATED needed
+        // the loss of the current network is the change; the network that follows is not a second one
+        val lost = AwgDirectSplit.UplinkGate()
+        lost.seed(100)
+        assertFalse(lost.onLost(999)) // not ours
+        assertTrue(lost.onLost(100))
+        assertFalse(lost.onNetwork(200))
+        assertTrue(lost.onNetwork(300)) // a further change is
+    }
+
+    @Test
+    fun oneHandoffResetsOnce() {
+        // Astra R2: the watch and the service's reconnect see the same handoff - one reset, whichever comes first
+        val watchFirst = AwgDirectSplit.UplinkGate()
+        watchFirst.seed(100)
+        assertTrue(watchFirst.onNetwork(200)) // the watch resets now
+        watchFirst.beginSwap() // then the service rebuilds the tunnel
+        assertFalse(watchFirst.endSwap()) // nothing left: the browser's retry on cellular survives
+        val reconnectFirst = AwgDirectSplit.UplinkGate()
+        reconnectFirst.seed(100)
+        reconnectFirst.beginSwap()
+        assertFalse(reconnectFirst.onNetwork(200)) // seen during the swap: left to the reconnect
+        assertTrue(reconnectFirst.endSwap()) // the reconnect resets once, after the new TUN is attached
+        assertFalse(reconnectFirst.onNetwork(200))
+        // a second, real handoff later is reset again
+        assertTrue(reconnectFirst.onNetwork(300))
+    }
+
+    @Test
+    fun stoppedWatchIgnoresQueuedCallbacks() {
+        // Neon F5: a callback already queued when the watch stops does nothing (it could hit the next session)
+        val g = AwgDirectSplit.UplinkGate()
+        g.seed(100)
+        g.close()
+        assertFalse(g.onNetwork(200))
+        assertFalse(g.onLost(100))
+    }
+
+    @Test
+    fun delayedStopNeverStopsTheNextSessionsWatch() {
+        // Neon F1: session 1 connected (its 15 s stop is scheduled), stopped, session 2 started within 15 s
+        val stopped = mutableListOf<String>()
+        val slot = AwgDirectSplit.WatchSlot<String> { stopped += it }
+        slot.install("session-1")
+        val gen1 = slot.installed()!!
+        slot.stopNow() // session 1 ends
+        slot.install("session-2")
+        assertFalse(slot.stopIf(gen1)) // session 1's delayed stop wakes up
+        assertEquals("session-2", slot.get())
+        assertEquals(listOf("session-1"), stopped)
+        assertTrue(slot.stopIf(slot.installed()!!)) // session 2's own stop
+        assertNull(slot.get())
+        // installing a new watch stops the previous one
+        slot.install("a")
+        slot.install("b")
+        assertEquals(listOf("session-1", "session-2", "a"), stopped)
+    }
+
+    @Test
+    fun aCopyThatCannotBeWrittenIsNeverHandedOver() {
+        // Neon F4 / Astra R3: a copy left by a dead earlier start (valid ranges), a revoked list, and the copy can be
+        // neither removed nor rewritten - libwg-go must get no path, not that stale copy
+        val dir = kotlin.io.path.createTempDirectory("awg-copy").toFile()
+        try {
+            val stale = File(dir, AwgDirectSplit.START_COPY)
+            stale.writeText("77.88.8.0/24\n95.0.0.0/8\n")
+            stale.setWritable(false)
+            assertTrue(dir.setWritable(false))
+            val native = ReadingNative()
+            val env = maskedEnvelope()
+            assertEquals(-1, AwgDirectSplit.prepare(env, dir, AwgDirectSplit.Session(native), { true }))
+            assertEquals("", native.lastPath)
+            assertEquals("1.1.1.1", env.getString("dns1"))
+            // the list present but the copy cannot be written: no path either
+            dir.setWritable(true)
+            File(dir, AwgDirectSplit.LIST_FILE).writeText("77.88.8.0/24\n")
+            stale.setWritable(true)
+            stale.delete()
+            stale.mkdir()
+            File(stale, "x").writeText("x") // a directory in the copy's place: not writable, not removable
+            val native2 = ReadingNative()
+            assertEquals(-1, AwgDirectSplit.prepare(maskedEnvelope(), dir, AwgDirectSplit.Session(native2), { true }))
+            assertEquals("", native2.lastPath)
+        } finally {
+            dir.setWritable(true)
+            File(dir, AwgDirectSplit.START_COPY).setWritable(true)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun unremovableAppliedResultKeepsTheSplitOff() {
+        // Astra F2 (minor): storage that neither removes nor empties the previous result - fail closed: the split is not
+        // enabled (all through the tunnel, plain resolvers), whatever the old entry says. Simulated by a non-empty
+        // directory in the file's place: delete() and truncation both fail, the list and the copy stay writable.
+        val dir = kotlin.io.path.createTempDirectory("awg-stuck").toFile()
+        val applied = File(dir, AwgDirectSplit.APPLIED_FILE)
+        try {
+            File(dir, AwgDirectSplit.LIST_FILE).writeText("77.88.8.0/24\n95.0.0.0/8\n")
+            applied.mkdir()
+            File(applied, "stuck").writeText("10808\n")
+            assertFalse(AwgDirectSplit.revokeApplied(dir))
+            val session = AwgDirectSplit.Session(ReadingNative())
+            val env = maskedEnvelope()
+            assertEquals(-1, AwgDirectSplit.startSession(env, dir, session, { true }))
+            assertFalse(session.active)
+            assertEquals("1.1.1.1", env.getString("dns1"))
+            // removable: the split goes on as usual
+            applied.deleteRecursively()
+            applied.writeText("10808\n")
+            assertEquals(2, AwgDirectSplit.startSession(maskedEnvelope(), dir, AwgDirectSplit.Session(ReadingNative()), { true }))
+            assertFalse(applied.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

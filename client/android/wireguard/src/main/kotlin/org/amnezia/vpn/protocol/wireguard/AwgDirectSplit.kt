@@ -127,21 +127,37 @@ object AwgDirectSplit {
     const val START_COPY = "direct-split.start.txt"
 
     /**
-     * The split's part of a new session, before the VPN interface takes dns1/dns2 (follow-up review of PR #28, R1): the
-     * list is read ONCE; libwg-go gets that very text (a private copy, removed once read - it reads it synchronously), and
-     * the RU resolver pair stays only when libwg-go accepted the list AND that list sends both resolvers direct. A
-     * switch-off between two reads can no longer leave the pair for a tunnel that sends everything through the VPN.
-     * Returns what [Session.beginFrom] returns. A start that did not ask: no read, no copy, the envelope untouched.
+     * The split's part of a new session (a replay of a saved envelope included), before the VPN interface takes dns1/dns2.
+     * A start that asked first revokes the previous applied result (a replay does not pass the app's removal - review of
+     * PR #28, F2); when that fails (storage that keeps the file and refuses to empty it) the split is NOT enabled - fail
+     * closed: everything through the tunnel with the plain resolvers, the old file's count describes nothing that runs
+     * (final review, Astra F2). Then [prepare].
+     */
+    fun startSession(envelope: JSONObject, filesDir: File, session: Session, protect: (Int) -> Boolean,
+                     readList: () -> String? = { readListFile(filesDir) }): Int {
+        if (!wanted(envelope)) return prepare(envelope, filesDir, session, protect, readList)
+        val clean = revokeApplied(filesDir)
+        return prepare(envelope, filesDir, session, protect, if (clean) readList else { -> null })
+    }
+
+    /**
+     * Follow-up review of PR #28 (R1): the list is read ONCE; libwg-go gets that very text (a private copy, removed once
+     * read - it reads it synchronously), and the RU resolver pair stays only when libwg-go accepted the list AND that list
+     * sends both resolvers direct. A copy that could not be written is never handed over - libwg-go gets no path at all
+     * (-1), so neither a partial copy nor one a dead earlier start left behind can enable a list (final review: Neon F4,
+     * Astra R3). Returns what [Session.beginFrom] returns. A start that did not ask: no read, no copy, the envelope
+     * untouched.
      */
     fun prepare(envelope: JSONObject, filesDir: File, session: Session, protect: (Int) -> Boolean,
                 readList: () -> String? = { readListFile(filesDir) }): Int {
         if (!wanted(envelope)) return session.beginFrom(false, "", protect)
         val text = runCatching { readList() }.getOrNull()
         val copy = File(filesDir, START_COPY)
-        val copied = text != null && runCatching { copy.writeText(text, Charsets.US_ASCII) }.isSuccess
-        if (!copied) runCatching { copy.delete() } // no copy = libwg-go finds no list: -1
+        runCatching { copy.delete() } // a copy an earlier start left behind
+        val copied = text != null && runCatching { copy.writeText(text, Charsets.US_ASCII) }.isSuccess &&
+            runCatching { copy.readText(Charsets.US_ASCII) == text }.getOrDefault(false)
         val ranges = try {
-            session.beginFrom(true, copy.path, protect)
+            session.beginFrom(true, if (copied) copy.path else "", protect)
         } finally {
             runCatching { copy.delete() }
         }
@@ -150,41 +166,118 @@ object AwgDirectSplit {
     }
 
     /**
-     * Follow-up review of PR #28 (F4): the physical uplink as a session's split sees it from its start - NetworkState's
-     * rule (a different network that becomes validated is a change), but seeded at the start instead of at CONNECTED, so
-     * a handoff while AmneziaWG is still connecting (the service binds its listener only at CONNECTED, and takes the
-     * network of that moment as its baseline) is not missed. Pure; fed by AwgUplinkWatch.
+     * Follow-up review of PR #28 (F4) and its final review (Astra F4, R2; Neon F5): the physical default network as a
+     * session's split sees it from its start until the service's own listener has taken over (it binds only at
+     * CONNECTED and takes the network of that moment as its baseline). Pure; fed by AwgUplinkWatch.
+     * - Seeded at the start; ANY change of the default physical network is a change - validated or not: a network that
+     *   Android cannot validate may still carry RU sites, and the old sockets are dead either way. A loss of the current
+     *   network is the change itself (the next network after a loss is not a second one).
+     * - One reset per change, shared with the service's reconnect: a change seen while the reconnect swaps the TUN is
+     *   left pending for it ([endSwap], after the new TUN is attached), and the reconnect resets only for a pending
+     *   change - one handoff never resets twice (a browser's retry opened between two resets survives).
+     * - [close]: a callback already queued after the watch stopped does nothing.
      */
-    class UplinkTracker {
+    class UplinkGate {
         private var current: Long? = null
-        private var validated = false
+        private var known = false
+        private var swapping = false
+        private var pending = false
+        private var closed = false
 
         /** The physical default network at the start (before the VPN interface exists); ignored once one is known. */
         @Synchronized
         fun seed(network: Long) {
-            if (current == null) {
-                current = network
-                validated = true
-            }
+            if (known) return
+            current = network
+            known = true
         }
 
-        /** A callback's network: true = the uplink changed (a new network became validated) - reset the direct flows. */
+        /** The default physical network is [network] now: true = reset the direct flows now. */
         @Synchronized
-        fun observe(network: Long, isValidated: Boolean): Boolean {
-            if (current == null) {
+        fun onNetwork(network: Long): Boolean {
+            if (closed) return false
+            if (!known || current == null) { // the baseline, or the network after a loss (the loss was the change)
                 current = network
-                validated = isValidated
+                known = true
                 return false
             }
-            if (current != network) {
-                current = network
-                validated = false
+            if (current == network) return false
+            current = network
+            return changed()
+        }
+
+        /** [network] was lost: true = reset now when it was the current one. */
+        @Synchronized
+        fun onLost(network: Long): Boolean {
+            if (closed || current != network) return false
+            current = null
+            return changed()
+        }
+
+        private fun changed(): Boolean {
+            if (swapping) {
+                pending = true
+                return false
             }
-            if (!validated && isValidated) {
-                validated = true
-                return true
-            }
-            return false
+            return true
+        }
+
+        /** The service's reconnect starts swapping the TUN. */
+        @Synchronized
+        fun beginSwap() {
+            swapping = true
+        }
+
+        /** The new TUN is attached: true = a change happened that nobody has reset for yet - the reconnect resets once. */
+        @Synchronized
+        fun endSwap(): Boolean {
+            swapping = false
+            val p = pending
+            pending = false
+            return p
+        }
+
+        @Synchronized
+        fun close() {
+            closed = true
+        }
+    }
+
+    /**
+     * Final review of PR #28 (Neon F1): the one uplink watch of the process, with a generation per installed watch - a
+     * delayed stop scheduled for one session's watch never stops the next session's.
+     */
+    class WatchSlot<T : Any>(private val stopWatch: (T) -> Unit) {
+        private var current: T? = null
+        private var generation = 0L
+
+        @Synchronized
+        fun install(watch: T): Long {
+            current?.let(stopWatch)
+            current = watch
+            return ++generation
+        }
+
+        /** The generation of the installed watch, null = none. */
+        @Synchronized
+        fun installed(): Long? = if (current != null) generation else null
+
+        @Synchronized
+        fun get(): T? = current
+
+        /** Stops the watch only when it is still the one of [gen]. */
+        @Synchronized
+        fun stopIf(gen: Long): Boolean {
+            if (gen != generation || current == null) return false
+            stopNow()
+            return true
+        }
+
+        @Synchronized
+        fun stopNow() {
+            current?.let(stopWatch)
+            current = null
+            generation++
         }
     }
 

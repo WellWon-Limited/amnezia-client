@@ -382,47 +382,55 @@ has "$awgA" 'if (ruSplit.mech == avpn::RuSplitMech::Core) {' \
 has "$awgA" 'cfg.insert(QLatin1String(avpn::kDirectSplitDnsKey), XrayConfigBuilder::envelopeDns(node.dns));' \
     && has "$awgA" 'if (maskOnlyByCore && primary.dns != node.dns)' \
     || bad "R14 (Addendum 2, R2): an AmneziaWG Core start whose RU mask stands on the split alone carries the plain resolvers"
-before "$wg" 'val ranges = AwgDirectSplit.prepare(config, context.filesDir, AwgDirectSplit.session, protect)' '        val wireguardConfig = try {' \
+before "$wg" 'val ranges = AwgDirectSplit.startSession(config, context.filesDir, AwgDirectSplit.session, protect)' '        val wireguardConfig = try {' \
     || bad "R14 (Addendum 2, R2): Wireguard.kt settles the resolvers by the list it reads now, before the VPN interface takes them"
 before "$awgUp" 'cfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));' \
     'm_lastConfigReport.insert(QStringLiteral("userspace_split"), cfg.contains(QStringLiteral("directSplit")));' \
     || bad "R14: the AmneziaWG envelope carries the key before the report reads it"
-has "$wg" 'directSplitWanted = AwgDirectSplit.wanted(config)' \
-    && has "$wg" 'val ranges = AwgDirectSplit.prepare(config, context.filesDir, AwgDirectSplit.session, protect)' \
+has "$wg" 'val asked = AwgDirectSplit.wanted(config)' \
+    && has "$wg" 'val ranges = AwgDirectSplit.startSession(config, context.filesDir, AwgDirectSplit.session, protect)' \
     && has "$wg" 'AwgDirectSplit.session.pathChanged()' \
     || bad "R14: Wireguard.kt hands the list for a new session and resets the direct flows on a reconnect"
-before "$wg" 'AwgDirectSplit.prepare(' 'GoBackend.awgTurnOn(' && ! has "$wg" 'AwgDirectSplit.session.begin' \
+before "$wg" 'AwgDirectSplit.startSession(' 'GoBackend.awgTurnOn(' && ! has "$wg" 'AwgDirectSplit.session.begin' \
+    && ! has "$wg" 'AwgDirectSplit.prepare(' \
     || bad "R14: the list reaches libwg-go before awgTurnOn, only through prepare (one read for the list and the resolvers)"
 ADK="$CLIENT/android/wireguard/src/main/kotlin/org/amnezia/vpn/protocol/wireguard/AwgDirectSplit.kt"
 ads="$(code "$ADK")"
 # follow-up review of PR #28 (round 2): R1 one read - libwg-go gets the start's copy, the resolvers settle by what it accepted
-has "$ads" 'session.beginFrom(true, copy.path, protect)' \
+# (final review Neon F4 / Astra R3: a copy that was not written is never handed over - no path at all)
+has "$ads" 'session.beginFrom(true, if (copied) copy.path else "", protect)' \
     && has "$ads" 'settleDns(envelope, if (ranges > 0 && copied) text else null)' \
-    && before "$ads" 'session.beginFrom(true, copy.path, protect)' 'settleDns(envelope, if (ranges > 0 && copied) text else null)' \
+    && before "$ads" 'session.beginFrom(true, if (copied) copy.path else "", protect)' 'settleDns(envelope, if (ranges > 0 && copied) text else null)' \
     || bad "R14 (PR #28 R1): the resolvers settle by the very list libwg-go got and accepted"
 # F2: a new session that asked revokes the previous result first; a failed write revokes it too
-before "$wg" 'if (directSplitWanted) AwgDirectSplit.revokeApplied(context.filesDir)' 'AwgDirectSplit.prepare(' \
-    && has "$ads" 'revokeApplied(filesDir)' \
+# (final review Astra F2: a revoke that fails keeps the split off - fail closed)
+has "$ads" 'val clean = revokeApplied(filesDir)' \
+    && has "$ads" 'return prepare(envelope, filesDir, session, protect, if (clean) readList else { -> null })' \
+    && has "$ads" '            revokeApplied(filesDir)' \
     || bad "R14 (PR #28 F2): no previous positive result survives a start that asked (revoked first, and on a failed write)"
 # F4: the uplink watch runs from the new session's start until after CONNECTED, ends with the split, yields to a TUN swap
-before "$wg" 'if (AwgDirectSplit.session.active) startUplinkWatch()' '        start(wireguardConfig, vpnBuilder, protect)' \
+before "$wg" 'if (AwgDirectSplit.session.active) startUplinkWatch()' '        start(wireguardConfig, vpnBuilder, protect, asked = asked)' \
     && has "$wg" 'delay(UPLINK_WATCH_AFTER_CONNECTED_MS)' \
-    && has "$wg" 'if (!uplinkSwap) AwgDirectSplit.session.pathChanged()' \
-    && has "$wg" 'if (stopExistingVpn) uplinkSwap = true' \
+    && has "$wg" 'uplinkSlot.stopIf(gen)' \
+    && has "$wg" 'val swapWatch = if (stopExistingVpn) uplinkSlot.get()?.also { it.beginSwap() } else null' \
+    && has "$wg" 'if (swapWatch?.endSwap() ?: true) {' \
+    && grep -qF 'HandlerThread("awg-uplink-watch")' "$CLIENT/android/wireguard/src/main/kotlin/org/amnezia/vpn/protocol/wireguard/AwgUplinkWatch.kt" \
+    && ! grep -qF 'Looper.getMainLooper()' "$CLIENT/android/wireguard/src/main/kotlin/org/amnezia/vpn/protocol/wireguard/AwgUplinkWatch.kt" \
     && [ "$(printf '%s\n' "$wg" | awk '/private fun endDirectSplit/ { on = 1 } on { print } on && /^    }$/ { exit }' | grep -cF 'stopUplinkWatch()')" -eq 1 ] \
-    || bad "R14 (PR #28 F4): a handoff while connecting resets the direct flows (uplink watch from the start to after CONNECTED)"
+    || bad "R14 (PR #28 F4; final Neon F1/F5, Astra R2): the uplink watch runs from the start to after CONNECTED on its own thread, its delayed stop is its own session's, one reset per change with the reconnect"
 before "$wg" 'GoBackend.awgTurnOn(' 'AwgDirectSplit.session.pathChanged()' \
     || bad "R14 (PR #28 Neon F1): the reconnect resets the direct flows only after the new TUN is attached"
 # contract Addendum 3: every start that asked (re)writes the applied file before the status job can report CONNECTED -
 # the start path, the already-up path and every failed start; the only writer is recordStart, gated by the start's ask
 wgStart="$(printf '%s\n' "$wg" | awk '/    private fun start\(/ { on = 1 } on { print } on && /^    }$/ { exit }')"
-[ "$(count "$wg" 'AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, ')" -eq 3 ] \
+[ "$(count "$wg" 'AwgDirectSplit.recordStart(context.filesDir, ')" -eq 3 ] \
+    && has "$wg" 'AwgDirectSplit.recordStart(context.filesDir, asked, AwgDirectSplit.session.confirmed())' \
     && ! has "$wg" 'AwgDirectSplit.recordApplied(' \
     && before "$wgStart" 'AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, AwgDirectSplit.session.confirmed())' 'launchStatusJob()' \
     && ! printf '%s\n' "$wgStart" | awk '/launchStatusJob\(\)/ { after = 1; next } after && /AwgDirectSplit\.recordStart\(/ { late = 1 } END { exit !late }' \
     && has "$wg" 'if (failedStart) AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, AwgDirectSplit.NO_RANGES)' \
-    && has "$wg" 'directSplitWanted = AwgDirectSplit.wanted(config)' \
-    && has "$wg" '        start(wireguardConfig, vpnBuilder, protect)' \
+    && has "$wg" '            directSplitWanted = asked' \
+    && has "$wg" '        start(wireguardConfig, vpnBuilder, protect, asked = asked)' \
     || bad "R14 (PR #28 F2, Addendum 3): every start that asked records what libwg-go applied (-1 when nothing) before CONNECTED, never one that did not"
 has "$wg" 'if (!started) endDirectSplit(failedStart = true)' \
     || bad "R14 (PR #28 F7): every unsuccessful start ends the split"
@@ -432,7 +440,10 @@ has "$stopv" 'endDirectSplit()' && before "$stopv" '            turnOffVpn()' ' 
 for t in 'fun switchOffMakesNoNativeCall()' 'fun confirmedOnlyWhenTheEngineWrapsTheTunnel()' 'fun appliedResultIsRecordedForTheApp()' \
     'fun replayWithoutListGetsThePlainResolvers()' 'fun maskKeptWhileTheLoadedListSendsTheResolversDirect()' 'fun alwaysOnReplayAfterSwitchOff()' \
     'fun everyStartThatAskedRewritesTheAppliedFile()' 'fun appliedWriteFailureLeavesNothingPositive()' \
-    'fun switchOffDuringStartupKeepsDnsAndSplitTogether()' 'fun uplinkChangeWhileConnectingIsSeen()'; do
+    'fun switchOffDuringStartupKeepsDnsAndSplitTogether()' 'fun uplinkChangeWhileConnectingIsSeen()' \
+    'fun unvalidatedOrLostUplinkStillResets()' 'fun oneHandoffResetsOnce()' 'fun stoppedWatchIgnoresQueuedCallbacks()' \
+    'fun delayedStopNeverStopsTheNextSessionsWatch()' 'fun aCopyThatCannotBeWrittenIsNeverHandedOver()' \
+    'fun unremovableAppliedResultKeepsTheSplitOff()'; do
     grep -qF "$t" "$CLIENT/android/wireguard/src/test/kotlin/AwgDirectSplitTest.kt" || bad "R14: AwgDirectSplitTest keeps $t"
 done
 P2="$CLIENT/../recipes/awg-android/patches/0002-tribe-userspace-direct-split.patch"
