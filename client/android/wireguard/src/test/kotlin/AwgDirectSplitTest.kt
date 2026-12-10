@@ -313,4 +313,117 @@ class AwgDirectSplitTest {
             dir.deleteRecursively()
         }
     }
+
+    // ---- follow-up review of PR #28 (Astra, round 2) ----
+
+    @Test
+    fun appliedWriteFailureLeavesNothingPositive() {
+        // F2: an Always-on replay that cannot write its result (no space, a read-only directory) must not leave the
+        // previous tunnel's positive one - removed, or emptied when the removal fails
+        val dir = kotlin.io.path.createTempDirectory("awg-applied-fail").toFile()
+        val applied = File(dir, AwgDirectSplit.APPLIED_FILE)
+        try {
+            applied.writeText("10808\n")
+            assertTrue(dir.setWritable(false)) // no temp file, no rename, no removal: only the file itself is writable
+            assertFalse(AwgDirectSplit.recordStart(dir, true, AwgDirectSplit.NO_RANGES))
+            assertTrue(applied.exists())
+            assertEquals("", applied.readText()) // emptied: DirectSplitList.h reads it as "not applied"
+            dir.setWritable(true)
+            applied.writeText("10808\n")
+            // the directory writable but the temp name taken by a directory: the write fails, the file is removed
+            File(dir, AwgDirectSplit.APPLIED_FILE + ".tmp").mkdir()
+            assertFalse(AwgDirectSplit.recordStart(dir, true, 2))
+            assertFalse(applied.exists())
+            // and the revoke a start that asked runs first
+            File(dir, AwgDirectSplit.APPLIED_FILE + ".tmp").delete()
+            applied.writeText("10808\n")
+            assertTrue(AwgDirectSplit.revokeApplied(dir))
+            assertFalse(applied.exists())
+        } finally {
+            dir.setWritable(true)
+            dir.deleteRecursively()
+        }
+    }
+
+    // libwg-go as a stand-in that reads the path it is given; [beforeRead] runs between the app's read and libwg-go's
+    private class ReadingNative(val beforeRead: () -> Unit = {}) : AwgDirectSplit.Native {
+        var lastPath: String? = null
+        override fun set(listPath: String, enabled: Boolean, protector: DirectSplitProtector?): Int {
+            if (!enabled) return 0
+            beforeRead()
+            lastPath = listPath
+            val text = runCatching { File(listPath).readText() }.getOrNull() ?: return -1
+            val n = text.lines().count { it.isNotBlank() && !it.trim().startsWith("#") }
+            return if (n > 0) n else -1
+        }
+
+        override fun pathChanged(): Int = 0
+        override fun stats(): String? = "tcp=0/0"
+    }
+
+    @Test
+    fun switchOffDuringStartupKeepsDnsAndSplitTogether() {
+        // R1: the server switch goes off (the list is revoked) between the read the resolvers are settled by and the
+        // read libwg-go makes. One read for both: the pair and the split agree.
+        val dir = kotlin.io.path.createTempDirectory("awg-prepare").toFile()
+        try {
+            val list = File(dir, AwgDirectSplit.LIST_FILE)
+            list.writeText("77.88.8.0/24\n95.0.0.0/8\n")
+            val native = ReadingNative(beforeRead = { list.delete() })
+            val session = AwgDirectSplit.Session(native)
+            val env = maskedEnvelope()
+            val ranges = AwgDirectSplit.prepare(env, dir, session, { true })
+            // libwg-go read the start's copy - the list the resolvers were settled by
+            assertEquals(2, ranges)
+            assertTrue(session.active)
+            assertEquals("77.88.8.8", env.getString("dns1"))
+            assertFalse(File(dir, AwgDirectSplit.START_COPY).exists()) // the copy is gone once read
+            assertTrue(native.lastPath!!.endsWith(AwgDirectSplit.START_COPY))
+            session.end()
+            // libwg-go refuses a list the app would accept (too large, say): the plain pair, not the RU one
+            list.writeText("77.88.8.0/24\n")
+            val refused = AwgDirectSplit.Session(Recorder(result = -1))
+            val env2 = maskedEnvelope()
+            assertEquals(-1, AwgDirectSplit.prepare(env2, dir, refused, { true }))
+            assertEquals("1.1.1.1", env2.getString("dns1"))
+            // no list at all (a replay after the switch-off): -1 and the plain pair
+            list.delete()
+            val env3 = maskedEnvelope()
+            assertEquals(-1, AwgDirectSplit.prepare(env3, dir, AwgDirectSplit.Session(ReadingNative()), { true }))
+            assertEquals("1.1.1.1", env3.getString("dns1"))
+            // a start that did not ask: no read, no native call, the envelope untouched
+            val plain = maskedEnvelope().put("directSplit", "0")
+            val before = plain.toString()
+            val untouched = Recorder()
+            assertEquals(AwgDirectSplit.NOT_WANTED, AwgDirectSplit.prepare(plain, dir, AwgDirectSplit.Session(untouched), { true }) {
+                error("the list must not be read")
+            })
+            assertEquals(before, plain.toString())
+            assertEquals(emptyList(), untouched.calls)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun uplinkChangeWhileConnectingIsSeen() {
+        // F4: seeded with the network at the start; the service's listener (bound at CONNECTED) would take the new
+        // network as its baseline and never report the handoff
+        val t = AwgDirectSplit.UplinkTracker()
+        t.seed(100) // Wi-Fi when the session started
+        assertFalse(t.observe(100, true)) // the first callback: the same network
+        assertFalse(t.observe(200, false)) // cellular appears, not yet validated
+        assertTrue(t.observe(200, true)) // validated: the handoff - reset the direct flows
+        assertFalse(t.observe(200, true)) // told once
+        // a handoff before the first callback is still seen, thanks to the seed
+        val early = AwgDirectSplit.UplinkTracker()
+        early.seed(100)
+        assertTrue(early.observe(200, true))
+        // without a seed the first network is the baseline (NetworkState's rule)
+        val unseeded = AwgDirectSplit.UplinkTracker()
+        assertFalse(unseeded.observe(300, true))
+        assertTrue(unseeded.observe(400, true))
+        unseeded.seed(500) // a late seed never moves a known baseline
+        assertFalse(unseeded.observe(400, true))
+    }
 }

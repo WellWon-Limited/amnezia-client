@@ -29,6 +29,8 @@ private const val TAG = "Wireguard"
 private const val START_POLL_MS = 125L // a start in flight (iOS: kStartStatusPollMs)
 private const val START_POLL_WINDOW_MS = 10_000L
 private const val STEADY_POLL_MS = 1000L // upstream cadence
+// AVPN (§28-A, PR #28 F4): how long the split's uplink watch runs after CONNECTED (the service's listener binds then)
+private const val UPLINK_WATCH_AFTER_CONNECTED_MS = 15_000L
 
 // The wait between two handshake reads, by the time since the tunnel was built.
 internal fun handshakePollDelayMs(sinceBuiltMs: Long): Long =
@@ -48,6 +50,12 @@ open class Wireguard : Protocol() {
     private var dataStallLogged = false // AVPN (AND-76): one log line per stall episode, at its start and its end
     // AVPN (Android userspace RU split, §28-A): this session's start carries "directSplit" (AwgDirectSplit.kt)
     private var directSplitWanted = false
+    // AVPN (§28-A, follow-up review of PR #28 F4): the uplink watch of a new session's split, from its start until the
+    // service's own listener has taken over; uplinkSwap = a reconnect is swapping the TUN (it resets the flows itself
+    // once the new TUN is attached - review of PR #28 Neon F1)
+    private var uplinkWatch: AwgUplinkWatch? = null
+    @Volatile
+    private var uplinkSwap = false
 
     override val statistics: Statistics
         get() {
@@ -103,13 +111,26 @@ open class Wireguard : Protocol() {
     }
 
     override suspend fun startVpn(config: JSONObject, vpnBuilder: Builder, protect: (Int) -> Boolean) {
-        // AVPN (§28-A): a start that asks for the split - a replay of a saved envelope included - reads the list as it is
-        // now, and the RU resolver pair stays only while that list sends it direct (follow-up review of PR #27, R2)
         directSplitWanted = AwgDirectSplit.wanted(config)
-        if (directSplitWanted && AwgDirectSplit.settleDns(config, AwgDirectSplit.readListFile(context.filesDir))) {
-            Log.i(TAG, "direct_split dns plain: the list does not send the RU resolvers direct")
+        if (tunnelHandle == -1) {
+            // AVPN (§28-A), a new session - a replay of a saved envelope included (Always-on, boot):
+            // - the previous applied result goes first: a replay does not pass the app's removal (review of PR #28 F2);
+            // - the list is read ONCE: libwg-go gets that text and the RU resolver pair is settled by what libwg-go
+            //   accepted, before the VPN interface takes dns1/dns2 (PR #27 R2, PR #28 R1);
+            // - the physical uplink is watched from now on, until the service's listener has its baseline (PR #28 F4).
+            if (directSplitWanted) AwgDirectSplit.revokeApplied(context.filesDir)
+            val maskedDns = config.optString("dns1")
+            val ranges = AwgDirectSplit.prepare(config, context.filesDir, AwgDirectSplit.session, protect)
+            if (ranges != AwgDirectSplit.NOT_WANTED) Log.i(TAG, "direct_split ranges=$ranges")
+            if (config.optString("dns1") != maskedDns) Log.i(TAG, "direct_split dns plain: the list does not send the RU resolvers direct")
+            if (AwgDirectSplit.session.active) startUplinkWatch()
         }
-        val wireguardConfig = parseConfig(config)
+        val wireguardConfig = try {
+            parseConfig(config)
+        } catch (e: Exception) {
+            endDirectSplit(failedStart = true) // AVPN (§28-A)
+            throw e
+        }
         start(wireguardConfig, vpnBuilder, protect)
         this.config = wireguardConfig
     }
@@ -218,6 +239,7 @@ open class Wireguard : Protocol() {
         // AVPN (Android userspace RU split, §28-A; AwgDirectSplit.kt): every start that does not succeed ends the split it
         // began - a throw from buildVpnInterface/establish included (review of PR #28: Astra F7, Neon F7).
         var started = false
+        if (stopExistingVpn) uplinkSwap = true // AVPN (§28-A): the TUN is swapped - the uplink watch leaves the reset to us
         try {
             buildVpnInterface(config, vpnBuilder)
 
@@ -228,12 +250,8 @@ open class Wireguard : Protocol() {
                 if (tunFd == null) {
                     throw VpnStartException("Create VPN interface: permission not granted or revoked")
                 }
-                // AVPN (§28-A): a new session hands the list to libwg-go right before awgTurnOn (no key = no native
-                // call); a reconnect keeps the split in force
-                if (!stopExistingVpn) {
-                    val ranges = AwgDirectSplit.session.begin(directSplitWanted, context.filesDir, protect)
-                    if (ranges != AwgDirectSplit.NOT_WANTED) Log.i(TAG, "direct_split ranges=$ranges")
-                }
+                // AVPN (§28-A): a new session handed the list to libwg-go in startVpn (AwgDirectSplit.prepare: no key = no
+                // native call); a reconnect keeps the split in force
                 Log.i(TAG, "awg-go backend ${GoBackend.awgVersion()}")
                 tunnelHandle = GoBackend.awgTurnOn(ifName, tunFd.detachFd(), config.toWgUserspaceString())
                 dataStall = if (tunnelHandle >= 0) newDataStall(config) else null // AVPN (AND-76)
@@ -252,6 +270,7 @@ open class Wireguard : Protocol() {
             started = true
         } finally {
             if (!started) endDirectSplit(failedStart = true) // AVPN (§28-A); after awgTurnOff where there was a tunnel
+            uplinkSwap = false
         }
 
         // AVPN (§28-A): the new TUN is attached now. A reconnect (the uplink changed) resets the direct flows, so the
@@ -282,8 +301,15 @@ open class Wireguard : Protocol() {
                     delay(handshakePollDelayMs((System.nanoTime() - startedAt) / 1_000_000))
                     continue
                 }
-                if (lastHandshake == -2L || lastHandshake > 0L) state.value = CONNECTED
-                else if (lastHandshake == -1L) state.value = DISCONNECTED
+                if (lastHandshake == -2L || lastHandshake > 0L) {
+                    state.value = CONNECTED
+                    // AVPN (§28-A, PR #28 F4): the service binds its network listener now; the watch hands over after
+                    // a grace period that covers the listener taking its baseline
+                    scope.launch {
+                        delay(UPLINK_WATCH_AFTER_CONNECTED_MS)
+                        stopUplinkWatch()
+                    }
+                } else if (lastHandshake == -1L) state.value = DISCONNECTED
                 statusJob = null
                 break
             }
@@ -317,9 +343,24 @@ open class Wireguard : Protocol() {
         GoBackend.awgTurnOff(handleToClose)
     }
 
+    @Synchronized
+    private fun startUplinkWatch() {
+        stopUplinkWatch()
+        uplinkWatch = AwgUplinkWatch(context) {
+            if (!uplinkSwap) AwgDirectSplit.session.pathChanged()?.let { Log.i(TAG, "direct_split uplink_changed reset=$it") }
+        }.also { it.start() }
+    }
+
+    @Synchronized
+    private fun stopUplinkWatch() {
+        uplinkWatch?.stop()
+        uplinkWatch = null
+    }
+
     // AVPN (§28-A): the session's split ends with it (nothing in force = no native call). A start that asked for it and
     // failed records "nothing applied", so no older result answers for it.
     private fun endDirectSplit(failedStart: Boolean = false) {
+        stopUplinkWatch()
         AwgDirectSplit.session.end()?.let { Log.i(TAG, "direct_split stats $it") }
         if (failedStart) AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, AwgDirectSplit.NO_RANGES)
     }
