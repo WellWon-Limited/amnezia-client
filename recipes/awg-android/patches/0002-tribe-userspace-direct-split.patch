@@ -12,10 +12,10 @@ index 3af343d..de794d2 100644
  	err = device.IpcSet(settings)
 diff --git a/tunnel/tools/libwg-go/directsplit.go b/tunnel/tools/libwg-go/directsplit.go
 new file mode 100644
-index 0000000..868d2d4
+index 0000000..52f46ae
 --- /dev/null
 +++ b/tunnel/tools/libwg-go/directsplit.go
-@@ -0,0 +1,1080 @@
+@@ -0,0 +1,1256 @@
 +/* AVPN (Tribe, Android userspace RU split - CONNECT-INVARIANTS §28-A, features.android_userspace_split): the RU
 + * split inside libwg-go, without system routes. The Android twin of awg-apple patch 0009 (directsplit.go there).
 + *
@@ -194,11 +194,39 @@ index 0000000..868d2d4
 +			return header.IPv4ProtocolNumber
 +		}
 +	case 6:
-+		if len(pkt) >= 40 && (pkt[6] == 6 || pkt[6] == 17) && s.contains6(u128From(pkt[24:40])) {
++		if len(pkt) < 40 {
++			return 0
++		}
++		if p, ok := ipv6Upper(pkt); ok && (p == 6 || p == 17) && s.contains6(u128From(pkt[24:40])) {
 +			return header.IPv6ProtocolNumber
 +		}
 +	}
 +	return 0
++}
++
++// ipv6Upper: the upper-layer protocol of an IPv6 packet, walking the extension headers of its unfragmentable part
++// (hop-by-hop 0, routing 43, destination options 60). A Fragment header (44) ends the walk with its own next header:
++// every fragment of a datagram carries the same one, so all fragments of a listed UDP datagram take the same path
++// (the stack reassembles them) - review of PR #28, F5. Truncated or longer than 8 headers = not classified (tunnel).
++func ipv6Upper(pkt []byte) (byte, bool) {
++	nh, off := pkt[6], 40
++	for i := 0; i < 8; i++ {
++		switch nh {
++		case 0, 43, 60:
++			if len(pkt) < off+2 {
++				return 0, false
++			}
++			nh, off = pkt[off], off+(int(pkt[off+1])+1)*8
++		case 44:
++			if len(pkt) < off+8 {
++				return 0, false
++			}
++			return pkt[off], true
++		default:
++			return nh, true
++		}
++	}
++	return 0, false
 +}
 +
 +// ── configuration (set from Wireguard.kt before awgTurnOn) ──────────────────────────────────────
@@ -243,6 +271,9 @@ index 0000000..868d2d4
 +	directMu     sync.Mutex
 +	directSet    *prefixSet   // nil = off
 +	directEngine *splitEngine // nil until the first awgTurnOn with the split on
++	// The Go memory limit before the engine set its own; -1 = the engine did not change it. Restored when the split
++	// goes off, so a later plain AmneziaWG session of the same process runs as before (review of PR #28, F8).
++	directMemLimitPrev int64 = -1
 +)
 +
 +// setDirectSplitFromFile: the list file (one CIDR per line; §28-A contract). Returns the number of ranges, 0 when
@@ -296,9 +327,23 @@ index 0000000..868d2d4
 +	}
 +	if set == nil {
 +		engine.shutdown()
++		restoreMemoryLimit()
 +		return
 +	}
 +	engine.set.Store(set)
++}
++
++// restoreMemoryLimit: the limit before the engine, unless someone changed it since.
++func restoreMemoryLimit() {
++	directMu.Lock()
++	defer directMu.Unlock()
++	if directMemLimitPrev < 0 {
++		return
++	}
++	if debug.SetMemoryLimit(-1) == directMemoryLimit {
++		debug.SetMemoryLimit(directMemLimitPrev)
++	}
++	directMemLimitPrev = -1
 +}
 +
 +// directSplitStatsLine: the counters for the log ("off" without an engine).
@@ -312,10 +357,12 @@ index 0000000..868d2d4
 +	return engine.statsLine()
 +}
 +
-+// directSplitPathChanged: the uplink changed (Wi-Fi <-> cellular). The outward TCP sockets stayed on the old
-+// interface and the app does not see it (its side goes through the TUN). Reset the direct TCP flows - the app opens
-+// them again at once, as without a VPN. UDP is left alone: its sockets are not bound to an address. Returns the number
-+// of flows reset; 0 without an engine.
++// directSplitPathChanged: the uplink changed (Wi-Fi <-> cellular). The outward sockets stayed on the old network and
++// the app does not see it (its side goes through the TUN). Reset the direct TCP flows (connects in flight included) -
++// the app opens them again at once, as without a VPN - and retire the direct UDP sessions: the app's next datagram
++// opens a new protected socket on the new network (unlike iOS, review of PR #28, F4). Called after the new TUN is
++// attached (Wireguard.kt), so the resets reach the apps. Returns the number of flows and sessions reset; 0 without an
++// engine.
 +func directSplitPathChanged() int32 {
 +	directMu.Lock()
 +	engine := directEngine
@@ -323,7 +370,7 @@ index 0000000..868d2d4
 +	if engine == nil {
 +		return 0
 +	}
-+	return int32(engine.resetTCPFlows())
++	return int32(engine.pathChanged())
 +}
 +
 +// wrapDirectSplitIfEnabled: the entry point from awgTurnOn (// AVPN in api-android.go). Split off = the TUN itself,
@@ -344,8 +391,9 @@ index 0000000..868d2d4
 +		engine = newSplitEngine(set, uint32(mtu))
 +		// A soft heap limit for this library's Go runtime: the collector works harder near it instead of growing to
 +		// it. A limit someone already set lower is kept.
-+		if debug.SetMemoryLimit(-1) > directMemoryLimit {
++		if prev := debug.SetMemoryLimit(-1); prev > directMemoryLimit {
 +			debug.SetMemoryLimit(directMemoryLimit)
++			directMemLimitPrev = prev
 +		}
 +		directEngine = engine
 +	}
@@ -364,7 +412,7 @@ index 0000000..868d2d4
 +	tcpOpen, tcpTotal, tcpFail, tcpReset atomic.Int64
 +	udpOpen, udpTotal, udpFlows          atomic.Int64
 +	bytesUp, bytesDown                   atomic.Int64
-+	protectFail                          atomic.Int64
++	protectFail, udpReset                atomic.Int64
 +}
 +
 +type splitEngine struct {
@@ -515,10 +563,30 @@ index 0000000..868d2d4
 +
 +func (e *splitEngine) statsLine() string {
 +	s := &e.stats
-+	return fmt.Sprintf("tcp=%d/%d fail=%d reset=%d udp=%d/%d flows=%d up=%d down=%d protect_fail=%d",
++	return fmt.Sprintf("tcp=%d/%d fail=%d reset=%d udp=%d/%d flows=%d udp_reset=%d up=%d down=%d protect_fail=%d",
 +		s.tcpOpen.Load(), s.tcpTotal.Load(), s.tcpFail.Load(), s.tcpReset.Load(),
-+		s.udpOpen.Load(), s.udpTotal.Load(), s.udpFlows.Load(), s.bytesUp.Load(), s.bytesDown.Load(),
++		s.udpOpen.Load(), s.udpTotal.Load(), s.udpFlows.Load(), s.udpReset.Load(), s.bytesUp.Load(), s.bytesDown.Load(),
 +		s.protectFail.Load())
++}
++
++// pathChanged: the uplink changed - every direct TCP flow (in flight too) and every direct UDP session is reset.
++func (e *splitEngine) pathChanged() int {
++	return e.resetTCPFlows() + e.resetUDPSessions()
++}
++
++// resetUDPSessions: close every direct UDP session with its outward socket and its stack endpoints.
++func (e *splitEngine) resetUDPSessions() int {
++	e.udpMu.Lock()
++	sessions := make([]*udpSession, 0, len(e.udpSess))
++	for _, s := range e.udpSess {
++		sessions = append(sessions, s)
++	}
++	e.udpMu.Unlock()
++	for _, s := range sessions {
++		s.close()
++	}
++	e.stats.udpReset.Add(int64(len(sessions)))
++	return len(sessions)
 +}
 +
 +// resetTCPFlows: reset every direct TCP flow (the app gets an RST).
@@ -577,13 +645,31 @@ index 0000000..868d2d4
 +
 +var tcpBufPool = sync.Pool{New: func() any { b := make([]byte, directTCPBuf); return &b }}
 +
-+// tcpFlow: a handle to reset a connection from outside (uplink change).
++// tcpFlow: a handle to reset a connection from outside (uplink change). Registered before the outward dial, so a
++// connect in flight during a handoff is cancelled too (review of PR #28, F3).
 +type tcpFlow struct {
-+	kill chan struct{}
-+	once sync.Once
++	kill       chan struct{}
++	once       sync.Once
++	cancelDial context.CancelFunc // set before the flow is registered, never changed
 +}
 +
-+func (f *tcpFlow) abort() { f.once.Do(func() { close(f.kill) }) }
++func (f *tcpFlow) abort() {
++	f.once.Do(func() {
++		close(f.kill)
++		f.cancelDial()
++	})
++}
++
++func (f *tcpFlow) killed() bool {
++	select {
++	case <-f.kill:
++		return true
++	default:
++		return false
++	}
++}
++
++var errDirectFlowReset = errors.New("direct split: flow reset by an uplink change")
 +
 +// handleTCP: the app's SYN to a direct address. The outward connection first, then the answer to the app: a refusal
 +// outside reaches the app as a plain refusal (RST), not a hang.
@@ -600,8 +686,22 @@ index 0000000..868d2d4
 +	}
 +	defer e.stats.tcpOpen.Add(-1)
 +	ctx, cancel := context.WithTimeout(e.ctx, directDialTimeout)
++	flow := &tcpFlow{kill: make(chan struct{}), cancelDial: cancel}
++	e.tcpMu.Lock()
++	e.tcpFlows[flow] = struct{}{}
++	e.tcpMu.Unlock()
++	defer func() {
++		e.tcpMu.Lock()
++		delete(e.tcpFlows, flow)
++		e.tcpMu.Unlock()
++	}()
 +	remote, err := e.dialTCP(ctx, e.mapOut(dst))
 +	cancel()
++	if err == nil && flow.killed() {
++		// the dial finished on the old network after the reset: never hand it to the app
++		remote.Close()
++		err = errDirectFlowReset
++	}
 +	if err != nil {
 +		e.stats.tcpFail.Add(1)
 +		r.Complete(true)
@@ -623,14 +723,7 @@ index 0000000..868d2d4
 +	ep.SetSockOpt(&interval)
 +	ep.SetSockOptInt(tcpip.KeepaliveCountOption, 4)
 +	local := gonet.NewTCPConn(&wq, ep)
-+	flow := &tcpFlow{kill: make(chan struct{})}
-+	e.tcpMu.Lock()
-+	e.tcpFlows[flow] = struct{}{}
-+	e.tcpMu.Unlock()
 +	e.relayTCP(flow, local, ep, &wq, remote)
-+	e.tcpMu.Lock()
-+	delete(e.tcpFlows, flow)
-+	e.tcpMu.Unlock()
 +}
 +
 +type closeWriter interface{ CloseWrite() error }
@@ -757,22 +850,31 @@ index 0000000..868d2d4
 +// udpFlow: the stack endpoint of one pair "app port - server address": the replies of that server reach the app on
 +// its behalf.
 +type udpFlow struct {
-+	conn *gonet.UDPConn
-+	last atomic.Int64
-+	done chan struct{}
-+	once sync.Once
++	conn   *gonet.UDPConn
++	last   atomic.Int64
++	done   chan struct{}
++	once   sync.Once
++	onStop func() // test seam
 +}
 +
 +func (f *udpFlow) stop() {
++	if f.onStop != nil {
++		f.onStop()
++	}
 +	f.once.Do(func() { close(f.done) })
-+	f.conn.Close()
++	if f.conn != nil {
++		f.conn.Close()
++	}
 +}
 +
-+// udpSession: one outward socket per app port (a NAT with endpoint-independent mapping).
++// udpSession: one outward socket per app port (a NAT with endpoint-independent mapping). The socket is opened off the
++// stack's thread (open): the stack calls handleUDP synchronously from the TUN reader, and protecting a socket is a
++// JNI + binder call; the app's datagrams wait in the stack endpoint meanwhile. Lock order: engine.udpMu, then mu.
 +type udpSession struct {
 +	engine *splitEngine
 +	key    netip.AddrPort
-+	out    *net.UDPConn
++	ready  chan struct{} // closed once the open finished (out == nil: it failed)
++	out    *net.UDPConn  // set under mu before ready is closed
 +	raw    syscall.RawConn
 +	last   atomic.Int64
 +
@@ -781,22 +883,26 @@ index 0000000..868d2d4
 +	closed bool
 +}
 +
-+func (s *udpSession) close() {
-+	s.mu.Lock()
-+	if s.closed {
-+		s.mu.Unlock()
-+		return
-+	}
++// detachLocked (engine.udpMu and mu held): the session is closed and no longer published, in one step - a new flow
++// either joins it before (and is closed with it) or finds it closed and opens a new session (review of PR #28, F9).
++func (s *udpSession) detachLocked() map[netip.AddrPort]*udpFlow {
 +	s.closed = true
 +	flows := s.flows
 +	s.flows = nil
-+	s.mu.Unlock()
-+	s.engine.udpMu.Lock()
 +	if s.engine.udpSess[s.key] == s {
 +		delete(s.engine.udpSess, s.key)
 +	}
-+	s.engine.udpMu.Unlock()
-+	s.out.Close()
++	return flows
++}
++
++// finish: after detachLocked - the socket and the endpoints go, the counters follow.
++func (s *udpSession) finish(flows map[netip.AddrPort]*udpFlow) {
++	s.mu.Lock()
++	out := s.out
++	s.mu.Unlock()
++	if out != nil {
++		out.Close()
++	}
 +	for _, f := range flows {
 +		f.stop()
 +	}
@@ -804,20 +910,88 @@ index 0000000..868d2d4
 +	s.engine.stats.udpOpen.Add(-1)
 +}
 +
-+// removeFlow: a flow ended; a session without flows closes as a whole.
-+func (s *udpSession) removeFlow(dst netip.AddrPort, f *udpFlow) {
++func (s *udpSession) close() {
++	e := s.engine
++	e.udpMu.Lock()
 +	s.mu.Lock()
-+	empty := false
++	if s.closed {
++		s.mu.Unlock()
++		e.udpMu.Unlock()
++		return
++	}
++	flows := s.detachLocked()
++	s.mu.Unlock()
++	e.udpMu.Unlock()
++	s.finish(flows)
++}
++
++// closeIfEmpty: close the session only if it has no flow (checked and closed atomically).
++func (s *udpSession) closeIfEmpty() {
++	e := s.engine
++	e.udpMu.Lock()
++	s.mu.Lock()
++	if s.closed || len(s.flows) != 0 {
++		s.mu.Unlock()
++		e.udpMu.Unlock()
++		return
++	}
++	flows := s.detachLocked()
++	s.mu.Unlock()
++	e.udpMu.Unlock()
++	s.finish(flows)
++}
++
++// removeFlow: a flow ended; a session left without flows closes as a whole, in the same step.
++func (s *udpSession) removeFlow(dst netip.AddrPort, f *udpFlow) {
++	e := s.engine
++	e.udpMu.Lock()
++	s.mu.Lock()
++	var rest map[netip.AddrPort]*udpFlow
++	closing := false
 +	if !s.closed && s.flows[dst] == f {
 +		delete(s.flows, dst)
-+		s.engine.stats.udpFlows.Add(-1)
-+		empty = len(s.flows) == 0
++		e.stats.udpFlows.Add(-1)
++		if len(s.flows) == 0 {
++			rest = s.detachLocked()
++			closing = true
++		}
 +	}
 +	s.mu.Unlock()
++	e.udpMu.Unlock()
 +	f.stop()
-+	if empty {
-+		s.close()
++	if closing {
++		s.finish(rest)
 +	}
++}
++
++// open: the protected outward socket, then the replies' pump on this goroutine.
++func (s *udpSession) open(v4 bool) {
++	out, err := s.engine.listenUDP(v4)
++	var raw syscall.RawConn
++	if err == nil {
++		if raw, err = out.SyscallConn(); err != nil {
++			out.Close()
++		}
++	}
++	if err == nil {
++		// A send buffer large enough for the biggest datagram an app may send. A limit, not an allocation.
++		out.SetWriteBuffer(128 << 10)
++	}
++	s.mu.Lock()
++	if err == nil && s.closed {
++		out.Close()
++		err = net.ErrClosed
++	}
++	if err == nil {
++		s.out, s.raw = out, raw
++	}
++	s.mu.Unlock()
++	close(s.ready)
++	if err != nil {
++		s.close()
++		return
++	}
++	s.pumpDown()
 +}
 +
 +func (e *splitEngine) udpSessionFor(src netip.AddrPort) *udpSession {
@@ -839,23 +1013,12 @@ index 0000000..868d2d4
 +			go oldest.close()
 +		}
 +	}
-+	out, err := e.listenUDP(src.Addr().Is4())
-+	if err != nil {
-+		return nil
-+	}
-+	raw, err := out.SyscallConn()
-+	if err != nil {
-+		out.Close()
-+		return nil
-+	}
-+	// A send buffer large enough for the biggest datagram an app may send. A limit, not an allocation.
-+	out.SetWriteBuffer(128 << 10)
-+	s := &udpSession{engine: e, key: src, out: out, raw: raw, flows: make(map[netip.AddrPort]*udpFlow)}
++	s := &udpSession{engine: e, key: src, ready: make(chan struct{}), flows: make(map[netip.AddrPort]*udpFlow)}
 +	s.last.Store(mono())
 +	e.udpSess[src] = s
 +	e.stats.udpOpen.Add(1)
 +	e.stats.udpTotal.Add(1)
-+	go s.pumpDown()
++	go s.open(src.Addr().Is4())
 +	return s
 +}
 +
@@ -873,18 +1036,22 @@ index 0000000..868d2d4
 +	}
 +	flow := &udpFlow{conn: gonet.NewUDPConn(e.st, &wq, ep), done: make(chan struct{})}
 +	flow.last.Store(mono())
-+	sess := e.udpSessionFor(src)
-+	if sess == nil {
-+		flow.stop()
-+		return
++	var sess *udpSession
++	for attempt := 0; ; attempt++ {
++		sess = e.udpSessionFor(src)
++		sess.mu.Lock()
++		if !sess.closed {
++			break // sess.mu stays held
++		}
++		// closed between lookup and lock (its last flow expired, an uplink reset): it is no longer published, the
++		// next lookup opens a new session - the datagram is not lost
++		sess.mu.Unlock()
++		if attempt >= 2 {
++			flow.stop()
++			return
++		}
 +	}
 +	var victims []*udpFlow
-+	sess.mu.Lock()
-+	if sess.closed {
-+		sess.mu.Unlock()
-+		flow.stop()
-+		return
-+	}
 +	if old := sess.flows[dst]; old != nil {
 +		delete(sess.flows, dst)
 +		e.stats.udpFlows.Add(-1)
@@ -909,29 +1076,38 @@ index 0000000..868d2d4
 +		sess.flows[dst] = flow
 +		e.stats.udpFlows.Add(1)
 +	}
-+	empty := refused && len(sess.flows) == 0
 +	sess.mu.Unlock()
 +	for _, v := range victims {
 +		v.stop()
 +	}
 +	if refused {
 +		flow.stop()
-+		if empty {
-+			sess.close()
-+		}
++		sess.closeIfEmpty()
 +		return
 +	}
 +	sess.last.Store(mono())
 +	go sess.pumpUp(dst, flow, ep, &wq)
-+	return
 +}
 +
 +var udpBufPool = sync.Pool{New: func() any { b := make([]byte, 65535); return &b }}
 +
 +// pumpUp: app -> server. A full-datagram buffer is taken only for the read. Idleness is per flow: a silent address
-+// does not live on its neighbours' traffic.
++// does not live on its neighbours' traffic. Waits for the session's socket first (the datagrams wait in the endpoint).
 +func (s *udpSession) pumpUp(dst netip.AddrPort, f *udpFlow, ep tcpip.Endpoint, wq *waiter.Queue) {
 +	defer s.removeFlow(dst, f)
++	select {
++	case <-s.ready:
++	case <-f.done:
++		return
++	case <-s.engine.ctx.Done():
++		return
++	}
++	s.mu.Lock()
++	out := s.out
++	s.mu.Unlock()
++	if out == nil {
++		return
++	}
 +	entry, notify := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventHUp | waiter.EventErr)
 +	wq.EventRegister(&entry)
 +	defer wq.EventUnregister(&entry)
@@ -944,7 +1120,7 @@ index 0000000..868d2d4
 +		w := tcpip.SliceWriter(*bp)
 +		res, rerr := ep.Read(&w, tcpip.ReadOptions{})
 +		if rerr == nil {
-+			_, werr := s.out.WriteToUDP((*bp)[:res.Count], target)
++			_, werr := out.WriteToUDP((*bp)[:res.Count], target)
 +			udpBufPool.Put(bp)
 +			if werr != nil {
 +				if errors.Is(werr, net.ErrClosed) {
@@ -1143,10 +1319,10 @@ index 0000000..2d77e49
 +}
 diff --git a/tunnel/tools/libwg-go/directsplit_test.go b/tunnel/tools/libwg-go/directsplit_test.go
 new file mode 100644
-index 0000000..055e731
+index 0000000..d9b0f22
 --- /dev/null
 +++ b/tunnel/tools/libwg-go/directsplit_test.go
-@@ -0,0 +1,1173 @@
+@@ -0,0 +1,1450 @@
 +/* AVPN (Tribe, Android userspace RU split): host tests of directsplit.go (the iOS twin's suite, awg-apple 0009, plus the
 + * Android protect hook). The "phone" is a second gVisor stack with the tunnel client's address; a fake TUN sits between
 + * it and the wrapper. The outside servers are plain sockets on 127.0.0.1 / ::1; the destination addresses are mapped
@@ -1164,7 +1340,9 @@ index 0000000..055e731
 +	"io"
 +	"net"
 +	"net/netip"
++	"math"
 +	"os"
++	"runtime/debug"
 +	"strings"
 +	"sync"
 +	"sync/atomic"
@@ -2320,6 +2498,281 @@ index 0000000..055e731
 +		}
 +	}
 +}
++
++
++// ── review of PR #28: handoff, UDP reset, IPv6 fragments, memory limit, flow-expiry race ─────────────
++
++// F3: a connect in flight when the uplink changes is cancelled - its outward socket would be on the old network.
++func TestPathChangeCancelsDialInFlight(t *testing.T) {
++	b := newBench(t)
++	entered := make(chan struct{}, 1)
++	cancelled := make(chan struct{}, 1)
++	b.engine.dialTCP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
++		entered <- struct{}{}
++		<-ctx.Done()
++		cancelled <- struct{}{}
++		return nil, ctx.Err()
++	}
++	errc := make(chan error, 1)
++	go func() {
++		c, err := b.ph.dialTCP(t, "5.255.255.40:443", 10*time.Second)
++		if c != nil {
++			c.Close()
++		}
++		errc <- err
++	}()
++	select {
++	case <-entered:
++	case <-time.After(5 * time.Second):
++		t.Fatal("the dial did not start")
++	}
++	start := time.Now()
++	if n := b.engine.pathChanged(); n != 1 {
++		t.Fatalf("reset %d, want the 1 flow in flight", n)
++	}
++	select {
++	case <-cancelled:
++	case <-time.After(2 * time.Second):
++		t.Fatal("the dial in flight was not cancelled by the uplink change")
++	}
++	if err := <-errc; err == nil {
++		t.Fatal("the app got a connection whose outward dial was cancelled")
++	}
++	if d := time.Since(start); d > 3*time.Second {
++		t.Fatalf("the app learnt it after %v", d)
++	}
++}
++
++// F3: a dial that completes on the old network after the reset is never handed to the app.
++func TestDialCompletingAfterPathChangeIsRejected(t *testing.T) {
++	b := newBench(t)
++	ln := echoTCP(t, "tcp4", "127.0.0.1:0")
++	entered := make(chan struct{}, 1)
++	release := make(chan struct{})
++	b.engine.dialTCP = func(_ context.Context, _ netip.AddrPort) (net.Conn, error) {
++		entered <- struct{}{}
++		<-release // ignores the context, like a dial already past connect()
++		return net.Dial("tcp4", ln.Addr().String())
++	}
++	errc := make(chan error, 1)
++	go func() {
++		c, err := b.ph.dialTCP(t, "5.255.255.41:443", 10*time.Second)
++		if c != nil {
++			c.Close()
++		}
++		errc <- err
++	}()
++	<-entered
++	b.engine.pathChanged()
++	close(release)
++	if err := <-errc; err == nil {
++		t.Fatal("a connection dialled before the uplink change reached the app")
++	}
++}
++
++// F4: an uplink change retires the direct UDP sessions; the app's next datagram on the same socket opens a new
++// protected socket and still gets its reply.
++func TestPathChangeReopensUDP(t *testing.T) {
++	b := newBench(t)
++	s := echoUDP(t)
++	b.route("77.88.8.50:9000", s.conn.LocalAddr())
++	local, _ := fullAddr(netip.AddrPortFrom(phoneV4, 40020))
++	c, err := gonet.DialUDP(b.ph.st, &local, nil, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatalf("phone udp socket: %v", err)
++	}
++	defer c.Close()
++	dst := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("77.88.8.50:9000"))
++	roundTrip := func() {
++		t.Helper()
++		if _, err := c.WriteTo([]byte("ping"), dst); err != nil {
++			t.Fatalf("write: %v", err)
++		}
++		buf := make([]byte, 16)
++		c.SetReadDeadline(time.Now().Add(5 * time.Second))
++		if _, _, err := c.ReadFrom(buf); err != nil {
++			t.Fatalf("no reply: %v", err)
++		}
++	}
++	roundTrip()
++	before := b.protected.Load()
++	if n := b.engine.pathChanged(); n != 1 {
++		t.Fatalf("reset %d, want the 1 UDP session", n)
++	}
++	if got := b.engine.stats.udpOpen.Load(); got != 0 {
++		t.Fatalf("udp sessions after the reset = %d", got)
++	}
++	roundTrip()
++	if b.protected.Load() != before+1 || b.engine.stats.udpTotal.Load() != 2 || b.engine.stats.udpReset.Load() != 1 {
++		t.Fatalf("after the reset: protected %d -> %d, %s", before, b.protected.Load(), b.engine.statsLine())
++	}
++}
++
++func rawIPv6Ext(dst string, chain ...byte) []byte {
++	// chain: next-header values; each extension header is 8 bytes (hdr ext len 0), the fragment header too
++	p := make([]byte, 40+8*len(chain))
++	p[0] = 0x60
++	d := netip.MustParseAddr(dst).As16()
++	copy(p[24:40], d[:])
++	p[6] = chain[0]
++	for i := 1; i < len(chain); i++ {
++		p[40+8*(i-1)] = chain[i]
++	}
++	return p
++}
++
++// F5: the IPv6 extension headers are walked; every fragment of a listed UDP datagram is direct.
++func TestIPv6ExtensionHeadersClassified(t *testing.T) {
++	set, _ := parsePrefixSet(testPrefixes)
++	const in, out = "2a02:6b8::5", "2606:4700::1111"
++	cases := []struct {
++		name string
++		pkt  []byte
++		want tcpip.NetworkProtocolNumber
++	}{
++		{"fragment of udp", rawIPv6Ext(in, 44, 17), header.IPv6ProtocolNumber},
++		{"hop-by-hop + fragment of udp", rawIPv6Ext(in, 0, 44, 17), header.IPv6ProtocolNumber},
++		{"destination options + tcp", rawIPv6Ext(in, 60, 6), header.IPv6ProtocolNumber},
++		{"fragment of icmpv6 stays in tunnel", rawIPv6Ext(in, 44, 58), 0},
++		{"fragment of udp, foreign", rawIPv6Ext(out, 44, 17), 0},
++		{"truncated fragment header", rawIPv6Ext(in, 44, 17)[:44], 0},
++		{"truncated hop-by-hop", rawIPv6Ext(in, 0, 17)[:41], 0},
++		{"endless chain", rawIPv6Ext(in, 60, 60, 60, 60, 60, 60, 60, 60, 60, 17), 0},
++	}
++	for _, c := range cases {
++		if got := set.directProto(c.pkt); got != c.want {
++			t.Errorf("%s: proto = %d, want %d", c.name, got, c.want)
++		}
++	}
++}
++
++func echoUDP6(t *testing.T) *net.UDPConn {
++	t.Helper()
++	c, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
++	if err != nil {
++		t.Skipf("udp6: %v", err)
++	}
++	c.SetWriteBuffer(128 << 10)
++	t.Cleanup(func() { c.Close() })
++	go func() {
++		buf := make([]byte, 65535)
++		for {
++			n, from, err := c.ReadFromUDPAddrPort(buf)
++			if err != nil {
++				return
++			}
++			c.WriteToUDPAddrPort(buf[:n], from)
++		}
++	}()
++	return c
++}
++
++// F5 end to end: a listed IPv6 UDP datagram larger than the TUN MTU (sent as fragments) goes direct and comes back
++// whole; none of its fragments enters the tunnel.
++func TestDirectUDPIPv6Fragmented(t *testing.T) {
++	b := newBench(t)
++	s := echoUDP6(t)
++	b.route("[2a02:6b8::77]:9000", s.LocalAddr())
++	local, _ := fullAddr(netip.AddrPortFrom(phoneV6, 40021))
++	c, err := gonet.DialUDP(b.ph.st, &local, nil, ipv6.ProtocolNumber)
++	if err != nil {
++		t.Fatalf("phone udp6 socket: %v", err)
++	}
++	defer c.Close()
++	msg := make([]byte, 20000)
++	rand.Read(msg)
++	if _, err := c.WriteTo(msg, net.UDPAddrFromAddrPort(netip.MustParseAddrPort("[2a02:6b8::77]:9000"))); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++	buf := make([]byte, 65535)
++	c.SetReadDeadline(time.Now().Add(5 * time.Second))
++	n, _, err := c.ReadFrom(buf)
++	if err != nil || !bytes.Equal(buf[:n], msg) {
++		t.Fatalf("fragmented v6 datagram echo: n=%d err=%v", n, err)
++	}
++	b.expectNothingTunneled(t, "2a02:6b8::/32")
++}
++
++// F8: switching the split off gives the Go memory limit back; a lower limit set by someone else is never raised.
++func TestMemoryLimitRestoredWhenSplitGoesOff(t *testing.T) {
++	orig := debug.SetMemoryLimit(-1)
++	t.Cleanup(func() { setDirectSet(nil); debug.SetMemoryLimit(orig) })
++	set, _ := parsePrefixSet(testPrefixes)
++	for _, prior := range []int64{math.MaxInt64, 20 << 20} {
++		setDirectSet(nil)
++		debug.SetMemoryLimit(prior)
++		setDirectSet(set)
++		wrapDirectSplitIfEnabled(newFakeTun(newPhone(t)), nil)
++		want := prior
++		if prior > directMemoryLimit {
++			want = directMemoryLimit
++		}
++		if got := debug.SetMemoryLimit(-1); got != want {
++			t.Fatalf("prior %d: limit with the split on = %d, want %d", prior, got, want)
++		}
++		setDirectSet(nil)
++		if got := debug.SetMemoryLimit(-1); got != prior {
++			t.Fatalf("prior %d: limit after the split went off = %d", prior, got)
++		}
++	}
++}
++
++// F9: the session whose last flow ends is closed and unpublished in one step - a datagram right behind it finds a
++// new session, never the dying one.
++func TestLastFlowEndUnpublishesSessionAtOnce(t *testing.T) {
++	b := newBench(t)
++	src := netip.AddrPortFrom(phoneV4, 40022)
++	dst := netip.MustParseAddrPort("77.88.8.60:9000")
++	s := b.engine.udpSessionFor(src)
++	// the moment the ended flow is stopped is the window a new datagram could fall into: the session must already be
++	// closed and unpublished then
++	var closed, published bool
++	f := &udpFlow{done: make(chan struct{})}
++	f.onStop = func() {
++		s.mu.Lock()
++		closed = s.closed
++		s.mu.Unlock()
++		b.engine.udpMu.Lock()
++		published = b.engine.udpSess[src] == s
++		b.engine.udpMu.Unlock()
++	}
++	s.mu.Lock()
++	s.flows[dst] = f
++	s.mu.Unlock()
++	b.engine.stats.udpFlows.Add(1)
++	s.removeFlow(dst, f)
++	if !closed || published {
++		t.Fatalf("when its last flow stopped: closed=%v published=%v, want true and false", closed, published)
++	}
++	if n := b.engine.udpSessionFor(src); n == s {
++		t.Fatal("a new datagram got the closed session")
++	}
++}
++
++// Neon F1: a reset made after the new TUN is attached reaches the app (Wireguard.kt calls it after awgTurnOn).
++func TestPathChangeAfterReattachReachesApp(t *testing.T) {
++	b := newBench(t)
++	ln := echoTCP(t, "tcp4", "127.0.0.1:0")
++	b.route("5.255.255.42:443", ln.Addr())
++	c, err := b.ph.dialTCP(t, "5.255.255.42:443", 5*time.Second)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	defer c.Close()
++	c.Write([]byte("x"))
++	buf := make([]byte, 1)
++	c.SetReadDeadline(time.Now().Add(5 * time.Second))
++	if _, err := io.ReadFull(c, buf); err != nil {
++		t.Fatalf("echo: %v", err)
++	}
++	b.wrapped.Close() // the reconnect: old TUN gone
++	b.attach(newFakeTun(b.ph))
++	b.engine.pathChanged() // after the new TUN is attached
++	c.SetReadDeadline(time.Now().Add(3 * time.Second))
++	if _, rerr := c.Read(buf); rerr == nil || !strings.Contains(rerr.Error(), "reset") {
++		t.Fatalf("after the uplink change the app saw %v, want a connection reset", rerr)
++	}
++}
 diff --git a/tunnel/tools/libwg-go/go.mod b/tunnel/tools/libwg-go/go.mod
 index dd8cf8c..ee1bf11 100644
 --- a/tunnel/tools/libwg-go/go.mod
@@ -2347,7 +2800,7 @@ index dd8cf8c..ee1bf11 100644
  	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
  )
 diff --git a/tunnel/tools/libwg-go/jni.c b/tunnel/tools/libwg-go/jni.c
-index 2d22db5..2cb79b1 100644
+index 2d22db5..59fbdb8 100644
 --- a/tunnel/tools/libwg-go/jni.c
 +++ b/tunnel/tools/libwg-go/jni.c
 @@ -6,6 +6,7 @@
@@ -2358,7 +2811,7 @@ index 2d22db5..2cb79b1 100644
  
  struct go_string { const char *str; long n; };
  extern int awgTurnOn(struct go_string ifname, int tun_fd, struct go_string settings);
-@@ -20,6 +21,62 @@ extern void awgProtectedTurnOff(int handle);
+@@ -20,6 +21,64 @@ extern void awgProtectedTurnOff(int handle);
  extern int awgProtectedGetSocketV4(int handle);
  extern int awgProtectedGetSocketV6(int handle);
  extern char *awgProtectedGetConfig(int handle);
@@ -2388,7 +2841,9 @@ index 2d22db5..2cb79b1 100644
 +
 +int tribeDirectSplitProtect(int fd)
 +{
++	pthread_mutex_lock(&tribe_ds_lock);
 +	JavaVM *vm = tribe_ds_vm;
++	pthread_mutex_unlock(&tribe_ds_lock);
 +	JNIEnv *env = NULL;
 +	int attached = 0, ok = 0;
 +	if (!vm)
@@ -2421,7 +2876,7 @@ index 2d22db5..2cb79b1 100644
  
  JNIEXPORT jint JNICALL Java_org_amnezia_awg_GoBackend_awgTurnOn(JNIEnv *env, jclass c, jstring ifname, jint tun_fd, jstring settings)
  {
-@@ -82,6 +139,60 @@ JNIEXPORT jstring JNICALL Java_org_amnezia_awg_GoBackend_awgProtectedGetConfig(J
+@@ -82,6 +141,64 @@ JNIEXPORT jstring JNICALL Java_org_amnezia_awg_GoBackend_awgProtectedGetConfig(J
  	return ret;
  }
  
@@ -2432,9 +2887,13 @@ index 2d22db5..2cb79b1 100644
 +	jobject next = NULL;
 +	jmethodID mid = NULL;
 +	int ret;
-+	if (!tribe_ds_vm && (*env)->GetJavaVM(env, &tribe_ds_vm) != JNI_OK)
-+		tribe_ds_vm = NULL;
-+	if (enabled && protector && tribe_ds_vm) {
++	JavaVM *vm = NULL;
++	pthread_mutex_lock(&tribe_ds_lock);
++	if (!tribe_ds_vm && (*env)->GetJavaVM(env, &vm) == JNI_OK)
++		tribe_ds_vm = vm;
++	vm = tribe_ds_vm;
++	pthread_mutex_unlock(&tribe_ds_lock);
++	if (enabled && protector && vm) {
 +		jclass cls = (*env)->GetObjectClass(env, protector);
 +		if (cls) {
 +			mid = (*env)->GetMethodID(env, cls, "protect", "(I)Z");

@@ -31,7 +31,7 @@ class AwgAndroid(ConanFile):
     # AVPN (tribe.2): directsplit.go (+ JNI protect bridge, go.mod gVisor require), recorded on the tree after 0001
     # and the protected-start overlay; the recipe's patch tool takes no fuzz, so the order below is part of the pin.
     _DIRECT_SPLIT_PATCH_SHA256 = (
-        "69cb75030d5ccf1fbe02f6027ee4397640790ec0b83ca2a85c9e2be09f3d725b"
+        "19ccc1614eb1ae50f2d676a222ab4bfff658e61bf917f222d6561de66b6af409"
     )
 
     exports_sources = "files/*", "patches/*"
