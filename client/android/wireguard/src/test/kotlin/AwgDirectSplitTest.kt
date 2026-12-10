@@ -263,4 +263,54 @@ class AwgDirectSplitTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun everyStartThatAskedRewritesTheAppliedFile() {
+        // contract Addendum 3: the app reads the file on every refresh, so a start that asked - fresh, Always-on or boot
+        // replay alike (the same startVpn -> start path) - must replace a previous tunnel's result before CONNECTED;
+        // -1 when nothing was enabled; a start that did not ask never writes.
+        val dir = kotlin.io.path.createTempDirectory("awg-applied-every").toFile()
+        try {
+            val applied = File(dir, AwgDirectSplit.APPLIED_FILE)
+            val list = File(dir, AwgDirectSplit.LIST_FILE)
+            val session = AwgDirectSplit.Session(FileNative())
+            fun startAsked(): Boolean {
+                session.begin(true, dir) { true }
+                return AwgDirectSplit.recordStart(dir, true, session.confirmed())
+            }
+            // a fresh start over a previous tunnel's result
+            applied.writeText("10808\n")
+            list.writeText("77.88.8.0/24\n95.0.0.0/8\n5.0.0.0/8\n")
+            assertTrue(startAsked())
+            assertEquals("3\n", applied.readText())
+            // Always-on / boot replay of the same envelope after the switch went off: the list is gone, the file says -1
+            list.delete()
+            assertTrue(startAsked())
+            assertEquals("-1\n", applied.readText())
+            // the replay again with an emptied list: still rewritten
+            list.writeText("")
+            applied.writeText("3\n")
+            assertTrue(startAsked())
+            assertEquals("-1\n", applied.readText())
+            // libwg-go took the list but its engine does not wrap the TUN: nothing enabled
+            val unwrapped = AwgDirectSplit.Session(Recorder(engineStats = "off"))
+            unwrapped.begin(true, dir) { true }
+            applied.writeText("10808\n")
+            assertTrue(AwgDirectSplit.recordStart(dir, true, unwrapped.confirmed()))
+            assertEquals("-1\n", applied.readText())
+            // a failed start that asked
+            applied.writeText("10808\n")
+            assertTrue(AwgDirectSplit.recordStart(dir, true, AwgDirectSplit.NO_RANGES))
+            assertEquals("-1\n", applied.readText())
+            // a start that did not ask: no write - the app removed the file before its start, a replay finds none
+            applied.delete()
+            assertFalse(AwgDirectSplit.recordStart(dir, false, 10808))
+            assertFalse(AwgDirectSplit.recordStart(dir, false, AwgDirectSplit.NO_RANGES))
+            assertFalse(applied.exists())
+            // written through a temp file and a rename: no partial file, no temp left
+            assertFalse(File(dir, AwgDirectSplit.APPLIED_FILE + ".tmp").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

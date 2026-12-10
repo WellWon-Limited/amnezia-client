@@ -210,6 +210,8 @@ open class Wireguard : Protocol() {
     ) {
         if (!stopExistingVpn && tunnelHandle != -1) {
             Log.w(TAG, "Tunnel already up")
+            // AVPN (§28-A, contract Addendum 3): a start that asked still answers with what is in force now
+            AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, AwgDirectSplit.session.confirmed())
             return
         }
 
@@ -257,8 +259,9 @@ open class Wireguard : Protocol() {
         // applied for the app's «sites go direct» fact - before the first handshake, so before "connected" (Astra F2).
         if (stopExistingVpn) {
             AwgDirectSplit.session.pathChanged()?.let { Log.i(TAG, "direct_split path_changed reset=$it") }
-        } else if (directSplitWanted) {
-            AwgDirectSplit.recordApplied(context.filesDir, AwgDirectSplit.session.confirmed())
+        } else {
+            // contract Addendum 3: every start that asked, Always-on and boot replays included; never one that did not
+            AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, AwgDirectSplit.session.confirmed())
         }
         launchStatusJob()
     }
@@ -318,7 +321,7 @@ open class Wireguard : Protocol() {
     // failed records "nothing applied", so no older result answers for it.
     private fun endDirectSplit(failedStart: Boolean = false) {
         AwgDirectSplit.session.end()?.let { Log.i(TAG, "direct_split stats $it") }
-        if (failedStart && directSplitWanted) AwgDirectSplit.recordApplied(context.filesDir, AwgDirectSplit.NO_RANGES)
+        if (failedStart) AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, AwgDirectSplit.NO_RANGES)
     }
 
     override fun stopVpn() {

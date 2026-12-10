@@ -394,16 +394,25 @@ has "$wg" 'directSplitWanted = AwgDirectSplit.wanted(config)' \
 before "$wg" 'AwgDirectSplit.session.begin(' 'GoBackend.awgTurnOn(' || bad "R14: the list reaches libwg-go before awgTurnOn"
 before "$wg" 'GoBackend.awgTurnOn(' 'AwgDirectSplit.session.pathChanged()' \
     || bad "R14 (PR #28 Neon F1): the reconnect resets the direct flows only after the new TUN is attached"
-has "$wg" 'AwgDirectSplit.recordApplied(context.filesDir, AwgDirectSplit.session.confirmed())' \
-    && before "$wg" 'AwgDirectSplit.recordApplied(context.filesDir, AwgDirectSplit.session.confirmed())' 'launchStatusJob()' \
-    || bad "R14 (PR #28 F2): a new session records what libwg-go applied before the status job can report connected"
+# contract Addendum 3: every start that asked (re)writes the applied file before the status job can report CONNECTED -
+# the start path, the already-up path and every failed start; the only writer is recordStart, gated by the start's ask
+wgStart="$(printf '%s\n' "$wg" | awk '/    private fun start\(/ { on = 1 } on { print } on && /^    }$/ { exit }')"
+[ "$(count "$wg" 'AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, ')" -eq 3 ] \
+    && ! has "$wg" 'AwgDirectSplit.recordApplied(' \
+    && before "$wgStart" 'AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, AwgDirectSplit.session.confirmed())' 'launchStatusJob()' \
+    && ! printf '%s\n' "$wgStart" | awk '/launchStatusJob\(\)/ { after = 1; next } after && /AwgDirectSplit\.recordStart\(/ { late = 1 } END { exit !late }' \
+    && has "$wg" 'if (failedStart) AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, AwgDirectSplit.NO_RANGES)' \
+    && has "$wg" 'directSplitWanted = AwgDirectSplit.wanted(config)' \
+    && has "$wg" '        start(wireguardConfig, vpnBuilder, protect)' \
+    || bad "R14 (PR #28 F2, Addendum 3): every start that asked records what libwg-go applied (-1 when nothing) before CONNECTED, never one that did not"
 has "$wg" 'if (!started) endDirectSplit(failedStart = true)' \
     || bad "R14 (PR #28 F7): every unsuccessful start ends the split"
 stopv="$(printf '%s\n' "$wg" | awk '/override fun stopVpn\(\)/ { on = 1 } on { print } on && /^    }$/ { exit }')"
 has "$stopv" 'endDirectSplit()' && before "$stopv" '            turnOffVpn()' '        } finally {' \
     || bad "R14 (PR #28 Neon F3): stopVpn turns the tunnel off, then ends the split"
 for t in 'fun switchOffMakesNoNativeCall()' 'fun confirmedOnlyWhenTheEngineWrapsTheTunnel()' 'fun appliedResultIsRecordedForTheApp()' \
-    'fun replayWithoutListGetsThePlainResolvers()' 'fun maskKeptWhileTheLoadedListSendsTheResolversDirect()' 'fun alwaysOnReplayAfterSwitchOff()'; do
+    'fun replayWithoutListGetsThePlainResolvers()' 'fun maskKeptWhileTheLoadedListSendsTheResolversDirect()' 'fun alwaysOnReplayAfterSwitchOff()' \
+    'fun everyStartThatAskedRewritesTheAppliedFile()'; do
     grep -qF "$t" "$CLIENT/android/wireguard/src/test/kotlin/AwgDirectSplitTest.kt" || bad "R14: AwgDirectSplitTest keeps $t"
 done
 P2="$CLIENT/../recipes/awg-android/patches/0002-tribe-userspace-direct-split.patch"

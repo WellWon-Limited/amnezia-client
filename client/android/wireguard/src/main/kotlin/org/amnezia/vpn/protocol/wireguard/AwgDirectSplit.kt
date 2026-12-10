@@ -96,6 +96,16 @@ object AwgDirectSplit {
         return runCatching { java.net.InetAddress.getByName(s).address }.getOrNull()
     }
 
+    /**
+     * Contract Addendum 3: the one write of a start's applied result. A start that asked ([wanted]) - a fresh connect,
+     * an Always-on or boot replay of the saved envelope alike - (re)writes the file atomically with what libwg-go
+     * confirmed, -1 when nothing was enabled (no list after a switch-off, a failed start), so the app never reads a
+     * previous tunnel's result; called before the status job can report CONNECTED. A start that did not ask writes
+     * nothing (the app removed the file before its own start). Returns whether the file was written.
+     */
+    fun recordStart(filesDir: File, wanted: Boolean, result: Int): Boolean =
+        wanted && recordApplied(filesDir, if (result > 0) result else NO_RANGES)
+
     /** The libwg-go calls (GoBackend); a seam for the unit tests. */
     interface Native {
         fun set(listPath: String, enabled: Boolean, protector: DirectSplitProtector?): Int
