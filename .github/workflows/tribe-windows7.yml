@@ -431,8 +431,18 @@ jobs:
         $svc = Get-Service -Name 'Tribe-service'
         Write-Host "Tribe-service before uninstall: $($svc.Status)"
         if ($svc.Status -ne 'Stopped') {
-          Stop-Service -Name 'Tribe-service' -Force
-          $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+          # Same order as the installer's own stop (controlscript.js stopTribeServicesBeforeInstall): sc stop, then
+          # kill the process if the service did not stop. The sc answer is logged, not judged.
+          & sc.exe stop Tribe-service | Out-Host
+          Write-Host "sc stop exit: $LASTEXITCODE"
+          try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30)) } catch { Write-Host "not stopped after 30 s: $($_.Exception.Message)" }
+          $svc.Refresh()
+          if ($svc.Status -ne 'Stopped') {
+            Write-Host "Tribe-service still $($svc.Status): Stop-Process"
+            Stop-Process -Name 'Tribe-service' -Force
+            Start-Sleep -Seconds 2
+          }
+          $global:LASTEXITCODE = 0
         }
         $p = Start-Process -FilePath (Join-Path $dir 'maintenancetool.exe') -ArgumentList @('purge', '--default-answer', '--confirm-command') -PassThru -Wait -NoNewWindow
         if ($p.ExitCode) { throw "uninstall exit $($p.ExitCode)" }
