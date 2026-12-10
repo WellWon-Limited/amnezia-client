@@ -418,15 +418,19 @@ static void dnsMaskOnlyByCore()
             const RuSplitDecision off = applied(android, false, mode, b, li, ru, xray, provider, written);
             CHECK(!ruDnsMaskOnlyByCore(bypassSitesOn(mode, b), off)); // switch off: the envelope as before
             const RuSplitDecision on = applied(android, true, mode, b, li, ru, xray, provider, written);
-            CHECK(ruDnsMaskOnlyByCore(bypassSitesOn(mode, b), on)
-                  == (!bypassSitesOn(mode, b) && on.mech == RuSplitMech::Core && on.sitesDirect));
+            // Core writes no OS site route on any budget (Android <= 12 included): the key follows Core (Neon F3)
+            CHECK(ruDnsMaskOnlyByCore(bypassSitesOn(mode, b), on) == (on.mech == RuSplitMech::Core && on.sitesDirect));
+            if (on.mech == RuSplitMech::Core)
+                CHECK(!ruSplitStoreWrite(on).setExceptSites && !ruSplitStoreWrite(on).splitEnabled);
             if (ruDnsMaskOnlyByCore(bypassSitesOn(mode, b), on))
                 CHECK(ruSitesDirectForDns(bypassSitesOn(mode, b), on)); // only where the mask is on at all
         }
     }
     const RuSplitDecision core = applied(true, true, true, 0, true, false, true, false, listOf(true, 10858, true, true));
     CHECK(ruDnsMaskOnlyByCore(false, core));
-    CHECK(!ruDnsMaskOnlyByCore(true, core)); // OS routes carry the pair: no fallback key (Android <= 12)
+    CHECK(ruDnsMaskOnlyByCore(true, core)); // Android <= 12 (a route budget): Core still writes no route - the key too
+    CHECK(!ruDnsMaskOnlyByCore(true, applied(true, false, true, kRouteBudgetUnlimited, true, false, true, false,
+                                              listOf(true, 10858, true, true)))); // switch off: OS routes, no key
     // lane B: an own AmneziaWG Core start carries the plain resolvers the same way (Wireguard.kt settles them)
     const RuSplitDecision awgCore = applied(true, true, true, 0, true, false, false, false, listOf(true, 10858, true, true));
     CHECK(awgCore.mech == RuSplitMech::Core);

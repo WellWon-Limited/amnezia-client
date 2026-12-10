@@ -201,9 +201,13 @@ inline bool ruSitesDirectForDns(bool routeSitesOn, const RuSplitDecision &d)
 // resolvers of a plain start too (envelope key directSplitDns), and the tunnel side keeps the RU pair only while the list
 // it really loaded sends that pair direct (XrayDirectSplit.kt settleDns). A replayed envelope after the switch went off
 // (no list on disk) gets the plain resolvers, as a fresh start would.
-inline bool ruDnsMaskOnlyByCore(bool routeSitesOn, const RuSplitDecision &d)
+// Final review of PR #28 (Neon F3): Core writes no OS site route on ANY Android (ruSplitStoreWrite: setExceptSites and
+// splitEnabled only for SystemRoutes), so on Android <= 12 too - where the route budget would allow the routes
+// (routeSitesOn) - the mask stands on the core rule alone; the fallback key follows Core, not the SDK. routeSitesOn is
+// kept for the callers' clarity.
+inline bool ruDnsMaskOnlyByCore(bool /*routeSitesOn*/, const RuSplitDecision &d)
 {
-    return !routeSitesOn && d.mech == RuSplitMech::Core && d.sitesDirect;
+    return d.mech == RuSplitMech::Core && d.sitesDirect;
 }
 
 // The store write of a decision (VpnConnectionTunnelControl::applyRuSplit): the split mode and the flag
