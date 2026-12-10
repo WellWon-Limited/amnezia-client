@@ -141,7 +141,7 @@ object XrayDirectSplit {
         fun hexGroups(part: String): List<String>? {
             if (part.isEmpty()) return emptyList()
             val g = part.split(':')
-            return if (g.all { it.length in 1..4 && it.all { c -> c.isDigit() || c.lowercaseChar() in 'a'..'f' } }) g else null
+            return if (g.all { it.length in 1..4 && it.all { c -> c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F' } }) g else null
         }
         return if (doubles.size == 2) {
             val head = hexGroups(doubles[0]) ?: return false

@@ -45,7 +45,8 @@ class XrayDirectSplitTest {
             assertTrue(XrayDirectSplit.isValidRange(ok), "valid: $ok")
         }
         for (bad in listOf("256.1.1.1", "1.2.3", "1.2.3.4/", "1.2.3.4/-1", "01.2.3.4", "1.2.3.4/33", "2a00::/129",
-                           "1::2::3", "2001:db8:0:0:0:0:0:0:1", "fe80::1%wlan0", "ya.ru", "1.2.3.4/8/8", ":::", "12345::")) {
+                           "1::2::3", "2001:db8:0:0:0:0:0:0:1", "fe80::1%wlan0", "ya.ru", "1.2.3.4/8/8", ":::", "12345::",
+                           "\u0661::1", "2a00:\u0660::/29", "\uFF11.2.3.4")) { // non-ASCII digits (Neon F4)
             assertFalse(XrayDirectSplit.isValidRange(bad), "invalid: $bad")
         }
     }
