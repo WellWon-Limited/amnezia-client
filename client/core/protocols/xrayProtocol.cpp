@@ -668,16 +668,22 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                         qCritical() << "Failed to enable peer traffic";
                         return ErrorCode::InternalError;
                     }
-                    // AVPN (review of PR #27, F1 + follow-up F1): the engine's fact follows what the SERVICE did with the
+                    // AVPN (review of PR #27, F1 + follow-ups): the engine's fact follows what the SERVICE did with the
                     // ranges - startSession ran inside enablePeerTraffic: a refused peer transaction (kill switch), refused
-                    // ranges or no adapter LUID left no seeding session. No ranges handed = a full tunnel.
+                    // ranges or no adapter LUID left no seeding session. Applied only once routes are really placed: right
+                    // here the seeding has not run yet (not applied); VpnConnectionTunnelControl::pollXrayRuntimeStatus
+                    // follows it from then on (a refused deferred permit = not applied). No ranges handed = a full tunnel.
                     if (m_routeMode == amnezia::RouteMode::VpnAllExceptSites) {
                         bool placed = false;
+                        bool seeding = false;
                         if (!avpnRanges.isEmpty()) {
                             auto split = iface->xrayRuntimeStatus(QString());
-                            placed = split.waitForFinished() && avpn::winxray::splitPlaced(split.returnValue());
+                            if (split.waitForFinished()) {
+                                placed = avpn::winxray::splitPlaced(split.returnValue());
+                                seeding = avpn::winxray::splitSeeding(split.returnValue());
+                            }
                         }
-                        if (!avpnRanges.isEmpty() && !placed)
+                        if (!avpnRanges.isEmpty() && !seeding)
                             qWarning().noquote() << "[xray] RU split: the service seeds no range for this session - full tunnel";
                         avpn::RuSplitAppliedStore::set(placed ? avpn::RuSplitApplied::Applied : avpn::RuSplitApplied::NotApplied);
                     }

@@ -976,44 +976,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         // The live fact «RU sites go direct in this session» (DirectSplitList.h sessionSitesDirect, every platform): the
         // main screen's caption, and on Android where the sites go direct without OS routes (the userspace split). Before
         // the RU-sites check so its connected edge sees the fresh value.
-        {
-            // Review of PR #27 (F1): the APPLIED result of the running start, not the decision before it - a start that
-            // handed the list to the tunnel as a file counts once the tunnel confirmed it (applied file: Android Xray.kt,
-            // iOS extension); macOS/Windows XrayProtocol report placed or missing routes into the same store.
-            const QJsonObject rep = m_tunnel.lastConfigReport();
-#if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
-            // Follow-up review (F3): on Android also for a session this process did not start (empty report: the app's
-            // process restarted while the service kept the tunnel) - the file then belongs to the running session
-            // (VpnConnectionTunnelControl::invokeConnect removes it before every start).
-#if defined(Q_OS_ANDROID)
-            const bool readApplied = rep.isEmpty() || rep.value(QStringLiteral("userspace_split")).toBool();
-#else
-            const bool readApplied = rep.value(QStringLiteral("userspace_split")).toBool();
-#endif
-            if (st == QLatin1String("connected") && readApplied
-                && avpn::RuSplitAppliedStore::get() == avpn::RuSplitApplied::Unknown) {
-#if defined(Q_OS_ANDROID)
-                const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-#else
-                const QString dir = TribeJournalIos_appGroupDir();
-#endif
-                QFile f(dir + QLatin1Char('/') + QLatin1String(avpn::kDirectSplitAppliedFile));
-                if (!dir.isEmpty() && f.open(QIODevice::ReadOnly)) {
-                    if (const auto applied = avpn::directSplitAppliedFrom(f.read(64)))
-                        avpn::RuSplitAppliedStore::set(*applied);
-                } else if (rep.isEmpty()) {
-                    // an adopted session without the file did not ask for the core split - read once, not at every change
-                    avpn::RuSplitAppliedStore::set(avpn::RuSplitApplied::NotApplied);
-                }
-            }
-#endif
-            const bool direct = st == QLatin1String("connected")
-                && avpn::liveSitesDirect(rep, avpn::RuSplitAppliedStore::get(), avpn::bypassModeOn());
-            if (direct != m_ruSitesDirectNow) {
-                m_ruSitesDirectNow = direct;
-                emit bypassMasterOnChanged();
-            }
-        }
+        refreshRuSitesDirectNow(st);
         if (m_ruSentinel)
             m_ruSentinel->onTunnelStateChanged(st);
         if (m_docPhase == DoctorPhase::Idle) // во время Доктора фаза "doctor" приоритетнее
@@ -4935,6 +4898,9 @@ void AvpnEngineQml::onTick()
     // relaunch the session metadata often arrives after the first Connected (the card had no server name, the
     // Scanner showed «VPN не подключён»).
     identifyAdoptedSession();
+    // Final follow-up of PR #27 review (F1, R3): the RU split's applied result can change without an engine change (the
+    // Windows service's seeding, an Android Always-on restart) - the live fact follows it on every tick.
+    refreshRuSitesDirectNow(state());
     // AVPN upstream nodes: the lease owner's due work (macOS renewals, a provisional seat's retries and
     // deadline) and the standby pack's refresh ride on this existing tick - no timer of their own. Before
     // the health gates: a renewal is due whatever the health sampling does.
@@ -10829,6 +10795,46 @@ void AvpnEngineQml::setBypassMasterOn(bool on)
 bool AvpnEngineQml::bypassMasterOn() const
 {
     return avpn::bypassMasterOn();
+}
+
+// The live fact «RU sites go direct in this session» (DirectSplitList.h liveSitesDirect, every platform): the main
+// screen's caption, the Doctor's RU stages and the RU-sites check. Called on every engine change and on every health tick
+// (the applied result can change without one: a Windows service seeding in the background, an Android Always-on restart
+// of the tunnel the app did not start). Review of PR #27 (F1): the APPLIED result of the running start, not the decision
+// before it. Final follow-up (R3): on Android and iOS the tunnel side's applied file is read on EVERY call while connected
+// - never a cached first answer: a replay by the system rewrites it (Xray.kt writes each start that asked, -1 included),
+// and the app removes it before each start it makes. Windows: VpnConnectionTunnelControl::pollXrayRuntimeStatus follows
+// the service's seeding (F1 of the final follow-up); macOS: XrayProtocol.
+void AvpnEngineQml::refreshRuSitesDirectNow(const QString &st)
+{
+    const bool connected = st == QLatin1String("connected");
+    const QJsonObject rep = m_tunnel.lastConfigReport();
+#if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
+    // Android: also a session this process did not start (empty report: the app's process restarted while the service
+    // kept the tunnel; review F3) - the file then belongs to the running session.
+#if defined(Q_OS_ANDROID)
+    const bool adopted = rep.isEmpty();
+#else
+    const bool adopted = false;
+#endif
+    if (connected && (adopted || rep.value(QStringLiteral("userspace_split")).toBool())) {
+#if defined(Q_OS_ANDROID)
+        const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+#else
+        const QString dir = TribeJournalIos_appGroupDir();
+#endif
+        std::optional<QByteArray> text;
+        QFile f(dir + QLatin1Char('/') + QLatin1String(avpn::kDirectSplitAppliedFile));
+        if (!dir.isEmpty() && f.open(QIODevice::ReadOnly))
+            text = f.read(64);
+        avpn::RuSplitAppliedStore::set(avpn::appliedFromFile(text, adopted));
+    }
+#endif
+    const bool direct = connected && avpn::liveSitesDirect(rep, avpn::RuSplitAppliedStore::get(), avpn::bypassModeOn());
+    if (direct != m_ruSitesDirectNow) {
+        m_ruSitesDirectNow = direct;
+        emit bypassMasterOnChanged();
+    }
 }
 
 bool AvpnEngineQml::bypassSitesDirect() const
