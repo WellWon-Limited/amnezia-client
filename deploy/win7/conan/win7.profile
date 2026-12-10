@@ -5,3 +5,11 @@
 [replace_tool_requires]
 go/1.26.0: go/1.26.11-win7.1
 go/1.27.4: go/1.27.4-win7.1
+
+# GOTOOLCHAIN=local: a go.mod that asks for a newer Go fails the build instead of making the go command fetch a
+# stock toolchain (whose binaries need Windows 10). -modcacherw: the module cache in a build folder stays
+# deletable, so a later forced rebuild or "conan cache clean" can remove it. A recipe that defines GOFLAGS
+# itself keeps its own value.
+[buildenv]
+GOTOOLCHAIN=local
+GOFLAGS=-modcacherw

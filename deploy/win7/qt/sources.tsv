@@ -1,4 +1,4 @@
-# Sources of the Qt build for the Windows 7 line (make-qt.ps1). name<TAB>url<TAB>sha256
+# Sources of the Qt build for the Windows 7 line (make-qt.ps1). name<TAB>url<TAB>sha256 (git+ url: full commit id)
 # Qt 6.8.5 open-source submodules: md5 checked against download.qt.io/archive/qt/6.8/6.8.5/submodules/md5sums.txt
 # on 2026-12-10, sha256 computed then. qt6windows7 = crystalidea/qt6windows7 at b3f0502 (2026-12-03), the
 # qtbase backport for 6.8.5 (the newest Qt it supports).
@@ -9,4 +9,4 @@ qtdeclarative	https://download.qt.io/archive/qt/6.8/6.8.5/submodules/qtdeclarati
 qtremoteobjects	https://download.qt.io/archive/qt/6.8/6.8.5/submodules/qtremoteobjects-everywhere-opensource-src-6.8.5.zip	c398e675b91303167bbb54cf1d6508a99b24334c23d4041777f110511bfcfac5
 qt5compat	https://download.qt.io/archive/qt/6.8/6.8.5/submodules/qt5compat-everywhere-opensource-src-6.8.5.zip	5d72b8120aab71553104a8d15b03a6a4e3b76d81b674a20bf16f9d9fbc5c4c37
 qttools	https://download.qt.io/archive/qt/6.8/6.8.5/submodules/qttools-everywhere-opensource-src-6.8.5.zip	7b4acb7af8450f076e28522c3ec7b4844289c2adf00d6d55d2e8c226c6684c2d
-qt6windows7	https://codeload.github.com/crystalidea/qt6windows7/zip/b3f050297ff255be6a4c9f24fb8efcbff0a5de03	6e9045dac495643bd309a512d3e77b8493496582d6303656c4e73aa4f91f0205
+qt6windows7	git+https://github.com/crystalidea/qt6windows7.git	b3f050297ff255be6a4c9f24fb8efcbff0a5de03

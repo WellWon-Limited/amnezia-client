@@ -4,7 +4,10 @@
 # the backport exists up to 6.8.5 only, and its 6.8.4+ fixes (DPI scaling on 7, blank text on 8/8.1) are
 # needed. Release, shared, MSVC (run inside the developer prompt of the pinned toolset), OpenSSL loaded at
 # run time like the official binaries (the app ships its own libssl-3-x64.dll).
-# Every download is checked against sources.tsv. (Not named build-*: the fork's .gitignore drops *build-*.) Only the modules the client and the service use are built.
+# TLS: only the OpenSSL backend is built (FEATURE_schannel=OFF). Windows 7 Schannel has TLS 1.2 off by default
+# and no TLS 1.3, so a silent fall-back to it would break every API call there while a Windows 10+ runner
+# stays green; without the Schannel plugin a missing OpenSSL is a loud failure instead.
+# Every download is checked against sources.tsv (a zip by sha256, a git source by its full commit id). (Not named build-*: the fork's .gitignore drops *build-*.) Only the modules the client and the service use are built.
 param(
     [Parameter(Mandatory = $true)][string]$Prefix,
     [Parameter(Mandatory = $true)][string]$Work,
@@ -26,6 +29,19 @@ $sources = Get-Content (Join-Path $here 'sources.tsv') | Where-Object { $_ -and 
 foreach ($d in 'dl', 's', 'b') { New-Item -ItemType Directory -Force -Path (Join-Path $Work $d) | Out-Null }
 
 foreach ($s in $sources) {
+    if ($s.Url.StartsWith('git+')) {
+        # A git source is fetched at its full commit id and checked out detached: unlike a generated
+        # codeload zip, the commit id is immutable.
+        $dst = Join-Path $Work "s\$($s.Name)\src"
+        if (Test-Path (Split-Path -Parent $dst)) { Remove-Item -Recurse -Force (Split-Path -Parent $dst) }
+        New-Item -ItemType Directory -Force -Path $dst | Out-Null
+        Invoke-Checked "git init $($s.Name)" { git -C $dst init -q }
+        Invoke-Checked "git fetch $($s.Name)" { git -C $dst fetch -q --depth 1 $s.Url.Substring(4) $s.Sha256 }
+        Invoke-Checked "git checkout $($s.Name)" { git -C $dst -c advice.detachedHead=false checkout -q FETCH_HEAD }
+        $head = (git -C $dst rev-parse HEAD).Trim()
+        if ($head -ne $s.Sha256) { throw "$($s.Name): HEAD $head, expected $($s.Sha256)" }
+        continue
+    }
     $zip = Join-Path $Work "dl\$($s.Name).zip"
     if (-not (Test-Path $zip)) {
         Invoke-Checked "download $($s.Name)" { curl.exe -fsSL --retry 5 --retry-delay 10 -o $zip $s.Url }
@@ -62,10 +78,17 @@ $commonCmake = @('-DQT_BUILD_EXAMPLES=OFF', '-DQT_BUILD_TESTS=OFF')
 $b = Join-Path $Work 'b\qtbase'
 Invoke-Checked 'configure qtbase' {
     cmake -G Ninja -S $qtbase -B $b "-DCMAKE_INSTALL_PREFIX=$Prefix" -DCMAKE_BUILD_TYPE=Release `
-        -DINPUT_openssl=runtime "-DOPENSSL_ROOT_DIR=$OpenSslRoot" @commonCmake
+        -DFEATURE_openssl=ON -DFEATURE_openssl_runtime=ON -DFEATURE_openssl_linked=OFF -DFEATURE_schannel=OFF `
+        "-DOPENSSL_ROOT_DIR=$OpenSslRoot" @commonCmake
 }
 Invoke-Checked 'build qtbase' { cmake --build $b --parallel }
 Invoke-Checked 'install qtbase' { cmake --install $b }
+$tls = Join-Path $Prefix 'plugins\tls'
+if (-not (Test-Path (Join-Path $tls 'qopensslbackend.dll'))) { throw 'qtbase built without the OpenSSL TLS backend' }
+if (Test-Path (Join-Path $tls 'qschannelbackend.dll')) { throw 'qtbase built the Schannel TLS backend (must be off)' }
+$opensslv = Get-Content (Join-Path $OpenSslRoot 'include\openssl\opensslv.h') -Raw
+$opensslHeaders = [regex]::Match($opensslv, 'OPENSSL_FULL_VERSION_STR\s+"([^"]+)"').Groups[1].Value
+if (-not $opensslHeaders.StartsWith('3.')) { throw "OpenSSL headers at $OpenSslRoot are '$opensslHeaders', expected 3.x" }
 $toolchain = Join-Path $Prefix 'lib\cmake\Qt6\qt.toolchain.cmake'
 
 $modules = [ordered]@{
@@ -94,7 +117,9 @@ $cl = (cmd /c 'cl 2>&1' | Select-Object -First 1) -join ''
 $info = @(
     'Qt 6.8.5 for Tribe for Windows 7 (deploy/win7/qt/make-qt.ps1)',
     "compiler: $cl",
-    "backport: $((Get-Item (Get-Src 'qt6windows7')).Name)",
+    "backport: $(($sources | Where-Object Name -eq 'qt6windows7').Sha256)",
+    "windows sdk: $env:WindowsSDKVersion",
+    "openssl headers: $opensslHeaders (runtime loading; TLS plugins: $((Get-ChildItem $tls -Name) -join ', '))",
     "modules: qtbase $($modules.Keys -join ' ')"
 )
 Set-Content -Path (Join-Path $Prefix 'tribe-win7-qt.txt') -Value $info -Encoding utf8

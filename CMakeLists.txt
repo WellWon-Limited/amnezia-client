@@ -37,7 +37,10 @@ if(AVPN_WIN7)
     if(NOT WIN32)
         message(FATAL_ERROR "AVPN_WIN7 is a Windows-only build line")
     endif()
-    add_compile_definitions(AVPN_WIN7=1)
+    # Windows 7 headers: a Windows 8+ declaration fails at compile time instead of reaching the import check
+    # (and no newer struct layout - cbSize - is passed to a Windows 7 API). A file that resolves a newer API
+    # at run time opts back in locally (client/platforms/windows/daemon/dnsutilswindows.cpp).
+    add_compile_definitions(AVPN_WIN7=1 _WIN32_WINNT=0x0601 WINVER=0x0601)
 endif()
 
 # trigger conan to kick off `conan install` globally
