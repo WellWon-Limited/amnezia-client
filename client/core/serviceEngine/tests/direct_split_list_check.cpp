@@ -1,0 +1,223 @@
+// Android userspace RU split (CONNECT-INVARIANTS §28 on Android; DirectSplitList.h + RuSplitPolicy.h RuSplitMech::Core):
+//   D1  the list file's text: one range per line, trailing newline, the order given, blanks dropped - the iOS format
+//       (ios_controller.mm writeDirectSplitList), and the line count the state records;
+//   D2  the atomic write lands exactly that text (QSaveFile) and a write into a missing directory reports false;
+//   D3  the gate of the core mechanism (directSplitCoreApplies): only Android, the server switch on, an OWN Xray start
+//       (never a provider session, never AmneziaWG - lane B), a written non-empty list that matches the switches of
+//       this start; every other combination of the 2^7 inputs is false;
+//   D4  flag gate + switch-off parity end to end: with the server switch off (or off Android) the decision of every start
+//       (RuSplitPolicy.h) and its store write are byte-identical to the decision without the input; with it on, an own
+//       Android Xray start takes Core (split_mech "core", sites_direct by the mode itself, NO site route in the store)
+//       while a provider start on the same device keeps its routes;
+//   D5  the live fact (sessionSitesDirect): split on AND sites direct; Li Auto alone, an empty report, the mode off - false.
+// Run: tests/build_direct_split_list.sh (QtCore + QtNetwork, no network).
+#include "DirectSplitList.h"
+#include "RuSplitPolicy.h"
+#include "BypassMaster.h"
+
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
+
+#include <cstdio>
+
+static int g_checks = 0;
+static int g_failed = 0;
+#define CHECK(cond)                                                                                                    \
+    do {                                                                                                               \
+        ++g_checks;                                                                                                    \
+        if (!(cond)) {                                                                                                 \
+            ++g_failed;                                                                                                \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                       \
+        }                                                                                                              \
+    } while (0)
+
+using namespace avpn;
+
+static void listText()
+{
+    const QStringList ranges{QStringLiteral("5.8.0.0/16"), QStringLiteral(" 2a00:1fa0::/29 "), QString(),
+                             QStringLiteral("1.2.3.4")};
+    const QByteArray text = directSplitListText(ranges);
+    CHECK(text == QByteArray("5.8.0.0/16\n2a00:1fa0::/29\n1.2.3.4\n"));
+    CHECK(directSplitListLines(text) == 3);
+    CHECK(directSplitListText({}).isEmpty());
+    CHECK(directSplitListLines(QByteArray()) == 0);
+    CHECK(QString::fromLatin1(kDirectSplitListFile) == QLatin1String("direct-split.txt")); // Xray.kt LIST_FILE
+    CHECK(kAndroidUserspaceSplitFlag == QLatin1String("android_userspace_split"));
+}
+
+static void atomicWrite()
+{
+    QTemporaryDir dir;
+    CHECK(dir.isValid());
+    const QString path = dir.path() + QStringLiteral("/direct-split.txt");
+    QStringList big;
+    for (int i = 0; i < 10850; ++i)
+        big << QStringLiteral("10.%1.%2.0/24").arg(i / 256).arg(i % 256);
+    const QByteArray text = directSplitListText(big);
+    CHECK(writeDirectSplitListFile(path, text));
+    QFile f(path);
+    CHECK(f.open(QIODevice::ReadOnly));
+    CHECK(f.readAll() == text);
+    f.close();
+    CHECK(directSplitListLines(text) == 10850);
+    // rewritten with a shorter list: exactly the new text (no tail of the old one)
+    CHECK(writeDirectSplitListFile(path, QByteArray("1.2.3.4\n")));
+    QFile g(path);
+    CHECK(g.open(QIODevice::ReadOnly) && g.readAll() == QByteArray("1.2.3.4\n"));
+    CHECK(!writeDirectSplitListFile(dir.path() + QStringLiteral("/no/such/dir/direct-split.txt"), text));
+}
+
+static DirectSplitListState listOf(bool written, int ranges, bool sites, bool liAuto)
+{
+    DirectSplitListState s;
+    s.written = written;
+    s.ranges = ranges;
+    s.sites = sites;
+    s.liAuto = liAuto;
+    return s;
+}
+
+static void gate()
+{
+    int truths = 0;
+    for (int bits = 0; bits < 128; ++bits) {
+        const bool android = bits & 1, flag = bits & 2, xray = bits & 4, provider = bits & 8, written = bits & 16;
+        const bool sitesMode = bits & 32, liAuto = bits & 64;
+        const DirectSplitListState list = listOf(written, written ? 10850 : 0, sitesMode, liAuto);
+        const bool got = directSplitCoreApplies(android, flag, xray, provider, list, sitesMode, liAuto);
+        const bool want = android && flag && xray && !provider && written && (sitesMode || liAuto);
+        CHECK(got == want);
+        truths += got ? 1 : 0;
+    }
+    CHECK(truths == 3); // sites only, Li Auto only, both
+    // a list written for other switches is never used (it would send a range direct the user did not ask for)
+    CHECK(!directSplitCoreApplies(true, true, true, false, listOf(true, 10850, true, true), false, true));
+    CHECK(!directSplitCoreApplies(true, true, true, false, listOf(true, 8, false, true), true, true));
+    CHECK(!directSplitCoreApplies(true, true, true, false, listOf(true, 0, true, true), true, true)); // empty list
+    CHECK(directSplitCoreApplies(true, true, true, false, listOf(true, 10858, true, true), true, true));
+}
+
+static RuSplitInputs inputs(bool sites, bool li, bool ru, bool xray, bool provider, RuSplitPlatform p)
+{
+    RuSplitInputs in;
+    in.sitesOn = sites;
+    in.liAutoOn = li;
+    in.ruExit = ru;
+    in.xray = xray;
+    in.provider = provider;
+    in.platform = p;
+    return in;
+}
+
+static bool same(const RuSplitDecision &a, const RuSplitDecision &b)
+{
+    return a.mech == b.mech && a.off == b.off && a.sitesDirect == b.sitesDirect && a.liAutoDirect == b.liAutoDirect;
+}
+
+// What applyRuSplit does (VpnConnectionTunnelControl.cpp): the inputs as before, then - on Android only - the core
+// mechanism when the gate holds, with the sites following the mode itself.
+static RuSplitDecision applied(bool android, bool flag, bool modeOn, int budget, bool li, bool ru, bool xray, bool provider,
+                               const DirectSplitListState &list)
+{
+    RuSplitInputs in = inputs(bypassSitesOn(modeOn, budget), li, ru, xray, provider,
+                              android ? RuSplitPlatform::Android : RuSplitPlatform::AppleNe);
+    if (android && directSplitCoreApplies(true, flag, xray, provider, list, modeOn, li)) {
+        in.sitesOn = modeOn;
+        in.coreList = true;
+    }
+    return ruSplitDecide(in);
+}
+
+static void parity()
+{
+    // D4a: switch off (and every platform but Android): byte-identical to the decision without the input
+    const int budgets[] = {0, 500, kRouteBudgetUnlimited};
+    for (int bits = 0; bits < 64; ++bits) {
+        const bool mode = bits & 1, li = bits & 2, ru = bits & 4, xray = bits & 8, provider = bits & 16, android = bits & 32;
+        if (provider && !xray)
+            continue;
+        for (int b : budgets) {
+            const RuSplitPlatform p = android ? RuSplitPlatform::Android : RuSplitPlatform::AppleNe;
+            const RuSplitDecision before = ruSplitDecide(inputs(bypassSitesOn(mode, b), li, ru, xray, provider, p));
+            const DirectSplitListState written = listOf(true, 10850, mode, li);
+            const RuSplitDecision off = applied(android, /*flag=*/false, mode, b, li, ru, xray, provider, written);
+            CHECK(same(off, before));
+            const RuSplitStoreWrite w0 = ruSplitStoreWrite(before), w1 = ruSplitStoreWrite(off);
+            CHECK(w0.setExceptSites == w1.setExceptSites && w0.splitEnabled == w1.splitEnabled);
+            // flag on but no list (seed not run / write failed): also the decision before
+            CHECK(same(applied(android, true, mode, b, li, ru, xray, provider, DirectSplitListState{}), before));
+            // flag on off Android: the decision before
+            if (!android)
+                CHECK(same(applied(false, true, mode, b, li, ru, xray, provider, written), before));
+            // a provider session and AmneziaWG on Android with the flag: the decision before (routes / apps layer)
+            if (android && (provider || !xray))
+                CHECK(same(applied(true, true, mode, b, li, ru, xray, provider, written), before));
+        }
+    }
+
+    // D4b: Android 13+ (budget 0), the mode on, Li Auto on, own Xray, flag on, the list written for these switches
+    const DirectSplitListState list = listOf(true, 10858, true, true);
+    const RuSplitDecision core = applied(true, true, true, 0, true, false, true, false, list);
+    CHECK(core.mech == RuSplitMech::Core && core.on() && core.sitesDirect && core.liAutoDirect);
+    const RuSplitStoreWrite w = ruSplitStoreWrite(core);
+    CHECK(!w.splitEnabled && !w.setExceptSites); // no site route reaches the VpnService builder
+    QJsonObject r;
+    insertRuSplitReport(r, core);
+    CHECK(r.value(QStringLiteral("split_mech")).toString() == QLatin1String("core"));
+    CHECK(r.value(QStringLiteral("sites_direct")).toBool() && r.value(QStringLiteral("split_on")).toBool());
+    CHECK(!r.contains(QStringLiteral("split_off")));
+    // the same switches without the flag: Android 13+ today - sites through the VPN, Li Auto routes
+    const RuSplitDecision today = applied(true, false, true, 0, true, false, true, false, list);
+    CHECK(today.mech == RuSplitMech::SystemRoutes && !today.sitesDirect && today.liAutoDirect);
+    // an RU exit: off whatever the flag (full tunnel through Russia)
+    const RuSplitDecision ruExit = applied(true, true, true, 0, true, true, true, false, list);
+    CHECK(!ruExit.on() && ruExit.off == RuSplitOff::RuExit && !ruExit.sitesDirect);
+    // the provider session on the same device keeps the OS routes
+    const RuSplitDecision prov = applied(true, true, true, 0, true, false, true, true, list);
+    CHECK(prov.mech == RuSplitMech::SystemRoutes);
+    // coreList set by hand for a non-Android platform or a provider: ignored by the policy
+    RuSplitInputs bad = inputs(true, false, false, true, false, RuSplitPlatform::AppleNe);
+    bad.coreList = true;
+    CHECK(ruSplitDecide(bad).mech == RuSplitMech::SystemRoutes);
+    bad.platform = RuSplitPlatform::Android;
+    bad.provider = true;
+    CHECK(ruSplitDecide(bad).mech == RuSplitMech::SystemRoutes);
+    CHECK(ruSplitMechName(RuSplitMech::Core) == QLatin1String("core"));
+}
+
+static void liveFact()
+{
+    QJsonObject r;
+    CHECK(!sessionSitesDirect(r)); // no start of this process
+    insertRuSplitReport(r, ruSplitDecide(inputs(true, true, false, false, false, RuSplitPlatform::AppleNe)));
+    CHECK(sessionSitesDirect(r)); // iPhone, AmneziaWG, routes
+    QJsonObject x;
+    insertRuSplitReport(x, ruSplitDecide(inputs(true, false, false, true, false, RuSplitPlatform::AppleNe)));
+    CHECK(sessionSitesDirect(x)); // iPhone, own Xray
+    QJsonObject li;
+    insertRuSplitReport(li, ruSplitDecide(inputs(false, true, false, false, false, RuSplitPlatform::Android)));
+    CHECK(!sessionSitesDirect(li)); // Li Auto alone (Basic) is not «sites»
+    QJsonObject ru;
+    insertRuSplitReport(ru, ruSplitDecide(inputs(true, true, true, false, false, RuSplitPlatform::AppleNe)));
+    CHECK(!sessionSitesDirect(ru)); // RU exit: no split
+    QJsonObject a13;
+    insertRuSplitReport(a13, ruSplitDecide(inputs(bypassSitesOn(true, 0), true, false, false, false,
+                                                  RuSplitPlatform::Android)));
+    CHECK(!sessionSitesDirect(a13)); // Android 13+ AmneziaWG at budget 0: the apps layer only
+    QJsonObject core;
+    insertRuSplitReport(core, applied(true, true, true, 0, true, false, true, false, listOf(true, 10858, true, true)));
+    CHECK(sessionSitesDirect(core)); // Android 13+ own Xray with the userspace split
+}
+
+int main()
+{
+    listText();
+    atomicWrite();
+    gate();
+    parity();
+    liveFact();
+    std::printf("direct_split_list_check: %d checks, %d failed\n", g_checks, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}

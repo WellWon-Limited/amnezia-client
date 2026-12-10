@@ -1,0 +1,118 @@
+// AVPN (Android userspace RU split, CONNECT-INVARIANTS §28 extended to Android, lane A: own Xray): the RU split list as a
+// FILE the tunnel reads instead of OS routes. [header-only, QtCore]
+//
+// Why: on Android 13+ the route budget is 0 (RouteBudget.h: 10,841 excludeRoutes broke connects - 0 of 3 connects,
+// FAILED BINDER TRANSACTION, 38-42 s builds), so RU sites went through the VPN and only the apps layer worked. Every
+// Xray / sing-box client (v2rayNG, Happ, sing-box) takes everything into one tun and routes the RU destinations to a
+// direct outbound inside the core, with protected sockets. iOS does the same behind features.ios_userspace_split
+// (XrayDirectSplit.swift, awg-apple patch 0009). Here the Android twin, behind features.android_userspace_split
+// (missing = false):
+//   - the engine's seed writes the FULL list (the RU sites list with its foreign endpoints when the mode is on, the
+//     Li Auto ranges when that switch is on; never_bypass filtered at ingest, the control plane carved out - exactly the
+//     ranges the route seed starts from, never cut to a budget) to <app files dir>/direct-split.txt, one range per line,
+//     trailing newline - the iOS format (ios_controller.mm writeDirectSplitList);
+//   - an OWN Xray start whose list matches the switches gets the key directSplit = "1" and NO OS route of the split
+//     (RuSplitPolicy.h RuSplitMech::Core: the store's site split is off for that start); Xray.kt reads the file and
+//     injects one freedom outbound "tribe-direct" (last) and one ip rule (first) - XrayDirectSplit.kt, the Kotlin twin
+//     of XrayDirectSplit.swift. Its dials are protected like every core dial (libxray patch 0003 controller slot);
+//   - a provider (upstream) session, an imported config and AmneziaWG are never touched (AWG is lane B: it consumes the
+//     same file - contract in the lane's design note);
+//   - flag off: nothing is written, nothing decided differently - the behaviour before, byte for byte
+//     (tests/direct_split_list_check.cpp, tests/ru_split_policy_check.cpp P6).
+// Pure apart from the file write; unit tests: tests/build_direct_split_list.sh.
+#pragma once
+
+#include <QByteArray>
+#include <QJsonObject>
+#include <QSaveFile>
+#include <QString>
+#include <QStringList>
+
+namespace avpn {
+
+// The server switch (/v1/config features; missing = false). Android only - no other platform reads it.
+inline const QString kAndroidUserspaceSplitFlag = QStringLiteral("android_userspace_split");
+// The file in the app's files dir (Qt AppDataLocation on Android = Context.getFilesDir(), the dir Xray.kt reads).
+inline constexpr const char *kDirectSplitListFile = "direct-split.txt";
+
+// What the last seed wrote (one per process; the GUI thread writes it, the tunnel control reads it on the same thread).
+struct DirectSplitListState {
+    bool written = false; // the file holds exactly the list below
+    int ranges = 0;       // lines written
+    bool sites = false;   // it includes the RU sites list (the mode «Доступ к сайтам РФ» with its right)
+    bool liAuto = false;  // it includes the Li Auto ranges
+};
+
+class DirectSplitListStore
+{
+public:
+    static void set(const DirectSplitListState &s) { slot() = s; }
+    static void clear() { slot() = DirectSplitListState{}; }
+    static DirectSplitListState get() { return slot(); }
+
+private:
+    static DirectSplitListState &slot()
+    {
+        static DirectSplitListState s;
+        return s;
+    }
+};
+
+// The file's text: one range per line, trailing newline, in the order given; an empty list is an empty file.
+inline QByteArray directSplitListText(const QStringList &ranges)
+{
+    QByteArray text;
+    text.reserve(int(ranges.size()) * 20);
+    for (const QString &r : ranges) {
+        const QString t = r.trimmed();
+        if (t.isEmpty())
+            continue;
+        text.append(t.toLatin1());
+        text.append('\n');
+    }
+    return text;
+}
+
+inline int directSplitListLines(const QByteArray &text)
+{
+    return int(text.count('\n'));
+}
+
+// Atomic write (QSaveFile: the reader never sees half a list). false = nothing usable was written.
+inline bool writeDirectSplitListFile(const QString &path, const QByteArray &text)
+{
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly))
+        return false;
+    if (f.write(text) != text.size()) {
+        f.cancelWriting();
+        return false;
+    }
+    return f.commit();
+}
+
+// THE gate of the core mechanism for one start: Android, the server switch on, an OWN Xray session (never a provider's;
+// AmneziaWG waits for lane B), and a written, non-empty list that matches the switches of this start (a list seeded
+// for other switches would send a range direct the user did not ask for, or miss one he did). Anything else = false:
+// the start is decided exactly as before (routes within the budget, the apps layer).
+inline bool directSplitCoreApplies(bool android, bool flagOn, bool xray, bool provider, const DirectSplitListState &list,
+                                   bool sitesModeOn, bool liAutoOn)
+{
+    if (!android || !flagOn || !xray || provider)
+        return false;
+    if (!(sitesModeOn || liAutoOn))
+        return false;
+    return list.written && list.ranges > 0 && list.sites == sitesModeOn && list.liAuto == liAutoOn;
+}
+
+// The live fact "this session sends RU SITES direct" from the running start's config report
+// (VpnConnectionTunnelControl::lastConfigReport, RuSplitPolicy.h insertRuSplitReport): a split mechanism is on and it
+// carries the sites list (sites_direct; Li Auto alone does not count). Empty report (no start of this process, e.g. an
+// adopted session) = false - never a guess. The caller adds "connected".
+inline bool sessionSitesDirect(const QJsonObject &configReport)
+{
+    return configReport.value(QStringLiteral("split_on")).toBool()
+        && configReport.value(QStringLiteral("sites_direct")).toBool();
+}
+
+} // namespace avpn
