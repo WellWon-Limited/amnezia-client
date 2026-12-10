@@ -46,6 +46,8 @@ open class Wireguard : Protocol() {
     @Volatile
     private var dataStall: TribeDataStall? = null
     private var dataStallLogged = false // AVPN (AND-76): one log line per stall episode, at its start and its end
+    // AVPN (Android userspace RU split, §28-A): this session's start carries "directSplit" (AwgDirectSplit.kt)
+    private var directSplitWanted = false
 
     override val statistics: Statistics
         get() {
@@ -102,6 +104,7 @@ open class Wireguard : Protocol() {
 
     override suspend fun startVpn(config: JSONObject, vpnBuilder: Builder, protect: (Int) -> Boolean) {
         val wireguardConfig = parseConfig(config)
+        directSplitWanted = AwgDirectSplit.wanted(config) // AVPN (§28-A)
         start(wireguardConfig, vpnBuilder, protect)
         this.config = wireguardConfig
     }
@@ -205,6 +208,16 @@ open class Wireguard : Protocol() {
             return
         }
 
+        // AVPN (Android userspace RU split, §28-A; AwgDirectSplit.kt): a new session hands the list to libwg-go before
+        // awgTurnOn (no key = no native call); a reconnect (the uplink changed) keeps it and resets the direct TCP flows,
+        // whose outward sockets stayed on the old network.
+        if (stopExistingVpn) {
+            AwgDirectSplit.session.pathChanged()?.let { Log.i(TAG, "direct_split path_changed reset=$it") }
+        } else {
+            val ranges = AwgDirectSplit.session.begin(directSplitWanted, context.filesDir, protect)
+            if (ranges != AwgDirectSplit.NOT_WANTED) Log.i(TAG, "direct_split ranges=$ranges")
+        }
+
         buildVpnInterface(config, vpnBuilder)
 
         vpnBuilder.establish().use { tunFd ->
@@ -221,12 +234,14 @@ open class Wireguard : Protocol() {
 
         if (tunnelHandle < 0) {
             tunnelHandle = -1
+            endDirectSplit() // AVPN (§28-A)
             throw VpnStartException("Wireguard tunnel creation error")
         }
 
         if (!protect(GoBackend.awgGetSocketV4(tunnelHandle)) || !protect(GoBackend.awgGetSocketV6(tunnelHandle))) {
             GoBackend.awgTurnOff(tunnelHandle)
             tunnelHandle = -1
+            endDirectSplit() // AVPN (§28-A)
             throw VpnStartException("Protect VPN interface: permission not granted or revoked")
         }
         launchStatusJob()
@@ -283,7 +298,13 @@ open class Wireguard : Protocol() {
         GoBackend.awgTurnOff(handleToClose)
     }
 
+    // AVPN (§28-A): the session's split ends with it (nothing in force = no native call).
+    private fun endDirectSplit() {
+        AwgDirectSplit.session.end()?.let { Log.i(TAG, "direct_split stats $it") }
+    }
+
     override fun stopVpn() {
+        endDirectSplit() // AVPN (§28-A)
         if (tunnelHandle == -1) {
             Log.w(TAG, "Tunnel already down")
             return
