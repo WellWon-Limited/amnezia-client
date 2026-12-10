@@ -2,13 +2,13 @@
 //   D1  the list file's text: one range per line, trailing newline, the order given, blanks dropped - the iOS format
 //       (ios_controller.mm writeDirectSplitList), and the line count the state records;
 //   D2  the atomic write lands exactly that text (QSaveFile) and a write into a missing directory reports false;
-//   D3  the gate of the core mechanism (directSplitCoreApplies): only Android, the server switch on, an OWN Xray start
-//       (never a provider session, never AmneziaWG - lane B), a written non-empty list that matches the switches of
-//       this start; every other combination of the 2^7 inputs is false;
+//   D3  the gate of the core mechanism (directSplitCoreApplies): only Android, the server switch on, an OWN start of
+//       either transport (own Xray - lane A, own AmneziaWG - lane B; never a provider session), a written non-empty list
+//       that matches the switches of this start; every other combination of the 2^7 inputs is false;
 //   D4  flag gate + switch-off parity end to end: with the server switch off (or off Android) the decision of every start
 //       (RuSplitPolicy.h) and its store write are byte-identical to the decision without the input; with it on, an own
-//       Android Xray start takes Core (split_mech "core", sites_direct by the mode itself, NO site route in the store)
-//       while a provider start on the same device keeps its routes;
+//       Android start - Xray or AmneziaWG - takes Core (split_mech "core", sites_direct by the mode itself, NO site route
+//       in the store) while a provider start on the same device keeps its routes;
 //   D5  the live fact (sessionSitesDirect): split on AND sites direct; Li Auto alone, an empty report, the mode off - false.
 // Run: tests/build_direct_split_list.sh (QtCore + QtNetwork, no network).
 #include "DirectSplitList.h"
@@ -87,11 +87,13 @@ static void gate()
         const bool sitesMode = bits & 32, liAuto = bits & 64;
         const DirectSplitListState list = listOf(written, written ? 10850 : 0, sitesMode, liAuto);
         const bool got = directSplitCoreApplies(android, flag, xray, provider, list, sitesMode, liAuto);
-        const bool want = android && flag && xray && !provider && written && (sitesMode || liAuto);
+        // either own transport (lane B: AmneziaWG too); a provider session never
+        const bool want = android && flag && !provider && written && (sitesMode || liAuto);
         CHECK(got == want);
         truths += got ? 1 : 0;
     }
-    CHECK(truths == 3); // sites only, Li Auto only, both
+    CHECK(truths == 6); // (sites only, Li Auto only, both) x (own Xray, own AmneziaWG)
+    CHECK(directSplitCoreApplies(true, true, /*xray=*/false, false, listOf(true, 10858, true, true), true, true));
     // a list written for other switches is never used (it would send a range direct the user did not ask for)
     CHECK(!directSplitCoreApplies(true, true, true, false, listOf(true, 10850, true, true), false, true));
     CHECK(!directSplitCoreApplies(true, true, true, false, listOf(true, 8, false, true), true, true));
@@ -151,9 +153,23 @@ static void parity()
             // flag on off Android: the decision before
             if (!android)
                 CHECK(same(applied(false, true, mode, b, li, ru, xray, provider, written), before));
-            // a provider session and AmneziaWG on Android with the flag: the decision before (routes / apps layer)
-            if (android && (provider || !xray))
+            // a provider session on Android with the flag: the decision before (routes / apps layer)
+            if (android && provider)
                 CHECK(same(applied(true, true, mode, b, li, ru, xray, provider, written), before));
+            // an own start of either transport on Android with the flag and its list: Core, unless the split is off
+            // anyway (RU exit, no switch) - then exactly the decision before
+            if (android && !provider) {
+                const RuSplitDecision on = applied(true, true, mode, b, li, ru, xray, provider, written);
+                if (!ru && (mode || li)) {
+                    CHECK(on.mech == RuSplitMech::Core && on.sitesDirect == mode && on.liAutoDirect == li);
+                    const RuSplitStoreWrite wc = ruSplitStoreWrite(on);
+                    CHECK(!wc.splitEnabled && !wc.setExceptSites);
+                } else {
+                    // off either way; only the reason may name the RU exit where the budget hid the mode before
+                    CHECK(!on.on() && !on.sitesDirect && !on.liAutoDirect && on.mech == before.mech);
+                    CHECK(on.off == before.off || (ru && on.off == RuSplitOff::RuExit));
+                }
+            }
         }
     }
 
@@ -177,6 +193,17 @@ static void parity()
     // the provider session on the same device keeps the OS routes
     const RuSplitDecision prov = applied(true, true, true, 0, true, false, true, true, list);
     CHECK(prov.mech == RuSplitMech::SystemRoutes);
+    // D4c (lane B): own AmneziaWG on Android 13+ with the flag and the list - Core, as own Xray; without the flag the
+    // decision of today (sites through the VPN at budget 0, Li Auto routes)
+    const RuSplitDecision awg = applied(true, true, true, 0, true, false, /*xray=*/false, false, list);
+    CHECK(awg.mech == RuSplitMech::Core && awg.on() && awg.sitesDirect && awg.liAutoDirect);
+    CHECK(!ruSplitStoreWrite(awg).splitEnabled && !ruSplitStoreWrite(awg).setExceptSites);
+    QJsonObject ra;
+    insertRuSplitReport(ra, awg);
+    CHECK(ra.value(QStringLiteral("split_mech")).toString() == QLatin1String("core"));
+    const RuSplitDecision awgToday = applied(true, false, true, 0, true, false, /*xray=*/false, false, list);
+    CHECK(awgToday.mech == RuSplitMech::SystemRoutes && !awgToday.sitesDirect && awgToday.liAutoDirect);
+    CHECK(same(awgToday, ruSplitDecide(inputs(bypassSitesOn(true, 0), true, false, false, false, RuSplitPlatform::Android))));
     // coreList set by hand for a non-Android platform or a provider: ignored by the policy
     RuSplitInputs bad = inputs(true, false, false, true, false, RuSplitPlatform::AppleNe);
     bad.coreList = true;
@@ -209,6 +236,10 @@ static void liveFact()
     QJsonObject core;
     insertRuSplitReport(core, applied(true, true, true, 0, true, false, true, false, listOf(true, 10858, true, true)));
     CHECK(sessionSitesDirect(core)); // Android 13+ own Xray with the userspace split
+    QJsonObject awgCore;
+    insertRuSplitReport(awgCore, applied(true, true, true, 0, true, false, /*xray=*/false, false,
+                                         listOf(true, 10858, true, true)));
+    CHECK(sessionSitesDirect(awgCore)); // Android 13+ own AmneziaWG with the userspace split (lane B)
 }
 
 int main()

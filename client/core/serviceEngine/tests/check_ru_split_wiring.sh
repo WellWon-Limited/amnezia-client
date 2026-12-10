@@ -43,6 +43,11 @@
 #       (directSplitCoreApplies) from the server switch and the seed's list state; up() asks Xray.kt for the rule only
 #       when the decision is Core (never in a provider bring-up - R2); the seed writes the list file inside an Android
 #       block before its early returns; Xray.kt injects through XrayDirectSplit.apply with the provider flag.
+#   R11 (lane B, own AmneziaWG; CONNECT-INVARIANTS §28-A, unit: recipes/awg-android/tests/run_directsplit_tests.sh, Kotlin
+#       AwgDirectSplitTest): up()'s AmneziaWG branch asks for the split only when the decision is Core (Android block,
+#       before the report reads it); Wireguard.kt hands the list to libwg-go before awgTurnOn for a new session, resets
+#       the direct flows on a reconnect and ends the split on stop; libwg-go's awgTurnOn wraps the TUN (patch 0002), the
+#       recipe pins that patch's digest and the client requires the package version that carries it.
 # Run by the check sweep (every check_*.sh of this directory).
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -263,6 +268,33 @@ has "$xk" 'XrayDirectSplit.apply(config, xrayJsonConfig, upstreamSession = sessi
 grep -qF 'fun providerSessionIsNeverTouched()' "$CLIENT/android/xray/src/test/kotlin/runtime/XrayDirectSplitTest.kt" \
     && grep -qF 'fun switchOffIsByteIdentical()' "$CLIENT/android/xray/src/test/kotlin/runtime/XrayDirectSplitTest.kt" \
     || bad "R10: the Kotlin twin keeps its provider and switch-off tests"
+
+# ---- R11: Android userspace split for own AmneziaWG (lane B) ----
+awgUp="$(printf '%s\n' "$up" | awk '/m_lastUpProto = QStringLiteral\("awg"\);/ { on = 1 } on { print }')"
+awgA="$(andr "$awgUp")"
+has "$awgA" 'if (ruSplit.mech == avpn::RuSplitMech::Core)' \
+    && has "$awgA" 'cfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));' \
+    || bad "R11: up()'s AmneziaWG branch asks for the split only when the decision is Core (Android block)"
+before "$awgUp" 'cfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));' \
+    'm_lastConfigReport.insert(QStringLiteral("userspace_split"), cfg.contains(QStringLiteral("directSplit")));' \
+    || bad "R11: the AmneziaWG envelope carries the key before the report reads it"
+WGK="$CLIENT/android/wireguard/src/main/kotlin/org/amnezia/vpn/protocol/wireguard/Wireguard.kt"
+wg="$(code "$WGK")"
+has "$wg" 'directSplitWanted = AwgDirectSplit.wanted(config)' \
+    && has "$wg" 'AwgDirectSplit.session.begin(directSplitWanted, context.filesDir, protect)' \
+    && has "$wg" 'AwgDirectSplit.session.pathChanged()' \
+    || bad "R11: Wireguard.kt hands the list for a new session and resets the direct flows on a reconnect"
+before "$wg" 'AwgDirectSplit.session.begin(' 'GoBackend.awgTurnOn(' || bad "R11: the list reaches libwg-go before awgTurnOn"
+stopv="$(printf '%s\n' "$wg" | awk '/override fun stopVpn\(\)/ { on = 1 } on { print } on && /^    }$/ { exit }')"
+has "$stopv" 'endDirectSplit()' || bad "R11: stopVpn ends the split"
+grep -qF 'fun switchOffMakesNoNativeCall()' "$CLIENT/android/wireguard/src/test/kotlin/AwgDirectSplitTest.kt" \
+    || bad "R11: the Kotlin twin keeps its switch-off test"
+P2="$CLIENT/../recipes/awg-android/patches/0002-tribe-userspace-direct-split.patch"
+grep -qF '+	tun = wrapDirectSplitIfEnabled(tun, logger.Verbosef)' "$P2" || bad "R11: awgTurnOn wraps the TUN (patch 0002)"
+dig="$( (sha256sum "$P2" 2>/dev/null || shasum -a 256 "$P2") | cut -d' ' -f1)"
+grep -qF "\"$dig\"" "$CLIENT/../recipes/awg-android/conanfile.py" || bad "R11: the recipe pins the digest of patch 0002"
+grep -qF 'self.requires("awg-android/3.1.20260814-tribe.2")' "$CLIENT/../conanfile.py" \
+    || bad "R11: the client requires the awg-android version with patch 0002"
 
 [ "$fail" -eq 0 ] && echo "ru split wiring: OK"
 exit "$fail"

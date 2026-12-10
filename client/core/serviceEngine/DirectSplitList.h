@@ -15,8 +15,10 @@
 //     (RuSplitPolicy.h RuSplitMech::Core: the store's site split is off for that start); Xray.kt reads the file and
 //     injects one freedom outbound "tribe-direct" (last) and one ip rule (first) - XrayDirectSplit.kt, the Kotlin twin
 //     of XrayDirectSplit.swift. Its dials are protected like every core dial (libxray patch 0003 controller slot);
-//   - a provider (upstream) session, an imported config and AmneziaWG are never touched (AWG is lane B: it consumes the
-//     same file - contract in the lane's design note);
+//   - an OWN AmneziaWG start (lane B, awg-android tribe.2 patch 0002) takes the same mechanism: the key goes in its
+//     envelope, Wireguard.kt hands the file to libwg-go, whose gVisor userspace stack terminates the listed TCP/UDP
+//     flows and re-dials them through protected sockets (directsplit.go - the twin of awg-apple 0009);
+//   - a provider (upstream) session and an imported config are never touched;
 //   - flag off: nothing is written, nothing decided differently - the behaviour before, byte for byte
 //     (tests/direct_split_list_check.cpp, tests/ru_split_policy_check.cpp P6).
 // Pure apart from the file write; unit tests: tests/build_direct_split_list.sh.
@@ -91,14 +93,16 @@ inline bool writeDirectSplitListFile(const QString &path, const QByteArray &text
     return f.commit();
 }
 
-// THE gate of the core mechanism for one start: Android, the server switch on, an OWN Xray session (never a provider's;
-// AmneziaWG waits for lane B), and a written, non-empty list that matches the switches of this start (a list seeded
-// for other switches would send a range direct the user did not ask for, or miss one he did). Anything else = false:
-// the start is decided exactly as before (routes within the budget, the apps layer).
-inline bool directSplitCoreApplies(bool android, bool flagOn, bool xray, bool provider, const DirectSplitListState &list,
-                                   bool sitesModeOn, bool liAutoOn)
+// THE gate of the core mechanism for one start: Android, the server switch on, an OWN session of either transport (own
+// Xray - XrayDirectSplit.kt; own AmneziaWG - libwg-go directsplit.go, lane B; never a provider's), and a written,
+// non-empty list that matches the switches of this start (a list seeded for other switches would send a range direct
+// the user did not ask for, or miss one he did). Anything else = false: the start is decided exactly as before (routes
+// within the budget, the apps layer). The transport argument stays for the call sites' clarity: both own transports
+// take the mechanism since awg-android tribe.2.
+inline bool directSplitCoreApplies(bool android, bool flagOn, bool /*xray*/, bool provider,
+                                   const DirectSplitListState &list, bool sitesModeOn, bool liAutoOn)
 {
-    if (!android || !flagOn || !xray || provider)
+    if (!android || !flagOn || provider)
         return false;
     if (!(sitesModeOn || liAutoOn))
         return false;
