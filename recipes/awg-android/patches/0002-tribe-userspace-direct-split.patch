@@ -1,0 +1,2484 @@
+diff --git a/tunnel/tools/libwg-go/api-android.go b/tunnel/tools/libwg-go/api-android.go
+index 3af343d..de794d2 100644
+--- a/tunnel/tools/libwg-go/api-android.go
++++ b/tunnel/tools/libwg-go/api-android.go
+@@ -88,6 +88,7 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string) int32 {
+ 	}
+ 
+ 	logger.Verbosef("Attaching to interface %v", name)
++	tun = wrapDirectSplitIfEnabled(tun, logger.Verbosef) // AVPN Tribe RU split in userspace (directsplit.go); no-op when off
+ 	device := device.NewDevice(tun, conn.NewStdNetBind(), logger)
+ 
+ 	err = device.IpcSet(settings)
+diff --git a/tunnel/tools/libwg-go/directsplit.go b/tunnel/tools/libwg-go/directsplit.go
+new file mode 100644
+index 0000000..868d2d4
+--- /dev/null
++++ b/tunnel/tools/libwg-go/directsplit.go
+@@ -0,0 +1,1080 @@
++/* AVPN (Tribe, Android userspace RU split - CONNECT-INVARIANTS §28-A, features.android_userspace_split): the RU
++ * split inside libwg-go, without system routes. The Android twin of awg-apple patch 0009 (directsplit.go there).
++ *
++ * On Android 13+ the route budget is 0 (RouteBudget.h: 10,841 excludeRoutes broke connects), so RU sites went through
++ * the tunnel. Here the system gets the default route only, and the decision "direct or tunnel" is made per packet by
++ * its destination, read from the TUN - as the xray and sing-box clients do (rule geoip:ru -> direct).
++ *
++ * A TCP or UDP packet to a listed destination goes to a gVisor userspace stack: it terminates the app's connection,
++ * and the engine opens a plain socket outward. Unlike iOS, Android routes the VPN app's own sockets into its tunnel
++ * too, so every outward socket is protected (VpnService.protect through the JNI hook of directsplit_android.go) in
++ * Dialer.Control / ListenConfig.Control - before connect or bind. A socket that cannot be protected is never used:
++ * the dial fails and the app sees a reset (fail closed; an unprotected socket would loop back into the tunnel).
++ * Everything else goes to the WireGuard device unchanged, as before.
++ *
++ * The engine outlives one device: a reconnect (awgTurnOff + awgTurnOn on a new TUN, Wireguard.kt reconnectVpn on a
++ * network change) keeps the app's direct flows; Wireguard.kt then calls awgDirectSplitPathChanged, which resets the
++ * direct TCP flows whose outward sockets stayed on the old uplink.
++ *
++ * amneziawg-go is not patched: the wrapper implements tun.Device and is inserted in awgTurnOn (api-android.go).
++ * Pure Go (no cgo): the JNI exports and the protect hook live in directsplit_android.go; host tests in
++ * directsplit_test.go.
++ */
++package main
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"runtime/debug"
++	"sort"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"time"
++
++	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
++	"golang.org/x/sys/unix"
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
++	"gvisor.dev/gvisor/pkg/waiter"
++)
++
++// ── prefix set ────────────────────────────────────────────────────────────────────────────────
++
++type u128 struct{ hi, lo uint64 }
++
++func (a u128) less(b u128) bool { return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo) }
++
++type range4 struct{ lo, hi uint32 }
++type range6 struct{ lo, hi u128 }
++
++// prefixSet: sorted disjoint ranges; binary search (~10.8 thousand entries - 14 comparisons per packet).
++type prefixSet struct {
++	v4 []range4
++	v6 []range6
++}
++
++func be32(b []byte) uint32 {
++	return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
++}
++
++func be64(b []byte) uint64 {
++	return uint64(be32(b[0:4]))<<32 | uint64(be32(b[4:8]))
++}
++
++func u128From(b []byte) u128 { return u128{be64(b[0:8]), be64(b[8:16])} }
++
++// parsePrefixSet: one CIDR (or bare address) per line; empty lines and lines starting with # are skipped. Returns the
++// set and the number of lines that did not parse (they are skipped, never fatal - the list contract, §28-A).
++func parsePrefixSet(text string) (*prefixSet, int) {
++	set := &prefixSet{}
++	bad := 0
++	for _, line := range strings.Split(text, "\n") {
++		line = strings.TrimSpace(line)
++		if line == "" || strings.HasPrefix(line, "#") {
++			continue
++		}
++		p, err := netip.ParsePrefix(line)
++		if err != nil {
++			a, aerr := netip.ParseAddr(line)
++			if aerr != nil {
++				bad++
++				continue
++			}
++			p = netip.PrefixFrom(a, a.BitLen())
++		}
++		p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked()
++		if !p.IsValid() {
++			bad++
++			continue
++		}
++		if p.Addr().Is4() {
++			a := p.Addr().As4()
++			lo := be32(a[:])
++			hi := lo | uint32(uint64(1)<<(32-p.Bits())-1)
++			set.v4 = append(set.v4, range4{lo, hi})
++		} else {
++			a := p.Addr().As16()
++			lo := u128From(a[:])
++			hi := lo
++			host := 128 - p.Bits()
++			if host >= 64 {
++				hi.lo = ^uint64(0)
++				if host == 128 {
++					hi.hi = ^uint64(0)
++				} else {
++					hi.hi |= uint64(1)<<(host-64) - 1
++				}
++			} else {
++				hi.lo |= uint64(1)<<host - 1
++			}
++			set.v6 = append(set.v6, range6{lo, hi})
++		}
++	}
++	sort.Slice(set.v4, func(i, j int) bool { return set.v4[i].lo < set.v4[j].lo })
++	out4 := set.v4[:0]
++	for _, r := range set.v4 {
++		if n := len(out4); n > 0 && r.lo <= out4[n-1].hi {
++			if r.hi > out4[n-1].hi {
++				out4[n-1].hi = r.hi
++			}
++			continue
++		}
++		out4 = append(out4, r)
++	}
++	set.v4 = out4
++	sort.Slice(set.v6, func(i, j int) bool { return set.v6[i].lo.less(set.v6[j].lo) })
++	out6 := set.v6[:0]
++	for _, r := range set.v6 {
++		if n := len(out6); n > 0 && !out6[n-1].hi.less(r.lo) {
++			if out6[n-1].hi.less(r.hi) {
++				out6[n-1].hi = r.hi
++			}
++			continue
++		}
++		out6 = append(out6, r)
++	}
++	set.v6 = out6
++	return set, bad
++}
++
++func (s *prefixSet) size() int { return len(s.v4) + len(s.v6) }
++
++func (s *prefixSet) contains4(a uint32) bool {
++	i := sort.Search(len(s.v4), func(i int) bool { return s.v4[i].hi >= a })
++	return i < len(s.v4) && s.v4[i].lo <= a
++}
++
++func (s *prefixSet) contains6(a u128) bool {
++	i := sort.Search(len(s.v6), func(i int) bool { return !s.v6[i].hi.less(a) })
++	return i < len(s.v6) && !a.less(s.v6[i].lo)
++}
++
++// directProto: a TCP or UDP packet to an address of the set - the network protocol number for gVisor; 0 = the packet
++// goes to the tunnel. Other protocols (ICMP etc.) stay in the tunnel: the stack would not carry them outward.
++func (s *prefixSet) directProto(pkt []byte) tcpip.NetworkProtocolNumber {
++	if len(pkt) < 20 {
++		return 0
++	}
++	switch pkt[0] >> 4 {
++	case 4:
++		if (pkt[9] == 6 || pkt[9] == 17) && s.contains4(be32(pkt[16:20])) {
++			return header.IPv4ProtocolNumber
++		}
++	case 6:
++		if len(pkt) >= 40 && (pkt[6] == 6 || pkt[6] == 17) && s.contains6(u128From(pkt[24:40])) {
++			return header.IPv6ProtocolNumber
++		}
++	}
++	return 0
++}
++
++// ── configuration (set from Wireguard.kt before awgTurnOn) ──────────────────────────────────────
++
++// The limits are the iOS ones (sized for a 50 MB extension); the Android service has no such cap, so they are a
++// generous bound here: worst case (every flow with full buffers) TCP holds about 25 MB, the usual case a few MB.
++const (
++	directListMaxBytes    = 4 << 20
++	directNICID           = 1
++	directQueueDepth      = 1024
++	directDialTimeout     = 8 * time.Second
++	directTCPBuf          = 16 << 10
++	directTCPSockBuf      = 64 << 10 // the stack's buffer ceiling per connection, each direction
++	directTCPMaxFlows     = 192      // including the ones still being set up
++	directTCPMaxInFlight  = 64
++	directTCPTimeWait     = 5 * time.Second
++	directUDPMaxSess      = 256
++	directUDPFlowsPerSess = 64
++	directUDPMaxFlows     = 512
++	directMemoryLimit     = 36 << 20
++	directFallbackMTU     = 1280
++	// Linux TUN: no header in front of the packet; with IFF_VNET_HDR the TUN writes its virtio header (10 bytes)
++	// in front, so leave room for it (the device writes with the same headroom, MessageTransportHeaderSize).
++	directTunOffset = 16
++)
++
++// directUDPIdle: how long a UDP flow may stay silent before it is closed.
++const directUDPIdle = 2 * time.Minute
++
++// mono: monotonic nanoseconds for activity marks (a clock change does not move them).
++var monoBase = time.Now()
++
++func mono() int64 { return int64(time.Since(monoBase)) }
++
++var errDirectNotProtected = errors.New("direct split: socket not protected from the VPN")
++
++// directProtectHook: VpnService.protect(fd) of the running service (directsplit_android.go sets it to the JNI bridge).
++// nil (host builds) = no socket can be protected - every outward dial fails closed.
++var directProtectHook func(fd int) bool
++
++var (
++	directMu     sync.Mutex
++	directSet    *prefixSet   // nil = off
++	directEngine *splitEngine // nil until the first awgTurnOn with the split on
++)
++
++// setDirectSplitFromFile: the list file (one CIDR per line; §28-A contract). Returns the number of ranges, 0 when
++// switched off, -1 when the file is unreadable, too large or has no valid range (the split is then off - all traffic
++// goes through the tunnel).
++func setDirectSplitFromFile(path string, enabled bool) int32 {
++	if !enabled {
++		setDirectSet(nil)
++		return 0
++	}
++	data, err := readLimited(path, directListMaxBytes)
++	if err != nil {
++		setDirectSet(nil)
++		return -1
++	}
++	set, _ := parsePrefixSet(string(data))
++	if set.size() == 0 {
++		setDirectSet(nil)
++		return -1
++	}
++	setDirectSet(set)
++	return int32(set.size())
++}
++
++func readLimited(path string, limit int64) ([]byte, error) {
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	defer f.Close()
++	data, err := io.ReadAll(io.LimitReader(f, limit+1))
++	if err != nil {
++		return nil, err
++	}
++	if int64(len(data)) > limit {
++		return nil, errors.New("direct list too large")
++	}
++	return data, nil
++}
++
++func setDirectSet(set *prefixSet) {
++	directMu.Lock()
++	directSet = set
++	engine := directEngine
++	if set == nil {
++		directEngine = nil
++	}
++	directMu.Unlock()
++	if engine == nil {
++		return
++	}
++	if set == nil {
++		engine.shutdown()
++		return
++	}
++	engine.set.Store(set)
++}
++
++// directSplitStatsLine: the counters for the log ("off" without an engine).
++func directSplitStatsLine() string {
++	directMu.Lock()
++	engine := directEngine
++	directMu.Unlock()
++	if engine == nil {
++		return "off"
++	}
++	return engine.statsLine()
++}
++
++// directSplitPathChanged: the uplink changed (Wi-Fi <-> cellular). The outward TCP sockets stayed on the old
++// interface and the app does not see it (its side goes through the TUN). Reset the direct TCP flows - the app opens
++// them again at once, as without a VPN. UDP is left alone: its sockets are not bound to an address. Returns the number
++// of flows reset; 0 without an engine.
++func directSplitPathChanged() int32 {
++	directMu.Lock()
++	engine := directEngine
++	directMu.Unlock()
++	if engine == nil {
++		return 0
++	}
++	return int32(engine.resetTCPFlows())
++}
++
++// wrapDirectSplitIfEnabled: the entry point from awgTurnOn (// AVPN in api-android.go). Split off = the TUN itself,
++// untouched.
++func wrapDirectSplitIfEnabled(inner tun.Device, logf func(format string, args ...interface{})) tun.Device {
++	mtu, err := inner.MTU()
++	if err != nil || mtu < directFallbackMTU {
++		mtu = directFallbackMTU
++	}
++	directMu.Lock()
++	set := directSet
++	if set == nil {
++		directMu.Unlock()
++		return inner
++	}
++	engine := directEngine
++	if engine == nil {
++		engine = newSplitEngine(set, uint32(mtu))
++		// A soft heap limit for this library's Go runtime: the collector works harder near it instead of growing to
++		// it. A limit someone already set lower is kept.
++		if debug.SetMemoryLimit(-1) > directMemoryLimit {
++			debug.SetMemoryLimit(directMemoryLimit)
++		}
++		directEngine = engine
++	}
++	directMu.Unlock()
++	w := &splitTun{inner: inner, engine: engine}
++	engine.attach(inner)
++	if logf != nil {
++		logf("AVPN directsplit: userspace split enabled (%d ranges, mtu %d)", set.size(), mtu)
++	}
++	return w
++}
++
++// ── engine ────────────────────────────────────────────────────────────────────────────────────
++
++type splitStats struct {
++	tcpOpen, tcpTotal, tcpFail, tcpReset atomic.Int64
++	udpOpen, udpTotal, udpFlows          atomic.Int64
++	bytesUp, bytesDown                   atomic.Int64
++	protectFail                          atomic.Int64
++}
++
++type splitEngine struct {
++	set    atomic.Pointer[prefixSet]
++	st     *stack.Stack
++	ep     *channel.Endpoint
++	ctx    context.Context
++	cancel context.CancelFunc
++	stats  splitStats
++
++	outMu sync.Mutex // the current TUN for packets from the stack to the system
++	out   tun.Device
++
++	tcpMu    sync.Mutex
++	tcpFlows map[*tcpFlow]struct{}
++
++	udpIdle time.Duration // UDP flow idle limit (tests set it lower)
++
++	udpMu   sync.Mutex
++	udpSess map[netip.AddrPort]*udpSession
++
++	// protect: VpnService.protect(fd) for every outward socket (directProtectHook at creation).
++	protect func(fd int) bool
++
++	// Test seams: in production plain protected sockets and the identity mapping of addresses.
++	dialTCP   func(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
++	listenUDP func(v4 bool) (*net.UDPConn, error)
++	mapOut    func(dst netip.AddrPort) netip.AddrPort
++	mapIn     func(from netip.AddrPort) netip.AddrPort
++}
++
++// protectControl: Dialer.Control / ListenConfig.Control - runs after socket() and before connect() / bind(), so no
++// packet of an unprotected socket ever leaves. A refusal fails the dial.
++func (e *splitEngine) protectControl(network, address string, c syscall.RawConn) error {
++	ok := false
++	if err := c.Control(func(fd uintptr) {
++		ok = e.protect != nil && e.protect(int(fd))
++	}); err != nil {
++		e.stats.protectFail.Add(1)
++		return err
++	}
++	if !ok {
++		e.stats.protectFail.Add(1)
++		return errDirectNotProtected
++	}
++	return nil
++}
++
++func newSplitEngine(set *prefixSet, mtu uint32) *splitEngine {
++	e := &splitEngine{udpSess: make(map[netip.AddrPort]*udpSession), tcpFlows: make(map[*tcpFlow]struct{}),
++		udpIdle: directUDPIdle, protect: directProtectHook}
++	e.set.Store(set)
++	e.ctx, e.cancel = context.WithCancel(context.Background())
++	e.dialTCP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
++		network := "tcp6"
++		if dst.Addr().Is4() {
++			network = "tcp4"
++		}
++		// KeepAlive -1: no probes of our own - the connection behaves like a direct one.
++		d := net.Dialer{Timeout: directDialTimeout, KeepAlive: -1, Control: e.protectControl}
++		return d.DialContext(ctx, network, dst.String())
++	}
++	e.listenUDP = func(v4 bool) (*net.UDPConn, error) {
++		network := "udp6"
++		if v4 {
++			network = "udp4"
++		}
++		lc := net.ListenConfig{Control: e.protectControl}
++		pc, err := lc.ListenPacket(e.ctx, network, "")
++		if err != nil {
++			return nil, err
++		}
++		uc, ok := pc.(*net.UDPConn)
++		if !ok {
++			pc.Close()
++			return nil, errors.New("direct split: not a UDP socket")
++		}
++		return uc, nil
++	}
++	e.mapOut = func(dst netip.AddrPort) netip.AddrPort { return dst }
++	e.mapIn = func(from netip.AddrPort) netip.AddrPort { return from }
++
++	e.st = stack.New(stack.Options{
++		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
++		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
++	})
++	sack := tcpip.TCPSACKEnabled(true)
++	e.st.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
++	moderate := tcpip.TCPModerateReceiveBufferOption(true)
++	e.st.SetTransportProtocolOption(tcp.ProtocolNumber, &moderate)
++	// Buffers below gVisor's defaults (1 MiB): the "network" between the kernel and the stack is process memory,
++	// large windows buy nothing. Measured on iOS: with a 256 KiB ceiling a connection whose app stopped reading holds
++	// about 218 KiB.
++	rcv := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: 32 << 10, Max: directTCPSockBuf}
++	e.st.SetTransportProtocolOption(tcp.ProtocolNumber, &rcv)
++	snd := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: 32 << 10, Max: directTCPSockBuf}
++	e.st.SetTransportProtocolOption(tcp.ProtocolNumber, &snd)
++	// Connections closed by the server must not hold memory for a minute (default 60 s): there is no path between
++	// the kernel and the stack, so no late segments.
++	timeWait := tcpip.TCPTimeWaitTimeoutOption(directTCPTimeWait)
++	e.st.SetTransportProtocolOption(tcp.ProtocolNumber, &timeWait)
++
++	e.ep = channel.New(directQueueDepth, mtu, "")
++	e.st.CreateNIC(directNICID, e.ep)
++	// The destinations are foreign addresses: accept any and answer on its behalf.
++	e.st.SetPromiscuousMode(directNICID, true)
++	e.st.SetSpoofing(directNICID, true)
++	e.st.SetRouteTable([]tcpip.Route{
++		{Destination: header.IPv4EmptySubnet, NIC: directNICID},
++		{Destination: header.IPv6EmptySubnet, NIC: directNICID},
++	})
++	e.st.SetTransportProtocolHandler(tcp.ProtocolNumber,
++		tcp.NewForwarder(e.st, 0, directTCPMaxInFlight, e.handleTCP).HandlePacket)
++	e.st.SetTransportProtocolHandler(udp.ProtocolNumber,
++		udp.NewForwarder(e.st, e.handleUDP).HandlePacket)
++	go e.pumpToSystem()
++	return e
++}
++
++func (e *splitEngine) attach(out tun.Device) {
++	e.outMu.Lock()
++	e.out = out
++	e.outMu.Unlock()
++}
++
++func (e *splitEngine) detach(out tun.Device) {
++	e.outMu.Lock()
++	if e.out == out {
++		e.out = nil
++	}
++	e.outMu.Unlock()
++}
++
++func (e *splitEngine) shutdown() {
++	e.cancel()
++	e.udpMu.Lock()
++	sessions := make([]*udpSession, 0, len(e.udpSess))
++	for _, s := range e.udpSess {
++		sessions = append(sessions, s)
++	}
++	e.udpMu.Unlock()
++	for _, s := range sessions {
++		s.close()
++	}
++	e.ep.Close()
++	go e.st.Close()
++}
++
++func (e *splitEngine) statsLine() string {
++	s := &e.stats
++	return fmt.Sprintf("tcp=%d/%d fail=%d reset=%d udp=%d/%d flows=%d up=%d down=%d protect_fail=%d",
++		s.tcpOpen.Load(), s.tcpTotal.Load(), s.tcpFail.Load(), s.tcpReset.Load(),
++		s.udpOpen.Load(), s.udpTotal.Load(), s.udpFlows.Load(), s.bytesUp.Load(), s.bytesDown.Load(),
++		s.protectFail.Load())
++}
++
++// resetTCPFlows: reset every direct TCP flow (the app gets an RST).
++func (e *splitEngine) resetTCPFlows() int {
++	e.tcpMu.Lock()
++	flows := make([]*tcpFlow, 0, len(e.tcpFlows))
++	for f := range e.tcpFlows {
++		flows = append(flows, f)
++	}
++	e.tcpMu.Unlock()
++	for _, f := range flows {
++		f.abort()
++	}
++	e.stats.tcpReset.Add(int64(len(flows)))
++	return len(flows)
++}
++
++// inject: an app packet into the stack (the stack takes a copy).
++func (e *splitEngine) inject(proto tcpip.NetworkProtocolNumber, pkt []byte) {
++	pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(pkt)})
++	e.ep.InjectInbound(proto, pkb)
++	pkb.DecRef()
++}
++
++// pumpToSystem: the stack's packets to the app through the TUN. One reader, one buffer (the Linux TUN serialises its
++// writes with the device's own). While the device restarts (no TUN attached) packets are dropped - TCP resends them.
++func (e *splitEngine) pumpToSystem() {
++	buf := make([]byte, directTunOffset+65535)
++	for {
++		pkb := e.ep.ReadContext(e.ctx)
++		if pkb == nil {
++			return
++		}
++		view := pkb.ToView()
++		pkb.DecRef()
++		n := copy(buf[directTunOffset:], view.AsSlice())
++		view.Release()
++		e.outMu.Lock()
++		out := e.out
++		e.outMu.Unlock()
++		if out == nil {
++			continue
++		}
++		out.Write([][]byte{buf[:directTunOffset+n]}, directTunOffset)
++	}
++}
++
++func addrPortOf(a tcpip.Address, port uint16) netip.AddrPort {
++	if a.Len() == 4 {
++		return netip.AddrPortFrom(netip.AddrFrom4(a.As4()), port)
++	}
++	return netip.AddrPortFrom(netip.AddrFrom16(a.As16()), port)
++}
++
++// ── TCP ───────────────────────────────────────────────────────────────────────────────────────
++
++var tcpBufPool = sync.Pool{New: func() any { b := make([]byte, directTCPBuf); return &b }}
++
++// tcpFlow: a handle to reset a connection from outside (uplink change).
++type tcpFlow struct {
++	kill chan struct{}
++	once sync.Once
++}
++
++func (f *tcpFlow) abort() { f.once.Do(func() { close(f.kill) }) }
++
++// handleTCP: the app's SYN to a direct address. The outward connection first, then the answer to the app: a refusal
++// outside reaches the app as a plain refusal (RST), not a hang.
++func (e *splitEngine) handleTCP(r *tcp.ForwarderRequest) {
++	id := r.ID()
++	dst := addrPortOf(id.LocalAddress, id.LocalPort)
++	e.stats.tcpTotal.Add(1)
++	// The limit counts connections still being set up too.
++	if e.stats.tcpOpen.Add(1) > directTCPMaxFlows {
++		e.stats.tcpOpen.Add(-1)
++		e.stats.tcpFail.Add(1)
++		r.Complete(true)
++		return
++	}
++	defer e.stats.tcpOpen.Add(-1)
++	ctx, cancel := context.WithTimeout(e.ctx, directDialTimeout)
++	remote, err := e.dialTCP(ctx, e.mapOut(dst))
++	cancel()
++	if err != nil {
++		e.stats.tcpFail.Add(1)
++		r.Complete(true)
++		return
++	}
++	var wq waiter.Queue
++	ep, terr := r.CreateEndpoint(&wq)
++	r.Complete(false)
++	if terr != nil {
++		e.stats.tcpFail.Add(1)
++		remote.Close()
++		return
++	}
++	// The app vanished without a FIN - the probes find it, the connection does not hang forever.
++	ep.SocketOptions().SetKeepAlive(true)
++	idle := tcpip.KeepaliveIdleOption(10 * time.Minute)
++	ep.SetSockOpt(&idle)
++	interval := tcpip.KeepaliveIntervalOption(30 * time.Second)
++	ep.SetSockOpt(&interval)
++	ep.SetSockOptInt(tcpip.KeepaliveCountOption, 4)
++	local := gonet.NewTCPConn(&wq, ep)
++	flow := &tcpFlow{kill: make(chan struct{})}
++	e.tcpMu.Lock()
++	e.tcpFlows[flow] = struct{}{}
++	e.tcpMu.Unlock()
++	e.relayTCP(flow, local, ep, &wq, remote)
++	e.tcpMu.Lock()
++	delete(e.tcpFlows, flow)
++	e.tcpMu.Unlock()
++}
++
++type closeWriter interface{ CloseWrite() error }
++
++// relayEnd: how one direction ended. err == nil - that side closed its writing cleanly. outer - the outward side
++// (network) gave the error, otherwise the app's side.
++type relayEnd struct {
++	err   error
++	outer bool
++}
++
++func (e *splitEngine) relayTCP(flow *tcpFlow, local *gonet.TCPConn, ep tcpip.Endpoint, wq *waiter.Queue, remote net.Conn) {
++	done := make(chan relayEnd, 2)
++	stop := make(chan struct{})
++
++	// app -> network: a buffer only while there is something to read (an idle flow holds no memory)
++	go func() {
++		entry, notify := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventHUp | waiter.EventErr)
++		wq.EventRegister(&entry)
++		defer wq.EventUnregister(&entry)
++		for {
++			bp := tcpBufPool.Get().(*[]byte)
++			w := tcpip.SliceWriter(*bp)
++			res, rerr := ep.Read(&w, tcpip.ReadOptions{})
++			if rerr == nil {
++				_, werr := remote.Write((*bp)[:res.Count])
++				tcpBufPool.Put(bp)
++				if werr != nil {
++					done <- relayEnd{werr, true}
++					return
++				}
++				e.stats.bytesUp.Add(int64(res.Count))
++				continue
++			}
++			tcpBufPool.Put(bp)
++			if _, ok := rerr.(*tcpip.ErrWouldBlock); ok {
++				select {
++				case <-notify:
++					continue
++				case <-stop:
++					return
++				}
++			}
++			if _, ok := rerr.(*tcpip.ErrClosedForReceive); ok {
++				if cw, ok := remote.(closeWriter); ok {
++					cw.CloseWrite()
++				}
++				done <- relayEnd{nil, false}
++				return
++			}
++			done <- relayEnd{errors.New(rerr.String()), false}
++			return
++		}
++	}()
++
++	// network -> app
++	go func() {
++		bp := tcpBufPool.Get().(*[]byte)
++		defer tcpBufPool.Put(bp)
++		for {
++			n, rerr := remote.Read(*bp)
++			if n > 0 {
++				if _, werr := local.Write((*bp)[:n]); werr != nil {
++					done <- relayEnd{werr, false}
++					return
++				}
++				e.stats.bytesDown.Add(int64(n))
++			}
++			if rerr != nil {
++				if rerr == io.EOF {
++					local.CloseWrite()
++					done <- relayEnd{nil, true}
++				} else {
++					done <- relayEnd{rerr, true}
++				}
++				return
++			}
++		}
++	}()
++
++	// An abort is passed on as an abort: the network aborted - RST to the app; the app aborted - RST to the server.
++	// A clean close of one side's writing leaves the other side working as long as it needs (the kernel has no limit
++	// either); a vanished app is caught by the keepalive probes.
++	resetApp, resetOuter := false, false
++	blame := func(end relayEnd) {
++		if end.err == nil {
++			return
++		}
++		if end.outer {
++			resetApp = true
++		} else {
++			resetOuter = true
++		}
++	}
++	select {
++	case first := <-done:
++		blame(first)
++		if first.err == nil {
++			select {
++			case second := <-done:
++				blame(second)
++			case <-flow.kill:
++				resetApp = true
++			case <-e.ctx.Done():
++			}
++		}
++	case <-flow.kill:
++		resetApp = true
++	case <-e.ctx.Done():
++	}
++	close(stop)
++	if resetApp {
++		ep.SocketOptions().SetLinger(tcpip.LingerOption{Enabled: true, Timeout: 0})
++	}
++	if tc, ok := remote.(*net.TCPConn); ok && resetOuter {
++		tc.SetLinger(0)
++	}
++	remote.Close()
++	local.Close()
++}
++
++// ── UDP ───────────────────────────────────────────────────────────────────────────────────────
++
++// udpFlow: the stack endpoint of one pair "app port - server address": the replies of that server reach the app on
++// its behalf.
++type udpFlow struct {
++	conn *gonet.UDPConn
++	last atomic.Int64
++	done chan struct{}
++	once sync.Once
++}
++
++func (f *udpFlow) stop() {
++	f.once.Do(func() { close(f.done) })
++	f.conn.Close()
++}
++
++// udpSession: one outward socket per app port (a NAT with endpoint-independent mapping).
++type udpSession struct {
++	engine *splitEngine
++	key    netip.AddrPort
++	out    *net.UDPConn
++	raw    syscall.RawConn
++	last   atomic.Int64
++
++	mu     sync.Mutex
++	flows  map[netip.AddrPort]*udpFlow
++	closed bool
++}
++
++func (s *udpSession) close() {
++	s.mu.Lock()
++	if s.closed {
++		s.mu.Unlock()
++		return
++	}
++	s.closed = true
++	flows := s.flows
++	s.flows = nil
++	s.mu.Unlock()
++	s.engine.udpMu.Lock()
++	if s.engine.udpSess[s.key] == s {
++		delete(s.engine.udpSess, s.key)
++	}
++	s.engine.udpMu.Unlock()
++	s.out.Close()
++	for _, f := range flows {
++		f.stop()
++	}
++	s.engine.stats.udpFlows.Add(-int64(len(flows)))
++	s.engine.stats.udpOpen.Add(-1)
++}
++
++// removeFlow: a flow ended; a session without flows closes as a whole.
++func (s *udpSession) removeFlow(dst netip.AddrPort, f *udpFlow) {
++	s.mu.Lock()
++	empty := false
++	if !s.closed && s.flows[dst] == f {
++		delete(s.flows, dst)
++		s.engine.stats.udpFlows.Add(-1)
++		empty = len(s.flows) == 0
++	}
++	s.mu.Unlock()
++	f.stop()
++	if empty {
++		s.close()
++	}
++}
++
++func (e *splitEngine) udpSessionFor(src netip.AddrPort) *udpSession {
++	e.udpMu.Lock()
++	defer e.udpMu.Unlock()
++	if s := e.udpSess[src]; s != nil {
++		return s
++	}
++	if len(e.udpSess) >= directUDPMaxSess {
++		// The session idle for the longest gives way.
++		var oldest *udpSession
++		for _, s := range e.udpSess {
++			if oldest == nil || s.last.Load() < oldest.last.Load() {
++				oldest = s
++			}
++		}
++		if oldest != nil {
++			delete(e.udpSess, oldest.key)
++			go oldest.close()
++		}
++	}
++	out, err := e.listenUDP(src.Addr().Is4())
++	if err != nil {
++		return nil
++	}
++	raw, err := out.SyscallConn()
++	if err != nil {
++		out.Close()
++		return nil
++	}
++	// A send buffer large enough for the biggest datagram an app may send. A limit, not an allocation.
++	out.SetWriteBuffer(128 << 10)
++	s := &udpSession{engine: e, key: src, out: out, raw: raw, flows: make(map[netip.AddrPort]*udpFlow)}
++	s.last.Store(mono())
++	e.udpSess[src] = s
++	e.stats.udpOpen.Add(1)
++	e.stats.udpTotal.Add(1)
++	go s.pumpDown()
++	return s
++}
++
++// handleUDP is called by the stack synchronously: the endpoint is created at once (it takes the first datagram), the
++// I/O runs in goroutines. (gVisor 2023-12, the version amneziawg-go pins: the handler returns nothing and NewUDPConn
++// takes the stack - the iOS twin builds against a newer gVisor.)
++func (e *splitEngine) handleUDP(r *udp.ForwarderRequest) {
++	id := r.ID()
++	src := addrPortOf(id.RemoteAddress, id.RemotePort)
++	dst := addrPortOf(id.LocalAddress, id.LocalPort)
++	var wq waiter.Queue
++	ep, terr := r.CreateEndpoint(&wq)
++	if terr != nil {
++		return
++	}
++	flow := &udpFlow{conn: gonet.NewUDPConn(e.st, &wq, ep), done: make(chan struct{})}
++	flow.last.Store(mono())
++	sess := e.udpSessionFor(src)
++	if sess == nil {
++		flow.stop()
++		return
++	}
++	var victims []*udpFlow
++	sess.mu.Lock()
++	if sess.closed {
++		sess.mu.Unlock()
++		flow.stop()
++		return
++	}
++	if old := sess.flows[dst]; old != nil {
++		delete(sess.flows, dst)
++		e.stats.udpFlows.Add(-1)
++		victims = append(victims, old)
++	}
++	if len(sess.flows) >= directUDPFlowsPerSess {
++		// One app socket writes to many addresses (DHT, candidate probing): the flow of this socket idle for the
++		// longest gives way.
++		var oldestDst netip.AddrPort
++		var oldest *udpFlow
++		for d, f := range sess.flows {
++			if oldest == nil || f.last.Load() < oldest.last.Load() {
++				oldestDst, oldest = d, f
++			}
++		}
++		delete(sess.flows, oldestDst)
++		e.stats.udpFlows.Add(-1)
++		victims = append(victims, oldest)
++	}
++	refused := e.stats.udpFlows.Load() >= directUDPMaxFlows
++	if !refused {
++		sess.flows[dst] = flow
++		e.stats.udpFlows.Add(1)
++	}
++	empty := refused && len(sess.flows) == 0
++	sess.mu.Unlock()
++	for _, v := range victims {
++		v.stop()
++	}
++	if refused {
++		flow.stop()
++		if empty {
++			sess.close()
++		}
++		return
++	}
++	sess.last.Store(mono())
++	go sess.pumpUp(dst, flow, ep, &wq)
++	return
++}
++
++var udpBufPool = sync.Pool{New: func() any { b := make([]byte, 65535); return &b }}
++
++// pumpUp: app -> server. A full-datagram buffer is taken only for the read. Idleness is per flow: a silent address
++// does not live on its neighbours' traffic.
++func (s *udpSession) pumpUp(dst netip.AddrPort, f *udpFlow, ep tcpip.Endpoint, wq *waiter.Queue) {
++	defer s.removeFlow(dst, f)
++	entry, notify := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventHUp | waiter.EventErr)
++	wq.EventRegister(&entry)
++	defer wq.EventUnregister(&entry)
++	target := net.UDPAddrFromAddrPort(s.engine.mapOut(dst))
++	idleLimit := s.engine.udpIdle
++	timer := time.NewTimer(idleLimit)
++	defer timer.Stop()
++	for {
++		bp := udpBufPool.Get().(*[]byte)
++		w := tcpip.SliceWriter(*bp)
++		res, rerr := ep.Read(&w, tcpip.ReadOptions{})
++		if rerr == nil {
++			_, werr := s.out.WriteToUDP((*bp)[:res.Count], target)
++			udpBufPool.Put(bp)
++			if werr != nil {
++				if errors.Is(werr, net.ErrClosed) {
++					return
++				}
++				// A one-off send failure (network change, full buffer) is a lost datagram, not the end of the flow:
++				// the outward port must stay the same.
++				continue
++			}
++			now := mono()
++			f.last.Store(now)
++			s.last.Store(now)
++			s.engine.stats.bytesUp.Add(int64(res.Count))
++			continue
++		}
++		udpBufPool.Put(bp)
++		if _, ok := rerr.(*tcpip.ErrWouldBlock); !ok {
++			return
++		}
++		select {
++		case <-notify:
++		case <-timer.C:
++			idle := time.Duration(mono() - f.last.Load())
++			if idle >= idleLimit {
++				return
++			}
++			timer.Reset(idleLimit - idle)
++		case <-f.done:
++			return
++		case <-s.engine.ctx.Done():
++			return
++		}
++	}
++}
++
++func addrPortOfSockaddr(sa unix.Sockaddr) (netip.AddrPort, bool) {
++	switch a := sa.(type) {
++	case *unix.SockaddrInet4:
++		return netip.AddrPortFrom(netip.AddrFrom4(a.Addr), uint16(a.Port)), true
++	case *unix.SockaddrInet6:
++		return netip.AddrPortFrom(netip.AddrFrom16(a.Addr).Unmap(), uint16(a.Port)), true
++	}
++	return netip.AddrPort{}, false
++}
++
++// pumpDown: server -> app. A reply is accepted only from an address the app already wrote to from this port. The
++// full-datagram buffer is taken when the socket is readable: an idle session holds no memory, a large reply is not
++// cut.
++func (s *udpSession) pumpDown() {
++	defer s.close()
++	failures := 0
++	for {
++		var (
++			bp   *[]byte
++			n    int
++			sa   unix.Sockaddr
++			rerr error
++		)
++		err := s.raw.Read(func(fd uintptr) bool {
++			bp = udpBufPool.Get().(*[]byte)
++			for {
++				n, sa, rerr = unix.Recvfrom(int(fd), *bp, 0)
++				if rerr != unix.EINTR {
++					break
++				}
++			}
++			if rerr == unix.EAGAIN {
++				udpBufPool.Put(bp)
++				bp = nil
++				return false
++			}
++			return true
++		})
++		if err != nil {
++			if bp != nil {
++				udpBufPool.Put(bp)
++			}
++			return
++		}
++		if rerr != nil {
++			// A receive error without the socket closing - e.g. a delayed refusal from a closed server port. It does
++			// not end the session (the outward port must stay the same); a series is slowed down, not spun on.
++			udpBufPool.Put(bp)
++			if failures++; failures > 32 {
++				time.Sleep(20 * time.Millisecond)
++			}
++			continue
++		}
++		failures = 0
++		if from, ok := addrPortOfSockaddr(sa); ok {
++			remote := s.engine.mapIn(from)
++			s.mu.Lock()
++			f := s.flows[remote]
++			s.mu.Unlock()
++			if f != nil {
++				if _, werr := f.conn.Write((*bp)[:n]); werr == nil {
++					now := mono()
++					f.last.Store(now)
++					s.last.Store(now)
++					s.engine.stats.bytesDown.Add(int64(n))
++				}
++			}
++		}
++		udpBufPool.Put(bp)
++	}
++}
++
++// ── tun.Device ────────────────────────────────────────────────────────────────────────────────
++
++// splitTun sits between the TUN and the WireGuard device.
++type splitTun struct {
++	inner  tun.Device
++	engine *splitEngine
++}
++
++func (t *splitTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
++	for {
++		n, err := t.inner.Read(bufs, sizes, offset)
++		if err != nil {
++			return n, err
++		}
++		set := t.engine.set.Load()
++		kept := 0
++		for i := 0; i < n; i++ {
++			pkt := bufs[i][offset : offset+sizes[i]]
++			if proto := set.directProto(pkt); proto != 0 {
++				t.engine.inject(proto, pkt)
++				continue
++			}
++			if kept != i {
++				copy(bufs[kept][offset:], pkt)
++				sizes[kept] = sizes[i]
++			}
++			kept++
++		}
++		if kept > 0 {
++			return kept, nil
++		}
++	}
++}
++
++func (t *splitTun) Write(bufs [][]byte, offset int) (int, error) { return t.inner.Write(bufs, offset) }
++func (t *splitTun) MTU() (int, error)                            { return t.inner.MTU() }
++func (t *splitTun) Name() (string, error)                        { return t.inner.Name() }
++func (t *splitTun) File() *os.File                               { return t.inner.File() }
++func (t *splitTun) Events() <-chan tun.Event                     { return t.inner.Events() }
++func (t *splitTun) BatchSize() int                               { return t.inner.BatchSize() }
++func (t *splitTun) Close() error {
++	t.engine.detach(t.inner)
++	return t.inner.Close()
++}
+diff --git a/tunnel/tools/libwg-go/directsplit_android.go b/tunnel/tools/libwg-go/directsplit_android.go
+new file mode 100644
+index 0000000..2d77e49
+--- /dev/null
++++ b/tunnel/tools/libwg-go/directsplit_android.go
+@@ -0,0 +1,39 @@
++/* AVPN (Tribe, Android userspace RU split - CONNECT-INVARIANTS §28-A): the JNI side of directsplit.go.
++ *
++ * Wireguard.kt (through GoBackend.awgSetDirectSplit in jni.c) hands the list file and a protector object before
++ * awgTurnOn; jni.c keeps the protector as a global reference and tribeDirectSplitProtect calls its protect(int) for
++ * every outward socket of the engine (VpnService.protect), attaching the calling thread to the JVM when needed.
++ * Android only (file suffix): host tests build directsplit.go without it.
++ */
++package main
++
++// #include <stdlib.h>
++// extern int tribeDirectSplitProtect(int fd);
++import "C"
++
++func init() {
++	directProtectHook = func(fd int) bool { return C.tribeDirectSplitProtect(C.int(fd)) != 0 }
++}
++
++// awgSetDirectSplit: the list file and the switch, before awgTurnOn. Returns the number of ranges, 0 when switched off,
++// -1 when the list is unusable (the split is then off - all traffic through the tunnel). jni.c installs the protector
++// before an enabling call and drops it after a disabling or failed one.
++//
++//export awgSetDirectSplit
++func awgSetDirectSplit(listPath string, enabled int32) int32 {
++	return setDirectSplitFromFile(listPath, enabled != 0)
++}
++
++// awgDirectSplitStats: the engine's counters for the log (the caller frees the string).
++//
++//export awgDirectSplitStats
++func awgDirectSplitStats() *C.char {
++	return C.CString(directSplitStatsLine())
++}
++
++// awgDirectSplitPathChanged: the uplink changed - reset the direct TCP flows. Returns how many were reset.
++//
++//export awgDirectSplitPathChanged
++func awgDirectSplitPathChanged() int32 {
++	return directSplitPathChanged()
++}
+diff --git a/tunnel/tools/libwg-go/directsplit_test.go b/tunnel/tools/libwg-go/directsplit_test.go
+new file mode 100644
+index 0000000..055e731
+--- /dev/null
++++ b/tunnel/tools/libwg-go/directsplit_test.go
+@@ -0,0 +1,1173 @@
++/* AVPN (Tribe, Android userspace RU split): host tests of directsplit.go (the iOS twin's suite, awg-apple 0009, plus the
++ * Android protect hook). The "phone" is a second gVisor stack with the tunnel client's address; a fake TUN sits between
++ * it and the wrapper. The outside servers are plain sockets on 127.0.0.1 / ::1; the destination addresses are mapped
++ * by the mapOut/mapIn seams. Every outward socket goes through the real protect path (Dialer/ListenConfig Control) with
++ * a recording hook in place of VpnService.protect. Run: tests/run_directsplit_tests.sh (host, -race).
++ */
++package main
++
++import (
++	"bytes"
++	"context"
++	"crypto/rand"
++	"encoding/hex"
++	"fmt"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
++	"github.com/amnezia-vpn/amneziawg-go/v3/device"
++	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
++	"github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
++	"golang.org/x/crypto/curve25519"
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
++)
++
++const testMTU = 1420
++
++var (
++	phoneV4 = netip.MustParseAddr("10.8.0.2")
++	phoneV6 = netip.MustParseAddr("fd00::2")
++)
++
++// ── phone ───────────────────────────────────────────────────────────────────────────────────
++
++type phone struct {
++	st *stack.Stack
++	ep *channel.Endpoint
++}
++
++func newPhone(t *testing.T) *phone {
++	t.Helper()
++	st := stack.New(stack.Options{
++		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
++		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
++	})
++	ep := channel.New(1024, testMTU, "")
++	if err := st.CreateNIC(1, ep); err != nil {
++		t.Fatalf("phone nic: %v", err)
++	}
++	for _, a := range []netip.Addr{phoneV4, phoneV6} {
++		proto := tcpip.NetworkProtocolNumber(ipv4.ProtocolNumber)
++		addr := tcpip.AddrFromSlice(a.AsSlice())
++		if a.Is6() {
++			proto = ipv6.ProtocolNumber
++		}
++		if err := st.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: proto,
++			AddressWithPrefix: addr.WithPrefix()}, stack.AddressProperties{}); err != nil {
++			t.Fatalf("phone addr: %v", err)
++		}
++	}
++	st.SetRouteTable([]tcpip.Route{
++		{Destination: header.IPv4EmptySubnet, NIC: 1},
++		{Destination: header.IPv6EmptySubnet, NIC: 1},
++	})
++	t.Cleanup(func() { ep.Close(); go st.Close() })
++	return &phone{st: st, ep: ep}
++}
++
++func fullAddr(ap netip.AddrPort) (tcpip.FullAddress, tcpip.NetworkProtocolNumber) {
++	proto := tcpip.NetworkProtocolNumber(ipv4.ProtocolNumber)
++	if ap.Addr().Is6() {
++		proto = ipv6.ProtocolNumber
++	}
++	return tcpip.FullAddress{Addr: tcpip.AddrFromSlice(ap.Addr().AsSlice()), Port: ap.Port()}, proto
++}
++
++func (p *phone) dialTCP(t *testing.T, dst string, timeout time.Duration) (*gonet.TCPConn, error) {
++	t.Helper()
++	addr, proto := fullAddr(netip.MustParseAddrPort(dst))
++	ctx, cancel := context.WithTimeout(context.Background(), timeout)
++	defer cancel()
++	return gonet.DialContextTCP(ctx, p.st, addr, proto)
++}
++
++// ── fake TUN ────────────────────────────────────────────────────────────────────────────
++
++type fakeTun struct {
++	ph     *phone
++	ctx    context.Context
++	cancel context.CancelFunc
++	events chan tun.Event
++	minOffset atomic.Int64
++}
++
++func newFakeTun(ph *phone) *fakeTun {
++	ctx, cancel := context.WithCancel(context.Background())
++	return &fakeTun{ph: ph, ctx: ctx, cancel: cancel, events: make(chan tun.Event)}
++}
++
++func (f *fakeTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
++	pkb := f.ph.ep.ReadContext(f.ctx)
++	if pkb == nil {
++		return 0, os.ErrClosed
++	}
++	view := pkb.ToView()
++	pkb.DecRef()
++	sizes[0] = copy(bufs[0][offset:], view.AsSlice())
++	view.Release()
++	return 1, nil
++}
++
++func (f *fakeTun) Write(bufs [][]byte, offset int) (int, error) {
++	f.minOffset.Store(int64(offset)) // the engine's pump always writes with the same headroom
++	for _, b := range bufs {
++		pkt := b[offset:]
++		proto := tcpip.NetworkProtocolNumber(ipv4.ProtocolNumber)
++		if pkt[0]>>4 == 6 {
++			proto = ipv6.ProtocolNumber
++		}
++		pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(pkt)})
++		f.ph.ep.InjectInbound(proto, pkb)
++		pkb.DecRef()
++	}
++	return len(bufs), nil
++}
++
++func (f *fakeTun) MTU() (int, error)        { return testMTU, nil }
++func (f *fakeTun) Name() (string, error)    { return "fake", nil }
++func (f *fakeTun) File() *os.File           { return nil }
++func (f *fakeTun) Events() <-chan tun.Event { return f.events }
++func (f *fakeTun) BatchSize() int           { return 1 }
++func (f *fakeTun) Close() error             { f.cancel(); return nil }
++
++// ── bench ─────────────────────────────────────────────────────────────────────────────────────
++
++type bench struct {
++	ph       *phone
++	engine   *splitEngine
++	wrapped  tun.Device
++	tunneled chan []byte // packets the wrapper handed to the "WireGuard device"
++	protected atomic.Int64 // sockets the protect hook was asked for
++
++	mu   sync.Mutex
++	out  map[netip.AddrPort]netip.AddrPort // destination -> local server
++	back map[netip.AddrPort]netip.AddrPort
++}
++
++const testPrefixes = "# test\n5.255.255.0/24\n77.88.0.0/18\n2a02:6b8::/32\nnot-a-prefix\n"
++
++func newBench(t *testing.T) *bench {
++	t.Helper()
++	set, bad := parsePrefixSet(testPrefixes)
++	if bad != 1 {
++		t.Fatalf("bad lines = %d, want 1", bad)
++	}
++	b := &bench{ph: newPhone(t), tunneled: make(chan []byte, 256),
++		out: map[netip.AddrPort]netip.AddrPort{}, back: map[netip.AddrPort]netip.AddrPort{}}
++	b.engine = newSplitEngine(set, testMTU)
++	// Android: every outward socket passes the protect hook (VpnService.protect in production).
++	b.engine.protect = func(fd int) bool { b.protected.Add(1); return true }
++	b.engine.mapOut = func(dst netip.AddrPort) netip.AddrPort {
++		b.mu.Lock()
++		defer b.mu.Unlock()
++		if m, ok := b.out[dst]; ok {
++			return m
++		}
++		return netip.MustParseAddrPort("127.0.0.1:1") // a closed port
++	}
++	b.engine.mapIn = func(from netip.AddrPort) netip.AddrPort {
++		b.mu.Lock()
++		defer b.mu.Unlock()
++		return b.back[from]
++	}
++	t.Cleanup(b.engine.shutdown)
++	b.attach(newFakeTun(b.ph))
++	return b
++}
++
++// attach: a new wrapper over a new TUN + a reader standing in for the WireGuard device.
++func (b *bench) attach(ft *fakeTun) {
++	w := &splitTun{inner: ft, engine: b.engine}
++	b.engine.attach(ft)
++	b.wrapped = w
++	go func() {
++		bufs := [][]byte{make([]byte, 2048)}
++		sizes := make([]int, 1)
++		for {
++			n, err := w.Read(bufs, sizes, 16)
++			if err != nil {
++				return
++			}
++			for i := 0; i < n; i++ {
++				cp := append([]byte(nil), bufs[i][16:16+sizes[i]]...)
++				select {
++				case b.tunneled <- cp:
++				default:
++				}
++			}
++		}
++	}()
++}
++
++func (b *bench) route(dst string, server net.Addr) {
++	d := netip.MustParseAddrPort(dst)
++	s := netip.MustParseAddrPort(server.String())
++	s = netip.AddrPortFrom(s.Addr().Unmap(), s.Port())
++	b.mu.Lock()
++	b.out[d] = s
++	b.back[s] = d
++	b.mu.Unlock()
++}
++
++func (b *bench) expectNothingTunneled(t *testing.T, dstPrefix string) {
++	t.Helper()
++	p := netip.MustParsePrefix(dstPrefix)
++	for {
++		select {
++		case pkt := <-b.tunneled:
++			if dst, ok := packetDst(pkt); ok && p.Contains(dst) {
++				t.Fatalf("packet to direct destination %v leaked into the tunnel", dst)
++			}
++		default:
++			return
++		}
++	}
++}
++
++func packetDst(pkt []byte) (netip.Addr, bool) {
++	switch {
++	case len(pkt) >= 20 && pkt[0]>>4 == 4:
++		return netip.AddrFrom4([4]byte(pkt[16:20])), true
++	case len(pkt) >= 40 && pkt[0]>>4 == 6:
++		return netip.AddrFrom16([16]byte(pkt[24:40])), true
++	}
++	return netip.Addr{}, false
++}
++
++func echoTCP(t *testing.T, network, addr string) net.Listener {
++	t.Helper()
++	ln, err := net.Listen(network, addr)
++	if err != nil {
++		t.Skipf("listen %s %s: %v", network, addr, err)
++	}
++	t.Cleanup(func() { ln.Close() })
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				io.Copy(c, c)
++				c.(*net.TCPConn).CloseWrite()
++				time.Sleep(50 * time.Millisecond)
++				c.Close()
++			}()
++		}
++	}()
++	return ln
++}
++
++type udpEcho struct {
++	conn *net.UDPConn
++	mu   sync.Mutex
++	from []netip.AddrPort
++}
++
++func echoUDP(t *testing.T) *udpEcho {
++	t.Helper()
++	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatalf("udp listen: %v", err)
++	}
++	c.SetWriteBuffer(128 << 10) // darwin: datagrams are capped at 9216 bytes by default
++	e := &udpEcho{conn: c}
++	t.Cleanup(func() { c.Close() })
++	go func() {
++		buf := make([]byte, 65535)
++		for {
++			n, from, err := c.ReadFromUDPAddrPort(buf)
++			if err != nil {
++				return
++			}
++			e.mu.Lock()
++			e.from = append(e.from, from)
++			e.mu.Unlock()
++			c.WriteToUDPAddrPort(buf[:n], from)
++		}
++	}()
++	return e
++}
++
++// ── tests ─────────────────────────────────────────────────────────────────────────────────────
++
++func TestDirectPrefixSet(t *testing.T) {
++	set, bad := parsePrefixSet("10.0.0.0/8\n10.1.0.0/16\n192.168.1.0/24\n192.168.2.0/24\n1.2.3.4\n" +
++		"2001:db8::/32\n2001:db8:1::/48\n::1\n\n# c\njunk\n")
++	if bad != 1 {
++		t.Fatalf("bad = %d", bad)
++	}
++	if len(set.v4) != 4 || len(set.v6) != 2 {
++		t.Fatalf("ranges v4=%d v6=%d, want 4 and 2 (nested prefixes merged)", len(set.v4), len(set.v6))
++	}
++	in4 := func(s string) bool { a := netip.MustParseAddr(s).As4(); return set.contains4(be32(a[:])) }
++	in6 := func(s string) bool { a := netip.MustParseAddr(s).As16(); return set.contains6(u128From(a[:])) }
++	for addr, want := range map[string]bool{
++		"10.0.0.0": true, "10.255.255.255": true, "9.255.255.255": false, "11.0.0.0": false,
++		"192.168.1.255": true, "192.168.3.0": false, "192.168.0.255": false,
++		"1.2.3.4": true, "1.2.3.5": false, "0.0.0.0": false, "255.255.255.255": false,
++	} {
++		if in4(addr) != want {
++			t.Errorf("contains4(%s) = %v, want %v", addr, !want, want)
++		}
++	}
++	for addr, want := range map[string]bool{
++		"2001:db8::1": true, "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff": true, "2001:db9::": false,
++		"2001:db7:ffff:ffff:ffff:ffff:ffff:ffff": false, "::1": true, "::2": false, "::": false,
++	} {
++		if in6(addr) != want {
++			t.Errorf("contains6(%s) = %v, want %v", addr, !want, want)
++		}
++	}
++}
++
++func rawIPv4(proto byte, dst string) []byte {
++	p := make([]byte, 40)
++	p[0] = 0x45
++	p[9] = proto
++	d := netip.MustParseAddr(dst).As4()
++	copy(p[16:20], d[:])
++	return p
++}
++
++func rawIPv6(next byte, dst string) []byte {
++	p := make([]byte, 60)
++	p[0] = 0x60
++	p[6] = next
++	d := netip.MustParseAddr(dst).As16()
++	copy(p[24:40], d[:])
++	return p
++}
++
++func TestDirectProtoClassification(t *testing.T) {
++	set, _ := parsePrefixSet(testPrefixes)
++	cases := []struct {
++		name string
++		pkt  []byte
++		want tcpip.NetworkProtocolNumber
++	}{
++		{"tcp4 direct", rawIPv4(6, "5.255.255.9"), header.IPv4ProtocolNumber},
++		{"udp4 direct", rawIPv4(17, "77.88.8.8"), header.IPv4ProtocolNumber},
++		{"icmp4 direct stays in tunnel", rawIPv4(1, "5.255.255.9"), 0},
++		{"tcp4 foreign", rawIPv4(6, "8.8.8.8"), 0},
++		{"tcp6 direct", rawIPv6(6, "2a02:6b8::feed:ff"), header.IPv6ProtocolNumber},
++		{"udp6 direct", rawIPv6(17, "2a02:6b8::1"), header.IPv6ProtocolNumber},
++		{"icmp6 direct stays in tunnel", rawIPv6(58, "2a02:6b8::1"), 0},
++		{"tcp6 foreign", rawIPv6(6, "2606:4700::1111"), 0},
++		{"short", []byte{0x45, 0, 0}, 0},
++		{"truncated v6", rawIPv6(6, "2a02:6b8::1")[:30], 0},
++	}
++	for _, c := range cases {
++		if got := set.directProto(c.pkt); got != c.want {
++			t.Errorf("%s: proto = %d, want %d", c.name, got, c.want)
++		}
++	}
++}
++
++func TestDirectTCPEcho(t *testing.T) {
++	b := newBench(t)
++	ln := echoTCP(t, "tcp4", "127.0.0.1:0")
++	b.route("5.255.255.10:443", ln.Addr())
++
++	c, err := b.ph.dialTCP(t, "5.255.255.10:443", 5*time.Second)
++	if err != nil {
++		t.Fatalf("dial through direct split: %v", err)
++	}
++	defer c.Close()
++	payload := make([]byte, 2<<20) // larger than any buffer: checks flow control too
++	rand.Read(payload)
++	go func() {
++		c.Write(payload)
++		c.CloseWrite()
++	}()
++	c.SetReadDeadline(time.Now().Add(20 * time.Second))
++	got, err := io.ReadAll(c)
++	if err != nil {
++		t.Fatalf("read echo: %v (got %d bytes)", err, len(got))
++	}
++	if !bytes.Equal(got, payload) {
++		t.Fatalf("echo mismatch: got %d bytes, want %d", len(got), len(payload))
++	}
++	b.expectNothingTunneled(t, "5.255.255.0/24")
++	line := b.engine.statsLine()
++	if !strings.Contains(line, "tcp=") || strings.Contains(line, "up=0 ") {
++		t.Fatalf("stats line does not show the flow: %q", line)
++	}
++}
++
++func TestDirectTCPRefusedFailsFast(t *testing.T) {
++	b := newBench(t) // no route -> the seam leads to a closed port
++	start := time.Now()
++	c, err := b.ph.dialTCP(t, "5.255.255.11:443", 5*time.Second)
++	if err == nil {
++		c.Close()
++		t.Fatal("dial to a refusing destination succeeded")
++	}
++	if d := time.Since(start); d > 3*time.Second {
++		t.Fatalf("refusal took %v: the app must see a reset, not a hang", d)
++	}
++	// Under load the phone may resend the SYN - there may be two refusals.
++	if got := b.engine.stats.tcpFail.Load(); got < 1 {
++		t.Fatalf("tcpFail = %d, want at least 1", got)
++	}
++}
++
++func TestForeignTrafficGoesToTunnel(t *testing.T) {
++	b := newBench(t)
++	go b.ph.dialTCP(t, "8.8.8.8:443", 300*time.Millisecond)
++	deadline := time.After(3 * time.Second)
++	for {
++		select {
++		case pkt := <-b.tunneled:
++			dst, ok := packetDst(pkt)
++			if ok && dst == netip.MustParseAddr("8.8.8.8") {
++				if pkt[9] != 6 {
++					t.Fatalf("unexpected protocol %d", pkt[9])
++				}
++				if b.engine.stats.tcpTotal.Load() != 0 {
++					t.Fatal("foreign destination reached the direct engine")
++				}
++				return
++			}
++		case <-deadline:
++			t.Fatal("SYN to a foreign destination did not reach the tunnel")
++		}
++	}
++}
++
++func TestDirectTCPEchoIPv6(t *testing.T) {
++	b := newBench(t)
++	ln := echoTCP(t, "tcp6", "[::1]:0")
++	b.route("[2a02:6b8::feed:ff]:443", ln.Addr())
++	c, err := b.ph.dialTCP(t, "[2a02:6b8::feed:ff]:443", 5*time.Second)
++	if err != nil {
++		t.Fatalf("dial v6 through direct split: %v", err)
++	}
++	defer c.Close()
++	c.Write([]byte("hello v6"))
++	c.CloseWrite()
++	c.SetReadDeadline(time.Now().Add(5 * time.Second))
++	got, err := io.ReadAll(c)
++	if err != nil || string(got) != "hello v6" {
++		t.Fatalf("v6 echo = %q, %v", got, err)
++	}
++}
++
++func TestDirectUDPOneSocketManyServers(t *testing.T) {
++	b := newBench(t)
++	s1, s2 := echoUDP(t), echoUDP(t)
++	b.route("77.88.8.8:53", s1.conn.LocalAddr())
++	b.route("5.255.255.20:3478", s2.conn.LocalAddr())
++
++	local, _ := fullAddr(netip.AddrPortFrom(phoneV4, 40000))
++	c, err := gonet.DialUDP(b.ph.st, &local, nil, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatalf("phone udp socket: %v", err)
++	}
++	defer c.Close()
++	for _, dst := range []string{"77.88.8.8:53", "5.255.255.20:3478"} {
++		ap := netip.MustParseAddrPort(dst)
++		msg := []byte("ping " + dst)
++		if _, err := c.WriteTo(msg, net.UDPAddrFromAddrPort(ap)); err != nil {
++			t.Fatalf("write to %s: %v", dst, err)
++		}
++		buf := make([]byte, 2048)
++		c.SetReadDeadline(time.Now().Add(5 * time.Second))
++		n, from, err := c.ReadFrom(buf)
++		if err != nil {
++			t.Fatalf("no reply from %s: %v", dst, err)
++		}
++		if string(buf[:n]) != string(msg) {
++			t.Fatalf("reply from %s = %q", dst, buf[:n])
++		}
++		// The reply must come from the real destination, not the local server.
++		if got := netip.MustParseAddrPort(from.String()); got != ap {
++			t.Fatalf("reply source = %v, want %v", got, ap)
++		}
++	}
++	s1.mu.Lock()
++	a := s1.from[0]
++	s1.mu.Unlock()
++	s2.mu.Lock()
++	c2 := s2.from[0]
++	s2.mu.Unlock()
++	if a.Port() != c2.Port() {
++		t.Fatalf("one app socket used two outer ports (%d, %d): mapping depends on destination", a.Port(), c2.Port())
++	}
++	if got := b.engine.stats.udpOpen.Load(); got != 1 {
++		t.Fatalf("udp sessions = %d, want 1", got)
++	}
++	b.expectNothingTunneled(t, "77.88.0.0/18")
++}
++
++func TestDirectUDPLargeDatagram(t *testing.T) {
++	b := newBench(t)
++	s := echoUDP(t)
++	b.route("77.88.8.1:9000", s.conn.LocalAddr())
++	local, _ := fullAddr(netip.AddrPortFrom(phoneV4, 40001))
++	c, err := gonet.DialUDP(b.ph.st, &local, nil, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatalf("phone udp socket: %v", err)
++	}
++	defer c.Close()
++	msg := make([]byte, 20000) // above the MTU and above 16 KiB: fragments both ways, nothing cut
++	rand.Read(msg)
++	if _, err := c.WriteTo(msg, net.UDPAddrFromAddrPort(netip.MustParseAddrPort("77.88.8.1:9000"))); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++	buf := make([]byte, 65535)
++	c.SetReadDeadline(time.Now().Add(5 * time.Second))
++	n, _, err := c.ReadFrom(buf)
++	if err != nil || !bytes.Equal(buf[:n], msg) {
++		t.Fatalf("large datagram echo: n=%d err=%v", n, err)
++	}
++}
++
++// The server aborted - the app must see an abort, not a clean close.
++func TestDirectTCPServerResetReachesApp(t *testing.T) {
++	b := newBench(t)
++	ln, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	go func() {
++		c, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		buf := make([]byte, 16)
++		c.Read(buf)
++		c.(*net.TCPConn).SetLinger(0)
++		c.Close()
++	}()
++	b.route("5.255.255.13:443", ln.Addr())
++	c, err := b.ph.dialTCP(t, "5.255.255.13:443", 5*time.Second)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	defer c.Close()
++	c.Write([]byte("hello"))
++	c.SetReadDeadline(time.Now().Add(5 * time.Second))
++	_, rerr := io.ReadAll(c)
++	if rerr == nil {
++		t.Fatal("server reset reached the app as a clean close")
++	}
++	if !strings.Contains(rerr.Error(), "reset") {
++		t.Fatalf("app saw %v, want a connection reset", rerr)
++	}
++}
++
++// Uplink change: the direct TCP flows are reset, the app learns it at once.
++func TestDirectTCPPathChangeResetsFlows(t *testing.T) {
++	b := newBench(t)
++	ln := echoTCP(t, "tcp4", "127.0.0.1:0")
++	b.route("5.255.255.14:443", ln.Addr())
++	c, err := b.ph.dialTCP(t, "5.255.255.14:443", 5*time.Second)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	defer c.Close()
++	c.Write([]byte("x"))
++	buf := make([]byte, 1)
++	c.SetReadDeadline(time.Now().Add(5 * time.Second))
++	if _, err := io.ReadFull(c, buf); err != nil {
++		t.Fatalf("echo before the path change: %v", err)
++	}
++	if n := b.engine.resetTCPFlows(); n != 1 {
++		t.Fatalf("reset %d flows, want 1", n)
++	}
++	c.SetReadDeadline(time.Now().Add(3 * time.Second))
++	_, rerr := c.Read(buf)
++	if rerr == nil || !strings.Contains(rerr.Error(), "reset") {
++		t.Fatalf("after the path change the app saw %v, want a connection reset", rerr)
++	}
++	deadline := time.Now().Add(2 * time.Second)
++	for b.engine.stats.tcpOpen.Load() != 0 && time.Now().Before(deadline) {
++		time.Sleep(10 * time.Millisecond)
++	}
++	if got := b.engine.stats.tcpOpen.Load(); got != 0 {
++		t.Fatalf("tcpOpen = %d after reset", got)
++	}
++}
++
++// One app socket writes to many addresses: flows are capped and expire by their own idleness.
++func TestDirectUDPFlowCapAndIdle(t *testing.T) {
++	b := newBench(t)
++	b.engine.udpIdle = 300 * time.Millisecond
++	local, _ := fullAddr(netip.AddrPortFrom(phoneV4, 40002))
++	c, err := gonet.DialUDP(b.ph.st, &local, nil, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatalf("phone udp socket: %v", err)
++	}
++	defer c.Close()
++	for i := 0; i < directUDPFlowsPerSess+40; i++ {
++		dst := netip.AddrPortFrom(netip.AddrFrom4([4]byte{77, 88, 1, byte(i + 1)}), 9000)
++		if _, err := c.WriteTo([]byte("x"), net.UDPAddrFromAddrPort(dst)); err != nil {
++			t.Fatalf("write %d: %v", i, err)
++		}
++	}
++	// Datagrams cross two stacks, much slower under the race detector: watch the counters all the
++	// time, not at one moment.
++	maxFlows, maxSess := int64(0), int64(0)
++	deadline := time.Now().Add(15 * time.Second)
++	for time.Now().Before(deadline) {
++		flows, sess := b.engine.stats.udpFlows.Load(), b.engine.stats.udpOpen.Load()
++		maxFlows, maxSess = max(maxFlows, flows), max(maxSess, sess)
++		if b.engine.stats.udpTotal.Load() > 0 && sess == 0 && flows == 0 {
++			break
++		}
++		time.Sleep(2 * time.Millisecond)
++	}
++	if maxFlows < 1 || maxFlows > directUDPFlowsPerSess {
++		t.Fatalf("max udp flows = %d, want 1..%d (%s)", maxFlows, directUDPFlowsPerSess, b.engine.statsLine())
++	}
++	if maxSess != 1 || b.engine.stats.udpTotal.Load() != 1 {
++		t.Fatalf("udp sessions: max %d, total %d, want 1 and 1", maxSess, b.engine.stats.udpTotal.Load())
++	}
++	if flows, sess := b.engine.stats.udpFlows.Load(), b.engine.stats.udpOpen.Load(); flows != 0 || sess != 0 {
++		t.Fatalf("after idle: flows=%d sessions=%d, want 0 and 0", flows, sess)
++	}
++}
++
++// A one-off send failure must not change the outward port of the app's socket.
++func TestDirectUDPSendErrorKeepsOuterPort(t *testing.T) {
++	b := newBench(t)
++	s := echoUDP(t)
++	b.route("77.88.8.3:9000", s.conn.LocalAddr())
++	// An address a udp4 socket cannot send to: the send returns an error.
++	bad := netip.MustParseAddrPort("77.88.8.4:9000")
++	b.mu.Lock()
++	b.out[bad] = netip.MustParseAddrPort("[2001:db8::1]:9")
++	b.mu.Unlock()
++	local, _ := fullAddr(netip.AddrPortFrom(phoneV4, 40003))
++	c, err := gonet.DialUDP(b.ph.st, &local, nil, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatalf("phone udp socket: %v", err)
++	}
++	defer c.Close()
++	good := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("77.88.8.3:9000"))
++	roundTrip := func() {
++		t.Helper()
++		if _, err := c.WriteTo([]byte("ping"), good); err != nil {
++			t.Fatalf("write: %v", err)
++		}
++		buf := make([]byte, 64)
++		c.SetReadDeadline(time.Now().Add(5 * time.Second))
++		if _, _, err := c.ReadFrom(buf); err != nil {
++			t.Fatalf("no reply: %v", err)
++		}
++	}
++	roundTrip()
++	c.WriteTo([]byte("lost"), net.UDPAddrFromAddrPort(bad))
++	c.WriteTo([]byte("lost"), net.UDPAddrFromAddrPort(bad))
++	time.Sleep(100 * time.Millisecond)
++	roundTrip()
++	s.mu.Lock()
++	first, last := s.from[0], s.from[len(s.from)-1]
++	s.mu.Unlock()
++	if first.Port() != last.Port() {
++		t.Fatalf("outer port changed after a failed send: %d -> %d", first.Port(), last.Port())
++	}
++	if got := b.engine.stats.udpOpen.Load(); got != 1 {
++		t.Fatalf("udp sessions = %d, want 1", got)
++	}
++}
++
++// A reconnect: the device closes its TUN and opens a new one; the app's direct connection survives.
++func TestDirectFlowSurvivesDeviceRestart(t *testing.T) {
++	b := newBench(t)
++	ln := echoTCP(t, "tcp4", "127.0.0.1:0")
++	b.route("5.255.255.12:443", ln.Addr())
++	c, err := b.ph.dialTCP(t, "5.255.255.12:443", 5*time.Second)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	defer c.Close()
++	roundTrip := func(msg string) {
++		t.Helper()
++		if _, err := c.Write([]byte(msg)); err != nil {
++			t.Fatalf("write %q: %v", msg, err)
++		}
++		buf := make([]byte, len(msg))
++		c.SetReadDeadline(time.Now().Add(10 * time.Second))
++		if _, err := io.ReadFull(c, buf); err != nil || string(buf) != msg {
++			t.Fatalf("echo %q = %q, %v", msg, buf, err)
++		}
++	}
++	roundTrip("before")
++	b.wrapped.Close()
++	time.Sleep(100 * time.Millisecond)
++	b.attach(newFakeTun(b.ph))
++	roundTrip("after")
++	if got := b.engine.stats.tcpTotal.Load(); got != 1 {
++		t.Fatalf("flow was re-established (%d dials): it must survive the restart", got)
++	}
++}
++
++func TestDirectSplitToggle(t *testing.T) {
++	dir := t.TempDir()
++	path := dir + "/list.txt"
++	if err := os.WriteFile(path, []byte(testPrefixes), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	data, err := readLimited(path, directListMaxBytes)
++	if err != nil {
++		t.Fatalf("read list: %v", err)
++	}
++	set, _ := parsePrefixSet(string(data))
++	if set.size() != 3 {
++		t.Fatalf("ranges = %d, want 3", set.size())
++	}
++	if _, err := readLimited(dir+"/missing.txt", directListMaxBytes); err == nil {
++		t.Fatal("missing list must be an error")
++	}
++	if _, err := readLimited(path, 8); err == nil {
++		t.Fatal("oversized list must be an error")
++	}
++
++	ph := newPhone(t)
++	ft := newFakeTun(ph)
++	setDirectSet(nil)
++	if got := wrapDirectSplitIfEnabled(ft, nil); got != tun.Device(ft) {
++		t.Fatal("disabled split must not wrap the TUN")
++	}
++	setDirectSet(set)
++	w := wrapDirectSplitIfEnabled(ft, nil)
++	if _, ok := w.(*splitTun); !ok {
++		t.Fatal("enabled split must wrap the TUN")
++	}
++	directMu.Lock()
++	engine := directEngine
++	directMu.Unlock()
++	if engine == nil {
++		t.Fatal("engine not created")
++	}
++	// A device restart reuses the engine.
++	if w2 := wrapDirectSplitIfEnabled(newFakeTun(ph), nil).(*splitTun); w2.engine != engine {
++		t.Fatal("device restart must reuse the engine")
++	}
++	setDirectSet(nil)
++	directMu.Lock()
++	gone := directEngine == nil
++	directMu.Unlock()
++	if !gone {
++		t.Fatal("disabling the split must drop the engine")
++	}
++	select {
++	case <-engine.ctx.Done():
++	case <-time.After(time.Second):
++		t.Fatal("engine not shut down")
++	}
++}
++
++// ── Android: protect hook, list file, switch-off parity ───────────────────────────────────────
++
++// The protect hook runs on the outward socket before connect(): the socket has no peer yet.
++func TestProtectRunsBeforeConnect(t *testing.T) {
++	b := newBench(t)
++	ln := echoTCP(t, "tcp4", "127.0.0.1:0")
++	var sawUnconnected, calls atomic.Int64
++	b.engine.protect = func(fd int) bool {
++		calls.Add(1)
++		if _, err := syscall.Getpeername(fd); err != nil {
++			sawUnconnected.Add(1)
++		}
++		return true
++	}
++	c, err := b.engine.dialTCP(context.Background(), netip.MustParseAddrPort(ln.Addr().String()))
++	if err != nil {
++		t.Fatalf("protected dial: %v", err)
++	}
++	c.Close()
++	if calls.Load() != 1 || sawUnconnected.Load() != 1 {
++		t.Fatalf("protect calls=%d before-connect=%d, want 1 and 1", calls.Load(), sawUnconnected.Load())
++	}
++}
++
++// A socket the system refuses to protect is never used: no SYN leaves, the dial fails, the app sees a fast reset.
++func TestProtectRefusalFailsClosed(t *testing.T) {
++	for _, hook := range []func(int) bool{func(int) bool { return false }, nil} {
++		b := newBench(t)
++		b.engine.protect = hook
++		ln, err := net.Listen("tcp4", "127.0.0.1:0")
++		if err != nil {
++			t.Fatal(err)
++		}
++		accepted := make(chan struct{}, 1)
++		go func() {
++			if c, err := ln.Accept(); err == nil {
++				c.Close()
++				accepted <- struct{}{}
++			}
++		}()
++		b.route("5.255.255.30:443", ln.Addr())
++		start := time.Now()
++		c, err := b.ph.dialTCP(t, "5.255.255.30:443", 5*time.Second)
++		if err == nil {
++			c.Close()
++			t.Fatal("dial through an unprotected socket succeeded")
++		}
++		if d := time.Since(start); d > 3*time.Second {
++			t.Fatalf("refusal took %v", d)
++		}
++		select {
++		case <-accepted:
++			t.Fatal("an unprotected socket reached the server")
++		case <-time.After(200 * time.Millisecond):
++		}
++		ln.Close()
++		if b.engine.stats.protectFail.Load() < 1 || b.engine.stats.tcpFail.Load() < 1 {
++			t.Fatalf("counters: %s", b.engine.statsLine())
++		}
++		if _, err := b.engine.listenUDP(true); err == nil {
++			t.Fatal("an unprotected UDP socket was opened")
++		}
++		b.expectNothingTunneled(t, "5.255.255.0/24")
++	}
++}
++
++// Every outward socket of a session is protected: the TCP dial and the one UDP socket per app port.
++func TestEveryOutwardSocketIsProtected(t *testing.T) {
++	b := newBench(t)
++	ln := echoTCP(t, "tcp4", "127.0.0.1:0")
++	b.route("5.255.255.31:443", ln.Addr())
++	c, err := b.ph.dialTCP(t, "5.255.255.31:443", 5*time.Second)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	c.Close()
++	s1, s2 := echoUDP(t), echoUDP(t)
++	b.route("77.88.8.40:53", s1.conn.LocalAddr())
++	b.route("77.88.8.41:53", s2.conn.LocalAddr())
++	local, _ := fullAddr(netip.AddrPortFrom(phoneV4, 40010))
++	u, err := gonet.DialUDP(b.ph.st, &local, nil, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatalf("phone udp socket: %v", err)
++	}
++	defer u.Close()
++	for _, dst := range []string{"77.88.8.40:53", "77.88.8.41:53"} {
++		if _, err := u.WriteTo([]byte("q"), net.UDPAddrFromAddrPort(netip.MustParseAddrPort(dst))); err != nil {
++			t.Fatalf("write: %v", err)
++		}
++		buf := make([]byte, 16)
++		u.SetReadDeadline(time.Now().Add(5 * time.Second))
++		if _, _, err := u.ReadFrom(buf); err != nil {
++			t.Fatalf("no reply from %s: %v", dst, err)
++		}
++	}
++	// one TCP socket + one UDP socket (one app port, two servers)
++	if got := b.protected.Load(); got != 2 {
++		t.Fatalf("protected sockets = %d, want 2", got)
++	}
++}
++
++// The pump writes with headroom: a Linux TUN with IFF_VNET_HDR puts its 10-byte header in front of the packet.
++func TestPumpLeavesTunHeadroom(t *testing.T) {
++	b := newBench(t)
++	ln := echoTCP(t, "tcp4", "127.0.0.1:0")
++	b.route("5.255.255.32:443", ln.Addr())
++	c, err := b.ph.dialTCP(t, "5.255.255.32:443", 5*time.Second)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	c.Close()
++	ft := b.wrapped.(*splitTun).inner.(*fakeTun)
++	if got := ft.minOffset.Load(); got != directTunOffset || got < 10 {
++		t.Fatalf("pump write offset = %d, want %d (>= 10)", got, directTunOffset)
++	}
++}
++
++// The list file of the §28-A contract: one range per line, trailing newline, IPv4/IPv6 CIDRs and bare addresses;
++// an invalid line is skipped, never fatal; nothing usable = -1 (all traffic through the tunnel).
++func TestListFileContract(t *testing.T) {
++	dir := t.TempDir()
++	write := func(name, text string) string {
++		p := dir + "/" + name
++		if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		return p
++	}
++	good := write("direct-split.txt", "5.255.255.0/24\n77.88.8.8\n2a02:6b8::/32\n2a02:6b8::feed:1\n999.1.1.1/8\n")
++	defer setDirectSet(nil)
++	// 2a02:6b8::feed:1 lies inside 2a02:6b8::/32 and merges with it
++	if got := setDirectSplitFromFile(good, true); got != 3 {
++		t.Fatalf("ranges = %d, want 3 (one invalid line skipped, one nested range merged)", got)
++	}
++	if got := setDirectSplitFromFile(write("empty.txt", ""), true); got != -1 {
++		t.Fatalf("empty list = %d, want -1", got)
++	}
++	if got := setDirectSplitFromFile(write("junk.txt", "junk\n\n"), true); got != -1 {
++		t.Fatalf("no valid range = %d, want -1", got)
++	}
++	if got := setDirectSplitFromFile(dir+"/missing.txt", true); got != -1 {
++		t.Fatalf("missing list = %d, want -1", got)
++	}
++	big := strings.Repeat("10.0.0.0/8\n", directListMaxBytes/11+1)
++	if got := setDirectSplitFromFile(write("big.txt", big), true); got != -1 {
++		t.Fatalf("oversized list = %d, want -1", got)
++	}
++	if got := setDirectSplitFromFile(good, false); got != 0 {
++		t.Fatalf("switch off = %d, want 0", got)
++	}
++}
++
++// Switch off: awgTurnOn gets the TUN itself (the same object - nothing in the packet path), no engine, the uplink
++// reset and the stats are no-ops.
++func TestSwitchOffIsUntouched(t *testing.T) {
++	setDirectSet(nil)
++	ft := newFakeTun(newPhone(t))
++	if got := wrapDirectSplitIfEnabled(ft, nil); got != tun.Device(ft) {
++		t.Fatal("switch off must hand the TUN through untouched")
++	}
++	if n := directSplitPathChanged(); n != 0 {
++		t.Fatalf("path change without an engine reset %d flows", n)
++	}
++	if s := directSplitStatsLine(); s != "off" {
++		t.Fatalf("stats without an engine = %q", s)
++	}
++}
++
++// The real list the app writes (TRIBE_DIRECT_SPLIT_LIST=<file>, e.g. lane A's 10,809-line seed): parses with
++// nothing skipped, and its own addresses classify as direct, a foreign one as tunnel. Skipped without the file.
++func TestRealListFile(t *testing.T) {
++	path := os.Getenv("TRIBE_DIRECT_SPLIT_LIST")
++	if path == "" {
++		t.Skip("TRIBE_DIRECT_SPLIT_LIST not set")
++	}
++	data, err := readLimited(path, directListMaxBytes)
++	if err != nil {
++		t.Fatalf("read: %v", err)
++	}
++	lines := strings.Count(string(data), "\n")
++	start := time.Now()
++	set, bad := parsePrefixSet(string(data))
++	parse := time.Since(start)
++	if bad != 0 || set.size() == 0 {
++		t.Fatalf("bad lines = %d, ranges = %d", bad, set.size())
++	}
++	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
++		p, err := netip.ParsePrefix(line)
++		if err != nil {
++			a := netip.MustParseAddr(line)
++			p = netip.PrefixFrom(a, a.BitLen())
++		}
++		a := p.Masked().Addr()
++		var pkt []byte
++		if a.Is4() {
++			pkt = rawIPv4(6, a.String())
++		} else {
++			pkt = rawIPv6(6, a.String())
++		}
++		if set.directProto(pkt) == 0 {
++			t.Fatalf("listed %s classified as tunnel", line)
++		}
++	}
++	if set.directProto(rawIPv4(6, "8.8.8.8")) != 0 || set.directProto(rawIPv6(6, "2001:4860:4860::8888")) != 0 {
++		t.Fatal("a foreign address classified as direct")
++	}
++	t.Logf("list: %d lines, %d merged ranges (v4 %d, v6 %d), parse %v", lines, set.size(), len(set.v4), len(set.v6), parse)
++}
++
++
++// ── device level: a real AmneziaWG device over the wrapper (host functional check) ────────────
++
++// seenTun: the server side's TUN, recording the destination of every packet the server device delivers out of the
++// tunnel.
++type seenTun struct {
++	tun.Device
++	mu   sync.Mutex
++	dsts []netip.Addr
++}
++
++func (s *seenTun) Write(bufs [][]byte, offset int) (int, error) {
++	s.mu.Lock()
++	for _, b := range bufs {
++		if dst, ok := packetDst(b[offset:]); ok {
++			s.dsts = append(s.dsts, dst)
++		}
++	}
++	s.mu.Unlock()
++	return s.Device.Write(bufs, offset)
++}
++
++func (s *seenTun) saw(p netip.Prefix) int {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	n := 0
++	for _, d := range s.dsts {
++		if p.Contains(d) {
++			n++
++		}
++	}
++	return n
++}
++
++func wgKeyPair(t *testing.T) (priv, pub string) {
++	t.Helper()
++	var k [32]byte
++	if _, err := rand.Read(k[:]); err != nil {
++		t.Fatal(err)
++	}
++	k[0] &= 248
++	k[31] = (k[31] & 127) | 64
++	p, err := curve25519.X25519(k[:], curve25519.Basepoint)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return hex.EncodeToString(k[:]), hex.EncodeToString(p)
++}
++
++func ipcValue(t *testing.T, d *device.Device, key string) string {
++	t.Helper()
++	s, err := d.IpcGet()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, line := range strings.Split(s, "\n") {
++		if v, ok := strings.CutPrefix(line, key+"="); ok {
++			return v
++		}
++	}
++	return ""
++}
++
++// The phone's TUN goes through the wrapper into a real AmneziaWG device (client); its peer (server) is a second device
++// on loopback whose TUN is a gVisor netstack owning the "foreign" address 192.0.2.1. A foreign destination must reach
++// the server through the encrypted tunnel; a listed one must be answered directly (the local echo behind mapOut) and
++// never reach the server; with the split off the same listed destination enters the tunnel as before.
++func TestRealDeviceSplitsListedFromTunneled(t *testing.T) {
++	for _, splitOn := range []bool{true, false} {
++		ph := newPhone(t)
++		set, _ := parsePrefixSet(testPrefixes)
++		engine := newSplitEngine(set, testMTU)
++		t.Cleanup(engine.shutdown)
++		var protected atomic.Int64
++		engine.protect = func(int) bool { protected.Add(1); return true }
++		direct := echoTCP(t, "tcp4", "127.0.0.1:0")
++		directAP := netip.MustParseAddrPort(direct.Addr().String())
++		engine.mapOut = func(dst netip.AddrPort) netip.AddrPort {
++			if dst == netip.MustParseAddrPort("5.255.255.10:443") {
++				return directAP
++			}
++			return netip.MustParseAddrPort("127.0.0.1:1")
++		}
++		ft := newFakeTun(ph)
++		var clientTun tun.Device = ft
++		if splitOn {
++			clientTun = &splitTun{inner: ft, engine: engine}
++			engine.attach(ft)
++		}
++
++		innerServerTun, serverNet, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil, testMTU)
++		if err != nil {
++			t.Fatal(err)
++		}
++		serverTun := &seenTun{Device: innerServerTun}
++		cPriv, cPub := wgKeyPair(t)
++		sPriv, sPub := wgKeyPair(t)
++		quiet := device.NewLogger(device.LogLevelSilent, "")
++		server := device.NewDevice(serverTun, conn.NewStdNetBind(), quiet)
++		t.Cleanup(server.Close)
++		if err := server.IpcSet("private_key=" + sPriv + "\nlisten_port=0\npublic_key=" + cPub +
++			"\nallowed_ip=10.8.0.2/32\nallowed_ip=fd00::2/128\n"); err != nil {
++			t.Fatalf("server config: %v", err)
++		}
++		if err := server.Up(); err != nil {
++			t.Fatal(err)
++		}
++		port := ipcValue(t, server, "listen_port")
++		client := device.NewDevice(clientTun, conn.NewStdNetBind(), quiet)
++		t.Cleanup(client.Close)
++		if err := client.IpcSet("private_key=" + cPriv + "\npublic_key=" + sPub + "\nendpoint=127.0.0.1:" + port +
++			"\nallowed_ip=0.0.0.0/0\nallowed_ip=::/0\n"); err != nil {
++			t.Fatalf("client config: %v", err)
++		}
++		if err := client.Up(); err != nil {
++			t.Fatal(err)
++		}
++		ln, err := serverNet.ListenTCPAddrPort(netip.MustParseAddrPort("192.0.2.1:80"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { ln.Close() })
++		go func() {
++			for {
++				c, err := ln.Accept()
++				if err != nil {
++					return
++				}
++				go func() { io.Copy(c, c); c.Close() }()
++			}
++		}()
++		echo := func(dst string, timeout time.Duration) error {
++			c, err := ph.dialTCP(t, dst, timeout)
++			if err != nil {
++				return err
++			}
++			defer c.Close()
++			c.Write([]byte("ping " + dst))
++			buf := make([]byte, 64)
++			c.SetReadDeadline(time.Now().Add(timeout))
++			n, err := io.ReadAtLeast(c, buf, len("ping "+dst))
++			if err != nil {
++				return err
++			}
++			if string(buf[:n]) != "ping "+dst {
++				return fmt.Errorf("echo %q", buf[:n])
++			}
++			return nil
++		}
++
++		// foreign: through the tunnel, both ways
++		if err := echo("192.0.2.1:80", 10*time.Second); err != nil {
++			t.Fatalf("split=%v: foreign destination through the tunnel: %v", splitOn, err)
++		}
++		if serverTun.saw(netip.MustParsePrefix("192.0.2.1/32")) == 0 {
++			t.Fatal("the server saw no packet of the foreign flow")
++		}
++		listed := netip.MustParsePrefix("5.255.255.0/24")
++		if splitOn {
++			// listed: answered directly, the server sees nothing more
++			if err := echo("5.255.255.10:443", 10*time.Second); err != nil {
++				t.Fatalf("listed destination direct: %v", err)
++			}
++			if n := serverTun.saw(listed); n != 0 {
++				t.Fatalf("%d packets of the listed flow came out of the tunnel", n)
++			}
++			if engine.stats.tcpTotal.Load() != 1 || protected.Load() != 1 {
++				t.Fatalf("engine: %s, protected %d", engine.statsLine(), protected.Load())
++			}
++		} else {
++			// switch off: the listed destination goes into the tunnel exactly like any other
++			if err := echo("5.255.255.10:443", 1500*time.Millisecond); err == nil {
++				t.Fatal("split off: the listed destination was answered outside the tunnel")
++			}
++			if serverTun.saw(listed) == 0 {
++				t.Fatal("split off: the listed destination did not enter the tunnel")
++			}
++			if engine.stats.tcpTotal.Load() != 0 || protected.Load() != 0 {
++				t.Fatalf("split off: the engine saw traffic: %s", engine.statsLine())
++			}
++		}
++	}
++}
+diff --git a/tunnel/tools/libwg-go/go.mod b/tunnel/tools/libwg-go/go.mod
+index dd8cf8c..ee1bf11 100644
+--- a/tunnel/tools/libwg-go/go.mod
++++ b/tunnel/tools/libwg-go/go.mod
+@@ -2,11 +2,19 @@ module github.com/amnezia-vpn/amneziawg-android
+ 
+ go 1.25.0
+ 
+-require golang.org/x/sys v0.36.0
++require (
++	golang.org/x/sys v0.36.0
++	gvisor.dev/gvisor v0.0.0-20231202080848-1f7806d17489
++)
++
++require (
++	github.com/google/btree v1.1.3 // indirect
++	golang.org/x/time v0.9.0 // indirect
++)
+ 
+ require (
+ 	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20260828
+-	golang.org/x/crypto v0.42.0 // indirect
++	golang.org/x/crypto v0.42.0
+ 	golang.org/x/net v0.44.0 // indirect
+ 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
+ )
+diff --git a/tunnel/tools/libwg-go/jni.c b/tunnel/tools/libwg-go/jni.c
+index 2d22db5..2cb79b1 100644
+--- a/tunnel/tools/libwg-go/jni.c
++++ b/tunnel/tools/libwg-go/jni.c
+@@ -6,6 +6,7 @@
+ #include <jni.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <pthread.h> // AVPN (Tribe direct split): the protector's lock
+ 
+ struct go_string { const char *str; long n; };
+ extern int awgTurnOn(struct go_string ifname, int tun_fd, struct go_string settings);
+@@ -20,6 +21,62 @@ extern void awgProtectedTurnOff(int handle);
+ extern int awgProtectedGetSocketV4(int handle);
+ extern int awgProtectedGetSocketV6(int handle);
+ extern char *awgProtectedGetConfig(int handle);
++/* AVPN (Tribe, Android userspace RU split - directsplit.go, directsplit_android.go) */
++extern int awgSetDirectSplit(struct go_string list_path, int enabled);
++extern char *awgDirectSplitStats();
++extern int awgDirectSplitPathChanged();
++
++/* AVPN (Tribe direct split): the protector of the running session (Wireguard.kt: VpnService.protect). Go calls
++ * tribeDirectSplitProtect from its own threads for every outward socket; the reference is swapped only by
++ * awgSetDirectSplit, under the lock, and a call in flight holds a local reference of its own. */
++static JavaVM *tribe_ds_vm;
++static jobject tribe_ds_protector;
++static jmethodID tribe_ds_protect;
++static pthread_mutex_t tribe_ds_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static void tribe_ds_swap(JNIEnv *env, jobject next, jmethodID mid)
++{
++	pthread_mutex_lock(&tribe_ds_lock);
++	jobject old = tribe_ds_protector;
++	tribe_ds_protector = next;
++	tribe_ds_protect = mid;
++	pthread_mutex_unlock(&tribe_ds_lock);
++	if (old)
++		(*env)->DeleteGlobalRef(env, old);
++}
++
++int tribeDirectSplitProtect(int fd)
++{
++	JavaVM *vm = tribe_ds_vm;
++	JNIEnv *env = NULL;
++	int attached = 0, ok = 0;
++	if (!vm)
++		return 0;
++	jint st = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
++	if (st == JNI_EDETACHED) {
++		if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK)
++			return 0;
++		attached = 1;
++	} else if (st != JNI_OK) {
++		return 0;
++	}
++	pthread_mutex_lock(&tribe_ds_lock);
++	jobject ref = tribe_ds_protector ? (*env)->NewLocalRef(env, tribe_ds_protector) : NULL;
++	jmethodID mid = tribe_ds_protect;
++	pthread_mutex_unlock(&tribe_ds_lock);
++	if (ref && mid) {
++		ok = (*env)->CallBooleanMethod(env, ref, mid, (jint)fd) ? 1 : 0;
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionClear(env);
++			ok = 0;
++		}
++	}
++	if (ref)
++		(*env)->DeleteLocalRef(env, ref);
++	if (attached)
++		(*vm)->DetachCurrentThread(vm);
++	return ok;
++}
+ 
+ JNIEXPORT jint JNICALL Java_org_amnezia_awg_GoBackend_awgTurnOn(JNIEnv *env, jclass c, jstring ifname, jint tun_fd, jstring settings)
+ {
+@@ -82,6 +139,60 @@ JNIEXPORT jstring JNICALL Java_org_amnezia_awg_GoBackend_awgProtectedGetConfig(J
+ 	return ret;
+ }
+ 
++/* AVPN (Tribe direct split): enabled with a protector whose protect(int) returns boolean - otherwise the split is
++ * switched off and -1 returned (never an engine that could dial unprotected). */
++JNIEXPORT jint JNICALL Java_org_amnezia_awg_GoBackend_awgSetDirectSplit(JNIEnv *env, jclass c, jstring list_path, jint enabled, jobject protector)
++{
++	jobject next = NULL;
++	jmethodID mid = NULL;
++	int ret;
++	if (!tribe_ds_vm && (*env)->GetJavaVM(env, &tribe_ds_vm) != JNI_OK)
++		tribe_ds_vm = NULL;
++	if (enabled && protector && tribe_ds_vm) {
++		jclass cls = (*env)->GetObjectClass(env, protector);
++		if (cls) {
++			mid = (*env)->GetMethodID(env, cls, "protect", "(I)Z");
++			(*env)->DeleteLocalRef(env, cls);
++		}
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionClear(env);
++			mid = NULL;
++		}
++		if (mid)
++			next = (*env)->NewGlobalRef(env, protector);
++	}
++	if (enabled && !next) {
++		awgSetDirectSplit((struct go_string){ .str = "", .n = 0 }, 0);
++		tribe_ds_swap(env, NULL, NULL);
++		return -1;
++	}
++	if (next)
++		tribe_ds_swap(env, next, mid);
++	const char *path_str = list_path ? (*env)->GetStringUTFChars(env, list_path, 0) : NULL;
++	size_t path_len = path_str ? (*env)->GetStringUTFLength(env, list_path) : 0;
++	ret = awgSetDirectSplit((struct go_string){ .str = path_str ? path_str : "", .n = path_len }, enabled ? 1 : 0);
++	if (path_str)
++		(*env)->ReleaseStringUTFChars(env, list_path, path_str);
++	if (ret <= 0)
++		tribe_ds_swap(env, NULL, NULL);
++	return ret;
++}
++
++JNIEXPORT jint JNICALL Java_org_amnezia_awg_GoBackend_awgDirectSplitPathChanged(JNIEnv *env, jclass c)
++{
++	return awgDirectSplitPathChanged();
++}
++
++JNIEXPORT jstring JNICALL Java_org_amnezia_awg_GoBackend_awgDirectSplitStats(JNIEnv *env, jclass c)
++{
++	char *stats = awgDirectSplitStats();
++	if (!stats)
++		return NULL;
++	jstring ret = (*env)->NewStringUTF(env, stats);
++	free(stats);
++	return ret;
++}
++
+ JNIEXPORT void JNICALL Java_org_amnezia_awg_GoBackend_awgTurnOff(JNIEnv *env, jclass c, jint handle)
+ {
+ 	awgTurnOff(handle);

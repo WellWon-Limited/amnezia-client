@@ -10,7 +10,9 @@ import hashlib
 
 class AwgAndroid(ConanFile):
     name = "awg-android"
-    version = "3.1.20260814-tribe.1"
+    # tribe.2 = tribe.1 + patch 0002 (Android userspace RU split, CONNECT-INVARIANTS §28-A): off unless Wireguard.kt
+    # calls awgSetDirectSplit for a start that carries "directSplit"; without it awgTurnOn gets the TUN untouched.
+    version = "3.1.20260814-tribe.2"
     _upstream_version = "3.1.20260814"
     settings = "os", "arch", "build_type", "compiler"
 
@@ -25,6 +27,11 @@ class AwgAndroid(ConanFile):
     )
     _PROTECTED_START_JNI_PATCH_SHA256 = (
         "e923de05300bd80a7c001fcdb5f6aee7e3542db4eb5761fa8b2a86cf6fb7d353"
+    )
+    # AVPN (tribe.2): directsplit.go (+ JNI protect bridge, go.mod gVisor require), recorded on the tree after 0001
+    # and the protected-start overlay; the recipe's patch tool takes no fuzz, so the order below is part of the pin.
+    _DIRECT_SPLIT_PATCH_SHA256 = (
+        "69cb75030d5ccf1fbe02f6027ee4397640790ec0b83ca2a85c9e2be09f3d725b"
     )
 
     exports_sources = "files/*", "patches/*"
@@ -123,6 +130,13 @@ class AwgAndroid(ConanFile):
             raise ConanInvalidConfiguration(
                 "awg-android: protected-start JNI patch digest mismatch"
             )
+        direct_split_patch = os.path.join(
+            self.export_sources_folder, "patches", "0002-tribe-userspace-direct-split.patch"
+        )
+        if self._file_sha256(direct_split_patch) != self._DIRECT_SPLIT_PATCH_SHA256:
+            raise ConanInvalidConfiguration(
+                "awg-android: direct split patch digest mismatch"
+            )
         patch(self, base_path=self._upstream_root, patch_file=jni_patch)
         copy(
             self,
@@ -132,6 +146,8 @@ class AwgAndroid(ConanFile):
                 self._upstream_root, "tunnel", "tools", "libwg-go"
             ),
         )
+        # AVPN (tribe.2): after 0001 and the overlay - the patch was recorded on that tree.
+        patch(self, base_path=self._upstream_root, patch_file=direct_split_patch)
         if platform.system() == 'Darwin':
             replace_in_file(self,
                 os.path.join(self._upstream_root, "tunnel", "tools", "libwg-go", "Makefile"),
@@ -174,5 +190,5 @@ class AwgAndroid(ConanFile):
             "AMNEZIA_ANDROID_LIBWG_QUICK_PATH": os.path.join(self.package_folder, "bin", "libwg-quick.so"),
             "AWG_ANDROID_ADAPTER_VERSION": self.version,
             "AWG_ANDROID_SOURCE_COMMIT": self._AWG_ANDROID_COMMIT,
-            "AWG_ANDROID_UAPI_ABI": "awg-android-jni-uapi-v3.1-protected-start.1",
+            "AWG_ANDROID_UAPI_ABI": "awg-android-jni-uapi-v3.1-protected-start.1-direct-split.1",
         })
