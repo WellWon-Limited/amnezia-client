@@ -2,6 +2,18 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+// AVPN: Tribe for Windows 7 (AVPN_WIN7) compiles with _WIN32_WINNT=0x0601. This file alone needs the Windows 8
+// WFP declarations (MAC-frame layers, FWPM_CONDITION_L2_FLAGS) for the Hyper-V filters; allowHyperVTraffic()
+// adds them only on Windows 8+ (the layers do not exist on Windows 7, FwpmFilterAdd0 would fail there and take
+// enableInterface() - the kill switch - down with it). Raised to Windows 8 only, not 10.
+#if defined(AVPN_WIN7)
+#undef _WIN32_WINNT
+#undef WINVER
+#define _WIN32_WINNT 0x0602
+#define WINVER 0x0602
+#define NTDDI_VERSION 0x06020000  // NTDDI_WIN8
+#endif
+
 #include "windowsfirewall.h"
 
 #include <comdef.h>
@@ -15,6 +27,9 @@
 #include <windows.h>
 #include <Ws2tcpip.h>
 #include "winsock.h"
+#if defined(AVPN_WIN7)
+#include <VersionHelpers.h>  // AVPN: IsWindows8OrGreater for the Hyper-V filters
+#endif
 
 #include <QApplication>
 #include <QFileInfo>
@@ -854,6 +869,13 @@ bool WindowsFirewall::allowDHCPTraffic(uint8_t weight, const QString& title) {
 
 // Allows the internal Hyper-V Switches to work.
 bool WindowsFirewall::allowHyperVTraffic(uint8_t weight, const QString& title) {
+#if defined(AVPN_WIN7)
+  // AVPN: the MAC-frame WFP layers appeared in Windows 8 (and Hyper-V switches with them): skip on Windows 7.
+  if (!IsWindows8OrGreater()) {
+    logger.info() << "Hyper-V filters skipped: no MAC-frame WFP layers before Windows 8";
+    return true;
+  }
+#endif
   FWPM_FILTER_CONDITION0 cond;
   // Condition: Request must be targeting the TUN interface
   cond.fieldKey = FWPM_CONDITION_L2_FLAGS;
