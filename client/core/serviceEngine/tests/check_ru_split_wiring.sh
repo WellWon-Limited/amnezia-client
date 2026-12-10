@@ -260,6 +260,16 @@ before "$seed" 'rebuildDirectSplitList(masterOn, liAutoOn, bl);' 'if (!sitesOn &
     || bad "R10: the list file is written before the seed's early returns"
 has "$xk" 'XrayDirectSplit.apply(config, xrayJsonConfig, upstreamSession = session != null)' \
     || bad "R10: Xray.kt injects the rule through XrayDirectSplit.apply, never for a provider session"
+# review of PR #27 (F2): the list file is the replayed envelope's authorization - removed when the switch is off, and it
+# follows every change of its inputs at once (switch / Li Auto / right via reapplyBypass and bypassMasterOnChanged, the
+# server switch via configApplied), not only the next connect
+rdl="$(body "$ENG" 'void AvpnEngineQml::rebuildDirectSplitList(')"
+has "$rdl" 'if (QFile::exists(path) && !QFile::remove(path))' && before "$rdl" 'QFile::remove(path))' 'avpn::DirectSplitListStore::clear();' \
+    || bad "R10 (F2): the clear branch removes the list file"
+has "$(body "$ENG" 'void AvpnEngineQml::reapplyBypass()')" 'refreshDirectSplitList();' \
+    && has "$eng" 'connect(this, &AvpnEngineQml::bypassMasterOnChanged, this, [this] { refreshDirectSplitList(); });' \
+    && [ "$(count "$eng" 'refreshDirectSplitList(); // features.android_userspace_split may have changed')" -eq 1 ] \
+    || bad "R10 (F2): the list file follows the switches, the right and the server switch at once"
 grep -qF 'fun providerSessionIsNeverTouched()' "$CLIENT/android/xray/src/test/kotlin/runtime/XrayDirectSplitTest.kt" \
     && grep -qF 'fun switchOffIsByteIdentical()' "$CLIENT/android/xray/src/test/kotlin/runtime/XrayDirectSplitTest.kt" \
     || bad "R10: the Kotlin twin keeps its provider and switch-off tests"
