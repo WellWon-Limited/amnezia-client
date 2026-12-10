@@ -23,6 +23,8 @@
 #pragma once
 
 #include <QByteArray>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonObject>
 #include <QList>
 #include <QSaveFile>
@@ -44,6 +46,10 @@ inline constexpr const char *kDirectSplitListFile = "direct-split.txt";
 // everything through the tunnel) or "routes\n" (iOS: the list went as system routes). The app removes it before each
 // such start, so a file present after the start belongs to it.
 inline constexpr const char *kDirectSplitAppliedFile = "direct-split-applied.txt";
+// Follow-up review of PR #27 (R2): the envelope key of a Core start whose RU resolver mask stands only on the core rule -
+// the resolvers of a plain start {dns1, dns2}. The tunnel side (XrayDirectSplit.kt settleDns) installs them instead of the
+// RU pair unless the list it loaded sends both RU resolvers direct.
+inline constexpr const char *kDirectSplitDnsKey = "directSplitDns";
 
 // What the last seed wrote (one per process; the GUI thread writes it, the tunnel control reads it on the same thread).
 struct DirectSplitListState {
@@ -99,6 +105,37 @@ inline bool writeDirectSplitListFile(const QString &path, const QByteArray &text
         return false;
     }
     return f.commit();
+}
+
+// Whether the list file may exist at all: the server switch on and at least one of the two switches on. Otherwise the
+// file must not be on disk - it is the authorization a replayed envelope reads (review of PR #27, F2).
+inline bool directSplitWanted(bool flagOn, bool sitesModeOn, bool liAutoOn)
+{
+    return flagOn && (sitesModeOn || liAutoOn);
+}
+
+// Follow-up review of PR #27 (R1): a refresh outside a start (the server config, the switches) may WRITE the list only
+// once the signed bypass list of this process is loaded (BypassListService::start, its LKG) - before that the source
+// would be the compiled defaults, put over the server's list that an Always-on replay then reads. The removal (list not
+// wanted) always runs at once.
+inline bool directSplitRefreshMayRun(bool listsLoaded, bool wanted)
+{
+    return listsLoaded || !wanted;
+}
+
+// The revocation of the list (follow-up review of PR #27, F2): removed; if the removal fails, truncated to an empty file -
+// the tunnel reads no range from it (Xray.kt NO_RANGES: everything through the VPN). true = no range can be read any
+// more (no file, or an empty one).
+inline bool revokeDirectSplitListFile(const QString &path)
+{
+    if (!QFile::exists(path) || QFile::remove(path))
+        return true;
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        f.close();
+        return QFileInfo(path).size() == 0;
+    }
+    return false;
 }
 
 // THE gate of the core mechanism for one start: Android, the server switch on, an OWN Xray session (never a provider's;
@@ -169,6 +206,25 @@ inline bool sessionSitesDirect(const QJsonObject &configReport, RuSplitApplied a
     if (configReport.value(QStringLiteral("userspace_split")).toBool())
         return applied == RuSplitApplied::Applied;
     return true;
+}
+
+// Follow-up review of PR #27 (F3): the live fact of a session this process did not start (the app's process restarted while
+// the VPN service kept the tunnel: an adopted session, an empty report). On Android the service writes the applied file
+// for every start that asked for the core split - a replay included - and the app removes it before every start it
+// makes, so a file present while connected belongs to the running session. The sites are in its list while the mode is
+// on (a change of the mode restarts the tunnel: reapplyBypass). Elsewhere the store stays Unknown for an adopted session:
+// false, never a guess.
+inline bool adoptedSitesDirect(RuSplitApplied applied, bool sitesModeOn)
+{
+    return applied == RuSplitApplied::Applied && sitesModeOn;
+}
+
+// The engine's live fact while connected: the running start's report, or - no start of this process - the adopted rule.
+inline bool liveSitesDirect(const QJsonObject &configReport, RuSplitApplied applied, bool sitesModeOn)
+{
+    if (configReport.isEmpty())
+        return adoptedSitesDirect(applied, sitesModeOn);
+    return sessionSitesDirect(configReport, applied);
 }
 
 // Review of PR #27 (F3): where the RU sites go direct for the checks that probe them (the Doctor's RU-sites stage and its

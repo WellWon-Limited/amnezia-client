@@ -14,6 +14,12 @@
 //       Android core rule not loaded, the iOS extension's -1, the macOS/Windows ranges not placed), a list handed to the
 //       tunnel as a file (userspace_split) counts only once confirmed, a routes session without a report keeps the
 //       decision (the system applies its routes itself).
+//   D7  (F4) the RU resolver mask follows the sites that really go direct; D8 (F3) the Doctor's probe predicate;
+//   D9  (follow-up F2) the revocation: the file removed, or - the removal refused - emptied (no range readable);
+//   D10 (follow-up R1) a refresh outside a start writes only once the signed list is loaded; the removal always runs;
+//   D11 (follow-up F3) the live fact of an adopted session (no start in this process): the applied file + the mode;
+//   D12 (follow-up R2) the mask that stands only on the core rule (the envelope then carries the plain resolvers) -
+//       never with the switch off or on OS routes.
 // Run: tests/build_direct_split_list.sh (QtCore + QtNetwork, no network).
 #include "DirectSplitList.h"
 #include "RuSplitPolicy.h"
@@ -300,6 +306,84 @@ static void probeDirect()
     CHECK(!ruSitesProbeDirect(bypassSitesOn(true, 0), sessionSitesDirect(core, RuSplitApplied::NotApplied)));
 }
 
+// D9 (follow-up review F2): revoking the list leaves no readable range - removed, or emptied when the directory refuses
+// the removal (a still-readable list would authorize an Always-on replay).
+static void revoke()
+{
+    QTemporaryDir tmp;
+    CHECK(tmp.isValid());
+    const QString path = tmp.path() + QStringLiteral("/direct-split.txt");
+    CHECK(revokeDirectSplitListFile(path)); // nothing there: nothing to revoke
+    CHECK(writeDirectSplitListFile(path, directSplitListText({QStringLiteral("5.8.0.0/16")})));
+    CHECK(revokeDirectSplitListFile(path) && !QFile::exists(path));
+    // the removal refused (a read-only directory), the file itself writable: emptied
+    const QString ro = tmp.path() + QStringLiteral("/ro");
+    CHECK(QDir().mkpath(ro));
+    const QString roPath = ro + QStringLiteral("/direct-split.txt");
+    CHECK(writeDirectSplitListFile(roPath, directSplitListText({QStringLiteral("5.8.0.0/16"), QStringLiteral("2a00::/29")})));
+    CHECK(QFile::setPermissions(ro, QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+    CHECK(revokeDirectSplitListFile(roPath));
+    CHECK(QFile::exists(roPath) && QFileInfo(roPath).size() == 0); // still there, but no range in it
+    QFile::setPermissions(ro, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+}
+
+// D10 (follow-up review R1): before the signed list is loaded a refresh only removes.
+static void refreshGate()
+{
+    for (int bits = 0; bits < 8; ++bits) {
+        const bool flag = bits & 1, mode = bits & 2, li = bits & 4;
+        CHECK(directSplitWanted(flag, mode, li) == (flag && (mode || li)));
+        CHECK(directSplitRefreshMayRun(true, directSplitWanted(flag, mode, li)));            // loaded: always
+        CHECK(directSplitRefreshMayRun(false, directSplitWanted(flag, mode, li)) == !directSplitWanted(flag, mode, li));
+    }
+}
+
+// D11 (follow-up review F3): an adopted Android session (empty report) - the applied file of the running session and the
+// mode decide; a started session keeps sessionSitesDirect.
+static void adopted()
+{
+    CHECK(adoptedSitesDirect(RuSplitApplied::Applied, true));
+    CHECK(!adoptedSitesDirect(RuSplitApplied::Applied, false));    // Li Auto alone in the list
+    CHECK(!adoptedSitesDirect(RuSplitApplied::NotApplied, true));  // the list was not loaded: all through the VPN
+    CHECK(!adoptedSitesDirect(RuSplitApplied::Unknown, true));     // no file: not a core-split session / other platforms
+    CHECK(liveSitesDirect(QJsonObject(), RuSplitApplied::Applied, true));
+    CHECK(!liveSitesDirect(QJsonObject(), RuSplitApplied::Unknown, true));
+    QJsonObject core;
+    insertRuSplitReport(core, applied(true, true, true, 0, true, false, true, false, listOf(true, 10858, true, true)));
+    core.insert(QStringLiteral("userspace_split"), true);
+    for (int a = 0; a < 3; ++a) {
+        for (bool mode : {false, true}) {
+            const RuSplitApplied ap = RuSplitApplied(a);
+            CHECK(liveSitesDirect(core, ap, mode) == sessionSitesDirect(core, ap)); // a started session: as before
+        }
+    }
+}
+
+// D12 (follow-up review R2): the plain resolvers ride with a start only when the RU mask stands on the core rule alone.
+static void dnsMaskOnlyByCore()
+{
+    const int budgets[] = {0, 500, kRouteBudgetUnlimited};
+    for (int bits = 0; bits < 64; ++bits) {
+        const bool mode = bits & 1, li = bits & 2, ru = bits & 4, xray = bits & 8, provider = bits & 16, android = bits & 32;
+        if (provider && !xray)
+            continue;
+        for (int b : budgets) {
+            const DirectSplitListState written = listOf(true, 10850, mode, li);
+            const RuSplitDecision off = applied(android, false, mode, b, li, ru, xray, provider, written);
+            CHECK(!ruDnsMaskOnlyByCore(bypassSitesOn(mode, b), off)); // switch off: the envelope as before
+            const RuSplitDecision on = applied(android, true, mode, b, li, ru, xray, provider, written);
+            CHECK(ruDnsMaskOnlyByCore(bypassSitesOn(mode, b), on)
+                  == (!bypassSitesOn(mode, b) && on.mech == RuSplitMech::Core && on.sitesDirect));
+            if (ruDnsMaskOnlyByCore(bypassSitesOn(mode, b), on))
+                CHECK(ruSitesDirectForDns(bypassSitesOn(mode, b), on)); // only where the mask is on at all
+        }
+    }
+    const RuSplitDecision core = applied(true, true, true, 0, true, false, true, false, listOf(true, 10858, true, true));
+    CHECK(ruDnsMaskOnlyByCore(false, core));
+    CHECK(!ruDnsMaskOnlyByCore(true, core)); // OS routes carry the pair: no fallback key (Android <= 12)
+    CHECK(QString::fromLatin1(kDirectSplitDnsKey) == QLatin1String("directSplitDns")); // XrayDirectSplit.kt
+}
+
 int main()
 {
     listText();
@@ -310,6 +394,10 @@ int main()
     applied();
     dnsMask();
     probeDirect();
+    revoke();
+    refreshGate();
+    adopted();
+    dnsMaskOnlyByCore();
     std::printf("direct_split_list_check: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

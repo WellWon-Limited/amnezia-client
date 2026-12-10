@@ -24,6 +24,9 @@ object XrayDirectSplit {
     // What this start applied, for the app's live fact (review of PR #27, F1; DirectSplitList.h kDirectSplitAppliedFile):
     // "<ranges>\n", ranges > 0 = the rule holds them, <= 0 = nothing applied (everything through the tunnel).
     const val APPLIED_FILE = "direct-split-applied.txt"
+    // Follow-up review of PR #27 (R2; DirectSplitList.h kDirectSplitDnsKey): the resolvers of a plain start {dns1, dns2},
+    // sent with a start whose RU resolver mask stands only on the core rule.
+    const val DNS_FALLBACK_KEY = "directSplitDns"
 
     // apply() results besides a count of injected ranges
     const val NOT_WANTED = -2
@@ -40,10 +43,51 @@ object XrayDirectSplit {
      */
     fun apply(envelope: JSONObject, core: JSONObject, upstreamSession: Boolean, readList: () -> String?): Int {
         if (!wanted(envelope, upstreamSession)) return NOT_WANTED
-        val text = runCatching { readList() }.getOrNull() ?: return NO_RANGES
-        val ranges = ranges(text)
+        val text = runCatching { readList() }.getOrNull()
+        val ranges = if (text == null) emptyList() else ranges(text)
+        settleDns(envelope, ranges)
         return if (inject(core, ranges)) ranges.size else NO_RANGES
     }
+
+    /**
+     * Follow-up review of PR #27 (R2): the RU resolver pair of a mask that stands only on the core rule is kept only while
+     * [ranges] (the list this start really loaded) send BOTH resolvers direct; otherwise the envelope's dns1/dns2 become
+     * the plain resolvers of [DNS_FALLBACK_KEY] - what a start without the split would install. This is the Always-on
+     * replay of a saved envelope after the switch went off: no list on disk, so no RU resolver either. Without the key
+     * (the mask stands on OS routes, or there is no mask) nothing changes. Returns whether dns1/dns2 were replaced.
+     */
+    fun settleDns(envelope: JSONObject, ranges: List<String>): Boolean {
+        val plain = envelope.optJSONObject(DNS_FALLBACK_KEY) ?: return false
+        val plain1 = plain.optString("dns1")
+        if (plain1.isBlank()) return false
+        val masked = listOf(envelope.optString("dns1"), envelope.optString("dns2")).filter { it.isNotBlank() }
+        if (masked.isNotEmpty() && masked.all { addr -> ranges.any { covers(it, addr) } }) return false
+        envelope.put("dns1", plain1)
+        envelope.put("dns2", plain.optString("dns2").ifBlank { plain1 })
+        return true
+    }
+
+    /** Whether the range (CIDR or bare address, [isValidRange]) holds the literal address [addr]. */
+    fun covers(range: String, addr: String): Boolean {
+        if (!isValidRange(range) || !isValidRange(addr) || addr.contains('/')) return false
+        val parts = range.split('/')
+        val net = literalBytes(parts[0]) ?: return false
+        val a = literalBytes(addr) ?: return false
+        if (net.size != a.size) return false
+        val prefix = if (parts.size == 2) parts[1].toInt() else net.size * 8
+        for (i in 0 until prefix) {
+            val bit = 7 - (i % 8)
+            if (((net[i / 8].toInt() shr bit) and 1) != ((a[i / 8].toInt() shr bit) and 1)) return false
+        }
+        return true
+    }
+
+    // A validated literal's bytes (4 or 16); never resolves a name (the input passed isValidRange: a literal only).
+    private fun literalBytes(literal: String): ByteArray? =
+        runCatching { java.net.InetAddress.getByName(literal).address }.getOrNull()?.let { b ->
+            // ::ffff:a.b.c.d comes back as 4 bytes from the JDK - keep the family the text names
+            if (literal.contains(':') && b.size == 4) ByteArray(10) + byteArrayOf(-1, -1) + b else b
+        }
 
     /** Writes the applied result of a start that asked for the split (never for NOT_WANTED); atomic (temp + rename). */
     fun recordApplied(filesDir: File, result: Int): Boolean {

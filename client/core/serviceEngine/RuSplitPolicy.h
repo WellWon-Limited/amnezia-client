@@ -195,6 +195,15 @@ inline bool ruSitesDirectForDns(bool routeSitesOn, const RuSplitDecision &d)
     return routeSitesOn || (d.mech == RuSplitMech::Core && d.sitesDirect);
 }
 
+// Follow-up review of PR #27 (R2): the mask stands ONLY on the core rule (no OS site route) - then the start carries the
+// resolvers of a plain start too (envelope key directSplitDns), and the tunnel side keeps the RU pair only while the list
+// it really loaded sends that pair direct (XrayDirectSplit.kt settleDns). A replayed envelope after the switch went off
+// (no list on disk) gets the plain resolvers, as a fresh start would.
+inline bool ruDnsMaskOnlyByCore(bool routeSitesOn, const RuSplitDecision &d)
+{
+    return !routeSitesOn && d.mech == RuSplitMech::Core && d.sitesDirect;
+}
+
 // The store write of a decision (VpnConnectionTunnelControl::applyRuSplit): the split mode and the flag
 // appendSplitTunnelingConfig reads. A function of the decision alone - own and provider sessions with the same
 // decision write the same, so the connect path hands them the same seeded routes and the same apps layer. Core (Android

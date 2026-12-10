@@ -1859,6 +1859,7 @@ private:
     QHash<QString, QStringList>  m_apiHostIpsByHost;          // AVPN Scanner: the same IPs per host (knownHostIps)
     QStringList                  m_apiCarveHostsAsked;        // review F4: every host resolveApiCarveHosts was asked for
     QString                      m_lastDirectSplitStamp; // AVPN Android userspace split: the stamp of the written list file
+    bool                         m_directSplitListsLoaded = false; // R1: the signed list of this process loaded (constructor)
     bool                         m_ruSitesDirectNow = false; // the live «RU sites go direct in this session» (DirectSplitList.h)
     QString                      m_lastBypassSeedStamp; // AVPN: стамп последнего доехавшего сева АнтиВПН (BypassSeedStamp.h) — скип пересева при неизменных входах
     bool                         m_busy = false;
