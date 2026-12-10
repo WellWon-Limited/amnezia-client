@@ -42,6 +42,8 @@ extension PacketTunnelProvider {
                 directSplitRanges = wgSetDirectSplit(container.appendingPathComponent(fileName).path, 1)
                 TribeSharedState.appGroup?.recordAsync(source: "ne", event: "direct_split",
                     fields: ["ranges": Int(directSplitRanges)])
+                // AVPN (review of PR #27, F1): the app's «sites go direct» fact follows what this start applied
+                XrayDirectSplit.recordApplied(Int(directSplitRanges), in: container)
             } else {
                 _ = wgSetDirectSplit("", 0)
             }

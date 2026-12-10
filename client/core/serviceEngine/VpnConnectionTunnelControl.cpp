@@ -19,6 +19,8 @@
 #include "BypassMaster.h"              // AVPN «Доступ к сайтам РФ»: the one decision of the effective value
 #include "RuSplitPolicy.h"             // release 147: the RU split on every transport (one decision, OS routes only)
 #include "DirectSplitList.h"           // Android userspace split: the list file's state and the core mechanism's gate
+#include <QFile>                        // Android userspace split: the applied file of the previous start is removed
+#include <QStandardPaths>
 #include "TuningStore.h"                // AVPN backend-first (T20): server-tunable пороги
 #include "ConnectTunables.h"            // AVPN: клампованные handshake-пороги (ревью 2026-07-11)
 #include "core/utils/constants/configKeys.h" // AVPN seamless roaming: ключи roam* в корень cfg
@@ -230,6 +232,7 @@ bool VpnConnectionTunnelControl::invokeConnect(const QJsonObject &cfg, const QSt
     if (!m_conn)
         return false;
     ++m_statsSession; // a new tunnel session: statistics asked on the previous one are stale
+    avpn::RuSplitAppliedStore::reset(); // review of PR #27 (F1): what the tunnel applies is reported for THIS start
 #if defined(Q_OS_ANDROID)
     // android2 V2 (21.11): the engine leg of this start rides in the config to the VPN service, which names it in every
     // build report of the start (TribeStart.kt) - a report of an earlier start is never taken for this leg. The key is
@@ -458,8 +461,13 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
 #if defined(Q_OS_ANDROID)
         // Android userspace split (§28 on Android): the decision took the core mechanism (applyRuSplit) - Xray.kt reads
         // the list file and puts it into the core's rule (XrayDirectSplit.kt); the store gave the OS no route of it.
-        if (ruSplit.mech == avpn::RuSplitMech::Core)
+        if (ruSplit.mech == avpn::RuSplitMech::Core) {
             xcfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));
+            // review of PR #27 (F1): the tunnel writes what it really applied (Xray.kt); a file of an earlier start
+            // must not answer for this one
+            QFile::remove(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QLatin1Char('/')
+                          + QLatin1String(avpn::kDirectSplitAppliedFile));
+        }
 #endif
         m_lastConfigReport.insert(QStringLiteral("userspace_split"), xcfg.contains(QStringLiteral("directSplit")));
         // Release 147: an own Xray start on iOS with the flag carries the list as the core's rule of OUR config (never a

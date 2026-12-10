@@ -977,7 +977,27 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         // main screen's caption, and on Android where the sites go direct without OS routes (the userspace split). Before
         // the RU-sites check so its connected edge sees the fresh value.
         {
-            const bool direct = st == QLatin1String("connected") && avpn::sessionSitesDirect(m_tunnel.lastConfigReport());
+            // Review of PR #27 (F1): the APPLIED result of the running start, not the decision before it - a start that
+            // handed the list to the tunnel as a file counts once the tunnel confirmed it (applied file: Android Xray.kt,
+            // iOS extension); macOS/Windows XrayProtocol report placed or missing routes into the same store.
+            const QJsonObject rep = m_tunnel.lastConfigReport();
+#if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
+            if (st == QLatin1String("connected") && rep.value(QStringLiteral("userspace_split")).toBool()
+                && avpn::RuSplitAppliedStore::get() == avpn::RuSplitApplied::Unknown) {
+#if defined(Q_OS_ANDROID)
+                const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+#else
+                const QString dir = TribeJournalIos_appGroupDir();
+#endif
+                QFile f(dir + QLatin1Char('/') + QLatin1String(avpn::kDirectSplitAppliedFile));
+                if (!dir.isEmpty() && f.open(QIODevice::ReadOnly)) {
+                    if (const auto applied = avpn::directSplitAppliedFrom(f.read(64)))
+                        avpn::RuSplitAppliedStore::set(*applied);
+                }
+            }
+#endif
+            const bool direct = st == QLatin1String("connected")
+                && avpn::sessionSitesDirect(rep, avpn::RuSplitAppliedStore::get());
             if (direct != m_ruSitesDirectNow) {
                 m_ruSitesDirectNow = direct;
                 emit bypassMasterOnChanged();

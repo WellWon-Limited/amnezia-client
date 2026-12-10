@@ -22,6 +22,8 @@
 #include <exception>
 #include <utility>
 
+#include "core/serviceEngine/DirectSplitList.h" // AVPN (review of PR #27, F1): the applied RU split of this session
+
 #ifdef Q_OS_MACOS
 static const QString tunName = "utun22";
 #else
@@ -241,6 +243,8 @@ void XrayProtocol::avpnPlacePendingBypass(quint64 session)
             return;
         qInfo().noquote() << "[xray] RU split: ranges on the uplink gateway after a network change"
                           << (done ? bypass.returnValue() : -1) << "of" << ranges.size();
+        if (done && bypass.returnValue() > 0) // AVPN (review of PR #27, F1): placed late - the fact turns true now
+            avpn::RuSplitAppliedStore::set(avpn::RuSplitApplied::Applied);
     });
 }
 #endif
@@ -592,6 +596,8 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                     }
                     const QStringList ranges = avpnXrayBypassRanges(m_rawConfig);
                     const QString uplinkGw = avpnXrayUplinkGateway();
+                    // AVPN (review of PR #27, F1): the engine's «sites go direct» fact follows what is placed here
+                    avpn::RuSplitAppliedStore::set(avpn::RuSplitApplied::NotApplied);
                     if (!dnsInTunnel) {
                         qWarning().noquote() << "[xray] RU split: off for this session - the resolvers' tunnel routes failed";
                     } else if (ranges.isEmpty()) {
@@ -609,6 +615,8 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                         if (ended()) return ErrorCode::NoError; // AVPN
                         qInfo().noquote() << "[xray] RU split: ranges on the uplink gateway" << (done ? bypass.returnValue() : -1)
                                           << "of" << ranges.size();
+                        if (done && bypass.returnValue() > 0) // AVPN (PR #27 F1)
+                            avpn::RuSplitAppliedStore::set(avpn::RuSplitApplied::Applied);
                     }
                 }
 #endif
@@ -660,8 +668,15 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                         qCritical() << "Failed to enable peer traffic";
                         return ErrorCode::InternalError;
                     }
-                } else
+                    // AVPN (review of PR #27, F1): no ranges handed = a full tunnel; the engine's fact follows it
+                    if (m_routeMode == amnezia::RouteMode::VpnAllExceptSites)
+                        avpn::RuSplitAppliedStore::set(avpnRanges.isEmpty() ? avpn::RuSplitApplied::NotApplied
+                                                                            : avpn::RuSplitApplied::Applied);
+                } else {
                     qWarning() << "Failed to get adapter indexes. Split-tunneling disabled";
+                    if (m_routeMode == amnezia::RouteMode::VpnAllExceptSites) // AVPN (PR #27 F1)
+                        avpn::RuSplitAppliedStore::set(avpn::RuSplitApplied::NotApplied);
+                }
 #endif
                 return ErrorCode::NoError;
             },

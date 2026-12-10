@@ -63,6 +63,19 @@ struct XrayDirectSplitTests {
                    && (untouched["outbounds"] as? [[String: Any]])?.count == 1,
                "no ranges: the config is not touched")
 
+        // Review of PR #27 (F1): the applied result for the app's live fact - "<ranges>\n" next to the list.
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("xds-\(getpid())")
+        try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        expect(XrayDirectSplit.recordApplied(10808, in: tmp)
+                   && (try? String(contentsOf: tmp.appendingPathComponent(XrayDirectSplit.appliedFile), encoding: .utf8)) == "10808\n",
+               "applied ranges recorded")
+        expect(XrayDirectSplit.recordApplied(-1, in: tmp)
+                   && (try? String(contentsOf: tmp.appendingPathComponent(XrayDirectSplit.appliedFile), encoding: .utf8)) == "-1\n",
+               "nothing applied recorded (the app's fact turns false)")
+        expect(!XrayDirectSplit.recordApplied(5, in: nil), "no container: nothing written")
+        expect(XrayDirectSplit.appliedFile == "direct-split-applied.txt", "the name the app reads (DirectSplitList.h)")
+        try? FileManager.default.removeItem(at: tmp)
+
         // The result is valid JSON for the core.
         expect(JSONSerialization.isValidJSONObject(own), "the injected config serializes")
         print("XrayDirectSplitTests: all checks passed")

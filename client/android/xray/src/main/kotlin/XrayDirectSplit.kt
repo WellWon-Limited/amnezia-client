@@ -21,6 +21,9 @@ object XrayDirectSplit {
     const val OUTBOUND_TAG = "tribe-direct"
     const val LIST_FILE = "direct-split.txt"
     const val ENVELOPE_KEY = "directSplit"
+    // What this start applied, for the app's live fact (review of PR #27, F1; DirectSplitList.h kDirectSplitAppliedFile):
+    // "<ranges>\n", ranges > 0 = the rule holds them, <= 0 = nothing applied (everything through the tunnel).
+    const val APPLIED_FILE = "direct-split-applied.txt"
 
     // apply() results besides a count of injected ranges
     const val NOT_WANTED = -2
@@ -40,6 +43,16 @@ object XrayDirectSplit {
         val text = runCatching { readList() }.getOrNull() ?: return NO_RANGES
         val ranges = ranges(text)
         return if (inject(core, ranges)) ranges.size else NO_RANGES
+    }
+
+    /** Writes the applied result of a start that asked for the split (never for NOT_WANTED); atomic (temp + rename). */
+    fun recordApplied(filesDir: File, result: Int): Boolean {
+        if (result == NOT_WANTED) return false
+        return runCatching {
+            val tmp = File(filesDir, "$APPLIED_FILE.tmp")
+            tmp.writeText("$result\n", Charsets.US_ASCII)
+            tmp.renameTo(File(filesDir, APPLIED_FILE))
+        }.getOrDefault(false)
     }
 
     fun readListFile(filesDir: File): String? =

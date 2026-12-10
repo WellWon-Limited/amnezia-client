@@ -9,7 +9,11 @@
 //       (RuSplitPolicy.h) and its store write are byte-identical to the decision without the input; with it on, an own
 //       Android Xray start takes Core (split_mech "core", sites_direct by the mode itself, NO site route in the store)
 //       while a provider start on the same device keeps its routes;
-//   D5  the live fact (sessionSitesDirect): split on AND sites direct; Li Auto alone, an empty report, the mode off - false.
+//   D5  the live fact (sessionSitesDirect): split on AND sites direct; Li Auto alone, an empty report, the mode off - false;
+//   D6  (review of PR #27, F1) the APPLIED result: the applied file's text, NotApplied turns any session false (the
+//       Android core rule not loaded, the iOS extension's -1, the macOS/Windows ranges not placed), a list handed to the
+//       tunnel as a file (userspace_split) counts only once confirmed, a routes session without a report keeps the
+//       decision (the system applies its routes itself).
 // Run: tests/build_direct_split_list.sh (QtCore + QtNetwork, no network).
 #include "DirectSplitList.h"
 #include "RuSplitPolicy.h"
@@ -190,25 +194,73 @@ static void parity()
 static void liveFact()
 {
     QJsonObject r;
-    CHECK(!sessionSitesDirect(r)); // no start of this process
+    CHECK(!sessionSitesDirect(r, RuSplitApplied::Unknown)); // no start of this process
     insertRuSplitReport(r, ruSplitDecide(inputs(true, true, false, false, false, RuSplitPlatform::AppleNe)));
-    CHECK(sessionSitesDirect(r)); // iPhone, AmneziaWG, routes
+    CHECK(sessionSitesDirect(r, RuSplitApplied::Unknown)); // iPhone, AmneziaWG, routes
     QJsonObject x;
     insertRuSplitReport(x, ruSplitDecide(inputs(true, false, false, true, false, RuSplitPlatform::AppleNe)));
-    CHECK(sessionSitesDirect(x)); // iPhone, own Xray
+    CHECK(sessionSitesDirect(x, RuSplitApplied::Unknown)); // iPhone, own Xray
     QJsonObject li;
     insertRuSplitReport(li, ruSplitDecide(inputs(false, true, false, false, false, RuSplitPlatform::Android)));
-    CHECK(!sessionSitesDirect(li)); // Li Auto alone (Basic) is not «sites»
+    CHECK(!sessionSitesDirect(li, RuSplitApplied::Unknown)); // Li Auto alone (Basic) is not «sites»
     QJsonObject ru;
     insertRuSplitReport(ru, ruSplitDecide(inputs(true, true, true, false, false, RuSplitPlatform::AppleNe)));
-    CHECK(!sessionSitesDirect(ru)); // RU exit: no split
+    CHECK(!sessionSitesDirect(ru, RuSplitApplied::Unknown)); // RU exit: no split
     QJsonObject a13;
     insertRuSplitReport(a13, ruSplitDecide(inputs(bypassSitesOn(true, 0), true, false, false, false,
                                                   RuSplitPlatform::Android)));
-    CHECK(!sessionSitesDirect(a13)); // Android 13+ AmneziaWG at budget 0: the apps layer only
+    CHECK(!sessionSitesDirect(a13, RuSplitApplied::Unknown)); // Android 13+ AmneziaWG at budget 0: the apps layer only
     QJsonObject core;
     insertRuSplitReport(core, applied(true, true, true, 0, true, false, true, false, listOf(true, 10858, true, true)));
-    CHECK(sessionSitesDirect(core)); // Android 13+ own Xray with the userspace split
+    CHECK(sessionSitesDirect(core, RuSplitApplied::Unknown)); // Android 13+ own Xray with the userspace split
+}
+
+static void applied()
+{
+    // the file's text
+    CHECK(!directSplitAppliedFrom(QByteArray()).has_value());
+    CHECK(!directSplitAppliedFrom(QByteArray("\n")).has_value());
+    CHECK(!directSplitAppliedFrom(QByteArray("garbage")).has_value());
+    CHECK(directSplitAppliedFrom(QByteArray("10808\n")) == RuSplitApplied::Applied);
+    CHECK(directSplitAppliedFrom(QByteArray("-1\n")) == RuSplitApplied::NotApplied);
+    CHECK(directSplitAppliedFrom(QByteArray("0\n")) == RuSplitApplied::NotApplied);
+    CHECK(directSplitAppliedFrom(QByteArray("routes\n")) == RuSplitApplied::Applied);
+    CHECK(QString::fromLatin1(kDirectSplitAppliedFile) == QLatin1String("direct-split-applied.txt")); // Kotlin, Swift
+
+    // the store
+    RuSplitAppliedStore::set(RuSplitApplied::Applied);
+    RuSplitAppliedStore::reset();
+    CHECK(RuSplitAppliedStore::get() == RuSplitApplied::Unknown);
+    RuSplitAppliedStore::set(RuSplitApplied::NotApplied);
+    CHECK(RuSplitAppliedStore::get() == RuSplitApplied::NotApplied);
+    RuSplitAppliedStore::reset();
+
+    // Android 13+ own Xray, core rule: the decision says direct, but only a confirmed rule counts
+    QJsonObject core;
+    insertRuSplitReport(core, applied(true, true, true, 0, true, false, true, false, listOf(true, 10858, true, true)));
+    core.insert(QStringLiteral("userspace_split"), true);
+    CHECK(!sessionSitesDirect(core, RuSplitApplied::Unknown));    // the service has not reported yet
+    CHECK(!sessionSitesDirect(core, RuSplitApplied::NotApplied)); // Xray.kt NO_RANGES: everything through the VPN
+    CHECK(sessionSitesDirect(core, RuSplitApplied::Applied));
+    // iPhone with ios_userspace_split: the extension's -1 = everything through the tunnel; "routes" fallback = direct
+    QJsonObject ios;
+    insertRuSplitReport(ios, ruSplitDecide(inputs(true, true, false, true, false, RuSplitPlatform::AppleNe)));
+    ios.insert(QStringLiteral("userspace_split"), true);
+    CHECK(!sessionSitesDirect(ios, *directSplitAppliedFrom(QByteArray("-1\n"))));
+    CHECK(sessionSitesDirect(ios, *directSplitAppliedFrom(QByteArray("routes\n"))));
+    // routes sessions (iOS default, Android <= 12): no report = the decision; a reported failure (macOS/Windows ranges
+    // not placed: resolvers' routes failed, no gateway yet) = false; placed = true
+    QJsonObject routes;
+    insertRuSplitReport(routes, ruSplitDecide(inputs(true, true, false, true, false, RuSplitPlatform::WindowsService)));
+    routes.insert(QStringLiteral("userspace_split"), false);
+    CHECK(sessionSitesDirect(routes, RuSplitApplied::Unknown));
+    CHECK(!sessionSitesDirect(routes, RuSplitApplied::NotApplied));
+    CHECK(sessionSitesDirect(routes, RuSplitApplied::Applied));
+    // never true without the decision, whatever was applied
+    QJsonObject off;
+    insertRuSplitReport(off, ruSplitDecide(inputs(false, true, false, true, false, RuSplitPlatform::Android)));
+    CHECK(!sessionSitesDirect(off, RuSplitApplied::Applied));
+    CHECK(!sessionSitesDirect(QJsonObject(), RuSplitApplied::Applied));
 }
 
 int main()
@@ -218,6 +270,7 @@ int main()
     gate();
     parity();
     liveFact();
+    applied();
     std::printf("direct_split_list_check: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

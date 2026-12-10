@@ -97,7 +97,7 @@ has "$(body "$ENG" 'bool AvpnEngineQml::bypassSitesDirect() const')" 'return avp
 has "$(code "$HDR")" 'Q_PROPERTY(bool ruSitesDirectNow READ ruSitesDirectNow NOTIFY bypassMasterOnChanged)' \
     || bad "B7: the engine must expose the live «sites go direct» fact"
 [ "$(count "$eng" 'm_ruSitesDirectNow = direct;')" -eq 1 ] \
-    && has "$eng" 'const bool direct = st == QLatin1String("connected") && avpn::sessionSitesDirect(m_tunnel.lastConfigReport());' \
+    && has "$eng" '&& avpn::sessionSitesDirect(rep, avpn::RuSplitAppliedStore::get());' \
     || bad "B7: the live fact is written once, from the running start's report while connected"
 newcap='Российские сайты работают даже с VPN'
 has "$page" 'readonly property bool ruSitesDirectNow: hasEngine && TribeEngine.ruSitesDirectNow === true' \
