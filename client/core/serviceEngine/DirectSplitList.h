@@ -171,4 +171,12 @@ inline bool sessionSitesDirect(const QJsonObject &configReport, RuSplitApplied a
     return true;
 }
 
+// Review of PR #27 (F3): where the RU sites go direct for the checks that probe them (the Doctor's RU-sites stage and its
+// direct-speed comparison, the RU-sites check RuSplitSentinel): the OS site routes (bypassSitesOn) or, at a route budget of
+// 0, the running session's live fact (the core rule of the Android userspace split). Off Android = bypassSitesOn.
+inline bool ruSitesProbeDirect(bool routeSitesOn, bool sessionSitesDirectNow)
+{
+    return routeSitesOn || sessionSitesDirectNow;
+}
+
 } // namespace avpn

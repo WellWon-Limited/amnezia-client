@@ -285,6 +285,21 @@ static void dnsMask()
     CHECK(li.mech == RuSplitMech::Core && !ruSitesDirectForDns(false, li));
 }
 
+// D8 (review of PR #27, F3): the Doctor's RU stages and the RU-sites check probe the sites where they go direct - at route
+// budget 0 with a working core split too; without it, exactly the route predicate.
+static void probeDirect()
+{
+    CHECK(!ruSitesProbeDirect(bypassSitesOn(true, 0), false)); // Android 13+, no core split: apps only, as before
+    CHECK(ruSitesProbeDirect(bypassSitesOn(true, 0), true));   // Android 13+, the core rule confirmed for this session
+    CHECK(ruSitesProbeDirect(bypassSitesOn(true, kRouteBudgetUnlimited), false));
+    CHECK(!ruSitesProbeDirect(bypassSitesOn(false, kRouteBudgetUnlimited), false));
+    QJsonObject core;
+    insertRuSplitReport(core, applied(true, true, true, 0, true, false, true, false, listOf(true, 10858, true, true)));
+    core.insert(QStringLiteral("userspace_split"), true);
+    CHECK(ruSitesProbeDirect(bypassSitesOn(true, 0), sessionSitesDirect(core, RuSplitApplied::Applied)));
+    CHECK(!ruSitesProbeDirect(bypassSitesOn(true, 0), sessionSitesDirect(core, RuSplitApplied::NotApplied)));
+}
+
 int main()
 {
     listText();
@@ -294,6 +309,7 @@ int main()
     liveFact();
     applied();
     dnsMask();
+    probeDirect();
     std::printf("direct_split_list_check: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

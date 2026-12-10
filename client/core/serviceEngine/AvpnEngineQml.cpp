@@ -949,7 +949,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         // round 59 review, finding 2: the RU-sites check follows the site routes - while RU sites go through the VPN
         // (Android 13+ at N = 0) it neither probes them nor reports their failures
         // Android userspace split: also while this session sends the sites direct inside the core (no OS routes)
-        [this] { return avpn::bypassSitesOn() || m_ruSitesDirectNow; },
+        [this] { return avpn::ruSitesProbeDirect(avpn::bypassSitesOn(), m_ruSitesDirectNow); },
         this);
     connect(m_ruSentinel, &RuSplitSentinel::sitesStateChanged, this, &AvpnEngineQml::changed);
     // Release 147 (diagnosis 09.12): every report names the session it is about (transport, own or provider node, the
@@ -13078,7 +13078,7 @@ void AvpnEngineQml::docDirectSpeed(double down, int idle, int loaded, bool colla
     bool masterOn = false;
     {
         QSettings st;
-        masterOn = avpn::bypassSitesOn(st); // the site routes (round 59 review, finding 2)
+        masterOn = avpn::ruSitesProbeDirect(avpn::bypassSitesOn(st), m_ruSitesDirectNow); // the site routes or the core split (PR #27 F3)
     }
     if (!suspicious || url.isEmpty() || !masterOn) {
         docStageDone(doctor::speedStage(down, idle, loaded, collapsed, -1));
@@ -13125,7 +13125,7 @@ void AvpnEngineQml::docStartRuSplit()
     {
         QSettings st;
         modeOn = avpn::bypassModeOn(st);    // the mode in force: the switch and the tier's right (AVPN 02.12.2026: the stage tells off from apps-only)
-        masterOn = avpn::bypassSitesOn(st); // the site routes (round 59 review, finding 2)
+        masterOn = avpn::ruSitesProbeDirect(avpn::bypassSitesOn(st), m_ruSitesDirectNow); // the site routes or the core split (PR #27 F3)
     }
     if (!masterOn) {
         // the switch on with no site routes (Android 13+, budget 0): only the Russian apps go directly - not "off"

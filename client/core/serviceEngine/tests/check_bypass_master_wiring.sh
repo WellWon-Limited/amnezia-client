@@ -153,9 +153,10 @@ has "$vtc" 'in.sitesOn = avpn::bypassSitesOn(s);' && has "$vtc" 'ruSplit = apply
     && has "$vtc" 'const bool maskSites = avpn::ruSitesDirectForDns(sitesOn, ruSplit);' \
     && before "$(body "$VTC" 'TunnelResult VpnConnectionTunnelControl::up(')" 'ruSplit = applyRuSplit(node, xrayNode, /*provider=*/false);' 'if (!ruNode && maskSites' \
     || bad "B9: up() must decide the split and the DNS by the site routes' predicate"
-has "$eng" '[this] { return avpn::bypassSitesOn() || m_ruSitesDirectNow; },' \
+has "$eng" '[this] { return avpn::ruSitesProbeDirect(avpn::bypassSitesOn(), m_ruSitesDirectNow); },' \
     || bad "B9: the RU-sites check must follow the site routes (or the session's sites sent direct inside the core)"
-[ "$(count "$eng" 'masterOn = avpn::bypassSitesOn(st);')" -eq 2 ] || bad "B9: the Doctor's two RU stages must follow the site routes"
+[ "$(count "$eng" 'masterOn = avpn::ruSitesProbeDirect(avpn::bypassSitesOn(st), m_ruSitesDirectNow);')" -eq 2 ] \
+    || bad "B9: the Doctor's two RU stages must follow the site routes or the session's core split (PR #27 F3)"
 
 [ "$fail" -eq 0 ] && echo "bypass master wiring: OK"
 exit "$fail"
