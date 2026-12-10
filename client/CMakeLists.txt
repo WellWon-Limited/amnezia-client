@@ -88,6 +88,13 @@ if(WIN32 OR (APPLE AND NOT IOS AND NOT MACOS_NE) OR (LINUX AND NOT ANDROID))
     qt_add_repc_replicas(${PROJECT} ${CMAKE_CURRENT_LIST_DIR}/../ipc/ipc_process_interface.rep)
 endif()
 
+# AVPN: Tribe for Windows 7 (Qt 6.8) - the QML manifest without the Qt 6.9-only ContextMenu API, see
+# cmake/avpn_win7.cmake. The normal builds use ui/qml/qml.qrc unchanged.
+if(AVPN_WIN7)
+    include(${CMAKE_CURRENT_LIST_DIR}/cmake/avpn_win7.cmake)
+    avpn_win7_qml_qrc(CLIENT_QML_QRC_FILE "${CLIENT_QML_QRC_FILE}")
+endif()
+
 qt6_add_resources(QRC ${QRC}
     ${CMAKE_CURRENT_LIST_DIR}/images/images.qrc
     ${CMAKE_CURRENT_LIST_DIR}/images/flagKit.qrc
