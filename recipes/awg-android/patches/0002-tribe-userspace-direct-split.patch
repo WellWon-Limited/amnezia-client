@@ -12,10 +12,10 @@ index 3af343d..de794d2 100644
  	err = device.IpcSet(settings)
 diff --git a/tunnel/tools/libwg-go/directsplit.go b/tunnel/tools/libwg-go/directsplit.go
 new file mode 100644
-index 0000000..52f46ae
+index 0000000..00b62fe
 --- /dev/null
 +++ b/tunnel/tools/libwg-go/directsplit.go
-@@ -0,0 +1,1256 @@
+@@ -0,0 +1,1306 @@
 +/* AVPN (Tribe, Android userspace RU split - CONNECT-INVARIANTS §28-A, features.android_userspace_split): the RU
 + * split inside libwg-go, without system routes. The Android twin of awg-apple patch 0009 (directsplit.go there).
 + *
@@ -197,7 +197,7 @@ index 0000000..52f46ae
 +		if len(pkt) < 40 {
 +			return 0
 +		}
-+		if p, ok := ipv6Upper(pkt); ok && (p == 6 || p == 17) && s.contains6(u128From(pkt[24:40])) {
++		if p, ok := ipv6Upper(pkt); ok && (p == 6 || p == 17 || p == ipv6FragmentedChain) && s.contains6(u128From(pkt[24:40])) {
 +			return header.IPv6ProtocolNumber
 +		}
 +	}
@@ -208,6 +208,10 @@ index 0000000..52f46ae
 +// (hop-by-hop 0, routing 43, destination options 60). A Fragment header (44) ends the walk with its own next header:
 +// every fragment of a datagram carries the same one, so all fragments of a listed UDP datagram take the same path
 +// (the stack reassembles them) - review of PR #28, F5. Truncated or longer than 8 headers = not classified (tunnel).
++// ipv6FragmentedChain: ipv6Upper's answer for fragments whose Fragment header is followed by another extension header.
++// Not a protocol number on the wire here: ipv6Upper returns it only from the Fragment case (255 is IANA-reserved).
++const ipv6FragmentedChain = 255
++
 +func ipv6Upper(pkt []byte) (byte, bool) {
 +	nh, off := pkt[6], 40
 +	for i := 0; i < 8; i++ {
@@ -221,7 +225,18 @@ index 0000000..52f46ae
 +			if len(pkt) < off+8 {
 +				return 0, false
 +			}
++			switch pkt[off] {
++			case ipv6FragmentedChain:
++				return 0, false
++			case 0, 43, 60:
++				// an extension header after the Fragment header lies in the fragmentable part: only the first fragment
++				// shows the upper protocol, so all fragments go together by their destination (follow-up review of
++				// PR #28, F5) - the stack reassembles them and carries TCP/UDP; any other protocol it drops.
++				return ipv6FragmentedChain, true
++			}
 +			return pkt[off], true
++		case ipv6FragmentedChain:
++			return 0, false
 +		default:
 +			return nh, true
 +		}
@@ -442,6 +457,8 @@ index 0000000..52f46ae
 +	listenUDP func(v4 bool) (*net.UDPConn, error)
 +	mapOut    func(dst netip.AddrPort) netip.AddrPort
 +	mapIn     func(from netip.AddrPort) netip.AddrPort
++	// beforeAppAccept: nil in production; a test runs a reset while the app's side of the handshake is in progress.
++	beforeAppAccept func()
 +}
 +
 +// protectControl: Dialer.Control / ListenConfig.Control - runs after socket() and before connect() / bind(), so no
@@ -651,13 +668,36 @@ index 0000000..52f46ae
 +	kill       chan struct{}
 +	once       sync.Once
 +	cancelDial context.CancelFunc // set before the flow is registered, never changed
++	mu         sync.Mutex
++	remote     net.Conn // the outward connection once dialled (attach); closed by abort
 +}
 +
++// abort: the uplink changed. The dial in flight is cancelled and an outward connection already dialled is closed at
++// once - also while the app's side of the handshake is still being completed (CreateEndpoint blocks for it), so no app
++// byte can reach the old network (follow-up review of PR #28, F3).
 +func (f *tcpFlow) abort() {
 +	f.once.Do(func() {
 +		close(f.kill)
 +		f.cancelDial()
++		f.mu.Lock()
++		remote := f.remote
++		f.mu.Unlock()
++		if remote != nil {
++			remote.Close()
++		}
 +	})
++}
++
++// attach: hands the dialled connection to the flow; false = the flow was reset meanwhile (the caller closes it). With
++// abort's order (kill closed before it reads remote) either abort sees the connection or attach sees the kill.
++func (f *tcpFlow) attach(remote net.Conn) bool {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if f.killed() {
++		return false
++	}
++	f.remote = remote
++	return true
 +}
 +
 +func (f *tcpFlow) killed() bool {
@@ -697,7 +737,7 @@ index 0000000..52f46ae
 +	}()
 +	remote, err := e.dialTCP(ctx, e.mapOut(dst))
 +	cancel()
-+	if err == nil && flow.killed() {
++	if err == nil && !flow.attach(remote) {
 +		// the dial finished on the old network after the reset: never hand it to the app
 +		remote.Close()
 +		err = errDirectFlowReset
@@ -707,11 +747,21 @@ index 0000000..52f46ae
 +		r.Complete(true)
 +		return
 +	}
++	if e.beforeAppAccept != nil {
++		e.beforeAppAccept() // test seam: the app's side of the handshake is still in progress
++	}
 +	var wq waiter.Queue
 +	ep, terr := r.CreateEndpoint(&wq)
 +	r.Complete(false)
 +	if terr != nil {
 +		e.stats.tcpFail.Add(1)
++		remote.Close()
++		return
++	}
++	if flow.killed() {
++		// reset while the app's handshake was completed: the outward side is already closed - the app gets an RST
++		e.stats.tcpFail.Add(1)
++		ep.Abort()
 +		remote.Close()
 +		return
 +	}
@@ -1319,10 +1369,10 @@ index 0000000..2d77e49
 +}
 diff --git a/tunnel/tools/libwg-go/directsplit_test.go b/tunnel/tools/libwg-go/directsplit_test.go
 new file mode 100644
-index 0000000..d9b0f22
+index 0000000..9c16a28
 --- /dev/null
 +++ b/tunnel/tools/libwg-go/directsplit_test.go
-@@ -0,0 +1,1450 @@
+@@ -0,0 +1,1612 @@
 +/* AVPN (Tribe, Android userspace RU split): host tests of directsplit.go (the iOS twin's suite, awg-apple 0009, plus the
 + * Android protect hook). The "phone" is a second gVisor stack with the tunnel client's address; a fake TUN sits between
 + * it and the wrapper. The outside servers are plain sockets on 127.0.0.1 / ::1; the destination addresses are mapped
@@ -1334,7 +1384,9 @@ index 0000000..d9b0f22
 +import (
 +	"bytes"
 +	"context"
++	"errors"
 +	"crypto/rand"
++	"encoding/binary"
 +	"encoding/hex"
 +	"fmt"
 +	"io"
@@ -2634,6 +2686,11 @@ index 0000000..d9b0f22
 +		{"hop-by-hop + fragment of udp", rawIPv6Ext(in, 0, 44, 17), header.IPv6ProtocolNumber},
 +		{"destination options + tcp", rawIPv6Ext(in, 60, 6), header.IPv6ProtocolNumber},
 +		{"fragment of icmpv6 stays in tunnel", rawIPv6Ext(in, 44, 58), 0},
++		{"fragment + destination options + udp", rawIPv6Ext(in, 44, 60, 17), header.IPv6ProtocolNumber},
++		{"fragment + routing + tcp", rawIPv6Ext(in, 44, 43, 6), header.IPv6ProtocolNumber},
++		{"fragment + destination options, foreign", rawIPv6Ext(out, 44, 60, 17), 0},
++		{"next header 255 is not the internal mark", rawIPv6Ext(in, 255), 0},
++		{"fragment of next header 255", rawIPv6Ext(in, 44, 255), 0},
 +		{"fragment of udp, foreign", rawIPv6Ext(out, 44, 17), 0},
 +		{"truncated fragment header", rawIPv6Ext(in, 44, 17)[:44], 0},
 +		{"truncated hop-by-hop", rawIPv6Ext(in, 0, 17)[:41], 0},
@@ -2772,6 +2829,161 @@ index 0000000..d9b0f22
 +	if _, rerr := c.Read(buf); rerr == nil || !strings.Contains(rerr.Error(), "reset") {
 +		t.Fatalf("after the uplink change the app saw %v, want a connection reset", rerr)
 +	}
++}
++
++// Follow-up review of PR #28, F3: a reset while the app's side of the handshake is still being completed (the stack's
++// CreateEndpoint blocks for it, after the outward dial succeeded) closes the outward connection at once - nothing the app
++// queued can reach the old network.
++func TestPathChangeDuringAppHandshakeClosesOutward(t *testing.T) {
++	b := newBench(t)
++	ln, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatalf("listen: %v", err)
++	}
++	t.Cleanup(func() { ln.Close() })
++	accepted := make(chan net.Conn, 4)
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			accepted <- c
++		}
++	}()
++	b.route("5.255.255.43:443", ln.Addr())
++	outward := make(chan error, 1)
++	got := make(chan []byte, 1)
++	b.engine.beforeAppAccept = func() {
++		b.engine.beforeAppAccept = nil
++		b.engine.pathChanged()
++		var srv net.Conn
++		select {
++		case srv = <-accepted:
++		case <-time.After(3 * time.Second):
++			outward <- errors.New("no outward connection")
++			return
++		}
++		// the outward side must be closed by the reset itself, before the app's handshake completes
++		srv.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
++		buf := make([]byte, 64)
++		n, rerr := srv.Read(buf)
++		got <- buf[:n]
++		outward <- rerr
++		go func() { // anything the app manages to send later must not arrive either
++			srv.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
++			if n, _ := srv.Read(buf); n > 0 {
++				got <- buf[:n]
++			}
++			srv.Close()
++		}()
++	}
++	c, derr := b.ph.dialTCP(t, "5.255.255.43:443", 5*time.Second)
++	if derr == nil {
++		c.Write([]byte("queued by the app"))
++		defer c.Close()
++	}
++	rerr := <-outward
++	if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
++		t.Fatal("the outward connection stayed open on the old network after the uplink change")
++	}
++	if rerr == nil {
++		t.Fatal("the outward side delivered data after the uplink change")
++	}
++	select {
++	case p := <-got:
++		if len(p) > 0 {
++			t.Fatalf("app bytes reached the old network: %q", p)
++		}
++	default:
++	}
++	if derr == nil {
++		c.SetReadDeadline(time.Now().Add(3 * time.Second))
++		if _, err := c.Read(make([]byte, 1)); err == nil {
++			t.Fatal("the app's connection kept working after the reset")
++		}
++	}
++}
++
++// Follow-up review of PR #28, F5: a listed IPv6 UDP datagram whose Fragment header is followed by a Destination Options
++// header goes direct as a whole (every fragment) and comes back; none of it enters the tunnel.
++func TestDirectUDPIPv6FragmentDestinationOptions(t *testing.T) {
++	b := newBench(t)
++	s := echoUDP6(t)
++	b.route("[2a02:6b8::78]:9000", s.LocalAddr())
++	const sport = 40031
++	local, _ := fullAddr(netip.AddrPortFrom(phoneV6, sport))
++	rc, err := gonet.DialUDP(b.ph.st, &local, nil, ipv6.ProtocolNumber)
++	if err != nil {
++		t.Fatalf("phone udp6 socket: %v", err)
++	}
++	defer rc.Close()
++	payload := make([]byte, 3000)
++	rand.Read(payload)
++	src, dst := phoneV6.As16(), netip.MustParseAddr("2a02:6b8::78").As16()
++	// fragmentable part: destination options (PadN, 8 bytes) + UDP header + payload
++	udp := make([]byte, 8+len(payload))
++	binary.BigEndian.PutUint16(udp[0:], sport)
++	binary.BigEndian.PutUint16(udp[2:], 9000)
++	binary.BigEndian.PutUint16(udp[4:], uint16(len(udp)))
++	copy(udp[8:], payload)
++	var sum uint32
++	add := func(p []byte) {
++		for i := 0; i+1 < len(p); i += 2 {
++			sum += uint32(binary.BigEndian.Uint16(p[i:]))
++		}
++		if len(p)%2 == 1 {
++			sum += uint32(p[len(p)-1]) << 8
++		}
++	}
++	add(src[:])
++	add(dst[:])
++	sum += uint32(len(udp)) + 17
++	add(udp)
++	for sum>>16 != 0 {
++		sum = sum&0xffff + sum>>16
++	}
++	cs := ^uint16(sum)
++	if cs == 0 {
++		cs = 0xffff
++	}
++	binary.BigEndian.PutUint16(udp[6:], cs)
++	frag := append([]byte{17, 0, 1, 4, 0, 0, 0, 0}, udp...)
++	classify, _ := parsePrefixSet(testPrefixes)
++	const chunk = 1232
++	for off := 0; off < len(frag); off += chunk {
++		end := off + chunk
++		more := 1
++		if end >= len(frag) {
++			end, more = len(frag), 0
++		}
++		pkt := make([]byte, 48+end-off)
++		pkt[0] = 0x60
++		binary.BigEndian.PutUint16(pkt[4:], uint16(8+end-off))
++		pkt[6], pkt[7] = 44, 64
++		copy(pkt[8:24], src[:])
++		copy(pkt[24:40], dst[:])
++		pkt[40] = 60 // the Fragment header's next header: destination options
++		binary.BigEndian.PutUint16(pkt[42:], uint16(off)|uint16(more))
++		binary.BigEndian.PutUint32(pkt[44:], 0x5eed0f5)
++		copy(pkt[48:], frag[off:end])
++		if got := classify.directProto(pkt); got != header.IPv6ProtocolNumber {
++			t.Fatalf("fragment at %d classified %d, want direct", off, got)
++		}
++		var l stack.PacketBufferList
++		l.PushBack(stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(pkt)}))
++		if _, werr := b.ph.ep.WritePackets(l); werr != nil {
++			t.Fatalf("inject fragment: %v", werr)
++		}
++		l.DecRef()
++	}
++	buf := make([]byte, 65535)
++	rc.SetReadDeadline(time.Now().Add(5 * time.Second))
++	n, _, rerr := rc.ReadFrom(buf)
++	if rerr != nil || !bytes.Equal(buf[:n], payload) {
++		t.Fatalf("fragmented datagram with destination options: n=%d err=%v", n, rerr)
++	}
++	b.expectNothingTunneled(t, "2a02:6b8::/32")
 +}
 diff --git a/tunnel/tools/libwg-go/go.mod b/tunnel/tools/libwg-go/go.mod
 index dd8cf8c..ee1bf11 100644
