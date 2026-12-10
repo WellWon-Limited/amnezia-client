@@ -668,10 +668,19 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                         qCritical() << "Failed to enable peer traffic";
                         return ErrorCode::InternalError;
                     }
-                    // AVPN (review of PR #27, F1): no ranges handed = a full tunnel; the engine's fact follows it
-                    if (m_routeMode == amnezia::RouteMode::VpnAllExceptSites)
-                        avpn::RuSplitAppliedStore::set(avpnRanges.isEmpty() ? avpn::RuSplitApplied::NotApplied
-                                                                            : avpn::RuSplitApplied::Applied);
+                    // AVPN (review of PR #27, F1 + follow-up F1): the engine's fact follows what the SERVICE did with the
+                    // ranges - startSession ran inside enablePeerTraffic: a refused peer transaction (kill switch), refused
+                    // ranges or no adapter LUID left no seeding session. No ranges handed = a full tunnel.
+                    if (m_routeMode == amnezia::RouteMode::VpnAllExceptSites) {
+                        bool placed = false;
+                        if (!avpnRanges.isEmpty()) {
+                            auto split = iface->xrayRuntimeStatus(QString());
+                            placed = split.waitForFinished() && avpn::winxray::splitPlaced(split.returnValue());
+                        }
+                        if (!avpnRanges.isEmpty() && !placed)
+                            qWarning().noquote() << "[xray] RU split: the service seeds no range for this session - full tunnel";
+                        avpn::RuSplitAppliedStore::set(placed ? avpn::RuSplitApplied::Applied : avpn::RuSplitApplied::NotApplied);
+                    }
                 } else {
                     qWarning() << "Failed to get adapter indexes. Split-tunneling disabled";
                     if (m_routeMode == amnezia::RouteMode::VpnAllExceptSites) // AVPN (PR #27 F1)

@@ -270,4 +270,27 @@ private:
     std::function<void()> m_finished;
 };
 
+// Follow-up review of PR #27 (F1): what the service did with the session's ranges, for the client's applied result. The
+// service puts it into xrayRuntimeStatus under splitStatusKey() (XrayRuSplitWin::status); startSession runs inside
+// enablePeerTraffic, so right after that call it says whether the seeding started: a refused peer transaction (kill
+// switch), refused ranges or no tun adapter LUID leave no session.
+inline QString splitStatusKey() { return QStringLiteral("avpn_ru_split"); }
+
+inline QJsonObject splitStatus(const Seeder &s)
+{
+    return QJsonObject{{QStringLiteral("session"), s.active()},
+                       {QStringLiteral("total"), s.total()},
+                       {QStringLiteral("routed"), s.routed()},
+                       {QStringLiteral("refused"), s.refused()}};
+}
+
+// The client's reading: the service seeds this session's ranges (a session with ranges, no refused permit). A status
+// without the key (an older service) = not placed - the caption never claims what nobody confirmed.
+inline bool splitPlaced(const QJsonObject &runtimeStatus)
+{
+    const QJsonObject s = runtimeStatus.value(splitStatusKey()).toObject();
+    return s.value(QStringLiteral("session")).toBool() && s.value(QStringLiteral("total")).toInt() > 0
+        && !s.value(QStringLiteral("refused")).toBool();
+}
+
 } // namespace avpn::winxray

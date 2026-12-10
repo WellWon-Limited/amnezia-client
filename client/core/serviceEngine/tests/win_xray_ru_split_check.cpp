@@ -15,7 +15,10 @@
 //       only a committed removal forgets them;
 //   W7  (review F6) the event-loop driver: a tick shot queued before a stop / a new start is delivered after it and
 //       does nothing - no chunk of the new session, no second chain of ticks - through a queue the test delivers and
-//       through the real QTimer::singleShot(0) path.
+//       through the real QTimer::singleShot(0) path;
+//   W8  (follow-up review of PR #27, F1) the seeding status the service reports in xrayRuntimeStatus after
+//       enablePeerTraffic: placed only for a running session with ranges and no refused permit; none / an older service
+//       = not placed (the client's applied result, the home caption).
 // Run: tests/build_win_xray_ru_split.sh (QtCore + QtNetwork, no network access).
 #include "core/protocols/xrayWinRuSplit.h"
 
@@ -407,6 +410,29 @@ static void staleTicks()
     }
 }
 
+// W8 (follow-up review of PR #27, F1): the status the service reports after enablePeerTraffic and the client's reading.
+static void splitStatusReport()
+{
+    FakeSystem sys;
+    Seeder s(sys.ops());
+    const QStringList ranges = seedOf(300);
+    QJsonObject rt{{QStringLiteral("unsupported"), true}};
+    CHECK(!splitPlaced(rt)); // an older service: no key - not placed
+    rt.insert(splitStatusKey(), splitStatus(s));
+    CHECK(!splitPlaced(rt)); // no session: refused peer transaction, refused ranges, no LUID
+    CHECK(s.start(ranges, true));
+    rt.insert(splitStatusKey(), splitStatus(s));
+    CHECK(splitPlaced(rt)); // the seeding started (inside enablePeerTraffic)
+    CHECK(rt.value(splitStatusKey()).toObject().value(QStringLiteral("total")).toInt() == 300);
+    sys.refuseChunk = 1;
+    while (s.tick()) { }
+    rt.insert(splitStatusKey(), splitStatus(s));
+    CHECK(s.refused() && !splitPlaced(rt)); // a refused permit: the rest stays in the tunnel - not claimed
+    s.stop();
+    rt.insert(splitStatusKey(), splitStatus(s));
+    CHECK(!splitPlaced(rt));
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -417,6 +443,7 @@ int main(int argc, char **argv)
     peerFirewallGate();
     permitRemovalRefused();
     staleTicks();
+    splitStatusReport();
     if (g_failed) {
         std::fprintf(stderr, "win_xray_ru_split_check: %d of %d checks FAILED\n", g_failed, g_checks);
         return 1;
