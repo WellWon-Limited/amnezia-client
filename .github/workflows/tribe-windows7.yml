@@ -425,6 +425,12 @@ jobs:
       timeout-minutes: 10
       run: |
         $dir = Join-Path $env:ProgramFiles 'TribeVPN'
+        # The smoke left Tribe-service RUNNING. IFW purge (command line) refuses while tribe-service.exe runs
+        # ("Running processes found"), so stop it first; the GUI uninstall with a running service is a device
+        # check (test plan, uninstall step).
+        & sc.exe stop Tribe-service | Out-Null
+        $svc = Get-Service -Name 'Tribe-service'
+        $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
         $p = Start-Process -FilePath (Join-Path $dir 'maintenancetool.exe') -ArgumentList @('purge', '--default-answer', '--confirm-command') -PassThru -Wait -NoNewWindow
         if ($p.ExitCode) { throw "uninstall exit $($p.ExitCode)" }
         Start-Sleep -Seconds 5
