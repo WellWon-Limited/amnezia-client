@@ -1,4 +1,4 @@
-# Sources of the Qt build for the Windows 7 line (build-qt.ps1). name<TAB>url<TAB>sha256
+# Sources of the Qt build for the Windows 7 line (make-qt.ps1). name<TAB>url<TAB>sha256
 # Qt 6.8.5 open-source submodules: md5 checked against download.qt.io/archive/qt/6.8/6.8.5/submodules/md5sums.txt
 # on 2026-12-10, sha256 computed then. qt6windows7 = crystalidea/qt6windows7 at b3f0502 (2026-12-03), the
 # qtbase backport for 6.8.5 (the newest Qt it supports).

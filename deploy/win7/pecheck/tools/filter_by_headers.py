@@ -42,7 +42,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 def undeclared(names, args, winnt):
     gen = tempfile.mkdtemp()
-    src = os.path.join(gen, "t.c")
+    src = os.path.join(gen, "t.cpp" if args.clang_cl else "t.c")
     with open(src, "w") as f:
         for h in HEADERS:
             f.write(f"#include <{h}>\n")
@@ -52,7 +52,8 @@ def undeclared(names, args, winnt):
         f.write("};\n")
     defines = [f"_WIN32_WINNT={winnt}", f"WINVER={winnt}", f"NTDDI_VERSION={NTDDI[winnt]}", "UNICODE", "_UNICODE"]
     if args.clang_cl:
-        cmd = [args.clang_cl, "/nologo", "/Zs", "/TC", "/W0", "/clang:-ferror-limit=0"]
+        # C++: several SDK headers (dwrite.h, d2d1.h, ...) are C++-only.
+        cmd = [args.clang_cl, "/nologo", "/Zs", "/TP", "/W0", "/clang:-ferror-limit=0"]
         cmd += ["/D" + d for d in defines] + [src]
     else:
         with open(os.path.join(args.mingw, "crt", "_mingw.h.in")) as f:
@@ -65,7 +66,11 @@ def undeclared(names, args, winnt):
                "-isystem", os.path.join(args.mingw, "include")] + ["-D" + d for d in defines] + [src]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     out = proc.stdout + proc.stderr
-    other = [l for l in out.splitlines() if "error:" in l and "undeclared identifier" not in l]
+    base = os.path.basename(src)
+    # An error on one of our reference lines other than "undeclared" (e.g. an overloaded C++ inline) still
+    # means the name is declared; an error inside a header means the header set is broken.
+    other = [l for l in out.splitlines()
+             if "error:" in l and "undeclared identifier" not in l and base not in l and "errors generated" not in l]
     if other:
         sys.stderr.write("header errors (fix HEADERS):\n" + "\n".join(other[:20]) + "\n")
         sys.exit(2)

@@ -150,7 +150,7 @@ jobs:
     - name: 'Build Qt'
       if: steps.qt-cache.outputs.cache-hit != 'true'
       shell: pwsh
-      run: ./deploy/win7/qt/build-qt.ps1 -Prefix $env:QT_PREFIX -Work 'D:\qw'
+      run: ./deploy/win7/qt/make-qt.ps1 -Prefix $env:QT_PREFIX -Work 'D:\qw'
 
     - name: 'Save Qt'
       if: steps.qt-cache.outputs.cache-hit != 'true'
