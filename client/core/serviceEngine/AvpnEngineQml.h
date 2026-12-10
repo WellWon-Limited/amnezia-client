@@ -54,6 +54,7 @@ class QNetworkAccessManager;
 namespace avpn {
 
 class QualityProbe; // AVPN: app-layer RTT-проба через туннель (QualityProbe.h)
+struct BypassLists; // AVPN Android userspace split: the seed's snapshot (BypassListTypes.h)
 class ServiceProbe; // AVPN: проба доступности сервисов (Telegram/YouTube) через туннель (ServiceProbe.h)
 class IRttProbe;    // AVPN (выбор по скорости): прямой RTT до нод off-tunnel (IRttProbe.h / RttProbeIcmp)
 class BenchRunner;  // AVPN (панель администратора): in-app бенч соединения (BenchRunner.h)
@@ -942,6 +943,10 @@ public:
     // The switch's value (avpn::bypassMasterOn, BypassMaster.h): the stored key, on when absent.
     bool bypassMasterOn() const;
     bool bypassSitesDirect() const; // avpn::bypassRouteBudgetHere() != 0
+#if defined(Q_OS_ANDROID)
+    // Android userspace split (DirectSplitList.h): the seed's full list as a file; no-op with the server switch off.
+    void rebuildDirectSplitList(bool modeOn, bool liAutoOn, const avpn::BypassLists &bl);
+#endif
     // «Доступ к сайтам РФ», Android layer 1 (RuApps.h): the listed Russian apps excluded from the tunnel while the mode
     // is on, stored as upstream's per-app split; no app excluded while it is off. No-op off Android.
     void applyRuBypassApps(bool masterOn);
@@ -1845,6 +1850,7 @@ private:
     QList<QHostAddress>          m_apiHostIps;
     QHash<QString, QStringList>  m_apiHostIpsByHost;          // AVPN Scanner: the same IPs per host (knownHostIps)
     QStringList                  m_apiCarveHostsAsked;        // review F4: every host resolveApiCarveHosts was asked for
+    QString                      m_lastDirectSplitStamp; // AVPN Android userspace split: the stamp of the written list file
     QString                      m_lastBypassSeedStamp; // AVPN: стамп последнего доехавшего сева АнтиВПН (BypassSeedStamp.h) — скип пересева при неизменных входах
     bool                         m_busy = false;
     // AVPN (macOS, beachball-фикс): установка root-демона идёт в фоновом потоке; флаг гейтит

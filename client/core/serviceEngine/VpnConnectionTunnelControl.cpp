@@ -18,6 +18,7 @@
 #include <QSettings>                    // AVPN RU-direct: the switches of the RU split (BypassMaster.h, dnsMaskOn) for the DNS override
 #include "BypassMaster.h"              // AVPN «Доступ к сайтам РФ»: the one decision of the effective value
 #include "RuSplitPolicy.h"             // release 147: the RU split on every transport (one decision, OS routes only)
+#include "DirectSplitList.h"           // Android userspace split: the list file's state and the core mechanism's gate
 #include "TuningStore.h"                // AVPN backend-first (T20): server-tunable пороги
 #include "ConnectTunables.h"            // AVPN: клампованные handshake-пороги (ревью 2026-07-11)
 #include "core/utils/constants/configKeys.h" // AVPN seamless roaming: ключи roam* в корень cfg
@@ -454,6 +455,12 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         if (avpn::TuningStore::flag(QStringLiteral("ios_userspace_split"), false))
             xcfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));
 #endif
+#if defined(Q_OS_ANDROID)
+        // Android userspace split (§28 on Android): the decision took the core mechanism (applyRuSplit) - Xray.kt reads
+        // the list file and puts it into the core's rule (XrayDirectSplit.kt); the store gave the OS no route of it.
+        if (ruSplit.mech == avpn::RuSplitMech::Core)
+            xcfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));
+#endif
         m_lastConfigReport.insert(QStringLiteral("userspace_split"), xcfg.contains(QStringLiteral("directSplit")));
         // Release 147: an own Xray start on iOS with the flag carries the list as the core's rule of OUR config (never a
         // provider's) - the report names it; the extension falls back to the routes when the list file is not written.
@@ -729,6 +736,16 @@ avpn::RuSplitDecision VpnConnectionTunnelControl::applyRuSplit(const Subscriptio
     in.provider = provider;
     in.platform = avpn::ruSplitPlatformHere();
     in.apiHostsClear = apiHostsClear;
+#if defined(Q_OS_ANDROID)
+    // Android userspace split (CONNECT-INVARIANTS §28 on Android, DirectSplitList.h; features.android_userspace_split,
+    // off when missing): an own Xray start whose list file was written for these switches takes the core mechanism -
+    // the sites follow the mode itself (no route budget: the OS gets no route of the split). Otherwise as before.
+    if (avpn::directSplitCoreApplies(true, avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false), xray,
+                                     provider, avpn::DirectSplitListStore::get(), avpn::bypassModeOn(s), in.liAutoOn)) {
+        in.sitesOn = avpn::bypassModeOn(s);
+        in.coreList = true;
+    }
+#endif
     const avpn::RuSplitDecision d = avpn::ruSplitDecide(in);
     if (m_appStore) {
         const avpn::RuSplitStoreWrite w = avpn::ruSplitStoreWrite(d);
