@@ -34,6 +34,17 @@ if (NOT(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR (APPLE AND MACOS_NE)))
     list(APPEND _CONAN_INSTALL_ARGS "-o=openssl/*:shared=True")
 endif()
 
+# AVPN (Tribe for Windows 7, deploy/win7): the Windows 7 line builds every Go part with go-legacy-win7
+# (deploy/win7/conan/win7.profile, added to both contexts). A tool_require does not change a package id, so
+# the Go parts are always rebuilt here - a cached or remote stock-Go binary must never be picked up; the
+# import check of the workflow (deploy/win7/pecheck) fails on one anyway.
+if(WIN32 AND AVPN_WIN7)
+    set(_AVPN_WIN7_PROFILE "${CMAKE_SOURCE_DIR}/deploy/win7/conan/win7.profile")
+    set(CONAN_HOST_PROFILE "default;auto-cmake;${_AVPN_WIN7_PROFILE}" CACHE STRING "Conan host profile" FORCE)
+    set(CONAN_BUILD_PROFILE "default;${_AVPN_WIN7_PROFILE}" CACHE STRING "Conan build profile" FORCE)
+    list(APPEND _CONAN_INSTALL_ARGS "--build=awg-windows/*" "--build=tun2socks/*" "--build=amnezia-xray-bindings/*")
+endif()
+
 list(PREPEND _CONAN_INSTALL_ARGS "--build=missing")
 list(JOIN _CONAN_INSTALL_ARGS ";" _CONAN_INSTALL_ARGS_JOINED)
 set(CONAN_INSTALL_ARGS ${_CONAN_INSTALL_ARGS_JOINED} CACHE STRING "" FORCE)

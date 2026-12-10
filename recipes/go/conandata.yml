@@ -49,6 +49,26 @@ sources:
       x86_64:
         url: "https://go.dev/dl/go1.26.0.windows-amd64.zip"
         sha256: "9bbe0fc64236b2b51f6255c05c4232532b8ecc0e6d2e00950bd3021d8a4d07d4"
+  # AVPN (Tribe for Windows 7, deploy/win7): go-legacy-win7 (github.com/thongtech/go-legacy-win7) - the Go
+  # toolchain with the Windows 7/8/8.1 support Go removed in 1.21 put back. Replaces go/1.26.0 and go/1.27.4
+  # only in the Windows 7 build (deploy/win7/conan/win7.profile); hashes = the GitHub release asset digests,
+  # checked against the downloaded files on 2026-12-10. Windows hosts only: the build runs on Windows.
+  "1.26.11-win7.1":
+    Windows:
+      x86_64:
+        url: "https://github.com/thongtech/go-legacy-win7/releases/download/v1.26.11-1/go-legacy-win7-1.26.11-1.windows_amd64.zip"
+        sha256: "ed190da5a98fc72722c71049e3adbc6c7057130761285f96381757e132bba1e1"
+      x86:
+        url: "https://github.com/thongtech/go-legacy-win7/releases/download/v1.26.11-1/go-legacy-win7-1.26.11-1.windows_386.zip"
+        sha256: "e2b1c133d12e6e594ef7a620a6cb2a732a2d6cc7b266afb39f65430b485a39a7"
+  "1.27.4-win7.1":
+    Windows:
+      x86_64:
+        url: "https://github.com/thongtech/go-legacy-win7/releases/download/v1.27.4-1/go-legacy-win7-1.27.4-1.windows_amd64.zip"
+        sha256: "f8718d445d4a65590027cca434f164d665a04ee2dde96d7a3dc0abad840b6c2d"
+      x86:
+        url: "https://github.com/thongtech/go-legacy-win7/releases/download/v1.27.4-1/go-legacy-win7-1.27.4-1.windows_386.zip"
+        sha256: "197370efb7eb933f8e86889a1f47727f3510d7208d6b0ab014a44b4d3bd32147"
   "1.27.4":
     # amnezia-xray-core v1.261101.0 declares `go 1.27` (Xray 26.10.31). Hashes from the
     # official https://go.dev/dl/?mode=json listing.

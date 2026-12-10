@@ -28,6 +28,18 @@ project(${PROJECT} VERSION ${AMNEZIAVPN_VERSION}
 
 option(AMNEZIA_BUILD_TESTS "Build test executables" OFF)
 
+# AVPN: "Tribe for Windows 7" - a separate Windows build line for Windows 7 SP1 / 8 / 8.1 x64 from the same
+# sources (Qt 6.8.5 with the Windows 7 backport, go-legacy-win7, MSVC 14.44, app-local runtime): see
+# deploy/win7 and .github/workflows/tribe-windows7.yml. Code differences are gated by AVPN_WIN7 only; the
+# normal Windows build (option off) is unchanged.
+option(AVPN_WIN7 "Build the Tribe for Windows 7 line (Windows only)" OFF)
+if(AVPN_WIN7)
+    if(NOT WIN32)
+        message(FATAL_ERROR "AVPN_WIN7 is a Windows-only build line")
+    endif()
+    add_compile_definitions(AVPN_WIN7=1)
+endif()
+
 # trigger conan to kick off `conan install` globally
 find_package(OpenSSL REQUIRED)
 if (PREBUILTS_ONLY)

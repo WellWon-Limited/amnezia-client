@@ -26,6 +26,15 @@ execute_process(
 execute_process(
     COMMAND ${CONAN_COMMAND} export "${CMAKE_SOURCE_DIR}/recipes/go" --version 1.27.4
 )
+# AVPN (Tribe for Windows 7, deploy/win7): go-legacy-win7 toolchains that deploy/win7/conan/win7.profile
+# puts in place of go/1.26.0 and go/1.27.4. Exported only for that build.
+if(AVPN_WIN7)
+    foreach(_avpn_win7_go 1.26.11-win7.1 1.27.4-win7.1)
+        execute_process(
+            COMMAND ${CONAN_COMMAND} export "${CMAKE_SOURCE_DIR}/recipes/go" --version ${_avpn_win7_go}
+        )
+    endforeach()
+endif()
 
 execute_process(
     COMMAND ${CONAN_COMMAND} remote add amnezia "https://artifactory.amnezia.org/artifactory/api/conan/client-prebuilts" --force
