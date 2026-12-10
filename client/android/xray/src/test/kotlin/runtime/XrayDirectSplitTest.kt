@@ -166,6 +166,70 @@ class XrayDirectSplitTest {
         }
     }
 
+    // ---- follow-up review of PR #27 (R2): the RU resolver mask of a Core start follows the list really loaded ----
+
+    private fun maskedEnvelope() = ownEnvelope().apply {
+        put("dns1", "77.88.8.8")
+        put("dns2", "77.88.8.1")
+        put(XrayDirectSplit.DNS_FALLBACK_KEY, JSONObject().put("dns1", "1.1.1.1").put("dns2", "1.0.0.1"))
+    }
+
+    @Test
+    fun rangeCoversAddress() {
+        assertTrue(XrayDirectSplit.covers("77.88.0.0/18", "77.88.8.8"))
+        assertTrue(XrayDirectSplit.covers("77.88.8.8", "77.88.8.8"))
+        assertFalse(XrayDirectSplit.covers("77.88.0.0/18", "77.88.64.1"))
+        assertTrue(XrayDirectSplit.covers("0.0.0.0/0", "8.8.8.8"))
+        assertTrue(XrayDirectSplit.covers("2a02:6b8::/32", "2a02:6b8::feed:0ff"))
+        assertFalse(XrayDirectSplit.covers("2a02:6b8::/32", "2a02:6b9::1"))
+        assertFalse(XrayDirectSplit.covers("77.88.0.0/18", "2a02:6b8::1"), "families never mix")
+        assertFalse(XrayDirectSplit.covers("77.88.0.0/18", "ya.ru"), "a name is never resolved")
+        assertFalse(XrayDirectSplit.covers("garbage", "77.88.8.8"))
+    }
+
+    @Test
+    fun maskKeptWhileTheLoadedListSendsTheResolversDirect() {
+        val env = maskedEnvelope()
+        val n = XrayDirectSplit.apply(env, ownCore(), upstreamSession = false) { "77.88.0.0/18\n5.8.0.0/16\n" }
+        assertEquals(2, n)
+        assertEquals("77.88.8.8", env.getString("dns1"))
+        assertEquals("77.88.8.1", env.getString("dns2"))
+    }
+
+    @Test
+    fun replayWithoutListGetsThePlainResolvers() {
+        // Always-on replays the saved envelope after the switch went off: the app removed (or emptied) the list
+        for (reader in listOf<() -> String?>({ null }, { "" }, { throw RuntimeException("io") })) {
+            val env = maskedEnvelope()
+            assertEquals(XrayDirectSplit.NO_RANGES, XrayDirectSplit.apply(env, ownCore(), upstreamSession = false, reader))
+            assertEquals("1.1.1.1", env.getString("dns1"), "what a start without the split installs")
+            assertEquals("1.0.0.1", env.getString("dns2"))
+        }
+        // a list without the RU resolvers (the sites switch off, Li Auto on): the RU pair would go through the tunnel
+        val env = maskedEnvelope()
+        assertEquals(1, XrayDirectSplit.apply(env, ownCore(), upstreamSession = false) { "47.95.0.0/16\n" })
+        assertEquals("1.1.1.1", env.getString("dns1"))
+        // only one resolver of the pair direct: not kept either
+        val half = maskedEnvelope()
+        XrayDirectSplit.apply(half, ownCore(), upstreamSession = false) { "77.88.8.8\n" }
+        assertEquals("1.1.1.1", half.getString("dns1"))
+    }
+
+    @Test
+    fun withoutTheFallbackKeyTheResolversStay() {
+        // switch off, provider, a mask on OS routes (Android <= 12) or no mask: the envelope's resolvers untouched
+        for (env in listOf(ownEnvelope().put("dns1", "77.88.8.8").put("dns2", "77.88.8.1"),
+                           ownEnvelope(null).put("dns1", "77.88.8.8").put("dns2", "77.88.8.1"))) {
+            val before = env.toString()
+            XrayDirectSplit.apply(env, ownCore(), upstreamSession = false) { null }
+            assertEquals(before, env.toString())
+        }
+        val provider = maskedEnvelope()
+        val before = provider.toString()
+        assertEquals(XrayDirectSplit.NOT_WANTED, XrayDirectSplit.apply(provider, ownCore(), upstreamSession = true) { null })
+        assertEquals(before, provider.toString(), "a provider envelope is never edited")
+    }
+
     @Test
     fun unreadableOrEmptyListIsASafeFailure() {
         for (reader in listOf<() -> String?>({ null }, { "" }, { "garbage\n10.0.0.0/99\n" }, { throw RuntimeException("io") })) {

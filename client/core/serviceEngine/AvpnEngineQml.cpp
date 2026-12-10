@@ -982,7 +982,15 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
             // iOS extension); macOS/Windows XrayProtocol report placed or missing routes into the same store.
             const QJsonObject rep = m_tunnel.lastConfigReport();
 #if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
-            if (st == QLatin1String("connected") && rep.value(QStringLiteral("userspace_split")).toBool()
+            // Follow-up review (F3): on Android also for a session this process did not start (empty report: the app's
+            // process restarted while the service kept the tunnel) - the file then belongs to the running session
+            // (VpnConnectionTunnelControl::invokeConnect removes it before every start).
+#if defined(Q_OS_ANDROID)
+            const bool readApplied = rep.isEmpty() || rep.value(QStringLiteral("userspace_split")).toBool();
+#else
+            const bool readApplied = rep.value(QStringLiteral("userspace_split")).toBool();
+#endif
+            if (st == QLatin1String("connected") && readApplied
                 && avpn::RuSplitAppliedStore::get() == avpn::RuSplitApplied::Unknown) {
 #if defined(Q_OS_ANDROID)
                 const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
@@ -993,11 +1001,14 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                 if (!dir.isEmpty() && f.open(QIODevice::ReadOnly)) {
                     if (const auto applied = avpn::directSplitAppliedFrom(f.read(64)))
                         avpn::RuSplitAppliedStore::set(*applied);
+                } else if (rep.isEmpty()) {
+                    // an adopted session without the file did not ask for the core split - read once, not at every change
+                    avpn::RuSplitAppliedStore::set(avpn::RuSplitApplied::NotApplied);
                 }
             }
 #endif
             const bool direct = st == QLatin1String("connected")
-                && avpn::sessionSitesDirect(rep, avpn::RuSplitAppliedStore::get());
+                && avpn::liveSitesDirect(rep, avpn::RuSplitAppliedStore::get(), avpn::bypassModeOn());
             if (direct != m_ruSitesDirectNow) {
                 m_ruSitesDirectNow = direct;
                 emit bypassMasterOnChanged();
@@ -1321,9 +1332,6 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     connect(m_configSvc, &avpn::ConfigService::configApplied, this,
             [this](const avpn::RemoteConfig &c) {
                 avpn::TuningStore::set(c.numbers, c.features, c.lists, c.urls); // AVPN backend-first (T19)
-#if defined(Q_OS_ANDROID)
-                refreshDirectSplitList(); // features.android_userspace_split may have changed (review of PR #27, F2)
-#endif
                 // AVPN backend-first (T10): health-tick — server-tunable (numbers.health_tick_ms),
                 // фолбэк 4000мс. setInterval на живом QTimer безопасен (Qt перезапускает с новым
                 // интервалом, ничего не останавливаем/не стартуем).
@@ -1481,8 +1489,22 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     connect(m_configSvc, &avpn::ConfigService::activeEdgeChanged,
             m_bypassListSvc, &avpn::BypassListService::setBaseUrl);
 
+#if defined(Q_OS_ANDROID)
+    // Review of PR #27 (F2) + follow-up (R1): the list file follows the server switch and the signed list at once. After
+    // BypassListService's own configApplied handler (connected just above: it may turn the remote list off), and on
+    // every list it applies (the LKG at its start, each fetch).
+    connect(m_configSvc, &avpn::ConfigService::configApplied, this,
+            [this] { refreshDirectSplitList(); }); // features.android_userspace_split may have changed
+    connect(m_bypassListSvc, &avpn::BypassListService::listsApplied, this, [this] { refreshDirectSplitList(); });
+#endif
     m_configSvc->start();
     m_bypassListSvc->start();
+#if defined(Q_OS_ANDROID)
+    // R1: the signed list (its LKG) is loaded now, or there is none - the compiled defaults are then the source, as for
+    // the route seed. From here a refresh may write the list.
+    m_directSplitListsLoaded = true;
+    refreshDirectSplitList();
+#endif
 
     // AVPN (Task 7): таймер авто-паузы «для покупок». Одноразовый: истёк → бездействие → resume.
     m_pauseTimer.setSingleShot(true);
@@ -10830,12 +10852,13 @@ void AvpnEngineQml::rebuildDirectSplitList(bool modeOn, bool liAutoOn, const avp
 {
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     const QString path = dir + QLatin1Char('/') + QLatin1String(avpn::kDirectSplitListFile);
-    if (!avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false) || !(modeOn || liAutoOn)) {
+    if (!avpn::directSplitWanted(avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false), modeOn, liAutoOn)) {
         // Review of PR #27 (F2): the file is the tunnel's authorization - the service saves the last start's envelope
         // and an Always-on / system restart replays its directSplit = "1" without the app. With the switch (or both
         // switches) off, no list may stay on disk: the replay then finds none and runs everything through the VPN.
-        if (QFile::exists(path) && !QFile::remove(path))
-            qWarning("[AVPN bypass] direct split list: the old file could not be removed");
+        // Follow-up review (F2): a removal that fails truncates the file - an empty list authorizes nothing.
+        if (!avpn::revokeDirectSplitListFile(path))
+            qWarning("[AVPN bypass] direct split list: the old file could neither be removed nor emptied");
         avpn::DirectSplitListStore::clear();
         m_lastDirectSplitStamp.clear();
         return;
@@ -10860,8 +10883,8 @@ void AvpnEngineQml::rebuildDirectSplitList(bool modeOn, bool liAutoOn, const avp
     const QByteArray text = avpn::directSplitListText(sites.keys());
     QDir().mkpath(dir);
     const bool ok = avpn::writeDirectSplitListFile(path, text);
-    if (!ok)
-        QFile::remove(path); // a list that does not match the switches must not outlive a failed write (F2)
+    if (!ok && !avpn::revokeDirectSplitListFile(path)) // a list that does not match the switches must not outlive a failed write (F2)
+        qWarning("[AVPN bypass] direct split list: a failed write left the old file");
     avpn::DirectSplitListState st;
     st.written = ok;
     st.ranges = ok ? avpn::directSplitListLines(text) : 0;
@@ -10879,8 +10902,15 @@ void AvpnEngineQml::rebuildDirectSplitList(bool modeOn, bool liAutoOn, const avp
 void AvpnEngineQml::refreshDirectSplitList()
 {
     const QSettings s;
-    rebuildDirectSplitList(avpn::bypassModeOn(s), s.value(QStringLiteral("AvpnBypass/liAutoOn"), true).toBool(),
-                           avpn::BypassListStore::get());
+    const bool modeOn = avpn::bypassModeOn(s);
+    const bool liAutoOn = s.value(QStringLiteral("AvpnBypass/liAutoOn"), true).toBool();
+    // Follow-up review of PR #27 (R1): until this process loaded the signed list (the constructor, after
+    // BypassListService::start) only the removal runs - a write then would put the compiled defaults over the server's list.
+    if (!avpn::directSplitRefreshMayRun(m_directSplitListsLoaded,
+                                        avpn::directSplitWanted(avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false),
+                                                                modeOn, liAutoOn)))
+        return;
+    rebuildDirectSplitList(modeOn, liAutoOn, avpn::BypassListStore::get());
 }
 #endif
 

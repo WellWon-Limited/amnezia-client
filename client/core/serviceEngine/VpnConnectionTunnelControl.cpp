@@ -238,6 +238,12 @@ bool VpnConnectionTunnelControl::invokeConnect(const QJsonObject &cfg, const QSt
     // build report of the start (TribeStart.kt) - a report of an earlier start is never taken for this leg. The key is
     // unknown to every protocol backend (they read their own sections) and is set only on Android.
     QJsonObject withLeg = cfg;
+    // Review of PR #27 (F1) + follow-up (F3): the tunnel side writes what it applied for a start that asked for the core
+    // split (Xray.kt, the service's replays included). The file of an earlier start is removed before EVERY start - own,
+    // provider, AmneziaWG - so a file present while connected always belongs to the running session (the app's process may
+    // restart and adopt it: AvpnEngineQml's live fact).
+    QFile::remove(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QLatin1Char('/')
+                  + QLatin1String(avpn::kDirectSplitAppliedFile));
     if (m_startLeg != 0)
         withLeg.insert(QStringLiteral("tribeStartLeg"), qint64(m_startLeg));
     m_startLeg = 0; // one start, one leg
@@ -379,6 +385,7 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
     bool splitDns = false;             // AVPN split-DNS: поля в корень cfg (macOS-демон)
     bool ruNodeFact = false;
     avpn::RuSplitDecision ruSplit;     // release 147: the split's mechanism and its reason, for the report
+    bool maskOnlyByCore = false;       // the RU resolver mask stands only on the core rule (R2)
     {
         QSettings s;
         const bool ruNode = node.countryCode.compare(QStringLiteral("RU"), Qt::CaseInsensitive) == 0;
@@ -394,6 +401,10 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         // The sites go direct in this start: the OS routes (sitesOn), or the core rule of the Android userspace split.
         // Without the switch Core is never taken, so the mask is decided exactly as before.
         const bool maskSites = avpn::ruSitesDirectForDns(sitesOn, ruSplit);
+        // Follow-up review of PR #27 (R2): a mask that stands only on the core rule is not baked into a replayed envelope
+        // - the start also carries the plain resolvers (directSplitDns below), the tunnel side keeps the RU pair only
+        // while the list it loaded sends the pair direct.
+        maskOnlyByCore = avpn::ruDnsMaskOnlyByCore(sitesOn, ruSplit);
         // AVPN (звонки, 2026-07-03): dnsMaskOn — саб-опция «RU-DNS маскировка» (дефолт ВКЛ). Измерено:
         // Яндекс-DNS-на-всё с загран-egress выдаёт RU-гео edge → WhatsApp-инфра 131мс vs 75мс честного
         // гео (+75%) — страдают звонки/realtime. Поэтому:
@@ -470,10 +481,10 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         // the list file and puts it into the core's rule (XrayDirectSplit.kt); the store gave the OS no route of it.
         if (ruSplit.mech == avpn::RuSplitMech::Core) {
             xcfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));
-            // review of PR #27 (F1): the tunnel writes what it really applied (Xray.kt); a file of an earlier start
-            // must not answer for this one
-            QFile::remove(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QLatin1Char('/')
-                          + QLatin1String(avpn::kDirectSplitAppliedFile));
+            // follow-up review of PR #27 (R2): the resolvers of a plain start, for the tunnel side when its list does not
+            // send the RU pair direct (no list: the switch went off before an Always-on replay of this envelope)
+            if (maskOnlyByCore && primary.dns != node.dns)
+                xcfg.insert(QLatin1String(avpn::kDirectSplitDnsKey), XrayConfigBuilder::envelopeDns(node.dns));
         }
 #endif
         m_lastConfigReport.insert(QStringLiteral("userspace_split"), xcfg.contains(QStringLiteral("directSplit")));

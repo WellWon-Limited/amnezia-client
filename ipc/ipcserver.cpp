@@ -489,5 +489,12 @@ bool IpcServer::xrayStop()
 // AVPN
 QJsonObject IpcServer::xrayRuntimeStatus(const QString& iface)
 {
+#ifdef Q_OS_WIN
+    // AVPN (follow-up review of PR #27, F1): the RU split's seeding of the Xray session - the client's applied result
+    QJsonObject status = Xray::getInstance().runtimeStatus(iface);
+    status.insert(avpn::winxray::splitStatusKey(), XrayRuSplitWin::instance().status());
+    return status;
+#else
     return Xray::getInstance().runtimeStatus(iface);
+#endif
 }

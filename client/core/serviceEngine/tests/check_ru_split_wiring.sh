@@ -43,7 +43,13 @@
 #       (directSplitCoreApplies) from the server switch and the seed's list state; up() asks Xray.kt for the rule only
 #       when the decision is Core (never in a provider bring-up - R2); the seed writes the list file inside an Android
 #       block before its early returns; Xray.kt injects through XrayDirectSplit.apply with the provider flag.
-#   R12 (lane B, own AmneziaWG; CONNECT-INVARIANTS §28-A, unit: recipes/awg-android/tests/run_directsplit_tests.sh, Kotlin
+#   R11 (review of PR #27, F1) the live fact follows the applied result the tunnel side reports.
+#   R12 (follow-up review of PR #27) Windows reports Applied only for ranges the service seeds (F1); the list is revoked
+#       (removed or emptied) on switch-off and after a failed write (F2); an adopted Android session reads the applied
+#       file (F3); a refresh writes only after the signed list is loaded and follows every applied list (R1); a Core start
+#       whose RU resolver mask stands on the core rule alone carries the plain resolvers, which the tunnel side installs
+#       unless the list it loaded sends the RU pair direct (R2).
+#   R13 (lane B, own AmneziaWG; CONNECT-INVARIANTS §28-A, unit: recipes/awg-android/tests/run_directsplit_tests.sh, Kotlin
 #       AwgDirectSplitTest): up()'s AmneziaWG branch asks for the split only when the decision is Core (Android block,
 #       before the report reads it, removing the previous applied file); Wireguard.kt hands the list to libwg-go right
 #       before awgTurnOn for a new session and records what libwg-go confirmed before the status job runs, resets the
@@ -271,18 +277,19 @@ has "$xk" 'XrayDirectSplit.apply(config, xrayJsonConfig, upstreamSession = sessi
 # follows every change of its inputs at once (switch / Li Auto / right via reapplyBypass and bypassMasterOnChanged, the
 # server switch via configApplied), not only the next connect
 rdl="$(body "$ENG" 'void AvpnEngineQml::rebuildDirectSplitList(')"
-has "$rdl" 'if (QFile::exists(path) && !QFile::remove(path))' && before "$rdl" 'QFile::remove(path))' 'avpn::DirectSplitListStore::clear();' \
+before "$rdl" 'if (!avpn::revokeDirectSplitListFile(path))' 'avpn::DirectSplitListStore::clear();' \
     || bad "R10 (F2): the clear branch removes the list file"
 has "$(body "$ENG" 'void AvpnEngineQml::reapplyBypass()')" 'refreshDirectSplitList();' \
     && has "$eng" 'connect(this, &AvpnEngineQml::bypassMasterOnChanged, this, [this] { refreshDirectSplitList(); });' \
-    && [ "$(count "$eng" 'refreshDirectSplitList(); // features.android_userspace_split may have changed')" -eq 1 ] \
+    && [ "$(count "$eng" '[this] { refreshDirectSplitList(); }); // features.android_userspace_split may have changed')" -eq 1 ] \
     || bad "R10 (F2): the list file follows the switches, the right and the server switch at once"
 # review of PR #27 (F1): the live fact follows the APPLIED result - every start resets it, the tunnel side reports it
 # (Android Xray.kt and the iOS extension write the applied file, the app removes the previous one first; macOS/Windows
 # XrayProtocol set the store), and the engine reads it before the fact
 has "$(body "$VTC" 'bool VpnConnectionTunnelControl::invokeConnect(')" 'avpn::RuSplitAppliedStore::reset();' \
     || bad "R11 (F1): every start resets the applied result"
-has "$upA" 'QLatin1String(avpn::kDirectSplitAppliedFile));' || bad "R11 (F1): an Android Core start removes the previous applied file"
+has "$(andr "$(body "$VTC" 'bool VpnConnectionTunnelControl::invokeConnect(')")" 'QLatin1String(avpn::kDirectSplitAppliedFile));' \
+    || bad "R11 (F1/F3): every Android start removes the previous applied file"
 has "$xk" 'XrayDirectSplit.recordApplied(context.filesDir, directRanges)' || bad "R11 (F1): Xray.kt records what it applied"
 IOSD="$CLIENT/platforms/ios"
 grep -qF 'XrayDirectSplit.recordApplied(routed, in:' "$IOSD/PacketTunnelProvider+Xray.swift" \
@@ -293,47 +300,85 @@ grep -qF 'XrayDirectSplit.recordApplied(routed, in:' "$IOSD/PacketTunnelProvider
     || bad "R11 (F1): ios_controller removes the previous result and reports a routes fallback on both paths"
 [ "$(grep -cF 'avpn::RuSplitAppliedStore::set(' "$XP")" -ge 5 ] || bad "R11 (F1): macOS/Windows XrayProtocol report placed or missing ranges"
 has "$eng" 'avpn::directSplitAppliedFrom(f.read(64))' || bad "R11 (F1): the engine reads the applied file"
+# ---- R12: follow-up review of PR #27 - the replay's authorization and the applied fact ----
+# F1 (Windows): the applied result is what the SERVICE did with the ranges (its seeding status after enablePeerTraffic),
+# never "a non-empty list was handed"
+has "$setup" 'placed = split.waitForFinished() && avpn::winxray::splitPlaced(split.returnValue());' \
+    && before "$setup" 'iface->enablePeerTraffic(config)' 'auto split = iface->xrayRuntimeStatus(QString());' \
+    && has "$setup" 'avpn::RuSplitAppliedStore::set(placed ? avpn::RuSplitApplied::Applied : avpn::RuSplitApplied::NotApplied);' \
+    || bad "R12 (F1): Windows reports Applied only for ranges the service seeds"
+has "$setup" 'avpnRanges.isEmpty() ? avpn::RuSplitApplied::NotApplied' && bad "R12 (F1): a handed list is not a placed one"
+has "$(body "$IPCS" 'QJsonObject IpcServer::xrayRuntimeStatus(')" 'status.insert(avpn::winxray::splitStatusKey(), XrayRuSplitWin::instance().status());' \
+    || bad "R12 (F1): the Windows service reports the RU split's seeding in xrayRuntimeStatus"
+# F2: every revocation of the list (switch off, failed write) removes or empties it
+[ "$(count "$rdl" 'avpn::revokeDirectSplitListFile(path)')" -eq 2 ] && ! has "$rdl" 'QFile::remove(path)' \
+    || bad "R12 (F2): the list is revoked (removed or emptied) on the switch-off branch and after a failed write"
+# F3: an adopted session's live fact - the applied file of the running session (every start removed the previous one)
+has "$eng" 'const bool readApplied = rep.isEmpty() || rep.value(QStringLiteral("userspace_split")).toBool();' \
+    || bad "R12 (F3): Android reads the applied file for an adopted session too"
+# R1: before the signed list is loaded a refresh only removes; the list follows every list the service applies
+refr="$(body "$ENG" 'void AvpnEngineQml::refreshDirectSplitList()')"
+before "$refr" 'if (!avpn::directSplitRefreshMayRun(m_directSplitListsLoaded,' 'rebuildDirectSplitList(modeOn, liAutoOn, avpn::BypassListStore::get());' \
+    || bad "R12 (R1): a refresh writes only after the signed list is loaded"
+before "$eng" 'm_bypassListSvc->start();' 'm_directSplitListsLoaded = true;' \
+    && has "$eng" 'connect(m_bypassListSvc, &avpn::BypassListService::listsApplied, this, [this] { refreshDirectSplitList(); });' \
+    && before "$eng" 'm_bypassListSvc, &avpn::BypassListService::onRemoteConfigApplied);' '[this] { refreshDirectSplitList(); }); // features.android_userspace_split may have changed' \
+    || bad "R12 (R1): the list is loaded before the first write, follows each applied list, and the server config after the list service saw it"
+[ "$(count "$eng" 'm_directSplitListsLoaded = true;')" -eq 1 ] || bad "R12 (R1): one place marks the signed list loaded"
+# R2: a mask standing only on the core rule carries the plain resolvers; the tunnel side keeps the RU pair only when the
+# list it loaded sends it direct
+has "$up" 'maskOnlyByCore = avpn::ruDnsMaskOnlyByCore(sitesOn, ruSplit);' \
+    && has "$upA" 'xcfg.insert(QLatin1String(avpn::kDirectSplitDnsKey), XrayConfigBuilder::envelopeDns(node.dns));' \
+    || bad "R12 (R2): a Core start whose RU mask stands on the core rule alone carries the plain resolvers"
+XDS="$CLIENT/android/xray/src/main/kotlin/XrayDirectSplit.kt"
+xds="$(grep -v '^[[:space:]]*//' "$XDS" || true)"
+before "$xds" 'settleDns(envelope, ranges)' 'return if (inject(core, ranges)) ranges.size else NO_RANGES' \
+    && before "$xk" 'XrayDirectSplit.apply(config, xrayJsonConfig' 'val xrayConfig = parseConfig(config, xrayJsonConfig' \
+    || bad "R12 (R2): the tunnel side settles the resolvers by the loaded list before the VPN interface takes them"
+grep -qF 'fun replayWithoutListGetsThePlainResolvers()' "$CLIENT/android/xray/src/test/kotlin/runtime/XrayDirectSplitTest.kt" \
+    || bad "R12 (R2): the Kotlin replay test"
+
 grep -qF 'fun providerSessionIsNeverTouched()' "$CLIENT/android/xray/src/test/kotlin/runtime/XrayDirectSplitTest.kt" \
     && grep -qF 'fun switchOffIsByteIdentical()' "$CLIENT/android/xray/src/test/kotlin/runtime/XrayDirectSplitTest.kt" \
     || bad "R10: the Kotlin twin keeps its provider and switch-off tests"
 
-# ---- R12: Android userspace split for own AmneziaWG (lane B) ----
+# ---- R13: Android userspace split for own AmneziaWG (lane B) ----
 awgUp="$(printf '%s\n' "$up" | awk '/m_lastUpProto = QStringLiteral\("awg"\);/ { on = 1 } on { print }')"
 awgA="$(andr "$awgUp")"
 has "$awgA" 'if (ruSplit.mech == avpn::RuSplitMech::Core) {' \
     && has "$awgA" 'cfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));' \
-    || bad "R12: up()'s AmneziaWG branch asks for the split only when the decision is Core (Android block)"
+    || bad "R13: up()'s AmneziaWG branch asks for the split only when the decision is Core (Android block)"
 has "$awgA" 'QLatin1String(avpn::kDirectSplitAppliedFile));' \
-    || bad "R12 (PR #28 F2): an AmneziaWG Core start removes the previous applied file"
+    || bad "R13 (PR #28 F2): an AmneziaWG Core start removes the previous applied file"
 before "$awgUp" 'cfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));' \
     'm_lastConfigReport.insert(QStringLiteral("userspace_split"), cfg.contains(QStringLiteral("directSplit")));' \
-    || bad "R12: the AmneziaWG envelope carries the key before the report reads it"
+    || bad "R13: the AmneziaWG envelope carries the key before the report reads it"
 WGK="$CLIENT/android/wireguard/src/main/kotlin/org/amnezia/vpn/protocol/wireguard/Wireguard.kt"
 wg="$(code "$WGK")"
 has "$wg" 'directSplitWanted = AwgDirectSplit.wanted(config)' \
     && has "$wg" 'AwgDirectSplit.session.begin(directSplitWanted, context.filesDir, protect)' \
     && has "$wg" 'AwgDirectSplit.session.pathChanged()' \
-    || bad "R12: Wireguard.kt hands the list for a new session and resets the direct flows on a reconnect"
-before "$wg" 'AwgDirectSplit.session.begin(' 'GoBackend.awgTurnOn(' || bad "R12: the list reaches libwg-go before awgTurnOn"
+    || bad "R13: Wireguard.kt hands the list for a new session and resets the direct flows on a reconnect"
+before "$wg" 'AwgDirectSplit.session.begin(' 'GoBackend.awgTurnOn(' || bad "R13: the list reaches libwg-go before awgTurnOn"
 before "$wg" 'GoBackend.awgTurnOn(' 'AwgDirectSplit.session.pathChanged()' \
-    || bad "R12 (PR #28 Neon F1): the reconnect resets the direct flows only after the new TUN is attached"
+    || bad "R13 (PR #28 Neon F1): the reconnect resets the direct flows only after the new TUN is attached"
 has "$wg" 'AwgDirectSplit.recordApplied(context.filesDir, AwgDirectSplit.session.confirmed())' \
     && before "$wg" 'AwgDirectSplit.recordApplied(context.filesDir, AwgDirectSplit.session.confirmed())' 'launchStatusJob()' \
-    || bad "R12 (PR #28 F2): a new session records what libwg-go applied before the status job can report connected"
+    || bad "R13 (PR #28 F2): a new session records what libwg-go applied before the status job can report connected"
 has "$wg" 'if (!started) endDirectSplit(failedStart = true)' \
-    || bad "R12 (PR #28 F7): every unsuccessful start ends the split"
+    || bad "R13 (PR #28 F7): every unsuccessful start ends the split"
 stopv="$(printf '%s\n' "$wg" | awk '/override fun stopVpn\(\)/ { on = 1 } on { print } on && /^    }$/ { exit }')"
 has "$stopv" 'endDirectSplit()' && before "$stopv" '            turnOffVpn()' '        } finally {' \
-    || bad "R12 (PR #28 Neon F3): stopVpn turns the tunnel off, then ends the split"
+    || bad "R13 (PR #28 Neon F3): stopVpn turns the tunnel off, then ends the split"
 for t in 'fun switchOffMakesNoNativeCall()' 'fun confirmedOnlyWhenTheEngineWrapsTheTunnel()' 'fun appliedResultIsRecordedForTheApp()'; do
-    grep -qF "$t" "$CLIENT/android/wireguard/src/test/kotlin/AwgDirectSplitTest.kt" || bad "R12: AwgDirectSplitTest keeps $t"
+    grep -qF "$t" "$CLIENT/android/wireguard/src/test/kotlin/AwgDirectSplitTest.kt" || bad "R13: AwgDirectSplitTest keeps $t"
 done
 P2="$CLIENT/../recipes/awg-android/patches/0002-tribe-userspace-direct-split.patch"
-grep -qF '+	tun = wrapDirectSplitIfEnabled(tun, logger.Verbosef)' "$P2" || bad "R12: awgTurnOn wraps the TUN (patch 0002)"
+grep -qF '+	tun = wrapDirectSplitIfEnabled(tun, logger.Verbosef)' "$P2" || bad "R13: awgTurnOn wraps the TUN (patch 0002)"
 dig="$( (sha256sum "$P2" 2>/dev/null || shasum -a 256 "$P2") | cut -d' ' -f1)"
-grep -qF "\"$dig\"" "$CLIENT/../recipes/awg-android/conanfile.py" || bad "R12: the recipe pins the digest of patch 0002"
+grep -qF "\"$dig\"" "$CLIENT/../recipes/awg-android/conanfile.py" || bad "R13: the recipe pins the digest of patch 0002"
 grep -qF 'self.requires("awg-android/3.1.20260814-tribe.2")' "$CLIENT/../conanfile.py" \
-    || bad "R12: the client requires the awg-android version with patch 0002"
+    || bad "R13: the client requires the awg-android version with patch 0002"
 
 [ "$fail" -eq 0 ] && echo "ru split wiring: OK"
 exit "$fail"

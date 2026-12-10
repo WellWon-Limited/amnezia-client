@@ -89,6 +89,11 @@ void XrayRuSplitWin::startSession(const QJsonObject &config, int vpnAdapterIndex
         dropMonitor();
 }
 
+QJsonObject XrayRuSplitWin::status() const
+{
+    return avpn::winxray::splitStatus(*m_seeder);
+}
+
 void XrayRuSplitWin::finished()
 {
     if (!m_seeder->active())
