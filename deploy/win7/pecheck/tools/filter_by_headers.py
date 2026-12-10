@@ -32,7 +32,7 @@ shlwapi.h commctrl.h winhttp.h windns.h wlanapi.h ncrypt.h bcrypt.h wincrypt.h s
 uxtheme.h d3d11.h dxgi1_3.h shellscalingapi.h userenv.h wtsapi32.h powrprof.h psapi.h dbghelp.h authz.h tdh.h
 mfapi.h wincodec.h dwrite.h d2d1.h roapi.h winstring.h pathcch.h sddl.h aclapi.h lm.h winevt.h evntrace.h
 winscard.h wincred.h oleacc.h uiautomation.h processthreadsapi.h synchapi.h sysinfoapi.h memoryapi.h
-libloaderapi.h winternl.h ntsecapi.h wintrust.h softpub.h dpapi.h winsvc.h wtypes.h objbase.h ole2.h
+libloaderapi.h ntsecapi.h wintrust.h softpub.h dpapi.h winsvc.h wtypes.h objbase.h ole2.h
 """.split()
 
 UNDECLARED = re.compile(r"use of undeclared identifier '([A-Za-z0-9_]+)'")
