@@ -10,11 +10,18 @@ Checks every *.exe and *.dll under the given directories:
      tools/gen_win8plus_list.py from Microsoft win32metadata and the Win32 API documentation, plus
      win8plus-extra.tsv); functions Windows 7 gets from a named update
      (win7-update-exports.tsv) pass and are listed as installer requirements;
-  4. every function imported from a bundled DLL is exported by that DLL;
+  4. a bundled DLL is found where Windows looks for it - the importer's own directory or the root given (the
+     application directory) - not anywhere in the tree; it has the importer's machine type; it exports every
+     function and ordinal imported from it; a forwarded export (the UCRT api-ms-win-*.dll forward to
+     ucrtbase.dll) leads to a DLL the bundle or Windows 7 has, exporting that function;
   5. a Go binary (Go 1.21+) was built by go-legacy-win7: stock Go resolves its Windows 8+/10 functions
      (bcryptprimitives!ProcessPrng and others) at run time through LoadLibrary, which no import table
-     shows, and Go 1.21+ requires Windows 10. go-legacy-win7 keeps the RtlGenRandom (advapi32
-     SystemFunction036) fallback, so its runtime carries that name and stock Go's does not.
+     shows, and Go 1.21+ requires Windows 10. Each Go output named in go-outputs.tsv must carry exactly the
+     go-legacy-win7 version given there (with --require-go-outputs it must also be present), and every Go
+     binary must carry the RtlGenRandom (advapi32 SystemFunction036) fallback that go-legacy-win7 keeps.
+     The workflow also checks the Conan graph (only go/*-win7.* toolchains) and builds with GOTOOLCHAIN=local.
+Not checked: whether a Windows 7 system DLL really exports a function the deny list does not name (no
+Windows 7 system binaries here) - the deny list is the guard for that.
 Delay-load imports get the same checks but only warn: they fail at the call, not at load.
 
 Every name in must-deny.txt (known Windows 8+ functions) has to be in the deny list, or the checker refuses
@@ -78,19 +85,23 @@ def pe_files(roots):
 
 
 def exports_of(path, cache):
+    """{"machine", "names": {name: forwarder or None}, "ordinals": set} of a PE file."""
     if path not in cache:
-        names = set()
+        info = {"machine": None, "names": {}, "ordinals": set()}
         try:
             pe = pefile.PE(path, fast_load=True, max_symbol_exports=MAX_EXPORTS)
+            info["machine"] = pe.FILE_HEADER.Machine
             pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"]])
             if hasattr(pe, "DIRECTORY_ENTRY_EXPORT"):
                 for sym in pe.DIRECTORY_ENTRY_EXPORT.symbols:
+                    info["ordinals"].add(sym.ordinal)
                     if sym.name:
-                        names.add(sym.name.decode("ascii", "replace"))
+                        fwd = sym.forwarder.decode("ascii", "replace") if sym.forwarder else None
+                        info["names"][sym.name.decode("ascii", "replace")] = fwd
             pe.close()
         except pefile.PEFormatError:
             pass
-        cache[path] = names
+        cache[path] = info
     return cache[path]
 
 
@@ -107,6 +118,8 @@ def go_version(data):
         return "go(pre-1.18)"
     pos, length, shift = i + 32, 0, 0
     while True:
+        if pos >= len(data) or shift > 28:
+            return "go(unreadable build info)"
         b = data[pos]
         pos += 1
         length |= (b & 0x7F) << shift
@@ -121,14 +134,55 @@ def go_needs_legacy(version):
     return not m or (int(m.group(1)), int(m.group(2))) >= (1, 21)
 
 
-def check(roots, deny_path):
+def load_go_outputs(path):
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.split("#")[0].strip()
+            if line:
+                name, version = line.split()
+                out[name.lower()] = version
+    return out
+
+
+def check(roots, deny_path, go_outputs, require_go_outputs=False):
     deny, updates, system = load_rules(deny_path)
     files = sorted(set(pe_files(roots)))
-    bundled = {}
+    by_dir = {}
     for p in files:
-        bundled.setdefault(os.path.basename(p).lower(), p)
+        by_dir.setdefault(os.path.dirname(p), {})[os.path.basename(p).lower()] = p
     export_cache = {}
+    seen_go = set()
+
+    def root_of(path):
+        return max((r for r in roots if path.startswith(r + os.sep) or path == r), key=len)
+
+    def resolve(importer, dll_low):
+        """Where Windows finds a non-system DLL: the importer's directory, then the application directory."""
+        for d in (os.path.dirname(importer), root_of(importer)):
+            hit = by_dir.get(d, {}).get(dll_low)
+            if hit:
+                return hit
+        return None
     report = {"files": {}, "errors": [], "warnings": [], "requires_updates": {}}
+
+    def check_forwarder(from_path, fwd, depth):
+        """None if the forwarder target resolves on Windows 7 with this bundle, else the reason."""
+        dll_part, _, fn = fwd.rpartition(".")
+        dll_low = dll_part.lower() + ("" if dll_part.lower().endswith(".dll") else ".dll")
+        target = resolve(from_path, dll_low)
+        if target is None:
+            if dll_low in system:
+                return f"{fn} needs {deny[fn][0]}" if fn in deny else None
+            return f"{dll_low} is neither in the bundle nor a Windows 7 system DLL"
+        exp = exports_of(target, export_cache)
+        if fn.startswith("#"):
+            return None if int(fn[1:]) in exp["ordinals"] else f"{dll_low} does not export ordinal {fn[1:]}"
+        if fn not in exp["names"]:
+            return f"{dll_low} does not export {fn}"
+        if exp["names"][fn] and depth < 4:
+            return check_forwarder(target, exp["names"][fn], depth + 1)
+        return None
 
     def problem(kind, rel, msg, delay):
         entry = f"{rel}: {msg}" + (" (delay-load)" if delay else "")
@@ -164,11 +218,29 @@ def check(roots, deny_path):
             low = dll.lower()
             funcs = [imp.name.decode("ascii", "replace") if imp.name else "#%d" % imp.ordinal for imp in entry.imports]
             info["imports"][dll + (" [delay]" if delay else "")] = funcs
-            if low in bundled:
-                exported = exports_of(bundled[low], export_cache)
+            target = resolve(path, low)
+            if target is None and low not in system and any(low in m for m in by_dir.values()):
+                problem("error", rel, f"imports {dll}, which the bundle has only in another directory "
+                                      "(Windows will not find it there)", delay)
+                continue
+            if target is not None:
+                exp = exports_of(target, export_cache)
+                if exp["machine"] != pe.FILE_HEADER.Machine:
+                    problem("error", rel, f"imports {dll}, whose bundled copy is for another machine type", delay)
+                    continue
+                if not exp["names"] and not exp["ordinals"]:
+                    problem("error", rel, f"imports from {dll}, but the bundled {dll} exports nothing", delay)
+                    continue
                 for fn in funcs:
-                    if not fn.startswith("#") and exported and fn not in exported:
+                    if fn.startswith("#"):
+                        if int(fn[1:]) not in exp["ordinals"]:
+                            problem("error", rel, f"{dll}!ordinal {fn[1:]} is not exported by the bundled {dll}", delay)
+                    elif fn not in exp["names"]:
                         problem("error", rel, f"{dll}!{fn} is not exported by the bundled {dll}", delay)
+                    elif exp["names"][fn]:
+                        bad = check_forwarder(target, exp["names"][fn], 0)
+                        if bad:
+                            problem("error", rel, f"{dll}!{fn} forwards to {exp['names'][fn]}: {bad}", delay)
                 continue
             if low.startswith("api-ms-win-crt-") or low in ("ucrtbase.dll", "vcruntime140.dll", "vcruntime140_1.dll") or low.startswith("msvcp140"):
                 problem("error", rel, f"imports {dll}, which Windows 7 lacks without KB2999226 and the bundle does not ship", delay)
@@ -185,12 +257,23 @@ def check(roots, deny_path):
         with open(path, "rb") as f:
             data = f.read()
         gv = go_version(data)
+        name_low = os.path.basename(path).lower()
+        want = go_outputs.get(name_low)
         if gv:
             info["go"] = gv
             if go_needs_legacy(gv) and b"SystemFunction036" not in data:
                 problem("error", rel, f"built by stock Go ({gv}): its runtime needs Windows 10 - rebuild with go-legacy-win7", False)
+            elif want is None and go_needs_legacy(gv):
+                problem("error", rel, f"a Go binary ({gv}) not named in go-outputs.tsv: its toolchain is unchecked", False)
+        if want is not None:
+            seen_go.add(name_low)
+            if gv != want:
+                problem("error", rel, f"expected a go-legacy-win7 {want} build, found {gv or 'no Go build info'}", False)
         report["files"][rel] = info
         pe.close()
+    if require_go_outputs:
+        for name in sorted(set(go_outputs) - seen_go):
+            report["errors"].append(f"{name}: a Go output named in go-outputs.tsv is missing from the bundle")
     report["requires_updates"] = {k: sorted(v) for k, v in report["requires_updates"].items()}
     return report
 
@@ -200,10 +283,14 @@ def main():
     ap.add_argument("--json", help="write the full report (every import of every file) here")
     ap.add_argument("--deny", default=os.path.join(HERE, "win8plus-imports.tsv"),
                     help="Windows 8+ function list (default: the committed win8plus-imports.tsv)")
+    ap.add_argument("--go-outputs", default=os.path.join(HERE, "go-outputs.tsv"),
+                    help="Go outputs and the go-legacy-win7 version each must be built with")
+    ap.add_argument("--require-go-outputs", action="store_true",
+                    help="fail when an output named in --go-outputs is not in the scanned tree (the bundle check)")
     ap.add_argument("dirs", nargs="+")
     args = ap.parse_args()
     roots = [os.path.abspath(d) for d in args.dirs]
-    report = check(roots, args.deny)
+    report = check(roots, args.deny, load_go_outputs(args.go_outputs), args.require_go_outputs)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=1, sort_keys=True)

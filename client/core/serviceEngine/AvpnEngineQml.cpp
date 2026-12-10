@@ -1331,6 +1331,12 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                 m_updateState = (v == avpn::UpdateVerdict::Block) ? 2
                               : avpn::versionBlocked(c, plat, appVer) ? 3
                               : (v == avpn::UpdateVerdict::Recommend) ? 1 : 0;
+#if defined(Q_OS_WIN) && defined(AVPN_WIN7)
+                // Tribe for Windows 7: no update offer without a Windows 7 download (urls.store_windows7) - the
+                // only other installer is the Windows 10 one. A floor (2) and a recall (3) stay in force.
+                if (m_updateState == 1 && c.urls.value(QStringLiteral("store_windows7")).isEmpty())
+                    m_updateState = 0;
+#endif
                 // AVPN (ревью 2026-09-22): LKG-кеш применяется синхронно ещё в конструкторе —
                 // по нему ни «жива» (падение через секунды после окна не ловилось), ни тихая
                 // установка (по старому blocked/URL ставилась уже отозванная версия).
@@ -2802,10 +2808,10 @@ QString AvpnEngineQml::storeUrl() const
     return m_remoteCfg.urls.value(QStringLiteral("store_android"),
         QStringLiteral("https://play.google.com/store/apps/details?id=com.tribevpn.client"));
 #elif defined(Q_OS_WIN) && defined(AVPN_WIN7)
-    // Tribe for Windows 7: the Windows 10 installer (store_windows) does not run there; the server names
-    // the Windows 7 download as urls.store_windows7, until then the site's download section.
-    return m_remoteCfg.urls.value(QStringLiteral("store_windows7"),
-        QStringLiteral("https://tribevpn.com/#download"));
+    // Tribe for Windows 7: the Windows 10 installer (store_windows) does not run there, and the site's download
+    // section leads to it too - so no fallback: only urls.store_windows7 from the server, empty = no link, and
+    // with no link the build offers no update (see the update verdict).
+    return m_remoteCfg.urls.value(QStringLiteral("store_windows7"));
 #elif defined(Q_OS_WIN)
     // Connect audit 2026-11-04: Windows has no store; the installer is served from /dl/ (the
     // backend always sends urls.store_windows since PR #570). Before, Windows got the App Store link.

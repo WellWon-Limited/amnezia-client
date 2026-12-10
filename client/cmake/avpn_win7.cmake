@@ -14,9 +14,15 @@ function(avpn_win7_qml_qrc out_var src_qrc)
     set(_out_dir "${CMAKE_CURRENT_BINARY_DIR}/avpn-win7-qml")
     file(READ "${src_qrc}" _qrc)
     string(REGEX MATCH "<qresource[^>]*>" _qresource "${_qrc}")
+    string(REGEX MATCHALL "<qresource[^>]*>" _groups "${_qrc}")
     string(REGEX MATCHALL "<file>[^<]+</file>" _entries "${_qrc}")
-    if(NOT _qresource OR NOT _entries)
-        message(FATAL_ERROR "AVPN_WIN7: cannot read the QML manifest ${src_qrc}")
+    string(REGEX MATCHALL "<file[ \t][^>]*>" _attributed "${_qrc}")
+    list(LENGTH _groups _group_count)
+    # Only the form this converter preserves: one <qresource> group, plain <file> entries. Anything else
+    # (a second prefix, an alias or another attribute) fails the configure instead of being dropped.
+    if(NOT _qresource OR NOT _entries OR NOT _group_count EQUAL 1 OR _attributed)
+        message(FATAL_ERROR "AVPN_WIN7: ${src_qrc} is not one <qresource> group of plain <file> entries; "
+                            "extend client/cmake/avpn_win7.cmake before building the Windows 7 line")
     endif()
     set(_files "")
     set(_patched "")
@@ -25,9 +31,10 @@ function(avpn_win7_qml_qrc out_var src_qrc)
         string(REGEX REPLACE "^<file>([^<]+)</file>$" "\\1" _rel "${_entry}")
         set(_path "${_qml_dir}/${_rel}")
         if(_rel MATCHES "\\.qml$")
+            # Every QML file is a configure input: one that gains a Qt 6.9 binding regenerates the manifest.
+            list(APPEND _depends "${_path}")
             file(READ "${_path}" _text)
             if(_text MATCHES "(^|[^A-Za-z0-9_])ContextMenu\\.")
-                list(APPEND _depends "${_path}")
                 # ContextMenu.onRequested: function(position) { <one line> }
                 string(REGEX REPLACE "\n[ \t]*ContextMenu\\.onRequested: function\\(position\\) {\n[^\n]*\n[ \t]*}[ \t]*" ""
                        _text "${_text}")
