@@ -37,6 +37,12 @@
 #       permit removal stays tracked and is asked again, the firewall forgets filters only after a committed delete
 #       (F4); the strict kill switch's end ends the split before its block, unconditionally (F5); the seeding ticks are
 #       generation-guarded single shots (F6).
+# Android userspace split (features.android_userspace_split, CONNECT-INVARIANTS §28 on Android; unit:
+# build_direct_split_list.sh, Kotlin XrayDirectSplitTest):
+#   R10 the core mechanism exists only on Android: applyRuSplit takes it inside the Android block by the one gate
+#       (directSplitCoreApplies) from the server switch and the seed's list state; up() asks Xray.kt for the rule only
+#       when the decision is Core (never in a provider bring-up - R2); the seed writes the list file inside an Android
+#       block before its early returns; Xray.kt injects through XrayDirectSplit.apply with the provider flag.
 # Run by the check sweep (every check_*.sh of this directory).
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -238,6 +244,25 @@ has "$win" 'QTimer::singleShot(0, this, std::move(fn))' && has "$win" 'm_loop->k
 grep -qF 'if (g != m_seeder.generation())' "$CLIENT/core/protocols/xrayWinRuSplit.h" \
     || bad "R9 (F6): a shot of an ended session does nothing"
 grep -qF 'xrayrusplit_win.cpp' "$ROOT/service/server/CMakeLists.txt" || bad "R9: the service builds xrayrusplit_win.cpp on Windows"
+
+# ---- R10: Android userspace split ----
+andr() { printf '%s\n' "$1" | awk '/^#if defined\(Q_OS_ANDROID\)$/ { on = 1 } on { print } on && /^#endif/ { on = 0 }'; }
+apA="$(andr "$apply")"
+has "$apA" 'avpn::directSplitCoreApplies(true, avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false), xray,' \
+    && has "$apA" 'in.coreList = true;' && has "$apA" 'in.sitesOn = avpn::bypassModeOn(s);' \
+    || bad "R10: applyRuSplit takes the core mechanism only on Android, by directSplitCoreApplies and the server switch"
+upA="$(andr "$up")"
+has "$upA" 'if (ruSplit.mech == avpn::RuSplitMech::Core)' && has "$upA" 'xcfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));' \
+    || bad "R10: up() asks for the core rule only when the decision is Core (Android block)"
+seedA="$(andr "$seed")"
+has "$seedA" 'rebuildDirectSplitList(masterOn, liAutoOn, bl);' || bad "R10: the seed writes the list file (Android block)"
+before "$seed" 'rebuildDirectSplitList(masterOn, liAutoOn, bl);' 'if (!sitesOn && !liAutoOn) {' \
+    || bad "R10: the list file is written before the seed's early returns"
+has "$xk" 'XrayDirectSplit.apply(config, xrayJsonConfig, upstreamSession = session != null)' \
+    || bad "R10: Xray.kt injects the rule through XrayDirectSplit.apply, never for a provider session"
+grep -qF 'fun providerSessionIsNeverTouched()' "$CLIENT/android/xray/src/test/kotlin/runtime/XrayDirectSplitTest.kt" \
+    && grep -qF 'fun switchOffIsByteIdentical()' "$CLIENT/android/xray/src/test/kotlin/runtime/XrayDirectSplitTest.kt" \
+    || bad "R10: the Kotlin twin keeps its provider and switch-off tests"
 
 [ "$fail" -eq 0 ] && echo "ru split wiring: OK"
 exit "$fail"
