@@ -263,6 +263,28 @@ static void applied()
     CHECK(!sessionSitesDirect(QJsonObject(), RuSplitApplied::Applied));
 }
 
+// D7 (review of PR #27, F4): the RU resolver mask follows the sites that really go direct - with the switch off it is the
+// route predicate exactly (parity), with Core (Android 13+, budget 0) it is on although no route is applied.
+static void dnsMask()
+{
+    const int budgets[] = {0, 500, kRouteBudgetUnlimited};
+    for (int bits = 0; bits < 64; ++bits) {
+        const bool mode = bits & 1, li = bits & 2, ru = bits & 4, xray = bits & 8, provider = bits & 16, android = bits & 32;
+        if (provider && !xray)
+            continue;
+        for (int b : budgets) {
+            const DirectSplitListState written = listOf(true, 10850, mode, li);
+            const RuSplitDecision off = applied(android, false, mode, b, li, ru, xray, provider, written);
+            CHECK(ruSitesDirectForDns(bypassSitesOn(mode, b), off) == bypassSitesOn(mode, b));
+        }
+    }
+    const RuSplitDecision core = applied(true, true, true, 0, true, false, true, false, listOf(true, 10858, true, true));
+    CHECK(!bypassSitesOn(true, 0) && ruSitesDirectForDns(bypassSitesOn(true, 0), core));
+    // Li Auto alone in the core: no RU sites, no RU resolver
+    const RuSplitDecision li = applied(true, true, false, 0, true, false, true, false, listOf(true, 8, false, true));
+    CHECK(li.mech == RuSplitMech::Core && !ruSitesDirectForDns(false, li));
+}
+
 int main()
 {
     listText();
@@ -271,6 +293,7 @@ int main()
     parity();
     liveFact();
     applied();
+    dnsMask();
     std::printf("direct_split_list_check: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

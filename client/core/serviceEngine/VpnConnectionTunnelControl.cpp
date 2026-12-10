@@ -386,6 +386,14 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         // predicate as the seed's (round 59 review, finding 2: up() turned the split back on with the switch alone and
         // re-sent the list the store held from an earlier seed). Off Android and on Android 12 and lower = the switch.
         const bool sitesOn = avpn::bypassSitesOn(s);
+        // Release 147 (RuSplitPolicy.h): the split's decision of this start (the reasons - below). Taken BEFORE the DNS
+        // choice (review of PR #27, F4 / Neon F1): on Android 13+ the route budget is 0, so sitesOn is false, while an own
+        // Xray start with the userspace split sends the sites direct in the core - the RU resolver mask follows that.
+        if (m_appStore)
+            ruSplit = applyRuSplit(node, xrayNode, /*provider=*/false);
+        // The sites go direct in this start: the OS routes (sitesOn), or the core rule of the Android userspace split.
+        // Without the switch Core is never taken, so the mask is decided exactly as before.
+        const bool maskSites = avpn::ruSitesDirectForDns(sitesOn, ruSplit);
         // AVPN (звонки, 2026-07-03): dnsMaskOn — саб-опция «RU-DNS маскировка» (дефолт ВКЛ). Измерено:
         // Яндекс-DNS-на-всё с загран-egress выдаёт RU-гео edge → WhatsApp-инфра 131мс vs 75мс честного
         // гео (+75%) — страдают звонки/realtime. Поэтому:
@@ -400,7 +408,7 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         // туннель-движке даёт macOS-качество (стелс И честный гео сразу) — при нём маска не нужна
         // и НЕ применяется (тумблер маскировки остаётся в UI, просто игнорируется при dnsFwd=ON).
         const bool dnsFwdOn = s.value(QStringLiteral("AvpnBypass/dnsFwd"), true).toBool();
-        if (!ruNode && sitesOn && dnsMaskOn && !dnsFwdOn) {
+        if (!ruNode && maskSites && dnsMaskOn && !dnsFwdOn) {
 #if defined(Q_OS_MACOS) && !defined(MACOS_NE)
             splitDns = true; // DNS ноды (1.1.1.1) не подменяем — RU-суффиксы уйдут на Яндекс через демона
 #else
@@ -428,8 +436,7 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         // service included: XrayProtocol::setupRouting puts the RU ranges on the physical gateway) and provider Xray
         // (upUpstream / bringUpUpstream). Windows Xray too since 148: the service seeds the ranges after the tunnel is up
         // (core/protocols/xrayWinRuSplit.h).
-        if (m_appStore)
-            ruSplit = applyRuSplit(node, xrayNode, /*provider=*/false);
+        // (The decision itself is taken above, before the DNS choice - review of PR #27, F4.)
         ruNodeFact = ruNode;
     }
 
