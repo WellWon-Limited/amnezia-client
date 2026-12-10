@@ -1,6 +1,6 @@
-# Functions that are Windows 8 or later beyond doubt (Microsoft documentation, desktop minimum). If the
-# header filter (tools/filter_by_headers.py) would drop any of them, it fails instead: the headers it used
-# are not trustworthy. One name per line.
+# Functions that are Windows 8 or later beyond doubt (Microsoft documentation, desktop minimum). Both
+# tools/gen_win8plus_list.py and check_win7_imports.py fail when win8plus-imports.tsv lacks any of them:
+# the list was generated wrong. One name per line.
 GetSystemTimePreciseAsFileTime  # Windows 8
 WaitOnAddress                   # Windows 8
 WakeByAddressSingle             # Windows 8

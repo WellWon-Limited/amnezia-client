@@ -28,7 +28,7 @@ env:
   MSVC_TOOLSET: '14.44'
 
 jobs:
-  # The Windows 8+ deny list, filtered by the Windows SDK's own version guards, and the checker's self-test.
+  # The import checker's self-test against the committed Windows 8+ list (deploy/win7/pecheck/win8plus-imports.tsv).
   Pecheck-Rules:
     runs-on: windows-2022
     timeout-minutes: 20
@@ -52,28 +52,14 @@ jobs:
         python -m pip install --require-hashes -r deploy/win7/pecheck/requirements.txt
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-    - name: 'Filter the Windows 8+ list by the SDK headers'
-      shell: pwsh
-      run: |
-        $out = Join-Path $env:RUNNER_TEMP 'rules'
-        New-Item -ItemType Directory -Force -Path $out | Out-Null
-        $clangCl = Join-Path $env:ProgramFiles 'LLVM\bin\clang-cl.exe'
-        & $clangCl --version
-        python -I deploy/win7/pecheck/tools/filter_by_headers.py --clang-cl $clangCl `
-          --dropped (Join-Path $out 'dropped.tsv') deploy/win7/pecheck/win8plus-metadata.tsv |
-          Set-Content -Encoding utf8NoBOM (Join-Path $out 'win8plus-imports.tsv')
-        if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        Write-Host "kept: $((Get-Content (Join-Path $out 'win8plus-imports.tsv')).Count - 1), dropped: $((Get-Content (Join-Path $out 'dropped.tsv')).Count)"
-
     # Negative and positive controls: the checker must reject what Windows 7 cannot load and pass what it can.
     - name: 'Checker self-test'
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
-        $rules = Join-Path $env:RUNNER_TEMP 'rules\win8plus-imports.tsv'
         $t = Join-Path $env:RUNNER_TEMP 'selftest'
         function Expect($dir, $code, $what) {
-          python -I deploy/win7/pecheck/check_win7_imports.py --deny $rules $dir
+          python -I deploy/win7/pecheck/check_win7_imports.py $dir
           if ($LASTEXITCODE -ne $code) { throw "self-test '$what': exit $LASTEXITCODE, expected $code" }
           Write-Host "self-test OK: $what"
         }
@@ -104,13 +90,6 @@ jobs:
           if ($LASTEXITCODE) { throw "7z failed" }
           Expect $d $case.c "go.exe of $($case.n)"
         }
-
-    - name: 'Upload rules'
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-      with:
-        name: tribe-windows7-pecheck-rules
-        path: ${{ runner.temp }}/rules/
-        retention-days: 7
 
   # Qt 6.8.5 with the Windows 7 backport. Hours on a hosted runner, so it is cached by the recipe's hash;
   # a later run of the same recipe restores it in minutes.
@@ -204,12 +183,6 @@ jobs:
         key: qt-${{ env.QT_VERSION }}-win7-msvc${{ env.MSVC_TOOLSET }}-${{ hashFiles('deploy/win7/qt/**') }}
         fail-on-cache-miss: true
 
-    - name: 'Get the Windows 8+ rules'
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
-        name: tribe-windows7-pecheck-rules
-        path: ${{ runner.temp }}/rules
-
     - name: 'Install conan and pefile'
       shell: pwsh
       run: |
@@ -218,8 +191,8 @@ jobs:
         pip install --require-hashes -r deploy/win7/pecheck/requirements.txt
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-    # IFW 4.5.2 is the last release whose installer base is built on Qt 5.15 ("IFW Version: 4.5.2, built with
-    # Qt 5.15.2" in the binary). sha256 checked; its md5 matches download.qt.io md5sums.txt.
+    # IFW 4.5.2: its installer base is built on Qt 5.15 ("IFW Version: 4.5.2, built with Qt 5.15.2" in the
+    # binary), which runs on Windows 7. sha256 checked; its md5 matches download.qt.io md5sums.txt.
     - name: 'Install Qt Installer Framework 4.5.2'
       shell: pwsh
       run: |
@@ -273,8 +246,8 @@ jobs:
     - name: 'Windows 7 import check (bundle)'
       shell: pwsh
       run: |
-        python -I deploy/win7/pecheck/check_win7_imports.py --deny "$env:RUNNER_TEMP\rules\win8plus-imports.tsv" `
-          --json "$env:RUNNER_TEMP\rules\pecheck-bundle.json" "$env:RUNNER_TEMP\stage"
+        New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\reports" | Out-Null
+        python -I deploy/win7/pecheck/check_win7_imports.py --json "$env:RUNNER_TEMP\reports\pecheck-bundle.json" "$env:RUNNER_TEMP\stage"
         exit $LASTEXITCODE
 
     - name: 'Package (IFW + NSIS stub)'
@@ -298,8 +271,8 @@ jobs:
     - name: 'Windows 7 import check (installers)'
       shell: pwsh
       run: |
-        python -I deploy/win7/pecheck/check_win7_imports.py --deny "$env:RUNNER_TEMP\rules\win8plus-imports.tsv" `
-          --json "$env:RUNNER_TEMP\rules\pecheck-installers.json" "$env:RUNNER_TEMP\dist"
+        New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\reports" | Out-Null
+        python -I deploy/win7/pecheck/check_win7_imports.py --json "$env:RUNNER_TEMP\reports\pecheck-installers.json" "$env:RUNNER_TEMP\dist"
         exit $LASTEXITCODE
 
     - name: 'Upload installer'
@@ -315,7 +288,7 @@ jobs:
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
       with:
         name: tribe-windows7-pecheck-reports
-        path: ${{ runner.temp }}/rules/
+        path: ${{ runner.temp }}/reports/
         retention-days: 7
 
     # From here the built app runs on the runner (Windows Server 2022 - the Windows 10+ path of the backport,
