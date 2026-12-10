@@ -87,9 +87,10 @@ def read_docs(content_dir):
                     in_names = True
                     continue
                 if in_names:
-                    m = re.match(r"\s*-\s*(\S+)", line)
+                    m = re.match(r"\s*-\s*(.+)", line)
                     if m:
-                        names.append(m.group(1).strip("'\""))
+                        # "InetPtonA or inet_pton": every identifier on the line is a name of this page.
+                        names.extend(n for n in re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", m.group(1)) if n != "or")
                         continue
                     in_names = False
             if OLD.search(client):

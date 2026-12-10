@@ -1199,6 +1199,4 @@ WldpSetDynamicCodeTrust	windows8+	wldp.dll	docs
 WnvOpen	windowsServer2012	wnvapi.dll	metadata
 WnvRequestNotification	windowsServer2012	wnvapi.dll	metadata
 Wow64SetThreadDefaultGuestMachine	windows8+	api-ms-win-core-wow64-l1-1-1.dll	docs
-inet_ntop	windows8.1	ws2_32.dll	metadata
-inet_pton	windows8.1	ws2_32.dll	metadata
 sndOpenSound	windows8.1	api-ms-win-mm-misc-l1-1-1.dll	docs

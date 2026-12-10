@@ -564,7 +564,7 @@ install(RUNTIME_DEPENDENCY_SET service_deps
 # AVPN: Tribe for Windows 7 - no vc_redist installer in the bundle (see client/CMakeLists.txt).
 set(_avpn_service_deploy_options "")
 if(AVPN_WIN7)
-    set(_avpn_service_deploy_options "--no-compiler-runtime")
+    set(_avpn_service_deploy_options "--no-compiler-runtime --no-system-dxc-compiler")
 endif()
 qt_generate_deploy_app_script(
     TARGET ${PROJECT}

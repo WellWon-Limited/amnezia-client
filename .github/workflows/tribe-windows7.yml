@@ -236,7 +236,7 @@ jobs:
                 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'ucrtbase.dll', 'api-ms-win-crt-runtime-l1-1-0.dll'
         $missing = @($need | Where-Object { -not (Test-Path (Join-Path $stage $_)) })
         if ($missing) { throw "missing in the bundle: $($missing -join ', ')" }
-        $absent = 'openvpn.exe', 'mullvad-split-tunnel.sys', 'tap'
+        $absent = 'openvpn.exe', 'mullvad-split-tunnel.sys', 'tap', 'dxcompiler.dll', 'dxil.dll'
         $present = @($absent | Where-Object { Test-Path (Join-Path $stage $_) })
         $redist = @(Get-ChildItem $stage -Filter 'vc_redist*.exe')
         if ($present -or $redist) { throw "must not be in the Windows 7 bundle: $(($present + $redist.Name) -join ', ')" }

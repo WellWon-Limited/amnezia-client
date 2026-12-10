@@ -328,7 +328,9 @@ if(WIN32)
     if(AVPN_WIN7)
         # AVPN: Tribe for Windows 7 - no vc_redist installer in the bundle (the installer would run it, and
         # it is not meant for Windows 7); the app-local MSVC/UCRT runtime comes from cmake/CPack.cmake.
-        set(deploy_tool_options "${deploy_tool_options} --no-compiler-runtime")
+        # No DirectX Shader Compiler (dxcompiler.dll, dxil.dll): it serves only Qt's Direct3D 12 backend, which
+        # Windows 7 has not, and it imports Windows 10 API sets. d3dcompiler_47.dll (Direct3D 11) stays.
+        set(deploy_tool_options "${deploy_tool_options} --no-compiler-runtime --no-system-dxc-compiler")
     endif()
 endif()
 
