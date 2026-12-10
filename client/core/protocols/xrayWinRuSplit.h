@@ -284,13 +284,24 @@ inline QJsonObject splitStatus(const Seeder &s)
                        {QStringLiteral("refused"), s.refused()}};
 }
 
-// The client's reading: the service seeds this session's ranges (a session with ranges, no refused permit). A status
-// without the key (an older service) = not placed - the caption never claims what nobody confirmed.
-inline bool splitPlaced(const QJsonObject &runtimeStatus)
+// The service accepted the session's ranges and seeds them (no route may be placed yet): for the client's journal only.
+inline bool splitSeeding(const QJsonObject &runtimeStatus)
 {
     const QJsonObject s = runtimeStatus.value(splitStatusKey()).toObject();
     return s.value(QStringLiteral("session")).toBool() && s.value(QStringLiteral("total")).toInt() > 0
         && !s.value(QStringLiteral("refused")).toBool();
+}
+
+// The client's reading: RU routes are really on the uplink - a seeding session that has placed at least one route and
+// had no permit refused (final follow-up review, F1: a session accepted but not yet seeded, or one whose first deferred
+// permit was refused, has no route). A status without the key (an older service) = not placed - the caption never claims
+// what nobody confirmed. The client reads it right after enablePeerTraffic (no route yet: not placed) and on every stats
+// poll of the running session (VpnConnectionTunnelControl::pollXrayRuntimeStatus), so it follows the seeding live.
+inline bool splitPlaced(const QJsonObject &runtimeStatus)
+{
+    const QJsonObject s = runtimeStatus.value(splitStatusKey()).toObject();
+    return s.value(QStringLiteral("session")).toBool() && s.value(QStringLiteral("total")).toInt() > 0
+        && s.value(QStringLiteral("routed")).toInt() > 0 && !s.value(QStringLiteral("refused")).toBool();
 }
 
 } // namespace avpn::winxray

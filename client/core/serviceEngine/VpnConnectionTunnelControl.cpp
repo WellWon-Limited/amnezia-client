@@ -24,6 +24,9 @@
 #include "TuningStore.h"                // AVPN backend-first (T20): server-tunable пороги
 #include "ConnectTunables.h"            // AVPN: клампованные handshake-пороги (ревью 2026-07-11)
 #include "core/utils/constants/configKeys.h" // AVPN seamless roaming: ключи roam* в корень cfg
+#if defined(Q_OS_WIN)
+#include "core/protocols/xrayWinRuSplit.h" // AVPN: the Windows service's RU split seeding status (final follow-up, F1)
+#endif
 #if AVPN_UPSTREAM_GUI_OWNER // macOS desktop; Windows since release C (UpstreamEngine.h)
     // AVPN awg31-xray-v1 (этап D2): статистика xray-пути демона через QtRO (xrayRuntimeStatus), async
     #include "core/utils/ipcClient.h"
@@ -292,6 +295,12 @@ void VpnConnectionTunnelControl::pollXrayRuntimeStatus()
                     if (!isXrayProto(m_lastUpProto) || statsSession != m_statsSession)
                         return; // за время ответа туннель сменился — стейл
                     const QJsonObject o = watcher->returnValue().toJsonObject();
+#if defined(Q_OS_WIN)
+                    // AVPN (final follow-up review of PR #27, F1): the RU split's applied result follows the service's
+                    // seeding live - routes placed, or none (a deferred permit refused) - not one sample at the start.
+                    avpn::RuSplitAppliedStore::set(
+                            avpn::followServiceSeeding(avpn::RuSplitAppliedStore::get(), avpn::winxray::splitPlaced(o)));
+#endif
                     if (!o.value(QStringLiteral("running")).toBool()
                         || o.value(QStringLiteral("unsupported")).toBool())
                         return;

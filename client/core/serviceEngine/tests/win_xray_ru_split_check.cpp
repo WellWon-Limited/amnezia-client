@@ -16,11 +16,13 @@
 //   W7  (review F6) the event-loop driver: a tick shot queued before a stop / a new start is delivered after it and
 //       does nothing - no chunk of the new session, no second chain of ticks - through a queue the test delivers and
 //       through the real QTimer::singleShot(0) path;
-//   W8  (follow-up review of PR #27, F1) the seeding status the service reports in xrayRuntimeStatus after
-//       enablePeerTraffic: placed only for a running session with ranges and no refused permit; none / an older service
-//       = not placed (the client's applied result, the home caption).
+//   W8  (follow-up reviews of PR #27, F1) the seeding status the service reports in xrayRuntimeStatus and the client's
+//       applied result over a session: placed only once a route is on the uplink and no permit was refused - an accepted
+//       list whose first deferred permit is refused is never claimed, a later refusal drops the claim, the session's end
+//       drops it, a session without a split is never touched; none / an older service = not placed.
 // Run: tests/build_win_xray_ru_split.sh (QtCore + QtNetwork, no network access).
 #include "core/protocols/xrayWinRuSplit.h"
+#include "core/serviceEngine/DirectSplitList.h" // final follow-up (F1): the client side of the applied result
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -42,6 +44,8 @@ static int g_failed = 0;
     } while (0)
 
 using namespace avpn::winxray;
+using avpn::followServiceSeeding;
+using avpn::RuSplitApplied;
 
 static QJsonObject splitConfig(const QStringList &sites)
 {
@@ -413,24 +417,81 @@ static void staleTicks()
 // W8 (follow-up review of PR #27, F1): the status the service reports after enablePeerTraffic and the client's reading.
 static void splitStatusReport()
 {
-    FakeSystem sys;
-    Seeder s(sys.ops());
-    const QStringList ranges = seedOf(300);
-    QJsonObject rt{{QStringLiteral("unsupported"), true}};
-    CHECK(!splitPlaced(rt)); // an older service: no key - not placed
-    rt.insert(splitStatusKey(), splitStatus(s));
-    CHECK(!splitPlaced(rt)); // no session: refused peer transaction, refused ranges, no LUID
-    CHECK(s.start(ranges, true));
-    rt.insert(splitStatusKey(), splitStatus(s));
-    CHECK(splitPlaced(rt)); // the seeding started (inside enablePeerTraffic)
-    CHECK(rt.value(splitStatusKey()).toObject().value(QStringLiteral("total")).toInt() == 300);
-    sys.refuseChunk = 1;
-    while (s.tick()) { }
-    rt.insert(splitStatusKey(), splitStatus(s));
-    CHECK(s.refused() && !splitPlaced(rt)); // a refused permit: the rest stays in the tunnel - not claimed
-    s.stop();
-    rt.insert(splitStatusKey(), splitStatus(s));
-    CHECK(!splitPlaced(rt));
+    // the client's applied result as production keeps it: XrayProtocol's sample right after enablePeerTraffic, then
+    // VpnConnectionTunnelControl::pollXrayRuntimeStatus on every stats poll (followServiceSeeding)
+    auto sample = [](const Seeder &s) {
+        QJsonObject rt{{QStringLiteral("unsupported"), true}};
+        rt.insert(splitStatusKey(), splitStatus(s));
+        return rt;
+    };
+    auto first = [](const QJsonObject &rt) { return splitPlaced(rt) ? RuSplitApplied::Applied : RuSplitApplied::NotApplied; };
+    auto poll = [](RuSplitApplied cur, const QJsonObject &rt) { return followServiceSeeding(cur, splitPlaced(rt)); };
+
+    QJsonObject old{{QStringLiteral("unsupported"), true}};
+    CHECK(!splitPlaced(old) && !splitSeeding(old)); // an older service: no key - not placed
+    {
+        // no session: refused peer transaction, refused ranges, no LUID
+        FakeSystem sys;
+        Seeder s(sys.ops());
+        CHECK(!splitPlaced(sample(s)) && !splitSeeding(sample(s)));
+    }
+    {
+        // the final follow-up's case: the list accepted, the FIRST deferred permit refused - no route ever placed
+        FakeSystem sys;
+        sys.refuseChunk = 0;
+        Seeder s(sys.ops());
+        CHECK(s.start(seedOf(300), true));
+        RuSplitApplied applied = first(sample(s));
+        CHECK(splitSeeding(sample(s)));
+        CHECK(applied == RuSplitApplied::NotApplied); // accepted is not placed: no route yet
+        while (s.tick()) { }
+        applied = poll(applied, sample(s));
+        CHECK(s.refused() && s.routed() == 0 && sys.routes.isEmpty());
+        CHECK(applied == RuSplitApplied::NotApplied); // never claimed
+        s.stop();
+    }
+    {
+        // normal seeding: not placed until the first chunk is on the uplink, then placed; the session's end drops it
+        FakeSystem sys;
+        Seeder s(sys.ops());
+        CHECK(s.start(seedOf(300), true));
+        RuSplitApplied applied = first(sample(s));
+        CHECK(applied == RuSplitApplied::NotApplied);
+        CHECK(s.tick());
+        applied = poll(applied, sample(s));
+        CHECK(s.routed() == kChunkSize && applied == RuSplitApplied::Applied);
+        while (s.tick()) { }
+        applied = poll(applied, sample(s));
+        CHECK(s.routed() == 300 && applied == RuSplitApplied::Applied);
+        CHECK(sample(s).value(splitStatusKey()).toObject().value(QStringLiteral("total")).toInt() == 300);
+        s.stop();
+        applied = poll(applied, sample(s));
+        CHECK(applied == RuSplitApplied::NotApplied);
+    }
+    {
+        // a later permit refused after routes were placed: the claim drops (the rest of the list stays in the tunnel)
+        FakeSystem sys;
+        sys.refuseChunk = 1;
+        Seeder s(sys.ops());
+        CHECK(s.start(seedOf(300), true));
+        RuSplitApplied applied = first(sample(s));
+        CHECK(s.tick());
+        applied = poll(applied, sample(s));
+        CHECK(applied == RuSplitApplied::Applied);
+        while (s.tick()) { }
+        applied = poll(applied, sample(s));
+        CHECK(s.refused() && applied == RuSplitApplied::NotApplied);
+        s.stop();
+    }
+    // a session that handed no split (the store left Unknown by XrayProtocol) is never touched by the poll
+    {
+        FakeSystem sys;
+        Seeder s(sys.ops());
+        CHECK(s.start(seedOf(10), false));
+        while (s.tick()) { }
+        CHECK(poll(RuSplitApplied::Unknown, sample(s)) == RuSplitApplied::Unknown);
+        s.stop();
+    }
 }
 
 int main(int argc, char **argv)

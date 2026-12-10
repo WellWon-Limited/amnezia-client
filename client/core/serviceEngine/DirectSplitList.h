@@ -219,6 +219,29 @@ inline bool adoptedSitesDirect(RuSplitApplied applied, bool sitesModeOn)
     return applied == RuSplitApplied::Applied && sitesModeOn;
 }
 
+// Final follow-up review of PR #27 (R3): the applied result is READ, never remembered - the engine calls this on every
+// change and every tick while connected with the applied file's text (nullopt = no file). A replay by the system (Always-on,
+// a restart of the service) rewrites the file without the app, so a first answer kept in a cache would outlive the
+// tunnel it described. No file: for an adopted session (no start of this process) the running session did not ask for the
+// core split - NotApplied; for a start of this process the tunnel has not reported yet - Unknown.
+inline RuSplitApplied appliedFromFile(const std::optional<QByteArray> &text, bool adopted)
+{
+    if (!text.has_value())
+        return adopted ? RuSplitApplied::NotApplied : RuSplitApplied::Unknown;
+    return directSplitAppliedFrom(*text).value_or(adopted ? RuSplitApplied::NotApplied : RuSplitApplied::Unknown);
+}
+
+// Final follow-up review of PR #27 (F1, Windows): the service's seeding status, polled while the session runs
+// (VpnConnectionTunnelControl::pollXrayRuntimeStatus) - the result follows every poll once XrayProtocol has put the
+// session's first answer (a session that handed no split leaves the store Unknown and is never touched). placed = routes
+// on the uplink and no refused permit (avpn::winxray::splitPlaced).
+inline RuSplitApplied followServiceSeeding(RuSplitApplied current, bool placed)
+{
+    if (current == RuSplitApplied::Unknown)
+        return current;
+    return placed ? RuSplitApplied::Applied : RuSplitApplied::NotApplied;
+}
+
 // The engine's live fact while connected: the running start's report, or - no start of this process - the adopted rule.
 inline bool liveSitesDirect(const QJsonObject &configReport, RuSplitApplied applied, bool sitesModeOn)
 {
