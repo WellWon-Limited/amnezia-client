@@ -12,10 +12,10 @@ index 3af343d..de794d2 100644
  	err = device.IpcSet(settings)
 diff --git a/tunnel/tools/libwg-go/directsplit.go b/tunnel/tools/libwg-go/directsplit.go
 new file mode 100644
-index 0000000..00b62fe
+index 0000000..642fe5a
 --- /dev/null
 +++ b/tunnel/tools/libwg-go/directsplit.go
-@@ -0,0 +1,1306 @@
+@@ -0,0 +1,1318 @@
 +/* AVPN (Tribe, Android userspace RU split - CONNECT-INVARIANTS §28-A, features.android_userspace_split): the RU
 + * split inside libwg-go, without system routes. The Android twin of awg-apple patch 0009 (directsplit.go there).
 + *
@@ -459,6 +459,7 @@ index 0000000..00b62fe
 +	mapIn     func(from netip.AddrPort) netip.AddrPort
 +	// beforeAppAccept: nil in production; a test runs a reset while the app's side of the handshake is in progress.
 +	beforeAppAccept func()
++	shutOnce        sync.Once
 +}
 +
 +// protectControl: Dialer.Control / ListenConfig.Control - runs after socket() and before connect() / bind(), so no
@@ -563,7 +564,15 @@ index 0000000..00b62fe
 +	e.outMu.Unlock()
 +}
 +
++// shutdown: the split goes off. The set goes first: a splitTun still reading (its device outlives the engine - a failed
++// reconnect, a throw after awgTurnOn) then hands every packet to WireGuard instead of injecting it into a closed stack
++// (final review of PR #28, Neon F2): the fallback is "through the tunnel", never "nowhere".
 +func (e *splitEngine) shutdown() {
++	e.shutOnce.Do(e.shutdownOnce)
++}
++
++func (e *splitEngine) shutdownOnce() {
++	e.set.Store(nil)
 +	e.cancel()
 +	e.udpMu.Lock()
 +	sessions := make([]*udpSession, 0, len(e.udpSess))
@@ -1293,6 +1302,9 @@ index 0000000..00b62fe
 +			return n, err
 +		}
 +		set := t.engine.set.Load()
++		if set == nil {
++			return n, nil // the split is off: everything into the tunnel
++		}
 +		kept := 0
 +		for i := 0; i < n; i++ {
 +			pkt := bufs[i][offset : offset+sizes[i]]
@@ -1369,10 +1381,10 @@ index 0000000..2d77e49
 +}
 diff --git a/tunnel/tools/libwg-go/directsplit_test.go b/tunnel/tools/libwg-go/directsplit_test.go
 new file mode 100644
-index 0000000..9c16a28
+index 0000000..c9acf3c
 --- /dev/null
 +++ b/tunnel/tools/libwg-go/directsplit_test.go
-@@ -0,0 +1,1612 @@
+@@ -0,0 +1,1643 @@
 +/* AVPN (Tribe, Android userspace RU split): host tests of directsplit.go (the iOS twin's suite, awg-apple 0009, plus the
 + * Android protect hook). The "phone" is a second gVisor stack with the tunnel client's address; a fake TUN sits between
 + * it and the wrapper. The outside servers are plain sockets on 127.0.0.1 / ::1; the destination addresses are mapped
@@ -2984,6 +2996,37 @@ index 0000000..9c16a28
 +		t.Fatalf("fragmented datagram with destination options: n=%d err=%v", n, rerr)
 +	}
 +	b.expectNothingTunneled(t, "2a02:6b8::/32")
++}
++
++// Final review of PR #28, Neon F2: the split goes off while the wrapped device is still running (a failed reconnect, a
++// throw after awgTurnOn) - a listed destination must go into the tunnel, never into the closed stack.
++func TestSplitOffUnderLiveDeviceFallsBackToTunnel(t *testing.T) {
++	b := newBench(t)
++	s := echoUDP(t)
++	b.route("5.255.255.50:53", s.conn.LocalAddr())
++	b.engine.shutdown()
++	local, _ := fullAddr(netip.AddrPortFrom(phoneV4, 40050))
++	c, err := gonet.DialUDP(b.ph.st, &local, nil, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatalf("phone udp socket: %v", err)
++	}
++	defer c.Close()
++	dst := netip.MustParseAddr("5.255.255.50")
++	deadline := time.After(3 * time.Second)
++	for {
++		if _, err := c.WriteTo([]byte("ru"), net.UDPAddrFromAddrPort(netip.AddrPortFrom(dst, 53))); err != nil {
++			t.Fatalf("write: %v", err)
++		}
++		select {
++		case pkt := <-b.tunneled:
++			if d, ok := packetDst(pkt); ok && d == dst {
++				return // into the tunnel, as with the split off
++			}
++		case <-time.After(200 * time.Millisecond):
++		case <-deadline:
++			t.Fatal("a listed packet vanished after the split went off under a live device")
++		}
++	}
 +}
 diff --git a/tunnel/tools/libwg-go/go.mod b/tunnel/tools/libwg-go/go.mod
 index dd8cf8c..ee1bf11 100644
