@@ -14,10 +14,11 @@
 // after the tunnel is up in chunks (WFP permit, then the exclusion route), the way Windows AmneziaWG does since BUG-12
 // (core/protocols/xrayWinRuSplit.h, service/server/xrayrusplit_win.cpp). Only an "other desktop" (Linux: no Xray client)
 // has no route mechanism for Xray.
-// Android userspace split (features.android_userspace_split, DirectSplitList.h): an OWN Xray start on Android whose list
-// file is written takes the mechanism Core - the RU ranges go to a direct outbound inside the core and the OS gets no
-// route of the split (Android 13+ has a route budget of 0). Without the input (coreList false) every decision is the
-// one before, byte for byte (P6).
+// Android userspace split (features.android_userspace_split, DirectSplitList.h): an OWN start on Android (Xray or
+// AmneziaWG) whose list file is written takes the mechanism Core - the RU ranges go direct inside the tunnel process
+// (Xray: a freedom outbound of the core; AmneziaWG: libwg-go's userspace stack) and the OS gets no route of the split
+// (Android 13+ has a route budget of 0). Without the input (coreList false) every decision is the one before, byte for
+// byte (P6).
 // Pure, header-only; unit tests/ru_split_policy_check.cpp.
 
 #include <QHostAddress>
@@ -48,8 +49,9 @@ struct RuSplitInputs {
     // Review round 2, F1: the session's tunnel API hosts are resolved and none of their addresses is inside the seeded
     // ranges (ruSplitApiHostsCheck == Clear). Own sessions have none: true.
     bool apiHostsClear = true;
-    // Android userspace split (DirectSplitList.h directSplitCoreApplies): this own Xray start carries the list as the
-    // core's rule. Honoured only for an own Xray start on Android; false = the decision before.
+    // Android userspace split (DirectSplitList.h directSplitCoreApplies): this own start carries the list inside the
+    // tunnel (Xray: the core's rule; AmneziaWG: libwg-go's userspace split). Honoured only for an own start on Android;
+    // false = the decision before.
     bool coreList = false;
 };
 
@@ -104,8 +106,8 @@ inline RuSplitDecision ruSplitDecide(const RuSplitInputs &in)
         d.off = RuSplitOff::ApiHost;
         return d;
     }
-    d.mech = (in.coreList && in.xray && !in.provider && in.platform == RuSplitPlatform::Android) ? RuSplitMech::Core
-                                                                                                : RuSplitMech::SystemRoutes;
+    d.mech = (in.coreList && !in.provider && in.platform == RuSplitPlatform::Android) ? RuSplitMech::Core
+                                                                                     : RuSplitMech::SystemRoutes;
     d.off = RuSplitOff::None;
     d.sitesDirect = in.sitesOn;
     d.liAutoDirect = in.liAutoOn;
@@ -199,9 +201,13 @@ inline bool ruSitesDirectForDns(bool routeSitesOn, const RuSplitDecision &d)
 // resolvers of a plain start too (envelope key directSplitDns), and the tunnel side keeps the RU pair only while the list
 // it really loaded sends that pair direct (XrayDirectSplit.kt settleDns). A replayed envelope after the switch went off
 // (no list on disk) gets the plain resolvers, as a fresh start would.
-inline bool ruDnsMaskOnlyByCore(bool routeSitesOn, const RuSplitDecision &d)
+// Final review of PR #28 (Neon F3): Core writes no OS site route on ANY Android (ruSplitStoreWrite: setExceptSites and
+// splitEnabled only for SystemRoutes), so on Android <= 12 too - where the route budget would allow the routes
+// (routeSitesOn) - the mask stands on the core rule alone; the fallback key follows Core, not the SDK. routeSitesOn is
+// kept for the callers' clarity.
+inline bool ruDnsMaskOnlyByCore(bool /*routeSitesOn*/, const RuSplitDecision &d)
 {
-    return !routeSitesOn && d.mech == RuSplitMech::Core && d.sitesDirect;
+    return d.mech == RuSplitMech::Core && d.sitesDirect;
 }
 
 // The store write of a decision (VpnConnectionTunnelControl::applyRuSplit): the split mode and the flag

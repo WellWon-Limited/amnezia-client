@@ -603,6 +603,21 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
     if (avpn::TuningStore::flag(QStringLiteral("ios_userspace_split"), false))
         cfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));
 #endif
+#if defined(Q_OS_ANDROID)
+    // Android userspace split for AmneziaWG (§28-A, lane B): the decision took the core mechanism (applyRuSplit) -
+    // Wireguard.kt hands the list file to libwg-go (awg-android patch 0002), whose userspace stack sends the listed
+    // destinations out through protected sockets; the store gave the OS no route of the split.
+    // Wireguard.kt writes what libwg-go really applied (review of PR #28, F2); invokeConnect removes the file of an
+    // earlier start before every start.
+    if (ruSplit.mech == avpn::RuSplitMech::Core) {
+        cfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));
+        // follow-up review of PR #27 (R2), AmneziaWG as Xray: the resolvers of a plain start - Wireguard.kt keeps the RU
+        // pair only while the list it loads sends both resolvers direct (no list: an Always-on replay after the switch
+        // went off). AwgConfigBuilder writes dns1/dns2 with the same defaults as XrayConfigBuilder::envelopeDns.
+        if (maskOnlyByCore && primary.dns != node.dns)
+            cfg.insert(QLatin1String(avpn::kDirectSplitDnsKey), XrayConfigBuilder::envelopeDns(node.dns));
+    }
+#endif
     // AVPN backend-first: пороги «нода мертва» для iOS NE (numbers.*; фолбэк = константы NE).
     // Клампы ОБЯЗАТЕЛЬНЫ (ревью 2026-07-11): timeout=0 с бэка = каждый iOS-коннект умирает
     // на первом тике checkStatus; связка с watchdog — ConnectTunables.h.
@@ -773,7 +788,7 @@ avpn::RuSplitDecision VpnConnectionTunnelControl::applyRuSplit(const Subscriptio
     in.apiHostsClear = apiHostsClear;
 #if defined(Q_OS_ANDROID)
     // Android userspace split (CONNECT-INVARIANTS §28 on Android, DirectSplitList.h; features.android_userspace_split,
-    // off when missing): an own Xray start whose list file was written for these switches takes the core mechanism -
+    // off when missing): an own start (Xray or AmneziaWG) whose list file was written for these switches takes the core mechanism -
     // the sites follow the mode itself (no route budget: the OS gets no route of the split). Otherwise as before.
     if (avpn::directSplitCoreApplies(true, avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false), xray,
                                      provider, avpn::DirectSplitListStore::get(), avpn::bypassModeOn(s), in.liAutoOn)) {

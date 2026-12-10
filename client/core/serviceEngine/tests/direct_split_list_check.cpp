@@ -2,13 +2,13 @@
 //   D1  the list file's text: one range per line, trailing newline, the order given, blanks dropped - the iOS format
 //       (ios_controller.mm writeDirectSplitList), and the line count the state records;
 //   D2  the atomic write lands exactly that text (QSaveFile) and a write into a missing directory reports false;
-//   D3  the gate of the core mechanism (directSplitCoreApplies): only Android, the server switch on, an OWN Xray start
-//       (never a provider session, never AmneziaWG - lane B), a written non-empty list that matches the switches of
-//       this start; every other combination of the 2^7 inputs is false;
+//   D3  the gate of the core mechanism (directSplitCoreApplies): only Android, the server switch on, an OWN start of
+//       either transport (own Xray - lane A, own AmneziaWG - lane B; never a provider session), a written non-empty list
+//       that matches the switches of this start; every other combination of the 2^7 inputs is false;
 //   D4  flag gate + switch-off parity end to end: with the server switch off (or off Android) the decision of every start
 //       (RuSplitPolicy.h) and its store write are byte-identical to the decision without the input; with it on, an own
-//       Android Xray start takes Core (split_mech "core", sites_direct by the mode itself, NO site route in the store)
-//       while a provider start on the same device keeps its routes;
+//       Android start - Xray or AmneziaWG - takes Core (split_mech "core", sites_direct by the mode itself, NO site route
+//       in the store) while a provider start on the same device keeps its routes;
 //   D5  the live fact (sessionSitesDirect): split on AND sites direct; Li Auto alone, an empty report, the mode off - false;
 //   D6  (review of PR #27, F1) the APPLIED result: the applied file's text, NotApplied turns any session false (the
 //       Android core rule not loaded, the iOS extension's -1, the macOS/Windows ranges not placed), a list handed to the
@@ -100,11 +100,13 @@ static void gate()
         const bool sitesMode = bits & 32, liAuto = bits & 64;
         const DirectSplitListState list = listOf(written, written ? 10850 : 0, sitesMode, liAuto);
         const bool got = directSplitCoreApplies(android, flag, xray, provider, list, sitesMode, liAuto);
-        const bool want = android && flag && xray && !provider && written && (sitesMode || liAuto);
+        // either own transport (lane B: AmneziaWG too); a provider session never
+        const bool want = android && flag && !provider && written && (sitesMode || liAuto);
         CHECK(got == want);
         truths += got ? 1 : 0;
     }
-    CHECK(truths == 3); // sites only, Li Auto only, both
+    CHECK(truths == 6); // (sites only, Li Auto only, both) x (own Xray, own AmneziaWG)
+    CHECK(directSplitCoreApplies(true, true, /*xray=*/false, false, listOf(true, 10858, true, true), true, true));
     // a list written for other switches is never used (it would send a range direct the user did not ask for)
     CHECK(!directSplitCoreApplies(true, true, true, false, listOf(true, 10850, true, true), false, true));
     CHECK(!directSplitCoreApplies(true, true, true, false, listOf(true, 8, false, true), true, true));
@@ -164,9 +166,23 @@ static void parity()
             // flag on off Android: the decision before
             if (!android)
                 CHECK(same(applied(false, true, mode, b, li, ru, xray, provider, written), before));
-            // a provider session and AmneziaWG on Android with the flag: the decision before (routes / apps layer)
-            if (android && (provider || !xray))
+            // a provider session on Android with the flag: the decision before (routes / apps layer)
+            if (android && provider)
                 CHECK(same(applied(true, true, mode, b, li, ru, xray, provider, written), before));
+            // an own start of either transport on Android with the flag and its list: Core, unless the split is off
+            // anyway (RU exit, no switch) - then exactly the decision before
+            if (android && !provider) {
+                const RuSplitDecision on = applied(true, true, mode, b, li, ru, xray, provider, written);
+                if (!ru && (mode || li)) {
+                    CHECK(on.mech == RuSplitMech::Core && on.sitesDirect == mode && on.liAutoDirect == li);
+                    const RuSplitStoreWrite wc = ruSplitStoreWrite(on);
+                    CHECK(!wc.splitEnabled && !wc.setExceptSites);
+                } else {
+                    // off either way; only the reason may name the RU exit where the budget hid the mode before
+                    CHECK(!on.on() && !on.sitesDirect && !on.liAutoDirect && on.mech == before.mech);
+                    CHECK(on.off == before.off || (ru && on.off == RuSplitOff::RuExit));
+                }
+            }
         }
     }
 
@@ -190,6 +206,17 @@ static void parity()
     // the provider session on the same device keeps the OS routes
     const RuSplitDecision prov = applied(true, true, true, 0, true, false, true, true, list);
     CHECK(prov.mech == RuSplitMech::SystemRoutes);
+    // D4c (lane B): own AmneziaWG on Android 13+ with the flag and the list - Core, as own Xray; without the flag the
+    // decision of today (sites through the VPN at budget 0, Li Auto routes)
+    const RuSplitDecision awg = applied(true, true, true, 0, true, false, /*xray=*/false, false, list);
+    CHECK(awg.mech == RuSplitMech::Core && awg.on() && awg.sitesDirect && awg.liAutoDirect);
+    CHECK(!ruSplitStoreWrite(awg).splitEnabled && !ruSplitStoreWrite(awg).setExceptSites);
+    QJsonObject ra;
+    insertRuSplitReport(ra, awg);
+    CHECK(ra.value(QStringLiteral("split_mech")).toString() == QLatin1String("core"));
+    const RuSplitDecision awgToday = applied(true, false, true, 0, true, false, /*xray=*/false, false, list);
+    CHECK(awgToday.mech == RuSplitMech::SystemRoutes && !awgToday.sitesDirect && awgToday.liAutoDirect);
+    CHECK(same(awgToday, ruSplitDecide(inputs(bypassSitesOn(true, 0), true, false, false, false, RuSplitPlatform::Android))));
     // coreList set by hand for a non-Android platform or a provider: ignored by the policy
     RuSplitInputs bad = inputs(true, false, false, true, false, RuSplitPlatform::AppleNe);
     bad.coreList = true;
@@ -222,6 +249,10 @@ static void liveFact()
     QJsonObject core;
     insertRuSplitReport(core, applied(true, true, true, 0, true, false, true, false, listOf(true, 10858, true, true)));
     CHECK(sessionSitesDirect(core, RuSplitApplied::Unknown)); // Android 13+ own Xray with the userspace split
+    QJsonObject awgCore;
+    insertRuSplitReport(awgCore, applied(true, true, true, 0, true, false, /*xray=*/false, false,
+                                         listOf(true, 10858, true, true)));
+    CHECK(sessionSitesDirect(awgCore, RuSplitApplied::Unknown)); // Android 13+ own AmneziaWG, the decision (lane B)
 }
 
 static void applied()
@@ -251,6 +282,14 @@ static void applied()
     CHECK(!sessionSitesDirect(core, RuSplitApplied::Unknown));    // the service has not reported yet
     CHECK(!sessionSitesDirect(core, RuSplitApplied::NotApplied)); // Xray.kt NO_RANGES: everything through the VPN
     CHECK(sessionSitesDirect(core, RuSplitApplied::Applied));
+    // lane B: Android 13+ own AmneziaWG - the same: only libwg-go's confirmed count (Wireguard.kt writes the applied
+    // file after awgSetDirectSplit) counts; -1 (no usable list, no protector) = everything through the VPN
+    QJsonObject awg;
+    insertRuSplitReport(awg, applied(true, true, true, 0, true, false, /*xray=*/false, false, listOf(true, 10858, true, true)));
+    awg.insert(QStringLiteral("userspace_split"), true);
+    CHECK(!sessionSitesDirect(awg, RuSplitApplied::Unknown));
+    CHECK(!sessionSitesDirect(awg, *directSplitAppliedFrom(QByteArray("-1\n"))));
+    CHECK(sessionSitesDirect(awg, *directSplitAppliedFrom(QByteArray("10808\n"))));
     // iPhone with ios_userspace_split: the extension's -1 = everything through the tunnel; "routes" fallback = direct
     QJsonObject ios;
     insertRuSplitReport(ios, ruSplitDecide(inputs(true, true, false, true, false, RuSplitPlatform::AppleNe)));
@@ -289,6 +328,10 @@ static void dnsMask()
     }
     const RuSplitDecision core = applied(true, true, true, 0, true, false, true, false, listOf(true, 10858, true, true));
     CHECK(!bypassSitesOn(true, 0) && ruSitesDirectForDns(bypassSitesOn(true, 0), core));
+    // lane B (PR #28 review F6): own AmneziaWG at budget 0 with the core split - the RU resolver mask holds too
+    const RuSplitDecision awgCoreDns = applied(true, true, true, 0, true, false, /*xray=*/false, false,
+                                               listOf(true, 10858, true, true));
+    CHECK(awgCoreDns.mech == RuSplitMech::Core && ruSitesDirectForDns(bypassSitesOn(true, 0), awgCoreDns));
     // Li Auto alone in the core: no RU sites, no RU resolver
     const RuSplitDecision li = applied(true, true, false, 0, true, false, true, false, listOf(true, 8, false, true));
     CHECK(li.mech == RuSplitMech::Core && !ruSitesDirectForDns(false, li));
@@ -375,15 +418,23 @@ static void dnsMaskOnlyByCore()
             const RuSplitDecision off = applied(android, false, mode, b, li, ru, xray, provider, written);
             CHECK(!ruDnsMaskOnlyByCore(bypassSitesOn(mode, b), off)); // switch off: the envelope as before
             const RuSplitDecision on = applied(android, true, mode, b, li, ru, xray, provider, written);
-            CHECK(ruDnsMaskOnlyByCore(bypassSitesOn(mode, b), on)
-                  == (!bypassSitesOn(mode, b) && on.mech == RuSplitMech::Core && on.sitesDirect));
+            // Core writes no OS site route on any budget (Android <= 12 included): the key follows Core (Neon F3)
+            CHECK(ruDnsMaskOnlyByCore(bypassSitesOn(mode, b), on) == (on.mech == RuSplitMech::Core && on.sitesDirect));
+            if (on.mech == RuSplitMech::Core)
+                CHECK(!ruSplitStoreWrite(on).setExceptSites && !ruSplitStoreWrite(on).splitEnabled);
             if (ruDnsMaskOnlyByCore(bypassSitesOn(mode, b), on))
                 CHECK(ruSitesDirectForDns(bypassSitesOn(mode, b), on)); // only where the mask is on at all
         }
     }
     const RuSplitDecision core = applied(true, true, true, 0, true, false, true, false, listOf(true, 10858, true, true));
     CHECK(ruDnsMaskOnlyByCore(false, core));
-    CHECK(!ruDnsMaskOnlyByCore(true, core)); // OS routes carry the pair: no fallback key (Android <= 12)
+    CHECK(ruDnsMaskOnlyByCore(true, core)); // Android <= 12 (a route budget): Core still writes no route - the key too
+    CHECK(!ruDnsMaskOnlyByCore(true, applied(true, false, true, kRouteBudgetUnlimited, true, false, true, false,
+                                              listOf(true, 10858, true, true)))); // switch off: OS routes, no key
+    // lane B: an own AmneziaWG Core start carries the plain resolvers the same way (Wireguard.kt settles them)
+    const RuSplitDecision awgCore = applied(true, true, true, 0, true, false, false, false, listOf(true, 10858, true, true));
+    CHECK(awgCore.mech == RuSplitMech::Core);
+    CHECK(ruDnsMaskOnlyByCore(false, awgCore));
     CHECK(QString::fromLatin1(kDirectSplitDnsKey) == QLatin1String("directSplitDns")); // XrayDirectSplit.kt
 }
 
