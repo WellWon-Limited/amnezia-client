@@ -51,13 +51,20 @@ inline constexpr char kWindowsXraySwitchLegacy[] = "xray_client_windows";
 // /v1/config is device-independent (no per-version feature floor on the server), so a new key is the
 // version floor: turning it on can never reach 5.1.110-5.1.116, whatever else the operator changes.
 inline constexpr char kWindowsXraySwitch[] = "xray_client_windows_v2";
+// Tribe for Windows 7 (deploy/win7, AVPN_WIN7): Xray on that line has a switch of its own, compiled default
+// FALSE, so it is turned on after its own device check and never by the Windows 10 switch.
+inline constexpr char kWindows7XraySwitch[] = "xray_client_windows7";
 
 // The platform's own client switch in features (default FALSE). Empty = the platform has none.
 inline QString xrayPlatformSwitchKey(XrayPlatform p)
 {
     switch (p) {
     case XrayPlatform::Android: return QStringLiteral("xray_client_android");
+#if defined(AVPN_WIN7)
+    case XrayPlatform::Windows: return QLatin1String(kWindows7XraySwitch);
+#else
     case XrayPlatform::Windows: return QLatin1String(kWindowsXraySwitch);
+#endif
     case XrayPlatform::Apple:
     case XrayPlatform::Other: break;
     }

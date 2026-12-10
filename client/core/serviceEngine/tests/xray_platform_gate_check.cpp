@@ -71,14 +71,24 @@ static void pureMatrix()
         }
     }
     check(xrayPlatformSwitchKey(XrayPlatform::Android) == QLatin1String("xray_client_android"), "android switch key");
+#if defined(AVPN_WIN7)
+    check(xrayPlatformSwitchKey(XrayPlatform::Windows) == QLatin1String("xray_client_windows7"), "windows 7 switch key");
+    check(!xrayPlatformSwitchIn({{QLatin1String(kWindowsXraySwitch), true}}, XrayPlatform::Windows),
+          "the Windows 10 switch does not turn Xray on in the Windows 7 build");
+#else
     check(xrayPlatformSwitchKey(XrayPlatform::Windows) == QLatin1String("xray_client_windows_v2"), "windows switch key");
+#endif
     // Release 147: the key of Windows 5.1.110-5.1.116 never opens this build (the version floor).
     check(!xrayPlatformSwitchIn({{QLatin1String(kWindowsXraySwitchLegacy), true}}, XrayPlatform::Windows),
           "legacy windows key is not read");
     check(xrayPlatformSwitchKey(XrayPlatform::Apple).isEmpty(), "apple has no platform switch");
     check(xrayPlatformSwitchKey(XrayPlatform::Other).isEmpty(), "other has no platform switch");
     // The switch is read only under its own platform's key; absent = false (compiled default).
+#if defined(AVPN_WIN7)
+    const QMap<QString, bool> both{{QStringLiteral("xray_client_android"), true}, {QStringLiteral("xray_client_windows7"), true}};
+#else
     const QMap<QString, bool> both{{QStringLiteral("xray_client_android"), true}, {QStringLiteral("xray_client_windows_v2"), true}};
+#endif
     const QMap<QString, bool> onlyAndroid{{QStringLiteral("xray_client_android"), true}};
     check(xrayPlatformSwitchIn(both, XrayPlatform::Android) && xrayPlatformSwitchIn(both, XrayPlatform::Windows), "both keys read");
     check(!xrayPlatformSwitchIn(onlyAndroid, XrayPlatform::Windows), "android switch never opens windows");

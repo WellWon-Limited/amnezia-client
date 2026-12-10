@@ -362,7 +362,11 @@ else()
 endif()
 
 find_package(openvpn REQUIRED)
-list(APPEND CONAN_EXECS $<TARGET_FILE:openvpn::openvpn>)
+# AVPN: Tribe for Windows 7 does not ship OpenVPN (Tribe never starts it; the upstream protocol is not in
+# the Tribe UI) - see deploy/win7.
+if(NOT AVPN_WIN7)
+    list(APPEND CONAN_EXECS $<TARGET_FILE:openvpn::openvpn>)
+endif()
 
 find_package(tun2socks REQUIRED)
 list(APPEND CONAN_EXECS $<TARGET_FILE:xjasonlyu::tun2socks>)
@@ -496,7 +500,10 @@ elseif(APPLE)
 endif()
 
 # install drivers
-if (WIN32)
+# AVPN: Tribe for Windows 7 ships neither driver: the TAP adapter serves only OpenVPN (not shipped there),
+# and the Mullvad split-tunnel driver (per-app split, an upstream feature not in the Tribe UI) is not built
+# for Windows 7. Wintun (in CONAN_BINS) supports Windows 7. See deploy/win7.
+if (WIN32 AND NOT AVPN_WIN7)
     find_package(tap-windows6 REQUIRED)
     add_custom_command(TARGET ${PROJECT} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -554,10 +561,16 @@ install(RUNTIME_DEPENDENCY_SET service_deps
     DESTINATION "${RUNTIME_DEPS_DIR}"
 )
 
+# AVPN: Tribe for Windows 7 - no vc_redist installer in the bundle (see client/CMakeLists.txt).
+set(_avpn_service_deploy_options "")
+if(AVPN_WIN7)
+    set(_avpn_service_deploy_options "--no-compiler-runtime")
+endif()
 qt_generate_deploy_app_script(
     TARGET ${PROJECT}
     OUTPUT_SCRIPT QT_DEPLOY_SCRIPT
     NO_UNSUPPORTED_PLATFORM_ERROR
+    DEPLOY_TOOL_OPTIONS ${_avpn_service_deploy_options}
 )
 install(SCRIPT ${QT_DEPLOY_SCRIPT}
     COMPONENT AmneziaVPN

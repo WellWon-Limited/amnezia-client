@@ -318,6 +318,11 @@ endif()  # AVPN build-fix: NOT IOS (см. выше)
 set(deploy_tool_options "")
 if(WIN32)
     set(deploy_tool_options "--force-openssl --force")
+    if(AVPN_WIN7)
+        # AVPN: Tribe for Windows 7 - no vc_redist installer in the bundle (the installer would run it, and
+        # it is not meant for Windows 7); the app-local MSVC/UCRT runtime comes from cmake/CPack.cmake.
+        set(deploy_tool_options "${deploy_tool_options} --no-compiler-runtime")
+    endif()
 endif()
 
 qt_generate_deploy_qml_app_script(

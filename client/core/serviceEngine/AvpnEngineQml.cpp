@@ -2395,6 +2395,11 @@ static QString avpnPlatformKey()
     return QStringLiteral("android");
 #elif defined(Q_OS_MACOS)
     return QStringLiteral("macos");
+#elif defined(Q_OS_WIN) && defined(AVPN_WIN7)
+    // Tribe for Windows 7 (deploy/win7) is a separate build line with its own version track: the server
+    // keeps min_app_version/recommended_version for it under its own key, so a Windows 10 floor or update
+    // offer never reaches it (and an absent key = no gate, no offer).
+    return QStringLiteral("windows7");
 #elif defined(Q_OS_WIN)
     return QStringLiteral("windows");
 #else
@@ -2796,6 +2801,11 @@ QString AvpnEngineQml::storeUrl() const
 #if defined(Q_OS_ANDROID)
     return m_remoteCfg.urls.value(QStringLiteral("store_android"),
         QStringLiteral("https://play.google.com/store/apps/details?id=com.tribevpn.client"));
+#elif defined(Q_OS_WIN) && defined(AVPN_WIN7)
+    // Tribe for Windows 7: the Windows 10 installer (store_windows) does not run there; the server names
+    // the Windows 7 download as urls.store_windows7, until then the site's download section.
+    return m_remoteCfg.urls.value(QStringLiteral("store_windows7"),
+        QStringLiteral("https://tribevpn.com/#download"));
 #elif defined(Q_OS_WIN)
     // Connect audit 2026-11-04: Windows has no store; the installer is served from /dl/ (the
     // backend always sends urls.store_windows since PR #570). Before, Windows got the App Store link.

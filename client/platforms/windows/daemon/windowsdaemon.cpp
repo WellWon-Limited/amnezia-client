@@ -37,7 +37,11 @@ WindowsDaemon::WindowsDaemon() : Daemon(nullptr) {
 
   m_wgutils = WireguardUtilsWindows::create(m_firewallManager, this);
   m_dnsutils = new DnsUtilsWindows(this);
+#if !defined(AVPN_WIN7)  // AVPN: Tribe for Windows 7 ships no split-tunnel driver (deploy/win7)
   m_splitTunnelManager = WindowsSplitTunnel::create(m_firewallManager);
+#else
+  logger.info() << "Per-app split tunnel is not available in the Windows 7 build";
+#endif
 
   connect(m_wgutils.get(), &WireguardUtilsWindows::backendFailure, this,
           &WindowsDaemon::monitorBackendFailure);
