@@ -1,0 +1,18 @@
+# Functions that are Windows 8 or later beyond doubt (Microsoft documentation, desktop minimum). If the
+# header filter (tools/filter_by_headers.py) would drop any of them, it fails instead: the headers it used
+# are not trustworthy. One name per line.
+GetSystemTimePreciseAsFileTime  # Windows 8
+WaitOnAddress                   # Windows 8
+WakeByAddressSingle             # Windows 8
+SetThreadDescription            # Windows 10 1607
+CreateFile2                     # Windows 8
+SetCoalescableTimer             # Windows 8
+CreateDXGIFactory2              # Windows 8.1
+PathCchCombine                  # Windows 8
+GetDpiForWindow                 # Windows 10 1607
+GetDpiForMonitor                # Windows 8.1
+SetProcessDpiAwareness          # Windows 8.1
+PrefetchVirtualMemory           # Windows 8
+SetThreadInformation            # Windows 8
+DiscardVirtualMemory            # Windows 8.1
+GetPointerType                  # Windows 8
