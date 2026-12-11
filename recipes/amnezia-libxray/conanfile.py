@@ -93,11 +93,12 @@ class AmneziaLibxray(ConanFile):
             "artifact_sha256": "008d5649ea498a053bcad36b9596d4f8b56d9023f378dc5d7acbf61df927eeba",
         },
     }
-    # tribe.4 = tribe.3 on Go 1.27.5; the lock is its own (Go changes the bytes).
+    # tribe.4 = tribe.3 on Go 1.27.5; the lock is its own (Go changes the bytes). Two clean Conan homes at
+    # different paths, built one after the other, JDK 17 and NDK 27.0.11718014, gave these bytes (2026-12-11).
     _pins_by_version["1.0.3-tribe.4"] = dict(
         _pins_by_version["1.0.3-tribe.3"],
         go="1.27.5",
-        artifact_sha256=None,
+        artifact_sha256="be275f7341cb114fc20dbbb7e80b60cfb687fce4ba3970e90fc6b7425f20f62e",
     )
     # Every ABI gomobile emits; the app's deploy/build.sh ships the same four.
     _android_abis = ("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
