@@ -3,8 +3,9 @@
 #   1. stub /S                -> refuses with 15 (Windows 10+ question, default No);
 #   2. stub /S /ALLOWWIN10    -> unpacks IFW, runs it unattended, exit 0, the app is installed;
 #   3. Tribe-service          -> registered with AUTO_START, starts, opens its IPC pipe, keeps running;
-#   4. stub /S /ALLOWWIN10    -> again over the running service (an update in place), exit 0, fresh files;
-#   5. Tribe-service          -> starts again after the update.
+#   4. stub /S /ALLOWWIN10    -> again over the running service (an update in place), exit 0; a payload file the
+#                                smoke tampered with before is the build's copy again (the files were replaced);
+#   5. Tribe-service          -> starts again after the update as a new process.
 # The runner is Windows Server 2022 - the Windows 10+ path of the Qt backport, not Windows 7.
 param(
     [Parameter(Mandatory = $true)][string]$Stub,
@@ -70,9 +71,20 @@ CheckInstalled 'after install'
 StartServiceChecked 'after install'
 
 Step 'Update in place through the stub, the service running'
+# A distinguishable prior installation: one payload file no longer matches the build, and the running service has
+# a known process id. A second run that replaced nothing would leave both as they are.
+$tampered = 'tribe-xray-geo.sha256'
+Set-Content -Path (Join-Path $installDir $tampered) -Value 'tampered by the smoke: the update must replace this file'
+$pidBefore = (Get-CimInstance Win32_Service -Filter "Name='Tribe-service'").ProcessId
+Write-Host "before update: $tampered tampered, Tribe-service pid $pidBefore"
 Check ((RunStub @('/S', '/ALLOWWIN10')) -eq 0) 'second install over the running service, exit 0'
 CheckInstalled 'after update'
+$want = (Get-FileHash (Join-Path $Stage $tampered)).Hash
+$got = if (Test-Path (Join-Path $installDir $tampered)) { (Get-FileHash (Join-Path $installDir $tampered)).Hash } else { 'missing' }
+Check ($want -eq $got) "after update: the tampered $tampered is the build's copy again"
 StartServiceChecked 'after update'
+$pidAfter = (Get-CimInstance Win32_Service -Filter "Name='Tribe-service'").ProcessId
+Check ($pidAfter -and $pidAfter -ne $pidBefore) "after update: Tribe-service runs as a new process (pid $pidBefore -> $pidAfter)"
 
 Step 'Result'
 if ($failures.Count -gt 0) {

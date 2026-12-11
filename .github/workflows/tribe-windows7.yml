@@ -33,6 +33,9 @@ on:
       - 'deploy/installer/**'
       - 'deploy/data/windows/**'
       - 'tribe_version.cmake'
+      - 'deploy/tribe/**'
+      - 'LICENSE'
+      - '.gitmodules'
   workflow_dispatch:
 
 permissions:
@@ -46,6 +49,8 @@ env:
   MSVC_TOOLSET: '14.44'
   WINSDK_VERSION: '10.0.26100.0'
   MSVC_REDIST: '14.44.35112'
+  # The exact MSVC compiler build (VCToolsVersion): part of the Qt cache key and checked like the others.
+  MSVC_TOOLS_VERSION: '14.44.35207'
   # No automatic Go toolchain download: a go.mod asking for a newer Go must fail, not fetch stock Go.
   GOTOOLCHAIN: local
   # The Windows 7 line's own Conan home (cmake/platform_settings.cmake); never the normal ~/.conan2.
@@ -86,8 +91,11 @@ jobs:
         $goOut = Join-Path $t 'go-outputs.tsv'
         New-Item -ItemType Directory -Force -Path $t | Out-Null
         Set-Content -Path $goOut -Value "go.exe go1.26.11"
-        function Expect($dir, $code, $what) {
-          python -I deploy/win7/pecheck/check_win7_imports.py --go-outputs $goOut $dir
+        # The stock control names its own version, so only the missing go-legacy-win7 runtime can fail it.
+        $goOutStock = Join-Path $t 'go-outputs-stock.tsv'
+        Set-Content -Path $goOutStock -Value "go.exe go1.26.0"
+        function Expect($dir, $code, $what, $outs = $goOut) {
+          python -I deploy/win7/pecheck/check_win7_imports.py --go-outputs $outs $dir
           if ($LASTEXITCODE -ne $code) { throw "self-test '$what': exit $LASTEXITCODE, expected $code" }
           Write-Host "self-test OK: $what"
         }
@@ -105,8 +113,8 @@ jobs:
         }
         # Go: the stock toolchain's go.exe must fail (its runtime needs Windows 10), go-legacy-win7's must pass.
         $goData = Get-Content recipes/go/conandata.yml -Raw
-        foreach ($case in @(@{n='go-stock'; url='https://go.dev/dl/go1.26.0.windows-amd64.zip'; root='go'; c=1},
-                            @{n='go-legacy'; url='https://github.com/thongtech/go-legacy-win7/releases/download/v1.26.11-1/go-legacy-win7-1.26.11-1.windows_amd64.zip'; root='go-legacy-win7'; c=0})) {
+        foreach ($case in @(@{n='go-stock'; url='https://go.dev/dl/go1.26.0.windows-amd64.zip'; root='go'; c=1; outs=$goOutStock},
+                            @{n='go-legacy'; url='https://github.com/thongtech/go-legacy-win7/releases/download/v1.26.11-1/go-legacy-win7-1.26.11-1.windows_amd64.zip'; root='go-legacy-win7'; c=0; outs=$goOut})) {
           $m = [regex]::Match($goData, [regex]::Escape($case.url) + '"\s*\r?\n\s*sha256: "([0-9a-f]{64})"')
           if (-not $m.Success) { throw "no pinned sha256 for $($case.url) in recipes/go/conandata.yml" }
           $zip = Join-Path $t "$($case.n).zip"
@@ -116,7 +124,7 @@ jobs:
           $d = Join-Path $t $case.n
           7z e -y "-o$d" $zip "$($case.root)/bin/go.exe" | Out-Null
           if ($LASTEXITCODE) { throw "7z failed" }
-          Expect $d $case.c "go.exe of $($case.n)"
+          Expect $d $case.c "go.exe of $($case.n)" $case.outs
         }
 
   # Qt 6.8.5 with the Windows 7 backport. Hours on a hosted runner, so it is cached by the recipe's hash;
@@ -148,11 +156,12 @@ jobs:
         if ($v -notmatch 'Version 19\.44\.') { throw "expected MSVC 19.44 (toolset 14.44), got: $v" }
         if ($env:UCRTVersion -ne $env:WINSDK_VERSION) { throw "expected Windows SDK $env:WINSDK_VERSION, got UCRT $env:UCRTVersion" }
         if ($env:VCToolsRedistDir -notmatch [regex]::Escape($env:MSVC_REDIST)) { throw "expected MSVC redist $env:MSVC_REDIST, got $env:VCToolsRedistDir" }
+        if ($env:VCToolsVersion -ne $env:MSVC_TOOLS_VERSION) { throw "expected MSVC tools $env:MSVC_TOOLS_VERSION, got $env:VCToolsVersion" }
         $h = Get-Content 'C:\Program Files\OpenSSL\include\openssl\opensslv.h' -Raw
         $ossl = [regex]::Match($h, 'OPENSSL_FULL_VERSION_STR\s+"([^"]+)"').Groups[1].Value
         Write-Host "MSVC redist: $env:VCToolsRedistDir; Windows SDK: $env:UCRTVersion; OpenSSL headers (for Qt): $ossl"
         Add-Content -Path $env:GITHUB_ENV -Value "QT_PREFIX=$env:RUNNER_TEMP\Qt\$env:QT_VERSION\msvc2022_64"
-        Add-Content -Path $env:GITHUB_ENV -Value "QT_CACHE_KEY=qt-$env:QT_VERSION-win7-msvc$env:MSVC_TOOLSET-sdk$env:WINSDK_VERSION-ossl$ossl"
+        Add-Content -Path $env:GITHUB_ENV -Value "QT_CACHE_KEY=qt-$env:QT_VERSION-win7-msvc$env:MSVC_TOOLS_VERSION-redist$env:MSVC_REDIST-sdk$env:WINSDK_VERSION-ossl$ossl"
 
     - name: 'Restore Qt'
       id: qt-cache
@@ -211,11 +220,12 @@ jobs:
         if ($v -notmatch 'Version 19\.44\.') { throw "expected MSVC 19.44 (toolset 14.44), got: $v" }
         if ($env:UCRTVersion -ne $env:WINSDK_VERSION) { throw "expected Windows SDK $env:WINSDK_VERSION, got UCRT $env:UCRTVersion" }
         if ($env:VCToolsRedistDir -notmatch [regex]::Escape($env:MSVC_REDIST)) { throw "expected MSVC redist $env:MSVC_REDIST, got $env:VCToolsRedistDir" }
+        if ($env:VCToolsVersion -ne $env:MSVC_TOOLS_VERSION) { throw "expected MSVC tools $env:MSVC_TOOLS_VERSION, got $env:VCToolsVersion" }
         $h = Get-Content 'C:\Program Files\OpenSSL\include\openssl\opensslv.h' -Raw
         $ossl = [regex]::Match($h, 'OPENSSL_FULL_VERSION_STR\s+"([^"]+)"').Groups[1].Value
         Write-Host "MSVC redist: $env:VCToolsRedistDir; Windows SDK: $env:UCRTVersion; OpenSSL headers (for Qt): $ossl"
         Add-Content -Path $env:GITHUB_ENV -Value "QT_PREFIX=$env:RUNNER_TEMP\Qt\$env:QT_VERSION\msvc2022_64"
-        Add-Content -Path $env:GITHUB_ENV -Value "QT_CACHE_KEY=qt-$env:QT_VERSION-win7-msvc$env:MSVC_TOOLSET-sdk$env:WINSDK_VERSION-ossl$ossl"
+        Add-Content -Path $env:GITHUB_ENV -Value "QT_CACHE_KEY=qt-$env:QT_VERSION-win7-msvc$env:MSVC_TOOLS_VERSION-redist$env:MSVC_REDIST-sdk$env:WINSDK_VERSION-ossl$ossl"
         Add-Content -Path $env:GITHUB_ENV -Value "QTIFWDIR=$env:RUNNER_TEMP\ifw"
 
     - name: 'Restore Qt'
@@ -311,18 +321,25 @@ jobs:
         $present = @($absent | Where-Object { Test-Path (Join-Path $stage $_) })
         $redist = @(Get-ChildItem $stage -Filter 'vc_redist*.exe')
         if ($present -or $redist) { throw "must not be in the Windows 7 bundle: $(($present + $redist.Name) -join ', ')" }
-        # The app-local runtime must be the pinned one (a clean Windows 7 without KB2999226 uses exactly these).
-        $pins = [ordered]@{ 'msvcp140.dll' = "^$([regex]::Escape($env:MSVC_TOOLSET))\."; 'vcruntime140.dll' = "^$([regex]::Escape($env:MSVC_TOOLSET))\.";
-                            'vcruntime140_1.dll' = "^$([regex]::Escape($env:MSVC_TOOLSET))\."; 'ucrtbase.dll' = "^$([regex]::Escape($env:WINSDK_VERSION.Substring(0, $env:WINSDK_VERSION.LastIndexOf('.'))))\.";
-                            'Qt6Core.dll' = '^6\.8\.5\.' }
-        foreach ($f in $pins.Keys) {
-          $v = (Get-Item (Join-Path $stage $f)).VersionInfo.FileVersion
-          Write-Host "$f $v"
-          if ($v -notmatch $pins[$f]) { throw "$f is $v, expected $($pins[$f])" }
+        $qtv = (Get-Item (Join-Path $stage 'Qt6Core.dll')).VersionInfo.FileVersion
+        if ($qtv -notmatch '^6\.8\.5\.') { throw "Qt6Core.dll is $qtv, expected 6.8.5" }
+        # The app-local runtime must be exactly the pinned set (deploy/win7/runtime-manifest.tsv: every name,
+        # file version and SHA-256 of the MSVC redist and Universal CRT files): a Windows 7 without KB2999226
+        # loads exactly these.
+        $expected = @(Get-Content deploy/win7/runtime-manifest.tsv | Where-Object { $_ -and -not $_.StartsWith('#') })
+        $actual = @(Get-ChildItem $stage -File | Where-Object { $_.Name -match '^(msvcp140.*|vcruntime140.*|concrt140|ucrtbase|api-ms-win-.*)\.dll$' } |
+                    Sort-Object Name | ForEach-Object {
+                      $vi = $_.VersionInfo
+                      "{0}`t{1}.{2}.{3}.{4}`t{5}" -f $_.Name, $vi.FileMajorPart, $vi.FileMinorPart, $vi.FileBuildPart, $vi.FilePrivatePart, (Get-FileHash $_.FullName).Hash
+                    })
+        $diff = @(Compare-Object -ReferenceObject $expected -DifferenceObject $actual)
+        Write-Host "app-local runtime files: $($actual.Count) staged, $($expected.Count) pinned"
+        if ($diff) {
+          $diff | ForEach-Object { Write-Host "$($_.SideIndicator) $($_.InputObject)" }
+          Write-Host '--- staged runtime (for a deliberate update of deploy/win7/runtime-manifest.tsv):'
+          $actual | ForEach-Object { Write-Host $_ }
+          throw 'the app-local runtime differs from deploy/win7/runtime-manifest.tsv'
         }
-        $crt = @(Get-ChildItem $stage -Filter 'api-ms-win-*.dll').Count
-        Write-Host "UCRT forwarders (api-ms-win-*.dll) in the bundle: $crt"
-        if ($crt -lt 40) { throw "the app-local Universal CRT is incomplete ($crt api-ms-win-*.dll)" }
 
     # The bundle's own Qt + plugins/tls + libssl must give an OpenSSL TLS session: a probe built against the
     # same Qt runs from a copy of the staged tree (not shipped).
