@@ -34,12 +34,18 @@ class AmneziaXrayBindings(ConanFile):
     # ../amnezia-libxray/patches/0012-tribe-scan-engine.patch (package tribescan) and core 0011
     # (per-instance dialer state and the probe's own socket protector, applied to a local copy of the
     # pinned core that replaces it).
-    version = "1.4.0-tribe.1"
+    # tribe.2 (11.12.2026): tribe.1 (same sources, patches and core) built with Go 1.27.5, the 1.27 line's
+    # security release (six stdlib fixes over 1.27.4). tribe.1 rebuilds with Go 1.27.4 (_go_versions).
+    version = "1.4.0-tribe.2"
     settings = "os", "arch", "compiler"
 
     _upstream_version = "1.4.0"
     _xray_core_version = "1.261101.0"
-    _go_version = "1.27.4"
+    _go_versions = {"1.4.0-tribe.1": "1.27.4", "1.4.0-tribe.2": "1.27.5"}
+
+    @property
+    def _go_version(self):
+        return self._go_versions[str(self.version)]
     # Shared with awg-apple / amnezia-libxray (../amnezia-libxray/patches).
     _core_patches = ("0011-xray-core-261101-instance-dialer-state.patch",)
     _engine_patches = ("0012-tribe-scan-engine.patch",)

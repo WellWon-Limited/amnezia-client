@@ -392,8 +392,14 @@ order "$cfg_start" '#ifdef Q_OS_IOS' 'freezeCachedFeatures(c.features, /\*ios=\*
 # last (test only: the awg_mini prime-echo test for a core that no longer loses the first packet).
 # tribe.22 (device round air-G: a new 5-tuple begins with the handshake) = tribe.21's patches unchanged + 0019 last
 # (the adapter half; TribeRoaming.swift is the other).
-grep -q 'self.requires("awg-apple/3.1.5-tribe.22")' "$ROOT/conanfile.py" || bad "E7: the root conanfile must require tribe.22"
-grep -q '^    version = "3.1.5-tribe.22"' "$RECIPE/conanfile.py" || bad "E7: the recipe version must be tribe.22"
+# tribe.23 (Go 1.27.5, 11.12.2026) = tribe.22's patches unchanged, only the toolchain moves.
+grep -q 'self.requires("awg-apple/3.1.5-tribe.23")' "$ROOT/conanfile.py" || bad "E7: the root conanfile must require tribe.23"
+grep -q '^    version = "3.1.5-tribe.23"' "$RECIPE/conanfile.py" || bad "E7: the recipe version must be tribe.23"
+list23="$(awk '/^  "3.1.5-tribe.23":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')"
+[ -n "$list23" ] && [ "$list23" = "$(awk '/^  "3.1.5-tribe.22":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')" ] \
+    || bad "E7: tribe.23 must carry the package patches of tribe.22 unchanged, in the same order"
+grep -q '_xray_pins\["3.1.5-tribe.23"\] = dict(_xray_pins\["3.1.5-tribe.22"\], go="1.27.5")' "$RECIPE/conanfile.py" \
+    || bad "E7: tribe.23 must be tribe.22's pins with Go 1.27.5 only"
 list22="$(awk '/^  "3.1.5-tribe.22":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')"
 [ -n "$list22" ] && [ "$list22" = "$(awk '/^  "3.1.5-tribe.21":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')
 patches/0019-tribe-new-flow-handshake-first.patch" ] \

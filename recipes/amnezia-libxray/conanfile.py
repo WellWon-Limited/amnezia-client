@@ -37,7 +37,9 @@ class AmneziaLibxray(ConanFile):
     # TribeScanMessage / TribeScanStopAll / TribeScanSetProtector + const TribeScanABI, in the place
     # 0009 reserved). Locked below; the app requires tribe.3. Rebuilding tribe.2 from this recipe:
     # set `version` back to it (its pins are unchanged; rebuilt to its lock on 2026-11-16).
-    version = "1.0.3-tribe.3"
+    # tribe.4 (11.12.2026): tribe.3 (same sources, patches, core, NDK and javac) built with Go 1.27.5, the 1.27
+    # line's security release. Rebuilding tribe.3 from this recipe: set `version` back to it (its pins are unchanged).
+    version = "1.0.3-tribe.4"
     settings = "os", "arch", "compiler"
 
     # Core + Go per version (absent = tribe.1: the upstream go.mod pin v1.260728.0, Go 1.26.0).
@@ -91,6 +93,12 @@ class AmneziaLibxray(ConanFile):
             "artifact_sha256": "008d5649ea498a053bcad36b9596d4f8b56d9023f378dc5d7acbf61df927eeba",
         },
     }
+    # tribe.4 = tribe.3 on Go 1.27.5; the lock is its own (Go changes the bytes).
+    _pins_by_version["1.0.3-tribe.4"] = dict(
+        _pins_by_version["1.0.3-tribe.3"],
+        go="1.27.5",
+        artifact_sha256=None,
+    )
     # Every ABI gomobile emits; the app's deploy/build.sh ships the same four.
     _android_abis = ("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
 
