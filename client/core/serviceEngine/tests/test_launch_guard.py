@@ -272,10 +272,13 @@ class DisarmScriptTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
-    def kept(self, name, version):
+    def kept(self, name, version, build=None):
         app = self.state / name
         (app / "Contents").mkdir(parents=True)
         (app / "version").write_text(version)
+        if build is not None:
+            (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleIdentifier": "hk.wellwon.vpn", "CFBundleVersion": str(build)}))
         return app
 
     def run_disarm(self, fault=""):
@@ -297,9 +300,10 @@ class DisarmScriptTests(unittest.TestCase):
         self.assertFalse(list(self.state.glob("*.app")), "no .app left in the state dir")
         self.assertEqual((self.state / "previous.kept" / "version").read_text(), "149")
         self.assertEqual((self.state / "failed.kept" / "version").read_text(), "150")
+        # Re-recorded under the canonical path (symlinks resolved: /tmp -> /private/tmp), as LaunchGuard compares it.
         self.assertEqual((self.state / "previous.json").read_text(),
                          '{"version":"5.1.119","path":"%s","installed":"%s","kept_at":7}\n'
-                         % (self.state / "previous.kept", self.app))
+                         % (os.path.realpath(self.state) + "/previous.kept", self.app))
         self.assertEqual(self.lsregister(), [
             "-u %s exists=True" % (self.state / "previous.app"),
             "-u %s exists=True" % (self.state / "failed.app"),
@@ -330,6 +334,13 @@ class DisarmScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.app / "version").read_text(), "old")
         self.assertEqual((self.state / "failed.kept" / "version").read_text(), "new")
+
+    def test_an_older_legacy_copy_next_to_a_newer_store_is_dropped(self):
+        self.kept("previous.kept", "newer", 150)
+        self.kept("previous.app", "older", 149)
+        self.assertEqual(self.run_disarm().returncode, 0)
+        self.assertEqual((self.state / "previous.kept" / "version").read_text(), "newer")
+        self.assertFalse((self.state / "previous.app").exists())
 
     def test_stale_app_next_to_the_recorded_store_is_removed(self):
         # Review F1, the other order: the record names previous.kept, so an extra previous.app is never a rollback
@@ -369,8 +380,9 @@ class DisarmScriptTests(unittest.TestCase):
         self.assertEqual((self.state / "previous.kept" / "version").read_text(), "149")
 
     def test_a_newer_legacy_copy_replaces_an_older_store(self):
-        self.kept("previous.kept", "older")
-        self.kept("previous.app", "newer")
+        # No record, both forms: the higher build is the last good version (selectPreviousCopy rule 2).
+        self.kept("previous.kept", "older", 149)
+        self.kept("previous.app", "newer", 150)
         self.assertEqual(self.run_disarm().returncode, 0)
         self.assertEqual((self.state / "previous.kept" / "version").read_text(), "newer")
         self.assertFalse((self.state / "previous.app").exists())
@@ -393,6 +405,137 @@ class DisarmScriptTests(unittest.TestCase):
         self.assertEqual((prev / "version").read_text(), "149")
         self.assertEqual((self.state / "previous.json").read_text(), record)
         self.assertNotIn("-f %s exists=True" % self.app, self.lsregister())
+
+
+QT_ROOT = os.environ.get("QT_ROOT", os.path.expanduser("~/Qt/6.11.1/macos"))
+PICK_SRC = r'''
+#include "LaunchGuard.h"
+#include <cstdio>
+int main(int argc, char **argv)
+{
+    if (argc != 2) return 2;
+    std::printf("%s\n", qPrintable(avpn::launchguard::selectPreviousCopyOnDisk(QString::fromUtf8(argv[1]))));
+    return 0;
+}
+'''
+
+
+@unittest.skipUnless(os.path.isdir(QT_ROOT), "Qt kit not found (set QT_ROOT) - the C++ side cannot be built")
+class PreviousSelectionCrossCheck(unittest.TestCase):
+    """Review F1 follow-up: the same state dirs through the C++ rule (readPrevious / startNeedsRollback) and the
+    shell rule (rollback.sh, disarm.sh) - every scenario must pick the same copy, and disarm + rollback must keep and
+    restore exactly that version."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.build = tempfile.TemporaryDirectory(prefix="tribe-pick-build-", dir="/tmp")
+        src = Path(cls.build.name) / "pick.cpp"
+        src.write_text(PICK_SRC)
+        cls.pick = Path(cls.build.name) / "pick"
+        here = Path(__file__).parent.parent
+        subprocess.run(["clang++", "-std=c++17", "-fPIC", "-include", "arm_acle.h", "-DLAUNCHGUARD_PURE_LOGIC_ONLY",
+                        "-I" + str(here), "-I" + QT_ROOT + "/include", "-I" + QT_ROOT + "/lib/QtCore.framework/Headers",
+                        "-F" + QT_ROOT + "/lib", str(src), "-framework", "QtCore", "-framework", "Foundation",
+                        "-Wl,-rpath," + QT_ROOT + "/lib", "-o", str(cls.pick)], check=True, timeout=120)
+        source = (here / "LaunchGuard.cpp").read_text()
+        cls.rollback_src = re.search(r'R"SH\((.*?)\)SH";', source, re.S).group(1)
+        cls.disarm_src = re.search(r'R"DISARM\((.*?)\)DISARM";', source, re.S).group(1)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.build.cleanup()
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="tribe-pick-", dir="/tmp")
+        self.root = Path(self.temporary.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        for name in ("codesign", "mv", "open", "osascript", "lsregister"):
+            (self.bin / name).write_text(f"#!{sys.executable}\n" + MOCK)
+            (self.bin / name).chmod(0o700)
+        self.state = self.root / "update"
+        self.state.mkdir()
+        self.dst = self.root / "Applications" / "Tribe VPN.app"
+        self.make(self.dst, "current", 152)
+        self.env = dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", WW_TEST="1",
+                        WW_TEST_ID="launch-guard", WW_ROLLBACK_TEST_ROOT=str(self.root),
+                        AVPN_LSREGISTER=str(self.bin / "lsregister"), WW_ROLLBACK_TEST_FAULT="")
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def make(self, app, version, build):
+        (app / "Contents").mkdir(parents=True)
+        (app / "version").write_text(version)
+        (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "hk.wellwon.vpn", "CFBundleShortVersionString": "5.1.%d" % build,
+            "CFBundleVersion": str(build)}))
+
+    def cpp_pick(self):
+        out = subprocess.run([str(self.pick), str(self.state)], capture_output=True, text=True, timeout=10,
+                             env=dict(os.environ, DYLD_FRAMEWORK_PATH=QT_ROOT + "/lib")).stdout.strip()
+        return Path(out).name if out else ""
+
+    def shell_pick(self):
+        fn = self.rollback_src[self.rollback_src.index("has_path() {"):self.rollback_src.index('prev="$(select_previous)"')]
+        out = subprocess.run(["/bin/bash", "-c", 'state="$1"\n' + fn + "\nselect_previous", "_", str(self.state)],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        return Path(out).name if out else ""
+
+    def run_script(self, src, *args):
+        path = self.root / "s.sh"
+        path.write_text(src.replace("/usr/bin/osascript", str(self.bin / "osascript")))
+        return subprocess.run(["/bin/bash", str(path), *args], env=self.env, capture_output=True, text=True, timeout=15)
+
+    def scenario(self, record, kept_build, legacy_build, expected):
+        if kept_build:
+            self.make(self.state / "previous.kept", "kept", kept_build)
+        if legacy_build:
+            self.make(self.state / "previous.app", "legacy", legacy_build)
+        if record is not None:
+            (self.state / "previous.json").write_text('{"version":"x","path":"%s","kept_at":1}\n' % record)
+        want = {"previous.kept": "kept", "previous.app": "legacy"}[expected]
+        self.assertEqual(self.cpp_pick(), expected, "C++ pick")
+        self.assertEqual(self.shell_pick(), expected, "shell pick")
+        # disarm keeps exactly the selected version (as previous.kept), then both sides still agree
+        self.assertEqual(self.run_script(self.disarm_src, str(self.state), str(self.dst), str(self.root / "logs"))
+                         .returncode, 0)
+        self.assertFalse((self.state / "previous.app").exists())
+        self.assertEqual((self.state / "previous.kept" / "version").read_text(), want)
+        self.assertEqual((self.cpp_pick(), self.shell_pick()), ("previous.kept", "previous.kept"))
+        # rollback restores that same version
+        result = self.run_script(self.rollback_src, str(self.dst), str(self.state), "test", "0", "Q7DVH5MCWF",
+                                 "hk.wellwon.vpn", str(self.root / "logs"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.dst / "version").read_text(), want)
+
+    def test_record_names_legacy_even_if_older(self):
+        self.scenario(str(self.state / "previous.app"), 151, 150, "previous.app")
+
+    def test_record_names_store(self):
+        self.scenario(str(self.state / "previous.kept"), 149, 150, "previous.kept")
+
+    def test_no_record_newer_legacy(self):
+        self.scenario(None, 149, 150, "previous.app")
+
+    def test_no_record_newer_store(self):
+        self.scenario(None, 150, 149, "previous.kept")
+
+    def test_no_record_tie(self):
+        self.scenario(None, 150, 150, "previous.kept")
+
+    def test_record_with_dotdot(self):
+        self.scenario(str(self.state) + "/../update/previous.app", 151, 150, "previous.app")
+
+    def test_record_through_symlink(self):
+        (self.root / "link").symlink_to(self.state)
+        self.scenario(str(self.root / "link" / "previous.app"), 151, 150, "previous.app")
+
+    def test_record_outside_the_state_dir_is_ignored(self):
+        self.scenario("/elsewhere/previous.app", 150, 149, "previous.kept")
+
+    def test_only_legacy(self):
+        self.scenario(None, 0, 149, "previous.app")
 
 
 if __name__ == "__main__":

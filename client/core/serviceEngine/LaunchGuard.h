@@ -36,9 +36,12 @@
 #include <QByteArray>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
+#include <QSettings>
 #include <QString>
 #include <QStringList>
 #include <QUrl>
@@ -242,24 +245,81 @@ inline QString legacyKeptPath(const QString &stateDir, const QString &name)
     return QDir::cleanPath(stateDir) + QLatin1Char('/') + name + QStringLiteral(".app");
 }
 
-// THE rule for which previous copy is the rollback source - the UI (readPrevious), the crash-loop check
-// (startNeedsRollback) and rollback.sh all follow it: the copy previous.json names (only the two canonical names
-// count) when it exists, else previous.kept, else previous.app. Empty = no rollback source. Review F1: with both
-// forms present (150 reinstalled over 151, then 150's finisher kept previous.app and recorded it), the record
-// decides, never the form.
-inline QString selectPreviousCopy(const QString &recordedPath, const QString &stateDir, bool keptExists,
-                                  bool legacyExists)
+// THE rule for which previous copy is the rollback source. The UI (readPrevious), the crash-loop check
+// (startNeedsRollback), rollback.sh and disarm.sh (select_previous, the same rule in shell) all follow it:
+//   1. the copy previous.json names, when it exists - the record counts only if its folder IS the state dir
+//      (symlinks and ".." resolved) and its name is previous.kept or previous.app;
+//   2. no usable record and both copies exist: the higher CFBundleVersion (build number), a tie -> previous.kept.
+//      Versions only grow and every update keeps the version it replaced, so the newer kept copy is the last good
+//      one (review F1 follow-up: an interrupted older update can leave both without recording the newer one);
+//   3. else whichever exists. Empty = no rollback source.
+struct PreviousFacts
+{
+    QString recordedName;   // "previous.kept" | "previous.app" | "" (no record, or not in the state dir)
+    bool    keptExists = false;
+    bool    legacyExists = false;
+    int     keptBuild = 0;      // CFBundleVersion (leading number), 0 = unreadable
+    int     legacyBuild = 0;
+};
+
+inline QString selectPreviousCopy(const QString &stateDir, const PreviousFacts &f)
 {
     const QString kept = keptStorePath(stateDir, QStringLiteral("previous"));
     const QString legacy = legacyKeptPath(stateDir, QStringLiteral("previous"));
-    const QString recorded = recordedPath.isEmpty() ? QString() : QDir::cleanPath(recordedPath);
-    if (recorded == kept && keptExists)
+    if (f.recordedName == QLatin1String("previous.kept") && f.keptExists)
         return kept;
-    if (recorded == legacy && legacyExists)
+    if (f.recordedName == QLatin1String("previous.app") && f.legacyExists)
         return legacy;
-    if (keptExists)
+    if (f.keptExists && f.legacyExists)
+        return f.legacyBuild > f.keptBuild ? legacy : kept;
+    if (f.keptExists)
         return kept;
-    return legacyExists ? legacy : QString();
+    return f.legacyExists ? legacy : QString();
+}
+
+// The name previous.json records, when its folder is the state dir after resolving symlinks and "..".
+inline QString recordedNameInState(const QString &recordedPath, const QString &stateDir)
+{
+    if (recordedPath.isEmpty() || stateDir.isEmpty())
+        return {};
+    const QFileInfo rec(recordedPath);
+    const QString recDir = QFileInfo(rec.absolutePath()).canonicalFilePath();
+    const QString state = QFileInfo(stateDir).canonicalFilePath();
+    const QString name = rec.fileName();
+    if (recDir.isEmpty() || recDir != state)
+        return {};
+    return (name == QLatin1String("previous.kept") || name == QLatin1String("previous.app")) ? name : QString();
+}
+
+inline int bundleBuildNumber(const QString &bundle)
+{
+    const QSettings info(bundle + QStringLiteral("/Contents/Info.plist"), QSettings::NativeFormat);
+    return info.value(QStringLiteral("CFBundleVersion")).toString().section(QLatin1Char('.'), 0, 0).toInt();
+}
+
+// The facts on disk for selectPreviousCopy (previous.json "path", what exists, build numbers).
+inline PreviousFacts readPreviousFacts(const QString &stateDir)
+{
+    PreviousFacts f;
+    QFile json(stateDir + QStringLiteral("/previous.json"));
+    if (json.open(QIODevice::ReadOnly))
+        f.recordedName = recordedNameInState(
+            QJsonDocument::fromJson(json.readAll()).object().value(QStringLiteral("path")).toString(), stateDir);
+    const QString kept = keptStorePath(stateDir, QStringLiteral("previous"));
+    const QString legacy = legacyKeptPath(stateDir, QStringLiteral("previous"));
+    const QFileInfo k(kept), l(legacy);
+    f.keptExists = k.exists() || k.isSymLink();
+    f.legacyExists = l.exists() || l.isSymLink();
+    if (f.keptExists && f.legacyExists) {
+        f.keptBuild = bundleBuildNumber(kept);
+        f.legacyBuild = bundleBuildNumber(legacy);
+    }
+    return f;
+}
+
+inline QString selectPreviousCopyOnDisk(const QString &stateDir)
+{
+    return selectPreviousCopy(stateDir, readPreviousFacts(stateDir));
 }
 
 // Only the installed release app disarms kept copies and heals references (review F2, F4):

@@ -48,17 +48,21 @@ class LoginItemsBackend
 {
 public:
     virtual ~LoginItemsBackend() = default;
-    virtual bool snapshot(std::vector<LoginItem> &out) = 0; // also the indices remove() refers to
+    virtual bool snapshot(std::vector<LoginItem> &out) = 0;
+    // Removes the item at this index of the LAST snapshot - that very item (by identity), not whatever sits at this
+    // position in the live list now (review R1).
     virtual bool insert(const std::string &path, bool hidden) = 0;
     virtual bool remove(std::size_t index) = 0;
 };
 
 // Login items into the state dir are replaced by the installed app. macOS keeps one item per app (an insert of the
-// installed copy next to the kept one is silently dropped), so the stale items are removed first, the installed one
-// is inserted and must appear in a fresh snapshot; if it does not, the removed items are put back unchanged and the
-// next start retries. loginItemsRepointed counts only replacements that were verified.
+// installed copy next to the kept one is silently dropped), so: the intent (installed app + hidden flag) is written
+// to pendingFile first, the stale items of one snapshot are removed, the installed one is inserted and must appear in
+// a fresh snapshot; if not, the removed items are put back. pendingFile is cleared only when a fresh snapshot shows a
+// working item again; if both the insert and the restore fail it stays, and the next call inserts the installed app.
+// loginItemsRepointed counts only verified repairs. pendingFile empty = no persistence (not used by the app).
 void healLoginItems(LoginItemsBackend &backend, const std::string &stateDir, const std::string &installedApp,
-                    HealResult &r);
+                    HealResult &r, const std::string &pendingFile);
 
 } // namespace launchrefs
 } // namespace avpn

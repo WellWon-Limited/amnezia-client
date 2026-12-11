@@ -14,36 +14,59 @@
 
 // In-memory login items: the order of operations is what review F3 is about. Like macOS (26.6.2, seen on the Mac
 // mini), the list keeps one item per app: inserting the installed app while an item for the kept copy (same bundle
-// id) is listed is accepted and dropped.
+// id) is listed is accepted and dropped. remove(i) removes item i of the LAST snapshot by identity (here: its path).
 struct FakeLoginItems : avpn::launchrefs::LoginItemsBackend
 {
-    std::vector<avpn::launchrefs::LoginItem> items;
-    std::string stateDir;          // items under it count as "the same app" as the installed one
-    bool failInsert = false;       // LSSharedFileListInsertItemURL returned NULL
-    bool insertInvisible = false;  // insert "succeeds" but the item never shows up
+    std::vector<avpn::launchrefs::LoginItem> items, last;
+    std::string stateDir;            // items under it count as "the same app" as the installed one
+    bool failInsertInstalled = false; // inserting the installed app fails (NULL)
+    bool failInsertAll = false;       // every insert fails, the restore too
+    bool insertInvisible = false;     // inserting the installed app "succeeds" but it never shows up
+    std::string prependAfterSnapshot; // another app adds an item at the top right after the next snapshot (R1)
     std::vector<std::string> log;
-    bool snapshot(std::vector<avpn::launchrefs::LoginItem> &out) override { out = items; return true; }
+    bool inState(const std::string &p) const { return p.rfind(stateDir + "/", 0) == 0; }
+    bool snapshot(std::vector<avpn::launchrefs::LoginItem> &out) override
+    {
+        out = last = items;
+        if (!prependAfterSnapshot.empty()) {
+            items.insert(items.begin(), { prependAfterSnapshot, false });
+            prependAfterSnapshot.clear();
+        }
+        return true;
+    }
     bool insert(const std::string &path, bool hidden) override
     {
         log.push_back("insert " + path + (hidden ? " hidden" : ""));
-        if (failInsert && path.rfind(stateDir, 0) != 0)
+        if (failInsertAll || (failInsertInstalled && !inState(path)))
             return false;
-        for (const auto &i : items)
-            if (!stateDir.empty() && i.path.rfind(stateDir + "/", 0) == 0 && path.rfind(stateDir, 0) != 0)
-                return true; // one item per app: dropped
-        if (!insertInvisible || path.rfind(stateDir, 0) == 0)
-            items.push_back({ path, hidden });
+        if (!inState(path)) {
+            for (const auto &i : items)
+                if (inState(i.path))
+                    return true; // one item per app: dropped
+            if (insertInvisible)
+                return true;
+        }
+        items.push_back({ path, hidden });
         return true;
     }
     bool remove(std::size_t i) override
     {
-        if (i >= items.size())
+        if (i >= last.size())
             return false;
-        log.push_back("remove " + items[i].path);
-        items.erase(items.begin() + i);
-        return true;
+        for (auto it = items.begin(); it != items.end(); ++it)
+            if (it->path == last[i].path) {
+                log.push_back("remove " + it->path);
+                items.erase(it);
+                return true;
+            }
+        return false;
     }
 };
+
+static bool fileExists(const std::string &p)
+{
+    return [[NSFileManager defaultManager] fileExistsAtPath:[NSString stringWithUTF8String:p.c_str()]];
+}
 
 static int g_fail = 0;
 #define CHECK(cond, msg)                                                   \
@@ -173,25 +196,31 @@ int main(int argc, char **argv)
         {
             const std::string st = state.UTF8String, app = installed.UTF8String, keptS = kept.UTF8String;
             const std::string keptStore = st + "/previous.kept", drive = "/Applications/Google Drive.app";
+            const std::string pend = st + "/loginitem.pending";
+            [fm createDirectoryAtPath:state withIntermediateDirectories:YES attributes:nil error:nil];
+            auto heal = [&](FakeLoginItems &b, avpn::launchrefs::HealResult &res) {
+                avpn::launchrefs::healLoginItems(b, st, app, res, pend);
+            };
+
             FakeLoginItems ok;
             ok.stateDir = st;
             ok.items = { { drive, false }, { keptS, true } };
             avpn::launchrefs::HealResult lr;
-            avpn::launchrefs::healLoginItems(ok, st, app, lr);
+            heal(ok, lr);
             CHECK(ok.log.size() == 2 && ok.log[0] == "remove " + keptS && ok.log[1] == "insert " + app + " hidden",
                   "login item: stale one out first (one item per app), installed in (hidden kept)");
             CHECK(lr.loginItemsRepointed == 1 && ok.items.size() == 2 && ok.items[0].path == drive
-                      && ok.items[1].path == app,
-                  "login item now opens the installed app, others untouched");
+                      && ok.items[1].path == app && !fileExists(pend),
+                  "login item now opens the installed app, others untouched, no pending record left");
 
             FakeLoginItems fail;
             fail.stateDir = st;
             fail.items = { { drive, false }, { keptS, true } };
-            fail.failInsert = true;
+            fail.failInsertInstalled = true;
             avpn::launchrefs::HealResult lf;
-            avpn::launchrefs::healLoginItems(fail, st, app, lf);
+            heal(fail, lf);
             CHECK(lf.loginItemsRepointed == 0 && fail.items.size() == 2 && fail.items[1].path == keptS
-                      && fail.items[1].hidden,
+                      && fail.items[1].hidden && !fileExists(pend),
                   "insert fails -> the removed item is put back as it was, nothing counted (next start retries)");
 
             FakeLoginItems ghost;
@@ -199,15 +228,50 @@ int main(int argc, char **argv)
             ghost.items = { { keptS, false } };
             ghost.insertInvisible = true;
             avpn::launchrefs::HealResult lg;
-            avpn::launchrefs::healLoginItems(ghost, st, app, lg);
+            heal(ghost, lg);
             CHECK(lg.loginItemsRepointed == 0 && ghost.items.size() == 1 && ghost.items[0].path == keptS,
                   "insert not visible -> the removed item is put back");
+
+            // F3 follow-up: insert AND restore fail -> nothing at login now, but the intent survives to the next start.
+            FakeLoginItems twice;
+            twice.stateDir = st;
+            twice.items = { { drive, false }, { keptS, true } };
+            twice.failInsertAll = true;
+            avpn::launchrefs::HealResult l1;
+            heal(twice, l1);
+            CHECK(l1.loginItemsRepointed == 0 && twice.items.size() == 1 && fileExists(pend),
+                  "double failure: the person's autostart is gone for now, loginitem.pending kept");
+            twice.failInsertAll = false; // next start, the list works again
+            twice.log.clear();
+            avpn::launchrefs::HealResult l2;
+            heal(twice, l2);
+            CHECK(l2.loginItemsRepointed == 1 && twice.items.size() == 2 && twice.items[1].path == app
+                      && twice.items[1].hidden && !fileExists(pend),
+                  "next start: the installed app is put back (hidden kept), pending cleared");
+            avpn::launchrefs::HealResult l3;
+            heal(twice, l3);
+            CHECK(l3.loginItemsRepointed == 0, "third start: nothing left to do");
+
+            // R1: another app adds a login item right after the snapshot - only the stale Tribe item goes.
+            FakeLoginItems race;
+            race.stateDir = st;
+            race.items = { { drive, false }, { keptS, false } };
+            race.prependAfterSnapshot = "/Applications/Other.app";
+            avpn::launchrefs::HealResult lrc;
+            heal(race, lrc);
+            bool otherKept = false, driveKept = false;
+            for (const auto &i : race.items) {
+                otherKept = otherKept || i.path == "/Applications/Other.app";
+                driveKept = driveKept || i.path == drive;
+            }
+            CHECK(lrc.loginItemsRepointed == 1 && otherKept && driveKept && race.items.back().path == app,
+                  "list changed between snapshot and removal: unrelated items survive (R1)");
 
             FakeLoginItems both;
             both.stateDir = st;
             both.items = { { keptStore, false }, { app, false }, { keptS, false } };
             avpn::launchrefs::HealResult lb;
-            avpn::launchrefs::healLoginItems(both, st, app, lb);
+            heal(both, lb);
             CHECK(lb.loginItemsRepointed == 2 && both.items.size() == 1 && both.items[0].path == app
                       && both.log.size() == 2 && both.log[0].rfind("remove", 0) == 0,
                   "installed item already there -> stale ones removed, no insert");
@@ -215,13 +279,13 @@ int main(int argc, char **argv)
             FakeLoginItems clean;
             clean.items = { { drive, false }, { app, false } };
             avpn::launchrefs::HealResult lc;
-            avpn::launchrefs::healLoginItems(clean, st, app, lc);
+            avpn::launchrefs::healLoginItems(clean, st, app, lc, pend);
             CHECK(clean.log.empty() && lc.loginItemsRepointed == 0, "nothing into the state dir -> no change");
 
             FakeLoginItems guard;
             guard.items = { { keptS, false } };
             avpn::launchrefs::HealResult lgd;
-            avpn::launchrefs::healLoginItems(guard, st, keptStore, lgd);
+            avpn::launchrefs::healLoginItems(guard, st, keptStore, lgd, pend);
             CHECK(guard.log.empty(), "never repoint towards a kept copy");
         }
 

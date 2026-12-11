@@ -62,15 +62,21 @@ pinned / listed in recent apps / reopened at login. So the copy itself must not 
   LaunchServices does not register it, `open` shows it in Finder); `codesign --verify` and the notarization
   check work on it unchanged, `rollback.sh` moves it back to the install path where it is an .app again
   (and keeps the failed version as `failed.kept`); both scripts still accept the old `previous.app`;
-- one selection rule for the rollback source, used by the UI (`readPrevious`), the crash-loop check and
-  `rollback.sh` (`launchguard::selectPreviousCopy`): the copy `previous.json` names, else `previous.kept`,
-  else `previous.app` (both can exist when 150 is reinstalled over 151 and then updates);
+- one selection rule for the rollback source, used by the UI (`readPrevious`), the crash-loop check,
+  `rollback.sh` and `disarm.sh` (`launchguard::selectPreviousCopy`, `select_previous` in shell): the copy
+  `previous.json` names (its folder resolved to the state dir - `..` and symlinks, `pwd -P` / canonicalFilePath -
+  and the name previous.kept or previous.app), else with both present the higher CFBundleVersion (versions only
+  grow, so the newer kept copy is the last good one; tie: previous.kept), else whichever exists. Records are written
+  with the canonical path. `test_launch_guard.py` PreviousSelectionCrossCheck runs the same state dirs through the
+  C++ rule and the shell and checks that disarm keeps and rollback restores that very version;
 - after the installed app confirms, `LaunchGuard::disarmKeptCopies` repairs - only our notarized Developer ID
   build (a dev build copied to /Applications is Developer ID signed but not notarized), only at the recorded install
   path, or without a record at a writable, not translocated location. It heals Dock tiles and login items pointing
   into the state dir (`platforms/macos/AvpnLaunchRefs.mm`; the Dock is restarted only when a tile changed; macOS
-  keeps one login item per app, so the stale item is removed, the installed one inserted and verified, and the old
-  one put back if that fails) and runs `disarm.sh`: `lsregister -u` for each leftover `previous.app` /
+  keeps one login item per app, so the intent - installed app + hidden flag - is written to
+  `loginitem.pending` first, the stale items of one snapshot are removed, the installed one inserted and verified
+  in a fresh snapshot, the old one put back if that fails; the record is cleared only when a snapshot shows a working
+  item again, so even a failed insert AND restore is repaired at the next start) and runs `disarm.sh`: `lsregister -u` for each leftover `previous.app` /
   `failed.app`, rename to `*.kept` (or drop a stray `previous.app` when the record names `previous.kept`),
   `previous.json` path updated, `lsregister -f` for the installed app; a failed `-f` leaves `disarm.retry` so
   the next confirmed start repeats it. Spotlight may list the renamed folder as an application for a while (stale

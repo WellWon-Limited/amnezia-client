@@ -271,7 +271,9 @@ if [ -n "$state" ] && mkdir -p "$state" 2>/dev/null; then
   rm -rf -- "${state:?}/previous.app" "${state:?}/failed.app" "${state:?}/previous.kept" "${state:?}/failed.kept"
   if mv -- "$backup" "$state/previous.kept"; then
     keep="$state/previous.kept"
-    printf '{"version":"%s","path":"%s","installed":"%s","kept_at":%s}\n' "$cur" "$keep" "$dst" "$(date +%s)" > "$state/previous.json"
+    # The record names the copy by its canonical path (symlinks resolved): LaunchGuard and rollback.sh compare it so.
+    printf '{"version":"%s","path":"%s","installed":"%s","kept_at":%s}\n' "$cur" "$(cd "$state" && pwd -P)/previous.kept" \
+      "$dst" "$(date +%s)" > "$state/previous.json"
   else
     echo "warn: could not keep previous copy" >&2
   fi

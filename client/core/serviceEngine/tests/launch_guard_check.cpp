@@ -4,6 +4,7 @@
 #define LAUNCHGUARD_PURE_LOGIC_ONLY
 #include "../LaunchGuard.h"
 
+#include <QCoreApplication>
 #include <cstdio>
 
 static int g_fail = 0;
@@ -64,18 +65,37 @@ int main()
         CHECK(keptStorePath(state + "/", "previous") == kept && keptStorePath(state, "failed") == state + "/failed.kept",
               "kept store is <name>.kept, never an .app");
         CHECK(legacyKeptPath(state, "previous") == legacy, "legacy kept copy is <name>.app");
-        // One selection rule (review F1): the record decides when its copy exists, else .kept, else .app.
-        CHECK(selectPreviousCopy(legacy, state, true, true) == legacy,
-              "both forms, record names previous.app -> previous.app (150 reinstalled over 151, then updated)");
-        CHECK(selectPreviousCopy(kept, state, true, true) == kept, "both forms, record names previous.kept -> .kept");
-        CHECK(selectPreviousCopy("", state, true, true) == kept, "both forms, no record -> .kept");
-        CHECK(selectPreviousCopy(legacy, state, true, false) == kept, "recorded copy missing -> the one that exists");
-        CHECK(selectPreviousCopy(kept, state, false, true) == legacy, "recorded .kept missing -> legacy .app");
-        CHECK(selectPreviousCopy("/Applications/Tribe VPN.app", state, false, true) == legacy,
-              "a record outside the state dir never counts");
-        CHECK(selectPreviousCopy(state + "/../update/previous.app", state, true, true) == legacy,
-              "the record is compared after cleanPath");
-        CHECK(selectPreviousCopy(legacy, state, false, false).isEmpty(), "nothing kept -> no rollback source");
+        // One selection rule (review F1 + follow-up), also in rollback.sh / disarm.sh (cross-checked in
+        // test_launch_guard.py PreviousSelectionCrossCheck).
+        auto facts = [](const char *rec, bool k, bool l, int kb = 0, int lb = 0) {
+            PreviousFacts f; f.recordedName = rec; f.keptExists = k; f.legacyExists = l; f.keptBuild = kb; f.legacyBuild = lb;
+            return f;
+        };
+        CHECK(selectPreviousCopy(state, facts("previous.app", true, true, 151, 150)) == legacy,
+              "both, record names previous.app -> previous.app even if older (the record decides)");
+        CHECK(selectPreviousCopy(state, facts("previous.kept", true, true, 149, 150)) == kept,
+              "both, record names previous.kept -> .kept");
+        CHECK(selectPreviousCopy(state, facts("", true, true, 149, 150)) == legacy,
+              "both, no record -> the higher build (the last good version)");
+        CHECK(selectPreviousCopy(state, facts("", true, true, 150, 149)) == kept, "both, no record, .kept newer -> .kept");
+        CHECK(selectPreviousCopy(state, facts("", true, true, 150, 150)) == kept, "both, no record, tie -> .kept");
+        CHECK(selectPreviousCopy(state, facts("previous.app", true, false)) == kept, "recorded copy missing -> the other");
+        CHECK(selectPreviousCopy(state, facts("previous.kept", false, true)) == legacy, "recorded .kept missing -> .app");
+        CHECK(selectPreviousCopy(state, facts("", false, false)).isEmpty(), "nothing kept -> no rollback source");
+        {
+            // recordedNameInState resolves ".." and symlinks on both sides (the shell uses pwd -P).
+            const QString root = QDir::tempPath() + "/avpn-lg-" + QString::number(QCoreApplication::applicationPid());
+            QDir().mkpath(root + "/update/previous.kept");
+            QFile::link(root + "/update", root + "/link");
+            CHECK(recordedNameInState(root + "/update/../update/previous.app", root + "/update") == "previous.app",
+                  "record with \"..\" counts");
+            CHECK(recordedNameInState(root + "/link/previous.kept", root + "/update") == "previous.kept",
+                  "record through a symlink counts");
+            CHECK(recordedNameInState(root + "/previous.kept", root + "/update").isEmpty(), "record outside the dir ignored");
+            CHECK(recordedNameInState(root + "/update/other.app", root + "/update").isEmpty(), "other names ignored");
+            CHECK(recordedNameInState("/Applications/Tribe VPN.app", root + "/update").isEmpty(), "install path ignored");
+            QDir(root).removeRecursively();
+        }
 
         // Who repairs (review F2, F4).
         const QString inst = "/Applications/Tribe VPN.app";

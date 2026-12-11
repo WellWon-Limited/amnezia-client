@@ -59,14 +59,35 @@ fail() {
 }
 
 # The kept copy: previous.kept (151+, a folder macOS cannot start) or previous.app (left by an older finisher).
-# THE selection rule (LaunchGuard.h selectPreviousCopy, also the UI and the crash-loop check): the copy previous.json
-# names, else previous.kept, else previous.app.
-kept="$state/previous.kept"; legacy="$state/previous.app"
-recorded="$(grep -oE '"path":"[^"]*"' "$state/previous.json" 2>/dev/null | head -1 | sed -E 's/^"path":"(.*)"$/\1/')"
-if [ "$recorded" = "$kept" ] && { [ -e "$kept" ] || [ -L "$kept" ]; }; then prev="$kept"
-elif [ "$recorded" = "$legacy" ] && { [ -e "$legacy" ] || [ -L "$legacy" ]; }; then prev="$legacy"
-elif [ -e "$kept" ] || [ -L "$kept" ]; then prev="$kept"
-else prev="$legacy"; fi
+# THE selection rule (LaunchGuard.h selectPreviousCopy; the UI, the crash-loop check, rollback.sh and disarm.sh):
+# the copy previous.json names (its folder resolved to the state dir, name previous.kept|previous.app) when it exists,
+# else with both present the higher CFBundleVersion (tie: previous.kept), else whichever exists.
+has_path() { [ -e "$1" ] || [ -L "$1" ]; }
+build_of() {
+  local v
+  v="$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$1/Contents/Info.plist" 2>/dev/null)"; v="${v%%.*}"
+  case "$v" in ''|*[!0-9]*) v=0 ;; esac
+  echo "$v"
+}
+select_previous() {
+  local kept="$state/previous.kept" legacy="$state/previous.app" rec rdir sdir
+  rec="$(grep -oE '"path":"[^"]*"' "$state/previous.json" 2>/dev/null | head -1 | sed -E 's/^"path":"(.*)"$/\1/')"
+  if [ -n "$rec" ]; then
+    rdir="$(cd "${rec%/*}" 2>/dev/null && pwd -P)"; sdir="$(cd "$state" 2>/dev/null && pwd -P)"
+    if [ -n "$rdir" ] && [ "$rdir" = "$sdir" ]; then
+      [ "${rec##*/}" = previous.kept ] && has_path "$kept" && { echo "$kept"; return; }
+      [ "${rec##*/}" = previous.app ] && has_path "$legacy" && { echo "$legacy"; return; }
+    fi
+  fi
+  if has_path "$kept" && has_path "$legacy"; then
+    [ "$(build_of "$legacy")" -gt "$(build_of "$kept")" ] && { echo "$legacy"; return; }
+    echo "$kept"; return
+  fi
+  has_path "$kept" && { echo "$kept"; return; }
+  has_path "$legacy" && echo "$legacy"
+}
+prev="$(select_previous)"
+[ -n "$prev" ] || prev="$state/previous.app"   # nothing kept: the checks below fail with the usual message
 # Ссылка проходит codesign цели, но mv перенёс бы саму ссылку: содержимое можно подменить
 # после проверки, а финишер обновлений отказывает ссылке навсегда.
 [ -L "$prev" ] && fail "Сохранённая версия — ссылка, а не приложение. Скачайте Tribe VPN заново с tribevpn.com."
@@ -137,9 +158,35 @@ mkdir -p "$log_dir" 2>/dev/null
 exec >>"$log_dir/self-update.log" 2>&1
 [ -n "$state" ] && [ -d "$state" ] || exit 0
 date
+# THE selection rule (LaunchGuard.h selectPreviousCopy; the UI, the crash-loop check, rollback.sh and disarm.sh):
+# the copy previous.json names (its folder resolved to the state dir, name previous.kept|previous.app) when it exists,
+# else with both present the higher CFBundleVersion (tie: previous.kept), else whichever exists.
+has_path() { [ -e "$1" ] || [ -L "$1" ]; }
+build_of() {
+  local v
+  v="$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$1/Contents/Info.plist" 2>/dev/null)"; v="${v%%.*}"
+  case "$v" in ''|*[!0-9]*) v=0 ;; esac
+  echo "$v"
+}
+select_previous() {
+  local kept="$state/previous.kept" legacy="$state/previous.app" rec rdir sdir
+  rec="$(grep -oE '"path":"[^"]*"' "$state/previous.json" 2>/dev/null | head -1 | sed -E 's/^"path":"(.*)"$/\1/')"
+  if [ -n "$rec" ]; then
+    rdir="$(cd "${rec%/*}" 2>/dev/null && pwd -P)"; sdir="$(cd "$state" 2>/dev/null && pwd -P)"
+    if [ -n "$rdir" ] && [ "$rdir" = "$sdir" ]; then
+      [ "${rec##*/}" = previous.kept ] && has_path "$kept" && { echo "$kept"; return; }
+      [ "${rec##*/}" = previous.app ] && has_path "$legacy" && { echo "$legacy"; return; }
+    fi
+  fi
+  if has_path "$kept" && has_path "$legacy"; then
+    [ "$(build_of "$legacy")" -gt "$(build_of "$kept")" ] && { echo "$legacy"; return; }
+    echo "$kept"; return
+  fi
+  has_path "$kept" && { echo "$kept"; return; }
+  has_path "$legacy" && echo "$legacy"
+}
 changed=0
-kept="$state/previous.kept"; legacy="$state/previous.app"
-recorded="$(grep -oE '"path":"[^"]*"' "$state/previous.json" 2>/dev/null | head -1 | sed -E 's/^"path":"(.*)"$/\1/')"
+selected="$(select_previous)"
 for name in previous failed; do
   src="${state:?}/$name.app"; dst="${state:?}/$name.kept"
   if [ -L "$src" ]; then
@@ -148,9 +195,9 @@ for name in previous failed; do
   fi
   [ -d "$src" ] || continue
   "$lsr" -u "$src" >/dev/null 2>&1   # exit 1 also when it was never registered: not a failure signal
-  if [ "$name" = previous ] && [ "$recorded" = "$kept" ] && [ -e "$kept" ]; then
-    # The record names the store, so this .app is a stale extra copy (selectPreviousCopy never picks it).
-    rm -rf -- "$src"; changed=1; echo "disarm: removed stale $src (previous.json names $kept)"; continue
+  if [ "$name" = previous ] && [ "$selected" != "$src" ]; then
+    # The rule picks previous.kept, so this .app is never a rollback source: drop it, keep the selected copy.
+    rm -rf -- "$src"; changed=1; echo "disarm: removed $src (the rollback source is $selected)"; continue
   fi
   rm -rf -- "$dst"
   if ! mv -- "$src" "$dst"; then
@@ -159,9 +206,14 @@ for name in previous failed; do
   changed=1
   echo "disarm: $src -> $dst"
   if [ "$name" = previous ] && [ -f "$state/previous.json" ]; then
-    json="$(cat "$state/previous.json")"; old="\"path\":\"$src\""; new="\"path\":\"$dst\""
-    printf '%s\n' "${json//"$old"/$new}" > "$state/previous.json.tmp" \
-      && mv -f -- "$state/previous.json.tmp" "$state/previous.json"
+    # Record the copy under its canonical path (the old record may have been written another way).
+    json="$(cat "$state/previous.json")"
+    case "$json" in
+      *'"path":"'*)
+        pre="${json%%\"path\":\"*}"; rest="${json#*\"path\":\"}"; post="${rest#*\"}"
+        printf '%s"path":"%s"%s\n' "$pre" "$(cd "$state" && pwd -P)/previous.kept" "$post" > "$state/previous.json.tmp" \
+          && mv -f -- "$state/previous.json.tmp" "$state/previous.json" ;;
+    esac
   fi
 done
 # Re-register the installed app. A failure keeps disarm.retry, so the next confirmed start runs this again even
@@ -175,24 +227,6 @@ if { [ "$changed" = 1 ] || [ -f "$state/disarm.retry" ]; } && [ -d "$app/Content
 fi
 exit 0
 )DISARM";
-
-bool existsOrLink(const QString &path)
-{
-    const QFileInfo fi(path);
-    return fi.exists() || fi.isSymLink();
-}
-
-// launchguard::selectPreviousCopy on the real state dir (previous.json "path" + what exists).
-QString selectPreviousCopy(const QString &stateDir)
-{
-    QFile f(stateDir + QStringLiteral("/previous.json"));
-    QString recorded;
-    if (f.open(QIODevice::ReadOnly))
-        recorded = QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("path")).toString();
-    return launchguard::selectPreviousCopy(recorded, stateDir,
-                                           existsOrLink(launchguard::keptStorePath(stateDir, QStringLiteral("previous"))),
-                                           existsOrLink(launchguard::legacyKeptPath(stateDir, QStringLiteral("previous"))));
-}
 
 QString logDir()
 {
@@ -323,7 +357,7 @@ bool LaunchGuard::startNeedsRollback(const QString &stateDir, const QString &app
     if (d.verdict == launchguard::StartVerdict::Rollback) {
         qWarning() << "[launchguard] version" << appVersion << "started" << d.pending.attempts
                    << "times without confirming — rolling back";
-        const QString prev = selectPreviousCopy(stateDir);
+        const QString prev = launchguard::selectPreviousCopyOnDisk(stateDir);
         return !prev.isEmpty() && QFileInfo::exists(prev + QStringLiteral("/Contents"));
     }
     return false;
@@ -407,7 +441,7 @@ void LaunchGuard::readPrevious()
     if (recorded.isEmpty() || ver.isEmpty())
         return;
     // previous.kept (151+) or previous.app (older finisher), by the one rule rollback.sh uses too.
-    const QString path = selectPreviousCopy(m_stateDir);
+    const QString path = launchguard::selectPreviousCopyOnDisk(m_stateDir);
     if (!path.isEmpty() && QFileInfo::exists(path + QStringLiteral("/Contents/Info.plist"))) {
         m_previousPath = path;
         m_previousVersion = ver;

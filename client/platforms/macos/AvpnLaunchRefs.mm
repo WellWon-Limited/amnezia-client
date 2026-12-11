@@ -243,70 +243,117 @@ HealResult heal(const std::string &stateDir, const std::string &installedApp, co
             SharedFileListLoginItems items;
             r.loginItemsRead = items.available();
             if (r.loginItemsRead)
-                healLoginItems(items, state.UTF8String, app.UTF8String, r);
+                healLoginItems(items, state.UTF8String, app.UTF8String, r,
+                               [[state stringByAppendingPathComponent:@"loginitem.pending"] UTF8String]);
         }
     }
     return r;
 }
 
 void healLoginItems(LoginItemsBackend &backend, const std::string &stateDir, const std::string &installedApp,
-                    HealResult &r)
+                    HealResult &r, const std::string &pendingFile)
 {
     @autoreleasepool {
         NSString *state = cleanPath([NSString stringWithUTF8String:stateDir.c_str()]);
         NSString *app = cleanPath([NSString stringWithUTF8String:installedApp.c_str()]);
         if (state.length < 2 || app.length < 2 || isInside(app, state))
             return;
-        auto scan = [&](std::vector<std::size_t> &stale, bool &hasInstalled, bool &hidden) -> bool {
+        NSString *pendingPath = pendingFile.empty() ? nil : [NSString stringWithUTF8String:pendingFile.c_str()];
+
+        struct Scan
+        {
+            std::vector<std::size_t> stale; // indices in this snapshot
             std::vector<LoginItem> items;
-            stale.clear();
-            hasInstalled = false;
-            hidden = false;
-            if (!backend.snapshot(items))
+            bool hasInstalled = false;
+            bool staleHidden = false;
+        };
+        auto scan = [&](Scan &s) -> bool {
+            s = Scan();
+            if (!backend.snapshot(s.items))
                 return false;
-            for (std::size_t i = 0; i < items.size(); ++i) {
-                NSString *p = [NSString stringWithUTF8String:items[i].path.c_str()];
+            for (std::size_t i = 0; i < s.items.size(); ++i) {
+                NSString *p = [NSString stringWithUTF8String:s.items[i].path.c_str()];
                 if (isInside(p, state)) {
-                    stale.push_back(i);
-                    hidden = hidden || items[i].hidden;
+                    s.stale.push_back(i);
+                    s.staleHidden = s.staleHidden || s.items[i].hidden;
                 } else if (p.length && [cleanPath(p) isEqualToString:app]) {
-                    hasInstalled = true;
+                    s.hasInstalled = true;
                 }
             }
             return true;
         };
-        std::vector<std::size_t> stale;
-        bool hasInstalled = false, hidden = false;
-        if (!scan(stale, hasInstalled, hidden) || stale.empty())
+        // The intended autostart (the installed app + its hidden flag), written BEFORE anything is removed and cleared
+        // only when a fresh snapshot shows a working item again (review F3 follow-up): if both the insert and the
+        // restore fail, the next start still knows the person had autostart and puts it back.
+        auto writePending = [&](bool hidden) -> bool {
+            if (!pendingPath)
+                return true;
+            NSString *body = [NSString stringWithFormat:@"%@\n%d\n", app, hidden ? 1 : 0];
+            return [body writeToFile:pendingPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        };
+        auto clearPending = [&]() {
+            if (pendingPath)
+                [[NSFileManager defaultManager] removeItemAtPath:pendingPath error:nil];
+        };
+        bool pending = false, pendingHidden = false;
+        if (pendingPath) {
+            NSString *body = [NSString stringWithContentsOfFile:pendingPath encoding:NSUTF8StringEncoding error:nil];
+            if (body) {
+                pending = true;
+                NSArray *lines = [body componentsSeparatedByString:@"\n"];
+                pendingHidden = lines.count > 1 && [lines[1] isEqualToString:@"1"];
+            }
+        }
+        auto insertInstalled = [&](bool hidden) -> bool {
+            if (!backend.insert(installedApp, hidden))
+                return false;
+            Scan again;
+            return scan(again) && again.hasInstalled;
+        };
+
+        Scan s;
+        if (!scan(s))
             return;
-        // macOS keeps one login item per app: inserting the installed copy while an item for the kept copy (same
-        // bundle id) is listed is accepted and silently dropped (seen on macOS 26.6.2). So the stale items go first,
-        // then the installed one is inserted and must show up in a fresh snapshot; otherwise the removed items are
-        // put back as they were (review F3: a failed replace must not leave the person without autostart).
+        if (s.stale.empty()) {
+            if (!pending)
+                return;
+            if (s.hasInstalled || insertInstalled(pendingHidden)) { // the last start lost both: put autostart back
+                if (!s.hasInstalled)
+                    ++r.loginItemsRepointed;
+                clearPending();
+            }
+            return;
+        }
+        // Stale items are removed from THIS snapshot by identity (review R1: the live list may have changed since).
+        auto removeStale = [&](std::vector<LoginItem> &removed) {
+            for (auto it = s.stale.rbegin(); it != s.stale.rend(); ++it)
+                if (backend.remove(*it))
+                    removed.push_back(s.items[*it]);
+        };
         std::vector<LoginItem> removed;
-        {
-            std::vector<LoginItem> items;
-            backend.snapshot(items);
-            for (auto it = stale.rbegin(); it != stale.rend(); ++it) // from the end: earlier indices stay valid
-                if (*it < items.size() && backend.remove(*it))
-                    removed.push_back(items[*it]);
-        }
-        if (hasInstalled) {
+        if (s.hasInstalled) { // the installed app already starts at login: the stale ones just go
+            removeStale(removed);
             r.loginItemsRepointed += int(removed.size());
+            clearPending();
             return;
         }
-        bool listed = false;
-        if (backend.insert(installedApp, hidden)) {
-            std::vector<std::size_t> again;
-            bool present = false, hiddenAgain = false;
-            listed = scan(again, present, hiddenAgain) && present;
-        }
-        if (listed) {
+        // macOS keeps one login item per app: inserting the installed copy while an item for the kept copy (same
+        // bundle id) is listed is accepted and silently dropped (seen on macOS 26.6.2). So: record the intent, remove
+        // the stale items, insert the installed one and see it in a fresh snapshot; otherwise put the removed items back.
+        if (!writePending(s.staleHidden))
+            return; // without the record a double failure could lose autostart: do not start
+        removeStale(removed);
+        if (insertInstalled(s.staleHidden)) {
             r.loginItemsRepointed += int(removed.size());
+            clearPending();
             return;
         }
         for (auto it = removed.rbegin(); it != removed.rend(); ++it)
-            backend.insert(it->path, it->hidden); // restore: the next start tries again
+            backend.insert(it->path, it->hidden);
+        Scan after;
+        if (scan(after) && !after.stale.empty())
+            clearPending(); // back as it was: the stale item itself makes the next start retry
+        // else: the pending record stays, the next start inserts the installed app
     }
 }
 

@@ -306,7 +306,7 @@ class SelfUpdateTests(unittest.TestCase):
         self.assertFalse(list(self.state.glob("*.app")))
         previous = (self.state / "previous.json").read_text()
         self.assertIn('"version":"5.1.79"', previous)
-        self.assertIn('"path":"%s"' % (self.state / "previous.kept"), previous)
+        self.assertIn('"path":"%s/previous.kept"' % os.path.realpath(self.state), previous)  # canonical
         pending = (self.state / "pending.json").read_text()
         self.assertIn('"from":"5.1.79"', pending)
         self.assertIn('"to":"5.1.80"', pending)
