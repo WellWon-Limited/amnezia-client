@@ -53,14 +53,40 @@ if(DEFINED CACHE{AVPN_BUILD_LINE} AND NOT AVPN_BUILD_LINE STREQUAL _avpn_build_l
                         "the ${_avpn_build_line} line. Use a separate build directory for each line.")
 endif()
 set(AVPN_BUILD_LINE "${_avpn_build_line}" CACHE INTERNAL "AVPN: the build line of this build directory")
+# The Windows 7 Conan home carries a marker file; the normal line refuses a Conan home with that marker, and the
+# Windows 7 line refuses a home that is already a Conan home without it (a custom shared CONAN_HOME of the
+# developer) - so neither line can write into the other's package store, whatever CONAN_HOME says.
+set(_avpn_win7_home_marker ".tribe-windows7-conan-home")
+if(DEFINED ENV{CONAN_HOME} AND NOT "$ENV{CONAN_HOME}" STREQUAL "")
+    file(TO_CMAKE_PATH "$ENV{CONAN_HOME}" _avpn_env_home)
+else()
+    set(_avpn_env_home "")
+endif()
+if(WIN32 AND NOT AVPN_WIN7)
+    if(_avpn_env_home STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{USERPROFILE}/.conan2" _avpn_env_home)
+    endif()
+    if(EXISTS "${_avpn_env_home}/${_avpn_win7_home_marker}")
+        message(FATAL_ERROR "The Conan home ${_avpn_env_home} belongs to the Windows 7 line (AVPN_WIN7); "
+                            "the normal Windows build must not use it - set CONAN_HOME to another directory.")
+    endif()
+endif()
 if(WIN32 AND AVPN_WIN7)
     set(AVPN_WIN7_CONAN_HOME "$ENV{USERPROFILE}/.conan2-tribe-win7" CACHE PATH
         "AVPN: Conan home of the Windows 7 line (never the normal one)")
     file(TO_CMAKE_PATH "${AVPN_WIN7_CONAN_HOME}" _avpn_win7_home)
     file(TO_CMAKE_PATH "$ENV{USERPROFILE}/.conan2" _avpn_normal_home)
-    if(_avpn_win7_home STREQUAL _avpn_normal_home OR _avpn_win7_home STREQUAL "")
-        message(FATAL_ERROR "AVPN_WIN7_CONAN_HOME must not be the normal Conan home (${_avpn_normal_home})")
+    if(_avpn_win7_home STREQUAL _avpn_normal_home OR _avpn_win7_home STREQUAL ""
+       OR (NOT _avpn_env_home STREQUAL "" AND _avpn_win7_home STREQUAL _avpn_env_home))
+        message(FATAL_ERROR "AVPN_WIN7_CONAN_HOME must not be the normal Conan home "
+                            "(${_avpn_normal_home} or CONAN_HOME=${_avpn_env_home})")
     endif()
+    if(NOT EXISTS "${_avpn_win7_home}/${_avpn_win7_home_marker}"
+       AND (EXISTS "${_avpn_win7_home}/settings.yml" OR EXISTS "${_avpn_win7_home}/profiles"))
+        message(FATAL_ERROR "AVPN_WIN7_CONAN_HOME=${_avpn_win7_home} is an existing Conan home of another build "
+                            "(no ${_avpn_win7_home_marker} in it); give the Windows 7 line its own directory.")
+    endif()
+    file(WRITE "${_avpn_win7_home}/${_avpn_win7_home_marker}" "Conan home of the Tribe Windows 7 line (AVPN_WIN7)\n")
     # Every conan call of this configure (recipes_bootstrap.cmake, conan_provider.cmake) inherits it.
     set(ENV{CONAN_HOME} "${_avpn_win7_home}")
     message(STATUS "AVPN_WIN7: Conan home ${_avpn_win7_home}")
