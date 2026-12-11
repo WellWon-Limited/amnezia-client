@@ -5,15 +5,16 @@
 ;   Vista/XP, Windows 7 without SP1, 32-bit Windows, a missing KB2533623 (SetDefaultDllDirectories), and on
 ;   Windows 7 a missing KB2670838 Platform Update (Direct3D 11.1, which the Qt Quick window needs) or a missing
 ;   KB4474419 (SHA-2 code signing: without it Windows 7 refuses to load the Wintun network driver, so the app
-;   would install but never connect; this one can be overridden, the detection reads the servicing registry).
+;   would install but never connect; this one can be overridden, the detection reads the servicing registry:
+;   the package must be in state Installed - staged or waiting for the restart does not count, code 18).
 ; On Windows 10/11 it asks first and points to the normal Windows build.
 ; It runs elevated (one UAC prompt), so the inner installer starts elevated as well: a non-elevated stub could
 ; not start an installer that asks for elevation (ERROR_ELEVATION_REQUIRED).
 ; Silent mode (/S): the inner installer runs unattended (IFW "install --accept-licenses --accept-messages
 ; --confirm-command"). /ALLOWWIN10 (CI only) answers "yes" to the Windows 10+ question, so a Windows Server
 ; runner exercises the real unpack-and-launch path.
-; Exit codes: the inner installer's code; 10..16 for the refusals below (CI checks 15 on its runner); 17 when
-; the inner installer could not be started at all.
+; Exit codes: the inner installer's code; 10..16 and 18 for the refusals below (CI checks 15 on its runner); 17
+; when the inner installer could not be started at all.
 ; makensis /DINNER=<ifw exe> /DOUTFILE=<out exe> /DVERSION=<a.b.c.d> /DICON=<ico> tribe-win7.nsi
 Unicode true
 !include "LogicLib.nsh"
@@ -70,6 +71,9 @@ Function .onInit
     ; KB4474419 (SHA-2 code signing support). Its servicing package stays registered under
     ; Component Based Servicing\Packages as Package_for_KB4474419~... (also when it was slipstreamed with DISM).
     ; No superseding update replaces it: later Windows 7 updates are signed with SHA-2 only and require it.
+    ; The package's CurrentState tells installed (0x70) from staged or "install pending" (0x65, waiting for the
+    ; restart): only an installed package lets the driver load. $5: 0 = no package, 1 = installed, 2 = only
+    ; packages that are not installed yet.
     SetRegView 64
     StrCpy $4 0
     StrCpy $5 0
@@ -77,13 +81,23 @@ Function .onInit
       EnumRegKey $6 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages" $4
       StrCmp $6 "" sha2_done
       StrCpy $7 $6 21
-      StrCmp $7 "Package_for_KB4474419" 0 +3
-        StrCpy $5 1
-        Goto sha2_done
+      StrCmp $7 "Package_for_KB4474419" 0 sha2_next
+        ReadRegDWORD $9 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages\$6" "CurrentState"
+        ${If} $9 = 0x70
+          StrCpy $5 1
+          Goto sha2_done
+        ${EndIf}
+        StrCpy $5 2
+      sha2_next:
       IntOp $4 $4 + 1
       Goto sha2_loop
     sha2_done:
     SetRegView 32
+    ${If} $5 = 2
+      MessageBox MB_ICONEXCLAMATION|MB_YESNO|MB_DEFBUTTON2 "Обновление Windows KB4474419 (поддержка подписи SHA-2) ещё не установлено до конца: Windows ждёт перезагрузки. До неё Windows 7 не загрузит сетевой драйвер Tribe VPN: программа установится, но подключиться не сможет.$\r$\n$\r$\nПерезагрузите компьютер и запустите установку снова.$\r$\n$\r$\nВсё равно установить?" /SD IDNO IDYES sha2_go_on
+      SetErrorLevel 18
+      Quit
+    ${EndIf}
     ${If} $5 = 0
       MessageBox MB_ICONEXCLAMATION|MB_YESNO|MB_DEFBUTTON2 "Не найдено обновление Windows KB4474419 (поддержка подписи SHA-2). Без него Windows 7 не загрузит сетевой драйвер Tribe VPN: программа установится, но подключиться не сможет.$\r$\n$\r$\nУстановите KB4474419 (а перед ним - KB4490628) через «Центр обновления Windows», перезагрузите компьютер и запустите установку снова.$\r$\n$\r$\nВсё равно установить?" /SD IDNO IDYES sha2_go_on
       SetErrorLevel 16
