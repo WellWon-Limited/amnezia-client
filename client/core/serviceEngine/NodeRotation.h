@@ -133,8 +133,11 @@ inline bool xrayClientSupported()
         return TuningStore::flag(QStringLiteral("xray_client"), false) && xrayPlatformRuntimeReady().load();
     if (p == XrayPlatform::Other)
         return false;
-    return decideXrayClientSupported(p, TuningStore::flag(QStringLiteral("xray_client"), false),
-                                     TuningStore::flag(xrayPlatformSwitchKey(p), false),
+    bool platformSwitch = TuningStore::flag(xrayPlatformSwitchKey(p), false);
+#if defined(AVPN_WIN7)
+    platformSwitch = platformSwitch || windows7XrayLocalTestOn(); // AVPN: the Windows 7 line's device-test file
+#endif
+    return decideXrayClientSupported(p, TuningStore::flag(QStringLiteral("xray_client"), false), platformSwitch,
                                      xrayPlatformRuntimeReady().load());
 }
 

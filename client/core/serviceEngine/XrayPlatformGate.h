@@ -22,6 +22,9 @@
 #include <QMap>
 #include <QString>
 #include <QStringList>
+#if defined(AVPN_WIN7)
+#include <QDebug> // AVPN: the log line of the Windows 7 Xray device-test file
+#endif
 
 namespace avpn {
 
@@ -71,9 +74,34 @@ inline QString xrayPlatformSwitchKey(XrayPlatform p)
     return QString();
 }
 
+#if defined(AVPN_WIN7)
+// Tribe for Windows 7: the line's Xray is tested on a device before the server switch xray_client_windows7 is on.
+// A machine administrator turns the switch on for this one computer with the file
+// %ProgramData%\AVPN\tribe-win7-xray-test (any content; ProgramData\AVPN is writable only by administrators) and
+// restarts the app; deleting the file and restarting turns it off. Read once per process. xray_client (global)
+// and the runtime next to the service are still required; the server still decides which nodes the device gets.
+inline bool windows7XrayLocalTestOn()
+{
+    static const bool on = [] {
+        const QString programData = qEnvironmentVariable("ProgramData");
+        const bool present = !programData.isEmpty()
+            && QFileInfo(QDir(programData).filePath(QStringLiteral("AVPN/tribe-win7-xray-test"))).isFile();
+        if (present)
+            qWarning() << "[xray] Windows 7 Xray device test: xray_client_windows7 forced on by"
+                       << "%ProgramData%\\AVPN\\tribe-win7-xray-test";
+        return present;
+    }();
+    return on;
+}
+#endif
+
 // The platform's own switch read from a features map; absent key = false (compiled default).
 inline bool xrayPlatformSwitchIn(const QMap<QString, bool> &features, XrayPlatform p)
 {
+#if defined(AVPN_WIN7)
+    if (p == XrayPlatform::Windows && windows7XrayLocalTestOn())
+        return true;
+#endif
     const QString key = xrayPlatformSwitchKey(p);
     return !key.isEmpty() && features.value(key, false);
 }
