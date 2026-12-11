@@ -10,16 +10,27 @@ import hashlib
 
 class AwgAndroid(ConanFile):
     name = "awg-android"
-    version = "3.1.20260814-tribe.1"
+    # tribe.3: tribe.1 with amneziawg-go v3.1.20261116 (the core macOS, Linux and iOS already ship: timer race,
+    # junk validation, the first packet after a UAPI set of S4 kept; no wire change). tribe.2 is the number of the
+    # userspace RU split (feat/android-userspace-split-awg, patch 0002). The Tribe patches stay recorded on the
+    # v3.1.20260828 tree (_AWG_GO_V3_PATCH_BASE); the core moves last (_bump_awg_go_core), after every patch.
+    version = "3.1.20260814-tribe.3"
     _upstream_version = "3.1.20260814"
     settings = "os", "arch", "build_type", "compiler"
 
     # AVPN: tags in this repository have moved before.  Verify both the
     # wrapper commit and the Go module it embeds, instead of trusting a tag.
     _AWG_ANDROID_COMMIT = "5c16489e2cd9ed3a0a7a27c7445bba5238132f86"
-    _AWG_GO_V3_REQ = (
+    # The tree the Tribe patches are recorded on (go.mod / go.sum context of their hunks).
+    _AWG_GO_V3_PATCH_BASE = (
         "github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20260828"
     )
+    _AWG_GO_V3_PATCH_BASE_H1 = "h1:D8d8gGvwXcTxUIsE4z6F6vjy4/VZddu95vMNtOygh1c="
+    # The core the package builds (sum.golang.org; the go.mod h1 is the same for 0814, 0828 and 1116).
+    _AWG_GO_V3_REQ = (
+        "github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116"
+    )
+    _AWG_GO_V3_H1 = "h1:/LZYudfChLgd1qmfKR9gaNg1z4xBW9hyS+Ij0MJNVzo="
     _PROTECTED_START_SOURCE_SHA256 = (
         "30e870eb2f670e6faee25c253c03d103a697622f4944033ce044a6d593f2d7c6"
     )
@@ -76,10 +87,10 @@ class AwgAndroid(ConanFile):
         for filename in ("go.mod", "go.sum"):
             replace_in_file(self, os.path.join(go_dir, filename),
                 "github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20260814",
-                self._AWG_GO_V3_REQ, strict=True)
+                self._AWG_GO_V3_PATCH_BASE, strict=True)
         replace_in_file(self, os.path.join(go_dir, "go.sum"),
             "h1:l2AhBD+sFycU8Im81n/bZORMxW7fWtlZJEuJ4Hh0+z0=",
-            "h1:D8d8gGvwXcTxUIsE4z6F6vjy4/VZddu95vMNtOygh1c=", strict=True)
+            self._AWG_GO_V3_PATCH_BASE_H1, strict=True)
 
     def generate(self):
         tc = CMakeToolchain(self)
@@ -93,16 +104,17 @@ class AwgAndroid(ConanFile):
     # только >=0.2.18 — CONNECT-INVARIANTS §14.1; (2) апстрим ПЕРЕДВИГАЛ тег обёртки v2.0.1
     # (2026-06-12: внутри 0.2.16 -> 0.2.18), а conan снапшотит источники — кеш тихо собирал
     # старый движок во все APK. Поэтому содержимому тега не доверяем и валидируем go.mod явно.
-    def _check_awg_go_v3(self):
+    def _check_awg_go_v3(self, req=None):
+        req = req or self._AWG_GO_V3_PATCH_BASE
         d = os.path.join(self._upstream_root, "tunnel", "tools", "libwg-go")
         gomod = load(self, os.path.join(d, "go.mod"))
-        if self._AWG_GO_V3_REQ not in gomod:
+        if req not in gomod:
             raise ConanInvalidConfiguration(
                 "awg-android: go.mod без amneziawg-go/v3 — conan затянул СТАРЫЙ снапшот тега "
                 "(2.0-эра, тег обёртки передвинут?). Очисти кеш: "
                 "conan remove 'awg-android/*' -c и пересобери; сверь go.mod тега на GitHub")
         gosum = load(self, os.path.join(d, "go.sum"))
-        if self._AWG_GO_V3_REQ not in gosum:
+        if req not in gosum:
             raise ConanInvalidConfiguration(
                 "awg-android: go.sum без строк amneziawg-go/v3 — снапшот источников "
                 "не соответствует go.mod, пересобери с чистым кешем")
@@ -153,6 +165,18 @@ class AwgAndroid(ConanFile):
                 'sha256sum -c',
                 'shasum -a 256 -c'
             )
+        # Last, after every Tribe patch: they are recorded on the v3.1.20260828 tree.
+        self._bump_awg_go_core()
+
+    def _bump_awg_go_core(self):
+        # tribe.3: the patch base -> the core the package builds. strict: a patch that rewrote these lines fails here.
+        go_dir = os.path.join(self._upstream_root, "tunnel", "tools", "libwg-go")
+        for filename in ("go.mod", "go.sum"):
+            replace_in_file(self, os.path.join(go_dir, filename),
+                self._AWG_GO_V3_PATCH_BASE, self._AWG_GO_V3_REQ, strict=True)
+        replace_in_file(self, os.path.join(go_dir, "go.sum"),
+            self._AWG_GO_V3_PATCH_BASE_H1, self._AWG_GO_V3_H1, strict=True)
+        self._check_awg_go_v3(self._AWG_GO_V3_REQ)
 
     def build(self):
         self._patch_sources()
