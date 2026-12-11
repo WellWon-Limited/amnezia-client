@@ -263,12 +263,15 @@ fi
 # Новая копия читает pending.json в main() за миллисекунды после exec: запись после open теряла
 # первый старт и давала «подтверждение» без маркера (ревью 2026-09-22). Без каталога состояния
 # (старый вызывающий) — прежнее поведение: резервная копия удаляется вместе с транзакцией.
+# The copy is kept as previous.kept - a folder, not an .app (11.12.2026): an .app here is indexed by Spotlight as an
+# application, macOS can start it, and a started kept copy runs its own old updater. rollback.sh moves it back to
+# the install path, where it is an .app again.
 keep="$backup"
 if [ -n "$state" ] && mkdir -p "$state" 2>/dev/null; then
-  rm -rf -- "$state/previous.app" "$state/failed.app"
-  if mv -- "$backup" "$state/previous.app"; then
-    keep="$state/previous.app"
-    printf '{"version":"%s","path":"%s","installed":"%s","kept_at":%s}\n' "$cur" "$state/previous.app" "$dst" "$(date +%s)" > "$state/previous.json"
+  rm -rf -- "${state:?}/previous.app" "${state:?}/failed.app" "${state:?}/previous.kept" "${state:?}/failed.kept"
+  if mv -- "$backup" "$state/previous.kept"; then
+    keep="$state/previous.kept"
+    printf '{"version":"%s","path":"%s","installed":"%s","kept_at":%s}\n' "$cur" "$keep" "$dst" "$(date +%s)" > "$state/previous.json"
   else
     echo "warn: could not keep previous copy" >&2
   fi

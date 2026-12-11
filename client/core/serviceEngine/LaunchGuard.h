@@ -21,7 +21,16 @@
 //   confirmed      маркер «новая версия жива» (создаёт новая версия)
 //   rollback.json  {"from","to","reason","attempts","mode","at"} — отчёт для сервера
 //   rollback.sh    скрипт отката (перезаписывается из вкомпиленной константы на каждом старте)
-//   failed.app     версия, с которой откатились (диагностика; чистится следующим обновлением)
+//   failed.kept    версия, с которой откатились (диагностика; чистится следующим обновлением)
+//   previous.kept  сохранённая предыдущая версия в незапускаемом виде (11.12.2026, ниже)
+//   disarm.sh      перевод старых previous.app / failed.app в *.kept (пишется по требованию)
+//
+// Kept copies are stored as "<name>.kept" (a folder, not an .app) since 11.12.2026: an .app in the state
+// dir is a full signed bundle with our bundle id, Spotlight indexes it as an application and macOS can start
+// it; a started kept copy runs its own (old) updater and loops. Copies left as previous.app / failed.app by an
+// older finisher are renamed by the installed app once it confirms (LaunchGuard::disarmKeptCopies), together
+// with the references that could still start them (LaunchServices record, Dock tiles, login items).
+// rollback.sh accepts both forms; mv back to the install path makes the copy an .app again.
 #pragma once
 
 #include <QByteArray>
@@ -32,6 +41,7 @@
 #include <QMap>
 #include <QString>
 #include <QStringList>
+#include <QUrl>
 #include <QVersionNumber>
 
 namespace avpn {
@@ -219,6 +229,65 @@ inline KeptCopyStep keptCopyStep(bool keptCopy, const QString &installedVersion,
     return KeptCopyStep::UpdateInstalled;
 }
 
+// ── Kept copies stored unlaunchable (11.12.2026) ────────────────────────────────────────────────
+// "previous" (rollback source) and "failed" (diagnosis copy) - each either in the 151+ form <name>.kept or the
+// form older finishers left, <name>.app.
+inline QString keptStorePath(const QString &stateDir, const QString &name)
+{
+    return QDir::cleanPath(stateDir) + QLatin1Char('/') + name + QStringLiteral(".kept");
+}
+
+inline QString legacyKeptPath(const QString &stateDir, const QString &name)
+{
+    return QDir::cleanPath(stateDir) + QLatin1Char('/') + name + QStringLiteral(".app");
+}
+
+// Where the previous copy may be, in order: the path previous.json recorded (when it is inside the state dir),
+// the .kept store, the legacy .app. The caller takes the first that exists - disarm.sh renames the copy
+// asynchronously, so the recorded path can be one step behind.
+inline QStringList previousCopyCandidates(const QString &recordedPath, const QString &stateDir)
+{
+    QStringList out;
+    if (!recordedPath.isEmpty() && isKeptCopy(recordedPath, stateDir))
+        out << QDir::cleanPath(recordedPath);
+    for (const QString &p : { keptStorePath(stateDir, QStringLiteral("previous")),
+                              legacyKeptPath(stateDir, QStringLiteral("previous")) })
+        if (!out.contains(p))
+            out << p;
+    return out;
+}
+
+// Only the installed app disarms kept copies and heals references: not a kept copy itself, and either the path
+// the finisher installed into (previous.json "installed") or an Applications folder. A dev build started from a
+// build tree must not re-register itself with LaunchServices or rewrite the Dock.
+inline bool shouldDisarmKeptCopies(const QString &appPath, const QString &stateDir, const QString &recordedInstalled,
+                                   const QString &homeDir)
+{
+    if (appPath.isEmpty() || stateDir.isEmpty() || isKeptCopy(appPath, stateDir))
+        return false;
+    const QString app = QDir::cleanPath(appPath);
+    if (!recordedInstalled.isEmpty() && app == QDir::cleanPath(recordedInstalled))
+        return true;
+    if (app.startsWith(QLatin1String("/Applications/")))
+        return true;
+    return !homeDir.isEmpty() && app.startsWith(QDir::cleanPath(homeDir) + QStringLiteral("/Applications/"));
+}
+
+// A Dock tile / login item target (file URL string or plain path) inside the state dir.
+inline bool pointsIntoStateDir(const QString &urlOrPath, const QString &stateDir)
+{
+    QString path = urlOrPath;
+    if (urlOrPath.startsWith(QLatin1String("file:"))) {
+        const QUrl url(urlOrPath);
+        if (!url.isLocalFile())
+            return false;
+        path = url.toLocalFile();
+    }
+    if (path.endsWith(QLatin1Char('/')))
+        path.chop(1);
+    return !path.isEmpty() && isKeptCopy(path, stateDir);
+}
+
 // Человеческий текст одноразового уведомления после отката (баннер главного экрана).
 inline QString rollbackNoticeText(const RollbackReport &r)
 {
@@ -270,6 +339,10 @@ public:
     bool hasPrevious() const { return !m_previousVersion.isEmpty(); }
     QString previousVersion() const { return m_previousVersion; }
     QString previousAppPath() const { return m_previousPath; }
+    // 151+: after the installed app confirms, kept copies left as .app by an older finisher become *.kept and the
+    // references that could start them (LaunchServices, Dock, login items) point at this app again.
+    // No-op for a kept copy or a dev build (launchguard::shouldDisarmKeptCopies). Called from confirm().
+    void disarmKeptCopies();
     // A copy started from the state dir (kept previous.app / failed.app), see launchguard::isKeptCopy.
     bool runningFromKeptCopy() const { return launchguard::isKeptCopy(m_appPath, m_stateDir); }
     // Where an update of this run goes (the installed app when this is a kept copy), see installTargetFor.
@@ -289,6 +362,7 @@ signals:
 private:
     explicit LaunchGuard(QObject *parent = nullptr);
     static bool writeRollbackScript(const QString &stateDir);
+    static bool writeDisarmScript(const QString &stateDir);
     void readPrevious();
 
     QString m_stateDir;

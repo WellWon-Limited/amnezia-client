@@ -51,6 +51,31 @@ is older, and refuses when there is none. The prepare script refuses any target 
 as a backstop. `launch_guard_check` covers the decision, `test_self_update.py` the refusal and the
 `"installed"` record.
 
+Kept copy unlaunchable (151+, 11.12.2026): the 150 handover only helps when the kept copy itself is 150+; an
+older kept copy runs its old updater and loops. Checked on the office Mac mini (macOS 26.6.2) with a dummy app:
+after the finisher's swap, a Dock tile, a login item (BTM "app" item and a legacy session item) and "open by
+bundle id" all still resolve to the installed path - bookmarks resolve by path first while something is there.
+What does reach the kept copy: Spotlight indexes `state/previous.app` as an application (bundle id
+hk.wellwon.vpn, shown as "previous"), and once it has been started it gets a LaunchServices record and can be
+pinned / listed in recent apps / reopened at login. So the copy itself must not be an app:
+- the finisher keeps the previous version as `state/previous.kept` (a folder: Spotlight sees `public.folder`,
+  LaunchServices does not register it, `open` shows it in Finder); `codesign --verify` and the notarization
+  check work on it unchanged, `rollback.sh` moves it back to the install path where it is an .app again
+  (and keeps the failed version as `failed.kept`); both scripts still accept the old `previous.app`;
+- after the installed app confirms, `LaunchGuard::disarmKeptCopies` (only an installed copy, never a kept copy
+  or a dev build) heals Dock tiles and login items pointing into the state dir
+  (`platforms/macos/AvpnLaunchRefs.mm`; the Dock is restarted only when a tile changed) and runs `disarm.sh`:
+  `lsregister -u` for each leftover `previous.app` / `failed.app`, rename to `*.kept`, `previous.json`
+  path updated, `lsregister -f` for the installed app.
+
+```sh
+bash client/core/serviceEngine/tests/build_launch_refs.sh   # Dock heal on a scratch prefs domain, ARC and non-ARC
+```
+
+`launch_guard_check` covers the pure decisions (store paths, candidates, who may disarm, what points into the
+state dir); `test_launch_guard.py` runs every rollback test on both layouts plus `disarm.sh`;
+`test_self_update.py` checks that the finisher leaves no .app in the state dir.
+
 The config refresh test uses a loopback HTTP server and in-memory storage. It checks
 that a running macOS client discovers a changed recommended version without an app
 restart and that slow requests do not overlap. The production interval is 15 minutes.

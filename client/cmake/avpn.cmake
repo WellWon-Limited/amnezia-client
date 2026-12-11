@@ -194,6 +194,12 @@ if(APPLE AND NOT IOS AND NOT MACOS_NE)
     # AVPN (24.11.2026, cause F): the app's observations of the system's sleep (core/serviceEngine/SystemAwake.h).
     list(APPEND SOURCES ${CMAKE_CURRENT_LIST_DIR}/../platforms/macos/AvpnSystemSleep.mm)
     list(APPEND AVPN_ENGINE_SRC ${CMAKE_CURRENT_LIST_DIR}/../platforms/macos/AvpnSystemSleep.mm)
+    # AVPN (11.12.2026): Dock tiles / login items that point into the self-update state dir (LaunchGuard).
+    list(APPEND HEADERS ${CMAKE_CURRENT_LIST_DIR}/../platforms/macos/AvpnLaunchRefs.h)
+    list(APPEND SOURCES ${CMAKE_CURRENT_LIST_DIR}/../platforms/macos/AvpnLaunchRefs.mm)
+    list(APPEND AVPN_ENGINE_SRC ${CMAKE_CURRENT_LIST_DIR}/../platforms/macos/AvpnLaunchRefs.mm)
+    find_library(AVPN_FW_CORESERVICES CoreServices) # LSSharedFileList (login items)
+    list(APPEND LIBS ${AVPN_FW_CORESERVICES})
 endif()
 
 # AVPN Scanner (plan scanner-client-plan.md §2.4, §2.6, §5.4; after L6a's entries): the desktop probe host

@@ -56,6 +56,44 @@ int main()
         CHECK(marketingVersion("5.1.85.114") == "5.1.85" && marketingVersion("5.1.85") == "5.1.85", "marketingVersion");
     }
 
+    // ── kept copies stored unlaunchable (11.12.2026) ─────────────────────────────────────────
+    {
+        const QString state = "/Users/a/Library/Application Support/AVPN.ORG/AVPN/update";
+        const QString kept = state + "/previous.kept";
+        const QString legacy = state + "/previous.app";
+        CHECK(keptStorePath(state + "/", "previous") == kept && keptStorePath(state, "failed") == state + "/failed.kept",
+              "kept store is <name>.kept, never an .app");
+        CHECK(legacyKeptPath(state, "previous") == legacy, "legacy kept copy is <name>.app");
+        CHECK(previousCopyCandidates(legacy, state) == QStringList({ legacy, kept }),
+              "recorded legacy path first, then the .kept store");
+        CHECK(previousCopyCandidates(kept, state) == QStringList({ kept, legacy }), "recorded .kept first, no duplicates");
+        CHECK(previousCopyCandidates("", state) == QStringList({ kept, legacy }), "no record -> .kept, then .app");
+        CHECK(previousCopyCandidates("/Applications/Tribe VPN.app", state) == QStringList({ kept, legacy }),
+              "a recorded path outside the state dir is never a rollback source");
+
+        const QString home = "/Users/a";
+        CHECK(shouldDisarmKeptCopies("/Applications/Tribe VPN.app", state, "", home), "installed in /Applications disarms");
+        CHECK(shouldDisarmKeptCopies("/Users/a/Applications/Tribe VPN.app", state, "", home), "~/Applications disarms");
+        CHECK(shouldDisarmKeptCopies("/Volumes/Data/Apps/Tribe VPN.app", state, "/Volumes/Data/Apps/Tribe VPN.app", home),
+              "the recorded install path disarms");
+        CHECK(!shouldDisarmKeptCopies(legacy, state, "/Applications/Tribe VPN.app", home), "a kept copy never disarms");
+        CHECK(!shouldDisarmKeptCopies(kept, state, "", home), "a .kept path never disarms");
+        CHECK(!shouldDisarmKeptCopies("/Users/a/amnezia-worktrees/x/build/client/TribeVPN.app", state,
+                                      "/Applications/Tribe VPN.app", home),
+              "a dev build does not touch LaunchServices / Dock");
+        CHECK(!shouldDisarmKeptCopies("", state, "", home) && !shouldDisarmKeptCopies("/Applications/Tribe VPN.app", "", "", home),
+              "empty app or state dir never disarms");
+
+        CHECK(pointsIntoStateDir("file:///Users/a/Library/Application%20Support/AVPN.ORG/AVPN/update/previous.app/", state),
+              "Dock tile URL into the state dir");
+        CHECK(pointsIntoStateDir(kept, state), "plain path to the .kept store");
+        CHECK(!pointsIntoStateDir("file:///Applications/Tribe%20VPN.app/", state), "Dock tile to /Applications is fine");
+        CHECK(!pointsIntoStateDir("file:///Users/a/Library/Application%20Support/AVPN.ORG/AVPN/update2/x.app/", state),
+              "a sibling dir with the same prefix is not inside");
+        CHECK(!pointsIntoStateDir("https://tribevpn.com/update/previous.app", state) && !pointsIntoStateDir("", state),
+              "non-file URLs and empty values are not inside");
+    }
+
     // ── a copy started from the state dir (diagnosis 11.12.2026) ─────────────────────────────
     {
         const QString state = "/Users/a/Library/Application Support/AVPN.ORG/AVPN/update";
