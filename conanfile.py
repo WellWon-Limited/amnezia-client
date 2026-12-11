@@ -77,5 +77,6 @@ class AmneziaVPN(ConanFile):
 
         # expicitly use libssh@amnezia to prevent it from being downloaded from conan-center
         self.requires("libssh/0.11.3@amnezia")
-        self.requires("openssl/3.6.2")
+        # OpenSSL 3.5 LTS (3.6 is end of life since 2026-11-01; recipes/openssl/conanfile.py).
+        self.requires("openssl/3.5.10")
         self.requires("zlib/1.3.2")
