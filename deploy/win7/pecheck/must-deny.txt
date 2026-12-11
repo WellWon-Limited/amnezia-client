@@ -1,0 +1,18 @@
+# Functions that are Windows 8 or later beyond doubt (Microsoft documentation, desktop minimum). Both
+# tools/gen_win8plus_list.py and check_win7_imports.py fail when win8plus-imports.tsv lacks any of them:
+# the list was generated wrong. One name per line.
+GetSystemTimePreciseAsFileTime  # Windows 8
+WaitOnAddress                   # Windows 8
+WakeByAddressSingle             # Windows 8
+SetThreadDescription            # Windows 10 1607
+CreateFile2                     # Windows 8
+SetCoalescableTimer             # Windows 8
+CreateDXGIFactory2              # Windows 8.1
+PathCchCombine                  # Windows 8
+GetDpiForWindow                 # Windows 10 1607
+GetDpiForMonitor                # Windows 8.1
+SetProcessDpiAwareness          # Windows 8.1
+PrefetchVirtualMemory           # Windows 8
+SetThreadInformation            # Windows 8
+DiscardVirtualMemory            # Windows 8.1
+GetPointerType                  # Windows 8

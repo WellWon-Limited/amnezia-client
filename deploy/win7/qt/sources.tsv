@@ -1,0 +1,12 @@
+# Sources of the Qt build for the Windows 7 line (make-qt.ps1). name<TAB>url<TAB>sha256 (git+ url: full commit id)
+# Qt 6.8.5 open-source submodules: md5 checked against download.qt.io/archive/qt/6.8/6.8.5/submodules/md5sums.txt
+# on 2026-12-10, sha256 computed then. qt6windows7 = crystalidea/qt6windows7 at b3f0502 (2026-12-03), the
+# qtbase backport for 6.8.5 (the newest Qt it supports).
+qtbase	https://download.qt.io/archive/qt/6.8/6.8.5/submodules/qtbase-everywhere-opensource-src-6.8.5.zip	12a4c32b623471bd267ec3f27dae6c1e316ba6eb00a3779905694caa1b3c0366
+qtshadertools	https://download.qt.io/archive/qt/6.8/6.8.5/submodules/qtshadertools-everywhere-opensource-src-6.8.5.zip	36ec42ed1d1f5a8cbb9b27ffe281a5dff1075364ebf453df72a81cb65eac36a6
+qtsvg	https://download.qt.io/archive/qt/6.8/6.8.5/submodules/qtsvg-everywhere-opensource-src-6.8.5.zip	74c41a94b9bb81adc5087b414ae52ab7e8edf419d524f46a2cb9488d63faeb97
+qtdeclarative	https://download.qt.io/archive/qt/6.8/6.8.5/submodules/qtdeclarative-everywhere-opensource-src-6.8.5.zip	6693d7eaccbce2d445959d6d800d374d71b92b65fcd3ab170040135576d08af9
+qtremoteobjects	https://download.qt.io/archive/qt/6.8/6.8.5/submodules/qtremoteobjects-everywhere-opensource-src-6.8.5.zip	c398e675b91303167bbb54cf1d6508a99b24334c23d4041777f110511bfcfac5
+qt5compat	https://download.qt.io/archive/qt/6.8/6.8.5/submodules/qt5compat-everywhere-opensource-src-6.8.5.zip	5d72b8120aab71553104a8d15b03a6a4e3b76d81b674a20bf16f9d9fbc5c4c37
+qttools	https://download.qt.io/archive/qt/6.8/6.8.5/submodules/qttools-everywhere-opensource-src-6.8.5.zip	7b4acb7af8450f076e28522c3ec7b4844289c2adf00d6d55d2e8c226c6684c2d
+qt6windows7	git+https://github.com/crystalidea/qt6windows7.git	b3f050297ff255be6a4c9f24fb8efcbff0a5de03

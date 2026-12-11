@@ -1,0 +1,8 @@
+# Go outputs of the Windows 7 bundle and the go-legacy-win7 version each must be built with (the "go" line of
+# its build info). Since 2026-12-11 the normal build uses stock Go of the same numbers (go1.26.12, go1.27.5), so the
+# version string alone cannot tell the toolchains apart: the go-legacy-win7 runtime fingerprint of
+# check_win7_imports.py (the runtime's own message "neither ProcessPrng nor RtlGenRandom found"), the Conan graph
+# check of the workflow and GOTOOLCHAIN=local carry the proof for every line.
+tunnel.dll        go1.26.12
+tun2socks.exe     go1.26.12
+amnezia_xray.dll  go1.27.5
