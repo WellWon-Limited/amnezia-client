@@ -122,6 +122,35 @@ def exports_of(path, cache):
     return cache[path]
 
 
+# kernel32's Rtl* exports below are forwarders to ntdll, and win32metadata documents them for kernel32 only; the
+# app-local api-ms-win-core-rtlsupport-l1-1-0.dll forwards to ntdll directly. Only these names pass as ntdll
+# imports on the strength of their kernel32 entry - any other kernel32 name imported from ntdll fails.
+NTDLL_RTL_FORWARDERS = frozenset({
+    "RtlCaptureContext", "RtlLookupFunctionEntry", "RtlPcToFileHeader", "RtlUnwind", "RtlUnwindEx",
+    "RtlVirtualUnwind",
+})
+
+
+def system_import_problem(dll_low, fn, deny, updates, known):
+    """Rule 3 for one function imported from a Windows 7 system DLL (dll_low lower-case, fn a name or "#ordinal").
+
+    Returns (reason, update): reason is None when Windows 7 SP1 provides it; update names the Windows 7 update
+    that brings it (an installer requirement) when it passes only because of one. Every exception is keyed by the
+    exact (dll, function) pair: an update export or a documented name of one DLL never passes for another DLL.
+    """
+    upd = updates.get(fn)
+    if upd and len(upd) > 1 and upd[1].lower() == dll_low:
+        return None, upd[0]
+    if fn in deny:
+        return f"{dll_low}!{fn} needs {deny[fn][0]}", None
+    if (dll_low, fn) in known:
+        return None, None
+    if dll_low == "ntdll.dll" and fn in NTDLL_RTL_FORWARDERS and ("kernel32.dll", fn) in known:
+        return None, None
+    return (f"{dll_low}!{fn} is not documented for {dll_low} (win7-system-known.tsv) and not reviewed "
+            "(win7-system-reviewed.tsv)"), None
+
+
 GO_BUILDINFO = b"\xff Go buildinf:"
 # A message of the go-legacy-win7 runtime (runtime/os_windows.go: the ProcessPrng -> RtlGenRandom fallback). Stock
 # Go has no fallback and no such message; a dependency (golang.org/x/sys) never carries it.
@@ -191,17 +220,10 @@ def check(roots, deny_path, go_outputs, require_go_outputs=False):
 
     def system_problem(dll_low, fn, user):
         """None if a Windows 7 system DLL provides fn (by name or "#ordinal"), else the reason."""
-        if fn in updates:
-            report["requires_updates"].setdefault(updates[fn][0], set()).add(f"{user}: {dll_low}!{fn}")
-            return None
-        if fn in deny:
-            return f"{dll_low}!{fn} needs {deny[fn][0]}"
-        # kernel32's Rtl* exports are forwarders to ntdll; the app-local api-ms-win-core-rtlsupport forwarder points
-        # at ntdll directly, while win32metadata documents those functions for kernel32.
-        if (dll_low, fn) not in known and not (dll_low == "ntdll.dll" and ("kernel32.dll", fn) in known):
-            return (f"{dll_low}!{fn} is not documented for {dll_low} (win7-system-known.tsv) and not reviewed "
-                    "(win7-system-reviewed.tsv)")
-        return None
+        reason, update = system_import_problem(dll_low, fn, deny, updates, known)
+        if update:
+            report["requires_updates"].setdefault(update, set()).add(f"{user}: {dll_low}!{fn}")
+        return reason
 
     def check_export(importer, target, dll_low, fn, depth):
         """None if fn (a name or "#ordinal") of the bundled target resolves to a final export, else the reason."""

@@ -82,6 +82,14 @@ jobs:
         python -m pip install --require-hashes -r deploy/win7/pecheck/requirements.txt
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+    # Rule 3 unit tests: every exception (update exports, the ntdll Rtl aliases, reviewed imports) holds only for
+    # its exact DLL and function.
+    - name: 'Checker rule tests'
+      shell: pwsh
+      run: |
+        python -I deploy/win7/pecheck/test_check_win7_imports.py -v
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
     # Negative and positive controls: the checker must reject what Windows 7 cannot load and pass what it can.
     - name: 'Checker self-test'
       shell: pwsh

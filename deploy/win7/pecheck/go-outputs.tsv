@@ -1,6 +1,7 @@
 # Go outputs of the Windows 7 bundle and the go-legacy-win7 version each must be built with (the "go" line of
 # its build info). The normal build uses stock go1.26.0 for the first two, so a missed toolchain swap shows.
-# go1.27.4 is the same number as the normal build's stock Go: for amnezia_xray.dll the SystemFunction036 check,
+# go1.27.4 is the same number as the normal build's stock Go: for amnezia_xray.dll the go-legacy-win7 runtime
+# fingerprint of check_win7_imports.py (the runtime's own message "neither ProcessPrng nor RtlGenRandom found"),
 # the Conan graph check of the workflow and GOTOOLCHAIN=local carry the proof.
 tunnel.dll        go1.26.11
 tun2socks.exe     go1.26.11
