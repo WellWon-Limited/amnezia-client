@@ -167,6 +167,17 @@ class Xray : Protocol() {
             statsWanted = session != null && UpstreamStatsPlan.wantsStats(config) &&
                 LibXray.TribeStatsABI == TRIBE_STATS_ABI && XrayStatsConfig.merge(xrayJsonConfig)
             proxyMeter.reset()
+            // AVPN (Android userspace RU split, §28 on Android; XrayDirectSplit.kt): an own start with "directSplit"
+            // carries the RU list as the core's rule (freedom "tribe-direct" last, one ip rule first) - never a provider
+            // session. No list or no valid range = nothing added, all traffic through the tunnel, the start goes on.
+            val directRanges = XrayDirectSplit.apply(config, xrayJsonConfig, upstreamSession = session != null) {
+                XrayDirectSplit.readListFile(context.filesDir)
+            }
+            if (directRanges != XrayDirectSplit.NOT_WANTED) {
+                Log.i(TAG, "direct_split ranges=$directRanges")
+                // AVPN (review of PR #27, F1): the app's «sites go direct» fact follows what this start applied
+                XrayDirectSplit.recordApplied(context.filesDir, directRanges)
+            }
             val xrayConfig = parseConfig(config, xrayJsonConfig, upstreamSession = session != null)
 
             var xrayJsonConfigString = xrayJsonConfig.toString()

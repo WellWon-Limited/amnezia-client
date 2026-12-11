@@ -22,6 +22,8 @@
 #include <exception>
 #include <utility>
 
+#include "core/serviceEngine/DirectSplitList.h" // AVPN (review of PR #27, F1): the applied RU split of this session
+
 #ifdef Q_OS_MACOS
 static const QString tunName = "utun22";
 #else
@@ -241,6 +243,8 @@ void XrayProtocol::avpnPlacePendingBypass(quint64 session)
             return;
         qInfo().noquote() << "[xray] RU split: ranges on the uplink gateway after a network change"
                           << (done ? bypass.returnValue() : -1) << "of" << ranges.size();
+        if (done && bypass.returnValue() > 0) // AVPN (review of PR #27, F1): placed late - the fact turns true now
+            avpn::RuSplitAppliedStore::set(avpn::RuSplitApplied::Applied);
     });
 }
 #endif
@@ -592,6 +596,8 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                     }
                     const QStringList ranges = avpnXrayBypassRanges(m_rawConfig);
                     const QString uplinkGw = avpnXrayUplinkGateway();
+                    // AVPN (review of PR #27, F1): the engine's «sites go direct» fact follows what is placed here
+                    avpn::RuSplitAppliedStore::set(avpn::RuSplitApplied::NotApplied);
                     if (!dnsInTunnel) {
                         qWarning().noquote() << "[xray] RU split: off for this session - the resolvers' tunnel routes failed";
                     } else if (ranges.isEmpty()) {
@@ -609,6 +615,8 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                         if (ended()) return ErrorCode::NoError; // AVPN
                         qInfo().noquote() << "[xray] RU split: ranges on the uplink gateway" << (done ? bypass.returnValue() : -1)
                                           << "of" << ranges.size();
+                        if (done && bypass.returnValue() > 0) // AVPN (PR #27 F1)
+                            avpn::RuSplitAppliedStore::set(avpn::RuSplitApplied::Applied);
                     }
                 }
 #endif
@@ -660,8 +668,30 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                         qCritical() << "Failed to enable peer traffic";
                         return ErrorCode::InternalError;
                     }
-                } else
+                    // AVPN (review of PR #27, F1 + follow-ups): the engine's fact follows what the SERVICE did with the
+                    // ranges - startSession ran inside enablePeerTraffic: a refused peer transaction (kill switch), refused
+                    // ranges or no adapter LUID left no seeding session. Applied only once routes are really placed: right
+                    // here the seeding has not run yet (not applied); VpnConnectionTunnelControl::pollXrayRuntimeStatus
+                    // follows it from then on (a refused deferred permit = not applied). No ranges handed = a full tunnel.
+                    if (m_routeMode == amnezia::RouteMode::VpnAllExceptSites) {
+                        bool placed = false;
+                        bool seeding = false;
+                        if (!avpnRanges.isEmpty()) {
+                            auto split = iface->xrayRuntimeStatus(QString());
+                            if (split.waitForFinished()) {
+                                placed = avpn::winxray::splitPlaced(split.returnValue());
+                                seeding = avpn::winxray::splitSeeding(split.returnValue());
+                            }
+                        }
+                        if (!avpnRanges.isEmpty() && !seeding)
+                            qWarning().noquote() << "[xray] RU split: the service seeds no range for this session - full tunnel";
+                        avpn::RuSplitAppliedStore::set(placed ? avpn::RuSplitApplied::Applied : avpn::RuSplitApplied::NotApplied);
+                    }
+                } else {
                     qWarning() << "Failed to get adapter indexes. Split-tunneling disabled";
+                    if (m_routeMode == amnezia::RouteMode::VpnAllExceptSites) // AVPN (PR #27 F1)
+                        avpn::RuSplitAppliedStore::set(avpn::RuSplitApplied::NotApplied);
+                }
 #endif
                 return ErrorCode::NoError;
             },

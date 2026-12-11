@@ -54,6 +54,7 @@ class QNetworkAccessManager;
 namespace avpn {
 
 class QualityProbe; // AVPN: app-layer RTT-проба через туннель (QualityProbe.h)
+struct BypassLists; // AVPN Android userspace split: the seed's snapshot (BypassListTypes.h)
 class ServiceProbe; // AVPN: проба доступности сервисов (Telegram/YouTube) через туннель (ServiceProbe.h)
 class IRttProbe;    // AVPN (выбор по скорости): прямой RTT до нод off-tunnel (IRttProbe.h / RttProbeIcmp)
 class BenchRunner;  // AVPN (панель администратора): in-app бенч соединения (BenchRunner.h)
@@ -286,7 +287,13 @@ class AvpnEngineQml : public QObject {
     // Whether the mode's sites go directly on this device (RouteBudget.h: the route budget is not 0 - false only on Android
     // 13+ at N = 0, where the apps layer alone works): the main screen's caption says so. The budget can change with the
     // server's number (and a developer build's control file): notified with the value.
+    // Android userspace split (DirectSplitList.h): also true while the running session sends the sites direct inside the
+    // core (no OS route) - ruSitesDirectNow below.
     Q_PROPERTY(bool bypassSitesDirect READ bypassSitesDirect NOTIFY bypassMasterOnChanged)
+    // The live fact «RU sites go direct in this session» (every platform; DirectSplitList.h sessionSitesDirect): connected
+    // and the running start's split carries the sites list. The main screen's caption «Российские сайты работают даже с
+    // VPN» shows exactly then. Notified with bypassMasterOnChanged when it flips.
+    Q_PROPERTY(bool ruSitesDirectNow READ ruSitesDirectNow NOTIFY bypassMasterOnChanged)
     // AVPN two tiers (plan 2026-12-02-premium-tiers.md 18.12): the tier's right to «Доступ к сайтам РФ» - the server's
     // access.features.ru_direct, stored (BypassMaster.h kRuDirectKey), true when the server sends none. The card shows
     // a lock when false; the switch (bypassMasterOn) is kept and the mode returns by itself with the right.
@@ -941,7 +948,13 @@ public:
     Q_INVOKABLE void setBypassMasterOn(bool on);
     // The switch's value (avpn::bypassMasterOn, BypassMaster.h): the stored key, on when absent.
     bool bypassMasterOn() const;
-    bool bypassSitesDirect() const; // avpn::bypassRouteBudgetHere() != 0
+    bool bypassSitesDirect() const; // avpn::bypassRouteBudgetHere() != 0 || ruSitesDirectNow()
+    bool ruSitesDirectNow() const;
+#if defined(Q_OS_ANDROID)
+    // Android userspace split (DirectSplitList.h): the seed's full list as a file; no-op with the server switch off.
+    void rebuildDirectSplitList(bool modeOn, bool liAutoOn, const avpn::BypassLists &bl);
+    void refreshDirectSplitList(); // the same with the inputs read now (switch changes, config applied)
+#endif
     // «Доступ к сайтам РФ», Android layer 1 (RuApps.h): the listed Russian apps excluded from the tunnel while the mode
     // is on, stored as upstream's per-app split; no app excluded while it is off. No-op off Android.
     void applyRuBypassApps(bool masterOn);
@@ -1845,6 +1858,10 @@ private:
     QList<QHostAddress>          m_apiHostIps;
     QHash<QString, QStringList>  m_apiHostIpsByHost;          // AVPN Scanner: the same IPs per host (knownHostIps)
     QStringList                  m_apiCarveHostsAsked;        // review F4: every host resolveApiCarveHosts was asked for
+    void refreshRuSitesDirectNow(const QString &st); // the live fact from the running start's applied result (every change, every tick)
+    QString                      m_lastDirectSplitStamp; // AVPN Android userspace split: the stamp of the written list file
+    bool                         m_directSplitListsLoaded = false; // R1: the signed list of this process loaded (constructor)
+    bool                         m_ruSitesDirectNow = false; // the live «RU sites go direct in this session» (DirectSplitList.h)
     QString                      m_lastBypassSeedStamp; // AVPN: стамп последнего доехавшего сева АнтиВПН (BypassSeedStamp.h) — скип пересева при неизменных входах
     bool                         m_busy = false;
     // AVPN (macOS, beachball-фикс): установка root-демона идёт в фоновом потоке; флаг гейтит

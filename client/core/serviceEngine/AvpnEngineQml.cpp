@@ -79,6 +79,7 @@
 #include "RouteBudget.h"          // AVPN «Доступ к сайтам РФ»: the platform's route budget of the split
 #include "RouteReduce.h"          // AVPN «Доступ к сайтам РФ»: the split list cut to that budget (a subset)
 #include "RuApps.h"               // AVPN «Доступ к сайтам РФ», Android layer 1: Russian apps outside the tunnel
+#include "DirectSplitList.h"      // AVPN Android userspace split: the list file and the live «sites go direct» fact
 #include <QHostInfo>              // AVPN RU-direct: async-резолв хоста API для carve-out
 #include <QPointer>               // AVPN (разбор 2026-09-23): колбэк истечения фонового времени iOS
 #include "LegalDocs.h"            // AVPN in-app Legal: URL/кэш/валидация Privacy/Terms
@@ -947,7 +948,8 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         [this] { return benchExtra().value(QStringLiteral("net_type")).toString(); },
         // round 59 review, finding 2: the RU-sites check follows the site routes - while RU sites go through the VPN
         // (Android 13+ at N = 0) it neither probes them nor reports their failures
-        [] { return avpn::bypassSitesOn(); },
+        // Android userspace split: also while this session sends the sites direct inside the core (no OS routes)
+        [this] { return avpn::ruSitesProbeDirect(avpn::bypassSitesOn(), m_ruSitesDirectNow); },
         this);
     connect(m_ruSentinel, &RuSplitSentinel::sitesStateChanged, this, &AvpnEngineQml::changed);
     // Release 147 (diagnosis 09.12): every report names the session it is about (transport, own or provider node, the
@@ -965,8 +967,16 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         });
     }
 #endif
+#if defined(Q_OS_ANDROID)
+    // Review of PR #27 (F2): the switch, the tier's right or the route budget changed - the list file follows at once.
+    connect(this, &AvpnEngineQml::bypassMasterOnChanged, this, [this] { refreshDirectSplitList(); });
+#endif
     connect(this, &AvpnEngineQml::changed, this, [this] {
         const QString st = state();
+        // The live fact «RU sites go direct in this session» (DirectSplitList.h sessionSitesDirect, every platform): the
+        // main screen's caption, and on Android where the sites go direct without OS routes (the userspace split). Before
+        // the RU-sites check so its connected edge sees the fresh value.
+        refreshRuSitesDirectNow(st);
         if (m_ruSentinel)
             m_ruSentinel->onTunnelStateChanged(st);
         if (m_docPhase == DoctorPhase::Idle) // во время Доктора фаза "doctor" приоритетнее
@@ -1442,8 +1452,22 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     connect(m_configSvc, &avpn::ConfigService::activeEdgeChanged,
             m_bypassListSvc, &avpn::BypassListService::setBaseUrl);
 
+#if defined(Q_OS_ANDROID)
+    // Review of PR #27 (F2) + follow-up (R1): the list file follows the server switch and the signed list at once. After
+    // BypassListService's own configApplied handler (connected just above: it may turn the remote list off), and on
+    // every list it applies (the LKG at its start, each fetch).
+    connect(m_configSvc, &avpn::ConfigService::configApplied, this,
+            [this] { refreshDirectSplitList(); }); // features.android_userspace_split may have changed
+    connect(m_bypassListSvc, &avpn::BypassListService::listsApplied, this, [this] { refreshDirectSplitList(); });
+#endif
     m_configSvc->start();
     m_bypassListSvc->start();
+#if defined(Q_OS_ANDROID)
+    // R1: the signed list (its LKG) is loaded now, or there is none - the compiled defaults are then the source, as for
+    // the route seed. From here a refresh may write the list.
+    m_directSplitListsLoaded = true;
+    refreshDirectSplitList();
+#endif
 
     // AVPN (Task 7): таймер авто-паузы «для покупок». Одноразовый: истёк → бездействие → resume.
     m_pauseTimer.setSingleShot(true);
@@ -4912,6 +4936,9 @@ void AvpnEngineQml::onTick()
     // relaunch the session metadata often arrives after the first Connected (the card had no server name, the
     // Scanner showed «VPN не подключён»).
     identifyAdoptedSession();
+    // Final follow-up of PR #27 review (F1, R3): the RU split's applied result can change without an engine change (the
+    // Windows service's seeding, an Android Always-on restart) - the live fact follows it on every tick.
+    refreshRuSitesDirectNow(state());
     // AVPN upstream nodes: the lease owner's due work (macOS renewals, a provisional seat's retries and
     // deadline) and the standby pack's refresh ride on this existing tick - no timer of their own. Before
     // the health gates: a renewal is due whatever the health sampling does.
@@ -10566,6 +10593,39 @@ bool AvpnEngineQml::autoPauseEnabled() const
     return s.value(QStringLiteral("AvpnSettings/autoPauseRu"), true).toBool();
 }
 
+// AVPN (Android userspace split, DirectSplitList.h): the seed's compiled groups and the per-group fallback rule at file
+// scope - the route seed (applyRuBypassSplit) and the direct split list file (rebuildDirectSplitList) read the same
+// sources, so the list in the core's rule can never differ from the routes' list. Comments on what each range is: below,
+// where the seed uses them.
+static const char *const kBypassExtra[] = {
+    "216.239.38.0/24", // Google (QUIC 443) — Госуслуги attestation/Firebase-класс
+    "8.6.112.0/24",    // Level3 (TLS 443)  — Госуслуги телеметрия/анти-фрод (POST ~1.5КБ)
+};
+static const char *const kLiAutoCidrs[] = {
+    "175.12.90.0/24",   // api-app.lixiang.com — КОМАНДЫ АВТО (CT Centralsouth AS151823)
+    "183.60.227.0/24",  // api-app.lixiang.com — КОМАНДЫ АВТО (CHINANET Guangdong IDC AS134763)
+    "103.103.244.0/24", // id.lixiang.com + account.lixiang.com — ЛОГИН/SSO (AS151373, РФ-вид)
+    "180.76.97.0/24",   // api.lixiang.com — general API (Baidu AS38365)
+    "106.13.244.0/23",  // likey-open/mindgpt/manage.chehejia.com — open-API apisix (CHINANET-IDC-BJ AS23724)
+    "106.12.251.0/24",  // ssai-apis.chehejia.com — AI/ASR API (CHINANET Nanjing AS134756)
+    "114.111.24.0/24",  // lianshan.lixiang.com / mindgpt — apisix gw (CT Hebei AS140903)
+    "193.118.54.0/24",  // account.lixiang.com — заграничный GSLB-edge логина, запасной (Zenlayer AS21859)
+};
+
+// Task 10 per-group fallback: the server's group when the snapshot is valid AND the group is not empty, else the
+// compiled one (an empty server group means "no override", never "switch the group off").
+template <size_t N>
+static QStringList seedGroup(bool useRemote, const QStringList &remote, const char *const (&fallback)[N], bool *usedRemote)
+{
+    *usedRemote = useRemote && !remote.isEmpty();
+    if (*usedRemote)
+        return remote;
+    QStringList out;
+    for (const char *cidr : fallback)
+        out << QString::fromLatin1(cidr);
+    return out;
+}
+
 // AVPN RU-direct: сев split-tunnel под единый тумблер «Доступ к сайтам РФ» (its effective value: BypassMaster.h;
 // off by default on Android 13+). Зовётся из guardedStart ПЕРЕД коннектом → конфиг готов к appendSplitTunnelingConfig. Сеет ВЕСЬ рунет
 // CIDR в режим VpnAllExceptSites → рунет мимо туннеля (реальный РФ-IP). Домены отсекает сам движок,
@@ -10610,6 +10670,12 @@ void AvpnEngineQml::applyRuBypassSplit()
     // гасится ВНУТРИ BypassListService (пустой invalid снапшот) ⇒ здесь достаточно bl.valid.
     const avpn::BypassLists bl = avpn::BypassListStore::get();
     const bool useRemote = bl.valid;
+#if defined(Q_OS_ANDROID)
+    // Android userspace split (DirectSplitList.h, features.android_userspace_split): the full list as a file, before
+    // any early return below - one list for every session, never cut to the route budget; with the switch off nothing
+    // is written and nothing below changes.
+    rebuildDirectSplitList(masterOn, liAutoOn, bl);
+#endif
     // AVPN (T2, аудит 2026-07-02): здесь — только СЕВ списка (и активное ВЫКЛ, если ОБА тумблера OFF,
     // иначе прежний seed продолжил бы исключать трафик). Вкл/выкл сплита под РФ-ноду решается ПО
     // ФАКТИЧЕСКОЙ ноде в VpnConnectionTunnelControl::up() (покрывает failover/авто-RU-fallback/мёртвый
@@ -10664,19 +10730,12 @@ void AvpnEngineQml::applyRuBypassSplit()
         // ⚠️ НЕ добавлять сюда CIDR, куда резолвятся эндпоинты НАШИХ проб (ServiceProbe/QualityProbe):
         // 216.239.38.0/24 уже накрывал youtubei.googleapis.com (216.239.38.223) → резолв YouTube-пробы уходил
         // мимо туннеля через РФ и таймаутился → «вечно серый чип» (2026-07-03; проба ушла на www.youtube.com).
-        static const char *const kBypassExtra[] = {
-            "216.239.38.0/24", // Google (QUIC 443) — Госуслуги attestation/Firebase-класс
-            "8.6.112.0/24",    // Level3 (TLS 443)  — Госуслуги телеметрия/анти-фрод (POST ~1.5КБ)
-        };
+        // (kBypassExtra: file scope above, shared with the direct split list.)
         // AVPN Task 10: foreign-эндпоинты — серверные (bl.bypassExtra) при валидном снапшоте И
         // непустые (сервер может курировать список, но пусто = "нет override", НЕ "выключить
         // Госуслуги-carve" — иначе пустое поле на сервере молча гасило бы вкомпиленный дефолт).
         // Массив выше остаётся вкомпиленным фолбэком на офлайн/первый запуск/kill-switch/пустой ответ.
-        QStringList extraFallback;
-        for (const char *cidr : kBypassExtra)
-            extraFallback << QString::fromLatin1(cidr);
-        usedRemoteExtra = useRemote && !bl.bypassExtra.isEmpty();
-        const QStringList bypassExtra = usedRemoteExtra ? bl.bypassExtra : extraFallback;
+        const QStringList bypassExtra = seedGroup(useRemote, bl.bypassExtra, kBypassExtra, &usedRemoteExtra);
         for (const QString &cidr : bypassExtra)
             sites.insert(cidr, {cidr});
         fixedGroups << bypassExtra;
@@ -10690,25 +10749,12 @@ void AvpnEngineQml::applyRuBypassSplit()
     // инфра из РФ и так direct). Хост команд api-app.lixiang.com за GSLB Baidu — при протухании регенерить
     // (см. gen-скрипт в HARVEST-доке). НЕ брать announced-префикс целиком (там /18–/23 carrier — пол-Китая).
     if (liAutoOn) {
-        static const char *const kLiAutoCidrs[] = {
-            "175.12.90.0/24",   // api-app.lixiang.com — КОМАНДЫ АВТО (CT Centralsouth AS151823)
-            "183.60.227.0/24",  // api-app.lixiang.com — КОМАНДЫ АВТО (CHINANET Guangdong IDC AS134763)
-            "103.103.244.0/24", // id.lixiang.com + account.lixiang.com — ЛОГИН/SSO (AS151373, РФ-вид)
-            "180.76.97.0/24",   // api.lixiang.com — general API (Baidu AS38365)
-            "106.13.244.0/23",  // likey-open/mindgpt/manage.chehejia.com — open-API apisix (CHINANET-IDC-BJ AS23724)
-            "106.12.251.0/24",  // ssai-apis.chehejia.com — AI/ASR API (CHINANET Nanjing AS134756)
-            "114.111.24.0/24",  // lianshan.lixiang.com / mindgpt — apisix gw (CT Hebei AS140903)
-            "193.118.54.0/24",  // account.lixiang.com — заграничный GSLB-edge логина, запасной (Zenlayer AS21859)
-        };
+        // (kLiAutoCidrs: file scope above, shared with the direct split list.)
         // AVPN Task 10: Li Auto CIDR — серверные (bl.cnLiAutoCidrs) при валидном снапшоте И
         // непустые (та же политика "пусто = нет override" — сервер может курировать список Li Auto,
         // но пустое поле не должно молча гасить вкомпиленный дефолт при живом фолбэке).
         // Массив выше — вкомпиленный фолбэк на офлайн/первый запуск/kill-switch/пустой ответ.
-        QStringList liAutoFallback;
-        for (const char *cidr : kLiAutoCidrs)
-            liAutoFallback << QString::fromLatin1(cidr);
-        usedRemoteLiAuto = useRemote && !bl.cnLiAutoCidrs.isEmpty();
-        const QStringList liAuto = usedRemoteLiAuto ? bl.cnLiAutoCidrs : liAutoFallback;
+        const QStringList liAuto = seedGroup(useRemote, bl.cnLiAutoCidrs, kLiAutoCidrs, &usedRemoteLiAuto);
         for (const QString &cidr : liAuto)
             sites.insert(cidr, {cidr});
         fixedGroups << liAuto;
@@ -10789,10 +10835,128 @@ bool AvpnEngineQml::bypassMasterOn() const
     return avpn::bypassMasterOn();
 }
 
+// The live fact «RU sites go direct in this session» (DirectSplitList.h liveSitesDirect, every platform): the main
+// screen's caption, the Doctor's RU stages and the RU-sites check. Called on every engine change and on every health tick
+// (the applied result can change without one: a Windows service seeding in the background, an Android Always-on restart
+// of the tunnel the app did not start). Review of PR #27 (F1): the APPLIED result of the running start, not the decision
+// before it. Final follow-up (R3): on Android and iOS the tunnel side's applied file is read on EVERY call while connected
+// - never a cached first answer: a replay by the system rewrites it (Xray.kt writes each start that asked, -1 included),
+// and the app removes it before each start it makes. Windows: VpnConnectionTunnelControl::pollXrayRuntimeStatus follows
+// the service's seeding (F1 of the final follow-up); macOS: XrayProtocol.
+void AvpnEngineQml::refreshRuSitesDirectNow(const QString &st)
+{
+    const bool connected = st == QLatin1String("connected");
+    const QJsonObject rep = m_tunnel.lastConfigReport();
+#if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
+    // Android: also a session this process did not start (empty report: the app's process restarted while the service
+    // kept the tunnel; review F3) - the file then belongs to the running session.
+#if defined(Q_OS_ANDROID)
+    const bool adopted = rep.isEmpty();
+#else
+    const bool adopted = false;
+#endif
+    if (connected && (adopted || rep.value(QStringLiteral("userspace_split")).toBool())) {
+#if defined(Q_OS_ANDROID)
+        const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+#else
+        const QString dir = TribeJournalIos_appGroupDir();
+#endif
+        std::optional<QByteArray> text;
+        QFile f(dir + QLatin1Char('/') + QLatin1String(avpn::kDirectSplitAppliedFile));
+        if (!dir.isEmpty() && f.open(QIODevice::ReadOnly))
+            text = f.read(64);
+        avpn::RuSplitAppliedStore::set(avpn::appliedFromFile(text, adopted));
+    }
+#endif
+    const bool direct = connected && avpn::liveSitesDirect(rep, avpn::RuSplitAppliedStore::get(), avpn::bypassModeOn());
+    if (direct != m_ruSitesDirectNow) {
+        m_ruSitesDirectNow = direct;
+        emit bypassMasterOnChanged();
+    }
+}
+
 bool AvpnEngineQml::bypassSitesDirect() const
 {
-    return avpn::bypassRouteBudgetHere() != 0;
+    return avpn::bypassRouteBudgetHere() != 0 || m_ruSitesDirectNow;
 }
+
+bool AvpnEngineQml::ruSitesDirectNow() const
+{
+    return m_ruSitesDirectNow;
+}
+
+#if defined(Q_OS_ANDROID)
+// AVPN Android userspace split (CONNECT-INVARIANTS §28 on Android; DirectSplitList.h): the seed's full list - the RU
+// sites list with its foreign endpoints while the mode is on, the Li Auto ranges while that switch is on, the control
+// plane carved out exactly as for the routes - written to <files dir>/direct-split.txt for the tunnel to read (an own
+// Xray start puts it into the core's rule, XrayDirectSplit.kt). Never cut to the route budget: no route is made of it.
+// The server switch off (or both switches off): nothing written, the state cleared - no start can take the core
+// mechanism. Skipped when the inputs are those of the last written list (the same stamp as the seed's).
+void AvpnEngineQml::rebuildDirectSplitList(bool modeOn, bool liAutoOn, const avpn::BypassLists &bl)
+{
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    const QString path = dir + QLatin1Char('/') + QLatin1String(avpn::kDirectSplitListFile);
+    if (!avpn::directSplitWanted(avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false), modeOn, liAutoOn)) {
+        // Review of PR #27 (F2): the file is the tunnel's authorization - the service saves the last start's envelope
+        // and an Always-on / system restart replays its directSplit = "1" without the app. With the switch (or both
+        // switches) off, no list may stay on disk: the replay then finds none and runs everything through the VPN.
+        // Follow-up review (F2): a removal that fails truncates the file - an empty list authorizes nothing.
+        if (!avpn::revokeDirectSplitListFile(path))
+            qWarning("[AVPN bypass] direct split list: the old file could neither be removed nor emptied");
+        avpn::DirectSplitListStore::clear();
+        m_lastDirectSplitStamp.clear();
+        return;
+    }
+    const QString stamp = avpn::bypassSeedStamp(modeOn, liAutoOn, bl.valid, bl.version, apiCarveIps());
+    if (stamp == m_lastDirectSplitStamp && avpn::DirectSplitListStore::get().written)
+        return;
+    QMap<QString, QStringList> sites;
+    bool usedRemote = false;
+    if (modeOn) {
+        const QStringList ru = bl.valid ? bl.ruCidrs : avpn::ruPrefixes(); // the seed's RU source
+        for (const QString &cidr : ru)
+            sites.insert(cidr, {cidr});
+        for (const QString &cidr : seedGroup(bl.valid, bl.bypassExtra, kBypassExtra, &usedRemote))
+            sites.insert(cidr, {cidr});
+    }
+    if (liAutoOn) {
+        for (const QString &cidr : seedGroup(bl.valid, bl.cnLiAutoCidrs, kLiAutoCidrs, &usedRemote))
+            sites.insert(cidr, {cidr});
+    }
+    rebuildApiCarveOut(sites);
+    const QByteArray text = avpn::directSplitListText(sites.keys());
+    QDir().mkpath(dir);
+    const bool ok = avpn::writeDirectSplitListFile(path, text);
+    if (!ok && !avpn::revokeDirectSplitListFile(path)) // a list that does not match the switches must not outlive a failed write (F2)
+        qWarning("[AVPN bypass] direct split list: a failed write left the old file");
+    avpn::DirectSplitListState st;
+    st.written = ok;
+    st.ranges = ok ? avpn::directSplitListLines(text) : 0;
+    st.sites = modeOn;
+    st.liAuto = liAutoOn;
+    avpn::DirectSplitListStore::set(st);
+    m_lastDirectSplitStamp = ok ? stamp : QString();
+    qInfo("[AVPN bypass] direct split list ranges=%d written=%d (sites=%d liauto=%d) v=%d", st.ranges, ok ? 1 : 0,
+          modeOn ? 1 : 0, liAutoOn ? 1 : 0, bl.valid ? bl.version : -1);
+}
+
+// Review of PR #27 (F2): the list file follows every change of its inputs at once - the switch, Li Auto, the tier's right
+// (bypassMasterOnChanged / reapplyBypass) and the server switch (configApplied) - not only the next connect, so a
+// replay of the saved envelope by the system never reads a list the user or the server has turned off.
+void AvpnEngineQml::refreshDirectSplitList()
+{
+    const QSettings s;
+    const bool modeOn = avpn::bypassModeOn(s);
+    const bool liAutoOn = s.value(QStringLiteral("AvpnBypass/liAutoOn"), true).toBool();
+    // Follow-up review of PR #27 (R1): until this process loaded the signed list (the constructor, after
+    // BypassListService::start) only the removal runs - a write then would put the compiled defaults over the server's list.
+    if (!avpn::directSplitRefreshMayRun(m_directSplitListsLoaded,
+                                        avpn::directSplitWanted(avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false),
+                                                                modeOn, liAutoOn)))
+        return;
+    rebuildDirectSplitList(modeOn, liAutoOn, avpn::BypassListStore::get());
+}
+#endif
 
 // AVPN «Доступ к сайтам РФ», Android layer 1 (RuApps.h, owner 26.11): the listed Russian apps (ru_apps.h) excluded from
 // the tunnel while the mode is on - on every Android version, at no route cost. Stored as upstream's per-app split (all
@@ -10908,6 +11072,9 @@ void AvpnEngineQml::setBypassDnsFwdOn(bool on)
 
 void AvpnEngineQml::reapplyBypass()
 {
+#if defined(Q_OS_ANDROID)
+    refreshDirectSplitList(); // the list file follows the switches even while offline (review of PR #27, F2)
+#endif
     if (!m_wantConnected)
         return;
     m_needsRestart = true;
@@ -12985,7 +13152,7 @@ void AvpnEngineQml::docDirectSpeed(double down, int idle, int loaded, bool colla
     bool masterOn = false;
     {
         QSettings st;
-        masterOn = avpn::bypassSitesOn(st); // the site routes (round 59 review, finding 2)
+        masterOn = avpn::ruSitesProbeDirect(avpn::bypassSitesOn(st), m_ruSitesDirectNow); // the site routes or the core split (PR #27 F3)
     }
     if (!suspicious || url.isEmpty() || !masterOn) {
         docStageDone(doctor::speedStage(down, idle, loaded, collapsed, -1));
@@ -13032,7 +13199,7 @@ void AvpnEngineQml::docStartRuSplit()
     {
         QSettings st;
         modeOn = avpn::bypassModeOn(st);    // the mode in force: the switch and the tier's right (AVPN 02.12.2026: the stage tells off from apps-only)
-        masterOn = avpn::bypassSitesOn(st); // the site routes (round 59 review, finding 2)
+        masterOn = avpn::ruSitesProbeDirect(avpn::bypassSitesOn(st), m_ruSitesDirectNow); // the site routes or the core split (PR #27 F3)
     }
     if (!masterOn) {
         // the switch on with no site routes (Android 13+, budget 0): only the Russian apps go directly - not "off"
