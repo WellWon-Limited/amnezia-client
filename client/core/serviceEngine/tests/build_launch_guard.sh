@@ -19,3 +19,7 @@ echo ">>> сборка ок: $OUT"
 clang++ -std=c++17 -fPIC -include arm_acle.h -DMACOS_NE -fsyntax-only \
   -I"$QT/include" -I"$QT/lib/QtCore.framework/Headers" -F"$QT/lib" "$HERE/../LaunchGuard.cpp"
 echo ">>> LaunchGuard.cpp компилируется под MACOS_NE (no-op ветка)"
+# The macOS desktop branch (rollback/disarm, AvpnLaunchRefs.h) has to compile too.
+clang++ -std=c++17 -fPIC -include arm_acle.h -fsyntax-only \
+  -I"$QT/include" -I"$QT/lib/QtCore.framework/Headers" -F"$QT/lib" -I"$HERE/../../.." "$HERE/../LaunchGuard.cpp"
+echo ">>> LaunchGuard.cpp компилируется под macOS desktop"

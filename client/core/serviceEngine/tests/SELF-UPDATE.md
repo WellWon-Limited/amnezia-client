@@ -51,6 +51,50 @@ is older, and refuses when there is none. The prepare script refuses any target 
 as a backstop. `launch_guard_check` covers the decision, `test_self_update.py` the refusal and the
 `"installed"` record.
 
+Kept copy unlaunchable (151+, 11.12.2026): the 150 handover only helps when the kept copy itself is 150+; an
+older kept copy runs its old updater and loops. Checked on the office Mac mini (macOS 26.6.2) with a dummy app:
+after the finisher's swap, a Dock tile, a login item (BTM "app" item and a legacy session item) and "open by
+bundle id" all still resolve to the installed path - bookmarks resolve by path first while something is there.
+What does reach the kept copy: Spotlight indexes `state/previous.app` as an application (bundle id
+hk.wellwon.vpn, shown as "previous"), and once it has been started it gets a LaunchServices record and can be
+pinned / listed in recent apps / reopened at login. So the copy itself must not be an app:
+- the finisher keeps the previous version as `state/previous.kept` (a folder: Spotlight sees `public.folder`,
+  LaunchServices does not register it, `open` shows it in Finder); `codesign --verify` and the notarization
+  check work on it unchanged, `rollback.sh` moves it back to the install path where it is an .app again
+  (and keeps the failed version as `failed.kept`); both scripts still accept the old `previous.app`;
+- one selection rule for the rollback source, used by the UI (`readPrevious`), the crash-loop check,
+  `rollback.sh` and `disarm.sh` (`launchguard::selectPreviousCopy`, `select_previous` in shell): the copy
+  `previous.json` names (its folder resolved to the state dir - `..` and symlinks, `pwd -P` / canonicalFilePath -
+  and the name previous.kept or previous.app), else with both present the higher CFBundleVersion (versions only
+  grow, so the newer kept copy is the last good one; tie: previous.kept), else whichever exists. Records are written
+  with the canonical path. LaunchGuard is the one decider: it passes its pick to `disarm.sh` ($4) and `rollback.sh`
+  ($8); the shell rule runs only when a script is started without it (the finisher's watchdog), so a damaged
+  `previous.json` that Qt rejects but `grep` still reads cannot make them disagree. `test_launch_guard.py` PreviousSelectionCrossCheck runs the same state dirs through the
+  C++ rule and the shell and checks that disarm keeps and rollback restores that very version;
+- after the installed app confirms, `LaunchGuard::disarmKeptCopies` repairs - only our notarized Developer ID
+  build (a dev build copied to /Applications is Developer ID signed but not notarized), only at the recorded install
+  path, or without a record at a writable, not translocated location. It heals Dock tiles and login items pointing
+  into the state dir (`platforms/macos/AvpnLaunchRefs.mm`; the Dock is restarted only when a tile changed; macOS
+  keeps one login item per app, so the intent - installed app + hidden flag - is written to
+  `loginitem.pending` first, the stale items of one snapshot are removed, the installed one inserted and verified
+  in a fresh snapshot, the old one put back if that fails; the record is cleared only when a snapshot shows the
+  INSTALLED app, so even a failed insert AND restore is repaired at the next start). While a login item may still
+  point into the state dir (or a repair is pending), disarm.sh gets "refs-open" and parks a copy that is not the
+  rollback source as `stale.kept` instead of deleting it - the item's bookmark follows it there and the next start
+  still finds and repairs it; `stale.kept` is deleted on a later start with "refs-clear" and runs `disarm.sh`: `lsregister -u` for each leftover `previous.app` /
+  `failed.app`, rename to `*.kept` (or drop a stray `previous.app` when the record names `previous.kept`),
+  `previous.json` path updated, `lsregister -f` for the installed app; a failed `-f` leaves `disarm.retry` so
+  the next confirmed start repeats it. Spotlight (and `mdls`) may keep calling the renamed folder an application
+  for a while (stale index), but opening it goes to Finder and no Tribe process starts (checked on the Mac mini).
+
+```sh
+bash client/core/serviceEngine/tests/build_launch_refs.sh   # Dock heal on a scratch prefs domain, ARC and non-ARC
+```
+
+`launch_guard_check` covers the pure decisions (store paths, candidates, who may disarm, what points into the
+state dir); `test_launch_guard.py` runs every rollback test on both layouts plus `disarm.sh`;
+`test_self_update.py` checks that the finisher leaves no .app in the state dir.
+
 The config refresh test uses a loopback HTTP server and in-memory storage. It checks
 that a running macOS client discovers a changed recommended version without an app
 restart and that slow requests do not overlap. The production interval is 15 minutes.
