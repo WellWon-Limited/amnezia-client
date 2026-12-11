@@ -53,7 +53,8 @@ class AwgGo(ConanFile):
         basic_layout(self, build_folder=".")
 
     def build_requirements(self):
-        self.tool_requires("go/1.26.0")
+        # Go 1.26.12 (11.12.2026): the 1.26 line's security releases; 1.26.0 had 54 stdlib advisories.
+        self.tool_requires("go/1.26.12")
 
     def config_options(self):
         if self.settings.os == "Windows":
