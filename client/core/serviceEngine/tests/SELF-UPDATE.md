@@ -62,11 +62,19 @@ pinned / listed in recent apps / reopened at login. So the copy itself must not 
   LaunchServices does not register it, `open` shows it in Finder); `codesign --verify` and the notarization
   check work on it unchanged, `rollback.sh` moves it back to the install path where it is an .app again
   (and keeps the failed version as `failed.kept`); both scripts still accept the old `previous.app`;
-- after the installed app confirms, `LaunchGuard::disarmKeptCopies` (only an installed copy, never a kept copy
-  or a dev build) heals Dock tiles and login items pointing into the state dir
-  (`platforms/macos/AvpnLaunchRefs.mm`; the Dock is restarted only when a tile changed) and runs `disarm.sh`:
-  `lsregister -u` for each leftover `previous.app` / `failed.app`, rename to `*.kept`, `previous.json`
-  path updated, `lsregister -f` for the installed app.
+- one selection rule for the rollback source, used by the UI (`readPrevious`), the crash-loop check and
+  `rollback.sh` (`launchguard::selectPreviousCopy`): the copy `previous.json` names, else `previous.kept`,
+  else `previous.app` (both can exist when 150 is reinstalled over 151 and then updates);
+- after the installed app confirms, `LaunchGuard::disarmKeptCopies` repairs - only our notarized Developer ID
+  build (a dev build copied to /Applications is Developer ID signed but not notarized), only at the recorded install
+  path, or without a record at a writable, not translocated location. It heals Dock tiles and login items pointing
+  into the state dir (`platforms/macos/AvpnLaunchRefs.mm`; the Dock is restarted only when a tile changed; macOS
+  keeps one login item per app, so the stale item is removed, the installed one inserted and verified, and the old
+  one put back if that fails) and runs `disarm.sh`: `lsregister -u` for each leftover `previous.app` /
+  `failed.app`, rename to `*.kept` (or drop a stray `previous.app` when the record names `previous.kept`),
+  `previous.json` path updated, `lsregister -f` for the installed app; a failed `-f` leaves `disarm.retry` so
+  the next confirmed start repeats it. Spotlight may list the renamed folder as an application for a while (stale
+  index), but opening it goes to Finder.
 
 ```sh
 bash client/core/serviceEngine/tests/build_launch_refs.sh   # Dock heal on a scratch prefs domain, ARC and non-ARC

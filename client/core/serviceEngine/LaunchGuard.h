@@ -242,35 +242,42 @@ inline QString legacyKeptPath(const QString &stateDir, const QString &name)
     return QDir::cleanPath(stateDir) + QLatin1Char('/') + name + QStringLiteral(".app");
 }
 
-// Where the previous copy may be, in order: the path previous.json recorded (when it is inside the state dir),
-// the .kept store, the legacy .app. The caller takes the first that exists - disarm.sh renames the copy
-// asynchronously, so the recorded path can be one step behind.
-inline QStringList previousCopyCandidates(const QString &recordedPath, const QString &stateDir)
+// THE rule for which previous copy is the rollback source - the UI (readPrevious), the crash-loop check
+// (startNeedsRollback) and rollback.sh all follow it: the copy previous.json names (only the two canonical names
+// count) when it exists, else previous.kept, else previous.app. Empty = no rollback source. Review F1: with both
+// forms present (150 reinstalled over 151, then 150's finisher kept previous.app and recorded it), the record
+// decides, never the form.
+inline QString selectPreviousCopy(const QString &recordedPath, const QString &stateDir, bool keptExists,
+                                  bool legacyExists)
 {
-    QStringList out;
-    if (!recordedPath.isEmpty() && isKeptCopy(recordedPath, stateDir))
-        out << QDir::cleanPath(recordedPath);
-    for (const QString &p : { keptStorePath(stateDir, QStringLiteral("previous")),
-                              legacyKeptPath(stateDir, QStringLiteral("previous")) })
-        if (!out.contains(p))
-            out << p;
-    return out;
+    const QString kept = keptStorePath(stateDir, QStringLiteral("previous"));
+    const QString legacy = legacyKeptPath(stateDir, QStringLiteral("previous"));
+    const QString recorded = recordedPath.isEmpty() ? QString() : QDir::cleanPath(recordedPath);
+    if (recorded == kept && keptExists)
+        return kept;
+    if (recorded == legacy && legacyExists)
+        return legacy;
+    if (keptExists)
+        return kept;
+    return legacyExists ? legacy : QString();
 }
 
-// Only the installed app disarms kept copies and heals references: not a kept copy itself, and either the path
-// the finisher installed into (previous.json "installed") or an Applications folder. A dev build started from a
-// build tree must not re-register itself with LaunchServices or rewrite the Dock.
+// Only the installed release app disarms kept copies and heals references (review F2, F4):
+// - never a kept copy;
+// - only our notarized Developer ID build (releaseSigned, launchrefs::selfIsReleaseSigned): a dev build copied to
+//   /Applications/TribeVPN.app (BUILD-MACOS.md §4e) must not take over the Dock, login items or LaunchServices;
+// - when previous.json records where the finisher installed ("installed", 150+), only that path;
+// - without a record (a 147/149 finisher wrote previous.json), any location the updater could install into:
+//   the parent folder is writable (not a mounted DMG) and the copy is not App-Translocated.
 inline bool shouldDisarmKeptCopies(const QString &appPath, const QString &stateDir, const QString &recordedInstalled,
-                                   const QString &homeDir)
+                                   bool releaseSigned, bool parentWritable)
 {
-    if (appPath.isEmpty() || stateDir.isEmpty() || isKeptCopy(appPath, stateDir))
+    if (appPath.isEmpty() || stateDir.isEmpty() || isKeptCopy(appPath, stateDir) || !releaseSigned)
         return false;
     const QString app = QDir::cleanPath(appPath);
-    if (!recordedInstalled.isEmpty() && app == QDir::cleanPath(recordedInstalled))
-        return true;
-    if (app.startsWith(QLatin1String("/Applications/")))
-        return true;
-    return !homeDir.isEmpty() && app.startsWith(QDir::cleanPath(homeDir) + QStringLiteral("/Applications/"));
+    if (!recordedInstalled.isEmpty())
+        return app == QDir::cleanPath(recordedInstalled);
+    return parentWritable && !app.contains(QLatin1String("/AppTranslocation/"));
 }
 
 // A Dock tile / login item target (file URL string or plain path) inside the state dir.

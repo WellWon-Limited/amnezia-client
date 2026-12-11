@@ -41,6 +41,8 @@ elif name == "lsregister":
     # Records whether the bundle still existed when LaunchServices was told (-u must come before the rename).
     with (root / "lsregister").open("a") as f:
         f.write("%s %s exists=%s\n" % (args[0], args[-1], pathlib.Path(args[-1]).exists()))
+    if fault == "register" and args[0] == "-f": sys.exit(1)
+    if fault in ("register", "unregister") and args[0] == "-u": sys.exit(1)  # also "never registered"
 else:
     raise AssertionError(name)
 '''
@@ -211,6 +213,29 @@ class RollbackKeptStoreTests(RollbackScriptTests):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.dst / "version").read_text(), "old")
 
+    def test_one_selection_rule_when_both_forms_exist(self):
+        # Review F1: 150 reinstalled over 151 leaves previous.kept; 150's finisher then keeps previous.app and
+        # records it. The record decides (as readPrevious / startNeedsRollback do), never the form.
+        legacy = self.state / "previous.app"
+        (legacy / "Contents").mkdir(parents=True)
+        (legacy / "version").write_text("recorded")
+        self.set_plist(legacy, "5.1.78")
+        (self.state / "previous.json").write_text('{"version":"5.1.78","path":"%s","kept_at":1}\n' % legacy)
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.dst / "version").read_text(), "recorded")
+        self.assertIn('"to":"5.1.78"', (self.state / "rollback.json").read_text())
+        self.assertEqual((self.prev / "version").read_text(), "old")   # the unrecorded store is left alone
+
+    def test_no_record_prefers_the_store(self):
+        legacy = self.state / "previous.app"
+        (legacy / "Contents").mkdir(parents=True)
+        (legacy / "version").write_text("legacy")
+        self.set_plist(legacy, "5.1.78")
+        (self.state / "previous.json").unlink()
+        self.assertEqual(self.run_rollback().returncode, 0)
+        self.assertEqual((self.dst / "version").read_text(), "old")
+
     def test_old_failed_copy_in_either_form_is_replaced(self):
         for name in ("failed.app", "failed.kept"):
             (self.state / name / "Contents").mkdir(parents=True)
@@ -305,6 +330,37 @@ class DisarmScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.app / "version").read_text(), "old")
         self.assertEqual((self.state / "failed.kept" / "version").read_text(), "new")
+
+    def test_stale_app_next_to_the_recorded_store_is_removed(self):
+        # Review F1, the other order: the record names previous.kept, so an extra previous.app is never a rollback
+        # source; it goes (unregistered first) instead of replacing the recorded copy.
+        self.kept("previous.kept", "recorded")
+        self.kept("previous.app", "stray")
+        record = '{"version":"5.1.119","path":"%s","kept_at":7}\n' % (self.state / "previous.kept")
+        (self.state / "previous.json").write_text(record)
+        self.assertEqual(self.run_disarm().returncode, 0)
+        self.assertEqual((self.state / "previous.kept" / "version").read_text(), "recorded")
+        self.assertFalse((self.state / "previous.app").exists())
+        self.assertEqual((self.state / "previous.json").read_text(), record)
+        self.assertEqual(self.lsregister()[0], "-u %s exists=True" % (self.state / "previous.app"))
+
+    def test_register_failure_is_retried_on_the_next_start(self):
+        # Review F5: the rename removes the .app that triggers disarm; a failed lsregister -f keeps disarm.retry.
+        self.kept("previous.app", "149")
+        self.assertEqual(self.run_disarm(fault="register").returncode, 0)
+        self.assertTrue((self.state / "previous.kept").is_dir())
+        self.assertTrue((self.state / "disarm.retry").exists())
+        (self.root / "lsregister").unlink()
+        self.assertEqual(self.run_disarm().returncode, 0)          # next confirmed start (spawned by the marker)
+        self.assertEqual(self.lsregister(), ["-f %s exists=True" % self.app])
+        self.assertFalse((self.state / "disarm.retry").exists())
+
+    def test_unregister_exit_code_is_not_a_failure(self):
+        # lsregister -u exits 1 for a copy that was never started (never registered): no retry for that.
+        self.kept("previous.app", "149")
+        self.assertEqual(self.run_disarm(fault="unregister").returncode, 0)
+        self.assertTrue((self.state / "previous.kept").is_dir())
+        self.assertFalse((self.state / "disarm.retry").exists())
 
     def test_nothing_to_do_touches_nothing(self):
         self.kept("previous.kept", "149")

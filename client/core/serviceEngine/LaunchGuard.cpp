@@ -59,8 +59,14 @@ fail() {
 }
 
 # The kept copy: previous.kept (151+, a folder macOS cannot start) or previous.app (left by an older finisher).
-prev="$state/previous.kept"
-[ -e "$prev" ] || [ -L "$prev" ] || prev="$state/previous.app"
+# THE selection rule (LaunchGuard.h selectPreviousCopy, also the UI and the crash-loop check): the copy previous.json
+# names, else previous.kept, else previous.app.
+kept="$state/previous.kept"; legacy="$state/previous.app"
+recorded="$(grep -oE '"path":"[^"]*"' "$state/previous.json" 2>/dev/null | head -1 | sed -E 's/^"path":"(.*)"$/\1/')"
+if [ "$recorded" = "$kept" ] && { [ -e "$kept" ] || [ -L "$kept" ]; }; then prev="$kept"
+elif [ "$recorded" = "$legacy" ] && { [ -e "$legacy" ] || [ -L "$legacy" ]; }; then prev="$legacy"
+elif [ -e "$kept" ] || [ -L "$kept" ]; then prev="$kept"
+else prev="$legacy"; fi
 # Ссылка проходит codesign цели, но mv перенёс бы саму ссылку: содержимое можно подменить
 # после проверки, а финишер обновлений отказывает ссылке навсегда.
 [ -L "$prev" ] && fail "Сохранённая версия — ссылка, а не приложение. Скачайте Tribe VPN заново с tribevpn.com."
@@ -132,6 +138,8 @@ exec >>"$log_dir/self-update.log" 2>&1
 [ -n "$state" ] && [ -d "$state" ] || exit 0
 date
 changed=0
+kept="$state/previous.kept"; legacy="$state/previous.app"
+recorded="$(grep -oE '"path":"[^"]*"' "$state/previous.json" 2>/dev/null | head -1 | sed -E 's/^"path":"(.*)"$/\1/')"
 for name in previous failed; do
   src="${state:?}/$name.app"; dst="${state:?}/$name.kept"
   if [ -L "$src" ]; then
@@ -139,7 +147,11 @@ for name in previous failed; do
     rm -f -- "$src"; echo "disarm: removed link $src"; continue
   fi
   [ -d "$src" ] || continue
-  "$lsr" -u "$src" >/dev/null 2>&1
+  "$lsr" -u "$src" >/dev/null 2>&1   # exit 1 also when it was never registered: not a failure signal
+  if [ "$name" = previous ] && [ "$recorded" = "$kept" ] && [ -e "$kept" ]; then
+    # The record names the store, so this .app is a stale extra copy (selectPreviousCopy never picks it).
+    rm -rf -- "$src"; changed=1; echo "disarm: removed stale $src (previous.json names $kept)"; continue
+  fi
   rm -rf -- "$dst"
   if ! mv -- "$src" "$dst"; then
     echo "disarm: could not move $src"; continue
@@ -152,11 +164,35 @@ for name in previous failed; do
       && mv -f -- "$state/previous.json.tmp" "$state/previous.json"
   fi
 done
-if [ "$changed" = 1 ] && [ -d "$app/Contents" ]; then
-  "$lsr" -f "$app" >/dev/null 2>&1 && echo "disarm: registered $app"
+# Re-register the installed app. A failure keeps disarm.retry, so the next confirmed start runs this again even
+# though no .app is left to trigger it (review F5).
+if { [ "$changed" = 1 ] || [ -f "$state/disarm.retry" ]; } && [ -d "$app/Contents" ]; then
+  if "$lsr" -f "$app" >/dev/null 2>&1; then
+    rm -f -- "$state/disarm.retry"; echo "disarm: registered $app"
+  else
+    : > "$state/disarm.retry"; echo "disarm: lsregister -f failed for $app, retry on the next start"
+  fi
 fi
 exit 0
 )DISARM";
+
+bool existsOrLink(const QString &path)
+{
+    const QFileInfo fi(path);
+    return fi.exists() || fi.isSymLink();
+}
+
+// launchguard::selectPreviousCopy on the real state dir (previous.json "path" + what exists).
+QString selectPreviousCopy(const QString &stateDir)
+{
+    QFile f(stateDir + QStringLiteral("/previous.json"));
+    QString recorded;
+    if (f.open(QIODevice::ReadOnly))
+        recorded = QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("path")).toString();
+    return launchguard::selectPreviousCopy(recorded, stateDir,
+                                           existsOrLink(launchguard::keptStorePath(stateDir, QStringLiteral("previous"))),
+                                           existsOrLink(launchguard::legacyKeptPath(stateDir, QStringLiteral("previous"))));
+}
 
 QString logDir()
 {
@@ -232,7 +268,9 @@ bool LaunchGuard::writeDisarmScript(const QString &stateDir)
 void LaunchGuard::disarmKeptCopies()
 {
 #ifdef AVPN_LAUNCHGUARD_IMPL
-    if (!launchguard::shouldDisarmKeptCopies(m_appPath, m_stateDir, m_installedPath, QDir::homePath()))
+    const bool parentWritable = QFileInfo(QFileInfo(m_appPath).absolutePath()).isWritable();
+    if (!launchguard::shouldDisarmKeptCopies(m_appPath, m_stateDir, m_installedPath, launchrefs::selfIsReleaseSigned(),
+                                             parentWritable))
         return;
     // Dock tiles and login items first: they match the kept copy under either name.
     const launchrefs::HealResult refs = launchrefs::heal(m_stateDir.toStdString(), m_appPath.toStdString());
@@ -245,7 +283,8 @@ void LaunchGuard::disarmKeptCopies()
         const QFileInfo fi(launchguard::legacyKeptPath(m_stateDir, name));
         legacy = legacy || fi.exists() || fi.isSymLink();
     }
-    if (!legacy || !writeDisarmScript(m_stateDir))
+    const bool retry = QFileInfo::exists(m_stateDir + QStringLiteral("/disarm.retry"));
+    if ((!legacy && !retry) || !writeDisarmScript(m_stateDir))
         return;
     QProcess proc;
     proc.setProgram(QStringLiteral("/bin/bash"));
@@ -284,10 +323,8 @@ bool LaunchGuard::startNeedsRollback(const QString &stateDir, const QString &app
     if (d.verdict == launchguard::StartVerdict::Rollback) {
         qWarning() << "[launchguard] version" << appVersion << "started" << d.pending.attempts
                    << "times without confirming — rolling back";
-        for (const QString &prev : launchguard::previousCopyCandidates(QString(), stateDir))
-            if (QFileInfo::exists(prev + QStringLiteral("/Contents")))
-                return true;
-        return false;
+        const QString prev = selectPreviousCopy(stateDir);
+        return !prev.isEmpty() && QFileInfo::exists(prev + QStringLiteral("/Contents"));
     }
     return false;
 #else
@@ -369,13 +406,11 @@ void LaunchGuard::readPrevious()
     m_installedPath = o.value(QStringLiteral("installed")).toString(); // absent before the 11.12.2026 fix
     if (recorded.isEmpty() || ver.isEmpty())
         return;
-    // previous.kept (151+) or previous.app (older finisher); disarm.sh may rename it after this read.
-    for (const QString &path : launchguard::previousCopyCandidates(recorded, m_stateDir)) {
-        if (QFileInfo::exists(path + QStringLiteral("/Contents/Info.plist"))) {
-            m_previousPath = path;
-            m_previousVersion = ver;
-            return;
-        }
+    // previous.kept (151+) or previous.app (older finisher), by the one rule rollback.sh uses too.
+    const QString path = selectPreviousCopy(m_stateDir);
+    if (!path.isEmpty() && QFileInfo::exists(path + QStringLiteral("/Contents/Info.plist"))) {
+        m_previousPath = path;
+        m_previousVersion = ver;
     }
 }
 

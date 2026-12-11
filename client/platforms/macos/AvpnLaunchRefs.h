@@ -6,7 +6,9 @@
 // it standalone. Implementation only on macOS desktop (AvpnLaunchRefs.mm); called from LaunchGuard::disarmKeptCopies.
 #pragma once
 
+#include <cstddef>
 #include <string>
+#include <vector>
 
 namespace avpn {
 namespace launchrefs {
@@ -28,6 +30,35 @@ struct HealResult
 };
 
 HealResult heal(const std::string &stateDir, const std::string &installedApp, const HealOptions &opts = HealOptions());
+
+// Our release identity: Developer ID of team Q7DVH5MCWF, bundle id hk.wellwon.vpn, notarized (stapled ticket, checked
+// offline) - of this app's own bundle, or of a bundle on disk (tests). Gates the repair to what we ship (review F2):
+// a dev build copied to /Applications (BUILD-MACOS.md §4e) is Developer ID signed too, but not notarized.
+bool selfIsReleaseSigned();
+bool bundleIsReleaseSigned(const std::string &appPath);
+
+// Session login items behind an interface, so the replace order is testable (review F3).
+struct LoginItem
+{
+    std::string path; // resolved target; empty when it does not resolve
+    bool hidden = false;
+};
+
+class LoginItemsBackend
+{
+public:
+    virtual ~LoginItemsBackend() = default;
+    virtual bool snapshot(std::vector<LoginItem> &out) = 0; // also the indices remove() refers to
+    virtual bool insert(const std::string &path, bool hidden) = 0;
+    virtual bool remove(std::size_t index) = 0;
+};
+
+// Login items into the state dir are replaced by the installed app. macOS keeps one item per app (an insert of the
+// installed copy next to the kept one is silently dropped), so the stale items are removed first, the installed one
+// is inserted and must appear in a fresh snapshot; if it does not, the removed items are put back unchanged and the
+// next start retries. loginItemsRepointed counts only replacements that were verified.
+void healLoginItems(LoginItemsBackend &backend, const std::string &stateDir, const std::string &installedApp,
+                    HealResult &r);
 
 } // namespace launchrefs
 } // namespace avpn

@@ -9,6 +9,41 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
+
+// In-memory login items: the order of operations is what review F3 is about. Like macOS (26.6.2, seen on the Mac
+// mini), the list keeps one item per app: inserting the installed app while an item for the kept copy (same bundle
+// id) is listed is accepted and dropped.
+struct FakeLoginItems : avpn::launchrefs::LoginItemsBackend
+{
+    std::vector<avpn::launchrefs::LoginItem> items;
+    std::string stateDir;          // items under it count as "the same app" as the installed one
+    bool failInsert = false;       // LSSharedFileListInsertItemURL returned NULL
+    bool insertInvisible = false;  // insert "succeeds" but the item never shows up
+    std::vector<std::string> log;
+    bool snapshot(std::vector<avpn::launchrefs::LoginItem> &out) override { out = items; return true; }
+    bool insert(const std::string &path, bool hidden) override
+    {
+        log.push_back("insert " + path + (hidden ? " hidden" : ""));
+        if (failInsert && path.rfind(stateDir, 0) != 0)
+            return false;
+        for (const auto &i : items)
+            if (!stateDir.empty() && i.path.rfind(stateDir + "/", 0) == 0 && path.rfind(stateDir, 0) != 0)
+                return true; // one item per app: dropped
+        if (!insertInvisible || path.rfind(stateDir, 0) == 0)
+            items.push_back({ path, hidden });
+        return true;
+    }
+    bool remove(std::size_t i) override
+    {
+        if (i >= items.size())
+            return false;
+        log.push_back("remove " + items[i].path);
+        items.erase(items.begin() + i);
+        return true;
+    }
+};
 
 static int g_fail = 0;
 #define CHECK(cond, msg)                                                   \
@@ -37,6 +72,11 @@ static NSString *tileUrl(id t)
 int main(int argc, char **argv)
 {
     @autoreleasepool {
+        if (argc == 3 && !std::strcmp(argv[1], "signed")) { // the release-identity gate on a bundle (repro)
+            const bool ok = avpn::launchrefs::bundleIsReleaseSigned(argv[2]);
+            std::printf("release_signed=%d %s\n", ok, argv[2]);
+            return ok ? 0 : 1;
+        }
         if (argc == 4 && !std::strcmp(argv[1], "heal")) {
             const auto r = avpn::launchrefs::heal(argv[2], argv[3]);
             std::printf("heal dock_repointed=%d dock_removed=%d dock_restarted=%d login_read=%d login_repointed=%d\n",
@@ -128,6 +168,70 @@ int main(int argc, char **argv)
         CHECK(r.dockRepointed == 0 && r.dockRemoved == 0, "empty state dir: refused");
         r = avpn::launchrefs::heal("/", installed.UTF8String, opts);
         CHECK(r.dockRepointed == 0 && r.dockRemoved == 0, "state dir \"/\": refused");
+
+        // 6. Login items (review F3): insert and see the installed item BEFORE removing the stale one.
+        {
+            const std::string st = state.UTF8String, app = installed.UTF8String, keptS = kept.UTF8String;
+            const std::string keptStore = st + "/previous.kept", drive = "/Applications/Google Drive.app";
+            FakeLoginItems ok;
+            ok.stateDir = st;
+            ok.items = { { drive, false }, { keptS, true } };
+            avpn::launchrefs::HealResult lr;
+            avpn::launchrefs::healLoginItems(ok, st, app, lr);
+            CHECK(ok.log.size() == 2 && ok.log[0] == "remove " + keptS && ok.log[1] == "insert " + app + " hidden",
+                  "login item: stale one out first (one item per app), installed in (hidden kept)");
+            CHECK(lr.loginItemsRepointed == 1 && ok.items.size() == 2 && ok.items[0].path == drive
+                      && ok.items[1].path == app,
+                  "login item now opens the installed app, others untouched");
+
+            FakeLoginItems fail;
+            fail.stateDir = st;
+            fail.items = { { drive, false }, { keptS, true } };
+            fail.failInsert = true;
+            avpn::launchrefs::HealResult lf;
+            avpn::launchrefs::healLoginItems(fail, st, app, lf);
+            CHECK(lf.loginItemsRepointed == 0 && fail.items.size() == 2 && fail.items[1].path == keptS
+                      && fail.items[1].hidden,
+                  "insert fails -> the removed item is put back as it was, nothing counted (next start retries)");
+
+            FakeLoginItems ghost;
+            ghost.stateDir = st;
+            ghost.items = { { keptS, false } };
+            ghost.insertInvisible = true;
+            avpn::launchrefs::HealResult lg;
+            avpn::launchrefs::healLoginItems(ghost, st, app, lg);
+            CHECK(lg.loginItemsRepointed == 0 && ghost.items.size() == 1 && ghost.items[0].path == keptS,
+                  "insert not visible -> the removed item is put back");
+
+            FakeLoginItems both;
+            both.stateDir = st;
+            both.items = { { keptStore, false }, { app, false }, { keptS, false } };
+            avpn::launchrefs::HealResult lb;
+            avpn::launchrefs::healLoginItems(both, st, app, lb);
+            CHECK(lb.loginItemsRepointed == 2 && both.items.size() == 1 && both.items[0].path == app
+                      && both.log.size() == 2 && both.log[0].rfind("remove", 0) == 0,
+                  "installed item already there -> stale ones removed, no insert");
+
+            FakeLoginItems clean;
+            clean.items = { { drive, false }, { app, false } };
+            avpn::launchrefs::HealResult lc;
+            avpn::launchrefs::healLoginItems(clean, st, app, lc);
+            CHECK(clean.log.empty() && lc.loginItemsRepointed == 0, "nothing into the state dir -> no change");
+
+            FakeLoginItems guard;
+            guard.items = { { keptS, false } };
+            avpn::launchrefs::HealResult lgd;
+            avpn::launchrefs::healLoginItems(guard, st, keptStore, lgd);
+            CHECK(guard.log.empty(), "never repoint towards a kept copy");
+        }
+
+        // 7. Release identity (review F2): this unsigned test binary is not a release; the real installed app is.
+        CHECK(!avpn::launchrefs::selfIsReleaseSigned(), "a test/dev binary is not our release");
+        CHECK(!avpn::launchrefs::bundleIsReleaseSigned(installed.UTF8String), "an unsigned bundle is not our release");
+        if (const char *rel = getenv("AVPN_RELEASE_APP"))
+            CHECK(avpn::launchrefs::bundleIsReleaseSigned(rel), "the notarized release app is our release");
+        if (const char *dev = getenv("AVPN_DEV_APP"))
+            CHECK(!avpn::launchrefs::bundleIsReleaseSigned(dev), "a Developer ID but not notarized dev build is not");
 
         CFPreferencesSetAppValue(CFSTR("persistent-apps"), NULL, domain);
         CFPreferencesSetAppValue(CFSTR("recent-apps"), NULL, domain);

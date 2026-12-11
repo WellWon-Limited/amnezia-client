@@ -64,25 +64,37 @@ int main()
         CHECK(keptStorePath(state + "/", "previous") == kept && keptStorePath(state, "failed") == state + "/failed.kept",
               "kept store is <name>.kept, never an .app");
         CHECK(legacyKeptPath(state, "previous") == legacy, "legacy kept copy is <name>.app");
-        CHECK(previousCopyCandidates(legacy, state) == QStringList({ legacy, kept }),
-              "recorded legacy path first, then the .kept store");
-        CHECK(previousCopyCandidates(kept, state) == QStringList({ kept, legacy }), "recorded .kept first, no duplicates");
-        CHECK(previousCopyCandidates("", state) == QStringList({ kept, legacy }), "no record -> .kept, then .app");
-        CHECK(previousCopyCandidates("/Applications/Tribe VPN.app", state) == QStringList({ kept, legacy }),
-              "a recorded path outside the state dir is never a rollback source");
+        // One selection rule (review F1): the record decides when its copy exists, else .kept, else .app.
+        CHECK(selectPreviousCopy(legacy, state, true, true) == legacy,
+              "both forms, record names previous.app -> previous.app (150 reinstalled over 151, then updated)");
+        CHECK(selectPreviousCopy(kept, state, true, true) == kept, "both forms, record names previous.kept -> .kept");
+        CHECK(selectPreviousCopy("", state, true, true) == kept, "both forms, no record -> .kept");
+        CHECK(selectPreviousCopy(legacy, state, true, false) == kept, "recorded copy missing -> the one that exists");
+        CHECK(selectPreviousCopy(kept, state, false, true) == legacy, "recorded .kept missing -> legacy .app");
+        CHECK(selectPreviousCopy("/Applications/Tribe VPN.app", state, false, true) == legacy,
+              "a record outside the state dir never counts");
+        CHECK(selectPreviousCopy(state + "/../update/previous.app", state, true, true) == legacy,
+              "the record is compared after cleanPath");
+        CHECK(selectPreviousCopy(legacy, state, false, false).isEmpty(), "nothing kept -> no rollback source");
 
-        const QString home = "/Users/a";
-        CHECK(shouldDisarmKeptCopies("/Applications/Tribe VPN.app", state, "", home), "installed in /Applications disarms");
-        CHECK(shouldDisarmKeptCopies("/Users/a/Applications/Tribe VPN.app", state, "", home), "~/Applications disarms");
-        CHECK(shouldDisarmKeptCopies("/Volumes/Data/Apps/Tribe VPN.app", state, "/Volumes/Data/Apps/Tribe VPN.app", home),
-              "the recorded install path disarms");
-        CHECK(!shouldDisarmKeptCopies(legacy, state, "/Applications/Tribe VPN.app", home), "a kept copy never disarms");
-        CHECK(!shouldDisarmKeptCopies(kept, state, "", home), "a .kept path never disarms");
-        CHECK(!shouldDisarmKeptCopies("/Users/a/amnezia-worktrees/x/build/client/TribeVPN.app", state,
-                                      "/Applications/Tribe VPN.app", home),
-              "a dev build does not touch LaunchServices / Dock");
-        CHECK(!shouldDisarmKeptCopies("", state, "", home) && !shouldDisarmKeptCopies("/Applications/Tribe VPN.app", "", "", home),
-              "empty app or state dir never disarms");
+        // Who repairs (review F2, F4).
+        const QString inst = "/Applications/Tribe VPN.app";
+        CHECK(shouldDisarmKeptCopies(inst, state, inst, true, true), "release app at the recorded path repairs");
+        CHECK(shouldDisarmKeptCopies(inst, state, "", true, true), "release app, no record (147/149 finisher) repairs");
+        CHECK(shouldDisarmKeptCopies("/Volumes/Data/Apps/Tribe VPN.app", state, "", true, true),
+              "custom writable location without a record repairs (F4: 147/149 -> 151 direct)");
+        CHECK(!shouldDisarmKeptCopies("/Applications/TribeVPN.app", state, "", false, true),
+              "dev build copied to /Applications/TribeVPN.app (BUILD-MACOS 4e, not notarized) never repairs");
+        CHECK(!shouldDisarmKeptCopies("/Applications/TribeVPN.app", state, inst, true, true),
+              "a copy other than the recorded install path never repairs");
+        CHECK(!shouldDisarmKeptCopies("/Volumes/Tribe VPN/Tribe VPN.app", state, "", true, false),
+              "run from the mounted DMG (read-only) never repairs");
+        CHECK(!shouldDisarmKeptCopies("/private/var/folders/x/AppTranslocation/y/d/Tribe VPN.app", state, "", true, true),
+              "App-Translocated copy never repairs");
+        CHECK(!shouldDisarmKeptCopies(legacy, state, inst, true, true), "a kept copy never repairs");
+        CHECK(!shouldDisarmKeptCopies(kept, state, "", true, true), "a .kept path never repairs");
+        CHECK(!shouldDisarmKeptCopies("", state, "", true, true) && !shouldDisarmKeptCopies(inst, "", "", true, true),
+              "empty app or state dir never repairs");
 
         CHECK(pointsIntoStateDir("file:///Users/a/Library/Application%20Support/AVPN.ORG/AVPN/update/previous.app/", state),
               "Dock tile URL into the state dir");
