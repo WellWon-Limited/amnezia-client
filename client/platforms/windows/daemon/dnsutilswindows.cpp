@@ -2,6 +2,18 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+// AVPN: Tribe for Windows 7 (AVPN_WIN7) compiles with _WIN32_WINNT=0x0601 so a Windows 8+ API fails at compile
+// time. This file needs the Windows 10 declarations of SetInterfaceDnsSettings / DNS_INTERFACE_SETTINGS: it
+// resolves the function with GetProcAddress (below) and uses it only when present - on Windows 7 it stays null
+// and the netsh path runs - so here alone the newer SDK declarations are allowed.
+#if defined(AVPN_WIN7)
+#undef _WIN32_WINNT
+#undef WINVER
+#define _WIN32_WINNT 0x0A00
+#define WINVER 0x0A00
+#define NTDDI_VERSION 0x0A00000A  // NTDDI_WIN10_FE: DNS_INTERFACE_SETTINGS
+#endif
+
 #include "dnsutilswindows.h"
 
 #include <WS2tcpip.h>

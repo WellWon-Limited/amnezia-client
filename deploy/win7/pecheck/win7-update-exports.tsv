@@ -1,0 +1,6 @@
+# Functions win32metadata marks as Windows 8, but that Windows 7 SP1 has once a named update is installed.
+# A binary may import them; the installer checks the update before it installs (deploy/win7/nsis).
+# name<TAB>update<TAB>dll
+SetDefaultDllDirectories	KB2533623	kernel32.dll
+AddDllDirectory	KB2533623	kernel32.dll
+RemoveDllDirectory	KB2533623	kernel32.dll

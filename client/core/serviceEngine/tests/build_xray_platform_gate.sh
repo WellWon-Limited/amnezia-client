@@ -20,4 +20,5 @@ build_and_run host
 build_and_run apple -DAVPN_TEST_XRAY_PLATFORM=Apple
 build_and_run android -DAVPN_TEST_XRAY_PLATFORM=Android
 build_and_run windows -DAVPN_TEST_XRAY_PLATFORM=Windows
+build_and_run windows7 -DAVPN_TEST_XRAY_PLATFORM=Windows -DAVPN_WIN7
 build_and_run other -DAVPN_TEST_XRAY_PLATFORM=Other

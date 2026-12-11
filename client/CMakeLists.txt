@@ -88,6 +88,13 @@ if(WIN32 OR (APPLE AND NOT IOS AND NOT MACOS_NE) OR (LINUX AND NOT ANDROID))
     qt_add_repc_replicas(${PROJECT} ${CMAKE_CURRENT_LIST_DIR}/../ipc/ipc_process_interface.rep)
 endif()
 
+# AVPN: Tribe for Windows 7 (Qt 6.8) - the QML manifest without the Qt 6.9-only ContextMenu API, see
+# cmake/avpn_win7.cmake. The normal builds use ui/qml/qml.qrc unchanged.
+if(AVPN_WIN7)
+    include(${CMAKE_CURRENT_LIST_DIR}/cmake/avpn_win7.cmake)
+    avpn_win7_qml_qrc(CLIENT_QML_QRC_FILE "${CLIENT_QML_QRC_FILE}")
+endif()
+
 qt6_add_resources(QRC ${QRC}
     ${CMAKE_CURRENT_LIST_DIR}/images/images.qrc
     ${CMAKE_CURRENT_LIST_DIR}/images/flagKit.qrc
@@ -318,6 +325,13 @@ endif()  # AVPN build-fix: NOT IOS (см. выше)
 set(deploy_tool_options "")
 if(WIN32)
     set(deploy_tool_options "--force-openssl --force")
+    if(AVPN_WIN7)
+        # AVPN: Tribe for Windows 7 - no vc_redist installer in the bundle (the installer would run it, and
+        # it is not meant for Windows 7); the app-local MSVC/UCRT runtime comes from cmake/CPack.cmake.
+        # No DirectX Shader Compiler (dxcompiler.dll, dxil.dll): it serves only Qt's Direct3D 12 backend, which
+        # Windows 7 has not, and it imports Windows 10 API sets. d3dcompiler_47.dll (Direct3D 11) stays.
+        set(deploy_tool_options "${deploy_tool_options} --no-compiler-runtime --no-system-dxc-compiler")
+    endif()
 endif()
 
 qt_generate_deploy_qml_app_script(

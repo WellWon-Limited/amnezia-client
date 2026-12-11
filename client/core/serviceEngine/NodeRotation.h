@@ -133,9 +133,17 @@ inline bool xrayClientSupported()
         return TuningStore::flag(QStringLiteral("xray_client"), false) && xrayPlatformRuntimeReady().load();
     if (p == XrayPlatform::Other)
         return false;
+#if defined(AVPN_WIN7)
+    // AVPN: the Windows 7 line's device-test file turns its platform switch on for this machine
+    // (XrayPlatformGate.h::windows7XrayLocalTestOn). Other builds keep the expression below unchanged.
+    const bool platformSwitch = TuningStore::flag(xrayPlatformSwitchKey(p), false) || windows7XrayLocalTestOn();
+    return decideXrayClientSupported(p, TuningStore::flag(QStringLiteral("xray_client"), false), platformSwitch,
+                                     xrayPlatformRuntimeReady().load());
+#else
     return decideXrayClientSupported(p, TuningStore::flag(QStringLiteral("xray_client"), false),
                                      TuningStore::flag(xrayPlatformSwitchKey(p), false),
                                      xrayPlatformRuntimeReady().load());
+#endif
 }
 
 // The platform half of the gate (the former constant kXrayPlatform of ConfigService.cpp): Apple always;

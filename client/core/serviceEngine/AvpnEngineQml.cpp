@@ -1331,6 +1331,19 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                 m_updateState = (v == avpn::UpdateVerdict::Block) ? 2
                               : avpn::versionBlocked(c, plat, appVer) ? 3
                               : (v == avpn::UpdateVerdict::Recommend) ? 1 : 0;
+#if defined(Q_OS_WIN) && defined(AVPN_WIN7)
+                // Tribe for Windows 7: no update offer and no update block without a Windows 7 download
+                // (urls.store_windows7) - the only other installer is the Windows 10 one, and a block screen whose
+                // button leads nowhere would lock the user out. The server refuses a windows7 floor or recommendation
+                // without that URL (contract 1.25.0); this is the client half. A recall (3) stays in force: it blocks
+                // nothing, it shows that this version was withdrawn, and the updater skips recalled versions.
+                if ((m_updateState == 1 || m_updateState == 2)
+                    && c.urls.value(QStringLiteral("store_windows7")).trimmed().isEmpty()) {
+                    if (m_updateState == 2)
+                        qWarning() << "[update] windows7 floor ignored: no urls.store_windows7 to update from";
+                    m_updateState = 0;
+                }
+#endif
                 // AVPN (ревью 2026-09-22): LKG-кеш применяется синхронно ещё в конструкторе —
                 // по нему ни «жива» (падение через секунды после окна не ловилось), ни тихая
                 // установка (по старому blocked/URL ставилась уже отозванная версия).
@@ -2395,6 +2408,11 @@ static QString avpnPlatformKey()
     return QStringLiteral("android");
 #elif defined(Q_OS_MACOS)
     return QStringLiteral("macos");
+#elif defined(Q_OS_WIN) && defined(AVPN_WIN7)
+    // Tribe for Windows 7 (deploy/win7) is a separate build line with its own version track: the server
+    // keeps min_app_version/recommended_version for it under its own key, so a Windows 10 floor or update
+    // offer never reaches it (and an absent key = no gate, no offer).
+    return QStringLiteral("windows7");
 #elif defined(Q_OS_WIN)
     return QStringLiteral("windows");
 #else
@@ -2834,6 +2852,11 @@ QString AvpnEngineQml::storeUrl() const
 #if defined(Q_OS_ANDROID)
     return m_remoteCfg.urls.value(QStringLiteral("store_android"),
         QStringLiteral("https://play.google.com/store/apps/details?id=com.tribevpn.client"));
+#elif defined(Q_OS_WIN) && defined(AVPN_WIN7)
+    // Tribe for Windows 7: the Windows 10 installer (store_windows) does not run there, and the site's download
+    // section leads to it too - so no fallback: only urls.store_windows7 from the server, empty = no link, and
+    // with no link the build offers no update (see the update verdict).
+    return m_remoteCfg.urls.value(QStringLiteral("store_windows7"));
 #elif defined(Q_OS_WIN)
     // Connect audit 2026-11-04: Windows has no store; the installer is served from /dl/ (the
     // backend always sends urls.store_windows since PR #570). Before, Windows got the App Store link.

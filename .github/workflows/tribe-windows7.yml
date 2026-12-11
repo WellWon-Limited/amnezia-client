@@ -1,0 +1,503 @@
+name: 'Tribe Windows 7'
+
+# AVPN: "Tribe for Windows 7" - the separate Windows build line for Windows 7 SP1 / 8 / 8.1 x64 (deploy/win7).
+# The normal Windows build (tribe-windows.yml) needs Windows 10: Qt 6.10, stock Go 1.26/1.27, the VS 2026
+# runtime. This line builds the same sources with AVPN_WIN7=ON against
+#   - Qt 6.8.5 + the crystalidea/qt6windows7 qtbase backport, built here from pinned sources (cached),
+#   - go-legacy-win7 for every Go part (deploy/win7/conan/win7.profile),
+#   - MSVC toolset 14.44 (VS 2022 17.14, the last one whose runtime targets Windows 7), runtime app-local,
+#   - Qt Installer Framework 4.5.2 (built on Qt 5.15, starts on Windows 7) inside an NSIS stub that refuses
+#     Vista/XP and missing Windows 7 updates in plain words,
+# and fails if any shipped binary imports a Windows 8+ API (deploy/win7/pecheck).
+# Artifacts only: no signing, no publishing to /dl/. Runs in the public fork, where hosted runners are free.
+
+# Pull requests into ci-build run it for its own files and for every shared input of the Windows 7 bundle
+# (client and service code, QML, CMake, Conan recipes, installer scripts, version): a change made for the
+# normal build is the most likely thing to break this one. Qt comes from the cache when deploy/win7/qt is
+# unchanged, so such a run costs the app build only.
+on:
+  pull_request:
+    branches:
+      - ci-build
+    paths:
+      - '.github/workflows/tribe-windows7.yml'
+      - 'deploy/win7/**'
+      - 'client/**'
+      - 'service/**'
+      - 'common/**'
+      - 'ipc/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'conanfile.py'
+      - 'recipes/**'
+      - 'deploy/installer/**'
+      - 'deploy/data/windows/**'
+      - 'tribe_version.cmake'
+      - 'deploy/tribe/**'
+      - 'LICENSE'
+      - '.gitmodules'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The toolchain is pinned, and every job checks it: MSVC toolset 14.44, Windows SDK 10.0.26100.0 (its Universal
+# CRT is the one shipped app-locally), the MSVC redistributable 14.44.35112 (its msvcp140/vcruntime140 are
+# shipped app-locally). A runner image that moves any of them fails the run instead of changing the bundle.
+env:
+  QT_VERSION: 6.8.5
+  MSVC_TOOLSET: '14.44'
+  WINSDK_VERSION: '10.0.26100.0'
+  MSVC_REDIST: '14.44.35112'
+  # The exact MSVC compiler build (VCToolsVersion): part of the Qt cache key and checked like the others.
+  MSVC_TOOLS_VERSION: '14.44.35207'
+  # No automatic Go toolchain download: a go.mod asking for a newer Go must fail, not fetch stock Go.
+  GOTOOLCHAIN: local
+  # The Windows 7 line's own Conan home (cmake/platform_settings.cmake); never the normal ~/.conan2.
+  AVPN_WIN7_CONAN_HOME: 'C:\conan-win7'
+
+jobs:
+  # The import checker's self-test against the committed Windows 8+ list (deploy/win7/pecheck/win8plus-imports.tsv).
+  Pecheck-Rules:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+    - name: 'Get sources'
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        sparse-checkout: |
+          deploy/win7
+          recipes/go
+
+    - name: 'Setup msvc'
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      with:
+        arch: 'x64'
+        toolset: ${{ env.MSVC_TOOLSET }}
+        sdk: ${{ env.WINSDK_VERSION }}
+
+    - name: 'Install pefile'
+      shell: pwsh
+      run: |
+        python -m pip install --require-hashes -r deploy/win7/pecheck/requirements.txt
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+    # Rule 3 unit tests: every exception (update exports, the ntdll Rtl aliases, reviewed imports) holds only for
+    # its exact DLL and function.
+    - name: 'Checker rule tests'
+      shell: pwsh
+      run: |
+        python -I deploy/win7/pecheck/test_check_win7_imports.py -v
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+    # Negative and positive controls: the checker must reject what Windows 7 cannot load and pass what it can.
+    - name: 'Checker self-test'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $t = Join-Path $env:RUNNER_TEMP 'selftest'
+        $goOut = Join-Path $t 'go-outputs.tsv'
+        New-Item -ItemType Directory -Force -Path $t | Out-Null
+        Set-Content -Path $goOut -Value "go.exe go1.26.11"
+        # The stock control names its own version, so only the missing go-legacy-win7 runtime can fail it.
+        $goOutStock = Join-Path $t 'go-outputs-stock.tsv'
+        Set-Content -Path $goOutStock -Value "go.exe go1.26.0"
+        function Expect($dir, $code, $what, $outs = $goOut) {
+          python -I deploy/win7/pecheck/check_win7_imports.py --go-outputs $outs $dir
+          if ($LASTEXITCODE -ne $code) { throw "self-test '$what': exit $LASTEXITCODE, expected $code" }
+          Write-Host "self-test OK: $what"
+        }
+        # C: a Windows 8 import must fail, its Windows 7 sibling must pass.
+        foreach ($case in @(@{n='win8'; f='GetSystemTimePreciseAsFileTime'; c=1}, @{n='win7'; f='GetSystemTimeAsFileTime'; c=0})) {
+          $d = Join-Path $t $case.n
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          Set-Content -Path (Join-Path $d 't.c') -Value "#include <windows.h>`nint main(void){FILETIME f; $($case.f)(&f); return (int)f.dwLowDateTime;}"
+          Push-Location $d
+          cl /nologo /O2 t.c /link /SUBSYSTEM:CONSOLE,6.01 | Out-Null
+          if ($LASTEXITCODE) { throw "cl failed" }
+          Remove-Item t.c, t.obj
+          Pop-Location
+          Expect $d $case.c "C import of $($case.f)"
+        }
+        # Go: the stock toolchain's go.exe must fail (its runtime needs Windows 10), go-legacy-win7's must pass.
+        $goData = Get-Content recipes/go/conandata.yml -Raw
+        foreach ($case in @(@{n='go-stock'; url='https://go.dev/dl/go1.26.0.windows-amd64.zip'; root='go'; c=1; outs=$goOutStock},
+                            @{n='go-legacy'; url='https://github.com/thongtech/go-legacy-win7/releases/download/v1.26.11-1/go-legacy-win7-1.26.11-1.windows_amd64.zip'; root='go-legacy-win7'; c=0; outs=$goOut})) {
+          $m = [regex]::Match($goData, [regex]::Escape($case.url) + '"\s*\r?\n\s*sha256: "([0-9a-f]{64})"')
+          if (-not $m.Success) { throw "no pinned sha256 for $($case.url) in recipes/go/conandata.yml" }
+          $zip = Join-Path $t "$($case.n).zip"
+          curl.exe -fsSL --retry 5 -o $zip $case.url
+          if ($LASTEXITCODE) { throw "download failed" }
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant() -ne $m.Groups[1].Value) { throw "$($case.n): sha256 mismatch" }
+          $d = Join-Path $t $case.n
+          7z e -y "-o$d" $zip "$($case.root)/bin/go.exe" | Out-Null
+          if ($LASTEXITCODE) { throw "7z failed" }
+          Expect $d $case.c "go.exe of $($case.n)" $case.outs
+        }
+
+  # Qt 6.8.5 with the Windows 7 backport. Hours on a hosted runner, so it is cached by the recipe's hash;
+  # a later run of the same recipe restores it in minutes.
+  Qt-Win7:
+    runs-on: windows-2022
+    timeout-minutes: 340
+    concurrency:
+      group: tribe-windows7-qt-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+    - name: 'Get sources'
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        sparse-checkout: deploy/win7
+
+    - name: 'Setup msvc'
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      with:
+        arch: 'x64'
+        toolset: ${{ env.MSVC_TOOLSET }}
+        sdk: ${{ env.WINSDK_VERSION }}
+
+    - name: 'Check the compiler'
+      shell: pwsh
+      run: |
+        $v = (cmd /c 'cl 2>&1' | Select-Object -First 1) -join ''
+        Write-Host $v
+        if ($v -notmatch 'Version 19\.44\.') { throw "expected MSVC 19.44 (toolset 14.44), got: $v" }
+        if ($env:UCRTVersion -ne $env:WINSDK_VERSION) { throw "expected Windows SDK $env:WINSDK_VERSION, got UCRT $env:UCRTVersion" }
+        if ($env:VCToolsRedistDir -notmatch [regex]::Escape($env:MSVC_REDIST)) { throw "expected MSVC redist $env:MSVC_REDIST, got $env:VCToolsRedistDir" }
+        if ($env:VCToolsVersion -ne $env:MSVC_TOOLS_VERSION) { throw "expected MSVC tools $env:MSVC_TOOLS_VERSION, got $env:VCToolsVersion" }
+        $h = Get-Content 'C:\Program Files\OpenSSL\include\openssl\opensslv.h' -Raw
+        $ossl = [regex]::Match($h, 'OPENSSL_FULL_VERSION_STR\s+"([^"]+)"').Groups[1].Value
+        Write-Host "MSVC redist: $env:VCToolsRedistDir; Windows SDK: $env:UCRTVersion; OpenSSL headers (for Qt): $ossl"
+        Add-Content -Path $env:GITHUB_ENV -Value "QT_PREFIX=$env:RUNNER_TEMP\Qt\$env:QT_VERSION\msvc2022_64"
+        Add-Content -Path $env:GITHUB_ENV -Value "QT_CACHE_KEY=qt-$env:QT_VERSION-win7-msvc$env:MSVC_TOOLS_VERSION-redist$env:MSVC_REDIST-sdk$env:WINSDK_VERSION-ossl$ossl"
+
+    - name: 'Restore Qt'
+      id: qt-cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ env.QT_PREFIX }}
+        key: ${{ env.QT_CACHE_KEY }}-${{ hashFiles('deploy/win7/qt/**') }}
+
+    - name: 'Build Qt'
+      if: steps.qt-cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: ./deploy/win7/qt/make-qt.ps1 -Prefix $env:QT_PREFIX -Work 'D:\qw'
+
+    - name: 'Save Qt'
+      if: steps.qt-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ env.QT_PREFIX }}
+        key: ${{ steps.qt-cache.outputs.cache-primary-key }}
+
+    - name: 'Qt build info'
+      shell: pwsh
+      run: Get-Content (Join-Path $env:QT_PREFIX 'tribe-win7-qt.txt')
+
+  Build-Windows7:
+    needs: [Pecheck-Rules, Qt-Win7]
+    runs-on: windows-2022
+    timeout-minutes: 300
+    concurrency:
+      group: tribe-windows7-app-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+    - name: 'Get sources'
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        submodules: 'true'
+        fetch-depth: 10
+
+    - name: 'Setup python'
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      with:
+        python-version: 3.14
+
+    - name: 'Setup msvc'
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      with:
+        arch: 'x64'
+        toolset: ${{ env.MSVC_TOOLSET }}
+        sdk: ${{ env.WINSDK_VERSION }}
+
+    - name: 'Check the compiler'
+      shell: pwsh
+      run: |
+        $v = (cmd /c 'cl 2>&1' | Select-Object -First 1) -join ''
+        Write-Host $v
+        if ($v -notmatch 'Version 19\.44\.') { throw "expected MSVC 19.44 (toolset 14.44), got: $v" }
+        if ($env:UCRTVersion -ne $env:WINSDK_VERSION) { throw "expected Windows SDK $env:WINSDK_VERSION, got UCRT $env:UCRTVersion" }
+        if ($env:VCToolsRedistDir -notmatch [regex]::Escape($env:MSVC_REDIST)) { throw "expected MSVC redist $env:MSVC_REDIST, got $env:VCToolsRedistDir" }
+        if ($env:VCToolsVersion -ne $env:MSVC_TOOLS_VERSION) { throw "expected MSVC tools $env:MSVC_TOOLS_VERSION, got $env:VCToolsVersion" }
+        $h = Get-Content 'C:\Program Files\OpenSSL\include\openssl\opensslv.h' -Raw
+        $ossl = [regex]::Match($h, 'OPENSSL_FULL_VERSION_STR\s+"([^"]+)"').Groups[1].Value
+        Write-Host "MSVC redist: $env:VCToolsRedistDir; Windows SDK: $env:UCRTVersion; OpenSSL headers (for Qt): $ossl"
+        Add-Content -Path $env:GITHUB_ENV -Value "QT_PREFIX=$env:RUNNER_TEMP\Qt\$env:QT_VERSION\msvc2022_64"
+        Add-Content -Path $env:GITHUB_ENV -Value "QT_CACHE_KEY=qt-$env:QT_VERSION-win7-msvc$env:MSVC_TOOLS_VERSION-redist$env:MSVC_REDIST-sdk$env:WINSDK_VERSION-ossl$ossl"
+        Add-Content -Path $env:GITHUB_ENV -Value "QTIFWDIR=$env:RUNNER_TEMP\ifw"
+
+    - name: 'Restore Qt'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ env.QT_PREFIX }}
+        key: ${{ env.QT_CACHE_KEY }}-${{ hashFiles('deploy/win7/qt/**') }}
+        fail-on-cache-miss: true
+
+    - name: 'Install conan and pefile'
+      shell: pwsh
+      run: |
+        pip install --require-hashes -r deploy/win7/conan/requirements.txt
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        pip install --require-hashes -r deploy/win7/pecheck/requirements.txt
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+    # IFW 4.5.2: its installer base is built on Qt 5.15 ("IFW Version: 4.5.2, built with Qt 5.15.2" in the
+    # binary), which runs on Windows 7. sha256 checked; its md5 matches download.qt.io md5sums.txt.
+    - name: 'Install Qt Installer Framework 4.5.2'
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:RUNNER_TEMP 'ifw-4.5.2.exe'
+        curl.exe -fsSL --retry 5 -o $exe https://download.qt.io/archive/qt-installer-framework/4.5.2/QtInstallerFramework-windows-x64-4.5.2.exe
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        $h = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
+        if ($h -ne '21b5e21f25e1e8e1b65ec4788e32ba0481bf8618c7951c8f91e337f64a05c7fd') { throw "IFW sha256 $h" }
+        $p = Start-Process -FilePath $exe -ArgumentList @('--root', $env:QTIFWDIR, '--accept-licenses', '--default-answer', '--confirm-command', 'install') -PassThru -Wait -NoNewWindow
+        if ($p.ExitCode) { throw "IFW install exit $($p.ExitCode)" }
+        if (-not (Test-Path (Join-Path $env:QTIFWDIR 'bin\binarycreator.exe'))) { throw 'binarycreator.exe missing' }
+
+    # The Windows 7 Conan home's package store, keyed by every Conan input. The Go parts are rebuilt by
+    # go-legacy-win7 on every run anyway (cmake/platform_settings.cmake forces them), so the cache can only
+    # save the C/C++ dependencies (OpenSSL & co.).
+    - name: 'Restore Conan packages'
+      id: conan-cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: C:\conan-win7\p
+        key: conan-win7-msvc${{ env.MSVC_TOOLSET }}-sdk${{ env.WINSDK_VERSION }}-${{ hashFiles('conanfile.py', 'recipes/**', 'deploy/win7/conan/**', 'cmake/platform_settings.cmake', 'cmake/recipes_bootstrap.cmake') }}
+
+    - name: 'Materialize LICENSE symlink'
+      shell: cmd
+      run: |
+        del deploy\data\LICENSE.txt
+        copy /Y LICENSE deploy\data\LICENSE.txt
+
+    - name: 'Configure'
+      shell: pwsh
+      run: |
+        $log = Join-Path $env:RUNNER_TEMP 'configure.log'
+        cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -T "v143,version=$env:MSVC_TOOLSET" `
+          "-DCMAKE_SYSTEM_VERSION=$env:WINSDK_VERSION" `
+          "-DCMAKE_PREFIX_PATH=$env:QT_PREFIX" -DCMAKE_BUILD_TYPE=Release -DAVPN_WIN7=ON `
+          "-DAVPN_WIN7_CONAN_HOME=$env:AVPN_WIN7_CONAN_HOME" `
+          -DCONAN_INSTALL_BUILD_CONFIGURATIONS=Release `
+          "-DCMAKE_VS_GLOBALS=UseMultiToolTask=true;EnforceProcessCountAcrossBuilds=true" *> $log
+        $code = $LASTEXITCODE
+        Get-Content $log
+        if ($code) { exit $code }
+        # Provenance of the Go parts: the graph must resolve only the go-legacy-win7 toolchains.
+        $text = Get-Content $log -Raw
+        $at = $text.IndexOf('======== Computing dependency graph')
+        if ($at -lt 0) { throw 'no Conan dependency graph in the configure log' }
+        $text = $text.Substring($at)  # recipe exports above print stock go/1.26.0# and go/1.27.4# too
+        foreach ($want in 'go/1.26.11-win7.1#', 'go/1.27.4-win7.1#') {
+          if (-not $text.Contains($want)) { throw "the Conan graph does not use $want" }
+        }
+        foreach ($stock in 'go/1.26.0#', 'go/1.27.4#') {
+          if ($text.Contains($stock)) { throw "the Conan graph resolved stock $stock" }
+        }
+        Write-Host 'OK   Go parts built by go-legacy-win7 (go/1.26.11-win7.1, go/1.27.4-win7.1); no stock Go in the graph'
+
+    - name: 'Build'
+      shell: pwsh
+      run: |
+        cmake --build build --config Release -- /m
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+    - name: 'Stage the install tree'
+      shell: pwsh
+      run: |
+        $stage = Join-Path $env:RUNNER_TEMP 'stage'
+        cmake --install build --config Release --prefix $stage
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        $need = 'AmneziaVPN.exe', 'Tribe-service.exe', 'tunnel.dll', 'wintun.dll', 'amnezia_xray.dll', 'tun2socks.exe',
+                'geoip.dat', 'geosite.dat', 'tribe-xray-geo.sha256',
+                'libssl-3-x64.dll', 'libcrypto-3-x64.dll', 'plugins\tls\qopensslbackend.dll', 'd3dcompiler_47.dll',
+                'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'ucrtbase.dll', 'api-ms-win-crt-runtime-l1-1-0.dll'
+        $missing = @($need | Where-Object { -not (Test-Path (Join-Path $stage $_)) })
+        if ($missing) { throw "missing in the bundle: $($missing -join ', ')" }
+        $absent = 'openvpn.exe', 'mullvad-split-tunnel.sys', 'tap', 'dxcompiler.dll', 'dxil.dll', 'plugins\tls\qschannelbackend.dll'
+        $present = @($absent | Where-Object { Test-Path (Join-Path $stage $_) })
+        $redist = @(Get-ChildItem $stage -Filter 'vc_redist*.exe')
+        if ($present -or $redist) { throw "must not be in the Windows 7 bundle: $(($present + $redist.Name) -join ', ')" }
+        $qtv = (Get-Item (Join-Path $stage 'Qt6Core.dll')).VersionInfo.FileVersion
+        if ($qtv -notmatch '^6\.8\.5\.') { throw "Qt6Core.dll is $qtv, expected 6.8.5" }
+        # The app-local runtime must be exactly the pinned set (deploy/win7/runtime-manifest.tsv: every name,
+        # file version and SHA-256 of the MSVC redist and Universal CRT files): a Windows 7 without KB2999226
+        # loads exactly these.
+        $expected = @(Get-Content deploy/win7/runtime-manifest.tsv | Where-Object { $_ -and -not $_.StartsWith('#') })
+        $actual = @(Get-ChildItem $stage -File | Where-Object { $_.Name -match '^(msvcp140.*|vcruntime140.*|concrt140|ucrtbase|api-ms-win-.*)\.dll$' } |
+                    Sort-Object Name | ForEach-Object {
+                      $vi = $_.VersionInfo
+                      "{0}`t{1}.{2}.{3}.{4}`t{5}" -f $_.Name, $vi.FileMajorPart, $vi.FileMinorPart, $vi.FileBuildPart, $vi.FilePrivatePart, (Get-FileHash $_.FullName).Hash
+                    })
+        $diff = @(Compare-Object -ReferenceObject $expected -DifferenceObject $actual)
+        Write-Host "app-local runtime files: $($actual.Count) staged, $($expected.Count) pinned"
+        if ($diff) {
+          $diff | ForEach-Object { Write-Host "$($_.SideIndicator) $($_.InputObject)" }
+          Write-Host '--- staged runtime (for a deliberate update of deploy/win7/runtime-manifest.tsv):'
+          $actual | ForEach-Object { Write-Host $_ }
+          throw 'the app-local runtime differs from deploy/win7/runtime-manifest.tsv'
+        }
+
+    # The bundle's own Qt + plugins/tls + libssl must give an OpenSSL TLS session: a probe built against the
+    # same Qt runs from a copy of the staged tree (not shipped).
+    - name: 'TLS backend in the bundle'
+      shell: pwsh
+      run: |
+        cmake -S deploy/win7/tlscheck -B "$env:RUNNER_TEMP\tlscheck-build" -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$env:QT_PREFIX"
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        cmake --build "$env:RUNNER_TEMP\tlscheck-build"
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        $probe = Join-Path $env:RUNNER_TEMP 'tlsprobe'
+        Copy-Item -Recurse (Join-Path $env:RUNNER_TEMP 'stage') $probe
+        Copy-Item "$env:RUNNER_TEMP\tlscheck-build\tlscheck.exe" $probe
+        # Only the bundle: no Qt or OpenSSL from the runner's PATH.
+        $env:PATH = "$probe;$env:SystemRoot\System32;$env:SystemRoot"
+        $env:QT_PLUGIN_PATH = Join-Path $probe 'plugins'
+        & (Join-Path $probe 'tlscheck.exe') example.com
+        exit $LASTEXITCODE
+
+    - name: 'Windows 7 import check (bundle)'
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\reports" | Out-Null
+        python -I deploy/win7/pecheck/check_win7_imports.py --require-go-outputs --json "$env:RUNNER_TEMP\reports\pecheck-bundle.json" "$env:RUNNER_TEMP\stage"
+        exit $LASTEXITCODE
+
+    - name: 'Package (IFW + NSIS stub)'
+      shell: pwsh
+      run: |
+        Push-Location build
+        cpack -G IFW -C Release
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        Pop-Location
+        $inner = (Get-ChildItem build/*_windows7_x64_ifw.exe | Select-Object -First 1).FullName
+        if (-not $inner) { throw 'IFW installer not found' }
+        $ver = [regex]::Match((Get-Content tribe_version.cmake -Raw), 'set\(TRIBE_VERSION ([0-9.]+)\)').Groups[1].Value
+        $out = Join-Path $env:RUNNER_TEMP "dist\TribeVPN_$($ver)_windows7_x64.exe"
+        New-Item -ItemType Directory -Force -Path (Split-Path $out) | Out-Null
+        $makensis = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'NSIS\makensis.exe'
+        & $makensis -V2 "-DINNER=$inner" "-DOUTFILE=$out" "-DVERSION=$ver" "-DICON=$PWD\client\images\app.ico" deploy\win7\nsis\tribe-win7.nsi
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        Copy-Item $inner (Join-Path $env:RUNNER_TEMP 'dist')
+        Get-ChildItem (Join-Path $env:RUNNER_TEMP 'dist') | ForEach-Object { "{0}  {1}  {2}" -f $_.Name, $_.Length, (Get-FileHash -Algorithm SHA256 $_.FullName).Hash }
+
+    - name: 'Windows 7 import check (installers)'
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\reports" | Out-Null
+        python -I deploy/win7/pecheck/check_win7_imports.py --json "$env:RUNNER_TEMP\reports\pecheck-installers.json" "$env:RUNNER_TEMP\dist"
+        exit $LASTEXITCODE
+
+    - name: 'Upload installer'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      with:
+        name: tribe-windows7-installer
+        path: ${{ runner.temp }}/dist/TribeVPN_*_windows7_x64.exe
+        archive: false
+        retention-days: 7
+
+    - name: 'Upload import reports'
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      with:
+        name: tribe-windows7-pecheck-reports
+        path: ${{ runner.temp }}/reports/
+        retention-days: 7
+
+    # From here the built app runs on the runner (Windows Server 2022 - the Windows 10+ path of the backport,
+    # not Windows 7). Cut off the production API exactly like tribe-windows.yml does, so nothing enrols.
+    - name: 'Cut the runner off the production API'
+      shell: pwsh
+      run: |
+        $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+        $names = 'api.tribevpn.com', 'vpn.wellwon.hk'
+        $lines = foreach ($n in $names) { "0.0.0.0 $n"; "::1 $n" }
+        Add-Content -Path $hosts -Encoding ascii -Value (@('', '# tribe-windows7 CI: no production API') + $lines)
+        ipconfig /flushdns | Out-Null
+        foreach ($n in $names) {
+          try { $ips = @([System.Net.Dns]::GetHostAddresses($n) | ForEach-Object { $_.ToString() }) } catch { $ips = @() }
+          $leak = @($ips | Where-Object { $_ -notin '0.0.0.0', '::1' })
+          if ($leak.Count -gt 0) { throw "$n still resolves to $($leak -join ', ')" }
+        }
+        Add-Content -Path $env:GITHUB_ENV -Value 'AVPN_API_URL=http://127.0.0.1:9'
+
+    - name: 'Installer smoke (Server 2022)'
+      shell: pwsh
+      timeout-minutes: 30
+      run: |
+        $stub = (Get-ChildItem (Join-Path $env:RUNNER_TEMP 'dist') -Filter 'TribeVPN_*_windows7_x64.exe' | Select-Object -First 1).FullName
+        ./deploy/win7/smoke.ps1 -Stub $stub -Stage (Join-Path $env:RUNNER_TEMP 'stage')
+        exit $LASTEXITCODE
+
+    - name: 'First-run UI screenshot'
+      shell: pwsh
+      timeout-minutes: 5
+      run: ./deploy/tribe/windows-ui-screenshot.ps1 -OutDir "${{ runner.temp }}/ui-shot"
+
+    - name: 'Uninstall'
+      shell: pwsh
+      timeout-minutes: 10
+      run: |
+        $dir = Join-Path $env:ProgramFiles 'TribeVPN'
+        # The smoke left Tribe-service RUNNING. IFW purge (command line) refuses while tribe-service.exe runs
+        # ("Running processes found"), so stop it first; the GUI uninstall with a running service is a device
+        # check (test plan, uninstall step).
+        $svc = Get-Service -Name 'Tribe-service'
+        Write-Host "Tribe-service before uninstall: $($svc.Status)"
+        if ($svc.Status -ne 'Stopped') {
+          # Same order as the installer's own stop (controlscript.js stopTribeServicesBeforeInstall): sc stop, then
+          # kill the process if the service did not stop. The sc answer is logged, not judged.
+          & sc.exe stop Tribe-service | Out-Host
+          Write-Host "sc stop exit: $LASTEXITCODE"
+          try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30)) } catch { Write-Host "not stopped after 30 s: $($_.Exception.Message)" }
+          $svc.Refresh()
+          if ($svc.Status -ne 'Stopped') {
+            Write-Host "Tribe-service still $($svc.Status): Stop-Process"
+            Stop-Process -Name 'Tribe-service' -Force
+            Start-Sleep -Seconds 2
+          }
+          $global:LASTEXITCODE = 0
+        }
+        $p = Start-Process -FilePath (Join-Path $dir 'maintenancetool.exe') -ArgumentList @('purge', '--default-answer', '--confirm-command') -PassThru -Wait -NoNewWindow
+        if ($p.ExitCode) { throw "uninstall exit $($p.ExitCode)" }
+        Start-Sleep -Seconds 5
+        if (Get-Service -Name 'Tribe-service' -ErrorAction SilentlyContinue) { throw 'Tribe-service still registered after uninstall' }
+        if (Test-Path (Join-Path $dir 'AmneziaVPN.exe')) { throw 'files left after uninstall' }
+        Write-Host 'OK   uninstalled, service removed'
+        exit 0  # post_uninstall.cmd's sc/taskkill exit codes are not the verdict; the checks above are
+
+    - name: 'Upload first-run screenshot'
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      with:
+        name: tribe-windows7-first-run
+        path: ${{ runner.temp }}/ui-shot/first-run.png
+        retention-days: 7
+
+    - name: 'Conan cache: drop build folders'
+      if: success() && steps.conan-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      shell: pwsh
+      run: |
+        $env:CONAN_HOME = $env:AVPN_WIN7_CONAN_HOME
+        conan cache clean "*" --build --source --download --temp
+        exit $LASTEXITCODE
+
+    - name: 'Save Conan packages'
+      if: success() && steps.conan-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: C:\conan-win7\p
+        key: ${{ steps.conan-cache.outputs.cache-primary-key }}

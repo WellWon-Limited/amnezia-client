@@ -1,7 +1,10 @@
 # AVPN: свои имена пакета/каталога установки — иначе инсталлятор встаёт поверх официальной Amnezia
 set(CPACK_PACKAGE_VENDOR            Tribe)
 set(CPACK_PACKAGE_VERSION           ${AMNEZIAVPN_VERSION})
-if(WIN32)
+if(WIN32 AND AVPN_WIN7)
+    # AVPN: Tribe for Windows 7 - its own file name; the NSIS wrapper (deploy/win7/nsis) wraps this file.
+    set(CPACK_PACKAGE_FILE_NAME "TribeVPN_${AMNEZIAVPN_VERSION}_windows7_x64_ifw")
+elseif(WIN32)
     set(CPACK_PACKAGE_FILE_NAME "TribeVPN_${AMNEZIAVPN_VERSION}_windows_x64")
 elseif(APPLE AND NOT IOS AND NOT MACOS_NE)
     set(CPACK_PACKAGE_FILE_NAME "TribeVPN_${AMNEZIAVPN_VERSION}_macos_x64")
@@ -76,6 +79,11 @@ if(WIN32)
     )
 
     set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+    if(AVPN_WIN7)
+        # AVPN: Tribe for Windows 7 ships the Universal CRT app-locally too (Windows 7 without KB2999226
+        # has none; Windows 10+ ignores the local copy and uses its own).
+        set(CMAKE_INSTALL_UCRT_LIBRARIES TRUE)
+    endif()
     include(InstallRequiredSystemLibraries)
     if(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
         install(PROGRAMS ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}
