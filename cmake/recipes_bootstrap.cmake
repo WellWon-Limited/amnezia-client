@@ -29,12 +29,15 @@ execute_process(
 # AVPN: security releases (11.12.2026). 1.26.12: awg-go, awg-windows, tun2socks. 1.27.5: the Xray core
 # packages (awg-apple tribe.23, xray-bindings 1.4.0-tribe.2, libxray 1.0.3-tribe.4). 1.26.0 / 1.27.4 stay
 # exported to rebuild released packages (and tribe-xray-geo, whose Go only cuts data files).
-execute_process(
-    COMMAND ${CONAN_COMMAND} export "${CMAKE_SOURCE_DIR}/recipes/go" --version 1.26.12
-)
-execute_process(
-    COMMAND ${CONAN_COMMAND} export "${CMAKE_SOURCE_DIR}/recipes/go" --version 1.27.5
-)
+foreach(_tribe_go_version 1.26.12 1.27.5)
+    execute_process(
+        COMMAND ${CONAN_COMMAND} export "${CMAKE_SOURCE_DIR}/recipes/go" --version ${_tribe_go_version}
+        RESULT_VARIABLE _tribe_go_export_result
+    )
+    if(NOT _tribe_go_export_result EQUAL 0)
+        message(FATAL_ERROR "conan export of recipes/go --version ${_tribe_go_version} failed: ${_tribe_go_export_result}")
+    endif()
+endforeach()
 
 execute_process(
     COMMAND ${CONAN_COMMAND} remote add amnezia "https://artifactory.amnezia.org/artifactory/api/conan/client-prebuilts" --force
