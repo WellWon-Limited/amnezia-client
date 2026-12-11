@@ -33,7 +33,7 @@ class AmneziaVPN(ConanFile):
             # AVPN: 1.4.0 sources, Xray core amnezia-xray-core v1.261101.0; tribe.2 = tribe.1 on Go 1.27.5.
             self.requires("amnezia-xray-bindings/1.4.0-tribe.2")
             self.requires("tun2socks/2.6.0")
-            self.requires("openvpn/2.7.0")
+            self.requires("openvpn/2.7.10")
             # AVPN: the one pinned, cut geo pair (v2fly, tags private/category-ru/tiktok/
             # speedtest/youtube + private/ru); installed next to Tribe-service on every desktop OS
             # (service/server/CMakeLists.txt). It replaces v2ray-rules-dat (Loyalsoldier), whose
