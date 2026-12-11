@@ -76,3 +76,57 @@ sources:
       x86_64:
         url: "https://go.dev/dl/go1.27.4.windows-amd64.zip"
         sha256: "178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e"
+  "1.26.12":
+    # Security releases of the 1.26 line (1.26.0 had 54 stdlib advisories by 11.12.2026). Hashes from the
+    # official https://go.dev/dl/?mode=json&include=all listing.
+    Macos:
+      x86_64:
+        url: "https://go.dev/dl/go1.26.12.darwin-amd64.tar.gz"
+        sha256: "2fe7122cfcb50fd1e41e804402900c9ff142bd00aa9e4ffaa0de4f0340b0b5e6"
+      armv8:
+        url: "https://go.dev/dl/go1.26.12.darwin-arm64.tar.gz"
+        sha256: "8b4ad658d0e26c675a8ea1577dd19720e0abaa71d1b74745fb780e271889674d"
+    Linux:
+      x86:
+        url: "https://go.dev/dl/go1.26.12.linux-386.tar.gz"
+        sha256: "27c90290e0dd678741bf3d517e2b7b846b1e4e1239dd6e58ac26064f7e93239a"
+      x86_64:
+        url: "https://go.dev/dl/go1.26.12.linux-amd64.tar.gz"
+        sha256: "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f"
+      armv8:
+        url: "https://go.dev/dl/go1.26.12.linux-arm64.tar.gz"
+        sha256: "f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428"
+    Windows:
+      x86:
+        url: "https://go.dev/dl/go1.26.12.windows-386.zip"
+        sha256: "e767725f5121ce79b2a44b4940c75afda141d3a51d620ee7ac4f8ad44a252cce"
+      x86_64:
+        url: "https://go.dev/dl/go1.26.12.windows-amd64.zip"
+        sha256: "9c7ccefaccc9865cc5493fb02f6eddc053d45acbc6e86f30ab6c400613d7fcf4"
+  "1.27.5":
+    # Security release of the 1.27 line (six stdlib fixes over 1.27.4). Hashes from the official
+    # https://go.dev/dl/?mode=json&include=all listing.
+    Macos:
+      x86_64:
+        url: "https://go.dev/dl/go1.27.5.darwin-amd64.tar.gz"
+        sha256: "830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597"
+      armv8:
+        url: "https://go.dev/dl/go1.27.5.darwin-arm64.tar.gz"
+        sha256: "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0"
+    Linux:
+      x86:
+        url: "https://go.dev/dl/go1.27.5.linux-386.tar.gz"
+        sha256: "55e419f43a03c4e560658ffc0ba28b4c7c1e0b7b609305bfc3afebf0f996e1c1"
+      x86_64:
+        url: "https://go.dev/dl/go1.27.5.linux-amd64.tar.gz"
+        sha256: "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+      armv8:
+        url: "https://go.dev/dl/go1.27.5.linux-arm64.tar.gz"
+        sha256: "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
+    Windows:
+      x86:
+        url: "https://go.dev/dl/go1.27.5.windows-386.zip"
+        sha256: "7c9012d8203902d3298d1a9ec9a619a25c49fd98721fdd2fe5e657cfd72684aa"
+      x86_64:
+        url: "https://go.dev/dl/go1.27.5.windows-amd64.zip"
+        sha256: "d32fac0b088b92c35df5c230fd5e8a71f3b68c5196c5c53dd349cbcb989e1847"
