@@ -49,8 +49,8 @@ elif name == "ditto":
 elif name == "mv":
     src, dst = args[-2:]
     if fault in ("replace", "rollback") and src.endswith("staged.app"): sys.exit(1)
-    if fault == "rollback" and src.endswith("previous.app"): sys.exit(1)
-    if fault == "backup" and dst.endswith("previous.app"): sys.exit(1)
+    if fault == "rollback" and src.endswith(("previous.app", "previous.kept")): sys.exit(1)
+    if fault == "backup" and dst.endswith(("previous.app", "previous.kept")): sys.exit(1)
     os.rename(src, dst)
 elif name == "pgrep":
     sys.exit(0 if (root / "alive").exists() else 1)
@@ -301,9 +301,12 @@ class SelfUpdateTests(unittest.TestCase):
         (self.state / "confirmed").write_text("5.1.80\n")   # the new version confirms itself
         self.wait_runner_done()
         self.assertEqual((self.dst / "version").read_text(), "new")
-        self.assertEqual((self.state / "previous.app" / "version").read_text(), "old")
+        # 151+: the kept copy is a folder (previous.kept), not an .app macOS could start (11.12.2026).
+        self.assertEqual((self.state / "previous.kept" / "version").read_text(), "old")
+        self.assertFalse(list(self.state.glob("*.app")))
         previous = (self.state / "previous.json").read_text()
         self.assertIn('"version":"5.1.79"', previous)
+        self.assertIn('"path":"%s/previous.kept"' % os.path.realpath(self.state), previous)  # canonical
         pending = (self.state / "pending.json").read_text()
         self.assertIn('"from":"5.1.79"', pending)
         self.assertIn('"to":"5.1.80"', pending)
@@ -315,7 +318,8 @@ class SelfUpdateTests(unittest.TestCase):
 
     def assert_rolled_back(self, reason="watchdog"):
         self.assertEqual((self.dst / "version").read_text(), "old")
-        self.assertEqual((self.state / "failed.app" / "version").read_text(), "new")
+        self.assertEqual((self.state / "failed.kept" / "version").read_text(), "new")
+        self.assertFalse(list(self.state.glob("*.app")))
         report = (self.state / "rollback.json").read_text()
         self.assertIn('"from":"5.1.80"', report)
         self.assertIn('"to":"5.1.79"', report)
@@ -385,6 +389,52 @@ class SelfUpdateTests(unittest.TestCase):
         self.assertEqual((self.root / "open_args").read_text().splitlines()[0], "-n")
         (self.state / "confirmed").write_text("")
         self.wait_runner_done()
+
+    def test_kept_copy_in_state_dir_is_never_the_install_target(self):
+        # Diagnosis 11.12.2026: 5.1.117 was running from the kept copy (state/previous.app) after the
+        # 5.1.117 -> 5.1.119 update. Updating "the running copy" put 5.1.119 there, the finisher then
+        # cleared state/previous.app (= the new version) for the backup and reopened 5.1.117: the update
+        # downloaded, the app restarted, the banner stayed. A copy inside the state dir is refused.
+        kept = self.state / "previous.app"
+        (kept / "Contents").mkdir(parents=True)
+        (kept / "version").write_text("old")
+        self.set_plist(version="5.1.79", app=kept)
+        self.dst = kept
+        result = self.prepare()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("fail:", result.stdout)
+        self.assertNotIn("ok:", result.stdout)
+        self.assertEqual((kept / "version").read_text(), "old")
+        self.assertFalse(list(self.state.glob(".tribe-update.*")))
+        self.assertFalse((self.root / "opened").exists())
+
+    def test_previous_json_records_the_installed_path(self):
+        # The kept copy names where the installed app lives, so a copy started from the state dir
+        # can hand over to it instead of updating itself.
+        self.install_rollback_script()
+        (self.root / "alive").write_text("")
+        self.assertEqual(self.prepare().returncode, 0)
+        self.authorize_and_exit()
+        self.wait_for(lambda: (self.state / "pending.json").exists())
+        (self.state / "confirmed").write_text("5.1.80\n")
+        self.wait_runner_done()
+        self.assertIn('"installed":"%s"' % self.dst, (self.state / "previous.json").read_text())
+
+    def test_install_replaces_kept_copies_in_either_form(self):
+        # A state dir from an older finisher (previous.app / failed.app) and an older store: all replaced by
+        # the one copy this update keeps, as previous.kept.
+        for name in ("previous.app", "failed.app", "previous.kept", "failed.kept"):
+            (self.state / name / "Contents").mkdir(parents=True)
+            (self.state / name / "version").write_text("stale")
+        self.install_rollback_script()
+        (self.root / "alive").write_text("")
+        self.assertEqual(self.prepare().returncode, 0)
+        self.authorize_and_exit()
+        self.wait_for(lambda: (self.state / "pending.json").exists())
+        (self.state / "confirmed").write_text("5.1.80\n")
+        self.wait_runner_done()
+        self.assertEqual(sorted(p.name for p in self.state.iterdir() if p.is_dir()), ["previous.kept"])
+        self.assertEqual((self.state / "previous.kept" / "version").read_text(), "old")
 
     def test_installed_symlink_rejected(self):
         actual = self.dst.with_name("Actual.app")
