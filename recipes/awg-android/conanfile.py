@@ -167,6 +167,32 @@ class AwgAndroid(ConanFile):
             )
         # Last, after every Tribe patch: they are recorded on the v3.1.20260828 tree.
         self._bump_awg_go_core()
+        self._pin_go_toolchain()
+
+    # tribe.3: the wrapper's Makefile downloads its own Go (1.24.2, out of support since February 2026) and patches
+    # its runtime (goruntime-boottime-over-monotonic.diff: timers count time asleep). Go 1.26.12 instead: the
+    # runtime diff applies to it unchanged, and it carries the 1.26 fix for 64-bit time on 32-bit arm kernels
+    # (golang/go#77930, the reason Cloak stays on 1.23). Hashes from https://go.dev/dl/?mode=json&include=all.
+    _GO_TOOLCHAIN = "1.26.12"
+    _GO_TOOLCHAIN_SHA256 = {
+        "darwin-amd64": "2fe7122cfcb50fd1e41e804402900c9ff142bd00aa9e4ffaa0de4f0340b0b5e6",
+        "darwin-arm64": "8b4ad658d0e26c675a8ea1577dd19720e0abaa71d1b74745fb780e271889674d",
+        "linux-amd64": "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f",
+    }
+    _GO_TOOLCHAIN_UPSTREAM = ("1.24.2", {
+        "darwin-amd64": "238d9c065d09ff6af229d2e3b8b5e85e688318d69f4006fb85a96e41c216ea83",
+        "darwin-arm64": "b70f8b3c5b4ccb0ad4ffa5ee91cd38075df20fdbd953a1daedd47f50fbcff47a",
+        "linux-amd64": "68097bd680839cbc9d464a0edce4f7c333975e27a90246890e9f1078c7e702ad",
+    })
+
+    def _pin_go_toolchain(self):
+        makefile = os.path.join(self._upstream_root, "tunnel", "tools", "libwg-go", "Makefile")
+        old_version, old_sha256 = self._GO_TOOLCHAIN_UPSTREAM
+        replace_in_file(self, makefile, f"GO_VERSION := {old_version}\n",
+                        f"GO_VERSION := {self._GO_TOOLCHAIN}\n", strict=True)
+        for platform_name, digest in self._GO_TOOLCHAIN_SHA256.items():
+            replace_in_file(self, makefile, f"GO_HASH_{platform_name} := {old_sha256[platform_name]}\n",
+                            f"GO_HASH_{platform_name} := {digest}\n", strict=True)
 
     def _bump_awg_go_core(self):
         # tribe.3: the patch base -> the core the package builds. strict: a patch that rewrote these lines fails here.
@@ -198,5 +224,7 @@ class AwgAndroid(ConanFile):
             "AMNEZIA_ANDROID_LIBWG_QUICK_PATH": os.path.join(self.package_folder, "bin", "libwg-quick.so"),
             "AWG_ANDROID_ADAPTER_VERSION": self.version,
             "AWG_ANDROID_SOURCE_COMMIT": self._AWG_ANDROID_COMMIT,
+            "AWG_ANDROID_GO_CORE": self._AWG_GO_V3_REQ.split()[-1],
+            "AWG_ANDROID_GO_TOOLCHAIN": self._GO_TOOLCHAIN,
             "AWG_ANDROID_UAPI_ABI": "awg-android-jni-uapi-v3.1-protected-start.1",
         })
