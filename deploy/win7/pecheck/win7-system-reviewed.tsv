@@ -1,0 +1,9 @@
+# Imports from Windows 7 system DLLs that win32metadata does not document (undocumented, or ordinal-only in the SDK
+# import library), reviewed by hand. dll<TAB>name or #ordinal<TAB>why it is accepted. The import check fails on any
+# other undocumented system import; a line here is a reviewed exception, not proof: the device run confirms it.
+ntdll.dll	NtQueryKey	native API since Windows NT (WDK ntifs.h); imported by wintun.dll, a WireGuard LLC release that supports Windows 7
+ntdll.dll	RtlGetNtVersionNumbers	exported since Windows XP; imported by wintun.dll (supports Windows 7)
+shell32.dll	#155	ILFree, exported by ordinal 155 since Windows 2000 (Qt6Qml.dll)
+shell32.dll	#727	SHGetImageList, exported by ordinal 727 since Windows 2000 (plugins\platforms\qwindows.dll)
+shell32.dll	#6	ordinal-only SDK import of qwindows.dll (SHDefExtractIconW in the Wine/ReactOS export tables); confirmed only by the app starting on Windows 7 (WIN-45)
+uxtheme.dll	#47	ordinal-only SDK import of the Qt native styles (plugins\styles\qmodernwindowsstyle.dll, qml\QtQuick\NativeStyle); identity not confirmed - confirmed only by the device run (WIN-45, WIN-46)
