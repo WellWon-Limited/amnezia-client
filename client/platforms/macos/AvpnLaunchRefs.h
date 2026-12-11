@@ -27,6 +27,9 @@ struct HealResult
     int loginItemsRepointed = 0; // login items into the state dir, replaced by the installed app
     bool dockRestarted = false;
     bool loginItemsRead = false; // the login items list was available
+    // After the repair a login item may still point into the state dir, or a login-item repair is pending, or the
+    // list could not be read: LaunchGuard then tells disarm.sh not to delete kept copies (review R2).
+    bool loginItemsIntoState = false;
 };
 
 HealResult heal(const std::string &stateDir, const std::string &installedApp, const HealOptions &opts = HealOptions());
@@ -58,8 +61,9 @@ public:
 // Login items into the state dir are replaced by the installed app. macOS keeps one item per app (an insert of the
 // installed copy next to the kept one is silently dropped), so: the intent (installed app + hidden flag) is written
 // to pendingFile first, the stale items of one snapshot are removed, the installed one is inserted and must appear in
-// a fresh snapshot; if not, the removed items are put back. pendingFile is cleared only when a fresh snapshot shows a
-// working item again; if both the insert and the restore fail it stays, and the next call inserts the installed app.
+// a fresh snapshot; if not, the removed items are put back. pendingFile is cleared only when a fresh snapshot shows the
+// INSTALLED app (review R2); while it exists the next call retries (inserting the installed app even if no stale item
+// is left). Sets HealResult::loginItemsIntoState from a final snapshot.
 // loginItemsRepointed counts only verified repairs. pendingFile empty = no persistence (not used by the app).
 void healLoginItems(LoginItemsBackend &backend, const std::string &stateDir, const std::string &installedApp,
                     HealResult &r, const std::string &pendingFile);

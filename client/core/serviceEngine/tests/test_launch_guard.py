@@ -373,6 +373,21 @@ class DisarmScriptTests(unittest.TestCase):
         self.assertTrue((self.state / "previous.kept").is_dir())
         self.assertFalse((self.state / "disarm.retry").exists())
 
+    def test_refs_open_parks_instead_of_deleting(self):
+        # Review R2: a login item may still open the dropped copy -> park it as stale.kept; delete it once refs clear.
+        self.kept("previous.kept", "newer", 151)
+        self.kept("previous.app", "older", 150)
+        args = [str(self.state), str(self.app), str(self.root / "logs"), str(self.state / "previous.kept")]
+        self.assertEqual(subprocess.run(["/bin/bash", str(self.script), *args, "refs-open"], env=self.env,
+                                        capture_output=True, text=True, timeout=15).returncode, 0)
+        self.assertFalse((self.state / "previous.app").exists())
+        self.assertEqual((self.state / "stale.kept" / "version").read_text(), "older")
+        self.assertEqual((self.state / "previous.kept" / "version").read_text(), "newer")
+        self.assertEqual(subprocess.run(["/bin/bash", str(self.script), *args, "refs-clear"], env=self.env,
+                                        capture_output=True, text=True, timeout=15).returncode, 0)
+        self.assertFalse((self.state / "stale.kept").exists())
+        self.assertEqual((self.state / "previous.kept" / "version").read_text(), "newer")
+
     def test_nothing_to_do_touches_nothing(self):
         self.kept("previous.kept", "149")
         self.assertEqual(self.run_disarm().returncode, 0)
@@ -477,7 +492,7 @@ class PreviousSelectionCrossCheck(unittest.TestCase):
         return Path(out).name if out else ""
 
     def shell_pick(self):
-        fn = self.rollback_src[self.rollback_src.index("has_path() {"):self.rollback_src.index('prev="$(select_previous)"')]
+        fn = self.rollback_src[self.rollback_src.index("has_path() {"):self.rollback_src.index('prev="${8:-}"')]
         out = subprocess.run(["/bin/bash", "-c", 'state="$1"\n' + fn + "\nselect_previous", "_", str(self.state)],
                              capture_output=True, text=True, timeout=10).stdout.strip()
         return Path(out).name if out else ""
@@ -487,25 +502,29 @@ class PreviousSelectionCrossCheck(unittest.TestCase):
         path.write_text(src.replace("/usr/bin/osascript", str(self.bin / "osascript")))
         return subprocess.run(["/bin/bash", str(path), *args], env=self.env, capture_output=True, text=True, timeout=15)
 
-    def scenario(self, record, kept_build, legacy_build, expected):
+    def scenario(self, record, kept_build, legacy_build, expected, raw_record=None, shell_alone=None):
         if kept_build:
             self.make(self.state / "previous.kept", "kept", kept_build)
         if legacy_build:
             self.make(self.state / "previous.app", "legacy", legacy_build)
         if record is not None:
             (self.state / "previous.json").write_text('{"version":"x","path":"%s","kept_at":1}\n' % record)
+        if raw_record is not None:
+            (self.state / "previous.json").write_text(raw_record)
         want = {"previous.kept": "kept", "previous.app": "legacy"}[expected]
         self.assertEqual(self.cpp_pick(), expected, "C++ pick")
-        self.assertEqual(self.shell_pick(), expected, "shell pick")
-        # disarm keeps exactly the selected version (as previous.kept), then both sides still agree
-        self.assertEqual(self.run_script(self.disarm_src, str(self.state), str(self.dst), str(self.root / "logs"))
-                         .returncode, 0)
+        # The shell decides alone only without the app (the finisher's watchdog); same pick on readable records.
+        self.assertEqual(self.shell_pick(), shell_alone or expected, "shell pick when run alone")
+        # The app passes its pick (review F1): disarm keeps exactly that version (as previous.kept) ...
+        picked = str(self.state / expected)
+        self.assertEqual(self.run_script(self.disarm_src, str(self.state), str(self.dst), str(self.root / "logs"),
+                                         picked, "refs-clear").returncode, 0)
         self.assertFalse((self.state / "previous.app").exists())
         self.assertEqual((self.state / "previous.kept" / "version").read_text(), want)
         self.assertEqual((self.cpp_pick(), self.shell_pick()), ("previous.kept", "previous.kept"))
         # rollback restores that same version
         result = self.run_script(self.rollback_src, str(self.dst), str(self.state), "test", "0", "Q7DVH5MCWF",
-                                 "hk.wellwon.vpn", str(self.root / "logs"))
+                                 "hk.wellwon.vpn", str(self.root / "logs"), str(self.state / "previous.kept"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.dst / "version").read_text(), want)
 
@@ -533,6 +552,21 @@ class PreviousSelectionCrossCheck(unittest.TestCase):
 
     def test_record_outside_the_state_dir_is_ignored(self):
         self.scenario("/elsewhere/previous.app", 150, 149, "previous.kept")
+
+    def test_truncated_record_the_app_decides(self):
+        # Review F1 follow-up 2: a record cut off after the path. QJsonDocument rejects it (no record -> the higher
+        # build, previous.kept 151), the shell grep alone would still read previous.app (150). With the app's pick
+        # passed in, disarm and rollback keep and restore 151.
+        raw = '{"version":"x","path":"%s/previous.app"' % self.state
+        self.scenario(None, 151, 150, "previous.kept", raw_record=raw, shell_alone="previous.app")
+
+    def test_a_pick_outside_the_two_names_is_ignored(self):
+        self.make(self.state / "previous.kept", "kept", 150)
+        result = self.run_script(self.disarm_src, str(self.state), str(self.dst), str(self.root / "logs"),
+                                 "/etc", "refs-clear")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual((self.state / "previous.kept" / "version").read_text(), "kept")
+        self.assertTrue(Path("/etc").is_dir())
 
     def test_only_legacy(self):
         self.scenario(None, 0, 149, "previous.app")

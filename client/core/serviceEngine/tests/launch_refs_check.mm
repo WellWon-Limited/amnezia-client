@@ -102,8 +102,9 @@ int main(int argc, char **argv)
         }
         if (argc == 4 && !std::strcmp(argv[1], "heal")) {
             const auto r = avpn::launchrefs::heal(argv[2], argv[3]);
-            std::printf("heal dock_repointed=%d dock_removed=%d dock_restarted=%d login_read=%d login_repointed=%d\n",
-                        r.dockRepointed, r.dockRemoved, r.dockRestarted, r.loginItemsRead, r.loginItemsRepointed);
+            std::printf("heal dock_repointed=%d dock_removed=%d dock_restarted=%d login_read=%d login_repointed=%d "
+                        "refs=%s\n", r.dockRepointed, r.dockRemoved, r.dockRestarted, r.loginItemsRead,
+                        r.loginItemsRepointed, r.loginItemsIntoState ? "refs-open" : "refs-clear");
             return 0;
         }
         if (argc == 4 && !std::strcmp(argv[1], "login")) {
@@ -201,6 +202,7 @@ int main(int argc, char **argv)
             auto heal = [&](FakeLoginItems &b, avpn::launchrefs::HealResult &res) {
                 avpn::launchrefs::healLoginItems(b, st, app, res, pend);
             };
+            auto resetPend = [&] { [fm removeItemAtPath:[NSString stringWithUTF8String:pend.c_str()] error:nil]; };
 
             FakeLoginItems ok;
             ok.stateDir = st;
@@ -220,8 +222,11 @@ int main(int argc, char **argv)
             avpn::launchrefs::HealResult lf;
             heal(fail, lf);
             CHECK(lf.loginItemsRepointed == 0 && fail.items.size() == 2 && fail.items[1].path == keptS
-                      && fail.items[1].hidden && !fileExists(pend),
-                  "insert fails -> the removed item is put back as it was, nothing counted (next start retries)");
+                      && fail.items[1].hidden,
+                  "insert fails -> the removed item is put back as it was, nothing counted");
+            CHECK(fileExists(pend) && lf.loginItemsIntoState,
+                  "...and loginitem.pending stays until the INSTALLED app is listed (R2); disarm is told so");
+            resetPend();
 
             FakeLoginItems ghost;
             ghost.stateDir = st;
@@ -229,8 +234,10 @@ int main(int argc, char **argv)
             ghost.insertInvisible = true;
             avpn::launchrefs::HealResult lg;
             heal(ghost, lg);
-            CHECK(lg.loginItemsRepointed == 0 && ghost.items.size() == 1 && ghost.items[0].path == keptS,
-                  "insert not visible -> the removed item is put back");
+            CHECK(lg.loginItemsRepointed == 0 && ghost.items.size() == 1 && ghost.items[0].path == keptS
+                      && fileExists(pend),
+                  "insert not visible -> the removed item is put back, pending stays");
+            resetPend();
 
             // F3 follow-up: insert AND restore fail -> nothing at login now, but the intent survives to the next start.
             FakeLoginItems twice;
@@ -250,7 +257,8 @@ int main(int argc, char **argv)
                   "next start: the installed app is put back (hidden kept), pending cleared");
             avpn::launchrefs::HealResult l3;
             heal(twice, l3);
-            CHECK(l3.loginItemsRepointed == 0, "third start: nothing left to do");
+            CHECK(l3.loginItemsRepointed == 0 && !l3.loginItemsIntoState, "third start: nothing left to do, refs clear");
+            resetPend();
 
             // R1: another app adds a login item right after the snapshot - only the stale Tribe item goes.
             FakeLoginItems race;
@@ -275,6 +283,72 @@ int main(int argc, char **argv)
             CHECK(lb.loginItemsRepointed == 2 && both.items.size() == 1 && both.items[0].path == app
                       && both.log.size() == 2 && both.log[0].rfind("remove", 0) == 0,
                   "installed item already there -> stale ones removed, no insert");
+
+            // R2, the exact sequence across two launches with the real disarm.sh: the insert fails, the old item (into
+            // previous.app) is restored, the same launch's disarm runs -> it must not delete what the item opens; the
+            // next launch repairs, and only then the parked copy goes.
+            if (const char *lgCpp = getenv("AVPN_LAUNCHGUARD_CPP")) {
+                NSString *src = [NSString stringWithContentsOfFile:@(lgCpp) encoding:NSUTF8StringEncoding error:nil];
+                NSRegularExpression *re = [NSRegularExpression
+                    regularExpressionWithPattern:@"R\"DISARM\\(([\\s\\S]*?)\\)DISARM\";" options:0 error:nil];
+                NSTextCheckingResult *mt = src ? [re firstMatchInString:src options:0 range:NSMakeRange(0, src.length)] : nil;
+                NSString *seqRoot = [root stringByAppendingPathComponent:@"seq"];
+                NSString *st2 = [seqRoot stringByAppendingPathComponent:@"update"];
+                NSString *disarm = [seqRoot stringByAppendingPathComponent:@"disarm.sh"];
+                [fm createDirectoryAtPath:st2 withIntermediateDirectories:YES attributes:nil error:nil];
+                [[src substringWithRange:[mt rangeAtIndex:1]] writeToFile:disarm atomically:YES
+                                                                  encoding:NSUTF8StringEncoding error:nil];
+                auto mkKept = [&](NSString *name, int build) {
+                    NSString *p = [st2 stringByAppendingPathComponent:name];
+                    [fm createDirectoryAtPath:[p stringByAppendingPathComponent:@"Contents"]
+                        withIntermediateDirectories:YES attributes:nil error:nil];
+                    [@{ @"CFBundleIdentifier" : @"hk.wellwon.vpn", @"CFBundleVersion" : [@(build) stringValue] }
+                        writeToFile:[p stringByAppendingPathComponent:@"Contents/Info.plist"] atomically:YES];
+                };
+                mkKept(@"previous.kept", 151); // the rollback source (selected)
+                mkKept(@"previous.app", 150);  // the older copy a login item opens
+                const std::string s2 = st2.UTF8String, oldApp = s2 + "/previous.app", pend2 = s2 + "/loginitem.pending";
+                auto runDisarm = [&](bool refsClear) {
+                    NSTask *t = [[NSTask alloc] init];
+                    t.executableURL = [NSURL fileURLWithPath:@"/bin/bash"];
+                    t.arguments = @[ disarm, st2, installed, [seqRoot stringByAppendingPathComponent:@"logs"],
+                                     [st2 stringByAppendingPathComponent:@"previous.kept"],
+                                     refsClear ? @"refs-clear" : @"refs-open" ];
+                    NSMutableDictionary *env = [NSMutableDictionary dictionaryWithDictionary:NSProcessInfo.processInfo.environment];
+                    env[@"AVPN_LSREGISTER"] = @"/usr/bin/true";
+                    t.environment = env;
+                    [t launchAndReturnError:nil];
+                    [t waitUntilExit];
+#if !__has_feature(objc_arc)
+                    [t release];
+#endif
+                };
+                FakeLoginItems seq;
+                seq.stateDir = s2;
+                seq.items = { { oldApp, true } };
+                seq.failInsertInstalled = true;
+                avpn::launchrefs::HealResult s1;
+                avpn::launchrefs::healLoginItems(seq, s2, app, s1, pend2);
+                CHECK(s1.loginItemsRepointed == 0 && seq.items.size() == 1 && seq.items[0].path == oldApp
+                          && fileExists(pend2) && s1.loginItemsIntoState,
+                      "R2 launch 1: insert fails, old item restored, pending kept, refs open");
+                runDisarm(!s1.loginItemsIntoState);
+                const std::string parked = s2 + "/stale.kept";
+                CHECK(!fileExists(oldApp) && fileExists(parked) && fileExists(s2 + "/previous.kept/Contents/Info.plist"),
+                      "R2 launch 1 disarm: the copy the item opens is parked as stale.kept, not deleted");
+                seq.items[0].path = parked; // the item's bookmark follows the rename (file ID), as on the Mac mini
+                seq.failInsertInstalled = false;
+                avpn::launchrefs::HealResult s2r;
+                avpn::launchrefs::healLoginItems(seq, s2, app, s2r, pend2);
+                CHECK(s2r.loginItemsRepointed == 1 && seq.items.size() == 1 && seq.items[0].path == app
+                          && seq.items[0].hidden && !fileExists(pend2) && !s2r.loginItemsIntoState,
+                      "R2 launch 2: the item now opens the installed app (hidden kept), pending cleared");
+                runDisarm(!s2r.loginItemsIntoState);
+                CHECK(!fileExists(parked) && fileExists(s2 + "/previous.kept/Contents/Info.plist"),
+                      "R2 launch 2 disarm: refs clear -> stale.kept removed, the rollback source kept");
+            } else {
+                std::printf("skip: R2 sequence (AVPN_LAUNCHGUARD_CPP not set)\n");
+            }
 
             FakeLoginItems clean;
             clean.items = { { drive, false }, { app, false } };

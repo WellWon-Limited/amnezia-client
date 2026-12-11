@@ -29,7 +29,8 @@ constexpr const char *kTeamId = "Q7DVH5MCWF";
 constexpr const char *kBundleId = "hk.wellwon.vpn";
 
 // $1 установленный app, $2 каталог состояния, $3 причина, $4 PID приложения (0 = не ждать),
-// $5 Team ID, $6 bundle id, $7 каталог журнала.
+// $5 Team ID, $6 bundle id, $7 каталог журнала, $8 the kept copy the app selected (LaunchGuard is the one decider,
+// review F1; empty - e.g. the finisher's watchdog - = the script's own select_previous, the same rule).
 // Откат — ЕДИНСТВЕННЫЙ путь, где версия назначения ниже текущей; он не использует сеть:
 // только локальная копия, прошедшая ту же проверку подписи/нотаризации, что и обновление.
 constexpr const char *kRollbackScript = R"SH(#!/bin/bash
@@ -86,7 +87,11 @@ select_previous() {
   has_path "$kept" && { echo "$kept"; return; }
   has_path "$legacy" && echo "$legacy"
 }
-prev="$(select_previous)"
+prev="${8:-}"
+case "$prev" in
+  "$state/previous.kept"|"$state/previous.app") ;;
+  *) prev="$(select_previous)" ;;
+esac
 [ -n "$prev" ] || prev="$state/previous.app"   # nothing kept: the checks below fail with the usual message
 # Ссылка проходит codesign цели, но mv перенёс бы саму ссылку: содержимое можно подменить
 # после проверки, а финишер обновлений отказывает ссылке навсегда.
@@ -146,7 +151,11 @@ exit 0
 
 // Kept copies left as .app by an older finisher become *.kept (151+, 11.12.2026): an .app in the state dir is
 // indexed by Spotlight as an application, gets a LaunchServices record once started, and a started kept copy runs
-// its own old updater in a loop. $1 state dir, $2 installed app (the running copy), $3 log dir.
+// its own old updater in a loop. $1 state dir, $2 installed app (the running copy), $3 log dir, $4 the rollback copy
+// LaunchGuard selected (the one decider, review F1; empty = the script's own select_previous), $5 "refs-clear" when
+// heal() saw no login item into the state dir and no pending login-item repair - only then is a copy that is not the
+// rollback source deleted; otherwise it is parked as stale.kept (review R2: a login item restored to it this launch
+// must still resolve into the state dir next launch, so the repair is retried there).
 // The LaunchServices record is dropped BEFORE the rename (a renamed bundle keeps a stale record otherwise);
 // the installed app is registered again so URL schemes and "open by bundle id" resolve to it.
 constexpr const char *kDisarmScript = R"DISARM(#!/bin/bash
@@ -186,7 +195,22 @@ select_previous() {
   has_path "$legacy" && echo "$legacy"
 }
 changed=0
-selected="$(select_previous)"
+selected="${4:-}"
+case "$selected" in
+  "$state/previous.kept"|"$state/previous.app") ;;
+  *) selected="$(select_previous)" ;;
+esac
+refs="${5:-}"
+# Drop a copy that is not the rollback source: deleted when no login item can point at it, else parked as stale.kept
+# (a folder, unlaunchable; a login item's bookmark follows it there and stays "into the state dir").
+drop() {
+  if [ "$refs" = refs-clear ]; then
+    rm -rf -- "$1"; echo "disarm: removed $1 (the rollback source is $selected)"
+  else
+    rm -rf -- "${state:?}/stale.kept"
+    mv -- "$1" "$state/stale.kept" && echo "disarm: parked $1 as stale.kept (a login item may still point at it)"
+  fi
+}
 for name in previous failed; do
   src="${state:?}/$name.app"; dst="${state:?}/$name.kept"
   if [ -L "$src" ]; then
@@ -197,9 +221,9 @@ for name in previous failed; do
   "$lsr" -u "$src" >/dev/null 2>&1   # exit 1 also when it was never registered: not a failure signal
   if [ "$name" = previous ] && [ "$selected" != "$src" ]; then
     # The rule picks previous.kept, so this .app is never a rollback source: drop it, keep the selected copy.
-    rm -rf -- "$src"; changed=1; echo "disarm: removed $src (the rollback source is $selected)"; continue
+    drop "$src"; changed=1; continue
   fi
-  rm -rf -- "$dst"
+  if [ "$name" = previous ] && [ -e "$dst" ]; then drop "$dst"; else rm -rf -- "$dst"; fi
   if ! mv -- "$src" "$dst"; then
     echo "disarm: could not move $src"; continue
   fi
@@ -216,6 +240,9 @@ for name in previous failed; do
     esac
   fi
 done
+if [ "$refs" = refs-clear ] && [ -e "$state/stale.kept" ]; then
+  rm -rf -- "${state:?}/stale.kept"; echo "disarm: removed stale.kept (no login item points into the state dir)"
+fi
 # Re-register the installed app. A failure keeps disarm.retry, so the next confirmed start runs this again even
 # though no .app is left to trigger it (review F5).
 if { [ "$changed" = 1 ] || [ -f "$state/disarm.retry" ]; } && [ -d "$app/Contents" ]; then
@@ -318,11 +345,16 @@ void LaunchGuard::disarmKeptCopies()
         legacy = legacy || fi.exists() || fi.isSymLink();
     }
     const bool retry = QFileInfo::exists(m_stateDir + QStringLiteral("/disarm.retry"));
-    if ((!legacy && !retry) || !writeDisarmScript(m_stateDir))
+    const bool refsClear = !refs.loginItemsIntoState;
+    const bool staleParked = QFileInfo::exists(m_stateDir + QStringLiteral("/stale.kept"));
+    if ((!legacy && !retry && !(staleParked && refsClear)) || !writeDisarmScript(m_stateDir))
         return;
     QProcess proc;
     proc.setProgram(QStringLiteral("/bin/bash"));
-    proc.setArguments({ m_stateDir + QStringLiteral("/disarm.sh"), m_stateDir, m_appPath, logDir() });
+    // LaunchGuard is the one decider of the rollback copy (review F1): disarm keeps exactly this one.
+    proc.setArguments({ m_stateDir + QStringLiteral("/disarm.sh"), m_stateDir, m_appPath, logDir(),
+                        launchguard::selectPreviousCopyOnDisk(m_stateDir),
+                        refsClear ? QStringLiteral("refs-clear") : QStringLiteral("refs-open") });
     proc.setStandardInputFile(QProcess::nullDevice());
     proc.setStandardOutputFile(QProcess::nullDevice());
     proc.setStandardErrorFile(QProcess::nullDevice());
@@ -379,7 +411,8 @@ bool LaunchGuard::spawnRollback(const QString &stateDir, const QString &appPath,
     QProcess proc;
     proc.setProgram(QStringLiteral("/bin/bash"));
     proc.setArguments({ script, appPath, stateDir, reason, QString::number(parentPid),
-                        QString::fromLatin1(kTeamId), QString::fromLatin1(kBundleId), logDir() });
+                        QString::fromLatin1(kTeamId), QString::fromLatin1(kBundleId), logDir(),
+                        launchguard::selectPreviousCopyOnDisk(stateDir) }); // the one decider (review F1)
     proc.setStandardInputFile(QProcess::nullDevice());
     proc.setStandardOutputFile(QProcess::nullDevice());
     proc.setStandardErrorFile(QProcess::nullDevice());

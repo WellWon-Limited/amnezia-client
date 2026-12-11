@@ -67,7 +67,9 @@ pinned / listed in recent apps / reopened at login. So the copy itself must not 
   `previous.json` names (its folder resolved to the state dir - `..` and symlinks, `pwd -P` / canonicalFilePath -
   and the name previous.kept or previous.app), else with both present the higher CFBundleVersion (versions only
   grow, so the newer kept copy is the last good one; tie: previous.kept), else whichever exists. Records are written
-  with the canonical path. `test_launch_guard.py` PreviousSelectionCrossCheck runs the same state dirs through the
+  with the canonical path. LaunchGuard is the one decider: it passes its pick to `disarm.sh` ($4) and `rollback.sh`
+  ($8); the shell rule runs only when a script is started without it (the finisher's watchdog), so a damaged
+  `previous.json` that Qt rejects but `grep` still reads cannot make them disagree. `test_launch_guard.py` PreviousSelectionCrossCheck runs the same state dirs through the
   C++ rule and the shell and checks that disarm keeps and rollback restores that very version;
 - after the installed app confirms, `LaunchGuard::disarmKeptCopies` repairs - only our notarized Developer ID
   build (a dev build copied to /Applications is Developer ID signed but not notarized), only at the recorded install
@@ -75,12 +77,15 @@ pinned / listed in recent apps / reopened at login. So the copy itself must not 
   into the state dir (`platforms/macos/AvpnLaunchRefs.mm`; the Dock is restarted only when a tile changed; macOS
   keeps one login item per app, so the intent - installed app + hidden flag - is written to
   `loginitem.pending` first, the stale items of one snapshot are removed, the installed one inserted and verified
-  in a fresh snapshot, the old one put back if that fails; the record is cleared only when a snapshot shows a working
-  item again, so even a failed insert AND restore is repaired at the next start) and runs `disarm.sh`: `lsregister -u` for each leftover `previous.app` /
+  in a fresh snapshot, the old one put back if that fails; the record is cleared only when a snapshot shows the
+  INSTALLED app, so even a failed insert AND restore is repaired at the next start). While a login item may still
+  point into the state dir (or a repair is pending), disarm.sh gets "refs-open" and parks a copy that is not the
+  rollback source as `stale.kept` instead of deleting it - the item's bookmark follows it there and the next start
+  still finds and repairs it; `stale.kept` is deleted on a later start with "refs-clear" and runs `disarm.sh`: `lsregister -u` for each leftover `previous.app` /
   `failed.app`, rename to `*.kept` (or drop a stray `previous.app` when the record names `previous.kept`),
   `previous.json` path updated, `lsregister -f` for the installed app; a failed `-f` leaves `disarm.retry` so
-  the next confirmed start repeats it. Spotlight may list the renamed folder as an application for a while (stale
-  index), but opening it goes to Finder.
+  the next confirmed start repeats it. Spotlight (and `mdls`) may keep calling the renamed folder an application
+  for a while (stale index), but opening it goes to Finder and no Tribe process starts (checked on the Mac mini).
 
 ```sh
 bash client/core/serviceEngine/tests/build_launch_refs.sh   # Dock heal on a scratch prefs domain, ARC and non-ARC

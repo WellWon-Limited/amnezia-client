@@ -242,6 +242,7 @@ HealResult heal(const std::string &stateDir, const std::string &installedApp, co
         if (opts.loginItems) {
             SharedFileListLoginItems items;
             r.loginItemsRead = items.available();
+            r.loginItemsIntoState = !r.loginItemsRead; // the list cannot be read: assume an item may point there
             if (r.loginItemsRead)
                 healLoginItems(items, state.UTF8String, app.UTF8String, r,
                                [[state stringByAppendingPathComponent:@"loginitem.pending"] UTF8String]);
@@ -250,8 +251,8 @@ HealResult heal(const std::string &stateDir, const std::string &installedApp, co
     return r;
 }
 
-void healLoginItems(LoginItemsBackend &backend, const std::string &stateDir, const std::string &installedApp,
-                    HealResult &r, const std::string &pendingFile)
+static void healLoginItemsOnce(LoginItemsBackend &backend, const std::string &stateDir, const std::string &installedApp,
+                               HealResult &r, const std::string &pendingFile)
 {
     @autoreleasepool {
         NSString *state = cleanPath([NSString stringWithUTF8String:stateDir.c_str()]);
@@ -350,10 +351,27 @@ void healLoginItems(LoginItemsBackend &backend, const std::string &stateDir, con
         }
         for (auto it = removed.rbegin(); it != removed.rend(); ++it)
             backend.insert(it->path, it->hidden);
-        Scan after;
-        if (scan(after) && !after.stale.empty())
-            clearPending(); // back as it was: the stale item itself makes the next start retry
-        // else: the pending record stays, the next start inserts the installed app
+        // The pending record stays either way (review R2): it is cleared only when a fresh snapshot shows the
+        // INSTALLED app, so the next start repairs even if this launch's disarm moves what the restored item opens.
+    }
+}
+
+void healLoginItems(LoginItemsBackend &backend, const std::string &stateDir, const std::string &installedApp,
+                    HealResult &r, const std::string &pendingFile)
+{
+    healLoginItemsOnce(backend, stateDir, installedApp, r, pendingFile);
+    // Does a login item still point into the state dir (or is a repair pending)? Then disarm must not delete kept
+    // copies this launch - it parks them as stale.kept so the item still resolves there next time (review R2).
+    @autoreleasepool {
+        NSString *state = cleanPath([NSString stringWithUTF8String:stateDir.c_str()]);
+        bool into = !pendingFile.empty()
+                    && [[NSFileManager defaultManager] fileExistsAtPath:[NSString stringWithUTF8String:pendingFile.c_str()]];
+        std::vector<LoginItem> items;
+        if (!backend.snapshot(items))
+            into = true; // unknown: be careful
+        for (const LoginItem &i : items)
+            into = into || isInside([NSString stringWithUTF8String:i.path.c_str()], state);
+        r.loginItemsIntoState = into;
     }
 }
 
