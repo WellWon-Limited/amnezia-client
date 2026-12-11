@@ -19,7 +19,8 @@ class AmneziaVPN(ConanFile):
 
         if has_service:
             if os == "Windows":
-                self.requires("awg-windows/3.1.20260814-tribe.1")
+                # tribe.2: amneziawg-go v3.1.20261116 (the core of macOS / Linux / iOS), Go 1.26.12.
+                self.requires("awg-windows/3.1.20260814-tribe.2")
                 self.requires("tap-windows6/9.27.0")
                 self.requires("win-split-tunnel/1.2.5.0")
                 self.requires("wintun/0.14.1")
