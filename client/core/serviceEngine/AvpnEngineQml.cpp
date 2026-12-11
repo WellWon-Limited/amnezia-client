@@ -1332,10 +1332,17 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                               : avpn::versionBlocked(c, plat, appVer) ? 3
                               : (v == avpn::UpdateVerdict::Recommend) ? 1 : 0;
 #if defined(Q_OS_WIN) && defined(AVPN_WIN7)
-                // Tribe for Windows 7: no update offer without a Windows 7 download (urls.store_windows7) - the
-                // only other installer is the Windows 10 one. A floor (2) and a recall (3) stay in force.
-                if (m_updateState == 1 && c.urls.value(QStringLiteral("store_windows7")).isEmpty())
+                // Tribe for Windows 7: no update offer and no update block without a Windows 7 download
+                // (urls.store_windows7) - the only other installer is the Windows 10 one, and a block screen whose
+                // button leads nowhere would lock the user out. The server refuses a windows7 floor or recommendation
+                // without that URL (contract 1.25.0); this is the client half. A recall (3) stays in force: it blocks
+                // nothing, it shows that this version was withdrawn, and the updater skips recalled versions.
+                if ((m_updateState == 1 || m_updateState == 2)
+                    && c.urls.value(QStringLiteral("store_windows7")).trimmed().isEmpty()) {
+                    if (m_updateState == 2)
+                        qWarning() << "[update] windows7 floor ignored: no urls.store_windows7 to update from";
                     m_updateState = 0;
+                }
 #endif
                 // AVPN (ревью 2026-09-22): LKG-кеш применяется синхронно ещё в конструкторе —
                 // по нему ни «жива» (падение через секунды после окна не ловилось), ни тихая
