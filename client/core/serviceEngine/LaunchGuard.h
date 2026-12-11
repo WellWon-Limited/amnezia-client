@@ -25,12 +25,14 @@
 #pragma once
 
 #include <QByteArray>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
 #include <QString>
 #include <QStringList>
+#include <QVersionNumber>
 
 namespace avpn {
 namespace launchguard {
@@ -169,6 +171,54 @@ inline QJsonObject rollbackReportJson(const RollbackReport &r, const QString &bu
     return o;
 }
 
+// ── A copy started from the state dir (diagnosis 11.12.2026) ─────────────────────────────────
+// previous.app / failed.app are full signed bundles with our bundle id, so macOS can start them. A copy
+// started from there is not the installed app: updating it "in place" put the update into
+// state/previous.app, the finisher cleared that path for the backup and reopened the old version - the
+// update downloaded, the app restarted, the banner stayed, every time. Such a copy hands over to the
+// installed app: relaunches it when it is already new enough, otherwise updates it (not itself).
+static constexpr const char *kDefaultInstalledApp = "/Applications/Tribe VPN.app";
+
+inline bool isKeptCopy(const QString &appPath, const QString &stateDir)
+{
+    if (appPath.isEmpty() || stateDir.isEmpty())
+        return false;
+    return (QDir::cleanPath(appPath) + QLatin1Char('/')).startsWith(QDir::cleanPath(stateDir) + QLatin1Char('/'));
+}
+
+// Where an update of this running copy goes: the copy itself, unless it is a kept copy - then the installed
+// path the finisher recorded in previous.json ("installed"), else the default install location.
+inline QString installTargetFor(const QString &runningApp, const QString &stateDir, const QString &recordedInstalled)
+{
+    if (!isKeptCopy(runningApp, stateDir))
+        return runningApp;
+    if (!recordedInstalled.isEmpty() && !isKeptCopy(recordedInstalled, stateDir))
+        return QDir::cleanPath(recordedInstalled);
+    return QString::fromLatin1(kDefaultInstalledApp);
+}
+
+enum class KeptCopyStep {
+    UpdateSelf,      // not a kept copy: the usual update of the running copy
+    OpenInstalled,   // the installed copy already has the target version (or newer): just open it
+    UpdateInstalled, // the installed copy is older: update it, then it is the one that opens
+    NoInstalled      // nothing of ours at the install location: honest refusal, nothing is replaced
+};
+
+// installedVersion - CFBundleShortVersionString of our bundle at the install target, empty when there is no
+// such bundle (or it is not ours); targetVersion - the version the server recommends.
+inline KeptCopyStep keptCopyStep(bool keptCopy, const QString &installedVersion, const QString &targetVersion)
+{
+    if (!keptCopy)
+        return KeptCopyStep::UpdateSelf;
+    const QVersionNumber installed = QVersionNumber::fromString(installedVersion);
+    if (installed.isNull())
+        return KeptCopyStep::NoInstalled;
+    const QVersionNumber target = QVersionNumber::fromString(targetVersion);
+    if (target.isNull() || QVersionNumber::compare(installed, target) >= 0)
+        return KeptCopyStep::OpenInstalled;
+    return KeptCopyStep::UpdateInstalled;
+}
+
 // Человеческий текст одноразового уведомления после отката (баннер главного экрана).
 inline QString rollbackNoticeText(const RollbackReport &r)
 {
@@ -220,6 +270,12 @@ public:
     bool hasPrevious() const { return !m_previousVersion.isEmpty(); }
     QString previousVersion() const { return m_previousVersion; }
     QString previousAppPath() const { return m_previousPath; }
+    // A copy started from the state dir (kept previous.app / failed.app), see launchguard::isKeptCopy.
+    bool runningFromKeptCopy() const { return launchguard::isKeptCopy(m_appPath, m_stateDir); }
+    // Where an update of this run goes (the installed app when this is a kept copy), see installTargetFor.
+    QString installTarget() const { return launchguard::installTargetFor(m_appPath, m_stateDir, m_installedPath); }
+    // CFBundleShortVersionString of OUR bundle (bundle id checked) at appPath; empty when there is none.
+    static QString bundleVersion(const QString &appPath);
     QString stateDir() const { return m_stateDir; }
     QString rollbackScriptPath() const;
 
@@ -240,6 +296,7 @@ private:
     QString m_appPath;
     QString m_previousVersion;
     QString m_previousPath;
+    QString m_installedPath; // previous.json "installed": where the finisher installed the update
     bool    m_windowCreated = false;
     QElapsedTimer m_windowClock;          // с момента создания главного окна
     bool    m_configApplied = false;

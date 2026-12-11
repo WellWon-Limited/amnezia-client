@@ -2714,6 +2714,44 @@ void AvpnEngineQml::startSelfUpdateInternal(bool background)
                 m_selfUpdateTunnelCancel = true;
             return ok;
         };
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    // Diagnosis 11.12.2026: a copy started from the update state dir (the kept previous.app) is not the
+    // installed app - updating it in place reinstalled the old version every time. It hands over instead.
+    {
+        const avpn::LaunchGuard &guard = avpn::LaunchGuard::instance();
+        const bool kept = guard.runningFromKeptCopy();
+        const QString installed = kept ? guard.installTarget() : QString();
+        const QString installedVer = kept ? avpn::LaunchGuard::bundleVersion(installed) : QString();
+        switch (avpn::launchguard::keptCopyStep(kept, installedVer, opts.expectedVersion)) {
+        case avpn::launchguard::KeptCopyStep::UpdateSelf:
+            break;
+        case avpn::launchguard::KeptCopyStep::OpenInstalled:
+            qWarning().noquote() << "[selfupdate] running from the kept copy" << avpn::LaunchGuard::installedAppPath()
+                                 << "- the installed" << installedVer << "at" << installed << "opens instead";
+            reliabilityEvent(QStringLiteral("selfupdate kept_copy open_installed=%1").arg(installedVer));
+            m_selfUpdateStage = tr("Открываем установленную версию…");
+            emit selfUpdateChanged();
+            emit notice(m_selfUpdateStage);
+            avpn::SelfUpdate::relaunchAfterExit(QCoreApplication::applicationPid(), installed);
+            m_appExitKind = avpn::AppExitKind::Restart; // the same restart as after an update
+            QTimer::singleShot(1500, qApp, &QCoreApplication::quit);
+            return;
+        case avpn::launchguard::KeptCopyStep::UpdateInstalled:
+            qWarning().noquote() << "[selfupdate] running from the kept copy" << avpn::LaunchGuard::installedAppPath()
+                                 << "- updating the installed" << installedVer << "at" << installed;
+            reliabilityEvent(QStringLiteral("selfupdate kept_copy update_installed=%1").arg(installedVer));
+            opts.installPath = installed;
+            break;
+        case avpn::launchguard::KeptCopyStep::NoInstalled:
+            qWarning().noquote() << "[selfupdate] running from the kept copy" << avpn::LaunchGuard::installedAppPath()
+                                 << "- no installed app at" << installed;
+            if (!background)
+                emit selfUpdateFailed(tr("Эта копия Tribe VPN — резервная. Скачайте Tribe VPN с tribevpn.com "
+                                         "и запустите из папки «Программы»"));
+            return;
+        }
+    }
+#endif
     m_selfUpdateBackground = background;
     m_selfUpdateTunnelCancel = false;
     m_selfUpdateTarget = availableVersion();

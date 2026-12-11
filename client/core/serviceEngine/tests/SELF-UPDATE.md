@@ -40,6 +40,17 @@ when the new version dies or never appears, `confirmed` stopping the watchdog,
 blocked versions refused before install, download percent lines, background
 (`open -g`) vs foreground launch.
 
+Kept copy (diagnosis 11.12.2026): `previous.app` and `failed.app` in the state dir are full
+signed bundles with our bundle id, so macOS can start them. Updating such a copy "in place" put the
+update into `state/previous.app`; the finisher then cleared that path for the backup and reopened the
+old version, so every update downloaded, restarted the app and left the banner. Now a copy started
+from the state dir never updates itself: `LaunchGuard::installTarget()` names the installed app
+(`previous.json` `"installed"`, else `/Applications/Tribe VPN.app`), and
+`launchguard::keptCopyStep` opens it when it already has the recommended version, updates it when it
+is older, and refuses when there is none. The prepare script refuses any target inside the state dir
+as a backstop. `launch_guard_check` covers the decision, `test_self_update.py` the refusal and the
+`"installed"` record.
+
 The config refresh test uses a loopback HTTP server and in-memory storage. It checks
 that a running macOS client discovers a changed recommended version without an app
 restart and that slow requests do not overlap. The production interval is 15 minutes.

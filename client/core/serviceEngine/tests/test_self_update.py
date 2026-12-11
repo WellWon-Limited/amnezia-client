@@ -386,6 +386,36 @@ class SelfUpdateTests(unittest.TestCase):
         (self.state / "confirmed").write_text("")
         self.wait_runner_done()
 
+    def test_kept_copy_in_state_dir_is_never_the_install_target(self):
+        # Diagnosis 11.12.2026: 5.1.117 was running from the kept copy (state/previous.app) after the
+        # 5.1.117 -> 5.1.119 update. Updating "the running copy" put 5.1.119 there, the finisher then
+        # cleared state/previous.app (= the new version) for the backup and reopened 5.1.117: the update
+        # downloaded, the app restarted, the banner stayed. A copy inside the state dir is refused.
+        kept = self.state / "previous.app"
+        (kept / "Contents").mkdir(parents=True)
+        (kept / "version").write_text("old")
+        self.set_plist(version="5.1.79", app=kept)
+        self.dst = kept
+        result = self.prepare()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("fail:", result.stdout)
+        self.assertNotIn("ok:", result.stdout)
+        self.assertEqual((kept / "version").read_text(), "old")
+        self.assertFalse(list(self.state.glob(".tribe-update.*")))
+        self.assertFalse((self.root / "opened").exists())
+
+    def test_previous_json_records_the_installed_path(self):
+        # The kept copy names where the installed app lives, so a copy started from the state dir
+        # can hand over to it instead of updating itself.
+        self.install_rollback_script()
+        (self.root / "alive").write_text("")
+        self.assertEqual(self.prepare().returncode, 0)
+        self.authorize_and_exit()
+        self.wait_for(lambda: (self.state / "pending.json").exists())
+        (self.state / "confirmed").write_text("5.1.80\n")
+        self.wait_runner_done()
+        self.assertIn('"installed":"%s"' % self.dst, (self.state / "previous.json").read_text())
+
     def test_installed_symlink_rejected(self):
         actual = self.dst.with_name("Actual.app")
         self.dst.rename(actual)
