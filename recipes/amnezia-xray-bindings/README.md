@@ -2,8 +2,8 @@
 
 Upstream `amnezia-xray-bindings` v1.4.0 (the desktop service's Xray: `amnezia_xray_configure`,
 `_start`, `_stop`, `_setsockcallback`, `_setloghandler`) with the Xray core moved to
-`amnezia-xray-core` v1.261101.0 (Go 1.27.4) and, in `1.4.0-tribe.1` (unreleased), the Scanner's
-probe engine.
+`amnezia-xray-core` v1.261101.0 (Go 1.27.4) and, in `1.4.0-tribe.1`, the Scanner's
+probe engine. `1.4.0-tribe.2` (11.12.2026) is tribe.1 byte for byte built with Go 1.27.5 (security release).
 
 ## Build
 

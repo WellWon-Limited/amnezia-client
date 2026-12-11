@@ -8,7 +8,10 @@ import os
 
 class Openvpn(ConanFile):
     name = "openvpn"
-    version = "2.7.0"
+    # AVPN: 2.7.10 (11.12.2026). OpenSSL 3.5.10 changes this package's id, so it is built from source instead of the
+    # Amnezia prebuilt, and 2.7.0's sources no longer compile with MSVC /WX (a char * passed as bool in options.c and
+    # ssl.c, C4047); 2.7.10 fixes both and three CVEs. The two build patches apply to it unchanged.
+    version = "2.7.10"
     package_type = "application"
     settings = "os", "build_type", "arch", "compiler"
 
@@ -37,7 +40,7 @@ class Openvpn(ConanFile):
             self.tool_requires("pkgconf/2.5.1")
 
     def requirements(self):
-        self.requires("openssl/3.6.2", visible=False)
+        self.requires("openssl/3.5.10", visible=False)
         self.requires("lz4/1.10.0", visible=False)
         self.requires("lzo/2.10", visible=False)
         if self.settings.os == "Linux":
@@ -48,7 +51,7 @@ class Openvpn(ConanFile):
 
     def source(self):
         get(self, f"https://github.com/OpenVPN/openvpn/archive/refs/tags/v{self.version}.zip",
-            sha256="1a65d8587f932c13d55b1f175ff2e1d61d795d9092788662e888054854d4ee3d", strip_root=True
+            sha256="e1b2df0bca194b45dcec21a7b36354cb46a9a42f647a57d7a21af6315f3015e1", strip_root=True
         )
 
     def _patch_sources(self):

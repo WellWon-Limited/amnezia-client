@@ -1,4 +1,7 @@
 patches:
+  "1.4.0-tribe.2":
+    # tribe.1's patch byte for byte; only the Go toolchain moves (1.27.4 -> 1.27.5).
+    - patch_file: "patches/0001-tribe-scan-probe.patch"
   "1.4.0-tribe.1":
     # The Scanner's probe engine for the desktop service: C exports amnezia_xray_scan_message / amnezia_xray_scan_stop_all
     # (ABI libxray-tribe-scan-v1). The engine (package tribescan/) is the shared

@@ -10,16 +10,27 @@ import hashlib
 
 class AwgAndroid(ConanFile):
     name = "awg-android"
-    version = "3.1.20260814-tribe.1"
+    # tribe.3: tribe.1 with amneziawg-go v3.1.20261116 (the core macOS, Linux and iOS already ship: timer race,
+    # junk validation, the first packet after a UAPI set of S4 kept; no wire change). tribe.2 is the number of the
+    # userspace RU split (feat/android-userspace-split-awg, patch 0002). The Tribe patches stay recorded on the
+    # v3.1.20260828 tree (_AWG_GO_V3_PATCH_BASE); the core moves last (_bump_awg_go_core), after every patch.
+    version = "3.1.20260814-tribe.3"
     _upstream_version = "3.1.20260814"
     settings = "os", "arch", "build_type", "compiler"
 
     # AVPN: tags in this repository have moved before.  Verify both the
     # wrapper commit and the Go module it embeds, instead of trusting a tag.
     _AWG_ANDROID_COMMIT = "5c16489e2cd9ed3a0a7a27c7445bba5238132f86"
-    _AWG_GO_V3_REQ = (
+    # The tree the Tribe patches are recorded on (go.mod / go.sum context of their hunks).
+    _AWG_GO_V3_PATCH_BASE = (
         "github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20260828"
     )
+    _AWG_GO_V3_PATCH_BASE_H1 = "h1:D8d8gGvwXcTxUIsE4z6F6vjy4/VZddu95vMNtOygh1c="
+    # The core the package builds (sum.golang.org; the go.mod h1 is the same for 0814, 0828 and 1116).
+    _AWG_GO_V3_REQ = (
+        "github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116"
+    )
+    _AWG_GO_V3_H1 = "h1:/LZYudfChLgd1qmfKR9gaNg1z4xBW9hyS+Ij0MJNVzo="
     _PROTECTED_START_SOURCE_SHA256 = (
         "30e870eb2f670e6faee25c253c03d103a697622f4944033ce044a6d593f2d7c6"
     )
@@ -76,10 +87,10 @@ class AwgAndroid(ConanFile):
         for filename in ("go.mod", "go.sum"):
             replace_in_file(self, os.path.join(go_dir, filename),
                 "github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20260814",
-                self._AWG_GO_V3_REQ, strict=True)
+                self._AWG_GO_V3_PATCH_BASE, strict=True)
         replace_in_file(self, os.path.join(go_dir, "go.sum"),
             "h1:l2AhBD+sFycU8Im81n/bZORMxW7fWtlZJEuJ4Hh0+z0=",
-            "h1:D8d8gGvwXcTxUIsE4z6F6vjy4/VZddu95vMNtOygh1c=", strict=True)
+            self._AWG_GO_V3_PATCH_BASE_H1, strict=True)
 
     def generate(self):
         tc = CMakeToolchain(self)
@@ -93,16 +104,17 @@ class AwgAndroid(ConanFile):
     # только >=0.2.18 — CONNECT-INVARIANTS §14.1; (2) апстрим ПЕРЕДВИГАЛ тег обёртки v2.0.1
     # (2026-06-12: внутри 0.2.16 -> 0.2.18), а conan снапшотит источники — кеш тихо собирал
     # старый движок во все APK. Поэтому содержимому тега не доверяем и валидируем go.mod явно.
-    def _check_awg_go_v3(self):
+    def _check_awg_go_v3(self, req=None):
+        req = req or self._AWG_GO_V3_PATCH_BASE
         d = os.path.join(self._upstream_root, "tunnel", "tools", "libwg-go")
         gomod = load(self, os.path.join(d, "go.mod"))
-        if self._AWG_GO_V3_REQ not in gomod:
+        if req not in gomod:
             raise ConanInvalidConfiguration(
                 "awg-android: go.mod без amneziawg-go/v3 — conan затянул СТАРЫЙ снапшот тега "
                 "(2.0-эра, тег обёртки передвинут?). Очисти кеш: "
                 "conan remove 'awg-android/*' -c и пересобери; сверь go.mod тега на GitHub")
         gosum = load(self, os.path.join(d, "go.sum"))
-        if self._AWG_GO_V3_REQ not in gosum:
+        if req not in gosum:
             raise ConanInvalidConfiguration(
                 "awg-android: go.sum без строк amneziawg-go/v3 — снапшот источников "
                 "не соответствует go.mod, пересобери с чистым кешем")
@@ -153,6 +165,44 @@ class AwgAndroid(ConanFile):
                 'sha256sum -c',
                 'shasum -a 256 -c'
             )
+        # Last, after every Tribe patch: they are recorded on the v3.1.20260828 tree.
+        self._bump_awg_go_core()
+        self._pin_go_toolchain()
+
+    # tribe.3: the wrapper's Makefile downloads its own Go (1.24.2, out of support since February 2026) and patches
+    # its runtime (goruntime-boottime-over-monotonic.diff: timers count time asleep). Go 1.26.12 instead: the
+    # runtime diff applies to it unchanged, and it carries the 1.26 fix for 64-bit time on 32-bit arm kernels
+    # (golang/go#77930, the reason Cloak stays on 1.23). Hashes from https://go.dev/dl/?mode=json&include=all.
+    _GO_TOOLCHAIN = "1.26.12"
+    _GO_TOOLCHAIN_SHA256 = {
+        "darwin-amd64": "2fe7122cfcb50fd1e41e804402900c9ff142bd00aa9e4ffaa0de4f0340b0b5e6",
+        "darwin-arm64": "8b4ad658d0e26c675a8ea1577dd19720e0abaa71d1b74745fb780e271889674d",
+        "linux-amd64": "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f",
+    }
+    _GO_TOOLCHAIN_UPSTREAM = ("1.24.2", {
+        "darwin-amd64": "238d9c065d09ff6af229d2e3b8b5e85e688318d69f4006fb85a96e41c216ea83",
+        "darwin-arm64": "b70f8b3c5b4ccb0ad4ffa5ee91cd38075df20fdbd953a1daedd47f50fbcff47a",
+        "linux-amd64": "68097bd680839cbc9d464a0edce4f7c333975e27a90246890e9f1078c7e702ad",
+    })
+
+    def _pin_go_toolchain(self):
+        makefile = os.path.join(self._upstream_root, "tunnel", "tools", "libwg-go", "Makefile")
+        old_version, old_sha256 = self._GO_TOOLCHAIN_UPSTREAM
+        replace_in_file(self, makefile, f"GO_VERSION := {old_version}\n",
+                        f"GO_VERSION := {self._GO_TOOLCHAIN}\n", strict=True)
+        for platform_name, digest in self._GO_TOOLCHAIN_SHA256.items():
+            replace_in_file(self, makefile, f"GO_HASH_{platform_name} := {old_sha256[platform_name]}\n",
+                            f"GO_HASH_{platform_name} := {digest}\n", strict=True)
+
+    def _bump_awg_go_core(self):
+        # tribe.3: the patch base -> the core the package builds. strict: a patch that rewrote these lines fails here.
+        go_dir = os.path.join(self._upstream_root, "tunnel", "tools", "libwg-go")
+        for filename in ("go.mod", "go.sum"):
+            replace_in_file(self, os.path.join(go_dir, filename),
+                self._AWG_GO_V3_PATCH_BASE, self._AWG_GO_V3_REQ, strict=True)
+        replace_in_file(self, os.path.join(go_dir, "go.sum"),
+            self._AWG_GO_V3_PATCH_BASE_H1, self._AWG_GO_V3_H1, strict=True)
+        self._check_awg_go_v3(self._AWG_GO_V3_REQ)
 
     def build(self):
         self._patch_sources()
@@ -174,5 +224,7 @@ class AwgAndroid(ConanFile):
             "AMNEZIA_ANDROID_LIBWG_QUICK_PATH": os.path.join(self.package_folder, "bin", "libwg-quick.so"),
             "AWG_ANDROID_ADAPTER_VERSION": self.version,
             "AWG_ANDROID_SOURCE_COMMIT": self._AWG_ANDROID_COMMIT,
+            "AWG_ANDROID_GO_CORE": self._AWG_GO_V3_REQ.split()[-1],
+            "AWG_ANDROID_GO_TOOLCHAIN": self._GO_TOOLCHAIN,
             "AWG_ANDROID_UAPI_ABI": "awg-android-jni-uapi-v3.1-protected-start.1",
         })

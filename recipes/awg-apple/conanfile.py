@@ -80,7 +80,9 @@ class AwgApple(ConanFile):
     # none, while flows that began with a handshake were not limited. With it: no separate roam proof restart, bytes
     # on a device without a handshake are not data, the verdict for the app counts from lasting data. The same Go
     # archive as tribe.21 (no Go change). tribe.21 was built into dev builds only (dea025cda), never shipped.
-    version = "3.1.5-tribe.22"
+    # tribe.23 (11.12.2026): tribe.22's patches, Swift sources and core byte for byte, built with Go 1.27.5 (the 1.27
+    # line's security release, six stdlib fixes over 1.27.4). The Go runtime diffs of the wrapper apply to it unchanged.
+    version = "3.1.5-tribe.23"
     settings = "os", "arch", "compiler"
 
     # Upstream wrapper version (the version's prefix) -> its archive, its tag commit and the AWG core the
@@ -177,6 +179,8 @@ class AwgApple(ConanFile):
     _xray_pins["3.1.5-tribe.21"] = _xray_pins["3.1.4-tribe.20"]
     # tribe.22 = tribe.21 + adapter patch 0019 and TribeRoaming.swift (no Go change).
     _xray_pins["3.1.5-tribe.22"] = _xray_pins["3.1.5-tribe.21"]
+    # tribe.23 = tribe.22 on Go 1.27.5; core and shared patches identical.
+    _xray_pins["3.1.5-tribe.23"] = dict(_xray_pins["3.1.5-tribe.22"], go="1.27.5")
 
     @property
     def _pins(self):
