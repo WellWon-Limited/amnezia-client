@@ -81,6 +81,15 @@ state="${9:-}"
 mode="${10:-manual}"
 blocked=",${11:-},"
 expected="${12:-}"
+# The kept copies (previous.app, failed.app) live in the state dir. A copy started from there is not the
+# installed app: replacing it would put the update into state/previous.app, and the finisher below clears
+# that very path for the backup - the update is deleted and the old version reopened (diagnosis 11.12.2026).
+# The app hands over to the installed copy instead (LaunchGuard::installTarget); this refusal is the backstop.
+if [ -n "$state" ]; then
+  case "$app_dst/" in
+    "${state%/}"/*) fail "Эта копия Tribe VPN — резервная. Откройте Tribe VPN из папки «Программы»" ;;
+  esac
+fi
 mkdir -p "$log_dir" || fail "Не удалось создать журнал обновления"
 log="$log_dir/self-update.log"
 exec 2>>"$log"
@@ -259,7 +268,7 @@ if [ -n "$state" ] && mkdir -p "$state" 2>/dev/null; then
   rm -rf -- "$state/previous.app" "$state/failed.app"
   if mv -- "$backup" "$state/previous.app"; then
     keep="$state/previous.app"
-    printf '{"version":"%s","path":"%s","kept_at":%s}\n' "$cur" "$state/previous.app" "$(date +%s)" > "$state/previous.json"
+    printf '{"version":"%s","path":"%s","installed":"%s","kept_at":%s}\n' "$cur" "$state/previous.app" "$dst" "$(date +%s)" > "$state/previous.json"
   else
     echo "warn: could not keep previous copy" >&2
   fi
@@ -410,7 +419,9 @@ void SelfUpdate::start(const QString &dmgUrl, const QString &currentVersion, con
 
 #ifdef AVPN_SELFUPDATE_IMPL
     const QDir executableDir(QCoreApplication::applicationDirPath());
-    const QString appPath = QDir::cleanPath(executableDir.absoluteFilePath(QStringLiteral("../..")));
+    const QString appPath = opts.installPath.isEmpty()
+        ? QDir::cleanPath(executableDir.absoluteFilePath(QStringLiteral("../..")))
+        : QDir::cleanPath(opts.installPath);
     if (!appPath.endsWith(QLatin1String(".app"))
         || !QFileInfo::exists(appPath + QStringLiteral("/Contents/Info.plist"))) {
         finish(tr("Запустите установленное приложение из папки «Программы»"));

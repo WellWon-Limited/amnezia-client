@@ -56,6 +56,32 @@ int main()
         CHECK(marketingVersion("5.1.85.114") == "5.1.85" && marketingVersion("5.1.85") == "5.1.85", "marketingVersion");
     }
 
+    // ── a copy started from the state dir (diagnosis 11.12.2026) ─────────────────────────────
+    {
+        const QString state = "/Users/a/Library/Application Support/AVPN.ORG/AVPN/update";
+        const QString kept = state + "/previous.app";
+        const QString installed = "/Applications/Tribe VPN.app";
+        CHECK(isKeptCopy(kept, state) && isKeptCopy(state + "/failed.app", state), "previous/failed.app are kept copies");
+        CHECK(isKeptCopy(kept, state + "/"), "trailing slash on the state dir");
+        CHECK(!isKeptCopy(installed, state), "the installed app is not a kept copy");
+        CHECK(!isKeptCopy(state + "-other/Tribe VPN.app", state), "a sibling dir with the same prefix is not inside");
+        CHECK(!isKeptCopy(kept, "") && !isKeptCopy("", state), "empty paths are never kept copies");
+
+        CHECK(installTargetFor(installed, state, "") == installed, "installed copy updates itself");
+        CHECK(installTargetFor(kept, state, "/Users/a/Applications/Tribe VPN.app") == "/Users/a/Applications/Tribe VPN.app",
+              "kept copy -> the recorded installed path");
+        CHECK(installTargetFor(kept, state, "") == installed, "kept copy without a record -> /Applications");
+        CHECK(installTargetFor(kept, state, kept) == installed, "a record pointing into the state dir is ignored");
+
+        CHECK(keptCopyStep(false, "", "5.1.119") == KeptCopyStep::UpdateSelf, "not kept -> usual update");
+        CHECK(keptCopyStep(true, "5.1.119", "5.1.119") == KeptCopyStep::OpenInstalled,
+              "11.12 case: 5.1.117 kept copy, 5.1.119 installed, rec 5.1.119 -> open the installed one");
+        CHECK(keptCopyStep(true, "5.1.120", "5.1.119") == KeptCopyStep::OpenInstalled, "installed newer -> open it");
+        CHECK(keptCopyStep(true, "5.1.118", "5.1.119") == KeptCopyStep::UpdateInstalled, "installed older -> update it");
+        CHECK(keptCopyStep(true, "", "5.1.119") == KeptCopyStep::NoInstalled, "nothing installed -> refuse");
+        CHECK(keptCopyStep(true, "5.1.118", "") == KeptCopyStep::OpenInstalled, "no target -> open the installed one");
+    }
+
     // ── rollback report ────────────────────────────────────────────────────────────────────
     {
         const RollbackReport r = parseRollbackReport(

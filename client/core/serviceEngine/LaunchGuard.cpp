@@ -11,6 +11,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QSaveFile>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QTimer>
 
@@ -249,16 +250,34 @@ void LaunchGuard::install(const QString &stateDir, const QString &appVersion, co
     // чистит финишер SelfUpdate; здесь ничего не удаляем.
 }
 
+QString LaunchGuard::bundleVersion(const QString &appPath)
+{
+#ifdef AVPN_LAUNCHGUARD_IMPL
+    const QString plist = appPath + QStringLiteral("/Contents/Info.plist");
+    if (appPath.isEmpty() || !QFileInfo::exists(plist))
+        return {};
+    const QSettings info(plist, QSettings::NativeFormat);
+    if (info.value(QStringLiteral("CFBundleIdentifier")).toString() != QLatin1String(kBundleId))
+        return {};
+    return info.value(QStringLiteral("CFBundleShortVersionString")).toString();
+#else
+    Q_UNUSED(appPath)
+    return {};
+#endif
+}
+
 void LaunchGuard::readPrevious()
 {
     m_previousVersion.clear();
     m_previousPath.clear();
+    m_installedPath.clear();
     QFile f(m_stateDir + QStringLiteral("/previous.json"));
     if (!f.open(QIODevice::ReadOnly))
         return;
     const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
     const QString path = o.value(QStringLiteral("path")).toString();
     const QString ver = o.value(QStringLiteral("version")).toString();
+    m_installedPath = o.value(QStringLiteral("installed")).toString(); // absent before the 11.12.2026 fix
     if (!path.isEmpty() && !ver.isEmpty()
         && QFileInfo::exists(path + QStringLiteral("/Contents/Info.plist"))) {
         m_previousPath = path;

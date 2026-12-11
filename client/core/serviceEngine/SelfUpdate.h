@@ -68,6 +68,9 @@ public:
         QStringList blocked;
         QString     expectedVersion;
         std::function<bool()> mayCommit;
+        // The bundle to replace and reopen; empty = the running one. A copy started from the state dir
+        // passes the installed app here (LaunchGuard::installTarget, diagnosis 11.12.2026).
+        QString     installPath;
     };
     void start(const QString &dmgUrl, const QString &currentVersion, const StartOptions &opts);
     bool background() const { return m_background; }
