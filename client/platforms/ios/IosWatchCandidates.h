@@ -31,7 +31,9 @@
 namespace avpn_ios {
 
 // numbers.ios_tw_candidate_proof_max_age_h: how old the newest proof of a path on this network may be for the path
-// to be offered to the extension. Default 24 h, clamped to [1, 168]; a non-number gives the default.
+// to be offered to the extension. Default 24 h, clamped to [1, 168]; a non-number gives the default. The proof must
+// still be inside this window when the plan's switch lease lapses (the app may stay suspended all that time and the
+// extension reads no deadline of its own): with the default 6 h lease a proof is offered while it is at most 18 h old.
 inline constexpr double kWatchCandidateProofMaxAgeDefaultH = 24.0;
 inline qint64 watchCandidateProofMaxAgeMs(double hours)
 {
@@ -105,6 +107,7 @@ struct WatchCandidateInputs {
     bool watchSwitch = false;    // features.ios_tunnel_watch_switch (frozen to false on a cached config)
     qint64 nowMs = 0;            // the ledger's wall clock
     qint64 proofMaxAgeMs = 0;    // watchCandidateProofMaxAgeMs(numbers.ios_tw_candidate_proof_max_age_h)
+    qint64 leaseMs = 0;          // how long the plan lets the extension switch (numbers.ios_tw_switch_lease_min)
     // The running session: its path id (engine node id) and kind, and its configuration (buildInner).
     QString sessionPathId;
     avpn::path::PathKind sessionKind = avpn::path::PathKind::OwnAwg;
@@ -117,11 +120,14 @@ struct WatchCandidateInputs {
     avpn::TransportMode mode = avpn::TransportMode::Auto;
     // buildInner of each own AmneziaWG path of the pool, by path id (missing = not offered) and its country.
     QHash<QString, QJsonObject> inners;
+    // Paths never offered in this plan: the node the extension has just left for want of data (an adopted switch) -
+    // the app's ledger still holds that node's earlier proof, the extension's verdict never reached it.
+    QSet<QString> excluded;
 };
 
 struct WatchCandidatePick {
     QList<avpn::WatchPlanCandidate> candidates;
-    QString why;        // ok / flag_off / session_not_awg / exact_choice / mode / none_proven
+    QString why;        // ok / flag_off / session_unknown / session_not_awg / exact_choice / mode / none_proven
     int working = 0;    // own AmneziaWG paths the owner ranks "working" here (before the age and in-place cuts)
     int tooOld = 0;
     int notInPlace = 0;
@@ -129,6 +135,8 @@ struct WatchCandidatePick {
 
 // The one decision. Empty with a reason when nothing may be offered:
 //  - flag_off: either switch is off (the plan then carries no node of any kind, its keys never lie in the file);
+//  - session_unknown: the node the tunnel stands on is not in the pool the app holds (dropped from the subscription):
+//    its interface cannot be compared, so no switch can be proven to be in place;
 //  - session_not_awg: the extension can switch only an AmneziaWG session in place (own Xray and provider sessions
 //    have no in-place switch; their extension never moves the tunnel);
 //  - exact_choice: the person chose an exact path (a Scanner row, a server tapped in this run) - the owner never falls
@@ -141,6 +149,10 @@ inline WatchCandidatePick pickWatchCandidates(const WatchCandidateInputs &in)
     WatchCandidatePick out;
     if (!in.watch || !in.watchSwitch) {
         out.why = QStringLiteral("flag_off");
+        return out;
+    }
+    if (in.sessionKind == PathKind::OwnAwg && !in.sessionPathId.isEmpty() && in.sessionInner.isEmpty()) {
+        out.why = QStringLiteral("session_unknown");
         return out;
     }
     if (in.sessionKind != PathKind::OwnAwg || in.sessionPathId.isEmpty() || in.sessionInner.isEmpty()) {
@@ -161,18 +173,21 @@ inline WatchCandidatePick pickWatchCandidates(const WatchCandidateInputs &in)
     s.choice = in.choice;
     s.mode = in.mode;
     s.tried.insert(in.sessionPathId); // the node the tunnel stands on is not a spare
+    for (const QString &id : in.excluded)
+        s.tried.insert(id);
     s.nowMs = in.nowMs;
     const int sessionNode = avpn::watchPlanNodeId(in.sessionPathId);
     for (const RankedPath &r : selectPaths(s)) {
         if (r.group != SelectGroup::Working || r.path.kind != PathKind::OwnAwg)
             continue;
         const int node = avpn::watchPlanNodeId(r.path.id.id);
-        if (node <= 0 || node == sessionNode || r.path.id.id.contains(QLatin1Char(':')))
+        if (node <= 0 || node == sessionNode || r.path.id.id.contains(QLatin1Char(':')) || in.excluded.contains(r.path.id.id))
             continue;
         if (r.view.refused || r.view.inQuarantine || r.view.strength == EvidenceStrength::None)
             continue; // never with a failure or a refusal running (the "working" group has none; kept explicit)
         ++out.working;
-        if (r.view.lastSuccessMs <= 0 || in.nowMs - r.view.lastSuccessMs > in.proofMaxAgeMs) {
+        // still valid when the lease lapses: the extension may use the spare until then without the app
+        if (r.view.lastSuccessMs <= 0 || in.nowMs + std::max<qint64>(0, in.leaseMs) - r.view.lastSuccessMs > in.proofMaxAgeMs) {
             ++out.tooOld;
             continue;
         }

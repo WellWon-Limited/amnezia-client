@@ -1231,7 +1231,8 @@ private:
     void syncAttemptBgHold();
     // AVPN (iOS data watch, build 141; TunnelWatchPlan.h, TunnelWatchStatus.h). Called only under Q_OS_IOS;
     // with features.ios_tunnel_watch / ios_on_demand_bg_arm false (default) each is a no-op for decisions.
-    void writeTunnelWatchPlan(const char *why);       // plan file for the extension (contract C1)
+    // plan file for the extension (contract C1); leftNodeId: the node an adopted switch of the extension left (never a spare)
+    void writeTunnelWatchPlan(const char *why, const QString &leftNodeId = QString());
     void onTunnelWatchSnapshot(const QVariantMap &snapshot); // status reply with `watch` (contract C2)
     void onTunnelEngineDown();                         // status reply with `engine_down` (stage 2)
     qint64 freezeBoundaryMs() const;                   // build 142: the app's last freeze (hide / return)

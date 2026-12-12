@@ -4,6 +4,7 @@
 # Usage: QT_ROOT=~/Qt/6.11.1/macos bash client/platforms/ios/tests/run_ios_watch_candidates_checks.sh
 set -euo pipefail
 QT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}"
+[ -d "$QT" ] || QT="$HOME/Qt/6.10.2/macos" # the same fallback as build_ios_controller_harness.sh
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 client="$(cd "$here/../../.." && pwd)"
 work="$(mktemp -d)"

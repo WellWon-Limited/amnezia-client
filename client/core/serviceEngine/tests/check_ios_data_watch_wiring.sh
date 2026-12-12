@@ -358,6 +358,15 @@ order "$plan_fn" 'if (in.watch && in.watchSwitch) {' 'in.candidates = pick.candi
     || bad "A10: spares are collected only with both switches on"
 has "$plan_fn" 'reliabilityEvent(avpn_ios::watchCandidateJournalLine(pick, QLatin1String(why)));' \
     || bad "A10: every look for spares is journalled"
+# review 12.12 (Neon F1): the session is the node the tunnel stands on whatever its health - resolved before the pool's
+# health admission; (Sol F1) a proof must outlive the plan's own lease; (Neon F2) the node an adopted switch left is excluded
+order "$plan_fn" 'ci.sessionInner = avpn::AwgConfigBuilder::buildInner({}, n, {});' 'avpn::healthAggregate(n) <= 0.0' \
+    && has "$plan_fn" 'ci.sessionPathId = in.sessionNodeId;' \
+    || bad "A10: the session's node is resolved before the health admission of spares"
+has "$plan_fn" 'ci.leaseMs = avpn::watchPlanNumber(in.numbers, "ios_tw_switch_lease_min")' \
+    || bad "A10: a spare's proof is measured against the plan's own switch lease"
+has "$plan_fn" 'ci.excluded.insert(leftNodeId);' \
+    || bad "A10: the node an adopted switch left is never a spare of the rewritten plan"
 has "$(code "$ENGINE/ServiceEngine.h") $(code "$ENGINE/ServiceEngine.cpp")" 'extensionSwitchCandidates' \
     && bad "A10: the engine produces no spare of its own (the rule reads the owner's order)"
 [ -e "$ENGINE/TunnelWatchCandidates.h" ] && bad "A10: the old candidate producer is gone (a replaced mechanism does not stay in the tree)"
@@ -368,6 +377,7 @@ adopt_fn="$(printf '%s\n' "$resume_fn" | sed -n '/ops.adoptSwitch = \[this\]/,/^
 order "$adopt_fn" 'm_engine.requestStop();' "m_engine.adoptTunnelConnected(nodeId, QStringLiteral(\"awg\"), endpoint);" \
     && order "$adopt_fn" "m_engine.adoptTunnelConnected(nodeId, QStringLiteral(\"awg\"), endpoint);" 'startDataPathVerification();' \
     && has "$adopt_fn" 'if (nodeId.isEmpty() || m_op != Op::None || m_opInFlight' \
+    && has "$adopt_fn" 'writeTunnelWatchPlan("adopt", from);' \
     || bad "A10: an adopted switch is a new leg of the owner with one data check, never over our own operation"
 has "$resume_fn" 'ops.restartToChoice = \[\] {};' && has "$resume_fn" 'ops.forgetNode = \[\](const QString &) {};' \
     && has "$resume_fn" 'ops.returnFacts = \[\] { return avpn::WatchReturnInputs{}; };' \

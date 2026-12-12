@@ -155,7 +155,13 @@ static void gates()
     in = f.in;
     in.sessionInner = {};
     p = pickWatchCandidates(in);
-    CHECK(p.why == QLatin1String("session_not_awg"), "no session configuration: nothing");
+    CHECK(p.candidates.isEmpty() && p.why == QLatin1String("session_unknown"),
+          "the session's node is not in the pool (no configuration to compare): nothing");
+    in = f.in;
+    in.sessionPathId = {};
+    in.sessionInner = {};
+    p = pickWatchCandidates(in);
+    CHECK(p.candidates.isEmpty() && p.why == QLatin1String("session_not_awg"), "no session at all: nothing");
 
     in = f.in;
     in.choice = UserChoice::exactPath(QStringLiteral("17"));
@@ -202,6 +208,44 @@ static void ageCut()
     f.in.proofMaxAgeMs = watchCandidateProofMaxAgeMs(48);
     p = pickWatchCandidates(f.in);
     CHECK(ids(p).size() == 2, "the server number widens the window");
+}
+
+// Review 12.12 (Sol F1): the app may stay suspended for the whole switch lease, and the extension reads no deadline of
+// a proof - so a proof is offered only if it is still inside the window when the lease that carries it lapses.
+static void leaseCut()
+{
+    Fixture f = baseFixture();
+    f.add(awgNode(QStringLiteral("18"), QStringLiteral("SE"), QStringLiteral("se1.example.net")), working(24 * kHour - 60000));
+    f.add(awgNode(QStringLiteral("19"), QStringLiteral("US"), QStringLiteral("us2.example.net")), working(17 * kHour));
+    WatchCandidatePick p = pickWatchCandidates(f.in);
+    CHECK(ids(p).size() == 2, "no lease given: the window is measured at the write (as before)");
+    f.in.leaseMs = 6 * kHour;
+    p = pickWatchCandidates(f.in);
+    CHECK(ids(p) == QStringList{QStringLiteral("19")}, "a 23 h 59 min proof lapses inside a 6 h lease: not offered");
+    CHECK(p.tooOld == 1, "it is counted as too old");
+    f.in.leaseMs = 7 * kHour + 1;
+    p = pickWatchCandidates(f.in);
+    CHECK(ids(p).isEmpty() && p.tooOld == 2 && p.why == QLatin1String("none_proven"), "17 h + a 7 h lease passes 24 h: nothing");
+    f.in.leaseMs = -5;
+    p = pickWatchCandidates(f.in);
+    CHECK(ids(p).size() == 2, "a negative lease is no lease");
+}
+
+// Review 12.12 (Neon F2): after an adopted switch the plan is rewritten at once; the node the extension has just left
+// for want of data still has its earlier proof in the app's ledger and must not come back as a spare.
+static void leftNodeExcluded()
+{
+    Fixture f = baseFixture();
+    f.add(awgNode(QStringLiteral("18"), QStringLiteral("SE"), QStringLiteral("se1.example.net")), working(kHour));
+    f.add(awgNode(QStringLiteral("19"), QStringLiteral("US"), QStringLiteral("us2.example.net")), working(2 * kHour));
+    WatchCandidatePick p = pickWatchCandidates(f.in);
+    CHECK(ids(p) == (QStringList{QStringLiteral("18"), QStringLiteral("19")}), "both proven spares without an exclusion");
+    f.in.excluded.insert(QStringLiteral("18"));
+    p = pickWatchCandidates(f.in);
+    CHECK(ids(p) == QStringList{QStringLiteral("19")}, "the left node is never offered back");
+    f.in.excluded = {QStringLiteral("18"), QStringLiteral("19")};
+    p = pickWatchCandidates(f.in);
+    CHECK(ids(p).isEmpty() && p.why == QLatin1String("none_proven"), "only the left node proven: nothing");
 }
 
 static void inPlace()
@@ -288,6 +332,8 @@ int main()
     gates();
     provenOnly();
     ageCut();
+    leaseCut();
+    leftNodeExcluded();
     inPlace();
     ownerOrderAndCap();
     planCarriesThem();

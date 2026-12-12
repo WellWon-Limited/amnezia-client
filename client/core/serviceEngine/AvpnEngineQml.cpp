@@ -4452,7 +4452,7 @@ void AvpnEngineQml::syncAttemptBgHold()
 
 // Plan file for the extension (contract C1). why: start / config / foreground / pin / mode. The write
 // itself - whether, with which sequence number, the journal line - is TunnelWatchPlan.h::writeWatchPlan.
-void AvpnEngineQml::writeTunnelWatchPlan(const char *why)
+void AvpnEngineQml::writeTunnelWatchPlan(const char *why, const QString &leftNodeId)
 {
 #ifdef Q_OS_IOS
     const bool watch = featureEnabled(QStringLiteral("ios_tunnel_watch"), false);
@@ -4499,21 +4499,27 @@ void AvpnEngineQml::writeTunnelWatchPlan(const char *why)
         ci.nowMs = now;
         ci.proofMaxAgeMs = avpn_ios::watchCandidateProofMaxAgeMs(avpn::TuningStore::numberOr(
             QStringLiteral("ios_tw_candidate_proof_max_age_h"), avpn_ios::kWatchCandidateProofMaxAgeDefaultH));
+        ci.leaseMs = avpn::watchPlanNumber(in.numbers, "ios_tw_switch_lease_min") * 60LL * 1000LL; // the plan's own lease
+        if (!leftNodeId.isEmpty())
+            ci.excluded.insert(leftNodeId); // the node the extension has just left for want of data
+        // The session is the node the tunnel stands on, whatever its health now: a node that turned degraded (or
+        // left the pool) is exactly the one the spares are for. Absent from the pool - session_unknown, no spares.
+        ci.sessionPathId = in.sessionNodeId;
         ci.choice = m_engine.userChoice();
         ci.mode = m_engine.transportMode();
         const QString network = m_engine.network().local;
         const avpn::path::PathLedger ledger = avpn::path::PathLedger::fromJson(m_engine.pathLedgerJson());
         for (const avpn::SubscriptionNode &n : m_engine.candidateNodes()) {
+            if (!in.sessionNodeId.isEmpty() && n.nodeId == in.sessionNodeId && avpn::isSupportedProtoNode(n)) {
+                const avpn::path::PathCandidate sc = avpn::path::pathCandidateFromNode(n);
+                ci.sessionKind = sc.kind;
+                if (sc.kind == avpn::path::PathKind::OwnAwg)
+                    ci.sessionInner = avpn::AwgConfigBuilder::buildInner({}, n, {});
+            }
             // ServiceEngine::poolCandidate's admission for our own AmneziaWG nodes (the only kind switched in place)
             if (!avpn::isSupportedProtoNode(n) || avpn::healthAggregate(n) <= 0.0)
                 continue;
             const avpn::path::PathCandidate c = avpn::path::pathCandidateFromNode(n);
-            if (n.nodeId == in.sessionNodeId) {
-                ci.sessionPathId = n.nodeId;
-                ci.sessionKind = c.kind;
-                if (c.kind == avpn::path::PathKind::OwnAwg)
-                    ci.sessionInner = avpn::AwgConfigBuilder::buildInner({}, n, {});
-            }
             ci.pool << c;
             if (network.isEmpty())
                 continue; // no network known: no evidence, nothing is proven
@@ -4597,7 +4603,7 @@ void AvpnEngineQml::setupTunnelWatchResume()
         syncAttempt();
         if (m_engine.isVerifying())
             startDataPathVerification();
-        writeTunnelWatchPlan("adopt"); // the spares are counted from the node the tunnel stands on now
+        writeTunnelWatchPlan("adopt", from); // the spares are counted from the node the tunnel stands on now, the left one is not among them
         emit changed();
         return m_engine.isVerifying() || m_engine.state() == avpn::EngineState::Connected;
     };
