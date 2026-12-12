@@ -14,6 +14,10 @@
 // after the tunnel is up in chunks (WFP permit, then the exclusion route), the way Windows AmneziaWG does since BUG-12
 // (core/protocols/xrayWinRuSplit.h, service/server/xrayrusplit_win.cpp). Only an "other desktop" (Linux: no Xray client)
 // has no route mechanism for Xray.
+// Android userspace split (features.android_userspace_split, DirectSplitList.h): an OWN Xray start on Android whose list
+// file is written takes the mechanism Core - the RU ranges go to a direct outbound inside the core and the OS gets no
+// route of the split (Android 13+ has a route budget of 0). Without the input (coreList false) every decision is the
+// one before, byte for byte (P6).
 // Pure, header-only; unit tests/ru_split_policy_check.cpp.
 
 #include <QHostAddress>
@@ -27,7 +31,7 @@
 namespace avpn {
 
 enum class RuSplitPlatform { AppleNe, Android, MacService, WindowsService, OtherDesktop };
-enum class RuSplitMech { Off, SystemRoutes };
+enum class RuSplitMech { Off, SystemRoutes, Core };
 // Why the split is off: Switches = neither "Доступ к сайтам РФ" (with its right and route budget) nor Li Auto;
 // RuExit = the exit is Russian (full tunnel through Russia reaches RU sites anyway); Platform = this platform has no
 // route mechanism for this transport (Xray on an other desktop; Windows has one since 148); ApiHost = a provider session's tunnel API host is
@@ -44,6 +48,9 @@ struct RuSplitInputs {
     // Review round 2, F1: the session's tunnel API hosts are resolved and none of their addresses is inside the seeded
     // ranges (ruSplitApiHostsCheck == Clear). Own sessions have none: true.
     bool apiHostsClear = true;
+    // Android userspace split (DirectSplitList.h directSplitCoreApplies): this own Xray start carries the list as the
+    // core's rule. Honoured only for an own Xray start on Android; false = the decision before.
+    bool coreList = false;
 };
 
 struct RuSplitDecision {
@@ -97,7 +104,8 @@ inline RuSplitDecision ruSplitDecide(const RuSplitInputs &in)
         d.off = RuSplitOff::ApiHost;
         return d;
     }
-    d.mech = RuSplitMech::SystemRoutes;
+    d.mech = (in.coreList && in.xray && !in.provider && in.platform == RuSplitPlatform::Android) ? RuSplitMech::Core
+                                                                                                : RuSplitMech::SystemRoutes;
     d.off = RuSplitOff::None;
     d.sitesDirect = in.sitesOn;
     d.liAutoDirect = in.liAutoOn;
@@ -106,7 +114,12 @@ inline RuSplitDecision ruSplitDecide(const RuSplitInputs &in)
 
 inline QString ruSplitMechName(RuSplitMech m)
 {
-    return m == RuSplitMech::SystemRoutes ? QStringLiteral("routes") : QStringLiteral("off");
+    switch (m) {
+    case RuSplitMech::SystemRoutes: return QStringLiteral("routes");
+    case RuSplitMech::Core: return QStringLiteral("core");
+    case RuSplitMech::Off: break;
+    }
+    return QStringLiteral("off");
 }
 
 inline QString ruSplitOffName(RuSplitOff o)
@@ -174,9 +187,27 @@ inline QString ruSplitApiHostsName(RuSplitApiHosts s)
     return QString();
 }
 
+// Review of PR #27 (F4): do the RU sites go direct in this start, for the RU resolver mask (VpnConnectionTunnelControl::up,
+// «RU-DNS маскировка»)? The OS routes (routeSitesOn = bypassSitesOn: the switch and a non-zero route budget), or the core
+// rule of the Android userspace split (Core, the sites in its list). Without Core this is routeSitesOn - as before.
+inline bool ruSitesDirectForDns(bool routeSitesOn, const RuSplitDecision &d)
+{
+    return routeSitesOn || (d.mech == RuSplitMech::Core && d.sitesDirect);
+}
+
+// Follow-up review of PR #27 (R2): the mask stands ONLY on the core rule (no OS site route) - then the start carries the
+// resolvers of a plain start too (envelope key directSplitDns), and the tunnel side keeps the RU pair only while the list
+// it really loaded sends that pair direct (XrayDirectSplit.kt settleDns). A replayed envelope after the switch went off
+// (no list on disk) gets the plain resolvers, as a fresh start would.
+inline bool ruDnsMaskOnlyByCore(bool routeSitesOn, const RuSplitDecision &d)
+{
+    return !routeSitesOn && d.mech == RuSplitMech::Core && d.sitesDirect;
+}
+
 // The store write of a decision (VpnConnectionTunnelControl::applyRuSplit): the split mode and the flag
 // appendSplitTunnelingConfig reads. A function of the decision alone - own and provider sessions with the same
-// decision write the same, so the connect path hands them the same seeded routes and the same apps layer.
+// decision write the same, so the connect path hands them the same seeded routes and the same apps layer. Core (Android
+// userspace split): no site route at all - the list goes in the core's rule; the apps layer is a separate store key.
 struct RuSplitStoreWrite {
     bool setExceptSites = false; // setRouteMode(VpnAllExceptSites)
     bool splitEnabled = false;   // setSitesSplitTunnelingEnabled(...)
@@ -185,8 +216,8 @@ struct RuSplitStoreWrite {
 inline RuSplitStoreWrite ruSplitStoreWrite(const RuSplitDecision &d)
 {
     RuSplitStoreWrite w;
-    w.setExceptSites = d.on();
-    w.splitEnabled = d.on();
+    w.setExceptSites = d.mech == RuSplitMech::SystemRoutes;
+    w.splitEnabled = d.mech == RuSplitMech::SystemRoutes;
     return w;
 }
 

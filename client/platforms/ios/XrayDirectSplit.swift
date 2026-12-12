@@ -1,3 +1,4 @@
+import Foundation
 import Network
 
 // AVPN (floor of "tap -> data", 19.11.2026; CONNECT-INVARIANTS §28 extended to the Xray path): the RU split of an
@@ -15,6 +16,21 @@ import Network
 // refuse the whole config). Pure apart from reading the file; tests: tests/XrayDirectSplitTests.swift.
 enum XrayDirectSplit {
     static let outboundTag = "tribe-direct"
+    /// What this start applied, for the app's live «sites go direct» fact (review of PR #27, F1;
+    /// DirectSplitList.h kDirectSplitAppliedFile): "<ranges>\n" in the App Group, > 0 = applied, <= 0 = nothing.
+    static let appliedFile = "direct-split-applied.txt"
+
+    /// Writes the applied result next to the list (atomic). Both userspace paths call it: Xray and AmneziaWG.
+    @discardableResult
+    static func recordApplied(_ ranges: Int, in container: URL?) -> Bool {
+        guard let container = container else { return false }
+        do {
+            try Data("\(ranges)\n".utf8).write(to: container.appendingPathComponent(appliedFile), options: [.atomic])
+            return true
+        } catch {
+            return false
+        }
+    }
 
     /// The valid ranges of the list text (one CIDR or bare address per line), in order, without duplicates.
     static func ranges(fromList text: String) -> [String] {

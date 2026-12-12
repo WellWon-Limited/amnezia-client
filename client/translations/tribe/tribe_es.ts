@@ -1301,6 +1301,10 @@
         <translation>Las apps rusas se conectan directamente; los sitios rusos van por la VPN.</translation>
     </message>
     <message>
+        <source>Российские сайты работают даже с VPN</source>
+        <translation>Los sitios rusos funcionan incluso con la VPN activada</translation>
+    </message>
+    <message>
         <location line="+235"/>
         <source>Ищем рабочий сервер — пробуем %1 из %2</source>
         <translation>Buscando un servidor que funcione: probando %1 de %2</translation>

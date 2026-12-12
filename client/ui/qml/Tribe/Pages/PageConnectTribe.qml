@@ -499,6 +499,11 @@ PageType {
     // The caption says what is applied (round 59 review, finding 1): only with the switch ON and the site routes not
     // applied - off, every app goes through the VPN and the card keeps its offer line.
     readonly property bool ruAppsOnlyCaption: ruAccessOn && !ruSitesDirect
+    // The live fact (owner 10.12, every platform including iPhone): the running session really sends RU sites direct
+    // (TribeEngine.ruSitesDirectNow - connected and the session's split carries the sites list: OS routes, or the core's
+    // rule of the Android userspace split). Then the card's secondary line says «Российские сайты работают даже с VPN».
+    // Preview: false (the line before).
+    readonly property bool ruSitesDirectNow: hasEngine && TribeEngine.ruSitesDirectNow === true
 
     // AVPN: иконка «RU-шар» (редизайн 2026-07-02, по эталон-скрину): тёмная скруглённая плитка,
     // внутри круг с мягким диагональным сине-красным градиентом (RU-мотив, НЕ триколор-полосы)
@@ -863,6 +868,7 @@ PageType {
                     text: root.ruAppsOnlyCaption
                           ? qsTr("Российские приложения — напрямую, сайты РФ — через VPN.")
                           : sitesBad ? qsTr("Сайты РФ сейчас не открываются")
+                          : root.ruAccessOn && root.ruSitesDirectNow ? qsTr("Российские сайты работают даже с VPN")
                           : root.ruAccessOn ? qsTr("Теперь VPN выключать не нужно.")
                                                : qsTr("Ozon, WB, Госуслуги, Банки, Kinopoisk")
                     color: sitesBad ? Theme.color.warning : root.slate500; elide: Text.ElideRight

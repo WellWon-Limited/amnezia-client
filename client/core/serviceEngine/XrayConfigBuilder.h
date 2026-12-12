@@ -28,6 +28,10 @@ public:
     // AwgConfigBuilder::build в диспетчере.
     static QJsonObject build(const Subscription &sub, const SubscriptionNode &node, const ClientKeys &keys);
 
+    // AVPN (follow-up review of PR #27, R2): the envelope's resolver pair for these resolvers, exactly as build() writes
+    // dns1/dns2 (the defaults when none): {dns1, dns2}.
+    static QJsonObject envelopeDns(const QStringList &dns);
+
     // Внутренний xray_config_data: {config: <JSON xray-core строкой>, hostName, port}.
     static QJsonObject buildInner(const Subscription &sub, const SubscriptionNode &node, const ClientKeys &keys);
 

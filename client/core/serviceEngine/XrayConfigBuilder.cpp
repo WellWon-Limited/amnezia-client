@@ -152,6 +152,12 @@ QJsonObject XrayConfigBuilder::build(const Subscription &sub, const Subscription
     return root;
 }
 
+QJsonObject XrayConfigBuilder::envelopeDns(const QStringList &dnsIn)
+{
+    const QStringList dns = dnsOrDefault(dnsIn);
+    return QJsonObject{{QStringLiteral("dns1"), dns.value(0)}, {QStringLiteral("dns2"), dns.value(dns.size() > 1 ? 1 : 0)}};
+}
+
 QJsonObject XrayConfigBuilder::reportSummary(const Subscription &sub, const SubscriptionNode &node)
 {
     Q_UNUSED(sub) // sub.address = client_ip — PII, в отчёт не пишем

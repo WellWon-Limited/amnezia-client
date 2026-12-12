@@ -2035,6 +2035,24 @@ static bool writeDirectSplitList(const QJsonArray &sites)
     return true;
 }
 
+// AVPN (review of PR #27, F1): the applied result of a start that asked for the userspace split - the extension writes
+// what it applied (XrayDirectSplit.recordApplied); the app removes the previous start's file before the start, and writes
+// "routes" itself when it fell back to system routes (the list not written). The engine's live «sites go direct» fact
+// reads it (DirectSplitList.h directSplitAppliedFrom).
+static void setDirectSplitApplied(const char *text)
+{
+    NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:@"group.hk.wellwon.tribe"];
+    if (!dir)
+        return;
+    NSURL *url = [dir URLByAppendingPathComponent:@"direct-split-applied.txt"];
+    if (!text) {
+        [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+        return;
+    }
+    NSData *data = [NSData dataWithBytes:text length:strlen(text)];
+    [data writeToURL:url options:NSDataWritingAtomic error:nil];
+}
+
 // AVPN (iOS data watch, build 141, contract C1): the policy plan for the extension - same container and
 // mechanism as the direct split list above, but protected until the first unlock (the stage 2 plan carries
 // node keys, the same secrets the VPN profile already holds). Body built by
@@ -2301,12 +2319,17 @@ bool IosController::setupXray()
     const bool userspaceSplit = avpn_ios::useUserspaceSplit(
         m_rawConfig.value(QStringLiteral("directSplit")).toString() == QLatin1String("1"),
         m_rawConfig[configKey::splitTunnelType].toInt(), splitTunnelSites.count());
+    const bool avpnAskedDirect = m_rawConfig.value(QStringLiteral("directSplit")).toString() == QLatin1String("1"); // AVPN (PR #27 F1)
+    if (avpnAskedDirect)
+        setDirectSplitApplied(nullptr); // AVPN: the extension reports this start's result
     if (userspaceSplit && writeDirectSplitList(splitTunnelSites)) {
         finalConfig.insert(configKey::splitTunnelType, 0);
         finalConfig.insert(configKey::splitTunnelSites, QJsonArray());
         finalConfig.insert(QStringLiteral("directSplitFile"), QString::fromLatin1(avpn_ios::kDirectSplitFileName));
     } else {
         finalConfig.insert(configKey::splitTunnelSites, splitTunnelSites);
+        if (avpnAskedDirect)
+            setDirectSplitApplied("routes\n"); // AVPN: the list goes as system routes (applied by iOS)
     }
     finalConfig.insert(configKey::config, xrayConfigStr);
     // AVPN backend-first (Task 6): tun2socks connect/read-write timeouts + network-change reconnect
@@ -2410,12 +2433,17 @@ bool IosController::setupAwg()
     const bool userspaceSplit = avpn_ios::useUserspaceSplit(
         m_rawConfig.value(QStringLiteral("directSplit")).toString() == QLatin1String("1"),
         m_rawConfig[configKey::splitTunnelType].toInt(), splitTunnelSites.count());
+    const bool avpnAskedDirect = m_rawConfig.value(QStringLiteral("directSplit")).toString() == QLatin1String("1"); // AVPN (PR #27 F1)
+    if (avpnAskedDirect)
+        setDirectSplitApplied(nullptr); // AVPN: the extension reports this start's result
     if (userspaceSplit && writeDirectSplitList(splitTunnelSites)) {
         wgConfig.insert(configKey::splitTunnelType, 0);
         wgConfig.insert(configKey::splitTunnelSites, QJsonArray());
         wgConfig.insert(QStringLiteral("directSplitFile"), QString::fromLatin1(avpn_ios::kDirectSplitFileName));
     } else {
         wgConfig.insert(configKey::splitTunnelSites, splitTunnelSites);
+        if (avpnAskedDirect)
+            setDirectSplitApplied("routes\n"); // AVPN: the list goes as system routes (applied by iOS)
     }
 
     // AVPN split-DNS форвардер: корневые ключи cfg (VpnConnectionTunnelControl::up) → JSON для NE

@@ -14,6 +14,7 @@
 // refused permit removal is kept and asked again at every later stop). A crashed
 // service leaves no filter (the WFP session is dynamic); its routes are purged at the next service start.
 
+#include <QJsonObject>
 #include <QObject>
 #include <QTimer>
 
@@ -21,7 +22,6 @@
 
 #include "../client/core/protocols/xrayWinRuSplit.h"
 
-class QJsonObject;
 class WindowsRouteMonitor;
 
 class XrayRuSplitWin final : public QObject
@@ -34,6 +34,8 @@ public:
     // peerFirewallOk = WindowsFirewall::enablePeerTraffic committed (true without the kill switch): refused -> no seeding.
     void startSession(const QJsonObject &config, int vpnAdapterIndex, bool killSwitch, bool peerFirewallOk);
     void stop(const char *why);
+    // Follow-up review of PR #27 (F1): the session's seeding for xrayRuntimeStatus (avpn::winxray::splitStatus).
+    QJsonObject status() const;
 
     // The service's start: the exclusion routes a crashed service left (AmneziaWG's or Xray's - one signature) go.
     static void purgeOrphansAtServiceStart();

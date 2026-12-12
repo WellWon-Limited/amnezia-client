@@ -37,6 +37,21 @@
 #       permit removal stays tracked and is asked again, the firewall forgets filters only after a committed delete
 #       (F4); the strict kill switch's end ends the split before its block, unconditionally (F5); the seeding ticks are
 #       generation-guarded single shots (F6).
+# Android userspace split (features.android_userspace_split, CONNECT-INVARIANTS §28 on Android; unit:
+# build_direct_split_list.sh, Kotlin XrayDirectSplitTest):
+#   R10 the core mechanism exists only on Android: applyRuSplit takes it inside the Android block by the one gate
+#       (directSplitCoreApplies) from the server switch and the seed's list state; up() asks Xray.kt for the rule only
+#       when the decision is Core (never in a provider bring-up - R2); the seed writes the list file inside an Android
+#       block before its early returns; Xray.kt injects through XrayDirectSplit.apply with the provider flag.
+#   R11 (review of PR #27, F1) the live fact follows the applied result the tunnel side reports.
+#   R12 (follow-up review of PR #27) Windows reports Applied only for ranges the service seeds (F1); the list is revoked
+#       (removed or emptied) on switch-off and after a failed write (F2); an adopted Android session reads the applied
+#       file (F3); a refresh writes only after the signed list is loaded and follows every applied list (R1); a Core start
+#       whose RU resolver mask stands on the core rule alone carries the plain resolvers, which the tunnel side installs
+#       unless the list it loaded sends the RU pair direct (R2).
+#   R13 (final follow-up) the applied result is live: Android/iOS read the applied file on every refresh (every change
+#       and every health tick), no cached first answer (R3); Windows Applied needs a placed route and follows the
+#       service's seeding on every stats poll (F1).
 # Run by the check sweep (every check_*.sh of this directory).
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -238,6 +253,114 @@ has "$win" 'QTimer::singleShot(0, this, std::move(fn))' && has "$win" 'm_loop->k
 grep -qF 'if (g != m_seeder.generation())' "$CLIENT/core/protocols/xrayWinRuSplit.h" \
     || bad "R9 (F6): a shot of an ended session does nothing"
 grep -qF 'xrayrusplit_win.cpp' "$ROOT/service/server/CMakeLists.txt" || bad "R9: the service builds xrayrusplit_win.cpp on Windows"
+
+# ---- R10: Android userspace split ----
+andr() { printf '%s\n' "$1" | awk '/^#if defined\(Q_OS_ANDROID\)$/ { on = 1 } on { print } on && /^#endif/ { on = 0 }'; }
+apA="$(andr "$apply")"
+has "$apA" 'avpn::directSplitCoreApplies(true, avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false), xray,' \
+    && has "$apA" 'in.coreList = true;' && has "$apA" 'in.sitesOn = avpn::bypassModeOn(s);' \
+    || bad "R10: applyRuSplit takes the core mechanism only on Android, by directSplitCoreApplies and the server switch"
+upA="$(andr "$up")"
+has "$upA" 'if (ruSplit.mech == avpn::RuSplitMech::Core)' && has "$upA" 'xcfg.insert(QStringLiteral("directSplit"), QStringLiteral("1"));' \
+    || bad "R10: up() asks for the core rule only when the decision is Core (Android block)"
+seedA="$(andr "$seed")"
+has "$seedA" 'rebuildDirectSplitList(masterOn, liAutoOn, bl);' || bad "R10: the seed writes the list file (Android block)"
+before "$seed" 'rebuildDirectSplitList(masterOn, liAutoOn, bl);' 'if (!sitesOn && !liAutoOn) {' \
+    || bad "R10: the list file is written before the seed's early returns"
+has "$xk" 'XrayDirectSplit.apply(config, xrayJsonConfig, upstreamSession = session != null)' \
+    || bad "R10: Xray.kt injects the rule through XrayDirectSplit.apply, never for a provider session"
+# review of PR #27 (F2): the list file is the replayed envelope's authorization - removed when the switch is off, and it
+# follows every change of its inputs at once (switch / Li Auto / right via reapplyBypass and bypassMasterOnChanged, the
+# server switch via configApplied), not only the next connect
+rdl="$(body "$ENG" 'void AvpnEngineQml::rebuildDirectSplitList(')"
+before "$rdl" 'if (!avpn::revokeDirectSplitListFile(path))' 'avpn::DirectSplitListStore::clear();' \
+    || bad "R10 (F2): the clear branch removes the list file"
+has "$(body "$ENG" 'void AvpnEngineQml::reapplyBypass()')" 'refreshDirectSplitList();' \
+    && has "$eng" 'connect(this, &AvpnEngineQml::bypassMasterOnChanged, this, [this] { refreshDirectSplitList(); });' \
+    && [ "$(count "$eng" '[this] { refreshDirectSplitList(); }); // features.android_userspace_split may have changed')" -eq 1 ] \
+    || bad "R10 (F2): the list file follows the switches, the right and the server switch at once"
+# review of PR #27 (F1): the live fact follows the APPLIED result - every start resets it, the tunnel side reports it
+# (Android Xray.kt and the iOS extension write the applied file, the app removes the previous one first; macOS/Windows
+# XrayProtocol set the store), and the engine reads it before the fact
+has "$(body "$VTC" 'bool VpnConnectionTunnelControl::invokeConnect(')" 'avpn::RuSplitAppliedStore::reset();' \
+    || bad "R11 (F1): every start resets the applied result"
+has "$(andr "$(body "$VTC" 'bool VpnConnectionTunnelControl::invokeConnect(')")" 'QLatin1String(avpn::kDirectSplitAppliedFile));' \
+    || bad "R11 (F1/F3): every Android start removes the previous applied file"
+has "$xk" 'XrayDirectSplit.recordApplied(context.filesDir, directRanges)' || bad "R11 (F1): Xray.kt records what it applied"
+IOSD="$CLIENT/platforms/ios"
+grep -qF 'XrayDirectSplit.recordApplied(routed, in:' "$IOSD/PacketTunnelProvider+Xray.swift" \
+    && grep -qF 'XrayDirectSplit.recordApplied(Int(directSplitRanges), in: container)' "$IOSD/PacketTunnelProvider+WireGuard.swift" \
+    || bad "R11 (F1): both iOS userspace paths record what they applied"
+[ "$(grep -cF 'setDirectSplitApplied(nullptr);' "$IOSD/ios_controller.mm")" -eq 2 ] \
+    && [ "$(grep -cF 'setDirectSplitApplied("routes\n");' "$IOSD/ios_controller.mm")" -eq 2 ] \
+    || bad "R11 (F1): ios_controller removes the previous result and reports a routes fallback on both paths"
+[ "$(grep -cF 'avpn::RuSplitAppliedStore::set(' "$XP")" -ge 5 ] || bad "R11 (F1): macOS/Windows XrayProtocol report placed or missing ranges"
+has "$eng" 'text = f.read(64);' && has "$eng" 'avpn::RuSplitAppliedStore::set(avpn::appliedFromFile(text, adopted));' \
+    || bad "R11 (F1): the engine reads the applied file"
+# ---- R12: follow-up review of PR #27 - the replay's authorization and the applied fact ----
+# F1 (Windows): the applied result is what the SERVICE did with the ranges (its seeding status after enablePeerTraffic),
+# never "a non-empty list was handed"
+has "$setup" 'placed = avpn::winxray::splitPlaced(split.returnValue());' \
+    && before "$setup" 'iface->enablePeerTraffic(config)' 'auto split = iface->xrayRuntimeStatus(QString());' \
+    && has "$setup" 'avpn::RuSplitAppliedStore::set(placed ? avpn::RuSplitApplied::Applied : avpn::RuSplitApplied::NotApplied);' \
+    || bad "R12 (F1): Windows reports Applied only for ranges the service seeds"
+has "$setup" 'avpnRanges.isEmpty() ? avpn::RuSplitApplied::NotApplied' && bad "R12 (F1): a handed list is not a placed one"
+has "$(body "$IPCS" 'QJsonObject IpcServer::xrayRuntimeStatus(')" 'status.insert(avpn::winxray::splitStatusKey(), XrayRuSplitWin::instance().status());' \
+    || bad "R12 (F1): the Windows service reports the RU split's seeding in xrayRuntimeStatus"
+# F2: every revocation of the list (switch off, failed write) removes or empties it
+[ "$(count "$rdl" 'avpn::revokeDirectSplitListFile(path)')" -eq 2 ] && ! has "$rdl" 'QFile::remove(path)' \
+    || bad "R12 (F2): the list is revoked (removed or emptied) on the switch-off branch and after a failed write"
+# F3: an adopted session's live fact - the applied file of the running session (every start removed the previous one)
+has "$eng" 'const bool adopted = rep.isEmpty();' \
+    && has "$eng" 'if (connected && (adopted || rep.value(QStringLiteral("userspace_split")).toBool())) {' \
+    || bad "R12 (F3): Android reads the applied file for an adopted session too"
+# R1: before the signed list is loaded a refresh only removes; the list follows every list the service applies
+refr="$(body "$ENG" 'void AvpnEngineQml::refreshDirectSplitList()')"
+before "$refr" 'if (!avpn::directSplitRefreshMayRun(m_directSplitListsLoaded,' 'rebuildDirectSplitList(modeOn, liAutoOn, avpn::BypassListStore::get());' \
+    || bad "R12 (R1): a refresh writes only after the signed list is loaded"
+before "$eng" 'm_bypassListSvc->start();' 'm_directSplitListsLoaded = true;' \
+    && has "$eng" 'connect(m_bypassListSvc, &avpn::BypassListService::listsApplied, this, [this] { refreshDirectSplitList(); });' \
+    && before "$eng" 'm_bypassListSvc, &avpn::BypassListService::onRemoteConfigApplied);' '[this] { refreshDirectSplitList(); }); // features.android_userspace_split may have changed' \
+    || bad "R12 (R1): the list is loaded before the first write, follows each applied list, and the server config after the list service saw it"
+[ "$(count "$eng" 'm_directSplitListsLoaded = true;')" -eq 1 ] || bad "R12 (R1): one place marks the signed list loaded"
+# R2: a mask standing only on the core rule carries the plain resolvers; the tunnel side keeps the RU pair only when the
+# list it loaded sends it direct
+has "$up" 'maskOnlyByCore = avpn::ruDnsMaskOnlyByCore(sitesOn, ruSplit);' \
+    && has "$upA" 'xcfg.insert(QLatin1String(avpn::kDirectSplitDnsKey), XrayConfigBuilder::envelopeDns(node.dns));' \
+    || bad "R12 (R2): a Core start whose RU mask stands on the core rule alone carries the plain resolvers"
+XDS="$CLIENT/android/xray/src/main/kotlin/XrayDirectSplit.kt"
+xds="$(grep -v '^[[:space:]]*//' "$XDS" || true)"
+before "$xds" 'settleDns(envelope, ranges)' 'return if (inject(core, ranges)) ranges.size else NO_RANGES' \
+    && before "$xk" 'XrayDirectSplit.apply(config, xrayJsonConfig' 'val xrayConfig = parseConfig(config, xrayJsonConfig' \
+    || bad "R12 (R2): the tunnel side settles the resolvers by the loaded list before the VPN interface takes them"
+grep -qF 'fun replayWithoutListGetsThePlainResolvers()' "$CLIENT/android/xray/src/test/kotlin/runtime/XrayDirectSplitTest.kt" \
+    || bad "R12 (R2): the Kotlin replay test"
+
+# ---- R13: final follow-up review of PR #27 - the applied result is live, never a cached first answer ----
+# R3: Android/iOS read the applied file on EVERY refresh while connected (an Always-on replay rewrites it without the
+# app); the refresh runs on every engine change and every health tick
+rsd="$(body "$ENG" 'void AvpnEngineQml::refreshRuSitesDirectNow(')"
+has "$rsd" 'avpn::RuSplitAppliedStore::set(avpn::appliedFromFile(text, adopted));' \
+    || bad "R13 (R3): the live fact reads the applied file on every refresh"
+has "$rsd" 'RuSplitApplied::Unknown' && bad "R13 (R3): no 'only while Unknown' gate - the first answer must not stick"
+has "$(body "$ENG" 'void AvpnEngineQml::onTick()')" 'refreshRuSitesDirectNow(state());' \
+    && has "$eng" '        refreshRuSitesDirectNow(st);' \
+    && [ "$(count "$eng" 'm_ruSitesDirectNow = direct;')" -eq 1 ] \
+    || bad "R13 (R3): the live fact is refreshed on every change and every tick, written in one place"
+# F1 (Windows): Applied needs routes on the uplink; the stats poll follows the service's seeding live
+grep -qF '&& s.value(QStringLiteral("routed")).toInt() > 0 && !s.value(QStringLiteral("refused")).toBool();' "$CLIENT/core/protocols/xrayWinRuSplit.h" \
+    || bad "R13 (F1): splitPlaced needs a placed route and no refused permit"
+poll="$(body "$VTC" 'void VpnConnectionTunnelControl::pollXrayRuntimeStatus()')"
+winpoll="$(printf '%s\n' "$poll" | awk '/^#if defined\(Q_OS_WIN\)$/ { on = 1 } on { print } on && /^#endif/ { on = 0 }')"
+has "$winpoll" 'avpn::RuSplitAppliedStore::set(' \
+    && has "$winpoll" 'avpn::followServiceSeeding(avpn::RuSplitAppliedStore::get(), avpn::winxray::splitPlaced(o)));' \
+    && before "$poll" 'avpn::followServiceSeeding(' 'o.value(QStringLiteral("unsupported")).toBool())' \
+    && before "$poll" 'statsSession != m_statsSession' 'avpn::followServiceSeeding(' \
+    || bad "R13 (F1): every stats poll of the running session moves the result with the service's seeding (before the unsupported return)"
+
+grep -qF 'fun providerSessionIsNeverTouched()' "$CLIENT/android/xray/src/test/kotlin/runtime/XrayDirectSplitTest.kt" \
+    && grep -qF 'fun switchOffIsByteIdentical()' "$CLIENT/android/xray/src/test/kotlin/runtime/XrayDirectSplitTest.kt" \
+    || bad "R10: the Kotlin twin keeps its provider and switch-off tests"
 
 [ "$fail" -eq 0 ] && echo "ru split wiring: OK"
 exit "$fail"

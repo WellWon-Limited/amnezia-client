@@ -206,6 +206,9 @@ extension PacketTunnelProvider {
         let routed = XrayDirectSplit.inject(into: &jsonDict, ranges: ranges) ? ranges.count : -1
         TribeSharedState.appGroup?.recordAsync(source: "ne", event: "direct_split",
                                                fields: ["ranges": routed, "proto": "xray"])
+        // AVPN (review of PR #27, F1): the app's «sites go direct» fact follows what this start applied
+        XrayDirectSplit.recordApplied(routed, in: FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: "group.hk.wellwon.tribe"))
         return routed
     }
 
