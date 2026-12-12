@@ -635,7 +635,7 @@ static void testSpeedOrder()
         PathLedger g;
         g.record(net, fi.id, PathOutcome::ProbeOk, T, 990);
         g.record(net, ee.id, PathOutcome::ProbeOk, T + 1400, 1390);
-        CHECK(g.notePing(net, fi.id, 180, false, T + 1500) && g.notePing(net, ee.id, 60, false, T + 1500));
+        CHECK(g.notePing(net, fi.id, 180, 0, T + 1500) && g.notePing(net, ee.id, 60, 0, T + 1500));
         in.evidence = g.viewOf(net, in.pool, T + 2000);
         CHECK(ids(selectPaths(in)) == QStringList({ "17", "11:xray" }));
         const PathView back = PathLedger::fromJson(g.toJson()).view(net, ee.id, T + 2000);
@@ -644,7 +644,7 @@ static void testSpeedOrder()
         in.evidence = g.viewOf(net, in.pool, T + 2000);
         CHECK(ids(selectPaths(in)) == QStringList({ "11:xray", "17" })); // data-proven first
         PathLedger none;
-        CHECK(!none.notePing(net, ee.id, 60, false, T));
+        CHECK(!none.notePing(net, ee.id, 60, 0, T));
     }
     // review of PR #34 (Sol F3, Neon F2): a slow Scanner row goes after a working one whatever its figure, as on the list
     // and in «Заменить сервер» - a 45 ms slow server never leads a healthy 290 ms one
@@ -652,30 +652,42 @@ static void testSpeedOrder()
         PathLedger g;
         g.record(net, fi.id, PathOutcome::ProbeOk, T);
         g.record(net, ee.id, PathOutcome::ProbeOk, T);
-        g.notePing(net, ee.id, 45, /*slow=*/true, T);
-        g.notePing(net, fi.id, 290, false, T);
+        g.notePing(net, ee.id, 45, /*slow=*/2, T);
+        g.notePing(net, fi.id, 290, 0, T);
         in.evidence = g.viewOf(net, in.pool, T + 1000);
         CHECK(ids(selectPaths(in)) == QStringList({ "11:xray", "17" }));
         // a working row without a figure (QUIC) goes after the figures and before the slow row, as on the list
         const PathCandidate q = xray("13:xray", "DE");
         g.record(net, q.id, PathOutcome::ProbeOk, T);
-        g.notePing(net, q.id, -1, false, T);
+        g.notePing(net, q.id, -1, 0, T);
         in.pool = { ee, fi, q };
         in.evidence = g.viewOf(net, in.pool, T + 1000);
         CHECK(ids(selectPaths(in)) == QStringList({ "11:xray", "13:xray", "17" }));
         in.pool = { ee, fi };
+    }
+    // follow-up review (R2): equal figures go by the speed class, as the list - a fast 45 ms row before a medium 45 ms one,
+    // even when the medium one's proof is newer
+    {
+        PathLedger g;
+        g.record(net, fi.id, PathOutcome::ProbeOk, T);
+        g.notePing(net, fi.id, 45, /*fast=*/0, T);
+        g.record(net, ee.id, PathOutcome::ProbeOk, T + 500);
+        g.notePing(net, ee.id, 45, /*medium=*/1, T + 500);
+        in.evidence = g.viewOf(net, in.pool, T + 1000);
+        CHECK(ids(selectPaths(in)) == QStringList({ "11:xray", "17" }));
+        CHECK(PathLedger::fromJson(g.toJson()).view(net, ee.id, T + 1000).pingSpeed == 1);
     }
     // review of PR #34 (Neon F6): the figure belongs to the probe proof it came with - a later probe proof without one (an
     // Auto race, a re-scan without a figure) leaves no stale figure behind, also after a reload
     {
         PathLedger g;
         g.record(net, ee.id, PathOutcome::ProbeOk, T);
-        g.notePing(net, ee.id, 60, false, T);
+        g.notePing(net, ee.id, 60, 0, T);
         CHECK(g.view(net, ee.id, T + 10).scanned && g.view(net, ee.id, T + 10).pingMs == 60);
         g.record(net, ee.id, PathOutcome::ProbeOk, T + 5000, 700); // a race's proof, no Scanner look
         CHECK(!g.view(net, ee.id, T + 6000).scanned && g.view(net, ee.id, T + 6000).pingMs == -1);
         CHECK(!PathLedger::fromJson(g.toJson()).view(net, ee.id, T + 6000).scanned);
-        g.notePing(net, ee.id, 80, false, T + 5000); // the Scanner looks again at that proof
+        g.notePing(net, ee.id, 80, 0, T + 5000); // the Scanner looks again at that proof
         CHECK(g.view(net, ee.id, T + 6000).pingMs == 80);
     }
     // persisted
@@ -705,7 +717,8 @@ static void testWorkingOrderIsStrictWeak()
         r.view.strength = rnd(3) == 0 ? EvidenceStrength::Data : EvidenceStrength::Probe;
         r.view.scanned = rnd(3) != 0;
         r.view.pingMs = rnd(4) == 0 ? -1 : 20 + 40 * rnd(6);
-        r.view.pingSlow = rnd(4) == 0;
+        r.view.pingSpeed = rnd(4);
+        r.view.pingSlow = r.view.pingSpeed == 2;
         r.view.speedMs = rnd(4) == 0 ? -1 : 300 * rnd(8);
         r.view.lastSuccessMs = 1000 * rnd(5);
         v << r;

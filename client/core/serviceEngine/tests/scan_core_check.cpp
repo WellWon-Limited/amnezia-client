@@ -3979,6 +3979,11 @@ static void findMoreOneOrder()
           && rows.at(2) == QStringLiteral("2/not_verified") && rows.at(3) == QStringLiteral("1/not_verified"));
     for (int i = 4; i < rows.size(); ++i)
         CHECK(rows.at(i).endsWith(QStringLiteral("/not_verified")));
+    // follow-up review (F4): the screen reopened after «Найти ещё» builds the list anew - in the same one order
+    m.closed(kT0 + 40000);
+    m.opened(openOf(w, QString(), false), kT0 + 41000);
+    const QStringList reopened = dump(m.view(kT0 + 41100));
+    CHECK(reopened.size() >= 2 && reopened.at(0) == b + QStringLiteral("/works") && reopened.at(1) == a + QStringLiteral("/works"));
 }
 
 static void findMoreAppends()

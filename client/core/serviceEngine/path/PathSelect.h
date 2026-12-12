@@ -253,14 +253,16 @@ inline bool priorLess(const RankedPath &a, const RankedPath &b, const QHash<QStr
 
 // Two working paths of one lane group: true = a before b. A strict weak ordering - one lexicographic key per path (review
 // of PR #34: comparing the figures only when both paths had one could form a cycle with a path without it): the kind's
-// turns in this attempt, the stronger proof, the Scanner's class and inside it its figure (lower first, none last), the
-// speed step, the newest proof, then the prior (a total order of its own).
+// turns in this attempt, the stronger proof, the Scanner's class and inside it its figure (lower first, none last) and its
+// speed class (ScanMachine::displayLess: equal ms - fast before medium), the speed step, the newest proof, then the prior
+// (a total order of its own).
 inline bool workingLess(const RankedPath &a, const RankedPath &b, int aTried, int bTried, const QHash<QString, double> &crowd)
 {
     const auto key = [](const PathView &v, int tried) {
         const int cls = scannerClass(v);
         const int ping = cls == 1 ? 0 : v.pingMs < 0 ? std::numeric_limits<int>::max() : v.pingMs;
-        return std::make_tuple(tried, -int(v.strength), cls, ping, speedStep(v), -v.lastSuccessMs);
+        const int speed = cls == 1 ? 0 : v.pingSpeed; // equal figures: fast before medium, as the list (follow-up review)
+        return std::make_tuple(tried, -int(v.strength), cls, ping, speed, speedStep(v), -v.lastSuccessMs);
     };
     const auto ka = key(a.view, aTried), kb = key(b.view, bTried);
     if (ka != kb)

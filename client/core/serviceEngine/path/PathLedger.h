@@ -124,6 +124,7 @@ struct PathView {
     bool scanned = false;
     int pingMs = -1;
     bool pingSlow = false;
+    int pingSpeed = 3;         // its speed class (scanSpeedRank: 0 fast, 1 medium, 2 slow, 3 none): the list's tie-break
     int failStreak = 0;
     qint64 lastFailureMs = 0;
     qint64 quarantineUntilMs = 0;
@@ -143,6 +144,7 @@ struct LedgerEntry {
     int pingMs = -1;           // the Scanner's newest figure of this path here (owner question 12.12: Auto ranks probe-proven
                                // paths as the Scanner's list does); -1 none
     bool pingSlow = false;     // ...and its row was in the slow class (review of PR #34: slow after the others, as the list)
+    int pingSpeed = 3;         // ...its speed class (scanSpeedRank), the list's order between equal figures (follow-up review)
     qint64 pingAtMs = 0;       // the probe proof (probeOkMs) the figure came with: a later probe proof without one (an
                                // Auto race, a re-scan without a figure) leaves it stale, and view() no longer shows it
     int failStreak = 0;
@@ -163,10 +165,10 @@ public:
     int size() const { return int(m_entries.size()); }
 
     // The Scanner's look at a path it just proved on this network (owner question 12.12: «why does the sort not use the
-    // ping»; review of PR #34): the ms its row shows (-1 none) and whether the row is slow, tied to the probe proof just
+    // ping»; review of PR #34): the ms its row shows (-1 none) and its speed class (scanSpeedRank; 2 = slow), tied to the probe proof just
     // recorded (record(ProbeOk) first), so Auto orders probe-proven paths as the Scanner's list. Only on an entry that
     // holds a probe proof of this revision; false = nothing kept.
-    bool notePing(const QString &network, const PathId &path, int pingMs, bool slow, qint64 nowMs)
+    bool notePing(const QString &network, const PathId &path, int pingMs, int speedRank, qint64 nowMs)
     {
         if (network.isEmpty() || !path.isValid())
             return false;
@@ -174,7 +176,8 @@ public:
         if (it == m_entries.end() || it->revision != path.revision || it->probeOkMs <= 0)
             return false;
         it->pingMs = pingMs < 0 ? -1 : pingMs;
-        it->pingSlow = slow;
+        it->pingSpeed = speedRank < 0 || speedRank > 3 ? 3 : speedRank;
+        it->pingSlow = it->pingSpeed == 2;
         it->pingAtMs = it->probeOkMs;
         it->touchedMs = std::max(it->touchedMs, nowMs);
         return true;
@@ -274,6 +277,7 @@ public:
             v.scanned = true;
             v.pingMs = e.pingMs;
             v.pingSlow = e.pingSlow;
+            v.pingSpeed = e.pingSpeed;
         }
         v.lastSuccessMs = std::max(dataValid ? e.dataOkMs : 0, probeValid ? e.probeOkMs : 0);
         if (e.failStreak >= 2) {
@@ -379,7 +383,7 @@ public:
                 { QStringLiteral("n"), e.network }, { QStringLiteral("p"), e.path }, { QStringLiteral("r"), e.revision },
                 { QStringLiteral("d"), double(e.dataOkMs) }, { QStringLiteral("pr"), double(e.probeOkMs) }, { QStringLiteral("nd"), double(e.noDataMs) },
                 { QStringLiteral("c"), e.connectMs }, { QStringLiteral("t"), e.ttfbMs }, { QStringLiteral("f"), e.failStreak },
-                { QStringLiteral("dm"), e.dataMs }, { QStringLiteral("pm"), e.probeMs }, { QStringLiteral("gm"), e.pingMs }, { QStringLiteral("gs"), e.pingSlow }, { QStringLiteral("ga"), double(e.pingAtMs) },
+                { QStringLiteral("dm"), e.dataMs }, { QStringLiteral("pm"), e.probeMs }, { QStringLiteral("gm"), e.pingMs }, { QStringLiteral("gs"), e.pingSlow }, { QStringLiteral("gr"), e.pingSpeed }, { QStringLiteral("ga"), double(e.pingAtMs) },
                 { QStringLiteral("lf"), double(e.lastFailureMs) },
                 { QStringLiteral("lo"), QString::fromLatin1(pathOutcomeName(e.lastFailure)) },
                 { QStringLiteral("q"), double(e.quarantineUntilMs) }, { QStringLiteral("ru"), double(e.refusedUntilMs) },
@@ -412,6 +416,7 @@ public:
             e.probeMs = o.value(QStringLiteral("pm")).toInt(-1);
             e.pingMs = o.value(QStringLiteral("gm")).toInt(-1);
             e.pingSlow = o.value(QStringLiteral("gs")).toBool(false);
+            e.pingSpeed = o.value(QStringLiteral("gr")).toInt(e.pingSlow ? 2 : 3);
             e.pingAtMs = qint64(o.value(QStringLiteral("ga")).toDouble()); // absent (a ledger before it): no Scanner look
             e.failStreak = std::max(0, o.value(QStringLiteral("f")).toInt());
             e.lastFailureMs = qint64(o.value(QStringLiteral("lf")).toDouble());

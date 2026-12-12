@@ -4688,12 +4688,15 @@ private:
             ++n;
             ++i;
         }
-        // The batches in their order, each in display order (displayLess); the live connection's row before them all.
+        // Display order - the ONE order of the finished list (sortListOnce, review of PR #34): the live connection's row
+        // first, then every batch together by displayLess, unavailable rows after; a list built anew (the screen reopened
+        // after «Найти ещё», the cached result) shows the rows where the scan's end put them. Batches only bound what
+        // each admits (above).
         std::stable_sort(verified.begin(), verified.end(), [](const Item &a, const Item &b) {
             if (a.current != b.current)
                 return a.current;
-            if (a.batch != b.batch)
-                return a.batch < b.batch;
+            if (a.v.unavailable != b.v.unavailable)
+                return !a.v.unavailable;
             return displayLess(a.v, a.tier, a.rank, b.v, b.tier, b.rank, a.sort, b.sort);
         });
         QList<ScanRowView> out;
