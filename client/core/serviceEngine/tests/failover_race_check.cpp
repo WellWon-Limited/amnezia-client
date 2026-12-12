@@ -283,7 +283,7 @@ static void pureRules()
     PathLedger led;
     led.record(QStringLiteral("n"), oldData, PathOutcome::DataOk, t0 - 6 * day, 900, 100);
     led.record(QStringLiteral("n"), scanned, PathOutcome::ProbeOk, t0 - 2 * minute, 300);
-    led.notePing(QStringLiteral("n"), scanned, 42, t0 - 2 * minute);
+    led.notePing(QStringLiteral("n"), scanned, 42, 0, t0 - 2 * minute);
     led.record(QStringLiteral("n"), liveOne, PathOutcome::DataOk, t0 - 5 * 3600 * 1000, 900, 100);
     // switch off: the order before - both data proofs are the top tier
     PathView vo = led.view(QStringLiteral("n"), oldData, t0), vs = led.view(QStringLiteral("n"), scanned, t0);
@@ -349,8 +349,8 @@ static void pureRules()
         CHECK(si.evidence.value(QStringLiteral("both")).tier == kTierProbe);
         o = selectPaths(si);
         CHECK(o.first().path.id.id == QLatin1String("both")); // no figure on either: data beside the probe leads
-        l2.notePing(QStringLiteral("n"), scanned, 40, t0);
-        l2.notePing(QStringLiteral("n"), d.id, 90, t0);
+        l2.notePing(QStringLiteral("n"), scanned, 40, 0, t0);
+        l2.notePing(QStringLiteral("n"), d.id, 90, 0, t0);
         si.evidence = l2.viewOf(QStringLiteral("n"), si.pool, t0);
         o = selectPaths(si);
         CHECK(o.first().path.id.id == QLatin1String("scan")); // both have the Scanner's figure: lower first

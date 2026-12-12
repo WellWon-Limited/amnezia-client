@@ -8843,7 +8843,9 @@ void AvpnEngineQml::attachScanner(TribeScanner *scanner)
             if (r.cls != avpn::ScanClass::Works && r.cls != avpn::ScanClass::Slow)
                 continue;
             const QString node = r.origin == avpn::ScanOrigin::Upstream ? avpn::upstreamNodeIdFor(r.profileId) : r.id;
-            recorded += m_engine.recordProbeProof(node, QStringLiteral("scanner"), r.ms) ? 1 : 0; // + its figure (owner 12.12)
+            // + its figure and its speed class (owner 12.12, review of PR #34): Auto ranks it as the Scanner's list does
+            const int speedRank = avpn::scanSpeedRank(r.cls == avpn::ScanClass::Slow ? avpn::ScanSpeed::Slow : r.speed);
+            recorded += m_engine.recordProbeProof(node, QStringLiteral("scanner"), r.ms, speedRank) ? 1 : 0;
         }
         reliabilityEvent(QStringLiteral("scan_results_to_ledger rows=%1 recorded=%2").arg(c.rows.size()).arg(recorded));
         syncAttempt(); // the ledger is persisted with the attempt's journal

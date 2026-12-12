@@ -214,12 +214,13 @@ inline ScanVerdict scanClassify(const ScanClassifyInput &in, const ScanTunables 
         v.reason = r.pathReason;
     }
 
-    // Time and speed. The row's ms (owner 12.12: «ping» = from the device to the server): the engine's path_ms (the first
-    // hop's connect + handshake, outside the tunnel); an AmneziaWG session's handshake; else, from an engine without
-    // path_ms, the warm request's first byte (through the path to the probe base - what it showed before 12.12). The
-    // speed class keeps the warm request + the sized body (q below).
+    // Time and speed. The row's ms (owner 12.12: «ping» = from the device to the server, measured from the device): the
+    // engine's path_ms (the first hop's connect + handshake, outside the tunnel); an AmneziaWG session's handshake; else
+    // none (-1: QUIC / Hysteria paths, a reused connection, an engine without path_ms) - the time to the probe base through
+    // the path is never shown or ranked as the server's ping (review of PR #34). The speed class keeps the warm request +
+    // the sized body (q below).
     const int warm = f.rttMs >= 0 ? f.rttMs : f.ttfb1Ms;
-    v.ms = f.pathMs >= 0 ? f.pathMs : (awg && f.handshakeMs >= 0) ? f.handshakeMs : warm;
+    v.ms = f.pathMs >= 0 ? f.pathMs : (awg && f.handshakeMs >= 0) ? f.handshakeMs : -1;
     const bool slow = (f.ttfb1Ms >= 0 && f.ttfb1Ms > t.slowTtfbMs) || (f.t64Ms >= 0 && f.t64Ms > t.slowT64Ms);
     if (slow) {
         v.cls = ScanClass::Slow;

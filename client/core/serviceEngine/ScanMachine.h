@@ -4688,12 +4688,15 @@ private:
             ++n;
             ++i;
         }
-        // The batches in their order, each in display order (displayLess); the live connection's row before them all.
+        // Display order - the ONE order of the finished list (sortListOnce, review of PR #34): the live connection's row
+        // first, then every batch together by displayLess, unavailable rows after; a list built anew (the screen reopened
+        // after «Найти ещё», the cached result) shows the rows where the scan's end put them. Batches only bound what
+        // each admits (above).
         std::stable_sort(verified.begin(), verified.end(), [](const Item &a, const Item &b) {
             if (a.current != b.current)
                 return a.current;
-            if (a.batch != b.batch)
-                return a.batch < b.batch;
+            if (a.v.unavailable != b.v.unavailable)
+                return !a.v.unavailable;
             return displayLess(a.v, a.tier, a.rank, b.v, b.tier, b.rank, a.sort, b.sort);
         });
         QList<ScanRowView> out;
@@ -4778,10 +4781,14 @@ private:
         return false;
     }
 
-    // The end of a scan without a tap (owner question 12.12): the rows ON the list, in display order - the live connection's
-    // row first, the batches of the series in their order, inside each the working rows by displayLess (fast and medium by
-    // ms, slow ones after), then «Не удалось», then «Не проверено». Only the order changes: no row joins or leaves here.
-    // Counted as a build (listBuilds): the page lays the rows out again.
+    // The end of a scan without a tap (owner question 12.12): the rows ON the list, in display order. ONE rule for the whole
+    // list, every batch of the series together (review of PR #34: «Найти ещё» left a 290 ms row of batch 1 above a 45 ms one
+    // of batch 2 while «Заменить сервер» chose the 45 ms one, and batch 1's «Не проверено» above batch 2's working rows):
+    // the live connection's row first; then the working rows by displayLess (fast and medium by ms, no figure after them,
+    // slow ones after all of those); then «Не удалось»; then «Не проверено» - the ones that worked on this network newest
+    // first, the rest in their order. «Заменить сервер» (ScanReplacePick.rankLess) takes the first movable row of this
+    // order, and Auto (PathSelect detail::workingLess) ranks the Scanner's proofs by the same classes. Only the order
+    // changes: no row joins or leaves here. Counted as a build (listBuilds): the page moves its rows (reorderOps).
     void sortListOnce()
     {
         const auto rank = [](const ScanRowView &v) {
@@ -4795,11 +4802,11 @@ private:
         std::stable_sort(sorted.begin(), sorted.end(), [this, &rank](const ListEntry &a, const ListEntry &b) {
             if (a.row.current != b.row.current)
                 return a.row.current;
-            if (a.batch != b.batch)
-                return a.batch < b.batch;
             const int ka = rank(a.row), kb = rank(b.row);
             if (ka != kb)
                 return ka < kb;
+            if (ka == 2) // «Не проверено»: worked here newest first, the rest keep their order (stable)
+                return a.row.workedAtMs > b.row.workedAtMs;
             const int ia = rowIndex(a.id), ib = rowIndex(b.id);
             const int ta = ia >= 0 ? m_rows.at(ia).tier : 0, tb = ib >= 0 ? m_rows.at(ib).tier : 0;
             const int ra = ia >= 0 ? m_rows.at(ia).rank : 0, rb = ib >= 0 ? m_rows.at(ib).rank : 0;
@@ -4921,10 +4928,6 @@ private:
             e.row = v;
             m_list << e;
         }
-        if (m_listSortOnce && !scanning) {
-            m_listSortOnce = false;
-            sortListOnce();
-        }
         // 3. «Не проверено» rows once their outcome is final: the scan or batch has ended.
         if (!scanning && !pending) {
             const int b = qMax(1, m_batch);
@@ -4948,6 +4951,11 @@ private:
                 m_list << e;
                 ++n;
             }
+        }
+        // 4. The end of a scan without a tap: the list in display order once, its «Не проверено» rows included.
+        if (m_listSortOnce && !scanning) {
+            m_listSortOnce = false;
+            sortListOnce();
         }
     }
 

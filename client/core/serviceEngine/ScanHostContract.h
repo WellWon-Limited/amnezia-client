@@ -92,8 +92,10 @@
 //  ITEM data  = {"seq", "id", "stage":"data", "http_status":int, "ttfb1_ms", "rtt_ms", "t64_ms",
 //                "path_ms" (optional, owner 12.12: the device -> candidate server latency of the probe's path,
 //                measured by the engine on the probe's own sockets outside the tunnel - the first hop's TCP connect
-//                plus the first reply on that connection, i.e. the TLS / Reality handshake round trip; absent or
-//                null = an engine without it; the row's ms, ScanClass.h),
+//                plus the first reply on that connection, i.e. the TLS / Reality handshake round trip; a bare TCP
+//                stream without TLS, whose first reply is already relayed, gives the TCP connect alone; engine
+//                tribescan/pathtime.go with core 0017; absent or null = unknown or an engine without it; the
+//                row's ms, ScanClass.h),
 //                "duration_ms" (int|null each), "bytes_requested":int, "bytes":int, "sha_ok":bool,
 //                "egress_class":str|null, "egress_asn":int|null, "net_token":str|null, "error":str,
 //                "spent_bytes":int, "retries":int, "dns_exercised":bool (legs; absent = false),

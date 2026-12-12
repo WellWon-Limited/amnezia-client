@@ -59,9 +59,11 @@ if [ "${1:-}" = "--mutate" ]; then
       "home-on-failed-chain@@ui/qml/Tribe/ScanPageRules.js@@    return live !== \"\" && live !== String(liveBefore || \"\")@@    return true"
       "home-during-connect@@ui/qml/Tribe/ScanPageRules.js@@    if (!sawAttempt || scanning(view) || anyConnecting(view))@@    if (!sawAttempt)"
       "pick-by-place@@ui/qml/Tribe/ScanReplacePick.js@@        if (best < 0 || rankLess(rows[i], rows[best]))@@        if (best < 0)"
-      "S1-reorder-rebuilds@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@            if (moves !== null) {@@            if (false) {"
+      "S1-reorder-rebuilds@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@            if (ops !== null) {@@            if (false) {"
+      "S1-rebuild-unguarded@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@                if (rowsModel.count > 0) reorderGuard.restart() // a row left@@                // a row left"
+      "S1-insert-rebuilds@@ui/qml/Tribe/ScanPageRules.js@@            ops.push([\"insert\", i, w[i]])@@            return null"
       "S1-tap-while-sliding@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@        if (!hasScanner || reorderGuard.running) return@@        if (!hasScanner) return"
-      "S1-moves-wrong@@ui/qml/Tribe/ScanPageRules.js@@        moves.push([j, i])@@        moves.push([i, j])"
+      "S1-moves-wrong@@ui/qml/Tribe/ScanPageRules.js@@            ops.push([\"move\", j, i])@@            ops.push([\"move\", i, j])"
       "return-to-origin@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@        onTriggered: root.goHome()@@        onTriggered: root.goBack()"
       "resume-interrupts-scan@@ui/qml/Tribe/ScanPageRules.js@@ && !o.scanning && !o.rowConnecting@@"
       "resume-on-inactive@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@if (st === Qt.ApplicationSuspended || st === Qt.ApplicationHidden) {@@if (st !== Qt.ApplicationActive) {"
@@ -177,8 +179,10 @@ has "$(body_of 'function swallowError(message) {' "$T/ScanReplace.qml")" 'if (st
 # S1 (owner question 12.12): the end of a scan reorders the rows - the page moves the same rows (no rebuild, no arrive
 # animation again) and takes no tap while they slide
 sync="$(body_of 'function syncRows() {' "$SCANNER")"
-has "$sync" 'Rules.reorderMoves(shown, src.map(r => String(r.id || "")))' && has "$sync" 'if (moves !== null) {' && has "$sync" 'rowsModel.move(moves[m][0], moves[m][1], 1)' \
-    && has "$sync" 'reorderGuard.restart()' || bad "S1: the scan's end must move the rows (Rules.reorderMoves + rowsModel.move + reorderGuard)"
+has "$sync" 'const ops = build !== listBuild ? Rules.reorderOps(shown, ids) : null' && has "$sync" 'if (ops !== null) {' \
+    && has "$sync" 'rowsModel.move(ops[m][1], ops[m][2], 1)' && has "$sync" 'rowsModel.insert(ops[m][1], toItem(src[ids.indexOf(ops[m][2])], vmap))' \
+    && has "$sync" 'if (ops.length > 0) reorderGuard.restart()' && has "$sync" 'if (rowsModel.count > 0) reorderGuard.restart()' \
+    || bad "S1: the scan's end must move and insert the rows (Rules.reorderOps + rowsModel.move/insert) and guard taps on every path"
 has "$(body_of 'function tapRow(rid) {' "$SCANNER")" 'if (!hasScanner || reorderGuard.running) return' || bad "S1: no row tap while the rows slide"
 
 BAR="$(code "$T/components/TribeScanBar.qml")"

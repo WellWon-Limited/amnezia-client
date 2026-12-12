@@ -161,22 +161,50 @@ QtObject {
         eq(H({ replaceRunning: true }), false, "«Заменить сервер» runs: stay")
         eq(H({ cameBack: false }), false, "not back from the background: stay")
 
-        // ---- the end of a scan: the same rows move to their sorted places (owner question 12.12) ----
-        const apply = function (shown, moves) {
+        // ---- the end of a scan: the same rows move to their sorted places, a row that joined is inserted at its place
+        // (owner question 12.12; review of PR #34: no rebuild under the finger when the last row is faster) ----
+        const apply = function (shown, ops) {
             const s = shown.slice()
-            for (let i = 0; i < moves.length; ++i) s.splice(moves[i][1], 0, s.splice(moves[i][0], 1)[0])
+            for (let i = 0; i < ops.length; ++i) {
+                if (ops[i][0] === "move") s.splice(ops[i][2], 0, s.splice(ops[i][1], 1)[0])
+                else s.splice(ops[i][1], 0, ops[i][2])
+            }
             return s
         }
+        const moved = function (ops) { return ops.filter(o => o[0] === "move").length }
         const sh = ["a", "b", "c", "d"], want = ["c", "a", "d", "b"]
-        const mv = Rules.reorderMoves(sh, want)
-        eq(mv !== null && JSON.stringify(apply(sh, mv)) === JSON.stringify(want), true, "a reorder becomes moves of the same rows")
-        eq(Rules.reorderMoves(sh, sh), [], "the same order: no move")
-        const mv2 = Rules.reorderMoves(["a", "b"], ["b", "a", "x"])
-        eq(mv2 !== null && JSON.stringify(apply(["a", "b"], mv2)) === JSON.stringify(["b", "a"]), true,
-           "a row that joined after the shown ones: the shown ones move, the new one is appended")
-        eq(Rules.reorderMoves(["a", "b"], ["a", "x", "b"]), null, "a joined row before a shown one: build anew")
-        eq(Rules.reorderMoves(["a", "b"], ["a"]), null, "a shown row left: build anew")
-        eq(Rules.reorderMoves([], ["a"]), null, "nothing shown: build anew")
+        const op = Rules.reorderOps(sh, want)
+        eq(op !== null && JSON.stringify(apply(sh, op)) === JSON.stringify(want) && moved(op) === op.length, true,
+           "a reorder becomes moves of the same rows")
+        eq(Rules.reorderOps(sh, sh), [], "the same order: nothing to do")
+        const op2 = Rules.reorderOps(["a", "b"], ["b", "a", "x"])
+        eq(op2 !== null && JSON.stringify(apply(["a", "b"], op2)) === JSON.stringify(["b", "a"]), true,
+           "a row that joined after the shown ones: the shown ones move, the new one is appended later")
+        const op3 = Rules.reorderOps(["a", "b"], ["a", "x", "b"])
+        eq(op3 !== null && JSON.stringify(apply(["a", "b"], op3)) === JSON.stringify(["a", "x", "b"]) && moved(op3) === 0, true,
+           "a joined row between shown ones: inserted at its place, the shown rows are not rebuilt")
+        const op4 = Rules.reorderOps(["a", "b"], ["c", "b", "a", "y"])
+        eq(op4 !== null && JSON.stringify(apply(["a", "b"], op4)) === JSON.stringify(["c", "b", "a"]), true,
+           "the scan's last row is the fastest: it is inserted first and the shown rows move under it")
+        eq(Rules.reorderOps(["a", "b"], ["a"]), null, "a shown row left: build anew")
+        eq(Rules.reorderOps([], ["a"]), null, "nothing shown: build anew")
+        // a random order of shown rows with joined ones mixed in always ends as the prefix of wanted, never as a rebuild
+        let seed = 7
+        const rnd = function (n) { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n }
+        let fuzzOk = true
+        for (let round = 0; round < 300; ++round) {
+            const pool = []
+            for (let k = 0; k < 2 + rnd(6); ++k) pool.push("r" + k)
+            const w = pool.slice()
+            for (let k = w.length - 1; k > 0; --k) { const j = rnd(k + 1); const t = w[k]; w[k] = w[j]; w[j] = t }
+            const shownR = pool.filter(() => rnd(3) !== 0)
+            if (shownR.length === 0) continue
+            const o = Rules.reorderOps(shownR, w)
+            let last = 0
+            for (let k = 0; k < shownR.length; ++k) last = Math.max(last, w.indexOf(shownR[k]) + 1)
+            if (o === null || JSON.stringify(apply(shownR, o)) !== JSON.stringify(w.slice(0, last))) fuzzOk = false
+        }
+        eq(fuzzOk, true, "300 random end-of-scan updates: moves and inserts reach the machine's order")
 
         console.log("scan_replace_check: " + (failed ? failed + " of " + checks + " checks FAILED" : "OK (" + checks + " checks)"))
         Qt.exit(failed)

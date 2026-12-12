@@ -1,0 +1,105 @@
+diff --git a/proxy/vless/outbound/outbound.go b/proxy/vless/outbound/outbound.go
+index 3f6b4b1..4628cfe 100644
+--- a/proxy/vless/outbound/outbound.go
++++ b/proxy/vless/outbound/outbound.go
+@@ -152,6 +152,18 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
+ 	ob.Name = "vless"
+ 
+ 	rec := h.server
++	// AVPN (Tribe core patch 0015): this outbound's splice flag is decided before the first dial, from the
++	// account flow, which is known before any connection exists. A dialerProxy hop (sockopt.dialerProxy) runs
++	// inside dialer.Dial, and its freedom copier reads the CanSpliceCopy of every outbound in the shared session
++	// context (proxy.CopyRawConnIfExist, linux/android only) while this goroutine used to set the flag only after
++	// the dial returned: a data race on the flag. Same values as before; Vision is still downgraded to 3 below for
++	// a full-random xorConn or a non-RAW transport, which only the dialed connection tells.
++	switch rec.User.Account.(*vless.MemoryAccount).Flow {
++	case vless.XRV, vless.XRV + "-udp443":
++		ob.CanSpliceCopy = 2
++	default:
++		ob.CanSpliceCopy = 3
++	}
+ 	var conn stat.Connection
+ 
+ 	if h.testpre > 0 && h.reverse == nil {
+@@ -250,7 +262,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
+ 		requestAddons.Flow = requestAddons.Flow[:16]
+ 		fallthrough
+ 	case vless.XRV:
+-		ob.CanSpliceCopy = 2
+ 		switch request.Command {
+ 		case protocol.RequestCommandUDP:
+ 			if !allowUDP443 && request.Port == 443 {
+@@ -278,8 +289,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
+ 		default:
+ 			panic("unknown VLESS request command")
+ 		}
+-	default:
+-		ob.CanSpliceCopy = 3
+ 	}
+ 
+ 	var newCtx context.Context
+diff --git a/proxy/vless/outbound/outbound_tribe_test.go b/proxy/vless/outbound/outbound_tribe_test.go
+new file mode 100644
+index 0000000..21cc3b5
+--- /dev/null
++++ b/proxy/vless/outbound/outbound_tribe_test.go
+@@ -0,0 +1,59 @@
++package outbound
++
++// AVPN (Tribe core patch 0015): the VLESS outbound decides its splice flag before it dials. A dialerProxy hop
++// runs inside dialer.Dial and reads that flag from the shared session context (proxy.CopyRawConnIfExist), so a
++// value written after the dial raced with the hop. This test records the flag the dialer sees at its first call;
++// it needs no race detector and no linux host (the read side of the race is linux/android only).
++
++import (
++	"context"
++	"testing"
++
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/common/uuid"
++	"github.com/xtls/xray-core/proxy/vless"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++type tribeFlagDialer struct {
++	seen []int
++}
++
++func (d *tribeFlagDialer) Dial(ctx context.Context, _ net.Destination) (stat.Connection, error) {
++	outbounds := session.OutboundsFromContext(ctx)
++	d.seen = append(d.seen, outbounds[len(outbounds)-1].CanSpliceCopy)
++	return nil, errors.New("tribe test: dial refused")
++}
++
++func (d *tribeFlagDialer) DestIpAddress() net.IP { return nil }
++
++func (d *tribeFlagDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
++
++func TestTribeSpliceFlagDecidedBeforeDial(t *testing.T) {
++	for _, tc := range []struct {
++		flow string
++		want int
++	}{
++		{"", 3},
++		{vless.XRV, 2},
++		{vless.XRV + "-udp443", 2},
++	} {
++		h := &Handler{server: &protocol.ServerSpec{
++			Destination: net.TCPDestination(net.LocalHostIP, 443),
++			User:        &protocol.MemoryUser{Account: &vless.MemoryAccount{ID: protocol.NewID(uuid.New()), Flow: tc.flow}},
++		}}
++		ob := &session.Outbound{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)}
++		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{ob})
++		d := &tribeFlagDialer{}
++		if err := h.Process(ctx, &transport.Link{}, d); err == nil {
++			t.Fatalf("flow %q: Process succeeded without a connection", tc.flow)
++		}
++		if len(d.seen) == 0 || d.seen[0] != tc.want {
++			t.Fatalf("flow %q: CanSpliceCopy at the first dial = %v, want %d", tc.flow, d.seen, tc.want)
++		}
++	}
++}
