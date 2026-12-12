@@ -10842,6 +10842,29 @@ void AvpnEngineQml::refreshRuSitesDirectNow(const QString &st)
             text = f.read(64);
         avpn::RuSplitAppliedStore::set(avpn::appliedFromFile(text, adopted));
     }
+#if defined(Q_OS_ANDROID)
+    // Reliability audit 12.12 (F10, DirectSplitList.h adoptedSplitNeedsReapply; features.android_split_reapply_adopted,
+    // default false): an adopted session (the service started it alone - Always-on, boot) runs the saved envelope's split;
+    // when that differs from what a start now would do, restart it once through the switches' own path.
+    if (connected && adopted && avpn::TuningStore::flag(QStringLiteral("android_split_reapply_adopted"), false)) {
+        const bool own = !m_serviceSessionMeta.value(QStringLiteral("node_id")).toString().isEmpty()
+                         && m_serviceSessionMeta.value(QStringLiteral("upstream")).toInt() != 1;
+        const QSettings s;
+        const bool modeOn = avpn::bypassModeOn(s);
+        const bool liAutoOn = s.value(QStringLiteral("AvpnBypass/liAutoOn"), true).toBool();
+        const bool would = avpn::directSplitCoreApplies(true, avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false),
+                                                        false, !own, avpn::DirectSplitListStore::get(), modeOn, liAutoOn);
+        if (avpn::adoptedSplitNeedsReapply(true, connected, adopted, own, avpn::RuSplitAppliedStore::get(), would,
+                                           m_adoptSplitReapplyAsked)) {
+            m_adoptSplitReapplyAsked = true;
+            qInfo("[AVPN bypass] adopted session: its RU split (%s) differs from the switches (%s) - restarting it once",
+                  avpn::RuSplitAppliedStore::get() == avpn::RuSplitApplied::Applied ? "on" : "off", would ? "on" : "off");
+            QTimer::singleShot(0, this, [this] { reapplyBypass(); });
+        }
+    } else if (!(connected && adopted)) {
+        m_adoptSplitReapplyAsked = false; // the next adopted session is asked again
+    }
+#endif
 #endif
     const bool direct = connected && avpn::liveSitesDirect(rep, avpn::RuSplitAppliedStore::get(), avpn::bypassModeOn());
     if (direct != m_ruSitesDirectNow) {
