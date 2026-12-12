@@ -58,6 +58,7 @@ if [ "${1:-}" = "--mutate" ]; then
       "row-bypasses-page@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@gap: resultCol.spacing\n                                onRowTapped: (rid) => root.tapRow(rid)@@gap: resultCol.spacing\n                                onRowTapped: (rid) => TribeScanner.tapRow(rid)"
       "home-on-failed-chain@@ui/qml/Tribe/ScanPageRules.js@@    return live !== \"\" && live !== String(liveBefore || \"\")@@    return true"
       "home-during-connect@@ui/qml/Tribe/ScanPageRules.js@@    if (!sawAttempt || scanning(view) || anyConnecting(view))@@    if (!sawAttempt)"
+      "pick-by-place@@ui/qml/Tribe/ScanReplacePick.js@@        if (best < 0 || rankLess(rows[i], rows[best]))@@        if (best < 0)"
       "S1-reorder-rebuilds@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@            if (moves !== null) {@@            if (false) {"
       "S1-tap-while-sliding@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@        if (!hasScanner || reorderGuard.running) return@@        if (!hasScanner) return"
       "S1-moves-wrong@@ui/qml/Tribe/ScanPageRules.js@@        moves.push([j, i])@@        moves.push([i, j])"

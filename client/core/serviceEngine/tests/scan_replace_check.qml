@@ -23,8 +23,16 @@ QtObject {
         const live = row("de1", "connected", ["current"])
         eq(Pick.pickRow(view("done", [live, row("ee2", "works"), row("nl1", "works")]), "de1"), "ee2",
            "the first proven row after the live one")
-        eq(Pick.pickRow(view("done", [row("nl1", "slow"), row("ee2", "works")]), ""), "nl1",
-           "the machine's order is the ranking: a slow row first stays first (no re-sort of ours)")
+        eq(Pick.pickRow(view("done", [row("nl1", "slow"), row("ee2", "works")]), ""), "ee2",
+           "the list's ranking: a slow row goes after a working one wherever it stands")
+        // launch audit 12.12: 290 ms above 45 ms - the lower ms wins, not the place on the list
+        const msRow = function (id, ms, speed) { const r = row(id, "works"); r.ms = ms; r.speed = speed || "fast"; return r }
+        eq(Pick.pickRow(view("done", [live, msRow("fi1", 290), msRow("ee2", 45)]), "de1"), "ee2", "45 ms over 290 ms above it")
+        eq(Pick.pickRow(view("done", [live, msRow("ee2", 45), msRow("fi1", 290)]), "de1"), "ee2", "the same in the other order")
+        eq(Pick.pickRow(view("done", [msRow("a", 40, "slow"), msRow("b", 300, "medium")]), ""), "b", "a slow class row after the others whatever its ms")
+        eq(Pick.pickRow(view("done", [msRow("a", -1), msRow("b", 120)]), ""), "b", "no figure ranks last")
+        eq(Pick.pickRow(view("done", [msRow("a", 80), msRow("b", 80)]), ""), "a", "equal: the place on the list")
+        eq(Pick.pickRow(view("done", [msRow("a", 45), msRow("b", 290)]), "", ["a"]), "b", "a tried row is skipped")
         eq(Pick.pickRow(view("done", [row("de1", "works", ["current"]), row("ee2", "works")]), ""), "ee2",
            "a row flagged current (the live connection of the machine) is never the target")
         eq(Pick.pickRow(view("done", [row("de1", "works"), row("ee2", "works")]), "de1"), "ee2",
