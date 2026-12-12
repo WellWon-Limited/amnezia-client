@@ -153,6 +153,23 @@ QtObject {
         eq(H({ replaceRunning: true }), false, "«Заменить сервер» runs: stay")
         eq(H({ cameBack: false }), false, "not back from the background: stay")
 
+        // ---- the end of a scan: the same rows move to their sorted places (owner question 12.12) ----
+        const apply = function (shown, moves) {
+            const s = shown.slice()
+            for (let i = 0; i < moves.length; ++i) s.splice(moves[i][1], 0, s.splice(moves[i][0], 1)[0])
+            return s
+        }
+        const sh = ["a", "b", "c", "d"], want = ["c", "a", "d", "b"]
+        const mv = Rules.reorderMoves(sh, want)
+        eq(mv !== null && JSON.stringify(apply(sh, mv)) === JSON.stringify(want), true, "a reorder becomes moves of the same rows")
+        eq(Rules.reorderMoves(sh, sh), [], "the same order: no move")
+        const mv2 = Rules.reorderMoves(["a", "b"], ["b", "a", "x"])
+        eq(mv2 !== null && JSON.stringify(apply(["a", "b"], mv2)) === JSON.stringify(["b", "a"]), true,
+           "a row that joined after the shown ones: the shown ones move, the new one is appended")
+        eq(Rules.reorderMoves(["a", "b"], ["a", "x", "b"]), null, "a joined row before a shown one: build anew")
+        eq(Rules.reorderMoves(["a", "b"], ["a"]), null, "a shown row left: build anew")
+        eq(Rules.reorderMoves([], ["a"]), null, "nothing shown: build anew")
+
         console.log("scan_replace_check: " + (failed ? failed + " of " + checks + " checks FAILED" : "OK (" + checks + " checks)"))
         Qt.exit(failed)
     }

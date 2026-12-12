@@ -70,3 +70,33 @@ function rowConnectDone(view, liveBefore, sawAttempt) {
 function homeOnReturn(o) {
     return !!o.cameBack && !!o.connected && !o.busy && !o.scanning && !o.rowConnecting && !o.replaceRunning
 }
+
+// The end of a scan without a tap puts the rows on the list in display order once (ScanMachine sortListOnce, owner question
+// 12.12: «why does the sort not use the ping»). The page then MOVES its rows (ListModel.move: the same delegates, no arrive
+// animation again, each row slides to its new place) instead of building them anew. shown = the row ids on the page now,
+// wanted = the ids of the machine's new list. Returns the moves [[from, to], ...] that turn shown into the first
+// shown.length ids of wanted (rows that joined go after them, appended as usual), or null when it is not a reorder: a
+// shown row is not in wanted, or a joined row stands before a shown one - then the page builds the list anew.
+function reorderMoves(shown, wanted) {
+    const s = Array.isArray(shown) ? shown.slice() : []
+    const w = Array.isArray(wanted) ? wanted : []
+    if (s.length === 0 || w.length < s.length)
+        return null
+    const inShown = {}
+    for (let i = 0; i < s.length; ++i)
+        inShown[s[i]] = true
+    for (let i = 0; i < s.length; ++i)
+        if (inShown[w[i]] !== true)
+            return null
+    const moves = []
+    for (let i = 0; i < s.length; ++i) {
+        if (s[i] === w[i])
+            continue
+        const j = s.indexOf(w[i], i + 1)
+        if (j < 0)
+            return null
+        s.splice(i, 0, s.splice(j, 1)[0])
+        moves.push([j, i])
+    }
+    return moves
+}

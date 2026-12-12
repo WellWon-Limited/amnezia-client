@@ -368,8 +368,11 @@ PageType {
     property bool rowTapPending: false
     property string rowLiveBefore: ""
     property bool rowSawAttempt: false
+    // While the rows slide to their sorted places (the end of a scan, reorderMoves) a tap is not taken: the finger was
+    // aimed at what stood there a moment before (device round of 142, A4: a tap hit the row that moved in).
+    Timer { id: reorderGuard; interval: Theme.motion.normal + 120 }
     function tapRow(rid) {
-        if (!hasScanner) return
+        if (!hasScanner || reorderGuard.running) return
         rowLiveBefore = Rules.liveRow(view)
         rowSawAttempt = false
         rowTapPending = true
@@ -473,7 +476,8 @@ PageType {
     // rows only join its END - a row keeps its index until the list is built again (page open, a scope change, a new
     // network, or a scan the person starts: «Сканировать» clears the old rows and builds from empty) and never leaves
     // while a scan runs; «Не проверено» rows join only once final. So the model follows the view index by index: a
-    // row changes in place, a new one is appended; a new build replaces the model.
+    // row changes in place, a new one is appended; a new build replaces the model - except the one reorder at the end of a
+    // scan (owner question 12.12), which moves the same rows to their sorted places (Rules.reorderMoves).
     property real listBuild: -1
     function sameItem(a, b) {
         for (const k in a)
@@ -485,7 +489,16 @@ PageType {
         const vmap = src.some(r => r.transport === "awg" && r.version === undefined) ? versionMap() : {}
         const build = Number(view.list_build || 0)
         if (build !== listBuild || src.length < rowsModel.count) {
-            rowsModel.clear()
+            // the end of a scan only reordered the rows (ScanMachine sortListOnce): move them, never rebuild them
+            const shown = []
+            for (let k = 0; k < rowsModel.count; ++k) shown.push(rowsModel.get(k).rid)
+            const moves = build !== listBuild ? Rules.reorderMoves(shown, src.map(r => String(r.id || ""))) : null
+            if (moves !== null) {
+                for (let m = 0; m < moves.length; ++m) rowsModel.move(moves[m][0], moves[m][1], 1)
+                if (moves.length > 0) reorderGuard.restart()
+            } else {
+                rowsModel.clear()
+            }
             listBuild = build
         }
         let cacheAll = true, crowd = false
@@ -1328,7 +1341,7 @@ PageType {
         width: rowWidth
         height: Theme.scan.rowHeight
         y: liveSlot ? 0 : (index - (liveFirst ? 1 : 0) + shift) * pitch
-        // a row's index never changes; only a locked row placed before it moves it - it slides one pitch
+        // a row's index changes only when a locked row is placed before it or the scan's end sorts the list - it slides
         Behavior on y {
             enabled: !slot.liveSlot && !Theme.motion.reduceMotion
             NumberAnimation { duration: Theme.motion.normal; easing.type: Easing.OutCubic }

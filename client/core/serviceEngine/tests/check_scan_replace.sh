@@ -58,6 +58,9 @@ if [ "${1:-}" = "--mutate" ]; then
       "row-bypasses-page@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@gap: resultCol.spacing\n                                onRowTapped: (rid) => root.tapRow(rid)@@gap: resultCol.spacing\n                                onRowTapped: (rid) => TribeScanner.tapRow(rid)"
       "home-on-failed-chain@@ui/qml/Tribe/ScanPageRules.js@@    return live !== \"\" && live !== String(liveBefore || \"\")@@    return true"
       "home-during-connect@@ui/qml/Tribe/ScanPageRules.js@@    if (!sawAttempt || scanning(view) || anyConnecting(view))@@    if (!sawAttempt)"
+      "S1-reorder-rebuilds@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@            if (moves !== null) {@@            if (false) {"
+      "S1-tap-while-sliding@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@        if (!hasScanner || reorderGuard.running) return@@        if (!hasScanner) return"
+      "S1-moves-wrong@@ui/qml/Tribe/ScanPageRules.js@@        moves.push([j, i])@@        moves.push([i, j])"
       "return-to-origin@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@        onTriggered: root.goHome()@@        onTriggered: root.goBack()"
       "resume-interrupts-scan@@ui/qml/Tribe/ScanPageRules.js@@ && !o.scanning && !o.rowConnecting@@"
       "resume-on-inactive@@ui/qml/Tribe/Pages/PageScannerTribe.qml@@if (st === Qt.ApplicationSuspended || st === Qt.ApplicationHidden) {@@if (st !== Qt.ApplicationActive) {"
@@ -169,6 +172,13 @@ onerr="$(body_of 'function onError(message) {' "$START")"
 [ "$(printf '%s\n' "$onerr" | sed -n 2p | tr -d ' ')" = "if(ScanReplace.swallowError(message))" ] || bad "F3: PageStart.onError asks ScanReplace.swallowError first"
 has "$(body_of 'function swallowError(message) {' "$T/ScanReplace.qml")" 'if (state !== "switching" || pickedId === "" || sawBusy)' \
     || bad "F3: only errors inside the tap chain (switching, a row tapped, the engine not busy yet) are swallowed"
+
+# S1 (owner question 12.12): the end of a scan reorders the rows - the page moves the same rows (no rebuild, no arrive
+# animation again) and takes no tap while they slide
+sync="$(body_of 'function syncRows() {' "$SCANNER")"
+has "$sync" 'Rules.reorderMoves(shown, src.map(r => String(r.id || "")))' && has "$sync" 'if (moves !== null) {' && has "$sync" 'rowsModel.move(moves[m][0], moves[m][1], 1)' \
+    && has "$sync" 'reorderGuard.restart()' || bad "S1: the scan's end must move the rows (Rules.reorderMoves + rowsModel.move + reorderGuard)"
+has "$(body_of 'function tapRow(rid) {' "$SCANNER")" 'if (!hasScanner || reorderGuard.running) return' || bad "S1: no row tap while the rows slide"
 
 BAR="$(code "$T/components/TribeScanBar.qml")"
 has "$BAR" 'readonly property real edgeGap: Theme.space.' && has "$BAR" 'implicitHeight: col.implicitHeight + 2 * edgeGap' \
