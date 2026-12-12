@@ -80,7 +80,10 @@ class AwgApple(ConanFile):
     # none, while flows that began with a handshake were not limited. With it: no separate roam proof restart, bytes
     # on a device without a handshake are not data, the verdict for the app counts from lasting data. The same Go
     # archive as tribe.21 (no Go change). tribe.21 was built into dev builds only (dea025cda), never shipped.
-    version = "3.1.5-tribe.22"
+    # tribe.23: tribe.22 (patches, Swift sources, Go archive inputs unchanged) + path_ms, the Scanner row's
+    # device -> server latency (owner question 12.12): core 0015 (the dial timer) and engine 0016
+    # (tribescan/pathtime.go), both shared in ../amnezia-libxray/patches.
+    version = "3.1.5-tribe.23"
     settings = "os", "arch", "compiler"
 
     # Upstream wrapper version (the version's prefix) -> its archive, its tag commit and the AWG core the
@@ -177,6 +180,13 @@ class AwgApple(ConanFile):
     _xray_pins["3.1.5-tribe.21"] = _xray_pins["3.1.4-tribe.20"]
     # tribe.22 = tribe.21 + adapter patch 0019 and TribeRoaming.swift (no Go change).
     _xray_pins["3.1.5-tribe.22"] = _xray_pins["3.1.5-tribe.21"]
+    # tribe.23 = tribe.22 + core 0015 + engine 0016 (path_ms); everything else identical.
+    _xray_pins["3.1.5-tribe.23"] = dict(_xray_pins["3.1.5-tribe.22"],
+                                        core_patches=_xray_pins["3.1.5-tribe.22"]["core_patches"]
+                                        + ("0015-xray-core-261101-dial-timing.patch",),
+                                        engine_patches=_xray_pins["3.1.5-tribe.22"]["engine_patches"]
+                                        + ("0016-tribe-scan-path-ms.patch",),
+                                        dial_timing=True)
 
     @property
     def _pins(self):
@@ -422,6 +432,11 @@ class AwgApple(ConanFile):
                 )
                 self.run("go test -race -count=1 -run '^TestTribeLogScopeAndRedaction$' "
                          "github.com/xtls/xray-core/common/log")
+                if self._pins.get("dial_timing"):
+                    # tribe.23 (core 0015): a timed dial reports each socket and its first byte, once; an
+                    # untimed dial keeps the dialer's own socket. Engine 0016's path_ms runs in ./tribescan.
+                    self.run("go test -race -count=1 -run '^TestTribeDialTiming' "
+                             "github.com/xtls/xray-core/transport/internet")
                 # (engine 0012): full and leg probes through real core instances against local
                 # VLESS + HTTPS /v1/probe servers: every failure class, retry, cancel, deadlines,
                 # memory guard, panics, leaks, DNS plan, the probe's own socket protection, the

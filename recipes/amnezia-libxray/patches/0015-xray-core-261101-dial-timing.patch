@@ -1,0 +1,392 @@
+diff --git a/transport/internet/dialer.go b/transport/internet/dialer.go
+index 49bbb0a..78db2d6 100644
+--- a/transport/internet/dialer.go
++++ b/transport/internet/dialer.go
+@@ -61,7 +61,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *MemoryStrea
+ 		if dialer == nil {
+ 			return nil, errors.New(protocol, " dialer not registered")
+ 		}
+-		return dialer(ctx, dest, streamSettings)
++		return dialer(withStreamInfo(ctx, streamSettings), dest, streamSettings) // Tribe (core 0015)
+ 	}
+ 
+ 	if dest.Network == net.Network_UDP {
+diff --git a/transport/internet/system_dialer.go b/transport/internet/system_dialer.go
+index ae49785..0bfec55 100644
+--- a/transport/internet/system_dialer.go
++++ b/transport/internet/system_dialer.go
+@@ -172,7 +172,18 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
+ 		}
+ 	}
+ 
+-	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
++	// Tribe (core 0015): a timed dial notes each socket's connect(2) start and reports the socket.
++	timer := dialTimerFor(ctx)
++	if timer == nil {
++		return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
++	}
++	starts := &socketStarts{}
++	dialer.Control = timedControl(starts, dialer.Control)
++	conn, err := dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
++	if err != nil {
++		return nil, err
++	}
++	return timedSocket(ctx, timer, starts, conn), nil
+ }
+ 
+ func (d *DefaultSystemDialer) DestIpAddress() net.IP {
+diff --git a/transport/internet/tribe_dial_timing.go b/transport/internet/tribe_dial_timing.go
+new file mode 100644
+index 0000000..adb40d9
+--- /dev/null
++++ b/transport/internet/tribe_dial_timing.go
+@@ -0,0 +1,151 @@
++package internet
++
++// Tribe (core 0015): the timing of the TCP sockets a dial opens, for the Scanner's device -> server
++// latency (tribescan's path_ms). A probe puts a DialTimer into the context it dials with (next to
++// ContextWithSocketProtector, core 0011); DefaultSystemDialer.Dial then reports every TCP socket it
++// connects for that context: when connect(2) began (after any name lookup and after the socket
++// protector), when it completed, and - when the timer asks for it - when the socket received its
++// first byte (for TLS / REALITY the server's handshake flight). Dial records the transport and
++// whether it is secured on the way down, so the timer can tell a server's own first answer from
++// a relayed one. A context without a timer dials exactly as before: no wrapper, no clock reads.
++
++import (
++	"context"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"time"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++)
++
++// SocketTiming is one TCP socket a timed dial connected.
++type SocketTiming struct {
++	Protocol  string    // protocol of the outbound that dialled it ("vless", "freedom", ...); "" = none in the context
++	Tag       string    // that outbound's tag
++	Transport string    // its stream transport ("tcp", "websocket", "splithttp", ...); "" = not dialled through Dial
++	Secure    bool      // the stream runs TLS or REALITY over this socket
++	Address   string    // the remote ip:port
++	Start     time.Time // just before connect(2)
++	Connected time.Time // connect(2) completed
++}
++
++// DialTimer receives the sockets of a timed dial.
++type DialTimer interface {
++	// SocketConnected is called once per connected TCP socket, on the dialling goroutine. It returns
++	// the function the socket calls once, at its first received byte, or nil (not wanted).
++	SocketConnected(t SocketTiming) func(at time.Time)
++}
++
++var (
++	dialTimerKey  = &struct{ name string }{"tribe-dial-timer"}
++	streamInfoKey = &struct{ name string }{"tribe-dial-stream"}
++)
++
++type streamInfo struct {
++	transport string
++	secure    bool
++}
++
++// ContextWithDialTimer makes every TCP socket a dial with ctx connects report to t.
++func ContextWithDialTimer(ctx context.Context, t DialTimer) context.Context {
++	return context.WithValue(ctx, dialTimerKey, t)
++}
++
++func dialTimerFor(ctx context.Context) DialTimer {
++	if ctx == nil {
++		return nil
++	}
++	t, _ := ctx.Value(dialTimerKey).(DialTimer)
++	return t
++}
++
++// withStreamInfo records the stream of a timed Dial (the innermost hop's wins: a dialerProxy chain
++// dials its entry hop with the exit hop's context).
++func withStreamInfo(ctx context.Context, s *MemoryStreamConfig) context.Context {
++	if dialTimerFor(ctx) == nil || s == nil {
++		return ctx
++	}
++	return context.WithValue(ctx, streamInfoKey, streamInfo{transport: s.ProtocolName, secure: s.SecurityType != ""})
++}
++
++// socketStarts holds the connect(2) start of each address one net.Dialer tries (a host name may give
++// several, in sequence or raced).
++type socketStarts struct {
++	mu   sync.Mutex
++	at   map[string]time.Time
++	last time.Time
++}
++
++func (s *socketStarts) note(address string) {
++	now := time.Now()
++	s.mu.Lock()
++	if s.at == nil {
++		s.at = map[string]time.Time{}
++	}
++	s.at[address], s.last = now, now
++	s.mu.Unlock()
++}
++
++func (s *socketStarts) of(address string) time.Time {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if t, ok := s.at[address]; ok {
++		return t
++	}
++	return s.last
++}
++
++// timedControl wraps a dialer's Control (nil: none) so it notes when each socket's connect(2) begins.
++func timedControl(starts *socketStarts, next func(network, address string, c syscall.RawConn) error) func(network, address string, c syscall.RawConn) error {
++	return func(network, address string, c syscall.RawConn) error {
++		if next != nil {
++			if err := next(network, address, c); err != nil {
++				return err
++			}
++		}
++		starts.note(address)
++		return nil
++	}
++}
++
++// timedSocket reports a connected socket to the timer and wraps it when the timer wants its first byte.
++func timedSocket(ctx context.Context, t DialTimer, starts *socketStarts, conn net.Conn) net.Conn {
++	connected := time.Now()
++	st := SocketTiming{Address: conn.RemoteAddr().String(), Connected: connected}
++	st.Start = starts.of(st.Address)
++	if st.Start.IsZero() || st.Start.After(connected) {
++		st.Start = connected
++	}
++	if obs := session.OutboundsFromContext(ctx); len(obs) > 0 {
++		ob := obs[len(obs)-1]
++		st.Protocol, st.Tag = ob.Name, ob.Tag
++	}
++	if si, ok := ctx.Value(streamInfoKey).(streamInfo); ok {
++		st.Transport, st.Secure = si.transport, si.secure
++	}
++	onFirst := t.SocketConnected(st)
++	if onFirst == nil {
++		return conn
++	}
++	return &firstByteConn{Conn: conn, onFirst: onFirst}
++}
++
++// firstByteConn calls onFirst once, when the first Read returns data.
++type firstByteConn struct {
++	net.Conn
++	seen    atomic.Bool
++	onFirst func(at time.Time)
++}
++
++func (c *firstByteConn) Read(b []byte) (int, error) {
++	n, err := c.Conn.Read(b)
++	if n > 0 && !c.seen.Load() && c.seen.CompareAndSwap(false, true) {
++		c.onFirst(time.Now())
++	}
++	return n, err
++}
++
++// NetConn returns the socket under the meter.
++func (c *firstByteConn) NetConn() net.Conn { return c.Conn }
+diff --git a/transport/internet/tribe_dial_timing_test.go b/transport/internet/tribe_dial_timing_test.go
+new file mode 100644
+index 0000000..06b37a0
+--- /dev/null
++++ b/transport/internet/tribe_dial_timing_test.go
+@@ -0,0 +1,192 @@
++package internet_test
++
++import (
++	"context"
++	gonet "net"
++	"sync"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++// Tribe (core 0015): a timed dial reports each TCP socket - connect start after the protector,
++// connect end, the dialling outbound and stream - and its first received byte, once.
++
++const tribeTimingTransport = "tribe-timing-test"
++
++func init() {
++	if err := internet.RegisterTransportDialer(tribeTimingTransport,
++		func(ctx context.Context, dest net.Destination, s *internet.MemoryStreamConfig) (stat.Connection, error) {
++			return internet.DialSystem(ctx, dest, nil)
++		}); err != nil {
++		panic(err)
++	}
++}
++
++type tribeTestTimer struct {
++	mu      sync.Mutex
++	sockets []internet.SocketTiming
++	first   []time.Time
++	want    bool
++}
++
++func (t *tribeTestTimer) SocketConnected(st internet.SocketTiming) func(time.Time) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	t.sockets = append(t.sockets, st)
++	if !t.want {
++		return nil
++	}
++	return func(at time.Time) {
++		t.mu.Lock()
++		t.first = append(t.first, at)
++		t.mu.Unlock()
++	}
++}
++
++func (t *tribeTestTimer) snapshot() ([]internet.SocketTiming, []time.Time) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	return append([]internet.SocketTiming(nil), t.sockets...), append([]time.Time(nil), t.first...)
++}
++
++// tribeTimingServer answers every connection with "xy" after delay, then holds it open.
++func tribeTimingServer(t *testing.T, delay time.Duration) (net.Destination, func()) {
++	t.Helper()
++	ln, err := gonet.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan struct{})
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer c.Close()
++				select {
++				case <-time.After(delay):
++					c.Write([]byte("xy"))
++				case <-done:
++					return
++				}
++				<-done
++			}()
++		}
++	}()
++	addr := ln.Addr().(*gonet.TCPAddr)
++	return net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port)), func() { close(done); ln.Close() }
++}
++
++func TestTribeDialTimingReportsSocket(t *testing.T) {
++	dest, stop := tribeTimingServer(t, 40*time.Millisecond)
++	defer stop()
++	timer := &tribeTestTimer{want: true}
++	var protectedAt time.Time
++	ctx := internet.ContextWithSocketProtector(context.Background(), func(network, address string, c syscall.RawConn) error {
++		time.Sleep(15 * time.Millisecond) // the protector's own time is not the path's
++		protectedAt = time.Now()
++		return nil
++	})
++	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Name: "vless", Tag: "proxy"}})
++	ctx = internet.ContextWithDialTimer(ctx, timer)
++	conn, err := internet.Dial(ctx, dest, &internet.MemoryStreamConfig{ProtocolName: tribeTimingTransport, SecurityType: "tls"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	sockets, _ := timer.snapshot()
++	if len(sockets) != 1 {
++		t.Fatalf("sockets reported: %d, want 1", len(sockets))
++	}
++	s := sockets[0]
++	if s.Protocol != "vless" || s.Tag != "proxy" || s.Transport != tribeTimingTransport || !s.Secure {
++		t.Fatalf("socket facts: %+v", s)
++	}
++	if s.Address != dest.NetAddr() {
++		t.Fatalf("address %q, want %q", s.Address, dest.NetAddr())
++	}
++	if s.Start.Before(protectedAt) || s.Connected.Before(s.Start) {
++		t.Fatalf("start %v before the protector's end %v, or connected %v before start", s.Start, protectedAt, s.Connected)
++	}
++	buf := make([]byte, 1)
++	for i := 0; i < 2; i++ { // two reads: the first byte is reported once
++		if _, err := conn.Read(buf); err != nil {
++			t.Fatal(err)
++		}
++	}
++	_, first := timer.snapshot()
++	if len(first) != 1 {
++		t.Fatalf("first-byte reports: %d, want 1", len(first))
++	}
++	if d := first[0].Sub(s.Connected); d < 30*time.Millisecond {
++		t.Fatalf("first byte %v after connect, the server answered after 40ms", d)
++	}
++}
++
++func TestTribeDialTimingOffLeavesSocket(t *testing.T) {
++	dest, stop := tribeTimingServer(t, 0)
++	defer stop()
++	// No timer: the socket is the dialer's own.
++	conn, err := internet.DialSystem(context.Background(), dest, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn.Close()
++	if _, ok := conn.(*gonet.TCPConn); !ok {
++		t.Fatalf("untimed dial returned %T", conn)
++	}
++	// A timer that does not want the first byte: reported, never wrapped; plain DialSystem has no stream.
++	timer := &tribeTestTimer{}
++	conn, err = internet.DialSystem(internet.ContextWithDialTimer(context.Background(), timer), dest, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn.Close()
++	if _, ok := conn.(*gonet.TCPConn); !ok {
++		t.Fatalf("timer without first byte returned %T", conn)
++	}
++	sockets, _ := timer.snapshot()
++	if len(sockets) != 1 || sockets[0].Protocol != "" || sockets[0].Transport != "" || sockets[0].Secure {
++		t.Fatalf("sockets: %+v", sockets)
++	}
++}
++
++func TestTribeDialTimingConcurrent(t *testing.T) {
++	dest, stop := tribeTimingServer(t, 5*time.Millisecond)
++	defer stop()
++	timer := &tribeTestTimer{want: true}
++	ctx := internet.ContextWithDialTimer(context.Background(), timer)
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			conn, err := internet.Dial(ctx, dest, &internet.MemoryStreamConfig{ProtocolName: tribeTimingTransport})
++			if err != nil {
++				t.Error(err)
++				return
++			}
++			defer conn.Close()
++			buf := make([]byte, 2)
++			conn.Read(buf)
++		}()
++	}
++	wg.Wait()
++	sockets, first := timer.snapshot()
++	if len(sockets) != 8 || len(first) != 8 {
++		t.Fatalf("sockets %d, first bytes %d; want 8 and 8", len(sockets), len(first))
++	}
++	for _, s := range sockets {
++		if s.Secure || s.Transport != tribeTimingTransport {
++			t.Fatalf("socket facts: %+v", s)
++		}
++	}
++}

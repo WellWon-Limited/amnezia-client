@@ -34,15 +34,32 @@ class AmneziaXrayBindings(ConanFile):
     # ../amnezia-libxray/patches/0012-tribe-scan-engine.patch (package tribescan) and core 0011
     # (per-instance dialer state and the probe's own socket protector, applied to a local copy of the
     # pinned core that replaces it).
-    version = "1.4.0-tribe.1"
+    # tribe.2: tribe.1 + path_ms, the Scanner row's device -> server latency (owner question 12.12): core 0015
+    # (the dial timer) and engine 0016 (tribescan/pathtime.go), shared in ../amnezia-libxray/patches. Rebuilding
+    # tribe.1: set `version` back to it (_patches_by_version keeps its lists).
+    version = "1.4.0-tribe.2"
     settings = "os", "arch", "compiler"
 
     _upstream_version = "1.4.0"
     _xray_core_version = "1.261101.0"
     _go_version = "1.27.4"
-    # Shared with awg-apple / amnezia-libxray (../amnezia-libxray/patches).
-    _core_patches = ("0011-xray-core-261101-instance-dialer-state.patch",)
-    _engine_patches = ("0012-tribe-scan-engine.patch",)
+    # Shared with awg-apple / amnezia-libxray (../amnezia-libxray/patches), per version.
+    _patches_by_version = {
+        "1.4.0-tribe.1": (("0011-xray-core-261101-instance-dialer-state.patch",),
+                          ("0012-tribe-scan-engine.patch",)),
+        "1.4.0-tribe.2": (("0011-xray-core-261101-instance-dialer-state.patch",
+                           "0015-xray-core-261101-dial-timing.patch"),
+                          ("0012-tribe-scan-engine.patch",
+                           "0016-tribe-scan-path-ms.patch")),
+    }
+
+    @property
+    def _core_patches(self):
+        return self._patches_by_version[str(self.version)][0]
+
+    @property
+    def _engine_patches(self):
+        return self._patches_by_version[str(self.version)][1]
     _local_core = "tribe-xray-core"
 
     _arch_map = {
@@ -192,6 +209,11 @@ class AmneziaXrayBindings(ConanFile):
             # core 0011: a scoped instance logs into its scope only; context-free lines are masked.
             self.run("go test -race -count=1 -run '^TestTribeLogScopeAndRedaction$' "
                      "github.com/xtls/xray-core/common/log")
+            if "0015-xray-core-261101-dial-timing.patch" in self._core_patches:
+                # core 0015: a timed dial reports each socket and its first byte, once; an untimed dial keeps
+                # the dialer's own socket. Engine 0016's path_ms runs in ./tribescan.
+                self.run("go test -race -count=1 -run '^TestTribeDialTiming' "
+                         "github.com/xtls/xray-core/transport/internet")
             # engine 0012 and the exports of 0001 next to a restarting singleton core.
             self.run("go test -race -count=1 -tags tribescan_testkit ./tribescan")
             self.run("go test -race -count=1 -tags tribescan_testkit -run '^TestTribeScan(BindingsExport|BindingsAwgChild|StopAllHungChild)$' .")
