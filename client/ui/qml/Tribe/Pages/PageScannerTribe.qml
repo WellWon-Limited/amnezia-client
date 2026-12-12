@@ -368,8 +368,11 @@ PageType {
     property bool rowTapPending: false
     property string rowLiveBefore: ""
     property bool rowSawAttempt: false
+    // While the rows slide to their sorted places (the end of a scan, reorderMoves) a tap is not taken: the finger was
+    // aimed at what stood there a moment before (device round of 142, A4: a tap hit the row that moved in).
+    Timer { id: reorderGuard; interval: Theme.motion.normal + 120 }
     function tapRow(rid) {
-        if (!hasScanner) return
+        if (!hasScanner || reorderGuard.running) return
         rowLiveBefore = Rules.liveRow(view)
         rowSawAttempt = false
         rowTapPending = true
@@ -457,6 +460,7 @@ PageType {
             fromCache: f.cache === true, dimmed: f.dimmed === true, tappable: f.not_tappable !== true,
             verifying: f.verifying === true, current: f.current === true,
             unverified: f.unverified === true, liveUnverified: f.live_unverified === true, crowd: f.crowd === true,
+            workedAt: r.worked_at_ms === undefined ? -1 : Number(r.worked_at_ms),
             premium: premiumOf(String(r.id || ""))
         }
     }
@@ -473,7 +477,8 @@ PageType {
     // rows only join its END - a row keeps its index until the list is built again (page open, a scope change, a new
     // network, or a scan the person starts: «Сканировать» clears the old rows and builds from empty) and never leaves
     // while a scan runs; «Не проверено» rows join only once final. So the model follows the view index by index: a
-    // row changes in place, a new one is appended; a new build replaces the model.
+    // row changes in place, a new one is appended; a new build replaces the model - except the one reorder at the end of a
+    // scan (owner question 12.12), which moves the same rows to their sorted places (Rules.reorderMoves).
     property real listBuild: -1
     function sameItem(a, b) {
         for (const k in a)
@@ -485,7 +490,22 @@ PageType {
         const vmap = src.some(r => r.transport === "awg" && r.version === undefined) ? versionMap() : {}
         const build = Number(view.list_build || 0)
         if (build !== listBuild || src.length < rowsModel.count) {
-            rowsModel.clear()
+            // the end of a scan reordered the rows (ScanMachine sortListOnce) and maybe added its last one: move the shown
+            // rows and insert the new one at its place, never rebuild them; whatever changes, no tap while the rows settle
+            const shown = []
+            for (let k = 0; k < rowsModel.count; ++k) shown.push(rowsModel.get(k).rid)
+            const ids = src.map(r => String(r.id || ""))
+            const ops = build !== listBuild ? Rules.reorderOps(shown, ids) : null
+            if (ops !== null) {
+                for (let m = 0; m < ops.length; ++m) {
+                    if (ops[m][0] === "move") rowsModel.move(ops[m][1], ops[m][2], 1)
+                    else rowsModel.insert(ops[m][1], toItem(src[ids.indexOf(ops[m][2])], vmap))
+                }
+                if (ops.length > 0) reorderGuard.restart()
+            } else {
+                if (rowsModel.count > 0) reorderGuard.restart() // a row left: built anew, still under the finger
+                rowsModel.clear()
+            }
             listBuild = build
         }
         let cacheAll = true, crowd = false
@@ -1328,7 +1348,7 @@ PageType {
         width: rowWidth
         height: Theme.scan.rowHeight
         y: liveSlot ? 0 : (index - (liveFirst ? 1 : 0) + shift) * pitch
-        // a row's index never changes; only a locked row placed before it moves it - it slides one pitch
+        // a row's index changes only when a locked row is placed before it or the scan's end sorts the list - it slides
         Behavior on y {
             enabled: !slot.liveSlot && !Theme.motion.reduceMotion
             NumberAnimation { duration: Theme.motion.normal; easing.type: Easing.OutCubic }
@@ -1371,6 +1391,8 @@ PageType {
                     unverified: slot.model.unverified ?? false
                     crowd: slot.model.crowd ?? false
                     premium: slot.model.premium ?? false
+                    workedAtMs: slot.model.workedAt ?? -1
+                    nowMs: Number(root.view.now_ms || 0)
                     whitelist: slot.model.cc === ""
                     onTapped: slot.rowTapped(slot.model.rid ?? "")
                 }

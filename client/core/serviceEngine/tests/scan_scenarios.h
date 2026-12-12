@@ -1569,10 +1569,10 @@ inline QList<Scenario> scenarios()
     // The list on the screen (owner 19.11, device rounds air7-air9: rows jumped, a row appeared and vanished). Every
     // scenario keeps ListSteps (scan_world.h); these four meet its cases head-on («Найти ещё» appending a batch:
     // scan_core_check.cpp findMoreAppends).
-    // R1. Rows join the end in the order they ARRIVE (not re-sorted when a faster one comes later); the same result
-    // read back after a reopen is built from empty, in speed order.
+    // R1. Rows join the end in the order they ARRIVE while the scan runs (not re-sorted when a faster one comes later);
+    // when the scan ends the list is built once in display order (owner question 12.12), the same order a reopen builds.
     l << Scenario{QStringLiteral("rows_arrival_order"),
-                  {QStringLiteral("append-only in arrival order while the scan runs"), QStringLiteral("speed order only when built from empty")},
+                  {QStringLiteral("append-only in arrival order while the scan runs"), QStringLiteral("display order once the scan ends and on a reopen")},
                   [] {
                       World w = scrambledWorld("rows_arrival_order");
                       w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
@@ -1582,20 +1582,105 @@ inline QList<Scenario> scenarios()
                       return w;
                   },
                   [](const Driver &d, Fail &f) {
+                      const auto inversion = [](const QJsonArray &rows) { // a row below is faster than one above it
+                          for (int i = 0; i < rows.size(); ++i)
+                              for (int j = i + 1; j < rows.size(); ++j)
+                                  if (rows.at(j).toObject().value(QLatin1String("ms")).toInt()
+                                      < rows.at(i).toObject().value(QLatin1String("ms")).toInt())
+                                      return true;
+                          return false;
+                      };
+                      bool laterFaster = false; // while scanning: a row that arrived later is faster than one above it
+                      for (const Recorded &r : d.steps)
+                          if (scanPhaseNameScanning(phaseOf(r.view)))
+                              laterFaster = laterFaster || inversion(r.view.value(QLatin1String("rows")).toArray());
+                      f.check(laterFaster, QStringLiteral("arrival order kept while the scan runs"));
                       const QJsonObject scanned = viewAt(d, 13900);
                       const QJsonArray rows = scanned.value(QLatin1String("rows")).toArray();
-                      bool laterFaster = false; // a row that arrived later is faster than one above it: not re-sorted
-                      for (int i = 0; i < rows.size(); ++i)
-                          for (int j = i + 1; j < rows.size(); ++j)
-                              laterFaster = laterFaster || rows.at(j).toObject().value(QLatin1String("ms")).toInt()
-                                                               < rows.at(i).toObject().value(QLatin1String("ms")).toInt();
-                      f.check(phaseOf(scanned) == QLatin1String("done") && rows.size() >= 5 && laterFaster, QStringLiteral("arrival order kept"));
+                      f.check(phaseOf(scanned) == QLatin1String("done") && rows.size() >= 5 && !inversion(rows),
+                              QStringLiteral("the ended scan's list in ms order"));
                       const QJsonObject reopened = lastView(d);
-                      f.check(d.steps.last().listBuilds == d.steps.at(stepOfBuild(d, 1)).listBuilds + 1, QStringLiteral("one build per open"));
-                      QStringList a = rowIds(scanned), b = rowIds(reopened);
-                      std::sort(a.begin(), a.end());
-                      std::sort(b.begin(), b.end());
-                      f.check(a == b && rowIds(scanned) != rowIds(reopened), QStringLiteral("the same rows, now in speed order"));
+                      f.check(d.steps.last().listBuilds == d.steps.at(stepOfBuild(d, 1)).listBuilds + 2, QStringLiteral("one build per open + one at the scan's end"));
+                      f.check(rowIds(scanned) == rowIds(reopened), QStringLiteral("a reopen shows the same rows in the same order"));
+                  }};
+    // R1b (owner question 12.12: «the first row shows a higher ping than the third»). A built list orders the working rows
+    // by the ms they show: a «medium» row (low rtt, slower body) stands above a «fast» row with a higher rtt, and a slow
+    // row (2 bars) goes after them whatever its ms. Before 12.12 the speed class came first.
+    l << Scenario{QStringLiteral("rows_ping_order"),
+                  {QStringLiteral("a built list: fast and medium rows by ms"), QStringLiteral("slow rows after them")},
+                  [] {
+                      World w = scrambledWorld("rows_ping_order");
+                      int k = 0;
+                      for (const NodeSpec &n : w.nodes) {
+                          Outcome &o = w.out[n.id];
+                          if (k == 2) {          // q = 30 + 2600 / 2 = 1330 > scan_class_slow_ms: slow, the lowest ms
+                              o.rtt = 30;
+                              o.t64 = 2600;
+                          } else if (k % 2) {    // q = rtt + 400: medium, low rtt
+                              o.rtt = 50 + k;
+                              o.t64 = 800;
+                          } else {               // q = rtt + 100: fast, higher rtt
+                              o.rtt = 150 + k;
+                              o.t64 = 200;
+                          }
+                          ++k;
+                      }
+                      w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
+                      w.script << qMakePair(qint64(14000), at("closed"));
+                      w.script << qMakePair(qint64(74000), [w](qint64 t) { return ev("shown", t, openArgs(w, QString(), false)); });
+                      w.runMs = 75000;
+                      return w;
+                  },
+                  [](const Driver &d, Fail &f) {
+                      const QJsonArray rows = lastView(d).value(QLatin1String("rows")).toArray();
+                      QStringList speeds;
+                      QList<int> ms;
+                      for (const QJsonValue &v : rows) {
+                          const QJsonObject r = v.toObject();
+                          if (r.value(QLatin1String("flags")).toArray().contains(QLatin1String("unverified")))
+                              continue;
+                          speeds << r.value(QLatin1String("speed")).toString();
+                          ms << r.value(QLatin1String("ms")).toInt();
+                      }
+                      f.check(speeds.size() >= 5, QStringLiteral("enough working rows"));
+                      f.check(speeds.value(0) == QLatin1String("medium"), QStringLiteral("the lowest ms first although medium"));
+                      const int firstFast = int(speeds.indexOf(QLatin1String("fast")));
+                      const int lastMedium = int(speeds.lastIndexOf(QLatin1String("medium")));
+                      f.check(firstFast > 0 && lastMedium >= 0 && lastMedium < firstFast, QStringLiteral("medium rows of lower ms above fast ones"));
+                      f.check(!speeds.isEmpty() && speeds.last() == QLatin1String("slow") && ms.last() == 30,
+                              QStringLiteral("the slow row last although its ms is the lowest"));
+                      for (int i = 1; i + 1 < ms.size(); ++i)
+                          f.check(ms.at(i) >= ms.at(i - 1), QStringLiteral("ms never falls down the working rows"));
+                  }};
+    // R1c (owner 12.12, device round: Finland 1 AWG vanished from the second scan once the tunnel moved to Xray): an AWG
+    // server the host cannot probe whose real tunnel carried data on this network is a «Не проверено» row saying when
+    // (worked_at_ms -> «работал N мин назад»), ahead of the other «Не проверено» rows.
+    l << Scenario{QStringLiteral("awg_worked_here_row"),
+                  {QStringLiteral("an AWG node with a data proof here: «Не проверено» + worked_at_ms"), QStringLiteral("first of the «Не проверено» rows")},
+                  [] {
+                      World w = baseWorld("awg_worked_here_row", hostIosMinimal(), ScanNetKind::Wifi);
+                      w.workedHereAt.insert(QStringLiteral("2"), kT0 - 7 * 60000);
+                      w.current = QStringLiteral("1");
+                      for (const NodeSpec &n : w.nodes) // a short list: «Не проверено» rows show only next to a list not full
+                          if (n.id != QLatin1String("4:xray"))
+                              w.out[n.id].reachOk = false, w.out[n.id].works = false;
+                      w.script << qMakePair(qint64(0), at("opened", openArgs(w, w.current, true)));
+                      w.runMs = 14000;
+                      return w;
+                  },
+                  [](const Driver &d, Fail &f) {
+                      const QJsonObject row = rowOf(lastView(d), QStringLiteral("2"));
+                      f.check(!row.isEmpty() && row.value(QLatin1String("flags")).toArray().contains(QStringLiteral("unverified"))
+                                  && qint64(row.value(QLatin1String("worked_at_ms")).toDouble()) == kT0 - 7 * 60000,
+                              QStringLiteral("the AWG row with its time"));
+                      const QJsonArray rows = lastView(d).value(QLatin1String("rows")).toArray();
+                      int firstUnverified = -1;
+                      for (int i = 0; i < rows.size() && firstUnverified < 0; ++i)
+                          if (rows.at(i).toObject().value(QLatin1String("flags")).toArray().contains(QStringLiteral("unverified")))
+                              firstUnverified = i;
+                      f.check(firstUnverified >= 0 && rows.at(firstUnverified).toObject().value(QLatin1String("id")).toString() == QLatin1String("2"),
+                              QStringLiteral("first of the «Не проверено» rows"));
+                      f.check(rowOf(lastView(d), QStringLiteral("6")).isEmpty(), QStringLiteral("an AWG node with no evidence here stays out"));
                   }};
     // R2. A new scan over a shown result («Сканировать» with the last result on the screen) starts a NEW list: the shown
     // rows are cleared at the tap and the scan builds the list from empty, append-only - a row proven again is a new
@@ -1629,7 +1714,10 @@ inline QList<Scenario> scenarios()
                           }
                       f.check(tap >= 0 && rowIds(d.steps.at(tap).view).isEmpty(), QStringLiteral("the first view after the tap has no old rows"));
                       f.check(tap >= 0 && d.steps.at(tap).listBuilds == d.steps.value(0).listBuilds + 1, QStringLiteral("the scan built the list"));
-                      f.check(d.steps.last().listBuilds == d.steps.at(tap).listBuilds, QStringLiteral("built once, appended after"));
+                      // built by the tap, appended while the scan runs, built once more in display order at its end (owner question 12.12)
+                      // built by the tap, appended while the scan runs; its end may put the rows in display order once (a
+                      // build only when a row moves: owner question 12.12)
+                      f.check(d.steps.last().listBuilds - d.steps.at(tap).listBuilds <= 1, QStringLiteral("built by the tap, at most once more at the end"));
                       f.check(after.size() > 0 && !after.contains(QStringLiteral("4:xray")) && !after.contains(QStringLiteral("9:xray")),
                               QStringLiteral("the dead rows are not on the new list"));
                       for (const QJsonValue &v : end.value(QLatin1String("rows")).toArray()) {

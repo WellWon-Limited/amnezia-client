@@ -867,7 +867,7 @@ bool ServiceEngine::failedInTunnelHere(const QString &nodeId) const
     return m_ledger.tunnelNoDataHere(m_net.current().local, path::derivePathId(*n), nowMs());
 }
 
-bool ServiceEngine::recordProbeProof(const QString &nodeId, const QString &source)
+bool ServiceEngine::recordProbeProof(const QString &nodeId, const QString &source, int pingMs, int speedRank)
 {
     const SubscriptionNode *n = findNode(nodeId);
     if (!n || !m_net.current().usable())
@@ -875,10 +875,13 @@ bool ServiceEngine::recordProbeProof(const QString &nodeId, const QString &sourc
     const path::PathId id = path::derivePathId(*n);
     if (!m_ledger.record(m_net.current().local, id, path::PathOutcome::ProbeOk, nowMs()))
         return false;
+    if (source == QLatin1String("scanner")) // the Scanner's look (figure + speed class): Auto orders as its list
+        m_ledger.notePing(m_net.current().local, id, pingMs, speedRank, nowMs());
     m_ledgerDirty = true;
-    attemptJournal(QStringLiteral("path_outcome net=%1 net_gen=%2 node=%3 rev=%4 outcome=probe_ok source=%5 state=%6")
+    attemptJournal(QStringLiteral("path_outcome net=%1 net_gen=%2 node=%3 rev=%4 outcome=probe_ok source=%5 state=%6 ping_ms=%7 speed=%8")
                        .arg(m_net.current().local).arg(m_net.current().generation).arg(id.id, id.revision, source,
-                            QLatin1String(path::pathStateName(m_ledger.view(m_net.current().local, id, nowMs()).state))));
+                            QLatin1String(path::pathStateName(m_ledger.view(m_net.current().local, id, nowMs()).state)))
+                       .arg(pingMs).arg(speedRank));
     return true;
 }
 
@@ -1001,6 +1004,19 @@ QSet<QString> ServiceEngine::pathsFailedHere() const
         const path::PathView v = m_ledger.view(m_net.current().local, path::derivePathId(n), nowMs());
         if (v.state == path::PathState::Suspect || v.state == path::PathState::Dead)
             out.insert(n.nodeId);
+    }
+    return out;
+}
+
+QHash<QString, qint64> ServiceEngine::dataProvenHere() const
+{
+    QHash<QString, qint64> out;
+    if (!m_net.current().usable())
+        return out;
+    for (const SubscriptionNode &n : m_merged) {
+        const path::PathView v = m_ledger.view(m_net.current().local, path::derivePathId(n), nowMs());
+        if (v.state == path::PathState::Working && v.dataOkMs > 0)
+            out.insert(n.nodeId, v.dataOkMs);
     }
     return out;
 }

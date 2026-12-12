@@ -871,6 +871,8 @@ struct ScanCandidate {
     int dnsResolvers = 0;
     bool followUp = false;    // a full probe scheduled to confirm a provider leg whose DNS plan was not proven
     QString awgEchoTarget;    // awg_mini: the prime echo target (the node's, else the manifest's; "" = none)
+    qint64 workedHereAtMs = -1; // own AmneziaWG the host cannot probe: its real tunnel's last data ok on this network
+                                // (wall ms, the path ledger; -1 = none) - the row «Не проверено» says «работал N мин назад»
     qint64 reachAtMs = -1;    // earliest reach socket open, ms after the host start (-1 = no reach stage)
     qint64 costBytes = 0;     // projected bytes of its probe (an own Xray probe: of its data part)
     int burstParts = 1;       // host parts of its probe: an own Xray burst (ScanPlan.h scanXrayBurstOf), else 1
@@ -893,6 +895,8 @@ struct ScanProbeFacts {
     int httpStatus = 0;       // data item: 0 = no HTTP answer
     int ttfb1Ms = -1;         // first request (all handshakes included)
     int rttMs = -1;           // first byte of the second request on the same connection
+    int pathMs = -1;          // device -> candidate server, outside the tunnel: the first hop's TCP connect + its first reply
+                              // (the TLS / Reality handshake round trip); -1 = an engine without it (owner 12.12)
     int t64Ms = -1;           // first -> last byte of the data body
     int durationMs = -1;      // whole probe
     qint64 bytesRequested = 0;

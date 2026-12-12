@@ -1,0 +1,415 @@
+diff --git a/tribescan/engine.go b/tribescan/engine.go
+index 57b9192..1b5226f 100644
+--- a/tribescan/engine.go
++++ b/tribescan/engine.go
+@@ -1135,6 +1135,7 @@ func (s *Scan) probe(inst *core.Instance, plan *probePlan, c *Candidate) (it Ite
+ 	}
+ 	end := t0.Add(total)
+ 	var spent int64
++	var pathMs *int64 // an earlier attempt's path_ms, kept when a retry opened no socket of its own
+ 	retries := 0
+ 	for {
+ 		allowance := int64(-1) // bytes this attempt may still use: cost_bytes is the probe's hard limit
+@@ -1154,6 +1155,10 @@ func (s *Scan) probe(inst *core.Instance, plan *probePlan, c *Candidate) (it Ite
+ 		}
+ 		spent += out.spent
+ 		it := out.item
++		if it.PathMs == nil {
++			it.PathMs = pathMs
++		}
++		pathMs = it.PathMs
+ 		if it.Error != "" && s.bindFailures.Load() != binds {
+ 			it.Error, out.notYet = ErrBindFailed, false // the probe's own protection failed: never the tunnel's
+ 		}
+diff --git a/tribescan/fetch.go b/tribescan/fetch.go
+index 08b9647..3b88bb4 100644
+--- a/tribescan/fetch.go
++++ b/tribescan/fetch.go
+@@ -4,6 +4,7 @@ package tribescan
+ // Go's own TLS to the probe host, two GET /v1/probe on that one connection (HTTP/1.1 keep-alive):
+ // a warm-up body (ttfb1_ms includes every handshake of the path), then the sized body (rtt_ms =
+ // its first byte after the request = one full-path round trip; t64_ms = its first to last byte).
++// path_ms: the device -> server part alone, timed on the instance's first socket (pathtime.go).
+ // The cnc connection core.Dial returns ignores deadlines, so a watchdog closes it when a limit is
+ // hit or the scan stops; the reader then fails and the watchdog's reason is the verdict. The stream
+ // also ends with the dial's context (the job deadline, the scan's stop), which can close it before
+@@ -30,6 +31,7 @@ import (
+ 	xnet "github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/transport/internet"
+ )
+ 
+ const (
+@@ -410,6 +412,10 @@ func (s *Scan) attempt(dial func(context.Context) (net.Conn, error), dialErr, tl
+ 	// The dial's context lives as long as the attempt: an Xray stream (core.Dial) ends with it.
+ 	dctx, dcancel := context.WithDeadline(ctx, end)
+ 	defer dcancel()
++	// path_ms (pathtime.go): the instance's sockets for this dial report to the attempt's own timer.
++	pt := &pathTimer{}
++	dctx = internet.ContextWithDialTimer(dctx, pt)
++	defer func() { out.item.PathMs = pt.ms() }()
+ 	conn, err := dial(dctx)
+ 	if err != nil {
+ 		out.item.Error = dialErr
+diff --git a/tribescan/pathtime.go b/tribescan/pathtime.go
+new file mode 100644
+index 0000000..3799514
+--- /dev/null
++++ b/tribescan/pathtime.go
+@@ -0,0 +1,77 @@
++package tribescan
++
++// path_ms (owner question 12.12: the row's ms must be the latency from the device to the server, not
++// to the probe host behind it): the timing of the probe's own first socket to the candidate's server,
++// outside the tunnel. Core 0017 reports every TCP socket a timed dial connects (internet.DialTimer):
++// connect(2) start (after the probe's socket protector and any name lookup), connect end, the
++// dialling outbound and its stream. The first socket of a proxy outbound - not freedom, dns,
++// loopback or blackhole, not a socket without an outbound (a resolver of the profile) - is the
++// first hop of the path: the server itself, or the entry of a dialerProxy chain, or a CDN edge.
++//
++//   - Its stream runs TLS / REALITY, or a transport the server answers by itself (WebSocket and
++//     HTTPUpgrade 101, XHTTP and gRPC over HTTP): path_ms = connect start -> the first byte the
++//     socket receives = TCP connect + the server's handshake answer (for TLS 1.3 / REALITY the
++//     flight that completes the client's handshake).
++//   - A bare TCP stream (VLESS / VMess / Shadowsocks without TLS): the server's first byte is
++//     already the relayed answer of the probe host, so path_ms = the TCP connect alone.
++//
++// Unknown (no TCP socket - mKCP, QUIC, Hysteria, an AmneziaWG session -, a pooled connection reused,
++// a handshake never answered): no path_ms; the app falls back to its previous figure.
++
++import (
++	"sync"
++	"time"
++
++	"github.com/xtls/xray-core/transport/internet"
++)
++
++type pathTimer struct {
++	mu        sync.Mutex
++	have      bool
++	answers   bool // the server answers the first hop's stream by itself
++	start     time.Time
++	connected time.Time
++	firstByte time.Time
++}
++
++var notPathProtocols = map[string]bool{"": true, "freedom": true, "dns": true, "loopback": true, "blackhole": true}
++
++// SocketConnected implements internet.DialTimer: the first proxy socket is kept, the rest ignored.
++func (p *pathTimer) SocketConnected(t internet.SocketTiming) func(time.Time) {
++	if notPathProtocols[t.Protocol] {
++		return nil
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.have {
++		return nil
++	}
++	p.have, p.start, p.connected = true, t.Start, t.Connected
++	p.answers = t.Secure || (t.Transport != "" && t.Transport != "tcp")
++	if !p.answers {
++		return nil
++	}
++	return func(at time.Time) {
++		p.mu.Lock()
++		if p.firstByte.IsZero() {
++			p.firstByte = at
++		}
++		p.mu.Unlock()
++	}
++}
++
++// ms is path_ms (nil = unknown).
++func (p *pathTimer) ms() *int64 {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	switch {
++	case !p.have:
++		return nil
++	case !p.answers:
++		return i64(max(0, p.connected.Sub(p.start).Milliseconds()))
++	case p.firstByte.IsZero():
++		return nil
++	default:
++		return i64(max(0, p.firstByte.Sub(p.start).Milliseconds()))
++	}
++}
+diff --git a/tribescan/pathtime_kit_test.go b/tribescan/pathtime_kit_test.go
+new file mode 100644
+index 0000000..17e17d3
+--- /dev/null
++++ b/tribescan/pathtime_kit_test.go
+@@ -0,0 +1,123 @@
++//go:build tribescan_testkit
++
++package tribescan
++
++import (
++	"crypto/ecdh"
++	"crypto/rand"
++	"encoding/base64"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net"
++	"sync"
++	"testing"
++	"time"
++)
++
++// slowProxy forwards TCP to target and holds the server -> client direction: every chunk by delay, or
++// only the first one of each connection (firstOnly).
++func slowProxy(t *testing.T, target int, delay time.Duration, firstOnly bool) int {
++	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	var mu sync.Mutex
++	var conns []net.Conn
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			s, err := net.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", target))
++			if err != nil {
++				c.Close()
++				continue
++			}
++			mu.Lock()
++			conns = append(conns, c, s)
++			mu.Unlock()
++			go func() { io.Copy(s, c); s.Close() }()
++			go func() {
++				defer c.Close()
++				buf := make([]byte, 32<<10)
++				for i := 0; ; i++ {
++					n, err := s.Read(buf)
++					if n > 0 {
++						if i == 0 || !firstOnly {
++							time.Sleep(delay)
++						}
++						if _, werr := c.Write(buf[:n]); werr != nil {
++							return
++						}
++					}
++					if err != nil {
++						return
++					}
++				}
++			}()
++		}
++	}()
++	t.Cleanup(func() {
++		ln.Close()
++		mu.Lock()
++		for _, c := range conns {
++			c.Close()
++		}
++		mu.Unlock()
++	})
++	return ln.Addr().(*net.TCPAddr).Port
++}
++
++// path_ms is the device -> server part of the path: the server's distance shows in it, the distance
++// from the server to the probe host does not (owner question 12.12: rows were ranked by the probe
++// host's distance behind every server).
++func TestTribeScanPathMsIsTheFirstHop(t *testing.T) {
++	e := newKitEnv(t)
++	const front, behind = 150 * time.Millisecond, 250 * time.Millisecond
++	// Behind the server: every answer of the probe host comes 250 ms late (rtt_ms carries it).
++	base := fmt.Sprintf("https://example.com:%d", slowProxy(t, e.srv.Port, behind, false))
++
++	priv, _ := ecdh.X25519().GenerateKey(rand.Reader)
++	realityPort := FreePort(t)
++	StartServerCore(t, map[string]any{"dns": kitServerDNS(), "outbounds": kitServerOutbound(),
++		"inbounds": []any{map[string]any{"listen": "127.0.0.1", "port": realityPort, "protocol": "vless",
++			"settings": map[string]any{"clients": kitVlessClients("xtls-rprx-vision"), "decryption": "none"},
++			"streamSettings": map[string]any{"network": "tcp", "security": "reality", "realitySettings": map[string]any{
++				"dest": fmt.Sprintf("127.0.0.1:%d", e.srv.Port), "serverNames": []any{"example.com"},
++				"privateKey": base64.RawURLEncoding.EncodeToString(priv.Bytes()), "shortIds": []any{"a1b2c3d4"}}}}}})
++	// In front of the server: its first answer on every connection comes 150 ms late.
++	reality := kitFullWith("reality", map[string]any{"tag": "proxy", "protocol": "vless", "settings": map[string]any{
++		"vnext": []any{map[string]any{"address": "127.0.0.1", "port": slowProxy(t, realityPort, front, true),
++			"users": kitVlessUser("xtls-rprx-vision")}}},
++		"streamSettings": map[string]any{"network": "tcp", "security": "reality", "realitySettings": map[string]any{
++			"serverName": "example.com", "fingerprint": "chrome", "shortId": "a1b2c3d4",
++			"publicKey": base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())}}})
++	// Bare VLESS over TCP behind the same front delay: its first byte is the relayed answer, so only
++	// the connect counts.
++	bare := kitFullWith("bare", VlessOutbound("proxy", slowProxy(t, e.vless, front, true)))
++
++	r := KitRun(t, KitRequest("path-ms", base, nil, 30000, reality, bare), "", e.plat, 40*time.Second)
++	for _, id := range []string{"reality", "bare"} {
++		d, ok := r.DataByID(id)
++		raw, _ := json.Marshal(d)
++		if !ok || d.Error != "" || !deref(d.ShaOK) || d.PathMs == nil {
++			t.Fatalf("%s: %s", id, raw)
++		}
++		t.Logf("%s: path %d ms, ttfb1 %d ms, rtt %d ms", id, *d.PathMs, deref(d.Ttfb1Ms), deref(d.RttMs))
++		if deref(d.RttMs) < behind.Milliseconds() {
++			t.Fatalf("%s: rtt_ms %d below the probe host's delay: the fixture did not hold it", id, deref(d.RttMs))
++		}
++		if *d.PathMs >= behind.Milliseconds() {
++			t.Fatalf("%s: path_ms %d carries the probe host's distance (%v)", id, *d.PathMs, behind)
++		}
++	}
++	if d, _ := r.DataByID("reality"); *d.PathMs < front.Milliseconds() {
++		t.Fatalf("reality: path_ms %d without the server's own distance (%v)", *d.PathMs, front)
++	}
++	if d, _ := r.DataByID("bare"); *d.PathMs >= front.Milliseconds() {
++		t.Fatalf("bare: path_ms %d holds the relayed first byte, not the connect", *d.PathMs)
++	}
++	assertNoInstances(t)
++}
+diff --git a/tribescan/pathtime_test.go b/tribescan/pathtime_test.go
+new file mode 100644
+index 0000000..adef05a
+--- /dev/null
++++ b/tribescan/pathtime_test.go
+@@ -0,0 +1,95 @@
++package tribescan
++
++import (
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/transport/internet"
++)
++
++// path_ms from the probe's sockets (core 0017's timer), with fake socket reports.
++func TestTribePathTimerRule(t *testing.T) {
++	t0 := time.Unix(1000, 0)
++	ms := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Millisecond) }
++	sock := func(protocol, transport string, secure bool, connectMs int) internet.SocketTiming {
++		return internet.SocketTiming{Protocol: protocol, Tag: "x", Transport: transport, Secure: secure,
++			Address: "192.0.2.1:443", Start: t0, Connected: ms(connectMs)}
++	}
++	type step struct {
++		s     internet.SocketTiming
++		wants bool // the timer asks for this socket's first byte
++		first int  // ms of its first byte (< 0: none)
++	}
++	cases := []struct {
++		name  string
++		steps []step
++		want  int64 // < 0: unknown
++	}{
++		{"reality: connect + the server's handshake answer", []step{{sock("vless", "tcp", true, 40), true, 95}}, 95},
++		{"tls websocket", []step{{sock("trojan", "websocket", true, 30), true, 70}}, 70},
++		{"websocket without TLS: the 101 is the server's own", []step{{sock("vless", "websocket", false, 30), true, 64}}, 64},
++		{"xhttp without TLS", []step{{sock("vless", "splithttp", false, 20), true, 41}}, 41},
++		{"bare tcp: the first byte is relayed, connect only", []step{{sock("vless", "tcp", false, 33), false, 0}}, 33},
++		{"shadowsocks, no stream info: connect only", []step{{sock("shadowsocks", "", false, 12), false, 0}}, 12},
++		{"handshake never answered: unknown", []step{{sock("vless", "tcp", true, 40), true, -1}}, -1},
++		{"resolver and freedom sockets are not the path", []step{
++			{sock("", "tcp", true, 5), false, 0},
++			{sock("freedom", "tcp", false, 6), false, 0},
++			{sock("dns", "tcp", false, 7), false, 0},
++			{sock("vless", "tcp", true, 50), true, 120},
++		}, 120},
++		{"only the first proxy socket counts", []step{
++			{sock("vless", "tcp", true, 50), true, 120},
++			{sock("vless", "tcp", true, 5), false, 0},
++		}, 120},
++		{"no socket (QUIC, an AmneziaWG session): unknown", nil, -1},
++	}
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			p := &pathTimer{}
++			for _, st := range c.steps {
++				fn := p.SocketConnected(st.s)
++				if (fn != nil) != st.wants {
++					t.Fatalf("first byte wanted %v for %+v", fn != nil, st.s)
++				}
++				if fn != nil && st.first >= 0 {
++					fn(ms(st.first))
++					fn(ms(st.first + 500)) // a later report never moves it
++				}
++			}
++			got := p.ms()
++			if c.want < 0 {
++				if got != nil {
++					t.Fatalf("path_ms %d, want unknown", *got)
++				}
++				return
++			}
++			if got == nil || *got != c.want {
++				t.Fatalf("path_ms %v, want %d", got, c.want)
++			}
++		})
++	}
++}
++
++// The data item carries path_ms only when it is known: the vectors and older apps see no new key.
++func TestTribePathMsOnTheWire(t *testing.T) {
++	it := Item{Seq: 1, ID: "a", Stage: "data", RttMs: i64(310)}
++	raw, _ := it.MarshalJSON()
++	if string(raw) == "" || containsKey(raw, "path_ms") {
++		t.Fatalf("unknown path_ms on the wire: %s", raw)
++	}
++	it.PathMs = i64(0) // a measured 0 ms (a server on the same host) is a value
++	raw, _ = it.MarshalJSON()
++	if !containsKey(raw, "\"path_ms\":0") {
++		t.Fatalf("path_ms 0 missing: %s", raw)
++	}
++}
++
++func containsKey(raw []byte, s string) bool {
++	for i := 0; i+len(s) <= len(raw); i++ {
++		if string(raw[i:i+len(s)]) == s {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/tribescan/protocols_test.go b/tribescan/protocols_test.go
+index 503043a..fc4c1c7 100644
+--- a/tribescan/protocols_test.go
++++ b/tribescan/protocols_test.go
+@@ -235,8 +235,12 @@ func TestTribeScanProtocols(t *testing.T) {
+ 					t.Fatalf("%d connections of the probe still open at the server after its instance closed", px.live.Load())
+ 				}
+ 			}
+-			t.Logf("ok: ttfb1 %d ms, rtt %d ms, t64 %d ms; protector calls %d; server connections %v",
+-				deref(d.Ttfb1Ms), deref(d.RttMs), deref(d.T64Ms), protectCalls.Load()-pBefore, px != nil)
++			// path_ms (core 0017): every TCP path has it, within the warm-up's first byte; QUIC has none.
++			if (px == nil) != (d.PathMs == nil) || (d.PathMs != nil && *d.PathMs > deref(d.Ttfb1Ms)) {
++				t.Fatalf("path_ms %v (ttfb1 %d ms): %s", d.PathMs, deref(d.Ttfb1Ms), raw)
++			}
++			t.Logf("ok: path %d ms, ttfb1 %d ms, rtt %d ms, t64 %d ms; protector calls %d; server connections %v",
++				deref(d.PathMs), deref(d.Ttfb1Ms), deref(d.RttMs), deref(d.T64Ms), protectCalls.Load()-pBefore, px != nil)
+ 		})
+ 	}
+ 	assertNoInstances(t)
+diff --git a/tribescan/wire.go b/tribescan/wire.go
+index 62c4969..60a65c3 100644
+--- a/tribescan/wire.go
++++ b/tribescan/wire.go
+@@ -565,6 +565,7 @@ type Item struct {
+ 	HTTPStatus     *int        `json:"http_status,omitempty"`
+ 	Ttfb1Ms        *int64      `json:"ttfb1_ms,omitempty"`
+ 	RttMs          *int64      `json:"rtt_ms,omitempty"`
++	PathMs         *int64      `json:"path_ms,omitempty"` // device -> server (pathtime.go); absent = unknown
+ 	T64Ms          *int64      `json:"t64_ms,omitempty"`
+ 	DurationMs     *int64      `json:"duration_ms,omitempty"`
+ 	BytesRequested *int64      `json:"bytes_requested,omitempty"`
+@@ -622,6 +623,7 @@ func (it Item) MarshalJSON() ([]byte, error) {
+ 		HTTPStatus     int         `json:"http_status"`
+ 		Ttfb1Ms        *int64      `json:"ttfb1_ms"`
+ 		RttMs          *int64      `json:"rtt_ms"`
++		PathMs         *int64      `json:"path_ms,omitempty"` // optional: older engines and the vectors carry none
+ 		T64Ms          *int64      `json:"t64_ms"`
+ 		DurationMs     *int64      `json:"duration_ms"`
+ 		BytesRequested int64       `json:"bytes_requested"`
+@@ -640,7 +642,7 @@ func (it Item) MarshalJSON() ([]byte, error) {
+ 		EndMs          *int64      `json:"end_ms"`
+ 		*awgFields
+ 	}
+-	d := dataItem{Seq: it.Seq, ID: it.ID, Stage: it.Stage, Ttfb1Ms: it.Ttfb1Ms, RttMs: it.RttMs, T64Ms: it.T64Ms,
++	d := dataItem{Seq: it.Seq, ID: it.ID, Stage: it.Stage, Ttfb1Ms: it.Ttfb1Ms, RttMs: it.RttMs, PathMs: it.PathMs, T64Ms: it.T64Ms,
+ 		DurationMs: it.DurationMs, EgressClass: it.EgressClass, EgressNode: it.EgressNode, EgressAsn: it.EgressAsn,
+ 		NetToken: it.NetToken, Error: it.Error, DNSExercised: it.DNSExercised, DNS: it.DNS,
+ 		StartMs: it.StartMs, EndMs: it.EndMs}

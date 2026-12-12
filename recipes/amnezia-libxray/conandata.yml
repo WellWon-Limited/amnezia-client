@@ -1,4 +1,19 @@
 patches:
+  "1.0.3-tribe.6":
+    # tribe.5 (all unchanged) + 0016: path_ms in the probe's data item (tribescan/pathtime.go, on top of 0012; the same
+    # patch builds into awg-apple and amnezia-xray-bindings). Core 0015 (VLESS splice flag) and 0017 (the dial timer
+    # 0016 reads) are applied to vendor/ in build() with the other core patches.
+    - patch_file: "patches/0001-add-16kb-page-support-amnezia-libxray.patch"
+    - patch_file: "patches/0002-use-pinned-geo-data.patch"
+    - patch_file: "patches/0003-android-controller-slot.patch"
+    - patch_file: "patches/0005-libxray-forcefree-once.patch"
+    - patch_file: "patches/0006-libxray-restore-runtime-on-stop.patch"
+    - patch_file: "patches/0007-libxray-outbound-stats.patch"
+    - patch_file: "patches/0009-tribe-root-exports.patch"
+    - patch_file: "patches/0010-android-no-embedded-geo.patch"
+    - patch_file: "patches/0012-tribe-scan-engine.patch"
+    - patch_file: "patches/0013-libxray-tribe-scan-exports.patch"
+    - patch_file: "patches/0016-tribe-scan-path-ms.patch"
   "1.0.3-tribe.5":
     # tribe.3's patches byte for byte; core 0015 (VLESS splice flag before the dial) is applied to vendor/ in
     # build() with the other core patches.

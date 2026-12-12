@@ -1,8 +1,8 @@
 .pragma library
 // «Заменить сервер» with the Scanner on (owner 02.12): the decisions of one replace run, pure (tests:
 // core/serviceEngine/tests/check_scan_replace.sh). The run itself - the calls, its state on the home button - is
-// ScanReplace.qml. Nothing here picks by its own rule: the order is the Scanner machine's (TribeScanner.view.rows,
-// ScanMachine.h), the move is the machine's row tap (ConnectRow, CONNECT-INVARIANTS §32 p. 2 (a)), and the fallback is
+// ScanReplace.qml. Nothing here picks by its own rule: the ranking is the Scanner machine's (ScanMachine::displayLess over
+// TribeScanner.view.rows - the same order its sorted list and Auto use, owner question 12.12), the move is the machine's row tap (ConnectRow, CONNECT-INVARIANTS §32 p. 2 (a)), and the fallback is
 // the engine's own «Заменить сервер» of the regular list (rotateNext, §4) - one mechanism each, no parallel logic.
 
 // A row the person can be moved to: proven to pass data on this network in this scan (works / slow, not a cached
@@ -21,19 +21,36 @@ function movable(row) {
     return true
 }
 
-// The first movable row in the machine's order (its ranking: the list as it stands on the screen), "" = none.
+// The best movable row by the list's own ranking (ScanMachine::displayLess, owner question 12.12 and the launch audit of
+// 12.12: «Заменить сервер» took a 290 ms row over a 45 ms one because it stood higher): rows of the fast and medium
+// classes before slow ones, then the lower ms (no figure last), then the place on the list. Not the place alone - a list
+// shown while a scan ran keeps the order rows arrived in. "" = none.
 // liveNodeId: the engine's live node, never the target even when its row lacks the «current» flag. tried: rows this run
 // already tapped (a row the engine refused - e.g. a provider row this build cannot pin - is not tapped twice).
 function pickRow(view, liveNodeId, tried) {
     const rows = view && Array.isArray(view.rows) ? view.rows : []
     const live = String(liveNodeId || "")
     const skip = Array.isArray(tried) ? tried : []
+    let best = -1
     for (let i = 0; i < rows.length; ++i) {
         const id = String(rows[i] ? rows[i].id : "")
-        if (movable(rows[i]) && (live === "" || id !== live) && skip.indexOf(id) === -1)
-            return id
+        if (!movable(rows[i]) || (live !== "" && id === live) || skip.indexOf(id) !== -1)
+            continue
+        if (best < 0 || rankLess(rows[i], rows[best]))
+            best = i
     }
-    return ""
+    return best < 0 ? "" : String(rows[best].id)
+}
+
+// a before b in the list's ranking (ScanMachine::displayLess): slow class after the others, then the lower ms
+function rankLess(a, b) {
+    const ga = String(a.speed || "") === "slow" || String(a.state || "") === "slow" ? 1 : 0
+    const gb = String(b.speed || "") === "slow" || String(b.state || "") === "slow" ? 1 : 0
+    if (ga !== gb)
+        return ga < gb
+    const ma = Number(a.ms) >= 0 ? Number(a.ms) : Number.MAX_SAFE_INTEGER
+    const mb = Number(b.ms) >= 0 ? Number(b.ms) : Number.MAX_SAFE_INTEGER
+    return ma < mb
 }
 
 function scanning(view) {

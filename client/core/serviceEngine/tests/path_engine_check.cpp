@@ -629,9 +629,133 @@ static void testSpeedOrder()
     p.record(net, ee.id, PathOutcome::ProbeOk, T + 1400, 1390);
     in.evidence = p.viewOf(net, in.pool, T + 2000);
     CHECK(ids(selectPaths(in)) == QStringList({ "11:xray", "17" }));
+    // owner question 12.12: probe proofs that carry the Scanner's figure go in the Scanner's order (lower ms first), even
+    // against the race's faster time to proof; a data proof still leads; the figure is persisted; no entry, no figure
+    {
+        PathLedger g;
+        g.record(net, fi.id, PathOutcome::ProbeOk, T, 990);
+        g.record(net, ee.id, PathOutcome::ProbeOk, T + 1400, 1390);
+        CHECK(g.notePing(net, fi.id, 180, 0, T + 1500) && g.notePing(net, ee.id, 60, 0, T + 1500));
+        in.evidence = g.viewOf(net, in.pool, T + 2000);
+        CHECK(ids(selectPaths(in)) == QStringList({ "17", "11:xray" }));
+        const PathView back = PathLedger::fromJson(g.toJson()).view(net, ee.id, T + 2000);
+        CHECK(back.scanned && back.pingMs == 60 && !back.pingSlow);
+        g.record(net, fi.id, PathOutcome::DataOk, T + 1600, 2000, 500);
+        in.evidence = g.viewOf(net, in.pool, T + 2000);
+        CHECK(ids(selectPaths(in)) == QStringList({ "11:xray", "17" })); // data-proven first
+        PathLedger none;
+        CHECK(!none.notePing(net, ee.id, 60, 0, T));
+    }
+    // review of PR #34 (Sol F3, Neon F2): a slow Scanner row goes after a working one whatever its figure, as on the list
+    // and in «Заменить сервер» - a 45 ms slow server never leads a healthy 290 ms one
+    {
+        PathLedger g;
+        g.record(net, fi.id, PathOutcome::ProbeOk, T);
+        g.record(net, ee.id, PathOutcome::ProbeOk, T);
+        g.notePing(net, ee.id, 45, /*slow=*/2, T);
+        g.notePing(net, fi.id, 290, 0, T);
+        in.evidence = g.viewOf(net, in.pool, T + 1000);
+        CHECK(ids(selectPaths(in)) == QStringList({ "11:xray", "17" }));
+        // a working row without a figure (QUIC) goes after the figures and before the slow row, as on the list
+        const PathCandidate q = xray("13:xray", "DE");
+        g.record(net, q.id, PathOutcome::ProbeOk, T);
+        g.notePing(net, q.id, -1, 0, T);
+        in.pool = { ee, fi, q };
+        in.evidence = g.viewOf(net, in.pool, T + 1000);
+        CHECK(ids(selectPaths(in)) == QStringList({ "11:xray", "13:xray", "17" }));
+        in.pool = { ee, fi };
+    }
+    // follow-up review (R2): equal figures go by the speed class, as the list - a fast 45 ms row before a medium 45 ms one,
+    // even when the medium one's proof is newer
+    {
+        PathLedger g;
+        g.record(net, fi.id, PathOutcome::ProbeOk, T);
+        g.notePing(net, fi.id, 45, /*fast=*/0, T);
+        g.record(net, ee.id, PathOutcome::ProbeOk, T + 500);
+        g.notePing(net, ee.id, 45, /*medium=*/1, T + 500);
+        in.evidence = g.viewOf(net, in.pool, T + 1000);
+        CHECK(ids(selectPaths(in)) == QStringList({ "11:xray", "17" }));
+        CHECK(PathLedger::fromJson(g.toJson()).view(net, ee.id, T + 1000).pingSpeed == 1);
+    }
+    // review of PR #34 (Neon F6): the figure belongs to the probe proof it came with - a later probe proof without one (an
+    // Auto race, a re-scan without a figure) leaves no stale figure behind, also after a reload
+    {
+        PathLedger g;
+        g.record(net, ee.id, PathOutcome::ProbeOk, T);
+        g.notePing(net, ee.id, 60, 0, T);
+        CHECK(g.view(net, ee.id, T + 10).scanned && g.view(net, ee.id, T + 10).pingMs == 60);
+        g.record(net, ee.id, PathOutcome::ProbeOk, T + 5000, 700); // a race's proof, no Scanner look
+        CHECK(!g.view(net, ee.id, T + 6000).scanned && g.view(net, ee.id, T + 6000).pingMs == -1);
+        CHECK(!PathLedger::fromJson(g.toJson()).view(net, ee.id, T + 6000).scanned);
+        g.notePing(net, ee.id, 80, 0, T + 5000); // the Scanner looks again at that proof
+        CHECK(g.view(net, ee.id, T + 6000).pingMs == 80);
+    }
     // persisted
     const PathLedger back = PathLedger::fromJson(l.toJson());
     CHECK(back.view(net, fi.id, T + 200000).speedMs == vfi.speedMs && back.view(net, ee.id, T + 200000).speedMs == vee.speedMs);
+}
+
+// review of PR #34 (Sol F2, Neon F1): the working order is a strict weak ordering for ANY mix of evidence - with and
+// without the Scanner's figure, slow or not, data or probe, tried kinds - so std::stable_sort is defined. Random views,
+// every triple: irreflexive, asymmetric, transitive, and incomparability transitive.
+static void testWorkingOrderIsStrictWeak()
+{
+    quint32 seed = 12122026u;
+    const auto rnd = [&seed](int n) {
+        seed = seed * 1664525u + 1013904223u;
+        return int((seed >> 8) % quint32(n));
+    };
+    const QHash<QString, double> crowd;
+    QList<RankedPath> v;
+    QList<int> tried;
+    for (int i = 0; i < 40; ++i) {
+        RankedPath r;
+        const QByteArray id = QStringLiteral("%1:xray").arg(i).toUtf8();
+        r.path = xray(id.constData(), i % 2 ? "FI" : "EE");
+        r.path.tier = rnd(2);
+        r.view.state = PathState::Working;
+        r.view.strength = rnd(3) == 0 ? EvidenceStrength::Data : EvidenceStrength::Probe;
+        r.view.scanned = rnd(3) != 0;
+        r.view.pingMs = rnd(4) == 0 ? -1 : 20 + 40 * rnd(6);
+        r.view.pingSpeed = rnd(4);
+        r.view.pingSlow = r.view.pingSpeed == 2;
+        r.view.speedMs = rnd(4) == 0 ? -1 : 300 * rnd(8);
+        r.view.lastSuccessMs = 1000 * rnd(5);
+        v << r;
+        tried << rnd(2);
+    }
+    // the reviewers' counterexample: A ping 180 / step 9, B ping 60 / step 27, C no ping / step 18
+    for (int k = 0; k < 3; ++k) {
+        RankedPath r;
+        const QByteArray id = QStringLiteral("cx%1").arg(k).toUtf8();
+        r.path = xray(id.constData(), "DE");
+        r.view.state = PathState::Working;
+        r.view.strength = EvidenceStrength::Probe;
+        r.view.scanned = k < 2;
+        r.view.pingMs = k == 0 ? 180 : k == 1 ? 60 : -1;
+        r.view.speedMs = (k == 0 ? 9 : k == 1 ? 27 : 18) * kSpeedStepMs;
+        v << r;
+        tried << 0;
+    }
+    const auto less = [&](int i, int j) { return detail::workingLess(v.at(i), v.at(j), tried.at(i), tried.at(j), crowd); };
+    bool irreflexive = true, asymmetric = true, transitive = true, incomparable = true;
+    const int n = v.size();
+    for (int i = 0; i < n; ++i) {
+        irreflexive = irreflexive && !less(i, i);
+        for (int j = 0; j < n; ++j) {
+            asymmetric = asymmetric && !(less(i, j) && less(j, i));
+            for (int k = 0; k < n; ++k) {
+                if (less(i, j) && less(j, k))
+                    transitive = transitive && less(i, k);
+                const bool eij = !less(i, j) && !less(j, i), ejk = !less(j, k) && !less(k, j);
+                if (eij && ejk)
+                    incomparable = incomparable && !less(i, k) && !less(k, i);
+            }
+        }
+    }
+    CHECK(irreflexive && asymmetric && transitive && incomparable);
+    const int cx = n - 3; // B (60) before A (180) before C (no figure)
+    CHECK(less(cx + 1, cx) && less(cx, cx + 2) && less(cx + 1, cx + 2));
 }
 
 static void testSelect()
@@ -3261,6 +3385,7 @@ int main()
     testSelect();
     testChoiceCountryAndLanes();
     testSpeedOrder();
+    testWorkingOrderIsStrictWeak();
     testOwnerStale();
     testOwnerLive();
     testOwnerStarved();

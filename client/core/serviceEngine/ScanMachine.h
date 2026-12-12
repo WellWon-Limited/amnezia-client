@@ -99,8 +99,9 @@
 //  - Rows («Найти ещё» series: per batch, the batches in their order - rowBatch): at most scan_list_target_works
 //    verified rows (the live connection, the connecting row and rows
 //    whose connect failed always kept; the rest admitted by tier first, fresh before cached, then speed),
-//    shown by speed class (fast, medium, slow), then ms, then tier, rank, id - a total order, so a row moves
-//    only when its own facts change; the live connection sits where its live ms puts it (artboard). Then
+//    shown by the ms the row shows (fast and medium rows together, lowest ms first; slow rows after them - owner
+//    question 12.12), then speed class, tier, rank, id - a total order, so a row moves only when its own facts
+//    change; the live connection's row first (owner 19.11). Then
 //    at most scan_unverified_rows_max «Не проверено» rows, only while fewer than the cap are verified.
 //  - Country filter after the scan (the menu is disabled while scanning, hidden with one country), reset
 //    by a new scan; the attempt order hint follows the filtered order.
@@ -121,7 +122,9 @@
 //    within its show window): choosing a scope shows that scope's result, else the empty scope state - never another
 //    scope's rows as if they were its result.
 //  - «Сканировать» always starts a NEW list: the previous result's rows are cleared at the tap (the live connection's row
-//    stays), the scan builds the list from empty, append-only. «Найти ещё» appends to the list it continues.
+//    stays), the scan builds the list from empty, append-only; when it ends without a tap the rows on the list are put
+//    in display order once (owner question 12.12: «why does the sort not use the ping»). «Найти ещё» appends to the
+//    list it continues.
 //  - Outcomes (ScanOutcomes.h): one batch per scan (also for a cancelled one: what was measured is true),
 //    one per tap's connect chain. Budget actuals go to the ledger at every scan end (PersistBudget).
 //  - Doctor summary (lab seam S4, 16.11): every planned candidate ends in exactly one bucket - works, slow, a
@@ -332,6 +335,8 @@ struct ScanManifestInput {
     QList<ScanOwnNode> ownNodes;
     QSet<QString> freshFailures;          // engine node ids (network memory), joined with the cached failures
     QString lastKnownGood;                // engine node id of network memory: first inside its tier
+    QHash<QString, qint64> workedHereAt;  // own node id -> its real tunnel's last data ok on this network (wall ms, the path
+                                          // ledger): an AmneziaWG node the host cannot probe says «работал N мин назад»
     QMap<QString, QString> upstreamNames; // profile_id -> display name
     ScanAccess access;                    // /v1/netinfo before connect, or the NE's netinfo_direct
     QString restrictCountry;
@@ -439,6 +444,7 @@ struct ScanRowView {
                                         // until the list is rebuilt (never counted, never tappable)
     quint64 arrival = 0;                // grows with every new fresh row (arrive animation once)
     QString notVerifiedReason;
+    qint64 workedAtMs = -1;             // «Не проверено» awg_worked_here: its real tunnel's last data ok here (wall ms)
 };
 
 struct ScanCountryView {
@@ -3192,6 +3198,7 @@ private:
         }
         in.upstreamNames = m_manifest.upstreamNames;
         in.lastKnownGood = m_manifest.lastKnownGood;
+        in.workedHereAt = m_manifest.workedHereAt;
         in.awgMiniEnabled = m_manifest.awgMiniEnabled;
         in.awgProbeIpKnown = m_manifest.awgProbeIpKnown;
         in.awgAddressKnown = m_manifest.awgAddressKnown;
@@ -3535,8 +3542,14 @@ private:
             if (u.c.id == c.id)
                 return;
         m_unverified << Unverified{c, reason};
-        std::stable_sort(m_unverified.begin(), m_unverified.end(),
-                         [](const Unverified &a, const Unverified &b) { return scanCandidateLess(a.c, b.c); });
+        // a node whose real tunnel carried data on this network first (owner 12.12: «работал N мин назад»), the newest first
+        std::stable_sort(m_unverified.begin(), m_unverified.end(), [](const Unverified &a, const Unverified &b) {
+            if ((a.c.workedHereAtMs > 0) != (b.c.workedHereAtMs > 0))
+                return a.c.workedHereAtMs > 0;
+            if (a.c.workedHereAtMs != b.c.workedHereAtMs)
+                return a.c.workedHereAtMs > b.c.workedHereAtMs;
+            return scanCandidateLess(a.c, b.c);
+        });
     }
 
     void onFinal(int i, const ScanVerdict &v, const ScanProbeFacts &f, ScanOutcomeStage stage, bool isFollowUp,
@@ -4120,6 +4133,12 @@ private:
         settleUnjudged(); // a tap's stop, a failed connect: every candidate in its bucket before the rows are read
         const QList<ScanRowView> rows = resultRows(now);
         m_phase = rows.isEmpty() ? ScanPhase::Empty : ScanPhase::Done;
+        // Owner question 12.12 («why does the sort not use the ping»): while a scan runs rows join the end in the order
+        // they arrive and never move (owner 19.11: rows that jump under the finger); when it ENDS without a tap, the rows
+        // on the list are put in display order once (sortListOnce: the same rows, none added or dropped). A tap's finish
+        // keeps the list as it is (the tapped row stays where the finger was); a finish before the host started (connect
+        // step) has no rows of its own.
+        m_listSortOnce = keep.isEmpty() && m_connectingId.isEmpty() && !connectStep;
         int working = 0;
         for (const ScanRowView &r : rows)
             working += r.verified ? 1 : 0;
@@ -4498,15 +4517,27 @@ private:
     }
 
     // --- rows -------------------------------------------------------------------------------------------------
+    // The order of a built list (owner question 12.12: «why does the sort not use the ping - the first row shows a higher
+    // ping than the third»): the rows that work well first, then by the figure the row SHOWS (ms: the device's round trip
+    // through that path), lowest first. A slow row (speed class slow: its first request or its body past the slow limits,
+    // or q = rtt + t64/2 past scan_class_slow_ms - 2 bars) goes after them whatever its ms: a low round trip does not make
+    // a path that cannot carry a page usable. Fast and medium (5 and 3 bars) are one group ordered by ms - before 12.12 the
+    // speed class came first and a «fast» row of 120 ms stood above a «medium» row of 60 ms. Then the speed class, tier,
+    // rank, id: a total order, so a row moves only when its own facts change.
+    static int displayGroup(const ScanRowView &v) { return v.speed == ScanSpeed::Slow ? 1 : v.speed == ScanSpeed::None ? 2 : 0; }
+
     static bool displayLess(const ScanRowView &a, int aTier, int aRank, const ScanRowView &b, int bTier, int bRank,
                             int aSort, int bSort)
     {
-        const int ra = scanSpeedRank(a.speed), rb = scanSpeedRank(b.speed);
-        if (ra != rb)
-            return ra < rb;
+        const int ga = displayGroup(a), gb = displayGroup(b);
+        if (ga != gb)
+            return ga < gb;
         const int ma = aSort < 0 ? INT_MAX : aSort, mb = bSort < 0 ? INT_MAX : bSort;
         if (ma != mb)
             return ma < mb;
+        const int ra = scanSpeedRank(a.speed), rb = scanSpeedRank(b.speed);
+        if (ra != rb)
+            return ra < rb;
         if (aTier != bTier)
             return aTier < bTier;
         if (aRank != bRank)
@@ -4594,6 +4625,7 @@ private:
         v.bars = 0;
         v.ms = -1;
         v.notVerifiedReason = reason;
+        v.workedAtMs = c.workedHereAtMs; // owner 12.12: «работал N мин назад» (the page counts the minutes with now_ms)
         overlayTap(v);
         return v;
     }
@@ -4656,12 +4688,15 @@ private:
             ++n;
             ++i;
         }
-        // The batches in their order, each by speed; the live connection's row before them all.
+        // Display order - the ONE order of the finished list (sortListOnce, review of PR #34): the live connection's row
+        // first, then every batch together by displayLess, unavailable rows after; a list built anew (the screen reopened
+        // after «Найти ещё», the cached result) shows the rows where the scan's end put them. Batches only bound what
+        // each admits (above).
         std::stable_sort(verified.begin(), verified.end(), [](const Item &a, const Item &b) {
             if (a.current != b.current)
                 return a.current;
-            if (a.batch != b.batch)
-                return a.batch < b.batch;
+            if (a.v.unavailable != b.v.unavailable)
+                return !a.v.unavailable;
             return displayLess(a.v, a.tier, a.rank, b.v, b.tier, b.rank, a.sort, b.sort);
         });
         QList<ScanRowView> out;
@@ -4688,7 +4723,7 @@ private:
     // --- the list on the screen (owner 19.11, device rounds air7-air9: rows jumped, a row appeared and vanished) -----
     // The machine is the ONE owner of the rows' order and lifetime; the page draws m_list as it is.
     //  - Built from empty (m_listRebuild) only when the page opens (opened / shown), the scope changes (filterChosen,
-    //    a scan of another scope or with no list) or the network changes: the result's rows in speed order
+    //    a scan of another scope or with no list) or the network changes: the result's rows in display order (displayLess)
     //    (resultRows), of the list's scope; a cached row only within its show window (cachedVisible:
     //    scan_cache_works_ttl_s, or kScanCacheShowMaxMs under a scan that starts with the list - fig. 18) - its expiry
     //    is judged here, never while the list is on the screen; nothing when the chosen scope is not the one of the
@@ -4697,7 +4732,8 @@ private:
     //    than scan_list_target_works rows of its batch are proven on the list; the live connection's row (and a tapped
     //    row) always joins. A «Не проверено» row joins only once its outcome is final - the scan or batch has ended -
     //    never provisionally. A cached row never joins later.
-    //  - An entry never leaves and never moves while the list lives. Its row follows its source in place: a row
+    //  - An entry never leaves and never moves while the list lives - one exception: a scan that ends without a tap puts
+    //    the rows on the list in display order once (sortListOnce, owner question 12.12). Its row follows its source in place: a row
     //    proven again turns fresh, one whose probe failed now reads «Не удалось» (unavailable), a «Не проверено» row
     //    takes its verdict; a source that is gone keeps the entry's last look.
     struct ListEntry {
@@ -4745,11 +4781,54 @@ private:
         return false;
     }
 
+    // The end of a scan without a tap (owner question 12.12): the rows ON the list, in display order. ONE rule for the whole
+    // list, every batch of the series together (review of PR #34: «Найти ещё» left a 290 ms row of batch 1 above a 45 ms one
+    // of batch 2 while «Заменить сервер» chose the 45 ms one, and batch 1's «Не проверено» above batch 2's working rows):
+    // the live connection's row first; then the working rows by displayLess (fast and medium by ms, no figure after them,
+    // slow ones after all of those); then «Не удалось»; then «Не проверено» - the ones that worked on this network newest
+    // first, the rest in their order. «Заменить сервер» (ScanReplacePick.rankLess) takes the first movable row of this
+    // order, and Auto (PathSelect detail::workingLess) ranks the Scanner's proofs by the same classes. Only the order
+    // changes: no row joins or leaves here. Counted as a build (listBuilds): the page moves its rows (reorderOps).
+    void sortListOnce()
+    {
+        const auto rank = [](const ScanRowView &v) {
+            if (v.state == ScanRowState::NotVerified)
+                return 2;
+            if (v.state == ScanRowState::Failed || v.unavailable)
+                return 1;
+            return 0;
+        };
+        QList<ListEntry> sorted = m_list;
+        std::stable_sort(sorted.begin(), sorted.end(), [this, &rank](const ListEntry &a, const ListEntry &b) {
+            if (a.row.current != b.row.current)
+                return a.row.current;
+            const int ka = rank(a.row), kb = rank(b.row);
+            if (ka != kb)
+                return ka < kb;
+            if (ka == 2) // «Не проверено»: worked here newest first, the rest keep their order (stable)
+                return a.row.workedAtMs > b.row.workedAtMs;
+            const int ia = rowIndex(a.id), ib = rowIndex(b.id);
+            const int ta = ia >= 0 ? m_rows.at(ia).tier : 0, tb = ib >= 0 ? m_rows.at(ib).tier : 0;
+            const int ra = ia >= 0 ? m_rows.at(ia).rank : 0, rb = ib >= 0 ? m_rows.at(ib).rank : 0;
+            return displayLess(a.row, ta, ra, b.row, tb, rb, a.row.ms, b.row.ms);
+        });
+        bool moved = false;
+        for (int i = 0; i < m_list.size() && !moved; ++i)
+            moved = sorted.at(i).id != m_list.at(i).id;
+        if (!moved)
+            return;
+        m_list = sorted;
+        ++m_listBuilds;
+    }
+
     void syncList(qint64 now)
     {
         const bool scanning = scanPhaseScanning(m_phase);
+        if (scanning)
+            m_listSortOnce = false; // a new scan builds its own list
         if (m_listRebuild) {
             m_listRebuild = false;
+            m_listSortOnce = false; // a list built from empty is in display order already
             ++m_listBuilds;
             m_list.clear();
             m_listScope = scanning ? m_scannedScope : m_scope;
@@ -4873,6 +4952,11 @@ private:
                 ++n;
             }
         }
+        // 4. The end of a scan without a tap: the list in display order once, its «Не проверено» rows included.
+        if (m_listSortOnce && !scanning) {
+            m_listSortOnce = false;
+            sortListOnce();
+        }
     }
 
     // Where «Отправить отчёт в поддержку» is offered: the empty result, «скан невозможен», and a finished scan with
@@ -4950,6 +5034,7 @@ private:
     bool m_listRebuild = false;   // the next step's end builds the list from empty
     QString m_listScope;          // the scope the list was built for ("" = all, a country, "whitelist")
     quint64 m_listBuilds = 0;
+    bool m_listSortOnce = false;  // the scan ended without a tap: the list's rows go in display order once (sortListOnce)
     bool m_listPending = false;   // built empty: the chosen scope is not the one of the shown result
     qint64 m_lastSeq = 0;
     qint64 m_spent = 0;
@@ -5253,6 +5338,8 @@ inline QJsonObject scanRowViewToJson(const ScanRowView &r)
     o.insert(QStringLiteral("speed"), QLatin1String(scanSpeedName(r.speed)));
     o.insert(QStringLiteral("bars"), r.bars);
     o.insert(QStringLiteral("ms"), r.ms);
+    if (r.workedAtMs > 0)
+        o.insert(QStringLiteral("worked_at_ms"), double(r.workedAtMs)); // owner 12.12: «работал N мин назад»
     QJsonArray flags;
     if (r.fromCache) flags << QStringLiteral("cache");
     if (r.dimmed) flags << QStringLiteral("dimmed");

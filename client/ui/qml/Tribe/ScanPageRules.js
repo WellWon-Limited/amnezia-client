@@ -70,3 +70,42 @@ function rowConnectDone(view, liveBefore, sawAttempt) {
 function homeOnReturn(o) {
     return !!o.cameBack && !!o.connected && !o.busy && !o.scanning && !o.rowConnecting && !o.replaceRunning
 }
+
+// The end of a scan without a tap puts the rows on the list in display order once (ScanMachine sortListOnce, owner question
+// 12.12: «why does the sort not use the ping»), and the last row of the scan can join in the same update. The page then
+// MOVES its rows (ListModel.move: the same delegates, no arrive animation again, each row slides to its new place) and
+// INSERTS a row that joined at its place, instead of building the list anew (review of PR #34: a final row faster than a
+// shown one rebuilt the whole list under the finger). shown = the row ids on the page now, wanted = the ids of the
+// machine's new list. Returns the operations, in order, that turn shown into the prefix of wanted that holds every shown
+// row: ["move", from, to] or ["insert", at, id] (rows after that prefix are appended as usual); null when a shown row is
+// not in wanted (a row left: the page builds the list anew).
+function reorderOps(shown, wanted) {
+    const s = Array.isArray(shown) ? shown.slice() : []
+    const w = Array.isArray(wanted) ? wanted : []
+    if (s.length === 0)
+        return null
+    const pos = {}
+    for (let i = 0; i < w.length; ++i)
+        if (pos[w[i]] === undefined)
+            pos[w[i]] = i
+    let end = 0
+    for (let i = 0; i < s.length; ++i) {
+        if (pos[s[i]] === undefined)
+            return null
+        end = Math.max(end, pos[s[i]] + 1)
+    }
+    const ops = []
+    for (let i = 0; i < end; ++i) {
+        if (s[i] === w[i])
+            continue
+        const j = s.indexOf(w[i], i + 1)
+        if (j >= 0) {
+            s.splice(i, 0, s.splice(j, 1)[0])
+            ops.push(["move", j, i])
+        } else {
+            s.splice(i, 0, w[i])
+            ops.push(["insert", i, w[i]])
+        }
+    }
+    return ops
+}
