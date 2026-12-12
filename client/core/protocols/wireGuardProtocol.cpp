@@ -38,6 +38,13 @@ WireguardProtocol::WireguardProtocol(const QJsonObject &configuration, QObject *
             });
 
     connect(m_impl.get(), &ControllerImpl::daemonSocketLost, this, &WireguardProtocol::daemonSocketLost);
+    // AVPN (desktop AWG live stats): the daemon's cumulative counters + handshake time of a "status" reply, passed on
+    // unchanged (VpnConnection -> VpnConnectionTunnelControl; the gate is DesktopAwgStats.h). statusUpdated above keeps
+    // the upstream behaviour (addresses only).
+    connect(m_impl.get(), &ControllerImpl::liveStatsUpdated, this,
+            [this](uint64_t txBytes, uint64_t rxBytes, bool hasHandshake, qint64 handshakeMs) {
+                emit liveStatsSampled(quint64(rxBytes), quint64(txBytes), hasHandshake, handshakeMs);
+            });
     connect(m_impl.get(), &ControllerImpl::disconnected, this,
             [this]() { setConnectionState(Vpn::ConnectionState::Disconnected); });
     m_impl->initialize(nullptr, nullptr);

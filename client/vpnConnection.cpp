@@ -537,6 +537,14 @@ void VpnConnection::createProtocolConnections()
     // AVPN (волна-4): сокет демона оборвался сам — потеря компонента (см. ControllerImpl::daemonSocketLost).
     if (auto *wg = qobject_cast<WireguardProtocol *>(m_vpnProtocol.data()))
         connect(wg, &WireguardProtocol::daemonSocketLost, this, &VpnConnection::daemonLost);
+    // AVPN (desktop AWG live stats): the daemon's status replies go on to the engine's adapter tagged with the session of
+    // the request (the reply itself carries none; a new connect makes a new protocol, so older replies cannot follow).
+    if (auto *wg = qobject_cast<WireguardProtocol *>(m_vpnProtocol.data())) {
+        connect(wg, &WireguardProtocol::liveStatsSampled, this,
+                [this](quint64 rxBytes, quint64 txBytes, bool hasHandshake, qint64 handshakeMs) {
+                    emit awgLiveStats(m_awgLiveStatsSession, rxBytes, txBytes, hasHandshake, handshakeMs);
+                });
+    }
     // AVPN (round mac-D3): the service gone under an Xray session is the same component loss (the facade keeps the
     // intent and reconnects - AvpnEngineQml daemonLost -> LossClass::Component), not an external one that drops it.
     if (auto *xray = dynamic_cast<XrayProtocol *>(m_vpnProtocol.data()))
@@ -828,6 +836,19 @@ void VpnConnection::disconnectFromVpn()
 #endif
 
     m_vpnProtocol = nullptr;
+}
+
+// AVPN (desktop AWG live stats): see vpnConnection.h. Runs on this object's thread (queued by the adapter's poll).
+void VpnConnection::requestAwgLiveStats(quint64 session)
+{
+#ifdef AMNEZIA_DESKTOP
+    if (auto *wg = qobject_cast<WireguardProtocol *>(m_vpnProtocol.data())) {
+        m_awgLiveStatsSession = session;
+        wg->requestStatus();
+    }
+#else
+    Q_UNUSED(session)
+#endif
 }
 
 void VpnConnection::armReconnectWatchdog(quint64 generation)
