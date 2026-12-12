@@ -758,7 +758,10 @@ private:
             m_settleUntil = std::min<qint64>(m_awake + std::min<qint64>(settle, m_t.churnSettleMaxMs),
                                              m_holdSince + m_t.churnSettleMaxMs);
         } else {
+            // a lone change: no hold of an earlier burst carries over (review F6: churnSettleMaxMs > churnWindowMs)
             m_churnStreak = 0;
+            m_settleUntil = 0;
+            m_holdSince = -1;
         }
         m_lastNetChangeAt = m_awake;
     }
@@ -993,6 +996,7 @@ private:
             return;
         }
         m_holdSince = -1; // F8 / H4: a leg may start - the next hold window starts afresh
+        m_nextAfterSettle = false; // F8 / H4: the leg starts now; no deferred start is left behind
         const QList<RankedPath> ranked = order(ctx);
         m_progressTotal = m_pathsThisNet + int(ranked.size());
         if (ranked.isEmpty()) {

@@ -59,6 +59,8 @@ class Daemon : public QObject {
 
   // AVPN (F8): the live session's server switch network_watch_windows (tribesessionflags.h); false without a session.
   bool sessionNetworkWatch() const;
+  // AVPN (F8): the live session's server switch tunnel_crash_recover_windows; false without a session.
+  bool sessionTunnelCrashRecover() const;
 
   // AVPN (F9): an app connection to the daemon opened (true) or closed (false) - DaemonLocalServerConnection. While
   // none is open the daemon watches the session itself (orphanwatchpolicy.h).

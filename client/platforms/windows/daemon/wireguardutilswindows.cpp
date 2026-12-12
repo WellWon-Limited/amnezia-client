@@ -51,7 +51,12 @@ WireguardUtilsWindows::~WireguardUtilsWindows() {
 
 // AVPN (F9, orphanwatchpolicy.h): 1 = a physical default route exists (our and virtual adapters skipped), 0 = none.
 int WireguardUtilsWindows::physicalUplinkState() {
-  return avpn::windowsPhysicalDefaultRouteKey().isEmpty() ? 0 : 1;
+  bool readOk = false;
+  const QString key = avpn::windowsPhysicalDefaultRouteKey(&readOk);
+  if (!readOk) {
+    return -1;  // unreadable route table = unknown: the orphan watch never stops on a guess
+  }
+  return key.isEmpty() ? 0 : 1;
 }
 
 QList<WireguardUtils::PeerStatus> WireguardUtilsWindows::getPeerStatus() {

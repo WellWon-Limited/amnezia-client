@@ -33,6 +33,10 @@ WindowsNetworkWatcher::~WindowsNetworkWatcher() {
     CancelMibChangeNotify2(m_routeNotify);  // AVPN (F8): waits for a callback in flight
     m_routeNotify = nullptr;
   }
+  if (m_ifaceNotify) {
+    CancelMibChangeNotify2(m_ifaceNotify);  // AVPN (F8)
+    m_ifaceNotify = nullptr;
+  }
 
   if (m_wlanHandle) {
     WlanCloseHandle(m_wlanHandle, nullptr);
@@ -119,6 +123,23 @@ void CALLBACK routeChangeNotified(PVOID context, PMIB_IPFORWARD_ROW2 row, MIB_NO
   auto* watcher = static_cast<WindowsNetworkWatcher*>(context);
   QMetaObject::invokeMethod(watcher, [watcher]() { watcher->routeNotified(); }, Qt::QueuedConnection);
 }
+
+// An interface's link state or metric changed: a default route that stays in the table (a static IPv4 gateway on an
+// unplugged cable, an automatic metric update) moves the physical route without any route event.
+void CALLBACK ifaceChangeNotified(PVOID context, PMIB_IPINTERFACE_ROW row, MIB_NOTIFICATION_TYPE type) {
+  Q_UNUSED(row);
+  Q_UNUSED(type);
+  auto* watcher = static_cast<WindowsNetworkWatcher*>(context);
+  QMetaObject::invokeMethod(watcher, [watcher]() { watcher->routeNotified(); }, Qt::QueuedConnection);
+}
+
+QString physicalAddressText(const MIB_IF_ROW2& row) {
+  QStringList parts;
+  for (ULONG i = 0; i < row.PhysicalAddressLength && i < IF_MAX_PHYS_ADDRESS_LENGTH; ++i) {
+    parts << QStringLiteral("%1").arg(uint(row.PhysicalAddress[i]), 2, 16, QLatin1Char('0')).toUpper();
+  }
+  return parts.join(QLatin1Char(':'));
+}
 }  // namespace
 
 void WindowsNetworkWatcher::startRouteWatch() {
@@ -130,15 +151,25 @@ void WindowsNetworkWatcher::startRouteWatch() {
     logger.warning() << "NotifyRouteChange2 failed:" << rc;
     m_routeNotify = nullptr;
   }
+  const DWORD irc = NotifyIpInterfaceChange(AF_INET, ifaceChangeNotified, this, FALSE, &m_ifaceNotify);
+  if (irc != NO_ERROR) {
+    logger.warning() << "NotifyIpInterfaceChange failed:" << irc;
+    m_ifaceNotify = nullptr;
+  }
+  // The baseline is the route at the service start, not the first event of a session (windowsnetworkpolicy.h
+  // routeWatchStep): a handoff during activation is then a change, not the baseline.
+  evaluateRoutes();
 }
 
 void WindowsNetworkWatcher::routeNotified() { m_routeDebounce.start(); }
 
-// AVPN (F8/F9): the physical default route key of this moment (windowsnetworkpolicy.h); "" = none.
-QString avpn::windowsPhysicalDefaultRouteKey() {
+// AVPN (F8/F9): the physical default route key of this moment (windowsnetworkpolicy.h); "" = none. readOk (optional):
+// false when the route table could not be read (the key is then "" but means nothing).
+QString avpn::windowsPhysicalDefaultRouteKey(bool* readOkOut) {
   QList<avpn::DefaultRouteRow> rows;
   PMIB_IPFORWARD_TABLE2 table = nullptr;
-  if (GetIpForwardTable2(AF_INET, &table) == NO_ERROR && table) {
+  const bool readOk = GetIpForwardTable2(AF_INET, &table) == NO_ERROR && table;
+  if (readOk) {
     for (ULONG i = 0; i < table->NumEntries; ++i) {
       const MIB_IPFORWARD_ROW2& r = table->Table[i];
       if (r.DestinationPrefix.PrefixLength != 0) {
@@ -151,6 +182,8 @@ QString avpn::windowsPhysicalDefaultRouteKey() {
       if (GetIfEntry2(&ifRow) == NO_ERROR) {
         row.ifType = ifRow.Type;
         row.interfaceUp = ifRow.OperStatus == IfOperStatusUp;
+        row.hwAddr = physicalAddressText(ifRow);
+        row.alias = QString::fromWCharArray(ifRow.Alias);
       } else {
         row.interfaceUp = false;
       }
@@ -170,16 +203,18 @@ QString avpn::windowsPhysicalDefaultRouteKey() {
   NET_LUID own = {};
   const quint64 ownLuid =
       ConvertInterfaceAliasToLuid(kOwnTunnelAlias, &own) == NO_ERROR ? own.Value : 0;
-  return avpn::physicalDefaultRouteKey(rows, ownLuid);
+  if (readOkOut) {
+    *readOkOut = readOk;
+  }
+  return readOk ? avpn::physicalDefaultRouteKey(rows, ownLuid) : QString();
 }
 
 void WindowsNetworkWatcher::evaluateRoutes() {
-  if (!avpn::tribeDaemonSessionNetworkWatch()) {
-    m_routeWatch = avpn::RouteWatchState{};  // off or no session: the next session starts from a fresh baseline
-    return;
-  }
-  const QString key = avpn::windowsPhysicalDefaultRouteKey();
-  if (avpn::routeWatchObserve(m_routeWatch, key)) {
+  // The state follows the physical route with or without a session; only the report needs the session's switch
+  // (windowsnetworkpolicy.h routeWatchStep). Reading the table changes nothing the switch-off path does.
+  bool readOk = false;
+  const QString key = avpn::windowsPhysicalDefaultRouteKey(&readOk);
+  if (avpn::routeWatchStep(m_routeWatch, readOk, key, avpn::tribeDaemonSessionNetworkWatch())) {
     logger.info() << "physical default route changed - network change";
     emit networkChanged(QStringLiteral("route:") + key);
   }

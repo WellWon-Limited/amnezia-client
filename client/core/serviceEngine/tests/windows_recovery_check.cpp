@@ -85,14 +85,13 @@ static void testTunnelCrashPolicy()
 static void testRouteWatch()
 {
     const quint64 kEth = 0x6000001, kWifi = 0x47000002, kTribe = 0x83000005, kTun2 = 0x83000006, kHyperV = 0x6000009;
-    DefaultRouteRow eth{kEth, 6, 25 + 10, QStringLiteral("192.168.0.1"), true};
-    DefaultRouteRow wifi{kWifi, 71, 25 + 50, QStringLiteral("10.0.0.1"), true};
-    DefaultRouteRow tribe{kTribe, kIfTypePropVirtual, 0 + 5, QString(), true};
-    DefaultRouteRow tun2{kTun2, kIfTypePropVirtual, 0, QString(), true};
-    DefaultRouteRow tunnelType{0x99, kIfTypeTunnel, 1, QString(), true};
+    DefaultRouteRow eth{kEth, 6, 25 + 10, QStringLiteral("192.168.0.1"), true, {}, {}};
+    DefaultRouteRow wifi{kWifi, 71, 25 + 50, QStringLiteral("10.0.0.1"), true, {}, {}};
+    DefaultRouteRow tribe{kTribe, kIfTypePropVirtual, 0 + 5, QString(), true, {}, {}};
+    DefaultRouteRow tun2{kTun2, kIfTypePropVirtual, 0, QString(), true, {}, {}};
+    DefaultRouteRow tunnelType{0x99, kIfTypeTunnel, 1, QString(), true, {}, {}};
     DefaultRouteRow ethDown = eth;
     ethDown.interfaceUp = false;
-    Q_UNUSED(kHyperV)
 
     const QString keyEth = physicalDefaultRouteKey({eth}, 0);
     CHECK(!keyEth.isEmpty(), "ethernet default route has a key");
@@ -111,6 +110,26 @@ static void testRouteWatch()
     CHECK(!routeWatchObserve(st, QString()), "offline: nothing to report yet");
     CHECK(routeWatchObserve(st, keyEth), "the same network after a time without any = change (probe decides)");
     CHECK(!routeWatchObserve(st, keyEth), "repeated reading = no change");
+
+    // review F5: adapters typed Ethernet that are not the uplink
+    DefaultRouteRow tap{0x6000010, 6, 1, QString(), true, QStringLiteral("00:FF:9A:11:22:33"), QStringLiteral("Ethernet 3")};
+    CHECK(physicalDefaultRouteKey({tap, eth}, kTribe) == keyEth, "a TAP-Windows adapter with a lower metric never wins");
+    CHECK(physicalDefaultRouteKey({tap, eth}, kTribe) != physicalDefaultRouteKey({tap, ethDown, wifi}, kTribe),
+          "behind a TAP adapter the Ethernet-to-Wi-Fi handoff is still seen");
+    DefaultRouteRow hyperv{kHyperV, 6, 1, QStringLiteral("172.27.80.1"), true, QStringLiteral("00:15:5D:01:02:03"),
+                           QStringLiteral("vEthernet (External)")};
+    CHECK(physicalDefaultRouteKey({hyperv, eth}, kTribe) == keyEth, "a VM host adapter only when nothing else has a route");
+    CHECK(!physicalDefaultRouteKey({hyperv}, kTribe).isEmpty(), "a Hyper-V external switch as the only uplink still counts");
+
+    // review F3 (Sol) / F2, F4 (Neon): the state follows the route always, the report needs the session's switch
+    RouteWatchState w;
+    CHECK(!routeWatchStep(w, true, keyEth, false), "service start, no session: baseline Ethernet");
+    const QString keyWifi = physicalDefaultRouteKey({ethDown, wifi}, kTribe);
+    CHECK(routeWatchStep(w, true, keyWifi, true), "the first reading of a session already on Wi-Fi = change (not baseline)");
+    CHECK(!routeWatchStep(w, true, keyEth, false), "a change with no session is tracked, not reported");
+    CHECK(!routeWatchStep(w, true, keyEth, true), "the next session starts from the current route: no stale change");
+    CHECK(!routeWatchStep(w, false, QString(), true), "route table unreadable: nothing reported");
+    CHECK(!routeWatchStep(w, true, keyEth, true), "...and nothing corrupted: the same route is no change");
 }
 
 static void testPowerPairing()
@@ -221,9 +240,19 @@ static void testSessionFlags()
     insertTribeSessionFlags(json, [](const char *) { return true; });
 #if defined(Q_OS_WIN)
     CHECK(json.value(QLatin1String(kSessionKeyNetworkWatch)).toBool(), "Windows: the switch is passed");
+    CHECK(json.value(QLatin1String(kSessionKeyTunnelCrashRecover)).toBool(), "Windows: the crash switch is passed");
 #else
     CHECK(!json.contains(QLatin1String(kSessionKeyNetworkWatch)), "not Windows: the network watch is not passed");
 #endif
+    // review F2/F4: a switch that is off leaves the activate message as before (no key at all)
+    QJsonObject off;
+    insertTribeSessionFlags(off, [](const char *) { return false; });
+    CHECK(off.isEmpty(), "switches off: the activate message gains no key");
+    QJsonObject crashOn;
+    crashOn.insert(QLatin1String(kSessionKeyTunnelCrashRecover), true);
+    CHECK(parseTribeSessionFlags(crashOn).tunnelCrashRecover && !parseTribeSessionFlags(crashOn).networkWatch,
+          "crash key true = crash recovery on, independent of the network watch");
+    CHECK(!parseTribeSessionFlags(QJsonObject()).tunnelCrashRecover, "crash key absent = off (the generic code as before)");
 }
 
 int main()

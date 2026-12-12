@@ -180,12 +180,39 @@ static void testReturningKeyRotates()
     }
 }
 
+static void testLoneChangeAfterChurnNotHeld()
+{
+    // Review f-20261212-203759-71ba F6: churn at 1..5 s builds a hold up to 17 s; a real move to C at 16 s is 11 s
+    // after the last change (not churn) and must restart at once, not inherit the old hold.
+    const NetworkObservation A = eth("192.168.1.0/24"), B = eth("10.0.0.0/24"), C = eth("172.16.0.0/12");
+    World w;
+    QList<PathCandidate> pool{ own("17", PathKind::OwnAwg, "EE"), own("16", PathKind::OwnAwg, "NL"),
+                               own("15", PathKind::OwnAwg, "DE") };
+    AttemptTimings t;
+    t.churnGuard = true;
+    Sim s(pool, w, A, t);
+    s.changeNetworkAt(1000, B);
+    s.changeNetworkAt(2000, A);
+    s.changeNetworkAt(3000, B);
+    s.changeNetworkAt(4000, A);
+    s.changeNetworkAt(5000, B);
+    s.changeNetworkAt(16000, C);
+    s.deliver(AttemptEvent::userStart(s.now, UserChoice::automatic(), TransportMode::Auto, s.tracker.current()));
+    s.run([&] { return !s.results.isEmpty(); }, 200000);
+    qint64 firstOnC = -1;
+    for (const LegTrace &l : s.legs)
+        if (l.network == s.tracker.current().local && firstOnC < 0)
+            firstOnC = l.startedMs;
+    CHECK(firstOnC >= 16000 && firstOnC <= 16000 + 500, "guard on: a lone change after a churn burst restarts at once");
+}
+
 int main()
 {
     testFlapWithoutGuardReproduces();
     testFlapWithGuardEnds();
     testRealChangeRestartsAtOnce();
     testReturningKeyRotates();
+    testLoneChangeAfterChurnNotHeld();
     std::printf("attempt_churn_check: %d checks, %d failed\n", g_checks, g_fail);
     if (g_fail == 0)
         std::printf("ALL OK\n");

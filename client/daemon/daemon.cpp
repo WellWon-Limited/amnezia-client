@@ -533,8 +533,12 @@ bool Daemon::parseConfig(const QJsonObject& obj, InterfaceConfig& config) {
 
   config.m_killSwitchEnabled = QVariant(obj.value("killSwitchOption").toString()).toBool();
   // AVPN (F8): the session's server switches (tribesessionflags.h); absent = off.
-  config.m_tribeNetworkWatch = avpn::parseTribeSessionFlags(obj).networkWatch;
-  config.m_tribeOrphanWatch = avpn::parseTribeSessionFlags(obj).orphanWatch;  // AVPN (F9)
+  {
+    const avpn::TribeSessionFlags tribeFlags = avpn::parseTribeSessionFlags(obj);
+    config.m_tribeNetworkWatch = tribeFlags.networkWatch;
+    config.m_tribeTunnelCrashRecover = tribeFlags.tunnelCrashRecover;
+    config.m_tribeOrphanWatch = tribeFlags.orphanWatch;  // AVPN (F9)
+  }
 
   if (const auto jc = obj.value("Jc"); !jc.isUndefined()) {
     config.m_junkPacketCount = jc.toString();
@@ -799,6 +803,10 @@ int avpn::tribeScanDaemonLivePeer(QString* publicKey, QString* endpoint) {
 // AVPN (F8)
 bool Daemon::sessionNetworkWatch() const {
   return !m_connections.isEmpty() && m_connections.first().m_config.m_tribeNetworkWatch;
+}
+
+bool Daemon::sessionTunnelCrashRecover() const {
+  return !m_connections.isEmpty() && m_connections.first().m_config.m_tribeTunnelCrashRecover;
 }
 
 bool avpn::tribeDaemonSessionNetworkWatch() { return s_daemon && s_daemon->sessionNetworkWatch(); }
