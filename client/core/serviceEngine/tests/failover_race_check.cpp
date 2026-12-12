@@ -229,8 +229,27 @@ static void pureRules()
     CHECK(s.dueAtMs == 100000 && s.rounds == 2);
     CHECK(failoverRetryNetworkChanged(s, p, 42000, 8, true) && s.dueAtMs == 43500 && s.rounds == 0 && s.networkGen == 8);
     CHECK(failoverRetryTakeDue(s, 43500));
-    CHECK(!failoverRetryNetworkChanged(s, p, 44000, 9, true)); // nothing is waiting: nothing to move
-    CHECK(failoverRetryArm(s, p, 50000, 9) == 30000);          // the ladder began again on the new network
+    CHECK(failoverRetryArm(s, p, 50000, 8) == 30000 && s.rounds == 1); // the ladder began again on the new network
+    // review of PR #40 (Sol F3, Neon F2): the network changes while the retry ATTEMPT runs (nothing waits) - the ladder
+    // still starts again, so the failure of that attempt arms the first wait of the new network, never its give-up
+    {
+        FailoverRetryPolicy cap = p;
+        cap.maxRounds = 3;
+        FailoverRetryState f;
+        for (int i = 0; i < 3; ++i) {
+            failoverRetryArm(f, cap, i * 200000, 5);
+            CHECK(failoverRetryTakeDue(f, i * 200000 + 120000));
+        }
+        CHECK(!failoverRetryLeft(cap, f.rounds)); // the last allowed retry is in flight on network 5
+        CHECK(failoverRetryNetworkChanged(f, cap, 700000, 6, true) && f.rounds == 0 && f.networkGen == 6 && !f.waiting());
+        CHECK(failoverRetryLeft(cap, f.rounds) && failoverRetryArm(f, cap, 701000, 6) == 30000); // 30 s on the new one
+        CHECK(!failoverRetryNetworkChanged(f, cap, 702000, 7, false) && f.rounds == 1); // no network: nothing moves
+        FailoverRetryState noNet; // the no-network failure of a lost session: an episode with nothing armed yet
+        noNet.episode = true;
+        CHECK(failoverRetryNetworkChanged(noNet, cap, 0, 4, true) && !noNet.waiting() && noNet.rounds == 0);
+        FailoverRetryState none; // no episode: nothing to move
+        CHECK(!failoverRetryNetworkChanged(none, cap, 0, 4, true) && none.networkGen == 0);
+    }
     FailoverRetryState soon;
     failoverRetryArm(soon, p, 0, 1);
     soon.dueAtMs = 500; // due sooner than the settle time: never later than it was
@@ -354,6 +373,45 @@ static void pureRules()
         si.evidence = l2.viewOf(QStringLiteral("n"), si.pool, t0);
         o = selectPaths(si);
         CHECK(o.first().path.id.id == QLatin1String("scan")); // both have the Scanner's figure: lower first
+        // review of PR #40 (Sol F4, Neon F1): stale data + the Scanner's 90 ms (both), a race's probe without a figure
+        // and faster (race), the Scanner's 40 ms (scan) - one order whatever the input order (a strict weak ordering):
+        // the Scanner's figures first, lower first, then the proof without one
+        PathCandidate e;
+        e.id = PathId{ QStringLiteral("race"), QStringLiteral("r") };
+        e.kind = PathKind::OwnAwg;
+        l2.record(QStringLiteral("n"), e.id, PathOutcome::ProbeOk, t0, 50); // newer and faster than both others
+        const QList<QList<PathCandidate>> perms = { { b, d, e }, { b, e, d }, { d, b, e }, { d, e, b }, { e, b, d }, { e, d, b } };
+        for (const QList<PathCandidate> &pool : perms) {
+            si.pool = pool;
+            si.evidence = l2.viewOf(QStringLiteral("n"), si.pool, t0);
+            o = selectPaths(si);
+            CHECK(o.size() == 3 && o.at(0).path.id.id == QLatin1String("scan") && o.at(1).path.id.id == QLatin1String("both")
+                  && o.at(2).path.id.id == QLatin1String("race"));
+        }
+        si.pool = { b, d, e };
+        si.evidence = l2.viewOf(QStringLiteral("n"), si.pool, t0);
+        QList<RankedPath> rs;
+        for (const PathCandidate &pc : si.pool) {
+            RankedPath r;
+            r.path = pc;
+            r.view = si.evidence.value(pc.id.id);
+            rs << r;
+        }
+        const auto lt = [&](int i, int j) { return detail::workingLess(rs.at(i), rs.at(j), 0, 0, si.crowd); };
+        bool swo = true;
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                for (int k = 0; k < 3; ++k)
+                    swo = swo && !lt(i, i) && !(lt(i, j) && lt(j, i)) && (!(lt(i, j) && lt(j, k)) || lt(i, k));
+        CHECK(swo);
+        // the tier switch off: the order of PR #34 (a data proof before every probe proof)
+        LedgerTunables offT = l2.tunables();
+        offT.rankByFreshness = false;
+        l2.setTunables(offT);
+        si.evidence = l2.viewOf(QStringLiteral("n"), si.pool, t0);
+        o = selectPaths(si);
+        CHECK(o.size() == 3 && o.at(0).path.id.id == QLatin1String("both") && o.at(1).path.id.id == QLatin1String("scan")
+              && o.at(2).path.id.id == QLatin1String("race"));
     }
 
     // ---- switch keys per platform and the clamps
@@ -395,6 +453,13 @@ static void pureRules()
         CHECK(t.probeOkTtlMs == 86400000LL && t.dataOkTtlMs == 30LL * 86400000 && t.dataFreshMs == 1800000);
         const FailoverRetryPolicy rp = failoverRetryPolicyTuned();
         CHECK(rp.baseS == 600 && rp.maxS == 3600 && rp.maxRounds == 1000);
+    }
+    // review of PR #40 (Neon F4): numbers past int and past long long clamp, never wrap
+    TuningStore::set({ { QStringLiteral("failover_retry_base_s"), 1e12 }, { QStringLiteral("failover_retry_max_s"), -1e12 },
+                       { QStringLiteral("failover_retry_max_rounds"), 1e300 }, { QStringLiteral("failover_retry_net_settle_ms"), -1e300 } }, {});
+    {
+        const FailoverRetryPolicy rp = failoverRetryPolicyTuned();
+        CHECK(rp.baseS == 600 && rp.maxS == 600 && rp.maxRounds == 1000 && rp.netSettleMs == 0);
     }
     TuningStore::reset();
 }

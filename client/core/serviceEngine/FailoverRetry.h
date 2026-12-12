@@ -71,18 +71,21 @@ inline int failoverRetryArm(FailoverRetryState &s, const FailoverRetryPolicy &p,
     return delay;
 }
 
-// The network changed while a retry waits: what failed on the old network says nothing about this one - the retry
-// goes after the settle time (never later than it was due) and the ladder starts again. An unusable network (none)
-// changes nothing: the wait stands, and a start without a network waits for the uplink as any start does.
-// true = the wait was moved.
+// The network changed during the episode: what failed on the old network says nothing about this one - the ladder
+// starts again (rounds on this network: none yet), and a retry that waits goes after the settle time (never later than
+// it was due). Also while no retry waits (review of PR #40: a retry attempt in flight, or the start that waits for the
+// uplink after a no-network failure): when that attempt finds nothing, the next wait is the first of the new network,
+// not the old network's 120 s or its give-up. An unusable network (none) changes nothing: the wait stands, and a start
+// without a network waits for the uplink as any start does. true = the episode moved to the new network.
 inline bool failoverRetryNetworkChanged(FailoverRetryState &s, const FailoverRetryPolicy &p, qint64 nowMs,
                                         quint64 networkGen, bool usable)
 {
-    if (!s.waiting() || !usable || networkGen == s.networkGen)
+    if (!s.episode || !usable || networkGen == s.networkGen)
         return false;
     s.networkGen = networkGen;
     s.rounds = 0;
-    s.dueAtMs = std::min(s.dueAtMs, nowMs + std::max(0, p.netSettleMs));
+    if (s.dueAtMs > 0)
+        s.dueAtMs = std::min(s.dueAtMs, nowMs + std::max(0, p.netSettleMs));
     return true;
 }
 

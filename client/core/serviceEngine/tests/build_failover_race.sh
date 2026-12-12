@@ -15,6 +15,10 @@ OUT="${OUT:-/tmp/avpn_failover_race_check}"
 SHIM="$(mktemp -d)"
 trap 'rm -rf "$SHIM"' EXIT
 printf '#pragma once\n#define QKEYCHAIN_EXPORT\n' > "$SHIM/qkeychain_export.h"
+# Wiring (review of PR #40, Neon F5): the facade's tick takes the due retry only while a start can go - the intent on
+# and no pause - so a paused tunnel keeps its due for later instead of losing it.
+grep -qF 'if (m_wantConnected && !m_paused && m_engine.takeFailoverRetryDue())' "$HERE/../AvpnEngineQml.cpp" \
+  || { echo "FAIL wiring: the failover retry due is taken before the intent/pause check (AvpnEngineQml.cpp)"; exit 1; }
 clang++ -std=c++17 -fPIC -include arm_acle.h -Wall -Wextra -Wno-unused-parameter \
   -I"$SHIM" \
   -I"$QT/include" -I"$QT/include/QtCore" -I"$QT/include/QtNetwork" \

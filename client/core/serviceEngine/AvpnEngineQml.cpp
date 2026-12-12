@@ -1493,7 +1493,8 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
             QTimer::singleShot(0, this, [this]() { reconcile(); });
         // AVPN (D1, FailoverRetry.h): the wait of a failed failover is over (its time, or a new network) - the retry
         // is an ordinary start through reconcile(), nothing else raises the tunnel.
-        if (m_engine.takeFailoverRetryDue() && m_wantConnected)
+        // Only while a start can go (review of PR #40): a paused tunnel or an intent off keeps the due for later.
+        if (m_wantConnected && !m_paused && m_engine.takeFailoverRetryDue())
             QTimer::singleShot(0, this, [this]() { reconcile(); });
     });
     m_transitionTimer.start();

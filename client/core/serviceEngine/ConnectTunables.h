@@ -433,7 +433,8 @@ inline FailoverRetryPolicy failoverRetryPolicyTuned()
     const FailoverRetryPolicy d;
     const auto num = [](const char *key, int def, int lo, int hi) {
         const double raw = TuningStore::numberOr(QLatin1String(key), def);
-        return qBound(lo, std::isfinite(raw) ? int(std::llround(raw)) : def, hi);
+        // clamped as a double first: a number past int (or long long) never wraps (review of PR #40)
+        return std::isfinite(raw) ? int(std::llround(qBound(double(lo), raw, double(hi)))) : qBound(lo, def, hi);
     };
     FailoverRetryPolicy p = d;
     p.on = platformSwitchOn(kFailoverRetrySwitch);
