@@ -12,6 +12,11 @@ class Openvpn(ConanFile):
     # Amnezia prebuilt, and 2.7.0's sources no longer compile with MSVC /WX (a char * passed as bool in options.c and
     # ssl.c, C4047); 2.7.10 fixes both and three CVEs. The two build patches apply to it unchanged.
     version = "2.7.10"
+    # Source archive digest per version (a rebuild of 2.7.0 from this recipe: set `version` back to it).
+    _source_sha256 = {
+        "2.7.0": "1a65d8587f932c13d55b1f175ff2e1d61d795d9092788662e888054854d4ee3d",
+        "2.7.10": "e1b2df0bca194b45dcec21a7b36354cb46a9a42f647a57d7a21af6315f3015e1",
+    }
     package_type = "application"
     settings = "os", "build_type", "arch", "compiler"
 
@@ -51,7 +56,7 @@ class Openvpn(ConanFile):
 
     def source(self):
         get(self, f"https://github.com/OpenVPN/openvpn/archive/refs/tags/v{self.version}.zip",
-            sha256="e1b2df0bca194b45dcec21a7b36354cb46a9a42f647a57d7a21af6315f3015e1", strip_root=True
+            sha256=self._source_sha256[str(self.version)], strip_root=True
         )
 
     def _patch_sources(self):
