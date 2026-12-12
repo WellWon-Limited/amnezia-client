@@ -99,8 +99,9 @@
 //  - Rows («Найти ещё» series: per batch, the batches in their order - rowBatch): at most scan_list_target_works
 //    verified rows (the live connection, the connecting row and rows
 //    whose connect failed always kept; the rest admitted by tier first, fresh before cached, then speed),
-//    shown by speed class (fast, medium, slow), then ms, then tier, rank, id - a total order, so a row moves
-//    only when its own facts change; the live connection sits where its live ms puts it (artboard). Then
+//    shown by the ms the row shows (fast and medium rows together, lowest ms first; slow rows after them - owner
+//    question 12.12), then speed class, tier, rank, id - a total order, so a row moves only when its own facts
+//    change; the live connection's row first (owner 19.11). Then
 //    at most scan_unverified_rows_max «Не проверено» rows, only while fewer than the cap are verified.
 //  - Country filter after the scan (the menu is disabled while scanning, hidden with one country), reset
 //    by a new scan; the attempt order hint follows the filtered order.
@@ -4498,15 +4499,27 @@ private:
     }
 
     // --- rows -------------------------------------------------------------------------------------------------
+    // The order of a built list (owner question 12.12: «why does the sort not use the ping - the first row shows a higher
+    // ping than the third»): the rows that work well first, then by the figure the row SHOWS (ms: the device's round trip
+    // through that path), lowest first. A slow row (speed class slow: its first request or its body past the slow limits,
+    // or q = rtt + t64/2 past scan_class_slow_ms - 2 bars) goes after them whatever its ms: a low round trip does not make
+    // a path that cannot carry a page usable. Fast and medium (5 and 3 bars) are one group ordered by ms - before 12.12 the
+    // speed class came first and a «fast» row of 120 ms stood above a «medium» row of 60 ms. Then the speed class, tier,
+    // rank, id: a total order, so a row moves only when its own facts change.
+    static int displayGroup(const ScanRowView &v) { return v.speed == ScanSpeed::Slow ? 1 : v.speed == ScanSpeed::None ? 2 : 0; }
+
     static bool displayLess(const ScanRowView &a, int aTier, int aRank, const ScanRowView &b, int bTier, int bRank,
                             int aSort, int bSort)
     {
-        const int ra = scanSpeedRank(a.speed), rb = scanSpeedRank(b.speed);
-        if (ra != rb)
-            return ra < rb;
+        const int ga = displayGroup(a), gb = displayGroup(b);
+        if (ga != gb)
+            return ga < gb;
         const int ma = aSort < 0 ? INT_MAX : aSort, mb = bSort < 0 ? INT_MAX : bSort;
         if (ma != mb)
             return ma < mb;
+        const int ra = scanSpeedRank(a.speed), rb = scanSpeedRank(b.speed);
+        if (ra != rb)
+            return ra < rb;
         if (aTier != bTier)
             return aTier < bTier;
         if (aRank != bRank)
@@ -4656,7 +4669,7 @@ private:
             ++n;
             ++i;
         }
-        // The batches in their order, each by speed; the live connection's row before them all.
+        // The batches in their order, each in display order (displayLess); the live connection's row before them all.
         std::stable_sort(verified.begin(), verified.end(), [](const Item &a, const Item &b) {
             if (a.current != b.current)
                 return a.current;
@@ -4688,7 +4701,7 @@ private:
     // --- the list on the screen (owner 19.11, device rounds air7-air9: rows jumped, a row appeared and vanished) -----
     // The machine is the ONE owner of the rows' order and lifetime; the page draws m_list as it is.
     //  - Built from empty (m_listRebuild) only when the page opens (opened / shown), the scope changes (filterChosen,
-    //    a scan of another scope or with no list) or the network changes: the result's rows in speed order
+    //    a scan of another scope or with no list) or the network changes: the result's rows in display order (displayLess)
     //    (resultRows), of the list's scope; a cached row only within its show window (cachedVisible:
     //    scan_cache_works_ttl_s, or kScanCacheShowMaxMs under a scan that starts with the list - fig. 18) - its expiry
     //    is judged here, never while the list is on the screen; nothing when the chosen scope is not the one of the

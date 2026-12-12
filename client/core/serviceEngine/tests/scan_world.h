@@ -551,8 +551,9 @@ struct Recorded {
 //  - a «Не проверено» row never joins while a scan runs (only once its outcome is final); the live connection's row
 //    («Подключено», flag current) is the one row there before its proof;
 //  - a list is built from empty only by the page's open, a scope choice, a network change, or a scan the person starts
-//    («Сканировать» always; «Найти ещё» only with no list or another scope); right after a build its rows are in speed order (verified rows by speed class, then
-//    ms; «Не проверено» rows after them) - the order of a finished result read back.
+//    («Сканировать» always; «Найти ещё» only with no list or another scope); right after a build its rows are in display order
+//    (verified rows: fast and medium by ms, then slow rows by ms - owner question 12.12; «Не проверено» rows after them) - the
+//    order of a finished result read back.
 inline bool scanPhaseNameScanning(const QString &p)
 {
     return p == QLatin1String("preparing") || p == QLatin1String("connecting") || p == QLatin1String("reach")
@@ -605,7 +606,7 @@ struct ListSteps {
                       || e == QLatin1String("stop") // owner 24.11: Stop keeps the screen open; the cancelled scan's list goes
                       || (scanStart && (a.isEmpty() || prevScope != scope || prevChosen != scope)),
                   where + QStringLiteral(": the list was rebuilt on ") + e);
-            int lastRank = -1, lastMs = -1, verified = 0, unverified = 0;
+            int lastGroup = -1, lastMs = -1, verified = 0, unverified = 0;
             bool seenUnverified = false;
             for (const QJsonValue &v : b) {
                 const QJsonObject row = v.toObject();
@@ -616,19 +617,21 @@ struct ListSteps {
                 }
                 verified += flagged(row, "cache") ? 0 : 1;
                 check(!seenUnverified, where + QStringLiteral(": a verified row after an unverified one in a built list"));
-                const int rank = scanSpeedRank(scanSpeedFrom(row.value(QLatin1String("speed")).toString()));
+                const ScanSpeed speed = scanSpeedFrom(row.value(QLatin1String("speed")).toString());
+                const int group = speed == ScanSpeed::Slow ? 1 : speed == ScanSpeed::None ? 2 : 0; // ScanMachine::displayGroup
                 const int rawMs = row.value(QLatin1String("ms")).toInt();
-                const int ms = rawMs < 0 ? INT_MAX : rawMs; // no figure sorts last inside its speed class
-                // The current row shows its live ms but keeps the place of its own facts: it is skipped here.
+                const int ms = rawMs < 0 ? INT_MAX : rawMs; // no figure sorts last inside its group
+                // The current row is the first row of a built list (owner 19.11) and shows its live ms: skipped here.
                 const bool current = flagged(row, "current");
-                check(rank >= lastRank, where + QStringLiteral(": a built list out of speed order"));
-                if (rank != lastRank)
+                if (current)
+                    continue;
+                check(group >= lastGroup, where + QStringLiteral(": a built list has a working row after a slow one"));
+                if (group != lastGroup)
                     lastMs = -1;
-                if (!current && rank == lastRank && lastMs >= 0)
-                    check(ms >= lastMs, where + QStringLiteral(": a built list out of ms order inside a speed class"));
-                lastRank = rank;
-                if (!current)
-                    lastMs = ms;
+                if (lastMs >= 0)
+                    check(ms >= lastMs, where + QStringLiteral(": a built list out of ms order (owner question 12.12)"));
+                lastGroup = group;
+                lastMs = ms;
             }
             // owner 19.11 (device round 13, A7/A8): wherever the VPN is connected the connected server is the first row
             for (int i = 1; i < b.size(); ++i)

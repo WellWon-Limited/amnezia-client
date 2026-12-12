@@ -1597,6 +1597,55 @@ inline QList<Scenario> scenarios()
                       std::sort(b.begin(), b.end());
                       f.check(a == b && rowIds(scanned) != rowIds(reopened), QStringLiteral("the same rows, now in speed order"));
                   }};
+    // R1b (owner question 12.12: «the first row shows a higher ping than the third»). A built list orders the working rows
+    // by the ms they show: a «medium» row (low rtt, slower body) stands above a «fast» row with a higher rtt, and a slow
+    // row (2 bars) goes after them whatever its ms. Before 12.12 the speed class came first.
+    l << Scenario{QStringLiteral("rows_ping_order"),
+                  {QStringLiteral("a built list: fast and medium rows by ms"), QStringLiteral("slow rows after them")},
+                  [] {
+                      World w = scrambledWorld("rows_ping_order");
+                      int k = 0;
+                      for (const NodeSpec &n : w.nodes) {
+                          Outcome &o = w.out[n.id];
+                          if (k == 2) {          // q = 30 + 2600 / 2 = 1330 > scan_class_slow_ms: slow, the lowest ms
+                              o.rtt = 30;
+                              o.t64 = 2600;
+                          } else if (k % 2) {    // q = rtt + 400: medium, low rtt
+                              o.rtt = 50 + k;
+                              o.t64 = 800;
+                          } else {               // q = rtt + 100: fast, higher rtt
+                              o.rtt = 150 + k;
+                              o.t64 = 200;
+                          }
+                          ++k;
+                      }
+                      w.script << qMakePair(qint64(0), at("opened", openArgs(w, QString(), false)));
+                      w.script << qMakePair(qint64(14000), at("closed"));
+                      w.script << qMakePair(qint64(74000), [w](qint64 t) { return ev("shown", t, openArgs(w, QString(), false)); });
+                      w.runMs = 75000;
+                      return w;
+                  },
+                  [](const Driver &d, Fail &f) {
+                      const QJsonArray rows = lastView(d).value(QLatin1String("rows")).toArray();
+                      QStringList speeds;
+                      QList<int> ms;
+                      for (const QJsonValue &v : rows) {
+                          const QJsonObject r = v.toObject();
+                          if (r.value(QLatin1String("flags")).toArray().contains(QLatin1String("unverified")))
+                              continue;
+                          speeds << r.value(QLatin1String("speed")).toString();
+                          ms << r.value(QLatin1String("ms")).toInt();
+                      }
+                      f.check(speeds.size() >= 5, QStringLiteral("enough working rows"));
+                      f.check(speeds.value(0) == QLatin1String("medium"), QStringLiteral("the lowest ms first although medium"));
+                      const int firstFast = int(speeds.indexOf(QLatin1String("fast")));
+                      const int lastMedium = int(speeds.lastIndexOf(QLatin1String("medium")));
+                      f.check(firstFast > 0 && lastMedium >= 0 && lastMedium < firstFast, QStringLiteral("medium rows of lower ms above fast ones"));
+                      f.check(!speeds.isEmpty() && speeds.last() == QLatin1String("slow") && ms.last() == 30,
+                              QStringLiteral("the slow row last although its ms is the lowest"));
+                      for (int i = 1; i + 1 < ms.size(); ++i)
+                          f.check(ms.at(i) >= ms.at(i - 1), QStringLiteral("ms never falls down the working rows"));
+                  }};
     // R2. A new scan over a shown result («Сканировать» with the last result on the screen) starts a NEW list: the shown
     // rows are cleared at the tap and the scan builds the list from empty, append-only - a row proven again is a new
     // fresh row, a dead one is simply not there (no «Не удалось» ghost, no dimmed cache rows of the old result).
