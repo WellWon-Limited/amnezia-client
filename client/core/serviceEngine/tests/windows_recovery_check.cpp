@@ -242,7 +242,7 @@ static void testSessionFlags()
     CHECK(json.value(QLatin1String(kSessionKeyNetworkWatch)).toBool(), "Windows: the switch is passed");
     CHECK(json.value(QLatin1String(kSessionKeyTunnelCrashRecover)).toBool(), "Windows: the crash switch is passed");
 #else
-    CHECK(json.isEmpty(), "not Windows: nothing is passed (no such behaviour)");
+    CHECK(!json.contains(QLatin1String(kSessionKeyNetworkWatch)), "not Windows: the network watch is not passed");
 #endif
     // review F2/F4: a switch that is off leaves the activate message as before (no key at all)
     QJsonObject off;

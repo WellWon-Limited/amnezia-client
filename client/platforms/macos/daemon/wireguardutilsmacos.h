@@ -40,6 +40,8 @@ class WireguardUtilsMacos final : public WireguardUtils {
 
   // AVPN (BUG-4 auto-heal): UAPI listen_port=0 живому awg-go → BindUpdate → новый локальный порт.
   bool rebindEndpointSocket() override;
+  // AVPN (F9): the route monitor's physical default route (orphanwatchpolicy.h); -1 before the interface exists.
+  int physicalUplinkState() override;
 
   void applyFirewallRules(FirewallParams& params);
 

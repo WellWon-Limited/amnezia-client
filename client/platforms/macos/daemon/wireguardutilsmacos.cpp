@@ -341,6 +341,14 @@ bool WireguardUtilsMacos::deletePeer(const InterfaceConfig& config) {
 // портом. UAPI-строка listen_port=0 → device.BindUpdate(): сокет закрывается и открывается
 // заново, следующий handshake уходит с нового порта = новый 5-tuple flow (лечит сессионный
 // блок ТСПУ; эквивалент режима полёта). Пиры/ключи/маршруты не трогаются.
+// AVPN (F9, orphanwatchpolicy.h): 1 = the route monitor knows a physical default route, 0 = none, -1 = no monitor yet.
+int WireguardUtilsMacos::physicalUplinkState() {
+  if (m_rtmonitor == nullptr) {
+    return -1;
+  }
+  return m_rtmonitor->hasDefaultRoute() ? 1 : 0;
+}
+
 bool WireguardUtilsMacos::rebindEndpointSocket() {
   if (m_tunnel.state() != QProcess::Running) {
     logger.warning() << "rebind: tunnel process is not running";

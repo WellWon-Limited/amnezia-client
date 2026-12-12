@@ -32,6 +32,8 @@ class WireguardUtilsWindows final : public WireguardUtils {
   }
   // AVPN (F8): how the tunnel service ended when it was last seen not running (tunnelserviceend.h).
   avpn::TunnelServiceEnd lastTunnelEnd() const { return m_tunnel.lastEnd(); }
+  // AVPN (F9, orphanwatchpolicy.h): a physical default route under the tunnel (windowsnetworkpolicy.h rule).
+  int physicalUplinkState() override;
   static const QString s_interfaceName() { return "TribeVPN"; } // AVPN: своё имя адаптера/туннеля (≠ AmneziaVPN)
   bool addInterface(const InterfaceConfig& config) override;
   bool deleteInterface() override;

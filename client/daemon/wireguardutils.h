@@ -53,6 +53,10 @@ class WireguardUtils : public QObject {
   // (GUI это переживает — HealthLoop уйдёт в failover). Переопределяет WireguardUtilsMacos.
   virtual bool rebindEndpointSocket() { return false; }
 
+  // AVPN (F9, orphanwatchpolicy.h): is there a physical default route under the tunnel? 1 yes, 0 no, -1 unknown (the
+  // base: the orphan watch then never stops a session). Overridden by WireguardUtilsMacos and WireguardUtilsWindows.
+  virtual int physicalUplinkState() { return -1; }
+
   // AVPN win-fix (2026-07-07): пакетное окно вокруг массового добавления exclusion-маршрутов
   // (RU-direct = ~8.6k префиксов). Базовая реализация — no-op: на не-Windows платформах поведение
   // НЕ меняется (маршруты добавляются как раньше). Только WireguardUtilsWindows переопределяет,
