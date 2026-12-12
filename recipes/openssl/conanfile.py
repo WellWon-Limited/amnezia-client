@@ -17,7 +17,10 @@ required_conan_version = ">=1.57.0"
 
 class OpenSSLConan(ConanFile):
     name = "openssl"
-    version = "3.6.2"
+    # AVPN: 3.5 is the LTS line (supported until 2030-04-08); 3.6 reached end of life on 2026-11-01 (last 3.6.5).
+    # 4.0 is not taken: a new major (deprecated APIs removed) that Qt 6.10 / 6.11's TLS backend, libssh 0.11 and
+    # OpenVPN 2.7 were never built against here; it goes with the Qt 6.12 release.
+    version = "3.5.10"
     url = "https://github.com/conan-io/conan-center-index"
     homepage = "https://github.com/openssl/openssl"
     license = "Apache-2.0"
@@ -148,8 +151,8 @@ class OpenSSLConan(ConanFile):
                     self.tool_requires("msys2/cci.latest")
 
     def source(self):
-        get(self, url="https://github.com/openssl/openssl/releases/download/openssl-3.6.2/openssl-3.6.2.tar.gz",
-            sha256="aaf51a1fe064384f811daeaeb4ec4dce7340ec8bd893027eee676af31e83a04f", strip_root=True)
+        get(self, url=f"https://github.com/openssl/openssl/releases/download/openssl-{self.version}/openssl-{self.version}.tar.gz",
+            sha256="809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03", strip_root=True)
 
     @property
     def _target(self):

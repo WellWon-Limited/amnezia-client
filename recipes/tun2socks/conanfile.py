@@ -66,7 +66,7 @@ class Tun2Socks(ConanFile):
             )
 
     def build_requirements(self):
-        self.tool_requires("go/1.26.0")
+        self.tool_requires("go/1.26.12")  # AVPN: 1.26 security releases (11.12.2026)
         if self._is_windows:
             self.win_bash = True
             if not self.conf.get("tools.microsoft.bash:path", check_type=str):

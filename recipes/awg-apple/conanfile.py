@@ -82,9 +82,10 @@ class AwgApple(ConanFile):
     # archive as tribe.21 (no Go change). tribe.21 was built into dev builds only (dea025cda), never shipped.
     # tribe.24: tribe.22 (patches, Swift sources, Go archive inputs unchanged) + path_ms, the Scanner row's
     # device -> server latency (owner question 12.12): core 0017 (the dial timer) and engine 0016
-    # (tribescan/pathtime.go), both shared in ../amnezia-libxray/patches. tribe.23 is the deps refresh of fork PR #32,
-    # never these inputs: whichever lands second takes a new number with both changes.
-    version = "3.1.5-tribe.24"
+    # (tribescan/pathtime.go), both shared in ../amnezia-libxray/patches.
+    # tribe.23 (11.12.2026, fork PR #32): tribe.22 byte for byte built with Go 1.27.5 (the 1.27 line's security release).
+    # tribe.25 (release 152): tribe.24 built with Go 1.27.5 - one version with both changes.
+    version = "3.1.5-tribe.25"
     settings = "os", "arch", "compiler"
 
     # Upstream wrapper version (the version's prefix) -> its archive, its tag commit and the AWG core the
@@ -181,6 +182,8 @@ class AwgApple(ConanFile):
     _xray_pins["3.1.5-tribe.21"] = _xray_pins["3.1.4-tribe.20"]
     # tribe.22 = tribe.21 + adapter patch 0019 and TribeRoaming.swift (no Go change).
     _xray_pins["3.1.5-tribe.22"] = _xray_pins["3.1.5-tribe.21"]
+    # tribe.23 = tribe.22 on Go 1.27.5; core and shared patches identical.
+    _xray_pins["3.1.5-tribe.23"] = dict(_xray_pins["3.1.5-tribe.22"], go="1.27.5")
     # tribe.24 = tribe.22 + core 0017 + engine 0016 (path_ms); everything else identical.
     _xray_pins["3.1.5-tribe.24"] = dict(_xray_pins["3.1.5-tribe.22"],
                                         core_patches=_xray_pins["3.1.5-tribe.22"]["core_patches"]
@@ -188,6 +191,8 @@ class AwgApple(ConanFile):
                                         engine_patches=_xray_pins["3.1.5-tribe.22"]["engine_patches"]
                                         + ("0016-tribe-scan-path-ms.patch",),
                                         dial_timing=True)
+    # tribe.25 = tribe.24 on Go 1.27.5 (release 152).
+    _xray_pins["3.1.5-tribe.25"] = dict(_xray_pins["3.1.5-tribe.24"], go="1.27.5")
 
     @property
     def _pins(self):

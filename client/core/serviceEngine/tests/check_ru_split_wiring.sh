@@ -452,8 +452,8 @@ P2="$CLIENT/../recipes/awg-android/patches/0002-tribe-userspace-direct-split.pat
 grep -qF '+	tun = wrapDirectSplitIfEnabled(tun, logger.Verbosef)' "$P2" || bad "R14: awgTurnOn wraps the TUN (patch 0002)"
 dig="$( (sha256sum "$P2" 2>/dev/null || shasum -a 256 "$P2") | cut -d' ' -f1)"
 grep -qF "\"$dig\"" "$CLIENT/../recipes/awg-android/conanfile.py" || bad "R14: the recipe pins the digest of patch 0002"
-grep -qF 'self.requires("awg-android/3.1.20260814-tribe.4")' "$CLIENT/../conanfile.py" \
-    || bad "R14: the client requires the awg-android version with patch 0002"
+grep -qF 'self.requires("awg-android/3.1.20260814-tribe.5")' "$CLIENT/../conanfile.py" \
+    || bad "R14: the client requires the awg-android version with patch 0002 (tribe.5: + core v3.1.20261116, release 152)"
 
 [ "$fail" -eq 0 ] && echo "ru split wiring: OK"
 exit "$fail"

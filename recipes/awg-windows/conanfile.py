@@ -8,8 +8,14 @@ import os
 
 class AwgWindows(ConanFile):
     name = "awg-windows"
-    version = "3.1.20260814-tribe.1"
+    # tribe.2: tribe.1 with amneziawg-go v3.1.20261116 (the core macOS, Linux and iOS already ship: timer race,
+    # junk validation, the first packet after a UAPI set of S4 kept; no wire change) and Go 1.26.12.
+    # amneziawg-windows has no newer tag, so the wrapper stays v3.1.20260814 and only its Go core moves.
+    version = "3.1.20260814-tribe.2"
     _upstream_version = "3.1.20260814"
+    _AWG_GO_V3_REQ = "github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116"
+    # sum.golang.org: the module's h1 (the go.mod h1 is the same as v3.1.20260814's).
+    _AWG_GO_V3_H1 = "h1:/LZYudfChLgd1qmfKR9gaNg1z4xBW9hyS+Ij0MJNVzo="
     settings = "os", "arch"
 
     @property
@@ -57,7 +63,7 @@ class AwgWindows(ConanFile):
 
     def build_requirements(self):
         self.tool_requires("mingw-builds/15.1.0")
-        self.tool_requires("go/1.26.0")
+        self.tool_requires("go/1.26.12")
 
     def requirements(self):
         self.requires("wintun/[*]")
@@ -69,10 +75,10 @@ class AwgWindows(ConanFile):
         for filename in ("go.mod", "go.sum"):
             replace_in_file(self, os.path.join(self.source_folder, filename),
                 "github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20260814",
-                "github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20260828", strict=True)
+                self._AWG_GO_V3_REQ, strict=True)
         replace_in_file(self, os.path.join(self.source_folder, "go.sum"),
             "h1:l2AhBD+sFycU8Im81n/bZORMxW7fWtlZJEuJ4Hh0+z0=",
-            "h1:D8d8gGvwXcTxUIsE4z6F6vjy4/VZddu95vMNtOygh1c=", strict=True)
+            self._AWG_GO_V3_H1, strict=True)
         
     def generate(self):
         tc = AutotoolsToolchain(self)

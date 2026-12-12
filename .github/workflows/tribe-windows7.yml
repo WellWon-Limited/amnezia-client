@@ -98,7 +98,7 @@ jobs:
         $t = Join-Path $env:RUNNER_TEMP 'selftest'
         $goOut = Join-Path $t 'go-outputs.tsv'
         New-Item -ItemType Directory -Force -Path $t | Out-Null
-        Set-Content -Path $goOut -Value "go.exe go1.26.11"
+        Set-Content -Path $goOut -Value "go.exe go1.26.12"
         # The stock control names its own version, so only the missing go-legacy-win7 runtime can fail it.
         $goOutStock = Join-Path $t 'go-outputs-stock.tsv'
         Set-Content -Path $goOutStock -Value "go.exe go1.26.0"
@@ -122,7 +122,7 @@ jobs:
         # Go: the stock toolchain's go.exe must fail (its runtime needs Windows 10), go-legacy-win7's must pass.
         $goData = Get-Content recipes/go/conandata.yml -Raw
         foreach ($case in @(@{n='go-stock'; url='https://go.dev/dl/go1.26.0.windows-amd64.zip'; root='go'; c=1; outs=$goOutStock},
-                            @{n='go-legacy'; url='https://github.com/thongtech/go-legacy-win7/releases/download/v1.26.11-1/go-legacy-win7-1.26.11-1.windows_amd64.zip'; root='go-legacy-win7'; c=0; outs=$goOut})) {
+                            @{n='go-legacy'; url='https://github.com/thongtech/go-legacy-win7/releases/download/v1.26.12-1/go-legacy-win7-1.26.12-1.windows_amd64.zip'; root='go-legacy-win7'; c=0; outs=$goOut})) {
           $m = [regex]::Match($goData, [regex]::Escape($case.url) + '"\s*\r?\n\s*sha256: "([0-9a-f]{64})"')
           if (-not $m.Success) { throw "no pinned sha256 for $($case.url) in recipes/go/conandata.yml" }
           $zip = Join-Path $t "$($case.n).zip"
@@ -298,14 +298,14 @@ jobs:
         $text = Get-Content $log -Raw
         $at = $text.IndexOf('======== Computing dependency graph')
         if ($at -lt 0) { throw 'no Conan dependency graph in the configure log' }
-        $text = $text.Substring($at)  # recipe exports above print stock go/1.26.0# and go/1.27.4# too
-        foreach ($want in 'go/1.26.11-win7.1#', 'go/1.27.4-win7.1#') {
+        $text = $text.Substring($at)  # recipe exports above print the stock go/<version># lines too
+        foreach ($want in 'go/1.26.12-win7.1#', 'go/1.27.5-win7.1#') {
           if (-not $text.Contains($want)) { throw "the Conan graph does not use $want" }
         }
-        foreach ($stock in 'go/1.26.0#', 'go/1.27.4#') {
+        foreach ($stock in 'go/1.26.0#', 'go/1.27.4#', 'go/1.26.12#', 'go/1.27.5#') {
           if ($text.Contains($stock)) { throw "the Conan graph resolved stock $stock" }
         }
-        Write-Host 'OK   Go parts built by go-legacy-win7 (go/1.26.11-win7.1, go/1.27.4-win7.1); no stock Go in the graph'
+        Write-Host 'OK   Go parts built by go-legacy-win7 (go/1.26.12-win7.1, go/1.27.5-win7.1); no stock Go in the graph'
 
     - name: 'Build'
       shell: pwsh

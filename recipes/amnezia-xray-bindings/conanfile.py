@@ -35,15 +35,21 @@ class AmneziaXrayBindings(ConanFile):
     # (per-instance dialer state and the probe's own socket protector, applied to a local copy of the
     # pinned core that replaces it).
     # tribe.3: tribe.1 + path_ms, the Scanner row's device -> server latency (owner question 12.12): core 0017
-    # (the dial timer) and engine 0016 (tribescan/pathtime.go), shared in ../amnezia-libxray/patches. Rebuilding
-    # tribe.1: set `version` back to it (_patches_by_version keeps its lists). tribe.2 is the deps refresh of fork PR #32,
-    # never these inputs: whichever lands second takes a new number with both changes.
-    version = "1.4.0-tribe.3"
+    # (the dial timer) and engine 0016 (tribescan/pathtime.go), shared in ../amnezia-libxray/patches.
+    # tribe.2 (11.12.2026, fork PR #32): tribe.1 built with Go 1.27.5, the 1.27 line's security release.
+    # tribe.4 (release 152): tribe.3 built with Go 1.27.5 - one version with both changes. Rebuilding an older one: set
+    # `version` back to it (_go_versions and _patches_by_version keep its inputs).
+    version = "1.4.0-tribe.4"
     settings = "os", "arch", "compiler"
 
     _upstream_version = "1.4.0"
     _xray_core_version = "1.261101.0"
-    _go_version = "1.27.4"
+    _go_versions = {"1.4.0-tribe.1": "1.27.4", "1.4.0-tribe.2": "1.27.5",
+                    "1.4.0-tribe.3": "1.27.4", "1.4.0-tribe.4": "1.27.5"}
+
+    @property
+    def _go_version(self):
+        return self._go_versions[str(self.version)]
     # Shared with awg-apple / amnezia-libxray (../amnezia-libxray/patches), per version.
     _patches_by_version = {
         "1.4.0-tribe.1": (("0011-xray-core-261101-instance-dialer-state.patch",),
@@ -53,6 +59,8 @@ class AmneziaXrayBindings(ConanFile):
                           ("0012-tribe-scan-engine.patch",
                            "0016-tribe-scan-path-ms.patch")),
     }
+    _patches_by_version["1.4.0-tribe.2"] = _patches_by_version["1.4.0-tribe.1"]
+    _patches_by_version["1.4.0-tribe.4"] = _patches_by_version["1.4.0-tribe.3"]
 
     @property
     def _core_patches(self):

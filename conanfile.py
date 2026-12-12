@@ -19,7 +19,8 @@ class AmneziaVPN(ConanFile):
 
         if has_service:
             if os == "Windows":
-                self.requires("awg-windows/3.1.20260814-tribe.1")
+                # tribe.2: amneziawg-go v3.1.20261116 (the core of macOS / Linux / iOS), Go 1.26.12.
+                self.requires("awg-windows/3.1.20260814-tribe.2")
                 self.requires("tap-windows6/9.27.0")
                 self.requires("win-split-tunnel/1.2.5.0")
                 self.requires("wintun/0.14.1")
@@ -29,12 +30,12 @@ class AmneziaVPN(ConanFile):
                 # the same source pin the iOS package (awg-apple tribe.21) builds.
                 self.requires("awg-go/3.1.20261116", options={"tribe_probe": os == "Macos"})
 
-            # AVPN: 1.4.0 sources, Xray core amnezia-xray-core v1.261101.0 (Go 1.27.4).
-            # tribe.3: tribe.1 + path_ms, the Scanner row's device -> server latency (core 0017, engine 0016; tribe.2 is
-            # the deps refresh of fork PR #32 - whichever lands second takes a new number with both changes).
-            self.requires("amnezia-xray-bindings/1.4.0-tribe.3")
+            # AVPN: 1.4.0 sources, Xray core amnezia-xray-core v1.261101.0.
+            # tribe.4 (release 152): tribe.3 (path_ms, core 0017 + engine 0016, fork PR #34) built with Go 1.27.5 (fork
+            # PR #32's tribe.2 = tribe.1 on Go 1.27.5); one version carries both.
+            self.requires("amnezia-xray-bindings/1.4.0-tribe.4")
             self.requires("tun2socks/2.6.0")
-            self.requires("openvpn/2.7.0")
+            self.requires("openvpn/2.7.10")
             # AVPN: the one pinned, cut geo pair (v2fly, tags private/category-ru/tiktok/
             # speedtest/youtube + private/ru); installed next to Tribe-service on every desktop OS
             # (service/server/CMakeLists.txt). It replaces v2ray-rules-dat (Loyalsoldier), whose
@@ -62,9 +63,9 @@ class AmneziaVPN(ConanFile):
             # tribe.15: tribe.14 + the probe engine's host limits (in-app probe host). tribe.14: tribe.12 (Xray core amnezia-xray-core v1.261101.0 on Go 1.27.4, LibXrayTribeHTTP,
             # FreeOSMemory loop once per process, the Scanner's probe engine) + the tunnel-side data
             # watch (patches 0012 and 0016).
-            # tribe.24: tribe.22 + path_ms, the Scanner row's device -> server latency (core 0017, engine 0016; tribe.23
-            # is the deps refresh of fork PR #32 - whichever lands second takes a new number with both changes).
-            self.requires("awg-apple/3.1.5-tribe.24")
+            # tribe.25 (release 152): tribe.24 (tribe.22 + path_ms, core 0017 + engine 0016, fork PR #34) built with
+            # Go 1.27.5 (fork PR #32's tribe.23 = tribe.22 on Go 1.27.5); one version carries both.
+            self.requires("awg-apple/3.1.5-tribe.25")
             # Cut geo pair, shipped as appex resources and passed as datDir.
             self.requires("tribe-xray-geo/1.0.0")
             self.requires("hev-socks5-tunnel/2.15.0-tribe.2", options={"as_framework": True})
@@ -74,17 +75,20 @@ class AmneziaVPN(ConanFile):
             # tribe.3: tribe.2 (core v1.261101.0, root TribeOutboundStatsJSON, no geo in the AAR) +
             # the Scanner's probe engine (TribeScanMessage / TribeScanStopAll / TribeScanSetProtector).
             # tribe.5: tribe.3 + core 0015 (the VLESS outbound decides its splice flag before it dials; data race).
-            # tribe.6: tribe.5 + path_ms, the Scanner row's device -> server latency (core 0017, engine 0016; tribe.4 is
-            # the deps refresh of fork PR #32 - whichever lands second takes a new number with both changes).
-            self.requires("amnezia-libxray/1.0.3-tribe.6")
+            # tribe.6: tribe.5 + path_ms, the Scanner row's device -> server latency (core 0017, engine 0016, fork PR #34).
+            # tribe.7 (release 152): tribe.6 built with Go 1.27.5 (fork PR #32), its own artifact lock.
+            self.requires("amnezia-libxray/1.0.3-tribe.7")
             # Cut geo pair, packed as APK assets tribe-geo/ and installed on disk by Xray.kt as datDir.
             self.requires("tribe-xray-geo/1.0.0")
             # AVPN tribe.2: tribe.1 + the userspace RU split (patch 0002, off unless the session asks for it - §28-A);
-            # tribe.4: + the split's TCP failures counted by cause in its stats line (audit 12.12, F10).
-            self.requires("awg-android/3.1.20260814-tribe.4")
+            # tribe.4: + the split's TCP failures counted by cause in its stats line (audit 12.12, F10);
+            # tribe.5 (release 152): tribe.4 + amneziawg-go v3.1.20261116 and Go 1.26.12 (fork PR #32's tribe.3), the core
+            # moved after every Tribe patch.
+            self.requires("awg-android/3.1.20260814-tribe.5")
             self.requires("openvpn-pt-android/1.0.0")
 
         # expicitly use libssh@amnezia to prevent it from being downloaded from conan-center
         self.requires("libssh/0.11.3@amnezia")
-        self.requires("openssl/3.6.2")
+        # OpenSSL 3.5 LTS (3.6 is end of life since 2026-11-01; recipes/openssl/conanfile.py).
+        self.requires("openssl/3.5.10")
         self.requires("zlib/1.3.2")

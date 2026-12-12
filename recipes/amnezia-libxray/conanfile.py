@@ -45,7 +45,9 @@ class AmneziaLibxray(ConanFile):
     # received byte) and engine 0016 (tribescan/pathtime.go: the probe's first proxy socket gives path_ms in the data
     # item). tribe.4 is the deps refresh of fork PR #32 (Go 1.27.5): whichever lands second takes a new number with both
     # changes and a new lock. Rebuilding tribe.5 / tribe.3: set `version` back to it.
-    version = "1.0.3-tribe.6"
+    # tribe.7 (release 152): tribe.6 built with Go 1.27.5 (fork PR #32's toolchain; its tribe.4 lacked core 0015 and was
+    # dropped). Same sources, patches, core, NDK and javac as tribe.6; its own lock.
+    version = "1.0.3-tribe.7"
     settings = "os", "arch", "compiler"
 
     # Core + Go per version (absent = tribe.1: the upstream go.mod pin v1.260728.0, Go 1.26.0).
@@ -117,6 +119,12 @@ class AmneziaLibxray(ConanFile):
         # Two clean Conan homes at different paths, JDK 17 and NDK 27.0.11718014, gave these bytes (2026-12-12, the
         # ci-build tribe.5 inputs + core 0017 + engine 0016); a third build passed package() against the lock.
         artifact_sha256="afa635be20bbfcc515f2586c5221d4da288594f9108fbb7b13c82604b0dd38b9",
+    )
+    # tribe.7 = tribe.6 on Go 1.27.5; the lock is its own (Go changes the bytes): set from two clean Conan homes.
+    _pins_by_version["1.0.3-tribe.7"] = dict(
+        _pins_by_version["1.0.3-tribe.6"],
+        go="1.27.5",
+        artifact_sha256=None,
     )
     # Every ABI gomobile emits; the app's deploy/build.sh ships the same four.
     _android_abis = ("arm64-v8a", "armeabi-v7a", "x86", "x86_64")

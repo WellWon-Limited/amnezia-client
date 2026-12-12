@@ -5,7 +5,9 @@ Upstream `amnezia-xray-bindings` v1.4.0 (the desktop service's Xray: `amnezia_xr
 `amnezia-xray-core` v1.261101.0 (Go 1.27.4) and, in `1.4.0-tribe.1`, the Scanner's
 probe engine; `1.4.0-tribe.3` adds `path_ms` (the Scanner row's device -> server latency: core
 `0017-xray-core-261101-dial-timing.patch` and engine `0016-tribe-scan-path-ms.patch`, both in
-`../amnezia-libxray/patches`, applied after 0011 / 0012; gate `TestTribeDialTiming*`).
+`../amnezia-libxray/patches`, applied after 0011 / 0012; gate `TestTribeDialTiming*`). `1.4.0-tribe.2` (11.12.2026) is
+tribe.1 byte for byte built with Go 1.27.5 (security release); `1.4.0-tribe.4` (release 152) is tribe.3 built with Go
+1.27.5 - the version the app requires.
 
 ## Build
 
