@@ -11,9 +11,11 @@
 #include "logger.h"
 #include "networkwatcherimpl.h"
 #include "platforms/windows/windowsutils.h"
+#include "daemon/daemon.h"  // AVPN (F8): avpn::tribeDaemonSessionNetworkWatch - the session's server switch
 
 #pragma comment(lib, "Wlanapi.lib")
 #pragma comment(lib, "windowsapp.lib")
+#pragma comment(lib, "iphlpapi.lib")  // AVPN (F8)
 
 namespace {
 Logger logger("WindowsNetworkWatcher");
@@ -26,6 +28,11 @@ WindowsNetworkWatcher::WindowsNetworkWatcher(QObject* parent)
 
 WindowsNetworkWatcher::~WindowsNetworkWatcher() {
   MZ_COUNT_DTOR(WindowsNetworkWatcher);
+
+  if (m_routeNotify) {
+    CancelMibChangeNotify2(m_routeNotify);  // AVPN (F8): waits for a callback in flight
+    m_routeNotify = nullptr;
+  }
 
   if (m_wlanHandle) {
     WlanCloseHandle(m_wlanHandle, nullptr);
@@ -40,9 +47,7 @@ LRESULT WindowsNetworkWatcher::PowerWndProcCallback(HWND hwnd, UINT uMsg, WPARAM
   }
   switch (uMsg) {
   case WM_POWERBROADCAST:
-    if (wParam == PBT_APMRESUMESUSPEND) {
-        emit obj->wakeup();
-    }
+    obj->powerEvent(static_cast<unsigned int>(wParam));  // AVPN (F8): windowsnetworkpolicy.h powerEventWakes
     break;
   default:
     return DefWindowProc(hwnd, uMsg, wParam, lParam);
@@ -53,6 +58,11 @@ LRESULT WindowsNetworkWatcher::PowerWndProcCallback(HWND hwnd, UINT uMsg, WPARAM
 void WindowsNetworkWatcher::initialize() {
   logger.debug() << "initialize";
 
+  // AVPN (F8): the route watch and the power window do not depend on WLAN - a PC on a cable may have no WLAN service,
+  // and before F8 it then had no wake signal at all. With the server switch off their events change nothing
+  // (powerEvent keeps the rule before, including "no WLAN = no wake").
+  startRouteWatch();
+  createPowerWindow();
 
   DWORD negotiatedVersion;
   if (WlanOpenHandle(2, nullptr, &negotiatedVersion, &m_wlanHandle) !=
@@ -69,7 +79,13 @@ void WindowsNetworkWatcher::initialize() {
     WindowsUtils::windowsLog("Failed to register a wlan callback");
     return;
   }
+  m_wlanReady = true;
 
+  logger.debug() << "callback registered";
+}
+
+// AVPN (F8): the power window of upstream, created whether or not WLAN is there (see initialize).
+void WindowsNetworkWatcher::createPowerWindow() {
   const wchar_t* className = L"PowerMonitorClass";
   WNDCLASS wc = { 0 };
   wc.lpfnWndProc = &WindowsNetworkWatcher::PowerWndProcCallback;
@@ -88,8 +104,91 @@ void WindowsNetworkWatcher::initialize() {
     return;
   }
   SetWindowLongPtr(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+}
 
-  logger.debug() << "callback registered";
+// AVPN (F8, reliability audit 12.12.2026) ------------------------------------------------------------------------
+namespace {
+// Our own tunnel adapter (WireguardUtilsWindows::s_interfaceName()); also skipped as a virtual interface type.
+const wchar_t* kOwnTunnelAlias = L"TribeVPN";
+
+void CALLBACK routeChangeNotified(PVOID context, PMIB_IPFORWARD_ROW2 row, MIB_NOTIFICATION_TYPE type) {
+  Q_UNUSED(type);
+  if (row && row->DestinationPrefix.PrefixLength != 0) {
+    return;  // only default routes can move the physical default route
+  }
+  auto* watcher = static_cast<WindowsNetworkWatcher*>(context);
+  QMetaObject::invokeMethod(watcher, [watcher]() { watcher->routeNotified(); }, Qt::QueuedConnection);
+}
+}  // namespace
+
+void WindowsNetworkWatcher::startRouteWatch() {
+  m_routeDebounce.setSingleShot(true);
+  m_routeDebounce.setInterval(1500);  // a cable or adapter change comes as a burst of route events
+  connect(&m_routeDebounce, &QTimer::timeout, this, [this]() { evaluateRoutes(); });
+  const DWORD rc = NotifyRouteChange2(AF_INET, routeChangeNotified, this, FALSE, &m_routeNotify);
+  if (rc != NO_ERROR) {
+    logger.warning() << "NotifyRouteChange2 failed:" << rc;
+    m_routeNotify = nullptr;
+  }
+}
+
+void WindowsNetworkWatcher::routeNotified() { m_routeDebounce.start(); }
+
+void WindowsNetworkWatcher::evaluateRoutes() {
+  if (!avpn::tribeDaemonSessionNetworkWatch()) {
+    m_routeWatch = avpn::RouteWatchState{};  // off or no session: the next session starts from a fresh baseline
+    return;
+  }
+  QList<avpn::DefaultRouteRow> rows;
+  PMIB_IPFORWARD_TABLE2 table = nullptr;
+  if (GetIpForwardTable2(AF_INET, &table) == NO_ERROR && table) {
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+      const MIB_IPFORWARD_ROW2& r = table->Table[i];
+      if (r.DestinationPrefix.PrefixLength != 0) {
+        continue;
+      }
+      avpn::DefaultRouteRow row;
+      row.luid = r.InterfaceLuid.Value;
+      MIB_IF_ROW2 ifRow = {};
+      ifRow.InterfaceLuid = r.InterfaceLuid;
+      if (GetIfEntry2(&ifRow) == NO_ERROR) {
+        row.ifType = ifRow.Type;
+        row.interfaceUp = ifRow.OperStatus == IfOperStatusUp;
+      } else {
+        row.interfaceUp = false;
+      }
+      MIB_IPINTERFACE_ROW ipRow;
+      InitializeIpInterfaceEntry(&ipRow);
+      ipRow.Family = AF_INET;
+      ipRow.InterfaceLuid = r.InterfaceLuid;
+      const ULONG ifMetric = GetIpInterfaceEntry(&ipRow) == NO_ERROR ? ipRow.Metric : 0;
+      row.metric = r.Metric + ifMetric;
+      char hop[INET_ADDRSTRLEN] = {0};
+      InetNtopA(AF_INET, &r.NextHop.Ipv4.sin_addr, hop, sizeof(hop));
+      row.nextHop = QString::fromLatin1(hop);
+      rows << row;
+    }
+    FreeMibTable(table);
+  }
+  NET_LUID own = {};
+  const quint64 ownLuid =
+      ConvertInterfaceAliasToLuid(kOwnTunnelAlias, &own) == NO_ERROR ? own.Value : 0;
+  const QString key = avpn::physicalDefaultRouteKey(rows, ownLuid);
+  if (avpn::routeWatchObserve(m_routeWatch, key)) {
+    logger.info() << "physical default route changed - network change";
+    emit networkChanged(QStringLiteral("route:") + key);
+  }
+}
+
+void WindowsNetworkWatcher::powerEvent(unsigned int event) {
+  const bool paired = avpn::tribeDaemonSessionNetworkWatch();
+  if (!paired && !m_wlanReady) {
+    return;  // before F8 the power window existed only with WLAN registered
+  }
+  if (avpn::powerEventWakes(m_power, event, paired)) {
+    logger.info() << "resume from sleep, event" << event << "paired" << paired;
+    emit wakeup();
+  }
 }
 
 // static

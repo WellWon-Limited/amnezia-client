@@ -14,6 +14,7 @@
 
 #include "leakdetector.h"
 #include "logger.h"
+#include "tribesessionflags.h"  // AVPN (F8): the session's server switches from the app
 #include "serverswitchpolicy.h"  // AVPN (awg audit 25.11.2026): what an in-place server switch cannot change
 #ifdef Q_OS_MACOS
 #  include "../platforms/macos/daemon/splitdnsresolverfiles.h" // AVPN (Tribe split-DNS)
@@ -525,6 +526,8 @@ bool Daemon::parseConfig(const QJsonObject& obj, InterfaceConfig& config) {
   config.m_splitDnsServer = obj.value("splitDnsServer").toString();
 
   config.m_killSwitchEnabled = QVariant(obj.value("killSwitchOption").toString()).toBool();
+  // AVPN (F8): the session's server switches (tribesessionflags.h); absent = off.
+  config.m_tribeNetworkWatch = avpn::parseTribeSessionFlags(obj).networkWatch;
 
   if (const auto jc = obj.value("Jc"); !jc.isUndefined()) {
     config.m_junkPacketCount = jc.toString();
@@ -785,6 +788,13 @@ int avpn::tribeScanDaemonLivePeer(QString* publicKey, QString* endpoint) {
   }
   return s_daemon->liveTunnelPeer(publicKey, endpoint) ? 1 : 0;
 }
+
+// AVPN (F8)
+bool Daemon::sessionNetworkWatch() const {
+  return !m_connections.isEmpty() && m_connections.first().m_config.m_tribeNetworkWatch;
+}
+
+bool avpn::tribeDaemonSessionNetworkWatch() { return s_daemon && s_daemon->sessionNetworkWatch(); }
 
 QJsonObject Daemon::getStatus() {
   Q_ASSERT(wgutils() != nullptr);

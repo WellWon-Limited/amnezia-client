@@ -89,6 +89,7 @@ bool WindowsTunnelService::isRunning() {
 void WindowsTunnelService::timeout() {
   if (m_service == nullptr) {
     logger.error() << "The service doesn't exist";
+    m_lastEnd = avpn::TunnelServiceEnd::Unknown;  // AVPN (F8)
     emit backendFailure();
     return;
   }
@@ -96,6 +97,7 @@ void WindowsTunnelService::timeout() {
   SERVICE_STATUS status;
   if (!QueryServiceStatus((SC_HANDLE)m_service, &status)) {
     WindowsUtils::windowsLog("Failed to retrieve the service status");
+    m_lastEnd = avpn::TunnelServiceEnd::Unknown;  // AVPN (F8)
     emit backendFailure();
     return;
   }
@@ -105,7 +107,12 @@ void WindowsTunnelService::timeout() {
     return;
   }
 
-  logger.debug() << "The service is not active";
+  // AVPN (F8, 12.12.2026): a crash is told apart from a stop (tunnelserviceend.h); the daemon names it to the app.
+  m_lastEnd = avpn::classifyTunnelServiceEnd(true, status.dwCurrentState, status.dwWin32ExitCode,
+                                             status.dwServiceSpecificExitCode);
+  logger.warning() << "The service is not active: state" << status.dwCurrentState << "exit"
+                   << status.dwWin32ExitCode << "specific" << status.dwServiceSpecificExitCode << "->"
+                   << avpn::tunnelServiceEndName(m_lastEnd);
   emit backendFailure();
 }
 

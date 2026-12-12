@@ -56,6 +56,9 @@ class Daemon : public QObject {
   // with its peer public key (base64) and endpoint ("ip:port", "[ip6]:port") as configured.
   bool liveTunnelPeer(QString* publicKey, QString* endpoint) const;
 
+  // AVPN (F8): the live session's server switch network_watch_windows (tribesessionflags.h); false without a session.
+  bool sessionNetworkWatch() const;
+
  signals:
   void connected(const QString& pubkey);
   /**
@@ -117,5 +120,11 @@ class Daemon : public QObject {
   QHash<IPAddress, int> m_excludedAddrSet;
   QTimer m_handshakeTimer;
 };
+
+namespace avpn {
+// AVPN (F8): read by the service's network watcher (windowsnetworkwatcher.cpp) on the daemon's thread; false when no
+// daemon or no session.
+bool tribeDaemonSessionNetworkWatch();
+}  // namespace avpn
 
 #endif  // DAEMON_H

@@ -44,6 +44,7 @@ class InterfaceConfig {
   QStringList m_splitDnsSuffixes; // AVPN (Tribe split-DNS): RU-суффиксы → отдельный резолвер (macOS /etc/resolver)
   QString m_splitDnsServer;       // AVPN (Tribe split-DNS): адрес RU-резолвера (Яндекс 77.88.8.8)
   bool m_killSwitchEnabled;
+  bool m_tribeNetworkWatch = false; // AVPN (F8): server switch network_watch_windows for this session (tribesessionflags.h)
 #if defined(MZ_ANDROID) || defined(MZ_IOS)
   QString m_installationId;
 #endif
