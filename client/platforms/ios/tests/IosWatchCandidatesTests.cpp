@@ -214,21 +214,47 @@ static void ageCut()
 // a proof - so a proof is offered only if it is still inside the window when the lease that carries it lapses.
 static void leaseCut()
 {
+    // Followup R1: the only spare, proven 20 h ago, is still offered - under a lease cut to the end of its proof
+    // (4 h), so a server that dies an hour later is still left for it.
+    Fixture one = baseFixture();
+    one.add(awgNode(QStringLiteral("19"), QStringLiteral("US"), QStringLiteral("us2.example.net")), working(20 * kHour));
+    one.in.leaseMs = 6 * kHour;
+    WatchCandidatePick p = pickWatchCandidates(one.in);
+    CHECK(ids(p) == QStringList{QStringLiteral("19")}, "the only spare, 20 h old, is offered");
+    CHECK(p.leaseUntilMs == kNow + 4 * kHour, "under a lease that ends with its proof");
+
     Fixture f = baseFixture();
     f.add(awgNode(QStringLiteral("18"), QStringLiteral("SE"), QStringLiteral("se1.example.net")), working(24 * kHour - 60000));
     f.add(awgNode(QStringLiteral("19"), QStringLiteral("US"), QStringLiteral("us2.example.net")), working(17 * kHour));
-    WatchCandidatePick p = pickWatchCandidates(f.in);
-    CHECK(ids(p).size() == 2, "no lease given: the window is measured at the write (as before)");
+    p = pickWatchCandidates(f.in);
+    CHECK(ids(p).size() == 2 && p.leaseUntilMs == 0, "no lease given: the window is measured at the write (as before)");
     f.in.leaseMs = 6 * kHour;
     p = pickWatchCandidates(f.in);
-    CHECK(ids(p) == QStringList{QStringLiteral("19")}, "a 23 h 59 min proof lapses inside a 6 h lease: not offered");
-    CHECK(p.tooOld == 1, "it is counted as too old");
-    f.in.leaseMs = 7 * kHour + 1;
+    CHECK(ids(p) == QStringList{QStringLiteral("19")} && p.leaseUntilMs == 0,
+          "the 17 h proof lasts the 6 h lease: it goes under the server's lease; the 23 h 59 min one lapses inside it");
+    CHECK(p.tooOld == 1, "the 23 h 59 min proof is counted as too old");
+    f.in.leaseMs = 10 * kHour;
     p = pickWatchCandidates(f.in);
-    CHECK(ids(p).isEmpty() && p.tooOld == 2 && p.why == QLatin1String("none_proven"), "17 h + a 7 h lease passes 24 h: nothing");
+    CHECK(ids(p) == QStringList{QStringLiteral("19")} && p.leaseUntilMs == kNow + 7 * kHour,
+          "none lasts a 10 h lease: only the freshest goes, under a lease that ends with its proof (7 h)");
+
+    // One spare lasts the whole lease: the server's lease stands, the ones that would lapse inside it are left out.
+    f.add(awgNode(QStringLiteral("20"), QStringLiteral("FI"), QStringLiteral("fi3.example.net")), working(kHour));
+    f.in.leaseMs = 8 * kHour;
+    p = pickWatchCandidates(f.in);
+    CHECK(ids(p) == QStringList{QStringLiteral("20")} && p.leaseUntilMs == 0, "a fresh spare keeps the full lease; older ones lapse inside it");
+    CHECK(p.tooOld == 2, "both lapsing proofs counted as too old");
+
     f.in.leaseMs = -5;
     p = pickWatchCandidates(f.in);
-    CHECK(ids(p).size() == 2, "a negative lease is no lease");
+    CHECK(ids(p).size() == 3 && p.leaseUntilMs == 0, "a negative lease is no lease");
+
+    // Never a proof that has already left the window.
+    Fixture old = baseFixture();
+    old.add(awgNode(QStringLiteral("18"), QStringLiteral("SE"), QStringLiteral("se1.example.net")), working(25 * kHour));
+    old.in.leaseMs = 6 * kHour;
+    p = pickWatchCandidates(old.in);
+    CHECK(ids(p).isEmpty() && p.leaseUntilMs == 0 && p.why == QLatin1String("none_proven"), "an expired proof: nothing, no cap");
 }
 
 // Review 12.12 (Neon F2): after an adopted switch the plan is rewritten at once; the node the extension has just left
@@ -322,6 +348,14 @@ static void planCarriesThem()
     CHECK(arr.size() == 1 && arr.at(0).toObject().value(QStringLiteral("node_id")).toInt() == 18,
           "the plan writes the picked spare with its integer node id");
     CHECK(json.value(QStringLiteral("switch_lease_until_ms")).toDouble() > double(kNow), "a lease is written with the spares");
+    Fixture o = baseFixture();
+    o.add(awgNode(QStringLiteral("19"), QStringLiteral("US"), QStringLiteral("us2.example.net")), working(20 * kHour));
+    o.in.leaseMs = 6 * kHour;
+    const WatchCandidatePick capped = pickWatchCandidates(o.in);
+    plan.candidates = capped.candidates;
+    plan.switchLeaseCapMs = capped.leaseUntilMs;
+    CHECK(qint64(buildWatchPlan(plan).value(QStringLiteral("switch_lease_until_ms")).toDouble()) == kNow + 4 * kHour,
+          "the written lease ends with the offered proof");
     plan.watchSwitch = false;
     CHECK(buildWatchPlan(plan).value(QStringLiteral("candidates")).toArray().isEmpty(), "switch off: the plan drops them anyway");
 }

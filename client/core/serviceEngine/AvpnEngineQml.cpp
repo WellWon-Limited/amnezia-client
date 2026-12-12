@@ -4503,19 +4503,16 @@ void AvpnEngineQml::writeTunnelWatchPlan(const char *why, const QString &leftNod
         if (!leftNodeId.isEmpty())
             ci.excluded.insert(leftNodeId); // the node the extension has just left for want of data
         // The session is the node the tunnel stands on, whatever its health now: a node that turned degraded (or
-        // left the pool) is exactly the one the spares are for. Absent from the pool - session_unknown, no spares.
+        // left the subscription) is exactly the one the spares are for. Never listed in this process - session_unknown.
         ci.sessionPathId = in.sessionNodeId;
         ci.choice = m_engine.userChoice();
         ci.mode = m_engine.transportMode();
         const QString network = m_engine.network().local;
         const avpn::path::PathLedger ledger = avpn::path::PathLedger::fromJson(m_engine.pathLedgerJson());
+        const avpn::SubscriptionNode *sessionNode = nullptr;
         for (const avpn::SubscriptionNode &n : m_engine.candidateNodes()) {
-            if (!in.sessionNodeId.isEmpty() && n.nodeId == in.sessionNodeId && avpn::isSupportedProtoNode(n)) {
-                const avpn::path::PathCandidate sc = avpn::path::pathCandidateFromNode(n);
-                ci.sessionKind = sc.kind;
-                if (sc.kind == avpn::path::PathKind::OwnAwg)
-                    ci.sessionInner = avpn::AwgConfigBuilder::buildInner({}, n, {});
-            }
+            if (!in.sessionNodeId.isEmpty() && n.nodeId == in.sessionNodeId && avpn::isSupportedProtoNode(n))
+                sessionNode = &n;
             // ServiceEngine::poolCandidate's admission for our own AmneziaWG nodes (the only kind switched in place)
             if (!avpn::isSupportedProtoNode(n) || avpn::healthAggregate(n) <= 0.0)
                 continue;
@@ -4527,8 +4524,21 @@ void AvpnEngineQml::writeTunnelWatchPlan(const char *why, const QString &leftNod
             if (c.kind == avpn::path::PathKind::OwnAwg)
                 ci.inners.insert(c.id.id, avpn::AwgConfigBuilder::buildInner({}, n, {}));
         }
+        // A session node the subscription no longer lists (drained, demoted, capped) still carries the session: its
+        // last listed copy in this process describes the interface the tunnel was built with.
+        if (sessionNode)
+            m_watchSessionNode = *sessionNode;
+        else if (!in.sessionNodeId.isEmpty() && m_watchSessionNode.nodeId == in.sessionNodeId)
+            sessionNode = &m_watchSessionNode;
+        if (sessionNode) {
+            const avpn::path::PathCandidate sc = avpn::path::pathCandidateFromNode(*sessionNode);
+            ci.sessionKind = sc.kind;
+            if (sc.kind == avpn::path::PathKind::OwnAwg)
+                ci.sessionInner = avpn::AwgConfigBuilder::buildInner({}, *sessionNode, {});
+        }
         const avpn_ios::WatchCandidatePick pick = avpn_ios::pickWatchCandidates(ci);
         in.candidates = pick.candidates;
+        in.switchLeaseCapMs = pick.leaseUntilMs; // the lease never outlives the proof of a spare it carries
         reliabilityEvent(avpn_ios::watchCandidateJournalLine(pick, QLatin1String(why)));
     }
     in.sanityTargets = avpn::watchPlanSanityTargets(

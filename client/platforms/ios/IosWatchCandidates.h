@@ -31,9 +31,9 @@
 namespace avpn_ios {
 
 // numbers.ios_tw_candidate_proof_max_age_h: how old the newest proof of a path on this network may be for the path
-// to be offered to the extension. Default 24 h, clamped to [1, 168]; a non-number gives the default. The proof must
-// still be inside this window when the plan's switch lease lapses (the app may stay suspended all that time and the
-// extension reads no deadline of its own): with the default 6 h lease a proof is offered while it is at most 18 h old.
+// to be offered to the extension. Default 24 h, clamped to [1, 168]; a non-number gives the default. The app may stay
+// suspended for the whole switch lease and the extension reads no deadline of a proof, so the lease written with the
+// spares never outlives their proofs (pickWatchCandidates: leaseUntilMs).
 inline constexpr double kWatchCandidateProofMaxAgeDefaultH = 24.0;
 inline qint64 watchCandidateProofMaxAgeMs(double hours)
 {
@@ -131,6 +131,9 @@ struct WatchCandidatePick {
     int working = 0;    // own AmneziaWG paths the owner ranks "working" here (before the age and in-place cuts)
     int tooOld = 0;
     int notInPlace = 0;
+    // > 0: the plan's switch lease must end here (the freshest offered proof leaves the window before the lease the
+    // server set would); 0 = the server's lease stands. Carried to WatchPlanInputs::switchLeaseCapMs.
+    qint64 leaseUntilMs = 0;
 };
 
 // The one decision. Empty with a reason when nothing may be offered:
@@ -177,6 +180,12 @@ inline WatchCandidatePick pickWatchCandidates(const WatchCandidateInputs &in)
         s.tried.insert(id);
     s.nowMs = in.nowMs;
     const int sessionNode = avpn::watchPlanNodeId(in.sessionPathId);
+    // Every spare that qualifies now, in the owner's order, with the moment its proof leaves the window.
+    struct Eligible {
+        avpn::WatchPlanCandidate candidate;
+        qint64 proofUntilMs;
+    };
+    QList<Eligible> eligible;
     for (const RankedPath &r : selectPaths(s)) {
         if (r.group != SelectGroup::Working || r.path.kind != PathKind::OwnAwg)
             continue;
@@ -186,8 +195,7 @@ inline WatchCandidatePick pickWatchCandidates(const WatchCandidateInputs &in)
         if (r.view.refused || r.view.inQuarantine || r.view.strength == EvidenceStrength::None)
             continue; // never with a failure or a refusal running (the "working" group has none; kept explicit)
         ++out.working;
-        // still valid when the lease lapses: the extension may use the spare until then without the app
-        if (r.view.lastSuccessMs <= 0 || in.nowMs + std::max<qint64>(0, in.leaseMs) - r.view.lastSuccessMs > in.proofMaxAgeMs) {
+        if (r.view.lastSuccessMs <= 0 || in.nowMs - r.view.lastSuccessMs > in.proofMaxAgeMs) {
             ++out.tooOld;
             continue;
         }
@@ -200,13 +208,30 @@ inline WatchCandidatePick pickWatchCandidates(const WatchCandidateInputs &in)
         if (peer.isEmpty())
             continue;
         bool dup = false;
-        for (const avpn::WatchPlanCandidate &c : out.candidates)
-            dup = dup || avpn::watchPlanNodeId(c.nodeId) == node;
+        for (const Eligible &e : eligible)
+            dup = dup || avpn::watchPlanNodeId(e.candidate.nodeId) == node;
         if (dup)
             continue;
-        out.candidates.append({r.path.id.id, r.path.country, peer});
-        if (out.candidates.size() >= avpn::kWatchPlanMaxCandidates)
-            break;
+        eligible.append({{r.path.id.id, r.path.country, peer}, r.view.lastSuccessMs + in.proofMaxAgeMs});
+    }
+    // The extension reads no deadline of a proof - the plan's switch lease is the only one it obeys, shared by all the
+    // spares. So the lease never outlives the proof of a spare it carries: it ends at the lease the server set when a
+    // spare's proof lasts that long (the spares that do not are left out), otherwise at the end of the freshest proof
+    // (only the freshest spares go, under a lease cut to that moment).
+    qint64 until = 0;
+    if (in.leaseMs > 0 && !eligible.isEmpty()) {
+        const qint64 leaseEnd = in.nowMs + in.leaseMs;
+        for (const Eligible &e : eligible)
+            until = std::max(until, std::min(e.proofUntilMs, leaseEnd));
+        out.leaseUntilMs = until < leaseEnd ? until : 0;
+    }
+    for (const Eligible &e : eligible) {
+        if (until > 0 && e.proofUntilMs < until) {
+            ++out.tooOld;
+            continue;
+        }
+        if (out.candidates.size() < avpn::kWatchPlanMaxCandidates)
+            out.candidates.append(e.candidate);
     }
     out.why = out.candidates.isEmpty() ? QStringLiteral("none_proven") : QStringLiteral("ok");
     return out;

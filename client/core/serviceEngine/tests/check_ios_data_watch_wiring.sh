@@ -360,9 +360,12 @@ has "$plan_fn" 'reliabilityEvent(avpn_ios::watchCandidateJournalLine(pick, QLati
     || bad "A10: every look for spares is journalled"
 # review 12.12 (Neon F1): the session is the node the tunnel stands on whatever its health - resolved before the pool's
 # health admission; (Sol F1) a proof must outlive the plan's own lease; (Neon F2) the node an adopted switch left is excluded
-order "$plan_fn" 'ci.sessionInner = avpn::AwgConfigBuilder::buildInner({}, n, {});' 'avpn::healthAggregate(n) <= 0.0' \
+order "$plan_fn" 'sessionNode = &n;' 'avpn::healthAggregate(n) <= 0.0' \
     && has "$plan_fn" 'ci.sessionPathId = in.sessionNodeId;' \
-    || bad "A10: the session's node is resolved before the health admission of spares"
+    && order "$plan_fn" 'sessionNode = &m_watchSessionNode;' 'ci.sessionInner = avpn::AwgConfigBuilder::buildInner({}, \*sessionNode, {});' \
+    || bad "A10: the session's node is resolved before the health admission of spares, and kept when it leaves the subscription"
+has "$plan_fn" 'in.switchLeaseCapMs = pick.leaseUntilMs;' \
+    || bad "A10: the written lease never outlives the proof of a spare it carries"
 has "$plan_fn" 'ci.leaseMs = avpn::watchPlanNumber(in.numbers, "ios_tw_switch_lease_min")' \
     || bad "A10: a spare's proof is measured against the plan's own switch lease"
 has "$plan_fn" 'ci.excluded.insert(leftNodeId);' \
