@@ -532,6 +532,7 @@ open class AmneziaVpnService : VpnService() {
                     RECONNECTING -> {
                         stopTrafficStatsUpdateJob()
                         stopSendingStatistics()
+                        lastAwgStatistics = null // AVPN (F4, §20a): the old handle's verdict is not the new one's
                         launchServiceWatch() // AVPN (F4, §20a): a rebuild without a deadline is watched too
                     }
 
