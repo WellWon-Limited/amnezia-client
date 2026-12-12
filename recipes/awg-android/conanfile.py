@@ -12,7 +12,9 @@ class AwgAndroid(ConanFile):
     name = "awg-android"
     # tribe.2 = tribe.1 + patch 0002 (Android userspace RU split, CONNECT-INVARIANTS §28-A): off unless Wireguard.kt
     # calls awgSetDirectSplit for a start that carries "directSplit"; without it awgTurnOn gets the TUN untouched.
-    version = "3.1.20260814-tribe.2"
+    # tribe.4 = tribe.2 + per-cause counters of failed direct TCP flows in the stats line (fail_unreach/refused/timeout/
+    # reset/protect/limit/other, app_gone); instrumentation only, the data path is unchanged.
+    version = "3.1.20260814-tribe.4"
     _upstream_version = "3.1.20260814"
     settings = "os", "arch", "build_type", "compiler"
 
@@ -28,10 +30,10 @@ class AwgAndroid(ConanFile):
     _PROTECTED_START_JNI_PATCH_SHA256 = (
         "e923de05300bd80a7c001fcdb5f6aee7e3542db4eb5761fa8b2a86cf6fb7d353"
     )
-    # AVPN (tribe.2): directsplit.go (+ JNI protect bridge, go.mod gVisor require), recorded on the tree after 0001
+    # AVPN (tribe.2, tribe.4): directsplit.go (+ JNI protect bridge, go.mod gVisor require), recorded on the tree after 0001
     # and the protected-start overlay; the recipe's patch tool takes no fuzz, so the order below is part of the pin.
     _DIRECT_SPLIT_PATCH_SHA256 = (
-        "7dbe22e71477827c0ee1eca110555bc7662aff154af67f020c5440b9ab419270"
+        "ed48c48c2bcf32551f2d0412ef63acaf8607115098bd45d269c5cfe0a2c6d0d7"
     )
 
     exports_sources = "files/*", "patches/*"

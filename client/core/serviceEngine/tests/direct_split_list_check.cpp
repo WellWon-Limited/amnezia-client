@@ -21,6 +21,9 @@
 //   D13 (final follow-up R3) the applied result is read, never remembered: an Always-on replay rewrites the file and the
 //       adopted session's fact follows it (Applied -> -1 -> false), a missing file never keeps an old answer;
 //   D14 (final follow-up F1) Windows: the service's seeding status moves the result both ways once the session has one.
+//   D15 (reliability audit 12.12, F10) an adopted own session whose split differs from what a start now would do is
+//       restarted once (adoptedSplitNeedsReapply): both directions, only with the switch, only an own known session, never
+//       an own start of this process, never twice, never on an unknown applied result.
 //   D12 (follow-up R2) the mask that stands only on the core rule (the envelope then carries the plain resolvers) -
 //       never with the switch off or on OS routes.
 // Run: tests/build_direct_split_list.sh (QtCore + QtNetwork, no network).
@@ -475,6 +478,33 @@ static void followSeeding()
     CHECK(followServiceSeeding(RuSplitApplied::NotApplied, false) == RuSplitApplied::NotApplied);
 }
 
+// D15 (reliability audit 12.12, F10): the adopted session follows the switches once.
+static void adoptedReapply()
+{
+    using A = RuSplitApplied;
+    // the ROUND-1212 case: an Always-on replay without the split, the app opens with the switch on and the list written
+    CHECK(adoptedSplitNeedsReapply(true, true, true, true, A::NotApplied, true, false));
+    // the other direction: the replay still splits, the switch (or the mode) went off meanwhile
+    CHECK(adoptedSplitNeedsReapply(true, true, true, true, A::Applied, false, false));
+    // the session already does what a start would do
+    CHECK(!adoptedSplitNeedsReapply(true, true, true, true, A::Applied, true, false));
+    CHECK(!adoptedSplitNeedsReapply(true, true, true, true, A::NotApplied, false, false));
+    // the switch off: never (byte-identical behaviour before)
+    for (int i = 0; i < 64; ++i) {
+        const bool connected = i & 1, adopted = i & 2, own = i & 4, would = i & 8, asked = i & 16;
+        const A applied = (i & 32) ? A::Applied : A::NotApplied;
+        CHECK(!adoptedSplitNeedsReapply(false, connected, adopted, own, applied, would, asked));
+    }
+    CHECK(!adoptedSplitNeedsReapply(true, false, true, true, A::NotApplied, true, false)); // not connected
+    CHECK(!adoptedSplitNeedsReapply(true, true, false, true, A::NotApplied, true, false)); // an own start of this process
+    CHECK(!adoptedSplitNeedsReapply(true, true, true, false, A::NotApplied, true, false)); // provider / imported / unnamed
+    CHECK(!adoptedSplitNeedsReapply(true, true, true, true, A::NotApplied, true, true));   // asked once already
+    CHECK(!adoptedSplitNeedsReapply(true, true, true, true, A::Unknown, true, false));     // nothing known
+    // with the applied file as the engine reads it for an adopted session: no file = NotApplied
+    CHECK(adoptedSplitNeedsReapply(true, true, true, true, appliedFromFile(std::nullopt, true), true, false));
+    CHECK(!adoptedSplitNeedsReapply(true, true, true, true, appliedFromFile(QByteArray("10841\n"), true), true, false));
+}
+
 int main()
 {
     listText();
@@ -491,6 +521,7 @@ int main()
     dnsMaskOnlyByCore();
     appliedReadEveryTime();
     followSeeding();
+    adoptedReapply();
     std::printf("direct_split_list_check: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
