@@ -1568,6 +1568,18 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
             [this](const QString &reason, bool intentional) {
         reliabilityEvent(QStringLiteral("native_disconnect=%1 intentional=%2")
                           .arg(reason.left(64)).arg(intentional));
+#ifdef Q_OS_IOS
+        // D3 (owner decision 12.12, audit F2): iOS ended the session itself (reason 17) and no On-Demand rule of ours
+        // brings it back - the native names it only with features.ios_keep_intent_system_stop on
+        // (avpn_ios::systemStopKeepsIntent). Not the person's choice: the terminal state that follows is a component
+        // loss (classifyLoss -> Component): the intent stays and reconcile starts a new attempt of the owner (§13, §27).
+        if (avpn_ios::isSystemStopReason(reason.toStdString())) {
+            m_componentLost = true;
+            m_componentLostMs = QDateTime::currentMSecsSinceEpoch();
+            reliabilityEvent(QStringLiteral("system_stop intent_kept=%1").arg(int(m_wantConnected)));
+            return;
+        }
+#endif
         if (!intentional) return;
         // AVPN (A15, K2): натив гарантирует, что наш собственный стоп не intentional; если всё же
         // пришёл expected_app_stop во время СВОЕГО свитча движка — свитч не отменяем.

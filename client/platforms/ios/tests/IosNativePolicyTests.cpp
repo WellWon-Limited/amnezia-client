@@ -737,8 +737,89 @@ static void testUpstreamStatusDecode()
     assert(!upstreamStatusChanged(next, absent));              // no `upstream` key (AWG / own Xray)
 }
 
+// D3 (audit 12.12): a stop by iOS itself (reason 17) that no rule of ours brings back keeps the intent - only with the
+// switch on, never for our own stop, an off/pause, an intentional record, another reason, an armed session, or a record
+// of an earlier run.
+static void testSystemStop()
+{
+    DisconnectInputs in = liveSession();
+    in.liveSinceMs = 900000;
+    in.neStop.present = true;
+    in.neStop.generation = "run-2";
+    in.neStop.configurationGeneration = "cfg-1";
+    in.neStop.reason = 17;
+    in.neStop.intentional = false;
+    in.neStop.utcMs = 950000;
+    in.nowMs = 950000 + 5708000; // seen 95 min later, as in the field (device 64, 03.12)
+
+    // switch off: exactly the base decision (build 151 behaviour)
+    DisconnectDecision d = decideDisconnectWithSystemStop(in, false, false);
+    assert(d.reason == decideDisconnect(in).reason && !d.intentional);
+    assert(d.reason == "ne_stop_17");
+    // switch on, not armed: the system stop
+    d = decideDisconnectWithSystemStop(in, true, false);
+    assert(d.reason == "system_stop_17" && !d.intentional && isSystemStopReason(d.reason));
+    // armed: iOS brings it back itself, the app adopts (§27) - base decision
+    assert(decideDisconnectWithSystemStop(in, true, true).reason == "ne_stop_17");
+
+    // the field case: the app's session facts came from the profile (no runtime reply after the suspension), the
+    // strict rule's 120 s freshness fails -> base is unknown_external; the configuration generation and the time
+    // after the first live observation tie the record to this session
+    DisconnectInputs fromProfile = in;
+    fromProfile.sessionGeneration = "cfg-1";
+    fromProfile.sessionConfigurationGeneration.clear();
+    assert(decideDisconnect(fromProfile).reason == "unknown_external");
+    assert(decideDisconnectWithSystemStop(fromProfile, true, false).reason == "system_stop_17");
+    // ... a record older than the first live observation is an earlier run of the same profile
+    DisconnectInputs older = fromProfile;
+    older.neStop.utcMs = 800000;
+    assert(decideDisconnectWithSystemStop(older, true, false).reason == "unknown_external");
+    // ... no live observation known (cold start): nothing is kept
+    DisconnectInputs noLive = fromProfile;
+    noLive.liveSinceMs = 0;
+    assert(decideDisconnectWithSystemStop(noLive, true, false).reason == "unknown_external");
+    // ... another profile configuration
+    DisconnectInputs otherCfg = fromProfile;
+    otherCfg.neStop.configurationGeneration = "cfg-0";
+    assert(decideDisconnectWithSystemStop(otherCfg, true, false).reason == "unknown_external");
+    // ... a legacy record
+    DisconnectInputs legacy = fromProfile;
+    legacy.neStop.configurationGeneration = "legacy";
+    assert(decideDisconnectWithSystemStop(legacy, true, false).reason == "unknown_external");
+    // a known runtime generation that differs: another NE run
+    DisconnectInputs otherRun = in;
+    otherRun.neStop.generation = "run-1";
+    assert(decideDisconnectWithSystemStop(otherRun, true, false).reason == "unknown_external");
+
+    // other reasons are not this case: Settings / Control Centre (1), another VPN (11), app update (16)
+    for (int reason : {1, 11, 16, 3, 15}) {
+        DisconnectInputs r = in;
+        r.neStop.reason = reason;
+        assert(decideDisconnectWithSystemStop(r, true, false).reason == "ne_stop_" + std::to_string(reason));
+    }
+    // an intentional record is the person's
+    DisconnectInputs intentional = in;
+    intentional.neStop.intentional = true;
+    d = decideDisconnectWithSystemStop(intentional, true, false);
+    assert(d.reason == "ne_stop_17" && d.intentional);
+    // our own stop and a fresh off/pause win
+    DisconnectInputs own = in;
+    own.localStopRequested = true;
+    assert(decideDisconnectWithSystemStop(own, true, false).reason == "expected_app_stop");
+    DisconnectInputs off = in;
+    off.intentAction = "off";
+    off.intentGeneration = "i-off";
+    d = decideDisconnectWithSystemStop(off, true, false);
+    assert(d.reason == "user_intent" && d.intentional);
+    // no record at all
+    DisconnectInputs none = in;
+    none.neStop = NeStopRecord{};
+    assert(decideDisconnectWithSystemStop(none, true, false).reason == "unknown_external");
+}
+
 int main()
 {
+    testSystemStop();
     testOnDemandPolicy();
     testOnDemandEarned();
     testUserspaceSplitPolicy();
