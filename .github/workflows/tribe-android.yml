@@ -37,8 +37,10 @@ on:
     # is the release claim, so it gets a signed APK without a manual command.
     branches:
       - ci-build
+      - feat/android-ci-sign # TEMPORARY: build-only proof run of this branch, removed in the next commit
     paths:
       - 'tribe_version.cmake'
+      - '.github/workflows/tribe-android.yml' # TEMPORARY, see above
     # An explicit re-release of an exact commit: tag android-v<TRIBE_VERSION> (path filters do not apply to tags).
     tags:
       - 'android-v*'
