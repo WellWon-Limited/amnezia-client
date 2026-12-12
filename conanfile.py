@@ -71,8 +71,10 @@ class AmneziaVPN(ConanFile):
         if os == "Android":
             # tribe.3: tribe.2 (core v1.261101.0, root TribeOutboundStatsJSON, no geo in the AAR) +
             # the Scanner's probe engine (TribeScanMessage / TribeScanStopAll / TribeScanSetProtector).
-            # tribe.4: tribe.3 on Go 1.27.5 (its own artifact lock).
-            self.requires("amnezia-libxray/1.0.3-tribe.4")
+            # tribe.5: tribe.3 + core 0015 (the VLESS outbound decides its splice flag before it dials; data race).
+            self.requires("amnezia-libxray/1.0.3-tribe.5")
+            # Go 1.27.5 for this package (PR #32's tribe.4 was built without core 0015) goes into the next libxray version
+            # together with the Scanner's path_ms (PR #34), so one version carries the race fix, path_ms and Go 1.27.5.
             # Cut geo pair, packed as APK assets tribe-geo/ and installed on disk by Xray.kt as datDir.
             self.requires("tribe-xray-geo/1.0.0")
             # tribe.3: amneziawg-go v3.1.20261116 (the core of macOS / Linux / iOS), applied after the Tribe patches.
