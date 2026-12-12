@@ -28,7 +28,9 @@
 namespace avpn {
 
 // The client switch (android-scan-process-wire.md §3): default false, read only while `scanner` is on.
-inline constexpr char kScannerAndroidProbeProcessFlag[] = "scanner_android_probe_process";
+// 5.1.122 (152): the _v2 key (backend audit 12.12, N13). The old key `scanner_android_probe_process` is retired by the
+// server (always published false): builds 147-151 read it and must never enter process mode; only 152+ read _v2.
+inline constexpr char kScannerAndroidProbeProcessFlag[] = "scanner_android_probe_process_v2";
 // The bound of every step of a mode change (wire §4).
 inline constexpr qint64 kAndroidScanModeAckMs = 6000;
 

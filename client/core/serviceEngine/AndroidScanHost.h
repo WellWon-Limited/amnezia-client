@@ -15,7 +15,7 @@
 // availability and generation() come from it (the element is known outside a scan).
 //
 // The probe process (android-scan-process-plan.md v3 + amendments A-1, A-2; shared names android-scan-process-wire.md):
-// with features.scanner_android_probe_process on and Xray offered on Android (process mode) probes run in the
+// with features.scanner_android_probe_process_v2 on and Xray offered on Android (process mode) probes run in the
 // probe-only process :tribeScan instead (org.amnezia.vpn.TribeScanService), reached by direct JNI through
 // org.amnezia.vpn.TribeScanServiceClient: message(id, request, ownTunnel), setWanted(on), scanInTunnelHost(on). Then
 // the host needs no VPN (known caps needs_vpn false), is bound only while the coordinator wants it
@@ -311,7 +311,7 @@ public:
     // physical network: the app path). Legacy: element() as in release 140 (starts on first read).
     static bool appGeneration(ScanNetSource &out, QString *kind = nullptr, QString *defaultKind = nullptr);
 
-    // Process mode wanted by the switches now (features.scanner, features.scanner_android_probe_process, Xray offered
+    // Process mode wanted by the switches now (features.scanner, features.scanner_android_probe_process_v2, Xray offered
     // on Android: NodeRotation.h::xrayClientSupported) - a pure read.
     static bool processModeWanted();
 #ifdef AVPN_DEV_TOOLS

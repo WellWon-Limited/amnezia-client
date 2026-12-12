@@ -770,7 +770,7 @@ private:
     QHash<QString, Lease> m_leases;          // candidate id -> its probe lease
     // --- the Android probe process ----------------------------------------------------------------------------------
     ScanProcessPolicy m_policy;              // all off = release 140
-    bool m_processMode = false;              // Android: features.scanner_android_probe_process and Xray offered
+    bool m_processMode = false;              // Android: features.scanner_android_probe_process_v2 and Xray offered
     NetworkManagerFactory m_namFactory;
     // ScanNamRef, never a QPointer: a scan manager is destroyed on the retirement thread, where a QPointer of it still
     // reads non-null while its destructor runs (device round 09.12).

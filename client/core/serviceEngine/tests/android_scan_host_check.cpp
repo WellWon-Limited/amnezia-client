@@ -134,7 +134,7 @@ static void testModeDecision()
     EXPECT(!androidScanProcessMode(false, true, true), "no scanner: no process mode");
     EXPECT(!androidScanProcessMode(true, false, true), "switch off: the public behaviour");
     EXPECT(!androidScanProcessMode(true, true, false), "Xray not offered on Android: nothing to probe, no process mode");
-    EXPECT(QLatin1String(kScannerAndroidProbeProcessFlag) == QLatin1String("scanner_android_probe_process"), "switch name (wire §3)");
+    EXPECT(QLatin1String(kScannerAndroidProbeProcessFlag) == QLatin1String("scanner_android_probe_process_v2"), "switch name (wire §3; _v2 since 152)");
     const ScanHostCaps legacy = androidScanKnownCaps(), process = androidScanKnownCaps(true);
     EXPECT(legacy.needsVpn && !process.needsVpn, "known caps: needs_vpn only in the tunnel process (140)");
     EXPECT(process.maxFullConcurrent == legacy.maxFullConcurrent && process.maxLegConcurrent == legacy.maxLegConcurrent

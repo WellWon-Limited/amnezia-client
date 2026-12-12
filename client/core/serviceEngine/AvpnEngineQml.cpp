@@ -8912,7 +8912,7 @@ void AvpnEngineQml::shadeTapped()
 
 // The Scanner's client switches now: the server's switches AND a probe host on this build (kScanHostOnThisBuild). AVPN
 // android probe process (owner 16.11, 02.12): Android's probe host is its own process :tribeScan, which exists only in
-// process mode (features.scanner_android_probe_process on and Xray offered on Android) - otherwise every switch reads
+// process mode (features.scanner_android_probe_process_v2 on and Xray offered on Android) - otherwise every switch reads
 // off and Android shows the Doctor, exactly as the public build.
 ScannerSwitches AvpnEngineQml::scanSwitchesNow()
 {
