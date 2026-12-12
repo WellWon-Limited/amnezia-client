@@ -245,7 +245,7 @@ struct AttemptEvent {
     bool tunnelGone = false;                         // LiveLost, PathFailed
     bool restart = false;                            // LiveLost
     bool starved = false;                            // ProofReady: the running data check has no first byte yet
-    QString lead;                                    // UserStart, ProofReady: the path a proof named (see the header)
+    QString lead;                                    // UserStart, LiveLost (restart), ProofReady: the path a proof named (see the header)
     bool building = false;                           // LocalBuild: true = building, false = built
 
     static AttemptEvent userStart(qint64 now, const UserChoice &c, TransportMode m, const NetworkKey &net,
@@ -804,6 +804,10 @@ private:
         const QString lost = m_leg.path.id.id;
         if (ev.restart) {
             beginAttempt(ev, out);
+            // the path the failover's own race proved next to the lost tunnel (ServiceEngine::beginRaceForFailover,
+            // owner decision D4 of 12.12.2026): the first leg of this attempt, exactly as for a tap ("Lead")
+            m_lead = ev.lead;
+            noteProof(ev.lead);
             if (isAttributable(ev.outcome))
                 m_tried.insert(lost); // proven dead here a moment ago: not again in this attempt
         }

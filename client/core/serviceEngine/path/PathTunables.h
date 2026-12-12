@@ -75,6 +75,15 @@ struct LedgerTunables {
     // How long a proof through the tunnel ("data ok") and a light probe ("probe ok") count as "working".
     long long dataOkTtlMs = 7LL * 24 * 3600 * 1000;
     long long probeOkTtlMs = 10LL * 60 * 1000;
+    // Freshness of a data proof (owner 12.12.2026, reliability audit F6: a data proof of a week ago outranked a
+    // Scanner proof of two minutes ago). A data ok not older than this is FRESH; an older one, still inside
+    // dataOkTtlMs, is STALE: the path stays "working", but with rankByFreshness on it goes behind every fresh proof
+    // (PathLedger.h "Proof tier"). The live session keeps the proof of its own path fresh (PathLedger::noteLiveData).
+    // The failover's start reads the same line (PathSelect.h decideFailoverStart) whatever rankByFreshness says.
+    long long dataFreshMs = 30LL * 60 * 1000;
+    // Server switch features.path_fresh_rank_<platform> (ConnectTunables.h::ledgerTunablesTuned), compiled default
+    // off: false = the order of working paths exactly as before (every data proof ahead of every probe proof).
+    bool rankByFreshness = false;
     // An entry nothing touched for this long is ignored and pruned (the network or the fleet has changed).
     long long evidenceTtlMs = 7LL * 24 * 3600 * 1000;
     // Failure evidence (the streak, a tunnel "no data", an ended quarantine) is void once its quarantine is over and

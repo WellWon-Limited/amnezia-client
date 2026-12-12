@@ -1491,6 +1491,11 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         m_engine.attemptTick();
         if (syncAttempt())
             QTimer::singleShot(0, this, [this]() { reconcile(); });
+        // AVPN (D1, FailoverRetry.h): the wait of a failed failover is over (its time, or a new network) - the retry
+        // is an ordinary start through reconcile(), nothing else raises the tunnel.
+        // Only while a start can go (review of PR #40): a paused tunnel or an intent off keeps the due for later.
+        if (m_wantConnected && !m_paused && m_engine.takeFailoverRetryDue())
+            QTimer::singleShot(0, this, [this]() { reconcile(); });
     });
     m_transitionTimer.start();
     // AVPN (фикс-волна 2026-09-22, A1): ограниченные повторы запроса статуса и стопа (backoff).
@@ -4113,7 +4118,25 @@ bool AvpnEngineQml::syncAttempt()
                                  .arg(QLatin1String(avpn::path::failReasonName(r->reason))));
             emit notice(tr("Нет сети — подключимся, когда она появится"));
             QTimer::singleShot(0, this, [this]() { reconcile(); }); // the uplink may be back already
+        } else if (r->reason != avpn::path::FailReason::StoppedByUser
+                   && avpn::failedAttemptIntent(r->reason == avpn::path::FailReason::NoNetwork
+                                                    || r->reason == avpn::path::FailReason::NothingProven,
+                                                uplinkUp(), m_engine.attemptAfterLiveLoss(), m_engine.failoverRetryLeft())
+                          == avpn::FailedAttemptIntent::KeepAndRetry) {
+            // AVPN (owner decision D1 of 12.12.2026, FailoverRetry.h; features.failover_retry_<platform>): the failover
+            // of a session lost by itself found nothing on a live network. The intent stays; the engine holds the next
+            // attempt (30 / 60 / 120 s, at once on a new network), reconcile() waits for it, the tick below starts it.
+            // The orb keeps its pending look (busy(): failoverRetryPending; a tap is a Stop); the person is told once per episode.
+            const bool firstRound = m_engine.failoverRetryRound() == 0; // also the first round on a new network
+            const int delayMs = m_engine.armFailoverRetry();
+            m_busy = false; // the pending look between the attempts is failoverRetryPending() (busy()), not an operation
+            reliabilityEvent(QStringLiteral("intent_kept why=failover_retry round=%1 delay_ms=%2 reason=%3")
+                                 .arg(m_engine.failoverRetryRound()).arg(delayMs)
+                                 .arg(QLatin1String(avpn::path::failReasonName(r->reason))));
+            if (firstRound)
+                emit notice(tr("Пока не нашли рабочий сервер в этой сети — продолжаем искать, VPN включится сам"));
         } else if (r->reason != avpn::path::FailReason::StoppedByUser) {
+            m_engine.cancelFailoverRetry(QStringLiteral("gave_up")); // D1: an episode that has no retries left ends here, visibly
             m_wantConnected = false;
             m_busy = false;
             reliabilityEvent(QStringLiteral("intent_off why=attempt_failed reason=%1")
@@ -7251,6 +7274,7 @@ void AvpnEngineQml::noteIntentChange()
 {
     ++m_intentSerial;
     m_resumeOnNewNetwork = false; // the person acted: a pending resume of a lost session is theirs no more
+    m_engine.cancelFailoverRetry(QStringLiteral("person")); // ... and so is the retry of a failed failover (D1)
     // R3: a Scanner row's restore belongs to that one request: any other action on the intent (stop, Auto, another
     // choice, a connect) ends it without restoring - the person's newer choice is never overwritten later. The row's
     // own tap arms it again right after its own call (scanConnectRow).
@@ -7273,10 +7297,11 @@ QString AvpnEngineQml::orbTap()
 {
     const QString st = state();
     const OrbTap d = decideOrbTap(st == QLatin1String("connected"), m_busy, m_wantConnected, ownStopping(),
-                                  m_op != Op::None, m_preparingStart, m_liveSessionPending, waitingUplink());
-    reliabilityEvent(QStringLiteral("orb_tap state=%1 busy=%2 decision=%3 pending=%4 waiting_uplink=%5")
+                                  m_op != Op::None, m_preparingStart, m_liveSessionPending,
+                                  waitingUplink() || failoverRetryPending());
+    reliabilityEvent(QStringLiteral("orb_tap state=%1 busy=%2 decision=%3 pending=%4 waiting_uplink=%5 retry_wait=%6")
                          .arg(st).arg(int(m_busy)).arg(QLatin1String(orbTapName(d)))
-                         .arg(int(m_liveSessionPending)).arg(int(waitingUplink())));
+                         .arg(int(m_liveSessionPending)).arg(int(waitingUplink())).arg(int(failoverRetryPending())));
     switch (d) {
     case OrbTap::Start:
         start();
@@ -7445,6 +7470,8 @@ void AvpnEngineQml::reconcile()
                 return;
             }
             m_waitUplink = false; // the wait is over: the start goes (a stale flag would read "waiting" at an attempt)
+            if (m_engine.failoverRetryWaiting())
+                return; // AVPN (D1, FailoverRetry.h): the next attempt of a failed failover has its time - the tick starts it
             guardedStart();
         }
     } else {                             // хотим офлайн

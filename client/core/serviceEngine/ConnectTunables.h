@@ -9,6 +9,7 @@
 // не комментарием. TDD: tests/test_tuning_store.cpp блок connecttunables.
 #pragma once
 
+#include "FailoverRetry.h"
 #include "TuningStore.h"
 #include "path/PathTunables.h"
 #include "path/PathRace.h"
@@ -344,6 +345,104 @@ inline path::RaceTimings raceTimingsTuned()
     t.knownFreshMin = num("race_known_fresh_min", d.knownFreshMin, 0, 1440);
     t.cellularMaxBytes = num("race_cellular_max_bytes", d.cellularMaxBytes, 0, 4 * 1024 * 1024);
     return t;
+}
+
+// ---- Failover of a live session: race, retry, proof freshness (owner 12.12.2026; reliability audit F5, F6) -------
+// Every one of the three behaviours has a server switch PER PLATFORM, compiled default off: the signed /v1/config is
+// the same for every device (no platform or version gate on the server), so the platform is in the key itself -
+// features.<base>_ios | _macos | _android | _windows | _windows7 (the Windows 7 line reads only its own, as with
+// Xray: XrayPlatformGate.h). A build reads the key of its own platform and nothing else.
+//   failover_race    a lost live session is followed by a probe race next to the dead tunnel (PathSelect.h
+//                    decideFailoverStart), and every retry below begins with a race too;
+//   failover_retry   a failover that found nothing keeps the person's intent and tries again after
+//                    30 / 60 / 120 s and on a network change (DebugSnapshot.h FailoverRetryPolicy);
+//   path_fresh_rank  working paths are ordered by proof tier (PathLedger.h "Proof tier").
+enum class SwitchPlatform { Ios, Macos, Android, Windows, Windows7, Other };
+
+constexpr SwitchPlatform switchBuildPlatform()
+{
+#if defined(Q_OS_IOS)
+    return SwitchPlatform::Ios;
+#elif defined(Q_OS_MACOS)
+    return SwitchPlatform::Macos;
+#elif defined(Q_OS_ANDROID)
+    return SwitchPlatform::Android;
+#elif defined(Q_OS_WIN) && defined(AVPN_WIN7)
+    return SwitchPlatform::Windows7;
+#elif defined(Q_OS_WIN)
+    return SwitchPlatform::Windows;
+#else
+    return SwitchPlatform::Other;
+#endif
+}
+
+inline const char *switchPlatformSuffix(SwitchPlatform p)
+{
+    switch (p) {
+    case SwitchPlatform::Ios: return "_ios";
+    case SwitchPlatform::Macos: return "_macos";
+    case SwitchPlatform::Android: return "_android";
+    case SwitchPlatform::Windows: return "_windows";
+    case SwitchPlatform::Windows7: return "_windows7";
+    case SwitchPlatform::Other: break;
+    }
+    return "_other"; // no such key is registered: a platform without a release line stays off
+}
+
+inline constexpr char kFailoverRaceSwitch[] = "failover_race";
+inline constexpr char kFailoverRetrySwitch[] = "failover_retry";
+inline constexpr char kPathFreshRankSwitch[] = "path_fresh_rank";
+
+inline QString platformSwitchKey(const char *base, SwitchPlatform p = switchBuildPlatform())
+{
+    return QLatin1String(base) + QLatin1String(switchPlatformSuffix(p));
+}
+
+// The switch of this build's platform; absent = off (compiled default).
+inline bool platformSwitchOn(const char *base) { return TuningStore::flag(platformSwitchKey(base), false); }
+
+// The evidence store's numbers (path/PathTunables.h LedgerTunables), server numbers with clamps (§17.2):
+//   ledger_probe_ttl_s 600 [60..86400]      how long a probe proof (the race, the Scanner) counts as "working";
+//   ledger_data_ttl_s 604800 [3600..2592000] how long a data proof counts as "working";
+//   ledger_data_fresh_s 1800 [60..604800]   how long a data proof is FRESH (never longer than ledger_data_ttl_s);
+//   features.path_fresh_rank_<platform>     order working paths by proof tier (default off = the order before).
+// The quarantine ladder, the failure TTL and the speed weights stay compiled.
+inline path::LedgerTunables ledgerTunablesTuned()
+{
+    const path::LedgerTunables d;
+    const auto sec = [](const char *key, long long defMs, long long loS, long long hiS) {
+        const double raw = TuningStore::numberOr(QLatin1String(key), double(defMs / 1000));
+        const long long s = std::isfinite(raw) ? std::llround(raw) : defMs / 1000;
+        return qBound(loS, s, hiS) * 1000;
+    };
+    path::LedgerTunables t = d;
+    t.probeOkTtlMs = sec("ledger_probe_ttl_s", d.probeOkTtlMs, 60, 86400);
+    t.dataOkTtlMs = sec("ledger_data_ttl_s", d.dataOkTtlMs, 3600, 30LL * 86400);
+    t.dataFreshMs = qMin(sec("ledger_data_fresh_s", d.dataFreshMs, 60, 7LL * 86400), t.dataOkTtlMs);
+    t.rankByFreshness = platformSwitchOn(kPathFreshRankSwitch);
+    return t;
+}
+
+// The retry after a failover that found nothing (DebugSnapshot.h FailoverRetryPolicy), server numbers with clamps:
+//   failover_retry_base_s 30 [5..600]         the first wait; it doubles every round ...
+//   failover_retry_max_s 120 [base..3600]     ... up to this (30 / 60 / 120 / 120 ...);
+//   failover_retry_max_rounds 30 [0..1000]    retries of one episode before the honest give-up (0 = no limit);
+//   failover_retry_net_settle_ms 1500 [0..10000] a new network gets this long to settle before the retry goes.
+inline FailoverRetryPolicy failoverRetryPolicyTuned()
+{
+    const FailoverRetryPolicy d;
+    const auto num = [](const char *key, int def, int lo, int hi) {
+        const double raw = TuningStore::numberOr(QLatin1String(key), def);
+        // clamped as a double first: a number past int (or long long) never wraps (review of PR #40)
+        return std::isfinite(raw) ? int(std::llround(qBound(double(lo), raw, double(hi)))) : qBound(lo, def, hi);
+    };
+    FailoverRetryPolicy p = d;
+    p.on = platformSwitchOn(kFailoverRetrySwitch);
+    p.baseS = num("failover_retry_base_s", d.baseS, 5, 600);
+    p.maxS = qMax(p.baseS, num("failover_retry_max_s", d.maxS, 5, 3600));
+    p.maxRounds = num("failover_retry_max_rounds", d.maxRounds, 0, 1000);
+    p.netSettleMs = num("failover_retry_net_settle_ms", d.netSettleMs, 0, 10000);
+    return p;
 }
 
 // Upstream nodes (plan provider-pool v2, point 6; CONNECT-INVARIANTS §1, §17.2): the lease acquire runs INSIDE the

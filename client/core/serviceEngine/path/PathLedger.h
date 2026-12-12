@@ -39,6 +39,17 @@
 // this path here, a decayed average (the weight of the older value halves every speedHalfLifeMs); probeMs = the
 // newest probe's time to proof. The view carries the one of its strength (speedMs); PathSelect orders working
 // paths by it.
+// Proof tier (owner 12.12.2026, reliability audit F6 - "a 7-day-old proof must not beat a 2-minute-old Scanner
+// result"): what a success is worth for the ORDER of working paths decays with its age. view() names the tier:
+//   3 fresh data   data passed through the real tunnel not longer than dataFreshMs ago;
+//   2 probe        a light probe (the race, the Scanner) passed within probeOkTtlMs - its figure (pingMs) counts
+//                  only here, i.e. only while the probe proof itself holds;
+//   1 stale data   a data ok older than dataFreshMs and still inside dataOkTtlMs, with no probe proof in force;
+//   0 none.
+// With LedgerTunables::rankByFreshness off (the compiled default) every valid data proof is tier 3 - the order is
+// exactly the one before this rule ("data proof before probe proof"). The STATE of a path does not change with the
+// tier: a stale proof is still "working", it only stops outranking fresher evidence. The path of the live session
+// keeps its proof fresh while it carries data (noteLiveData): its data ok is otherwise the moment it connected.
 // Bounded: entries untouched for evidenceTtlMs are dropped, then the oldest beyond maxEntries.
 // Persistence: toJson()/fromJson(), versioned ({"v":1,...}); another version or garbage reads as empty.
 //
@@ -128,7 +139,28 @@ struct PathView {
     int failStreak = 0;
     qint64 lastFailureMs = 0;
     qint64 quarantineUntilMs = 0;
+    // "Proof tier" (the header): what the newest valid success is worth for the order of working paths.
+    int tier = 0;              // kTierFreshData / kTierProbe / kTierStaleData / kTierNone
+    bool dataFresh = false;    // a data ok not older than dataFreshMs (whatever rankByFreshness says)
+    bool probeValid = false;   // a probe ok within probeOkTtlMs
+    // A proof the failover may trust without probing again: fresh data or a probe pass in force.
+    bool freshProof() const { return state == PathState::Working && (dataFresh || probeValid); }
 };
+
+constexpr int kTierNone = 0;
+constexpr int kTierStaleData = 1;
+constexpr int kTierProbe = 2;
+constexpr int kTierFreshData = 3;
+
+// The tier of a view's proofs - pure (the header, "Proof tier").
+inline int proofTier(bool dataValid, bool dataFresh, bool probeValid, bool rankByFreshness)
+{
+    if (dataValid && (dataFresh || !rankByFreshness))
+        return kTierFreshData;
+    if (probeValid)
+        return kTierProbe;
+    return dataValid ? kTierStaleData : kTierNone;
+}
 
 struct LedgerEntry {
     QString network;
@@ -162,7 +194,35 @@ public:
     explicit PathLedger(LedgerTunables t = {}) : m_t(t) {}
 
     const LedgerTunables &tunables() const { return m_t; }
+    // The server's numbers (ConnectTunables.h::ledgerTunablesTuned), applied by the engine before every choice. Only
+    // the readers change: no entry is rewritten, so a number set back restores the earlier reading.
+    void setTunables(const LedgerTunables &t) { m_t = t; }
     int size() const { return int(m_entries.size()); }
+
+    // The live session carried data on this network just now (a live probe through the tunnel passed): the data proof
+    // of its path is fresh as of now ("Proof tier" in the header). A data ok without a measured start: the speed
+    // figures of the real start are kept, the failure streak ends as with any data ok. false = nothing kept.
+    bool noteLiveData(const QString &network, const PathId &path, qint64 nowMs)
+    {
+        if (network.isEmpty() || !path.isValid())
+            return false;
+        LedgerEntry &e = m_entries[keyOf(network, path.id)];
+        if (e.network.isEmpty() || e.revision != path.revision) {
+            e = LedgerEntry{};
+            e.network = network;
+            e.path = path.id;
+            e.revision = path.revision;
+        }
+        e = settled(e, nowMs, m_t);
+        e.dataOkMs = nowMs;
+        e.failStreak = 0;
+        e.quarantineUntilMs = 0;
+        e.refusedUntilMs = 0;
+        e.touchedMs = nowMs;
+        if (size() > m_t.maxEntries)
+            prune(nowMs);
+        return true;
+    }
 
     // The Scanner's look at a path it just proved on this network (owner question 12.12: «why does the sort not use the
     // ping»; review of PR #34): the ms its row shows (-1 none) and its speed class (scanSpeedRank; 2 = slow), tied to the probe proof just
@@ -279,6 +339,9 @@ public:
             v.pingSlow = e.pingSlow;
             v.pingSpeed = e.pingSpeed;
         }
+        v.dataFresh = dataValid && nowMs - e.dataOkMs <= m_t.dataFreshMs;
+        v.probeValid = probeValid;
+        v.tier = proofTier(dataValid, v.dataFresh, probeValid, m_t.rankByFreshness);
         v.lastSuccessMs = std::max(dataValid ? e.dataOkMs : 0, probeValid ? e.probeOkMs : 0);
         if (e.failStreak >= 2) {
             v.state = PathState::Dead;

@@ -610,6 +610,8 @@ void ServiceEngine::applyOwnerEffects(const QList<path::AttemptEffect> &effects)
             if (m_race.running()) // the attempt has its result: the spares are not needed any more
                 m_ownerQueueRaceStop = true;
             if (r.connected) {
+                cancelFailoverRetry(QStringLiteral("connected")); // D1: the episode ends with data through a tunnel
+                m_liveDataNotedMs = 0;
                 m_state = EngineState::Connected;
                 if (findNode(r.path.id.id)) // an adopted session of an unknown node keeps its identity unknown
                     m_currentNodeId = r.path.id.id;
@@ -620,6 +622,15 @@ void ServiceEngine::applyOwnerEffects(const QList<path::AttemptEffect> &effects)
             } else {
                 m_state = EngineState::Error;
                 m_currentNodeId.clear();
+                // D1: the failover of a lost session ended with no network under it - nothing was said about the
+                // servers and the facade waits for the uplink (failedAttemptIntent: Wait). The start that comes with
+                // the uplink still belongs to the lost session: its failure is retried, not dropped (round 19.11,
+                // airplane mode for 20 s: the VPN stayed off after the network came back).
+                if (r.reason == path::FailReason::NoNetwork && m_attemptAfterLiveLoss && !m_failoverRetry.episode
+                    && failoverRetryPolicy().on) {
+                    m_failoverRetry.episode = true;
+                    attemptJournal(QStringLiteral("failover_retry episode why=no_network (the start with the uplink is the lost session's)"));
+                }
             }
             break;
         }
@@ -665,6 +676,11 @@ void ServiceEngine::observeNetwork(const path::NetworkObservation &o)
     if (m_raceWait)
         endRaceWait("network_changed"); // its session was asked for the old network
     prepareProber(); // the host warms up for the new network (caps, probe session)
+    // D1: what failed on the old network says nothing about this one - a waiting retry goes after the settle time
+    if (failoverRetryNetworkChanged(m_failoverRetry, failoverRetryPolicy(), nowMs(), m_net.current().generation,
+                                    m_net.current().usable()))
+        attemptJournal(QStringLiteral("failover_retry network_changed net_gen=%1 due_in_ms=%2")
+                           .arg(m_net.current().generation).arg(failoverRetryInMs()));
     // K1 (air-D): the path engine's network key is the change the verdicts must see (on iOS the system's own network
     // notification sees our tunnel, not the Wi-Fi return): the grace window, the probe count and the evidence restart.
     const bool refined = m_hasLastObservation && sameNetworkIdentity(m_lastObservation, o);
@@ -678,6 +694,7 @@ void ServiceEngine::observeNetwork(const path::NetworkObservation &o)
 void ServiceEngine::attemptTick()
 {
     m_owner.setTimings(attemptTimings());
+    applyLedgerTunables();
     if (m_raceWait)
         pollRaceWait();
     if (m_race.running())
@@ -699,10 +716,41 @@ QString ServiceEngine::raceFlagKey()
 #endif
 }
 
-bool ServiceEngine::raceAllowed() const
+bool ServiceEngine::raceAllowed(RaceOccasion occasion) const
 {
-    return m_prober && m_prober->caps().available && TuningStore::flag(raceFlagKey(), false)
+    // Two switches, one race: the tap's (path_race / path_race_desktop) and the failover's with its retries
+    // (failover_race_<platform>); both compiled off.
+    const bool on = occasion == RaceOccasion::Tap ? TuningStore::flag(raceFlagKey(), false)
+                                                  : platformSwitchOn(kFailoverRaceSwitch);
+    return m_prober && m_prober->caps().available && on
         && m_choice.kind != path::UserChoice::Kind::ExactPath; // an exact node is the person's: nothing to race
+}
+
+void ServiceEngine::applyLedgerTunables()
+{
+    m_ledger.setTunables(ledgerTunablesTuned());
+}
+
+// The live session carried data on this network just now (the live probe through the tunnel passed): the data proof
+// of its path is fresh as of now. Without it the proof is as old as the session - the moment it connected - and a
+// session of some hours would read as "stale" to the proof tier and to the failover's start (PathLedger.h "Proof
+// tier"). Written only with one of the two switches that read freshness on, at most once a minute.
+void ServiceEngine::noteLiveDataProof()
+{
+    if (m_owner.phase() != path::AttemptPhase::Connected || !m_net.current().usable())
+        return;
+    if (!m_ledger.tunables().rankByFreshness && !platformSwitchOn(kFailoverRaceSwitch))
+        return;
+    const qint64 now = nowMs();
+    if (m_liveDataNotedMs > 0 && now - m_liveDataNotedMs < 60000 && now >= m_liveDataNotedMs)
+        return;
+    const SubscriptionNode *n = findNode(m_currentNodeId);
+    if (!n)
+        return;
+    if (m_ledger.noteLiveData(m_net.current().local, path::derivePathId(*n), now)) {
+        m_liveDataNotedMs = now;
+        m_ledgerDirty = true;
+    }
 }
 
 void ServiceEngine::prepareProber()
@@ -731,7 +779,7 @@ void ServiceEngine::journalControlPlaneSkips()
         attemptJournal(QStringLiteral("paths_skipped reason=no_control count=%1").arg(skipped));
 }
 
-void ServiceEngine::beginRaceForTap()
+void ServiceEngine::beginRaceForTap(RaceOccasion occasion)
 {
     m_raceFailed.clear(); // per tap
     m_raceWait.reset(); // a race of an older tap never begins under this one
@@ -746,12 +794,17 @@ void ServiceEngine::beginRaceForTap()
     in.mode = transportMode();
     in.controlPlane = ctx.controlPlane;
     in.crowd = ctx.crowd;
+    in.nowMs = ctx.wallNowMs;
     const QList<path::RankedPath> order = path::selectPaths(in);
     if (order.isEmpty())
         return; // the owner reports "no candidate" itself
     // (a) a path proven on this network leads: it starts at once, the race runs over the rest beside it - and when it
-    // carried data here recently there is no race at all (B3c: the race only where nothing works or it just failed)
-    const bool known = order.first().view.state == path::PathState::Working;
+    // carried data here recently there is no race at all (B3c: the race only where nothing works or it just failed).
+    // The retry of a failed failover (FailoverRetry.h) trusts only a FRESH proof that way (PathView::freshProof): the
+    // network has just refused the paths the ledger remembered, so an old proof is a candidate of the race, not a
+    // reason to skip it.
+    const bool known = order.first().view.state == path::PathState::Working
+                    && (occasion == RaceOccasion::Tap || order.first().view.freshProof());
     const path::RaceTimings rt = m_race.timings();
     if (known && order.first().view.strength == path::EvidenceStrength::Data
         && nowMs() - order.first().view.lastSuccessMs <= qint64(rt.knownFreshMin) * 60000) {
@@ -761,6 +814,72 @@ void ServiceEngine::beginRaceForTap()
     QList<path::PathCandidate> race;
     for (int i = known ? 1 : 0; i < order.size(); ++i)
         race << order.at(i).path;
+    raceOrWait(race, known ? order.first().path.id.id : QString());
+}
+
+// D4 (owner 12.12.2026; reliability audit F6): the failover of a live session. Before, the owner walked the ledger's
+// order one path at a time whatever the age of its proofs; the race existed only in front of a tap. Now
+// (features.failover_race_<platform>) the candidates are probed next to the tunnel that is still up - the dead
+// tunnel stays where it is until a path is proven or the race's wait is over, so nothing leaks meanwhile and no
+// probe is cut by a tunnel change (CONNECT-INVARIANTS §32 p. 2a). The lost path is never a candidate while its
+// tunnel is up (§32 p. 3). What decides is path::decideFailoverStart; with the switch off nothing here happens.
+bool ServiceEngine::beginRaceForFailover(path::PathOutcome outcome, bool tunnelGone)
+{
+    path::FailoverStartInput fi;
+    fi.raceOn = platformSwitchOn(kFailoverRaceSwitch);
+    if (!fi.raceOn)
+        return false; // off: exactly the walk as before, not even a journal line
+    fi.proberAvailable = m_prober && m_prober->caps().available;
+    fi.exactChoice = m_choice.kind == path::UserChoice::Kind::ExactPath;
+    // the lost path is not blamed and its tunnel is still up: the owner raises it again first (§20 step 2, a
+    // provider lease that could not be confirmed) - a heal step on the same node, nothing to race
+    fi.sameNodeReup = !path::isAttributable(outcome) && !tunnelGone;
+    fi.networkUsable = m_net.current().usable();
+    applyLedgerTunables();
+    const path::SelectionContext ctx = ownerContext();
+    path::SelectInput in;
+    in.pool = ctx.pool;
+    in.evidence = m_ledger.viewOf(m_net.current().local, ctx.pool, ctx.wallNowMs);
+    in.choice = m_choice;
+    in.mode = transportMode();
+    in.controlPlane = ctx.controlPlane;
+    in.crowd = ctx.crowd;
+    in.nowMs = ctx.wallNowMs;
+    // what the owner itself will not offer again in this attempt (AttemptOwner::onLiveLost): the path proven dead a
+    // moment ago; it is also the live node of §32 p. 3 as long as its tunnel is up
+    const QString lost = m_owner.currentPath().id.id;
+    if (!lost.isEmpty() && (path::isAttributable(outcome) || !tunnelGone))
+        in.tried.insert(lost);
+    const QList<path::RankedPath> order = path::selectPaths(in);
+    fi.haveCandidates = !order.isEmpty();
+    fi.headKnown = fi.haveCandidates && order.first().view.state == path::PathState::Working;
+    fi.headFresh = fi.haveCandidates && order.first().view.freshProof();
+    const path::FailoverStart start = path::decideFailoverStart(fi);
+    attemptJournal(QStringLiteral("failover_start decision=%1 lost=%2 head=%3 head_tier=%4 head_fresh=%5 candidates=%6 host=%7")
+                       .arg(QLatin1String(path::failoverStartName(start)), lost.isEmpty() ? QStringLiteral("?") : lost,
+                            fi.haveCandidates ? order.first().path.id.id : QStringLiteral("-"))
+                       .arg(fi.haveCandidates ? order.first().view.tier : 0).arg(int(fi.headFresh)).arg(order.size())
+                       .arg(int(fi.proberAvailable)));
+    if (start != path::FailoverStart::RaceFirst)
+        return false;
+    m_raceFailed.clear(); // per attempt, as for a tap
+    m_raceWait.reset();
+    m_raisedPaths.clear();
+    if (in.tried.contains(lost))
+        m_raisedPaths.insert(lost); // never probed by this race, whatever list it starts with later
+    prepareProber();
+    m_race.setTimings(m_raceTimingsForTest ? *m_raceTimingsForTest : raceTimingsTuned());
+    QList<path::PathCandidate> race;
+    for (const path::RankedPath &r : order)
+        race << r.path;
+    raceOrWait(race, QString());
+    return m_raceFirst;
+}
+
+void ServiceEngine::raceOrWait(QList<path::PathCandidate> race, const QString &knownId)
+{
+    const bool known = !knownId.isEmpty();
+    const path::RaceTimings rt = m_race.timings();
     race = path::raceSpread(race); // one of each kind before the second of any: the byte cap covers different kinds
     qint64 bytesLeft = m_probeBytesLeft ? m_probeBytesLeft() : -1;
     // B3d: on cellular one race spends at most cellularMaxBytes (the Scanner's hour budget stays its own)
@@ -791,13 +910,13 @@ void ServiceEngine::beginRaceForTap()
         w.bytesLeft = bytesLeft;
         w.sinceMs = nowMs();
         w.boundMs = rt.hedgeAfterMs();
-        w.knownId = known ? order.first().path.id.id : QString();
+        w.knownId = knownId;
         m_raceWait = w;
         attemptJournal(QStringLiteral("race_wait_session known=%1 candidates=%2 bound_ms=%3")
-                           .arg(known ? order.first().path.id.id : QStringLiteral("-")).arg(race.size()).arg(w.boundMs));
+                           .arg(known ? knownId : QStringLiteral("-")).arg(race.size()).arg(w.boundMs));
         return;
     }
-    launchRace(race, bytesLeft, known ? order.first().path.id.id : QString(), 0);
+    launchRace(race, bytesLeft, knownId, 0);
     if (m_raceFirst && !m_race.running())
         m_raceFirst = false; // nothing could be raced: the owner walks at once
 }
@@ -904,6 +1023,10 @@ void ServiceEngine::startOwnerAfterRace(const char *why, const QString &lead)
     attemptJournal(QStringLiteral("race_owner_start why=%1 lead=%2")
                        .arg(QLatin1String(why), lead.isEmpty() ? QStringLiteral("-") : lead));
     m_owner.setTimings(attemptTimings());
+    if (m_pendingLiveLost) {
+        deliverPendingLiveLost(lead); // D4: the failover the race ran for begins now, its first leg is the proof
+        return;
+    }
     feedOwner(path::AttemptEvent::userStart(nowMs(), m_choice, transportMode(), m_net.current(), lead));
 }
 
@@ -974,17 +1097,92 @@ void ServiceEngine::loseLiveSession(path::PathOutcome outcome, bool tunnelGone, 
                             QLatin1String(path::pathOutcomeName(outcome)))
                        .arg(int(tunnelGone)).arg(int(restart)).arg(why));
     m_owner.setTimings(attemptTimings());
+    applyLedgerTunables();
     if (restart)
         m_attemptAfterLiveLoss = true; // until the next start asked from outside (connect)
+    if (m_pendingLiveLost) {
+        // D4: this session's failover already waits for its race, and something else ended the session meanwhile
+        // (the tunnel went down by itself, a second verdict): the failover goes now with what is known - the
+        // stronger outcome, the tunnel gone if either says so. The race runs on beside the owner's walk.
+        if (path::isAttributable(outcome) && !path::isAttributable(m_pendingLiveLost->outcome))
+            m_pendingLiveLost->outcome = outcome;
+        m_pendingLiveLost->tunnelGone = m_pendingLiveLost->tunnelGone || tunnelGone;
+        attemptJournal(QStringLiteral("failover_race_cut why=live_lost_again tunnel_gone=%1")
+                           .arg(int(m_pendingLiveLost->tunnelGone)));
+        deliverPendingLiveLost(QString());
+        return;
+    }
+    if (restart && m_owner.phase() == path::AttemptPhase::Connected) {
+        // D4: the loss is held BEFORE the race is asked for - a race that ends at once (nothing it can pay, a hedge
+        // of zero) delivers it itself through startOwnerAfterRace.
+        m_pendingLiveLost = PendingLiveLost{ outcome, tunnelGone };
+        if (beginRaceForFailover(outcome, tunnelGone)) {
+            // The race runs next to the tunnel; the loss reaches the owner with the race's first proof, or when its
+            // wait is over (startOwnerAfterRace). Meanwhile the engine is in its own transition: no health tick
+            // judges the dead tunnel again, the facade's reconcile waits (attemptRunning), a tunnel that goes down
+            // is not an external loss.
+            m_state = EngineState::Switching;
+            return;
+        }
+        if (!m_pendingLiveLost)
+            return; // the race ended at once and the failover has begun
+        m_pendingLiveLost.reset();
+    }
+    deliverLiveLost(outcome, tunnelGone, restart, QString());
+}
+
+void ServiceEngine::deliverLiveLost(path::PathOutcome outcome, bool tunnelGone, bool restart, const QString &lead)
+{
     if (m_owner.phase() == path::AttemptPhase::Connected) {
-        feedOwner(path::AttemptEvent::liveLost(nowMs(), outcome, tunnelGone, restart, m_choice, transportMode(),
-                                               m_net.current()));
+        path::AttemptEvent ev = path::AttemptEvent::liveLost(nowMs(), outcome, tunnelGone, restart, m_choice,
+                                                             transportMode(), m_net.current());
+        ev.lead = lead; // the path the failover's race proved (AttemptOwner.h "Lead"); empty = the order decides
+        feedOwner(ev);
         return;
     }
     // A live tunnel the owner does not hold (an adopted session whose check is not finished, or none at all):
     // a restart is a fresh attempt; the tunnel, if up, goes down first through the owner's own start rule.
     if (restart && !m_owner.running())
-        feedOwner(path::AttemptEvent::userStart(nowMs(), m_choice, transportMode(), m_net.current()));
+        feedOwner(path::AttemptEvent::userStart(nowMs(), m_choice, transportMode(), m_net.current(), lead));
+}
+
+void ServiceEngine::deliverPendingLiveLost(const QString &lead)
+{
+    if (!m_pendingLiveLost)
+        return;
+    const PendingLiveLost p = *m_pendingLiveLost;
+    m_pendingLiveLost.reset();
+    m_raceFirst = false; // the owner starts now; a race still running goes on beside it
+    deliverLiveLost(p.outcome, p.tunnelGone, /*restart=*/true, lead);
+}
+
+// ---- D1: the retry episode after a failover that found nothing (FailoverRetry.h) -------------------------------
+
+int ServiceEngine::armFailoverRetry()
+{
+    const FailoverRetryPolicy p = failoverRetryPolicy();
+    const int delay = failoverRetryArm(m_failoverRetry, p, nowMs(), m_net.current().generation);
+    attemptJournal(QStringLiteral("failover_retry armed round=%1 delay_ms=%2 net_gen=%3 max_rounds=%4")
+                       .arg(m_failoverRetry.rounds).arg(delay).arg(m_net.current().generation).arg(p.maxRounds));
+    return delay;
+}
+
+bool ServiceEngine::takeFailoverRetryDue()
+{
+    // not while the system is not fully awake: the facade holds every start of its own until the awake edge
+    if (!m_systemAwake || !failoverRetryTakeDue(m_failoverRetry, nowMs()))
+        return false;
+    attemptJournal(QStringLiteral("failover_retry due round=%1 net_gen=%2")
+                       .arg(m_failoverRetry.rounds).arg(m_net.current().generation));
+    return true;
+}
+
+void ServiceEngine::cancelFailoverRetry(const QString &why)
+{
+    if (!m_failoverRetry.episode)
+        return;
+    attemptJournal(QStringLiteral("failover_retry ended why=%1 rounds=%2").arg(why).arg(m_failoverRetry.rounds));
+    failoverRetryEnd(m_failoverRetry);
 }
 
 QString ServiceEngine::pathStateHere(const QString &nodeId) const
@@ -1414,17 +1612,29 @@ bool ServiceEngine::connect(QString &error)
         return false;
     }
     m_modeGate.sessionStartedByUs(); // 5.1.109 (S4.1): never re-judged as an adopted session
-    m_attemptAfterLiveLoss = false;
+    // D1 (FailoverRetry.h): a start while the retry episode of a lost session runs IS its retry, whoever asked for it
+    // (the wait that ended, a new network, the uplink that came back): it stays "after a live loss", so a failure
+    // arms the next round instead of dropping the intent, and it begins with the race under the failover's switch.
+    // The person's own action ends the episode before it gets here (cancelFailoverRetry).
+    const bool retry = m_failoverRetry.episode;
+    m_failoverRetry.dueAtMs = 0; // the wait is over with this start
+    m_attemptAfterLiveLoss = retry;
+    m_pendingLiveLost.reset(); // a failover still waiting for its race is replaced by this start
+    if (retry)
+        attemptJournal(QStringLiteral("failover_retry start round=%1 net_gen=%2")
+                           .arg(m_failoverRetry.rounds).arg(m_net.current().generation));
     m_owner.setTimings(attemptTimings());
+    applyLedgerTunables();
     m_state = EngineState::Selecting;
     m_lastResult.reset();
     // Stage 2: with a probe host, a known working path starts at once and the spares are raced beside it; with
     // none known, the race runs first and the owner starts with its first proven path as the lead (or blind when the
     // race's wait, PathRace.h hedgeAfterMs, is over or the race ends).
     journalControlPlaneSkips();
-    if (raceAllowed()) {
+    const RaceOccasion occasion = retry ? RaceOccasion::Failover : RaceOccasion::Tap;
+    if (raceAllowed(occasion)) {
         m_raceStartedOwner = false;
-        beginRaceForTap();
+        beginRaceForTap(occasion);
         if (m_raceFirst)
             return true;
         if (m_raceStartedOwner) // the race ended at once (nothing it could pay) and started the owner itself
@@ -1675,6 +1885,7 @@ bool ServiceEngine::feedProbeResult(bool ok)
         // фазы verify нет; без этого редкие смерти нод за часы работы копились бы в ложное
         // «сдаёмся»).
         m_probeFailStreak = 0;
+        noteLiveDataProof(); // the proof of the live path stays fresh while it carries data (PathLedger.h "Proof tier")
         return false;
     }
     // Xray has no handshake: the live probe alone is its DEAD criterion. An AmneziaWG session ends on the probe only
@@ -1910,6 +2121,15 @@ bool ServiceEngine::onTunnelError(bool tunnelGone) // AVPN
             return onTunnelDisconnected();
         return false;
     case path::AttemptPhase::Connected:
+        if (m_pendingLiveLost) {
+            // D4: the failover of this session waits for its race and the tunnel went away meanwhile: the failover
+            // goes on now (nothing to stop), it is not a loss of its own
+            if (!tunnelGone)
+                return false;
+            loseLiveSession(path::PathOutcome::Inconclusive, /*tunnelGone=*/true, /*restart=*/true,
+                            QStringLiteral("tunnel error during the failover race"));
+            return m_state != before;
+        }
         loseLiveSession(path::PathOutcome::Inconclusive, /*tunnelGone=*/true, /*restart=*/false, QStringLiteral("tunnel error"));
         break;
     case path::AttemptPhase::Idle:
@@ -1940,6 +2160,12 @@ bool ServiceEngine::onTunnelDisconnected() // AVPN
                                                  /*tunnelGone=*/true));
         return m_state != before;
     case path::AttemptPhase::Connected:
+        if (m_pendingLiveLost) {
+            // D4: as in onTunnelError - the tunnel of a failover that waits for its race went down by itself
+            loseLiveSession(path::PathOutcome::Inconclusive, /*tunnelGone=*/true, /*restart=*/true,
+                            QStringLiteral("tunnel down during the failover race"));
+            return m_state != before;
+        }
         loseLiveSession(path::PathOutcome::Inconclusive, /*tunnelGone=*/true, /*restart=*/false,
                         QStringLiteral("tunnel down"));
         break;
@@ -2024,6 +2250,7 @@ void ServiceEngine::requestStop() // AVPN
     m_sessionHintEndpoint.clear();
     resetHealSession(QString());
     m_raceFirst = false; // the person stops: a race in front of the owner ends without starting it
+    m_pendingLiveLost.reset(); // ... and a failover that waited for it does not begin
     m_raceWait.reset();
     if (m_race.running())
         applyRaceEffects(m_race.stop(nowMs()));
