@@ -5,7 +5,8 @@
 //   W3 numbers outside the range are clamped (the same clamps as the Kotlin reader), NaN -> the low bound,
 //      backoff_max never below backoff;
 //   W4 the atomic write lands exactly the text; an unchanged text is not rewritten; a write into a missing directory
-//      reports false for "on" (and leaves no file) and true for "off".
+//      reports false for "on" (and leaves no file) and true for "off";
+//   W5 "off" over a stale "on" that can be neither replaced nor removed reports false (review of PR #38, Neon F4).
 // Run: tests/build_android_service_watch.sh (QtCore, no network).
 #include "AndroidServiceWatch.h"
 
@@ -102,6 +103,19 @@ int main()
         CHECK(!writeAndroidServiceWatchFile(missing, on));
         CHECK(!QFile::exists(missing));
         CHECK(writeAndroidServiceWatchFile(missing, off));
+    }
+    // W5 (review of PR #38, Neon F4): "off" over a stale "on" that can be neither replaced nor removed (a read-only
+    // directory) is reported as a failure
+    {
+        QTemporaryDir dir;
+        CHECK(dir.isValid());
+        const QString path = dir.filePath(QString::fromLatin1(kAndroidServiceWatchFile));
+        CHECK(writeAndroidServiceWatchFile(path, from({{"android_service_watch", true}}, {})));
+        QFile::setPermissions(dir.path(), QFileDevice::ReadOwner | QFileDevice::ExeOwner);
+        CHECK(!writeAndroidServiceWatchFile(path, from({}, {})));
+        CHECK(QFile::exists(path));
+        QFile::setPermissions(dir.path(), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        CHECK(writeAndroidServiceWatchFile(path, from({}, {})));
     }
     std::printf("android_service_watch_check: %d checks, %d failed\n", g_checks, g_failed);
     if (g_failed == 0)

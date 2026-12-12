@@ -83,7 +83,7 @@ inline QByteArray androidServiceWatchJson(const AndroidServiceWatchTunables &t)
 }
 
 // Atomic write (the service never reads half a file). A failed write removes the file: no file = off, never a stale "on".
-// true = the file now says what [t] says (or, removed, "off" when t.on is false).
+// true = the file now says what [t] says (or, no file left, "off" when t.on is false).
 inline bool writeAndroidServiceWatchFile(const QString &path, const AndroidServiceWatchTunables &t)
 {
     const QByteArray text = androidServiceWatchJson(t);
@@ -95,7 +95,9 @@ inline bool writeAndroidServiceWatchFile(const QString &path, const AndroidServi
     if (f.open(QIODevice::WriteOnly) && f.write(text) == text.size() && f.commit())
         return true;
     QFile::remove(path);
-    return !t.on;
+    // "off" is reported only when no file is left: a stale "on" that could not be removed is a failure (review of PR #38,
+    // Neon F4)
+    return !t.on && !QFile::exists(path);
 }
 
 } // namespace avpn
