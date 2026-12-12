@@ -38,7 +38,7 @@ QRC="$CLIENT/ui/qml/qml.qrc"
 if [ "${1:-}" = "--mutate" ]; then
     MUT=(
       "current-row-target@@ui/qml/Tribe/ScanReplacePick.js@@const blocked = [\"current\", @@const blocked = ["
-      "refused-row-retapped@@ui/qml/Tribe/ScanReplacePick.js@@ && skip.indexOf(id) === -1@@"
+      "refused-row-retapped@@ui/qml/Tribe/ScanReplacePick.js@@ || skip.indexOf(id) !== -1)@@)"
       "stale-result-trusted@@ui/qml/Tribe/ScanReplacePick.js@@if (!ended || !(ago >= 0 && ago <= 1))@@if (!ended)"
       "F1-keep-becomes-fallback@@ui/qml/Tribe/ScanReplacePick.js@@: { act: \"keep\", id: \"\" }@@: { act: \"fallback\", id: \"\" }"
       "F1-keep-falls-through@@ui/qml/Tribe/ScanReplace.qml@@                finish(\"kept\")@@                break"
