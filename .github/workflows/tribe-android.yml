@@ -378,11 +378,23 @@ jobs:
         work="$RUNNER_TEMP/work"
         mkdir -p "$work"
         cp "$RUNNER_TEMP/in/$APK_NAME" "$work/in.apk"
-        # Drop any JAR (v1) signature files of the throwaway key; v2/v3 blocks are rebuilt by apksigner.
-        zip -q -d "$work/in.apk" 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' 'META-INF/*.EC' > /dev/null 2>&1 || true
+        # Strip any JAR (v1) signature of an earlier signer (the throwaway packaging key signs v2 only today, but a
+        # Gradle or AGP change could add v1). Loud: a strip that cannot run fails the job.
+        old_sig=$(unzip -Z1 "$work/in.apk" | grep -E '^META-INF/[^/]+\.(SF|RSA|DSA|EC)$' || true)
+        if [[ -n "$old_sig" ]]; then
+          echo "stripping earlier JAR signature entries:"; printf '%s\n' "$old_sig"
+          # shellcheck disable=SC2086 # one argument per entry name; names have no spaces
+          zip -q -d "$work/in.apk" $old_sig 'META-INF/MANIFEST.MF'
+        fi
+        "$BT/apksigner" --version
         "$BT/zipalign" -p -f 4 "$work/in.apk" "$work/aligned.apk"
+        # minSdk 28: a v1 (JAR) signature is never used (Android 7.0+ verifies v2/v3 and ignores v1 when they are
+        # present), but apksigner adds one by default: the locally signed 148/151 carry META-INF/AVPN.SF/.RSA next to
+        # their v3 block. CI signs without it; the v3 signer (the only thing Android and TribeSelfUpdate compare) is the
+        # same certificate.
         "$BT/apksigner" sign --ks "$ks_dir/release.p12" --ks-key-alias "$KEY_ALIAS" \
           --ks-pass env:ANDROID_KEYSTORE_PASS --key-pass env:ANDROID_KEYSTORE_PASS \
+          --v1-signing-enabled false \
           --out "$work/signed.apk" "$work/aligned.apk"
         rm -rf "${ks_dir:?}"
         echo "keystore removed"
@@ -403,9 +415,12 @@ jobs:
         printf '%s\n' "$certs" | grep -qx 'Number of signers: 1' || { echo "::error::apksigner does not report exactly one signer"; exit 1; }
         digest=$(printf '%s\n' "$certs" | sed -nE 's/^Signer #1 certificate SHA-256 digest: ([0-9a-f]+)$/\1/p')
         [[ "$digest" == "$RELEASE_CERT_SHA256" ]] || { echo "::error::signer certificate $digest is not the release certificate"; exit 1; }
-        if unzip -Z1 "$apk" | grep -qE '^META-INF/.*\.(SF|RSA|DSA|EC)$'; then
-          echo "::error::unexpected JAR signature files left in the APK"; exit 1
+        jar_sig=$(unzip -Z1 "$apk" | grep -E '^META-INF/[^/]+\.(SF|RSA|DSA|EC)$' || true)
+        if [[ -n "$jar_sig" ]]; then
+          echo "::error::JAR (v1) signature files in the signed APK: ${jar_sig//$'\n'/ }"; exit 1
         fi
+        printf '%s\n' "$certs" | grep -qx 'Verified using v3 scheme (APK Signature Scheme v3): true' \
+          || { echo "::error::the signed APK is not v3-signed"; exit 1; }
         first=$("$BT/aapt2" dump badging "$apk" | sed -n 1p)
         echo "$first"
         [[ "$first" == *"name='$APP_ID'"* ]]          || { echo "::error::package is not $APP_ID"; exit 1; }
