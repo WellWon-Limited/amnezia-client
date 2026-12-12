@@ -341,7 +341,12 @@ void VpnConnectionTunnelControl::pollAwgStatus()
         return;
     const quint64 session = m_statsSession;
     VpnConnection *conn = m_conn;
-    QMetaObject::invokeMethod(conn, [conn, session] { conn->requestAwgLiveStats(session); }, Qt::QueuedConnection);
+    // The switch is read again where the request is sent (review of PR #35, followup F3): a config apply that turns it
+    // off while this call waits in VpnConnection's queue sends nothing to the daemon (TuningStore is mutex-guarded).
+    QMetaObject::invokeMethod(conn, [conn, session] {
+        if (desktopAwgLiveStatsEnabled())
+            conn->requestAwgLiveStats(session);
+    }, Qt::QueuedConnection);
 }
 
 bool VpnConnectionTunnelControl::withdrawAwgLiveStatsIfOff()
