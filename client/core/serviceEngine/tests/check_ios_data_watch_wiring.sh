@@ -343,21 +343,35 @@ order "$app_write" 'locked = flock(lockFd, LOCK_EX | LOCK_NB) == 0;' 'const BOOL
 order "$stop_body" 'tribeDataWatch.noteStop(userInitiated: reason == .userInitiated)' 'tribeDataWatch.detach()' \
     || bad "E6: a stop must tell the runtime whether the user stopped the tunnel"
 
-# ---- A10: stage 2 in the app is inert (path engine, design 2026-11-17: the attempt owner is the only one that
-# chooses a path) - the plan never carries candidates, nothing adopts a switch, there is no way back to take; the
-# session plumbing of the hand-over (status replies, Reasserting, engine down) stays as it was --------------------
+# ---- A10: stage 2 in the app (reliability audit 12.12, owner decision D2): the plan carries only the spares the pure
+# rule picks (IosWatchCandidates.h: the owner's own order, proven on this network, in place), only with both switches;
+# an adopted switch ends the owner's session of the left node and makes the tunnel a new leg with one data check (the
+# entry a tunnel found alive at launch takes); no way back is taken automatically; the session plumbing of the
+# hand-over (status replies, Reasserting, engine down) stays as it was ------------------------------------------------
 ctor="$(body_of "$FACADE" 'AvpnEngineQml::AvpnEngineQml(')"
 plan_fn="$(body_of "$FACADE" 'void AvpnEngineQml::writeTunnelWatchPlan(')"
-has "$plan_fn" 'in.candidates' && bad "A10: the app must write no switch candidate into the plan (one owner of the path)"
+[ "$(printf '%s\n' "$plan_fn" | grep -c 'in.candidates = ')" = "1" ] \
+    && has "$plan_fn" 'in.candidates = pick.candidates;' \
+    && has "$plan_fn" 'const avpn_ios::WatchCandidatePick pick = avpn_ios::pickWatchCandidates(ci);' \
+    || bad "A10: the plan's spares come only from the one tested rule (IosWatchCandidates.h)"
+order "$plan_fn" 'if (in.watch && in.watchSwitch) {' 'in.candidates = pick.candidates;' \
+    || bad "A10: spares are collected only with both switches on"
+has "$plan_fn" 'reliabilityEvent(avpn_ios::watchCandidateJournalLine(pick, QLatin1String(why)));' \
+    || bad "A10: every look for spares is journalled"
 has "$(code "$ENGINE/ServiceEngine.h") $(code "$ENGINE/ServiceEngine.cpp")" 'extensionSwitchCandidates' \
-    && bad "A10: nothing may produce a switch candidate for the extension (one owner of the path)"
-[ -e "$ENGINE/TunnelWatchCandidates.h" ] && bad "A10: the candidate producer is gone (a replaced mechanism does not stay in the tree)"
+    && bad "A10: the engine produces no spare of its own (the rule reads the owner's order)"
+[ -e "$ENGINE/TunnelWatchCandidates.h" ] && bad "A10: the old candidate producer is gone (a replaced mechanism does not stay in the tree)"
 [ "$(grep -c 'adoptExtensionSwitch' "$FACADE" "$ENGINE/ServiceEngine.cpp" "$ENGINE/ServiceEngine.h" | awk -F: '{s+=$2} END {print s}')" = "0" ] \
-    || bad "A10: nothing adopts a switch of the extension any more"
+    || bad "A10: no second engine entry for an adopted switch"
 resume_fn="$(body_of "$FACADE" 'void AvpnEngineQml::setupTunnelWatchResume()')"
-has "$resume_fn" 'ops.adoptSwitch = \[\](const QString &, const avpn::WatchSwitchStamp &) { return false; };' \
-    && has "$resume_fn" 'ops.restartToChoice = \[\] {};' && has "$resume_fn" 'ops.forgetNode = \[\](const QString &) {};' \
-    || bad "A10: the hand-over's stage-2 effects must be inert"
+adopt_fn="$(printf '%s\n' "$resume_fn" | sed -n '/ops.adoptSwitch = \[this\]/,/^    };/p')"
+order "$adopt_fn" 'm_engine.requestStop();' "m_engine.adoptTunnelConnected(nodeId, QStringLiteral(\"awg\"), endpoint);" \
+    && order "$adopt_fn" "m_engine.adoptTunnelConnected(nodeId, QStringLiteral(\"awg\"), endpoint);" 'startDataPathVerification();' \
+    && has "$adopt_fn" 'if (nodeId.isEmpty() || m_op != Op::None || m_opInFlight' \
+    || bad "A10: an adopted switch is a new leg of the owner with one data check, never over our own operation"
+has "$resume_fn" 'ops.restartToChoice = \[\] {};' && has "$resume_fn" 'ops.forgetNode = \[\](const QString &) {};' \
+    && has "$resume_fn" 'ops.returnFacts = \[\] { return avpn::WatchReturnInputs{}; };' \
+    || bad "A10: no automatic way back (the person's choice leads the next attempt)"
 meta_ctx="$(code "$FACADE" | grep -A8 '&IosController::sessionMetadataChanged, this,')"
 order "$meta_ctx" 'm_watchResume->onSessionMetadata(metadata);' 'adoptNativeIdentity();' \
     || bad "A10: every status reply's session must reach the hand-over before the app's own identity rules"
