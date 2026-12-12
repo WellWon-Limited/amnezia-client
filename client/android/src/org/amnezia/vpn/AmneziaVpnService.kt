@@ -628,12 +628,16 @@ open class AmneziaVpnService : VpnService() {
         val awg = awgProtocol
         val stats = if (phase == TribeServiceWatch.Phase.UP && now - lastAwgStatisticsAtMs <= SERVICE_WATCH_SAMPLE_MAX_AGE_MS)
             lastAwgStatistics else null
+        val cfg = readServiceWatchConfig()
+        val app = isActivityConnected
+        // the network query only when the watch could act on it (never with the switch off, never on Xray)
+        val uplinkUp = if (TribeServiceWatch.needsUplink(cfg, awg != null, phase, app)) physicalUplinkUp() else true
         val sample = TribeServiceWatch.Sample(
-            nowMs = now, phase = phase, phaseSinceMs = phaseSinceMs, appRegistered = isActivityConnected,
-            uplinkUp = physicalUplinkUp(), awg = awg != null, stallSec = stats?.dataStallSec ?: -1L,
+            nowMs = now, phase = phase, phaseSinceMs = phaseSinceMs, appRegistered = app,
+            uplinkUp = uplinkUp, awg = awg != null, stallSec = stats?.dataStallSec ?: -1L,
             rxBytes = stats?.rxBytes ?: 0L, lastHandshakeSec = stats?.lastHandshakeSec ?: 0L
         )
-        when (val d = serviceWatch.decide(sample, readServiceWatchConfig())) {
+        when (val d = serviceWatch.decide(sample, cfg)) {
             is TribeServiceWatch.Decision.Reup -> {
                 serviceWatchWhy = "reup"
                 serviceReup(d)

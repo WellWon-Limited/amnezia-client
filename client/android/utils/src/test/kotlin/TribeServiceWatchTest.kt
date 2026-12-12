@@ -156,4 +156,68 @@ class TribeServiceWatchTest {
         assertEquals(45_000L, c.backoffMaxMs)               // never below the first backoff
         assertEquals("tribe-service-watch.json", ServiceWatchConfig.FILE) // avpn::kAndroidServiceWatchFile
     }
+
+    // review of PR #38 (Sol F5, Neon F1): an UP look without a statistics read keeps the last valid baseline
+    @Test
+    fun aMissingReadDoesNotResetTheBaselineOrTheBackoff() {
+        val l = Look(); l.enter(Phase.UP); l.hs = 100; l.rx = 50_000; l.stall = 30
+        assertIs<Decision.Reup>(l.after(5_000, on))          // attempt 1; the next one is allowed 30 s later
+        l.after(5_000, on)                                   // a valid stalled look: baseline 50_000
+        val rx = l.rx; val hs = l.hs
+        l.stall = -1; l.rx = 0; l.hs = 0                      // the sampler is late (sleep, Doze): no read
+        assertIs<Decision.None>(l.after(5_000, on))
+        l.stall = 30; l.rx = rx; l.hs = hs                    // the read again: the same lifetime counters, no new data
+        assertIs<Decision.None>(l.after(5_000, on))          // 15 s after attempt 1: still waiting, never attempt 1 again
+        assertEquals(1, l.watch.episodeAttempts)
+        val d = l.after(15_000, on)                          // 30 s after attempt 1: the second action
+        assertIs<Decision.Reup>(d); assertEquals(2, d.attempt)
+    }
+
+    @Test
+    fun theFirstReadAfterARebuildIsTheBaselineEvenAfterAMissingLook() {
+        val l = Look(); l.enter(Phase.UP); l.hs = 100; l.rx = 50_000; l.stall = 30
+        assertIs<Decision.Reup>(l.after(5_000, on))
+        l.enter(Phase.STARTING); l.stall = -1; l.rx = 0; l.hs = 0
+        l.after(3_000, on)
+        l.enter(Phase.UP)                                    // connected, the sampler has not read yet
+        l.after(2_000, on)
+        l.hs = 200; l.rx = 40_000; l.stall = 30              // the first read: handshakes and a stall, no data after it
+        l.after(5_000, on)
+        assertEquals(1, l.watch.episodeAttempts)             // never compared with zeros: the episode goes on
+    }
+
+    // review of PR #38 (Neon F2): a re-up from RECONNECTING (the state does not change, phaseSince stays) waits for the
+    // start deadline again
+    @Test
+    fun aReupFromReconnectingWaitsForTheStartDeadlineAgain() {
+        val cfg = ServiceWatchConfig(on = true, startDeadlineMs = 60_000, backoffMs = 30_000, backoffMaxMs = 120_000)
+        val l = Look()
+        val times = mutableListOf<Long>()
+        l.run(5 * 60_000, cfg) { times += l.now }           // no enter(): the service's phaseSince never moves
+        assertEquals(1_000_000L + 60_000, times[0])
+        assertEquals(60_000L, times[1] - times[0])           // the deadline (60 s), not the backoff (30 s)
+        assertEquals(60_000L, times[2] - times[1])
+        assertEquals(120_000L, times[3] - times[2])          // then the backoff, once it is the longer wait
+    }
+
+    // review of PR #38 (Sol F7, Neon F3): the network is queried only when the watch can act on it
+    @Test
+    fun theUplinkIsQueriedOnlyWhenTheWatchCanAct() {
+        assertTrue(TribeServiceWatch.needsUplink(on, true, Phase.STARTING, false))
+        assertTrue(TribeServiceWatch.needsUplink(on, true, Phase.UP, false))
+        assertTrue(!TribeServiceWatch.needsUplink(ServiceWatchConfig.OFF, true, Phase.UP, false))
+        assertTrue(!TribeServiceWatch.needsUplink(on, false, Phase.UP, false))
+        assertTrue(!TribeServiceWatch.needsUplink(on, true, Phase.DOWN, false))
+        assertTrue(!TribeServiceWatch.needsUplink(on, true, Phase.UP, true))
+        // where it is not queried the decision does not depend on it
+        for (cfg in listOf(on, ServiceWatchConfig.OFF)) for (awg in listOf(true, false)) for (app in listOf(true, false))
+            for (phase in Phase.values()) {
+                if (TribeServiceWatch.needsUplink(cfg, awg, phase, app)) continue
+                fun d(uplink: Boolean): Decision {
+                    val w = TribeServiceWatch()
+                    return w.decide(TribeServiceWatch.Sample(1_000_000, phase, 0, app, uplink, awg, 60, 0, 0), cfg)
+                }
+                assertEquals(d(true), d(false))
+            }
+    }
 }

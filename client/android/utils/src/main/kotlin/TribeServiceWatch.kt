@@ -96,10 +96,21 @@ class TribeServiceWatch {
     private var nextAllowedAtMs = 0L
     private var lastRx = -1L
     private var lastHandshake = 0L
+    private var lastActionAtMs = 0L // the last re-up of this episode (0 = none)
 
     /** Actions of the running episode (for the log and the tests). */
     val episodeAttempts: Int
         get() = attempts
+
+    companion object {
+        /**
+         * Whether [decide] can reach the uplink check for this look: the switch on, an AmneziaWG session, a start or a
+         * session running, the app away. Otherwise the caller skips the ConnectivityManager query (the switch off = the
+         * default, Xray) - review of PR #38: Sol F7, Neon F3.
+         */
+        fun needsUplink(cfg: ServiceWatchConfig, awg: Boolean, phase: Phase, appRegistered: Boolean): Boolean =
+            cfg.on && awg && phase != Phase.DOWN && !appRegistered
+    }
 
     /** The app's activity registered or unregistered just now: either way it watched until [nowMs]. */
     fun appSeen(nowMs: Long) {
@@ -109,6 +120,7 @@ class TribeServiceWatch {
     private fun endEpisode() {
         attempts = 0
         nextAllowedAtMs = 0L
+        lastActionAtMs = 0L
     }
 
     private fun backoffFor(attempt: Int, cfg: ServiceWatchConfig): Long {
@@ -118,13 +130,17 @@ class TribeServiceWatch {
     }
 
     fun decide(s: Sample, cfg: ServiceWatchConfig): Decision {
-        // data that came back since the previous look (a completed handshake alone is not data)
-        val dataFlowed = if (s.phase == Phase.UP && lastRx >= 0 && s.rxBytes >= lastRx) {
+        // data that came back since the previous look (a completed handshake alone is not data). An UP look without a
+        // statistics read (stallSec < 0: none yet, or older than the service's max age) carries no counters: the last
+        // valid baseline of this handle stays, so the next read is compared with it, never with zeros (review of PR #38:
+        // Sol F5, Neon F1 - zeros made the handle's lifetime counters look like new data and reset the backoff)
+        val statsKnown = s.phase == Phase.UP && s.stallSec >= 0
+        val dataFlowed = if (statsKnown && lastRx >= 0 && s.rxBytes >= lastRx) {
             TribeDataStall.dataBytes(s.rxBytes - lastRx, s.lastHandshakeSec > lastHandshake, s.lastHandshakeSec > 0) > 0
         } else false
-        if (s.phase == Phase.UP) {
+        if (statsKnown) {
             lastRx = s.rxBytes; lastHandshake = s.lastHandshakeSec
-        } else {
+        } else if (s.phase != Phase.UP) {
             lastRx = -1L; lastHandshake = 0L
         }
         if (s.appRegistered) appSeenAtMs = s.nowMs
@@ -138,7 +154,9 @@ class TribeServiceWatch {
         if (!s.awg) return Decision.None("not_awg")
         if (dataFlowed) endEpisode()
         val cause = when {
-            s.phase == Phase.STARTING && s.nowMs - s.phaseSinceMs >= cfg.startDeadlineMs -> "no_handshake"
+            // a re-up starts the start deadline again even when the service's state did not change (a re-up from
+            // RECONNECTING: the state flow conflates the equal value, so phaseSinceMs stays; review of PR #38, Neon F2)
+            s.phase == Phase.STARTING && s.nowMs - maxOf(s.phaseSinceMs, lastActionAtMs) >= cfg.startDeadlineMs -> "no_handshake"
             s.phase == Phase.UP && s.stallSec >= 0 && s.stallSec * 1000 >= cfg.stallMs -> "stall"
             else -> null
         } ?: return Decision.None(if (attempts > 0) "watching" else "ok")
@@ -147,6 +165,7 @@ class TribeServiceWatch {
         attempts++
         val next = backoffFor(attempts, cfg)
         nextAllowedAtMs = s.nowMs + next
+        lastActionAtMs = s.nowMs
         return Decision.Reup(attempts, cause, next)
     }
 }
