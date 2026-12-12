@@ -175,6 +175,25 @@ static void classify()
     ScanVerdict v = scanClassify(ownIn(goodData()), t);
     CHECK(v.cls == ScanClass::Works && v.speed == ScanSpeed::Fast && v.ms == 60 && v.reason == QLatin1String("egress_tribe_node"));
     CHECK(scanClassify(ownIn(goodData(300, 400)), t).speed == ScanSpeed::Medium);   // q = 500
+    // owner 12.12: the row's ms is the engine's path_ms (device -> server, outside the tunnel) when it sends one; the
+    // speed class stays the warm request + the sized body; an AmneziaWG session without path_ms shows its handshake
+    {
+        ScanProbeFacts pf = goodData(300, 400);
+        pf.pathMs = 42;
+        const ScanVerdict pv = scanClassify(ownIn(pf), t);
+        CHECK(pv.ms == 42 && pv.speed == ScanSpeed::Medium);
+        ScanProbeFacts af = goodData(300, 0);
+        af.handshakeOk = true;
+        af.handshakeMs = 35;
+        CHECK(scanClassify(ownIn(af, ScanProbeKind::AwgMini), t).ms == 35);
+        CHECK(scanClassify(ownIn(goodData(300, 0)), t).ms == 300); // an engine without path_ms: the pre-12.12 figure
+        // the wire: path_ms optional both ways
+        ScanProbeFacts back;
+        pf.seq = 1;
+        pf.id = QStringLiteral("4:xray");
+        CHECK(scanDecodeItem(scanProbeFactsToJson(pf), back) && back.pathMs == 42);
+        CHECK(!scanProbeFactsToJson(goodData()).contains(QStringLiteral("path_ms")));
+    }
     CHECK(scanClassify(ownIn(goodData(400, 0)), t).speed == ScanSpeed::Fast);       // q = 400: fast boundary inclusive
     CHECK(scanClassify(ownIn(goodData(401, 0)), t).speed == ScanSpeed::Medium);
     CHECK(scanClassify(ownIn(goodData(1200, 0)), t).speed == ScanSpeed::Medium);    // slow boundary inclusive

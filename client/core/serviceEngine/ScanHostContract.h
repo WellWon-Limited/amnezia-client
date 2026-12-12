@@ -90,6 +90,10 @@
 //   state when that attempt started.
 //  ITEM reach = {"seq":int>=1, "id":str, "stage":"reach", "ok":bool, "ms":int|null, "error":str}
 //  ITEM data  = {"seq", "id", "stage":"data", "http_status":int, "ttfb1_ms", "rtt_ms", "t64_ms",
+//                "path_ms" (optional, owner 12.12: the device -> candidate server latency of the probe's path,
+//                measured by the engine on the probe's own sockets outside the tunnel - the first hop's TCP connect
+//                plus the first reply on that connection, i.e. the TLS / Reality handshake round trip; absent or
+//                null = an engine without it; the row's ms, ScanClass.h),
 //                "duration_ms" (int|null each), "bytes_requested":int, "bytes":int, "sha_ok":bool,
 //                "egress_class":str|null, "egress_asn":int|null, "net_token":str|null, "error":str,
 //                "spent_bytes":int, "retries":int, "dns_exercised":bool (legs; absent = false),
@@ -963,6 +967,8 @@ inline QJsonObject scanProbeFactsToJson(const ScanProbeFacts &f)
     o.insert(QStringLiteral("http_status"), f.httpStatus);
     o.insert(QStringLiteral("ttfb1_ms"), intOrNull(f.ttfb1Ms));
     o.insert(QStringLiteral("rtt_ms"), intOrNull(f.rttMs));
+    if (f.pathMs >= 0) // optional (owner 12.12): an older engine sends none, and the vectors keep their bytes
+        o.insert(QStringLiteral("path_ms"), f.pathMs);
     o.insert(QStringLiteral("t64_ms"), intOrNull(f.t64Ms));
     o.insert(QStringLiteral("duration_ms"), intOrNull(f.durationMs));
     o.insert(QStringLiteral("bytes_requested"), double(f.bytesRequested));
@@ -1171,6 +1177,7 @@ inline bool scanDecodeItem(const QJsonValue &v, ScanProbeFacts &f)
     };
     static const T timings[] = {{"ttfb1_ms", &ScanProbeFacts::ttfb1Ms},
                                 {"rtt_ms", &ScanProbeFacts::rttMs},
+                                {"path_ms", &ScanProbeFacts::pathMs},
                                 {"t64_ms", &ScanProbeFacts::t64Ms},
                                 {"duration_ms", &ScanProbeFacts::durationMs}};
     for (const T &t : timings) {

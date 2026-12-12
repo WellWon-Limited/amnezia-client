@@ -895,6 +895,8 @@ struct ScanProbeFacts {
     int httpStatus = 0;       // data item: 0 = no HTTP answer
     int ttfb1Ms = -1;         // first request (all handshakes included)
     int rttMs = -1;           // first byte of the second request on the same connection
+    int pathMs = -1;          // device -> candidate server, outside the tunnel: the first hop's TCP connect + its first reply
+                              // (the TLS / Reality handshake round trip); -1 = an engine without it (owner 12.12)
     int t64Ms = -1;           // first -> last byte of the data body
     int durationMs = -1;      // whole probe
     qint64 bytesRequested = 0;

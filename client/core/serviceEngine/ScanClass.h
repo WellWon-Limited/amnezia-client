@@ -47,8 +47,10 @@
 //  5. Slow: works, but ttfb1 > scan_slow_ttfb_ms or t64 > scan_slow_t64_ms.
 //  6. Speed: Slow class -> speed Slow; Works -> q = rtt + 0.5 * t64 (rtt missing -> ttfb1):
 //     q <= scan_class_fast_ms fast, <= scan_class_slow_ms medium, else slow.
-// Row ms = rtt_ms (one full-path round trip, the same kind as the home figure, A7); ttfb1 when rtt is
-// missing. The current connection is never probed: its speed comes from its live ms alone (q = live ms).
+// Row ms (owner 12.12): path_ms - the device -> server latency the engine measures outside the tunnel (the first hop's
+// TCP connect + TLS / Reality handshake); awg_mini: handshake_ms; an engine without path_ms: rtt_ms (one full-path
+// round trip to the probe base, the pre-12.12 figure), ttfb1 when rtt is missing. The speed class stays q above. The
+// current connection is never probed: its ms and speed come from its live probe through it (q = live ms).
 //
 // Upstream Amnezia has no counterpart.
 #pragma once
@@ -212,9 +214,12 @@ inline ScanVerdict scanClassify(const ScanClassifyInput &in, const ScanTunables 
         v.reason = r.pathReason;
     }
 
-    // Time and speed.
+    // Time and speed. The row's ms (owner 12.12: «ping» = from the device to the server): the engine's path_ms (the first
+    // hop's connect + handshake, outside the tunnel); an AmneziaWG session's handshake; else, from an engine without
+    // path_ms, the warm request's first byte (through the path to the probe base - what it showed before 12.12). The
+    // speed class keeps the warm request + the sized body (q below).
     const int warm = f.rttMs >= 0 ? f.rttMs : f.ttfb1Ms;
-    v.ms = warm;
+    v.ms = f.pathMs >= 0 ? f.pathMs : (awg && f.handshakeMs >= 0) ? f.handshakeMs : warm;
     const bool slow = (f.ttfb1Ms >= 0 && f.ttfb1Ms > t.slowTtfbMs) || (f.t64Ms >= 0 && f.t64Ms > t.slowT64Ms);
     if (slow) {
         v.cls = ScanClass::Slow;
