@@ -388,8 +388,10 @@ jobs:
         fi
         "$BT/apksigner" --version
         "$BT/zipalign" -p -f 4 "$work/in.apk" "$work/aligned.apk"
-        # minSdk 28: v1 (JAR) signing is never needed (Android 7.0+ verifies v2/v3 and ignores v1 when they are
-        # present). Disabled explicitly, so the output matches the published 148/151 (v3 only, no META-INF signature).
+        # minSdk 28: a v1 (JAR) signature is never used (Android 7.0+ verifies v2/v3 and ignores v1 when they are
+        # present), but apksigner adds one by default: the locally signed 148/151 carry META-INF/AVPN.SF/.RSA next to
+        # their v3 block. CI signs without it; the v3 signer (the only thing Android and TribeSelfUpdate compare) is the
+        # same certificate.
         "$BT/apksigner" sign --ks "$ks_dir/release.p12" --ks-key-alias "$KEY_ALIAS" \
           --ks-pass env:ANDROID_KEYSTORE_PASS --key-pass env:ANDROID_KEYSTORE_PASS \
           --v1-signing-enabled false \
