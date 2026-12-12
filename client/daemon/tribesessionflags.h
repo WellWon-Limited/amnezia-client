@@ -11,6 +11,7 @@ namespace avpn {
 
 // activate-message keys
 inline constexpr const char *kSessionKeyNetworkWatch = "tribeNetworkWatch";
+inline constexpr const char *kSessionKeyTunnelCrashRecover = "tribeTunnelCrashRecover";
 
 // The server switch behind each key on this build's platform; nullptr = the platform has no such behaviour.
 inline const char *networkWatchFlagKey()
@@ -22,23 +23,40 @@ inline const char *networkWatchFlagKey()
 #endif
 }
 
+inline const char *tunnelCrashRecoverFlagKey()
+{
+#if defined(Q_OS_WIN) || defined(MZ_WINDOWS)
+    return "tunnel_crash_recover_windows";
+#else
+    return nullptr;
+#endif
+}
+
 struct TribeSessionFlags {
     bool networkWatch = false; // windowsnetworkpolicy.h: physical default route + paired resume
+    // windowsdaemon.cpp: a crash of the tunnel service is named to the app (ERROR_TUNNEL_SERVICE_CRASHED); off = the
+    // generic ERROR_FATAL of the code before, so the daemon-to-app message stays as it was.
+    bool tunnelCrashRecover = false;
 };
 
 inline TribeSessionFlags parseTribeSessionFlags(const QJsonObject &obj)
 {
     TribeSessionFlags f;
     f.networkWatch = obj.value(QLatin1String(kSessionKeyNetworkWatch)).toBool(false);
+    f.tunnelCrashRecover = obj.value(QLatin1String(kSessionKeyTunnelCrashRecover)).toBool(false);
     return f;
 }
 
 // readFlag(const char *serverKey) -> bool: the app's server switch store (TuningStore::flag(key, false)).
+// A key is written only when its switch is on: a switch that is off leaves the activate message exactly as before
+// (absent already reads false).
 template <typename ReadFlag>
 void insertTribeSessionFlags(QJsonObject &json, ReadFlag readFlag)
 {
-    if (const char *k = networkWatchFlagKey())
-        json.insert(QLatin1String(kSessionKeyNetworkWatch), readFlag(k));
+    if (const char *k = networkWatchFlagKey(); k && readFlag(k))
+        json.insert(QLatin1String(kSessionKeyNetworkWatch), true);
+    if (const char *k = tunnelCrashRecoverFlagKey(); k && readFlag(k))
+        json.insert(QLatin1String(kSessionKeyTunnelCrashRecover), true);
 }
 
 } // namespace avpn

@@ -10,7 +10,9 @@
 //
 // A tunnel service that keeps crashing must not become an endless restart loop: at most kMaxRecoveries component
 // losses per kWindowMs; past that the crash reads as before (External: the intent is dropped and the person sees the
-// VPN off) - a broken install is shown, not hidden. Switch off = exactly the behaviour before (the code is only logged).
+// VPN off) - a broken install is shown, not hidden. Switch off = exactly the behaviour before: the app passes the switch
+// with the session (tribesessionflags.h "tribeTunnelCrashRecover") and without it the daemon sends the generic
+// ERROR_FATAL as before, so this code is never reached.
 // [header-only, QtCore; tests: client/core/serviceEngine/tests/windows_recovery_check.cpp]
 #include <QList>
 #include <QtGlobal>

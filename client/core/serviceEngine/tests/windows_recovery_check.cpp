@@ -221,9 +221,19 @@ static void testSessionFlags()
     insertTribeSessionFlags(json, [](const char *) { return true; });
 #if defined(Q_OS_WIN)
     CHECK(json.value(QLatin1String(kSessionKeyNetworkWatch)).toBool(), "Windows: the switch is passed");
+    CHECK(json.value(QLatin1String(kSessionKeyTunnelCrashRecover)).toBool(), "Windows: the crash switch is passed");
 #else
     CHECK(json.isEmpty(), "not Windows: nothing is passed (no such behaviour)");
 #endif
+    // review F2/F4: a switch that is off leaves the activate message as before (no key at all)
+    QJsonObject off;
+    insertTribeSessionFlags(off, [](const char *) { return false; });
+    CHECK(off.isEmpty(), "switches off: the activate message gains no key");
+    QJsonObject crashOn;
+    crashOn.insert(QLatin1String(kSessionKeyTunnelCrashRecover), true);
+    CHECK(parseTribeSessionFlags(crashOn).tunnelCrashRecover && !parseTribeSessionFlags(crashOn).networkWatch,
+          "crash key true = crash recovery on, independent of the network watch");
+    CHECK(!parseTribeSessionFlags(QJsonObject()).tunnelCrashRecover, "crash key absent = off (the generic code as before)");
 }
 
 int main()
