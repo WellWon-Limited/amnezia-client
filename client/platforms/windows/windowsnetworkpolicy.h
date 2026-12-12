@@ -14,10 +14,13 @@
 //  - power rule: as upstream Amnezia (origin/fix/windows-connection-stability f581ab8e6): a resume counts after a
 //    suspend that was seen, whichever resume message comes first; the second message of the same resume is a duplicate.
 //    A PBT_APMRESUMESUSPEND without a seen suspend still wakes (the behaviour before).
+//    The route state is tracked from the service start with or without a session (routeWatchStep); interface link and
+//    metric changes trigger a reading too. TAP-Windows adapters never name the route; VM host adapters only last.
 // Switch off: the BSSID rule and PBT_APMRESUMESUSPEND only, as before.
 // [header-only, QtCore; tests: client/core/serviceEngine/tests/windows_recovery_check.cpp]
 #include <QList>
 #include <QString>
+#include <QStringList>
 #include <QtGlobal>
 
 namespace avpn {
@@ -33,6 +36,8 @@ struct DefaultRouteRow {
     quint32 metric = 0;     // route metric + interface metric
     QString nextHop;        // "" = on-link
     bool interfaceUp = true;
+    QString hwAddr;         // MIB_IF_ROW2 PhysicalAddress "AA:BB:CC:DD:EE:FF" ("" when none)
+    QString alias;          // MIB_IF_ROW2 Alias
 };
 
 inline bool routeIfaceVirtual(quint32 ifType)
@@ -40,15 +45,40 @@ inline bool routeIfaceVirtual(quint32 ifType)
     return ifType == kIfTypeSoftwareLoopback || ifType == kIfTypeTunnel || ifType == kIfTypePropVirtual;
 }
 
+// Adapters that Windows types as Ethernet but are not a physical uplink - the same hardware rule as the network key
+// (client/core/serviceEngine/PhysicalSubnetPick.h, restated: the service does not build the engine's headers):
+//  - a TAP-Windows adapter of another VPN (MAC 00:FF:..) never names the physical route;
+//  - a virtual-machine host adapter (Hyper-V vEthernet, VMware, VirtualBox, Parallels) only when nothing else has a
+//    default route (a Hyper-V external switch is the PC's real uplink).
+inline bool routeIfaceHwTunnel(const DefaultRouteRow &r)
+{
+    return r.hwAddr.trimmed().toUpper().startsWith(QLatin1String("00:FF:"));
+}
+
+inline bool routeIfaceVmHost(const DefaultRouteRow &r)
+{
+    static const QStringList ouis{QStringLiteral("00:15:5D"), QStringLiteral("00:50:56"), QStringLiteral("00:0C:29"),
+                                  QStringLiteral("00:05:69"), QStringLiteral("00:1C:14"), QStringLiteral("0A:00:27"),
+                                  QStringLiteral("08:00:27"), QStringLiteral("00:1C:42")};
+    return ouis.contains(r.hwAddr.trimmed().toUpper().left(8))
+        || r.alias.trimmed().toLower().startsWith(QLatin1String("vethernet"));
+}
+
 // "" = no physical default route (offline or only tunnels).
 inline QString physicalDefaultRouteKey(const QList<DefaultRouteRow> &rows, quint64 ownTunnelLuid)
 {
     const DefaultRouteRow *best = nullptr;
+    bool bestVm = false;
     for (const DefaultRouteRow &r : rows) {
-        if (!r.interfaceUp || routeIfaceVirtual(r.ifType) || (ownTunnelLuid != 0 && r.luid == ownTunnelLuid))
+        if (!r.interfaceUp || routeIfaceVirtual(r.ifType) || (ownTunnelLuid != 0 && r.luid == ownTunnelLuid)
+            || routeIfaceHwTunnel(r))
             continue;
-        if (!best || r.metric < best->metric || (r.metric == best->metric && r.luid < best->luid))
+        const bool vm = routeIfaceVmHost(r);
+        if (!best || (bestVm && !vm)
+            || (vm == bestVm && (r.metric < best->metric || (r.metric == best->metric && r.luid < best->luid)))) {
             best = &r;
+            bestVm = vm;
+        }
     }
     if (!best)
         return QString();
@@ -79,6 +109,19 @@ inline bool routeWatchObserve(RouteWatchState &st, const QString &key)
     st.lastKey = key;
     st.lostSince = false;
     return changed;
+}
+
+// The watcher's step on each reading of the route table (review f-20261212-203759-71ba F3, f-20261212-204014-83d2 F2/F4).
+// The state follows the physical route ALWAYS - from the service start, with or without a session - so the first
+// change inside a session is measured against the route before it (a handoff during activation is not swallowed as
+// the baseline, a quick reconnect inherits no stale reading); only the report needs the session's switch.
+// readOk = false (the route table could not be read) changes nothing: an API error is not "offline".
+inline bool routeWatchStep(RouteWatchState &st, bool readOk, const QString &key, bool sessionWatch)
+{
+    if (!readOk)
+        return false;
+    const bool changed = routeWatchObserve(st, key);
+    return changed && sessionWatch;
 }
 
 // pbt.h

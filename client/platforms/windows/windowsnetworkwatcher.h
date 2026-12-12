@@ -48,6 +48,7 @@ class WindowsNetworkWatcher final : public NetworkWatcherImpl {
   // AVPN (F8)
   bool m_wlanReady = false;   // the WLAN callback is registered (before F8 the power window existed only then)
   HANDLE m_routeNotify = nullptr;
+  HANDLE m_ifaceNotify = nullptr;  // interface link/metric changes feed the same debounce
   QTimer m_routeDebounce;
   avpn::RouteWatchState m_routeWatch;
   avpn::PowerPairState m_power;
