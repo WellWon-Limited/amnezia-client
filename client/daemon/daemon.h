@@ -132,6 +132,7 @@ class Daemon : public QObject {
   QTimer m_orphanTimer;
   avpn::OrphanWatchState m_orphanState;
   int m_attachedApps = 0;
+  quint64 m_attachEpoch = 0;
 };
 
 namespace avpn {

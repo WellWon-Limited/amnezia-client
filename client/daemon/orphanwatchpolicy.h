@@ -45,6 +45,12 @@ struct OrphanWatchInput {
     quint64 rxBytes = 0;
     bool killSwitch = false;
     OrphanUplink uplink = OrphanUplink::Unknown;
+    // The peer's counters were read this tick (getPeerStatus listed the session's peer). false = no reading: nothing
+    // is judged and the counters' baseline is kept (a transient UAPI miss must not read as a reset to 0).
+    bool peerRead = true;
+    // Bumped by the daemon on every app attachment: an app that attached and left between two ticks still ends the
+    // previous orphan episode (its ladder must not carry over).
+    quint64 attachEpoch = 0;
 };
 
 struct OrphanWatchState {
@@ -55,6 +61,7 @@ struct OrphanWatchState {
     bool rebound = false;
     qint64 reboundAtMs = 0;
     bool holdLogged = false;
+    quint64 attachEpoch = 0;
 };
 
 enum class OrphanAction { None, StartWatch, Rebind, Stop, HoldKillSwitch };
@@ -73,13 +80,17 @@ inline const char *orphanActionName(OrphanAction a)
 
 inline OrphanAction decideOrphanWatch(const OrphanWatchInput &in, OrphanWatchState &st)
 {
-    if (in.appAttached || !in.sessionUp) {
+    if (in.appAttached || !in.sessionUp || (st.watching && in.attachEpoch != st.attachEpoch)) {
         st = OrphanWatchState{}; // an app watches (or nothing to watch): the next orphan episode starts from scratch
+        st.attachEpoch = in.attachEpoch;
         return OrphanAction::None;
     }
+    if (!in.peerRead)
+        return OrphanAction::None; // no reading this tick: nothing judged, the baseline stays
     if (!st.watching) {
         st = OrphanWatchState{};
         st.watching = true;
+        st.attachEpoch = in.attachEpoch;
         st.prevTx = in.txBytes;
         st.prevRx = in.rxBytes;
         return OrphanAction::StartWatch; // baseline of the counters
@@ -96,11 +107,18 @@ inline OrphanAction decideOrphanWatch(const OrphanWatchInput &in, OrphanWatchSta
         return OrphanAction::None; // alive
     }
     if (in.uplink == OrphanUplink::Down) {
+        // no network under the tunnel: nothing to judge; the network that comes back gets the whole ladder again
+        // (a rebind on it first, then the full wait) - a rebind done on the old network says nothing about it
         st.badTicks = 0;
-        return OrphanAction::None; // no network under the tunnel: nothing to judge
+        st.rebound = false;
+        st.reboundAtMs = 0;
+        st.holdLogged = false;
+        return OrphanAction::None;
     }
-    if (txGrew)
-        ++st.badTicks; // tx flat with an old handshake = nobody sends: neutral, the count stays
+    if (!txGrew)
+        return OrphanAction::None; // tx flat with an old handshake = nobody sends: neutral, the count stays, and no
+                                   // verdict is taken on old evidence - a rebind or a stop needs tx growing now
+    ++st.badTicks;
     if (st.badTicks < kOrphanBadTicks)
         return OrphanAction::None;
     if (!st.rebound) {

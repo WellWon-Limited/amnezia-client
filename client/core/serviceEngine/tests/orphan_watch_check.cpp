@@ -185,6 +185,80 @@ static void testSessionEndsResets()
     CHECK(s.tick(0, 0) == OrphanAction::None && !s.st.watching, "no session: nothing to watch");
 }
 
+// Review f-20261212-204033-c36a F2: a verdict needs tx growing on the tick it is taken; old evidence does not stop.
+static void testNoVerdictOnOldEvidence()
+{
+    Sim s;
+    s.tick(0, 0);
+    int ticks = 0;
+    runDeadUntil(s, OrphanAction::Rebind, 100, &ticks);
+    CHECK(ticks > 0, "rebind");
+    CHECK(s.tick(500, 0) == OrphanAction::None && s.tick(500, 0) == OrphanAction::None, "two bad ticks early in the wait");
+    int stops = 0;
+    for (int i = 0; i < 30; ++i) // then quiet for 5 min: nobody sends, nothing proves the path dead now
+        stops += s.tick(0, 0) == OrphanAction::Stop;
+    CHECK(stops == 0, "an idle tunnel is not stopped on traffic seen early in the rebind wait");
+    CHECK(s.tick(500, 0) == OrphanAction::Stop, "fresh tx with the old handshake: the stop is due");
+}
+
+// Review f-20261212-204054-a61a F2: a tick without the peer's counters is no reading.
+static void testMissingPeerIsNoReading()
+{
+    Sim s;
+    s.tick(0, 0);
+    s.tick(500, 0);
+    s.in.handshakeMs = s.t - 10 * 60 * 1000; // dead
+    const quint64 tx = s.in.txBytes, rx = s.in.rxBytes = 7000;
+    s.st.prevRx = rx;
+    OrphanWatchInput miss = s.in;
+    miss.peerRead = false;
+    miss.txBytes = 0;
+    miss.rxBytes = 0;
+    miss.nowMs = s.t + kOrphanWatchTickMs;
+    CHECK(decideOrphanWatch(miss, s.st) == OrphanAction::None, "UAPI miss: nothing judged");
+    CHECK(s.st.prevTx == tx && s.st.prevRx == rx, "the counters' baseline is kept (not reset to 0)");
+    s.t += kOrphanWatchTickMs;
+    int ticks = 0;
+    runDeadUntil(s, OrphanAction::Rebind, 10, &ticks);
+    CHECK(ticks > 0, "the next real readings keep the dead ladder going (no false 'rx grew')");
+}
+
+// Review f-20261212-204054-a61a F3: an offline period restarts the ladder for the network that comes back.
+static void testOfflineRestartsLadder()
+{
+    Sim s;
+    s.tick(0, 0);
+    int ticks = 0;
+    runDeadUntil(s, OrphanAction::Rebind, 100, &ticks);
+    s.in.uplink = OrphanUplink::Down;
+    for (int i = 0; i < 12; ++i) // 2 min offline
+        s.tick(500, 0);
+    s.in.uplink = OrphanUplink::Up;
+    int rebinds = 0, stopsBeforeRebind = 0;
+    for (int i = 0; i < 40 && rebinds == 0; ++i) {
+        const OrphanAction a = s.tick(500, 0);
+        rebinds += a == OrphanAction::Rebind;
+        stopsBeforeRebind += a == OrphanAction::Stop;
+    }
+    CHECK(rebinds == 1 && stopsBeforeRebind == 0, "back online: a rebind on the new network first, no immediate stop");
+}
+
+// Review f-20261212-204033-c36a F3: an app that attached and left between two ticks ends the episode.
+static void testBriefAttachEndsEpisode()
+{
+    Sim s;
+    s.tick(0, 0);
+    int ticks = 0;
+    runDeadUntil(s, OrphanAction::Rebind, 100, &ticks);
+    s.in.attachEpoch += 1; // attached and detached within one tick
+    CHECK(s.tick(500, 0) == OrphanAction::None && !s.st.watching, "the episode ends");
+    CHECK(s.tick(500, 0) == OrphanAction::StartWatch, "a fresh baseline after the app left");
+    int stopsEarly = 0;
+    for (int i = 0; i < 3; ++i)
+        stopsEarly += s.tick(500, 0) == OrphanAction::Stop;
+    CHECK(stopsEarly == 0, "no stop carried over from the previous episode");
+}
+
 static void testSessionFlag()
 {
     QJsonObject on;
@@ -210,6 +284,10 @@ int main()
     testAttachResets();
     testSessionEndsResets();
     testSessionFlag();
+    testNoVerdictOnOldEvidence();
+    testMissingPeerIsNoReading();
+    testOfflineRestartsLadder();
+    testBriefAttachEndsEpisode();
     std::printf("orphan_watch_check: %d checks, %d failed\n", g_checks, g_fail);
     if (g_fail == 0)
         std::printf("ALL OK\n");

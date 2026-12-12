@@ -820,6 +820,9 @@ void avpn::tribeDaemonAppAttached(bool attached) {
 // AVPN (F9)
 void Daemon::appAttached(bool attached) {
   m_attachedApps = qMax(0, m_attachedApps + (attached ? 1 : -1));
+  if (attached) {
+    ++m_attachEpoch;  // an attachment between two ticks still ends the orphan episode (orphanwatchpolicy.h)
+  }
   logger.debug() << "app connections:" << m_attachedApps;
 }
 
@@ -828,6 +831,7 @@ void Daemon::orphanWatchTick() {
   avpn::OrphanWatchInput in;
   in.nowMs = QDateTime::currentMSecsSinceEpoch();
   in.appAttached = m_attachedApps > 0;
+  in.attachEpoch = m_attachEpoch;
   QString serverKey;
   if (!m_connections.isEmpty() && wgutils() != nullptr) {
     const ConnectionState& c = m_connections.first();
@@ -836,10 +840,12 @@ void Daemon::orphanWatchTick() {
     serverKey = c.m_config.m_serverPublicKey;
   }
   if (in.sessionUp && !in.appAttached) {
+    in.peerRead = false;  // set when the session's peer is listed (a UAPI miss is no reading, not zero counters)
     for (const WireguardUtils::PeerStatus& s : wgutils()->getPeerStatus()) {
       if (s.m_pubkey != serverKey) {
         continue;
       }
+      in.peerRead = true;
       in.handshakeMs = s.m_handshake;
       in.txBytes = quint64(qMax<qint64>(0, s.m_txBytes));
       in.rxBytes = quint64(qMax<qint64>(0, s.m_rxBytes));
@@ -855,7 +861,13 @@ void Daemon::orphanWatchTick() {
                 << int(in.uplink) << "kill_switch" << in.killSwitch;
   switch (action) {
     case avpn::OrphanAction::Rebind:
-      logger.info() << "[orphan-watch] rebind ok" << rebindEndpointSocket();
+      // Windows has no socket rebind (the base returns false): the wait that follows is then only a grace period in
+      // which awg's own handshake retries may still heal the path before the clean stop.
+      if (rebindEndpointSocket()) {
+        logger.info() << "[orphan-watch] rebind done";
+      } else {
+        logger.info() << "[orphan-watch] rebind unavailable or failed - grace wait before the stop";
+      }
       break;
     case avpn::OrphanAction::Stop:
       // A dead session nobody can heal: the computer goes back to its own network (routes, DNS, PF / firewall restored).

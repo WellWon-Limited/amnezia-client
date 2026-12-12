@@ -9,6 +9,8 @@
 #include <QSharedPointer>
 #include <QString>
 
+#include <memory> // AVPN (F9): std::make_shared in newConnection (all platforms)
+
 #include "ipc.h"
 #include "killswitch.h"
 #include "logger.h"
@@ -20,7 +22,6 @@
 
 #ifdef Q_OS_MACOS
     #include <QDateTime>
-#include <memory> // AVPN (F9)
     #include <QTimer>
     #include <unistd.h>
 
