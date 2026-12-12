@@ -33,6 +33,10 @@ on:
         description: 'Sign with the release key (only ci-build history, dispatched on ci-build or a tag android-v*)'
         type: boolean
         default: true
+      dev_tools:
+        description: 'Development tools build (AVPN_DEV_TOOLS=1: Documents/tribe-dev-flags.json overrides); signed only when dispatched on ci-build, never from a tag; for test phones, never for /dl/'
+        type: boolean
+        default: false
   push:
     # A release commit bumps tribe_version.cmake (native/docs/rules/releases.md): the version bump on ci-build
     # is the release claim, so it gets a signed APK without a manual command.
@@ -48,7 +52,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: tribe-android-${{ github.ref }}-${{ inputs.ref || github.sha }}
+  group: tribe-android-${{ github.ref }}-${{ inputs.ref || github.sha }}-${{ inputs.dev_tools || false }}
   cancel-in-progress: false
 
 env:
@@ -107,6 +111,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       code: ${{ steps.meta.outputs.code }}
       signable: ${{ steps.meta.outputs.signable }}
+      dev: ${{ steps.meta.outputs.dev }}
       apk_sha256: ${{ steps.apk.outputs.apk_sha256 }}
       apk_name: ${{ steps.apk.outputs.apk_name }}
 
@@ -125,6 +130,7 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
         SIGN_REQUESTED: ${{ github.event_name != 'workflow_dispatch' || inputs.sign }}
+        DEV_TOOLS: ${{ github.event_name == 'workflow_dispatch' && inputs.dev_tools }}
       run: |
         set -euo pipefail
         sha=$(git rev-parse HEAD)
@@ -133,6 +139,8 @@ jobs:
         [[ "$version" =~ ^5\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::TRIBE_VERSION not parsed: '$version'"; exit 1; }
         [[ "$code" =~ ^[0-9]+$ ]] || { echo "::error::TRIBE_ANDROID_VERSION_CODE not parsed: '$code'"; exit 1; }
 
+        dev=false
+        [[ "$DEV_TOOLS" == "true" ]] && dev=true
         signable=false
         case "$GITHUB_REF" in
           refs/heads/ci-build) ref_ok=true ;;
@@ -151,6 +159,8 @@ jobs:
           reason='signing not requested (sign=false)'
         elif [[ "$ref_ok" != "true" ]]; then
           reason="run ref $GITHUB_REF is neither ci-build nor a tag android-v*"
+        elif [[ "$dev" == "true" && "$GITHUB_REF" != "refs/heads/ci-build" ]]; then
+          reason="a development tools build is signed only when dispatched on ci-build (run ref $GITHUB_REF)"
         elif [[ "$on_ci_build" != "ahead" && "$on_ci_build" != "identical" ]]; then
           reason="commit $sha is not on ci-build history (compare: $on_ci_build)"
         else
@@ -163,11 +173,13 @@ jobs:
           echo "version=$version"
           echo "code=$code"
           echo "signable=$signable"
+          echo "dev=$dev"
         } >> "$GITHUB_OUTPUT"
         {
           echo "### Tribe Android $version ($code)"
           echo "- commit: \`$sha\`"
           echo "- release signing: **$signable** - $reason"
+          echo "- flavour: $([[ "$dev" == "true" ]] && echo '**development tools (AVPN_DEV_TOOLS=1), test phones only**' || echo release)"
         } >> "$GITHUB_STEP_SUMMARY"
         echo "version=$version code=$code sha=$sha signable=$signable ($reason)"
 
@@ -280,8 +292,12 @@ jobs:
 
     - name: 'Build APK (deploy/build.sh -t android)'
       shell: bash
+      env:
+        DEV: ${{ steps.meta.outputs.dev }}
       run: |
         set -euo pipefail
+        # client/cmake/avpn.cmake reads AVPN_DEV_TOOLS from the environment at configure time.
+        if [[ "$DEV" == "true" ]]; then export AVPN_DEV_TOOLS=1; else unset AVPN_DEV_TOOLS; fi
         deploy/build.sh -t android --abi "$ABI" -b "$GITHUB_WORKSPACE/deploy/build-android"
 
     - name: 'Check APK: version, package, ABI, Go runtimes'
@@ -290,6 +306,7 @@ jobs:
       env:
         VERSION: ${{ steps.meta.outputs.version }}
         CODE: ${{ steps.meta.outputs.code }}
+        DEV: ${{ steps.meta.outputs.dev }}
       run: |
         set -euo pipefail
         out="$GITHUB_WORKSPACE/deploy/build-android/client/android-build/build/outputs/apk"
@@ -308,7 +325,18 @@ jobs:
         NDK="$ANDROID_NDK_ROOT" READELF="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
           AAPT2="$BT/aapt2" bash client/android/tools/check_ui_go_runtimes.sh "$apk" "$ABI"
 
-        name="TribeVPN-$VERSION-$CODE-$ABI-ci-throwaway-key.apk"
+        # The development tools control file name is a string literal only under AVPN_DEV_TOOLS (coreController.cpp):
+        # a release APK must not have it, a development tools APK must.
+        # QStringLiteral stores it as UTF-16, so both encodings are matched.
+        marker=$(unzip -p "$apk" 'lib/*/*.so' | LC_ALL=C perl -ne '$c++ if /tribe-dev-flags\.json|t\x00r\x00i\x00b\x00e\x00-\x00d\x00e\x00v\x00-\x00f\x00l\x00a\x00g\x00s\x00/; END { print $c + 0 }')
+        if [[ "$DEV" == "true" ]]; then
+          [[ "$marker" -gt 0 ]] || { echo "::error::development tools build without the dev-flags control file code"; exit 1; }
+          suffix='-devtools'
+        else
+          [[ "$marker" -eq 0 ]] || { echo "::error::release build carries development tools code (tribe-dev-flags.json)"; exit 1; }
+          suffix=''
+        fi
+        name="TribeVPN-$VERSION-$CODE-$ABI$suffix-ci-throwaway-key.apk"
         mkdir -p "$RUNNER_TEMP/out"
         cp "$apk" "$RUNNER_TEMP/out/$name"
         hash=$(sha256sum "$RUNNER_TEMP/out/$name" | cut -d' ' -f1)
@@ -405,6 +433,7 @@ jobs:
         VERSION: ${{ needs.build.outputs.version }}
         CODE: ${{ needs.build.outputs.code }}
         SHA: ${{ needs.build.outputs.sha }}
+        DEV: ${{ needs.build.outputs.dev }}
       run: |
         set -euo pipefail
         apk="$RUNNER_TEMP/work/signed.apk"
@@ -427,7 +456,9 @@ jobs:
         [[ "$first" == *"versionName='$VERSION'"* ]]  || { echo "::error::versionName != $VERSION"; exit 1; }
         [[ "$first" == *"versionCode='$CODE'"* ]]     || { echo "::error::versionCode != $CODE"; exit 1; }
 
-        name="TribeVPN-$VERSION-$CODE-$ABI.apk"
+        suffix=''
+        [[ "$DEV" == "true" ]] && suffix='-devtools'
+        name="TribeVPN-$VERSION-$CODE-$ABI$suffix.apk"
         out="$RUNNER_TEMP/signed"
         mkdir -p "$out"
         mv "$apk" "$out/$name"
@@ -438,6 +469,7 @@ jobs:
           echo "abi=$ABI"
           echo "commit=$SHA"
           echo "cert_sha256=$RELEASE_CERT_SHA256"
+          echo "flavour=$([[ "$DEV" == "true" ]] && echo devtools || echo release)"
           echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
         } > "$out/BUILD-INFO.txt"
         {
@@ -449,7 +481,8 @@ jobs:
     - name: 'Upload signed APK'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
       with:
-        name: tribe-android-signed
+        # A development tools build gets its own artifact name: fetch-signed.sh takes it only with --devtools.
+        name: ${{ needs.build.outputs.dev == 'true' && 'tribe-android-signed-devtools' || 'tribe-android-signed' }}
         path: ${{ runner.temp }}/signed/
         if-no-files-found: error
         retention-days: 14
