@@ -69,7 +69,8 @@ class AmneziaVPN(ConanFile):
         if os == "Android":
             # tribe.3: tribe.2 (core v1.261101.0, root TribeOutboundStatsJSON, no geo in the AAR) +
             # the Scanner's probe engine (TribeScanMessage / TribeScanStopAll / TribeScanSetProtector).
-            self.requires("amnezia-libxray/1.0.3-tribe.3")
+            # tribe.5: tribe.3 + core 0015 (the VLESS outbound decides its splice flag before it dials; data race).
+            self.requires("amnezia-libxray/1.0.3-tribe.5")
             # Cut geo pair, packed as APK assets tribe-geo/ and installed on disk by Xray.kt as datDir.
             self.requires("tribe-xray-geo/1.0.0")
             self.requires("awg-android/3.1.20260814-tribe.1")

@@ -1,0 +1,445 @@
+name: 'Tribe Android'
+
+# AVPN: release build of the Tribe VPN Android APK (arm64-v8a), signed with the release key in CI.
+# Recipe mirrors tribe-backend native/scripts/build-android.sh: deploy/build.sh -t android, Qt 6.11.1,
+# NDK 27.0.11718014 (the Conan prebuilts of the amnezia remote are baked with it), JDK 17, build-tools 36.0.0.
+# Docs: tribe-backend native/docs/amnezia-fork/BUILD-ANDROID.md, section 5a "Подпись в GitHub Actions".
+#
+# Three jobs, so the release key never shares a job with the build:
+#   seed  - fetches the Conan seed (draft release asset, pinned sha256) with the only write-scoped token of the run.
+#   build - checks out and builds the code (Conan prebuilts, Gradle plugins - third-party code runs here).
+#           It has NO secrets: Gradle packages with a throwaway key generated in the job, the APK goes to the
+#           artifact tribe-android-build. It also decides whether this run may be signed (output signable).
+#   sign  - runs only when signable; environment android-release holds the key (ANDROID_KEYSTORE_B64,
+#           ANDROID_KEYSTORE_PASS secrets, ANDROID_KEY_ALIAS variable). No checkout, no repository code:
+#           it downloads the build artifact, checks its hash, re-signs with apksigner, verifies exactly one
+#           signer with the release certificate and the version from tribe_version.cmake, uploads
+#           tribe-android-signed (APK + .sha256 + BUILD-INFO.txt). The keystore file is deleted in any case.
+#
+# Signable = the run's ref is ci-build or a tag android-v<TRIBE_VERSION> (also enforced by the environment's
+# deployment policy) AND the built commit is on fork ci-build history (a dispatch on ci-build with ref=<any
+# commit> cannot get an unmerged commit signed). Everything else (a feature branch, sign=false) builds only.
+#
+# No pull_request trigger, ever: the fork is public, and a workflow that holds an environment with the
+# release key must not run for a pull request's ref.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or commit to build'
+        type: string
+        default: ci-build
+      sign:
+        description: 'Sign with the release key (only ci-build history, dispatched on ci-build or a tag android-v*)'
+        type: boolean
+        default: true
+  push:
+    # A release commit bumps tribe_version.cmake (native/docs/rules/releases.md): the version bump on ci-build
+    # is the release claim, so it gets a signed APK without a manual command.
+    branches:
+      - ci-build
+    paths:
+      - 'tribe_version.cmake'
+    # An explicit re-release of an exact commit: tag android-v<TRIBE_VERSION> (path filters do not apply to tags).
+    tags:
+      - 'android-v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tribe-android-${{ github.ref }}-${{ inputs.ref || github.sha }}
+  cancel-in-progress: false
+
+env:
+  QT_MIRROR: https://mirrors.ocf.berkeley.edu/qt/
+  QT_VERSION: 6.11.1
+  QT_MODULES: 'qtremoteobjects qt5compat qtimageformats qtshadertools'
+  NDK_VERSION: 27.0.11718014
+  BUILD_TOOLS: 36.0.0
+  ABI: arm64-v8a
+  APP_ID: com.tribevpn.client
+  # SHA-256 of the release certificate (CN=Tribe VPN, O=WellWon Limited, C=HK; BUILD-ANDROID.md section 5).
+  RELEASE_CERT_SHA256: a4dd29418140b3765aa780cfeb765781b5a122a69ffb276d5412b51ba321356f
+  # Conan seed: the verified packages of our own Android recipes (amnezia-libxray, awg-android, tribe-xray-geo),
+  # which are not on the amnezia remote and which CI must not rebuild (the libxray AAR built on Linux is not its
+  # recipe's lock). An asset of a DRAFT release of this repository, made by deploy/tribe/android-ci-conan-seed.sh
+  # --upload, which prints these two values. Refresh it whenever one of those recipes or its requires changes.
+  CONAN_SEED_ASSET_ID: '871479042'
+  CONAN_SEED_SHA256: 1842efcfb1645025b964ca9487701537f64e24f64ce62a42dc651170dce07751
+
+jobs:
+  # Draft release assets are visible only with push access, so this job alone gets contents: write. It runs no
+  # repository code and no third-party build code: gh, sha256sum and the artifact upload only.
+  seed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+    - name: 'Fetch the Conan seed (draft release asset)'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/seed"
+        gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$CONAN_SEED_ASSET_ID" \
+          > "$RUNNER_TEMP/seed/conan-seed.tgz"
+        got=$(sha256sum "$RUNNER_TEMP/seed/conan-seed.tgz" | cut -d' ' -f1)
+        [[ "$got" == "$CONAN_SEED_SHA256" ]] || { echo "::error::Conan seed sha256 $got != pinned $CONAN_SEED_SHA256"; exit 1; }
+        ls -l "$RUNNER_TEMP/seed/conan-seed.tgz"
+
+    - name: 'Pass the seed to the build job'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      with:
+        name: tribe-android-conan-seed
+        path: ${{ runner.temp }}/seed/conan-seed.tgz
+        if-no-files-found: error
+        retention-days: 1
+
+  build:
+    needs: seed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      version: ${{ steps.meta.outputs.version }}
+      code: ${{ steps.meta.outputs.code }}
+      signable: ${{ steps.meta.outputs.signable }}
+      apk_sha256: ${{ steps.apk.outputs.apk_sha256 }}
+      apk_name: ${{ steps.apk.outputs.apk_name }}
+
+    steps:
+    - name: 'Get sources'
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        ref: ${{ inputs.ref || github.sha }}
+        submodules: 'true'
+        fetch-depth: 1
+        persist-credentials: false
+
+    - name: 'Version and signing decision'
+      id: meta
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SIGN_REQUESTED: ${{ github.event_name != 'workflow_dispatch' || inputs.sign }}
+      run: |
+        set -euo pipefail
+        sha=$(git rev-parse HEAD)
+        version=$(sed -nE 's/^set\(TRIBE_VERSION ([^)]+)\)$/\1/p' tribe_version.cmake)
+        code=$(sed -nE 's/^set\(TRIBE_ANDROID_VERSION_CODE ([^)]+)\)$/\1/p' tribe_version.cmake)
+        [[ "$version" =~ ^5\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::TRIBE_VERSION not parsed: '$version'"; exit 1; }
+        [[ "$code" =~ ^[0-9]+$ ]] || { echo "::error::TRIBE_ANDROID_VERSION_CODE not parsed: '$code'"; exit 1; }
+
+        signable=false
+        case "$GITHUB_REF" in
+          refs/heads/ci-build) ref_ok=true ;;
+          refs/tags/android-v*)
+            ref_ok=true
+            if [[ "$GITHUB_REF" != "refs/tags/android-v$version" ]]; then
+              echo "::error::tag $GITHUB_REF does not match tribe_version.cmake (expected android-v$version)"
+              exit 1
+            fi
+            ;;
+          *) ref_ok=false ;;
+        esac
+        # base...head: "ahead"/"identical" = the built commit is an ancestor of (or equal to) ci-build.
+        on_ci_build=$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...ci-build" --jq .status 2>/dev/null || echo unknown)
+        if [[ "$SIGN_REQUESTED" != "true" ]]; then
+          reason='signing not requested (sign=false)'
+        elif [[ "$ref_ok" != "true" ]]; then
+          reason="run ref $GITHUB_REF is neither ci-build nor a tag android-v*"
+        elif [[ "$on_ci_build" != "ahead" && "$on_ci_build" != "identical" ]]; then
+          reason="commit $sha is not on ci-build history (compare: $on_ci_build)"
+        else
+          signable=true
+          reason="ref $GITHUB_REF, commit on ci-build"
+        fi
+
+        {
+          echo "sha=$sha"
+          echo "version=$version"
+          echo "code=$code"
+          echo "signable=$signable"
+        } >> "$GITHUB_OUTPUT"
+        {
+          echo "### Tribe Android $version ($code)"
+          echo "- commit: \`$sha\`"
+          echo "- release signing: **$signable** - $reason"
+        } >> "$GITHUB_STEP_SUMMARY"
+        echo "version=$version code=$code sha=$sha signable=$signable ($reason)"
+
+    - name: 'Free disk space'
+      shell: bash
+      run: |
+        sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+        df -h /
+
+    - name: 'Setup python'
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      with:
+        python-version: 3.14
+
+    - name: 'Install aqt and conan'
+      run: python -m pip install setuptools wheel "py7zr==0.22.*" "aqtinstall==3.3.0" "conan==2.28.0"
+
+    - name: 'Download the Conan seed'
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      with:
+        name: tribe-android-conan-seed
+        path: ${{ runner.temp }}/seed
+
+    # The packages must be exactly what this tree's recipes describe (recipe revision computed by conan export,
+    # as the build does) and the libxray AAR must be its recipe's lock; otherwise the build would try to rebuild
+    # them from source. A failure here means: refresh the seed (deploy/tribe/android-ci-conan-seed.sh --upload).
+    - name: 'Restore the Conan seed and check it against this tree'
+      shell: bash
+      run: |
+        set -euo pipefail
+        seed="$RUNNER_TEMP/seed/conan-seed.tgz"
+        got=$(sha256sum "$seed" | cut -d' ' -f1)
+        [[ "$got" == "$CONAN_SEED_SHA256" ]] || { echo "::error::Conan seed sha256 $got != pinned $CONAN_SEED_SHA256"; exit 1; }
+        conan profile detect > /dev/null 2>&1 || true
+        conan cache restore "$seed"
+        for name in amnezia-libxray awg-android tribe-xray-geo; do
+          ref=$(sed -nE "s/^ *self\.requires\(\"($name\/[^\"]+)\"\).*/\1/p" conanfile.py | head -1)
+          [[ -n "$ref" ]] || { echo "::error::conanfile.py has no requires for $name"; exit 1; }
+          rev=$(conan export "recipes/$name" --version "${ref#*/}" --format json 2>/dev/null \
+                | python -c 'import json,sys; print(json.load(sys.stdin)["reference"].split("#")[1])')
+          pkgs=$(conan list "$ref#$rev:*" --format json 2>/dev/null \
+                 | python -c 'import json,sys; d=json.load(sys.stdin)["Local Cache"]; r=next(iter(d.values()), {}); print(" ".join(p for rv in r.get("revisions", {}).values() for p in rv.get("packages", {})))')
+          [[ -n "$pkgs" ]] || { echo "::error::the Conan seed has no package of $ref#$rev - refresh it (deploy/tribe/android-ci-conan-seed.sh)"; exit 1; }
+          echo "$ref#$rev: $pkgs"
+          if [[ "$name" == amnezia-libxray ]]; then
+            lock=$(cd "recipes/$name" && python -c 'import sys; sys.path.insert(0, "."); import conanfile; print(conanfile.AmneziaLibxray._pins_by_version[sys.argv[1]]["artifact_sha256"])' "${ref#*/}")
+            for p in $pkgs; do
+              aar="$(conan cache path "$ref#$rev:$p")/aar/libxray.aar"
+              have=$(sha256sum "$aar" | cut -d' ' -f1)
+              [[ "$have" == "$lock" ]] || { echo "::error::seeded libxray.aar $have is not the recipe lock $lock"; exit 1; }
+              echo "  libxray.aar = lock $lock"
+            done
+          fi
+        done
+
+    - name: 'Install Qt (host linux + android arm64)'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC2086 # QT_MODULES is a word list
+        python -m aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 --outputdir "$RUNNER_TEMP/Qt" --modules $QT_MODULES --base "$QT_MIRROR"
+        # shellcheck disable=SC2086
+        python -m aqt install-qt all_os android "$QT_VERSION" android_arm64_v8a --outputdir "$RUNNER_TEMP/Qt" --modules $QT_MODULES --base "$QT_MIRROR"
+        root="$RUNNER_TEMP/Qt/$QT_VERSION"
+        host=''
+        for d in gcc_64 linux_gcc_64; do [[ -d "$root/$d" ]] && host="$root/$d" && break; done
+        [[ -n "$host" ]] || { echo "::error::host Qt not found under $root"; ls "$root"; exit 1; }
+        [[ -f "$root/android_arm64_v8a/lib/cmake/Qt6/qt.toolchain.cmake" ]] || { echo "::error::android Qt toolchain missing"; exit 1; }
+        echo "QT_ROOT_PATH=$root" >> "$GITHUB_ENV"
+        echo "QT_HOST_PATH=$host" >> "$GITHUB_ENV"
+        echo "$host/bin" >> "$GITHUB_PATH"
+
+    - name: 'Install Android SDK parts and JDK 17'
+      shell: bash
+      run: |
+        set -euo pipefail
+        : "${ANDROID_HOME:?runner has no Android SDK}"
+        : "${JAVA_HOME_17_X64:?runner has no JDK 17}"
+        sdkm="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+        yes | "$sdkm" --licenses > /dev/null || true
+        "$sdkm" --install "ndk;$NDK_VERSION" "platforms;android-36" "platforms;android-28" "build-tools;$BUILD_TOOLS" > /dev/null
+        {
+          echo "JAVA_HOME=$JAVA_HOME_17_X64"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION"
+          echo "BT=$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+        } >> "$GITHUB_ENV"
+        echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+        mkdir -p ~/.gradle
+        echo "org.gradle.java.installations.paths=$JAVA_HOME_17_X64" >> ~/.gradle/gradle.properties
+
+    # The release build type has a signingConfig fed by QT_ANDROID_KEYSTORE_* (client/android/build.gradle.kts);
+    # Gradle gets a key generated here and gone with the runner. The sign job replaces this signature.
+    - name: 'Throwaway packaging key (not the release key)'
+      shell: bash
+      run: |
+        set -euo pipefail
+        umask 077
+        dir="$RUNNER_TEMP/throwaway"
+        mkdir -p "$dir"
+        pass=$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')
+        echo "::add-mask::$pass"
+        keytool -genkeypair -keystore "$dir/ci.p12" -storetype PKCS12 -alias ci -keyalg RSA -keysize 2048 \
+          -validity 2 -dname 'CN=Tribe CI throwaway, O=not a release key' -storepass "$pass" -keypass "$pass" > /dev/null
+        {
+          echo "QT_ANDROID_KEYSTORE_PATH=$dir/ci.p12"
+          echo "QT_ANDROID_KEYSTORE_ALIAS=ci"
+          echo "QT_ANDROID_KEYSTORE_STORE_PASS=$pass"
+        } >> "$GITHUB_ENV"
+
+    - name: 'Build APK (deploy/build.sh -t android)'
+      shell: bash
+      run: |
+        set -euo pipefail
+        deploy/build.sh -t android --abi "$ABI" -b "$GITHUB_WORKSPACE/deploy/build-android"
+
+    - name: 'Check APK: version, package, ABI, Go runtimes'
+      id: apk
+      shell: bash
+      env:
+        VERSION: ${{ steps.meta.outputs.version }}
+        CODE: ${{ steps.meta.outputs.code }}
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/deploy/build-android/client/android-build/build/outputs/apk"
+        apk="$out/android-build-release-unsigned.apk"
+        [[ -f "$apk" ]] || apk="$out/release/android-build-release-unsigned.apk"
+        [[ -f "$apk" ]] || { echo "::error::release APK not found under $out"; ls -R "$out" || true; exit 1; }
+        badging=$("$BT/aapt2" dump badging "$apk")
+        first=$(printf '%s\n' "$badging" | sed -n 1p)
+        echo "$first"
+        [[ "$first" == *"name='$APP_ID'"* ]]          || { echo "::error::package is not $APP_ID"; exit 1; }
+        [[ "$first" == *"versionName='$VERSION'"* ]]  || { echo "::error::versionName != $VERSION (tribe_version.cmake)"; exit 1; }
+        [[ "$first" == *"versionCode='$CODE'"* ]]     || { echo "::error::versionCode != $CODE (tribe_version.cmake)"; exit 1; }
+        native=$(printf '%s\n' "$badging" | sed -n "s/^native-code: //p")
+        [[ "$native" == "'$ABI'" ]] || { echo "::error::native-code is $native, expected '$ABI'"; exit 1; }
+        # Release gate from BUILD-ANDROID.md 9a: at most one Go runtime in the UI process.
+        NDK="$ANDROID_NDK_ROOT" READELF="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
+          AAPT2="$BT/aapt2" bash client/android/tools/check_ui_go_runtimes.sh "$apk" "$ABI"
+
+        name="TribeVPN-$VERSION-$CODE-$ABI-ci-throwaway-key.apk"
+        mkdir -p "$RUNNER_TEMP/out"
+        cp "$apk" "$RUNNER_TEMP/out/$name"
+        hash=$(sha256sum "$RUNNER_TEMP/out/$name" | cut -d' ' -f1)
+        echo "apk_name=$name" >> "$GITHUB_OUTPUT"
+        echo "apk_sha256=$hash" >> "$GITHUB_OUTPUT"
+        echo "- build APK: \`$name\` sha256 \`$hash\` (throwaway packaging key, NOT installable as Tribe)" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: 'Upload build APK (throwaway key)'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      with:
+        name: tribe-android-build
+        path: ${{ runner.temp }}/out/${{ steps.apk.outputs.apk_name }}
+        if-no-files-found: error
+        retention-days: 3
+
+  sign:
+    needs: build
+    if: needs.build.outputs.signable == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: android-release
+
+    steps:
+    - name: 'Download build APK'
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      with:
+        name: tribe-android-build
+        path: ${{ runner.temp }}/in
+
+    - name: 'Check build APK hash'
+      shell: bash
+      env:
+        APK_NAME: ${{ needs.build.outputs.apk_name }}
+        APK_SHA256: ${{ needs.build.outputs.apk_sha256 }}
+      run: |
+        set -euo pipefail
+        got=$(sha256sum "$RUNNER_TEMP/in/$APK_NAME" | cut -d' ' -f1)
+        [[ "$got" == "$APK_SHA256" ]] || { echo "::error::artifact hash $got != build job $APK_SHA256"; exit 1; }
+        bt="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+        [[ -x "$bt/apksigner" ]] || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;$BUILD_TOOLS" > /dev/null
+        echo "BT=$bt" >> "$GITHUB_ENV"
+        echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+
+    - name: 'Sign with the release key'
+      shell: bash
+      env:
+        ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+        KEY_ALIAS: ${{ vars.ANDROID_KEY_ALIAS }}
+        APK_NAME: ${{ needs.build.outputs.apk_name }}
+      run: |
+        set -euo pipefail
+        set +x
+        if [[ -z "$ANDROID_KEYSTORE_B64" || -z "$ANDROID_KEYSTORE_PASS" || -z "$KEY_ALIAS" ]]; then
+          echo "::error::environment android-release lacks ANDROID_KEYSTORE_B64 / ANDROID_KEYSTORE_PASS / ANDROID_KEY_ALIAS - run upload-android-secrets.sh (BUILD-ANDROID.md 5a)"
+          exit 1
+        fi
+        umask 077
+        ks_dir="$RUNNER_TEMP/ks"
+        mkdir -p "$ks_dir"
+        chmod 700 "$ks_dir"
+        trap 'rm -rf "${ks_dir:?}"' EXIT
+        printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$ks_dir/release.p12"
+        chmod 600 "$ks_dir/release.p12"
+        unset ANDROID_KEYSTORE_B64
+
+        work="$RUNNER_TEMP/work"
+        mkdir -p "$work"
+        cp "$RUNNER_TEMP/in/$APK_NAME" "$work/in.apk"
+        # Drop any JAR (v1) signature files of the throwaway key; v2/v3 blocks are rebuilt by apksigner.
+        zip -q -d "$work/in.apk" 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' 'META-INF/*.EC' > /dev/null 2>&1 || true
+        "$BT/zipalign" -p -f 4 "$work/in.apk" "$work/aligned.apk"
+        "$BT/apksigner" sign --ks "$ks_dir/release.p12" --ks-key-alias "$KEY_ALIAS" \
+          --ks-pass env:ANDROID_KEYSTORE_PASS --key-pass env:ANDROID_KEYSTORE_PASS \
+          --out "$work/signed.apk" "$work/aligned.apk"
+        rm -rf "${ks_dir:?}"
+        echo "keystore removed"
+
+    - name: 'Verify signer and version'
+      shell: bash
+      env:
+        VERSION: ${{ needs.build.outputs.version }}
+        CODE: ${{ needs.build.outputs.code }}
+        SHA: ${{ needs.build.outputs.sha }}
+      run: |
+        set -euo pipefail
+        apk="$RUNNER_TEMP/work/signed.apk"
+        certs=$("$BT/apksigner" verify --verbose --print-certs "$apk")
+        printf '%s\n' "$certs" | grep -E '^(Verifies|Verified using|Number of signers|Signer #[0-9]+ certificate (DN|SHA-256))' || true
+        signers=$(printf '%s\n' "$certs" | grep -cE '^Signer #[0-9]+ certificate SHA-256 digest:' || true)
+        [[ "$signers" == "1" ]] || { echo "::error::expected exactly one signer, got $signers"; exit 1; }
+        printf '%s\n' "$certs" | grep -qx 'Number of signers: 1' || { echo "::error::apksigner does not report exactly one signer"; exit 1; }
+        digest=$(printf '%s\n' "$certs" | sed -nE 's/^Signer #1 certificate SHA-256 digest: ([0-9a-f]+)$/\1/p')
+        [[ "$digest" == "$RELEASE_CERT_SHA256" ]] || { echo "::error::signer certificate $digest is not the release certificate"; exit 1; }
+        if unzip -Z1 "$apk" | grep -qE '^META-INF/.*\.(SF|RSA|DSA|EC)$'; then
+          echo "::error::unexpected JAR signature files left in the APK"; exit 1
+        fi
+        first=$("$BT/aapt2" dump badging "$apk" | sed -n 1p)
+        echo "$first"
+        [[ "$first" == *"name='$APP_ID'"* ]]          || { echo "::error::package is not $APP_ID"; exit 1; }
+        [[ "$first" == *"versionName='$VERSION'"* ]]  || { echo "::error::versionName != $VERSION"; exit 1; }
+        [[ "$first" == *"versionCode='$CODE'"* ]]     || { echo "::error::versionCode != $CODE"; exit 1; }
+
+        name="TribeVPN-$VERSION-$CODE-$ABI.apk"
+        out="$RUNNER_TEMP/signed"
+        mkdir -p "$out"
+        mv "$apk" "$out/$name"
+        (cd "$out" && sha256sum "$name" > "$name.sha256")
+        {
+          echo "version=$VERSION"
+          echo "code=$CODE"
+          echo "abi=$ABI"
+          echo "commit=$SHA"
+          echo "cert_sha256=$RELEASE_CERT_SHA256"
+          echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        } > "$out/BUILD-INFO.txt"
+        {
+          echo "### Signed: \`$name\`"
+          echo "- sha256 \`$(cut -d' ' -f1 "$out/$name.sha256")\`"
+          echo "- signer: one, release certificate \`$RELEASE_CERT_SHA256\`"
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: 'Upload signed APK'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      with:
+        name: tribe-android-signed
+        path: ${{ runner.temp }}/signed/
+        if-no-files-found: error
+        retention-days: 14
+
+    - name: 'Remove keystore'
+      if: always()
+      shell: bash
+      run: rm -rf "$RUNNER_TEMP/ks" "$RUNNER_TEMP/work"
