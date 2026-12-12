@@ -1,6 +1,6 @@
 patches:
   "3.1.5-tribe.24":
-    # tribe.22's package patches byte for byte. The Go change (path_ms of the Scanner's probe: core 0015, engine
+    # tribe.22's package patches byte for byte. The Go change (path_ms of the Scanner's probe: core 0017, engine
     # 0016) is in the shared patches applied in build() (conanfile.py _xray_pins).
     - patch_file: "patches/0001-tribe-dnsfwd-warmup-rebind.patch"
     - patch_file: "patches/0002-xray-socket-protection-result.patch"

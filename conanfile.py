@@ -30,7 +30,7 @@ class AmneziaVPN(ConanFile):
                 self.requires("awg-go/3.1.20261116", options={"tribe_probe": os == "Macos"})
 
             # AVPN: 1.4.0 sources, Xray core amnezia-xray-core v1.261101.0 (Go 1.27.4).
-            # tribe.3: tribe.1 + path_ms, the Scanner row's device -> server latency (core 0015, engine 0016; tribe.2 is
+            # tribe.3: tribe.1 + path_ms, the Scanner row's device -> server latency (core 0017, engine 0016; tribe.2 is
             # the deps refresh of fork PR #32 - whichever lands second takes a new number with both changes).
             self.requires("amnezia-xray-bindings/1.4.0-tribe.3")
             self.requires("tun2socks/2.6.0")
@@ -62,7 +62,7 @@ class AmneziaVPN(ConanFile):
             # tribe.15: tribe.14 + the probe engine's host limits (in-app probe host). tribe.14: tribe.12 (Xray core amnezia-xray-core v1.261101.0 on Go 1.27.4, LibXrayTribeHTTP,
             # FreeOSMemory loop once per process, the Scanner's probe engine) + the tunnel-side data
             # watch (patches 0012 and 0016).
-            # tribe.24: tribe.22 + path_ms, the Scanner row's device -> server latency (core 0015, engine 0016; tribe.23
+            # tribe.24: tribe.22 + path_ms, the Scanner row's device -> server latency (core 0017, engine 0016; tribe.23
             # is the deps refresh of fork PR #32 - whichever lands second takes a new number with both changes).
             self.requires("awg-apple/3.1.5-tribe.24")
             # Cut geo pair, shipped as appex resources and passed as datDir.
@@ -73,9 +73,10 @@ class AmneziaVPN(ConanFile):
         if os == "Android":
             # tribe.3: tribe.2 (core v1.261101.0, root TribeOutboundStatsJSON, no geo in the AAR) +
             # the Scanner's probe engine (TribeScanMessage / TribeScanStopAll / TribeScanSetProtector).
-            # tribe.5: tribe.3 + path_ms, the Scanner row's device -> server latency (core 0015, engine 0016; tribe.4 is
+            # tribe.5: tribe.3 + core 0015 (the VLESS outbound decides its splice flag before it dials; data race).
+            # tribe.6: tribe.5 + path_ms, the Scanner row's device -> server latency (core 0017, engine 0016; tribe.4 is
             # the deps refresh of fork PR #32 - whichever lands second takes a new number with both changes).
-            self.requires("amnezia-libxray/1.0.3-tribe.5")
+            self.requires("amnezia-libxray/1.0.3-tribe.6")
             # Cut geo pair, packed as APK assets tribe-geo/ and installed on disk by Xray.kt as datDir.
             self.requires("tribe-xray-geo/1.0.0")
             self.requires("awg-android/3.1.20260814-tribe.1")

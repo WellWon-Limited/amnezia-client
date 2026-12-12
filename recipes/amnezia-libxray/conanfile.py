@@ -37,13 +37,15 @@ class AmneziaLibxray(ConanFile):
     # TribeScanMessage / TribeScanStopAll / TribeScanSetProtector + const TribeScanABI, in the place
     # 0009 reserved). Locked below; the app requires tribe.3. Rebuilding tribe.2 from this recipe:
     # set `version` back to it (its pins are unchanged; rebuilt to its lock on 2026-11-16).
-    # tribe.5: tribe.3 (all unchanged) + path_ms, the Scanner row's device -> server latency (owner question
-    # 12.12): core 0015 (a timed dial reports each TCP socket - connect start and end, the dialling outbound
-    # and stream, its first received byte) and engine 0016 (tribescan/pathtime.go: the probe's first proxy
-    # socket gives path_ms in the data item). tribe.4 is the deps refresh of fork PR #32 (Go 1.27.5), never these
-    # inputs: whichever lands second takes a new number with both changes and a new lock. Rebuilding tribe.3: set
-    # `version` back to it.
-    version = "1.0.3-tribe.5"
+    # tribe.5 (12.12.2026): tribe.3 + core 0015 - the VLESS outbound sets its splice flag before it dials, not after
+    # (a dialerProxy hop read the flag while it was written: data race, linux/android only). Same Go, NDK, javac.
+    # Rebuilding tribe.3 from this recipe: set `version` back to it (its pins are unchanged).
+    # tribe.6 (12.12.2026): tribe.5 + path_ms, the Scanner row's device -> server latency (owner question 12.12): core
+    # 0017 (a timed dial reports each TCP socket - connect start and end, the dialling outbound and stream, its first
+    # received byte) and engine 0016 (tribescan/pathtime.go: the probe's first proxy socket gives path_ms in the data
+    # item). tribe.4 is the deps refresh of fork PR #32 (Go 1.27.5): whichever lands second takes a new number with both
+    # changes and a new lock. Rebuilding tribe.5 / tribe.3: set `version` back to it.
+    version = "1.0.3-tribe.6"
     settings = "os", "arch", "compiler"
 
     # Core + Go per version (absent = tribe.1: the upstream go.mod pin v1.260728.0, Go 1.26.0).
@@ -96,25 +98,26 @@ class AmneziaLibxray(ConanFile):
             # while an instance closes).
             "artifact_sha256": "008d5649ea498a053bcad36b9596d4f8b56d9023f378dc5d7acbf61df927eeba",
         },
-        "1.0.3-tribe.5": {
-            "go": "1.27.4",
-            "core": "1.261101.0",
-            "core_patches": ("0004-xray-core-261101-controller-errors.patch",
-                             "0008-xray-core-261101-counted-buffered-flush.patch",
-                             "0011-xray-core-261101-instance-dialer-state.patch",
-                             "0015-xray-core-261101-dial-timing.patch"),
-            "ndk": "27.0.11718014",
-            "javac": 17,
-            "embedded_geo": False,
-            "tribe_stats": True,
-            "tribe_scan": True,
-            "dial_timing": True,
-            # Two clean Conan homes at different paths, built in parallel, JDK 17 and NDK 27.0.11718014, gave
-            # these bytes (2026-12-12, core 0015 + engine 0016 of fix/scanner-ping-order, first as tribe.4); the same
-            # inputs renamed tribe.5 passed this lock again in both homes.
-            "artifact_sha256": "1df48012569635cd262ae9651fbb5fc1df0a603270d9a4f0d81912356c0a6c4f",
-        },
     }
+    # tribe.5 = tribe.3 + core 0015 (VLESS splice flag decided before the dial); own lock (the core bytes change).
+    _pins_by_version["1.0.3-tribe.5"] = dict(
+        _pins_by_version["1.0.3-tribe.3"],
+        core_patches=_pins_by_version["1.0.3-tribe.3"]["core_patches"]
+        + ("0015-xray-core-261101-vless-splice-flag-before-dial.patch",),
+        # Two clean Conan homes at different paths, built in parallel, JDK 17 and NDK 27.0.11718014, gave these
+        # bytes (2026-12-12); a third clean home built against the lock.
+        artifact_sha256="b7e8c370fac8676a9ea428ddd7e14a765d3755960d73cf7ae128c79f763df478",
+    )
+    # tribe.6 = tribe.5 + core 0017 (dial timing) + engine 0016 (path_ms, conandata.yml); own lock.
+    _pins_by_version["1.0.3-tribe.6"] = dict(
+        _pins_by_version["1.0.3-tribe.5"],
+        core_patches=_pins_by_version["1.0.3-tribe.5"]["core_patches"]
+        + ("0017-xray-core-261101-dial-timing.patch",),
+        dial_timing=True,
+        # Two clean Conan homes at different paths, JDK 17 and NDK 27.0.11718014, gave these bytes (2026-12-12, the
+        # ci-build tribe.5 inputs + core 0017 + engine 0016); a third build passed package() against the lock.
+        artifact_sha256="afa635be20bbfcc515f2586c5221d4da288594f9108fbb7b13c82604b0dd38b9",
+    )
     # Every ABI gomobile emits; the app's deploy/build.sh ships the same four.
     _android_abis = ("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
 
@@ -316,6 +319,12 @@ class AmneziaLibxray(ConanFile):
                 self.run("go test -count=1 -run '^TestTribeBufferedFlushIsCounted$' "
                          "github.com/xtls/xray-core/common/buf")
                 self.run("go test -race -count=1 -run '^TestTribeOutboundStats$' ./xray")
+            if "0015-xray-core-261101-vless-splice-flag-before-dial.patch" in self._pins["core_patches"]:
+                # tribe.5 (core 0015): the flag a dialerProxy hop reads is set before the first dial. The race
+                # itself shows only on linux/android (TestTribeOutboundStats above, chain flow, under -race);
+                # this test pins the ordering on any build host.
+                self.run("go test -count=1 -run '^TestTribeSpliceFlagDecidedBeforeDial$' "
+                         "github.com/xtls/xray-core/proxy/vless/outbound")
             if self._pins["tribe_stats"]:
                 # tribe.2 (0009): the root export Kotlin calls reads the instance the root
                 # RunXray started, with the protect callback armed; idle/stopped JSON frozen.
@@ -334,7 +343,7 @@ class AmneziaLibxray(ConanFile):
                 self.run("go test -race -count=1 -run '^TestTribeLogScopeAndRedaction$' "
                          "github.com/xtls/xray-core/common/log")
                 if self._pins.get("dial_timing"):
-                    # tribe.5 (core 0015): a timed dial reports each socket and its first byte, once; an
+                    # tribe.6 (core 0017): a timed dial reports each socket and its first byte, once; an
                     # untimed dial keeps the dialer's own socket. Engine 0016's path_ms runs in ./tribescan.
                     self.run("go test -race -count=1 -run '^TestTribeDialTiming' "
                              "github.com/xtls/xray-core/transport/internet")

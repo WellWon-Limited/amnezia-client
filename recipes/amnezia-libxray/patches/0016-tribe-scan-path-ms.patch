@@ -62,7 +62,7 @@ index 0000000..3799514
 +
 +// path_ms (owner question 12.12: the row's ms must be the latency from the device to the server, not
 +// to the probe host behind it): the timing of the probe's own first socket to the candidate's server,
-+// outside the tunnel. Core 0015 reports every TCP socket a timed dial connects (internet.DialTimer):
++// outside the tunnel. Core 0017 reports every TCP socket a timed dial connects (internet.DialTimer):
 +// connect(2) start (after the probe's socket protector and any name lookup), connect end, the
 +// dialling outbound and its stream. The first socket of a proxy outbound - not freedom, dns,
 +// loopback or blackhole, not a socket without an outbound (a resolver of the profile) - is the
@@ -279,7 +279,7 @@ index 0000000..adef05a
 +	"github.com/xtls/xray-core/transport/internet"
 +)
 +
-+// path_ms from the probe's sockets (core 0015's timer), with fake socket reports.
++// path_ms from the probe's sockets (core 0017's timer), with fake socket reports.
 +func TestTribePathTimerRule(t *testing.T) {
 +	t0 := time.Unix(1000, 0)
 +	ms := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Millisecond) }
@@ -375,7 +375,7 @@ index 503043a..fc4c1c7 100644
  			}
 -			t.Logf("ok: ttfb1 %d ms, rtt %d ms, t64 %d ms; protector calls %d; server connections %v",
 -				deref(d.Ttfb1Ms), deref(d.RttMs), deref(d.T64Ms), protectCalls.Load()-pBefore, px != nil)
-+			// path_ms (core 0015): every TCP path has it, within the warm-up's first byte; QUIC has none.
++			// path_ms (core 0017): every TCP path has it, within the warm-up's first byte; QUIC has none.
 +			if (px == nil) != (d.PathMs == nil) || (d.PathMs != nil && *d.PathMs > deref(d.Ttfb1Ms)) {
 +				t.Fatalf("path_ms %v (ttfb1 %d ms): %s", d.PathMs, deref(d.Ttfb1Ms), raw)
 +			}

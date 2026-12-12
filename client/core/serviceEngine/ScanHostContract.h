@@ -94,7 +94,7 @@
 //                measured by the engine on the probe's own sockets outside the tunnel - the first hop's TCP connect
 //                plus the first reply on that connection, i.e. the TLS / Reality handshake round trip; a bare TCP
 //                stream without TLS, whose first reply is already relayed, gives the TCP connect alone; engine
-//                tribescan/pathtime.go with core 0015; absent or null = unknown or an engine without it; the
+//                tribescan/pathtime.go with core 0017; absent or null = unknown or an engine without it; the
 //                row's ms, ScanClass.h),
 //                "duration_ms" (int|null each), "bytes_requested":int, "bytes":int, "sha_ok":bool,
 //                "egress_class":str|null, "egress_asn":int|null, "net_token":str|null, "error":str,

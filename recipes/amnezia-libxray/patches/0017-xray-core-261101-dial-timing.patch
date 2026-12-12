@@ -7,7 +7,7 @@ index 49bbb0a..78db2d6 100644
  			return nil, errors.New(protocol, " dialer not registered")
  		}
 -		return dialer(ctx, dest, streamSettings)
-+		return dialer(withStreamInfo(ctx, streamSettings), dest, streamSettings) // Tribe (core 0015)
++		return dialer(withStreamInfo(ctx, streamSettings), dest, streamSettings) // Tribe (core 0017)
  	}
  
  	if dest.Network == net.Network_UDP {
@@ -20,7 +20,7 @@ index ae49785..0bfec55 100644
  	}
  
 -	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
-+	// Tribe (core 0015): a timed dial notes each socket's connect(2) start and reports the socket.
++	// Tribe (core 0017): a timed dial notes each socket's connect(2) start and reports the socket.
 +	timer := dialTimerFor(ctx)
 +	if timer == nil {
 +		return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
@@ -43,7 +43,7 @@ index 0000000..adb40d9
 @@ -0,0 +1,151 @@
 +package internet
 +
-+// Tribe (core 0015): the timing of the TCP sockets a dial opens, for the Scanner's device -> server
++// Tribe (core 0017): the timing of the TCP sockets a dial opens, for the Scanner's device -> server
 +// latency (tribescan's path_ms). A probe puts a DialTimer into the context it dials with (next to
 +// ContextWithSocketProtector, core 0011); DefaultSystemDialer.Dial then reports every TCP socket it
 +// connects for that context: when connect(2) began (after any name lookup and after the socket
@@ -214,7 +214,7 @@ index 0000000..06b37a0
 +	"github.com/xtls/xray-core/transport/internet/stat"
 +)
 +
-+// Tribe (core 0015): a timed dial reports each TCP socket - connect start after the protector,
++// Tribe (core 0017): a timed dial reports each TCP socket - connect start after the protector,
 +// connect end, the dialling outbound and stream - and its first received byte, once.
 +
 +const tribeTimingTransport = "tribe-timing-test"

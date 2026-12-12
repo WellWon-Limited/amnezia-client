@@ -392,7 +392,7 @@ order "$cfg_start" '#ifdef Q_OS_IOS' 'freezeCachedFeatures(c.features, /\*ios=\*
 # last (test only: the awg_mini prime-echo test for a core that no longer loses the first packet).
 # tribe.22 (device round air-G: a new 5-tuple begins with the handshake) = tribe.21's patches unchanged + 0019 last
 # (the adapter half; TribeRoaming.swift is the other).
-# tribe.24 (path_ms of the Scanner's probe: shared core 0015 + engine 0016 in build()) = tribe.22's package patches unchanged.
+# tribe.24 (path_ms of the Scanner's probe: shared core 0017 + engine 0016 in build()) = tribe.22's package patches unchanged.
 grep -q 'self.requires("awg-apple/3.1.5-tribe.24")' "$ROOT/conanfile.py" || bad "E7: the root conanfile must require tribe.24"
 grep -q '^    version = "3.1.5-tribe.24"' "$RECIPE/conanfile.py" || bad "E7: the recipe version must be tribe.24"
 list24="$(awk '/^  "3.1.5-tribe.24":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')"

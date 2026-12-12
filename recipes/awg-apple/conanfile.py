@@ -81,7 +81,7 @@ class AwgApple(ConanFile):
     # on a device without a handshake are not data, the verdict for the app counts from lasting data. The same Go
     # archive as tribe.21 (no Go change). tribe.21 was built into dev builds only (dea025cda), never shipped.
     # tribe.24: tribe.22 (patches, Swift sources, Go archive inputs unchanged) + path_ms, the Scanner row's
-    # device -> server latency (owner question 12.12): core 0015 (the dial timer) and engine 0016
+    # device -> server latency (owner question 12.12): core 0017 (the dial timer) and engine 0016
     # (tribescan/pathtime.go), both shared in ../amnezia-libxray/patches. tribe.23 is the deps refresh of fork PR #32,
     # never these inputs: whichever lands second takes a new number with both changes.
     version = "3.1.5-tribe.24"
@@ -181,10 +181,10 @@ class AwgApple(ConanFile):
     _xray_pins["3.1.5-tribe.21"] = _xray_pins["3.1.4-tribe.20"]
     # tribe.22 = tribe.21 + adapter patch 0019 and TribeRoaming.swift (no Go change).
     _xray_pins["3.1.5-tribe.22"] = _xray_pins["3.1.5-tribe.21"]
-    # tribe.24 = tribe.22 + core 0015 + engine 0016 (path_ms); everything else identical.
+    # tribe.24 = tribe.22 + core 0017 + engine 0016 (path_ms); everything else identical.
     _xray_pins["3.1.5-tribe.24"] = dict(_xray_pins["3.1.5-tribe.22"],
                                         core_patches=_xray_pins["3.1.5-tribe.22"]["core_patches"]
-                                        + ("0015-xray-core-261101-dial-timing.patch",),
+                                        + ("0017-xray-core-261101-dial-timing.patch",),
                                         engine_patches=_xray_pins["3.1.5-tribe.22"]["engine_patches"]
                                         + ("0016-tribe-scan-path-ms.patch",),
                                         dial_timing=True)
@@ -434,7 +434,7 @@ class AwgApple(ConanFile):
                 self.run("go test -race -count=1 -run '^TestTribeLogScopeAndRedaction$' "
                          "github.com/xtls/xray-core/common/log")
                 if self._pins.get("dial_timing"):
-                    # tribe.24 (core 0015): a timed dial reports each socket and its first byte, once; an
+                    # tribe.24 (core 0017): a timed dial reports each socket and its first byte, once; an
                     # untimed dial keeps the dialer's own socket. Engine 0016's path_ms runs in ./tribescan.
                     self.run("go test -race -count=1 -run '^TestTribeDialTiming' "
                              "github.com/xtls/xray-core/transport/internet")
