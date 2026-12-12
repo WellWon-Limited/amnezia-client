@@ -767,6 +767,7 @@ struct FakeHost : IScanHost {
             f.httpStatus = 200;
             f.ttfb1Ms = 150;
             f.rttMs = o.rtt;
+            f.pathMs = o.rtt; // the engine's path_ms (PR #34: a row shows the device -> server time, none = "-")
             f.t64Ms = 120;
             f.durationMs = o.durMs;
             f.bytesReceived = bytes;
