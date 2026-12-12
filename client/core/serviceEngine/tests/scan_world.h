@@ -547,10 +547,12 @@ struct Recorded {
 // The rows' order and lifetime (owner 19.11, device rounds air7-air9: rows jumped, a row appeared and vanished). The
 // machine owns them; the page draws the view's rows as they are. ListSteps judges every step against the one before:
 //  - within one list (no build between the two steps) rows only JOIN ITS END: an emitted row never changes its index
-//    and never disappears - not while a scan runs, not when it ends;
+//    and never disappears while a scan runs; a scan that ends without a tap builds the list once in display order (owner
+//    question 12.12), a tap's end keeps it;
 //  - a «Не проверено» row never joins while a scan runs (only once its outcome is final); the live connection's row
 //    («Подключено», flag current) is the one row there before its proof;
-//  - a list is built from empty only by the page's open, a scope choice, a network change, or a scan the person starts
+//  - a list is built from empty only by the page's open, a scope choice, a network change, a scan's end without a tap, or a
+//    scan the person starts
 //    («Сканировать» always; «Найти ещё» only with no list or another scope); right after a build its rows are in display order
 //    (verified rows: fast and medium by ms, then slow rows by ms - owner question 12.12; «Не проверено» rows after them) - the
 //    order of a finished result read back.
@@ -589,6 +591,10 @@ struct ListSteps {
         const bool scanStart = e == QLatin1String("retry") || e == QLatin1String("connect_and_scan_tapped") || e == QLatin1String("more")
                                || e == QLatin1String("opened") || e == QLatin1String("network_changed");
         const bool built = r.listBuilds != prevBuilds;
+        // owner question 12.12: a scan that ends without a tap puts its rows in display order once (a build)
+        const bool scanEnded = scanPhaseNameScanning(prevView.value(QLatin1String("phase")).toString()) && !scanning
+                               && e != QLatin1String("row_tapped");
+        bool sortOnly = false;
         if (!built) {
             check(b.size() >= a.size(), where + QStringLiteral(": a row left the list"));
             for (int i = 0; i < a.size(); ++i)
@@ -601,11 +607,12 @@ struct ListSteps {
             const QString prevScope = prevView.value(QLatin1String("more_country")).toString();
             const QString scope = r.view.value(QLatin1String("more_country")).toString();
             const QString prevChosen = prevView.value(QLatin1String("bar")).toObject().value(QLatin1String("scope")).toString();
-            check(e == QLatin1String("opened") || e == QLatin1String("shown") || e == QLatin1String("filter") || e == QLatin1String("network_changed")
+            const bool newList = e == QLatin1String("opened") || e == QLatin1String("shown") || e == QLatin1String("filter") || e == QLatin1String("network_changed")
                       || e == QLatin1String("retry") || e == QLatin1String("connect_and_scan_tapped") // «Сканировать» always builds its own list
                       || e == QLatin1String("stop") // owner 24.11: Stop keeps the screen open; the cancelled scan's list goes
-                      || (scanStart && (a.isEmpty() || prevScope != scope || prevChosen != scope)),
-                  where + QStringLiteral(": the list was rebuilt on ") + e);
+                      || (scanStart && (a.isEmpty() || prevScope != scope || prevChosen != scope));
+            sortOnly = scanEnded && !newList; // the scan ended by itself: its rows only put in display order
+            check(newList || scanEnded, where + QStringLiteral(": the list was rebuilt on ") + e);
             int lastGroup = -1, lastMs = -1, verified = 0, unverified = 0;
             bool seenUnverified = false;
             for (const QJsonValue &v : b) {
@@ -637,13 +644,24 @@ struct ListSteps {
             for (int i = 1; i < b.size(); ++i)
                 check(!flagged(b.at(i).toObject(), "current"), where + QStringLiteral(": a built list has the live connection's row below the first"));
             check(verified <= t->listTargetWorks * batch, where + QStringLiteral(": a built list above the cap of verified rows"));
-            check(unverified <= t->unverifiedRowsMax, where + QStringLiteral(": a built list above the cap of «Не проверено» rows"));
+            // the end of a scan only ORDERS the rows it had (owner question 12.12): no row leaves, and the caps stay those of
+            // what joined the list (below), not of a list built from empty
+            if (!sortOnly)
+                check(unverified <= t->unverifiedRowsMax, where + QStringLiteral(": a built list above the cap of «Не проверено» rows"));
+            if (sortOnly) {
+                QSet<QString> now;
+                for (const QJsonValue &v : b)
+                    now.insert(idOf(v));
+                for (const QJsonValue &v : a)
+                    check(now.contains(idOf(v)), where + QStringLiteral(": the scan's end dropped a row: ") + idOf(v));
+            }
         }
         // Caps of what JOINS a list (judged when it joins): scan_list_target_works proven rows and scan_unverified_rows_max
         // «Не проверено» rows per batch of the series. Rows shown before in the same list are never dropped.
-        if (built || batch < prevBatch || (scanStart && scanning && batch == 1)) {
+        // (the end of a scan that only ordered its rows is the same list: its joins keep counting - owner question 12.12)
+        if ((built && !sortOnly) || batch < prevBatch || (scanStart && scanning && batch == 1)) {
             base.clear();
-            for (const QJsonValue &v : built ? b : a)
+            for (const QJsonValue &v : built && !sortOnly ? b : a)
                 base.insert(idOf(v));
             joined.clear();
             joinedVerified = joinedUnverified = 0;

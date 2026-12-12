@@ -122,7 +122,9 @@
 //    within its show window): choosing a scope shows that scope's result, else the empty scope state - never another
 //    scope's rows as if they were its result.
 //  - «Сканировать» always starts a NEW list: the previous result's rows are cleared at the tap (the live connection's row
-//    stays), the scan builds the list from empty, append-only. «Найти ещё» appends to the list it continues.
+//    stays), the scan builds the list from empty, append-only; when it ends without a tap the rows on the list are put
+//    in display order once (owner question 12.12: «why does the sort not use the ping»). «Найти ещё» appends to the
+//    list it continues.
 //  - Outcomes (ScanOutcomes.h): one batch per scan (also for a cancelled one: what was measured is true),
 //    one per tap's connect chain. Budget actuals go to the ledger at every scan end (PersistBudget).
 //  - Doctor summary (lab seam S4, 16.11): every planned candidate ends in exactly one bucket - works, slow, a
@@ -4121,6 +4123,12 @@ private:
         settleUnjudged(); // a tap's stop, a failed connect: every candidate in its bucket before the rows are read
         const QList<ScanRowView> rows = resultRows(now);
         m_phase = rows.isEmpty() ? ScanPhase::Empty : ScanPhase::Done;
+        // Owner question 12.12 («why does the sort not use the ping»): while a scan runs rows join the end in the order
+        // they arrive and never move (owner 19.11: rows that jump under the finger); when it ENDS without a tap, the rows
+        // on the list are put in display order once (sortListOnce: the same rows, none added or dropped). A tap's finish
+        // keeps the list as it is (the tapped row stays where the finger was); a finish before the host started (connect
+        // step) has no rows of its own.
+        m_listSortOnce = keep.isEmpty() && m_connectingId.isEmpty() && !connectStep;
         int working = 0;
         for (const ScanRowView &r : rows)
             working += r.verified ? 1 : 0;
@@ -4710,7 +4718,8 @@ private:
     //    than scan_list_target_works rows of its batch are proven on the list; the live connection's row (and a tapped
     //    row) always joins. A «Не проверено» row joins only once its outcome is final - the scan or batch has ended -
     //    never provisionally. A cached row never joins later.
-    //  - An entry never leaves and never moves while the list lives. Its row follows its source in place: a row
+    //  - An entry never leaves and never moves while the list lives - one exception: a scan that ends without a tap puts
+    //    the rows on the list in display order once (sortListOnce, owner question 12.12). Its row follows its source in place: a row
     //    proven again turns fresh, one whose probe failed now reads «Не удалось» (unavailable), a «Не проверено» row
     //    takes its verdict; a source that is gone keeps the entry's last look.
     struct ListEntry {
@@ -4758,11 +4767,50 @@ private:
         return false;
     }
 
+    // The end of a scan without a tap (owner question 12.12): the rows ON the list, in display order - the live connection's
+    // row first, the batches of the series in their order, inside each the working rows by displayLess (fast and medium by
+    // ms, slow ones after), then «Не удалось», then «Не проверено». Only the order changes: no row joins or leaves here.
+    // Counted as a build (listBuilds): the page lays the rows out again.
+    void sortListOnce()
+    {
+        const auto rank = [](const ScanRowView &v) {
+            if (v.state == ScanRowState::NotVerified)
+                return 2;
+            if (v.state == ScanRowState::Failed || v.unavailable)
+                return 1;
+            return 0;
+        };
+        QList<ListEntry> sorted = m_list;
+        std::stable_sort(sorted.begin(), sorted.end(), [this, &rank](const ListEntry &a, const ListEntry &b) {
+            if (a.row.current != b.row.current)
+                return a.row.current;
+            if (a.batch != b.batch)
+                return a.batch < b.batch;
+            const int ka = rank(a.row), kb = rank(b.row);
+            if (ka != kb)
+                return ka < kb;
+            const int ia = rowIndex(a.id), ib = rowIndex(b.id);
+            const int ta = ia >= 0 ? m_rows.at(ia).tier : 0, tb = ib >= 0 ? m_rows.at(ib).tier : 0;
+            const int ra = ia >= 0 ? m_rows.at(ia).rank : 0, rb = ib >= 0 ? m_rows.at(ib).rank : 0;
+            return displayLess(a.row, ta, ra, b.row, tb, rb, a.row.ms, b.row.ms);
+        });
+        bool moved = false;
+        for (int i = 0; i < m_list.size() && !moved; ++i)
+            moved = sorted.at(i).id != m_list.at(i).id;
+        if (!moved)
+            return;
+        m_list = sorted;
+        ++m_listBuilds;
+    }
+
     void syncList(qint64 now)
     {
         const bool scanning = scanPhaseScanning(m_phase);
+        if (scanning)
+            m_listSortOnce = false; // a new scan builds its own list
         if (m_listRebuild) {
             m_listRebuild = false;
+            m_listSortOnce = false; // a list built from empty is in display order already
             ++m_listBuilds;
             m_list.clear();
             m_listScope = scanning ? m_scannedScope : m_scope;
@@ -4861,6 +4909,10 @@ private:
             e.batch = b;
             e.row = v;
             m_list << e;
+        }
+        if (m_listSortOnce && !scanning) {
+            m_listSortOnce = false;
+            sortListOnce();
         }
         // 3. «Не проверено» rows once their outcome is final: the scan or batch has ended.
         if (!scanning && !pending) {
@@ -4963,6 +5015,7 @@ private:
     bool m_listRebuild = false;   // the next step's end builds the list from empty
     QString m_listScope;          // the scope the list was built for ("" = all, a country, "whitelist")
     quint64 m_listBuilds = 0;
+    bool m_listSortOnce = false;  // the scan ended without a tap: the list's rows go in display order once (sortListOnce)
     bool m_listPending = false;   // built empty: the chosen scope is not the one of the shown result
     qint64 m_lastSeq = 0;
     qint64 m_spent = 0;

@@ -3938,7 +3938,9 @@ static void findMoreAppends()
     m.tick(kT0 + 9100 + 8000);
     v = m.view(kT0 + 17200);
     CHECK(!v.scanning && v.batch == 2 && ids(v) == (QStringList{a, b}) && v.verifiedCount == 2); // (b) 1 + 1, in place
-    CHECK(m.listBuilds() == listBuilds); // «Найти ещё» appends to the list it continues: never builds a new one
+    // «Найти ещё» appends to the list it continues: never builds a new one; its end puts the rows in display order batch by
+    // batch (owner question 12.12) - the first batch's row stays first, nothing moved, so no build either
+    CHECK(m.listBuilds() == listBuilds);
 
     // (a) the cellular hour used up: the button says why, a tap does nothing
     {
