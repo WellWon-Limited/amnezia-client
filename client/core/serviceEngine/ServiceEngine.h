@@ -26,6 +26,7 @@
 #include <QSet>
 #include <QString>
 
+#include <algorithm>
 #include <functional>
 #include <optional>
 
@@ -46,6 +47,9 @@ class ServiceEngine {
 public:
     // The server switch of the probe race: "path_race" on iOS, "path_race_desktop" elsewhere (ServiceEngine.cpp).
     static QString raceFlagKey();
+    // When a race runs: in front of a tap (the switch above), or for the failover of a live session and the retries
+    // after it (features.failover_race_<platform>, ConnectTunables.h) - two switches, one race.
+    enum class RaceOccasion { Tap, Failover };
     // The attempt in flight, or the one that has just ended, is the failover of a live session lost by itself.
     bool attemptAfterLiveLoss() const { return m_attemptAfterLiveLoss; }
     ServiceEngine() : m_owner(path::AttemptTimings{})
@@ -346,6 +350,35 @@ public:
     // provider legs alike, through one first-byte watch (NetAwait.h::watchFirstByte) - false once bytes arrive.
     void noteCheckStarved(bool starved);
     void setRaceTimingsForTest(const path::RaceTimings &t) { m_raceTimingsForTest = t; }
+
+    // ---- Failover of a live session: race first, retry after a failure (owner decisions D1 and D4 of 12.12.2026;
+    // reliability audit F5, F6; FailoverRetry.h, path/PathSelect.h decideFailoverStart) ----
+    // The failover of the live session waits for its race (the dead tunnel is still up, the probes go beside it):
+    // the engine is "switching", the owner still holds the lost leg.
+    bool failoverRaceFirst() const { return m_pendingLiveLost.has_value(); }
+    // D1: the retry episode after a failover that found nothing. The facade judges the failed result
+    // (DebugSnapshot.h failedAttemptIntent with failoverRetryLeft()), arms the wait (armFailoverRetry: the delay in
+    // ms), holds its start while failoverRetryWaiting(), and starts through its ordinary start when
+    // takeFailoverRetryDue() says so (once). A start while the episode runs is its retry: it keeps
+    // attemptAfterLiveLoss() and begins with the race under the failover switch. The episode ends with Connected,
+    // with the person's action (cancelFailoverRetry) or when the facade gives up (the same call).
+    FailoverRetryPolicy failoverRetryPolicy() const
+    {
+        return m_retryPolicyForTest ? *m_retryPolicyForTest : failoverRetryPolicyTuned();
+    }
+    void setFailoverRetryPolicyForTest(const FailoverRetryPolicy &p) { m_retryPolicyForTest = p; }
+    bool failoverRetryLeft() const { return avpn::failoverRetryLeft(failoverRetryPolicy(), m_failoverRetry.rounds); }
+    bool failoverRetryWaiting() const { return m_failoverRetry.waiting(); }
+    bool failoverRetryEpisode() const { return m_failoverRetry.episode; }
+    int failoverRetryRound() const { return m_failoverRetry.rounds; }
+    // ms until the waiting retry (0 = due or none waiting)
+    qint64 failoverRetryInMs() const
+    {
+        return m_failoverRetry.waiting() ? std::max<qint64>(0, m_failoverRetry.dueAtMs - nowMs()) : 0;
+    }
+    int armFailoverRetry();
+    bool takeFailoverRetryDue();
+    void cancelFailoverRetry(const QString &why);
     // "checked N of M" of the running attempt (0/0 = no walk).
     int attemptChecked() const { return m_owner.running() ? m_owner.progressDone() : 0; }
     int attemptTotal() const { return m_owner.running() ? m_owner.progressTotal() : 0; }
@@ -745,8 +778,27 @@ private:
     QSet<QString> m_raceFailed; // paths whose probe failed in the race of this tap: last in this attempt's order
     bool m_attemptAfterLiveLoss = false; // the attempt in flight (or just ended) is the failover of a lost live session
     bool m_exiting = false; // round mac-D4: setExiting
-    bool raceAllowed() const;
-    void beginRaceForTap();
+    bool raceAllowed(RaceOccasion occasion = RaceOccasion::Tap) const;
+    void beginRaceForTap(RaceOccasion occasion = RaceOccasion::Tap);
+    // D4: the race of a lost live session, next to the tunnel that is still up. true = the race runs first and the
+    // loss is delivered to the owner with its first proof (or when its wait is over): m_pendingLiveLost.
+    bool beginRaceForFailover(path::PathOutcome outcome, bool tunnelGone);
+    // The common end of both: spread the candidates, bound the bytes, start the race or wait for the host's session.
+    void raceOrWait(QList<path::PathCandidate> race, const QString &knownId);
+    struct PendingLiveLost {
+        path::PathOutcome outcome = path::PathOutcome::Inconclusive;
+        bool tunnelGone = false;
+    };
+    std::optional<PendingLiveLost> m_pendingLiveLost;
+    void deliverLiveLost(path::PathOutcome outcome, bool tunnelGone, bool restart, const QString &lead);
+    void deliverPendingLiveLost(const QString &lead);
+    // The ledger reads the server's numbers (ConnectTunables.h::ledgerTunablesTuned) before every choice.
+    void applyLedgerTunables();
+    // The live session carried data just now: its path's data proof is fresh (PathLedger::noteLiveData).
+    void noteLiveDataProof();
+    qint64 m_liveDataNotedMs = 0;
+    FailoverRetryState m_failoverRetry;
+    std::optional<FailoverRetryPolicy> m_retryPolicyForTest;
     // The race of this tap waits for the prober's session (caps().ready) for at most the race's own wait
     // (hedgeAfterMs): probes are started, and bytes reserved, only when the session is there.
     struct RaceWait {

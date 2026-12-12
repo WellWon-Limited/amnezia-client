@@ -394,7 +394,14 @@ public:
                   QNetworkAccessManager *nam, QObject *parent = nullptr);
 
     QString state() const;
-    bool busy() const { return m_busy; }
+    bool busy() const { return m_busy || failoverRetryPending(); }
+    // AVPN (owner decision D1 of 12.12.2026, FailoverRetry.h): the intent is on and the next attempt of a failed
+    // failover waits for its time. A visible pending state, like waitingUplink: the orb looks busy between the
+    // attempts and a tap cancels it (decideOrbTap) - the VPN is never shown as simply off while it is still wanted.
+    bool failoverRetryPending() const
+    {
+        return m_wantConnected && m_engine.failoverRetryWaiting() && !m_paused && m_lastTunnelState != Vpn::Connected;
+    }
     bool adopting() const { return m_liveSessionPending; }
     // busy при намерении «офлайн» = идёт teardown (вкл. отмену недоехавшего коннекта). // AVPN
     bool stopping() const { return m_busy && !m_wantConnected; }

@@ -665,17 +665,24 @@ inline FacadeStop facadeStopAction(ObservedTunnel observed, bool ownerHoldsNativ
 // off after the network came back. What a failed attempt does to the person's intent:
 //  - Wait: there is no physical network at that moment - the failure says nothing about the servers; the intent
 //    stays and the start comes with the uplink (the facade's wait-for-uplink, wave 3);
-//  - DropAndResume: the network is up, the attempt was the failover of a session lost by itself - honest failure
-//    now, and one new attempt on the next network (design 2026-11-17: "wait for a network change, no blind retry");
+//  - KeepAndRetry (owner decision D1 of 12.12.2026, FailoverRetry.h; server switch features.failover_retry_<platform>,
+//    default off): the network is up, the attempt was the failover of a session lost by itself (or a retry of it)
+//    and the episode has retries left (retryLeft) - the intent stays, the next attempt comes after 30 / 60 / 120 s
+//    and on a network change, each one a full attempt of the owner with the race first;
+//  - DropAndResume: the same failure with the switch off or the retries used up - honest failure now, and one new
+//    attempt on the next network (design 2026-11-17: "wait for a network change, no blind retry");
 //  - Drop: everything else (a tap that found nothing, an exact server, no candidate, a refused permission).
-enum class FailedAttemptIntent { Drop, Wait, DropAndResume };
-inline FailedAttemptIntent failedAttemptIntent(bool serversWereJudged, bool uplinkUp, bool afterLiveLoss)
+enum class FailedAttemptIntent { Drop, Wait, DropAndResume, KeepAndRetry };
+inline FailedAttemptIntent failedAttemptIntent(bool serversWereJudged, bool uplinkUp, bool afterLiveLoss,
+                                               bool retryLeft = false)
 {
     if (!serversWereJudged)
         return FailedAttemptIntent::Drop;
     if (!uplinkUp)
         return FailedAttemptIntent::Wait;
-    return afterLiveLoss ? FailedAttemptIntent::DropAndResume : FailedAttemptIntent::Drop;
+    if (!afterLiveLoss)
+        return FailedAttemptIntent::Drop;
+    return retryLeft ? FailedAttemptIntent::KeepAndRetry : FailedAttemptIntent::DropAndResume;
 }
 
 // The start was refused (guardedStart: connect() returned false). Who decides what happens to the request: when the
