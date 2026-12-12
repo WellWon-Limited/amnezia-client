@@ -12,10 +12,10 @@ index 3af343d..de794d2 100644
  	err = device.IpcSet(settings)
 diff --git a/tunnel/tools/libwg-go/directsplit.go b/tunnel/tools/libwg-go/directsplit.go
 new file mode 100644
-index 0000000..642fe5a
+index 0000000..03384a5
 --- /dev/null
 +++ b/tunnel/tools/libwg-go/directsplit.go
-@@ -0,0 +1,1318 @@
+@@ -0,0 +1,1395 @@
 +/* AVPN (Tribe, Android userspace RU split - CONNECT-INVARIANTS §28-A, features.android_userspace_split): the RU
 + * split inside libwg-go, without system routes. The Android twin of awg-apple patch 0009 (directsplit.go there).
 + *
@@ -278,6 +278,8 @@ index 0000000..642fe5a
 +
 +var errDirectNotProtected = errors.New("direct split: socket not protected from the VPN")
 +
++var errDirectTCPLimit = errors.New("direct split: too many direct TCP flows")
++
 +// directProtectHook: VpnService.protect(fd) of the running service (directsplit_android.go sets it to the JNI bridge).
 +// nil (host builds) = no socket can be protected - every outward dial fails closed.
 +var directProtectHook func(fd int) bool
@@ -428,6 +430,76 @@ index 0000000..642fe5a
 +	udpOpen, udpTotal, udpFlows          atomic.Int64
 +	bytesUp, bytesDown                   atomic.Int64
 +	protectFail, udpReset                atomic.Int64
++	// tcpFail by cause (classifyDialErr; their sum is tcpFail): the outward side of a flow could not be set up, the
++	// app got an RST.
++	failUnreach, failRefused, failTimeout, failReset, failProtect, failLimit, failOther atomic.Int64
++	// tcpAppGone: the outward dial succeeded but the app's side of the handshake could not be completed (the app
++	// abandoned its SYN) - not a failed dial, so not in tcpFail.
++	tcpAppGone atomic.Int64
++}
++
++// Causes of a failed direct TCP flow setup (statsLine fail_<cause>=).
++const (
++	tcpFailUnreach = "unreach" // no route / no network (Wi-Fi off, no uplink yet)
++	tcpFailRefused = "refused" // the destination answered with a refusal
++	tcpFailTimeout = "timeout" // the dial timed out (directDialTimeout) or another network timeout
++	tcpFailReset   = "reset"   // the flow was reset by an uplink change (pathChanged) while it was being set up
++	tcpFailProtect = "protect" // the outward socket could not be protected from the VPN
++	tcpFailLimit   = "limit"   // directTCPMaxFlows reached
++	tcpFailOther   = "other"
++)
++
++// classifyDialErr: the cause of a failed outward side of a direct TCP flow. killed - the flow was reset by an uplink
++// change meanwhile (its dial context was cancelled by abort). Pure: the unit tests feed it errors directly.
++func classifyDialErr(err error, killed bool) string {
++	switch {
++	case errors.Is(err, errDirectFlowReset), killed && errors.Is(err, context.Canceled):
++		return tcpFailReset
++	case errors.Is(err, errDirectNotProtected):
++		return tcpFailProtect
++	case errors.Is(err, errDirectTCPLimit):
++		return tcpFailLimit
++	case errors.Is(err, syscall.ECONNREFUSED):
++		return tcpFailRefused
++	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH),
++		errors.Is(err, syscall.EADDRNOTAVAIL), errors.Is(err, syscall.ENETDOWN):
++		return tcpFailUnreach
++	case errors.Is(err, context.DeadlineExceeded):
++		return tcpFailTimeout
++	}
++	var ne net.Error
++	if errors.As(err, &ne) && ne.Timeout() {
++		return tcpFailTimeout
++	}
++	if err != nil {
++		// ENONET has no syscall constant on darwin (the host tests), so it is matched by its Linux message.
++		msg := err.Error()
++		if strings.Contains(msg, "network is unreachable") || strings.Contains(msg, "machine is not on the network") {
++			return tcpFailUnreach
++		}
++	}
++	return tcpFailOther
++}
++
++// countTCPFail: one failed direct TCP flow setup (the app gets an RST), by cause.
++func (s *splitStats) countTCPFail(cause string) {
++	s.tcpFail.Add(1)
++	switch cause {
++	case tcpFailUnreach:
++		s.failUnreach.Add(1)
++	case tcpFailRefused:
++		s.failRefused.Add(1)
++	case tcpFailTimeout:
++		s.failTimeout.Add(1)
++	case tcpFailReset:
++		s.failReset.Add(1)
++	case tcpFailProtect:
++		s.failProtect.Add(1)
++	case tcpFailLimit:
++		s.failLimit.Add(1)
++	default:
++		s.failOther.Add(1)
++	}
 +}
 +
 +type splitEngine struct {
@@ -470,7 +542,7 @@ index 0000000..642fe5a
 +		ok = e.protect != nil && e.protect(int(fd))
 +	}); err != nil {
 +		e.stats.protectFail.Add(1)
-+		return err
++		return fmt.Errorf("%w: %w", errDirectNotProtected, err)
 +	}
 +	if !ok {
 +		e.stats.protectFail.Add(1)
@@ -589,10 +661,15 @@ index 0000000..642fe5a
 +
 +func (e *splitEngine) statsLine() string {
 +	s := &e.stats
-+	return fmt.Sprintf("tcp=%d/%d fail=%d reset=%d udp=%d/%d flows=%d udp_reset=%d up=%d down=%d protect_fail=%d",
++	return fmt.Sprintf("tcp=%d/%d fail=%d reset=%d udp=%d/%d flows=%d udp_reset=%d up=%d down=%d protect_fail=%d"+
++		" fail_unreach=%d fail_refused=%d fail_timeout=%d fail_reset=%d fail_protect=%d fail_limit=%d fail_other=%d"+
++		" app_gone=%d",
 +		s.tcpOpen.Load(), s.tcpTotal.Load(), s.tcpFail.Load(), s.tcpReset.Load(),
 +		s.udpOpen.Load(), s.udpTotal.Load(), s.udpFlows.Load(), s.udpReset.Load(), s.bytesUp.Load(), s.bytesDown.Load(),
-+		s.protectFail.Load())
++		s.protectFail.Load(),
++		s.failUnreach.Load(), s.failRefused.Load(), s.failTimeout.Load(), s.failReset.Load(), s.failProtect.Load(),
++		s.failLimit.Load(), s.failOther.Load(),
++		s.tcpAppGone.Load())
 +}
 +
 +// pathChanged: the uplink changed - every direct TCP flow (in flight too) and every direct UDP session is reset.
@@ -729,7 +806,7 @@ index 0000000..642fe5a
 +	// The limit counts connections still being set up too.
 +	if e.stats.tcpOpen.Add(1) > directTCPMaxFlows {
 +		e.stats.tcpOpen.Add(-1)
-+		e.stats.tcpFail.Add(1)
++		e.stats.countTCPFail(classifyDialErr(errDirectTCPLimit, false))
 +		r.Complete(true)
 +		return
 +	}
@@ -752,7 +829,7 @@ index 0000000..642fe5a
 +		err = errDirectFlowReset
 +	}
 +	if err != nil {
-+		e.stats.tcpFail.Add(1)
++		e.stats.countTCPFail(classifyDialErr(err, flow.killed()))
 +		r.Complete(true)
 +		return
 +	}
@@ -763,13 +840,13 @@ index 0000000..642fe5a
 +	ep, terr := r.CreateEndpoint(&wq)
 +	r.Complete(false)
 +	if terr != nil {
-+		e.stats.tcpFail.Add(1)
++		e.stats.tcpAppGone.Add(1) // the app abandoned its SYN: the dial itself succeeded
 +		remote.Close()
 +		return
 +	}
 +	if flow.killed() {
 +		// reset while the app's handshake was completed: the outward side is already closed - the app gets an RST
-+		e.stats.tcpFail.Add(1)
++		e.stats.countTCPFail(tcpFailReset)
 +		ep.Abort()
 +		remote.Close()
 +		return
@@ -1381,10 +1458,10 @@ index 0000000..2d77e49
 +}
 diff --git a/tunnel/tools/libwg-go/directsplit_test.go b/tunnel/tools/libwg-go/directsplit_test.go
 new file mode 100644
-index 0000000..c9acf3c
+index 0000000..60c1adf
 --- /dev/null
 +++ b/tunnel/tools/libwg-go/directsplit_test.go
-@@ -0,0 +1,1643 @@
+@@ -0,0 +1,1741 @@
 +/* AVPN (Tribe, Android userspace RU split): host tests of directsplit.go (the iOS twin's suite, awg-apple 0009, plus the
 + * Android protect hook). The "phone" is a second gVisor stack with the tunnel client's address; a fake TUN sits between
 + * it and the wrapper. The outside servers are plain sockets on 127.0.0.1 / ::1; the destination addresses are mapped
@@ -1804,6 +1881,90 @@ index 0000000..c9acf3c
 +	}
 +}
 +
++// expectFailSum: "fail" of the stats line is exactly the sum of its causes (app_gone is not one of them).
++func expectFailSum(t *testing.T, e *splitEngine) {
++	t.Helper()
++	s := &e.stats
++	sum := s.failUnreach.Load() + s.failRefused.Load() + s.failTimeout.Load() + s.failReset.Load() +
++		s.failProtect.Load() + s.failLimit.Load() + s.failOther.Load()
++	if got := s.tcpFail.Load(); got != sum {
++		t.Fatalf("tcpFail = %d, causes sum to %d (%s)", got, sum, e.statsLine())
++	}
++}
++
++// A device round logged "tcp=1/118 fail=36" with no way to tell why: every failure is classified by its cause.
++func TestClassifyDialErr(t *testing.T) {
++	sysErr := func(errno syscall.Errno) error {
++		return &net.OpError{Op: "dial", Net: "tcp4", Err: os.NewSyscallError("connect", errno)}
++	}
++	cases := []struct {
++		name   string
++		err    error
++		killed bool
++		want   string
++	}{
++		{"ENETUNREACH", sysErr(syscall.ENETUNREACH), false, tcpFailUnreach},
++		{"EHOSTUNREACH", sysErr(syscall.EHOSTUNREACH), false, tcpFailUnreach},
++		{"EADDRNOTAVAIL", sysErr(syscall.EADDRNOTAVAIL), false, tcpFailUnreach},
++		{"ENETDOWN", sysErr(syscall.ENETDOWN), false, tcpFailUnreach},
++		{"unreachable text", errors.New("dial tcp4 1.2.3.4:443: connect: network is unreachable"), false, tcpFailUnreach},
++		{"ENONET text", errors.New("dial tcp4 1.2.3.4:443: connect: machine is not on the network"), false, tcpFailUnreach},
++		{"ECONNREFUSED", sysErr(syscall.ECONNREFUSED), false, tcpFailRefused},
++		{"ECONNREFUSED after a reset", sysErr(syscall.ECONNREFUSED), true, tcpFailRefused},
++		{"deadline", context.DeadlineExceeded, false, tcpFailTimeout},
++		{"wrapped deadline", fmt.Errorf("dial: %w", context.DeadlineExceeded), false, tcpFailTimeout},
++		{"i/o timeout", &net.OpError{Op: "dial", Net: "tcp4", Err: os.ErrDeadlineExceeded}, false, tcpFailTimeout},
++		{"ETIMEDOUT", sysErr(syscall.ETIMEDOUT), false, tcpFailTimeout},
++		{"flow reset", errDirectFlowReset, false, tcpFailReset},
++		{"wrapped flow reset", fmt.Errorf("x: %w", errDirectFlowReset), false, tcpFailReset},
++		{"cancelled by the reset", context.Canceled, true, tcpFailReset},
++		{"net cancelled by the reset", &net.OpError{Op: "dial", Net: "tcp4", Err: fmt.Errorf("%w", context.Canceled)}, true, tcpFailReset},
++		{"cancelled without a reset", context.Canceled, false, tcpFailOther},
++		{"not protected", &net.OpError{Op: "dial", Net: "tcp4", Err: errDirectNotProtected}, false, tcpFailProtect},
++		{"control error", fmt.Errorf("%w: %w", errDirectNotProtected, syscall.EBADF), false, tcpFailProtect},
++		{"limit", errDirectTCPLimit, false, tcpFailLimit},
++		{"random", errors.New("something else"), false, tcpFailOther},
++		{"nil", nil, false, tcpFailOther},
++	}
++	for _, c := range cases {
++		if got := classifyDialErr(c.err, c.killed); got != c.want {
++			t.Errorf("%s: classifyDialErr(%v, %v) = %q, want %q", c.name, c.err, c.killed, got, c.want)
++		}
++	}
++	// A real cancelled dial (what abort does to a dial in flight) is a reset.
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	_, err := (&net.Dialer{}).DialContext(ctx, "tcp4", "127.0.0.1:1")
++	if got := classifyDialErr(err, true); got != tcpFailReset {
++		t.Errorf("real cancelled dial %v: %q, want %q", err, got, tcpFailReset)
++	}
++	// A real refused dial.
++	_, err = (&net.Dialer{}).Dial("tcp4", "127.0.0.1:1")
++	if got := classifyDialErr(err, false); got != tcpFailRefused {
++		t.Errorf("real refused dial %v: %q, want %q", err, got, tcpFailRefused)
++	}
++}
++
++// The stats line keeps its old keys in their order (log readers parse it) and appends the causes.
++func TestStatsLineFormat(t *testing.T) {
++	var e splitEngine
++	e.stats.countTCPFail(tcpFailUnreach)
++	e.stats.countTCPFail(tcpFailRefused)
++	e.stats.countTCPFail(tcpFailTimeout)
++	e.stats.countTCPFail(tcpFailReset)
++	e.stats.countTCPFail(tcpFailProtect)
++	e.stats.countTCPFail(tcpFailLimit)
++	e.stats.countTCPFail(tcpFailOther)
++	e.stats.countTCPFail(tcpFailOther)
++	e.stats.tcpAppGone.Add(3)
++	want := "tcp=0/0 fail=8 reset=0 udp=0/0 flows=0 udp_reset=0 up=0 down=0 protect_fail=0" +
++		" fail_unreach=1 fail_refused=1 fail_timeout=1 fail_reset=1 fail_protect=1 fail_limit=1 fail_other=2 app_gone=3"
++	if got := e.statsLine(); got != want {
++		t.Fatalf("stats line:\n got %q\nwant %q", got, want)
++	}
++	expectFailSum(t, &e)
++}
++
 +func TestDirectTCPRefusedFailsFast(t *testing.T) {
 +	b := newBench(t) // no route -> the seam leads to a closed port
 +	start := time.Now()
@@ -1819,6 +1980,10 @@ index 0000000..c9acf3c
 +	if got := b.engine.stats.tcpFail.Load(); got < 1 {
 +		t.Fatalf("tcpFail = %d, want at least 1", got)
 +	}
++	if got := b.engine.stats.failRefused.Load(); got < 1 {
++		t.Fatalf("failRefused = %d, want at least 1 (%s)", got, b.engine.statsLine())
++	}
++	expectFailSum(t, b.engine)
 +}
 +
 +func TestForeignTrafficGoesToTunnel(t *testing.T) {
@@ -2226,9 +2391,11 @@ index 0000000..c9acf3c
 +		case <-time.After(200 * time.Millisecond):
 +		}
 +		ln.Close()
-+		if b.engine.stats.protectFail.Load() < 1 || b.engine.stats.tcpFail.Load() < 1 {
++		if b.engine.stats.protectFail.Load() < 1 || b.engine.stats.tcpFail.Load() < 1 ||
++			b.engine.stats.failProtect.Load() < 1 {
 +			t.Fatalf("counters: %s", b.engine.statsLine())
 +		}
++		expectFailSum(t, b.engine)
 +		if _, err := b.engine.listenUDP(true); err == nil {
 +			t.Fatal("an unprotected UDP socket was opened")
 +		}
@@ -2605,6 +2772,10 @@ index 0000000..c9acf3c
 +	if d := time.Since(start); d > 3*time.Second {
 +		t.Fatalf("the app learnt it after %v", d)
 +	}
++	if got := b.engine.stats.failReset.Load(); got < 1 {
++		t.Fatalf("failReset = %d, want at least 1 (%s)", got, b.engine.statsLine())
++	}
++	expectFailSum(t, b.engine)
 +}
 +
 +// F3: a dial that completes on the old network after the reset is never handed to the app.
@@ -2632,6 +2803,10 @@ index 0000000..c9acf3c
 +	if err := <-errc; err == nil {
 +		t.Fatal("a connection dialled before the uplink change reached the app")
 +	}
++	if got := b.engine.stats.failReset.Load(); got < 1 {
++		t.Fatalf("failReset = %d, want at least 1 (%s)", got, b.engine.statsLine())
++	}
++	expectFailSum(t, b.engine)
 +}
 +
 +// F4: an uplink change retires the direct UDP sessions; the app's next datagram on the same socket opens a new

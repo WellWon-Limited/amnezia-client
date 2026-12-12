@@ -72,8 +72,9 @@ class AmneziaVPN(ConanFile):
             self.requires("amnezia-libxray/1.0.3-tribe.3")
             # Cut geo pair, packed as APK assets tribe-geo/ and installed on disk by Xray.kt as datDir.
             self.requires("tribe-xray-geo/1.0.0")
-            # AVPN tribe.2: tribe.1 + the userspace RU split (patch 0002, off unless the session asks for it - §28-A).
-            self.requires("awg-android/3.1.20260814-tribe.2")
+            # AVPN tribe.2: tribe.1 + the userspace RU split (patch 0002, off unless the session asks for it - §28-A);
+            # tribe.3: + the split's TCP failures counted by cause in its stats line (audit 12.12, F10).
+            self.requires("awg-android/3.1.20260814-tribe.3")
             self.requires("openvpn-pt-android/1.0.0")
 
         # expicitly use libssh@amnezia to prevent it from being downloaded from conan-center
