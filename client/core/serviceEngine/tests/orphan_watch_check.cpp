@@ -198,7 +198,21 @@ static void testNoVerdictOnOldEvidence()
     for (int i = 0; i < 30; ++i) // then quiet for 5 min: nobody sends, nothing proves the path dead now
         stops += s.tick(0, 0) == OrphanAction::Stop;
     CHECK(stops == 0, "an idle tunnel is not stopped on traffic seen early in the rebind wait");
-    CHECK(s.tick(500, 0) == OrphanAction::Stop, "fresh tx with the old handshake: the stop is due");
+    CHECK(s.tick(500, 0) == OrphanAction::None && s.tick(500, 0) == OrphanAction::Stop,
+          "two fresh bad ticks in a row with the old handshake: the stop is due");
+}
+
+// Followup f-20261212-210931-ecf2 F2: bursts separated by quiet ticks are not two bad ticks in a row.
+static void testSeparatedBurstsDoNotAct()
+{
+    Sim s;
+    s.tick(0, 0);
+    s.in.handshakeMs = s.t - 10 * 60 * 1000; // long dead
+    int acts = 0;
+    for (int i = 0; i < 60; ++i) // 10 min: a burst every other tick
+        acts += s.tick(i % 2 == 0 ? 500 : 0, 0) != OrphanAction::None;
+    CHECK(acts == 0, "scattered tx never makes two bad ticks in a row: no rebind, no stop");
+    CHECK(s.tick(500, 0) == OrphanAction::None && s.tick(500, 0) == OrphanAction::Rebind, "two in a row: the rebind");
 }
 
 // Review f-20261212-204054-a61a F2: a tick without the peer's counters is no reading.
@@ -285,6 +299,7 @@ int main()
     testSessionEndsResets();
     testSessionFlag();
     testNoVerdictOnOldEvidence();
+    testSeparatedBurstsDoNotAct();
     testMissingPeerIsNoReading();
     testOfflineRestartsLadder();
     testBriefAttachEndsEpisode();

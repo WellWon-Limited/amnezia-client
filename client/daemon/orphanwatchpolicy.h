@@ -115,9 +115,10 @@ inline OrphanAction decideOrphanWatch(const OrphanWatchInput &in, OrphanWatchSta
         st.holdLogged = false;
         return OrphanAction::None;
     }
-    if (!txGrew)
-        return OrphanAction::None; // tx flat with an old handshake = nobody sends: neutral, the count stays, and no
-                                   // verdict is taken on old evidence - a rebind or a stop needs tx growing now
+    if (!txGrew) {
+        st.badTicks = 0; // tx flat with an old handshake = nobody sends: no evidence. The rule is 2 bad ticks IN A ROW
+        return OrphanAction::None; // (as the health loop's health_dead_cycles); no verdict on old or scattered evidence
+    }
     ++st.badTicks;
     if (st.badTicks < kOrphanBadTicks)
         return OrphanAction::None;
