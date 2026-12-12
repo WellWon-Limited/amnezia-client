@@ -1861,6 +1861,7 @@ private:
     void refreshRuSitesDirectNow(const QString &st); // the live fact from the running start's applied result (every change, every tick)
     QString                      m_lastDirectSplitStamp; // AVPN Android userspace split: the stamp of the written list file
     bool                         m_directSplitListsLoaded = false; // R1: the signed list of this process loaded (constructor)
+    bool                         m_adoptSplitReapplyAsked = false; // F10 (audit 12.12): the adopted session was restarted once
     bool                         m_ruSitesDirectNow = false; // the live «RU sites go direct in this session» (DirectSplitList.h)
     QString                      m_lastBypassSeedStamp; // AVPN: стамп последнего доехавшего сева АнтиВПН (BypassSeedStamp.h) — скип пересева при неизменных входах
     bool                         m_busy = false;

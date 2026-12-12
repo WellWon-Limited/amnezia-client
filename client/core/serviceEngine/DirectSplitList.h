@@ -254,6 +254,32 @@ inline bool liveSitesDirect(const QJsonObject &configReport, RuSplitApplied appl
     return sessionSitesDirect(configReport, applied);
 }
 
+// Reliability audit 12.12.2026 (F10; device round 12.12 ROUND-1212 "Observations"): a session this process did not start
+// (the app's process came back to a tunnel the VPN service started alone - Always-on, boot, a restart of the service) runs
+// the split of the SAVED start envelope, which can differ from what a start now would do: the server switch
+// android_userspace_split or the list changed while the app was away (the replay of an envelope saved with the switch off
+// splits nothing; one saved with it on keeps splitting after the switch went off). The app then only kept the honest
+// caption and never applied the current state until a manual reconnect. With features.android_split_reapply_adopted
+// (default false) the engine restarts such a session ONCE through the switches' own path (reapplyBypass - what a change of
+// the mode does), so the running session follows the switches like an own start would.
+//   flagOn          features.android_split_reapply_adopted;
+//   connected/adopted the engine is connected to a session with no start report of this process (an adopted one);
+//   ownSessionKnown the service named an own node of ours (tribeSessionMetadata node_id present, upstream != 1) - a
+//                   provider session or an imported config is never touched;
+//   applied         the adopted session's applied result (appliedFromFile with adopted = true: no file = NotApplied);
+//   startWouldSplit directSplitCoreApplies(...) for a start now (the list written and matching the switches);
+//   alreadyAsked    asked once for this adopted session (the restart is our own start: its report ends "adopted").
+// true = call reapplyBypass() now.
+inline bool adoptedSplitNeedsReapply(bool flagOn, bool connected, bool adopted, bool ownSessionKnown, RuSplitApplied applied,
+                                     bool startWouldSplit, bool alreadyAsked)
+{
+    if (!flagOn || !connected || !adopted || !ownSessionKnown || alreadyAsked)
+        return false;
+    if (applied == RuSplitApplied::Unknown)
+        return false; // nothing known about the running session: never a guess
+    return (applied == RuSplitApplied::Applied) != startWouldSplit;
+}
+
 // Review of PR #27 (F3): where the RU sites go direct for the checks that probe them (the Doctor's RU-sites stage and its
 // direct-speed comparison, the RU-sites check RuSplitSentinel): the OS site routes (bypassSitesOn) or, at a route budget of
 // 0, the running session's live fact (the core rule of the Android userspace split). Off Android = bypassSitesOn.

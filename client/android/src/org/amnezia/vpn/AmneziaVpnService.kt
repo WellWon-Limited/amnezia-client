@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Bundle
 import android.os.Build
@@ -64,6 +66,8 @@ import org.amnezia.vpn.util.LoadLibraryException
 import org.amnezia.vpn.util.Log
 import org.amnezia.vpn.util.Prefs
 import org.amnezia.vpn.util.ServicePrefs
+import org.amnezia.vpn.util.ServiceWatchConfig
+import org.amnezia.vpn.util.TribeServiceWatch
 import org.amnezia.vpn.util.TribeSession
 import org.amnezia.vpn.util.TribeStart
 import org.amnezia.vpn.util.net.NetworkState
@@ -90,6 +94,10 @@ private const val STATISTICS_SENDING_TIMEOUT = 1000L // AVPN: restored for the X
 // background), so the stall verdict covers the time the app was away (the iOS extension: every 1-5 s)
 private const val AWG_BACKGROUND_SAMPLE_TIMEOUT = 5000L
 private const val TRAFFIC_STATS_UPDATE_TIMEOUT = 1000L
+// AVPN (reliability audit 12.12.2026 F4, CONNECT-INVARIANTS §20a): the service watch looks at a start or a session every 5 s
+private const val SERVICE_WATCH_TICK_MS = 5000L
+// a statistics read older than this is not the session's state (the AWG sampler reads every 1-5 s)
+private const val SERVICE_WATCH_SAMPLE_MAX_AGE_MS = 12_000L
 private const val DISCONNECT_TIMEOUT = 5000L
 private const val STOP_SERVICE_TIMEOUT = 5000L
 
@@ -117,6 +125,14 @@ open class AmneziaVpnService : VpnService() {
     private var disconnectionJob: Job? = null
     private var trafficStatsUpdateJob: Job? = null
     private var statisticsSendingJob: Job? = null // AVPN: Xray (decision A-5) and AmneziaWG (AND-76) paths
+    // AVPN (F4, §20a; features.android_service_watch): the dead-tunnel watch of this process (TribeServiceWatch.kt) - acts
+    // only while the app's activity is away; its input is the AmneziaWG sampler's last read (one sampler, AND-76)
+    private val serviceWatch = TribeServiceWatch()
+    private var serviceWatchJob: Job? = null
+    private var serviceWatchWhy: String? = null
+    private var phaseSinceMs = SystemClock.elapsedRealtime()
+    private var lastAwgStatistics: org.amnezia.vpn.protocol.Statistics? = null
+    private var lastAwgStatisticsAtMs = 0L
     private lateinit var networkState: NetworkState
     private lateinit var trafficStats: TrafficStats
     private var controlReceiver: BroadcastReceiver? = null
@@ -178,6 +194,8 @@ open class AmneziaVpnService : VpnService() {
                         val messenger = IpcMessenger(msg.replyTo, clientName)
                         clientMessengers[msg.replyTo] = messenger
                         Log.d(TAG, "Messenger client '$clientName' was registered")
+                        // AVPN (F4, §20a): the app's engine owns the tunnel again
+                        if (clientName == ACTIVITY_MESSENGER_NAME) serviceWatch.appSeen(SystemClock.elapsedRealtime())
                         // AVPN (local build): the first start comes with the service's start command, before the
                         // activity registered - it learns the build in progress now
                         if (buildingSeq != 0) messenger.send { tunnelBuildMessage(TUNNEL_BUILDING, buildingSeq, buildingLeg) }
@@ -187,6 +205,8 @@ open class AmneziaVpnService : VpnService() {
                     Action.UNREGISTER_CLIENT -> {
                         clientMessengers.remove(msg.replyTo)?.let {
                             Log.d(TAG, "Messenger client '${it.name}' was unregistered")
+                            // AVPN (F4, §20a): the app watched until now; the service watch may act after its grace
+                            if (it.name == ACTIVITY_MESSENGER_NAME) serviceWatch.appSeen(SystemClock.elapsedRealtime())
                             // AVPN (AND-76): Xray stops; AmneziaWG goes on sampling at the background pace
                             if (it.name == ACTIVITY_MESSENGER_NAME && !isActivityConnected) launchSendingStatistics()
                         }
@@ -473,6 +493,7 @@ open class AmneziaVpnService : VpnService() {
             // drop first default UNKNOWN state
             protocolState.drop(1).collect { protocolState ->
                 Log.d(TAG, "Protocol state changed: $protocolState")
+                phaseSinceMs = SystemClock.elapsedRealtime() // AVPN (F4, §20a)
 
                 serviceNotification.updateNotification(serverName, vpnProto?.label, protocolState)
 
@@ -490,12 +511,14 @@ open class AmneziaVpnService : VpnService() {
                         networkState.bindNetworkListener()
                         launchSendingStatistics() // AVPN (AND-76): it decides by protocol and activity
                         launchTrafficStatsUpdate()
+                        launchServiceWatch() // AVPN (F4, §20a)
                     }
 
                     DISCONNECTED -> {
                         networkState.unbindNetworkListener()
                         stopTrafficStatsUpdateJob()
                         stopSendingStatistics()
+                        stopServiceWatch() // AVPN (F4, §20a)
                         if (!isServiceBound) stopService()
                     }
 
@@ -503,14 +526,19 @@ open class AmneziaVpnService : VpnService() {
                         networkState.unbindNetworkListener()
                         stopTrafficStatsUpdateJob()
                         stopSendingStatistics()
+                        stopServiceWatch() // AVPN (F4, §20a)
                     }
 
                     RECONNECTING -> {
                         stopTrafficStatsUpdateJob()
                         stopSendingStatistics()
+                        lastAwgStatistics = null // AVPN (F4, §20a): the old handle's verdict is not the new one's
+                        launchServiceWatch() // AVPN (F4, §20a): a rebuild without a deadline is watched too
                     }
 
-                    CONNECTING, UNKNOWN -> {}
+                    CONNECTING -> launchServiceWatch() // AVPN (F4, §20a): Always-on / boot / tile starts included
+
+                    UNKNOWN -> {}
                 }
             }
         }
@@ -537,6 +565,10 @@ open class AmneziaVpnService : VpnService() {
         statisticsSendingJob = mainScope.launch {
             while (true) {
                 val statistics = protocol.statistics
+                if (protocol === awg) { // AVPN (F4, §20a): the watch's input, the same read (one sampler)
+                    lastAwgStatistics = statistics
+                    lastAwgStatisticsAtMs = SystemClock.elapsedRealtime()
+                }
                 val activities = clientMessengers.values.filter { it.name == ACTIVITY_MESSENGER_NAME }
                 activities.forEach { messenger ->
                     messenger.send {
@@ -555,6 +587,106 @@ open class AmneziaVpnService : VpnService() {
         statisticsSendingJob?.cancel()
         statisticsSendingJob = null
     }
+
+    // AVPN (reliability audit 12.12.2026 F4, CONNECT-INVARIANTS §20a; features.android_service_watch, default off): the
+    // dead-tunnel watch of the service process. Runs from a start (the app's, Always-on, boot, tile, a redelivered start)
+    // until the session ends; every SERVICE_WATCH_TICK_MS it gives TribeServiceWatch the phase, the AmneziaWG sampler's
+    // last read and whether the app's activity is registered, and re-ups the same node when it says so. The switch and
+    // its numbers are read from the app's file on every tick (never cached): off reaches a running session at once.
+    @MainThread
+    private fun launchServiceWatch() {
+        if (serviceWatchJob != null) return
+        serviceWatchJob = mainScope.launch {
+            while (true) {
+                delay(SERVICE_WATCH_TICK_MS)
+                serviceWatchTick()
+            }
+        }
+    }
+
+    @MainThread
+    private fun stopServiceWatch() {
+        serviceWatchJob?.cancel()
+        serviceWatchJob = null
+        serviceWatchWhy = null
+        lastAwgStatistics = null
+        val now = SystemClock.elapsedRealtime()
+        serviceWatch.decide(
+            TribeServiceWatch.Sample(now, TribeServiceWatch.Phase.DOWN, now, isActivityConnected, true, false),
+            ServiceWatchConfig.OFF
+        ) // the episode ends with the session
+    }
+
+    @MainThread
+    private fun serviceWatchTick() {
+        val now = SystemClock.elapsedRealtime()
+        val phase = when (protocolState.value) {
+            CONNECTING, RECONNECTING -> TribeServiceWatch.Phase.STARTING
+            CONNECTED -> TribeServiceWatch.Phase.UP
+            else -> TribeServiceWatch.Phase.DOWN
+        }
+        val awg = awgProtocol
+        val stats = if (phase == TribeServiceWatch.Phase.UP && now - lastAwgStatisticsAtMs <= SERVICE_WATCH_SAMPLE_MAX_AGE_MS)
+            lastAwgStatistics else null
+        val cfg = readServiceWatchConfig()
+        val app = isActivityConnected
+        // the network query only when the watch could act on it (never with the switch off, never on Xray)
+        val uplinkUp = if (TribeServiceWatch.needsUplink(cfg, awg != null, phase, app)) physicalUplinkUp() else true
+        val sample = TribeServiceWatch.Sample(
+            nowMs = now, phase = phase, phaseSinceMs = phaseSinceMs, appRegistered = app,
+            uplinkUp = uplinkUp, awg = awg != null, stallSec = stats?.dataStallSec ?: -1L,
+            rxBytes = stats?.rxBytes ?: 0L, lastHandshakeSec = stats?.lastHandshakeSec ?: 0L
+        )
+        when (val d = serviceWatch.decide(sample, cfg)) {
+            is TribeServiceWatch.Decision.Reup -> {
+                serviceWatchWhy = "reup"
+                serviceReup(d)
+            }
+            is TribeServiceWatch.Decision.None -> {
+                // one line per change of the reason, only for the reasons that say something about a sick session
+                if (d.why != serviceWatchWhy && d.why in setOf("no_uplink", "wait", "watching")) {
+                    Log.i(TAG, "service_watch ${d.why} state=${protocolState.value} attempts=${serviceWatch.episodeAttempts}")
+                }
+                serviceWatchWhy = d.why
+            }
+        }
+    }
+
+    // The re-up of the SAME node (Wireguard.reupSameNode): the service's network-change rebuild without the uplink reset.
+    // Skipped while a start of this service is still building (its establish may take seconds with many routes); the
+    // watch's backoff then decides the next look.
+    @MainThread
+    private fun serviceReup(d: TribeServiceWatch.Decision.Reup) {
+        val awg = awgProtocol ?: return
+        if (connectionJob?.isActive == true || disconnectionJob?.isActive == true) {
+            Log.i(TAG, "service_watch reup skipped: a start or a stop is in flight")
+            return
+        }
+        Log.i(TAG, "service_watch reup try=${d.attempt} cause=${d.cause} next_in_s=${d.nextInMs / 1000} state=${protocolState.value}")
+        protocolState.value = RECONNECTING
+        connectionJob = connectionScope.launch {
+            awg.reupSameNode(Builder(), ::protect)
+        }
+    }
+
+    // A physical (non-VPN) network with INTERNET exists. Unknown (no ConnectivityManager, a refused query) = true: the
+    // watch then acts as before the check.
+    private fun physicalUplinkUp(): Boolean {
+        val cm = getSystemService<ConnectivityManager>() ?: return true
+        return runCatching {
+            @Suppress("DEPRECATION")
+            cm.allNetworks.any { n ->
+                cm.getNetworkCapabilities(n)?.let {
+                    it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                } == true
+            }
+        }.getOrDefault(true)
+    }
+
+    // The app writes the switch and its numbers on every config it applies (AndroidServiceWatch.h); no file = off.
+    private fun readServiceWatchConfig(): ServiceWatchConfig =
+        ServiceWatchConfig.parse(runCatching { File(filesDir, ServiceWatchConfig.FILE).readText() }.getOrNull())
 
     // AVPN (upstream nodes, android-ipc-contract.md section 3): the payload {"upstream":{contract section 5}}
     // to one messenger (a reply) or to every registered client (a change). Status fields only - no lease id,

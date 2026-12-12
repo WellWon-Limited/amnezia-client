@@ -336,6 +336,10 @@ object AwgDirectSplit {
             return if (stats == null || stats == "off") NO_RANGES else ranges
         }
 
+        /** AVPN (F10 diagnosis): the split's counters now, for the log; null = no split in force. */
+        @Synchronized
+        fun statsLine(): String? = if (active) native.stats() else null
+
         /** The uplink changed (the service's reconnect): the direct TCP flows are reset. null = no split in force. */
         @Synchronized
         fun pathChanged(): Int? = if (active) native.pathChanged() else null
