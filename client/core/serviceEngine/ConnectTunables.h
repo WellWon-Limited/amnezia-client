@@ -322,6 +322,11 @@ inline path::AttemptTimings attemptTimingsTuned()
     t.budgetMs = num("attempt_budget_ms", d.budgetMs, 10000, 120000);
     t.maxPaths = num("attempt_max_paths", d.maxPaths, 1, 32);
     t.stopConfirmMs = num("attempt_stop_confirm_ms", d.stopConfirmMs, 2000, 30000);
+    // F8 / H4 (12.12.2026): the network-key churn guard (PathTunables.h), switch + its numbers.
+    t.churnGuard = TuningStore::flag(QStringLiteral("attempt_churn_guard"), false);
+    t.maxPathsTotal = num("attempt_max_paths_total", d.maxPathsTotal, 1, 64);
+    t.attemptWallMs = num("attempt_wall_ms", d.attemptWallMs, 20000, 300000);
+    t.churnSettleMs = num("attempt_churn_settle_ms", d.churnSettleMs, 500, 10000);
     return t;
 }
 

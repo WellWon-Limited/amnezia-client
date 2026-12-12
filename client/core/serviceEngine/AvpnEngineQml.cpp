@@ -4183,6 +4183,7 @@ static QString physicalSubnet(const QString &kind)
         s.alias = i.humanReadableName();
         s.upRunning = (f & QNetworkInterface::IsUp) && (f & QNetworkInterface::IsRunning);
         s.loopbackFlag = (f & QNetworkInterface::IsLoopBack);
+        s.hwAddr = i.hardwareAddress();
         switch (i.type()) {
         case QNetworkInterface::Wifi: s.type = avpn::SubnetIfaceType::Wifi; break;
         case QNetworkInterface::Ethernet: s.type = avpn::SubnetIfaceType::Ethernet; break;
@@ -4195,8 +4196,22 @@ static QString physicalSubnet(const QString &kind)
                 s.ipv4.append({e.ip().toIPv4Address(), e.prefixLength()});
         list << s;
     }
-    return avpn::pickPhysicalSubnet(list, kind, windowsRule,
-                                    [](const QString &name) { return avpn::physicalIfaceNameVirtual(name); });
+    int chosen = -1;
+    const QString subnet = avpn::pickPhysicalSubnet(
+        list, kind, windowsRule, [](const QString &name) { return avpn::physicalIfaceNameVirtual(name); }, &chosen);
+    // Which adapter named the network key - logged on change only (verification H4: the field journal could not tell).
+    static QString lastSource;
+    const QString source = chosen < 0 ? QStringLiteral("none")
+                                      : QStringLiteral("%1 (%2, type %3)").arg(list.at(chosen).alias, list.at(chosen).name)
+                                            .arg(int(list.at(chosen).type));
+    const QString line = QStringLiteral("kind=%1 rule=%2 source=%3 subnet=%4")
+                             .arg(kind, windowsRule ? QStringLiteral("windows") : QStringLiteral("legacy"), source,
+                                  subnet.isEmpty() ? QStringLiteral("-") : avpn::path::detail::shortHash(subnet));
+    if (line != lastSource) {
+        lastSource = line;
+        qInfo().noquote() << "[netkey] subnet" << line;
+    }
+    return subnet;
 }
 
 QString AvpnEngineQml::ruSitesState() const

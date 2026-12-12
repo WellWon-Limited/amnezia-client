@@ -159,8 +159,25 @@ static void testNetworkIdentityReplay()
     tun2AsOther.type = SubnetIfaceType::Other;
     CHECK(pickPhysicalSubnet({tun2AsOther, eth}, kind, true, legacyNameVirtual) == idle, "tun2 by alias");
     CHECK(pickPhysicalSubnet({apipa, eth}, kind, true, legacyNameVirtual) == idle, "169.254 skipped");
-    CHECK(pickPhysicalSubnet({hyperv, eth}, kind, true, legacyNameVirtual) == QStringLiteral("172.27.80.0/20"),
-          "a stable always-on virtual switch typed Ethernet may name the key - stable, so no flip");
+    CHECK(pickPhysicalSubnet({hyperv, eth}, kind, true, legacyNameVirtual) == idle,
+          "a Hyper-V vEthernet listed first does not name the key while a physical adapter has an address");
+    SubnetIface hypervByMac = hyperv;
+    hypervByMac.alias = QStringLiteral("Ethernet 4");
+    hypervByMac.hwAddr = QStringLiteral("00:15:5d:01:02:03");
+    CHECK(pickPhysicalSubnet({hypervByMac, eth}, kind, true, legacyNameVirtual) == idle, "Hyper-V by its MAC prefix");
+    CHECK(pickPhysicalSubnet({hyperv}, kind, true, legacyNameVirtual) == QStringLiteral("172.27.80.0/20"),
+          "a Hyper-V external switch as the only uplink still names the key (last resort)");
+    SubnetIface tap = iface("ethernet_32790", "Ethernet 3", SubnetIfaceType::Ethernet, "10.211.1.6", 24);
+    tap.hwAddr = QStringLiteral("00:FF:9A:11:22:33");
+    CHECK(pickPhysicalSubnet({tap, eth}, kind, true, legacyNameVirtual) == idle, "a TAP-Windows adapter never names the key");
+    SubnetIface vbox = iface("ethernet_32791", "VirtualBox Host-Only Network", SubnetIfaceType::Ethernet, "192.168.56.1", 24);
+    vbox.hwAddr = QStringLiteral("0A:00:27:00:00:05");
+    CHECK(pickPhysicalSubnet({vbox, eth}, kind, true, legacyNameVirtual) == idle, "a VirtualBox host-only adapter is last");
+    int chosen = -2;
+    pickPhysicalSubnet({tribe, tun2, eth}, kind, true, legacyNameVirtual, &chosen);
+    CHECK(chosen == 2, "the chosen adapter is reported for the log");
+    pickPhysicalSubnet({tribe}, kind, true, legacyNameVirtual, &chosen);
+    CHECK(chosen == -1, "nothing chosen = -1");
     const SubnetIface wifi = iface("wireless_32768", "Wi-Fi", SubnetIfaceType::Wifi, "10.0.0.5", 24);
     CHECK(pickPhysicalSubnet({eth, wifi}, QStringLiteral("wifi"), true, legacyNameVirtual) == QStringLiteral("10.0.0.0/24"),
           "kind wifi prefers the Wi-Fi adapter");

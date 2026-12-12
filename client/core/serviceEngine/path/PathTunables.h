@@ -48,6 +48,21 @@ struct AttemptTimings {
     // At most this many paths are brought up per attempt and network (design §4 "limit of candidates"; it also
     // bounds the provider seats one tap can take).
     int maxPaths = 12;
+    // Network-key churn guard (F8 / verification H4, 12.12.2026; server switch features.attempt_churn_guard, default
+    // off = the rules above only). Every network change used to restart the walk from scratch - the budget, the tried
+    // set and the per-network count - and the leg in flight went down unrecorded, so a key that flapped (a Windows PC
+    // whose key followed our own Wintun adapter: A, B, A, B, A, C, A) restarted the same first path forever (simulator
+    // 153 legs in 180 s, the same first path 150/150; prod: one PC re-took the same provider seat 474 times). With the
+    // guard: an attempt-wide cap of paths and of time that no network change resets; the paths tried on a network are
+    // remembered per network key for the whole attempt (a key that comes back does not try them again: the walk moves
+    // on); and a network change that follows another one within churnWindowMs holds the next leg for churnSettleMs,
+    // doubled per further change up to churnSettleMaxMs (backoff while the key is unstable).
+    bool churnGuard = false;
+    int maxPathsTotal = 24;
+    int attemptWallMs = 120000;
+    int churnWindowMs = 10000;
+    int churnSettleMs = 2000;
+    int churnSettleMaxMs = 15000;
     // A stop that is never confirmed must not block the attempt: after this long the platform is taken as
     // stopped (an outcome of the platform, never of the path - nothing is recorded). The native stop deadline
     // (IosNativePolicy.h NativeTimings: 10 s).
