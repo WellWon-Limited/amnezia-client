@@ -178,6 +178,11 @@ inline ScanManifestInput manifestInputFrom(const QJsonObject &a)
     for (const QJsonValue &v : a.value(QLatin1String("fresh_failures")).toArray())
         in.freshFailures.insert(v.toString());
     in.lastKnownGood = a.value(QLatin1String("last_known_good")).toString();
+    {
+        const QJsonObject wh = a.value(QLatin1String("worked_here_at")).toObject();
+        for (auto it = wh.constBegin(); it != wh.constEnd(); ++it)
+            in.workedHereAt.insert(it.key(), qint64(it.value().toDouble()));
+    }
     const QJsonObject acc = a.value(QLatin1String("access")).toObject();
     in.access.asn = qint64(acc.value(QLatin1String("asn")).toDouble(0));
     in.access.netToken = acc.value(QLatin1String("net_token")).toString();
@@ -384,6 +389,7 @@ struct World {
     ScanReportDelivery delivery = ScanReportDelivery::Sent;
     bool withCheck = false;
     QString lastKnownGood;
+    QMap<QString, qint64> workedHereAt; // own node id -> its tunnel's last data ok on this network (owner 12.12)
     QMap<QString, double> numbers;
     qint64 deviceBytesPerHour = 0;
     bool awgMini = false;      // features.scanner_awg_mini
@@ -497,6 +503,12 @@ inline QJsonObject manifestArgs(const World &w)
                       {QStringLiteral("api_bytes"), w.manifestBytes},
                       {QStringLiteral("strict_unverifiable"), w.strict}};
     // later inputs only when set (the recorded vectors of earlier scenarios stay byte for byte)
+    if (!w.workedHereAt.isEmpty()) {
+        QJsonObject wh;
+        for (auto it = w.workedHereAt.constBegin(); it != w.workedHereAt.constEnd(); ++it)
+            wh.insert(it.key(), double(it.value()));
+        args.insert(QStringLiteral("worked_here_at"), wh);
+    }
     if (!w.awgAddressKnown)
         args.insert(QStringLiteral("awg_address_known"), false);
     if (!w.manifestAccess)

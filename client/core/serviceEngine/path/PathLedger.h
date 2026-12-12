@@ -114,6 +114,7 @@ struct PathView {
     bool refused = false;      // a server refusal / no seat cooldown is running
     EvidenceStrength strength = EvidenceStrength::None;
     qint64 lastSuccessMs = 0;  // newest still-valid success
+    qint64 dataOkMs = 0;       // newest still-valid data ok through the real tunnel (0 = none)
     int connectMs = -1;        // of the newest data ok
     int ttfbMs = -1;
     int speedMs = -1;          // measured time to proof of this strength (data: dataMs, probe: probeMs); -1 unknown
@@ -250,6 +251,7 @@ public:
         const bool probeValid = e.probeOkMs > 0 && nowMs - e.probeOkMs <= m_t.probeOkTtlMs;
         if (dataValid) {
             v.strength = EvidenceStrength::Data;
+            v.dataOkMs = e.dataOkMs;
             v.connectMs = e.connectMs;
             v.ttfbMs = e.ttfbMs;
             v.speedMs = e.dataMs;

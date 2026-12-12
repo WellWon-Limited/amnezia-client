@@ -21,7 +21,10 @@
 //                              knows the API's IP (no DNS inside the session), and the node is neither the
 //                              live tunnel's node nor the target of a connect attempt in progress
 //                              ("awg_live": a second session of the same key there would move the live
-//                              endpoint). Otherwise the node is absent (A3). With all of that but the
+//                              endpoint). Otherwise the node is absent (A3) - unless its real tunnel carried data
+//                              on this network (ScanPlanInput::workedHereAt, the path ledger; owner 12.12): then it
+//                              is order only, «Не проверено» awg_worked_here («работал N мин назад»); awg_live (a
+//                              connect attempt to it runs) leaves it out always. With all of that but the
 //                              device's own tunnel address unknown (the session's source; the runner needs
 //                              it) the node is order only, «Не проверено» awg_no_address;
 //      provider single      -> xray_leg when the host has legs and the projection is present, untrimmed and
@@ -75,6 +78,7 @@ struct ScanPlanInput {
     ScanTunables tunables;
     QSet<QString> freshFailures;            // engine node ids
     QString lastKnownGood;                  // engine node id proven on this network (the path engine's ledger)
+    QHash<QString, qint64> workedHereAt;    // own node id -> its tunnel's last data ok on this network (wall ms; ledger)
     QString restrictCountry;                // empty = every country
     QSet<QString> skip;                     // «Найти ещё»: ids already judged on this network (excluded "shown")
     int maxProbe = 0;                       // «Найти ещё»: at most this many probed candidates (0 = all); the rest
@@ -355,8 +359,23 @@ inline ScanPlan buildScanPlan(const ScanPlanInput &in)
                               : n.nodeId == in.current.attemptNodeId                  ? "awg_live"
                               : !in.awgProbeIpKnown                                   ? "awg_no_api_ip"
                                                                                       : nullptr;
+            // Owner 12.12 (device round: Finland 1 AWG vanished from the second scan once the tunnel moved to Xray): an
+            // AmneziaWG node this host cannot probe whose real tunnel carried data on this network is «Не проверено» with
+            // when (awg_worked_here, «работал N мин назад», the path ledger). One with no evidence here stays out (A3: an
+            // unverified AWG row for every node would turn the empty result and «nothing to check» into lists of
+            // unchecked rows - the owner's call). A connect attempt to it in progress keeps it out (awg_live).
+            if (why && qstrcmp(why, "awg_live") == 0) {
+                exclude(n.nodeId, why);
+                continue;
+            }
             if (why) {
-                exclude(n.nodeId, why); // A3: absent, never a failure
+                const auto w = in.workedHereAt.constFind(n.nodeId);
+                if (w != in.workedHereAt.constEnd() && w.value() > 0) {
+                    c.workedHereAtMs = w.value();
+                    orderOnly(c, "awg_worked_here");
+                } else {
+                    exclude(n.nodeId, why); // no evidence of it here at all: left out as before (A3)
+                }
                 continue;
             }
             if (!in.awgAddressKnown) {

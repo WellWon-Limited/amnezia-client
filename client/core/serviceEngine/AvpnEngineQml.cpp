@@ -591,6 +591,7 @@ void ScanEngineAdapter::fillManifestInput(ScanManifestInput &in) const
             in.upstreamNames.insert(u.profileId, providerRowName(u));
     in.freshFailures = m_e->m_engine.pathsFailedHere(); // the ledger of this network (path engine)
     in.lastKnownGood = m_e->m_engine.bestWorkingPathHere();
+    in.workedHereAt = m_e->m_engine.dataProvenHere(); // owner 12.12: an AWG node the host cannot probe - «работал N мин назад»
     in.restrictCountry.clear();
     // awg_mini: the device's own tunnel address and key are known (awgProbeInput); the API IP comes from the
     // coordinator (knownHostIps / its own resolution).

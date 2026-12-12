@@ -1007,6 +1007,19 @@ QSet<QString> ServiceEngine::pathsFailedHere() const
     return out;
 }
 
+QHash<QString, qint64> ServiceEngine::dataProvenHere() const
+{
+    QHash<QString, qint64> out;
+    if (!m_net.current().usable())
+        return out;
+    for (const SubscriptionNode &n : m_merged) {
+        const path::PathView v = m_ledger.view(m_net.current().local, path::derivePathId(n), nowMs());
+        if (v.state == path::PathState::Working && v.dataOkMs > 0)
+            out.insert(n.nodeId, v.dataOkMs);
+    }
+    return out;
+}
+
 QString ServiceEngine::bestWorkingPathHere() const
 {
     QString best;

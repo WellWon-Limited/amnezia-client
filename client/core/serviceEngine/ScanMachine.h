@@ -335,6 +335,8 @@ struct ScanManifestInput {
     QList<ScanOwnNode> ownNodes;
     QSet<QString> freshFailures;          // engine node ids (network memory), joined with the cached failures
     QString lastKnownGood;                // engine node id of network memory: first inside its tier
+    QHash<QString, qint64> workedHereAt;  // own node id -> its real tunnel's last data ok on this network (wall ms, the path
+                                          // ledger): an AmneziaWG node the host cannot probe says «работал N мин назад»
     QMap<QString, QString> upstreamNames; // profile_id -> display name
     ScanAccess access;                    // /v1/netinfo before connect, or the NE's netinfo_direct
     QString restrictCountry;
@@ -442,6 +444,7 @@ struct ScanRowView {
                                         // until the list is rebuilt (never counted, never tappable)
     quint64 arrival = 0;                // grows with every new fresh row (arrive animation once)
     QString notVerifiedReason;
+    qint64 workedAtMs = -1;             // «Не проверено» awg_worked_here: its real tunnel's last data ok here (wall ms)
 };
 
 struct ScanCountryView {
@@ -3195,6 +3198,7 @@ private:
         }
         in.upstreamNames = m_manifest.upstreamNames;
         in.lastKnownGood = m_manifest.lastKnownGood;
+        in.workedHereAt = m_manifest.workedHereAt;
         in.awgMiniEnabled = m_manifest.awgMiniEnabled;
         in.awgProbeIpKnown = m_manifest.awgProbeIpKnown;
         in.awgAddressKnown = m_manifest.awgAddressKnown;
@@ -3538,8 +3542,14 @@ private:
             if (u.c.id == c.id)
                 return;
         m_unverified << Unverified{c, reason};
-        std::stable_sort(m_unverified.begin(), m_unverified.end(),
-                         [](const Unverified &a, const Unverified &b) { return scanCandidateLess(a.c, b.c); });
+        // a node whose real tunnel carried data on this network first (owner 12.12: «работал N мин назад»), the newest first
+        std::stable_sort(m_unverified.begin(), m_unverified.end(), [](const Unverified &a, const Unverified &b) {
+            if ((a.c.workedHereAtMs > 0) != (b.c.workedHereAtMs > 0))
+                return a.c.workedHereAtMs > 0;
+            if (a.c.workedHereAtMs != b.c.workedHereAtMs)
+                return a.c.workedHereAtMs > b.c.workedHereAtMs;
+            return scanCandidateLess(a.c, b.c);
+        });
     }
 
     void onFinal(int i, const ScanVerdict &v, const ScanProbeFacts &f, ScanOutcomeStage stage, bool isFollowUp,
@@ -4615,6 +4625,7 @@ private:
         v.bars = 0;
         v.ms = -1;
         v.notVerifiedReason = reason;
+        v.workedAtMs = c.workedHereAtMs; // owner 12.12: «работал N мин назад» (the page counts the minutes with now_ms)
         overlayTap(v);
         return v;
     }
@@ -5319,6 +5330,8 @@ inline QJsonObject scanRowViewToJson(const ScanRowView &r)
     o.insert(QStringLiteral("speed"), QLatin1String(scanSpeedName(r.speed)));
     o.insert(QStringLiteral("bars"), r.bars);
     o.insert(QStringLiteral("ms"), r.ms);
+    if (r.workedAtMs > 0)
+        o.insert(QStringLiteral("worked_at_ms"), double(r.workedAtMs)); // owner 12.12: «работал N мин назад»
     QJsonArray flags;
     if (r.fromCache) flags << QStringLiteral("cache");
     if (r.dimmed) flags << QStringLiteral("dimmed");

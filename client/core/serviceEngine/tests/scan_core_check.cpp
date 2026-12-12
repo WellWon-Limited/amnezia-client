@@ -448,6 +448,19 @@ static void plan()
     CHECK(p.fullConcurrency == 1 && p.legConcurrency == 0 && p.awgConcurrency == 0);
     CHECK(excluded(p, QStringLiteral("1"), "current"));
     CHECK(excluded(p, QStringLiteral("2"), "awg_no_host") && excluded(p, QStringLiteral("6"), "awg_no_host"));
+    // owner 12.12 (device round: Finland 1 AWG gone from the second scan): an AWG node the host cannot probe whose real
+    // tunnel carried data on this network is «Не проверено» awg_worked_here with that time, never absent; the other stays out
+    {
+        ScanPlanInput wi = planInput(hostIosMinimal());
+        wi.workedHereAt.insert(QStringLiteral("2"), kT0 - 5 * 60000);
+        const ScanPlan wp = buildScanPlan(wi);
+        const ScanCandidate *w2 = findC(wp.orderOnly, QStringLiteral("2"));
+        CHECK(w2 && w2->notVerifiedReason == QLatin1String("awg_worked_here") && w2->workedHereAtMs == kT0 - 5 * 60000);
+        CHECK(!excluded(wp, QStringLiteral("2"), "awg_no_host") && excluded(wp, QStringLiteral("6"), "awg_no_host"));
+        ScanPlanInput cur = wi; // the live node stays the live row's, whatever the ledger says
+        cur.workedHereAt.insert(QStringLiteral("1"), kT0 - 60000);
+        CHECK(excluded(buildScanPlan(cur), QStringLiteral("1"), "current"));
+    }
     CHECK(findC(p.probe, QStringLiteral("4:xray")) && findC(p.probe, QStringLiteral("4:xray"))->kind == ScanProbeKind::XrayFull);
     CHECK(findC(p.probe, up(1)) && findC(p.probe, up(1))->kind == ScanProbeKind::XrayFull && findC(p.probe, up(1))->needsLease);
     CHECK(findC(p.orderOnly, up(2)) && findC(p.orderOnly, up(2))->notVerifiedReason == QLatin1String("composite_unverifiable"));

@@ -29,6 +29,8 @@ Rectangle {
     property bool crowd: false            // «работает у других в вашей сети»
     property bool whitelist: false        // a row without a country = the white-list scope: its own flag (white disc, black globe)
     property bool premium: false          // our own Premium server (TribeEngine.nodePremium); provider rows never
+    property real workedAtMs: -1          // «Не проверено» AmneziaWG: its real tunnel's last data ok here (owner 12.12)
+    property real nowMs: 0                // the view's clock (now_ms) for «работал N мин назад»
     signal tapped()
 
     readonly property bool live: rowState === "connecting" || rowState === "connected"
@@ -60,7 +62,11 @@ Rectangle {
         : Theme.color.glass
     // the speed word is gone (the bars and ms say it); the «Не проверено» badge says what its reason said (device round 3:
     // «Проверим при под…» was cut off), so only the live row's own check follows the badges - never on a cached row
+    // owner 12.12: an AmneziaWG server the probes cannot check says when it last carried data here; the connected row's
+    // ms is measured through that connection (the others: from the device to the server) - it says so
     readonly property string subText: (liveUnverified && rowState === "connected" && !cached) ? ScanTexts.liveChecking
+        : (notVerified && workedAtMs > 0) ? ScanTexts.workedAgo.arg(ScanTexts.ago(Math.max(0, Math.floor(((nowMs > 0 ? nowMs : Date.now()) - workedAtMs) / 60000)), nowMs > 0 ? nowMs : Date.now()))
+        : (connectedNow && ms >= 0 && !cached) ? ScanTexts.liveMsNote
         : ""
     readonly property bool subIsReason: subText !== ""
 

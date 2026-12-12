@@ -1652,6 +1652,36 @@ inline QList<Scenario> scenarios()
                       for (int i = 1; i + 1 < ms.size(); ++i)
                           f.check(ms.at(i) >= ms.at(i - 1), QStringLiteral("ms never falls down the working rows"));
                   }};
+    // R1c (owner 12.12, device round: Finland 1 AWG vanished from the second scan once the tunnel moved to Xray): an AWG
+    // server the host cannot probe whose real tunnel carried data on this network is a «Не проверено» row saying when
+    // (worked_at_ms -> «работал N мин назад»), ahead of the other «Не проверено» rows.
+    l << Scenario{QStringLiteral("awg_worked_here_row"),
+                  {QStringLiteral("an AWG node with a data proof here: «Не проверено» + worked_at_ms"), QStringLiteral("first of the «Не проверено» rows")},
+                  [] {
+                      World w = baseWorld("awg_worked_here_row", hostIosMinimal(), ScanNetKind::Wifi);
+                      w.workedHereAt.insert(QStringLiteral("2"), kT0 - 7 * 60000);
+                      w.current = QStringLiteral("1");
+                      for (const NodeSpec &n : w.nodes) // a short list: «Не проверено» rows show only next to a list not full
+                          if (n.id != QLatin1String("4:xray"))
+                              w.out[n.id].reachOk = false, w.out[n.id].works = false;
+                      w.script << qMakePair(qint64(0), at("opened", openArgs(w, w.current, true)));
+                      w.runMs = 14000;
+                      return w;
+                  },
+                  [](const Driver &d, Fail &f) {
+                      const QJsonObject row = rowOf(lastView(d), QStringLiteral("2"));
+                      f.check(!row.isEmpty() && row.value(QLatin1String("flags")).toArray().contains(QStringLiteral("unverified"))
+                                  && qint64(row.value(QLatin1String("worked_at_ms")).toDouble()) == kT0 - 7 * 60000,
+                              QStringLiteral("the AWG row with its time"));
+                      const QJsonArray rows = lastView(d).value(QLatin1String("rows")).toArray();
+                      int firstUnverified = -1;
+                      for (int i = 0; i < rows.size() && firstUnverified < 0; ++i)
+                          if (rows.at(i).toObject().value(QLatin1String("flags")).toArray().contains(QStringLiteral("unverified")))
+                              firstUnverified = i;
+                      f.check(firstUnverified >= 0 && rows.at(firstUnverified).toObject().value(QLatin1String("id")).toString() == QLatin1String("2"),
+                              QStringLiteral("first of the «Не проверено» rows"));
+                      f.check(rowOf(lastView(d), QStringLiteral("6")).isEmpty(), QStringLiteral("an AWG node with no evidence here stays out"));
+                  }};
     // R2. A new scan over a shown result («Сканировать» with the last result on the screen) starts a NEW list: the shown
     // rows are cleared at the tap and the scan builds the list from empty, append-only - a row proven again is a new
     // fresh row, a dead one is simply not there (no «Не удалось» ghost, no dimmed cache rows of the old result).

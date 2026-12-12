@@ -460,6 +460,7 @@ PageType {
             fromCache: f.cache === true, dimmed: f.dimmed === true, tappable: f.not_tappable !== true,
             verifying: f.verifying === true, current: f.current === true,
             unverified: f.unverified === true, liveUnverified: f.live_unverified === true, crowd: f.crowd === true,
+            workedAt: r.worked_at_ms === undefined ? -1 : Number(r.worked_at_ms),
             premium: premiumOf(String(r.id || ""))
         }
     }
@@ -1384,6 +1385,8 @@ PageType {
                     unverified: slot.model.unverified ?? false
                     crowd: slot.model.crowd ?? false
                     premium: slot.model.premium ?? false
+                    workedAtMs: slot.model.workedAt ?? -1
+                    nowMs: Number(root.view.now_ms || 0)
                     whitelist: slot.model.cc === ""
                     onTapped: slot.rowTapped(slot.model.rid ?? "")
                 }
