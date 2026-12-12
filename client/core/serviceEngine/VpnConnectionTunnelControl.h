@@ -87,6 +87,12 @@ public:
     // навсегда). Спрашиваем демона один раз: running ⇒ считаем текущий путь xray и запускаем
     // поллинг. macOS-демон; на прочих платформах — no-op (там адопт xray в этой волне не живёт).
     void adoptXrayIfRunning();
+#if AVPN_DESKTOP_AWG_STATS
+    // AVPN desktop AWG live stats (review of PR #35): called on every /v1/config apply. With the switch now off, puts
+    // back what the feed wrote this session (withdrawDesktopAwgFeed); true = something was put back, the caller drops
+    // the health loop's sampling so the fed handshake cannot keep aging there. With the switch on, or nothing fed: no-op.
+    bool withdrawAwgLiveStatsIfOff();
+#endif
 
     // ---- Upstream nodes (plan provider-pool v2, lane L1: decisions A/B, points 6, 7, 9) ----
     // up() of an upstream stub never builds a config from the subscription: it acquires the seat lease

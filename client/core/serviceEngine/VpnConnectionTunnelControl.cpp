@@ -165,8 +165,10 @@ VpnConnectionTunnelControl::VpnConnectionTunnelControl(VpnConnection *conn, QObj
                     if (st == Vpn::ConnectionState::Connected && !isXrayProto(m_lastUpProto) && m_awgStatsTimer
                         && !m_awgStatsTimer->isActive())
                         m_awgStatsTimer->start();
-                    else if (st == Vpn::ConnectionState::Disconnected || st == Vpn::ConnectionState::Error)
+                    else if (st == Vpn::ConnectionState::Disconnected || st == Vpn::ConnectionState::Error) {
+                        withdrawDesktopAwgFeed(m_stats, m_awgFeed); // the session's fed stats end with it
                         stopAwgStatsPoll();
+                    }
 #endif
                 },
                 Qt::QueuedConnection);
@@ -342,6 +344,16 @@ void VpnConnectionTunnelControl::pollAwgStatus()
     QMetaObject::invokeMethod(conn, [conn, session] { conn->requestAwgLiveStats(session); }, Qt::QueuedConnection);
 }
 
+bool VpnConnectionTunnelControl::withdrawAwgLiveStatsIfOff()
+{
+    if (desktopAwgLiveStatsEnabled())
+        return false;
+    const bool withdrawn = withdrawDesktopAwgFeed(m_stats, m_awgFeed);
+    if (withdrawn)
+        qInfo().noquote() << "[awg-stats] switch off mid-session: fed stats withdrawn";
+    return withdrawn;
+}
+
 void VpnConnectionTunnelControl::stopAwgStatsPoll()
 {
     if (m_awgStatsTimer)
@@ -361,7 +373,7 @@ void VpnConnectionTunnelControl::onAwgLiveStats(quint64 session, quint64 rx, qui
     sample.handshakeMs = handshakeMs;
     const DesktopAwgFeed feed =
         decideDesktopAwgFeed(desktopAwgLiveStatsEnabled(), session, m_statsSession, sample, m_awgFeed);
-    applyDesktopAwgFeed(m_stats, feed);
+    applyDesktopAwgFeed(m_stats, m_awgFeed, feed);
     if (int(feed.verdict) != m_awgLastVerdict && feed.verdict != DesktopAwgVerdict::StaleSession) {
         m_awgLastVerdict = int(feed.verdict);
         qInfo().noquote() << "[awg-stats] verdict=" << desktopAwgVerdictName(feed.verdict)

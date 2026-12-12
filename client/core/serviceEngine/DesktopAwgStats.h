@@ -20,6 +20,11 @@
 // A counter lower than the previous reply of the session = a new daemon session: the series is re-based so the fed
 // cumulatives stay continuous (that sample is neutral: no "rx stuck" made up from a reset).
 // handshakeMs 0 = no handshake yet = unknown: it never overwrites a known value (updateHandshakeEpoch).
+// The switch turned off mid-session takes effect on the next /v1/config apply: withdrawDesktopAwgFeed puts back the stats
+// as they were before the first fed reply and the engine drops its health sampling (review of PR #35).
+// Not covered (as before this change): a tunnel the macOS service holds that the GUI adopted after its own restart
+// without a protocol object (AvpnEngineQml::probeDaemonTunnelOnStartup, m_adoptedNoProto) - nothing asks the daemon for
+// its status there, so that session's health loop stays as blind as it was; it would need its own status client.
 #pragma once
 
 #include "ITunnelControl.h"
@@ -66,6 +71,11 @@ struct DesktopAwgFeedState {
     qint64 baseTx = 0;
     qint64 lastRx = 0;     // the last fed cumulatives
     qint64 lastTx = 0;
+    // What the adapter's stats were before the first feeding verdict wrote them (applyDesktopAwgFeed), so the switch
+    // turned off mid-session puts them back (withdrawDesktopAwgFeed). Kept across a re-start of the series: they
+    // describe the stats, not the series.
+    bool applied = false;
+    TunnelStats beforeFeed;
 };
 
 enum class DesktopAwgVerdict {
@@ -120,8 +130,12 @@ inline DesktopAwgFeed decideDesktopAwgFeed(bool flagOn, quint64 replySession, qu
         return f;
     }
     if (!st.hasPrev || st.session != replySession) {
+        const bool applied = st.applied;
+        const TunnelStats beforeFeed = st.beforeFeed;
         st = DesktopAwgFeedState{};
         st.session = replySession;
+        st.applied = applied;
+        st.beforeFeed = beforeFeed;
     }
     const qint64 rawRx = qint64(s.rxBytes);
     const qint64 rawTx = qint64(s.txBytes);
@@ -146,15 +160,39 @@ inline DesktopAwgFeed decideDesktopAwgFeed(bool flagOn, quint64 replySession, qu
 }
 
 // Writes a feeding verdict into the adapter's stats: cumulatives directly (as the Xray runtime poll), valid, and the
-// handshake through updateHandshakeEpoch (0 never overwrites a known value).
-inline void applyDesktopAwgFeed(TunnelStats &stats, const DesktopAwgFeed &f)
+// handshake through updateHandshakeEpoch (0 never overwrites a known value). The first write keeps the stats as they
+// were (st.beforeFeed) for withdrawDesktopAwgFeed.
+inline void applyDesktopAwgFeed(TunnelStats &stats, DesktopAwgFeedState &st, const DesktopAwgFeed &f)
 {
     if (!f.feeds())
         return;
+    if (!st.applied) {
+        st.applied = true;
+        st.beforeFeed = stats;
+    }
     stats.rxBytes = f.rxBytes;
     stats.txBytes = f.txBytes;
     stats.valid = true;
     updateHandshakeEpoch(stats, f.handshakeEpochSec);
+}
+
+// The switch turned off mid-session (review of PR #35: Sol F3, Neon F1) or the session ended under it: puts back what
+// the feed wrote - counters, valid and the handshake as they were before the first fed reply - and forgets the series.
+// Returns true when something was put back: the caller then drops the health loop's sampling (HealthLoop::reset), whose
+// last sample still holds the fed handshake that would otherwise keep aging and corroborate a failing live probe. With
+// nothing fed (the switch was never on) it changes nothing.
+inline bool withdrawDesktopAwgFeed(TunnelStats &stats, DesktopAwgFeedState &st)
+{
+    if (!st.applied) {
+        st = DesktopAwgFeedState{};
+        return false;
+    }
+    stats.rxBytes = st.beforeFeed.rxBytes;
+    stats.txBytes = st.beforeFeed.txBytes;
+    stats.valid = st.beforeFeed.valid;
+    stats.latestHandshakeEpoch = st.beforeFeed.latestHandshakeEpoch;
+    st = DesktopAwgFeedState{};
+    return true;
 }
 
 } // namespace avpn

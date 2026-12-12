@@ -48,7 +48,7 @@ static void run(Sim &sim, qint64 t0, qint64 seconds, bool flagOn, bool hasField,
         if ((t - t0) % 2 == 0) {
             const DesktopAwgFeed f = decideDesktopAwgFeed(flagOn, sim.session, sim.session,
                                                           sample(rxAt(t), txAt(t), hasField, hsAt(t) * 1000), sim.st);
-            applyDesktopAwgFeed(sim.stats, f);
+            applyDesktopAwgFeed(sim.stats, sim.st, f);
         }
         if ((t - t0) % 4 == 0 && sim.health.feed(sim.stats, t) && sim.deadAt < 0)
             sim.deadAt = t;
@@ -62,39 +62,39 @@ int main()
         DesktopAwgFeedState st;
         TunnelStats stats;
         DesktopAwgFeed f = decideDesktopAwgFeed(false, 1, 1, sample(100, 200, true, 5'000'000), st);
-        applyDesktopAwgFeed(stats, f);
+        applyDesktopAwgFeed(stats, st, f);
         CHECK(f.verdict == DesktopAwgVerdict::FlagOff && !f.feeds() && !stats.valid, "flag off -> nothing fed");
         CHECK(!st.hasPrev, "flag off -> series untouched");
 
         f = decideDesktopAwgFeed(true, 1, 1, sample(100, 200, false, 0), st);
-        applyDesktopAwgFeed(stats, f);
+        applyDesktopAwgFeed(stats, st, f);
         CHECK(f.verdict == DesktopAwgVerdict::NoHandshakeField && !stats.valid,
               "old daemon (no lastHandshakeMs) -> nothing fed");
 
         f = decideDesktopAwgFeed(true, 1, 2, sample(100, 200, true, 5'000'000), st);
-        applyDesktopAwgFeed(stats, f);
+        applyDesktopAwgFeed(stats, st, f);
         CHECK(f.verdict == DesktopAwgVerdict::StaleSession && !stats.valid, "reply of an earlier session -> dropped");
 
         f = decideDesktopAwgFeed(true, 3, 3, sample(1000, 2000, true, 5'000'500), st);
-        applyDesktopAwgFeed(stats, f);
+        applyDesktopAwgFeed(stats, st, f);
         CHECK(f.verdict == DesktopAwgVerdict::Fed, "valid reply -> fed");
         CHECK(stats.valid && stats.rxBytes == 1000 && stats.txBytes == 2000, "valid reply -> cumulatives written as is");
         CHECK(stats.latestHandshakeEpoch == 5000, "valid reply -> handshake ms -> epoch sec");
 
         f = decideDesktopAwgFeed(true, 3, 3, sample(1500, 2600, true, 0), st);
-        applyDesktopAwgFeed(stats, f);
+        applyDesktopAwgFeed(stats, st, f);
         CHECK(f.verdict == DesktopAwgVerdict::Fed && f.handshakeEpochSec == 0, "hs=0 -> unknown");
         CHECK(stats.latestHandshakeEpoch == 5000, "hs=0 never overwrites a known handshake");
         CHECK(stats.rxBytes == 1500 && stats.txBytes == 2600, "next reply -> cumulatives follow");
 
         // A new daemon session under the same tunnel session: counters restart from small values.
         f = decideDesktopAwgFeed(true, 3, 3, sample(10, 40, true, 6'000'000), st);
-        applyDesktopAwgFeed(stats, f);
+        applyDesktopAwgFeed(stats, st, f);
         CHECK(f.verdict == DesktopAwgVerdict::Rebased, "counters went down -> re-based");
         CHECK(stats.rxBytes == 1500 && stats.txBytes == 2600, "re-base sample repeats the last fed values (neutral)");
         CHECK(stats.latestHandshakeEpoch == 6000, "re-base sample still carries the handshake");
         f = decideDesktopAwgFeed(true, 3, 3, sample(110, 90, true, 6'000'000), st);
-        applyDesktopAwgFeed(stats, f);
+        applyDesktopAwgFeed(stats, st, f);
         CHECK(f.verdict == DesktopAwgVerdict::Fed && stats.rxBytes == 1600 && stats.txBytes == 2650,
               "after re-base -> new counters added on top (continuous series)");
         // Only one counter down is a new daemon session as well.
@@ -223,6 +223,61 @@ int main()
         auto hs = [&](qint64 t) { return t < restart ? t0 : restart; };
         run(sim, t0, 600, true, true, rx, tx, hs);
         CHECK(sim.deadAt < 0 && sim.health.badCycles() == 0, "daemon restart (counters reset) -> no false DEAD");
+    }
+
+    // ---- the switch rolled back mid-session (review of PR #35: Sol F3, Neon F1) ----
+    {
+        // Fed for a while (hs = t0), then the operator turns the switch off; the tunnel stays up and alive, its live
+        // probe starts failing for an unrelated reason (probe targets unreachable) long after t0.
+        Sim sim;
+        auto rx = [&](qint64 t) { return quint64(10'000 + 500 * (t - t0)); };
+        auto tx = [&](qint64 t) { return quint64(8'000 + 400 * (t - t0)); };
+        run(sim, t0, 60, true, true, rx, tx, [&](qint64) { return t0; });
+        CHECK(sim.stats.valid && sim.health.latestHandshakeEpoch() == t0, "rollback: fed before the switch goes off");
+        const qint64 later = t0 + probeAge + 300;
+        CHECK(HealthLoop::probeDeadCorroborated(probeCycles, probeCycles, false, sim.health.latestHandshakeEpoch(), later,
+                                                probeAge),
+              "rollback control: without the withdraw the frozen handshake corroborates a failing probe");
+        // The adapter's withdraw on the config apply + the engine's HealthLoop::reset it asks for.
+        CHECK(withdrawDesktopAwgFeed(sim.stats, sim.st), "rollback: withdraw reports something put back");
+        sim.health.reset();
+        CHECK(!sim.stats.valid && sim.stats.rxBytes == 0 && sim.stats.txBytes == 0, "rollback: counters and valid as before");
+        CHECK(sim.stats.latestHandshakeEpoch == t0, "rollback: the Connected seed is back (what the build before held)");
+        CHECK(!sim.st.applied && !sim.st.hasPrev, "rollback: series forgotten");
+        // The rest of the session runs with the switch off: polls are not even asked, a late reply is FlagOff.
+        for (qint64 t = t0 + 64; t <= later; ++t) {
+            if ((t - t0) % 2 == 0)
+                applyDesktopAwgFeed(sim.stats, sim.st,
+                                    decideDesktopAwgFeed(false, sim.session, sim.session, sample(rx(t), tx(t), true, t0 * 1000),
+                                                         sim.st));
+            if ((t - t0) % 4 == 0 && sim.health.feed(sim.stats, t) && sim.deadAt < 0)
+                sim.deadAt = t;
+        }
+        CHECK(sim.deadAt < 0 && sim.health.latestHandshakeEpoch() == 0, "rollback: the loop is blind again, as before");
+        CHECK(!HealthLoop::probeDeadCorroborated(probeCycles, probeCycles, false, sim.health.latestHandshakeEpoch(), later,
+                                                 probeAge),
+              "rollback: a failing probe is never corroborated after the switch went off");
+        CHECK(!withdrawDesktopAwgFeed(sim.stats, sim.st) && sim.stats.latestHandshakeEpoch == t0,
+              "rollback: a second withdraw changes nothing");
+
+        // Switch never on: the withdraw is a no-op on the stats (the off build stays as before).
+        TunnelStats untouched;
+        updateHandshakeEpoch(untouched, t0);
+        DesktopAwgFeedState none;
+        const DesktopAwgFeed offFeed = decideDesktopAwgFeed(false, 1, 1, sample(5, 5, true, 1), none);
+        applyDesktopAwgFeed(untouched, none, offFeed);
+        CHECK(!withdrawDesktopAwgFeed(untouched, none) && !untouched.valid && untouched.latestHandshakeEpoch == t0,
+              "switch never on -> withdraw changes nothing");
+
+        // The pre-feed snapshot survives a re-start of the series (a later tunnel session without down()).
+        TunnelStats s2;
+        updateHandshakeEpoch(s2, t0);
+        DesktopAwgFeedState st2;
+        applyDesktopAwgFeed(s2, st2, decideDesktopAwgFeed(true, 1, 1, sample(100, 100, true, (t0 + 5) * 1000), st2));
+        applyDesktopAwgFeed(s2, st2, decideDesktopAwgFeed(true, 2, 2, sample(10, 10, true, (t0 + 9) * 1000), st2));
+        CHECK(s2.latestHandshakeEpoch == t0 + 9 && st2.session == 2, "series re-start: second session fed");
+        CHECK(withdrawDesktopAwgFeed(s2, st2) && !s2.valid && s2.latestHandshakeEpoch == t0,
+              "series re-start: withdraw still puts back the stats from before the first feed");
     }
 
     if (g_fail) {
