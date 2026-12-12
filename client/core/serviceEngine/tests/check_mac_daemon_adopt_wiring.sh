@@ -24,7 +24,8 @@ at() { printf '%s\n' "$1" | grep -nF -- "$2" | head -1 | cut -d: -f1 | sed 's/^$
 
 # ---- A1 ------------------------------------------------------------------------------------------------------
 st="$(body "$DAEMON" 'QJsonObject Daemon::getStatus() {')"
-mac="$(printf '%s\n' "$st" | awk '/^#ifdef Q_OS_MACOS/ { on = 1; next } on && /^#endif/ { exit } on { print }')"
+# 5.1.122: the same block names it on Windows too (#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)).
+mac="$(printf '%s\n' "$st" | awk '/^#(ifdef Q_OS_MACOS|if defined\(Q_OS_MACOS\))/ { on = 1; next } on && /^#endif/ { exit } on { print }')"
 has "$mac" 'liveTunnelPeer(nullptr, &endpoint)' && has "$mac" 'json.insert("endpoint", endpoint);' \
   || bad "A1: the daemon's status does not name its peer's endpoint (macOS)"
 
@@ -37,7 +38,8 @@ adopt=$(at "$probe" 'onConnectionStateChanged(Vpn::Connected);')
 
 # ---- A3 ------------------------------------------------------------------------------------------------------
 tryA="$(body "$FACADE" 'bool AvpnEngineQml::tryAdoptObservedTunnel(const char *why, bool ourStopPending)')"
-macA="$(printf '%s\n' "$tryA" | awk '/^#elif defined\(Q_OS_MACOS\) && !defined\(MACOS_NE\)/ { on = 1; next } on && /^#(else|endif)/ { exit } on { print }')"
+# 5.1.122: the branch is shared with Windows (#elif (defined(Q_OS_MACOS) && !defined(MACOS_NE)) || defined(Q_OS_WIN)).
+macA="$(printf '%s\n' "$tryA" | awk '/^#elif \(?defined\(Q_OS_MACOS\) && !defined\(MACOS_NE\)/ { on = 1; next } on && /^#(else|endif)/ { exit } on { print }')"
 withHint=$(at "$macA" 'm_engine.adoptTunnelConnected(QString(), m_daemonAdoptHint.proto, m_daemonAdoptHint.endpoint);')
 named=$(at "$macA" 'm_engine.tryIdentifyCurrentNode();')
 forgot=$(at "$macA" 'm_daemonAdoptHint = avpn::DaemonAdoptHint();')

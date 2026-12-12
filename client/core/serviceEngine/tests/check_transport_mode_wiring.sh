@@ -134,10 +134,12 @@ if code | grep -q 'xrayPlatformRuntimeReady().exchange('; then bad "the runtime 
 grep -q 'void noteStartupTunnelObserved() { applyModeChange(m_engine.noteStartupObserved(modeActivity())); }' "$HDR" \
     || bad "noteStartupTunnelObserved() must forward to the gate"
 probe_body="$(body_of 'void AvpnEngineQml::probeDaemonTunnelOnStartup()')"
-[ "$(printf '%s\n' "$probe_body" | grep -c 'noteStartupTunnelObserved();')" = "5" ] \
-    || bad "every way the daemon probe ends must report the startup observation (2 early returns, the answer, the error, the timeout)"
-[ "$(count 'noteStartupTunnelObserved();')" = "6" ] \
-    || bad "noteStartupTunnelObserved() call sites: the daemon probe (5) and the m_daemonProbed moment (1)"
+# 5.1.122 (DaemonTunnelProbe.h): the two early returns are one ObserveOnly step of the decision; its Skip (Windows with
+# adopt_live_tunnel_windows off) reports nothing - the Windows start of before.
+[ "$(printf '%s\n' "$probe_body" | grep -c 'noteStartupTunnelObserved();')" = "4" ] \
+    || bad "every way the daemon probe ends must report the startup observation (the ObserveOnly step, the answer, the error, the timeout)"
+[ "$(count 'noteStartupTunnelObserved();')" = "5" ] \
+    || bad "noteStartupTunnelObserved() call sites: the daemon probe (4) and the m_daemonProbed moment (1)"
 code | grep -B2 -A2 'm_daemonProbed = true;' | grep -q 'noteStartupTunnelObserved();' \
     || bad "the m_daemonProbed moment must report the startup observation (the backstop)"
 

@@ -1942,6 +1942,13 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     });
 #else
     m_daemonProbed = true;
+#if defined(Q_OS_WIN)
+    // AVPN (5.1.122, DaemonTunnelProbe.h): the Windows service keeps the AmneziaWG tunnel when the GUI crashes or is
+    // killed (taskkill /F - no disconnectFromVpn). The same probe as macOS asks it for that tunnel - only with
+    // features.adopt_live_tunnel_windows (default OFF; read when the probe runs): off = it returns at once, nothing
+    // else of this start changes (m_daemonProbed stays set here: SelfUpdate is macOS-only, nothing waits for it).
+    QTimer::singleShot(1500, this, &AvpnEngineQml::probeDaemonTunnelOnStartup);
+#endif
 #endif
 
     // AVPN (LKG, C-7): мгновенный бейдж/пул из последнего удачного ответа /v1/subscription —
@@ -3320,7 +3327,7 @@ QVariantMap AvpnEngineQml::currentNode() const
     if (source == CardNodeSource::Unknown) {
         const ServiceEngine::SessionHint hint = m_engine.sessionHint();
         QString hintProto;
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if (defined(Q_OS_MACOS) && !defined(MACOS_NE)) || defined(Q_OS_WIN)
         // Round mac-C (review N4): a session adopted from the daemon has a known transport (AmneziaWG) and full
         // endpoint - the card names only a row of that identity, never another listener of the same host.
         if (m_adoptedNoProto)
@@ -4873,7 +4880,7 @@ bool AvpnEngineQml::tryAdoptObservedTunnel(const char *why, bool ourStopPending)
     const bool adopted = m_engine.adoptTunnelConnected(m_serviceSessionMeta.value(QStringLiteral("node_id")).toString(),
                                                        m_serviceSessionMeta.value(QStringLiteral("proto")).toString(),
                                                        m_serviceSessionMeta.value(QStringLiteral("endpoint")).toString());
-#elif defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#elif (defined(Q_OS_MACOS) && !defined(MACOS_NE)) || defined(Q_OS_WIN)
     // Round mac-C (DaemonAdoptHint.h): the daemon's tunnel is adopted with what the daemon says about it - AmneziaWG
     // to its peer's endpoint - and its node is named by that endpoint, so a mode change, a server choice or a
     // failover acts on it as on a session this GUI started. An older daemon says no endpoint: no hint, as before
@@ -7468,7 +7475,7 @@ void AvpnEngineQml::guardedStart()
         refreshXrayRuntimeGate(QStringLiteral("start"));
 #endif
     if (!m_startPrepared) { beginStartPreparation(); return; }
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if (defined(Q_OS_MACOS) && !defined(MACOS_NE)) || defined(Q_OS_WIN)
     // AVPN (BUG-6): реальный старт создаст протокол — дальше stop идёт штатным путём.
     m_adoptedNoProto = false;
 #endif
@@ -8189,12 +8196,17 @@ void AvpnEngineQml::notePersonPresent()
 #endif
 }
 
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if (defined(Q_OS_MACOS) && !defined(MACOS_NE)) || defined(Q_OS_WIN)
 // AVPN (BUG-6): путь к сокету демона — тот же, что у LocalSocketController (initializeInternal).
 static QString avpnDaemonSocketPath()
 {
+#if defined(Q_OS_WIN)
+    // AVPN (5.1.122): the Windows service's named pipe (DaemonLocalServer::daemonPath, MZ_WINDOWS).
+    return QStringLiteral("\\\\.\\pipe\\avpn");
+#else
     const QString primary = QStringLiteral("/var/run/avpn/daemon.socket");
     return QFile::exists(primary) ? primary : QStringLiteral("/tmp/avpn.socket");
+#endif
 }
 
 // AVPN (BUG-6, адопция при перезапуске GUI): демон переживает выход GUI и держит туннель, но
@@ -8207,14 +8219,29 @@ void AvpnEngineQml::probeDaemonTunnelOnStartup()
     // 5.1.109 (S4.1, review of 3dbe0361f): every way this probe ends is the startup observation of
     // the transport-mode gate - until then a stored "Xray" is not in force (a live tunnel of the
     // daemon may be adopted here, and its transport decides).
-    if (!avpn::TuningStore::flag(QStringLiteral("adopt_live_tunnel"))) {
-        noteStartupTunnelObserved();
+    // The one decision (DaemonTunnelProbe.h): macOS as before (kill switch off, or already operating/connected ->
+    // only the observation); Windows only with features.adopt_live_tunnel_windows (default OFF; off = Skip: no
+    // socket and no observation, the Windows start of before).
+    avpn::DaemonProbeInputs probeIn;
+    probeIn.platform = avpn::daemonProbePlatformOfBuild();
+    probeIn.adoptLiveTunnel = avpn::TuningStore::flag(QStringLiteral("adopt_live_tunnel"));
+#if defined(Q_OS_WIN)
+    probeIn.adoptLiveTunnelWindows = avpn::TuningStore::flag(QStringLiteral("adopt_live_tunnel_windows"), false);
+#endif
+    probeIn.operationInFlight = m_op != Op::None;
+    probeIn.tunnelConnected = m_lastTunnelState == Vpn::Connected;
+    switch (avpn::daemonProbeStep(probeIn)) {
+    case avpn::DaemonProbeStep::Skip:
         return;
-    }
-    if (m_op != Op::None || m_lastTunnelState == Vpn::Connected) {
+    case avpn::DaemonProbeStep::ObserveOnly:
         noteStartupTunnelObserved();
-        return; // уже оперируем/подключены — пробе нечего чинить
+        return; // выключено / уже оперируем / подключены — пробе нечего чинить
+    case avpn::DaemonProbeStep::Probe:
+        break;
     }
+#if defined(Q_OS_WIN)
+    reliabilityEvent(QStringLiteral("adopt_probe_windows start"));
+#endif
     auto *sock = new QLocalSocket(this);
     auto *guard = new QTimer(sock);
     guard->setSingleShot(true);
@@ -8340,7 +8367,7 @@ void AvpnEngineQml::guardedStop(const char *why)
         m_tunnel.down();
     else // the owner's native stop of its leg is in flight: its one Disconnected confirms this stop too
         reliabilityEvent(QStringLiteral("stop_joined_owner_stop why=%1 leg=%2").arg(QLatin1String(why)).arg(m_engine.attemptLeg()));
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if (defined(Q_OS_MACOS) && !defined(MACOS_NE)) || defined(Q_OS_WIN)
     // AVPN (BUG-6): туннель был адоптирован без протокола этой GUI-сессии — down() демона не
     // достигнет (null-протокол), гасим напрямую. Терминальный Disconnected приедет ретрансляцией
     // демона? Нет — соединения-слушателя тоже нет, поэтому полагаемся на m_tunnel.down()-путь
@@ -9529,7 +9556,7 @@ void AvpnEngineQml::setTransportMode(const QString &mode)
     const avpn::TransportMode effective = m_engine.transportMode();
     const QString st = debugSnapshot().value(QStringLiteral("state")).toString();
     QString liveProto = m_engine.currentNodeProto();
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+#if (defined(Q_OS_MACOS) && !defined(MACOS_NE)) || defined(Q_OS_WIN)
     // Round mac-C: a session adopted from the daemon is AmneziaWG even while its node is not named (DaemonAdoptHint.h).
     liveProto = avpn::liveSessionTransport(liveProto, m_adoptedNoProto);
 #endif

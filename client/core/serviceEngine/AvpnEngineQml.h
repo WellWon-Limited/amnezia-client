@@ -13,6 +13,7 @@
 #include "SignalQuality.h"   // AVPN: RTT→0..5 баров (EWMA+гистерезис)
 #include "SystemAwake.h"     // AVPN (24.11.2026, cause F): the fact "the system is fully awake" and its gate
 #include "DaemonAdoptHint.h" // AVPN (round mac-C): what the GUI knows about the macOS daemon's adopted tunnel
+#include "DaemonTunnelProbe.h" // AVPN (5.1.122): the startup daemon probe decision (macOS; Windows behind its switch)
 #include "SelfUpdate.h"      // AVPN (2026-09-02): установка обновления внутри приложения (macOS)
 #include "LaunchGuard.h"     // AVPN (self-update v2): безопасный запуск после обновления + откат
 #include "TunnelWatchResume.h" // AVPN (iOS data watch, 141): the hand-over at a return of the app (tested)
@@ -1399,7 +1400,9 @@ private:
     static constexpr bool heldBySystemSleep(avpn::SleepHeld) { return false; } // no "will sleep" source here
 #endif
     avpn::SystemAwake m_systemAwake;
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+// AVPN (5.1.122): Windows too - the service keeps the AmneziaWG tunnel when the GUI crashes or is killed; the probe
+// runs there only with features.adopt_live_tunnel_windows (DaemonTunnelProbe.h).
+#if (defined(Q_OS_MACOS) && !defined(MACOS_NE)) || defined(Q_OS_WIN)
     // AVPN (BUG-6, адопция при перезапуске GUI): демон держит туннель после выхода GUI, но на
     // холодном старте протокол (LocalSocketController) не создаётся до клика Connect — факт
     // «connected» демона никто не спрашивает. Стартовая проба: свой QLocalSocket → {"type":"status"}
