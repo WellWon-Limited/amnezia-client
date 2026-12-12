@@ -5,7 +5,8 @@ name: 'Tribe Android'
 # NDK 27.0.11718014 (the Conan prebuilts of the amnezia remote are baked with it), JDK 17, build-tools 36.0.0.
 # Docs: tribe-backend native/docs/amnezia-fork/BUILD-ANDROID.md, section 5a "Подпись в GitHub Actions".
 #
-# Two jobs, so the release key never shares a job with the build:
+# Three jobs, so the release key never shares a job with the build:
+#   seed  - fetches the Conan seed (draft release asset, pinned sha256) with the only write-scoped token of the run.
 #   build - checks out and builds the code (Conan prebuilts, Gradle plugins - third-party code runs here).
 #           It has NO secrets: Gradle packages with a throwaway key generated in the job, the APK goes to the
 #           artifact tribe-android-build. It also decides whether this run may be signed (output signable).
@@ -60,9 +61,45 @@ env:
   APP_ID: com.tribevpn.client
   # SHA-256 of the release certificate (CN=Tribe VPN, O=WellWon Limited, C=HK; BUILD-ANDROID.md section 5).
   RELEASE_CERT_SHA256: a4dd29418140b3765aa780cfeb765781b5a122a69ffb276d5412b51ba321356f
+  # Conan seed: the verified packages of our own Android recipes (amnezia-libxray, awg-android, tribe-xray-geo),
+  # which are not on the amnezia remote and which CI must not rebuild (the libxray AAR built on Linux is not its
+  # recipe's lock). An asset of a DRAFT release of this repository, made by deploy/tribe/android-ci-conan-seed.sh
+  # --upload, which prints these two values. Refresh it whenever one of those recipes or its requires changes.
+  CONAN_SEED_ASSET_ID: '871418554'
+  CONAN_SEED_SHA256: aa13f3b6d2bc5c7a1f0349d9c8e67bbb2998d4efedce08cedbb0c57e339ccb9f
 
 jobs:
+  # Draft release assets are visible only with push access, so this job alone gets contents: write. It runs no
+  # repository code and no third-party build code: gh, sha256sum and the artifact upload only.
+  seed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+    - name: 'Fetch the Conan seed (draft release asset)'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/seed"
+        gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$CONAN_SEED_ASSET_ID" \
+          > "$RUNNER_TEMP/seed/conan-seed.tgz"
+        got=$(sha256sum "$RUNNER_TEMP/seed/conan-seed.tgz" | cut -d' ' -f1)
+        [[ "$got" == "$CONAN_SEED_SHA256" ]] || { echo "::error::Conan seed sha256 $got != pinned $CONAN_SEED_SHA256"; exit 1; }
+        ls -l "$RUNNER_TEMP/seed/conan-seed.tgz"
+
+    - name: 'Pass the seed to the build job'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      with:
+        name: tribe-android-conan-seed
+        path: ${{ runner.temp }}/seed/conan-seed.tgz
+        if-no-files-found: error
+        retention-days: 1
+
   build:
+    needs: seed
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     outputs:
@@ -147,6 +184,44 @@ jobs:
 
     - name: 'Install aqt and conan'
       run: python -m pip install setuptools wheel "py7zr==0.22.*" "aqtinstall==3.3.0" "conan==2.28.0"
+
+    - name: 'Download the Conan seed'
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      with:
+        name: tribe-android-conan-seed
+        path: ${{ runner.temp }}/seed
+
+    # The packages must be exactly what this tree's recipes describe (recipe revision computed by conan export,
+    # as the build does) and the libxray AAR must be its recipe's lock; otherwise the build would try to rebuild
+    # them from source. A failure here means: refresh the seed (deploy/tribe/android-ci-conan-seed.sh --upload).
+    - name: 'Restore the Conan seed and check it against this tree'
+      shell: bash
+      run: |
+        set -euo pipefail
+        seed="$RUNNER_TEMP/seed/conan-seed.tgz"
+        got=$(sha256sum "$seed" | cut -d' ' -f1)
+        [[ "$got" == "$CONAN_SEED_SHA256" ]] || { echo "::error::Conan seed sha256 $got != pinned $CONAN_SEED_SHA256"; exit 1; }
+        conan profile detect > /dev/null 2>&1 || true
+        conan cache restore "$seed"
+        for name in amnezia-libxray awg-android tribe-xray-geo; do
+          ref=$(sed -nE "s/^ *self\.requires\(\"($name\/[^\"]+)\"\).*/\1/p" conanfile.py | head -1)
+          [[ -n "$ref" ]] || { echo "::error::conanfile.py has no requires for $name"; exit 1; }
+          rev=$(conan export "recipes/$name" --version "${ref#*/}" --format json 2>/dev/null \
+                | python -c 'import json,sys; print(json.load(sys.stdin)["reference"].split("#")[1])')
+          pkgs=$(conan list "$ref#$rev:*" --format json 2>/dev/null \
+                 | python -c 'import json,sys; d=json.load(sys.stdin)["Local Cache"]; r=next(iter(d.values()), {}); print(" ".join(p for rv in r.get("revisions", {}).values() for p in rv.get("packages", {})))')
+          [[ -n "$pkgs" ]] || { echo "::error::the Conan seed has no package of $ref#$rev - refresh it (deploy/tribe/android-ci-conan-seed.sh)"; exit 1; }
+          echo "$ref#$rev: $pkgs"
+          if [[ "$name" == amnezia-libxray ]]; then
+            lock=$(cd "recipes/$name" && python -c 'import sys; sys.path.insert(0, "."); import conanfile; print(conanfile.AmneziaLibxray._pins_by_version[sys.argv[1]]["artifact_sha256"])' "${ref#*/}")
+            for p in $pkgs; do
+              aar="$(conan cache path "$ref#$rev:$p")/aar/libxray.aar"
+              have=$(sha256sum "$aar" | cut -d' ' -f1)
+              [[ "$have" == "$lock" ]] || { echo "::error::seeded libxray.aar $have is not the recipe lock $lock"; exit 1; }
+              echo "  libxray.aar = lock $lock"
+            done
+          fi
+        done
 
     - name: 'Install Qt (host linux + android arm64)'
       shell: bash
