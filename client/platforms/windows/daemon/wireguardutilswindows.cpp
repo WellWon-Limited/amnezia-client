@@ -15,6 +15,7 @@
 #include "leakdetector.h"
 #include "logger.h"
 #include "windowsfirewall.h"
+#include "platforms/windows/windowsnetworkpolicy.h"  // AVPN (F9)
 
 #pragma comment(lib, "iphlpapi.lib")
 
@@ -46,6 +47,11 @@ WireguardUtilsWindows::WireguardUtilsWindows(QObject* parent, WindowsFirewall* f
 WireguardUtilsWindows::~WireguardUtilsWindows() {
   MZ_COUNT_DTOR(WireguardUtilsWindows);
   logger.debug() << "WireguardUtilsWindows destroyed.";
+}
+
+// AVPN (F9, orphanwatchpolicy.h): 1 = a physical default route exists (our and virtual adapters skipped), 0 = none.
+int WireguardUtilsWindows::physicalUplinkState() {
+  return avpn::windowsPhysicalDefaultRouteKey().isEmpty() ? 0 : 1;
 }
 
 QList<WireguardUtils::PeerStatus> WireguardUtilsWindows::getPeerStatus() {

@@ -134,11 +134,8 @@ void WindowsNetworkWatcher::startRouteWatch() {
 
 void WindowsNetworkWatcher::routeNotified() { m_routeDebounce.start(); }
 
-void WindowsNetworkWatcher::evaluateRoutes() {
-  if (!avpn::tribeDaemonSessionNetworkWatch()) {
-    m_routeWatch = avpn::RouteWatchState{};  // off or no session: the next session starts from a fresh baseline
-    return;
-  }
+// AVPN (F8/F9): the physical default route key of this moment (windowsnetworkpolicy.h); "" = none.
+QString avpn::windowsPhysicalDefaultRouteKey() {
   QList<avpn::DefaultRouteRow> rows;
   PMIB_IPFORWARD_TABLE2 table = nullptr;
   if (GetIpForwardTable2(AF_INET, &table) == NO_ERROR && table) {
@@ -173,7 +170,15 @@ void WindowsNetworkWatcher::evaluateRoutes() {
   NET_LUID own = {};
   const quint64 ownLuid =
       ConvertInterfaceAliasToLuid(kOwnTunnelAlias, &own) == NO_ERROR ? own.Value : 0;
-  const QString key = avpn::physicalDefaultRouteKey(rows, ownLuid);
+  return avpn::physicalDefaultRouteKey(rows, ownLuid);
+}
+
+void WindowsNetworkWatcher::evaluateRoutes() {
+  if (!avpn::tribeDaemonSessionNetworkWatch()) {
+    m_routeWatch = avpn::RouteWatchState{};  // off or no session: the next session starts from a fresh baseline
+    return;
+  }
+  const QString key = avpn::windowsPhysicalDefaultRouteKey();
   if (avpn::routeWatchObserve(m_routeWatch, key)) {
     logger.info() << "physical default route changed - network change";
     emit networkChanged(QStringLiteral("route:") + key);

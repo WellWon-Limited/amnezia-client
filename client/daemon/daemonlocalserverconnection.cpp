@@ -37,10 +37,12 @@ DaemonLocalServerConnection::DaemonLocalServerConnection(QObject* parent,
           &DaemonLocalServerConnection::disconnected);
   connect(daemon, &Daemon::backendFailure, this,
           &DaemonLocalServerConnection::backendFailure);
+  avpn::tribeDaemonAppAttached(true);  // AVPN (F9): an app watches the session while this connection is open
 }
 
 DaemonLocalServerConnection::~DaemonLocalServerConnection() {
   MZ_COUNT_DTOR(DaemonLocalServerConnection);
+  avpn::tribeDaemonAppAttached(false);  // AVPN (F9); the daemon may already be gone at shutdown
 
   logger.debug() << "Connection released";
 }

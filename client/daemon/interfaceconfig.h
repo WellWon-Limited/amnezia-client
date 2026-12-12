@@ -45,6 +45,7 @@ class InterfaceConfig {
   QString m_splitDnsServer;       // AVPN (Tribe split-DNS): адрес RU-резолвера (Яндекс 77.88.8.8)
   bool m_killSwitchEnabled;
   bool m_tribeNetworkWatch = false; // AVPN (F8): server switch network_watch_windows for this session (tribesessionflags.h)
+  bool m_tribeOrphanWatch = false;  // AVPN (F9): server switch orphan_watch_macos / _windows (orphanwatchpolicy.h)
 #if defined(MZ_ANDROID) || defined(MZ_IOS)
   QString m_installationId;
 #endif

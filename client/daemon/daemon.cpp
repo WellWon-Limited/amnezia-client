@@ -58,6 +58,12 @@ Daemon::Daemon(QObject* parent) : QObject(parent) {
   m_handshakeTimer.setSingleShot(true);
   connect(&m_handshakeTimer, &QTimer::timeout, this, &Daemon::checkHandshake);
 
+  // AVPN (F9, orphanwatchpolicy.h): the watch of a session no app is attached to. The tick returns at once without a
+  // session with the switch on, or while an app is attached.
+  m_orphanTimer.setInterval(avpn::kOrphanWatchTickMs);
+  connect(&m_orphanTimer, &QTimer::timeout, this, &Daemon::orphanWatchTick);
+  m_orphanTimer.start();
+
 #ifdef Q_OS_WIN
   // AVPN win-fix (BUG-12): тик фонового досева исключений (см. startDeferredExclusions)
   m_exclusionSeedTimer.setSingleShot(true);
@@ -528,6 +534,7 @@ bool Daemon::parseConfig(const QJsonObject& obj, InterfaceConfig& config) {
   config.m_killSwitchEnabled = QVariant(obj.value("killSwitchOption").toString()).toBool();
   // AVPN (F8): the session's server switches (tribesessionflags.h); absent = off.
   config.m_tribeNetworkWatch = avpn::parseTribeSessionFlags(obj).networkWatch;
+  config.m_tribeOrphanWatch = avpn::parseTribeSessionFlags(obj).orphanWatch;  // AVPN (F9)
 
   if (const auto jc = obj.value("Jc"); !jc.isUndefined()) {
     config.m_junkPacketCount = jc.toString();
@@ -795,6 +802,63 @@ bool Daemon::sessionNetworkWatch() const {
 }
 
 bool avpn::tribeDaemonSessionNetworkWatch() { return s_daemon && s_daemon->sessionNetworkWatch(); }
+
+void avpn::tribeDaemonAppAttached(bool attached) {
+  if (s_daemon) {
+    s_daemon->appAttached(attached);
+  }
+}
+
+// AVPN (F9)
+void Daemon::appAttached(bool attached) {
+  m_attachedApps = qMax(0, m_attachedApps + (attached ? 1 : -1));
+  logger.debug() << "app connections:" << m_attachedApps;
+}
+
+// AVPN (F9, orphanwatchpolicy.h): one tick of the watch of the session that no app is attached to.
+void Daemon::orphanWatchTick() {
+  avpn::OrphanWatchInput in;
+  in.nowMs = QDateTime::currentMSecsSinceEpoch();
+  in.appAttached = m_attachedApps > 0;
+  QString serverKey;
+  if (!m_connections.isEmpty() && wgutils() != nullptr) {
+    const ConnectionState& c = m_connections.first();
+    in.sessionUp = c.m_config.m_tribeOrphanWatch && c.m_date.isValid();
+    in.killSwitch = c.m_config.m_killSwitchEnabled;
+    serverKey = c.m_config.m_serverPublicKey;
+  }
+  if (in.sessionUp && !in.appAttached) {
+    for (const WireguardUtils::PeerStatus& s : wgutils()->getPeerStatus()) {
+      if (s.m_pubkey != serverKey) {
+        continue;
+      }
+      in.handshakeMs = s.m_handshake;
+      in.txBytes = quint64(qMax<qint64>(0, s.m_txBytes));
+      in.rxBytes = quint64(qMax<qint64>(0, s.m_rxBytes));
+    }
+    in.uplink = static_cast<avpn::OrphanUplink>(qBound(-1, wgutils()->physicalUplinkState(), 1));
+  }
+  const avpn::OrphanAction action = avpn::decideOrphanWatch(in, m_orphanState);
+  if (action == avpn::OrphanAction::None) {
+    return;
+  }
+  const qint64 hsAgeS = in.handshakeMs > 0 ? (in.nowMs - in.handshakeMs) / 1000 : -1;
+  logger.info() << "[orphan-watch]" << avpn::orphanActionName(action) << "hs_age_s" << hsAgeS << "uplink"
+                << int(in.uplink) << "kill_switch" << in.killSwitch;
+  switch (action) {
+    case avpn::OrphanAction::Rebind:
+      logger.info() << "[orphan-watch] rebind ok" << rebindEndpointSocket();
+      break;
+    case avpn::OrphanAction::Stop:
+      // A dead session nobody can heal: the computer goes back to its own network (routes, DNS, PF / firewall restored).
+      deactivate(true);
+      break;
+    case avpn::OrphanAction::None:
+    case avpn::OrphanAction::StartWatch:
+    case avpn::OrphanAction::HoldKillSwitch:
+      break;
+  }
+}
 
 QJsonObject Daemon::getStatus() {
   Q_ASSERT(wgutils() != nullptr);

@@ -31,6 +31,8 @@ class MacosRouteMonitor final : public QObject {
   bool addExclusionRoute(const IPAddress& prefix);
   bool deleteExclusionRoute(const IPAddress& prefix);
   void flushExclusionRoutes();
+  // AVPN (F9): a physical default route (not via our interface) is known - the gateway the exclusion routes use.
+  bool hasDefaultRoute() const { return m_defaultIfindexIpv4 != 0 || m_defaultIfindexIpv6 != 0; }
 
  private:
   void handleRtmDelete(const struct rt_msghdr* msg, const QByteArray& payload);

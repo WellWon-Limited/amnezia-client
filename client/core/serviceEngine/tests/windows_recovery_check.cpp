@@ -222,7 +222,7 @@ static void testSessionFlags()
 #if defined(Q_OS_WIN)
     CHECK(json.value(QLatin1String(kSessionKeyNetworkWatch)).toBool(), "Windows: the switch is passed");
 #else
-    CHECK(json.isEmpty(), "not Windows: nothing is passed (no such behaviour)");
+    CHECK(!json.contains(QLatin1String(kSessionKeyNetworkWatch)), "not Windows: the network watch is not passed");
 #endif
 }
 

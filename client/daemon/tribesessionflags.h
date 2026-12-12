@@ -11,6 +11,7 @@ namespace avpn {
 
 // activate-message keys
 inline constexpr const char *kSessionKeyNetworkWatch = "tribeNetworkWatch";
+inline constexpr const char *kSessionKeyOrphanWatch = "tribeOrphanWatch"; // F9, orphanwatchpolicy.h
 
 // The server switch behind each key on this build's platform; nullptr = the platform has no such behaviour.
 inline const char *networkWatchFlagKey()
@@ -22,14 +23,28 @@ inline const char *networkWatchFlagKey()
 #endif
 }
 
+// F9: the daemon watches the session while no app is attached (orphanwatchpolicy.h). macOS daemon build and Windows.
+inline const char *orphanWatchFlagKey()
+{
+#if defined(Q_OS_WIN) || defined(MZ_WINDOWS)
+    return "orphan_watch_windows";
+#elif (defined(Q_OS_MACOS) || defined(MZ_MACOS)) && !defined(MACOS_NE)
+    return "orphan_watch_macos";
+#else
+    return nullptr;
+#endif
+}
+
 struct TribeSessionFlags {
     bool networkWatch = false; // windowsnetworkpolicy.h: physical default route + paired resume
+    bool orphanWatch = false;  // orphanwatchpolicy.h: the session without an app
 };
 
 inline TribeSessionFlags parseTribeSessionFlags(const QJsonObject &obj)
 {
     TribeSessionFlags f;
     f.networkWatch = obj.value(QLatin1String(kSessionKeyNetworkWatch)).toBool(false);
+    f.orphanWatch = obj.value(QLatin1String(kSessionKeyOrphanWatch)).toBool(false);
     return f;
 }
 
@@ -39,6 +54,8 @@ void insertTribeSessionFlags(QJsonObject &json, ReadFlag readFlag)
 {
     if (const char *k = networkWatchFlagKey())
         json.insert(QLatin1String(kSessionKeyNetworkWatch), readFlag(k));
+    if (const char *k = orphanWatchFlagKey())
+        json.insert(QLatin1String(kSessionKeyOrphanWatch), readFlag(k));
 }
 
 } // namespace avpn

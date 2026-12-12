@@ -12,6 +12,7 @@
 #include "daemonerrors.h"
 #include "dnsutils.h"
 #include "interfaceconfig.h"
+#include "orphanwatchpolicy.h"  // AVPN (F9)
 #include "iputils.h"
 #include "wireguardutils.h"
 
@@ -58,6 +59,10 @@ class Daemon : public QObject {
 
   // AVPN (F8): the live session's server switch network_watch_windows (tribesessionflags.h); false without a session.
   bool sessionNetworkWatch() const;
+
+  // AVPN (F9): an app connection to the daemon opened (true) or closed (false) - DaemonLocalServerConnection. While
+  // none is open the daemon watches the session itself (orphanwatchpolicy.h).
+  void appAttached(bool attached);
 
  signals:
   void connected(const QString& pubkey);
@@ -119,12 +124,20 @@ class Daemon : public QObject {
   QMap<InterfaceConfig::HopType, ConnectionState> m_connections;
   QHash<IPAddress, int> m_excludedAddrSet;
   QTimer m_handshakeTimer;
+
+  // AVPN (F9, orphanwatchpolicy.h)
+  void orphanWatchTick();
+  QTimer m_orphanTimer;
+  avpn::OrphanWatchState m_orphanState;
+  int m_attachedApps = 0;
 };
 
 namespace avpn {
 // AVPN (F8): read by the service's network watcher (windowsnetworkwatcher.cpp) on the daemon's thread; false when no
 // daemon or no session.
 bool tribeDaemonSessionNetworkWatch();
+// AVPN (F9): Daemon::appAttached when a daemon exists (a connection can outlive it at shutdown).
+void tribeDaemonAppAttached(bool attached);
 }  // namespace avpn
 
 #endif  // DAEMON_H
