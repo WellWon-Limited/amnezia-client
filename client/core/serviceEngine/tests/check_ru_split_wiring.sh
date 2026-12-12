@@ -413,7 +413,9 @@ before "$wg" 'if (AwgDirectSplit.session.active) startUplinkWatch()' '        st
     && has "$wg" 'delay(UPLINK_WATCH_AFTER_CONNECTED_MS)' \
     && has "$wg" 'uplinkSlot.stopIf(gen)' \
     && has "$wg" 'val swapWatch = if (stopExistingVpn) uplinkSlot.get()?.also { it.beginSwap() } else null' \
-    && has "$wg" 'if (swapWatch?.endSwap() ?: true) {' \
+    && has "$wg" 'if (swapWatch?.endSwap() ?: uplinkChanged) {' \
+    && has "$wg" 'start(config, vpnBuilder, protect, stopExistingVpn = true, uplinkChanged = false)' \
+    && has "$wg" '        start(config, vpnBuilder, protect, true)' \
     && grep -qF 'HandlerThread("awg-uplink-watch")' "$CLIENT/android/wireguard/src/main/kotlin/org/amnezia/vpn/protocol/wireguard/AwgUplinkWatch.kt" \
     && ! grep -qF 'Looper.getMainLooper()' "$CLIENT/android/wireguard/src/main/kotlin/org/amnezia/vpn/protocol/wireguard/AwgUplinkWatch.kt" \
     && [ "$(printf '%s\n' "$wg" | awk '/private fun endDirectSplit/ { on = 1 } on { print } on && /^    }$/ { exit }' | grep -cF 'stopUplinkWatch()')" -eq 1 ] \
@@ -450,7 +452,7 @@ P2="$CLIENT/../recipes/awg-android/patches/0002-tribe-userspace-direct-split.pat
 grep -qF '+	tun = wrapDirectSplitIfEnabled(tun, logger.Verbosef)' "$P2" || bad "R14: awgTurnOn wraps the TUN (patch 0002)"
 dig="$( (sha256sum "$P2" 2>/dev/null || shasum -a 256 "$P2") | cut -d' ' -f1)"
 grep -qF "\"$dig\"" "$CLIENT/../recipes/awg-android/conanfile.py" || bad "R14: the recipe pins the digest of patch 0002"
-grep -qF 'self.requires("awg-android/3.1.20260814-tribe.2")' "$CLIENT/../conanfile.py" \
+grep -qF 'self.requires("awg-android/3.1.20260814-tribe.4")' "$CLIENT/../conanfile.py" \
     || bad "R14: the client requires the awg-android version with patch 0002"
 
 [ "$fail" -eq 0 ] && echo "ru split wiring: OK"
