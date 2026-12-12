@@ -1,5 +1,5 @@
 patches:
-  "1.0.3-tribe.4":
+  "1.0.3-tribe.5":
     # tribe.3 (all unchanged) + 0016: path_ms in the probe's data item (tribescan/pathtime.go, on top of 0012;
     # the same patch builds into awg-apple and amnezia-xray-bindings). Core 0015 (the dial timer it reads) is
     # applied to vendor/ in build() with the other core patches.

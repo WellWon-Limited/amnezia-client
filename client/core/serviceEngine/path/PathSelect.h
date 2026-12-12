@@ -22,8 +22,9 @@
 //     server of Czechia, it failed, the fallback went to Poland): in each evidence group the other paths of that
 //     country go right after the server's own and before the other countries'.
 //  5. Auto order:
-//       a. working on this network: data proof before probe proof; two probe proofs that both carry the Scanner's figure
-//          (PathLedger pingMs, owner question 12.12) by that figure, lower first - the Scanner's own order; then faster (the
+//       a. working on this network: data proof before probe proof; probe proofs in the Scanner's list order (owner question
+//          12.12, review of PR #34: detail::scannerClass - working rows with a figure by that figure, lower first; then
+//          proofs without the Scanner's figure; slow rows last); then faster (the
 //          measured time to proof of that strength, PathLedger.h "Speed", in steps of kSpeedStepMs: closer than a step is the same speed), then the
 //          newest proof first, then by prior. Device round 19.11 (LTE): with "newest first" the path that connected last
 //          led for ever (Estonia 3 AmneziaWG, median 5.0 s) although Finland 1 Xray carried data there in 3.7 s;
@@ -67,6 +68,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <tuple>
 #include <tuple>
 #include <utility>
 
@@ -221,6 +223,19 @@ inline int speedStep(const PathView &v)
     return v.speedMs < 0 ? std::numeric_limits<int>::max() : v.speedMs / kSpeedStepMs;
 }
 
+// The Scanner's class of a probe-proven path, the classes of its list (ScanMachine::displayLess; review of PR #34):
+// 0 = a working row with a figure, 1 = no Scanner figure (a race's probe proof, a QUIC row without ms; a data proof never
+// reaches this rank), 2 = a slow row - slow ones after all the others, as on the list.
+inline int scannerClass(const PathView &v)
+{
+    if (v.strength != EvidenceStrength::Probe || !v.scanned)
+        return 1;
+    if (v.pingSlow)
+        return 2;
+    return v.pingMs >= 0 ? 0 : 1;
+}
+
+
 // Server prior (and crowd prior) of an unproven path: true = a before b.
 inline bool priorLess(const RankedPath &a, const RankedPath &b, const QHash<QString, double> &crowd)
 {
@@ -234,6 +249,23 @@ inline bool priorLess(const RankedPath &a, const RankedPath &b, const QHash<QStr
     if (a.path.weight != b.path.weight)
         return a.path.weight > b.path.weight;
     return a.path.id.id < b.path.id.id;
+}
+
+// Two working paths of one lane group: true = a before b. A strict weak ordering - one lexicographic key per path (review
+// of PR #34: comparing the figures only when both paths had one could form a cycle with a path without it): the kind's
+// turns in this attempt, the stronger proof, the Scanner's class and inside it its figure (lower first, none last), the
+// speed step, the newest proof, then the prior (a total order of its own).
+inline bool workingLess(const RankedPath &a, const RankedPath &b, int aTried, int bTried, const QHash<QString, double> &crowd)
+{
+    const auto key = [](const PathView &v, int tried) {
+        const int cls = scannerClass(v);
+        const int ping = cls == 1 ? 0 : v.pingMs < 0 ? std::numeric_limits<int>::max() : v.pingMs;
+        return std::make_tuple(tried, -int(v.strength), cls, ping, speedStep(v), -v.lastSuccessMs);
+    };
+    const auto ka = key(a.view, aTried), kb = key(b.view, bTried);
+    if (ka != kb)
+        return ka < kb;
+    return priorLess(a, b, crowd);
 }
 
 inline QString laneOf(const PathCandidate &c)
@@ -364,20 +396,10 @@ inline QList<RankedPath> selectPaths(const SelectInput &in)
             ++lanesTried[detail::laneOf(c)];
     const auto prior = [&crowd](const RankedPath &a, const RankedPath &b) { return detail::priorLess(a, b, crowd); };
     const auto triedOfLane = [&lanesTried](const RankedPath &r) { return lanesTried.value(detail::laneOf(r.path)); };
+    // a kind that had its turn in this attempt waits for the others; data proofs keep their own measured time (a real
+    // tunnel start outranks a probe's figure); probe proofs go in the Scanner's order (owner question 12.12, detail::workingLess)
     const auto working = [&](const RankedPath &a, const RankedPath &b) {
-        if (triedOfLane(a) != triedOfLane(b))
-            return triedOfLane(a) < triedOfLane(b); // a kind that had its turn in this attempt waits for the others
-        if (a.view.strength != b.view.strength)
-            return a.view.strength > b.view.strength;
-        // owner question 12.12: two paths proven by a probe that both have the Scanner's figure go in the Scanner's order
-        // (the lower ms first); data proofs keep their own measured time (a real tunnel start outranks a probe's figure)
-        if (a.view.strength == EvidenceStrength::Probe && a.view.pingMs >= 0 && b.view.pingMs >= 0 && a.view.pingMs != b.view.pingMs)
-            return a.view.pingMs < b.view.pingMs;
-        if (detail::speedStep(a.view) != detail::speedStep(b.view))
-            return detail::speedStep(a.view) < detail::speedStep(b.view);
-        if (a.view.lastSuccessMs != b.view.lastSuccessMs)
-            return a.view.lastSuccessMs > b.view.lastSuccessMs;
-        return prior(a, b);
+        return detail::workingLess(a, b, triedOfLane(a), triedOfLane(b), crowd);
     };
     const auto byTime = [&](qint64 PathView::*field) {
         return [&, field](const RankedPath &a, const RankedPath &b) {

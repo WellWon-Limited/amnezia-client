@@ -173,7 +173,9 @@ static void classify()
 {
     const ScanTunables t;
     ScanVerdict v = scanClassify(ownIn(goodData()), t);
-    CHECK(v.cls == ScanClass::Works && v.speed == ScanSpeed::Fast && v.ms == 60 && v.reason == QLatin1String("egress_tribe_node"));
+    // no path_ms (QUIC / Hysteria, an engine without it): works, fast, but no ping - the time to the probe base is never
+    // the server's ping (review of PR #34)
+    CHECK(v.cls == ScanClass::Works && v.speed == ScanSpeed::Fast && v.ms == -1 && v.reason == QLatin1String("egress_tribe_node"));
     CHECK(scanClassify(ownIn(goodData(300, 400)), t).speed == ScanSpeed::Medium);   // q = 500
     // owner 12.12: the row's ms is the engine's path_ms (device -> server, outside the tunnel) when it sends one; the
     // speed class stays the warm request + the sized body; an AmneziaWG session without path_ms shows its handshake
@@ -186,7 +188,8 @@ static void classify()
         af.handshakeOk = true;
         af.handshakeMs = 35;
         CHECK(scanClassify(ownIn(af, ScanProbeKind::AwgMini), t).ms == 35);
-        CHECK(scanClassify(ownIn(goodData(300, 0)), t).ms == 300); // an engine without path_ms: the pre-12.12 figure
+        CHECK(scanClassify(ownIn(goodData(300, 0)), t).ms == -1); // no path_ms: no ping shown (the warm request is not it)
+        CHECK(scanClassify(ownIn(goodData(300, 0)), t).speed == ScanSpeed::Fast); // ...while the speed class still has it
         // the wire: path_ms optional both ways
         ScanProbeFacts back;
         pf.seq = 1;
@@ -203,7 +206,7 @@ static void classify()
     CHECK(scanClassify(ownIn(goodData(60, 160, 1500)), t).cls == ScanClass::Works); // 1500 not past the limit
     CHECK(scanClassify(ownIn(goodData(60, 3100)), t).cls == ScanClass::Slow);
     ScanProbeFacts nortt = goodData(-1, 100, 300);
-    CHECK(scanClassify(ownIn(nortt), t).ms == 300); // rtt missing: ttfb1
+    CHECK(scanClassify(ownIn(nortt), t).ms == -1 && scanClassify(ownIn(nortt), t).speed == ScanSpeed::Fast); // no path_ms: no ping; the class from ttfb1
     // reach
     ScanClassifyInput r = ownIn(goodData());
     r.reachFailed = true;
@@ -321,6 +324,7 @@ static void classify()
     a.candidateId = QStringLiteral("3");
     a.hasReach = false;
     a.data.handshakeOk = true;
+    a.data.handshakeMs = 50; // the session's handshake is an AmneziaWG row's ms (owner 12.12)
     a.data.egressNode = QStringLiteral("3");
     CHECK(scanClassify(a, t).cls == ScanClass::Works && scanClassify(a, t).ms == 50 && scanClassify(a, t).speed == ScanSpeed::Fast);
     a.data.echoReplies = 0; // the prime echoes are diagnostic only
@@ -3902,8 +3906,81 @@ static void findMore()
 // «Найти ещё» on the owner's iPhone (19.11): (a) a dead button while the re-scan countdown ran - the cooldown held it
 // silently; now only a real limit holds it and the view names it; (b) a second batch replaced the list - the list
 // cap (scan_list_target_works) applied to the whole series and re-sorted it by speed; now each batch has its own
-// cap, the rows of the batches before keep their places and the new rows join after them; `seen` carries what the
-// host cannot probe; a server batch of rows already seen ends the series instead of offering it again.
+// cap, the rows of the batches before stay on the list and the new rows join after them while the batch runs (its end
+// puts the whole list in display order once, moving rows - never rebuilding them: owner question 12.12, review of
+// PR #34); `seen` carries what the host cannot probe; a server batch of rows already seen ends the series instead of
+// offering it again.
+// Review of PR #34 (Sol F4 / Neon F4): ONE order for the finished list, whatever batch a row came from - every working row
+// of the series by displayLess, then «Не проверено» (the ones that worked here newest first). A «Не проверено» row of batch
+// 1 never stays above a working row of batch 2, and «Заменить сервер» / Auto read the same order (ScanReplacePick,
+// PathSelect detail::workingLess).
+static void findMoreOneOrder()
+{
+    World w = baseWorld("more_one_order", hostMac(), ScanNetKind::Wifi);
+    w.nodes = ownOnly(w.nodes);
+    w.caps.maxAwgConcurrent = 0; // AmneziaWG not probed here: with a data proof on this network «Не проверено» + worked_at
+    w.workedHereAt.insert(QStringLiteral("1"), kT0 - 30 * 60000);
+    w.workedHereAt.insert(QStringLiteral("2"), kT0 - 5 * 60000);
+    w.numbers.insert(QStringLiteral("scan_stop_works"), 1);
+    w.numbers.insert(QStringLiteral("scan_list_target_works"), 2);
+    const auto works = [](const QString &id, int ms) {
+        ScanProbeFacts f = goodData(ms);
+        f.pathMs = ms;
+        f.id = id;
+        f.egressNode = id.section(QLatin1Char(':'), 0, 0);
+        return f;
+    };
+    const auto dump = [](const ScanView &v) {
+        QStringList out;
+        for (const ScanRowView &r : v.rows)
+            out << r.id + QLatin1Char('/') + QLatin1String(scanRowStateName(r.state));
+        return out;
+    };
+    const auto candidatesOf = [](const ScanStep &s) {
+        QList<ScanCandidate> out;
+        for (const ScanAction &x : s.actions)
+            if (x.kind == ScanActionKind::StartHostScan)
+                out << x.candidates;
+        return out;
+    };
+    const auto afterManifest = [&](ScanMachine &mm, qint64 at) {
+        ScanStep st = mm.manifestReady(manifestInputFrom(manifestArgs(w)), at);
+        for (const ScanAction &x : st.actions)
+            if (x.kind == ScanActionKind::RequestCandidates) {
+                const ScanStep f = mm.candidatesUnavailable(x.requestId, QStringLiteral("scanner_off"), 300, at + 1);
+                st.actions << f.actions;
+            }
+        return st;
+    };
+    ScanMachine m(w.caps);
+    m.opened(openOf(w, QString(), false), kT0);
+    const QList<ScanCandidate> first = candidatesOf(afterManifest(m, kT0 + 50));
+    CHECK(!first.isEmpty());
+    if (first.isEmpty())
+        return;
+    const QString a = first.at(0).id;
+    m.hostProgress(progressOf(m, {works(a, 290)}), kT0 + 900);
+    m.tick(kT0 + 50 + 8000);
+    ScanView v = m.view(kT0 + 8100);
+    // batch 1: the working row, then «Не проверено» - the one that worked here 5 min ago before the one of 30 min ago
+    CHECK(dump(v) == (QStringList{a + QStringLiteral("/works"), QStringLiteral("2/not_verified"), QStringLiteral("1/not_verified")}));
+    m.moreTapped(QString(), kT0 + 31000);
+    const QList<ScanCandidate> second = candidatesOf(afterManifest(m, kT0 + 31050));
+    CHECK(!second.isEmpty());
+    if (second.isEmpty())
+        return;
+    const QString b = second.at(0).id;
+    m.hostProgress(progressOf(m, {works(b, 45)}), kT0 + 31900);
+    m.tick(kT0 + 31050 + 8000);
+    v = m.view(kT0 + 39200);
+    const QStringList rows = dump(v);
+    // the 45 ms row of batch 2 above the 290 ms row of batch 1; batch 1's «Не проверено» below both, worked-here first
+    CHECK(rows.size() >= 4 && rows.at(0) == b + QStringLiteral("/works") && rows.at(1) == a + QStringLiteral("/works")
+          && rows.at(2) == QStringLiteral("2/not_verified") && rows.at(3) == QStringLiteral("1/not_verified"));
+    for (int i = 4; i < rows.size(); ++i)
+        CHECK(rows.at(i).endsWith(QStringLiteral("/not_verified")));
+}
+
 static void findMoreAppends()
 {
     World w = baseWorld("more_append", hostMac(), ScanNetKind::Wifi);
@@ -3919,6 +3996,7 @@ static void findMoreAppends()
     };
     const auto works = [](const QString &id, int rtt) {
         ScanProbeFacts f = goodData(rtt);
+        f.pathMs = rtt; // the row's ms (owner 12.12)
         f.id = id;
         f.egressNode = id.section(QLatin1Char(':'), 0, 0);
         return f;
@@ -3964,15 +4042,26 @@ static void findMoreAppends()
     for (const ScanCandidate &c : s2.candidates)
         CHECK(c.id != a);
     const QString b = s2.candidates.at(0).id;
-    m.hostProgress(progressOf(m, {works(b, 60)}), kT0 + 9600); // a FAST row: it must not jump over the first batch
+    m.hostProgress(progressOf(m, {works(b, 60)}), kT0 + 9600); // a FAST row of the second batch
     v = m.view(kT0 + 9700);
-    CHECK(ids(v) == (QStringList{a, b})); // (b) appended while the batch runs
+    // (b) appended while the batch runs (never above a shown row: owner 19.11)
+    CHECK(!v.scanning || ids(v) == (QStringList{a, b}));
     m.tick(kT0 + 9100 + 8000);
     v = m.view(kT0 + 17200);
-    CHECK(!v.scanning && v.batch == 2 && ids(v) == (QStringList{a, b}) && v.verifiedCount == 2); // (b) 1 + 1, in place
-    // «Найти ещё» appends to the list it continues: never builds a new one; its end puts the rows in display order batch by
-    // batch (owner question 12.12) - the first batch's row stays first, nothing moved, so no build either
-    CHECK(m.listBuilds() == listBuilds);
+    // «Найти ещё» appends to the list it continues - never builds a new one; its end puts the WHOLE list in display order
+    // once, every batch together (review of PR #34: one rule for the list, «Заменить сервер» and Auto): the fast row of
+    // batch 2 goes above the medium row of batch 1, one reorder build
+    CHECK(!v.scanning && v.batch == 2 && ids(v) == (QStringList{b, a}) && v.verifiedCount == 2);
+    CHECK(m.listBuilds() == listBuilds + 1);
+    {
+        // every working row of the series above every «Не проверено» row, whatever batch it came from (review of PR #34)
+        bool seenUnverified = false, order = true;
+        for (const ScanRowView &r : v.rows) {
+            order = order && !(r.verified && seenUnverified);
+            seenUnverified = seenUnverified || r.state == ScanRowState::NotVerified;
+        }
+        CHECK(order);
+    }
 
     // (a) the cellular hour used up: the button says why, a tap does nothing
     {
@@ -6508,6 +6597,7 @@ int main(int argc, char **argv)
     xrayBurst();
     findMore();
     findMoreAppends();
+    findMoreOneOrder();
     findMoreTruncatedSeen();
     scanStartsNewList();
     connectedFirstInEveryList();

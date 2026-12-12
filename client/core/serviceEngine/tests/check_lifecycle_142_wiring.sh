@@ -113,7 +113,8 @@ done
 
 # Stage 2: the Scanner's proven rows are probe proofs in the one ledger; a whoami we cancelled is no evidence.
 has "$(code "$FACADE")" 'scanner->onResultsSaved = [this](const avpn::ScanCachedResult &c) {' \
-    && has "$(code "$FACADE")" 'm_engine.recordProbeProof(node, QStringLiteral("scanner"), r.ms)' \
+    && has "$(code "$FACADE")" 'm_engine.recordProbeProof(node, QStringLiteral("scanner"), r.ms, slow)' \
+    && has "$(code "$FACADE")" 'const bool slow = r.cls == avpn::ScanClass::Slow || r.speed == avpn::ScanSpeed::Slow;' \
     || bad "stage 2: the Scanner's results must reach the path engine's ledger"
 has "$(code "$ENGINE/TribeScanner.cpp")" 'onResultsSaved(c);' || bad "stage 2: the Scanner must hand its saved results over"
 has "$(code "$FACADE")" 'if (r->error() == QNetworkReply::OperationCanceledError && !o.timedOut) {' \

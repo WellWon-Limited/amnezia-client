@@ -37,11 +37,13 @@ class AmneziaLibxray(ConanFile):
     # TribeScanMessage / TribeScanStopAll / TribeScanSetProtector + const TribeScanABI, in the place
     # 0009 reserved). Locked below; the app requires tribe.3. Rebuilding tribe.2 from this recipe:
     # set `version` back to it (its pins are unchanged; rebuilt to its lock on 2026-11-16).
-    # tribe.4: tribe.3 (all unchanged) + path_ms, the Scanner row's device -> server latency (owner question
+    # tribe.5: tribe.3 (all unchanged) + path_ms, the Scanner row's device -> server latency (owner question
     # 12.12): core 0015 (a timed dial reports each TCP socket - connect start and end, the dialling outbound
     # and stream, its first received byte) and engine 0016 (tribescan/pathtime.go: the probe's first proxy
-    # socket gives path_ms in the data item). Rebuilding tribe.3: set `version` back to it.
-    version = "1.0.3-tribe.4"
+    # socket gives path_ms in the data item). tribe.4 is the deps refresh of fork PR #32 (Go 1.27.5), never these
+    # inputs: whichever lands second takes a new number with both changes and a new lock. Rebuilding tribe.3: set
+    # `version` back to it.
+    version = "1.0.3-tribe.5"
     settings = "os", "arch", "compiler"
 
     # Core + Go per version (absent = tribe.1: the upstream go.mod pin v1.260728.0, Go 1.26.0).
@@ -94,7 +96,7 @@ class AmneziaLibxray(ConanFile):
             # while an instance closes).
             "artifact_sha256": "008d5649ea498a053bcad36b9596d4f8b56d9023f378dc5d7acbf61df927eeba",
         },
-        "1.0.3-tribe.4": {
+        "1.0.3-tribe.5": {
             "go": "1.27.4",
             "core": "1.261101.0",
             "core_patches": ("0004-xray-core-261101-controller-errors.patch",
@@ -108,7 +110,8 @@ class AmneziaLibxray(ConanFile):
             "tribe_scan": True,
             "dial_timing": True,
             # Two clean Conan homes at different paths, built in parallel, JDK 17 and NDK 27.0.11718014, gave
-            # these bytes (2026-12-12, core 0015 + engine 0016 of fix/scanner-ping-order).
+            # these bytes (2026-12-12, core 0015 + engine 0016 of fix/scanner-ping-order, first as tribe.4); the same
+            # inputs renamed tribe.5 passed this lock again in both homes.
             "artifact_sha256": "1df48012569635cd262ae9651fbb5fc1df0a603270d9a4f0d81912356c0a6c4f",
         },
     }
@@ -331,7 +334,7 @@ class AmneziaLibxray(ConanFile):
                 self.run("go test -race -count=1 -run '^TestTribeLogScopeAndRedaction$' "
                          "github.com/xtls/xray-core/common/log")
                 if self._pins.get("dial_timing"):
-                    # tribe.4 (core 0015): a timed dial reports each socket and its first byte, once; an
+                    # tribe.5 (core 0015): a timed dial reports each socket and its first byte, once; an
                     # untimed dial keeps the dialer's own socket. Engine 0016's path_ms runs in ./tribescan.
                     self.run("go test -race -count=1 -run '^TestTribeDialTiming' "
                              "github.com/xtls/xray-core/transport/internet")

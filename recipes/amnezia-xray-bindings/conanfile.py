@@ -34,10 +34,11 @@ class AmneziaXrayBindings(ConanFile):
     # ../amnezia-libxray/patches/0012-tribe-scan-engine.patch (package tribescan) and core 0011
     # (per-instance dialer state and the probe's own socket protector, applied to a local copy of the
     # pinned core that replaces it).
-    # tribe.2: tribe.1 + path_ms, the Scanner row's device -> server latency (owner question 12.12): core 0015
+    # tribe.3: tribe.1 + path_ms, the Scanner row's device -> server latency (owner question 12.12): core 0015
     # (the dial timer) and engine 0016 (tribescan/pathtime.go), shared in ../amnezia-libxray/patches. Rebuilding
-    # tribe.1: set `version` back to it (_patches_by_version keeps its lists).
-    version = "1.4.0-tribe.2"
+    # tribe.1: set `version` back to it (_patches_by_version keeps its lists). tribe.2 is the deps refresh of fork PR #32,
+    # never these inputs: whichever lands second takes a new number with both changes.
+    version = "1.4.0-tribe.3"
     settings = "os", "arch", "compiler"
 
     _upstream_version = "1.4.0"
@@ -47,7 +48,7 @@ class AmneziaXrayBindings(ConanFile):
     _patches_by_version = {
         "1.4.0-tribe.1": (("0011-xray-core-261101-instance-dialer-state.patch",),
                           ("0012-tribe-scan-engine.patch",)),
-        "1.4.0-tribe.2": (("0011-xray-core-261101-instance-dialer-state.patch",
+        "1.4.0-tribe.3": (("0011-xray-core-261101-instance-dialer-state.patch",
                            "0015-xray-core-261101-dial-timing.patch"),
                           ("0012-tribe-scan-engine.patch",
                            "0016-tribe-scan-path-ms.patch")),

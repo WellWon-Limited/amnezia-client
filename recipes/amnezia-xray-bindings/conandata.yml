@@ -1,5 +1,5 @@
 patches:
-  "1.4.0-tribe.2":
+  "1.4.0-tribe.3":
     # tribe.1's export patch unchanged; core 0015 and engine 0016 (path_ms) join core 0011 and engine 0012 in
     # build() (_patches_by_version).
     - patch_file: "patches/0001-tribe-scan-probe.patch"

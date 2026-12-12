@@ -323,7 +323,7 @@ public:
     }
     // A probe proof that came from elsewhere (the Scanner's finished scan on the current network): recorded at
     // "probe ok" strength, like a race result. false = not recorded (unknown node, no usable network).
-    bool recordProbeProof(const QString &nodeId, const QString &source, int pingMs = -1);
+    bool recordProbeProof(const QString &nodeId, const QString &source, int pingMs = -1, bool slow = false);
     // Own nodes whose real tunnel carried data on this network and still count as working (the ledger): node id -> that
     // data ok (wall ms). The Scanner's «работал N мин назад» for an AmneziaWG node its host cannot probe (owner 12.12).
     QHash<QString, qint64> dataProvenHere() const;

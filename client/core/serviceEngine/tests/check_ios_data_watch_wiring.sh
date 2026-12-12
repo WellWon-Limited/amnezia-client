@@ -392,12 +392,12 @@ order "$cfg_start" '#ifdef Q_OS_IOS' 'freezeCachedFeatures(c.features, /\*ios=\*
 # last (test only: the awg_mini prime-echo test for a core that no longer loses the first packet).
 # tribe.22 (device round air-G: a new 5-tuple begins with the handshake) = tribe.21's patches unchanged + 0019 last
 # (the adapter half; TribeRoaming.swift is the other).
-# tribe.23 (path_ms of the Scanner's probe: shared core 0015 + engine 0016 in build()) = tribe.22's package patches unchanged.
-grep -q 'self.requires("awg-apple/3.1.5-tribe.23")' "$ROOT/conanfile.py" || bad "E7: the root conanfile must require tribe.23"
-grep -q '^    version = "3.1.5-tribe.23"' "$RECIPE/conanfile.py" || bad "E7: the recipe version must be tribe.23"
-list23="$(awk '/^  "3.1.5-tribe.23":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')"
-[ -n "$list23" ] && [ "$list23" = "$(awk '/^  "3.1.5-tribe.22":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')" ] \
-    || bad "E7: tribe.23 must carry the package patches of tribe.22 unchanged, in the same order"
+# tribe.24 (path_ms of the Scanner's probe: shared core 0015 + engine 0016 in build()) = tribe.22's package patches unchanged.
+grep -q 'self.requires("awg-apple/3.1.5-tribe.24")' "$ROOT/conanfile.py" || bad "E7: the root conanfile must require tribe.24"
+grep -q '^    version = "3.1.5-tribe.24"' "$RECIPE/conanfile.py" || bad "E7: the recipe version must be tribe.24"
+list24="$(awk '/^  "3.1.5-tribe.24":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')"
+[ -n "$list24" ] && [ "$list24" = "$(awk '/^  "3.1.5-tribe.22":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')" ] \
+    || bad "E7: tribe.24 must carry the package patches of tribe.22 unchanged, in the same order"
 list22="$(awk '/^  "3.1.5-tribe.22":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')"
 [ -n "$list22" ] && [ "$list22" = "$(awk '/^  "3.1.5-tribe.21":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')
 patches/0019-tribe-new-flow-handshake-first.patch" ] \

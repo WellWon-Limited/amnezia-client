@@ -627,9 +627,15 @@ struct ListSteps {
             check(newList || scanEnded, where + QStringLiteral(": the list was rebuilt on ") + e);
             int lastGroup = -1, lastMs = -1, verified = 0, unverified = 0;
             bool seenUnverified = false;
+            double lastWorked = -1; // review of PR #34: «Не проверено» rows that worked here go first, the newest first
             for (const QJsonValue &v : b) {
                 const QJsonObject row = v.toObject();
                 if (flagged(row, "unverified")) {
+                    const double worked = row.value(QLatin1String("worked_at_ms")).toDouble(0);
+                    if (seenUnverified && !flagged(row, "current"))
+                        check(worked <= lastWorked, where + QStringLiteral(": a built list has a «Не проверено» row that worked here below one that did not or worked earlier: ") + idOf(v));
+                    if (!flagged(row, "current"))
+                        lastWorked = worked;
                     seenUnverified = true;
                     ++unverified;
                     continue;
@@ -993,6 +999,7 @@ public:
         f.shaOk = true;
         f.ttfb1Ms = 300;
         f.rttMs = w.out.contains(id) ? w.out.value(id).rtt : 45;
+        f.pathMs = f.rttMs; // the world's servers: the device -> server time is the row's figure (owner 12.12)
         f.t64Ms = 150;
         f.durationMs = 500;
         if (n && n->provider) {
@@ -1254,6 +1261,7 @@ public:
                 f.shaOk = true;
                 f.ttfb1Ms = o.ttfb1;
                 f.rttMs = o.rtt;
+                f.pathMs = o.rtt; // the engine's path_ms (a QUIC path has none: scan_core_check classify)
                 f.t64Ms = o.t64;
                 if (h.c.origin == ScanOrigin::Own) {
                     f.egressClass = o.egressOther ? QStringLiteral("other") : QStringLiteral("tribe-node");

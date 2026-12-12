@@ -490,14 +490,20 @@ PageType {
         const vmap = src.some(r => r.transport === "awg" && r.version === undefined) ? versionMap() : {}
         const build = Number(view.list_build || 0)
         if (build !== listBuild || src.length < rowsModel.count) {
-            // the end of a scan only reordered the rows (ScanMachine sortListOnce): move them, never rebuild them
+            // the end of a scan reordered the rows (ScanMachine sortListOnce) and maybe added its last one: move the shown
+            // rows and insert the new one at its place, never rebuild them; whatever changes, no tap while the rows settle
             const shown = []
             for (let k = 0; k < rowsModel.count; ++k) shown.push(rowsModel.get(k).rid)
-            const moves = build !== listBuild ? Rules.reorderMoves(shown, src.map(r => String(r.id || ""))) : null
-            if (moves !== null) {
-                for (let m = 0; m < moves.length; ++m) rowsModel.move(moves[m][0], moves[m][1], 1)
-                if (moves.length > 0) reorderGuard.restart()
+            const ids = src.map(r => String(r.id || ""))
+            const ops = build !== listBuild ? Rules.reorderOps(shown, ids) : null
+            if (ops !== null) {
+                for (let m = 0; m < ops.length; ++m) {
+                    if (ops[m][0] === "move") rowsModel.move(ops[m][1], ops[m][2], 1)
+                    else rowsModel.insert(ops[m][1], toItem(src[ids.indexOf(ops[m][2])], vmap))
+                }
+                if (ops.length > 0) reorderGuard.restart()
             } else {
+                if (rowsModel.count > 0) reorderGuard.restart() // a row left: built anew, still under the finger
                 rowsModel.clear()
             }
             listBuild = build
