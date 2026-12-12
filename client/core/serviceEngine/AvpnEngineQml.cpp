@@ -80,6 +80,7 @@
 #include "RouteReduce.h"          // AVPN «Доступ к сайтам РФ»: the split list cut to that budget (a subset)
 #include "RuApps.h"               // AVPN «Доступ к сайтам РФ», Android layer 1: Russian apps outside the tunnel
 #include "DirectSplitList.h"      // AVPN Android userspace split: the list file and the live «sites go direct» fact
+#include "AndroidServiceWatch.h"  // AVPN Android service watch (F4, §20a): the switch as the file the VPN service reads
 #include <QHostInfo>              // AVPN RU-direct: async-резолв хоста API для carve-out
 #include <QPointer>               // AVPN (разбор 2026-09-23): колбэк истечения фонового времени iOS
 #include "LegalDocs.h"            // AVPN in-app Legal: URL/кэш/валидация Privacy/Terms
@@ -1459,6 +1460,18 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     connect(m_configSvc, &avpn::ConfigService::configApplied, this,
             [this] { refreshDirectSplitList(); }); // features.android_userspace_split may have changed
     connect(m_bypassListSvc, &avpn::BypassListService::listsApplied, this, [this] { refreshDirectSplitList(); });
+    // Reliability audit 12.12 (F4, CONNECT-INVARIANTS §20a): the VPN service's own dead-tunnel watch reads the switch
+    // features.android_service_watch and its numbers from a file on every look - written on every applied config (after
+    // TuningStore::set, connected above), so "off" reaches a running session at once and Always-on finds the last state.
+    connect(m_configSvc, &avpn::ConfigService::configApplied, this, [] {
+        const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        QDir().mkpath(dir);
+        if (!avpn::writeAndroidServiceWatchFile(dir + QLatin1Char('/') + QLatin1String(avpn::kAndroidServiceWatchFile),
+                                                avpn::androidServiceWatchTunables(
+                                                    [](const QString &k) { return avpn::TuningStore::flag(k, false); },
+                                                    [](const QString &k, double d) { return avpn::TuningStore::numberOr(k, d); })))
+            qWarning("[AVPN service watch] the switch file could not be written");
+    });
 #endif
     m_configSvc->start();
     m_bypassListSvc->start();

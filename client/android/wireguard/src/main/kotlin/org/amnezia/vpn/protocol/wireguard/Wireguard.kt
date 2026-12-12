@@ -229,7 +229,10 @@ open class Wireguard : Protocol() {
         vpnBuilder: Builder,
         protect: (Int) -> Boolean,
         stopExistingVpn: Boolean = false,
-        asked: Boolean = directSplitWanted // AVPN (§28-A): this start's own ask
+        asked: Boolean = directSplitWanted, // AVPN (§28-A): this start's own ask
+        // AVPN (F4, §20a): a rebuild for an uplink change (the service's NetworkState) resets the direct split's flows; the
+        // service watch's re-up of the same node (reupSameNode) is not an uplink change and leaves them alone
+        uplinkChanged: Boolean = true
     ) {
         if (!stopExistingVpn && tunnelHandle != -1) {
             Log.w(TAG, "Tunnel already up")
@@ -284,7 +287,9 @@ open class Wireguard : Protocol() {
         // applied for the app's «sites go direct» fact - before the first handshake, so before "connected" (Astra F2).
         if (stopExistingVpn) {
             // with the uplink watch running: only for a change it has not reset for already (one reset per change)
-            if (swapWatch?.endSwap() ?: true) {
+            if (swapWatch?.endSwap() ?: uplinkChanged) {
+                // AVPN (F10 diagnosis): the counters as they stood on the old network, then the reset
+                AwgDirectSplit.session.statsLine()?.let { Log.i(TAG, "direct_split stats $it (before path change)") }
                 AwgDirectSplit.session.pathChanged()?.let { Log.i(TAG, "direct_split path_changed reset=$it") }
             }
         } else {
@@ -358,6 +363,7 @@ open class Wireguard : Protocol() {
 
     private fun startUplinkWatch() {
         val watch = AwgUplinkWatch(context) {
+            AwgDirectSplit.session.statsLine()?.let { Log.i(TAG, "direct_split stats $it (before uplink change)") }
             AwgDirectSplit.session.pathChanged()?.let { Log.i(TAG, "direct_split uplink_changed reset=$it") }
         }
         uplinkSlot.install(watch)
@@ -392,5 +398,16 @@ open class Wireguard : Protocol() {
     override fun reconnectVpn(vpnBuilder: Builder, protect: (Int) -> Boolean) {
         val config = this.config ?: throw VpnException("Reconnect config is empty")
         start(config, vpnBuilder, protect, true)
+    }
+
+    /**
+     * AVPN (reliability audit 12.12.2026 F4, CONNECT-INVARIANTS §20a): the service watch's re-up of the SAME node - the
+     * rebuild path of [reconnectVpn] (a new TUN established before the old handle goes, a new AmneziaWG handle: a new
+     * socket on a new local port and a fresh handshake, the iOS NE's "fresh port"), but not an uplink change: the direct
+     * split's flows stay (they never went through the tunnel). Works while the first handshake is still awaited too.
+     */
+    fun reupSameNode(vpnBuilder: Builder, protect: (Int) -> Boolean) {
+        val config = this.config ?: throw VpnException("Re-up config is empty")
+        start(config, vpnBuilder, protect, stopExistingVpn = true, uplinkChanged = false)
     }
 }
