@@ -323,7 +323,7 @@ public:
     }
     // A probe proof that came from elsewhere (the Scanner's finished scan on the current network): recorded at
     // "probe ok" strength, like a race result. false = not recorded (unknown node, no usable network).
-    bool recordProbeProof(const QString &nodeId, const QString &source);
+    bool recordProbeProof(const QString &nodeId, const QString &source, int pingMs = -1);
     // S6: the path's real tunnel came up and carried no data on the current network, with no data ok since - while
     // the ledger's mark holds (path::PathLedger::tunnelNoDataHere on the settled entry: void by age, failureTtlMs).
     bool failedInTunnelHere(const QString &nodeId) const;

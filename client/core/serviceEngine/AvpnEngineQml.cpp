@@ -8816,7 +8816,7 @@ void AvpnEngineQml::attachScanner(TribeScanner *scanner)
             if (r.cls != avpn::ScanClass::Works && r.cls != avpn::ScanClass::Slow)
                 continue;
             const QString node = r.origin == avpn::ScanOrigin::Upstream ? avpn::upstreamNodeIdFor(r.profileId) : r.id;
-            recorded += m_engine.recordProbeProof(node, QStringLiteral("scanner")) ? 1 : 0;
+            recorded += m_engine.recordProbeProof(node, QStringLiteral("scanner"), r.ms) ? 1 : 0; // + its figure (owner 12.12)
         }
         reliabilityEvent(QStringLiteral("scan_results_to_ledger rows=%1 recorded=%2").arg(c.rows.size()).arg(recorded));
         syncAttempt(); // the ledger is persisted with the attempt's journal

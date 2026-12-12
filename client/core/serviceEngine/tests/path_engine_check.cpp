@@ -629,6 +629,23 @@ static void testSpeedOrder()
     p.record(net, ee.id, PathOutcome::ProbeOk, T + 1400, 1390);
     in.evidence = p.viewOf(net, in.pool, T + 2000);
     CHECK(ids(selectPaths(in)) == QStringList({ "11:xray", "17" }));
+    // owner question 12.12: probe proofs that carry the Scanner's figure go in the Scanner's order (lower ms first), even
+    // against the race's faster time to proof; a data proof still leads; the figure is persisted; no entry, no figure
+    {
+        PathLedger g;
+        g.record(net, fi.id, PathOutcome::ProbeOk, T, 990);
+        g.record(net, ee.id, PathOutcome::ProbeOk, T + 1400, 1390);
+        CHECK(g.notePing(net, fi.id, 180, T + 1500) && g.notePing(net, ee.id, 60, T + 1500));
+        in.evidence = g.viewOf(net, in.pool, T + 2000);
+        CHECK(ids(selectPaths(in)) == QStringList({ "17", "11:xray" }));
+        CHECK(PathLedger::fromJson(g.toJson()).view(net, ee.id, T + 2000).pingMs == 60);
+        g.record(net, fi.id, PathOutcome::DataOk, T + 1600, 2000, 500);
+        in.evidence = g.viewOf(net, in.pool, T + 2000);
+        CHECK(ids(selectPaths(in)) == QStringList({ "11:xray", "17" })); // data-proven first
+        PathLedger none;
+        CHECK(!none.notePing(net, ee.id, 60, T));
+        CHECK(!g.notePing(net, ee.id, -1, T));
+    }
     // persisted
     const PathLedger back = PathLedger::fromJson(l.toJson());
     CHECK(back.view(net, fi.id, T + 200000).speedMs == vfi.speedMs && back.view(net, ee.id, T + 200000).speedMs == vee.speedMs);

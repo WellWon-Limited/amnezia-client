@@ -22,8 +22,9 @@
 //     server of Czechia, it failed, the fallback went to Poland): in each evidence group the other paths of that
 //     country go right after the server's own and before the other countries'.
 //  5. Auto order:
-//       a. working on this network: data proof before probe proof, then faster (the measured time to proof of that
-//          strength, PathLedger.h "Speed", in steps of kSpeedStepMs: closer than a step is the same speed), then the
+//       a. working on this network: data proof before probe proof; two probe proofs that both carry the Scanner's figure
+//          (PathLedger pingMs, owner question 12.12) by that figure, lower first - the Scanner's own order; then faster (the
+//          measured time to proof of that strength, PathLedger.h "Speed", in steps of kSpeedStepMs: closer than a step is the same speed), then the
 //          newest proof first, then by prior. Device round 19.11 (LTE): with "newest first" the path that connected last
 //          led for ever (Estonia 3 AmneziaWG, median 5.0 s) although Finland 1 Xray carried data there in 3.7 s;
 //          before all of that a kind takes turns inside one attempt, as in (b): a working path whose kind was
@@ -368,6 +369,10 @@ inline QList<RankedPath> selectPaths(const SelectInput &in)
             return triedOfLane(a) < triedOfLane(b); // a kind that had its turn in this attempt waits for the others
         if (a.view.strength != b.view.strength)
             return a.view.strength > b.view.strength;
+        // owner question 12.12: two paths proven by a probe that both have the Scanner's figure go in the Scanner's order
+        // (the lower ms first); data proofs keep their own measured time (a real tunnel start outranks a probe's figure)
+        if (a.view.strength == EvidenceStrength::Probe && a.view.pingMs >= 0 && b.view.pingMs >= 0 && a.view.pingMs != b.view.pingMs)
+            return a.view.pingMs < b.view.pingMs;
         if (detail::speedStep(a.view) != detail::speedStep(b.view))
             return detail::speedStep(a.view) < detail::speedStep(b.view);
         if (a.view.lastSuccessMs != b.view.lastSuccessMs)

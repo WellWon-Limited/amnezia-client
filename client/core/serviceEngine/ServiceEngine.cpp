@@ -867,7 +867,7 @@ bool ServiceEngine::failedInTunnelHere(const QString &nodeId) const
     return m_ledger.tunnelNoDataHere(m_net.current().local, path::derivePathId(*n), nowMs());
 }
 
-bool ServiceEngine::recordProbeProof(const QString &nodeId, const QString &source)
+bool ServiceEngine::recordProbeProof(const QString &nodeId, const QString &source, int pingMs)
 {
     const SubscriptionNode *n = findNode(nodeId);
     if (!n || !m_net.current().usable())
@@ -875,10 +875,12 @@ bool ServiceEngine::recordProbeProof(const QString &nodeId, const QString &sourc
     const path::PathId id = path::derivePathId(*n);
     if (!m_ledger.record(m_net.current().local, id, path::PathOutcome::ProbeOk, nowMs()))
         return false;
+    m_ledger.notePing(m_net.current().local, id, pingMs, nowMs()); // the Scanner's figure: Auto orders as its list
     m_ledgerDirty = true;
-    attemptJournal(QStringLiteral("path_outcome net=%1 net_gen=%2 node=%3 rev=%4 outcome=probe_ok source=%5 state=%6")
+    attemptJournal(QStringLiteral("path_outcome net=%1 net_gen=%2 node=%3 rev=%4 outcome=probe_ok source=%5 state=%6 ping_ms=%7")
                        .arg(m_net.current().local).arg(m_net.current().generation).arg(id.id, id.revision, source,
-                            QLatin1String(path::pathStateName(m_ledger.view(m_net.current().local, id, nowMs()).state))));
+                            QLatin1String(path::pathStateName(m_ledger.view(m_net.current().local, id, nowMs()).state)))
+                       .arg(pingMs));
     return true;
 }
 

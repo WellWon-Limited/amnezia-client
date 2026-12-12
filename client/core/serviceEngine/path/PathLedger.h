@@ -117,6 +117,7 @@ struct PathView {
     int connectMs = -1;        // of the newest data ok
     int ttfbMs = -1;
     int speedMs = -1;          // measured time to proof of this strength (data: dataMs, probe: probeMs); -1 unknown
+    int pingMs = -1;           // the Scanner's figure of this path here (the ms its row shows), while a success holds; -1 none
     int failStreak = 0;
     qint64 lastFailureMs = 0;
     qint64 quarantineUntilMs = 0;
@@ -133,6 +134,8 @@ struct LedgerEntry {
     int ttfbMs = -1;
     int dataMs = -1;           // decayed average of connect + ttfb over the data oks (a real start only)
     int probeMs = -1;          // the newest probe ok's time to proof
+    int pingMs = -1;           // the Scanner's newest figure of this path here (owner question 12.12: Auto ranks probe-proven
+                               // paths as the Scanner's list does); kept with the probe proof it came with
     int failStreak = 0;
     qint64 lastFailureMs = 0;
     PathOutcome lastFailure = PathOutcome::Inconclusive;
@@ -149,6 +152,21 @@ public:
 
     const LedgerTunables &tunables() const { return m_t; }
     int size() const { return int(m_entries.size()); }
+
+    // The Scanner's figure of a path it just proved on this network (owner question 12.12: «why does the sort not use the
+    // ping»): the ms its row shows, kept beside the probe proof so Auto orders probe-proven paths as the Scanner's list.
+    // Only on an entry that holds a success of this revision; false = nothing kept.
+    bool notePing(const QString &network, const PathId &path, int pingMs, qint64 nowMs)
+    {
+        if (network.isEmpty() || !path.isValid() || pingMs < 0)
+            return false;
+        const auto it = m_entries.find(keyOf(network, path.id));
+        if (it == m_entries.end() || it->revision != path.revision || (it->probeOkMs <= 0 && it->dataOkMs <= 0))
+            return false;
+        it->pingMs = pingMs;
+        it->touchedMs = std::max(it->touchedMs, nowMs);
+        return true;
+    }
 
     // Records one attributable outcome; false = nothing recorded (inconclusive, no network, no path).
     // DataOk: connectMs (start -> tunnel up; 0 = an adopted tunnel, no start measured) + ttfbMs. ProbeOk: connectMs =
@@ -239,6 +257,8 @@ public:
             v.strength = EvidenceStrength::Probe;
             v.speedMs = e.probeMs;
         }
+        if (dataValid || probeValid)
+            v.pingMs = e.pingMs;
         v.lastSuccessMs = std::max(dataValid ? e.dataOkMs : 0, probeValid ? e.probeOkMs : 0);
         if (e.failStreak >= 2) {
             v.state = PathState::Dead;
@@ -343,7 +363,7 @@ public:
                 { QStringLiteral("n"), e.network }, { QStringLiteral("p"), e.path }, { QStringLiteral("r"), e.revision },
                 { QStringLiteral("d"), double(e.dataOkMs) }, { QStringLiteral("pr"), double(e.probeOkMs) }, { QStringLiteral("nd"), double(e.noDataMs) },
                 { QStringLiteral("c"), e.connectMs }, { QStringLiteral("t"), e.ttfbMs }, { QStringLiteral("f"), e.failStreak },
-                { QStringLiteral("dm"), e.dataMs }, { QStringLiteral("pm"), e.probeMs },
+                { QStringLiteral("dm"), e.dataMs }, { QStringLiteral("pm"), e.probeMs }, { QStringLiteral("gm"), e.pingMs },
                 { QStringLiteral("lf"), double(e.lastFailureMs) },
                 { QStringLiteral("lo"), QString::fromLatin1(pathOutcomeName(e.lastFailure)) },
                 { QStringLiteral("q"), double(e.quarantineUntilMs) }, { QStringLiteral("ru"), double(e.refusedUntilMs) },
@@ -374,6 +394,7 @@ public:
             e.ttfbMs = o.value(QStringLiteral("t")).toInt(-1);
             e.dataMs = o.value(QStringLiteral("dm")).toInt(-1);
             e.probeMs = o.value(QStringLiteral("pm")).toInt(-1);
+            e.pingMs = o.value(QStringLiteral("gm")).toInt(-1);
             e.failStreak = std::max(0, o.value(QStringLiteral("f")).toInt());
             e.lastFailureMs = qint64(o.value(QStringLiteral("lf")).toDouble());
             e.lastFailure = pathOutcomeFromName(o.value(QStringLiteral("lo")).toString());
