@@ -750,7 +750,7 @@ int main(int argc, char **argv)
         CHECK(r.last() == QLatin1String("16"));
     }
 
-    // The operator revoked a wait after it was armed. Only the due tick reports the give-up.
+    // The operator revoked a wait after it was armed: the first look ends it, before its due (review of the P2 fixes, Neon F1).
     {
         TuningStore::set({}, flags(false, true, false));
         Rig r(pool);
@@ -762,10 +762,8 @@ int main(int argc, char **argv)
         CHECK(r.eng.armFailoverRetry() == 30000);
         TuningStore::set({}, flags(false, false, false));
         bool off = false;
-        r.pass(29000);
-        CHECK(!r.eng.takeFailoverRetryDue(&off) && !off && r.eng.failoverRetryWaiting());
         r.pass(1000);
-        CHECK(!r.eng.takeFailoverRetryDue(&off) && off && !r.eng.failoverRetryEpisode());
+        CHECK(!r.eng.takeFailoverRetryDue(&off) && off && !r.eng.failoverRetryEpisode() && !r.eng.failoverRetryWaiting());
         CHECK(journalHas(r.eng.takeAttemptJournal(), "ended why=switch_off"));
         CHECK(failedAttemptIntent(true, true, r.eng.attemptAfterLiveLoss(), r.eng.failoverRetryLeft())
               == FailedAttemptIntent::DropAndResume);

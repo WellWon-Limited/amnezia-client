@@ -1558,7 +1558,24 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         if (m_wantConnected && !m_paused && m_engine.takeFailoverRetryDue(&switchedOff))
             QTimer::singleShot(0, this, [this]() { reconcile(); });
         else if (switchedOff) {
-            giveUpAttempt(m_retryFailure);
+            // Review of the P2 fixes (Neon F2, F3): the engine's "ended why=switch_off" reaches the journal now, and a
+            // phone without a physical network keeps the intent and waits for it, as syncAttempt's Wait branch does.
+            for (const QString &line : m_engine.takeAttemptJournal())
+                reliabilityEvent(line);
+            const avpn::path::FailReason reason = m_retryFailure;
+            if (avpn::failedAttemptIntent(reason == avpn::path::FailReason::NoNetwork
+                                              || reason == avpn::path::FailReason::NothingProven,
+                                          uplinkUp(), m_engine.attemptAfterLiveLoss())
+                == avpn::FailedAttemptIntent::Wait) {
+                m_busy = false;
+                m_waitUplink = true;
+                reliabilityEvent(QStringLiteral("intent_kept why=failover_retry_switch_off_no_uplink reason=%1")
+                                     .arg(QLatin1String(avpn::path::failReasonName(reason))));
+                emit notice(tr("Нет сети — подключимся, когда она появится"));
+                QTimer::singleShot(0, this, [this]() { reconcile(); });
+            } else {
+                giveUpAttempt(reason);
+            }
             emit changed();
         }
     });

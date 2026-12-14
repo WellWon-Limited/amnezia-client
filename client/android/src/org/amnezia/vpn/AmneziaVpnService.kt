@@ -1006,8 +1006,9 @@ open class AmneziaVpnService : VpnService() {
             } catch (e: Exception) {
                 if (awg == null) throw e
                 val cfg = readServiceWatchConfig()
-                if (!isActive || protocolState.value == DISCONNECTING) return@launch
+                // the switch first: with the watch off (or the app back, or a stop under way) the error goes where it went before
                 if (!TribeServiceWatch.keepRebuild(cfg, protocolState.value == RECONNECTING, isActivityConnected)) throw e
+                if (!isActive) return@launch
                 Log.w(TAG, "service_watch rebuild failed: ${e.message}")
             }
         }
