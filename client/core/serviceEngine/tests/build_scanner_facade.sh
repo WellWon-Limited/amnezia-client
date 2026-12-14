@@ -24,7 +24,7 @@ if [[ "${1:-}" == --windows ]]; then
   cp -R "$SE" "$WIN"
   ln -s "$CLIENT/core/utils" "$WORK/client/core/utils"
   for source in ServiceEngine.{cpp,h} ScanApiClient.{cpp,h} ScanMachine.h ScanPathProber.h path/PathProber.h \
-                TribeScanner.cpp tests/{path_integration,scan_path_prober,scanner_facade}_check.cpp; do
+                TribeScanner.{cpp,h} tests/{path_integration,scan_path_prober,scanner_facade}_check.cpp; do
     grep -q '^#ifn\{0,1\}def Q_OS_WIN$' "$WIN/$source" || { echo "missing Windows guard: $source"; exit 1; }
     sed -i '' -e 's/^#ifdef Q_OS_WIN$/#if 1/' -e 's/^#ifndef Q_OS_WIN$/#if 0/' "$WIN/$source"
   done

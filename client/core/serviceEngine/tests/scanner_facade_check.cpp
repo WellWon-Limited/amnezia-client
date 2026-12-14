@@ -1911,6 +1911,23 @@ static void caseTokenQuota()
     // A reply to a previous login cannot grant a token or put the new login on hold.
     const QString signedIn = w.token;
     w.engine.cur = ScanCurrent(); // no live probe beside the manifest: only its HTTP bytes are charged
+    // The delayed GET belongs to A. B has valid credentials, but must never revalidate A's stored manifest.
+    w.s->close();
+    w.run(31000);
+    const qint64 chargedBeforeGet = w.ledgerSum();
+    w.s->show();
+    w.s->retry();
+    w.run(1);
+    CHECK_EQ(w.http.last("/v1/scan/manifest").resp.status, 304);
+    w.token = QStringLiteral("other-account");
+    w.server.acceptedDeviceToken = w.token.toUtf8();
+    w.run(2000);
+    CHECK_EQ(w.http.count("/v1/scan/token"), 2);
+    CHECK_EQ(w.host.count("scan_start"), 2);
+    CHECK_EQ(w.ledgerSum() - chargedBeforeGet, w.http.last("/v1/scan/manifest").resp.bytes);
+    CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("manifest_unavailable"));
+    w.token = signedIn;
+    w.server.acceptedDeviceToken = w.token.toUtf8();
     for (int status : {429, 200}) {
         w.s->close();
         w.run(31000);
@@ -2940,6 +2957,16 @@ static void caseSpeedSample()
     CHECK(t.logsClean());
 
 #ifdef Q_OS_WIN
+    g_case = QStringLiteral("speed_cached_owner");
+    for (World *prior : {&w, &t}) { // w has a scan token, t has a speed-only token
+        const int probes = prior->liveProbes.size();
+        const int posts = prior->http.count("/v1/scan/token");
+        prior->token = QStringLiteral("other-account");
+        CHECK_EQ(sample(*prior, mib).error, QStringLiteral("no_token"));
+        CHECK_EQ(prior->liveProbes.size(), probes);
+        CHECK_EQ(prior->http.count("/v1/scan/token"), posts + 1);
+    }
+
     g_case = QStringLiteral("speed_changed_login");
     World changed;
     changed.engine.liveBase = QString::fromLatin1(kTunnelBase);

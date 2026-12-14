@@ -1062,6 +1062,14 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
         dispatch(m_m.appRequestDone(id, r.bytes, t));
         return;
     }
+#ifdef Q_OS_WIN
+    // Host caps or DNS may have completed after the HTTP reply and a change of login.
+    if (r.owner != m_api->currentTokenOwner()) {
+        dispatch(m_m.manifestUnavailable(QStringLiteral("manifest_unavailable"), t, r.bytes));
+        dispatch(m_m.appRequestDone(id, r.bytes, now()));
+        return;
+    }
+#endif
     if (r.ok && m_host && m_host->availability() == ScanHostAvailability::Unavailable) {
         // A desktop host that cannot take the scan: no start is sent; the screen says why.
         const QString reason = m_policy.forwardHostReason ? scanProcessNoScanReason(m_host->unavailableReason())
@@ -1099,6 +1107,9 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
         in.awgAddressKnown = !anyAwg || anyAddress;
         m_active.requestId = id;
         m_active.token = r.scanToken;
+#ifdef Q_OS_WIN
+        m_active.owner = r.owner;
+#endif
         m_active.tunnelBase = r.tunnelApiBase;
         m_active.directBase = r.directApiBase;
         m_active.body = r.body;
@@ -2529,8 +2540,15 @@ void TribeScanner::sampleSpeed(qint64 bytes, int timeoutMs, std::function<void(c
         return fail("no_base");
     // This scan's token while valid; else a token fetched for the samples alone (never put into the scan's
     // context: the scan's access facts and live proof stay scoped to the scan's own token, F5).
-    const bool scanTokenOk = !m_active.token.isEmpty() && m_active.tokenExpiresAtMs > now() + 60000;
-    const bool speedTokenOk = !m_speedToken.isEmpty() && m_speedTokenExpiresAtMs > now() + 60000;
+    bool scanTokenOk = !m_active.token.isEmpty() && m_active.tokenExpiresAtMs > now() + 60000;
+    bool speedTokenOk = !m_speedToken.isEmpty() && m_speedTokenExpiresAtMs > now() + 60000;
+#ifdef Q_OS_WIN
+    const QByteArray owner = m_api->currentTokenOwner();
+    if (owner.isEmpty())
+        return fail("no_token");
+    scanTokenOk = scanTokenOk && m_active.owner == owner;
+    speedTokenOk = speedTokenOk && m_speedTokenOwner == owner;
+#endif
     const bool tokenOk = scanTokenOk || speedTokenOk;
 #ifdef Q_OS_WIN
     // A throttled token request never leaves the device. Do not reserve or persist any bytes for it.
@@ -2583,6 +2601,9 @@ void TribeScanner::sampleSpeed(qint64 bytes, int timeoutMs, std::function<void(c
             return;
         }
         self->m_speedToken = token;
+#ifdef Q_OS_WIN
+        self->m_speedTokenOwner = self->m_api->currentTokenOwner();
+#endif
         self->m_speedTokenExpiresAtMs = expiresAt;
         run(token);
     });

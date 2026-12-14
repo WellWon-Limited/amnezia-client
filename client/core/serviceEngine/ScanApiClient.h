@@ -281,6 +281,9 @@ public:
         int statusManifest = 0;    // 200, 304, ... (0 = none / stored copy used offline)
         bool fromStore = false;    // the stored copy was used (304, or offline with an unexpired token)
         qint64 tokenExpiresAtMs = 0; // wall clock; 0 = unknown
+#ifdef Q_OS_WIN
+        QByteArray owner; // in-memory credential digest at the start of this fetch
+#endif
     };
     // costBytes = the machine's reservation for the manifest + token pair (the cut of BOTH requests together).
     // `cancel` (review R4): set once the screen closed - no further step of the chain starts (the token after a 304,
@@ -384,6 +387,7 @@ public:
 #ifdef Q_OS_WIN
     std::function<qint64()> tokenClock;
     qint64 tokenRetryAt() const;
+    QByteArray currentTokenOwner() const;
 #endif
     std::function<void(const QString &)> log;
     // The spacing budget of a seat release's resends (seatReleaseNext; tests shorten it).
@@ -418,10 +422,12 @@ private:
 #ifdef Q_OS_WIN
     qint64 tokenNow() const;
     void noteTokenLimit(const IScanHttp::Response &r, const QByteArray &owner);
-    bool tokenOwnerCurrent(const QByteArray &owner) const;
     QHash<QByteArray, qint64> m_tokenDeadlines;
 #endif
     struct ManifestRun;
+#ifdef Q_OS_WIN
+    bool finishIfOwnerChanged(const std::shared_ptr<ManifestRun> &run, const QByteArray &owner);
+#endif
     void manifestGet(std::shared_ptr<ManifestRun> run, bool conditional);
     void manifestToken(std::shared_ptr<ManifestRun> run);
     void manifestFinish(std::shared_ptr<ManifestRun> run);
