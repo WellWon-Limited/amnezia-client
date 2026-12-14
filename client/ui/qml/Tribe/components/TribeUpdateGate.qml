@@ -73,7 +73,7 @@ Item {
     }
 
     Rectangle { anchors.fill: parent; color: Theme.color.bg800 }
-    MouseArea { anchors.fill: parent }   // глушим клики в страницу под блокером
+    MouseArea { anchors.fill: parent; onWheel: (wheel) => wheel.accepted = true }   // глушим клики в страницу под блокером
 
     // AVPN (реш. владельца 2026-09-02): содержимое вынесено в TribeUpdateSheet — один экран
     // обновления на все случаи (обязательное и мягкое), тексты и список пунктов server-driven.

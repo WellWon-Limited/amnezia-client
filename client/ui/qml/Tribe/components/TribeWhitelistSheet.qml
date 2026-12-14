@@ -49,7 +49,7 @@ Item {
     }
 
     Rectangle { anchors.fill: parent; color: Qt.alpha(Theme.color.bg800, 0.85) }
-    MouseArea { anchors.fill: parent }   // тап мимо карточки НЕ закрывает
+    MouseArea { anchors.fill: parent; onWheel: (wheel) => wheel.accepted = true }   // тап мимо карточки НЕ закрывает
 
     Rectangle {
         id: card
