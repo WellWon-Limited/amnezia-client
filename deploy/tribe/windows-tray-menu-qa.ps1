@@ -71,4 +71,42 @@ foreach ($class in 'Shell_TrayWnd','NotifyIconOverflowWindow') {
         Start-Sleep -Milliseconds 200
     }
 }
-throw "No Tribe Quit action was accessible. Explorer buttons visited: $($visited -join ', ')."
+Write-Host "Explorer did not expose a button for the application; visited: $($visited -join ', ')."
+# On hosted Windows the taskbar can omit all notification buttons. Open this one process's real Qt tray
+# context menu via the same context-menu notification that its platform plugin receives from Explorer.
+# This exercises the installed menu/action but cannot prove visibility of the icon on a user's taskbar.
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class TribeTrayWindow {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr prev, string cls, string name);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
+    public static bool ShowContextMenu(int processId, int x, int y) {
+        IntPtr h=IntPtr.Zero;
+        while ((h=FindWindowEx(IntPtr.Zero,h,null,"QTrayIconMessageWindow"))!=IntPtr.Zero) {
+            uint pid;
+            GetWindowThreadProcessId(h,out pid);
+            if (pid==(uint)processId) {
+                return PostMessage(h,0x8000+101,(IntPtr)((x & 65535) | ((y & 65535)<<16)),(IntPtr)0x007B);
+            }
+        }
+        return false;
+    }
+}
+'@
+$screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+$x = [int]($screen.Width/2)
+$y = [int]($screen.Height/2)
+if (-not [TribeTrayWindow]::ShowContextMenu($App.Id,$x,$y)) { throw "No Qt tray window for GUI PID $($App.Id)" }
+$until = (Get-Date).AddSeconds(6)
+do {
+    Start-Sleep -Milliseconds 250
+    $quit = Get-QuitItem
+    if ($quit) {
+        Write-Host "Qt tray context notification opened actual menu item '$($quit.Current.Name)', PID $($App.Id)"
+        Click-Element $quit $false
+        return
+    }
+} while ((Get-Date) -lt $until)
+throw 'Hosted desktop did not expose a selectable Quit command from the tested GUI process.'
