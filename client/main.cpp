@@ -7,8 +7,8 @@
 #include "core/utils/osSignalHandler.h"
 #include "core/utils/migrations.h"
 #include "core/utils/appUiConfig.h"
+#include "core/utils/selfhosted/sshLibraryScope.h" // AVPN: libssh finalized after the application (Windows)
 #ifdef AVPN_ENGINE_ENABLED
-#include "core/utils/selfhosted/sshLibraryScope.h" // AVPN: libssh finalized after the application
 #include "core/serviceEngine/LaunchGuard.h" // AVPN (self-update v2): crash-loop после обновления → откат
 #endif
 #include "version.h"
