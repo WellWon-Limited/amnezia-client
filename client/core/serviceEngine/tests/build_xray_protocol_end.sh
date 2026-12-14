@@ -23,10 +23,13 @@ if [[ ${1:-} == --windows ]]; then
   # Compile the actual VpnConnection callback helpers against our local QtRO service.
   sed -n '/^void logIpcResult(/,/^} \/\/ namespace/{ /^} \/\/ namespace/!p; }' "$ROOT/client/vpnConnection.cpp" |
     sed 's/Q_OS_MACOS/AVPN_UNUSED_MACOS/g; s/Q_OS_WIN/AVPN_TEST_WIN/g' > "$GEN/connection_helpers.h"
-  sed -n '/^void VpnConnection::disconnectFromVpn()/,/^}/p' "$ROOT/client/vpnConnection.cpp" |
+  sed -n -e '/^void VpnConnection::disconnectFromVpn()/,/^}/p' -e '/^void VpnConnection::setConnectionState(/,/^}/p' "$ROOT/client/vpnConnection.cpp" |
     sed 's/Q_OS_WIN/AVPN_TEST_WIN/g' > "$GEN/disconnect.h"
   sed -n '/^        observeTunnelState(m_latch, observedTunnelOf(m_lastTunnelState), observedTunnelOf(s), errorProvesTeardown);$/,/^        if (changedState)/p' "$HERE/../AvpnEngineQml.cpp" |
     sed '1d;$d;s/Q_OS_WIN/AVPN_TEST_WIN/g' > "$GEN/terminal_effects.h"
+  sed -n '/^    void nativeStateObserved(/p' "$ROOT/client/vpnConnection.h" > "$GEN/native_state_signal.h"
+  sed -n '/^    if (ErrorCode err = m_vpnProtocol->start();/,/^    }$/ { p; /^    }$/q; }' "$ROOT/client/vpnConnection.cpp" |
+    sed 's/Q_OS_WIN/AVPN_TEST_WIN/g' > "$GEN/start_result.h"
   INC_WIN="-DAVPN_TEST_WIN -DAMNEZIA_DESKTOP"
 fi
 QTI=(-F"$QT/lib" -I"$QT/lib/QtCore.framework/Headers" -I"$QT/lib/QtNetwork.framework/Headers"
@@ -46,6 +49,14 @@ for h in "$GEN/proto/vpnProtocol.h" "$ROOT/client/core/utils/errorCodes.h" "$ROO
   "$QT/libexec/moc" "${QTI[@]}" "${INC[@]}" "$h" -o "$m"
   MOCS+=("$m")
 done
+if [[ ${1:-} == --windows ]]; then
+  {
+    echo 'struct VpnConnection : QObject { Q_OBJECT'
+    echo 'signals:'
+    cat "$GEN/native_state_signal.h"
+    echo '};'
+  } | "$QT/libexec/moc" -i -o "$GEN/native_state.moc"
+fi
 OUT="$GEN/xray_protocol_end_check"
 clang++ ${INC_WIN:-} -std=c++17 -fPIC -g -fsanitize=address -fno-omit-frame-pointer -Wall -Wno-deprecated-declarations \
   "${INC[@]}" "${QTI[@]}" \

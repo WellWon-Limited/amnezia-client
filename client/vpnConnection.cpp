@@ -536,7 +536,12 @@ void VpnConnection::connectToVpn(const QString &serverId, DockerContainer contai
     createProtocolConnections();
 
     if (ErrorCode err = m_vpnProtocol->start(); err != ErrorCode::NoError) {
+#ifdef Q_OS_WIN
+        if (!failedXrayAlreadyStopped(m_vpnProtocol.data())) // AVPN: failSession already sent Error.
+            setConnectionState(Vpn::ConnectionState::Error);
+#else
         setConnectionState(Vpn::ConnectionState::Error);
+#endif
         emit vpnProtocolError(err);
     }
 }
@@ -794,7 +799,12 @@ void VpnConnection::reconnectToVpn() {
 
     m_vpnProtocol->stop();
     if (ErrorCode err = m_vpnProtocol->start(); err != ErrorCode::NoError) {
+#ifdef Q_OS_WIN
+        if (!failedXrayAlreadyStopped(m_vpnProtocol.data())) // AVPN: failSession already sent Error.
+            setConnectionState(Vpn::ConnectionState::Error);
+#else
         setConnectionState(Vpn::ConnectionState::Error);
+#endif
         emit vpnProtocolError(err);
     }
 }
@@ -844,6 +854,7 @@ void VpnConnection::disconnectFromVpn()
         // AVPN: acknowledge the queued user stop without running the terminal route effects again.
         m_connectionState = Vpn::Disconnected;
         emit connectionStateChanged(m_connectionState);
+        emit nativeStateObserved(Vpn::Disconnected, false);
     } else
 #endif
     {
@@ -919,5 +930,14 @@ void VpnConnection::setConnectionState(Vpn::ConnectionState state) {
 #endif
 
     m_connectionState = state;
+#ifdef Q_OS_WIN
+    // AVPN: only the protocol's own failure follows endSession. A controller refusal
+    // (for example during seat acquisition) is not evidence that a tunnel ended.
+    const bool tunnelEnded = state == Vpn::Disconnected
+            || (state == Vpn::Error && sender() == m_vpnProtocol.data() && failedXrayAlreadyStopped(m_vpnProtocol.data()));
+#endif
     emit connectionStateChanged(state);
+#ifdef Q_OS_WIN
+    emit nativeStateObserved(state, tunnelEnded);
+#endif
 }

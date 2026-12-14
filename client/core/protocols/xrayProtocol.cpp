@@ -152,7 +152,19 @@ ErrorCode XrayProtocol::start()
 {
     qDebug() << "XrayProtocol::start()";
     const quint64 session = ++m_session; // AVPN: see the header
+#ifdef Q_OS_WIN
+    // AVPN: the first wait in withInterface can itself dispatch a replacement.
+    const QPointer<XrayProtocol> owner(this);
+    const auto startFailed = [owner, session](ErrorCode error) {
+        if (!owner || owner->m_session != session)
+            return ErrorCode::NoError;
+        owner->failSession(error);
+        // failSession sent Error. Keep the synchronous diagnostic only if no stop superseded it.
+        return owner && owner->connectionState() == Vpn::Error ? error : ErrorCode::NoError;
+    };
+#else
     m_sessionOpen = true;
+#endif
 
     // Inject SOCKS5 auth into the inbound before starting xray.
     // Re-uses existing credentials if the config already has them (e.g. imported config).
@@ -161,7 +173,11 @@ ErrorCode XrayProtocol::start()
         creds = amnezia::serialization::inbounds::EnsureInboundAuth(m_xrayConfig);
     } catch (const std::exception &e) {
         qCritical() << "EnsureInboundAuth failed:" << e.what();
+#ifdef Q_OS_WIN
+        return startFailed(ErrorCode::InternalError);
+#else
         return ErrorCode::InternalError;
+#endif
     }
     m_socksUser = creds.username;
     m_socksPassword = creds.password;
@@ -170,7 +186,11 @@ ErrorCode XrayProtocol::start()
     QString xrayConfigStr = QJsonDocument(m_xrayConfig).toJson(QJsonDocument::Compact);
     if (xrayConfigStr.isEmpty()) {
         qCritical() << "Xray config is empty";
+#ifdef Q_OS_WIN
+        return startFailed(ErrorCode::XrayExecutableCrashed);
+#else
         return ErrorCode::XrayExecutableCrashed;
+#endif
     }
 
     // Fix fingerprint: old configs may contain "Mozilla/5.0" which xray-core rejects.
@@ -190,8 +210,17 @@ ErrorCode XrayProtocol::start()
         qDebug() << "XrayProtocol: patched legacy inbound listen address to 127.0.0.1";
     }
 
+#ifdef Q_OS_WIN
+    const ErrorCode result = IpcClient::withInterface(
+#else
     return IpcClient::withInterface(
+#endif
             [&](QSharedPointer<IpcInterfaceReplica> iface) {
+#ifdef Q_OS_WIN
+                if (!owner || m_session != session)
+                    return ErrorCode::NoError;
+                m_sessionOpen = true; // AVPN: the service can own a core from this request onward.
+#endif
                 const QPointer<XrayProtocol> self(this); // AVPN
                 auto xrayStart = iface->xrayStart(xrayConfigStr);
                 const bool started = xrayStart.waitForFinished() && xrayStart.returnValue();
@@ -205,6 +234,10 @@ ErrorCode XrayProtocol::start()
                 return startTun2Socks(session);
             },
             []() { return ErrorCode::AmneziaServiceConnectionFailed; });
+#ifdef Q_OS_WIN
+    // AVPN: even a failed process replica can follow a successful xrayStart.
+    return result == ErrorCode::NoError ? result : startFailed(result);
+#endif
 }
 
 void XrayProtocol::stop()
@@ -385,7 +418,14 @@ ErrorCode XrayProtocol::startTun2Socks(quint64 session)
     // ended this session - the replica is dropped unstarted, the service has no child for it.
     if (!self || m_session != session)
         return ErrorCode::NoError;
+#ifdef Q_OS_WIN
+    const bool ready = process && process->waitForSource();
+    if (!self || m_session != session)
+        return ErrorCode::NoError;
+    if (!ready) {
+#else
     if (!process || !process->waitForSource()) {
+#endif
         return ErrorCode::AmneziaServiceConnectionFailed;
     }
     if (m_tun2socksReader) { // AVPN: the reader of the previous tun2socks of this session (a retry)

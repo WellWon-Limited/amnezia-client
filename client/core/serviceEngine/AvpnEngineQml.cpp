@@ -1780,8 +1780,15 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
 
     // реактивный failover + правдивый статус: реальное состояние туннеля. // AVPN
     if (m_conn) {
+#ifdef Q_OS_WIN
+        // AVPN: carry the protocol's stop fact in the same queued event as its state.
+        connect(m_conn, &VpnConnection::nativeStateObserved, this, [this](Vpn::ConnectionState state, bool tunnelEnded) {
+            applyNativeState(state, /*confirmsOwnStop=*/false, tunnelEnded);
+        }, Qt::QueuedConnection);
+#else
         connect(m_conn, &VpnConnection::connectionStateChanged,
                 this, &AvpnEngineQml::onConnectionStateChanged, Qt::QueuedConnection);
+#endif
         // AVPN: протокол-уровневые ошибки (ErrorCode) идут отдельным сигналом — раньше терялись.
         connect(m_conn, &VpnConnection::vpnProtocolError,
                 this, &AvpnEngineQml::onVpnProtocolError, Qt::QueuedConnection);
@@ -6507,14 +6514,18 @@ void AvpnEngineQml::onConnectionStateChanged(Vpn::ConnectionState s) // AVPN
     applyNativeState(s, /*confirmsOwnStop=*/false);
 }
 
-void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnStop)
+void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnStop, [[maybe_unused]] bool windowsTunnelEnded)
 {
     // Review E2 of 18.11: an event of an older leg (a duplicate error, a late answer) is dropped before any state
     // changes; a confirmed teardown of that older tunnel still frees what was held for its stop.
     if (m_engine.nativeEventStale(m_tunnel.nativeLegSeen())) {
         reliabilityEvent(QStringLiteral("native_event_stale state=%1 native_leg=%2 leg=%3")
                              .arg(int(s)).arg(m_tunnel.nativeLegSeen()).arg(m_engine.attemptLeg()));
+#ifdef Q_OS_WIN
+        if (windowsTunnelEnded) {
+#else
         if (s == Vpn::Disconnected) {
+#endif
             syncControlPlaneEdge(false);
             m_tunnel.upstreamTunnelDown(/*endsSession=*/false); // an older tunnel's stop: frees what it held, ends nothing
         }
@@ -6585,12 +6596,7 @@ void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnSto
         ourStopPendingBefore = m_latch.awaitingStopConfirm; // review R2: read before the state clears the latch
         observeTunnelState(m_latch, observedTunnelOf(m_lastTunnelState), observedTunnelOf(s), errorProvesTeardown);
 #ifdef Q_OS_WIN
-        // AVPN: Windows Xray ends its session with Error alone. Release the seat before
-        // onTunnelError can start the next leg. A preflight refusal has no native transition.
-        const bool xrayEnded = s == Vpn::Error && avpn::isXrayProto(m_tunnel.lastUpProto())
-                && (m_lastTunnelState == Vpn::Connected || m_lastTunnelState == Vpn::Connecting
-                    || m_lastTunnelState == Vpn::Reconnecting || m_lastTunnelState == Vpn::Disconnecting);
-        if (s == Vpn::Disconnected || xrayEnded) {
+        if (windowsTunnelEnded) {
 #else
         if (s == Vpn::Disconnected) {
 #endif
