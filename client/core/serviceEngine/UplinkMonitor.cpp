@@ -25,6 +25,7 @@
 #include <windows.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
+#include <QNetworkInterface>
 #include <atomic>
 #include <cstring>
 #include <vector>
@@ -242,6 +243,20 @@ WinAppPathFacts readWinAppPathFacts(quint64 *luidOut)
     return f;
 }
 } // namespace
+
+bool UplinkMonitor::winTunnelAdapterUp()
+{
+    // AWG can be up before its routes and DNS are ready. Xray uses a separate Wintun adapter.
+    quint64 luid = 0;
+    if (readWinAppPathFacts(&luid).adapterUp)
+        return true;
+    for (const auto &adapter : QNetworkInterface::allInterfaces()) {
+        if (adapter.flags().testFlag(QNetworkInterface::IsUp)
+            && adapter.humanReadableName().compare(QStringLiteral("tun2"), Qt::CaseInsensitive) == 0)
+            return true;
+    }
+    return false;
+}
 
 void UplinkMonitor::startAppPath()
 {

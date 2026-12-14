@@ -2,6 +2,10 @@
 #include "ScanBudget.h" // attachPathProber: the Scanner's price of a probe
 #include "TransportPick.h" // the Doctor's alternatives: exit RTT order (display/measurement only)
 
+#ifdef Q_OS_WIN
+#include "RestoreAfterUpdate.h"
+#endif
+
 #ifdef Q_OS_ANDROID
 #include "platforms/android/android_controller.h" // AVPN: адопт снапшота статуса (рассинхрон после фона)
 #include "platforms/android/avpn_selfupdate_android.h" // AVPN (2026-11-16): site APK self-update
@@ -645,6 +649,10 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // использования (переустановка на iOS стирает QSettings → без этого новый триал и потеря
     // оплаченных дней). Один блокирующий Keychain-раунд ~мс со сторожем; не-Apple — no-op.
     IdentityAnchor::syncAtStartup();
+#ifdef Q_OS_WIN
+    // Snapshot before cached config or other startup events can write this run's journal.
+    const bool hadEngineSettings = QSettings().contains(QStringLiteral("avpn/reliabilityLog"));
+#endif
 
     // AVPN Scanner (lane L6b): the engine interface of the coordinator and the switch-gated probe host exist
     // from the start (the coordinator is attached by coreController); the switches are read again on every
@@ -1980,7 +1988,36 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // прокручивает чужие события (таймеры/фокус) на недостроенном дереве → re-entrancy SIGSEGV
     // (QQuickItem::setFocus). 1200мс гарантируют, что окно показано и loop простаивает (как при
     // пользовательском start()). Идемпотентно (m_bootstrapped). // AVPN
+#ifdef Q_OS_WIN
+    {
+        // AVPN: consume the version transition even when restoration is disabled.
+        QSettings settings;
+        const auto key = QStringLiteral("AvpnIntent/lastRunVersion");
+        const auto current = QStringLiteral(APP_VERSION);
+        const auto previous = settings.value(key);
+        settings.setValue(key, current);
+        settings.sync();
+        const bool recorded = settings.status() == QSettings::NoError;
+        QTimer::singleShot(1200, this, [this, previous, current, recorded, hadEngineSettings] {
+            bootstrap();
+            if (!recorded || previous.toString() == current)
+                return;
+            const bool switchOn = avpn::TuningStore::flag(QStringLiteral("restore_after_update"), true);
+            const bool intentOn = QSettings().value(QStringLiteral("AvpnIntent/on"), false).toBool();
+            const auto activity = modeActivity();
+            const bool idle = m_conn && m_intentSerial == 0 && !m_userIntentKnown
+                && m_engine.state() == avpn::EngineState::Disconnected && !m_engine.attemptRunning()
+                && !activity.wantConnected && !activity.operationInFlight && !activity.preparingStart
+                && !activity.paused && !m_liveSessionPending;
+            const bool tunnelPresent = activity.tunnel != ModeTunnel::Down && activity.tunnel != ModeTunnel::NotObserved;
+            if (avpn::shouldRestoreAfterUpdate(previous, current, hadEngineSettings, switchOn, intentOn, idle, tunnelPresent)
+                && !UplinkMonitor::winTunnelAdapterUp())
+                start();
+        });
+    }
+#else
     QTimer::singleShot(1200, this, &AvpnEngineQml::bootstrap);
+#endif
 
 #if defined(Q_OS_MACOS) && !defined(MACOS_NE)
     // AVPN (BUG-6, адопция при перезапуске GUI): демон держит туннель через выход GUI — спросить
