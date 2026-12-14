@@ -26,11 +26,11 @@ jobs:
           from pathlib import Path
           import subprocess
           repo = 'WellWon-Limited/amnezia-client'
-          sha = 'e788b8cf1c82f495ef1177f8bfc749b05f24525d'
+          sha = '4c6e4e6b53a2c3b7c7a593b6726eda23efe27250'
           def api(path):
               return json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}/{path}']))
-          lines = [('49267944636','tribe-windows7.yml','windows7_x64','legacy'),
-                   ('49267944034','tribe-windows.yml','windows_x64','modern')]
+          lines = [('49281320444','tribe-windows7.yml','windows7_x64','legacy'),
+                   ('49281320306','tribe-windows.yml','windows_x64','modern')]
           for run, workflow, suffix, kind in lines:
               meta = api(f'actions/runs/{run}')
               assert meta['head_sha'] == sha and meta['path'] == '.github/workflows/'+workflow
