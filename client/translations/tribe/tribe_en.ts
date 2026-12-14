@@ -1983,6 +1983,7 @@ A gift for every friend!</translation>
     </message>
     <message>
         <location line="+11"/>
+        <location filename="../../ui/qml/Tribe/ScanTexts.qml" line="+260"/>
         <source>Повторить</source>
         <translation>Retry</translation>
     </message>
@@ -2086,7 +2087,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>ScanTexts</name>
     <message>
-        <location filename="../../ui/qml/Tribe/ScanTexts.qml" line="+14"/>
+        <location filename="../../ui/qml/Tribe/ScanTexts.qml" line="-246"/>
         <location line="+62"/>
         <source>Сканер</source>
         <translation>Scanner</translation>
@@ -2424,13 +2425,13 @@ You can attach a photo or video.</translation>
         <translation>No other server answers for you right now — staying on the current one</translation>
     </message>
     <message>
-        <location line="+106"/>
+        <location line="+109"/>
         <source>ru</source>
         <comment>plural rule of this translation: ru (one/few/many) or en (one/other)</comment>
         <translation>en</translation>
     </message>
     <message>
-        <location line="-200"/>
+        <location line="-203"/>
         <source>Подключаться к VPN можно как обычно, а Сканеру нужна обновлённая служба.</source>
         <translation>You can connect to the VPN as usual, but the Scanner needs the updated service.</translation>
     </message>
@@ -3572,7 +3573,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5225"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5379"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Label «%1» — measurement WITHOUT our tunnel. Turn off Tribe VPN first.</translation>
     </message>
@@ -3672,7 +3673,7 @@ You can attach a photo or video.</translation>
         <translation>Report sent to developer ✓</translation>
     </message>
     <message>
-        <location line="-3491"/>
+        <location line="-3612"/>
         <source>Предыдущей версии для возврата нет</source>
         <translation>There is no previous version to go back to</translation>
     </message>
@@ -3688,12 +3689,12 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+163"/>
-        <location line="+5063"/>
+        <location line="+5196"/>
         <source>Готово, перезапускаем приложение…</source>
         <translation>Done, restarting the app…</translation>
     </message>
     <message>
-        <location line="-5043"/>
+        <location line="-5176"/>
         <source>Обновление внутри приложения тут недоступно</source>
         <translation>In-app updates are not available here</translation>
     </message>
@@ -3768,7 +3769,12 @@ You can attach a photo or video.</translation>
         <translation>“%1” recently did not work on this network — connected via “%2”</translation>
     </message>
     <message>
-        <location line="+39"/>
+        <location line="+32"/>
+        <source>Пока не нашли рабочий сервер в этой сети — продолжаем искать, VPN включится сам</source>
+        <translation>No working server found on this network yet — still searching, the VPN will turn on by itself</translation>
+    </message>
+    <message>
+        <location line="+25"/>
         <source>Выбранный сервер сейчас не работает в этой сети — выберите другой или «Авто»</source>
         <translation>The selected server does not work on this network right now — choose another one or “Auto”</translation>
     </message>
@@ -3779,12 +3785,12 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+1"/>
-        <location line="+4449"/>
+        <location line="+4564"/>
         <source>В выбранном режиме нет ни одного сервера — включите режим «Авто»</source>
         <translation>There is no server in the selected mode — switch to “Auto”</translation>
     </message>
     <message>
-        <location line="-4446"/>
+        <location line="-4561"/>
         <source>Нет сети — подключитесь, когда она появится</source>
         <translation>No network — connect when it is back</translation>
     </message>
@@ -3799,7 +3805,7 @@ You can attach a photo or video.</translation>
         <translation>No working server was found on this network — check the network and try again</translation>
     </message>
     <message>
-        <location line="+606"/>
+        <location line="+709"/>
         <source>Отправляем…</source>
         <translation>Sending…</translation>
     </message>
@@ -3895,7 +3901,7 @@ You can attach a photo or video.</translation>
         <translation>baseline and amnezia see the same egress (%1) — looks like the VPN wasn&apos;t off during the baseline measurement</translation>
     </message>
     <message>
-        <location line="+1176"/>
+        <location line="+1188"/>
         <location line="+330"/>
         <location line="+1194"/>
         <source>Служба VPN установлена, но не запустилась</source>
@@ -3943,8 +3949,8 @@ You can attach a photo or video.</translation>
         <translation>This server is unavailable right now — connecting another one</translation>
     </message>
     <message>
-        <location line="-4470"/>
-        <location line="+4482"/>
+        <location line="-4603"/>
+        <location line="+4615"/>
         <source>Нет сети — подключимся, когда она появится</source>
         <translation>No network — we will connect when it is back</translation>
     </message>
@@ -4244,32 +4250,32 @@ You can attach a photo or video.</translation>
     <message>
         <location line="-701"/>
         <source>текст</source>
-        <translation type="unfinished"></translation>
+        <translation>text</translation>
     </message>
     <message>
         <location line="+1"/>
         <source>лог</source>
-        <translation type="unfinished"></translation>
+        <translation>log</translation>
     </message>
     <message>
         <location line="+1"/>
         <source>отчёт для разработчиков</source>
-        <translation type="unfinished"></translation>
+        <translation>developer report</translation>
     </message>
     <message>
         <location line="+4"/>
         <source>%1 на %2</source>
-        <translation type="unfinished"></translation>
+        <translation>%1 for %2</translation>
     </message>
     <message>
         <location line="+4"/>
         <source>Более ранний отчёт от %1 не доставлен: сервер ответил %2; доставлено: %3.</source>
-        <translation type="unfinished"></translation>
+        <translation>An earlier report from %1 was not delivered: the server answered %2; delivered: %3.</translation>
     </message>
     <message>
         <location line="+3"/>
         <source>ничего</source>
-        <translation type="unfinished"></translation>
+        <translation>nothing</translation>
     </message>
     <message>
         <location line="+564"/>
