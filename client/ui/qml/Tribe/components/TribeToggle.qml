@@ -12,13 +12,14 @@ Switch {
     id: control
     implicitWidth: 46
     implicitHeight: 26
-    containmentMask: QtObject {
-        function contains(point: point): bool {
-            const dx = Math.max(0, Theme.tap.min - control.width) / 2
-            const dy = Math.max(0, Theme.tap.min - control.height) / 2
-            return point.x >= -dx && point.x < control.width + dx
-                && point.y >= -dy && point.y < control.height + dy
-        }
+    // The enlarged touch target. Qt Switch ignores presses outside its drawn bounds even with a mask.
+    MouseArea {
+        z: 1
+        anchors.fill: parent
+        anchors.leftMargin: Theme.tap.margin(control.width); anchors.rightMargin: anchors.leftMargin
+        anchors.topMargin: Theme.tap.margin(control.height); anchors.bottomMargin: anchors.topMargin
+        enabled: control.enabled
+        onClicked: { control.toggle(); control.toggled() }
     }
 
     // взводится через короткий таймер после построения + первой раскладки (ширина уже известна) →
