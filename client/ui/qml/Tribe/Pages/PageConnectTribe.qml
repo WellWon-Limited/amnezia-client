@@ -289,10 +289,24 @@ PageType {
     // верх съезжает под чёлку, и «чинится» только после пересоздания страницы (смена вкладки).
     readonly property real safeTop: Math.max(PageController.safeAreaTopMargin, SafeArea.margins.top)
 
+    TextMetrics {
+        id: orbLabelMetrics
+        font.family: Theme.font.display
+        font.weight: Theme.font.wBold
+        font.pixelSize: 100
+        text: "Disconnecting…" // Widest orb label. Orb labels are not translated.
+    }
+
+    // s >= 10 * advanceWidth / (100 * uiScale * fitScale * boxWidth), plus 5% for pixel rounding.
+    readonly property real orbMin: orbLabelMetrics.advanceWidth > 0
+        ? Math.min(1, Math.max(Theme.scene.orbFloor, 1.05 * 10 * orbLabelMetrics.advanceWidth
+                               / (100 * Theme.uiScale * Theme.fitScale * 0.88 * 2 * Theme.scene.sphereR)))
+        : Math.min(1, Theme.scene.orbFloor)
+
     // Measure both ends without reading the position of any bottom-anchored item.
     readonly property real topH: autoVpnCard.y + autoVpnCard.height
     readonly property real bottomH: statusSlot.height + Theme.scene.gap + bottomBlock.height + bottomBlock.anchors.bottomMargin
-    readonly property real minOrbH: 2 * Theme.scene.sphereR * Theme.scene.orbFloor
+    readonly property real minOrbH: 2 * Theme.scene.sphereR * root.orbMin
     readonly property real minFitH: topH + minOrbH + bottomH
     readonly property bool homeScrolls: minFitH > root.height
 
@@ -301,10 +315,10 @@ PageType {
     readonly property real sceneTop: topH + Math.min(Theme.scene.gap, orbGapLimit)
     readonly property real sceneBottom: statusSlot.y - Math.min(Theme.scene.captionGap, orbGapLimit)
     // Test the full span before hiding the two outer rings and glow, then fit only the sphere.
-    readonly property bool orbCompact: (sceneBottom - sceneTop) / (Theme.scene.ringR + Theme.scene.sphereR) < 0.4
+    readonly property bool orbCompact: (sceneBottom - sceneTop) / (Theme.scene.ringR + Theme.scene.sphereR) < Math.max(0.4, root.orbMin)
     readonly property real orbSpan: orbCompact ? 2 * Theme.scene.sphereR : Theme.scene.ringR + Theme.scene.sphereR
     readonly property real orbFit: (sceneBottom - sceneTop) / orbSpan
-    readonly property real orbScale: Math.min(1, Math.max(Theme.scene.orbFloor, orbFit))
+    readonly property real orbScale: Math.min(1, Math.max(root.orbMin, orbFit))
     // Anchor the sphere at the band bottom and centre the visible span when there is spare room.
     readonly property real orbCenterY: sceneBottom - Theme.scene.sphereR * orbScale
                                       - Math.max(0, sceneBottom - sceneTop - orbSpan * orbScale) / 2
@@ -1175,7 +1189,8 @@ PageType {
         Rectangle {
             id: serverCard
             visible: !updateCard.shouldShow
-            width: parent.width; implicitHeight: 80; height: 80
+            width: parent.width
+            implicitHeight: Math.max(80, textCol.implicitHeight + 2 * Theme.space.xs); height: implicitHeight
             radius: 24
             color: Qt.rgba(0x1E/255, 0x29/255, 0x3B/255, 0.40)
             border.width: 1; border.color: Qt.rgba(0x33/255, 0x41/255, 0x55/255, 0.5)
@@ -1412,19 +1427,13 @@ PageType {
                             color: root.slate500
                             font.family: Theme.font.mono; font.pixelSize: Theme.font.micro
                         }
-                        // The person's chosen server did not work on this network and the card names the node CONNECTED now
-                        // (currentNode.choiceNodeId / choiceName / choiceIsShown from the engine): one yellow line.
-                        // The cluster's two rows stand beside the name and the badge row. Below the badge row this line
-                        // runs under the cluster on one line; without a badge row it is the second line, the ms row, so it
-                        // keeps the text column and wraps to two lines (android1 D4: it ran under «184 ms», shot 29)
+                        // Let the card grow to show the full fallback warning below the badges.
                         Text {
                             width: subRow.visible ? infoCol.width : parent.width
                             visible: root.choiceElsewhere
                             text: qsTr("%1 в этой сети не отвечает").arg(String(root.curNode.choiceName || ""))
                             textFormat: Text.PlainText
                             wrapMode: Text.Wrap
-                            maximumLineCount: subRow.visible ? 1 : 2
-                            elide: Text.ElideRight
                             color: Theme.color.warning
                             font.family: Theme.font.body; font.pixelSize: Theme.font.caption
                         }

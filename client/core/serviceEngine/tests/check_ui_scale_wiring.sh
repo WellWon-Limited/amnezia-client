@@ -18,11 +18,17 @@ check Tribe/Theme.qml 'return inset / theme.fitScale'
 check Tribe/Theme.qml 'orbFloor: 0.25'
 check Tribe/Pages/PageConnectTribe.qml 'readonly property bool homeScrolls: minFitH > root.height'
 check Tribe/Pages/PageConnectTribe.qml 'interactive: root.homeScrolls'
-check Tribe/Pages/PageConnectTribe.qml 'orbCompact: (sceneBottom - sceneTop) / (Theme.scene.ringR + Theme.scene.sphereR) < 0.4'
+check Tribe/Pages/PageConnectTribe.qml 'orbCompact: (sceneBottom - sceneTop) / (Theme.scene.ringR + Theme.scene.sphereR) < Math.max(0.4, root.orbMin)'
 check Tribe/Pages/PageConnectTribe.qml 'orbSpan: orbCompact ? 2 * Theme.scene.sphereR : Theme.scene.ringR + Theme.scene.sphereR'
 check Tribe/Pages/PageConnectTribe.qml 'visible: !root.orbCompact'
 check Tribe/Pages/PageConnectTribe.qml 'orbFit: (sceneBottom - sceneTop) / orbSpan'
-check Tribe/Pages/PageConnectTribe.qml 'orbScale: Math.min(1, Math.max(Theme.scene.orbFloor, orbFit))'
+sed -n '/id: orbLabelMetrics/,/}/p' Tribe/Pages/PageConnectTribe.qml | grep -Fq 'text: "Disconnecting…"' || {
+    echo "Missing widest orb label in orbLabelMetrics" >&2
+    exit 1
+}
+check Tribe/Pages/PageConnectTribe.qml 'readonly property real orbMin: orbLabelMetrics.advanceWidth > 0'
+check Tribe/Pages/PageConnectTribe.qml 'minOrbH: 2 * Theme.scene.sphereR * root.orbMin'
+check Tribe/Pages/PageConnectTribe.qml 'orbScale: Math.min(1, Math.max(root.orbMin, orbFit))'
 check Tribe/Pages/PageConnectTribe.qml 'minimumPixelSize: Math.ceil(10 / (Theme.uiScale * Theme.fitScale * root.orbScale))'
 check Tribe/Pages/PageConnectTribe.qml 'font.pixelSize: Math.max(Theme.fontSize(26), minimumPixelSize)'
 check Tribe/Pages/PageConnectTribe.qml 'width: sphere.width * 0.88'
