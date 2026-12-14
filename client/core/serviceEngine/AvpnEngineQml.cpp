@@ -11145,7 +11145,12 @@ void AvpnEngineQml::refreshRuSitesDirectNow(const QString &st)
         if (avpn::adoptedSplitNeedsReapply(true, connected, adopted, own, avpn::RuSplitAppliedStore::get(), would,
                                            m_adoptSplitReapplyAsked, avpn::directSplitAppliedRevision(text), list.revision)) {
             m_adoptSplitReapplyAsked = true;
-            qInfo("[AVPN bypass] adopted session: RU split settings or list changed - restarting it once");
+            const bool appliedOn = avpn::RuSplitAppliedStore::get() == avpn::RuSplitApplied::Applied;
+            if (appliedOn != would)
+                qInfo("[AVPN bypass] adopted session: its RU split (%s) differs from the switches (%s) - restarting it once",
+                      appliedOn ? "on" : "off", would ? "on" : "off");
+            else
+                qInfo("[AVPN bypass] adopted session: its RU list differs from the current list - restarting it once");
             QTimer::singleShot(0, this, [this] { reapplyBypass(); });
         }
     } else if (!(connected && adopted)) {

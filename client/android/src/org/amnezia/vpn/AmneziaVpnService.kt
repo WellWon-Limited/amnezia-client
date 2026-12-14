@@ -193,17 +193,14 @@ open class AmneziaVpnService : VpnService() {
         val died: () -> Unit = { actionMessageHandler.post { unregisterClient(client, messenger) } }
         messenger = IpcMessenger(client, name, onDeadObjectException = died)
         val death = IBinder.DeathRecipient { died() }
-        var linked = false
-        clientMessengers.register(client, messenger) {
-            if (linked) client.binder.unlinkToDeath(death, 0)
-        }
+        // linked before it is visible: a client already dead never counts as registered (review, Neon F1)
         try {
             client.binder.linkToDeath(death, 0)
-            linked = true
         } catch (_: RemoteException) {
-            unregisterClient(client, messenger)
+            unregisterClient(client) // an earlier registration of the same binder is dead too
             return
         }
+        clientMessengers.register(client, messenger) { client.binder.unlinkToDeath(death, 0) }
         Log.d(TAG, "Messenger client '$name' was registered")
         if (name == ACTIVITY_MESSENGER_NAME) serviceWatch.appSeen(SystemClock.elapsedRealtime())
         if (buildingSeq != 0) messenger.send { tunnelBuildMessage(TUNNEL_BUILDING, buildingSeq, buildingLeg) }

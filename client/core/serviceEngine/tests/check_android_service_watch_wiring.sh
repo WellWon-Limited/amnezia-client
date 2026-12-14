@@ -18,7 +18,9 @@ body registerClient | grep -Fq 'client.binder.unlinkToDeath(death, 0)'
 body registerClient | grep -Fq 'onDeadObjectException = died'
 body registerClient | grep -Fq 'IBinder.DeathRecipient { died() }'
 body registerClient | grep -Fq 'actionMessageHandler.post { unregisterClient(client, messenger) }'
-body registerClient | grep -A1 'catch (_: RemoteException)' | grep -Fq 'unregisterClient(client, messenger)'
+body registerClient | grep -A1 'catch (_: RemoteException)' | grep -Fq 'unregisterClient(client)'
+reg="$(body registerClient)"
+[ "$(printf '%s\n' "$reg" | grep -nF 'client.binder.linkToDeath(death, 0)' | cut -d: -f1)" -lt "$(printf '%s\n' "$reg" | grep -nF 'clientMessengers.register(client, messenger)' | cut -d: -f1)" ]
 grep -F 'Action.UNREGISTER_CLIENT ->' "$svc" | grep -Fq 'unregisterClient(it)'
 body unregisterClient | grep -Fq 'serviceWatch.appSeen(SystemClock.elapsedRealtime())'
 body unregisterClient | grep -Fq '!isActivityConnected) launchSendingStatistics()'
