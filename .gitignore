@@ -152,3 +152,4 @@ DeveloperIdInstallerCertificate.p12
 # AVPN: мусорные артефакты (не тащить в дерево)
 aqtinstall.log
 client/VPN/
+__pycache__/

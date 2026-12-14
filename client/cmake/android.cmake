@@ -72,11 +72,37 @@ set_property(TARGET ${PROJECT} APPEND PROPERTY QT_ANDROID_EXTRA_LIBS
 
 set(APP_ANDROID_PACKAGE_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/android)
 
-if(APP_ANDROID_MAX_SDK)
+# AVPN: activate the marked call sites only in the staged development source.
+# The normal Gradle source tree has no references to the development classes.
+string(TOLOWER "$ENV{AVPN_DEV_TOOLS}" _avpn_android_dev)
+if((AVPN_DEV_TOOLS AND NOT _avpn_android_dev MATCHES "^(1|true|on)$") OR
+   (NOT AVPN_DEV_TOOLS AND _avpn_android_dev MATCHES "^(1|true|on)$"))
+    message(FATAL_ERROR "AVPN_DEV_TOOLS changed: configure Android in a fresh build directory")
+endif()
+if(APP_ANDROID_MAX_SDK OR AVPN_DEV_TOOLS)
     set(APP_ANDROID_PACKAGE_SOURCE_DIR ${CMAKE_CURRENT_BINARY_DIR}/android-package-source)
     file(REMOVE_RECURSE ${APP_ANDROID_PACKAGE_SOURCE_DIR})
     file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/android/ DESTINATION ${APP_ANDROID_PACKAGE_SOURCE_DIR})
+    # The staged copy is made at configure time: any edit under android/ must restage it (review, Sol F3).
+    file(GLOB_RECURSE _avpn_android_staged LIST_DIRECTORIES false CONFIGURE_DEPENDS
+        RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/android" "${CMAKE_CURRENT_SOURCE_DIR}/android/*")
+    list(FILTER _avpn_android_staged EXCLUDE REGEX "(^|/)(build|\\.gradle|\\.cxx|__pycache__)/")
+    list(TRANSFORM _avpn_android_staged PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/android/")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_avpn_android_staged})
+endif()
 
+if(AVPN_DEV_TOOLS)
+    foreach(path IN ITEMS src/org/amnezia/vpn/AmneziaVpnService.kt xray/src/main/kotlin/Xray.kt)
+        file(READ "${APP_ANDROID_PACKAGE_SOURCE_DIR}/${path}" original)
+        string(REPLACE "// AVPN_DEV_TOOLS " "" activated "${original}")
+        if(activated STREQUAL original)
+            message(FATAL_ERROR "Missing development hooks in ${path}")
+        endif()
+        file(WRITE "${APP_ANDROID_PACKAGE_SOURCE_DIR}/${path}" "${activated}")
+    endforeach()
+endif()
+
+if(APP_ANDROID_MAX_SDK)
     set(manifest_path ${APP_ANDROID_PACKAGE_SOURCE_DIR}/AndroidManifest.xml)
     set(manifest_anchor "android:installLocation=\"auto\">")
     file(READ ${manifest_path} manifest_contents)
