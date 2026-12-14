@@ -770,14 +770,16 @@ public:
                 if (m_checkAfterScan)
                     startReportCheck(s);
             } else {
-                if (m_rows.isEmpty())
+                if (m_rows.isEmpty()) {
                     loadCached(o.cached, now);
+                }
+                QString reason = QStringLiteral("cooldown");
 #ifdef Q_OS_WIN
-                if (now < m_tokenRetryAt)
-                    toNoScan(QStringLiteral("token_rate_limited"), now, s);
-                else
+                if (now < m_tokenRetryAt) {
+                    reason = QStringLiteral("token_rate_limited");
+                }
 #endif
-                    toNoScan(QStringLiteral("cooldown"), now, s);
+                toNoScan(reason, now, s);
             }
             finishStep(s, now);
             return s;
