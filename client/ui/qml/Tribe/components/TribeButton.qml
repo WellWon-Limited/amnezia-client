@@ -10,7 +10,7 @@ AbstractButton {
     id: control
 
     containmentMask: QtObject {
-        function contains(point) {
+        function contains(point: point): bool {
             const dx = Math.max(0, Theme.tap.min - control.width) / 2
             const dy = Math.max(0, Theme.tap.min - control.height) / 2
             return point.x >= -dx && point.x < control.width + dx

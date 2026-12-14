@@ -26,6 +26,9 @@ check Tribe/Pages/PageConnectTribe.qml 'width: sphere.width * 0.88'
 check Tribe/Pages/PageAccountTribe.qml 'Layout.minimumWidth: Layout.preferredWidth'
 check Tribe/Pages/PageAccountTribe.qml 'width: Math.max(34, Theme.tap.min); height: 24'
 check Tribe/Theme.qml 'Math.ceil((Qt.platform.os === "android" ? 48 : 44) / theme.uiScale)'
+check Tribe/components/TribeButton.qml 'function contains(point: point): bool'
+check Tribe/components/TribeToggle.qml 'function contains(point: point): bool'
+check Tribe/components/TribeTransportSelector.qml 'function contains(point: point): bool'
 for page in Connect Scanner Servers Account Support Referral Locations Notifications NotificationDetail Legal Admin Onboarding; do
     check "Tribe/Pages/Page${page}Tribe.qml" 'Theme.page.margin(root.width)'
 done

@@ -81,7 +81,7 @@ Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 containmentMask: QtObject {
-                    function contains(point) {
+                    function contains(point: point): bool {
                         const dx = Math.max(0, Theme.tap.min - segment.width) / 2
                         const dy = Math.max(0, Theme.tap.min - segment.height) / 2
                         return point.x >= -dx && point.x < segment.width + dx
