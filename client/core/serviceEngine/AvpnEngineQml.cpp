@@ -6584,7 +6584,16 @@ void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnSto
         // profile refused before the core started) proves nothing new and asks for no status (D4 of 16.11).
         ourStopPendingBefore = m_latch.awaitingStopConfirm; // review R2: read before the state clears the latch
         observeTunnelState(m_latch, observedTunnelOf(m_lastTunnelState), observedTunnelOf(s), errorProvesTeardown);
+#ifdef Q_OS_WIN
+        // AVPN: Windows Xray ends its session with Error alone. Release the seat before
+        // onTunnelError can start the next leg. A preflight refusal has no native transition.
+        const bool xrayEnded = s == Vpn::Error && avpn::isXrayProto(m_tunnel.lastUpProto())
+                && (m_lastTunnelState == Vpn::Connected || m_lastTunnelState == Vpn::Connecting
+                    || m_lastTunnelState == Vpn::Reconnecting || m_lastTunnelState == Vpn::Disconnecting);
+        if (s == Vpn::Disconnected || xrayEnded) {
+#else
         if (s == Vpn::Disconnected) {
+#endif
             syncControlPlaneEdge(false);   // E10: the stored edge again before the release goes out directly
             if (m_configSvc)
                 m_configSvc->noteTunnelDown(); // lane C: the direct route is observable again - asked once

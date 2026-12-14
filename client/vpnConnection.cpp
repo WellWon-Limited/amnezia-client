@@ -94,13 +94,11 @@ void withInterfaceNow(Func func)
 #endif
 }
 #ifdef Q_OS_WIN
-// AVPN: failSession has already ended this Xray and Error queued its route cleanup. Do not
-// turn replacing it into a second Disconnected callback (the controller only masks its signal).
-void stopForReplacement(VpnProtocol *protocol)
+// AVPN: failSession has already ended this Xray and Error queued its route cleanup.
+// A start error reported only by VpnConnection still needs the actual protocol stop.
+bool failedXrayAlreadyStopped(VpnProtocol *protocol)
 {
-    if (dynamic_cast<XrayProtocol *>(protocol) && protocol->connectionState() == Vpn::Error)
-        return;
-    protocol->stop();
+    return dynamic_cast<XrayProtocol *>(protocol) && protocol->connectionState() == Vpn::Error;
 }
 #endif
 } // namespace
@@ -499,7 +497,8 @@ void VpnConnection::connectToVpn(const QString &serverId, DockerContainer contai
         // любой асинхронный Disconnected по-прежнему доходит.
         m_swallowTransitionalDisconnected = true;
 #ifdef Q_OS_WIN
-        stopForReplacement(m_vpnProtocol.data()); // AVPN
+        if (!failedXrayAlreadyStopped(m_vpnProtocol.data())) // AVPN
+            m_vpnProtocol->stop();
 #else
         m_vpnProtocol->stop();
 #endif
@@ -840,7 +839,16 @@ void VpnConnection::disconnectFromVpn()
                           });
 #endif
 
-    m_vpnProtocol->stop();
+#ifdef Q_OS_WIN
+    if (failedXrayAlreadyStopped(m_vpnProtocol.data())) {
+        // AVPN: acknowledge the queued user stop without running the terminal route effects again.
+        m_connectionState = Vpn::Disconnected;
+        emit connectionStateChanged(m_connectionState);
+    } else
+#endif
+    {
+        m_vpnProtocol->stop();
+    }
 
 #if !defined(Q_OS_ANDROID) && !defined(AMNEZIA_DESKTOP)
     m_vpnProtocol->deleteLater();

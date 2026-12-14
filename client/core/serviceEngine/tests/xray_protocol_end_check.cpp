@@ -551,6 +551,112 @@ static void windowsDnsCallback(FakeService &svc)
     svc.onCall = nullptr;
 }
 
+// Only the surrounding controller is a stand-in. Run the actual disconnect command.
+struct VpnConnection {
+    QSharedPointer<VpnProtocol> m_vpnProtocol;
+    Vpn::ConnectionState m_connectionState = Vpn::Connecting;
+    QList<Vpn::ConnectionState> states;
+    void connectionStateChanged(Vpn::ConnectionState state) { states.append(state); }
+    void setConnectionState(Vpn::ConnectionState state)
+    {
+        if (state == Vpn::Disconnected || state == Vpn::Error) {
+            withInterfaceNow([&](QSharedPointer<IpcInterfaceReplica> iface) {
+                logIpcResult(m_vpnProtocol.data(), iface->flushDns(), "flushed", "failed");
+                logIpcResult(m_vpnProtocol.data(), iface->clearSavedRoutes(), "cleared", "failed");
+            });
+        }
+        m_connectionState = state;
+        connectionStateChanged(state);
+    }
+    void disconnectFromVpn();
+};
+#include "disconnect.h"
+
+static void windowsQueuedDisconnect(FakeService &svc)
+{
+    svc.calls.clear();
+    svc.ipv6Ok = false;
+    VpnConnection conn;
+    auto old = QSharedPointer<XrayProtocol>::create(protocolConfig());
+    conn.m_vpnProtocol = old;
+    FakeProcess *tun = startTun(svc, old.data());
+    CHECK(tun);
+    if (!tun)
+        return;
+    QObject::connect(old.data(), &VpnProtocol::connectionStateChanged, old.data(), [&](Vpn::ConnectionState s) {
+        conn.setConnectionState(s);
+        if (s == Vpn::Error)
+            QTimer::singleShot(0, old.data(), [&] { conn.disconnectFromVpn(); });
+    });
+    tun->writeErr(kStackLine);
+    CHECK(waitFor([&] { return !conn.m_vpnProtocol; }));
+    CHECK((conn.states == QList<Vpn::ConnectionState>{ Vpn::Error, Vpn::Disconnecting, Vpn::Disconnected }));
+    CHECK(conn.m_connectionState == Vpn::Disconnected);
+    svc.ipv6Ok = true;
+    XrayProtocol next(protocolConfig());
+    auto *replacement = startTun(svc, &next);
+    CHECK(replacement);
+    if (replacement)
+        replacement->writeErr(kStackLine);
+    CHECK(waitFor([&] { return next.connectionState() == Vpn::Connected; }));
+    CHECK(svc.count("clearSavedRoutes") == 1 && svc.count("flushDns") == 1);
+    CHECK(svc.calls.lastIndexOf("clearSavedRoutes") < svc.calls.lastIndexOf("xrayStart"));
+    next.stop();
+}
+
+#include "core/serviceEngine/NodeRotation.h"
+
+// Exercise the facade's actual stop effects before the engine sees the terminal.
+struct SeatObserver {
+    struct Tunnel {
+        int releases = 0;
+        QString proto = QStringLiteral("xray");
+        QString lastUpProto() const { return proto; }
+        void upstreamTunnelDown() { ++releases; }
+    } m_tunnel;
+    struct Config { void noteTunnelDown() {} } *m_configSvc = nullptr;
+    using SessionGeneration = int;
+    int m_stopGeneration = 0, m_stopRetries = 0, m_lastEffectsMs = 0;
+    QTimer m_stopRetryTimer;
+    QString m_lastEffectsNode;
+    Vpn::ConnectionState m_lastTunnelState = Vpn::Connecting;
+    void syncControlPlaneEdge(bool) {}
+    void observe(Vpn::ConnectionState s)
+    {
+#include "terminal_effects.h"
+        m_lastTunnelState = s;
+    }
+};
+
+static void windowsProviderExit(FakeService &svc)
+{
+    svc.ipv6Ok = true;
+    SeatObserver seat;
+    XrayProtocol proto(protocolConfig());
+    FakeProcess *tun = startTun(svc, &proto);
+    CHECK(tun);
+    if (!tun)
+        return;
+    QObject::connect(&proto, &VpnProtocol::connectionStateChanged, &proto,
+                     [&](Vpn::ConnectionState s) { seat.observe(s); });
+    tun->writeErr(kStackLine);
+    CHECK(waitFor([&] { return seat.m_lastTunnelState == Vpn::Connected; }));
+    CHECK(seat.m_tunnel.releases == 0);
+    tun->exit(1, QProcess::NormalExit);
+    CHECK(waitFor([&] { return seat.m_lastTunnelState == Vpn::Error; }));
+    CHECK(proto.lastError() == ErrorCode::Tun2SockExecutableCrashed);
+    CHECK(seat.m_tunnel.releases == 1);
+    seat.observe(Vpn::Error);
+    CHECK(seat.m_tunnel.releases == 1);
+    SeatObserver other;
+    other.m_lastTunnelState = Vpn::Disconnected;
+    other.observe(Vpn::Error);
+    other.m_tunnel.proto = QStringLiteral("awg");
+    other.observe(Vpn::Connected);
+    other.observe(Vpn::Error);
+    CHECK(other.m_tunnel.releases == 0);
+}
+
 // A pending switch may start as soon as the old protocol's terminal signal arrives.
 static void windowsReplacement(FakeService &svc, bool cancelDuringStop)
 {
@@ -573,7 +679,8 @@ static void windowsReplacement(FakeService &svc, bool cancelDuringStop)
             switched = true;
             svc.ipv6Ok = true;
             QTimer::singleShot(0, &next, [&] {
-                stopForReplacement(&old);
+                if (!failedXrayAlreadyStopped(&old))
+                    old.stop();
                 auto *replacement = startTun(svc, &next);
                 CHECK(replacement);
                 if (replacement)
@@ -661,6 +768,8 @@ int main(int argc, char **argv)
     windowsDnsCallback(svc);
     windowsReplacement(svc, true);
     windowsReplacement(svc, false);
+    windowsQueuedDisconnect(svc);
+    windowsProviderExit(svc);
     windowsLateAck(svc);
 #else
     destroyedInFailurePath(svc, "E1 routing setup failed", [](FakeProcess *tun) { tun->writeErr(kStackLine); }, true);

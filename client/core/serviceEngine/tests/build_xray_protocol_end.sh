@@ -23,7 +23,11 @@ if [[ ${1:-} == --windows ]]; then
   # Compile the actual VpnConnection callback helpers against our local QtRO service.
   sed -n '/^void logIpcResult(/,/^} \/\/ namespace/{ /^} \/\/ namespace/!p; }' "$ROOT/client/vpnConnection.cpp" |
     sed 's/Q_OS_MACOS/AVPN_UNUSED_MACOS/g; s/Q_OS_WIN/AVPN_TEST_WIN/g' > "$GEN/connection_helpers.h"
-  INC_WIN=-DAVPN_TEST_WIN
+  sed -n '/^void VpnConnection::disconnectFromVpn()/,/^}/p' "$ROOT/client/vpnConnection.cpp" |
+    sed 's/Q_OS_WIN/AVPN_TEST_WIN/g' > "$GEN/disconnect.h"
+  sed -n '/^        observeTunnelState(m_latch, observedTunnelOf(m_lastTunnelState), observedTunnelOf(s), errorProvesTeardown);$/,/^        if (changedState)/p' "$HERE/../AvpnEngineQml.cpp" |
+    sed '1d;$d;s/Q_OS_WIN/AVPN_TEST_WIN/g' > "$GEN/terminal_effects.h"
+  INC_WIN="-DAVPN_TEST_WIN -DAMNEZIA_DESKTOP"
 fi
 QTI=(-F"$QT/lib" -I"$QT/lib/QtCore.framework/Headers" -I"$QT/lib/QtNetwork.framework/Headers"
      -I"$QT/lib/QtRemoteObjects.framework/Headers" -I"$QT/include")
