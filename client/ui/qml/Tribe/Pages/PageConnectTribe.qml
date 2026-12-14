@@ -289,10 +289,16 @@ PageType {
     // верх съезжает под чёлку, и «чинится» только после пересоздания страницы (смена вкладки).
     readonly property real safeTop: Math.max(PageController.safeAreaTopMargin, SafeArea.margins.top)
 
+    // Measure both ends without reading the position of any bottom-anchored item.
+    readonly property real topH: autoVpnCard.y + autoVpnCard.height
+    readonly property real bottomH: statusSlot.height + Theme.scene.gap + bottomBlock.height + bottomBlock.anchors.bottomMargin
+    readonly property real minOrbH: 2 * Theme.scene.sphereR * Theme.scene.orbFloor
+    readonly property real minFitH: topH + minOrbH + bottomH
+    readonly property bool homeScrolls: minFitH > root.height
+
     // Share the remaining space between both gaps if the minimum sphere needs it.
-    readonly property real cardBottom: autoVpnCard.y + autoVpnCard.height
-    readonly property real orbGapLimit: Math.max(0, (statusSlot.y - cardBottom - 2 * Theme.scene.sphereR * Theme.scene.orbFloor) / 2)
-    readonly property real sceneTop: cardBottom + Math.min(Theme.scene.gap, orbGapLimit)
+    readonly property real orbGapLimit: Math.max(0, (statusSlot.y - topH - minOrbH) / 2)
+    readonly property real sceneTop: topH + Math.min(Theme.scene.gap, orbGapLimit)
     readonly property real sceneBottom: statusSlot.y - Math.min(Theme.scene.captionGap, orbGapLimit)
     // Test the full span before hiding the two outer rings and glow, then fit only the sphere.
     readonly property bool orbCompact: (sceneBottom - sceneTop) / (Theme.scene.ringR + Theme.scene.sphereR) < 0.4
@@ -589,6 +595,20 @@ PageType {
             }
         }
     }
+
+    Flickable {
+        id: homeFlick
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: root.homeScrolls ? root.minFitH + Theme.scene.gap + Theme.scene.captionGap : height
+        interactive: root.homeScrolls
+        boundsBehavior: Flickable.StopAtBounds
+        clip: true
+        onInteractiveChanged: if (!interactive) contentY = 0
+
+        Item {
+            width: homeFlick.width
+            height: homeFlick.contentHeight
 
     // ── header: бренд-марк + Tribe VPN + бейдж подписки ─────────────────
     Item {
@@ -1666,6 +1686,8 @@ PageType {
         }
         } // Row
     }
+        } // Item
+    } // Flickable
 
     // AVPN (белые списки): попап «Действуют "Белые списки"» — функция ГЛАВНОГО экрана
     // (попытка подключения): хост здесь, а не в PageStart (реш. владельца 2026-07-12 —
