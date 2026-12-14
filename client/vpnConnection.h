@@ -74,6 +74,10 @@ private:
 signals:
     void bytesChanged(quint64 receivedBytes, quint64 sentBytes);
     void connectionStateChanged(Vpn::ConnectionState state);
+#ifdef Q_OS_WIN
+    // AVPN: a stop acknowledgement can change UI state without ending another tunnel.
+    void nativeStateObserved(Vpn::ConnectionState state, bool tunnelEnded);
+#endif
     void vpnProtocolError(amnezia::ErrorCode error);
 
     void serviceIsNotReady();

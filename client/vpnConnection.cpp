@@ -54,10 +54,10 @@ namespace {
 // ever spun inside a protocol's callback, so a protocol is destroyed only by a command event of its own
 // (connectToVpn / disconnectFromVpn), never under its own stack. The requests go out in the same order as before
 // (the service handles them in order); only their results are logged when they come.
-// macOS only (the platform where it was measured); the other desktops keep upstream's waits.
+// AVPN: Windows uses the same nonblocking callback path. A cancel during flushDns could release the protocol.
 void logIpcResult(QObject *ctx, QRemoteObjectPendingReply<bool> reply, const char *ok, const char *failed)
 {
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
     auto *watcher = new QRemoteObjectPendingCallWatcher(reply, ctx);
     QObject::connect(watcher, &QRemoteObjectPendingCallWatcher::finished, ctx,
                      [ok, failed](QRemoteObjectPendingCallWatcher *call) {
@@ -76,13 +76,13 @@ void logIpcResult(QObject *ctx, QRemoteObjectPendingReply<bool> reply, const cha
 #endif
 }
 
-// The service's interface for the protocol callbacks. macOS: as it is now, never waited for - IpcClient::Interface()
+// The service's interface for the protocol callbacks. macOS and Windows: as it is now, never waited for - IpcClient::Interface()
 // calls waitForSource, which spins an event loop while the service restarts (review M1: the same door); a service that
 // is not up gets nothing, as after upstream's 1 s wait. Other desktops: upstream's IpcClient::withInterface.
 template <typename Func>
 void withInterfaceNow(Func func)
 {
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
     const QSharedPointer<IpcInterfaceReplica> iface = IpcClient::InterfaceIfReady();
     if (iface.isNull()) {
         qWarning() << "VpnConnection::onConnectionStateChanged: the service is not running - nothing sent";
@@ -93,6 +93,14 @@ void withInterfaceNow(Func func)
     IpcClient::withInterface(func);
 #endif
 }
+#ifdef Q_OS_WIN
+// AVPN: failSession has already ended this Xray and Error queued its route cleanup.
+// A start error reported only by VpnConnection still needs the actual protocol stop.
+bool failedXrayAlreadyStopped(VpnProtocol *protocol)
+{
+    return dynamic_cast<XrayProtocol *>(protocol) && protocol->connectionState() == Vpn::Error;
+}
+#endif
 } // namespace
 #endif
 
@@ -365,7 +373,12 @@ void VpnConnection::addSitesRoutes(const QString &gw, amnezia::RouteMode mode)
     }
     ips.removeDuplicates();
 
+#ifdef Q_OS_WIN
+    // AVPN: this can also run inline in the Connected callback.
+    withInterfaceNow([&](QSharedPointer<IpcInterfaceReplica> iface) {
+#else
     IpcClient::withInterface([&](QSharedPointer<IpcInterfaceReplica> iface) {
+#endif
         iface->routeAddList(gw, ips);
     });
 
@@ -483,7 +496,12 @@ void VpnConnection::connectToVpn(const QString &serverId, DockerContainer contai
         // лишний цикл протокола). Глотаем ТОЛЬКО это синхронное эхо (флаг строго вокруг вызовов);
         // любой асинхронный Disconnected по-прежнему доходит.
         m_swallowTransitionalDisconnected = true;
+#ifdef Q_OS_WIN
+        if (!failedXrayAlreadyStopped(m_vpnProtocol.data())) // AVPN
+            m_vpnProtocol->stop();
+#else
         m_vpnProtocol->stop();
+#endif
         m_vpnProtocol.reset();
         m_swallowTransitionalDisconnected = false;
     }
@@ -518,7 +536,12 @@ void VpnConnection::connectToVpn(const QString &serverId, DockerContainer contai
     createProtocolConnections();
 
     if (ErrorCode err = m_vpnProtocol->start(); err != ErrorCode::NoError) {
+#ifdef Q_OS_WIN
+        if (!failedXrayAlreadyStopped(m_vpnProtocol.data())) // AVPN: failSession already sent Error.
+            setConnectionState(Vpn::ConnectionState::Error);
+#else
         setConnectionState(Vpn::ConnectionState::Error);
+#endif
         emit vpnProtocolError(err);
     }
 }
@@ -776,7 +799,12 @@ void VpnConnection::reconnectToVpn() {
 
     m_vpnProtocol->stop();
     if (ErrorCode err = m_vpnProtocol->start(); err != ErrorCode::NoError) {
+#ifdef Q_OS_WIN
+        if (!failedXrayAlreadyStopped(m_vpnProtocol.data())) // AVPN: failSession already sent Error.
+            setConnectionState(Vpn::ConnectionState::Error);
+#else
         setConnectionState(Vpn::ConnectionState::Error);
+#endif
         emit vpnProtocolError(err);
     }
 }
@@ -821,7 +849,17 @@ void VpnConnection::disconnectFromVpn()
                           });
 #endif
 
-    m_vpnProtocol->stop();
+#ifdef Q_OS_WIN
+    if (failedXrayAlreadyStopped(m_vpnProtocol.data())) {
+        // AVPN: acknowledge the queued user stop without running the terminal route effects again.
+        m_connectionState = Vpn::Disconnected;
+        emit connectionStateChanged(m_connectionState);
+        emit nativeStateObserved(Vpn::Disconnected, false);
+    } else
+#endif
+    {
+        m_vpnProtocol->stop();
+    }
 
 #if !defined(Q_OS_ANDROID) && !defined(AMNEZIA_DESKTOP)
     m_vpnProtocol->deleteLater();
@@ -892,5 +930,14 @@ void VpnConnection::setConnectionState(Vpn::ConnectionState state) {
 #endif
 
     m_connectionState = state;
+#ifdef Q_OS_WIN
+    // AVPN: only the protocol's own failure follows endSession. A controller refusal
+    // (for example during seat acquisition) is not evidence that a tunnel ended.
+    const bool tunnelEnded = state == Vpn::Disconnected
+            || (state == Vpn::Error && sender() == m_vpnProtocol.data() && failedXrayAlreadyStopped(m_vpnProtocol.data()));
+#endif
     emit connectionStateChanged(state);
+#ifdef Q_OS_WIN
+    emit nativeStateObserved(state, tunnelEnded);
+#endif
 }

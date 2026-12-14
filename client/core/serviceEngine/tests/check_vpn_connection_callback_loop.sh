@@ -47,11 +47,11 @@ has "$(body "$VC" 'void VpnConnection::setConnectionState(Vpn::ConnectionState s
 
 # ---- L2 ----
 lr="$(code "$VC" | awk '/^void logIpcResult\(/ { on = 1 } on { print } on && /^}$/ { exit }')"
-mac="$(printf '%s\n' "$lr" | awk '/^#ifdef Q_OS_MACOS/ { on = 1; next } /^#else/ { exit } on { print }')"
+mac="$(printf '%s\n' "$lr" | awk '/^#if defined\(Q_OS_MACOS\) \|\| defined\(Q_OS_WIN\)$/ { on = 1; next } /^#else/ { exit } on { print }')"
 has "$mac" 'new QRemoteObjectPendingCallWatcher(reply, ctx);' || bad "L2: macOS does not watch the reply"
 printf '%s\n' "$mac" | grep -qE "$WAITS" && bad "L2: macOS logIpcResult waits"
 wn="$(code "$VC" | awk '/^void withInterfaceNow\(Func func\)/ { on = 1 } on { print } on && /^}$/ { exit }')"
-wmac="$(printf '%s\n' "$wn" | awk '/^#ifdef Q_OS_MACOS/ { on = 1; next } /^#else/ { exit } on { print }')"
+wmac="$(printf '%s\n' "$wn" | awk '/^#if defined\(Q_OS_MACOS\) \|\| defined\(Q_OS_WIN\)$/ { on = 1; next } /^#else/ { exit } on { print }')"
 # review M1: IpcClient::Interface() itself waits (waitForSource) - the callbacks take the non-waiting getter only
 has "$wmac" 'IpcClient::InterfaceIfReady();' || bad "L2: macOS does not take the replica through the non-waiting getter"
 has "$wmac" 'IpcClient::Interface()' && bad "L2: macOS calls IpcClient::Interface(), which waits for the source (review M1)"

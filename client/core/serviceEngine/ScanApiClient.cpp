@@ -29,6 +29,7 @@
 #include <QUrlQuery>
 #include <QUuid>
 
+#include <algorithm>
 #include <zlib.h>
 
 namespace avpn {
@@ -705,10 +706,36 @@ struct ScanApiClient::ManifestRun {
     qint64 left() const { return cost < 0 ? -1 : qMax<qint64>(0, cost - spent); }
 };
 
+#ifdef Q_OS_WIN
+static QByteArray tokenOwner(const QString &credential)
+{
+    if (credential.isEmpty())
+        return {};
+    return QCryptographicHash::hash(credential.toUtf8(), QCryptographicHash::Sha256);
+}
+
+QByteArray ScanApiClient::currentTokenOwner() const
+{
+    return m_deviceToken ? tokenOwner(m_deviceToken()) : QByteArray();
+}
+
+bool ScanApiClient::finishIfOwnerChanged(const std::shared_ptr<ManifestRun> &run, const QByteArray &owner)
+{
+    if (run->result.owner == owner)
+        return false;
+    run->result.reason = QStringLiteral("manifest_unavailable");
+    manifestFinish(run); // settle only bytes actually sent before the account changed
+    return true;
+}
+#endif
+
 void ScanApiClient::fetchManifest(const QString &networkKey, qint64 costBytes, qint64 nowMs,
                                   std::function<void(const Manifest &)> done, std::shared_ptr<bool> cancel)
 {
     auto run = std::make_shared<ManifestRun>();
+#ifdef Q_OS_WIN
+    run->result.owner = currentTokenOwner();
+#endif
     run->cancel = std::move(cancel);
     run->networkKey = networkKey;
     run->cost = costBytes;
@@ -725,6 +752,10 @@ void ScanApiClient::manifestGet(std::shared_ptr<ManifestRun> run, bool condition
 {
     const QString b = base();
     const QString token = m_deviceToken ? m_deviceToken() : QString();
+#ifdef Q_OS_WIN
+    if (finishIfOwnerChanged(run, tokenOwner(token)))
+        return;
+#endif
     if (!configured() || b.isEmpty() || token.isEmpty()) {
         run->result.reason = QStringLiteral("manifest_unavailable");
         QTimer::singleShot(0, this, [this, run]() { manifestFinish(run); });
@@ -745,6 +776,10 @@ void ScanApiClient::manifestGet(std::shared_ptr<ManifestRun> run, bool condition
         if (!self)
             return;
         run->spent += r.bytes;
+#ifdef Q_OS_WIN
+        if (self->finishIfOwnerChanged(run, self->currentTokenOwner()))
+            return;
+#endif
         if (self->retryCanceled(run, r, [self, run, conditional]() { if (self) self->manifestGet(run, conditional); }))
             return;
         run->result.statusManifest = r.status;
@@ -812,20 +847,81 @@ bool ScanApiClient::retryCanceled(std::shared_ptr<ManifestRun> run, const IScanH
     return true;
 }
 
+#ifdef Q_OS_WIN
+qint64 ScanApiClient::tokenNow() const
+{
+    return tokenClock ? tokenClock() : QDateTime::currentMSecsSinceEpoch();
+}
+
+qint64 ScanApiClient::tokenRetryAt() const
+{
+    if (m_tokenDeadlines.isEmpty() || !m_deviceToken)
+        return 0;
+    const qint64 until = m_tokenDeadlines.value(currentTokenOwner());
+    return until > tokenNow() ? until : 0;
+}
+
+void ScanApiClient::noteTokenLimit(const IScanHttp::Response &r, const QByteArray &owner)
+{
+    // The device quota applies to both POST callers. The backend sends integer seconds in both places.
+    if (r.status != 429)
+        return;
+    int seconds = r.header("retry-after").toInt();
+    if (seconds <= 0)
+        seconds = QJsonDocument::fromJson(r.body).object().value(QLatin1String("retry_after_s")).toInt();
+    const qint64 now = tokenNow();
+    const qint64 until = now + qint64(qBound(1, seconds > 0 ? seconds : 60, 86400)) * 1000;
+    // Keep a small in-memory set across account switches, dropping expired deadlines first.
+    for (auto it = m_tokenDeadlines.begin(); it != m_tokenDeadlines.end();) {
+        if (it.value() <= now)
+            it = m_tokenDeadlines.erase(it);
+        else
+            ++it;
+    }
+    if (m_tokenDeadlines.size() >= 8 && !m_tokenDeadlines.contains(owner)) {
+        const auto earliest = std::min_element(m_tokenDeadlines.begin(), m_tokenDeadlines.end());
+        m_tokenDeadlines.erase(earliest);
+    }
+    m_tokenDeadlines.insert(owner, qMax(m_tokenDeadlines.value(owner), until));
+}
+#endif
+
 void ScanApiClient::manifestToken(std::shared_ptr<ManifestRun> run)
 {
+    const QString dt = m_deviceToken ? m_deviceToken() : QString();
+#ifdef Q_OS_WIN
+    if (finishIfOwnerChanged(run, tokenOwner(dt)))
+        return;
+    if (tokenRetryAt()) {
+        run->result.reason = QStringLiteral("token_rate_limited");
+        manifestFinish(run);
+        return;
+    }
+#endif
     IScanHttp::Request rq;
     rq.method = QByteArrayLiteral("POST");
     rq.url = base() + QStringLiteral("/v1/scan/token");
-    rq.headers << qMakePair(QByteArrayLiteral("Authorization"), bearer(m_deviceToken ? m_deviceToken() : QString()));
+    rq.headers << qMakePair(QByteArrayLiteral("Authorization"), bearer(dt));
     rq.maxBytes = run->left();
     QPointer<ScanApiClient> self(this);
     sendOnScanManager(rq, [self, run](const IScanHttp::Response &r) {
         if (!self)
             return;
         run->spent += r.bytes;
+#ifdef Q_OS_WIN
+        if (self->finishIfOwnerChanged(run, self->currentTokenOwner()))
+            return;
+#endif
         if (self->retryCanceled(run, r, [self, run]() { if (self) self->manifestToken(run); }))
             return;
+#ifdef Q_OS_WIN
+        if (r.status == 429) {
+            self->noteTokenLimit(r, run->result.owner);
+            run->result.reason = QStringLiteral("token_rate_limited");
+            self->manifestFinish(run);
+            return;
+        }
+#endif
         const QJsonObject g = QJsonDocument::fromJson(r.body).object();
         const QString token = g.value(QLatin1String("scan_token")).toString();
         if (r.status != 200 || g.value(QLatin1String("type")).toString() != QLatin1String("scan_token") || token.isEmpty()) {
@@ -888,7 +984,11 @@ void ScanApiClient::fetchToken(qint64 costBytes, qint64 nowMs, std::function<voi
 {
     const QString b = base();
     const QString dt = m_deviceToken ? m_deviceToken() : QString();
+#ifdef Q_OS_WIN
+    if (!configured() || b.isEmpty() || dt.isEmpty() || tokenRetryAt()) {
+#else
     if (!configured() || b.isEmpty() || dt.isEmpty()) {
+#endif
         QTimer::singleShot(0, this, [done]() {
             if (done)
                 done(QString(), 0, 0);
@@ -901,7 +1001,17 @@ void ScanApiClient::fetchToken(qint64 costBytes, qint64 nowMs, std::function<voi
     rq.headers << qMakePair(QByteArrayLiteral("Authorization"), bearer(dt));
     rq.maxBytes = costBytes;
     QPointer<ScanApiClient> self(this);
+#ifdef Q_OS_WIN
+    m_http->send(rq, [self, nowMs, done, owner = tokenOwner(dt)](const IScanHttp::Response &r) {
+        if (!self || self->currentTokenOwner() != owner) {
+            if (done)
+                done(QString(), 0, r.bytes);
+            return;
+        }
+        self->noteTokenLimit(r, owner);
+#else
     m_http->send(rq, [self, nowMs, done](const IScanHttp::Response &r) {
+#endif
         const QJsonObject g = QJsonDocument::fromJson(r.body).object();
         const QString token = r.status == 200 && g.value(QLatin1String("type")).toString() == QLatin1String("scan_token")
                                   ? g.value(QLatin1String("scan_token")).toString()

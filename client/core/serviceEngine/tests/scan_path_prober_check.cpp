@@ -420,6 +420,14 @@ static void caseCaps()
     g_case = "caps";
     World w;
     check(!w.prober.caps().available, "unavailable before the host's caps are known");
+#ifdef Q_OS_WIN
+    check(w.prober.sessionFetchLimit() == qint64(ScanTunables().costManifestBytes) + ScanTunables().costApiBytes,
+          "session admission covers a full manifest and token request");
+    w.prober.refreshCaps();
+    spin(30);
+    check(w.prober.caps().available && !w.prober.sessionReady() && w.api.sessions == 0,
+          "local capability discovery does not consume a token");
+#endif
     w.ready();
     const path::ProberCaps c = w.prober.caps();
     check(c.available && c.inFlight == 6 && c.providerAtOnce == 4 && c.awgAtOnce == 2, "the host's pools (in-app: 4 full profiles)");

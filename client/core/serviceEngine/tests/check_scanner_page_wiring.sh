@@ -35,6 +35,9 @@ body_of() {
 # the text of a QML component: from "component <Name>:" to the next "component " line
 component_of() { awk -v pat="component $1:" 'index($0, pat) { on = 1; print; next } on && /^    component / { exit } on { print }' "$2"; }
 
+quota="$(body_of 'function noScan(' "$TEXTS" | grep -A1 'Qt.platform.os === "windows" && reason === "token_rate_limited"')"
+printf '%s\n' "$quota" | grep -q 'title: t.deviceHourLimit.*action: "retry"' || bad "Windows token quota must show the limit and the retry countdown"
+
 row="$(component_of ScopeRow "$PAGE")"
 [ -n "$row" ] || bad "component ScopeRow not found"
 printf '%s\n' "$row" | grep -qE '^\s*onClicked: root\.select\(scope\)\s*$' || bad "a choice row's tap must only select (onClicked: root.select(scope))"

@@ -30,6 +30,12 @@ class IPathProber {
 public:
     virtual ~IPathProber() = default;
     virtual ProberCaps caps() const = 0;
+#ifdef Q_OS_WIN
+    // Discover the local service before raceAllowed() without consuming a scan token.
+    virtual void refreshCaps() {}
+    // Upper bound of a new prepare() request. Local-only hosts need no allowance.
+    virtual qint64 sessionFetchLimit() const { return 0; }
+#endif
     // Optional warm-up (no result): the engine calls it when the prober is attached, when the network generation
     // changes and at every tap before a race - the host's caps and the probe session of this network can be fetched
     // ahead, so the adapter needs no timer of its own. Idempotent; never touches the tunnel.

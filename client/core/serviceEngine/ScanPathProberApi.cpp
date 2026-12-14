@@ -29,8 +29,12 @@ QStringList ipLiterals(const QStringList &in)
 
 void ScanApiRaceApi::session(const QString &networkKey, std::function<void(const RaceScanSession &)> done)
 {
+#ifdef Q_OS_WIN
+    const qint64 cost = ScanPathProber::manifestAndTokenLimit(); // same bound as admission before the tap's fetch
+#else
     const ScanTunables t;
     const qint64 cost = t.costManifestBytes + t.costApiBytes;
+#endif
     IScanEngine *engine = m_engine;
     m_api->fetchManifest(networkKey, cost, QDateTime::currentMSecsSinceEpoch(),
                          [networkKey, engine, done](const ScanApiClient::Manifest &r) {

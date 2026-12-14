@@ -203,6 +203,9 @@ TribeScanner::TribeScanner(const Deps &d, QObject *parent)
         m_resolver = m_ownResolver.get();
     }
     m_api = new ScanApiClient(m_http, m_store, this);
+#ifdef Q_OS_WIN
+    m_api->tokenClock = [this]() { return now(); };
+#endif
     m_api->log = [this](const QString &line) { emitLog(QStringLiteral("api ") + line); };
     // ownNamPerScan: every scan request asks for the scan's own manager (nullptr while the flag is off = the app's).
     m_api->setRequestNetworkManager([this]() { return scanNetworkManager(); });
@@ -1059,6 +1062,14 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
         dispatch(m_m.appRequestDone(id, r.bytes, t));
         return;
     }
+#ifdef Q_OS_WIN
+    // Host caps or DNS may have completed after the HTTP reply and a change of login.
+    if (r.owner != m_api->currentTokenOwner()) {
+        dispatch(m_m.manifestUnavailable(QStringLiteral("manifest_unavailable"), t, r.bytes));
+        dispatch(m_m.appRequestDone(id, r.bytes, now()));
+        return;
+    }
+#endif
     if (r.ok && m_host && m_host->availability() == ScanHostAvailability::Unavailable) {
         // A desktop host that cannot take the scan: no start is sent; the screen says why.
         const QString reason = m_policy.forwardHostReason ? scanProcessNoScanReason(m_host->unavailableReason())
@@ -1096,6 +1107,9 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
         in.awgAddressKnown = !anyAwg || anyAddress;
         m_active.requestId = id;
         m_active.token = r.scanToken;
+#ifdef Q_OS_WIN
+        m_active.owner = r.owner;
+#endif
         m_active.tunnelBase = r.tunnelApiBase;
         m_active.directBase = r.directApiBase;
         m_active.body = r.body;
@@ -1122,6 +1136,10 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
             if (why == QLatin1String("host_vpn_blocked") || why == QLatin1String("host_no_network"))
                 reason = why;
         }
+#ifdef Q_OS_WIN
+        if (reason == QLatin1String("token_rate_limited"))
+            m_m.setTokenRetryAt(m_api->tokenRetryAt());
+#endif
         dispatch(m_m.manifestUnavailable(reason, t, r.bytes)); // the request's real bytes (never its worst case)
     }
     dispatch(m_m.appRequestDone(id, r.bytes, now())); // idempotent after manifestReady; the real bytes otherwise
@@ -2522,9 +2540,21 @@ void TribeScanner::sampleSpeed(qint64 bytes, int timeoutMs, std::function<void(c
         return fail("no_base");
     // This scan's token while valid; else a token fetched for the samples alone (never put into the scan's
     // context: the scan's access facts and live proof stay scoped to the scan's own token, F5).
-    const bool scanTokenOk = !m_active.token.isEmpty() && m_active.tokenExpiresAtMs > now() + 60000;
-    const bool speedTokenOk = !m_speedToken.isEmpty() && m_speedTokenExpiresAtMs > now() + 60000;
+    bool scanTokenOk = !m_active.token.isEmpty() && m_active.tokenExpiresAtMs > now() + 60000;
+    bool speedTokenOk = !m_speedToken.isEmpty() && m_speedTokenExpiresAtMs > now() + 60000;
+#ifdef Q_OS_WIN
+    const QByteArray owner = m_api->currentTokenOwner();
+    if (owner.isEmpty())
+        return fail("no_token");
+    scanTokenOk = scanTokenOk && m_active.owner == owner;
+    speedTokenOk = speedTokenOk && m_speedTokenOwner == owner;
+#endif
     const bool tokenOk = scanTokenOk || speedTokenOk;
+#ifdef Q_OS_WIN
+    // A throttled token request never leaves the device. Do not reserve or persist any bytes for it.
+    if (!tokenOk && m_api->tokenRetryAt())
+        return fail("no_token");
+#endif
     const QString token = scanTokenOk ? m_active.token : m_speedToken;
     bool cellular = false;
     if (!admitOutsideScan(cost + (tokenOk ? 0 : qint64(t.costApiBytes)), &cellular))
@@ -2571,6 +2601,9 @@ void TribeScanner::sampleSpeed(qint64 bytes, int timeoutMs, std::function<void(c
             return;
         }
         self->m_speedToken = token;
+#ifdef Q_OS_WIN
+        self->m_speedTokenOwner = self->m_api->currentTokenOwner();
+#endif
         self->m_speedTokenExpiresAtMs = expiresAt;
         run(token);
     });
@@ -2823,6 +2856,10 @@ void TribeScanner::renewHostWish()
 // splitPathBudget: the app path's kind as the engine sees it now (Android probe process: default_kind).
 void TribeScanner::noteAppPathNow()
 {
+#ifdef Q_OS_WIN
+    // Refresh the device quota at open, network change and retry, including after an account switch.
+    m_m.setTokenRetryAt(m_api->tokenRetryAt());
+#endif
     if (!m_policy.splitPathBudget)
         return;
     const ScanNetFacts f = m_engine->network();

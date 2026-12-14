@@ -189,6 +189,15 @@ public:
     // kept. Called through prepare() by the engine (attach, a network change, every tap before a race) - no timer (a
     // network change gives a new reporting key: the next warm-up fetches its session; nothing in the background).
     void warmUp();
+#ifdef Q_OS_WIN
+    void refreshCaps() override { askHostCaps(); }
+    static qint64 manifestAndTokenLimit()
+    {
+        const ScanTunables t;
+        return qint64(t.costManifestBytes) + t.costApiBytes;
+    }
+    qint64 sessionFetchLimit() const override { return manifestAndTokenLimit(); }
+#endif
     void prepare(const path::NetworkKey &net) override
     {
         Q_UNUSED(net)
@@ -279,6 +288,7 @@ private:
     QHash<quint64, Settling> m_settling;
     QSet<quint64> m_sessionWatchers; // cancelled probes waiting for the session fetch they asked for
     void settleOne(quint64 key);
+    void askHostCaps();
     void fetchSession(quint64 race);
     quint64 m_fetchRace = 0;
     bool pollable(const QString &id, const ScanBook &b) const;

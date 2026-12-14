@@ -664,7 +664,12 @@ void ServiceEngine::observeNetwork(const path::NetworkObservation &o)
         applyRaceEffects(m_race.networkChanged(nowMs(), m_net.current()));
     if (m_raceWait)
         endRaceWait("network_changed"); // its session was asked for the old network
+#ifdef Q_OS_WIN
+    if (m_prober && m_net.current().usable())
+        m_prober->refreshCaps();
+#else
     prepareProber(); // the host warms up for the new network (caps, probe session)
+#endif
     // K1 (air-D): the path engine's network key is the change the verdicts must see (on iOS the system's own network
     // notification sees our tunnel, not the Wi-Fi return): the grace window, the probe count and the evidence restart.
     const bool refined = m_hasLastObservation && sameNetworkIdentity(m_lastObservation, o);
@@ -736,7 +741,9 @@ void ServiceEngine::beginRaceForTap()
     m_raceFailed.clear(); // per tap
     m_raceWait.reset(); // a race of an older tap never begins under this one
     m_raisedPaths.clear();
+#ifndef Q_OS_WIN
     prepareProber(); // idempotent: a fresh session is kept (not asked for while the control plane is unreachable)
+#endif
     m_race.setTimings(m_raceTimingsForTest ? *m_raceTimingsForTest : raceTimingsTuned());
     const path::SelectionContext ctx = ownerContext();
     path::SelectInput in;
@@ -766,6 +773,13 @@ void ServiceEngine::beginRaceForTap()
     // B3d: on cellular one race spends at most cellularMaxBytes (the Scanner's hour budget stays its own)
     if (m_net.current().cellular())
         bytesLeft = bytesLeft < 0 ? rt.cellularMaxBytes : std::min<qint64>(bytesLeft, rt.cellularMaxBytes);
+#ifdef Q_OS_WIN
+    // A fetch already in flight belongs to the previous tap. Its bytes still enter the hour ledger.
+    m_tapCellularLeft = m_net.current().cellular() && !m_prober->caps().preparing ? rt.cellularMaxBytes : -1;
+    // A cached session can still race below this bound. A new fetch must fit even on a full response.
+    if (!race.isEmpty() && (bytesLeft < 0 || (bytesLeft > 0 && bytesLeft >= m_prober->sessionFetchLimit())))
+        prepareProber();
+#endif
     m_raceFirst = !known;
     const path::ProberCaps pc = m_prober->caps();
     const bool noControl = controlPlane() == ApiReach::Unreachable;
@@ -805,6 +819,16 @@ void ServiceEngine::beginRaceForTap()
 void ServiceEngine::launchRace(const QList<path::PathCandidate> &asked, qint64 bytesLeft, const QString &knownId, qint64 waitedMs)
 {
     const bool known = !knownId.isEmpty();
+#ifdef Q_OS_WIN
+    // Refresh after prepare(), whether the session arrived inline or during RaceWait. The hour
+    // ledger already includes the fetch, so intersect the two balances without charging it again.
+    bytesLeft = m_probeBytesLeft ? m_probeBytesLeft() : -1;
+    if (m_net.current().cellular()) {
+        const qint64 mobile = m_tapCellularLeft < 0 ? m_race.timings().cellularMaxBytes : m_tapCellularLeft;
+        bytesLeft = bytesLeft < 0 ? mobile : std::min(bytesLeft, mobile);
+    }
+    m_tapCellularLeft = -1;
+#endif
     // A path the owner raised (or is raising) in this attempt is never probed - one rule for a pending race too: the
     // list a race waited with may be stale by the time its session arrives.
     QList<path::PathCandidate> race;

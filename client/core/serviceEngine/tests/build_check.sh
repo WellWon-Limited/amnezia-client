@@ -53,6 +53,9 @@ cd "$HERE"
 "$HERE/build_ru_split_policy.sh"
 "$HERE/check_ru_split_wiring.sh"
 bash "$HERE/build_xray_protocol_end.sh"
+bash "$HERE/build_xray_protocol_end.sh" --windows
+# Windows scanner, probe and path transitions on the same macOS Qt host.
+bash "$HERE/build_scanner_facade.sh" --windows
 QT_ROOT="${QT_ROOT:-$HOME/Qt/6.11.1/macos}" bash "$HERE/build_rusentinel_check.sh"
 
 # Release 148 (Mac mini 09.12: Quit under own Xray left the 8,674 RU ranges on the physical gateway): the routes of an

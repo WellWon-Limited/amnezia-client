@@ -48,7 +48,19 @@ struct FakeProber : path::IPathProber {
     bool ready = true;      // the session of the host is in hand
     bool preparing = false; // it is being fetched
     int prepares = 0;       // prepare() calls (the manifest fetch of the real host starts there)
+#ifdef Q_OS_WIN
+    qint64 fetchCost = 0;
+    qint64 sessionFetchLimit() const override { return fetchCost; }
+    std::function<void()> onPrepare;
+    void prepare(const path::NetworkKey &) override
+    {
+        ++prepares;
+        if (onPrepare)
+            onPrepare();
+    }
+#else
     void prepare(const path::NetworkKey &) override { ++prepares; }
+#endif
     QList<std::pair<path::ProbeStamp, QString>> started;
     int cancels = 0;
     std::function<void(quint64, qint64)> sink; // the engine's byte sink (setSpendSink): the test spends through it
@@ -879,6 +891,9 @@ int main(int argc, char **argv)
         r.eng.setProber(&prober);
         QString err;
         CHECK(r.eng.connect(err) && r.last() == QLatin1String("17") && prober.started.isEmpty()); // switch off
+#ifdef Q_OS_WIN
+        CHECK(prober.prepares == 0);
+#endif
     }
     {
         TuningStore::set({}, {{QStringLiteral("rebind_heal"), false}, {QStringLiteral("xray_client"), true},
@@ -887,12 +902,30 @@ int main(int argc, char **argv)
         FakeProber prober;
         qint64 charged = 0;
         r.eng.setProber(&prober);
+#ifdef Q_OS_WIN
+        {
+            Rig exact(pool);
+            FakeProber host;
+            exact.eng.setUserChoice(path::UserChoice::exactPath(QStringLiteral("17")));
+            exact.eng.setProber(&host);
+            path::NetworkObservation cellular;
+            cellular.medium = path::NetMedium::Cellular;
+            cellular.carrier = QStringLiteral("250-01");
+            exact.eng.observeNetwork(cellular);
+            QString error;
+            CHECK(exact.eng.connect(error) && exact.last() == QLatin1String("17"));
+            CHECK(host.prepares == 0 && host.started.isEmpty());
+        }
+#endif
         path::RaceTimings slowHedge;
         slowHedge.hedgeMs = 5000; // this block proves the winner path; the hedge has its own block below
         r.eng.setRaceTimingsForTest(slowHedge);
         r.eng.setProbeBudget([] { return qint64(-1); }, [&charged](qint64 b) { charged += b; });
         QString err;
         CHECK(r.eng.connect(err) && r.eng.attemptRunning() && r.tun.ups.isEmpty() && r.eng.raceRunning());
+#ifdef Q_OS_WIN
+        CHECK(prober.prepares == 1);
+#endif
         r.pass(1000); // the stagger: more probes start
         CHECK(prober.started.size() >= 2);
         prober.sink(prober.started.first().first.race, 70000); // the prober's one byte stream: the hour ledger gets it once (and the race's cap, PathRace)
@@ -1182,6 +1215,85 @@ int main(int argc, char **argv)
         TuningStore::set({}, {{QStringLiteral("rebind_heal"), false}, {QStringLiteral("xray_client"), true},
                               {avpn::ServiceEngine::raceFlagKey(), true}}, {}, {});
         QString err;
+#ifdef Q_OS_WIN
+        // A cold tap must not start a manifest whose response cut exceeds either remaining balance.
+        for (const qint64 hour : { qint64(100), qint64(-1), qint64(280576) }) {
+            Rig r(pool);
+            FakeProber p;
+            p.ready = false;
+            p.fetchCost = 280576;
+            r.eng.setProber(&p);
+            path::NetworkObservation net;
+            net.medium = path::NetMedium::Cellular;
+            net.carrier = QStringLiteral("250-01");
+            r.eng.observeNetwork(net);
+            path::RaceTimings timings;
+            timings.cellularMaxBytes = hour < 0 ? 100 : 280576;
+            r.eng.setRaceTimingsForTest(timings);
+            r.eng.setProbeBudget([=] { return hour; }, {});
+            CHECK(r.eng.connect(err));
+            CHECK(p.prepares == (hour == p.fetchCost ? 1 : 0));
+            CHECK(p.started.isEmpty() && !r.tun.ups.isEmpty());
+        }
+        {   // Enough for a probe but not a fresh manifest: a ready session remains usable.
+            Rig r(pool);
+            FakeProber p;
+            p.fetchCost = 280576;
+            r.eng.setProber(&p);
+            r.eng.setProbeBudget([] { return path::PathRace::Costs{}.awg; }, {});
+            CHECK(r.eng.connect(err));
+            CHECK(p.prepares == 0 && !p.started.isEmpty());
+        }
+        // A manifest fetched by this tap consumes the cellular allowance and the hour balance once each.
+        const auto checkAdmission = [&](bool mobile, bool immediate, qint64 hour, int cap, bool admit, bool alreadyFetching = false) {
+            Rig r(pool);
+            FakeProber p;
+            p.ready = false;
+            qint64 charged = 0;
+            r.eng.setProber(&p);
+            if (mobile) {
+                path::NetworkObservation net;
+                net.medium = path::NetMedium::Cellular;
+                net.carrier = QStringLiteral("250-01");
+                r.eng.observeNetwork(net);
+            }
+            path::RaceTimings timings;
+            timings.cellularMaxBytes = cap;
+            r.eng.setRaceTimingsForTest(timings);
+            r.eng.setProbeBudget([&] { return hour < 0 ? qint64(-1) : qMax<qint64>(0, hour - charged); },
+                                 [&](qint64 bytes) { charged += bytes; });
+            const auto arrive = [&] {
+                p.sink(0, 34000);
+                p.ready = true;
+                p.preparing = false;
+            };
+            p.preparing = alreadyFetching;
+            p.onPrepare = [&] {
+                p.preparing = true;
+                if (immediate)
+                    arrive();
+            };
+            CHECK(r.eng.connect(err));
+            if (!immediate) {
+                CHECK(p.started.isEmpty());
+                arrive();
+                r.pass(100);
+            }
+            CHECK(charged == 34000 && p.prepares == 1);
+            CHECK(!p.started.isEmpty() == admit);
+            if (!admit)
+                CHECK(!r.tun.ups.isEmpty());
+        };
+        const int exact = int(path::PathRace::Costs{}.awg) + 34000;
+        checkAdmission(true, false, -1, exact - 1, false);
+        checkAdmission(true, true, -1, exact - 1, false);
+        checkAdmission(false, false, exact - 1, 0, false);
+        checkAdmission(true, false, exact, exact, true);
+        // Joining a fetch from a previous tap only costs the current hour, not a second cellular allowance.
+        checkAdmission(true, false, -1, exact - 1, true, true);
+        checkAdmission(true, false, exact - 1, exact, false, true);
+        checkAdmission(false, true, -1, 0, true);
+#endif
         {   // not ready, nothing coming: the owner starts at once
             Rig r(pool);
             FakeProber p;

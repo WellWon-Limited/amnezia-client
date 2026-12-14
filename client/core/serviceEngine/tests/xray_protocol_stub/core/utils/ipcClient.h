@@ -40,6 +40,12 @@ public:
         return ipcClient;
     }
 
+    static QSharedPointer<IpcInterfaceReplica> InterfaceIfReady()
+    {
+        auto iface = Instance().m_interface;
+        return iface && iface->isReplicaValid() ? iface : nullptr;
+    }
+
     static QSharedPointer<IpcInterfaceReplica> Interface()
     {
         QSharedPointer<IpcInterfaceReplica> rep = Instance().m_interface;

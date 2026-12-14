@@ -529,6 +529,9 @@ private:
         QString configSha256;
     };
     struct Active {         // what the last delivered manifest gave the current scan
+#ifdef Q_OS_WIN
+        QByteArray owner;
+#endif
         QString requestId;
         QString token;      // SECRET
         QString tunnelBase;
@@ -765,6 +768,9 @@ private:
     bool m_speedBusy = false;
     QString m_speedToken;                    // SECRET: a token fetched for the speed sample alone
     qint64 m_speedTokenExpiresAtMs = 0;
+#ifdef Q_OS_WIN
+    QByteArray m_speedTokenOwner;
+#endif
     std::function<QString()> m_radio;
     QHash<QString, HostScan> m_hostScans;    // host scan id -> its state
     QHash<QString, Lease> m_leases;          // candidate id -> its probe lease

@@ -4,6 +4,7 @@
 # manifest + ETag/304, token, signed probe-batch, release, outcomes) and a fake engine; one case drives the
 # production QNAM layer against a local QTcpServer (the byte cut). QtCore + QtNetwork + libcrypto (a test key
 # from a public seed, never a real key). No tunnel, no service, no device.
+#   --windows : run the path, local prober and scanner checks with the Windows scanner branches on macOS Qt.
 #   --mutate : every coordinator rule in MUTATIONS is broken one at a time in a copy of its source file; the
 #              checks must fail for each (exit 0 only when every mutation is caught).
 # ASAN=1   : the same under AddressSanitizer (these sources and the test; Qt's own code is not instrumented).
@@ -16,6 +17,23 @@ SE="$(cd "$HERE/.." && pwd)"
 CLIENT="$(cd "$HERE/../../.." && pwd)"
 WORK="$(mktemp -d /tmp/tribe-scanner-facade.XXXXXX)"
 trap 'rm -rf -- "${WORK:?}"' EXIT
+if [[ "${1:-}" == --windows ]]; then
+  # Only the scanner's Windows branches change in the temporary tree. Qt, its headers and the OS stay native.
+  WIN="$WORK/client/core/serviceEngine"
+  mkdir -p "$WORK/client/core"
+  cp -R "$SE" "$WIN"
+  ln -s "$CLIENT/core/utils" "$WORK/client/core/utils"
+  for source in ServiceEngine.{cpp,h} ScanApiClient.{cpp,h} ScanMachine.h ScanPathProber.h path/PathProber.h \
+                TribeScanner.{cpp,h} tests/{path_integration,scan_path_prober,scanner_facade}_check.cpp; do
+    grep -q '^#ifn\{0,1\}def Q_OS_WIN$' "$WIN/$source" || { echo "missing Windows guard: $source"; exit 1; }
+    sed -i '' -e 's/^#ifdef Q_OS_WIN$/#if 1/' -e 's/^#ifndef Q_OS_WIN$/#if 0/' "$WIN/$source"
+  done
+  export QT_ROOT="$QT" OPENSSL_ROOT="$SSL"
+  OUT="$WORK/path_check" bash "$WIN/tests/build_path_integration.sh"
+  OUT_DIR="$WORK" bash "$WIN/tests/build_scan_path_prober.sh"
+  bash "$WIN/tests/build_scanner_facade.sh"
+  exit 0
+fi
 ARCH_FLAGS=()
 [ "$(uname -m)" = "arm64" ] && ARCH_FLAGS=(-include arm_acle.h)
 SAN_FLAGS=()
