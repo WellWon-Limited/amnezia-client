@@ -1,4 +1,5 @@
 #include "QualityProbe.h"
+#include "NetAwait.h"
 
 #include <QDateTime>
 #include <QNetworkAccessManager>
@@ -10,8 +11,8 @@
 
 namespace avpn {
 
-QualityProbe::QualityProbe(QNetworkAccessManager *nam, QObject *parent)
-    : QObject(parent), m_nam(nam)
+QualityProbe::QualityProbe(QNetworkAccessManager *nam, TribeNetworkAccessManager &xrayNam, QObject *parent)
+    : QObject(parent), m_xrayNam(xrayNam), m_nam(nam)
 {
     m_timeout = new QTimer(this);
     m_timeout->setSingleShot(true);
@@ -20,7 +21,7 @@ QualityProbe::QualityProbe(QNetworkAccessManager *nam, QObject *parent)
     });
 }
 
-void QualityProbe::measure(int timeoutMs)
+void QualityProbe::measure(QualityProbeInput input, int timeoutMs)
 {
     if (m_inFlight || !m_nam || m_endpoints.isEmpty())
         return;
@@ -29,13 +30,14 @@ void QualityProbe::measure(int timeoutMs)
     m_startedWallMs = QDateTime::currentMSecsSinceEpoch(); // AVPN (tribe.18): suspension check of the caller
     m_timeoutMs = timeoutMs > 0 ? timeoutMs : 4000;
     m_curIdx = 0;
-    tryEndpoint(0);
+    tryEndpoint(0, qualityRound(input, m_startedWallMs, m_lastFreshMs));
 }
 
 void QualityProbe::cancel()
 {
     ++m_generation; // abort() can synchronously emit finished: invalidate first.
     m_inFlight = false;
+    m_lastFreshMs = 0;
     m_timeout->stop();
     if (m_reply) {
         auto *reply = m_reply.data();
@@ -46,10 +48,10 @@ void QualityProbe::cancel()
     }
 }
 
-void QualityProbe::tryEndpoint(int idx)
+void QualityProbe::tryEndpoint(int idx, QualityRound round)
 {
     if (idx >= m_endpoints.size()) {
-        finishFail();
+        finish(-1, round);
         return;
     }
     m_curIdx = idx;
@@ -65,8 +67,13 @@ void QualityProbe::tryEndpoint(int idx)
     req.setRawHeader("Cache-Control", "no-cache");
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
 
+    // A new pool for each fresh HEAD, even a fallback on the same host. NetAwait retires the
+    // old pool off the GUI thread. Never rotate the shared API manager for a live probe.
+    if (round == QualityRound::Fresh)
+        m_xrayNam.beginGeneration(false);
+    QNetworkAccessManager *nam = round == QualityRound::Standard ? m_nam : &m_xrayNam;
     m_clock.restart();
-    QNetworkReply *reply = m_nam->head(req); // HEAD: 0 тела; если 405 — всё равно вернётся статус/TTFB
+    QNetworkReply *reply = nam->head(req);
     m_reply = reply;
     const quint64 generation = m_generation;
 
@@ -78,7 +85,7 @@ void QualityProbe::tryEndpoint(int idx)
         if (generation != m_generation || !m_inFlight) return;
         if (*ttfb < 0) *ttfb = m_clock.elapsed();
     });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, ttfb, idx, generation]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, ttfb, idx, generation, round]() {
         if (generation != m_generation || !m_inFlight || m_reply != reply) {
             reply->deleteLater();
             return;
@@ -92,28 +99,27 @@ void QualityProbe::tryEndpoint(int idx)
         reply->deleteLater();
         m_reply.clear();
         if (ok)
-            finishOk(rtt);
+            finish(rtt, round);
         else
-            tryEndpoint(idx + 1); // этот не ответил корректно → следующий эндпоинт
+            tryEndpoint(idx + 1, round);
     });
 
     m_timeout->start(m_timeoutMs);
 }
 
-void QualityProbe::finishOk(int rttMs)
+void QualityProbe::finish(int rttMs, QualityRound round)
 {
     m_inFlight = false;
+    const bool ok = rttMs >= 0;
+    if (!ok || round == QualityRound::Standard)
+        m_lastFreshMs = 0; // A failed latency sample also forces a fresh check on the next tick.
+    else if (round == QualityRound::Fresh)
+        m_lastFreshMs = m_startedWallMs;
     // last-good вперёд: если сработал фолбэк (напр. свой /v1/ping ещё не развёрнут → 404), не долбим
     // мёртвый primary на каждом тике — следующий measure() начнёт с рабочего эндпоинта.
-    if (m_curIdx > 0 && m_curIdx < m_endpoints.size())
+    if (ok && m_curIdx > 0 && m_curIdx < m_endpoints.size())
         m_endpoints.move(m_curIdx, 0);
-    emit result(rttMs, true);
-}
-
-void QualityProbe::finishFail()
-{
-    m_inFlight = false;
-    emit result(-1, false);
+    emit result(rttMs, ok, round);
 }
 
 } // namespace avpn

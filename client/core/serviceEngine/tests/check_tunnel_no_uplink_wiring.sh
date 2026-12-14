@@ -48,7 +48,10 @@ has "$note" 'avpn::physicalUplinkKnownDown(uplink->authoritative(), uplink->up()
 has "$note" 'IosScanHost::appGeneration(seen)' && has "$note" 'IosScanHost::appBindInterfaceIndex() > 0' \
     || bad "N2: iOS must read the app's own path monitor (a path seen, a physical interface on it)"
 printf '%s\n' "$note" | grep -B3 'IosScanHost::appGeneration' | grep -q '#ifdef Q_OS_IOS' || bad "N2: the app path read must be iOS only"
-printf '%s\n' "$note" | grep -qE 'QTimer|singleShot|measure|->start\(|probe' && bad "N2: noteUplinkFact must not start a timer or a probe"
+# Cancelling a stale round is allowed. Starting one here is still forbidden.
+has "$note" 'm_probe->cancel();' || bad "N4: an old Xray reply can restore the voided proof"
+printf '%s\n' "$note" | sed 's/m_probe->cancel();//;s/if (m_probe && m_engine.currentNodeIsXray())//' \
+    | grep -qE 'QTimer|singleShot|measure|->start\(|probe' && bad "N2: noteUplinkFact must not start a timer or a probe"
 has "$note" 'if (down == m_uplinkKnownDown)' || bad "N4: only a move of the fact acts"
 for v in 'm_liveDead = false;' 'm_liveFailStreak = 0;' 'm_liveBars = 0;' 'm_liveRtt = -1;' 'm_liveReachable = false;' 'm_signal.reset();' \
          'emit liveQualityChanged();' 'emit changed();'; do

@@ -58,6 +58,7 @@ list(APPEND HEADERS
     ${AVPN_SE}/SignalQuality.h
     ${AVPN_SE}/MtprotoProbe.h
     ${AVPN_SE}/QualityProbe.h
+    ${AVPN_SE}/QualityProbePolicy.h
     ${AVPN_SE}/ServiceProbe.h
     ${AVPN_SE}/ServiceProbeTargets.h
     ${AVPN_SE}/NodeRanking.h

@@ -1,11 +1,29 @@
 #include "../QualityProbe.h"
 #include "../ReportDelivery.h"
+#include "../NetAwait.h"
+#include <QEventLoop>
+#include <QNetworkProxy>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTimer>
+#include <cstdlib>
 #include <QCoreApplication>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPointer>
 #include <cstdio>
+
+using avpn::QualityRound;
+using avpn::qualityRound;
+static_assert(qualityRound({false, false, 2, 4000}, 100000, 0) == QualityRound::Standard);
+static_assert(qualityRound({true, true, 0, 4000}, 100000, 0) == QualityRound::Fresh);
+static_assert(qualityRound({true, true, 0, 4000}, 100000, 50000) == QualityRound::LatencyOnly);
+static_assert(qualityRound({true, true, 0, 4000}, 100000, 40000) == QualityRound::Fresh);
+static_assert(qualityRound({true, true, 0, 35000}, 100000, 65000) == QualityRound::Fresh);
+static_assert(qualityRound({true, true, 0, 4000}, 100000, 100001) == QualityRound::Fresh);
+static_assert(qualityRound({true, false, 0, 4000}, 100000, 99000) == QualityRound::Fresh);
+static_assert(qualityRound({true, true, 1, 4000}, 100000, 99000) == QualityRound::Fresh);
 
 class Reply final : public QNetworkReply {
 public:
@@ -37,7 +55,8 @@ protected:
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
     Nam nam;
-    avpn::QualityProbe probe(&nam);
+    avpn::TribeNetworkAccessManager xray;
+    avpn::QualityProbe probe(&nam, xray);
     int results = 0;
     bool reachable = false;
     QObject::connect(&probe, &avpn::QualityProbe::result, [&](int, bool ok) { ++results; reachable = ok; });
@@ -75,5 +94,49 @@ int main(int argc, char **argv) {
     check(avpn::reportAcknowledgement(429, true, receipt).isEmpty(), "429 keeps outbox");
     check(avpn::reportContentId("report") == avpn::reportContentId("report")
           && avpn::reportContentId("report") != avpn::reportContentId("new report"), "stable content dedup");
-    std::puts("quality_probe_generation_check: OK (7 cancellation + 5 report delivery assertions)");
+    // The first TCP connection keeps working. New ones fail, including a same-host fallback.
+    QNetworkProxy::setApplicationProxy(QNetworkProxy::NoProxy);
+    QTcpServer server;
+    check(server.listen(QHostAddress::LocalHost), "listen on loopback");
+    int sockets = 0;
+    bool recovered = false;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+        while (auto *s = server.nextPendingConnection()) {
+            const int id = ++sockets;
+            QObject::connect(s, &QTcpSocket::readyRead, s, [&, s, id]() {
+                while (s->canReadLine()) {
+                    if (s->readLine() != "\r\n") continue;
+                    s->write(id == 1 || recovered
+                        ? "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n"
+                        : "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");
+                }
+            });
+        }
+    });
+    const auto base = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+    probe.setEndpoints({base + "/v1/ping", base + "/fallback"});
+    QualityRound seen = QualityRound::Standard;
+    QEventLoop loop;
+    QTimer::singleShot(10000, &loop, []() { std::exit(2); }); // Bound the entire loopback test.
+    QObject::connect(&probe, &avpn::QualityProbe::result, &loop, [&](int, bool, QualityRound round) {
+        seen = round;
+        loop.quit();
+    });
+    const auto run = [&](bool visible, int streak, QualityRound expected, bool ok, int count) {
+        const int beforeRun = results;
+        probe.measure({true, visible, streak, 4000}, 1000);
+        loop.exec();
+        check(results == beforeRun + 1 && seen == expected && reachable == ok, "one classified result");
+        check(sockets == count, "TCP connection count");
+    };
+    run(true, 0, QualityRound::Fresh, true, 1);
+    run(true, 0, QualityRound::LatencyOnly, true, 1);
+    run(false, 0, QualityRound::Fresh, false, 3);
+    run(true, 1, QualityRound::Fresh, false, 5);
+    run(true, 2, QualityRound::Fresh, false, 7);
+    recovered = true;
+    run(true, 0, QualityRound::Fresh, true, 8);
+    probe.cancel();
+    run(true, 0, QualityRound::Fresh, true, 9);
+    std::puts("quality_probe_generation_check: OK");
 }

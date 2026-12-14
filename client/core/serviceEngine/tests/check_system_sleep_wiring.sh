@@ -92,7 +92,7 @@ has "$upv" 'm_tunnel.upstreamTick();' || bad "S2: the second renewal driver is n
 [ "$(cnt "$fac" 'startUpstreamVerification();')" = "1" ] && has "$check" 'startUpstreamVerification();' \
     || bad "S2: the provider check starts outside startDataPathVerification"
 # the live probe: only through measureLiveProbe
-[ "$(cnt "$fac" 'm_probe->measure()')" = "1" ] && has "$live" 'm_probe->measure();' \
+[ "$(cnt "$fac" 'm_probe->measure(')" = "1" ] && has "$live" 'm_probe->measure(' \
     || bad "S2: the live probe is measured outside measureLiveProbe"
 
 # ---- S3 ------------------------------------------------------------------------------------------------
