@@ -1,0 +1,54 @@
+name: Signed Windows tester acceptance
+run-name: Signed tester QA - ${{ github.event.head_commit.message }}
+on:
+  push:
+    branches: [qa/windows-signed-2539a21da]
+permissions:
+  contents: read
+jobs:
+  installed:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      AVPN_API_URL: http://127.0.0.1:9
+    steps:
+      - name: Check out QA commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the exact downloaded outer and embedded installer signatures
+        shell: pwsh
+        run: ./qa/signed-windows/verify.ps1
+      - name: Prepare offline application checks
+        shell: powershell
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber | Format-List
+          ./deploy/tribe/windows-tray-restore-qa.ps1 -PrepareOnly
+      - name: Verify signed modern installer over 151, reinstall, uninstall and clean installation
+        if: env.TRIBE_QA_INSTALLER_TYPE == 'modern'
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          python qa/signed-windows/upgrade-smoke.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP/signed-upgrade-smoke.ps1" -Installer "$env:RUNNER_TEMP/TribeVPN-qa-installer.exe" -PublishedUrl 'https://tribevpn.com/dl/TribeVPN_5.1.121.151-98a6a1e49_windows_x64.exe'
+      - name: Verify clean legacy installation or installed modern GUI, force stop and tray Quit
+        shell: powershell
+        run: |
+          if ($env:TRIBE_QA_INSTALLER_TYPE -eq 'modern') {
+            ./deploy/tribe/windows-tray-restore-qa.ps1 -AlreadyInstalled
+          } else {
+            ./deploy/tribe/windows-tray-restore-qa.ps1
+          }
+      - name: Verify running service and inventory installed binary signatures
+        shell: pwsh
+        run: ./qa/signed-windows/inventory.ps1
+      - name: Preserve installed binary signature inventory
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always() && env.TRIBE_QA_INSTALLER_TYPE != ''
+        with:
+          name: installed-signatures-${{ env.TRIBE_QA_INSTALLER_TYPE }}
+          path: ${{ runner.temp }}/installed-signatures.csv
+          if-no-files-found: warn
+          retention-days: 7
