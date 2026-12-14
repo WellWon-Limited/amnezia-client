@@ -5,6 +5,9 @@
 
 #ifdef AVPN_ENGINE_ENABLED
     #include "core/serviceEngine/AvpnDeepLinkBridge.h" // AVPN: Android-диплинки Tribe → мост (не импорт)
+#ifdef Q_OS_WIN
+    #include "core/serviceEngine/AvpnEngineQml.h" // AVPN: the tray and the orb share one stop.
+#endif
 #endif
 
 #include "core/utils/selfhosted/sshSession.h"
@@ -445,8 +448,16 @@ void CoreSignalHandlers::initNotificationHandler()
     connect(m_coreController->m_notificationHandler, &NotificationHandler::raiseRequested, m_coreController->m_pageController, &PageController::raiseMainWindow);
     connect(m_coreController->m_notificationHandler, &NotificationHandler::connectRequested, m_coreController->m_connectionUiController,
             static_cast<void (ConnectionUiController::*)()>(&ConnectionUiController::openConnection));
+#if defined(Q_OS_WIN) && defined(AVPN_ENGINE_ENABLED)
+    // AVPN: initControllers creates the facade as a direct child before initSignalHandlers.
+    auto *engine = m_coreController->findChild<avpn::AvpnEngineQml *>(Qt::FindDirectChildrenOnly);
+    Q_ASSERT(engine);
+    connect(m_coreController->m_notificationHandler, &NotificationHandler::disconnectRequested,
+            engine, &avpn::AvpnEngineQml::stop);
+#else
     connect(m_coreController->m_notificationHandler, &NotificationHandler::disconnectRequested, m_coreController->m_connectionUiController,
             &ConnectionUiController::closeConnection);
+#endif
     connect(m_coreController, &CoreController::translationsUpdated, m_coreController->m_notificationHandler, &NotificationHandler::onTranslationsUpdated);
 
     auto* trayHandler = qobject_cast<SystemTrayNotificationHandler*>(m_coreController->m_notificationHandler);

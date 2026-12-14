@@ -13,6 +13,44 @@ SHIM="$(mktemp -d)"
 trap 'rm -rf "$SHIM"' EXIT
 printf '#pragma once\n#define QKEYCHAIN_EXPORT\n' > "$SHIM/qkeychain_export.h"
 SRC="$HERE/.."
+# Preprocess the Windows branches without exposing host Qt headers to Q_OS_WIN.
+# Compile the small facade handlers in the simulator. Check the GUI wiring separately.
+set -o pipefail
+windows_source() {
+  sed -E '/^[[:space:]]*#[[:space:]]*include/d' "$1" |
+    clang++ -E -P -x c++ -DQ_OS_WIN -DAVPN_ENGINE_ENABLED -DAMNEZIA_DESKTOP -
+}
+windows_source "$SRC/AvpnEngineQml.cpp" > "$SHIM/facade"
+windows_source "$CLIENT/ui/utils/systemTrayNotificationHandler.cpp" > "$SHIM/tray"
+windows_source "$CLIENT/core/controllers/coreSignalHandlers.cpp" > "$SHIM/core"
+windows_source "$CLIENT/amneziaApplication.cpp" > "$SHIM/app"
+python3 - "$SHIM" > "$SHIM/windows_handlers.inc" <<'PY'
+import re, sys
+from pathlib import Path
+src = Path(sys.argv[1])
+def body(file, signature):
+    code = (src / file).read_text()
+    start = code.index(signature)
+    return code[start:code.index("\n}", start) + 2]
+
+for signature in ("void AvpnEngineQml::stop(", "void AvpnEngineQml::switchToNodeImpl(",
+                  "void AvpnEngineQml::selectAutoImpl(", "bool AvpnEngineQml::kickDevice("):
+    print(body("facade", signature).replace("AvpnEngineQml::", "", 1))
+tray = (src / "tray").read_text()
+for action in ("Disconnect", "Quit"):
+    callback = tray.split("m_trayAction" + action + " =", 1)[1].split("[this]()", 1)[1].split("});", 1)[0]
+    print("void tray" + action + "()", callback.replace("qApp->quit()", "quit()") + "}")
+core = body("core", "void CoreSignalHandlers::initNotificationHandler(")
+assert re.search(r"&NotificationHandler::disconnectRequested,\s*engine,\s*&avpn::AvpnEngineQml::stop\);", core)
+assert "ConnectionUiController::closeConnection" not in core
+assert "stop();" in body("facade", "QString AvpnEngineQml::orbTap(")
+assert "stopSession();" in body("facade", "void AvpnEngineQml::sweepNodeFailed(")
+assert "Avpn_recordGuiIntent" not in body("facade", "void AvpnEngineQml::guardedStop(")
+exit_body = body("app", "AmneziaApplication::~AmneziaApplication(")
+assert '"disconnectFromVpn"' in exit_body
+assert not re.search(r"disconnectRequested|Avpn_recordGuiIntent|\bstop\(", exit_body)
+PY
+
 clang++ -std=c++17 -fPIC -include arm_acle.h \
   -I"$SHIM" \
   -I"$QT/include" -I"$QT/include/QtCore" -I"$QT/include/QtNetwork" \

@@ -2019,7 +2019,13 @@ private:
     bool scanOwnConnectShownConnected() const; // «Подключено» as the orb shows it (S1, build 140)
     void connectToNode(const QString &nodeId, const QStringList &attemptOrder, qint64 hintTtlMs,
                        bool machineUserOrigin, bool machineForce);
+#ifdef Q_OS_WIN
+    void startForDiagnostics();
+    void noteUserStart(bool recordIntent = true);
+    void stopSession();
+#else
     void noteUserStart();        // the user-start bookkeeping shared by start() and connectToNode()
+#endif
     void noteIntentChange();     // every action on the intent moves m_intentSerial (start/stop/pin/auto/rotate)
     void scanApplySwitches(const char *why);
     static ScannerSwitches scanSwitchesNow(); // AVPN: the client switches; Android: only in probe-process mode

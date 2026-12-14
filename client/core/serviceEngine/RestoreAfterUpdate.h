@@ -6,6 +6,12 @@
 
 namespace avpn {
 
+// A target saved while idle does not turn a session off. Probe sweeps never own the user's choice.
+inline bool offlinePickStopsSession(bool userPick, bool wantConnected, bool connected)
+{
+    return userPick && (wantConnected || connected);
+}
+
 // A fresh install, a repeat launch and a downgrade never imply a reconnect.
 inline bool shouldRestoreAfterUpdate(const QVariant &previous, const QString &current, bool hadEngineSettings,
                                      bool switchOn, bool intentOn, bool engineIdle, bool tunnelPresent)

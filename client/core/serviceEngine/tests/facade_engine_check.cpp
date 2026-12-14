@@ -9,6 +9,10 @@
 #include "../DebugSnapshot.h"
 #include "../HealthLoop.h"
 #include "../ServiceEngine.h"
+#include "../RestoreAfterUpdate.h"
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QUrl>
 #include "../TuningStore.h"
 
 #include <QCoreApplication>
@@ -520,6 +524,91 @@ static void connectOwn(FacadeSim &f, const char *node)
     f.journal.clear();
 }
 
+// Production Windows handlers compiled against the desktop simulation, with no GUI, registry or network.
+struct WindowsFacade : FacadeSim {
+    using Vpn = Nat;
+    Nat &m_lastTunnelState = last;
+    bool &m_wantConnected = want;
+    bool &m_needsRestart = needsRestart;
+    ServiceEngine &m_engine = eng;
+    bool saved = true, quitCalled = false;
+    QString savedPin;
+    WindowsFacade() : FacadeSim(providerPoolJson(), false, false) { connectOwn(*this, "9"); }
+    void Avpn_recordGuiIntent(bool enabled) { CHECK(nat.downs == 0); saved = enabled; }
+    void stopSession() { userStop(); }
+    void disconnectRequested() { stop(); }
+    void quit() { CHECK(!saved); quitCalled = true; }
+    void noteIntentChange() { eng.setIntentEpoch(++epoch); }
+    bool pinServer(const QString &id, QString &err) { return eng.setPinnedNode(id, err); }
+    void persistPin() { savedPin = eng.pinnedNodeId(); }
+    QString humanPinError(const QString &err) { return err; }
+    void error(const QString &) { CHECK(false); }
+    void reliabilityEvent(const QString &s) { log(s); }
+    void syncIntent() {}
+    void changed() {}
+
+    struct Success : QNetworkReply {
+        Success() { setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 204); setFinished(true); }
+        void abort() override {}
+        qint64 readData(char *, qint64) override { return -1; }
+    };
+    WindowsFacade *m_nam = this;
+    QString m_baseUrl = QStringLiteral("https://test.invalid");
+    QString authToken() { return QStringLiteral("test"); }
+    QString tr(const char *s) { return QString::fromUtf8(s); }
+    void awaitReply(QNetworkReply *reply) { CHECK(reply->isFinished()); }
+    QNetworkReply *deleteResource(const QNetworkRequest &req)
+    {
+        CHECK(req.url().path() == QStringLiteral("/v1/devices/other"));
+        auto *reply = new Success;
+        reply->setParent(QCoreApplication::instance());
+        return reply;
+    }
+#include "windows_handlers.inc"
+};
+
+static void windowsIntentScenarios()
+{
+    TuningStore::set({}, {}, {}, {});
+    for (auto off : {&WindowsFacade::trayDisconnect, &WindowsFacade::trayQuit, &WindowsFacade::stop}) {
+        WindowsFacade f;
+        (f.*off)();
+        CHECK(!f.saved && !f.want && f.nat.downs == 1);
+        CHECK(f.quitCalled == (off == &WindowsFacade::trayQuit));
+    }
+    for (bool user : {false, true}) {
+        WindowsFacade f;
+        f.switchToNodeImpl(QStringLiteral("10"), user);
+        CHECK(!f.want && f.nat.downs == 1 && f.saved == !user);
+        if (user) CHECK(f.savedPin == QStringLiteral("10"));
+        WindowsFacade a;
+        QString err;
+        CHECK(a.eng.setPinnedNode(QStringLiteral("9"), err));
+        a.selectAutoImpl(user);
+        CHECK(!a.want && a.nat.downs == 1 && a.saved == !user && a.eng.pinnedNodeId().isEmpty());
+    }
+    {
+        WindowsFacade f;
+        CHECK(f.kickDevice(QStringLiteral("other")));
+        CHECK(f.saved && f.want && f.nat.downs == 0);
+    }
+    {
+        WindowsFacade f;
+        f.tapRow(QStringLiteral("10"));
+        CHECK(f.saved && f.want && f.nat.downs == 1);
+        f.nat.emitState(Nat::Disconnected);
+        f.deliverAll();
+        f.comesUp();
+        CHECK(f.saved && f.connectedOn(QStringLiteral("10")));
+    }
+    {
+        WindowsFacade f;
+        f.guardedStop("pause_shopping");
+        CHECK(f.saved && f.nat.downs == 1);
+    }
+    CHECK(!offlinePickStopsSession(true, false, false));
+}
+
 static void ownStopJoinScenarios()
 {
     TuningStore::set({}, {{QStringLiteral("rebind_heal"), false}, {QStringLiteral("xray_client"), true},
@@ -805,6 +894,7 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
 
+    windowsIntentScenarios();
     ownStopJoinScenarios();
 
     // --- AVPN Scanner, review F4: VPN off -> row tap -> connect() on the tapped node ---

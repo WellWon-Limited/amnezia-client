@@ -5367,7 +5367,11 @@ void AvpnEngineQml::cancelNodeSweep()
     // вернуть исходное состояние (без ожиданий — юзер прервал; восстановление цели достаточно)
     if (m_sweepOrigPin.isEmpty()) selectAutoImpl(false); else switchToNodeImpl(m_sweepOrigPin, false);
     if (m_sweepOrigConnected)
+#ifdef Q_OS_WIN
+        startForDiagnostics();
+#else
         start();
+#endif
 }
 
 void AvpnEngineQml::sweepEnterPhase(SweepPhase ph, int guardMs)
@@ -5402,7 +5406,11 @@ void AvpnEngineQml::sweepAdvance()
     case SweepPhase::WaitDown:
         if (st == QLatin1String("disconnected") || st == QLatin1String("error")) {
             m_sweepConnT.start();
+#ifdef Q_OS_WIN
+            startForDiagnostics();
+#else
             start();                          // коннект к запиненной ноде
+#endif
             sweepEnterPhase(SweepPhase::WaitUp, kSweepGuardUpMs);
         }
         return;
@@ -5419,7 +5427,11 @@ void AvpnEngineQml::sweepAdvance()
     case SweepPhase::RestoreWaitDown:
         if (st == QLatin1String("disconnected") || st == QLatin1String("error")) {
             if (m_sweepOrigConnected) {
+#ifdef Q_OS_WIN
+                startForDiagnostics();
+#else
                 start();
+#endif
                 sweepEnterPhase(SweepPhase::RestoreWaitUp, kSweepGuardUpMs);
             } else {
                 sweepFinish();
@@ -5463,7 +5475,11 @@ void AvpnEngineQml::sweepNodeFailed(const QString &reason)
     m_sweepResults.append(r);
     if (m_benchRunning)
         cancelBench();
+#ifdef Q_OS_WIN
+    stopSession();
+#else
     stop(); // не оставляем полуподнятый туннель перед следующей нодой
+#endif
     QTimer::singleShot(0, this, [this, e = m_sweepEpoch] { if (e == m_sweepEpoch) sweepNextNode(); });
 }
 
@@ -5793,7 +5809,11 @@ void AvpnEngineQml::startConnectCycle()
     m_ccCur = QJsonObject();
     m_ccProgress = tr("цикл 1/%1 · отключение…").arg(kCcCycles);
     m_ccT.start();
+#ifdef Q_OS_WIN
+    stopSession();
+#else
     stop(); // публичный переход; факт «вниз» ждём по changed()
+#endif
     ccEnterPhase(CcPhase::Down, 25000);
 }
 
@@ -5808,7 +5828,11 @@ void AvpnEngineQml::cancelConnectCycle()
     m_ccProgress.clear();
     emit ccChanged();
     if (wasDown || state() != QLatin1String("connected"))
+#ifdef Q_OS_WIN
+        startForDiagnostics();
+#else
         start(); // не бросаем юзера отключённым посреди цикла
+#endif
 }
 
 void AvpnEngineQml::ccEnterPhase(CcPhase ph, int guardMs)
@@ -5842,7 +5866,11 @@ void AvpnEngineQml::ccAdvance()
                 if (epoch != m_ccEpoch || m_ccPhase != CcPhase::Down)
                     return;
                 m_ccT.start();
+#ifdef Q_OS_WIN
+                startForDiagnostics();
+#else
                 start();
+#endif
                 ccEnterPhase(CcPhase::Up, kSweepGuardUpMs);
             });
         }
@@ -5936,7 +5964,11 @@ void AvpnEngineQml::ccNextCycle()
     }
     m_ccProgress = tr("цикл %1/%2 · отключение…").arg(m_ccCycle + 1).arg(kCcCycles);
     m_ccT.start();
+#ifdef Q_OS_WIN
+    stopSession();
+#else
     stop();
+#endif
     ccEnterPhase(CcPhase::Down, 25000);
 }
 
@@ -6269,7 +6301,11 @@ void AvpnEngineQml::startFullTest()
     } else {
         m_ftProgress = tr("этап 1/3 · подключаю Tribe…");
         ftEnter(FtPhase::Connect0, kFtGuardConnectMs);
+#ifdef Q_OS_WIN
+        startForDiagnostics();
+#else
         start();
+#endif
     }
 }
 
@@ -6349,7 +6385,11 @@ void AvpnEngineQml::ftStepDone(FtPhase donePhase, bool ok)
         ftRecord("node-sweep", ok ? "ok" : "error");
         // ручной шаг: сами опускаем наш туннель, юзеру остаётся включить Amnezia
         m_ftProgress = tr("этап 2/3 · включи Amnezia (наш ключ) и нажми «Продолжить»");
+#ifdef Q_OS_WIN
+        stopSession();
+#else
         stop();
+#endif
         ftEnter(FtPhase::WaitAmnezia);
         return;
     case FtPhase::WaitAmnezia:
@@ -7315,10 +7355,26 @@ void AvpnEngineQml::start()
 
 // The user-start bookkeeping of start() (AVPN Scanner, plan §2.12: shared with connectToNode, the row tap
 // with the VPN off - review F4). Intent on, a fresh series of attempts; the tunnel is moved by reconcile().
+#ifdef Q_OS_WIN
+void AvpnEngineQml::startForDiagnostics()
+{
+    noteUserStart(false);
+    reconcile();
+    emit changed();
+}
+
+void AvpnEngineQml::noteUserStart(bool recordIntent)
+#else
 void AvpnEngineQml::noteUserStart()
+#endif
 {
     noteIntentChange();
+#ifdef Q_OS_WIN
+    if (recordIntent)
+        Avpn_recordGuiIntent(true);
+#else
     Avpn_recordGuiIntent(true);
+#endif
     m_userIntentKnown = true;
     // AVPN (Task 7): явный start() выходит из паузы (пользователь сам поднял VPN).
     m_pauseTimer.stop();
@@ -7393,13 +7449,20 @@ QString AvpnEngineQml::orbTap()
     return QLatin1String(orbTapName(d));
 }
 
+#ifdef Q_OS_WIN
+// A diagnostic teardown has the same cancellation and native stop rules as the orb.
+void AvpnEngineQml::stopSession()
+#else
 void AvpnEngineQml::stop()
+#endif
 {
     // F2: the person cancels a Scanner row's request - nothing was chosen: the choice from before the tap comes back
     // (restored below, after the owner is told to stop). Any other action on the intent just drops the request.
     const avpn::ExactRowRequest cancelledRow = m_exactReq;
     noteIntentChange(); // AVPN Scanner
+#ifndef Q_OS_WIN
     Avpn_recordGuiIntent(false);
+#endif
     m_userIntentKnown = true;
     cancelStartPreparation();
     if (m_probe) m_probe->cancel();
@@ -7445,6 +7508,14 @@ void AvpnEngineQml::stop()
     // (отмена недоехавшего коннекта) — эмитим, чтобы орб мгновенно перестал показывать Connecting. // AVPN
     emit changed();
 }
+
+#ifdef Q_OS_WIN
+void AvpnEngineQml::stop()
+{
+    Avpn_recordGuiIntent(false);
+    stopSession();
+}
+#endif
 
 // AVPN (reconcile-машина): ЕДИНСТВЕННАЯ точка, поднимающая/опускающая туннель. Действует ТОЛЬКО из
 // терминального состояния (.connected/.disconnected/.error) — никогда не up()/down() поверх перехода
@@ -8721,6 +8792,13 @@ void AvpnEngineQml::switchToNodeImpl(const QString &nodeId, bool persist)
     if (persist) persistPin();
     // Намерение: офлайн. Если онлайн — reconcile сделает guardedStop (орб OFF); офлайн — no-op.
     // Цель (pin) запомнена → следующий ручной Connect поднимет именно её.
+#ifdef Q_OS_WIN
+    if (offlinePickStopsSession(persist, m_wantConnected, m_lastTunnelState == Vpn::Connected)) {
+        reliabilityEvent(QStringLiteral("intent_off why=select_node_offline"));
+        stop();
+        return;
+    }
+#endif
     m_wantConnected = false;
     reliabilityEvent(QStringLiteral("intent_off why=select_node_offline")); // U10: кто снял намерение
     syncIntent(); // I1
@@ -8808,6 +8886,13 @@ void AvpnEngineQml::selectAutoImpl(bool persist)
     noteIntentChange(); // AVPN Scanner
     m_engine.clearPin();
     if (persist) persistPin();
+#ifdef Q_OS_WIN
+    if (offlinePickStopsSession(persist, m_wantConnected, m_lastTunnelState == Vpn::Connected)) {
+        reliabilityEvent(QStringLiteral("intent_off why=select_auto"));
+        stop();
+        return;
+    }
+#endif
     m_wantConnected = false;
     reliabilityEvent(QStringLiteral("intent_off why=select_auto")); // U10: кто снял намерение
     syncIntent(); // I1: Auto and wanted-off are one value change
