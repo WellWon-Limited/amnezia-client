@@ -22,7 +22,7 @@ Popup {
 
     readonly property int keyboardHeight: {
         if (PageController.imeHeight > 0) {
-            return PageController.imeHeight
+            return Math.round(PageController.imeHeight * PageController.contentScale) // AVPN: window coordinates
         }
         if (Qt.platform.os === "ios" && Qt.inputMethod.visible) {
             const r = Qt.inputMethod.keyboardRectangle
@@ -36,7 +36,7 @@ Popup {
 
     leftMargin: 25
     rightMargin: 25
-    bottomMargin: 70 + SettingsController.safeAreaBottomMargin
+    bottomMargin: 70 + PageController.windowBottomMargin // AVPN
 
     width: parent.width - leftMargin - rightMargin
 

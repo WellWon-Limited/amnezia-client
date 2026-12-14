@@ -24,8 +24,8 @@ PageType {
     ColumnLayout {
         anchors.fill: parent
         anchors.topMargin: Theme.space.xl + PageController.safeAreaTopMargin // iOS: натив-инсет из pageController
-        anchors.leftMargin: Theme.space.xl
-        anchors.rightMargin: Theme.space.xl
+        anchors.leftMargin: Theme.page.margin(root.width)
+        anchors.rightMargin: Theme.page.margin(root.width)
         spacing: Theme.space.md
 
         Text {

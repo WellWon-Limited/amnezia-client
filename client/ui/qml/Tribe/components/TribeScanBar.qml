@@ -126,8 +126,8 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.leftMargin: Theme.space.xl
-        anchors.rightMargin: Theme.space.xl
+        anchors.leftMargin: Theme.page.margin(root.width)
+        anchors.rightMargin: Theme.page.margin(root.width)
         anchors.topMargin: root.edgeGap
         spacing: Theme.space.sm
 

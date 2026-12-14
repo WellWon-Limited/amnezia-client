@@ -137,7 +137,7 @@ Item {
             MouseArea {
                 id: btnMa
                 anchors.fill: parent
-                anchors.margins: -Theme.space.sm   // зона тапа шире самой кнопки
+                anchors.margins: Math.min(-Theme.space.sm, Theme.tap.margin(parent.height))
                 cursorShape: Qt.PointingHandCursor
                 onClicked: root.act()
             }
@@ -161,7 +161,7 @@ Item {
                     PathSvg { path: "M18 6 L6 18 M6 6 L18 18" }
                 }
             }
-            MouseArea { anchors.fill: parent; anchors.margins: -Theme.space.xs; cursorShape: Qt.PointingHandCursor; onClicked: root.act() }
+            MouseArea { anchors.fill: parent; anchors.margins: Theme.tap.margin(parent.height); cursorShape: Qt.PointingHandCursor; onClicked: root.act() }
         }
 
         // ── середина: заголовок + подпись ──

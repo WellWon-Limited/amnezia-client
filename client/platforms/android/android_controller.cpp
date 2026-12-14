@@ -125,6 +125,14 @@ bool AndroidController::initialize()
         qCritical() << "Failed native method registration";
         return false;
     }
+    // AVPN: keep optional callbacks out of the mandatory registration batch.
+    {
+        const JNINativeMethod fontMethods[] = {
+            {"onFontScaleChanged", "()V", reinterpret_cast<void *>(onFontScaleChanged)}
+        };
+        if (!env.registerNativeMethods(QT_ANDROID_CONTROLLER_CLASS, fontMethods, 1))
+            env.checkAndClearExceptions(QJniEnvironment::OutputMode::Silent);
+    }
     // AVPN (upstream nodes, release C): registered on its own and optional - an APK whose Kotlin half does
     // not declare QtAndroidController.onUpstreamStatus yet must keep every other native (one failing entry
     // fails a whole RegisterNatives batch). Without it the app gets no lease status: upstream nodes stay off
@@ -840,6 +848,12 @@ void AndroidController::onImeInsetsChanged(JNIEnv *env, jobject thiz, jint heigh
 
     qDebug() << "Android IME insets changed: height =" << heightDp << "dp";
     emit AndroidController::instance()->imeInsetsChanged(heightDp);
+}
+
+// AVPN: the Qt thread reads the new Configuration through PageController.
+void AndroidController::onFontScaleChanged(JNIEnv *, jobject)
+{
+    emit AndroidController::instance()->systemFontScaleChanged();
 }
 
 // static

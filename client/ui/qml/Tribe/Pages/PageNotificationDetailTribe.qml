@@ -85,6 +85,9 @@ PageType {
         id: page
         anchors.fill: parent
         anchors.topMargin: root.safeTop
+        // Keep the existing phone insets inside the wide column.
+        anchors.leftMargin: root.width < Theme.page.compactMax ? 0 : Theme.page.margin(root.width) - actions.Layout.leftMargin
+        anchors.rightMargin: anchors.leftMargin
         spacing: 0
 
         // въезд справа (эталон ntIn: 14px + fade, .28s)
@@ -167,7 +170,7 @@ PageType {
                         text: root.catLabel.toUpperCase()
                         color: Theme.color.accentBright
                         font.family: Theme.font.display
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.badge.text
                         font.weight: Theme.font.wBold
                         font.letterSpacing: 11 * 0.07
                     }
@@ -279,6 +282,7 @@ PageType {
 
         // ── футер действий ──
         ColumnLayout {
+            id: actions
             Layout.fillWidth: true
             Layout.leftMargin: 22
             Layout.rightMargin: 22

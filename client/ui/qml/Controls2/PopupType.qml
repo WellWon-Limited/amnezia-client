@@ -16,7 +16,7 @@ Popup {
 
     leftMargin: 25
     rightMargin: 25
-    bottomMargin: 70 + PageController.safeAreaBottomMargin
+    bottomMargin: 70 + PageController.windowBottomMargin // AVPN: overlay coordinates
 
     width: parent.width - leftMargin - rightMargin
 

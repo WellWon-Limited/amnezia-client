@@ -141,12 +141,12 @@
         <location filename="../../ui/qml/Tribe/Pages/PageAccountTribe.qml" line="+142"/>
         <location line="+7"/>
         <location line="+257"/>
-        <location line="+980"/>
+        <location line="+986"/>
         <source>Движок недоступен — обновите приложение</source>
         <translation>Engine unavailable — update the app</translation>
     </message>
     <message>
-        <location line="-1230"/>
+        <location line="-1236"/>
         <location line="+12"/>
         <location line="+20"/>
         <source>Проверяем…</source>
@@ -175,18 +175,18 @@
     </message>
     <message>
         <location line="-3"/>
-        <location line="+298"/>
+        <location line="+300"/>
         <source>Истекла</source>
         <translation>Expired</translation>
     </message>
     <message>
-        <location line="-276"/>
-        <location line="+953"/>
+        <location line="-278"/>
+        <location line="+959"/>
         <source>Устройство</source>
         <translation>Device</translation>
     </message>
     <message>
-        <location line="-675"/>
+        <location line="-679"/>
         <source>Пробный</source>
         <translation>Trial</translation>
     </message>
@@ -227,13 +227,13 @@
         <translation>Manage subscription</translation>
     </message>
     <message>
-        <location line="-501"/>
-        <location line="+542"/>
+        <location line="-503"/>
+        <location line="+544"/>
         <source>Введите код активации</source>
         <translation>Enter activation code</translation>
     </message>
     <message>
-        <location line="-529"/>
+        <location line="-531"/>
         <location line="+240"/>
         <source>Переносим доступ на это устройство…</source>
         <translation>Transferring access to this device…</translation>
@@ -270,7 +270,7 @@
         <translation>ACCESS STATUS</translation>
     </message>
     <message>
-        <location line="+61"/>
+        <location line="+63"/>
         <source>Доступ перенесён на другое устройство</source>
         <translation>Access transferred to another device</translation>
     </message>
@@ -336,12 +336,12 @@
         <translation>The device list will appear after code activation</translation>
     </message>
     <message>
-        <location line="+202"/>
+        <location line="+204"/>
         <source>Потеряли устройство? Напишите в поддержку с нового устройства и укажите платёж — сумму, дату и способ оплаты. Мы вручную перенесём доступ.</source>
         <translation>Lost your device? Message support from the new device and mention your payment — amount, date and method. We will transfer your access manually.</translation>
     </message>
     <message>
-        <location line="+218"/>
+        <location line="+220"/>
         <source>Выберите устройство, которое нужно отключить, чтобы активировать код здесь.</source>
         <translation>Choose the device to disconnect so you can activate the code here.</translation>
     </message>
@@ -361,12 +361,12 @@
         <translation>Point the camera at a transfer or activation-code QR and hold for a couple of seconds.</translation>
     </message>
     <message>
-        <location line="-902"/>
+        <location line="-906"/>
         <source>Создайте одноразовую ссылку и откройте её на другом устройстве. Текущее устройство отключится автоматически.</source>
         <translation>Create a one-time link and open it on another device. This device will be disconnected automatically.</translation>
     </message>
     <message>
-        <location line="-732"/>
+        <location line="-734"/>
         <source>Нет данных</source>
         <translation>No data</translation>
     </message>
@@ -382,7 +382,7 @@
         <translation>Transfer temporarily unavailable</translation>
     </message>
     <message>
-        <location line="+184"/>
+        <location line="+186"/>
         <source>ID: %1</source>
         <translation>ID: %1</translation>
     </message>
@@ -418,12 +418,12 @@
     </message>
     <message>
         <location line="+26"/>
-        <location line="+510"/>
+        <location line="+514"/>
         <source>Отключить</source>
         <translation>Disconnect</translation>
     </message>
     <message>
-        <location line="-506"/>
+        <location line="-510"/>
         <source>устройство</source>
         <translation>device</translation>
     </message>
@@ -433,7 +433,7 @@
         <translation>Your account ID</translation>
     </message>
     <message>
-        <location line="+37"/>
+        <location line="+38"/>
         <source>ID аккаунта скопирован</source>
         <translation>Account ID copied</translation>
     </message>
@@ -443,7 +443,7 @@
         <translation>This device&apos;s ID</translation>
     </message>
     <message>
-        <location line="+37"/>
+        <location line="+38"/>
         <source>ID устройства скопирован</source>
         <translation>Device ID copied</translation>
     </message>
@@ -503,7 +503,7 @@
         <translation>Connection benchmark and tests</translation>
     </message>
     <message>
-        <location line="+87"/>
+        <location line="+89"/>
         <source>Достигнут лимит устройств</source>
         <translation>Device limit reached</translation>
     </message>
@@ -1099,7 +1099,7 @@
         <translation>∞</translation>
     </message>
     <message>
-        <location line="+114"/>
+        <location line="+93"/>
         <source>Серверы сервиса запускаются — пробный доступ появится в ближайшем обновлении, аккаунт не нужен</source>
         <translation>Our servers are starting up — trial access will arrive in an upcoming update, no account needed</translation>
     </message>
@@ -1154,7 +1154,7 @@
         <translation>Access activated on this device</translation>
     </message>
     <message>
-        <location line="+360"/>
+        <location line="+364"/>
         <source>Доступ к сайтам РФ</source>
         <translation>Access to Russian sites</translation>
     </message>
@@ -1194,18 +1194,18 @@
         <translation>Access to Russian sites — available on the Premium plan</translation>
     </message>
     <message>
-        <location line="+217"/>
+        <location line="+209"/>
         <source>Нет сети — подключимся, когда она появится</source>
         <translation>No network — we will connect when it is back</translation>
     </message>
     <message>
         <location line="+1"/>
-        <location line="+522"/>
+        <location line="+520"/>
         <source>Проверяем трафик…</source>
         <translation>Checking traffic…</translation>
     </message>
     <message>
-        <location line="-520"/>
+        <location line="-518"/>
         <source>Трафик шёл мимо VPN — пробуем другой путь</source>
         <translation>Traffic went around the VPN — trying another route</translation>
     </message>
@@ -1221,12 +1221,12 @@
     </message>
     <message>
         <location line="+3"/>
-        <location line="+513"/>
+        <location line="+511"/>
         <source>Отключаемся…</source>
         <translation>Disconnecting…</translation>
     </message>
     <message>
-        <location line="-512"/>
+        <location line="-510"/>
         <source>Проверяем…</source>
         <translation>Checking…</translation>
     </message>
@@ -1246,7 +1246,7 @@
         <translation>Connected, but traffic is not getting through</translation>
     </message>
     <message>
-        <location line="-968"/>
+        <location line="-943"/>
         <source>обещанный день до %1 в %2</source>
         <translation>promised day until %1 at %2</translation>
     </message>
@@ -1276,12 +1276,12 @@
         <translation>Access ended on %1 at %2</translation>
     </message>
     <message>
-        <location line="+267"/>
+        <location line="+246"/>
         <source>Прошлый обещанный день ещё не оплачен</source>
         <translation>The previous promised day is not paid yet</translation>
     </message>
     <message>
-        <location line="-174"/>
+        <location line="-153"/>
         <source>Нет связи</source>
         <translation>No connection</translation>
     </message>
@@ -1296,7 +1296,7 @@
         <translation>Loading…</translation>
     </message>
     <message>
-        <location line="+600"/>
+        <location line="+583"/>
         <source>Российские приложения — напрямую, сайты РФ — через VPN.</source>
         <translation>Russian apps connect directly; Russian sites go through the VPN.</translation>
     </message>
@@ -1306,7 +1306,7 @@
         <translation>Russian sites work even with the VPN on</translation>
     </message>
     <message>
-        <location line="+243"/>
+        <location line="+235"/>
         <source>Ищем рабочий сервер — пробуем %1 из %2</source>
         <translation>Looking for a working server — trying %1 of %2</translation>
     </message>
@@ -1321,7 +1321,7 @@
         <translation>Connect — tap the button above</translation>
     </message>
     <message>
-        <location line="+254"/>
+        <location line="+250"/>
         <source>ONLINE</source>
         <translation>ONLINE</translation>
     </message>
@@ -1331,12 +1331,12 @@
         <translation>Open the Scanner - find a working server</translation>
     </message>
     <message>
-        <location line="-1121"/>
+        <location line="-1092"/>
         <source>Доступ закончился в %1 — VPN до %2, %3</source>
         <translation>Access ended at %1 — VPN until %2, %3</translation>
     </message>
     <message>
-        <location line="+1151"/>
+        <location line="+1122"/>
         <source>Сервер</source>
         <translation>Server</translation>
     </message>
@@ -1431,7 +1431,7 @@
         <translation>The service picks the fastest node</translation>
     </message>
     <message>
-        <location line="+229"/>
+        <location line="+231"/>
         <location line="+4"/>
         <source>Заменить сервер</source>
         <translation>Change server</translation>
@@ -1442,8 +1442,8 @@
         <translation>Installing…</translation>
     </message>
     <message>
-        <location line="-512"/>
-        <location line="+513"/>
+        <location line="-510"/>
+        <location line="+511"/>
         <source>Подключаемся…</source>
         <translation>Connecting…</translation>
     </message>
@@ -1585,7 +1585,7 @@
         <translation>Open support chat</translation>
     </message>
     <message>
-        <location line="+90"/>
+        <location line="+93"/>
         <source>Уведомления</source>
         <translation>Notifications</translation>
     </message>
@@ -1595,7 +1595,7 @@
         <translation>+%1 days</translation>
     </message>
     <message>
-        <location line="+70"/>
+        <location line="+71"/>
         <source>Прочитал</source>
         <translation>Got it</translation>
     </message>
@@ -1603,7 +1603,7 @@
 <context>
     <name>PageNotificationsTribe</name>
     <message>
-        <location filename="../../ui/qml/Tribe/Pages/PageNotificationsTribe.qml" line="+125"/>
+        <location filename="../../ui/qml/Tribe/Pages/PageNotificationsTribe.qml" line="+128"/>
         <source>Уведомления</source>
         <translation>Notifications</translation>
     </message>
@@ -1983,7 +1983,7 @@ A gift for every friend!</translation>
     </message>
     <message>
         <location line="+11"/>
-        <location filename="../../ui/qml/Tribe/ScanTexts.qml" line="+260"/>
+        <location filename="../../ui/qml/Tribe/ScanTexts.qml" line="+261"/>
         <source>Повторить</source>
         <translation>Retry</translation>
     </message>
@@ -2087,7 +2087,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>ScanTexts</name>
     <message>
-        <location filename="../../ui/qml/Tribe/ScanTexts.qml" line="-246"/>
+        <location filename="../../ui/qml/Tribe/ScanTexts.qml" line="-247"/>
         <location line="+62"/>
         <source>Сканер</source>
         <translation>Scanner</translation>
@@ -2219,12 +2219,12 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+1"/>
-        <location line="+95"/>
+        <location line="+96"/>
         <source>Отправляем отчёт…</source>
         <translation>Sending the report…</translation>
     </message>
     <message>
-        <location line="-92"/>
+        <location line="-93"/>
         <source>Сейчас все места заняты — подключаем следующую</source>
         <translation>All seats are taken right now — connecting the next server</translation>
     </message>
@@ -2299,12 +2299,17 @@ You can attach a photo or video.</translation>
         <translation>worked %1</translation>
     </message>
     <message>
-        <location line="+1"/>
+        <location line="+2"/>
         <source>мс — через это подключение</source>
         <translation>ms — through this connection</translation>
     </message>
     <message>
-        <location line="+9"/>
+        <location line="-1"/>
+        <source>через VPN</source>
+        <translation>via VPN</translation>
+    </message>
+    <message>
+        <location line="+10"/>
         <source>Сканер проверяет серверы через службу приложения, а она не запускается.</source>
         <translation>The Scanner checks servers through the app&apos;s service, and the service does not start.</translation>
     </message>
@@ -2626,12 +2631,12 @@ You can attach a photo or video.</translation>
         <translation>Check the connection and send a report</translation>
     </message>
     <message>
-        <location line="-63"/>
+        <location line="-64"/>
         <source>VPN выключен — чтобы проверить серверы, нужно подключиться</source>
         <translation>The VPN is off — connect to check the servers</translation>
     </message>
     <message>
-        <location line="+46"/>
+        <location line="+47"/>
         <source>Больше доступных серверов в этой сети нет</source>
         <translation>No more available servers on this network</translation>
     </message>
@@ -2666,7 +2671,7 @@ You can attach a photo or video.</translation>
         <translation>Start the service</translation>
     </message>
     <message>
-        <location line="-96"/>
+        <location line="-97"/>
         <source>только что</source>
         <translation>just now</translation>
     </message>
@@ -2741,7 +2746,7 @@ You can attach a photo or video.</translation>
         <translation>Connect to Wi‑Fi — VPN usually works through it. Then open the Scanner and tap “Scan”.</translation>
     </message>
     <message>
-        <location line="+42"/>
+        <location line="+43"/>
         <source>Службу Tribe VPN нужно обновить</source>
         <translation>The Tribe VPN service needs an update</translation>
     </message>
@@ -2806,7 +2811,7 @@ You can attach a photo or video.</translation>
         <translation>A check is already running</translation>
     </message>
     <message>
-        <location line="-33"/>
+        <location line="-34"/>
         <source>ПРОШЛЫЙ РЕЗУЛЬТАТ</source>
         <translation>LAST RESULT</translation>
     </message>
@@ -3135,7 +3140,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>TribeHeader</name>
     <message>
-        <location filename="../../ui/qml/Tribe/components/TribeHeader.qml" line="+38"/>
+        <location filename="../../ui/qml/Tribe/components/TribeHeader.qml" line="+39"/>
         <source>Назад</source>
         <translation>Back</translation>
     </message>
@@ -3573,7 +3578,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5381"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5390"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Label «%1» — measurement WITHOUT our tunnel. Turn off Tribe VPN first.</translation>
     </message>

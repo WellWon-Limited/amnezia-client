@@ -54,7 +54,7 @@ Item {
     Rectangle {
         id: card
         anchors.centerIn: parent
-        width: Math.min(parent.width - 2 * Theme.space.xl, 360)
+        width: Math.min(parent.width - 2 * Theme.page.margin(root.width), 360)
         implicitHeight: col.implicitHeight + 2 * Theme.space.xl
         height: implicitHeight
         radius: Theme.radius.xl

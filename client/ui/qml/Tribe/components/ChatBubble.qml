@@ -54,7 +54,7 @@ Item {
             text: bubble.operatorName
             color: Theme.color.text3
             font.family: Theme.font.body
-            font.pixelSize: 11
+            font.pixelSize: Theme.badge.text
         }
 
         // медиа-карточки (у сообщения-вложения body пустой)
@@ -219,7 +219,7 @@ Item {
                         text: bubble.pending ? qsTr("отправка…") : bubble.time
                         color: "#FFFFFF"
                         font.family: Theme.font.mono
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.font.micro
                     }
                 }
 
@@ -311,7 +311,7 @@ Item {
                     text: bubble.pending ? qsTr("отправка…") : bubble.time
                     color: Theme.color.text3
                     font.family: Theme.font.mono
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.font.micro
                 }
             }
         }
@@ -356,7 +356,7 @@ Item {
                     text: bubble.pending ? qsTr("отправка…") : bubble.time
                     color: bubble.mine ? Qt.alpha(Theme.color.bg900, 0.55) : Theme.color.text3
                     font.family: Theme.font.mono
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.font.micro
                 }
             }
         }
@@ -373,14 +373,14 @@ Item {
                 text: qsTr("Не отправлено")
                 color: Theme.color.danger
                 font.family: Theme.font.body
-                font.pixelSize: 10
+                font.pixelSize: Theme.font.micro
             }
             Text {
                 visible: bubble.failed
                 text: qsTr("Повторить")
                 color: Theme.color.accent
                 font.family: Theme.font.body
-                font.pixelSize: 10
+                font.pixelSize: Theme.font.micro
                 font.weight: Theme.font.wMedium
                 MouseArea {
                     anchors.fill: parent
@@ -394,7 +394,7 @@ Item {
                 text: qsTr("Убрать")
                 color: Theme.color.text3
                 font.family: Theme.font.body
-                font.pixelSize: 10
+                font.pixelSize: Theme.font.micro
                 MouseArea {
                     anchors.fill: parent
                     anchors.margins: -6

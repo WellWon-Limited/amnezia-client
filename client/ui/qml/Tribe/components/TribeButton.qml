@@ -9,6 +9,14 @@ import ".."   // Tribe/qmldir → Theme singleton
 AbstractButton {
     id: control
 
+    containmentMask: QtObject {
+        function contains(point) {
+            const dx = Math.max(0, Theme.tap.min - control.width) / 2
+            const dy = Math.max(0, Theme.tap.min - control.height) / 2
+            return point.x >= -dx && point.x < control.width + dx
+                && point.y >= -dy && point.y < control.height + dy
+        }
+    }
     property string variant: "primary"          // primary | glass | ghost | icon
     property string iconSource: ""
     property string strokeIcon: ""              // a TribeStrokeIcon key drawn in the label colour (20 px)

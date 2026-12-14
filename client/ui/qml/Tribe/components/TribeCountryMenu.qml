@@ -118,6 +118,8 @@ Item {
         }
         MouseArea {
             anchors.fill: parent
+            anchors.topMargin: Theme.tap.margin(parent.height)
+            anchors.bottomMargin: anchors.topMargin
             enabled: root.enabled
             cursorShape: Qt.PointingHandCursor
             onClicked: { Haptic.play("selection"); root.toggle() }
@@ -136,9 +138,9 @@ Item {
             let at = 0
             for (let i = 0; i < root.entries.length; ++i)
                 if (root.entries[i].cc === root.selected) { at = i; break }
-            const rowY = at * (Theme.scan.menuRow + menuCol.spacing)
+            const rowY = at * (menuCol.pitch + menuCol.spacing)
             menuFlick.contentY = Math.max(0, Math.min(menuFlick.contentHeight - menuFlick.height,
-                                                      rowY + Theme.scan.menuRow - menuFlick.height))
+                                                      rowY + menuCol.pitch - menuFlick.height))
         }
         function close(viaController) {
             if (!opened) return
@@ -184,11 +186,12 @@ Item {
 
             Column {
                 id: menuCol
+                readonly property real pitch: Math.max(Theme.scan.menuRow, Theme.tap.min)
                 width: parent.width
                 spacing: 2
                 Repeater {
                     model: root.entries
-                    delegate: Rectangle {
+                    delegate: Item {
                         id: mrow
                         required property var modelData
                         readonly property bool on: root.selected === (modelData.cc || "")
@@ -198,11 +201,16 @@ Item {
                             root.chosen(mrow.modelData.cc || "")
                         }
                         width: menuCol.width
-                        height: Theme.scan.menuRow
-                        radius: Theme.radius.sm
-                        color: on ? Theme.color.chipSelected : (hover.hovered ? Theme.color.glassStrong : "transparent")
-                        border.width: 1
-                        border.color: on ? Theme.color.accent : "transparent"
+                        height: menuCol.pitch
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: parent.width
+                            height: Theme.scan.menuRow
+                            radius: Theme.radius.sm
+                            color: mrow.on ? Theme.color.chipSelected : (hover.hovered ? Theme.color.glassStrong : "transparent")
+                            border.width: 1
+                            border.color: mrow.on ? Theme.color.accent : "transparent"
+                        }
                         Accessible.role: Accessible.RadioButton
                         Accessible.name: mrowName.text
                         Accessible.checked: on

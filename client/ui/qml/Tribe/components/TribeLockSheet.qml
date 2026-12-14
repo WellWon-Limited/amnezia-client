@@ -105,9 +105,9 @@ Item {
 
             ColumnLayout {
                 id: col
-                x: Theme.space.xl
+                x: Theme.page.margin(sheet.width)
                 y: Theme.space.xs
-                width: body.width - 2 * Theme.space.xl
+                width: body.width - 2 * Theme.page.margin(sheet.width)
                 spacing: Theme.space.md
 
                 // hero: the badge, the headline in one line, the lead
@@ -251,8 +251,8 @@ Item {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottom: parent.bottom
-            anchors.leftMargin: Theme.space.xl
-            anchors.rightMargin: Theme.space.xl
+            anchors.leftMargin: Theme.page.margin(sheet.width)
+            anchors.rightMargin: Theme.page.margin(sheet.width)
             anchors.bottomMargin: Theme.space.lg
             topPadding: Theme.space.sm
             spacing: Theme.space.sm

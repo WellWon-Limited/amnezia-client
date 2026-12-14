@@ -89,7 +89,7 @@ Rectangle {
             textFormat: Text.PlainText
             color: Theme.color.text3
             font.family: Theme.font.body
-            font.pixelSize: Theme.font.caption - 1
+            font.pixelSize: Theme.badge.text
             lineHeight: 14
             lineHeightMode: Text.FixedHeight
         }

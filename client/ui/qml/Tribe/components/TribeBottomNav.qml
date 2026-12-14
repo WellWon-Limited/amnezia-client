@@ -114,7 +114,7 @@ Item {
                                 text: nav.supportBadge > 9 ? "9+" : String(nav.supportBadge)
                                 color: Theme.color.text1
                                 font.family: Theme.font.body
-                                font.pixelSize: 10   // как бейдж колокола (PageConnectTribe)
+                                font.pixelSize: Theme.font.micro
                                 font.weight: Theme.font.wBold
                             }
                         }
@@ -124,7 +124,7 @@ Item {
                         text: modelData.label
                         color: tint
                         font.family: Theme.font.body
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.font.micro
                         font.weight: active ? Theme.font.wMedium : Theme.font.wRegular
                         font.letterSpacing: 0.3
                     }

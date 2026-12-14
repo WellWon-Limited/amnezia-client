@@ -97,6 +97,7 @@ QtObject {
     readonly property string queueFull: qsTr("Отчёты ждут связи: %1. Новая проверка — после отправки") // shade, warning
     readonly property string liveChecking: qsTr("проверяем загрузку…")                     // the «Подключено» row before its own check
     readonly property string workedAgo: qsTr("работал %1")                               // owner 12.12: an AWG row the probes cannot check; %1 = ago()
+    readonly property string liveMsShort: qsTr("через VPN")
     readonly property string liveMsNote: qsTr("мс — через это подключение")                // owner 12.12: the connected row's figure is measured through it
     readonly property string serviceUpdateTitle: qsTr("Службу Tribe VPN нужно обновить")    // title, state 25 service_old / service_mismatch (16.11)
     // states 24 / 25: the body = the reason's lead + the action's sentence; the button = what the tap really does

@@ -66,7 +66,6 @@ Rectangle {
     // ms is measured through that connection (the others: from the device to the server) - it says so
     readonly property string subText: (liveUnverified && rowState === "connected" && !cached) ? ScanTexts.liveChecking
         : (notVerified && workedAtMs > 0) ? ScanTexts.workedAgo.arg(ScanTexts.ago(Math.max(0, Math.floor(((nowMs > 0 ? nowMs : Date.now()) - workedAtMs) / 60000)), nowMs > 0 ? nowMs : Date.now()))
-        : (connectedNow && ms >= 0 && !cached) ? ScanTexts.liveMsNote
         : ""
     readonly property bool subIsReason: subText !== ""
 
@@ -82,7 +81,8 @@ Rectangle {
     Behavior on opacity { NumberAnimation { duration: Theme.motion.fast } }
 
     Accessible.role: Accessible.Button
-    Accessible.name: label + (premium ? ", Premium" : "") + ", " + badgeText
+    readonly property bool msViaVpn: connectedNow && ms >= 0 && !cached && !liveUnverified
+    Accessible.name: label + (premium ? ", Premium" : "") + ", " + badgeText + (msViaVpn ? ", " + ScanTexts.liveMsNote : "")
 
     // owner 02.12: the row the person tapped shows a light running along its border while it connects (until
     // «Подключено» or «Не удалось»); reduced motion - a steady accent border
@@ -184,6 +184,7 @@ Rectangle {
 
         ColumnLayout {
             Layout.alignment: Qt.AlignVCenter
+            Layout.preferredWidth: Theme.scan.figure
             spacing: Theme.badge.stackGap
             LoadBars {
                 Layout.alignment: Qt.AlignHCenter
@@ -200,6 +201,15 @@ Rectangle {
                 color: Theme.color.text3
                 font.family: Theme.font.mono
                 font.pixelSize: Theme.font.caption
+            }
+            Text {
+                Layout.alignment: Qt.AlignHCenter
+                visible: row.msViaVpn
+                text: ScanTexts.liveMsShort
+                textFormat: Text.PlainText
+                color: Theme.color.text3
+                font.family: Theme.font.body
+                font.pixelSize: Theme.badge.textSmall
             }
         }
     }

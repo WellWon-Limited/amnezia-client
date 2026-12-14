@@ -116,8 +116,8 @@ PageType {
         anchors.fill: parent
         // единый верх вкладок: 16+safeTop, как на главной // AVPN
         anchors.topMargin: Theme.space.lg + root.safeTop
-        anchors.leftMargin: Theme.space.xl
-        anchors.rightMargin: Theme.space.xl
+        anchors.leftMargin: Theme.page.margin(root.width)
+        anchors.rightMargin: Theme.page.margin(root.width)
         anchors.bottomMargin: Theme.space.lg
         // зазор заголовок↔скролл — ВНУТРИ Flickable (content.y), не в рамке: иначе прокрутка
         // обрезала контент на 24px ниже заголовка (мёртвая полоса — единый паттерн 2026-07-10) // AVPN

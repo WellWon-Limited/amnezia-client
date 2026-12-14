@@ -431,8 +431,8 @@ PageType {
         // утолщение плашки против главной (жалоба 2026-07-10). В рамке остаётся только
         // iOS-инсет чёлки. // AVPN
         anchors.topMargin: PageController.safeAreaTopMargin // iOS: натив-инсет
-        anchors.leftMargin: Theme.space.xl
-        anchors.rightMargin: Theme.space.xl
+        anchors.leftMargin: Theme.page.margin(root.width)
+        anchors.rightMargin: Theme.page.margin(root.width)
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         contentWidth: width
@@ -505,6 +505,8 @@ PageType {
                             }
                             MouseArea {
                                 anchors.fill: parent
+                                anchors.topMargin: Theme.tap.margin(parent.height)
+                                anchors.bottomMargin: anchors.topMargin
                                 onClicked: if (root.hasEngine) TribeEngine.setAppLang(langSeg.modelData)
                             }
                         }
@@ -937,6 +939,7 @@ PageType {
                         MouseArea {
                             id: acctCopyMa
                             anchors.fill: parent
+                            anchors.margins: Theme.tap.margin(parent.height)
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 acctIdEdit.selectAll(); acctIdEdit.copy(); acctIdEdit.deselect()
@@ -994,6 +997,7 @@ PageType {
                         MouseArea {
                             id: devCopyMa
                             anchors.fill: parent
+                            anchors.margins: Theme.tap.margin(parent.height)
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 devIdEdit.selectAll(); devIdEdit.copy(); devIdEdit.deselect()
@@ -1153,6 +1157,8 @@ PageType {
             }
             MouseArea {
                 anchors.fill: parent
+                anchors.topMargin: Theme.tap.margin(parent.height)
+                anchors.bottomMargin: anchors.topMargin
                 cursorShape: Qt.PointingHandCursor
                 onClicked: root.requestAdminPanel()
             }
@@ -1208,7 +1214,7 @@ PageType {
         TribeCard {
             id: seatPanel
             elevated: true
-            width: parent.width - 2 * Theme.space.xl
+            width: parent.width - 2 * Theme.page.margin(root.width)
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
             anchors.bottomMargin: Theme.space.xl + PageController.safeAreaBottomMargin
@@ -1336,7 +1342,7 @@ PageType {
 
         TribeCard {
             elevated: true
-            width: parent.width - 2 * Theme.space.xl
+            width: parent.width - 2 * Theme.page.margin(root.width)
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
             anchors.bottomMargin: Theme.space.xl + PageController.safeAreaBottomMargin
@@ -1494,7 +1500,7 @@ PageType {
 
         TribeCard {
             elevated: true
-            width: parent.width - 2 * Theme.space.xl
+            width: parent.width - 2 * Theme.page.margin(root.width)
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
             anchors.bottomMargin: Theme.space.xl + PageController.safeAreaBottomMargin
@@ -1657,8 +1663,8 @@ PageType {
                 ColumnLayout {
                     anchors.fill: parent
                     anchors.topMargin: Theme.space.xl + PageController.safeAreaTopMargin
-                    anchors.leftMargin: Theme.space.xl
-                    anchors.rightMargin: Theme.space.xl
+                    anchors.leftMargin: Theme.page.margin(root.width)
+                    anchors.rightMargin: Theme.page.margin(root.width)
                     anchors.bottomMargin: Theme.space.lg
                     spacing: Theme.space.lg
 

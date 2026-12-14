@@ -91,6 +91,9 @@ PageType {
     ColumnLayout {
         anchors.fill: parent
         anchors.topMargin: root.safeTop
+        // Keep the existing phone insets inside the wide column.
+        anchors.leftMargin: root.width < Theme.page.compactMax ? 0 : Theme.page.margin(root.width) - Theme.space.lg
+        anchors.rightMargin: anchors.leftMargin
         spacing: 0
 
         // ── шапка: круглая «назад» · заголовок · иконка «прочитать все» ──
@@ -213,7 +216,7 @@ PageType {
                                     text: String(root.unreadTotal)
                                     color: "white"
                                     font.family: Theme.font.display
-                                    font.pixelSize: 11
+                                    font.pixelSize: Theme.badge.text
                                     font.weight: Theme.font.wExtra
                                 }
                             }
@@ -378,7 +381,7 @@ PageType {
                                     text: rowWrap.modelData.time
                                     color: Theme.color.text3
                                     font.family: Theme.font.mono
-                                    font.pixelSize: 11
+                                    font.pixelSize: Theme.badge.text
                                     font.weight: Theme.font.wSemibold
                                 }
                                 Rectangle {

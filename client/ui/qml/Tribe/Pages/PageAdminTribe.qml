@@ -153,8 +153,8 @@ PageType {
         Flickable {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.leftMargin: Theme.space.xl
-            Layout.rightMargin: Theme.space.xl
+            Layout.leftMargin: Theme.page.margin(root.width)
+            Layout.rightMargin: Theme.page.margin(root.width)
             contentHeight: adminCol.implicitHeight + Theme.space.xxl
             clip: true
 

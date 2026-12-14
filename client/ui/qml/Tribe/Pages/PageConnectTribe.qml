@@ -289,32 +289,13 @@ PageType {
     // верх съезжает под чёлку, и «чинится» только после пересоздания страницы (смена вкладки).
     readonly property real safeTop: Math.max(PageController.safeAreaTopMargin, SafeArea.margins.top)
 
-    // Мобайл: сцена (орб + горы + подпись) опущена на ~20% высоты экрана, но так, чтобы
-    // подпись не наезжала на карточку сервера (низ сцены ≥ 24px над bottomBlock).
-    // Шапку, бейдж, карточку и кнопку не трогаем (реш. 2026-06-11).
-    readonly property bool isMobile: Qt.platform.os === "ios" || Qt.platform.os === "android"
-    readonly property real sceneShift: {
-        if (!isMobile) return 0
-        // невысокие экраны (15 Pro / 14 и ниже): места под сцену не хватает — сжатие вверх (ниже)
-        if (sceneDeficit > 0) return -sceneOrbSqueeze
-        // орб теперь под баннером АнтиВПН: header (safeTop+16+40) + отступ lg (24) + баннер (68)
-        // + 56 (кольцо 32 + зазор lg) — база на 72 ниже старой (76)
-        var orbBase = safeTop + 16 + 40 + 24 + 68 + 56
-        var captionBottom = orbBase + 256 + 30 + root.statusSlotH   // орб + отступ подписи + строка под орбом
-        var maxShift = bottomBlock.y - captionBottom - 24
-        // прежний целевой сдвиг (~20% высоты − 44) уменьшен ещё на 72 — ровно настолько сцену
-        // уже опустил баннер сверху (итого −116)
-        return Math.max(0, Math.min(Math.round(root.height * 0.20) - 116, maxShift))
-    }
-    // AVPN (девайс-фидбек 2026-09-29, iPhone 15 Pro): подпись «Защита активна…» наезжала на
-    // карточку — формула выше умеет только опускать сцену и при нехватке места давала 0. По РЕАЛЬНОЙ
-    // геометрии: между баннером АнтиВПН и bottomBlock должны влезть отступ орба (32 + lg), орб,
-    // отступ подписи (30), подпись и минимум 16 до карточки. Не влезает — сначала поджимаем отступ
-    // над орбом (до 16), затем отступ подписи (до 16). Большие экраны сюда не попадают (дефицит 0).
-    readonly property real sceneRoom: bottomBlock.y - (autoVpnCard.y + autoVpnCard.height)
-                                      - (32 + Theme.space.lg) - orb.height - 30
-                                      - root.statusSlotH - 16
-    readonly property real sceneDeficit: isMobile ? Math.max(0, -sceneRoom) : 0
+    // Centre the band from the top of the outer ring to the bottom of the sphere.
+    readonly property real sceneTop: autoVpnCard.y + autoVpnCard.height + Theme.scene.gap
+    readonly property real sceneBottom: statusSlot.y - Theme.scene.captionGap
+    readonly property real orbSpan: Theme.scene.ringR + Theme.scene.sphereR
+    readonly property real orbScale: Math.max(Theme.scene.orbMinScale, Math.min(1, (sceneBottom - sceneTop) / orbSpan))
+    readonly property real orbCenterY: sceneTop + Theme.scene.ringR * orbScale
+                                      + Math.max(0, sceneBottom - sceneTop - orbSpan * orbScale) / 2
     // The line under the orb (owner 09.12): ONE slot, never two lines. The tier line («Пробный Premium · до …») stands in
     // place of the plain idle caption («Подключиться — нажмите кнопку выше» / «Защита активна — ваше соединение
     // безопасно»); every phase or warning caption keeps the slot and the tier line waits. While the tier is known the
@@ -325,8 +306,6 @@ PageType {
                                          && (isOn ? (!noNetHeld && !liveDeadNow) : !subEnforcedStopNow)
     readonly property bool tierInSlot: showTierLine && plainCaption
     readonly property real statusSlotH: Math.max(connectCaption.implicitHeight, showTierLine ? tierLine.implicitHeight : 0)
-    readonly property real sceneOrbSqueeze: Math.min(sceneDeficit, 32 + Theme.space.lg - 16)
-    readonly property real sceneCaptionSqueeze: Math.min(sceneDeficit - sceneOrbSqueeze, 30 - 16)
 
     // «Заменить сервер» (refreshBtn): a live connection -> the next live node (rotateNext, CONNECT-INVARIANTS §11);
     // off or an ended attempt -> the server choice; busy -> nothing. One function, so a test harness presses exactly
@@ -610,7 +589,7 @@ PageType {
         id: header
         anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right
         anchors.topMargin: 16 + root.safeTop
-        anchors.leftMargin: Theme.space.xl; anchors.rightMargin: Theme.space.lg
+        anchors.leftMargin: Theme.page.margin(root.width); anchors.rightMargin: Theme.page.margin(root.width)
         height: 40; z: 10
 
         Item {
@@ -663,6 +642,7 @@ PageType {
                 }
             }
             MouseArea { id: adminMa; anchors.fill: parent; hoverEnabled: true
+                anchors.margins: Theme.tap.margin(parent.height)
                 cursorShape: Qt.PointingHandCursor; onClicked: root.requestAdminServers() }
         }
 
@@ -696,6 +676,8 @@ PageType {
                     Text { visible: root.subLoadedNow; text: root.daysLeftText; color: Theme.color.text1; font.family: Theme.font.mono; font.pixelSize: 13; anchors.verticalCenter: parent.verticalCenter }
                 }
                 MouseArea { id: statMa; anchors.fill: parent; hoverEnabled: true
+                    anchors.topMargin: Theme.tap.margin(parent.height)
+                    anchors.bottomMargin: anchors.topMargin
                     cursorShape: Qt.PointingHandCursor; onClicked: root.requestSettings() }
             }
 
@@ -732,10 +714,13 @@ PageType {
                         anchors.centerIn: parent
                         text: root.unreadCount > 9 ? "9+" : String(root.unreadCount)
                         color: "#FFFFFF"
-                        font.family: Theme.font.body; font.pixelSize: 10; font.weight: Theme.font.wBold
+                        font.family: Theme.font.body; font.pixelSize: Theme.font.micro; font.weight: Theme.font.wBold
                     }
                 }
                 MouseArea { id: bellMa; anchors.fill: parent; hoverEnabled: true
+                    anchors.margins: Theme.tap.margin(parent.height)
+                    anchors.leftMargin: Math.max(-Theme.space.sm, Theme.tap.margin(parent.width))
+                    anchors.rightMargin: 2 * Theme.tap.margin(parent.width) - anchors.leftMargin
                     cursorShape: Qt.PointingHandCursor; onClicked: root.requestNotifications() }
             }
         }
@@ -746,16 +731,14 @@ PageType {
 
     // AVPN backend-first-3 (Task 7): incident-баннер из подписанного /v1/config (strings.
     // incident_text_<lang>) — оповещение об инцидентах ВСЕМ (вкл. анонимов без enrollment).
-    // Тот же приём, что updateBanner (:492-496): скрытый схлопывается в implicitHeight 0 и
-    // topMargin 0 — autoVpnCard/orb не двигаются ни на пиксель; видимый вставляет себя в
-    // якорную цепочку updateBanner → incidentBanner → autoVpnCard без правки констант sceneShift.
+    // A hidden banner collapses. The RU card and the orb follow its actual height.
     TribeIncidentBanner {
         id: incidentBanner
         anchors.top: header.bottom
         anchors.topMargin: visible ? Theme.space.md : 0
         anchors.left: parent.left; anchors.right: parent.right
-        anchors.leftMargin: root.isMobile ? Theme.space.xl : Theme.space.lg
-        anchors.rightMargin: root.isMobile ? Theme.space.xl : Theme.space.lg
+        anchors.leftMargin: Theme.page.margin(root.width)
+        anchors.rightMargin: Theme.page.margin(root.width)
         z: 10
     }
 
@@ -763,10 +746,10 @@ PageType {
     //    РФ-сайты всегда работают (единый тумблер РФ-доступа AvpnBypass/masterOn) ──
     Rectangle {
         id: autoVpnCard
-        anchors.top: incidentBanner.bottom; anchors.topMargin: Theme.space.lg
+        anchors.top: incidentBanner.bottom; anchors.topMargin: Theme.scene.gap
         anchors.left: parent.left; anchors.right: parent.right
-        anchors.leftMargin: root.isMobile ? Theme.space.xl : Theme.space.lg
-        anchors.rightMargin: root.isMobile ? Theme.space.xl : Theme.space.lg
+        anchors.leftMargin: Theme.page.margin(root.width)
+        anchors.rightMargin: Theme.page.margin(root.width)
         // ниже серверной карточки (84) — компактный баннер 68 px; its height follows its text like the kit's other cards
         // (content + margins) only when the content needs more - the Android 13+ caption in 3 lines on a narrow screen
         // (phone 27.11: a fixed 68 px clipped it). Every other text fits in 68 px, so the card is 68 px as before.
@@ -826,15 +809,15 @@ PageType {
                     width: parent.width
                     text: qsTr("Доступ к сайтам РФ")
                     color: "white"; elide: Text.ElideRight
-                    fontSizeMode: Text.HorizontalFit; minimumPixelSize: 10
+                    fontSizeMode: Text.HorizontalFit; minimumPixelSize: Theme.font.micro
                     font.family: Theme.font.display; font.pixelSize: 16; font.weight: Theme.font.wBold
                 }
                 Text {
                     width: parent.width
                     text: qsTr("Доступно в тарифе Premium")
                     color: Theme.color.cta; elide: Text.ElideRight
-                    fontSizeMode: Text.HorizontalFit; minimumPixelSize: 9
-                    font.family: Theme.font.body; font.pixelSize: 11
+                    fontSizeMode: Text.HorizontalFit; minimumPixelSize: Theme.font.micro
+                    font.family: Theme.font.body; font.pixelSize: Theme.badge.text
                 }
             }
             Column {
@@ -851,7 +834,7 @@ PageType {
                     text: root.ruAccessOn ? qsTr("Доступ к сайтам РФ включён")
                                                : qsTr("Надоело выключать VPN?")
                     color: "white"; elide: Text.ElideRight
-                    fontSizeMode: Text.HorizontalFit; minimumPixelSize: 10
+                    fontSizeMode: Text.HorizontalFit; minimumPixelSize: Theme.font.micro
                     font.family: Theme.font.display; font.pixelSize: 16; font.weight: Theme.font.wBold
                 }
                 // AVPN (Scanner, variant B 18.11): the «Сайты РФ» status left the Scanner with its card; when the
@@ -872,8 +855,8 @@ PageType {
                                                : qsTr("Ozon, WB, Госуслуги, Банки, Kinopoisk")
                     color: sitesBad ? Theme.color.warning : root.slate500; elide: Text.ElideRight
                     wrapMode: root.ruAppsOnlyCaption ? Text.WordWrap : Text.NoWrap
-                    fontSizeMode: root.ruAppsOnlyCaption ? Text.FixedSize : Text.HorizontalFit; minimumPixelSize: 9
-                    font.family: Theme.font.body; font.pixelSize: 11
+                    fontSizeMode: root.ruAppsOnlyCaption ? Text.FixedSize : Text.HorizontalFit; minimumPixelSize: Theme.font.micro
+                    font.family: Theme.font.body; font.pixelSize: Theme.badge.text
                 }
             }
         }
@@ -893,12 +876,8 @@ PageType {
         id: orb
         width: 256; height: 256
         anchors.horizontalCenter: parent.horizontalCenter
-        // якорь ПОД карточкой «АвтоVPN»: внешнее кольцо (r=160) выступает на 32px за Item орба
-        // (256×256), поэтому марджин = 32 + видимый зазор lg от кольца до карточки.
-        // Десктоп: добавочный сдвиг 16 (итерации 2026-07-02: 36 → 0 после тайтлбара → 16 финал) —
-        // сцена чуть ниже, но подпись НЕ заходит на круг. // AVPN
-        anchors.top: autoVpnCard.bottom
-        anchors.topMargin: 32 + Theme.space.lg + (root.isMobile ? root.sceneShift : 16)
+        y: root.orbCenterY - height / 2
+        scale: root.orbScale
         z: 10
 
         // внешнее свечение (КРУГЛОЕ — задаём радиусы = половине ширины, иначе квадрат)
@@ -1021,7 +1000,7 @@ PageType {
     Item {
         id: mtn
         anchors.left: parent.left; anchors.right: parent.right
-        anchors.top: orb.top; anchors.topMargin: 88   // top-[120px] макета при орбе на +32
+        anchors.top: orb.verticalCenter; anchors.topMargin: Theme.scene.mountainOffset * root.orbScale
         height: 250; z: 20
         Shape {
             width: 1000; height: 320
@@ -1063,15 +1042,12 @@ PageType {
         }
     }
 
-    // The slot of the line under the orb. Mobile: under the orb (30, squeezed down to 16 on short screens), but never
-    // closer than 16 to the bottom block - on a screen too short for the orb (iPhone SE, small Android) the line rises
-    // over the mountains instead of sliding under the server card. Desktop: lg above the bottom block.
+    // Reserve the same gap above the bottom block on all platforms.
     Item {
         id: statusSlot
         anchors.left: parent.left; anchors.right: parent.right
         height: root.statusSlotH
-        y: root.isMobile ? Math.min(orb.y + orb.height + 30 - root.sceneCaptionSqueeze, bottomBlock.y - 16 - height)
-                         : bottomBlock.y - Theme.space.lg - height
+        y: bottomBlock.y - Theme.scene.gap - height
     }
 
     // подпись под орбом (поверх гор)
@@ -1081,9 +1057,8 @@ PageType {
         anchors.horizontalCenter: parent.horizontalCenter
         // AVPN two tiers: a long line (the end of access with the grace's date) wraps inside the page margins instead
         // of running past the window's edges
-        width: Math.min(implicitWidth, root.width - 2 * Theme.space.xl)
+        width: Math.min(implicitWidth, root.width - 2 * Theme.page.margin(root.width))
         wrapMode: Text.WordWrap
-        // мобайл: чуть ниже орба; десктоп: ровно на lg ВЫШЕ карточки — тот же зазор, что чипы↔карточка (statusSlot) // AVPN
         anchors.verticalCenter: statusSlot.verticalCenter
         // AVPN two tiers: the end of access said honestly (accessCaption) - only where the caption would say the plain
         // on / off line, never over a phase of the connection
@@ -1145,10 +1120,9 @@ PageType {
         id: bottomBlock
         anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.right: parent.right
         anchors.bottomMargin: Theme.space.lg
-        // десктоп: боковые отступы чуть меньше (lg вместо xl) — чипам/карточке больше ширины // AVPN
-        anchors.leftMargin: root.isMobile ? Theme.space.xl : Theme.space.lg
-        anchors.rightMargin: root.isMobile ? Theme.space.xl : Theme.space.lg
-        spacing: Theme.space.lg
+        anchors.leftMargin: Theme.page.margin(root.width)
+        anchors.rightMargin: Theme.page.margin(root.width)
+        spacing: Theme.scene.gap
         z: 30
 
         // карточка сервера — тап открывает страницу выбора сервера (PageServersTribe). // AVPN
@@ -1234,22 +1208,19 @@ PageType {
                     Item {
                         id: cluster
                         anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                        // AVPN two tiers (owner 02.12): ONLINE left the cluster for the badge row under the name
-                        // ([Premium] [protocol] [ONLINE]); the cluster is the signal alone
+                        anchors.top: textCol.top
                         width: sigCol.visible ? sigCol.width : 0
-                        height: 2 * infoCol.cellH + Theme.badge.stackGap
+                        height: nodeName.height
 
-                        // ── палочки (верх) и мс (низ) — на линиях бейджей ──
-                        Column {
+                        Row {
                             id: sigCol
                             visible: infoCol.sig
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
-                            spacing: Theme.badge.stackGap
-                            readonly property real cellW: Math.max(topBars.width, msText.implicitWidth)
+                            layoutDirection: Qt.RightToLeft
+                            spacing: Theme.space.sm
                             Item {
-                                width: sigCol.cellW; height: infoCol.cellH
+                                width: topBars.width; height: infoCol.cellH
                                 LoadBars {
                                     id: topBars
                                     anchors.right: parent.right
@@ -1262,7 +1233,7 @@ PageType {
                                 }
                             }
                             Item {
-                                width: sigCol.cellW; height: infoCol.cellH
+                                width: msText.visible ? msText.implicitWidth : 0; height: infoCol.cellH
                                 // число мс — виден, когда проба дошла. // AVPN
                                 Text {
                                     id: msText
@@ -1282,7 +1253,7 @@ PageType {
                     Rectangle {
                         id: scanHint
                         visible: root.choiceFailsHere && ScanSwitches.scanner
-                        width: Theme.tap.min; height: Theme.tap.min; radius: Theme.radius.pill
+                        width: Theme.scene.hintSize; height: Theme.scene.hintSize; radius: Theme.radius.pill
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                         color: scanHintMa.containsMouse ? Theme.color.sceneButtonHover : "transparent"
@@ -1301,6 +1272,7 @@ PageType {
                         MouseArea {
                             id: scanHintMa
                             anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            anchors.margins: Theme.tap.margin(parent.height)
                             onClicked: { Haptic.play("light"); root.requestScanner() }
                         }
                     }
@@ -1309,14 +1281,13 @@ PageType {
                     Column {
                         id: textCol
                         anchors.left: parent.left
-                        anchors.right: cluster.left
-                        anchors.rightMargin: (cluster.width > 0 ? Theme.space.md : 0)
-                                             + (scanHint.visible ? scanHint.width + Theme.space.md : 0)
+                        anchors.right: parent.right
+                        anchors.rightMargin: scanHint.visible ? scanHint.width + Theme.space.md : 0
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: Theme.badge.stackGap
                         Text {
                             id: nodeName
-                            width: parent.width
+                            width: parent.width - (cluster.width > 0 ? cluster.width + Theme.space.md : 0)
                             // AVPN upstream nodes: a provider node without a country - a neutral word, never a code
                             text: root.curNode.hasNode ? (root.curNode.name || root.curNode.countryCode
                                                           || (root.curNode.upstream === true ? qsTr("Сервер") : ""))
@@ -1553,6 +1524,8 @@ PageType {
             }
             MouseArea {
                 id: ctaMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                anchors.topMargin: Theme.tap.margin(parent.height)
+                anchors.bottomMargin: anchors.topMargin
                 onClicked: {
                     // Store builds (Google Play / App Store) have no payment surface: Settings, the «Активировать
                     // ключ» card. Everything else - the one path (openRenewal): the one-time web link, intent=renew.
@@ -1631,6 +1604,8 @@ PageType {
             }
             MouseArea {
                 id: refreshMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                anchors.topMargin: Theme.tap.margin(parent.height)
+                anchors.bottomMargin: anchors.topMargin
                 // Device round of 142 (air-C): with the VPN off this press connected at once to the pinned server
                 // (TribeEngine.start). The button replaces the server of a live connection (rotateNext,
                 // CONNECT-INVARIANTS §11); with nothing to replace - off, or an attempt that ended - it opens the
@@ -1669,6 +1644,8 @@ PageType {
             MouseArea {
                 id: scannerMa
                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                anchors.topMargin: Theme.tap.margin(parent.height)
+                anchors.bottomMargin: anchors.topMargin
                 onClicked: { Haptic.play("light"); root.requestScanner() }
             }
         }
