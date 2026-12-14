@@ -281,6 +281,8 @@ void CoreSignalHandlers::initAutoConnectHandler()
             auto *ui = m_coreController->m_connectionUiController;
             if (ui->isConnected() || ui->isConnectionInProgress())
                 return;
+            if (m_restoreRequest != 0)
+                return; // the person already chose, connected or switched off before the restore was due (review, Neon F1)
             if (serverId.isEmpty()) {
                 engine->start();
                 return;

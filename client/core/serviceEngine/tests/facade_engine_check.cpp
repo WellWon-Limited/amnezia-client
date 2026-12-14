@@ -661,7 +661,7 @@ static void windowsStartupScenarios()
     after.trayConnect(); // the next manual connect uses the default
     CHECK(after.opens == 2 && after.opened == b);
 
-    for (const QString &action : QStringList{"success", "off", "choose", "reselect", "connect", "failure"}) {
+    for (const QString &action : QStringList{"success", "off", "choose", "reselect", "connect", "validatingB", "failure"}) {
         WindowsStartup pending(dir.filePath(action + ".ini"));
         avpn::writeUpdateIntent(pending.settings, true, a);
         pending.profiles = {a, b};
@@ -673,6 +673,7 @@ static void windowsStartupScenarios()
         if (action == "off") pending.stop();
         if (action == "choose" || action == "reselect") pending.setDefaultServer(b);
         if (action == "connect") pending.trayConnect();
+        if (action == "validatingB") pending.cancelRestore(); // prepareConfig of B, still validating (review, Sol F2)
         pending.subscription.reply(action != "failure");
         pending.subscription.reply(true); // no duplicate, including after a terminal failure
         CHECK(pending.starts == 0);
@@ -682,6 +683,26 @@ static void windowsStartupScenarios()
             CHECK(pending.opens == 1 && pending.opened == b);
         else
             CHECK(pending.opens == 0);
+    }
+
+    {
+        // Neon F1: a choice of B before the restore is due cancels it; nothing opens, Tribe does not start
+        WindowsStartup early(dir.filePath("early.ini"));
+        avpn::writeUpdateIntent(early.settings, true, a);
+        early.profiles = {a, b};
+        early.selected = a;
+        early.setup();
+        early.setDefaultServer(b);
+        early.update(old);
+        CHECK(early.opens == 0 && early.starts == 0 && !early.subscription.reply && early.selected == b);
+        WindowsStartup earlyTribe(dir.filePath("early-tribe.ini"));
+        avpn::writeUpdateIntent(earlyTribe.settings, true);
+        earlyTribe.profiles = {b};
+        earlyTribe.selected = b;
+        earlyTribe.setup();
+        earlyTribe.cancelRestore();
+        earlyTribe.update(old);
+        CHECK(earlyTribe.starts == 0 && earlyTribe.opens == 0);
     }
 
     WindowsStartup missing(path);

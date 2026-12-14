@@ -1,5 +1,7 @@
 #include "subscriptionUiController.h"
 
+#include <utility> // AVPN: std::exchange
+
 #include "amneziaApplication.h"
 #include "core/configurators/wireguardConfigurator.h"
 #include "core/utils/serverConfigUtils.h"
@@ -677,7 +679,7 @@ void SubscriptionUiController::emitCaptchaUpdateSuccess()
     const bool reloadServiceConfig = m_captchaState.reloadServiceConfig;
     const QString newCountryName = m_captchaState.newCountryName;
 #ifdef Q_OS_WIN
-    const auto complete = m_captchaState.restoreCompletion; // AVPN: snapshot before dismissing the dialog.
+    const auto complete = std::exchange(m_captchaState.restoreCompletion, {}); // AVPN: taken once, before dismissing the dialog.
 #endif
 
     m_captchaState.isPending = false;

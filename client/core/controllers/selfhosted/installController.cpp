@@ -394,8 +394,9 @@ void InstallController::validateConfigFor(const QString &serverId, std::function
 
 #ifdef Q_OS_WIN
         if (complete) {
+            // A background restore never raises the manual flow's error dialog: it may already be stale (review, Sol F1 / Neon F2).
             if (errorCode != ErrorCode::NoError)
-                emit validationErrorOccurred(errorCode);
+                qWarning() << "[avpn restore] saved profile validation failed:" << static_cast<int>(errorCode);
             return complete(errorCode == ErrorCode::NoError);
         }
 #endif
