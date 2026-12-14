@@ -1313,6 +1313,17 @@ static void stageTwo()
         CHECK(leftEvidence.freshNodes(cell, now + 300001).isEmpty(), "the original switch time sets the expiry");
         CHECK(!watchSwitchStamp(QVariantMap{{"switch_why", "network_change"}}, {}, QStringLiteral("16"), now).noData,
               "moving with the network is not evidence of failure");
+        {
+            // A -> B -> C for no data while the app slept: B's failure is evidence too (review of the P2 fixes, Sol F2)
+            const QVariantList chain{QVariantMap{{"from", "16"}, {"to", "12"}, {"utc_ms", double(now - 10 * 60000)}, {"net", "wifi"}, {"why", "no_data"}},
+                                     QVariantMap{{"from", "12"}, {"to", "9"}, {"utc_ms", double(now - 2 * 60000)}, {"net", "cellular"}, {"why", "no_data"}},
+                                     QVariantMap{{"from", "9"}, {"to", "7"}, {"utc_ms", double(now - 60000)}, {"net", "wifi"}, {"why", "network_change"}}};
+            const auto c = watchSwitchStamp(QVariantMap{}, chain, QStringLiteral("16"), now);
+            CHECK(c.noData && c.noDataLeft.size() == 2, "both no-data switches of the run are listed, a network move is not");
+            CHECK(c.noDataLeft.at(1).nodeId == QLatin1String("12") && c.noDataLeft.at(1).atMs == now - 2 * 60000
+                      && c.noDataLeft.at(1).net == QLatin1String("cellular"),
+                  "each left node keeps its own time and network");
+        }
         // through the hand-over object: the stamp of the switch reaches the engine's entry point
         ResumeBench bench;
         bench.now = now;

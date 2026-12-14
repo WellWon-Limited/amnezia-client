@@ -4744,6 +4744,16 @@ void AvpnEngineQml::setupTunnelWatchResume()
             const QString here = avpn::watchEvidenceNetKey(kind, cell, kind);
             m_watchFailures.note(from, avpn::watchEvidenceNetKey(stamp.net, cell, here), stamp.atMs, QDateTime::currentMSecsSinceEpoch());
         }
+        if (featureEnabled(QStringLiteral("ios_tunnel_watch"), false) && featureEnabled(QStringLiteral("ios_tunnel_watch_switch"), false)) {
+            // every node the extension left for no data in this run (A -> B -> C while asleep: B too), never the one it stands on
+            const QString kind = networkKind();
+            const QString cell = avpn::watchPlanCellularKey(diagCarrier());
+            const QString here = avpn::watchEvidenceNetKey(kind, cell, kind);
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            for (const avpn::WatchLeftNode &left : stamp.noDataLeft)
+                if (left.nodeId != nodeId)
+                    m_watchFailures.note(left.nodeId, avpn::watchEvidenceNetKey(left.net, cell, here), left.atMs, nowMs);
+        }
         m_engine.requestStop(); // the left node's session ends in the owner; nothing native is stopped
         m_engine.adoptTunnelConnected(nodeId, QStringLiteral("awg"), endpoint);
         syncAttempt();
@@ -11101,15 +11111,20 @@ void AvpnEngineQml::refreshRuSitesDirectNow(const QString &st)
     // default false): an adopted session (the service started it alone - Always-on, boot) runs the saved envelope's split;
     // when that differs from what a start now would do, restart it once through the switches' own path.
     if (connected && adopted && avpn::TuningStore::flag(QStringLiteral("android_split_reapply_adopted"), false)) {
-        const auto *node = m_engine.nodeById(m_serviceSessionMeta.value(QStringLiteral("node_id")).toString());
-        const bool own = node && !avpn::isUpstreamNode(*node) && m_serviceSessionMeta.value(QStringLiteral("upstream")).toInt() != 1;
+        // The session's node may have left the pool (drained) while its tunnel runs: the switches still decide "no split"
+        // without it, only "split" needs the node's exit country (review of the P2 fixes, Sol F1).
+        const QString sessionNodeId = m_serviceSessionMeta.value(QStringLiteral("node_id")).toString();
+        const auto *node = m_engine.nodeById(sessionNodeId);
+        const bool ownSession = !sessionNodeId.isEmpty() && m_serviceSessionMeta.value(QStringLiteral("upstream")).toInt() != 1
+                                && !(node && avpn::isUpstreamNode(*node));
         const QSettings s;
         const bool modeOn = avpn::bypassModeOn(s);
         const bool liAutoOn = s.value(QStringLiteral("AvpnBypass/liAutoOn"), true).toBool();
         const auto list = avpn::DirectSplitListStore::get();
-        const bool would = own && !avpn::ruExitOf(node->countryCode)
-                           && avpn::directSplitCoreApplies(true, avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false),
-                                                          false, false, list, modeOn, liAutoOn);
+        const bool core = avpn::directSplitCoreApplies(true, avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false),
+                                                       false, false, list, modeOn, liAutoOn);
+        const bool own = ownSession && (node || !core); // a node absent from the pool: known only when no split is wanted
+        const bool would = own && core && !avpn::ruExitOf(node->countryCode);
         if (avpn::adoptedSplitNeedsReapply(true, connected, adopted, own, avpn::RuSplitAppliedStore::get(), would,
                                            m_adoptSplitReapplyAsked, avpn::directSplitAppliedRevision(text), list.revision)) {
             m_adoptSplitReapplyAsked = true;

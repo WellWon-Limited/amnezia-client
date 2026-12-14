@@ -504,6 +504,8 @@ static void adoptedReapply()
     CHECK(!adoptedSplitNeedsReapply(true, true, true, true, A::NotApplied, core && !ruExitOf(QStringLiteral("ru")), false));
     CHECK(adoptedSplitNeedsReapply(true, true, true, true, A::NotApplied, core && !ruExitOf(QStringLiteral("EE")), false));
     CHECK(!adoptedSplitNeedsReapply(true, true, true, false, A::Applied, false, false));
+    // Sol F1: a drained node (not in the pool) whose switches now say "no split" is known: the applied split goes once
+    CHECK(adoptedSplitNeedsReapply(true, true, true, true, A::Applied, false, false));
     // the ROUND-1212 case: an Always-on replay without the split, the app opens with the switch on and the list written
     CHECK(adoptedSplitNeedsReapply(true, true, true, true, A::NotApplied, true, false));
     // the other direction: the replay still splits, the switch (or the mode) went off meanwhile
