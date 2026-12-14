@@ -293,11 +293,10 @@ PageType {
     readonly property real sceneTop: autoVpnCard.y + autoVpnCard.height + Theme.scene.gap
     readonly property real sceneBottom: statusSlot.y - Theme.scene.captionGap
     readonly property real orbSpan: Theme.scene.ringR + Theme.scene.sphereR
-    // A banner can leave less than the normal 60%. Fit the remaining band down to 40%.
+    // Fit the available band even below 60%. The floor only guards degenerate layouts.
     readonly property real orbFit: (sceneBottom - sceneTop) / orbSpan
-    readonly property real orbScale: orbFit < Theme.scene.orbMinScale
-                                     ? Math.max(Theme.scene.orbAbsoluteMinScale, orbFit) : Math.min(1, orbFit)
-    // Keep the caption gap even at the absolute floor. Any excess goes above the sphere.
+    readonly property real orbScale: Math.min(1, Math.max(Theme.scene.orbFloor, orbFit))
+    // Split any spare space equally above the ring and below the sphere.
     readonly property real orbCenterY: sceneBottom - Theme.scene.sphereR * orbScale
                                       - Math.max(0, sceneBottom - sceneTop - orbSpan * orbScale) / 2
     // The line under the orb (owner 09.12): ONE slot, never two lines. The tier line («Пробный Premium · до …») stands in

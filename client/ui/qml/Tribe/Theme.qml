@@ -104,11 +104,12 @@ QtObject {
         readonly property real maxScale: 1       // no enlargement on wide windows
         readonly property real maxFontScale: 1.2 // keep Home on one screen
     }
-    property real uiScale: 1   // width only, for text and tap floors
+    property real uiScale: 1   // width scale
     property real fitScale: 1  // Windows height fit
     property real fontScale: 1 // system text multiplier
     function fontSize(px) {
-        return Math.max(Math.ceil(10 / uiScale), Math.round(px * fontScale))
+        // Keep text at least 10 px after both width scaling and Windows height fitting.
+        return Math.max(Math.ceil(10 / (uiScale * fitScale)), Math.round(px * fontScale))
     }
 
     readonly property QtObject font: QtObject {
@@ -168,14 +169,14 @@ QtObject {
         readonly property int captionGap: 12     // sphere to status line
         readonly property int ringR: 160         // outer ring radius
         readonly property int sphereR: 120       // sphere radius
-        readonly property real orbMinScale: 0.6  // normal floor
-        readonly property real orbAbsoluteMinScale: 0.4
+        readonly property real orbFloor: 0.25
         readonly property int mountainOffset: -40 // from orb centre
         readonly property int hintSize: 44       // visible Scanner shortcut
     }
 
     // ─── Touch targets ────────────────────────────────────────────────────────
     readonly property QtObject tap: QtObject {
+        // Touch targets compensate for width scaling only.
         readonly property int min: Math.ceil((Qt.platform.os === "android" ? 48 : 44) / theme.uiScale)
         function margin(size) { return Math.min(0, (size - min) / 2) }
     }

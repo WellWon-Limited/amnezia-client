@@ -484,14 +484,12 @@ PageType {
                     anchors.centerIn: parent
                     spacing: 2
                     Repeater {
-                        id: languages
                         model: ["ru", "en", "es"]
                         delegate: Rectangle {
                             id: langSeg
-                            required property int index
                             required property var modelData
                             readonly property bool active: root.hasEngine && TribeEngine.appLang === modelData
-                            width: 34; height: 24
+                            width: Math.max(34, Theme.tap.min); height: 24
                             radius: Theme.radius.pill
                             color: active ? Theme.color.surface2 : "transparent"
                             Behavior on color { ColorAnimation { duration: Theme.motion.fast } }
@@ -509,9 +507,6 @@ PageType {
                                 anchors.fill: parent
                                 anchors.topMargin: Theme.tap.margin(parent.height)
                                 anchors.bottomMargin: anchors.topMargin
-                                // Split each gap equally. Only outer edges have room beyond it.
-                                anchors.leftMargin: langSeg.index === 0 ? Theme.tap.margin(parent.width) : -langRow.spacing / 2
-                                anchors.rightMargin: langSeg.index === languages.count - 1 ? -Theme.space.xs : -langRow.spacing / 2
                                 onClicked: if (root.hasEngine) TribeEngine.setAppLang(langSeg.modelData)
                             }
                         }
