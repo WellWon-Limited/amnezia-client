@@ -79,6 +79,6 @@ internal object DevDropRule {
         }
         if (tcp + 20 > size) return false
         val header = (byte(tcp + 12) ushr 4) * 4
-        return header in 20..(size - tcp) && (byte(tcp + 13) and 0x12) == 0x02
+        return header in 20..(size - tcp) && (byte(tcp + 13) and 0x17) == 0x02 // SYN without ACK, RST or FIN (review, Sol F4)
     }
 }

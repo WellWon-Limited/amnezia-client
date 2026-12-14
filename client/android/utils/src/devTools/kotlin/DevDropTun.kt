@@ -15,20 +15,25 @@ import java.io.InterruptedIOException
 import org.json.JSONObject
 
 // AVPN: one opt-in session. Start/stop on connection IO, packets and watch on the service looper.
-class DevDropTun private constructor(private val dir: File, private val node: String, private val session: String) {
+class DevDropTun private constructor(
+    private val dir: File,
+    private val node: String,
+    private val session: String,
+    // The rule read at session start applies from the first packet (review, Sol F2).
+    private var mode: DevDropRule.Mode
+) {
     companion object {
         fun prepare(dir: File, config: JSONObject, session: String): DevDropTun? {
-            if (DevDropRule.read(dir) == null) return null
+            val value = DevDropRule.read(dir) ?: return null
             val id = config.optJSONObject(TribeSession.METADATA_KEY)?.opt("node_id") as? String
             val node = id?.takeUnless { it.isBlank() || it.any { c -> c.isISOControl() } }.orEmpty()
-            return DevDropTun(dir, node, "${android.os.Process.myPid()}/$session")
+            return DevDropTun(dir, node, "${android.os.Process.myPid()}/$session", DevDropRule.mode(value, node))
         }
     }
 
     private val queue = Looper.getMainLooper().queue
     private val peer = FileDescriptor()
     private var tun: ParcelFileDescriptor? = null
-    private var mode = DevDropRule.Mode.OFF
 
     @Synchronized fun open(source: ParcelFileDescriptor): Int {
         val remote = FileDescriptor()

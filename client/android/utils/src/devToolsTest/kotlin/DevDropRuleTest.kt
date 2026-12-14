@@ -58,6 +58,8 @@ class DevDropRuleTest {
             assertTrue(drops(syn))
             assertFalse(drops(packet(v6, 0x12)))
             assertFalse(drops(packet(v6, 0x10)))
+            assertFalse(drops(packet(v6, 0x06)))
+            assertFalse(drops(packet(v6, 0x03)))
             assertFalse(drops(packet(v6, 2, 17)))
             for (size in syn.indices) {
                 assertFalse(drops(syn, size))

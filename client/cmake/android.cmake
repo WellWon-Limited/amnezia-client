@@ -83,16 +83,15 @@ if(APP_ANDROID_MAX_SDK OR AVPN_DEV_TOOLS)
     set(APP_ANDROID_PACKAGE_SOURCE_DIR ${CMAKE_CURRENT_BINARY_DIR}/android-package-source)
     file(REMOVE_RECURSE ${APP_ANDROID_PACKAGE_SOURCE_DIR})
     file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/android/ DESTINATION ${APP_ANDROID_PACKAGE_SOURCE_DIR})
+    # The staged copy is made at configure time: any edit under android/ must restage it (review, Sol F3).
+    file(GLOB_RECURSE _avpn_android_staged LIST_DIRECTORIES false CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/android/*")
+    list(FILTER _avpn_android_staged EXCLUDE REGEX "/(build|\\.gradle|\\.cxx|__pycache__)/")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_avpn_android_staged})
 endif()
 
 if(AVPN_DEV_TOOLS)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/android/utils/build.gradle.kts"
-        "${CMAKE_CURRENT_SOURCE_DIR}/android/utils/src/devTools/kotlin/DevDropRule.kt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/android/utils/src/devTools/kotlin/DevDropTun.kt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/android/utils/src/devToolsTest/kotlin/DevDropRuleTest.kt")
     foreach(path IN ITEMS src/org/amnezia/vpn/AmneziaVpnService.kt xray/src/main/kotlin/Xray.kt)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/android/${path}")
         file(READ "${APP_ANDROID_PACKAGE_SOURCE_DIR}/${path}" original)
         string(REPLACE "// AVPN_DEV_TOOLS " "" activated "${original}")
         if(activated STREQUAL original)
