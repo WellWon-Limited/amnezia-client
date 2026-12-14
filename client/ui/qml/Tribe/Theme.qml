@@ -104,7 +104,8 @@ QtObject {
         readonly property real maxScale: 1       // no enlargement on wide windows
         readonly property real maxFontScale: 1.2 // keep Home on one screen
     }
-    property real uiScale: 1   // combined window and width scale
+    property real uiScale: 1   // width only, for text and tap floors
+    property real fitScale: 1  // Windows height fit
     property real fontScale: 1 // system text multiplier
     function fontSize(px) {
         return Math.max(Math.ceil(10 / uiScale), Math.round(px * fontScale))
@@ -155,7 +156,9 @@ QtObject {
         readonly property int compactMax: 600 // switch to a centred column
         readonly property int contentMax: 560 // maximum column width
         function margin(w) {
-            return w < compactMax ? theme.space.lg : Math.max(theme.space.xl, Math.round((w - contentMax) / 2))
+            const wWindow = w * theme.fitScale
+            const inset = wWindow < compactMax ? theme.space.lg : Math.max(theme.space.xl, (wWindow - contentMax) / 2)
+            return inset / theme.fitScale
         }
     }
 
@@ -165,7 +168,8 @@ QtObject {
         readonly property int captionGap: 12     // sphere to status line
         readonly property int ringR: 160         // outer ring radius
         readonly property int sphereR: 120       // sphere radius
-        readonly property real orbMinScale: 0.6  // smallest orb on short screens
+        readonly property real orbMinScale: 0.6  // normal floor
+        readonly property real orbAbsoluteMinScale: 0.4
         readonly property int mountainOffset: -40 // from orb centre
         readonly property int hintSize: 44       // visible Scanner shortcut
     }
@@ -178,8 +182,8 @@ QtObject {
 
     // ─── Label badge (TribeLabelBadge: ONLINE, Amnezia / Xray Reality) ───────────
     readonly property QtObject badge: QtObject {
-        readonly property int height: 17
-        readonly property int heightSmall: 15     // dense variant (server-list rows)
+        readonly property int height: Math.max(17, text + 6)
+        readonly property int heightSmall: Math.max(15, textSmall + 5)     // dense variant (server-list rows)
         readonly property int padX: 8             // = space.sm
         readonly property int padXSmall: 6
         readonly property int text: theme.fontSize(11)

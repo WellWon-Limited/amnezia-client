@@ -293,9 +293,13 @@ PageType {
     readonly property real sceneTop: autoVpnCard.y + autoVpnCard.height + Theme.scene.gap
     readonly property real sceneBottom: statusSlot.y - Theme.scene.captionGap
     readonly property real orbSpan: Theme.scene.ringR + Theme.scene.sphereR
-    readonly property real orbScale: Math.max(Theme.scene.orbMinScale, Math.min(1, (sceneBottom - sceneTop) / orbSpan))
-    readonly property real orbCenterY: sceneTop + Theme.scene.ringR * orbScale
-                                      + Math.max(0, sceneBottom - sceneTop - orbSpan * orbScale) / 2
+    // A banner can leave less than the normal 60%. Fit the remaining band down to 40%.
+    readonly property real orbFit: (sceneBottom - sceneTop) / orbSpan
+    readonly property real orbScale: orbFit < Theme.scene.orbMinScale
+                                     ? Math.max(Theme.scene.orbAbsoluteMinScale, orbFit) : Math.min(1, orbFit)
+    // Keep the caption gap even at the absolute floor. Any excess goes above the sphere.
+    readonly property real orbCenterY: sceneBottom - Theme.scene.sphereR * orbScale
+                                      - Math.max(0, sceneBottom - sceneTop - orbSpan * orbScale) / 2
     // The line under the orb (owner 09.12): ONE slot, never two lines. The tier line («Пробный Premium · до …») stands in
     // place of the plain idle caption («Подключиться — нажмите кнопку выше» / «Защита активна — ваше соединение
     // безопасно»); every phase or warning caption keeps the slot and the tier line waits. While the tier is known the
@@ -989,7 +993,7 @@ PageType {
             text: root.engineOwnStopping ? "Disconnecting…"
                   : root.showBusy ? (root.adopting ? "Checking…" : "Connecting…") : (root.isOn ? "Connected" : "Connect")
             color: root.isOn ? "white" : root.slate900
-            font.family: Theme.font.display; font.pixelSize: 26; font.weight: Theme.font.wBold
+            font.family: Theme.font.display; font.pixelSize: Theme.fontSize(26); font.weight: Theme.font.wBold
         }
 
         MouseArea { id: orbMa; anchors.fill: sphere; cursorShape: Qt.PointingHandCursor; onClicked: root.onOrbClicked() }

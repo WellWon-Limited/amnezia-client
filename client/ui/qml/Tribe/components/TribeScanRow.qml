@@ -125,7 +125,7 @@ Rectangle {
                     elide: Text.ElideRight
                     color: Theme.color.text1
                     font.family: Theme.font.display
-                    font.pixelSize: Theme.font.bodyS + 1
+                    font.pixelSize: Theme.fontSize(15)
                     font.weight: Theme.font.wBold
                 }
                 Item { Layout.fillWidth: true }

@@ -397,7 +397,7 @@ PageType {
             RowLayout {
                 id: composerRow
                 anchors.left: parent.left; anchors.right: parent.right
-                anchors.leftMargin: Theme.space.lg; anchors.rightMargin: Theme.space.lg
+                anchors.leftMargin: Theme.page.margin(root.width); anchors.rightMargin: anchors.leftMargin
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: Theme.space.md
                 spacing: Theme.space.sm
@@ -426,6 +426,7 @@ PageType {
                     MouseArea {
                         id: attachMa
                         anchors.fill: parent
+                        anchors.margins: Theme.tap.margin(parent.height)
                         cursorShape: Qt.PointingHandCursor
                         // AVPN (diag, Task 5 bff-3): с включённой диагностикой «+» открывает меню
                         // вложений (фото/видео ИЛИ диагностика); выключена — пикер напрямую.
@@ -520,6 +521,7 @@ PageType {
                     MouseArea {
                         id: sendMa
                         anchors.fill: parent
+                        anchors.margins: Math.min(0, (parent.height - Theme.tap.min / parent.scale) / 2)
                         enabled: sendBtn.ready
                         cursorShape: Qt.PointingHandCursor
                         onClicked: root.send()

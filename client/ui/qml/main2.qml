@@ -72,10 +72,11 @@ Window  {
     readonly property bool winFit: Qt.platform.os === "windows" && GC.isDesktop()
     // клиентская высота, которая точно влезает: рабочая область минус заголовок и рамки (~48)
     readonly property int winClientMax: Math.min(Screen.desktopAvailableHeight, Screen.height - 40) - 48
-    readonly property real fitScale: (winFit && height < layoutMinHeight) ? height / layoutMinHeight : 1
+    readonly property real fitScale: (winFit && height > 0 && height < layoutMinHeight) ? height / layoutMinHeight : 1
     // AVPN: the phone width adjustment composes with the Windows height fit.
     readonly property real uiScale: Math.max(Theme.ui.minScale, Math.min(Theme.ui.maxScale, root.width / Theme.ui.designWidth))
-    Binding { target: Theme; property: "uiScale"; value: appContent.scale }
+    Binding { target: Theme; property: "uiScale"; value: root.uiScale }
+    Binding { target: Theme; property: "fitScale"; value: root.fitScale }
     Binding { target: Theme; property: "fontScale"; value: Math.min(Theme.ui.maxFontScale, PageController.systemFontScale) }
     Binding { target: PageController; property: "contentScale"; value: appContent.scale }
     property bool winPlaced: false
@@ -347,7 +348,7 @@ Window  {
 
         PopupType {
             id: popupNotificationMessage
-            scale: appContent.scale // AVPN: the overlay does not inherit the page transform
+            layoutScale: appContent.scale // AVPN: keep the overlay frame in window units
 
             MouseArea {
                 anchors.fill: parent
@@ -384,7 +385,7 @@ Window  {
 
         PopupType {
             id: popupErrorMessage
-            scale: appContent.scale // AVPN: the overlay does not inherit the page transform
+            layoutScale: appContent.scale // AVPN: keep the overlay frame in window units
         }
     }
 
@@ -396,7 +397,7 @@ Window  {
         CaptchaDialogType {
             id: captchaDialog
             parent: root.contentItem // AVPN: position against the window and native keyboard
-            scale: appContent.scale
+            layoutScale: appContent.scale // AVPN
 
             onCaptchaSolved: function(captchaId, solution) {
                 PageController.showBusyIndicator(true)

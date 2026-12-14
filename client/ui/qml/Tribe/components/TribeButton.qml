@@ -80,7 +80,7 @@ AbstractButton {
                 Layout.alignment: Qt.AlignVCenter
                 horizontalAlignment: Text.AlignHCenter
                 font.family: Theme.font.body
-                font.pixelSize: 15
+                font.pixelSize: Theme.fontSize(15)
                 font.weight: Theme.font.wSemibold
                 color: control.labelColor
             }

@@ -85,8 +85,7 @@ PageType {
         id: page
         anchors.fill: parent
         anchors.topMargin: root.safeTop
-        // Keep the existing phone insets inside the wide column.
-        anchors.leftMargin: root.width < Theme.page.compactMax ? 0 : Theme.page.margin(root.width) - actions.Layout.leftMargin
+        anchors.leftMargin: Theme.page.margin(root.width)
         anchors.rightMargin: anchors.leftMargin
         spacing: 0
 
@@ -106,7 +105,7 @@ PageType {
             Layout.preferredHeight: 58
 
             Rectangle {
-                anchors.left: parent.left; anchors.leftMargin: Theme.space.md + 2
+                anchors.left: parent.left
                 anchors.verticalCenter: parent.verticalCenter
                 height: 38; radius: 19
                 width: backRow.implicitWidth + 24
@@ -149,7 +148,7 @@ PageType {
 
             // чип категории с точкой
             Rectangle {
-                anchors.right: parent.right; anchors.rightMargin: Theme.space.md + 2
+                anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 height: 28; radius: 14
                 width: catRow.implicitWidth + 24
@@ -194,7 +193,6 @@ PageType {
 
                 // плитка-иконка типа (слева, как в эталоне без hero)
                 Rectangle {
-                    Layout.leftMargin: 22
                     Layout.topMargin: 10
                     Layout.preferredWidth: 56
                     Layout.preferredHeight: 56
@@ -214,8 +212,6 @@ PageType {
 
                 Text {
                     Layout.fillWidth: true
-                    Layout.leftMargin: 22
-                    Layout.rightMargin: 22
                     Layout.topMargin: 14
                     text: (root.notif && root.notif.title) ? root.notif.title : ""
                     color: Theme.color.text1
@@ -227,7 +223,6 @@ PageType {
                 }
 
                 Text {
-                    Layout.leftMargin: 22
                     Layout.topMargin: 9
                     visible: text !== ""
                     text: (root.notif && root.notif.dateFull) ? root.notif.dateFull
@@ -240,7 +235,6 @@ PageType {
 
                 // золотой чип «+N дней» у бонуса
                 Rectangle {
-                    Layout.leftMargin: 22
                     Layout.topMargin: 12
                     visible: root.kind === "bonus_gift" && root.giftDays > 0
                     implicitWidth: giftChip.implicitWidth + 2 * Theme.space.md
@@ -266,8 +260,6 @@ PageType {
                     delegate: Text {
                         required property var modelData
                         Layout.fillWidth: true
-                        Layout.leftMargin: 22
-                        Layout.rightMargin: 22
                         Layout.topMargin: 14
                         text: modelData
                         color: Theme.color.text2
@@ -284,8 +276,6 @@ PageType {
         ColumnLayout {
             id: actions
             Layout.fillWidth: true
-            Layout.leftMargin: 22
-            Layout.rightMargin: 22
             Layout.topMargin: Theme.space.md
             Layout.bottomMargin: Theme.space.xl
             spacing: 10

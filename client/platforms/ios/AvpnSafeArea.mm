@@ -47,7 +47,9 @@ void avpnObserveTextScale(QObject *owner, std::function<void()> changed)
 {
     id token = [NSNotificationCenter.defaultCenter addObserverForName:UIContentSizeCategoryDidChangeNotification
         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *) { changed(); }];
+    [token retain]; // AVPN: the C++ capture does not retain under MRC.
     QObject::connect(owner, &QObject::destroyed, [token] {
         [NSNotificationCenter.defaultCenter removeObserver:token];
+        [token release];
     });
 }

@@ -484,9 +484,11 @@ PageType {
                     anchors.centerIn: parent
                     spacing: 2
                     Repeater {
+                        id: languages
                         model: ["ru", "en", "es"]
                         delegate: Rectangle {
                             id: langSeg
+                            required property int index
                             required property var modelData
                             readonly property bool active: root.hasEngine && TribeEngine.appLang === modelData
                             width: 34; height: 24
@@ -507,6 +509,9 @@ PageType {
                                 anchors.fill: parent
                                 anchors.topMargin: Theme.tap.margin(parent.height)
                                 anchors.bottomMargin: anchors.topMargin
+                                // Split each gap equally. Only outer edges have room beyond it.
+                                anchors.leftMargin: langSeg.index === 0 ? Theme.tap.margin(parent.width) : -langRow.spacing / 2
+                                anchors.rightMargin: langSeg.index === languages.count - 1 ? -Theme.space.xs : -langRow.spacing / 2
                                 onClicked: if (root.hasEngine) TribeEngine.setAppLang(langSeg.modelData)
                             }
                         }

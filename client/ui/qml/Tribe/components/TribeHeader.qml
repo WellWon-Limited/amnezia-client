@@ -21,6 +21,7 @@ Item {
     signal backClicked()
 
     readonly property bool titleAtLeft: titleAlignment === Qt.AlignLeft
+    readonly property bool wide: header.width * Theme.fitScale >= Theme.page.compactMax
     readonly property real gutter: Theme.page.margin(header.width)
     readonly property real titleLeft: back.visible ? back.x + back.width + Theme.space.xs : header.gutter
 
@@ -32,7 +33,7 @@ Item {
         visible: header.showBack
         width: 40; height: 40
         anchors.left: parent.left
-        anchors.leftMargin: Theme.space.sm
+        anchors.leftMargin: header.wide ? header.gutter : Theme.space.sm
         anchors.verticalCenter: parent.verticalCenter
         objectName: "headerBack"
         Accessible.role: Accessible.Button
@@ -95,7 +96,7 @@ Item {
     Item {
         id: rightSlot
         anchors.right: parent.right
-        anchors.rightMargin: Theme.space.md
+        anchors.rightMargin: header.wide ? header.gutter : Theme.space.md
         anchors.verticalCenter: parent.verticalCenter
         width: childrenRect.width; height: parent.height
     }
