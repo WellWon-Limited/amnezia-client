@@ -138,6 +138,12 @@ bool WindowsDaemon::run(Op op, const InterfaceConfig& config) {
 void WindowsDaemon::monitorBackendFailure() {
   logger.warning() << "Tunnel service is down";
 
-  emit backendFailure();
+  // AVPN (F8, 12.12.2026): a crash is named (ERROR_TUNNEL_SERVICE_CRASHED) before the deactivate below, so the app can
+  // read the Disconnected that follows as a component loss (client/core/protocols/TunnelCrashPolicy.h). A stop, an
+  // unreadable status, or a session without the server switch tunnel_crash_recover_windows stays the generic failure
+  // of the code before (the daemon-to-app message is unchanged with the switch off).
+  const bool crashed = sessionTunnelCrashRecover() && m_wgutils &&
+                       m_wgutils->lastTunnelEnd() == avpn::TunnelServiceEnd::Crashed;
+  emit backendFailure(crashed ? DaemonError::ERROR_TUNNEL_SERVICE_CRASHED : DaemonError::ERROR_FATAL);
   deactivate();
 }

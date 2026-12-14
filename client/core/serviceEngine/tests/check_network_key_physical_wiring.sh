@@ -32,7 +32,9 @@ has "$obs" 'o.gateway = netKindInputs().gatewayHash;' || bad "K1: the key's gate
 has "$(body "$FAC" 'static NetKindInputs netKindInputs()')" 'in.gatewayHash = m->pathGatewayHash();' \
     || bad "K1: netKindInputs no longer takes pathGatewayHash"
 sub="$(body "$FAC" 'static QString physicalSubnet(const QString &kind)')"
-has "$sub" 'avpn::physicalIfaceNameVirtual(i.name())' || bad "K1: the subnet may be read from a virtual interface"
+# F8: physicalSubnet hands the interfaces to PhysicalSubnetPick.h; the legacy name filter is passed in and stays applied
+has "$sub" 'avpn::pickPhysicalSubnet(' || bad "K1: the subnet is no longer chosen by pickPhysicalSubnet"
+has "$sub" 'return avpn::physicalIfaceNameVirtual(name);' || bad "K1: the subnet may be read from a virtual interface"
 
 # ---- K2 ----
 mm="$(code "$MM")"

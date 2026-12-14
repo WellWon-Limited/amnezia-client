@@ -8,6 +8,10 @@
 #include "core/utils/networkUtilities.h"
 
 #include "mozilla/localsocketcontroller.h"
+#include "core/serviceEngine/TuningStore.h"
+#include "TunnelCrashPolicy.h"
+
+#include <QDateTime>
 
 WireguardProtocol::WireguardProtocol(const QJsonObject &configuration, QObject *parent)
     : VpnProtocol(configuration, parent)
@@ -47,6 +51,24 @@ WireguardProtocol::WireguardProtocol(const QJsonObject &configuration, QObject *
             });
     connect(m_impl.get(), &ControllerImpl::disconnected, this,
             [this]() { setConnectionState(Vpn::ConnectionState::Disconnected); });
+    // AVPN (F8, 12.12.2026): a crash of the Windows tunnel service under the live session. With the server switch on
+    // (and within the budget) it is the same component loss as a lost daemon socket - the engine keeps the intent and
+    // starts a new attempt - instead of an external stop that turned the VPN off (TunnelCrashPolicy.h).
+    connect(m_impl.get(), &ControllerImpl::tunnelServiceCrashed, this, [this]() {
+        static avpn::TunnelCrashBudget budget; // across sessions: a tunnel service that keeps crashing is shown
+#if defined(Q_OS_WIN)
+        const bool flagOn = avpn::TuningStore::flag(QString::fromLatin1(avpn::kTunnelCrashRecoverFlag), false);
+#else
+        const bool flagOn = false;
+#endif
+        const avpn::TunnelCrashAction action =
+            avpn::decideTunnelCrash(flagOn, QDateTime::currentMSecsSinceEpoch(), budget);
+        qInfo().noquote() << "[tunnel-crash] tunnel service crashed: flag=" << flagOn << "recoveries_in_window="
+                          << budget.recoveriesMs.size() << "action="
+                          << (action == avpn::TunnelCrashAction::ComponentLoss ? "component_loss" : "as_before");
+        if (action == avpn::TunnelCrashAction::ComponentLoss)
+            emit daemonSocketLost();
+    });
     m_impl->initialize(nullptr, nullptr);
 }
 

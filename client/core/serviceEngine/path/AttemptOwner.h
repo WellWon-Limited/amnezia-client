@@ -115,6 +115,7 @@
 #include "PathSelect.h"
 #include "PathTunables.h"
 
+#include <QHash>
 #include <QList>
 #include <QSet>
 #include <QStringList>
@@ -622,6 +623,7 @@ private:
         m_running = false;
         m_pending.reset();
         m_nextOnWake = false;
+        m_nextAfterSettle = false; // F8 / H4
         m_netChangedAsleep = false;
     }
 
@@ -705,6 +707,11 @@ private:
                 finish(*m_pending, out);
             return;
         }
+        if (m_nextAfterSettle && m_awake >= m_settleUntil && m_phase == AttemptPhase::Idle && !legActive()) {
+            m_nextAfterSettle = false; // F8 / H4: the settle wait is over
+            beginNext(ctx, out);
+            return;
+        }
         if (legActive() && m_awake >= m_leg.deadline) {
             if (m_phase == AttemptPhase::Starting && m_leg.buildSince >= 0) {
                 // the device never finished building its own tunnel: a local outcome, nothing about the server
@@ -719,9 +726,44 @@ private:
 
     void restartOnNetwork()
     {
+        if (m_t.churnGuard) {
+            // F8 / H4: the paths tried on each network key are kept for the whole attempt; a key that comes back
+            // continues where its walk stopped. The budget never reaches past the attempt-wide wall.
+            m_triedByNet.insert(m_triedKey, m_tried);
+            m_tried = m_triedByNet.value(m_net.local);
+            m_triedKey = m_net.local;
+            m_pathsThisNet = int(m_tried.size());
+            m_budgetEnd = std::min<qint64>(m_awake + m_t.budgetMs, m_attemptStart + m_t.attemptWallMs);
+            return;
+        }
         m_tried.clear();
         m_pathsThisNet = 0;
         m_budgetEnd = m_awake + m_t.budgetMs;
+    }
+
+    // F8 / H4: a network change that follows another within churnWindowMs is churn - the next leg waits, the wait
+    // doubles per further change. A lone change (a real move to another network) restarts at once, as before.
+    void noteNetworkChurn()
+    {
+        if (!m_t.churnGuard)
+            return;
+        if (m_lastNetChangeAt >= 0 && m_awake - m_lastNetChangeAt < m_t.churnWindowMs) {
+            ++m_churnStreak;
+            if (m_holdSince < 0)
+                m_holdSince = m_awake;
+            qint64 settle = m_t.churnSettleMs;
+            for (int i = 1; i < m_churnStreak && settle < m_t.churnSettleMaxMs; ++i)
+                settle *= 2;
+            // never held longer than churnSettleMaxMs in a row: under endless churn one leg still starts per window
+            m_settleUntil = std::min<qint64>(m_awake + std::min<qint64>(settle, m_t.churnSettleMaxMs),
+                                             m_holdSince + m_t.churnSettleMaxMs);
+        } else {
+            // a lone change: no hold of an earlier burst carries over (review F6: churnSettleMaxMs > churnWindowMs)
+            m_churnStreak = 0;
+            m_settleUntil = 0;
+            m_holdSince = -1;
+        }
+        m_lastNetChangeAt = m_awake;
     }
 
     void onUserStart(const AttemptEvent &ev, const SelectionContext &ctx, QList<AttemptEffect> &out)
@@ -767,6 +809,7 @@ private:
     // The attempt goes on on the owner's current network (m_net): a new budget, a leg of the old network goes down.
     void restartOnNetworkChange(const SelectionContext &ctx, QList<AttemptEffect> &out)
     {
+        noteNetworkChurn();
         restartOnNetwork();
         if (!m_net.usable())
             m_pending = failure(FailReason::NoNetwork);
@@ -793,6 +836,14 @@ private:
         m_lead.clear();
         m_proofs.clear(); // the proofs of an earlier attempt's race are not this attempt's
         m_attemptStart = m_awake;
+        m_triedByNet.clear(); // F8 / H4: per attempt
+        m_tried.clear();
+        m_triedKey = m_net.local;
+        m_lastNetChangeAt = -1;
+        m_churnStreak = 0;
+        m_settleUntil = 0;
+        m_holdSince = -1;
+        m_nextAfterSettle = false;
         restartOnNetwork();
     }
 
@@ -938,6 +989,14 @@ private:
             return finish(failure(FailReason::NoNetwork), out);
         if (m_pathsThisNet >= m_t.maxPaths)
             return finish(failure(FailReason::NothingProven), out);
+        if (m_t.churnGuard && m_pathsTotal >= m_t.maxPathsTotal)
+            return finish(failure(FailReason::NothingProven), out); // F8 / H4: attempt-wide, never reset by a change
+        if (m_t.churnGuard && m_awake < m_settleUntil) {
+            m_nextAfterSettle = true; // F8 / H4: the network key is unstable - the next leg waits (checkDeadlines)
+            return;
+        }
+        m_holdSince = -1; // F8 / H4: a leg may start - the next hold window starts afresh
+        m_nextAfterSettle = false; // F8 / H4: the leg starts now; no deferred start is left behind
         const QList<RankedPath> ranked = order(ctx);
         m_progressTotal = m_pathsThisNet + int(ranked.size());
         if (ranked.isEmpty()) {
@@ -977,6 +1036,14 @@ private:
     TransportMode m_mode = TransportMode::Auto;
     NetworkKey m_net;
     QSet<QString> m_tried;
+    // F8 / H4 churn guard (PathTunables.h AttemptTimings::churnGuard)
+    QHash<QString, QSet<QString>> m_triedByNet; // network key -> the paths tried there in this attempt
+    QString m_triedKey;                          // the key m_tried belongs to
+    qint64 m_lastNetChangeAt = -1;
+    int m_churnStreak = 0;
+    qint64 m_settleUntil = 0;
+    qint64 m_holdSince = -1; // when the current hold window began (-1: none)
+    bool m_nextAfterSettle = false;
     int m_pathsThisNet = 0;
     int m_pathsTotal = 0;
     qint64 m_attemptStart = 0;

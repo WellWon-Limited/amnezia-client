@@ -10,6 +10,7 @@
 #include <QThread>
 #include <QTimer>
 
+#include "tunnelserviceend.h"
 #include "windowstunnellogger.h"
 
 class WindowsTunnelService final : public QObject {
@@ -24,6 +25,8 @@ class WindowsTunnelService final : public QObject {
   void stop();
   bool isRunning();
   QString uapiCommand(const QString& command);
+  // AVPN (F8): how the service ended when the monitor last saw it not running (tunnelserviceend.h).
+  avpn::TunnelServiceEnd lastEnd() const { return m_lastEnd; }
 
  signals:
   void backendFailure();
@@ -40,6 +43,7 @@ class WindowsTunnelService final : public QObject {
   // These are really SC_HANDLEs in disguise.
   void* m_scm = nullptr;
   void* m_service = nullptr;
+  avpn::TunnelServiceEnd m_lastEnd = avpn::TunnelServiceEnd::Unknown; // AVPN (F8)
 };
 
 #endif  // WINDOWSTUNNELSERVICE_H

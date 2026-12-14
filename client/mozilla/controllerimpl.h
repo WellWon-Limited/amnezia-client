@@ -80,6 +80,10 @@ class ControllerImpl : public QObject {
   // как потерю компонента (намерение держим, старт повторится), а не как внешний стоп (журнал
   // Mac 28.09 20:52: «Error occurred: 1» → intent_off why=external_loss).
   void daemonSocketLost();
+  // AVPN (F8, 12.12.2026): the Windows daemon reported that the tunnel service crashed under the live session
+  // (DaemonError::ERROR_TUNNEL_SERVICE_CRASHED). Emitted BEFORE the disconnected() that follows; the protocol decides
+  // what it means (client/core/protocols/TunnelCrashPolicy.h).
+  void tunnelServiceCrashed();
 
   // This method should be emitted after a checkStatus() call.
   // "serverIpv4Gateway" is the current VPN tunnel gateway.

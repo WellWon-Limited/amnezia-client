@@ -30,6 +30,8 @@ class WireguardUtilsWindows final : public WireguardUtils {
   QString interfaceName() override {
     return WireguardUtilsWindows::s_interfaceName();
   }
+  // AVPN (F8): how the tunnel service ended when it was last seen not running (tunnelserviceend.h).
+  avpn::TunnelServiceEnd lastTunnelEnd() const { return m_tunnel.lastEnd(); }
   static const QString s_interfaceName() { return "TribeVPN"; } // AVPN: своё имя адаптера/туннеля (≠ AmneziaVPN)
   bool addInterface(const InterfaceConfig& config) override;
   bool deleteInterface() override;

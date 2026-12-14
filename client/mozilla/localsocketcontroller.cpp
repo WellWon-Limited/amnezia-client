@@ -24,6 +24,8 @@
 #include "leakdetector.h"
 #include "logger.h"
 #include "daemon/daemonerrors.h"
+#include "daemon/tribesessionflags.h"
+#include "core/serviceEngine/TuningStore.h"
 
 #include "core/utils/protocolEnum.h"
 #include "core/protocols/protocolUtils.h"
@@ -265,6 +267,12 @@ void LocalSocketController::activate(const QJsonObject &rawConfig) {
   }
 
   json.insert(amnezia::configKey::killSwitchOption, rawConfig.value(amnezia::configKey::killSwitchOption));
+
+  // AVPN (F8, 12.12.2026): server switches the service needs for this session (it reads no server config itself);
+  // client/daemon/tribesessionflags.h names the keys. Absent = off (an older app), so the daemon behaves as before.
+  avpn::insertTribeSessionFlags(json, [](const char *key) {
+    return avpn::TuningStore::flag(QString::fromLatin1(key), false);
+  });
 
   const QStringList awgProtocolKeys = amnezia::configKey::awgProtocolKeys();
 
@@ -540,6 +548,11 @@ void LocalSocketController::parseCommand(const QByteArray& command) {
       case DaemonError::ERROR_SPLIT_TUNNEL_EXCLUDE_FAILURE:
         logger.error() << "split tunnel backend failure error";
         //REPORTERROR(ErrorHandler::SplitTunnelError, "controller");
+        break;
+      case DaemonError::ERROR_TUNNEL_SERVICE_CRASHED:
+        // AVPN (F8): the tunnel service died with an error; the disconnected message follows.
+        logger.error() << "tunnel service crashed under the live session";
+        emit tunnelServiceCrashed();
         break;
       case DaemonError::DAEMON_ERROR_MAX:
         // We should not get here.

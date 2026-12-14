@@ -44,6 +44,7 @@
 #include "TribeNetInfo.h" // AVPN (Доктор D-3): поколение сотовой/metered/roaming для стадии network
 #include "UpstreamLeaseClient.h" // AVPN upstream nodes: standby pack fetch/store, data probe
 #include "UplinkMonitor.h" // AVPN (волна-3): физический аплинк без учёта собственного utun
+#include "PhysicalSubnetPick.h" // AVPN (F8, 12.12.2026): the subnet of the network key without our own adapters
 #include "RuSplitSentinel.h" // AVPN (Доктор D-3 п.26): фоновый дозор RU-сайтов при вкл. сплите
 #include "DevTools.h" // AVPN: the control files of the test build (AVPN_DEV_TOOLS)
 #include "TuningStore.h" // AVPN backend-first (T8): потокобезопасный снапшот numbers/features/lists
@@ -4211,24 +4212,54 @@ bool AvpnEngineQml::syncAttempt()
 
 // The IPv4 subnet of the physical interface of `kind` ("a.b.c.0/nn"), read from the OS without any permission:
 // part of the local network key (iOS gives no gateway or SSID without extra entitlements).
+// F8 (12.12.2026): the choice is the pure rule PhysicalSubnetPick.h; on Windows with features.network_identity_windows
+// our own and other virtual adapters never move the key (before: every tunnel leg looked like a new network).
 static QString physicalSubnet(const QString &kind)
 {
     if (kind != QLatin1String("wifi") && kind != QLatin1String("ethernet"))
         return QString();
+#ifdef Q_OS_WIN
+    const bool windowsRule = avpn::TuningStore::flag(QString::fromLatin1(avpn::kNetworkIdentityWindowsFlag), false);
+#else
+    const bool windowsRule = false;
+#endif
+    QList<avpn::SubnetIface> list;
     for (const QNetworkInterface &i : QNetworkInterface::allInterfaces()) {
         const auto f = i.flags();
-        if (!(f & QNetworkInterface::IsUp) || !(f & QNetworkInterface::IsRunning) || (f & QNetworkInterface::IsLoopBack)
-            || avpn::physicalIfaceNameVirtual(i.name()))
-            continue;
-        for (const QNetworkAddressEntry &e : i.addressEntries()) {
-            if (e.ip().protocol() != QAbstractSocket::IPv4Protocol || e.prefixLength() <= 0)
-                continue;
-            const quint32 mask = e.prefixLength() >= 32 ? 0xffffffffu : ~(0xffffffffu >> e.prefixLength());
-            return QHostAddress(e.ip().toIPv4Address() & mask).toString() + QLatin1Char('/')
-                 + QString::number(e.prefixLength());
+        avpn::SubnetIface s;
+        s.name = i.name();
+        s.alias = i.humanReadableName();
+        s.upRunning = (f & QNetworkInterface::IsUp) && (f & QNetworkInterface::IsRunning);
+        s.loopbackFlag = (f & QNetworkInterface::IsLoopBack);
+        s.hwAddr = i.hardwareAddress();
+        switch (i.type()) {
+        case QNetworkInterface::Wifi: s.type = avpn::SubnetIfaceType::Wifi; break;
+        case QNetworkInterface::Ethernet: s.type = avpn::SubnetIfaceType::Ethernet; break;
+        case QNetworkInterface::Virtual: s.type = avpn::SubnetIfaceType::Virtual; break;
+        case QNetworkInterface::Loopback: s.type = avpn::SubnetIfaceType::Loopback; break;
+        default: s.type = avpn::SubnetIfaceType::Other; break;
         }
+        for (const QNetworkAddressEntry &e : i.addressEntries())
+            if (e.ip().protocol() == QAbstractSocket::IPv4Protocol)
+                s.ipv4.append({e.ip().toIPv4Address(), e.prefixLength()});
+        list << s;
     }
-    return QString();
+    int chosen = -1;
+    const QString subnet = avpn::pickPhysicalSubnet(
+        list, kind, windowsRule, [](const QString &name) { return avpn::physicalIfaceNameVirtual(name); }, &chosen);
+    // Which adapter named the network key - logged on change only (verification H4: the field journal could not tell).
+    static QString lastSource;
+    const QString source = chosen < 0 ? QStringLiteral("none")
+                                      : QStringLiteral("%1 (%2, type %3)").arg(list.at(chosen).alias, list.at(chosen).name)
+                                            .arg(int(list.at(chosen).type));
+    const QString line = QStringLiteral("kind=%1 rule=%2 source=%3 subnet=%4")
+                             .arg(kind, windowsRule ? QStringLiteral("windows") : QStringLiteral("legacy"), source,
+                                  subnet.isEmpty() ? QStringLiteral("-") : avpn::path::detail::shortHash(subnet));
+    if (line != lastSource) {
+        lastSource = line;
+        qInfo().noquote() << "[netkey] subnet" << line;
+    }
+    return subnet;
 }
 
 QString AvpnEngineQml::ruSitesState() const
