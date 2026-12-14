@@ -53,6 +53,8 @@ public:
     int getNavigationBarHeight();
     void startQrReaderActivity();
     void setSaveLogs(bool enabled);
+    // AVPN: restore switch read before Qt starts after a package update.
+    void setTribeRestoreAfterUpdate(bool enabled);
     void exportLogsFile(const QString &fileName);
     void clearLogs();
     void setScreenshotsEnabled(bool enabled);

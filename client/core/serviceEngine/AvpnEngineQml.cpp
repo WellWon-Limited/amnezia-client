@@ -1469,6 +1469,15 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
             m_bypassListSvc, &avpn::BypassListService::setBaseUrl);
 
 #if defined(Q_OS_ANDROID)
+    // AVPN: the package receiver runs before Qt. CoreController installs dev overrides
+    // after constructing this engine, so sample again even on a cache-only launch.
+    const auto syncRestoreSwitch = [] {
+        AndroidController::instance()->setTribeRestoreAfterUpdate(
+            avpn::TuningStore::flag(QStringLiteral("restore_after_update"), true));
+    };
+    connect(m_configSvc, &avpn::ConfigService::configApplied, this, syncRestoreSwitch);
+    QMetaObject::invokeMethod(this, syncRestoreSwitch, Qt::QueuedConnection);
+
     // Review of PR #27 (F2) + follow-up (R1): the list file follows the server switch and the signed list at once. After
     // BypassListService's own configApplied handler (connected just above: it may turn the remote list off), and on
     // every list it applies (the LKG at its start, each fetch).
