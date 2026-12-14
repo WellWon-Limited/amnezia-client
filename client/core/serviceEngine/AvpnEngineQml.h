@@ -731,6 +731,8 @@ public:
     Q_INVOKABLE void stop();
 #ifdef Q_OS_WIN
     void savedProfileRequested(const QString &serverId);
+    // This start is the first of a newer version and the person's last state was "VPN on" (RestoreAfterUpdate.h).
+    bool updateRestoreExpected() const { return m_updateRestoreExpected; }
 #endif
     // Orb tap: decideOrbTap (start / stop / ignored, journaled as orb_tap); programmatic
     // start()/stop() calls (Doctor, rotation) do not go through the policy.
@@ -2027,6 +2029,7 @@ private:
                        bool machineUserOrigin, bool machineForce);
 #ifdef Q_OS_WIN
     QString m_pendingProfileId;
+    bool m_updateRestoreExpected = false;
     void observeSavedProfile(Vpn::ConnectionState state, const QString &serverId);
     void startForDiagnostics();
     void noteUserStart(bool recordIntent = true);

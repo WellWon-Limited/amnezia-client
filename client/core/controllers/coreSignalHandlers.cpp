@@ -268,7 +268,7 @@ void CoreSignalHandlers::initAutoConnectHandler()
 
     auto *servers = m_coreController->m_serversController;
     const auto owner = avpn::startupOwner(m_coreController->m_settingsUiController->isAutoConnectEnabled(),
-                                          servers->getDefaultServerId());
+                                          servers->getDefaultServerId(), engine->updateRestoreExpected());
     if (owner == avpn::StartupOwner::UpdateCheck) {
         connect(engine, &avpn::AvpnEngineQml::updateRestoreRequested, this, [this, engine, servers](const QString &serverId) {
             auto *ui = m_coreController->m_connectionUiController;
@@ -280,9 +280,7 @@ void CoreSignalHandlers::initAutoConnectHandler()
             }
             if (servers->indexOfServerId(serverId) < 0)
                 return;
-            servers->setDefaultServer(serverId);
-            if (servers->getDefaultServerId() == serverId)
-                ui->openConnection();
+            ui->openConnectionTo(serverId); // the default server stays the person's choice (836)
         });
         return;
     }

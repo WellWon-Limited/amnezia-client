@@ -46,6 +46,7 @@ assert re.search(r"&NotificationHandler::disconnectRequested,\s*engine,\s*&avpn:
 assert "ConnectionUiController::closeConnection" not in core
 startup = body("core", "void CoreSignalHandlers::initAutoConnectHandler(")
 assert re.search(r"&ConnectionController::openConnectionRequested,\s*engine,\s*&avpn::AvpnEngineQml::savedProfileRequested", startup)
+assert "setDefaultServer" not in startup and "openConnectionTo(serverId)" in startup  # 836: restore keeps the default server
 facade = (src / "facade").read_text()
 assert "observeSavedProfile(state, serverId);" in facade
 assert 'emit updateRestoreRequested(intent.value(QStringLiteral("AvpnIntent/serverId")).toString());' in facade

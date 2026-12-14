@@ -34,6 +34,10 @@ public slots:
 
     void openConnection();
     void closeConnection();
+#ifdef Q_OS_WIN
+    // AVPN: the update restore opens the recorded profile by id; the person's default server stays as it is.
+    void openConnectionTo(const QString &serverId);
+#endif
 
     bool isRevokeBlockedDuringActiveConnection(const QString &serverId, int containerIndex, const QString &clientId) const;
 

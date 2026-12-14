@@ -575,13 +575,14 @@ struct WindowsStartup {
     QSettings settings;
     QString m_pendingProfileId, selected, opened;
     QStringList profiles;
-    bool autoOn = false, validating = false;
+    bool autoOn = false, validating = false, expectRestore = false;
     int starts = 0, opens = 0;
     std::function<void()> trayConnect, automatic;
     std::function<void(const QString &)> restore;
 
     explicit WindowsStartup(const QString &path) : settings(path, QSettings::IniFormat) {}
     bool isAutoConnectEnabled() const { return autoOn; }
+    bool updateRestoreExpected() const { return expectRestore; }
     bool isConnectionInProgress() const { return validating; }
     bool isConnected() const { return false; }
     QString getDefaultServerId() const { return selected; }
@@ -590,6 +591,7 @@ struct WindowsStartup {
     void noteIntentChange() { m_pendingProfileId.clear(); }
     void start() { ++starts; noteIntentChange(); Avpn_recordGuiIntent(true); }
     void openConnection() { ++opens; opened = selected; savedProfileRequested(opened); }
+    void openConnectionTo(const QString &id) { ++opens; opened = id; savedProfileRequested(id); }
     void toggleConnection() { validating = true; }
 #include "windows_startup.inc"
 
@@ -624,6 +626,9 @@ static void windowsStartupScenarios()
     after.setup();
     after.update(old);
     CHECK(after.opens == 1 && after.opened == a && after.starts == 0);
+    CHECK(after.selected == b); // A active before the update, B made default afterwards: A comes back, B stays default (836)
+    after.trayConnect(); // the next manual connect uses the default
+    CHECK(after.opens == 2 && after.opened == b);
 
     WindowsStartup missing(path);
     missing.profiles = {b};
@@ -643,6 +648,17 @@ static void windowsStartupScenarios()
     automatic.openConnection(); // upstream validation completes after the update check
     CHECK(automatic.opens == 1 && automatic.opened == b && automatic.starts == 0);
 
+    // Sol F2: auto-connect on with default B, but the person left A connected before the update: A comes back, once
+    WindowsStartup upgraded(path);
+    upgraded.autoOn = true;
+    upgraded.expectRestore = true;
+    upgraded.profiles = {b, a};
+    upgraded.selected = b;
+    upgraded.setup();
+    CHECK(!upgraded.automatic && upgraded.restore);
+    upgraded.update(old);
+    CHECK(upgraded.opens == 1 && upgraded.opened == a && upgraded.starts == 0 && !upgraded.validating && upgraded.selected == b);
+
     WindowsStartup tribe(path);
     tribe.setup();
     tribe.trayConnect();
@@ -656,9 +672,9 @@ static void windowsStartupScenarios()
     next.update(QVariant()); // pre-tracking install with intent on
     CHECK(next.starts == 2 && next.opens == 0);
     next.trayConnect();
-    next.observeSavedProfile(Nat::Error, b);
+    next.observeSavedProfile(Nat::Disconnected, b); // a queued end of an earlier session of the same profile (Sol F3)
     next.observeSavedProfile(Nat::Connected, b);
-    CHECK(next.settings.value(QStringLiteral("AvpnIntent/serverId")).toString().isEmpty());
+    CHECK(next.settings.value(QStringLiteral("AvpnIntent/serverId")).toString() == b);
     next.trayConnect();
     next.noteIntentChange();
     next.Avpn_recordGuiIntent(false);

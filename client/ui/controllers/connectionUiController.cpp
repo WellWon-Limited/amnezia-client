@@ -41,6 +41,24 @@ void ConnectionUiController::openConnection()
     }
 }
 
+#ifdef Q_OS_WIN
+// AVPN: openConnection() for an explicit profile, without touching the default server.
+void ConnectionUiController::openConnectionTo(const QString &serverId)
+{
+    if (serverId.isEmpty()) {
+        m_connectionController->setConnectionState(Vpn::ConnectionState::Disconnected);
+        return;
+    }
+
+    ErrorCode errorCode = m_connectionController->openConnection(serverId);
+
+    if (errorCode != ErrorCode::NoError) {
+        notifyConnectionBlocked(errorCode);
+        return;
+    }
+}
+#endif
+
 void ConnectionUiController::closeConnection()
 {
     m_connectionController->closeConnection();

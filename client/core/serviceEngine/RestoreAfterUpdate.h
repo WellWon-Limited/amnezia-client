@@ -7,11 +7,14 @@
 
 namespace avpn {
 
-// Resolve once, before either timer. Validation may outlive the update timer.
+// Resolve once, before either timer. Validation may outlive the update timer. An update that will bring back the
+// person's last connection owns the start even with auto-connect on: the recorded profile, not today's default.
 enum class StartupOwner { AutoConnect, UpdateCheck };
 
-inline StartupOwner startupOwner(bool autoConnect, const QString &defaultServerId)
+inline StartupOwner startupOwner(bool autoConnect, const QString &defaultServerId, bool restoreExpected = false)
 {
+    if (restoreExpected)
+        return StartupOwner::UpdateCheck;
     return autoConnect && !defaultServerId.isEmpty() ? StartupOwner::AutoConnect : StartupOwner::UpdateCheck;
 }
 

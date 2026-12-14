@@ -10,6 +10,7 @@ int main()
     assert(avpn::startupOwner(false, profile) == StartupOwner::UpdateCheck);
     assert(avpn::startupOwner(true, {}) == StartupOwner::UpdateCheck);
     assert(avpn::startupOwner(false, {}) == StartupOwner::UpdateCheck);
+    assert(avpn::startupOwner(true, profile, true) == StartupOwner::UpdateCheck); // the update's restore wins (Sol F2)
 
     const auto previous = QStringLiteral("5.1.122.9");
     const auto current = QStringLiteral("5.1.122.10");

@@ -2000,6 +2000,12 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         settings.setValue(key, current);
         settings.sync();
         const bool recorded = settings.status() == QSettings::NoError;
+        // Known before the startup owner is chosen (CoreSignalHandlers::initAutoConnectHandler); the 1.2 s check below
+        // still decides with the live engine and tunnel facts.
+        m_updateRestoreExpected = recorded && previous.toString() != current
+            && avpn::shouldRestoreAfterUpdate(previous, current, hadEngineSettings,
+                                              avpn::TuningStore::flag(QStringLiteral("restore_after_update"), true),
+                                              settings.value(QStringLiteral("AvpnIntent/on"), false).toBool(), true, false);
         QTimer::singleShot(1200, this, [this, previous, current, recorded, hadEngineSettings] {
             bootstrap();
             if (!recorded || previous.toString() == current)
@@ -7373,7 +7379,9 @@ void AvpnEngineQml::observeSavedProfile(Vpn::ConnectionState state, const QStrin
         QSettings settings;
         avpn::writeUpdateIntent(settings, true, serverId);
     }
-    if (state == Vpn::Connected || state == Vpn::Disconnected || state == Vpn::Error)
+    // Only a Connected or a newer action of the person (noteIntentChange) ends the request: a queued Disconnected of an
+    // earlier session of the same profile must not drop the newer request (review, Sol F3).
+    if (state == Vpn::Connected)
         m_pendingProfileId.clear();
 }
 
