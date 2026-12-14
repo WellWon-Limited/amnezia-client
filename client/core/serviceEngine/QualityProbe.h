@@ -10,6 +10,7 @@
 // пробуем по порядку (свой /v1/ping → фолбэк generate_204), первый успешный 2xx/204 даёт RTT.
 #pragma once
 
+#include "QualityProbePolicy.h"
 #include <QElapsedTimer>
 #include <QObject>
 #include <QPointer>
@@ -21,17 +22,19 @@ class QTimer;
 
 namespace avpn {
 
+class TribeNetworkAccessManager;
+
 class QualityProbe : public QObject {
     Q_OBJECT
 public:
-    explicit QualityProbe(QNetworkAccessManager *nam, QObject *parent = nullptr);
+    QualityProbe(QNetworkAccessManager *nam, TribeNetworkAccessManager &xrayNam, QObject *parent = nullptr);
 
     // Список URL по приоритету (свой бэкенд-пинг, затем публичный generate_204-фолбэк).
     void setEndpoints(const QStringList &urls) { cancel(); m_endpoints = urls; }
     QStringList endpoints() const { return m_endpoints; }
 
     // Запустить один async-замер. Игнорируется, если предыдущий ещё в полёте.
-    void measure(int timeoutMs = 4000);
+    void measure(QualityProbeInput input = {}, int timeoutMs = 4000);
     void cancel();
     bool inFlight() const { return m_inFlight; }
     // AVPN (tribe.18, second review G1): when the current/last measurement started (wall clock, ms) and the longest it
@@ -41,12 +44,14 @@ public:
 
 signals:
     // rttMs ≥ 0 и reachable=true при успехе; rttMs=-1, reachable=false если все эндпоинты не ответили.
-    void result(int rttMs, bool reachable);
+    void result(int rttMs, bool reachable, QualityRound round);
 
 private:
-    void tryEndpoint(int idx);
-    void finishOk(int rttMs);
-    void finishFail();
+    void tryEndpoint(int idx, QualityRound round);
+    void finish(int rttMs, QualityRound round);
+
+    TribeNetworkAccessManager &m_xrayNam;
+    qint64                 m_lastFreshMs = 0;
 
     QNetworkAccessManager *m_nam = nullptr;
     QStringList            m_endpoints;

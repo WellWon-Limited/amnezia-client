@@ -1122,14 +1122,16 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // эндпоинта пуст; реальный RTT даёт крошечный HTTPS-запрос к generate_204 через поднятый full-tunnel.
     // Эндпоинты по приоритету: свой бэкенд-пинг (тот же путь, что и control plane) → публичный фолбэк.
     // Поток RTT → m_signal (EWMA+гистерезис) → liveBars 0..5. Запуск — из onTick(), когда Connected.
-    m_probe = new QualityProbe(m_nam, this);
+    auto *xrayProbeNam = new TribeNetworkAccessManager(this);
+    m_probe = new QualityProbe(m_nam, *xrayProbeNam, this);
+    xrayProbeNam->setParent(m_probe); // the probe's connections end before its manager goes (review, Neon F1)
 #ifdef Q_OS_IOS
     // Device round air-D (K1): on iOS every network change restarts what the AmneziaWG verdicts count (ServiceEngine).
     m_engine.setRestartEvidenceOnNetworkChange(true);
 #endif
     m_probe->setEndpoints({livePingUrl(),
                            QStringLiteral("https://connectivitycheck.gstatic.com/generate_204")});
-    connect(m_probe, &QualityProbe::result, this, [this](int rttMs, bool reachable) {
+    connect(m_probe, &QualityProbe::result, this, [this](int rttMs, bool reachable, QualityRound round) {
         if (m_engine.state() != EngineState::Connected || m_lastTunnelState != Vpn::Connected)
             return;
         m_liveBars = m_signal.feed(rttMs, reachable);
@@ -1137,6 +1139,11 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         // ICMP ping to the in-tunnel gateway 100.127.255.254 (wave 3) is gone: on iOS 137 a packet
         // from the app to a CGNAT address raised the system "Local Network" permission prompt.
         m_liveRtt = m_signal.smoothedRtt();
+        if (round == QualityRound::LatencyOnly) {
+            // A reused connection can update the card, never ONLINE or either failure streak.
+            emit liveQualityChanged();
+            return;
+        }
         m_liveReachable = reachable;
         m_liveProof = avpn::liveProofAfterProbe(m_liveProof, reachable); // 5.1.108: ONLINE without node_scan (dataFlowingNow)
         // AVPN (красные палочки): различаем «ещё мерю» (m_liveDead=false → плейсхолдер 1 зелёная)
@@ -2376,7 +2383,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     scanNotifyNetwork();
     // Ответы control plane: метод, путь без идентификаторов, код. Только пути API (/v1, /admin) —
     // запросы к сторонним хостам (бенч, пробы) сюда не попадают; саму досылку журнала не пишем.
-    connect(m_nam, &QNetworkAccessManager::finished, this, [](QNetworkReply *r) {
+    const auto logHttp = [](QNetworkReply *r) {
         if (!avpn::TribeJournal::active())
             return;
         const QString path = r->url().path();
@@ -2408,7 +2415,9 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         if (r->error() != QNetworkReply::NoError)
             f.insert(QStringLiteral("net_error"), int(r->error()));
         avpn::TribeJournal::append(QStringLiteral("http"), f);
-    });
+    };
+    connect(m_nam, &QNetworkAccessManager::finished, this, logHttp);
+    connect(xrayProbeNam, &QNetworkAccessManager::finished, this, logHttp);
     // Переходы туннеля (все переходы автомата заканчиваются changed()).
     connect(this, &AvpnEngineQml::changed, this, [this]() {
         if (!avpn::TribeJournal::active())
@@ -3190,7 +3199,7 @@ void AvpnEngineQml::measureLiveProbe()
         return;
     if (!m_probe->endpoints().contains(livePingUrl()))
         refreshQualityEndpoints();
-    m_probe->measure();
+    m_probe->measure({m_engine.currentNodeIsXray(), uiForeground(), m_liveFailStreak, m_healthTimer.interval()});
 }
 
 // AVPN backend-first (Task 4): пер-сервисный kill-switch чипов доступности (lists.service_chips_disabled).
@@ -9365,6 +9374,8 @@ void AvpnEngineQml::noteUplinkFact()
     if (down == m_uplinkKnownDown)
         return;
     m_uplinkKnownDown = down;
+    if (m_probe && m_engine.currentNodeIsXray())
+        m_probe->cancel(); // The next proof must start on this uplink.
     reliabilityEvent(QStringLiteral("uplink_known_down %1 tunnel=%2")
                          .arg(int(down)).arg(int(m_lastTunnelState == Vpn::Connected)));
     m_signal.reset();
