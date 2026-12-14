@@ -79,9 +79,10 @@ with (src / "windows_subscription.inc").open("w") as out:
 install = body("install", "void InstallController::validateConfigFor(")
 assert "validateAndPrepareConfig(serverId)" in install
 assert re.search(r"if \(complete\)\s*m_restoreWorkers\.addFuture\(future\);", install)
-assert "m_restoreWorkers.waitForFinished();" in (src / "install_h").read_text()
+assert re.search(r"m_restoreWorkers\.setCancelOnWait\(true\);\s*m_restoreWorkers\.waitForFinished\(\);", (src / "install_h").read_text())
+assert "processEvents" not in subscription and "QTimer::singleShot(kRestoreInputSettleMs, this," in subscription
 assert "waitForRestoreWorkers();" in body("install", "InstallController::~InstallController(")
-assert re.search(r"~CoreController\(\) override\s*\{\s*m_installController->waitForRestoreWorkers\(\);",
+assert re.search(r"~CoreController\(\) override\s*\{\s*if \(m_installController\)\s*m_installController->waitForRestoreWorkers\(\);",
                  (src / "owner").read_text())
 assert "noteUserStart(false);" in body("facade", "void AvpnEngineQml::startForDiagnostics(")
 assert "Avpn_recordGuiIntent" not in body("facade", "void AvpnEngineQml::stopSession(")

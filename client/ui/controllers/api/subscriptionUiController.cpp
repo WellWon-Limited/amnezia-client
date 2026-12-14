@@ -1,8 +1,5 @@
 #include "subscriptionUiController.h"
 
-#ifdef Q_OS_WIN
-#include <QCoreApplication> // AVPN
-#endif
 
 #include "amneziaApplication.h"
 #include "core/configurators/wireguardConfigurator.h"
@@ -746,9 +743,11 @@ void SubscriptionUiController::validateConfigFor(const QString &serverId, std::f
             qWarning() << "[avpn restore] subscription validation failed:" << static_cast<int>(errorCode);
             return complete(false);
         }
-        // Gateway waits defer input. Deliver it before the guarded callback checks the request and intent.
-        QCoreApplication::processEvents(QEventLoop::AllEvents);
-        return complete(true);
+        // Gateway waits exclude user input. Report success only after the main loop has delivered that input,
+        // so a Stop or another choice made during the wait cancels the restore first (review, Neon F1: no nested loop).
+        constexpr int kRestoreInputSettleMs = 300;
+        QTimer::singleShot(kRestoreInputSettleMs, this, [complete]() { complete(true); });
+        return;
     }
 #endif
 

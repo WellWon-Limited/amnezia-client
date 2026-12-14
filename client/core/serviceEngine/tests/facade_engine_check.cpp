@@ -22,6 +22,7 @@
 #include <QDebug>
 #include <QEventLoop>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <cstdio>
 #include <functional>
 #include <memory>
@@ -664,6 +665,14 @@ struct WindowsSubscription : QObject {
                                        CaptchaInfo &) { CHECK(false); return result; }
 };
 
+// Runs the main loop long enough for the restore's deferred success (300 ms) to be delivered.
+static void spinRestoreLoop(int ms = 450)
+{
+    QEventLoop loop;
+    QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+    loop.exec();
+}
+
 static void windowsSubscriptionScenarios()
 {
     using E = amnezia::ErrorCode;
@@ -671,6 +680,8 @@ static void windowsSubscriptionScenarios()
         WindowsSubscription ui;
         int calls = 0;
         ui.validateConfigFor("saved", [&](bool ok) { ++calls; CHECK(ok); });
+        CHECK(calls == 0 && ui.events.isEmpty()); // success waits for queued input (review, Neon F1)
+        spinRestoreLoop();
         CHECK(calls == 1 && ui.events.isEmpty());
         ui.result = E::ApiCaptchaRequiredError;
         ui.validateConfig();
@@ -761,8 +772,29 @@ static void windowsStartupScenarios()
         }, Qt::QueuedConnection);
         WindowsSubscription ui;
         ui.validateConfigFor(a, pending.subscription.reply);
+        spinRestoreLoop();
         CHECK(pending.opens == 0 && pending.starts == 0 && ui.events.isEmpty());
         CHECK(action == "stop" ? !pending.startupIntentUnchanged() : pending.m_restoreRequest > 1);
+    }
+    for (const QString &action : QStringList{"none", "teardown"}) {
+        WindowsStartup pending(dir.filePath(action + "-settle.ini"));
+        avpn::writeUpdateIntent(pending.settings, true, a);
+        pending.profiles = {a, b};
+        pending.selected = a;
+        pending.setup();
+        pending.update(old);
+        CHECK(pending.subscription.reply);
+        if (!pending.subscription.reply) continue;
+        auto *ui = new WindowsSubscription;
+        ui->validateConfigFor(a, pending.subscription.reply);
+        CHECK(pending.opens == 0);
+        if (action == "teardown") delete ui; // the controller goes away before the deferred success: nothing opens
+        spinRestoreLoop();
+        CHECK(pending.opens == (action == "none" ? 1 : 0) && pending.starts == 0);
+        if (action == "none") {
+            CHECK(pending.opened == a);
+            delete ui;
+        }
     }
 
     for (const QString &action : QStringList{"success", "off", "choose", "reselect", "connect", "validatingB", "failure"}) {

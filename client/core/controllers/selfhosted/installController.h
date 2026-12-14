@@ -92,7 +92,12 @@ public:
     void validateConfig(const QString &serverId);
 #ifdef Q_OS_WIN
     void validateConfigFor(const QString &serverId, std::function<void(bool)> complete); // AVPN
-    void waitForRestoreWorkers() { m_restoreWorkers.waitForFinished(); } // AVPN
+    // AVPN: a worker not started yet is cancelled; a running one ends within its SSH timeouts (review, Neon F2).
+    void waitForRestoreWorkers()
+    {
+        m_restoreWorkers.setCancelOnWait(true);
+        m_restoreWorkers.waitForFinished();
+    }
 #endif
 
     void addEmptyServer(const ServerCredentials &credentials);
