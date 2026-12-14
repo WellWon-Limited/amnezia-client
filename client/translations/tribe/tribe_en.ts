@@ -2429,13 +2429,13 @@ You can attach a photo or video.</translation>
         <translation>No other server answers for you right now — staying on the current one</translation>
     </message>
     <message>
-        <location line="+107"/>
+        <location line="+109"/>
         <source>ru</source>
         <comment>plural rule of this translation: ru (one/few/many) or en (one/other)</comment>
         <translation>en</translation>
     </message>
     <message>
-        <location line="-201"/>
+        <location line="-203"/>
         <source>Подключаться к VPN можно как обычно, а Сканеру нужна обновлённая служба.</source>
         <translation>You can connect to the VPN as usual, but the Scanner needs the updated service.</translation>
     </message>
@@ -3792,7 +3792,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5212"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5234"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Label «%1» — measurement WITHOUT our tunnel. Turn off Tribe VPN first.</translation>
     </message>
@@ -3892,7 +3892,7 @@ You can attach a photo or video.</translation>
         <translation>Report sent to developer ✓</translation>
     </message>
     <message>
-        <location line="-3488"/>
+        <location line="-3492"/>
         <source>Предыдущей версии для возврата нет</source>
         <translation>There is no previous version to go back to</translation>
     </message>
@@ -3908,12 +3908,12 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+163"/>
-        <location line="+5060"/>
+        <location line="+5072"/>
         <source>Готово, перезапускаем приложение…</source>
         <translation>Done, restarting the app…</translation>
     </message>
     <message>
-        <location line="-5040"/>
+        <location line="-5052"/>
         <source>Обновление внутри приложения тут недоступно</source>
         <translation>In-app updates are not available here</translation>
     </message>
@@ -3953,7 +3953,7 @@ You can attach a photo or video.</translation>
         <translation>Current server</translation>
     </message>
     <message>
-        <location line="+393"/>
+        <location line="+394"/>
         <source>Нет активной подписки. Оформите её, чтобы подключиться.</source>
         <translation>No active subscription. Get one to connect.</translation>
     </message>
@@ -3999,12 +3999,12 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+1"/>
-        <location line="+4446"/>
+        <location line="+4457"/>
         <source>В выбранном режиме нет ни одного сервера — включите режим «Авто»</source>
         <translation>There is no server in the selected mode — switch to “Auto”</translation>
     </message>
     <message>
-        <location line="-4443"/>
+        <location line="-4454"/>
         <source>Нет сети — подключитесь, когда она появится</source>
         <translation>No network — connect when it is back</translation>
     </message>
@@ -4019,7 +4019,7 @@ You can attach a photo or video.</translation>
         <translation>No working server was found on this network — check the network and try again</translation>
     </message>
     <message>
-        <location line="+603"/>
+        <location line="+606"/>
         <source>Отправляем…</source>
         <translation>Sending…</translation>
     </message>
@@ -4115,7 +4115,7 @@ You can attach a photo or video.</translation>
         <translation>baseline and amnezia see the same egress (%1) — looks like the VPN wasn&apos;t off during the baseline measurement</translation>
     </message>
     <message>
-        <location line="+1176"/>
+        <location line="+1184"/>
         <location line="+330"/>
         <location line="+1204"/>
         <source>Служба VPN установлена, но не запустилась</source>
@@ -4163,8 +4163,8 @@ You can attach a photo or video.</translation>
         <translation>This server is unavailable right now — connecting another one</translation>
     </message>
     <message>
-        <location line="-4467"/>
-        <location line="+4479"/>
+        <location line="-4478"/>
+        <location line="+4490"/>
         <source>Нет сети — подключимся, когда она появится</source>
         <translation>No network — we will connect when it is back</translation>
     </message>
@@ -4266,7 +4266,7 @@ You can attach a photo or video.</translation>
         <translation>Could not activate the key</translation>
     </message>
     <message>
-        <location line="+689"/>
+        <location line="+712"/>
         <source>Не указано устройство</source>
         <translation>No device specified</translation>
     </message>
@@ -4296,7 +4296,12 @@ You can attach a photo or video.</translation>
         <translation>Could not disconnect the device (HTTP %1)</translation>
     </message>
     <message>
-        <location line="+104"/>
+        <location line="+109"/>
+        <source>· через РФ</source>
+        <translation>· via Russia</translation>
+    </message>
+    <message>
+        <location line="-5"/>
         <source>Белые списки</source>
         <translation>White lists</translation>
     </message>
@@ -4306,7 +4311,7 @@ You can attach a photo or video.</translation>
         <translation>Auto</translation>
     </message>
     <message>
-        <location line="+835"/>
+        <location line="+840"/>
         <source>Сначала войдите или подключитесь</source>
         <translation>Sign in or connect first</translation>
     </message>

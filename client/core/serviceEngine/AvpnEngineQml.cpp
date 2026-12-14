@@ -344,7 +344,6 @@ public:
         m_e->scanStartReportCheck(reportId, report, withConnection);
     }
 
-    // The display name the Connect card would show for a pool row (pickerDisplay / upstreamDisplayName).
     // Contract 1.14.0: provider rows of a /v1/scan/candidates batch beyond the delivered stubs - into the pool before
     // any row of the batch can be tapped.
     void offerScanNodes(const QJsonArray &subscriptionNodes) override
@@ -396,7 +395,9 @@ public:
             for (const NodeDebugRow &o : s.pool)
                 if (&o != &r && o.location == r.location)
                     loc.append({o.location, o.proto, doctor::localizedNodeLabel(o.name, o.countryCode, lang), QString(), -1});
-        return pickerDisplay(loc).constFirst().name;
+        // AVPN: keep the Connect card's base name separate from the list label.
+        return pickerEntryName(pickerDisplay(loc).constFirst().name, r.proto, r.upstream, r.entry,
+                               m_e->relayEntrySuffix());
     }
 
 private:
@@ -3548,7 +3549,8 @@ QVariantList AvpnEngineQml::nodePool() const
                               n.value(QStringLiteral("upstreamLabelCustom")).toBool(),
                               n.value(QStringLiteral("upstreamOrdinal")).toInt(), kind,
                               n.value(QStringLiteral("countryCode")).toString())
-            : display.at(i).name;
+            : pickerEntryName(display.at(i).name, display.at(i).proto, upstream,
+                              n.value(QStringLiteral("entry")).toString(), relayEntrySuffix());
         n[QStringLiteral("measuredRttMs")] = rtt;
         n[QStringLiteral("measuredBars")] = (rtt >= 0) ? barsForNode(rtt) : -1;
         // Per-network evidence (path engine ledger): the node failed on THIS network (suspect / dead).
@@ -11421,6 +11423,11 @@ QString AvpnEngineQml::upstreamRowName(const QString &label, bool labelCustom, i
                                      tr("Белые списки"), tr("Авто"));
 }
 
+QString AvpnEngineQml::relayEntrySuffix() const
+{
+    return tr("· через РФ");
+}
+
 void AvpnEngineQml::setAppLang(const QString &lang)
 {
     if (!m_store || appLang() == lang)
@@ -12462,6 +12469,7 @@ QVariantMap AvpnEngineQml::debugSnapshot() const
     for (const NodeDebugRow &r : s.pool) {
         QVariantMap n;
         n["nodeId"] = r.nodeId;
+        n["entry"] = r.entry; // AVPN: nodePool resolves the name after sibling fallback.
         n["region"] = r.region;
         n["name"] = r.name;                                          // AVPN: имя сервера (опц.)
         n["countryCode"] = r.countryCode;                            // AVPN: ISO-3166 alpha-2 → флаг-эмодзи

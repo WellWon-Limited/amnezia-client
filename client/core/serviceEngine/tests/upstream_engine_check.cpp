@@ -2068,6 +2068,45 @@ static QJsonObject xrayOwnNode(const QString &id, int hostId, const char *cc)
                                     {"security", "reality"}}}};
 }
 
+// AVPN: switching the entry hint alone must refresh the list, even at the same pool revision.
+static void pickerEntryLabels()
+{
+    setFlags(true);
+    QJsonObject first = xrayOwnNode("20:xray", 20, "FI");
+    const QJsonObject direct = xrayOwnNode("20:xray:2", 20, "FI");
+    ServiceEngine e;
+    FakeTunnel t;
+    e.setTunnel(&t);
+    QString err;
+    CHECK(e.loadSubscription(body(QJsonArray{first, direct}), err));
+    first.insert("entry", "relay");
+    const Subscription sub = parse(body(QJsonArray{first, direct}));
+    CHECK(sub.nodes.size() == 2);
+    if (sub.nodes.size() != 2)
+        return;
+    CHECK(sub.nodes.at(0).entry == "relay");
+    CHECK(sub.nodes.at(1).entry.isEmpty());
+    CHECK(e.reseedPool(sub) == ReseedResult::Applied);
+    QHash<QString, NodeDebugRow> rows;
+    for (const NodeDebugRow &r : e.debugSnapshot().pool)
+        rows.insert(r.nodeId, r);
+    const NodeDebugRow relay = rows.value("20:xray");
+    const NodeDebugRow other = rows.value("20:xray:2");
+    CHECK(other.proto == "xray" && other.entry.isEmpty());
+    const QString name = QStringLiteral("Finland 3");
+    const QString suffix = QStringLiteral("· test");
+    CHECK(pickerEntryName(name, relay.proto, relay.upstream, relay.entry, suffix) == QStringLiteral("Finland 3 · test"));
+    CHECK(pickerEntryName(name, other.proto, other.upstream, other.entry, suffix) == name);
+    CHECK(pickerEntryName(name, "awg", false, "relay", suffix) == name);
+    CHECK(pickerEntryName(name, "xray", true, "relay", suffix) == name);
+    CHECK(pickerEntryName(name, "xray", false, "future", suffix) == name);
+
+    first.insert("entry", "future");
+    const Subscription unknown = parse(body(QJsonArray{first, direct}));
+    CHECK(unknown.nodes.size() == 2 && unknown.nodes.at(0).entry.isEmpty());
+    CHECK(e.reseedPool(unknown) == ReseedResult::Applied);
+}
+
 
 // --- review round 2 of 17.11: a model of the server's seat rules against random picks and answer orders ------
 // The server (contract 1.19.0 / 1.20.0): one live session lease per device; an acquire with the live lease's nonce is answered
@@ -5977,6 +6016,7 @@ int main(int argc, char **argv)
     providerRowPinParity();
     quitEndsUpstreamSession();
     picker16AndNotices();
+    pickerEntryLabels();
     flagOffIdentical();
     identityAndReseed();
     ownerAcquireOutcomes();
