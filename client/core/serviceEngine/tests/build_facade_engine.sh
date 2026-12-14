@@ -27,6 +27,10 @@ windows_source "$CLIENT/core/controllers/coreSignalHandlers.cpp" > "$SHIM/core"
 windows_source "$CLIENT/amneziaApplication.cpp" > "$SHIM/app"
 windows_source "$CLIENT/ui/controllers/api/subscriptionUiController.cpp" > "$SHIM/subscription"
 windows_source "$CLIENT/core/controllers/selfhosted/installController.cpp" > "$SHIM/install"
+windows_source "$CLIENT/core/controllers/coreController.h" > "$SHIM/owner"
+windows_source "$CLIENT/ui/controllers/api/subscriptionUiController.h" > "$SHIM/subscription_h"
+windows_source "$CLIENT/core/controllers/api/subscriptionController.h" > "$SHIM/api_h"
+windows_source "$CLIENT/core/controllers/selfhosted/installController.h" > "$SHIM/install_h"
 sed -n '/^bool isLegacyApiSubscription(/,/^}/p; /^bool isApiV2Subscription(/,/^}/p' "$CLIENT/core/utils/serverConfigUtils.cpp" > "$SHIM/kinds.inc"
 sed -n '/^    bool startupIntentUnchanged()/p' "$SRC/AvpnEngineQml.h" > "$SHIM/intent.inc"
 python3 - "$SHIM" > "$SHIM/windows_handlers.inc" <<'PY'
@@ -62,9 +66,23 @@ for signal in ("defaultServerRequested", "prepareConfig", "closeConnectionReques
     assert "::" + signal + ", this, cancelRestore)" in startup
 subscription = body("subscription", "void SubscriptionUiController::validateConfigFor(")
 assert "validateAndUpdateConfig(serverId," in subscription and "getDefaultServerId" not in subscription
-assert "m_captchaState.restoreCompletion = complete;" in subscription
-assert "return complete(true);" in body("subscription", "void SubscriptionUiController::emitCaptchaUpdateSuccess(")
-assert "validateAndPrepareConfig(serverId)" in body("install", "void InstallController::validateConfigFor(")
+assert 'qWarning() << "[avpn restore]' in subscription
+with (src / "windows_subscription.inc").open("w") as out:
+    api = (src / "api_h").read_text()
+    print(api[api.index("struct ProtocolData"):api.index("explicit SubscriptionController")], file=out)
+    ui = (src / "subscription_h").read_text()
+    print(ui[ui.index("enum class CaptchaFlow"):ui.index("} m_captchaState;")] + "} m_captchaState;", file=out)
+    for method in ("validateConfig", "validateConfigFor", "onCaptchaSolved", "onRefreshCaptchaRequested",
+                   "resolveUpdateCaptcha", "emitCaptchaUpdateSuccess"):
+        print(body("subscription", "void SubscriptionUiController::" + method + "(")
+              .replace("SubscriptionUiController::", "", 1), file=out)
+install = body("install", "void InstallController::validateConfigFor(")
+assert "validateAndPrepareConfig(serverId)" in install
+assert re.search(r"if \(complete\)\s*m_restoreWorkers\.addFuture\(future\);", install)
+assert "m_restoreWorkers.waitForFinished();" in (src / "install_h").read_text()
+assert "waitForRestoreWorkers();" in body("install", "InstallController::~InstallController(")
+assert re.search(r"~CoreController\(\) override\s*\{\s*m_installController->waitForRestoreWorkers\(\);",
+                 (src / "owner").read_text())
 assert "noteUserStart(false);" in body("facade", "void AvpnEngineQml::startForDiagnostics(")
 assert "Avpn_recordGuiIntent" not in body("facade", "void AvpnEngineQml::stopSession(")
 assert re.search(r"if \(recordIntent\)\s*Avpn_recordGuiIntent\(true\);", body("facade", "void AvpnEngineQml::noteUserStart("))

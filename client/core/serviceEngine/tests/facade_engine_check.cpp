@@ -19,6 +19,8 @@
 #include "../TuningStore.h"
 
 #include <QCoreApplication>
+#include <QDebug>
+#include <QEventLoop>
 #include <QTemporaryDir>
 #include <cstdio>
 #include <functional>
@@ -630,8 +632,89 @@ struct WindowsStartup : QObject {
     }
 };
 
+// Compile the Windows validation and captcha handlers against a scripted gateway and signal recorder.
+struct WindowsSubscription : QObject {
+    using ErrorCode = amnezia::ErrorCode;
+    using SubscriptionController = WindowsSubscription;
+    WindowsSubscription *m_serversController = this, *m_subscriptionController = this, *m_apiServicesModel = this;
+    ErrorCode result = ErrorCode::NoError;
+    QStringList events;
+    QString getDefaultServerId() const { return "manual"; }
+    bool hasInstalledContainers(const QString &) const { return true; }
+    void configValidated(bool ok) { events << (ok ? "valid" : "invalid"); }
+    void errorOccurred(ErrorCode code) { CHECK(code == result); events << "error"; }
+    void subscriptionExpiredOnServer() { events << "expired"; }
+    void captchaRequired(const QString &, const QString &, const QString &) { events << "captcha"; }
+    void captchaFlowDismissRequested() { events << "dismiss"; }
+    void emitUpdateSuccess(bool, bool, const QString &) { CHECK(false); }
+    QString getSelectedServiceName() { return {}; }
+    void installServerFromApiFinished(const QString &) { CHECK(false); }
+#include "windows_subscription.inc"
+    ErrorCode validateAndUpdateConfig(const QString &, bool, CaptchaInfo *info, ProtocolData *)
+    {
+        info->isRequired = result == ErrorCode::ApiCaptchaRequiredError;
+        return result;
+    }
+    ErrorCode resolveUpdateServiceCaptcha(const QString &, const QString &, bool, const ProtocolData &,
+                                          const QString &, const QString &, CaptchaInfo *) { return result; }
+    ErrorCode updateServiceFromGateway(const QString &, const QString &, bool, CaptchaInfo *, ProtocolData *) { return result; }
+    ErrorCode resolveImportServiceCaptcha(const QString &, const QString &, const QString &, const ProtocolData &,
+                                          const QString &, const QString &, CaptchaInfo *) { CHECK(false); return result; }
+    ErrorCode importServiceFromGateway(const QString &, const QString &, const QString &, const ProtocolData &,
+                                       CaptchaInfo &) { CHECK(false); return result; }
+};
+
+static void windowsSubscriptionScenarios()
+{
+    using E = amnezia::ErrorCode;
+    {
+        WindowsSubscription ui;
+        int calls = 0;
+        ui.validateConfigFor("saved", [&](bool ok) { ++calls; CHECK(ok); });
+        CHECK(calls == 1 && ui.events.isEmpty());
+        ui.result = E::ApiCaptchaRequiredError;
+        ui.validateConfig();
+        ui.result = E::NoError;
+        ui.onCaptchaSolved("manual", "answer");
+        CHECK(ui.events == (QStringList{"captcha", "invalid", "dismiss", "valid"}));
+    }
+    for (auto code : {E::ApiConfigTimeoutError, E::ApiSubscriptionExpiredError, E::ApiCaptchaRequiredError,
+                      E::ApiCaptchaInvalidError, E::ApiCaptchaRefreshError}) {
+        WindowsSubscription ui;
+        ui.result = code;
+        int calls = 0;
+        ui.validateConfigFor("saved", [&](bool ok) { ++calls; CHECK(!ok); });
+        CHECK(calls == 1 && ui.events.isEmpty() && !ui.m_captchaState.isPending);
+        ui.result = E::ApiConfigDownloadError;
+        ui.onCaptchaSolved("late", "answer");
+        ui.onRefreshCaptchaRequested();
+        CHECK(calls == 1 && ui.events.isEmpty());
+    }
+    for (auto code : {E::ApiConfigDownloadError, E::ApiSubscriptionExpiredError}) {
+        WindowsSubscription ui;
+        const QString signalName = code == E::ApiSubscriptionExpiredError ? "expired" : "error";
+        ui.result = code;
+        ui.validateConfig();
+        CHECK(ui.events == (QStringList{signalName, "invalid"}));
+        for (bool refresh : {false, true}) {
+            ui.events.clear();
+            ui.result = E::ApiCaptchaRequiredError;
+            ui.validateConfig();
+            int calls = 0;
+            ui.validateConfigFor("saved", [&](bool ok) { ++calls; CHECK(!ok); });
+            CHECK(calls == 1 && ui.m_captchaState.isPending && ui.m_captchaState.serverId == "manual");
+            ui.result = code;
+            if (refresh) ui.onRefreshCaptchaRequested();
+            else ui.onCaptchaSolved("manual", "answer");
+            CHECK(calls == 1 && !ui.m_captchaState.isPending);
+            CHECK(ui.events == (QStringList{"captcha", "invalid", signalName}));
+        }
+    }
+}
+
 static void windowsStartupScenarios()
 {
+    windowsSubscriptionScenarios();
     QTemporaryDir dir;
     CHECK(dir.isValid());
     if (!dir.isValid()) return;
@@ -660,6 +743,27 @@ static void windowsStartupScenarios()
     CHECK(after.selected == b); // A active before the update, B made default afterwards: A comes back, B stays default (836)
     after.trayConnect(); // the next manual connect uses the default
     CHECK(after.opens == 2 && after.opened == b);
+
+    for (const QString &action : QStringList{"close", "select", "stop"}) {
+        WindowsStartup pending(dir.filePath(action + "-deferred.ini"));
+        avpn::writeUpdateIntent(pending.settings, true, a);
+        pending.profiles = {a, b};
+        pending.selected = a;
+        pending.setup();
+        pending.update(old);
+        CHECK(pending.subscription.reply);
+        if (!pending.subscription.reply) continue;
+        // Model input still queued when the gateway returns a valid configuration.
+        QMetaObject::invokeMethod(&pending, [&] {
+            if (action == "close") pending.cancelRestore();
+            if (action == "select") pending.setDefaultServer(b);
+            if (action == "stop") pending.stop();
+        }, Qt::QueuedConnection);
+        WindowsSubscription ui;
+        ui.validateConfigFor(a, pending.subscription.reply);
+        CHECK(pending.opens == 0 && pending.starts == 0 && ui.events.isEmpty());
+        CHECK(action == "stop" ? !pending.startupIntentUnchanged() : pending.m_restoreRequest > 1);
+    }
 
     for (const QString &action : QStringList{"success", "off", "choose", "reselect", "connect", "validatingB", "failure"}) {
         WindowsStartup pending(dir.filePath(action + ".ini"));

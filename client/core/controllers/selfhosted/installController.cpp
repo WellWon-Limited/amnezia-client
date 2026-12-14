@@ -98,6 +98,9 @@ InstallController::InstallController(SecureServersRepository *serversRepository,
 
 InstallController::~InstallController()
 {
+#ifdef Q_OS_WIN
+    waitForRestoreWorkers(); // AVPN: also cover standalone ownership.
+#endif
     stopAllSftpMounts();
 }
 
@@ -385,6 +388,8 @@ void InstallController::validateConfigFor(const QString &serverId, std::function
 
     auto *watcher = new QFutureWatcher<ErrorCode>(this);
 #ifdef Q_OS_WIN
+    if (complete)
+        m_restoreWorkers.addFuture(future); // AVPN: manual validations keep their existing lifetime.
     connect(watcher, &QFutureWatcher<ErrorCode>::finished, this, [this, watcher, complete]() {
 #else
     connect(watcher, &QFutureWatcher<ErrorCode>::finished, this, [this, watcher]() {

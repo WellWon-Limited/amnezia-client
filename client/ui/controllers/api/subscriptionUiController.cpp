@@ -1,6 +1,8 @@
 #include "subscriptionUiController.h"
 
-#include <utility> // AVPN: std::exchange
+#ifdef Q_OS_WIN
+#include <QCoreApplication> // AVPN
+#endif
 
 #include "amneziaApplication.h"
 #include "core/configurators/wireguardConfigurator.h"
@@ -678,18 +680,11 @@ void SubscriptionUiController::emitCaptchaUpdateSuccess()
     const bool wasSubscriptionExpired = m_captchaState.wasSubscriptionExpired;
     const bool reloadServiceConfig = m_captchaState.reloadServiceConfig;
     const QString newCountryName = m_captchaState.newCountryName;
-#ifdef Q_OS_WIN
-    const auto complete = std::exchange(m_captchaState.restoreCompletion, {}); // AVPN: taken once, before dismissing the dialog.
-#endif
 
     m_captchaState.isPending = false;
     emit captchaFlowDismissRequested();
 
     if (fromValidateConfig) {
-#ifdef Q_OS_WIN
-        if (complete)
-            return complete(true);
-#endif
         emit configValidated(true);
         return;
     }
@@ -733,7 +728,7 @@ void SubscriptionUiController::validateConfig()
     validateConfigFor(serverId, {});
 }
 
-// AVPN: keep the original refresh logic and carry the caller across a captcha challenge.
+// AVPN: only manual validation can enter the interactive captcha flow.
 void SubscriptionUiController::validateConfigFor(const QString &serverId, std::function<void(bool)> complete)
 {
 #endif
@@ -744,6 +739,19 @@ void SubscriptionUiController::validateConfigFor(const QString &serverId, std::f
     ErrorCode errorCode = m_subscriptionController->validateAndUpdateConfig(serverId, hasInstalledContainers,
                                                                             &captchaInfo, &usedProtocolData);
 
+#ifdef Q_OS_WIN
+    // AVPN: a challenge requires user input. Leave any pending manual captcha untouched.
+    if (complete) {
+        if (errorCode != ErrorCode::NoError) {
+            qWarning() << "[avpn restore] subscription validation failed:" << static_cast<int>(errorCode);
+            return complete(false);
+        }
+        // Gateway waits defer input. Deliver it before the guarded callback checks the request and intent.
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        return complete(true);
+    }
+#endif
+
     if (errorCode == ErrorCode::ApiCaptchaRequiredError && captchaInfo.isRequired) {
         m_captchaState = CaptchaState{};
         m_captchaState.flow = CaptchaFlow::Update;
@@ -752,16 +760,9 @@ void SubscriptionUiController::validateConfigFor(const QString &serverId, std::f
         m_captchaState.isConnectEvent = true;
         m_captchaState.updateProtocolData = usedProtocolData;
         m_captchaState.isPending = true;
-#ifdef Q_OS_WIN
-        m_captchaState.restoreCompletion = complete;
-#endif
 
         emit captchaRequired(captchaInfo.captchaId, captchaInfo.captchaImageBase64,
                              captchaInfo.hint.isEmpty() ? tr("Enter the digits from the image to continue") : captchaInfo.hint);
-#ifdef Q_OS_WIN
-        if (complete)
-            return; // AVPN: still pending, not a terminal failure.
-#endif
         emit configValidated(false);
         return;
     }
@@ -772,17 +773,9 @@ void SubscriptionUiController::validateConfigFor(const QString &serverId, std::f
         } else {
             emit errorOccurred(errorCode);
         }
-#ifdef Q_OS_WIN
-        if (complete)
-            return complete(false);
-#endif
         emit configValidated(false);
         return;
     }
-#ifdef Q_OS_WIN
-    if (complete)
-        return complete(true);
-#endif
     emit configValidated(true);
 }
 

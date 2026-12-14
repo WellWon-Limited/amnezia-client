@@ -137,9 +137,6 @@ private:
         bool reloadServiceConfig = false;
         bool wasSubscriptionExpired = false;
         bool fromValidateConfig = false;
-#ifdef Q_OS_WIN
-        std::function<void(bool)> restoreCompletion; // AVPN
-#endif
         SubscriptionController::ProtocolData updateProtocolData;
 
         bool isPending = false;

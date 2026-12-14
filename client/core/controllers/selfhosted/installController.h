@@ -8,6 +8,7 @@
 #include <QProcess>
 #ifdef Q_OS_WIN
 #include <functional> // AVPN
+#include <QFutureSynchronizer> // AVPN
 #endif
 
 #include "core/utils/containerEnum.h"
@@ -91,6 +92,7 @@ public:
     void validateConfig(const QString &serverId);
 #ifdef Q_OS_WIN
     void validateConfigFor(const QString &serverId, std::function<void(bool)> complete); // AVPN
+    void waitForRestoreWorkers() { m_restoreWorkers.waitForFinished(); } // AVPN
 #endif
 
     void addEmptyServer(const ServerCredentials &credentials);
@@ -131,6 +133,9 @@ private:
 
     QScopedPointer<InstallerBase> createInstaller(DockerContainer container);
 
+#ifdef Q_OS_WIN
+    QFutureSynchronizer<ErrorCode> m_restoreWorkers; // AVPN: independent of watcher delivery.
+#endif
     SecureServersRepository* m_serversRepository;
     SecureAppSettingsRepository* m_appSettingsRepository;
     bool m_cancelInstallation = false;
