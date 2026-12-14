@@ -293,8 +293,10 @@ void CoreSignalHandlers::initAutoConnectHandler()
                 return;
 
             // AVPN: keep background validation separate from the default profile's Preparing state and signals.
-            const auto complete = [self = QPointer<CoreSignalHandlers>(this), engine, servers, ui, serverId, request](bool valid) {
-                if (!self || self->m_restoreRequest != request)
+            // every captured object is checked: the answer may arrive from a worker or a captcha after teardown began (review, Neon F4)
+            const auto complete = [self = QPointer<CoreSignalHandlers>(this), engine = QPointer(engine), servers = QPointer(servers),
+                                   ui = QPointer(ui), serverId, request](bool valid) {
+                if (!self || !engine || !servers || !ui || self->m_restoreRequest != request)
                     return;
                 ++self->m_restoreRequest;
                 if (valid && engine->startupIntentUnchanged() && !ui->isConnected() && !ui->isConnectionInProgress()
