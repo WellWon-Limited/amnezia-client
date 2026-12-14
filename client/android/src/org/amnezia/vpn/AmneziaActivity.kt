@@ -1305,6 +1305,12 @@ class AmneziaActivity : QtActivity() {
         }
     }
 
+    // AVPN: the package receiver reads this switch before Qt starts.
+    @Suppress("unused")
+    fun setTribeRestoreAfterUpdate(enabled: Boolean) {
+        Prefs.save(PREFS_RESTORE_AFTER_UPDATE, enabled)
+    }
+
     @Suppress("unused")
     fun setSaveLogs(enabled: Boolean) {
         Log.v(TAG, "Set save logs: $enabled")

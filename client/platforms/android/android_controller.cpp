@@ -404,6 +404,12 @@ void AndroidController::setSaveLogs(bool enabled)
     callActivityMethod("setSaveLogs", "(Z)V", enabled);
 }
 
+// AVPN: persist the restore switch in the activity process.
+void AndroidController::setTribeRestoreAfterUpdate(bool enabled)
+{
+    callActivityMethod("setTribeRestoreAfterUpdate", "(Z)V", enabled);
+}
+
 void AndroidController::exportLogsFile(const QString &fileName)
 {
     callActivityMethod("exportLogsFile", "(Ljava/lang/String;)V",

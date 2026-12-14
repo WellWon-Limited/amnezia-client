@@ -482,6 +482,15 @@
             </intent-filter>
         </activity>
 
+        <!-- AVPN: both flavours can restore the VPN before the activity starts. -->
+        <receiver
+            android:name=".TribeRestoreReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".AwgService"
             android:process=":amneziaAwgService"
