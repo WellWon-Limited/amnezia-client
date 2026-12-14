@@ -1,0 +1,53 @@
+name: Windows update intent verification
+on:
+  push:
+    branches:
+      - qa/windows-restore-e788b8cf1
+permissions:
+  actions: read
+  contents: read
+jobs:
+  installed-app:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - name: Get QA scripts
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify the original installer provenance and digest
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          repo = 'WellWon-Limited/amnezia-client'
+          sha = 'e788b8cf1c82f495ef1177f8bfc749b05f24525d'
+          def api(path):
+              return json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}/{path}']))
+          lines = [('49267944636','tribe-windows7.yml','windows7_x64','legacy'),
+                   ('49267944034','tribe-windows.yml','windows_x64','modern')]
+          for run, workflow, suffix, kind in lines:
+              meta = api(f'actions/runs/{run}')
+              assert meta['head_sha'] == sha and meta['path'] == '.github/workflows/'+workflow
+              if meta['conclusion'] == 'success':
+                  break
+          else:
+              raise RuntimeError('No verified installer is ready for this revision')
+          assets = api(f'actions/runs/{run}/artifacts')['artifacts']
+          asset, = [a for a in assets if a['name']==f'TribeVPN_5.1.122.152_{suffix}.exe' and not a['expired']]
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
+              print(f'TRIBE_QA_INSTALLER_TYPE={kind}', file=env)
+          file = Path(os.environ['RUNNER_TEMP']) / 'TribeVPN-qa-installer.exe'
+          with file.open('wb') as out:
+              subprocess.run(['gh','api',f"repos/{repo}/actions/artifacts/{asset['id']}/zip"],stdout=out,check=True)
+          digest = hashlib.sha256(file.read_bytes()).hexdigest()
+          assert 'sha256:'+digest == asset['digest']
+          print(f"Verified {kind} installer from run {run}, commit {sha} ({file.stat().st_size} bytes): {digest}")
+      - name: Install original binary offline and verify Windows tray intent
+        shell: powershell
+        run: ./deploy/tribe/windows-tray-restore-qa.ps1
