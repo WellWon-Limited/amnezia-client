@@ -72,11 +72,37 @@ set_property(TARGET ${PROJECT} APPEND PROPERTY QT_ANDROID_EXTRA_LIBS
 
 set(APP_ANDROID_PACKAGE_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/android)
 
-if(APP_ANDROID_MAX_SDK)
+# AVPN: activate the marked call sites only in the staged development source.
+# The normal Gradle source tree has no references to the development classes.
+string(TOLOWER "$ENV{AVPN_DEV_TOOLS}" _avpn_android_dev)
+if((AVPN_DEV_TOOLS AND NOT _avpn_android_dev MATCHES "^(1|true|on)$") OR
+   (NOT AVPN_DEV_TOOLS AND _avpn_android_dev MATCHES "^(1|true|on)$"))
+    message(FATAL_ERROR "AVPN_DEV_TOOLS changed: configure Android in a fresh build directory")
+endif()
+if(APP_ANDROID_MAX_SDK OR AVPN_DEV_TOOLS)
     set(APP_ANDROID_PACKAGE_SOURCE_DIR ${CMAKE_CURRENT_BINARY_DIR}/android-package-source)
     file(REMOVE_RECURSE ${APP_ANDROID_PACKAGE_SOURCE_DIR})
     file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/android/ DESTINATION ${APP_ANDROID_PACKAGE_SOURCE_DIR})
+endif()
 
+if(AVPN_DEV_TOOLS)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/android/utils/build.gradle.kts"
+        "${CMAKE_CURRENT_SOURCE_DIR}/android/utils/src/devTools/kotlin/DevDropRule.kt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/android/utils/src/devTools/kotlin/DevDropTun.kt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/android/utils/src/devToolsTest/kotlin/DevDropRuleTest.kt")
+    foreach(path IN ITEMS src/org/amnezia/vpn/AmneziaVpnService.kt xray/src/main/kotlin/Xray.kt)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/android/${path}")
+        file(READ "${APP_ANDROID_PACKAGE_SOURCE_DIR}/${path}" original)
+        string(REPLACE "// AVPN_DEV_TOOLS " "" activated "${original}")
+        if(activated STREQUAL original)
+            message(FATAL_ERROR "Missing development hooks in ${path}")
+        endif()
+        file(WRITE "${APP_ANDROID_PACKAGE_SOURCE_DIR}/${path}" "${activated}")
+    endforeach()
+endif()
+
+if(APP_ANDROID_MAX_SDK)
     set(manifest_path ${APP_ANDROID_PACKAGE_SOURCE_DIR}/AndroidManifest.xml)
     set(manifest_anchor "android:installLocation=\"auto\">")
     file(READ ${manifest_path} manifest_contents)

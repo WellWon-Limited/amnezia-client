@@ -523,6 +523,7 @@ open class AmneziaVpnService : VpnService() {
 
                 when (protocolState) {
                     CONNECTED -> {
+                        // AVPN_DEV_TOOLS xrayProtocol?.devDropTun?.sample()
                         networkState.bindNetworkListener()
                         launchSendingStatistics() // AVPN (AND-76): it decides by protocol and activity
                         launchTrafficStatsUpdate()
@@ -634,6 +635,7 @@ open class AmneziaVpnService : VpnService() {
 
     @MainThread
     private fun serviceWatchTick() {
+        // AVPN_DEV_TOOLS if (isConnected) xrayProtocol?.devDropTun?.sample()
         val now = SystemClock.elapsedRealtime()
         val phase = when (protocolState.value) {
             CONNECTING, RECONNECTING -> TribeServiceWatch.Phase.STARTING
@@ -912,6 +914,7 @@ open class AmneziaVpnService : VpnService() {
                 vpnProto?.protocol?.let { protocol ->
                     protocol.initialize(applicationContext, protocolState, ::onError)
                     xray?.setInTunnelScanHost(inTunnelWanted)
+                    // AVPN_DEV_TOOLS xray?.devDropSession = "$seq leg=$leg"
                     protocol.startVpn(config, Builder(), ::protect)
                     started = true
                 }

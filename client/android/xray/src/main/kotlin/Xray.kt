@@ -73,6 +73,9 @@ class Xray : Protocol() {
     private var controllersArmed = false
     private var coreMayRun = false
     private var tun2SocksMayRun = false
+    // AVPN_DEV_TOOLS var devDropSession = ""
+    // AVPN_DEV_TOOLS @Volatile var devDropTun: org.amnezia.vpn.util.DevDropTun? = null
+    // AVPN_DEV_TOOLS     private set
 
     // AVPN (decisions A-4, A-5): cumulative tunnel bytes of this session (XrayConfig.kt XrayTunnelCounters).
     // One accumulator for the engine's health loop (statistics -> STATISTICS_UPDATE) and the seat meter.
@@ -160,6 +163,7 @@ class Xray : Protocol() {
         val session = openUpstreamSession(config)
         var goLimitBytes = 0L // the Go soft limit of this session (the scan host's pools, ScanCapsPolicy)
         try {
+            // AVPN_DEV_TOOLS devDropTun = org.amnezia.vpn.util.DevDropTun.prepare(context.filesDir, config, devDropSession)
             // Inject SOCKS5 auth before starting xray. Re-uses existing credentials if present.
             ensureInboundAuth(xrayJsonConfig)
             // AVPN (contract section 4): the stats keys, merged AFTER the sanitizer (C++) and never replacing
@@ -302,6 +306,8 @@ class Xray : Protocol() {
             }
             tunInterface = resolveTunInterface(config)
             Log.d(TAG, "Run tun2Socks")
+            // AVPN_DEV_TOOLS val relay = devDropTun
+            // AVPN_DEV_TOOLS if (relay != null) runTun2Socks(config, relay.open(tunFd)) else
             runTun2Socks(config, tunFd.detachFd())
 
             Log.d(TAG, "Run XRay")
@@ -380,6 +386,8 @@ class Xray : Protocol() {
                     onFailure = { Log.e(TAG, "Failed to stop tun2Socks: ${it.javaClass.simpleName}") },
                 )
             }
+            // AVPN_DEV_TOOLS devDropTun?.close()
+            // AVPN_DEV_TOOLS devDropTun = null
         }
     }
 

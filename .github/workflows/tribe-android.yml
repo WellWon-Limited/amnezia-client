@@ -329,6 +329,7 @@ jobs:
         # a release APK must not have it, a development tools APK must.
         # QStringLiteral stores it as UTF-16, so both encodings are matched.
         marker=$(unzip -p "$apk" 'lib/*/*.so' | LC_ALL=C perl -ne '$c++ if /tribe-dev-flags\.json|t\x00r\x00i\x00b\x00e\x00-\x00d\x00e\x00v\x00-\x00f\x00l\x00a\x00g\x00s\x00/; END { print $c + 0 }')
+        python client/android/tools/check_dev_drop.py "$apk" "$DEV"
         if [[ "$DEV" == "true" ]]; then
           [[ "$marker" -gt 0 ]] || { echo "::error::development tools build without the dev-flags control file code"; exit 1; }
           suffix='-devtools'
