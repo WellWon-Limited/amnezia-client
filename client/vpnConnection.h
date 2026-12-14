@@ -53,6 +53,10 @@ public:
     // states reached nobody. Wired back the way the first snapshot does (restoreConnection), only when missing. No-op
     // elsewhere.
     Q_INVOKABLE void ensureAndroidProtocol();
+    // AVPN (desktop AWG live stats, core/serviceEngine/DesktopAwgStats.h): asks the AmneziaWG daemon for its status on
+    // this object's thread (queued from VpnConnectionTunnelControl's poll); the reply comes back as awgLiveStats tagged
+    // with `session` (the adapter's tunnel session of the request). No-op without a WireguardProtocol and off desktop.
+    void requestAwgLiveStats(quint64 session);
 
 public slots:
     void setRepositories(SecureServersRepository* serversRepository, SecureAppSettingsRepository* appSettingsRepository);
@@ -84,6 +88,9 @@ signals:
     // AVPN (волна-3): §16-сторож не дождался ответа демона на status — демон мёртв/перезапускается.
     // Движок держит намерение (класс Component), подключение повторится, когда служба вернётся.
     void daemonLost();
+    // AVPN (desktop AWG live stats): a daemon "status" reply of the AmneziaWG protocol - session = the one given to the
+    // last requestAwgLiveStats (stale-reply binding in the adapter), cumulative rx/tx, handshake (see WireguardProtocol).
+    void awgLiveStats(quint64 session, quint64 rxBytes, quint64 txBytes, bool hasHandshake, qint64 handshakeMs);
 
 protected slots:
     void onBytesChanged(quint64 receivedBytes, quint64 sentBytes);
@@ -126,6 +133,7 @@ private:
    bool m_reconnectProbing = false;
    bool m_reconnectProbeAnswered = false;
    int  m_reconnectRearms = 0;
+   quint64 m_awgLiveStatsSession = 0; // AVPN (desktop AWG live stats): session of the last requestAwgLiveStats
    void armReconnectWatchdog(quint64 generation);
    // AVPN (волна «как апстрим», 2026-09-28): контейнер ПОСЛЕДНЕГО connectToVpn. Сервисный путь
    // Tribe не заводит сервер в репозиторий Amnezia → defaultServerId даёт None, и на каждом

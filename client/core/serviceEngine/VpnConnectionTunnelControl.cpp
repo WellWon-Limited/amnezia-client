@@ -165,9 +165,32 @@ VpnConnectionTunnelControl::VpnConnectionTunnelControl(VpnConnection *conn, QObj
                         m_leaseClient->tunnelStarted(); // a stop is again something a release can wait for
                     if (st == Vpn::ConnectionState::Connected && !isXrayProto(m_lastUpProto))
                         updateHandshakeEpoch(m_stats, QDateTime::currentSecsSinceEpoch());
+#if AVPN_DESKTOP_AWG_STATS
+                    // AVPN desktop AWG live stats: the poll lives while the AmneziaWG session is up (own start or an
+                    // adopted session with its protocol); a session that ended stops it (no status asked into nothing).
+                    if (st == Vpn::ConnectionState::Connected && !isXrayProto(m_lastUpProto) && m_awgStatsTimer
+                        && !m_awgStatsTimer->isActive())
+                        m_awgStatsTimer->start();
+                    else if (st == Vpn::ConnectionState::Disconnected || st == Vpn::ConnectionState::Error) {
+                        withdrawDesktopAwgFeed(m_stats, m_awgFeed); // the session's fed stats end with it
+                        stopAwgStatsPoll();
+                    }
+#endif
                 },
                 Qt::QueuedConnection);
+#if AVPN_DESKTOP_AWG_STATS
+        connect(m_conn, &VpnConnection::awgLiveStats, this,
+                [this](quint64 session, quint64 rx, quint64 tx, bool hasHandshake, qint64 handshakeMs) {
+                    onAwgLiveStats(session, rx, tx, hasHandshake, handshakeMs);
+                },
+                Qt::QueuedConnection);
+#endif
     }
+#if AVPN_DESKTOP_AWG_STATS
+    m_awgStatsTimer = new QTimer(this);
+    m_awgStatsTimer->setInterval(kDesktopAwgStatsPollMs);
+    connect(m_awgStatsTimer, &QTimer::timeout, this, &VpnConnectionTunnelControl::pollAwgStatus);
+#endif
 #if AVPN_UPSTREAM_GUI_OWNER
     // AVPN awg31-xray-v1 (этап D2): демон отдаёт кумулятивы rx/tx utun tun2socks по IPC — поллим,
     // пока поднят xray (старт в up(), стоп в down()). Интервал ~2с: чаще health-тика (4с), чтобы
@@ -320,6 +343,66 @@ void VpnConnectionTunnelControl::pollXrayRuntimeStatus()
                         m_upOwner.onBytes(rx, tx);
                 });
     });
+}
+#endif
+
+#if AVPN_DESKTOP_AWG_STATS
+// AVPN desktop AWG live stats (DesktopAwgStats.h): one status request of the AmneziaWG session, queued to VpnConnection's
+// thread and bound to the tunnel session it was asked on (as the Xray poll). With the server flag off nothing is asked,
+// so the daemon sees exactly the traffic of the build before.
+void VpnConnectionTunnelControl::pollAwgStatus()
+{
+    if (isXrayProto(m_lastUpProto)) {
+        stopAwgStatsPoll(); // the session is Xray now: its own poll (pollXrayRuntimeStatus) feeds the stats
+        return;
+    }
+    if (!m_conn || !desktopAwgLiveStatsEnabled())
+        return;
+    const quint64 session = m_statsSession;
+    VpnConnection *conn = m_conn;
+    // The switch is read again where the request is sent (review of PR #35, followup F3): a config apply that turns it
+    // off while this call waits in VpnConnection's queue sends nothing to the daemon (TuningStore is mutex-guarded).
+    QMetaObject::invokeMethod(conn, [conn, session] {
+        if (desktopAwgLiveStatsEnabled())
+            conn->requestAwgLiveStats(session);
+    }, Qt::QueuedConnection);
+}
+
+bool VpnConnectionTunnelControl::withdrawAwgLiveStatsIfOff()
+{
+    if (desktopAwgLiveStatsEnabled())
+        return false;
+    const bool withdrawn = withdrawDesktopAwgFeed(m_stats, m_awgFeed);
+    if (withdrawn)
+        qInfo().noquote() << "[awg-stats] switch off mid-session: fed stats withdrawn";
+    return withdrawn;
+}
+
+void VpnConnectionTunnelControl::stopAwgStatsPoll()
+{
+    if (m_awgStatsTimer)
+        m_awgStatsTimer->stop();
+    m_awgFeed = DesktopAwgFeedState{};
+}
+
+void VpnConnectionTunnelControl::onAwgLiveStats(quint64 session, quint64 rx, quint64 tx, bool hasHandshake,
+                                                qint64 handshakeMs)
+{
+    if (isXrayProto(m_lastUpProto))
+        return; // an AmneziaWG reply that arrived after the switch to Xray
+    DesktopAwgSample sample;
+    sample.rxBytes = rx;
+    sample.txBytes = tx;
+    sample.hasHandshakeField = hasHandshake;
+    sample.handshakeMs = handshakeMs;
+    const DesktopAwgFeed feed =
+        decideDesktopAwgFeed(desktopAwgLiveStatsEnabled(), session, m_statsSession, sample, m_awgFeed);
+    applyDesktopAwgFeed(m_stats, m_awgFeed, feed);
+    if (int(feed.verdict) != m_awgLastVerdict && feed.verdict != DesktopAwgVerdict::StaleSession) {
+        m_awgLastVerdict = int(feed.verdict);
+        qInfo().noquote() << "[awg-stats] verdict=" << desktopAwgVerdictName(feed.verdict)
+                          << "has_hs_field=" << hasHandshake << "hs_epoch=" << feed.handshakeEpochSec;
+    }
 }
 #endif
 
@@ -519,6 +602,9 @@ TunnelResult VpnConnectionTunnelControl::up(const Subscription &sub, const Subsc
         m_lastUpProto = QStringLiteral("xray");
         // Свежая сессия: статистика xray-пути начинается с нуля (кумулятивы демона/NE — с подъёма).
         m_stats = TunnelStats{};
+#if AVPN_DESKTOP_AWG_STATS
+        stopAwgStatsPoll(); // AVPN desktop AWG live stats: an Xray session has its own poll
+#endif
 #if AVPN_UPSTREAM_GUI_OWNER
         if (m_xrayStatsTimer)
             m_xrayStatsTimer->start();
@@ -738,6 +824,9 @@ void VpnConnectionTunnelControl::down()
 #if AVPN_UPSTREAM_GUI_OWNER
     if (m_xrayStatsTimer)
         m_xrayStatsTimer->stop(); // AVPN awg31-xray-v1: сессия xray закрыта — поллинг демона не нужен
+#endif
+#if AVPN_DESKTOP_AWG_STATS
+    stopAwgStatsPoll(); // AVPN desktop AWG live stats: the AmneziaWG session ends with the tunnel session
 #endif
 }
 

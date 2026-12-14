@@ -1298,6 +1298,12 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     connect(m_configSvc, &avpn::ConfigService::configApplied, this,
             [this](const avpn::RemoteConfig &c) {
                 avpn::TuningStore::set(c.numbers, c.features, c.lists, c.urls); // AVPN backend-first (T19)
+#if AVPN_DESKTOP_AWG_STATS
+                // AVPN desktop AWG live stats (review of PR #35): the switch rolled back mid-session takes effect now -
+                // the fed stats and the health loop's samples of them go, as if the feed had never run.
+                if (m_tunnel.withdrawAwgLiveStatsIfOff())
+                    m_engine.resetHealthSampling();
+#endif
                 // AVPN backend-first (T10): health-tick — server-tunable (numbers.health_tick_ms),
                 // фолбэк 4000мс. setInterval на живом QTimer безопасен (Qt перезапускает с новым
                 // интервалом, ничего не останавливаем/не стартуем).

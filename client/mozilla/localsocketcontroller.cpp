@@ -479,6 +479,13 @@ void LocalSocketController::parseCommand(const QByteArray& command) {
     emit statusUpdated(serverIpv4Gateway.toString(),
                        deviceIpv4Address.toString(), txBytes.toDouble(),
                        rxBytes.toDouble());
+    // AVPN (desktop AWG live stats): the same reply as cumulatives + the optional handshake time (a daemon without
+    // "lastHandshakeMs" reports hasHandshake=false; the engine then feeds nothing - DesktopAwgStats.h).
+    const QJsonValue avpnHandshake = obj.value("lastHandshakeMs");
+    emit liveStatsUpdated(static_cast<uint64_t>(txBytes.toDouble()),
+                          static_cast<uint64_t>(rxBytes.toDouble()),
+                          avpnHandshake.isDouble(),
+                          avpnHandshake.isDouble() ? static_cast<qint64>(avpnHandshake.toDouble()) : 0);
     return;
   }
 

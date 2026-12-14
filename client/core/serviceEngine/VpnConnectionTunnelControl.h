@@ -4,6 +4,7 @@
 #pragma once
 
 #include "AwgConfigBuilder.h"
+#include "DesktopAwgStats.h"     // AVPN desktop AWG live stats: the gate of the daemon's status replies (pure)
 #include "ITunnelControl.h"
 #include "UpstreamLeaseOwner.h"   // AVPN upstream nodes: the app-side lease owner (pure)
 #include "UpstreamStandbyPack.h"
@@ -52,6 +53,8 @@ public:
     //   iOS:     IosController::checkStatus парсит UAPI last_handshake_time_sec → handshakeChanged.
     //   Android: GoBackend.awgGetConfig → Statistics.lastHandshakeSec → JNI onStatisticsUpdate → handshakeUpdated.
     //   desktop: handshake живёт в daemon (getPeerStatus), в наш адаптер не доходит → HealthLoop на rx/tx.
+    //   AVPN desktop AWG live stats (12.12.2026): the daemon's "status" (cumulatives + lastHandshakeMs) polled every
+    //   2 s while an AmneziaWG session is up, fed only through DesktopAwgStats.h (server flag, field present, session).
     //   AVPN awg31-xray-v1, xray: handshake не существует (эпоха 0 = «неизвестно», НЕ сеется на
     //   Connected); rx/tx — iOS: bytesChanged NE (счётчики tun hev-socks5, этап D3); macOS-демон:
     //   поллинг IPC xrayRuntimeStatus (кумулятивы utun tun2socks, этап D2).
@@ -84,6 +87,12 @@ public:
     // навсегда). Спрашиваем демона один раз: running ⇒ считаем текущий путь xray и запускаем
     // поллинг. macOS-демон; на прочих платформах — no-op (там адопт xray в этой волне не живёт).
     void adoptXrayIfRunning();
+#if AVPN_DESKTOP_AWG_STATS
+    // AVPN desktop AWG live stats (review of PR #35): called on every /v1/config apply. With the switch now off, puts
+    // back what the feed wrote this session (withdrawDesktopAwgFeed); true = something was put back, the caller drops
+    // the health loop's sampling so the fed handshake cannot keep aging there. With the switch on, or nothing fed: no-op.
+    bool withdrawAwgLiveStatsIfOff();
+#endif
 
     // ---- Upstream nodes (plan provider-pool v2, lane L1: decisions A/B, points 6, 7, 9) ----
     // up() of an upstream stub never builds a config from the subscription: it acquires the seat lease
@@ -224,6 +233,17 @@ private:
     // по таймеру, пока поднят xray (кумулятивы rx/tx с подъёма сессии, §17.1). Без nested QEventLoop.
     void pollXrayRuntimeStatus();
     QTimer *m_xrayStatsTimer = nullptr;
+#endif
+
+#if AVPN_DESKTOP_AWG_STATS
+    // AVPN desktop AWG live stats (DesktopAwgStats.h): the daemon's status of the AmneziaWG session, asked every 2 s
+    // while it is up (started on Connected of a non-Xray session, stopped by down(), Disconnected/Error and Xray).
+    void pollAwgStatus();
+    void stopAwgStatsPoll();
+    void onAwgLiveStats(quint64 session, quint64 rx, quint64 tx, bool hasHandshake, qint64 handshakeMs);
+    QTimer *m_awgStatsTimer = nullptr;
+    DesktopAwgFeedState m_awgFeed;
+    int m_awgLastVerdict = -1; // the last verdict written to the log (decides nothing)
 #endif
 
     VpnConnection *m_conn = nullptr;

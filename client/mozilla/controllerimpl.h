@@ -89,6 +89,13 @@ class ControllerImpl : public QObject {
   void statusUpdated(const QString& serverIpv4Gateway,
                      const QString& deviceIpv4Address, uint64_t txBytes,
                      uint64_t rxBytes);
+
+  // AVPN (desktop AWG live stats, core/serviceEngine/DesktopAwgStats.h): emitted by LocalSocketController right after
+  // statusUpdated for a daemon "status" reply only (never for the "connected" placeholder): the daemon's CUMULATIVE
+  // counters and, when the daemon sends it, the peer's latest handshake (ms since epoch, 0 = none yet).
+  // hasHandshake = false: an older daemon without the field.
+  void liveStatsUpdated(uint64_t txBytes, uint64_t rxBytes, bool hasHandshake,
+                        qint64 handshakeMs);
 };
 
 #endif  // CONTROLLERIMPL_H

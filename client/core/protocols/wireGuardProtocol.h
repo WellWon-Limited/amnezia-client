@@ -35,6 +35,10 @@ public:
 signals:
     // AVPN (волна-4): проброс ControllerImpl::daemonSocketLost к VpnConnection::daemonLost.
     void daemonSocketLost();
+    // AVPN (desktop AWG live stats, core/serviceEngine/DesktopAwgStats.h): one daemon "status" reply - cumulative
+    // rx/tx since the interface came up and the peer's latest handshake (ms since epoch, 0 = none yet; hasHandshake
+    // false = a daemon without the field). Emitted on the protocol's thread (VpnConnection's).
+    void liveStatsSampled(quint64 rxBytes, quint64 txBytes, bool hasHandshake, qint64 handshakeMs);
 
 private:
 
