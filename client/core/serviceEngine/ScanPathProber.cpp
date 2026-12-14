@@ -85,6 +85,13 @@ path::PathRace::Costs ScanPathProber::raceCosts(const ScanTunables &t, int xrayB
 
 void ScanPathProber::warmUp()
 {
+    askHostCaps();
+    if (!sessionReady())
+        fetchSession(0);
+}
+
+void ScanPathProber::askHostCaps()
+{
     if (m_host && m_host->availability() == ScanHostAvailability::Available && !m_capsAsked) {
         m_capsAsked = true;
         const std::weak_ptr<bool> alive = m_alive;
@@ -102,8 +109,6 @@ void ScanPathProber::warmUp()
             }
         });
     }
-    if (!sessionReady())
-        fetchSession(0);
 }
 
 void ScanPathProber::fetchSession(quint64 race)

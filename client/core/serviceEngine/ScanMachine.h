@@ -765,14 +765,19 @@ public:
             return s;
         }
         // The manual cooldown holds from the last scan START, whether that scan completed or was left (F8).
-        if (now < m_cooldownUntil && m_rowsKey == m_net.key) {
+        if (now < cooldownUntil() && m_rowsKey == m_net.key) {
             if (m_completed) {
                 if (m_checkAfterScan)
                     startReportCheck(s);
             } else {
                 if (m_rows.isEmpty())
                     loadCached(o.cached, now);
-                toNoScan(QStringLiteral("cooldown"), now, s);
+#ifdef Q_OS_WIN
+                if (now < m_tokenRetryAt)
+                    toNoScan(QStringLiteral("token_rate_limited"), now, s);
+                else
+#endif
+                    toNoScan(QStringLiteral("cooldown"), now, s);
             }
             finishStep(s, now);
             return s;
@@ -849,7 +854,7 @@ public:
     {
         now = clock(now);
         ScanStep s;
-        if (!scanPhaseScanning(m_phase) && !m_scopeRefused && now >= m_cooldownUntil
+        if (!scanPhaseScanning(m_phase) && !m_scopeRefused && now >= cooldownUntil()
             && now >= m_lastManifestAt + kScanManifestBackoffMs && !budgetBlocked(now).hourly) {
             m_tapScan = true;
             beginScan(now, s);
@@ -864,7 +869,7 @@ public:
     {
         now = clock(now);
         ScanStep s;
-        if (!scanPhaseScanning(m_phase) && !m_scopeRefused && m_caps.needsVpn && !m_current.working() && now >= m_cooldownUntil
+        if (!scanPhaseScanning(m_phase) && !m_scopeRefused && m_caps.needsVpn && !m_current.working() && now >= cooldownUntil()
             && now >= m_lastManifestAt + kScanManifestBackoffMs && !budgetBlocked(now).hourly) {
             m_tapScan = true;
             beginScan(now, s, true);
@@ -2159,13 +2164,13 @@ public:
                 v.bar.hint = m_policy.splitPathBudget && !b.cellularHour ? ScanHint::DeviceBudgetHour
                                                                          : ScanHint::CellularBudgetHour;
             } else if (m_phase == ScanPhase::NoScan && m_noScanReason == QLatin1String("vpn_off") && m_caps.needsVpn
-                       && !m_current.working() && now >= m_cooldownUntil) {
+                       && !m_current.working() && now >= cooldownUntil()) {
                 v.bar.button = ScanBarButton::ConnectAndScan; // REQ S3 (b) with the switch off
                 v.bar.buttonEnabled = true;
-            } else if (now < m_cooldownUntil) {
+            } else if (now < cooldownUntil()) {
                 v.bar.button = ScanBarButton::RetryInSeconds;
                 v.bar.buttonEnabled = false;
-                v.bar.buttonValue = int((m_cooldownUntil - now + 999) / 1000);
+                v.bar.buttonValue = int((cooldownUntil() - now + 999) / 1000);
             } else {
                 v.bar.button = ScanBarButton::Retry;
                 v.bar.buttonEnabled = true;
@@ -2200,7 +2205,13 @@ public:
     const QString &scanId() const { return m_scanId; }
     qint64 spentBytes() const { return m_spent; }
     qint64 capBytes() const { return m_cap; }
+#ifdef Q_OS_WIN
+    // A device quota survives a network change, but does not follow a different account.
+    void setTokenRetryAt(qint64 until) { m_tokenRetryAt = until; }
+    qint64 cooldownUntil() const { return qMax(m_cooldownUntil, m_tokenRetryAt); }
+#else
     qint64 cooldownUntil() const { return m_cooldownUntil; }
+#endif
     qint64 deadline() const { return m_deadline; }
     bool startedVpn() const { return m_startedVpn; }
     bool screenOpen() const { return m_screenOpen; }
@@ -4895,8 +4906,8 @@ private:
             take(now + 250);
         if (m_phase == ScanPhase::Data && m_deadline > now)
             take(now + ((m_deadline - now) % 1000 == 0 ? 1000 : (m_deadline - now) % 1000));
-        if (!v.scanning && now < m_cooldownUntil)
-            take(now + ((m_cooldownUntil - now) % 1000 == 0 ? 1000 : (m_cooldownUntil - now) % 1000));
+        if (!v.scanning && now < cooldownUntil())
+            take(now + ((cooldownUntil() - now) % 1000 == 0 ? 1000 : (cooldownUntil() - now) % 1000));
         if (v.checkedAgoMin >= 0) {
             const qint64 base = v.scanning ? -1 : m_finishedAt;
             if (base > 0)
@@ -4997,6 +5008,9 @@ private:
     };
     QHash<QString, Charged> m_charged; // request id -> what the ledger got for it (until its real size comes)
     QStringList m_chargedOrder;
+#ifdef Q_OS_WIN
+    qint64 m_tokenRetryAt = 0;
+#endif
     qint64 m_cooldownUntil = 0;
     qint64 m_lastProjectionCell = 0;  // S3 (review C2): the last plan's projection on cellular / elsewhere (persisted)
     qint64 m_lastProjectionOther = 0;

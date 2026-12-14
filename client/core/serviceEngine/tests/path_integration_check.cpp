@@ -879,6 +879,9 @@ int main(int argc, char **argv)
         r.eng.setProber(&prober);
         QString err;
         CHECK(r.eng.connect(err) && r.last() == QLatin1String("17") && prober.started.isEmpty()); // switch off
+#ifdef Q_OS_WIN
+        CHECK(prober.prepares == 0);
+#endif
     }
     {
         TuningStore::set({}, {{QStringLiteral("rebind_heal"), false}, {QStringLiteral("xray_client"), true},
@@ -887,12 +890,30 @@ int main(int argc, char **argv)
         FakeProber prober;
         qint64 charged = 0;
         r.eng.setProber(&prober);
+#ifdef Q_OS_WIN
+        {
+            Rig exact(pool);
+            FakeProber host;
+            exact.eng.setUserChoice(path::UserChoice::exactPath(QStringLiteral("17")));
+            exact.eng.setProber(&host);
+            path::NetworkObservation cellular;
+            cellular.medium = path::NetMedium::Cellular;
+            cellular.carrier = QStringLiteral("250-01");
+            exact.eng.observeNetwork(cellular);
+            QString error;
+            CHECK(exact.eng.connect(error) && exact.last() == QLatin1String("17"));
+            CHECK(host.prepares == 0 && host.started.isEmpty());
+        }
+#endif
         path::RaceTimings slowHedge;
         slowHedge.hedgeMs = 5000; // this block proves the winner path; the hedge has its own block below
         r.eng.setRaceTimingsForTest(slowHedge);
         r.eng.setProbeBudget([] { return qint64(-1); }, [&charged](qint64 b) { charged += b; });
         QString err;
         CHECK(r.eng.connect(err) && r.eng.attemptRunning() && r.tun.ups.isEmpty() && r.eng.raceRunning());
+#ifdef Q_OS_WIN
+        CHECK(prober.prepares == 1);
+#endif
         r.pass(1000); // the stagger: more probes start
         CHECK(prober.started.size() >= 2);
         prober.sink(prober.started.first().first.race, 70000); // the prober's one byte stream: the hour ledger gets it once (and the race's cap, PathRace)

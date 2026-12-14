@@ -381,6 +381,10 @@ public:
                     std::function<void(const SpeedFacts &)> done);
 
     // Journal sink (statuses, counts, byte totals; never secrets or hosts). Default qInfo.
+#ifdef Q_OS_WIN
+    std::function<qint64()> tokenClock;
+    qint64 tokenRetryAt() const;
+#endif
     std::function<void(const QString &)> log;
     // The spacing budget of a seat release's resends (seatReleaseNext; tests shorten it).
     qint64 releaseRetryBudgetMs = kSeatReleaseRetryBudgetMs;
@@ -411,6 +415,12 @@ private:
     QString base() const;
     void emitLog(const QString &line) const;
 
+#ifdef Q_OS_WIN
+    qint64 tokenNow() const;
+    void noteTokenLimit(const IScanHttp::Response &r, const QByteArray &owner);
+    qint64 m_tokenRetryAt = 0;
+    QByteArray m_tokenOwner;
+#endif
     struct ManifestRun;
     void manifestGet(std::shared_ptr<ManifestRun> run, bool conditional);
     void manifestToken(std::shared_ptr<ManifestRun> run);

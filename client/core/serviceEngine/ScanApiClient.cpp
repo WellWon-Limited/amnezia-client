@@ -812,20 +812,71 @@ bool ScanApiClient::retryCanceled(std::shared_ptr<ManifestRun> run, const IScanH
     return true;
 }
 
+#ifdef Q_OS_WIN
+static QByteArray tokenOwner(const QString &credential)
+{
+    return QCryptographicHash::hash(credential.toUtf8(), QCryptographicHash::Sha256);
+}
+
+qint64 ScanApiClient::tokenNow() const
+{
+    return tokenClock ? tokenClock() : QDateTime::currentMSecsSinceEpoch();
+}
+
+qint64 ScanApiClient::tokenRetryAt() const
+{
+    return m_tokenRetryAt > tokenNow() && m_deviceToken && tokenOwner(m_deviceToken()) == m_tokenOwner ? m_tokenRetryAt : 0;
+}
+
+void ScanApiClient::noteTokenLimit(const IScanHttp::Response &r, const QByteArray &owner)
+{
+    // The device quota applies to both POST callers. The backend sends integer seconds in both places.
+    if (r.status != 429 || !m_deviceToken || tokenOwner(m_deviceToken()) != owner)
+        return;
+    int seconds = r.header("retry-after").toInt();
+    if (seconds <= 0)
+        seconds = QJsonDocument::fromJson(r.body).object().value(QLatin1String("retry_after_s")).toInt();
+    const qint64 until = tokenNow() + qint64(qBound(1, seconds > 0 ? seconds : 60, 86400)) * 1000;
+    m_tokenRetryAt = m_tokenOwner == owner ? qMax(m_tokenRetryAt, until) : until;
+    m_tokenOwner = owner;
+}
+#endif
+
 void ScanApiClient::manifestToken(std::shared_ptr<ManifestRun> run)
 {
+#ifdef Q_OS_WIN
+    if (tokenRetryAt()) {
+        run->result.reason = QStringLiteral("token_rate_limited");
+        manifestFinish(run);
+        return;
+    }
+#endif
     IScanHttp::Request rq;
     rq.method = QByteArrayLiteral("POST");
     rq.url = base() + QStringLiteral("/v1/scan/token");
-    rq.headers << qMakePair(QByteArrayLiteral("Authorization"), bearer(m_deviceToken ? m_deviceToken() : QString()));
+    const QString dt = m_deviceToken ? m_deviceToken() : QString();
+    rq.headers << qMakePair(QByteArrayLiteral("Authorization"), bearer(dt));
     rq.maxBytes = run->left();
     QPointer<ScanApiClient> self(this);
+#ifdef Q_OS_WIN
+    const QByteArray owner = tokenOwner(dt);
+    sendOnScanManager(rq, [self, run, owner](const IScanHttp::Response &r) {
+#else
     sendOnScanManager(rq, [self, run](const IScanHttp::Response &r) {
+#endif
         if (!self)
             return;
         run->spent += r.bytes;
         if (self->retryCanceled(run, r, [self, run]() { if (self) self->manifestToken(run); }))
             return;
+#ifdef Q_OS_WIN
+        if (r.status == 429) {
+            self->noteTokenLimit(r, owner);
+            run->result.reason = QStringLiteral("token_rate_limited");
+            self->manifestFinish(run);
+            return;
+        }
+#endif
         const QJsonObject g = QJsonDocument::fromJson(r.body).object();
         const QString token = g.value(QLatin1String("scan_token")).toString();
         if (r.status != 200 || g.value(QLatin1String("type")).toString() != QLatin1String("scan_token") || token.isEmpty()) {
@@ -888,7 +939,11 @@ void ScanApiClient::fetchToken(qint64 costBytes, qint64 nowMs, std::function<voi
 {
     const QString b = base();
     const QString dt = m_deviceToken ? m_deviceToken() : QString();
+#ifdef Q_OS_WIN
+    if (!configured() || b.isEmpty() || dt.isEmpty() || tokenRetryAt()) {
+#else
     if (!configured() || b.isEmpty() || dt.isEmpty()) {
+#endif
         QTimer::singleShot(0, this, [done]() {
             if (done)
                 done(QString(), 0, 0);
@@ -901,7 +956,13 @@ void ScanApiClient::fetchToken(qint64 costBytes, qint64 nowMs, std::function<voi
     rq.headers << qMakePair(QByteArrayLiteral("Authorization"), bearer(dt));
     rq.maxBytes = costBytes;
     QPointer<ScanApiClient> self(this);
+#ifdef Q_OS_WIN
+    m_http->send(rq, [self, nowMs, done, owner = tokenOwner(dt)](const IScanHttp::Response &r) {
+        if (self)
+            self->noteTokenLimit(r, owner);
+#else
     m_http->send(rq, [self, nowMs, done](const IScanHttp::Response &r) {
+#endif
         const QJsonObject g = QJsonDocument::fromJson(r.body).object();
         const QString token = r.status == 200 && g.value(QLatin1String("type")).toString() == QLatin1String("scan_token")
                                   ? g.value(QLatin1String("scan_token")).toString()

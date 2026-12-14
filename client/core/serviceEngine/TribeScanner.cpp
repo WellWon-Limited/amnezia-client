@@ -203,6 +203,9 @@ TribeScanner::TribeScanner(const Deps &d, QObject *parent)
         m_resolver = m_ownResolver.get();
     }
     m_api = new ScanApiClient(m_http, m_store, this);
+#ifdef Q_OS_WIN
+    m_api->tokenClock = [this]() { return now(); };
+#endif
     m_api->log = [this](const QString &line) { emitLog(QStringLiteral("api ") + line); };
     // ownNamPerScan: every scan request asks for the scan's own manager (nullptr while the flag is off = the app's).
     m_api->setRequestNetworkManager([this]() { return scanNetworkManager(); });
@@ -1122,6 +1125,10 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
             if (why == QLatin1String("host_vpn_blocked") || why == QLatin1String("host_no_network"))
                 reason = why;
         }
+#ifdef Q_OS_WIN
+        if (reason == QLatin1String("token_rate_limited"))
+            m_m.setTokenRetryAt(m_api->tokenRetryAt());
+#endif
         dispatch(m_m.manifestUnavailable(reason, t, r.bytes)); // the request's real bytes (never its worst case)
     }
     dispatch(m_m.appRequestDone(id, r.bytes, now())); // idempotent after manifestReady; the real bytes otherwise
@@ -2823,6 +2830,10 @@ void TribeScanner::renewHostWish()
 // splitPathBudget: the app path's kind as the engine sees it now (Android probe process: default_kind).
 void TribeScanner::noteAppPathNow()
 {
+#ifdef Q_OS_WIN
+    // Refresh the device quota at open, network change and retry, including after an account switch.
+    m_m.setTokenRetryAt(m_api->tokenRetryAt());
+#endif
     if (!m_policy.splitPathBudget)
         return;
     const ScanNetFacts f = m_engine->network();

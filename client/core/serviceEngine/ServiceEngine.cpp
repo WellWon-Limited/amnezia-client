@@ -664,7 +664,12 @@ void ServiceEngine::observeNetwork(const path::NetworkObservation &o)
         applyRaceEffects(m_race.networkChanged(nowMs(), m_net.current()));
     if (m_raceWait)
         endRaceWait("network_changed"); // its session was asked for the old network
+#ifdef Q_OS_WIN
+    if (m_prober && m_net.current().usable())
+        m_prober->refreshCaps();
+#else
     prepareProber(); // the host warms up for the new network (caps, probe session)
+#endif
     // K1 (air-D): the path engine's network key is the change the verdicts must see (on iOS the system's own network
     // notification sees our tunnel, not the Wi-Fi return): the grace window, the probe count and the evidence restart.
     const bool refined = m_hasLastObservation && sameNetworkIdentity(m_lastObservation, o);
@@ -736,7 +741,9 @@ void ServiceEngine::beginRaceForTap()
     m_raceFailed.clear(); // per tap
     m_raceWait.reset(); // a race of an older tap never begins under this one
     m_raisedPaths.clear();
+#ifndef Q_OS_WIN
     prepareProber(); // idempotent: a fresh session is kept (not asked for while the control plane is unreachable)
+#endif
     m_race.setTimings(m_raceTimingsForTest ? *m_raceTimingsForTest : raceTimingsTuned());
     const path::SelectionContext ctx = ownerContext();
     path::SelectInput in;
@@ -766,6 +773,11 @@ void ServiceEngine::beginRaceForTap()
     // B3d: on cellular one race spends at most cellularMaxBytes (the Scanner's hour budget stays its own)
     if (m_net.current().cellular())
         bytesLeft = bytesLeft < 0 ? rt.cellularMaxBytes : std::min<qint64>(bytesLeft, rt.cellularMaxBytes);
+#ifdef Q_OS_WIN
+    // Only a race left after the existing switch, choice and fresh-path checks needs a session.
+    if (!race.isEmpty() && bytesLeft != 0)
+        prepareProber();
+#endif
     m_raceFirst = !known;
     const path::ProberCaps pc = m_prober->caps();
     const bool noControl = controlPlane() == ApiReach::Unreachable;

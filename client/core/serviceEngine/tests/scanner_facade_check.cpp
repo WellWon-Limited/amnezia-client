@@ -248,6 +248,7 @@ struct Server {
     QJsonArray extraUpstream; // provider rows only /v1/scan/candidates offers (beyond the manifest's)
     QList<QJsonObject> candidateRequests;
     int manifestStatus = 0; // non-zero: /v1/scan/manifest answers this status (no body)
+    QByteArray tokenRetryAfter = "60";
     int tokenStatus = 0;    // non-zero: /v1/scan/token answers this status
     int batchPad = 0;     // extra bytes in the probe-batch answer (to pass its reservation)
     int manifestLatency = 40;
@@ -320,7 +321,9 @@ struct Server {
         }
         if (path == QLatin1String("/v1/scan/token") && tokenStatus) {
             out.status = tokenStatus;
-            out.body = R"({"error":"x"})";
+            if (tokenStatus == 429 && !tokenRetryAfter.isEmpty())
+                out.headers.insert("retry-after", tokenRetryAfter);
+            out.body = R"({"error":"x","retry_after_s":3600})";
             return out;
         }
         if (path == QLatin1String("/v1/scan/manifest")) {
@@ -1870,6 +1873,57 @@ static void caseNetworkChange()
     CHECK(scanNetSourceOf(f.s->lastNetwork().sources, QStringLiteral("service")) == nullptr);
     CHECK_EQ(f.host.count("scan_start"), 1);
 }
+
+#ifdef Q_OS_WIN
+static void caseTokenQuota()
+{
+    g_case = QStringLiteral("token_quota");
+    World w;
+    w.liveOn(QStringLiteral("4:xray"));
+    w.start();
+    w.s->show();
+    w.s->retry();
+    w.run(20000);
+    w.s->close();
+    w.run(31000);
+    w.server.tokenStatus = 429;
+    w.s->show();
+    w.s->retry();
+    w.run(2000);
+    CHECK_EQ(w.http.last("/v1/scan/manifest").resp.status, 304);
+    CHECK_EQ(w.http.count("/v1/scan/token"), 1);
+    CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("token_rate_limited"));
+    CHECK_EQ(w.s->view().value("bar").toMap().value("button").toString(), QStringLiteral("retry_in_s"));
+    w.s->api()->fetchToken(-1, w.clock.t, {});
+    w.s->retry();
+    w.run(40000);
+    CHECK_EQ(w.host.count("scan_start"), 1);
+    CHECK_EQ(w.http.count("/v1/scan/token"), 1);
+    w.server.tokenStatus = 0;
+    w.run(20000);
+    CHECK_EQ(w.http.count("/v1/scan/token"), 1);
+    w.s->retry();
+    w.run(20000);
+    CHECK_EQ(w.http.count("/v1/scan/token"), 2);
+    CHECK_EQ(w.host.count("scan_start"), 2);
+
+    // An old request still in flight cannot apply its quota after an account switch.
+    w.server.tokenStatus = 429;
+    w.server.tokenRetryAfter.clear();
+    w.s->api()->fetchToken(-1, w.clock.t, {});
+    const QString first = w.token;
+    w.token = QStringLiteral("other-account");
+    w.run(100);
+    w.token = first;
+    CHECK_EQ(w.s->api()->tokenRetryAt(), 0);
+    const qint64 before = w.clock.t;
+    w.s->api()->fetchToken(-1, w.clock.t, {});
+    w.run(100);
+    CHECK_EQ(w.s->api()->tokenRetryAt(), before + w.server.latency + 3600000);
+    w.token = QStringLiteral("other-account");
+    CHECK_EQ(w.s->api()->tokenRetryAt(), 0);
+}
+#endif
 
 // Cooldown: reopening inside scan_manual_cooldown_s shows the last result and starts nothing; the countdown
 // view is refreshed at its nextChangeAtMs without any event; after it «Повторить» scans again.
@@ -6330,6 +6384,9 @@ int main(int argc, char **argv)
     caseShowSlotAfterFailedRescan();
     caseLiveDigest();
     caseManifest304();
+#ifdef Q_OS_WIN
+    caseTokenQuota();
+#endif
     caseManifestSignature();
     caseBatchPartial();
     caseCellularBudget();

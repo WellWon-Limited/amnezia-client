@@ -236,6 +236,8 @@ QtObject {
     // blocks (the device's on any network, or the cellular one), the button counts the minutes; never «try again in a
     // minute» next to «Повторить через 60 мин». `bar` = the view's bar (hint, button); other platforms: as before.
     function noScan(reason, bar) {
+        if (Qt.platform.os === "windows" && reason === "token_rate_limited")
+            return { layout: "blocked", icon: "clock", title: t.deviceHourLimit, text: "", action: "retry", primary: false }
         const r = noScanState(reason)
         if (Qt.platform.os !== "android" || !bar || bar.button !== "retry_in_min")
             return r

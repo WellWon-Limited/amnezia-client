@@ -296,8 +296,13 @@ public:
             m_prober->setSpendSink([this](quint64 race, qint64 bytes) { spendProbeBytes(race, bytes); });
             m_prober->setSettleSink([this](const path::ProbeStamp &s) { m_race.settled(s); });
         }
-        if (m_prober && m_net.current().usable())
+        if (m_prober && m_net.current().usable()) {
+#ifdef Q_OS_WIN
+            m_prober->refreshCaps();
+#else
             m_prober->prepare(m_net.current());
+#endif
+        }
     }
     // The one byte ledger the Scanner uses: bytes the race may still spend now (-1 = no cap) and the charge of every
     // real byte of the race's traffic (the prober's one stream: the race's cap gets it too). Unset = no cap, nothing charged.
