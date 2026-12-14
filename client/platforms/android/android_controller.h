@@ -53,6 +53,9 @@ public:
     int getNavigationBarHeight();
     void startQrReaderActivity();
     void setSaveLogs(bool enabled);
+    // AVPN: app-process preferences used before Qt starts after a package update.
+    void setTribeUserIntent(bool enabled);
+    void setTribeRestoreAfterUpdate(bool enabled);
     void exportLogsFile(const QString &fileName);
     void clearLogs();
     void setScreenshotsEnabled(bool enabled);

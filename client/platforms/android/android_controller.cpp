@@ -404,6 +404,17 @@ void AndroidController::setSaveLogs(bool enabled)
     callActivityMethod("setSaveLogs", "(Z)V", enabled);
 }
 
+// AVPN: both writes belong to the activity process.
+void AndroidController::setTribeUserIntent(bool enabled)
+{
+    callActivityMethod("setTribeUserIntent", "(Z)V", enabled);
+}
+
+void AndroidController::setTribeRestoreAfterUpdate(bool enabled)
+{
+    callActivityMethod("setTribeRestoreAfterUpdate", "(Z)V", enabled);
+}
+
 void AndroidController::exportLogsFile(const QString &fileName)
 {
     callActivityMethod("exportLogsFile", "(Ljava/lang/String;)V",

@@ -1305,6 +1305,17 @@ class AmneziaActivity : QtActivity() {
         }
     }
 
+    // AVPN: only this process writes the preferences read by TribeRestoreReceiver.
+    @Suppress("unused")
+    fun setTribeUserIntent(enabled: Boolean) {
+        Prefs.save(PREFS_USER_INTENT_ON, enabled)
+    }
+
+    @Suppress("unused")
+    fun setTribeRestoreAfterUpdate(enabled: Boolean) {
+        Prefs.save(PREFS_RESTORE_AFTER_UPDATE, enabled)
+    }
+
     @Suppress("unused")
     fun setSaveLogs(enabled: Boolean) {
         Log.v(TAG, "Set save logs: $enabled")

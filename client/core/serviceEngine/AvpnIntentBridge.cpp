@@ -5,6 +5,10 @@
 #include <QtGlobal> // Q_OS_IOS — выбор платформенной vs no-op реализации Avpn_consumeIntentFlags
 #ifdef Q_OS_IOS
 #include "platforms/ios/AvpnIntentController.h"
+#elif defined(Q_OS_ANDROID)
+#include "platforms/android/android_controller.h"
+#elif !defined(Q_OS_DARWIN)
+#include <QSettings>
 #endif
 
 namespace avpn {
@@ -52,7 +56,19 @@ void AvpnIntentBridge::requestAction(const QVariantMap &action)
 // (читает App Group NSUserDefaults). Здесь — кросс-платформенная заглушка для desktop/Android, где
 // App Group нет: ничего не читаем, мост молчит. Через Q_OS_IOS, чтобы не было двойного определения.
 #ifndef Q_OS_IOS
-extern "C" void Avpn_recordGuiIntent(bool) {}
+extern "C" void Avpn_recordGuiIntent(bool enabled)
+{
+#ifdef Q_OS_ANDROID
+    AndroidController::instance()->setTribeUserIntent(enabled);
+#elif !defined(Q_OS_DARWIN)
+    QSettings settings;
+    settings.setValue(QStringLiteral("AvpnIntent/on"), enabled);
+    settings.sync();
+#else
+    Q_UNUSED(enabled)
+#endif
+}
+
 extern "C" void Avpn_consumeIntentFlags(void)
 {
     // no-op: App Group (iOS NSUserDefaults suite) недоступен вне iOS.

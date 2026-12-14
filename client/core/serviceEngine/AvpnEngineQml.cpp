@@ -2,6 +2,10 @@
 #include "ScanBudget.h" // attachPathProber: the Scanner's price of a probe
 #include "TransportPick.h" // the Doctor's alternatives: exit RTT order (display/measurement only)
 
+#ifdef Q_OS_WIN
+#include "RestoreAfterUpdate.h"
+#endif
+
 #ifdef Q_OS_ANDROID
 #include "platforms/android/android_controller.h" // AVPN: адопт снапшота статуса (рассинхрон после фона)
 #include "platforms/android/avpn_selfupdate_android.h" // AVPN (2026-11-16): site APK self-update
@@ -1469,6 +1473,15 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
             m_bypassListSvc, &avpn::BypassListService::setBaseUrl);
 
 #if defined(Q_OS_ANDROID)
+    // AVPN: the package receiver runs before Qt. CoreController installs dev overrides
+    // after constructing this engine, so sample again even on a cache-only launch.
+    const auto syncRestoreSwitch = [] {
+        AndroidController::instance()->setTribeRestoreAfterUpdate(
+            avpn::TuningStore::flag(QStringLiteral("restore_after_update"), false));
+    };
+    connect(m_configSvc, &avpn::ConfigService::configApplied, this, syncRestoreSwitch);
+    QMetaObject::invokeMethod(this, syncRestoreSwitch, Qt::QueuedConnection);
+
     // Review of PR #27 (F2) + follow-up (R1): the list file follows the server switch and the signed list at once. After
     // BypassListService's own configApplied handler (connected just above: it may turn the remote list off), and on
     // every list it applies (the LKG at its start, each fetch).
@@ -1971,7 +1984,44 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // прокручивает чужие события (таймеры/фокус) на недостроенном дереве → re-entrancy SIGSEGV
     // (QQuickItem::setFocus). 1200мс гарантируют, что окно показано и loop простаивает (как при
     // пользовательском start()). Идемпотентно (m_bootstrapped). // AVPN
+#ifdef Q_OS_WIN
+    {
+        // AVPN: consume the version transition even when restoration is disabled.
+        QSettings settings;
+        const auto key = QStringLiteral("AvpnIntent/lastRunVersion");
+        const auto current = QStringLiteral(APP_VERSION);
+        const auto previous = settings.value(key).toString();
+        settings.setValue(key, current);
+        settings.sync();
+        const bool recorded = settings.status() == QSettings::NoError;
+        QTimer::singleShot(1200, this, [this, previous, current, recorded] {
+            bootstrap();
+            if (!recorded || previous == current)
+                return;
+            const bool switchOn = avpn::TuningStore::flag(QStringLiteral("restore_after_update"), false);
+            const bool intentOn = QSettings().value(QStringLiteral("AvpnIntent/on"), false).toBool();
+            const auto activity = modeActivity();
+            const bool idle = m_conn && m_intentSerial == 0 && !m_userIntentKnown
+                && m_engine.state() == avpn::EngineState::Disconnected && !m_engine.attemptRunning()
+                && !activity.wantConnected && !activity.operationInFlight && !activity.preparingStart
+                && !activity.paused && !m_liveSessionPending;
+            // Windows can be silent while down. Also check the adapter before the first
+            // native event, using the same display name as WindowsCommons::VPNAdapterIndex.
+            bool tunnelPresent = activity.tunnel != ModeTunnel::Down && activity.tunnel != ModeTunnel::NotObserved;
+            for (const auto &adapter : QNetworkInterface::allInterfaces()) {
+                if (adapter.flags().testFlag(QNetworkInterface::IsUp)
+                    && adapter.humanReadableName().contains(QStringLiteral("TribeVPN"))) {
+                    tunnelPresent = true;
+                    break;
+                }
+            }
+            if (avpn::shouldRestoreAfterUpdate(previous, current, switchOn, intentOn, idle, tunnelPresent))
+                start();
+        });
+    }
+#else
     QTimer::singleShot(1200, this, &AvpnEngineQml::bootstrap);
+#endif
 
 #if defined(Q_OS_MACOS) && !defined(MACOS_NE)
     // AVPN (BUG-6, адопция при перезапуске GUI): демон держит туннель через выход GUI — спросить

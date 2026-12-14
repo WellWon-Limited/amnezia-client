@@ -331,8 +331,9 @@ open class AmneziaVpnService : VpnService() {
         }
         val isAlwaysOn = intent != null && intent.action == SERVICE_INTERFACE
 
-        if (isAlwaysOn) {
-            Log.d(TAG, "Start service via Always-on")
+        // AVPN: both system starts use the last config saved by this service.
+        if (isAlwaysOn || intent?.action == ACTION_RESTORE_AFTER_UPDATE) {
+            Log.d(TAG, if (isAlwaysOn) "Start service via Always-on" else "Restore service after update")
             connect()
         } else if (intent?.getBooleanExtra(AFTER_PERMISSION_CHECK, false) == true) {
             Log.d(TAG, "Start service after permission check")
