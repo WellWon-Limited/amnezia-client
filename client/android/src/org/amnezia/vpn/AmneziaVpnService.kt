@@ -21,6 +21,7 @@ import android.os.Message
 import android.os.Messenger
 import android.os.PowerManager
 import android.os.Process
+import android.os.RemoteException // AVPN
 import android.os.SystemClock
 import androidx.annotation.MainThread
 import androidx.core.app.ServiceCompat
@@ -28,8 +29,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
 import java.io.File
 import java.net.UnknownHostException
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.LazyThreadSafetyMode.NONE
+import kotlinx.coroutines.CancellationException // AVPN
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +43,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive // AVPN
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -65,6 +67,7 @@ import org.amnezia.vpn.protocol.xray.scan.InTunnelScanHostSwitch
 import org.amnezia.vpn.util.LoadLibraryException
 import org.amnezia.vpn.util.Log
 import org.amnezia.vpn.util.Prefs
+import org.amnezia.vpn.util.ServiceClients // AVPN
 import org.amnezia.vpn.util.ServicePrefs
 import org.amnezia.vpn.util.ServiceWatchConfig
 import org.amnezia.vpn.util.TribeServiceWatch
@@ -139,7 +142,7 @@ open class AmneziaVpnService : VpnService() {
     private var notificationStateReceiver: BroadcastReceiver? = null
     private var screenOnReceiver: BroadcastReceiver? = null
     private var screenOffReceiver: BroadcastReceiver? = null
-    private val clientMessengers = ConcurrentHashMap<Messenger, IpcMessenger>()
+    private val clientMessengers = ServiceClients<Messenger, IpcMessenger>() // AVPN AND-SW8
 
     private val isActivityConnected
         get() = clientMessengers.any { it.value.name == ACTIVITY_MESSENGER_NAME }
@@ -183,34 +186,48 @@ open class AmneziaVpnService : VpnService() {
         }
     }
 
+    // AVPN AND-SW8. Queue both death signals, even a failed send during the statistics loop.
+    @MainThread
+    private fun registerClient(client: Messenger, name: String?) {
+        lateinit var messenger: IpcMessenger
+        val died: () -> Unit = { actionMessageHandler.post { unregisterClient(client, messenger) } }
+        messenger = IpcMessenger(client, name, onDeadObjectException = died)
+        val death = IBinder.DeathRecipient { died() }
+        var linked = false
+        clientMessengers.register(client, messenger) {
+            if (linked) client.binder.unlinkToDeath(death, 0)
+        }
+        try {
+            client.binder.linkToDeath(death, 0)
+            linked = true
+        } catch (_: RemoteException) {
+            unregisterClient(client, messenger)
+            return
+        }
+        Log.d(TAG, "Messenger client '$name' was registered")
+        if (name == ACTIVITY_MESSENGER_NAME) serviceWatch.appSeen(SystemClock.elapsedRealtime())
+        if (buildingSeq != 0) messenger.send { tunnelBuildMessage(TUNNEL_BUILDING, buildingSeq, buildingLeg) }
+        if (name == ACTIVITY_MESSENGER_NAME && isConnected) launchSendingStatistics()
+    }
+
+    @MainThread
+    private fun unregisterClient(client: Messenger, expected: IpcMessenger? = null) {
+        clientMessengers.unregister(client, expected)?.let {
+            Log.d(TAG, "Messenger client '${it.name}' was unregistered")
+            if (it.name == ACTIVITY_MESSENGER_NAME) serviceWatch.appSeen(SystemClock.elapsedRealtime())
+            if (it.name == ACTIVITY_MESSENGER_NAME && !isActivityConnected) launchSendingStatistics()
+        }
+    }
+
     private val actionMessageHandler: Handler by lazy(NONE) {
         object : Handler(Looper.getMainLooper()) {
             override fun handleMessage(msg: Message) {
                 val action = msg.extractIpcMessage<Action>()
                 Log.d(TAG, "Handle action: $action")
                 when (action) {
-                    Action.REGISTER_CLIENT -> {
-                        val clientName = msg.data.getString(MSG_CLIENT_NAME)
-                        val messenger = IpcMessenger(msg.replyTo, clientName)
-                        clientMessengers[msg.replyTo] = messenger
-                        Log.d(TAG, "Messenger client '$clientName' was registered")
-                        // AVPN (F4, §20a): the app's engine owns the tunnel again
-                        if (clientName == ACTIVITY_MESSENGER_NAME) serviceWatch.appSeen(SystemClock.elapsedRealtime())
-                        // AVPN (local build): the first start comes with the service's start command, before the
-                        // activity registered - it learns the build in progress now
-                        if (buildingSeq != 0) messenger.send { tunnelBuildMessage(TUNNEL_BUILDING, buildingSeq, buildingLeg) }
-                        if (clientName == ACTIVITY_MESSENGER_NAME && isConnected) launchSendingStatistics()
-                    }
-
-                    Action.UNREGISTER_CLIENT -> {
-                        clientMessengers.remove(msg.replyTo)?.let {
-                            Log.d(TAG, "Messenger client '${it.name}' was unregistered")
-                            // AVPN (F4, §20a): the app watched until now; the service watch may act after its grace
-                            if (it.name == ACTIVITY_MESSENGER_NAME) serviceWatch.appSeen(SystemClock.elapsedRealtime())
-                            // AVPN (AND-76): Xray stops; AmneziaWG goes on sampling at the background pace
-                            if (it.name == ACTIVITY_MESSENGER_NAME && !isActivityConnected) launchSendingStatistics()
-                        }
-                    }
+                    // AVPN AND-SW8
+                    Action.REGISTER_CLIENT -> msg.replyTo?.let { registerClient(it, msg.data.getString(MSG_CLIENT_NAME)) }
+                    Action.UNREGISTER_CLIENT -> msg.replyTo?.let { unregisterClient(it) }
 
                     Action.CONNECT -> {
                         // AVPN (Scanner on Android, plan §3.6): the in-tunnel host wish rides on CONNECT once the
@@ -366,10 +383,9 @@ open class AmneziaVpnService : VpnService() {
     override fun onUnbind(intent: Intent?): Boolean {
         Log.d(TAG, "onUnbind by $intent")
         if (intent?.action != SERVICE_INTERFACE) {
-            if (clientMessengers.isEmpty()) {
-                isServiceBound = false
-                if (isUnknown || isDisconnected) stopService()
-            }
+            // AVPN AND-SW8. Last physical unbind can precede the posted death notification.
+            isServiceBound = false
+            if (isUnknown || isDisconnected) stopService()
         }
         return true
     }
@@ -392,6 +408,7 @@ open class AmneziaVpnService : VpnService() {
 
     override fun onDestroy() {
         Log.d(TAG, "Destroy service")
+        clientMessengers.keys.toList().forEach { clientMessengers.unregister(it) } // AVPN: unlink survivors
         unregisterBroadcastReceivers()
         runBlocking {
             disconnect()
@@ -664,8 +681,7 @@ open class AmneziaVpnService : VpnService() {
             return
         }
         Log.i(TAG, "service_watch reup try=${d.attempt} cause=${d.cause} next_in_s=${d.nextInMs / 1000} state=${protocolState.value}")
-        protocolState.value = RECONNECTING
-        connectionJob = connectionScope.launch {
+        launchRebuild {
             awg.reupSameNode(Builder(), ::protect)
         }
     }
@@ -972,10 +988,28 @@ open class AmneziaVpnService : VpnService() {
 
         Log.d(TAG, "Reconnect VPN")
 
-        protocolState.value = RECONNECTING
+        // AVPN AND-SW7
+        launchRebuild { vpnProto?.protocol?.reconnectVpn(Builder(), ::protect) }
+    }
 
+    // AVPN AND-SW7. Only rebuilds enter here. Keep STARTING and the watch's existing deadline
+    // and backoff. An initial start, a stop and a foreground error retain their own paths.
+    @MainThread
+    private fun launchRebuild(rebuild: () -> Unit) {
+        val awg = awgProtocol
+        protocolState.value = RECONNECTING
         connectionJob = connectionScope.launch {
-            vpnProto?.protocol?.reconnectVpn(Builder(), ::protect)
+            try {
+                rebuild()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (awg == null) throw e
+                val cfg = readServiceWatchConfig()
+                if (!isActive || protocolState.value == DISCONNECTING) return@launch
+                if (!TribeServiceWatch.keepRebuild(cfg, protocolState.value == RECONNECTING, isActivityConnected)) throw e
+                Log.w(TAG, "service_watch rebuild failed: ${e.message}")
+            }
         }
     }
 

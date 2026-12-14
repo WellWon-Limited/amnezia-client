@@ -111,6 +111,26 @@ class XrayDirectSplitTest {
     // ---- the start's gate (XrayDirectSplit.apply, what Xray.startVpn calls) ----
 
     @Test
+    fun revisionBelongsToTheInjectedBytes() {
+        val dir = Files.createTempDirectory("xray-revision").toFile()
+        try {
+            val file = dir.resolve(XrayDirectSplit.LIST_FILE)
+            file.writeText("77.88.8.0/24\n95.0.0.0/8\n")
+            var snapshot: String? = null
+            val count = XrayDirectSplit.apply(ownEnvelope(), ownCore(), false) {
+                XrayDirectSplit.readListFile(dir).also { snapshot = it }
+            }
+            file.writeText("77.88.8.0/24\n96.0.0.0/8\n")
+            val revision = org.amnezia.vpn.util.DirectSplitRevision.of(snapshot)
+            assertTrue(XrayDirectSplit.recordApplied(dir, count, revision))
+            assertEquals("2\nf76486117cb8e5f1355d2e469b204eb2f54793f5a27dd77f19c9c27cca2e373f\n",
+                dir.resolve(XrayDirectSplit.APPLIED_FILE).readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun ownStartWithTheKeyGetsTheRule() {
         val core = ownCore()
         val n = XrayDirectSplit.apply(ownEnvelope(), core, upstreamSession = false) { text }

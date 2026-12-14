@@ -372,14 +372,19 @@ class AwgDirectSplitTest {
             val native = ReadingNative(beforeRead = { list.delete() })
             val session = AwgDirectSplit.Session(native)
             val env = maskedEnvelope()
-            val ranges = AwgDirectSplit.prepare(env, dir, session, { true })
+            val ranges = AwgDirectSplit.startSession(env, dir, session, { true })
             // libwg-go read the start's copy - the list the resolvers were settled by
             assertEquals(2, ranges)
             assertTrue(session.active)
             assertEquals("77.88.8.8", env.getString("dns1"))
             assertFalse(File(dir, AwgDirectSplit.START_COPY).exists()) // the copy is gone once read
             assertTrue(native.lastPath!!.endsWith(AwgDirectSplit.START_COPY))
+            assertTrue(AwgDirectSplit.recordStart(dir, true, session))
+            val report = File(dir, AwgDirectSplit.APPLIED_FILE)
+            assertEquals("2\nf76486117cb8e5f1355d2e469b204eb2f54793f5a27dd77f19c9c27cca2e373f\n", report.readText())
             session.end()
+            assertTrue(AwgDirectSplit.recordStart(dir, true, session))
+            assertEquals("-1\n", report.readText())
             // libwg-go refuses a list the app would accept (too large, say): the plain pair, not the RU one
             list.writeText("77.88.8.0/24\n")
             val refused = AwgDirectSplit.Session(Recorder(result = -1))

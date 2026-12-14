@@ -295,7 +295,10 @@ has "$(body "$VTC" 'bool VpnConnectionTunnelControl::invokeConnect(')" 'avpn::Ru
     || bad "R11 (F1): every start resets the applied result"
 has "$(andr "$(body "$VTC" 'bool VpnConnectionTunnelControl::invokeConnect(')")" 'QLatin1String(avpn::kDirectSplitAppliedFile));' \
     || bad "R11 (F1/F3): every Android start removes the previous applied file"
-has "$xk" 'XrayDirectSplit.recordApplied(context.filesDir, directRanges)' || bad "R11 (F1): Xray.kt records what it applied"
+has "$xk" 'XrayDirectSplit.readListFile(context.filesDir).also { splitText = it }' \
+    && has "$xk" 'DirectSplitRevision.of(splitText)' \
+    && has "$xk" 'XrayDirectSplit.recordApplied(context.filesDir, directRanges, revision)' \
+    || bad "R11 (F1): Xray.kt records the injected snapshot"
 IOSD="$CLIENT/platforms/ios"
 grep -qF 'XrayDirectSplit.recordApplied(routed, in:' "$IOSD/PacketTunnelProvider+Xray.swift" \
     && grep -qF 'XrayDirectSplit.recordApplied(Int(directSplitRanges), in: container)' "$IOSD/PacketTunnelProvider+WireGuard.swift" \
@@ -304,8 +307,11 @@ grep -qF 'XrayDirectSplit.recordApplied(routed, in:' "$IOSD/PacketTunnelProvider
     && [ "$(grep -cF 'setDirectSplitApplied("routes\n");' "$IOSD/ios_controller.mm")" -eq 2 ] \
     || bad "R11 (F1): ios_controller removes the previous result and reports a routes fallback on both paths"
 [ "$(grep -cF 'avpn::RuSplitAppliedStore::set(' "$XP")" -ge 5 ] || bad "R11 (F1): macOS/Windows XrayProtocol report placed or missing ranges"
-has "$eng" 'text = f.read(64);' && has "$eng" 'avpn::RuSplitAppliedStore::set(avpn::appliedFromFile(text, adopted));' \
+has "$eng" 'text = f.read(adopted ? 128 : 64);' && has "$eng" 'avpn::RuSplitAppliedStore::set(avpn::appliedFromFile(text, adopted));' \
     || bad "R11 (F1): the engine reads the applied file"
+has "$rdl" 'st.revision = avpn::directSplitRevision(text);' \
+    && has "$eng" 'm_adoptSplitReapplyAsked, avpn::directSplitAppliedRevision(text), list.revision)' \
+    || bad "AND-SW9: compare the running snapshot with the last successful seed"
 # ---- R12: follow-up review of PR #27 - the replay's authorization and the applied fact ----
 # F1 (Windows): the applied result is what the SERVICE did with the ranges (its seeding status after enablePeerTraffic),
 # never "a non-empty list was handed"
@@ -398,9 +404,9 @@ ADK="$CLIENT/android/wireguard/src/main/kotlin/org/amnezia/vpn/protocol/wireguar
 ads="$(code "$ADK")"
 # follow-up review of PR #28 (round 2): R1 one read - libwg-go gets the start's copy, the resolvers settle by what it accepted
 # (final review Neon F4 / Astra R3: a copy that was not written is never handed over - no path at all)
-has "$ads" 'session.beginFrom(true, if (copied) copy.path else "", protect)' \
+has "$ads" 'session.beginFrom(true, if (copied) copy.path else "", protect, text)' \
     && has "$ads" 'settleDns(envelope, if (ranges > 0 && copied) text else null)' \
-    && before "$ads" 'session.beginFrom(true, if (copied) copy.path else "", protect)' 'settleDns(envelope, if (ranges > 0 && copied) text else null)' \
+    && before "$ads" 'session.beginFrom(true, if (copied) copy.path else "", protect, text)' 'settleDns(envelope, if (ranges > 0 && copied) text else null)' \
     || bad "R14 (PR #28 R1): the resolvers settle by the very list libwg-go got and accepted"
 # F2: a new session that asked revokes the previous result first; a failed write revokes it too
 # (final review Astra F2: a revoke that fails keeps the split off - fail closed)
@@ -426,9 +432,9 @@ before "$wg" 'GoBackend.awgTurnOn(' 'AwgDirectSplit.session.pathChanged()' \
 # the start path, the already-up path and every failed start; the only writer is recordStart, gated by the start's ask
 wgStart="$(printf '%s\n' "$wg" | awk '/    private fun start\(/ { on = 1 } on { print } on && /^    }$/ { exit }')"
 [ "$(count "$wg" 'AwgDirectSplit.recordStart(context.filesDir, ')" -eq 3 ] \
-    && has "$wg" 'AwgDirectSplit.recordStart(context.filesDir, asked, AwgDirectSplit.session.confirmed())' \
+    && has "$wg" 'AwgDirectSplit.recordStart(context.filesDir, asked, AwgDirectSplit.session)' \
     && ! has "$wg" 'AwgDirectSplit.recordApplied(' \
-    && before "$wgStart" 'AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, AwgDirectSplit.session.confirmed())' 'launchStatusJob()' \
+    && before "$wgStart" 'AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, AwgDirectSplit.session)' 'launchStatusJob()' \
     && ! printf '%s\n' "$wgStart" | awk '/launchStatusJob\(\)/ { after = 1; next } after && /AwgDirectSplit\.recordStart\(/ { late = 1 } END { exit !late }' \
     && has "$wg" 'if (failedStart) AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, AwgDirectSplit.NO_RANGES)' \
     && has "$wg" '            directSplitWanted = asked' \

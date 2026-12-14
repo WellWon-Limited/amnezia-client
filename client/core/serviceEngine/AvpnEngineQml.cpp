@@ -11084,16 +11084,16 @@ void AvpnEngineQml::refreshRuSitesDirectNow(const QString &st)
 #else
     const bool adopted = false;
 #endif
+    std::optional<QByteArray> text;
     if (connected && (adopted || rep.value(QStringLiteral("userspace_split")).toBool())) {
 #if defined(Q_OS_ANDROID)
         const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
 #else
         const QString dir = TribeJournalIos_appGroupDir();
 #endif
-        std::optional<QByteArray> text;
         QFile f(dir + QLatin1Char('/') + QLatin1String(avpn::kDirectSplitAppliedFile));
         if (!dir.isEmpty() && f.open(QIODevice::ReadOnly))
-            text = f.read(64);
+            text = f.read(adopted ? 128 : 64); // AVPN: count plus the Android SHA-256 line
         avpn::RuSplitAppliedStore::set(avpn::appliedFromFile(text, adopted));
     }
 #if defined(Q_OS_ANDROID)
@@ -11106,14 +11106,14 @@ void AvpnEngineQml::refreshRuSitesDirectNow(const QString &st)
         const QSettings s;
         const bool modeOn = avpn::bypassModeOn(s);
         const bool liAutoOn = s.value(QStringLiteral("AvpnBypass/liAutoOn"), true).toBool();
+        const auto list = avpn::DirectSplitListStore::get();
         const bool would = own && !avpn::ruExitOf(node->countryCode)
                            && avpn::directSplitCoreApplies(true, avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false),
-                                                          false, false, avpn::DirectSplitListStore::get(), modeOn, liAutoOn);
+                                                          false, false, list, modeOn, liAutoOn);
         if (avpn::adoptedSplitNeedsReapply(true, connected, adopted, own, avpn::RuSplitAppliedStore::get(), would,
-                                           m_adoptSplitReapplyAsked)) {
+                                           m_adoptSplitReapplyAsked, avpn::directSplitAppliedRevision(text), list.revision)) {
             m_adoptSplitReapplyAsked = true;
-            qInfo("[AVPN bypass] adopted session: its RU split (%s) differs from the switches (%s) - restarting it once",
-                  avpn::RuSplitAppliedStore::get() == avpn::RuSplitApplied::Applied ? "on" : "off", would ? "on" : "off");
+            qInfo("[AVPN bypass] adopted session: RU split settings or list changed - restarting it once");
             QTimer::singleShot(0, this, [this] { reapplyBypass(); });
         }
     } else if (!(connected && adopted)) {
@@ -11185,6 +11185,8 @@ void AvpnEngineQml::rebuildDirectSplitList(bool modeOn, bool liAutoOn, const avp
     avpn::DirectSplitListState st;
     st.written = ok;
     st.ranges = ok ? avpn::directSplitListLines(text) : 0;
+    if (ok)
+        st.revision = avpn::directSplitRevision(text);
     st.sites = modeOn;
     st.liAuto = liAutoOn;
     avpn::DirectSplitListStore::set(st);

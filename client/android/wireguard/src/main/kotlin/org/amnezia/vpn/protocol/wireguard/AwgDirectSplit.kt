@@ -3,6 +3,7 @@ package org.amnezia.vpn.protocol.wireguard
 import java.io.File
 import org.amnezia.awg.DirectSplitProtector
 import org.amnezia.awg.GoBackend
+import org.amnezia.vpn.util.DirectSplitRevision
 import org.json.JSONObject
 
 // AVPN (Android userspace RU split for AmneziaWG, CONNECT-INVARIANTS §28-A, lane B; features.android_userspace_split):
@@ -37,11 +38,11 @@ object AwgDirectSplit {
      * tunnel's positive result never survives a start that could not write its own (follow-up review of PR #28, F2): no
      * file or an empty one reads as "not applied" (DirectSplitList.h appliedFromFile).
      */
-    fun recordApplied(filesDir: File, result: Int): Boolean {
+    fun recordApplied(filesDir: File, result: Int, revision: String? = null): Boolean {
         if (result == NOT_WANTED) return false
         val tmp = File(filesDir, "$APPLIED_FILE.tmp")
         val written = runCatching {
-            tmp.writeText("$result\n", Charsets.US_ASCII)
+            tmp.writeText(DirectSplitRevision.report(result, revision), Charsets.US_ASCII)
             tmp.renameTo(File(filesDir, APPLIED_FILE))
         }.getOrDefault(false)
         if (!written) {
@@ -123,6 +124,10 @@ object AwgDirectSplit {
     fun recordStart(filesDir: File, wanted: Boolean, result: Int): Boolean =
         wanted && recordApplied(filesDir, if (result > 0) result else NO_RANGES)
 
+    // AVPN AND-SW9. Already-up starts report the running session's snapshot too.
+    fun recordStart(filesDir: File, wanted: Boolean, source: Session): Boolean =
+        wanted && synchronized(source) { recordApplied(filesDir, source.confirmed(), source.revision) }
+
     // A start's private copy of the list (prepare): libwg-go reads exactly the text the resolvers were settled by.
     const val START_COPY = "direct-split.start.txt"
 
@@ -157,7 +162,7 @@ object AwgDirectSplit {
         val copied = text != null && runCatching { copy.writeText(text, Charsets.US_ASCII) }.isSuccess &&
             runCatching { copy.readText(Charsets.US_ASCII) == text }.getOrDefault(false)
         val ranges = try {
-            session.beginFrom(true, if (copied) copy.path else "", protect)
+            session.beginFrom(true, if (copied) copy.path else "", protect, text)
         } finally {
             runCatching { copy.delete() }
         }
@@ -301,6 +306,8 @@ object AwgDirectSplit {
         var active: Boolean = false
             private set
         private var ranges = NO_RANGES
+        var revision: String? = null
+            private set
 
         /**
          * A new session (not a reconnect): when [wanted], hands the list file and [protect] to libwg-go before
@@ -313,7 +320,7 @@ object AwgDirectSplit {
 
         /** [begin] with the list at [listPath] (a start's private copy of the list: [prepare]). */
         @Synchronized
-        fun beginFrom(wanted: Boolean, listPath: String, protect: (Int) -> Boolean): Int {
+        fun beginFrom(wanted: Boolean, listPath: String, protect: (Int) -> Boolean, text: String? = null): Int {
             if (!wanted) {
                 if (active) end()
                 return NOT_WANTED
@@ -321,6 +328,7 @@ object AwgDirectSplit {
             val ranges = native.set(listPath, true, DirectSplitProtector { fd -> protect(fd) })
             active = ranges > 0
             this.ranges = if (active) ranges else NO_RANGES
+            revision = if (active) DirectSplitRevision.of(text) else null
             return ranges
         }
 
@@ -351,6 +359,7 @@ object AwgDirectSplit {
             native.set("", false, null)
             active = false
             ranges = NO_RANGES
+            revision = null
             return stats ?: "off"
         }
     }
