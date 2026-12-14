@@ -289,10 +289,24 @@ PageType {
     // верх съезжает под чёлку, и «чинится» только после пересоздания страницы (смена вкладки).
     readonly property real safeTop: Math.max(PageController.safeAreaTopMargin, SafeArea.margins.top)
 
+    TextMetrics {
+        id: orbLabelMetrics
+        font.family: Theme.font.display
+        font.weight: Theme.font.wBold
+        font.pixelSize: 100
+        text: "Disconnecting…" // Widest orb label. Orb labels are not translated.
+    }
+
+    // s >= 10 * advanceWidth / (100 * uiScale * fitScale * boxWidth), plus 5% for pixel rounding.
+    readonly property real orbMin: orbLabelMetrics.advanceWidth > 0
+        ? Math.max(Theme.scene.orbFloor, 1.05 * 10 * orbLabelMetrics.advanceWidth
+                   / (100 * Theme.uiScale * Theme.fitScale * 0.88 * 2 * Theme.scene.sphereR))
+        : Theme.scene.orbFloor
+
     // Measure both ends without reading the position of any bottom-anchored item.
     readonly property real topH: autoVpnCard.y + autoVpnCard.height
     readonly property real bottomH: statusSlot.height + Theme.scene.gap + bottomBlock.height + bottomBlock.anchors.bottomMargin
-    readonly property real minOrbH: 2 * Theme.scene.sphereR * Theme.scene.orbFloor
+    readonly property real minOrbH: 2 * Theme.scene.sphereR * root.orbMin
     readonly property real minFitH: topH + minOrbH + bottomH
     readonly property bool homeScrolls: minFitH > root.height
 
@@ -304,7 +318,7 @@ PageType {
     readonly property bool orbCompact: (sceneBottom - sceneTop) / (Theme.scene.ringR + Theme.scene.sphereR) < 0.4
     readonly property real orbSpan: orbCompact ? 2 * Theme.scene.sphereR : Theme.scene.ringR + Theme.scene.sphereR
     readonly property real orbFit: (sceneBottom - sceneTop) / orbSpan
-    readonly property real orbScale: Math.min(1, Math.max(Theme.scene.orbFloor, orbFit))
+    readonly property real orbScale: Math.min(1, Math.max(root.orbMin, orbFit))
     // Anchor the sphere at the band bottom and centre the visible span when there is spare room.
     readonly property real orbCenterY: sceneBottom - Theme.scene.sphereR * orbScale
                                       - Math.max(0, sceneBottom - sceneTop - orbSpan * orbScale) / 2
