@@ -6,6 +6,10 @@
 #include <QScopedPointer>
 #include <QSharedPointer>
 #include <QProcess>
+#ifdef Q_OS_WIN
+#include <functional> // AVPN
+#include <QFutureSynchronizer> // AVPN
+#endif
 
 #include "core/utils/containerEnum.h"
 #include "core/utils/containers/containerUtils.h"
@@ -86,6 +90,15 @@ public:
     ErrorCode validateAndPrepareConfig(const QString &serverId);
 
     void validateConfig(const QString &serverId);
+#ifdef Q_OS_WIN
+    void validateConfigFor(const QString &serverId, std::function<void(bool)> complete); // AVPN
+    // AVPN: a worker not started yet is cancelled; a running one ends within its SSH timeouts (review, Neon F2).
+    void waitForRestoreWorkers()
+    {
+        m_restoreWorkers.setCancelOnWait(true);
+        m_restoreWorkers.waitForFinished();
+    }
+#endif
 
     void addEmptyServer(const ServerCredentials &credentials);
 
@@ -125,6 +138,9 @@ private:
 
     QScopedPointer<InstallerBase> createInstaller(DockerContainer container);
 
+#ifdef Q_OS_WIN
+    QFutureSynchronizer<ErrorCode> m_restoreWorkers; // AVPN: independent of watcher delivery.
+#endif
     SecureServersRepository* m_serversRepository;
     SecureAppSettingsRepository* m_appSettingsRepository;
     bool m_cancelInstallation = false;

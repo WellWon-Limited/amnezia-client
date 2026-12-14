@@ -37,6 +37,10 @@ public:
     virtual ErrorCode start() = 0;
     virtual void stop() = 0;
 
+#ifdef AVPN_TEST_WIN
+    QString vpnGateway() const { return m_vpnGateway; }
+    QString routeGateway() const { return m_routeGateway; }
+#endif
     Vpn::ConnectionState connectionState() const { return m_connectionState; }
     ErrorCode lastError() const { return m_lastError; }
     void setLastError(ErrorCode lastError)

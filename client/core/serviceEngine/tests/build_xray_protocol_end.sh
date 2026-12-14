@@ -23,6 +23,9 @@ if [[ ${1:-} == --windows ]]; then
   # Compile the actual VpnConnection callback helpers against our local QtRO service.
   sed -n '/^void logIpcResult(/,/^} \/\/ namespace/{ /^} \/\/ namespace/!p; }' "$ROOT/client/vpnConnection.cpp" |
     sed 's/Q_OS_MACOS/AVPN_UNUSED_MACOS/g; s/Q_OS_WIN/AVPN_TEST_WIN/g' > "$GEN/connection_helpers.h"
+  sed -n -e '/^void VpnConnection::onConnectionStateChanged(/,/^}/p' -e '/^void VpnConnection::addSitesRoutes(/,/^}/p' "$ROOT/client/vpnConnection.cpp" |
+    sed 's/^void VpnConnection::/void /; s/Q_OS_MACOS/AVPN_UNUSED_MACOS/g; s/Q_OS_WIN/AVPN_TEST_WIN/g' > "$GEN/routes.h"
+  sed -n '/^bool ContainerUtils::isAwgContainer(/,/^}/p' "$ROOT/client/core/utils/containers/containerUtils.cpp" > "$GEN/awg.h"
   sed -n -e '/^void VpnConnection::disconnectFromVpn()/,/^}/p' -e '/^void VpnConnection::setConnectionState(/,/^}/p' "$ROOT/client/vpnConnection.cpp" |
     sed 's/Q_OS_WIN/AVPN_TEST_WIN/g' > "$GEN/disconnect.h"
   sed -n '/^        observeTunnelState(m_latch, observedTunnelOf(m_lastTunnelState), observedTunnelOf(s), errorProvesTeardown);$/,/^        if (changedState)/p' "$HERE/../AvpnEngineQml.cpp" |

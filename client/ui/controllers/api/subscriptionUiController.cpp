@@ -1,5 +1,6 @@
 #include "subscriptionUiController.h"
 
+
 #include "amneziaApplication.h"
 #include "core/configurators/wireguardConfigurator.h"
 #include "core/utils/serverConfigUtils.h"
@@ -720,12 +721,35 @@ void SubscriptionUiController::validateConfig()
         return;
     }
 
+#ifdef Q_OS_WIN
+    validateConfigFor(serverId, {});
+}
+
+// AVPN: only manual validation can enter the interactive captcha flow.
+void SubscriptionUiController::validateConfigFor(const QString &serverId, std::function<void(bool)> complete)
+{
+#endif
     bool hasInstalledContainers = m_serversController->hasInstalledContainers(serverId);
 
     SubscriptionController::CaptchaInfo captchaInfo;
     SubscriptionController::ProtocolData usedProtocolData;
     ErrorCode errorCode = m_subscriptionController->validateAndUpdateConfig(serverId, hasInstalledContainers,
                                                                             &captchaInfo, &usedProtocolData);
+
+#ifdef Q_OS_WIN
+    // AVPN: a challenge requires user input. Leave any pending manual captcha untouched.
+    if (complete) {
+        if (errorCode != ErrorCode::NoError) {
+            qWarning() << "[avpn restore] subscription validation failed:" << static_cast<int>(errorCode);
+            return complete(false);
+        }
+        // Gateway waits exclude user input. Report success only after the main loop has delivered that input,
+        // so a Stop or another choice made during the wait cancels the restore first (review, Neon F1: no nested loop).
+        constexpr int kRestoreInputSettleMs = 300;
+        QTimer::singleShot(kRestoreInputSettleMs, this, [complete]() { complete(true); });
+        return;
+    }
+#endif
 
     if (errorCode == ErrorCode::ApiCaptchaRequiredError && captchaInfo.isRequired) {
         m_captchaState = CaptchaState{};

@@ -9,9 +9,20 @@
 #include "../DebugSnapshot.h"
 #include "../HealthLoop.h"
 #include "../ServiceEngine.h"
+#include "../RestoreAfterUpdate.h"
+#include "core/utils/errorCodes.h"
+#include "core/utils/serverConfigUtils.h"
+#include <QPointer>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QUrl>
 #include "../TuningStore.h"
 
 #include <QCoreApplication>
+#include <QDebug>
+#include <QEventLoop>
+#include <QTemporaryDir>
+#include <QTimer>
 #include <cstdio>
 #include <functional>
 #include <memory>
@@ -520,6 +531,414 @@ static void connectOwn(FacadeSim &f, const char *node)
     f.journal.clear();
 }
 
+// Production Windows handlers compiled against the desktop simulation, with no GUI, registry or network.
+struct WindowsFacade : FacadeSim {
+    using Vpn = Nat;
+    Nat &m_lastTunnelState = last;
+    bool &m_wantConnected = want;
+    bool &m_needsRestart = needsRestart;
+    ServiceEngine &m_engine = eng;
+    bool saved = true, quitCalled = false;
+    QString savedPin;
+    WindowsFacade() : FacadeSim(providerPoolJson(), false, false) { connectOwn(*this, "9"); }
+    void Avpn_recordGuiIntent(bool enabled) { CHECK(nat.downs == 0); saved = enabled; }
+    void stopSession() { userStop(); }
+    void disconnectRequested() { stop(); }
+    void quit() { CHECK(!saved); quitCalled = true; }
+    void noteIntentChange() { eng.setIntentEpoch(++epoch); }
+    bool pinServer(const QString &id, QString &err) { return eng.setPinnedNode(id, err); }
+    void persistPin() { savedPin = eng.pinnedNodeId(); }
+    QString humanPinError(const QString &err) { return err; }
+    void error(const QString &) { CHECK(false); }
+    void reliabilityEvent(const QString &s) { log(s); }
+    void syncIntent() {}
+    void changed() {}
+
+    struct Success : QNetworkReply {
+        Success() { setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 204); setFinished(true); }
+        void abort() override {}
+        qint64 readData(char *, qint64) override { return -1; }
+    };
+    WindowsFacade *m_nam = this;
+    QString m_baseUrl = QStringLiteral("https://test.invalid");
+    QString authToken() { return QStringLiteral("test"); }
+    QString tr(const char *s) { return QString::fromUtf8(s); }
+    void awaitReply(QNetworkReply *reply) { CHECK(reply->isFinished()); }
+    QNetworkReply *deleteResource(const QNetworkRequest &req)
+    {
+        CHECK(req.url().path() == QStringLiteral("/v1/devices/other"));
+        auto *reply = new Success;
+        reply->setParent(QCoreApplication::instance());
+        return reply;
+    }
+#include "windows_handlers.inc"
+};
+
+namespace serverConfigUtils {
+#include "kinds.inc"
+}
+
+struct WindowsStartup : QObject {
+    using CoreSignalHandlers = WindowsStartup;
+    using ErrorCode = amnezia::ErrorCode;
+    WindowsStartup *m_serversRepository = this, *m_connectionController = this;
+    quint64 m_intentSerial = 0, m_restoreRequest = 0;
+    std::function<void()> cancelRestore;
+    struct Validator {
+        QString id;
+        std::function<void(bool)> reply;
+        void validateConfigFor(const QString &serverId, std::function<void(bool)> complete)
+        {
+            CHECK(!reply);
+            id = serverId;
+            reply = complete;
+        }
+    } subscription, install;
+    Validator *m_subscriptionUiController = &subscription, *m_installUiController = &install;
+    bool nativeProfile = false;
+    auto serverKind(const QString &) const { return nativeProfile ? serverConfigUtils::Native : serverConfigUtils::AmneziaPremiumV2; }
+    ErrorCode isConnectionSupported(const QString &) const { return ErrorCode::NoError; }
+    void stopSession() { noteIntentChange(); }
+    using Vpn = Nat;
+    WindowsStartup *m_coreController = this, *m_serversController = this, *m_connectionUiController = this;
+    WindowsStartup *m_settingsUiController = this;
+    QSettings settings;
+    QString m_pendingProfileId, selected, opened;
+    QStringList profiles;
+    bool autoOn = false, validating = false, expectRestore = false;
+    int starts = 0, opens = 0;
+    std::function<void()> trayConnect, automatic;
+    std::function<void(const QString &)> restore;
+
+    explicit WindowsStartup(const QString &path) : settings(path, QSettings::IniFormat) {}
+    bool isAutoConnectEnabled() const { return autoOn; }
+    bool updateRestoreExpected() const { return expectRestore; }
+    bool isConnectionInProgress() const { return validating; }
+    bool isConnected() const { return false; }
+    QString getDefaultServerId() const { return selected; }
+    int indexOfServerId(const QString &id) const { return profiles.indexOf(id); }
+    void setDefaultServer(const QString &id) { cancelRestore(); selected = id; }
+    void noteIntentChange() { ++m_intentSerial; m_pendingProfileId.clear(); }
+    void start() { ++starts; noteIntentChange(); Avpn_recordGuiIntent(true); }
+    void openConnection() { ++opens; opened = selected; savedProfileRequested(opened); }
+    void openConnectionTo(const QString &id) { ++opens; opened = id; savedProfileRequested(id); }
+    void toggleConnection() { validating = true; }
+#include "windows_startup.inc"
+
+    void update(const QVariant &previous)
+    {
+        const bool on = settings.value(QStringLiteral("AvpnIntent/on"), false).toBool();
+        if (restore && avpn::shouldRestoreAfterUpdate(previous, QStringLiteral("5.1.152"), true, true, on, true, false))
+            restore(settings.value(QStringLiteral("AvpnIntent/serverId")).toString());
+    }
+};
+
+// Compile the Windows validation and captcha handlers against a scripted gateway and signal recorder.
+struct WindowsSubscription : QObject {
+    using ErrorCode = amnezia::ErrorCode;
+    using SubscriptionController = WindowsSubscription;
+    WindowsSubscription *m_serversController = this, *m_subscriptionController = this, *m_apiServicesModel = this;
+    ErrorCode result = ErrorCode::NoError;
+    QStringList events;
+    QString getDefaultServerId() const { return "manual"; }
+    bool hasInstalledContainers(const QString &) const { return true; }
+    void configValidated(bool ok) { events << (ok ? "valid" : "invalid"); }
+    void errorOccurred(ErrorCode code) { CHECK(code == result); events << "error"; }
+    void subscriptionExpiredOnServer() { events << "expired"; }
+    void captchaRequired(const QString &, const QString &, const QString &) { events << "captcha"; }
+    void captchaFlowDismissRequested() { events << "dismiss"; }
+    void emitUpdateSuccess(bool, bool, const QString &) { CHECK(false); }
+    QString getSelectedServiceName() { return {}; }
+    void installServerFromApiFinished(const QString &) { CHECK(false); }
+#include "windows_subscription.inc"
+    ErrorCode validateAndUpdateConfig(const QString &, bool, CaptchaInfo *info, ProtocolData *)
+    {
+        info->isRequired = result == ErrorCode::ApiCaptchaRequiredError;
+        return result;
+    }
+    ErrorCode resolveUpdateServiceCaptcha(const QString &, const QString &, bool, const ProtocolData &,
+                                          const QString &, const QString &, CaptchaInfo *) { return result; }
+    ErrorCode updateServiceFromGateway(const QString &, const QString &, bool, CaptchaInfo *, ProtocolData *) { return result; }
+    ErrorCode resolveImportServiceCaptcha(const QString &, const QString &, const QString &, const ProtocolData &,
+                                          const QString &, const QString &, CaptchaInfo *) { CHECK(false); return result; }
+    ErrorCode importServiceFromGateway(const QString &, const QString &, const QString &, const ProtocolData &,
+                                       CaptchaInfo &) { CHECK(false); return result; }
+};
+
+// Runs the main loop long enough for the restore's deferred success (300 ms) to be delivered.
+static void spinRestoreLoop(int ms = 450)
+{
+    QEventLoop loop;
+    QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+    loop.exec();
+}
+
+static void windowsSubscriptionScenarios()
+{
+    using E = amnezia::ErrorCode;
+    {
+        WindowsSubscription ui;
+        int calls = 0;
+        ui.validateConfigFor("saved", [&](bool ok) { ++calls; CHECK(ok); });
+        CHECK(calls == 0 && ui.events.isEmpty()); // success waits for queued input (review, Neon F1)
+        spinRestoreLoop();
+        CHECK(calls == 1 && ui.events.isEmpty());
+        ui.result = E::ApiCaptchaRequiredError;
+        ui.validateConfig();
+        ui.result = E::NoError;
+        ui.onCaptchaSolved("manual", "answer");
+        CHECK(ui.events == (QStringList{"captcha", "invalid", "dismiss", "valid"}));
+    }
+    for (auto code : {E::ApiConfigTimeoutError, E::ApiSubscriptionExpiredError, E::ApiCaptchaRequiredError,
+                      E::ApiCaptchaInvalidError, E::ApiCaptchaRefreshError}) {
+        WindowsSubscription ui;
+        ui.result = code;
+        int calls = 0;
+        ui.validateConfigFor("saved", [&](bool ok) { ++calls; CHECK(!ok); });
+        CHECK(calls == 1 && ui.events.isEmpty() && !ui.m_captchaState.isPending);
+        ui.result = E::ApiConfigDownloadError;
+        ui.onCaptchaSolved("late", "answer");
+        ui.onRefreshCaptchaRequested();
+        CHECK(calls == 1 && ui.events.isEmpty());
+    }
+    for (auto code : {E::ApiConfigDownloadError, E::ApiSubscriptionExpiredError}) {
+        WindowsSubscription ui;
+        const QString signalName = code == E::ApiSubscriptionExpiredError ? "expired" : "error";
+        ui.result = code;
+        ui.validateConfig();
+        CHECK(ui.events == (QStringList{signalName, "invalid"}));
+        for (bool refresh : {false, true}) {
+            ui.events.clear();
+            ui.result = E::ApiCaptchaRequiredError;
+            ui.validateConfig();
+            int calls = 0;
+            ui.validateConfigFor("saved", [&](bool ok) { ++calls; CHECK(!ok); });
+            CHECK(calls == 1 && ui.m_captchaState.isPending && ui.m_captchaState.serverId == "manual");
+            ui.result = code;
+            if (refresh) ui.onRefreshCaptchaRequested();
+            else ui.onCaptchaSolved("manual", "answer");
+            CHECK(calls == 1 && !ui.m_captchaState.isPending);
+            CHECK(ui.events == (QStringList{"captcha", "invalid", signalName}));
+        }
+    }
+}
+
+static void windowsStartupScenarios()
+{
+    windowsSubscriptionScenarios();
+    QTemporaryDir dir;
+    CHECK(dir.isValid());
+    if (!dir.isValid()) return;
+    const auto path = dir.filePath(QStringLiteral("intent.ini"));
+    const auto old = QStringLiteral("5.1.151");
+    const auto a = QStringLiteral("import-A"), b = QStringLiteral("import-B");
+    WindowsStartup before(path);
+    before.selected = a;
+    before.setup();
+    before.Avpn_recordGuiIntent(false);
+    before.trayConnect();
+    before.selected = b;
+    before.observeSavedProfile(Nat::Connected, b);
+    CHECK(!before.settings.value(QStringLiteral("AvpnIntent/on")).toBool());
+    before.observeSavedProfile(Nat::Connected, a);
+    WindowsStartup after(path);
+    after.profiles = {b, a};
+    after.selected = b;
+    after.setup();
+    after.update(old);
+    CHECK(after.opens == 0 && after.subscription.id == a && after.subscription.reply && !after.install.reply);
+    if (!after.subscription.reply) return;
+    after.subscription.reply(true);
+    after.subscription.reply(true);
+    CHECK(after.opens == 1 && after.opened == a && after.starts == 0);
+    CHECK(after.selected == b); // A active before the update, B made default afterwards: A comes back, B stays default (836)
+    after.trayConnect(); // the next manual connect uses the default
+    CHECK(after.opens == 2 && after.opened == b);
+
+    for (const QString &action : QStringList{"close", "select", "stop"}) {
+        WindowsStartup pending(dir.filePath(action + "-deferred.ini"));
+        avpn::writeUpdateIntent(pending.settings, true, a);
+        pending.profiles = {a, b};
+        pending.selected = a;
+        pending.setup();
+        pending.update(old);
+        CHECK(pending.subscription.reply);
+        if (!pending.subscription.reply) continue;
+        // Model input still queued when the gateway returns a valid configuration.
+        QMetaObject::invokeMethod(&pending, [&] {
+            if (action == "close") pending.cancelRestore();
+            if (action == "select") pending.setDefaultServer(b);
+            if (action == "stop") pending.stop();
+        }, Qt::QueuedConnection);
+        WindowsSubscription ui;
+        ui.validateConfigFor(a, pending.subscription.reply);
+        spinRestoreLoop();
+        CHECK(pending.opens == 0 && pending.starts == 0 && ui.events.isEmpty());
+        CHECK(action == "stop" ? !pending.startupIntentUnchanged() : pending.m_restoreRequest > 1);
+    }
+    for (const QString &action : QStringList{"none", "teardown"}) {
+        WindowsStartup pending(dir.filePath(action + "-settle.ini"));
+        avpn::writeUpdateIntent(pending.settings, true, a);
+        pending.profiles = {a, b};
+        pending.selected = a;
+        pending.setup();
+        pending.update(old);
+        CHECK(pending.subscription.reply);
+        if (!pending.subscription.reply) continue;
+        auto *ui = new WindowsSubscription;
+        ui->validateConfigFor(a, pending.subscription.reply);
+        CHECK(pending.opens == 0);
+        if (action == "teardown") delete ui; // the controller goes away before the deferred success: nothing opens
+        spinRestoreLoop();
+        CHECK(pending.opens == (action == "none" ? 1 : 0) && pending.starts == 0);
+        if (action == "none") {
+            CHECK(pending.opened == a);
+            delete ui;
+        }
+    }
+
+    for (const QString &action : QStringList{"success", "off", "choose", "reselect", "connect", "validatingB", "failure"}) {
+        WindowsStartup pending(dir.filePath(action + ".ini"));
+        avpn::writeUpdateIntent(pending.settings, true, a);
+        pending.profiles = {a, b};
+        pending.selected = (action == "reselect" || action == "connect") ? b : a;
+        pending.setup();
+        pending.update(old);
+        CHECK(pending.opens == 0 && pending.subscription.id == a && pending.subscription.reply);
+        if (!pending.subscription.reply) continue;
+        if (action == "off") pending.stop();
+        if (action == "choose" || action == "reselect") pending.setDefaultServer(b);
+        if (action == "connect") pending.trayConnect();
+        if (action == "validatingB") pending.cancelRestore(); // prepareConfig of B, still validating (review, Sol F2)
+        pending.subscription.reply(action != "failure");
+        pending.subscription.reply(true); // no duplicate, including after a terminal failure
+        CHECK(pending.starts == 0);
+        if (action == "success")
+            CHECK(pending.opens == 1 && pending.opened == a);
+        else if (action == "connect")
+            CHECK(pending.opens == 1 && pending.opened == b);
+        else
+            CHECK(pending.opens == 0);
+    }
+
+    {
+        // Neon F1: a choice of B before the restore is due cancels it; nothing opens, Tribe does not start
+        WindowsStartup early(dir.filePath("early.ini"));
+        avpn::writeUpdateIntent(early.settings, true, a);
+        early.profiles = {a, b};
+        early.selected = a;
+        early.setup();
+        early.setDefaultServer(b);
+        early.update(old);
+        CHECK(early.opens == 0 && early.starts == 0 && !early.subscription.reply && early.selected == b);
+        WindowsStartup earlyTribe(dir.filePath("early-tribe.ini"));
+        avpn::writeUpdateIntent(earlyTribe.settings, true);
+        earlyTribe.profiles = {b};
+        earlyTribe.selected = b;
+        earlyTribe.setup();
+        earlyTribe.cancelRestore();
+        earlyTribe.update(old);
+        CHECK(earlyTribe.starts == 0 && earlyTribe.opens == 0);
+    }
+
+    WindowsStartup missing(path);
+    missing.profiles = {b};
+    missing.selected = b;
+    missing.setup();
+    missing.update(old);
+    CHECK(missing.opens == 0 && missing.starts == 0 && missing.selected == b);
+
+    WindowsStartup automatic(path);
+    automatic.autoOn = true;
+    automatic.selected = b;
+    automatic.setup();
+    CHECK(automatic.automatic && !automatic.restore);
+    if (automatic.automatic) automatic.automatic();
+    CHECK(automatic.validating);
+    automatic.update(old);
+    automatic.openConnection(); // upstream validation completes after the update check
+    CHECK(automatic.opens == 1 && automatic.opened == b && automatic.starts == 0);
+
+    // Sol F2: auto-connect on with default B, but the person left A connected before the update: A comes back, once
+    WindowsStartup upgraded(path);
+    upgraded.autoOn = true;
+    upgraded.expectRestore = true;
+    upgraded.profiles = {b, a};
+    upgraded.selected = b;
+    upgraded.setup();
+    CHECK(!upgraded.automatic && upgraded.restore);
+    upgraded.nativeProfile = true;
+    upgraded.update(old);
+    CHECK(upgraded.opens == 0 && upgraded.install.id == a && upgraded.install.reply);
+    if (upgraded.install.reply) upgraded.install.reply(true);
+    CHECK(upgraded.opens == 1 && upgraded.opened == a && upgraded.starts == 0 && !upgraded.validating && upgraded.selected == b);
+
+    WindowsStartup tribe(path);
+    tribe.setup();
+    tribe.trayConnect();
+    CHECK(tribe.starts == 1 && tribe.opens == 0);
+    WindowsStartup next(path);
+    next.selected = b;
+    next.setup();
+    next.update(old);
+    CHECK(next.starts == 1 && next.opens == 0);
+    next.settings.remove(QStringLiteral("AvpnIntent/serverId"));
+    next.update(QVariant()); // pre-tracking install with intent on
+    CHECK(next.starts == 2 && next.opens == 0);
+    next.trayConnect();
+    next.observeSavedProfile(Nat::Disconnected, b); // a queued end of an earlier session of the same profile (Sol F3)
+    next.observeSavedProfile(Nat::Connected, b);
+    CHECK(next.settings.value(QStringLiteral("AvpnIntent/serverId")).toString() == b);
+    next.trayConnect();
+    next.noteIntentChange();
+    next.Avpn_recordGuiIntent(false);
+    next.observeSavedProfile(Nat::Connected, b);
+    CHECK(!next.settings.value(QStringLiteral("AvpnIntent/on")).toBool());
+}
+
+static void windowsIntentScenarios()
+{
+    TuningStore::set({}, {}, {}, {});
+    windowsStartupScenarios();
+    for (auto off : {&WindowsFacade::trayDisconnect, &WindowsFacade::trayQuit, &WindowsFacade::stop}) {
+        WindowsFacade f;
+        (f.*off)();
+        CHECK(!f.saved && !f.want && f.nat.downs == 1);
+        CHECK(f.quitCalled == (off == &WindowsFacade::trayQuit));
+    }
+    for (bool user : {false, true}) {
+        WindowsFacade f;
+        f.switchToNodeImpl(QStringLiteral("10"), user);
+        CHECK(!f.want && f.nat.downs == 1 && f.saved == !user);
+        if (user) CHECK(f.savedPin == QStringLiteral("10"));
+        WindowsFacade a;
+        QString err;
+        CHECK(a.eng.setPinnedNode(QStringLiteral("9"), err));
+        a.selectAutoImpl(user);
+        CHECK(!a.want && a.nat.downs == 1 && a.saved == !user && a.eng.pinnedNodeId().isEmpty());
+    }
+    {
+        WindowsFacade f;
+        CHECK(f.kickDevice(QStringLiteral("other")));
+        CHECK(f.saved && f.want && f.nat.downs == 0);
+    }
+    {
+        WindowsFacade f;
+        f.tapRow(QStringLiteral("10"));
+        CHECK(f.saved && f.want && f.nat.downs == 1);
+        f.nat.emitState(Nat::Disconnected);
+        f.deliverAll();
+        f.comesUp();
+        CHECK(f.saved && f.connectedOn(QStringLiteral("10")));
+    }
+    {
+        WindowsFacade f;
+        f.guardedStop("pause_shopping");
+        CHECK(f.saved && f.nat.downs == 1);
+    }
+    CHECK(!offlinePickStopsSession(true, false, false));
+}
+
 static void ownStopJoinScenarios()
 {
     TuningStore::set({}, {{QStringLiteral("rebind_heal"), false}, {QStringLiteral("xray_client"), true},
@@ -805,6 +1224,7 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
 
+    windowsIntentScenarios();
     ownStopJoinScenarios();
 
     // --- AVPN Scanner, review F4: VPN off -> row tap -> connect() on the tapped node ---

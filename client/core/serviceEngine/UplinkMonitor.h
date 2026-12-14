@@ -223,6 +223,7 @@ public:
     // does not hold ("usable" when all do; "" off Windows) - for the journal.
 #if defined(Q_OS_WIN)
     int refreshVpnDefault();
+    static bool winTunnelAdapterUp();
 #else
     int refreshVpnDefault() { return m_vpnDefault; }
 #endif

@@ -235,7 +235,11 @@ void VpnConnection::onConnectionStateChanged(Vpn::ConnectionState state)
     // macOS и Windows: там ветка «не-AWG» — чистый шум (RouterMac::routeAdd / RouterWin::routeAddList
     // отвергают пустой шлюз, routeDeleteList с пустым шлюзом ничего не удаляет; маршруты байпаса
     // ставит демон — монитор на macOS, bulk-окно §15 на Windows). Linux не трогаем без замера.
-#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+#ifdef Q_OS_WIN
+    // AVPN: the selected default can use a different protocol from the live tunnel.
+    if (m_connectContainer != DockerContainer::None)
+        container = m_connectContainer;
+#elif defined(Q_OS_MACOS)
     if (container == DockerContainer::None)
         container = m_connectContainer;
 #endif
@@ -470,6 +474,9 @@ Vpn::ConnectionState VpnConnection::connectionState() const
 
 void VpnConnection::connectToVpn(const QString &serverId, DockerContainer container, const QJsonObject &vpnConfiguration)
 {
+#ifdef Q_OS_WIN
+    m_connectServerId = serverId; // AVPN: the selected default can change before Connected.
+#endif
     if (!m_appSettingsRepository || !m_serversRepository) {
         qCritical() << "VpnConnection::connectToVpn: repositories not initialized";
         setConnectionState(Vpn::ConnectionState::Error);
@@ -862,7 +869,7 @@ void VpnConnection::disconnectFromVpn()
         // AVPN: acknowledge the queued user stop without running the terminal route effects again.
         m_connectionState = Vpn::Disconnected;
         emit connectionStateChanged(m_connectionState);
-        emit nativeStateObserved(Vpn::Disconnected, false);
+        emit nativeStateObserved(Vpn::Disconnected, false, m_connectServerId); // AVPN
     } else
 #endif
     {
@@ -959,6 +966,6 @@ void VpnConnection::setConnectionState(Vpn::ConnectionState state) {
 #endif
     emit connectionStateChanged(state);
 #ifdef Q_OS_WIN
-    emit nativeStateObserved(state, tunnelEnded);
+    emit nativeStateObserved(state, tunnelEnded, m_connectServerId); // AVPN
 #endif
 }

@@ -95,6 +95,15 @@ public:
                             QQmlApplicationEngine *engine, QObject *parent = nullptr,
                             bool skipPlatformControllerInit = false);
 
+#ifdef Q_OS_WIN
+    // AVPN: the restore worker also uses sibling repositories and the direct clientAppendRequested handler.
+    ~CoreController() override
+    {
+        if (m_installController)
+            m_installController->waitForRestoreWorkers();
+    }
+#endif
+
     PageController* pageController() const;
     void setQmlRoot();
     void checkForAppUpdates();
@@ -195,7 +204,7 @@ private:
     StorePurchaseController* m_storePurchaseController;
     NewsController* m_newsController;
     UpdateController* m_updateController;
-    InstallController* m_installController;
+    InstallController* m_installController = nullptr; // AVPN: read by the Windows destructor
     ExportController* m_exportController;
     ConnectionController* m_connectionController;
     SettingsController* m_settingsController;

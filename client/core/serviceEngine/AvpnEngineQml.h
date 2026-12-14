@@ -730,6 +730,12 @@ public:
     Q_INVOKABLE void kickBootstrap();                // AVPN: поджать ретрай bootstrap (сеть появилась/foreground). No-op когда подписка загружена; туннель НЕ трогает
     Q_INVOKABLE void start();                        // «одна кнопка»: enroll→subscription→connect (async)
     Q_INVOKABLE void stop();
+#ifdef Q_OS_WIN
+    void savedProfileRequested(const QString &serverId);
+    // This start is the first of a newer version and the person's last state was "VPN on" (RestoreAfterUpdate.h).
+    bool updateRestoreExpected() const { return m_updateRestoreExpected; }
+    bool startupIntentUnchanged() const { return m_intentSerial == 0; }
+#endif
     // Orb tap: decideOrbTap (start / stop / ignored, journaled as orb_tap); programmatic
     // start()/stop() calls (Doctor, rotation) do not go through the policy.
     Q_INVOKABLE QString orbTap();
@@ -1029,6 +1035,9 @@ public:
     Q_INVOKABLE void legalDocFetch(const QString &doc, const QString &lang);
 
 signals:
+#ifdef Q_OS_WIN
+    void updateRestoreRequested(const QString &serverId);
+#endif
     // AVPN (2026-09-02): ход установки обновления — стадия для экрана обновления и причина отказа.
     void selfUpdateProgress(const QString &text);
     void selfUpdateFailed(const QString &reason);
@@ -2028,7 +2037,16 @@ private:
     bool scanOwnConnectShownConnected() const; // «Подключено» as the orb shows it (S1, build 140)
     void connectToNode(const QString &nodeId, const QStringList &attemptOrder, qint64 hintTtlMs,
                        bool machineUserOrigin, bool machineForce);
+#ifdef Q_OS_WIN
+    QString m_pendingProfileId;
+    bool m_updateRestoreExpected = false;
+    void observeSavedProfile(Vpn::ConnectionState state, const QString &serverId);
+    void startForDiagnostics();
+    void noteUserStart(bool recordIntent = true);
+    void stopSession();
+#else
     void noteUserStart();        // the user-start bookkeeping shared by start() and connectToNode()
+#endif
     void noteIntentChange();     // every action on the intent moves m_intentSerial (start/stop/pin/auto/rotate)
     void scanApplySwitches(const char *why);
     static ScannerSwitches scanSwitchesNow(); // AVPN: build capability and Scanner options

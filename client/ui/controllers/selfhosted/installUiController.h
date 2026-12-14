@@ -58,6 +58,13 @@ public:
                                ConnectionController* connectionController,
                                QObject *parent = nullptr);
     ~InstallUiController();
+#ifdef Q_OS_WIN
+    // AVPN: the restore already resolved the saved profile.
+    void validateConfigFor(const QString &serverId, std::function<void(bool)> complete)
+    {
+        m_installController->validateConfigFor(serverId, complete);
+    }
+#endif
 
 public slots:
     void install(DockerContainer container, int port, TransportProto transportProto, const QString &serverId);

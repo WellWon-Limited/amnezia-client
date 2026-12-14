@@ -80,7 +80,7 @@ signals:
     void connectionStateChanged(Vpn::ConnectionState state);
 #ifdef Q_OS_WIN
     // AVPN: a stop acknowledgement can change UI state without ending another tunnel.
-    void nativeStateObserved(Vpn::ConnectionState state, bool tunnelEnded);
+    void nativeStateObserved(Vpn::ConnectionState state, bool tunnelEnded, const QString &serverId); // AVPN
 #endif
     void vpnProtocolError(amnezia::ErrorCode error);
 
@@ -140,6 +140,9 @@ private:
    // Connected шла ветка «не-AWG»: 8,7 тыс. `Critical, trying to add invalid route` + 2178 резолвов
    // IPv6-CIDR (лог Mac 26–28.09). Фолбэк на фактический контейнер коннекта = семантика апстрима.
    DockerContainer m_connectContainer = DockerContainer::None;
+#ifdef Q_OS_WIN
+   QString m_connectServerId; // AVPN: snapshot the actual request in queued state notifications.
+#endif
 
    void createProtocolConnections();
 

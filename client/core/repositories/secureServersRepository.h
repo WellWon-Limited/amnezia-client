@@ -58,6 +58,9 @@ signals:
     void serverAdded(const QString &serverId);
     void serverEdited(const QString &serverId);
     void serverRemoved(const QString &serverId, int removedIndex);
+#ifdef Q_OS_WIN
+    void defaultServerRequested(); // AVPN: includes choosing the current default again.
+#endif
     void defaultServerChanged(const QString &defaultServerId);
 
 private:

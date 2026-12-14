@@ -40,7 +40,14 @@ SystemTrayNotificationHandler::SystemTrayNotificationHandler(QObject* parent) :
     m_trayActionQuit = m_menu.addAction(QIcon(":/images/tray/cancel.png"),
                                        tr("Quit") + " " + APPLICATION_DISPLAY_NAME, // AVPN: продуктовое имя
                                        this,
+#if defined(Q_OS_WIN) && defined(AVPN_ENGINE_ENABLED)
+                                       [this]() { // AVPN: the user chose Quit. Installer exits skip this action.
+                                           emit disconnectRequested();
+                                           qApp->quit();
+                                       });
+#else
                                        [&](){ qApp->quit(); });
+#endif
 
 #ifdef Q_OS_MAC
     // QSystemTrayIcon::setContextMenu crashes on macOS 14+: its menu-tracking

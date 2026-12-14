@@ -98,6 +98,9 @@ InstallController::InstallController(SecureServersRepository *serversRepository,
 
 InstallController::~InstallController()
 {
+#ifdef Q_OS_WIN
+    waitForRestoreWorkers(); // AVPN: also cover standalone ownership.
+#endif
     stopAllSftpMounts();
 }
 
@@ -371,15 +374,37 @@ ErrorCode InstallController::validateAndPrepareConfig(const QString &serverId)
 
 void InstallController::validateConfig(const QString &serverId)
 {
+#ifdef Q_OS_WIN
+    validateConfigFor(serverId, {});
+}
+
+// AVPN: bind the result to this worker, even if a manual validation overlaps it.
+void InstallController::validateConfigFor(const QString &serverId, std::function<void(bool)> complete)
+{
+#endif
     QFuture<ErrorCode> future = QtConcurrent::run([this, serverId]() {
         return validateAndPrepareConfig(serverId);
     });
 
     auto *watcher = new QFutureWatcher<ErrorCode>(this);
+#ifdef Q_OS_WIN
+    if (complete)
+        m_restoreWorkers.addFuture(future); // AVPN: manual validations keep their existing lifetime.
+    connect(watcher, &QFutureWatcher<ErrorCode>::finished, this, [this, watcher, complete]() {
+#else
     connect(watcher, &QFutureWatcher<ErrorCode>::finished, this, [this, watcher]() {
+#endif
         ErrorCode errorCode = watcher->result();
         watcher->deleteLater();
 
+#ifdef Q_OS_WIN
+        if (complete) {
+            // A background restore never raises the manual flow's error dialog: it may already be stale (review, Sol F1 / Neon F2).
+            if (errorCode != ErrorCode::NoError)
+                qWarning() << "[avpn restore] saved profile validation failed:" << static_cast<int>(errorCode);
+            return complete(errorCode == ErrorCode::NoError);
+        }
+#endif
         if (errorCode == ErrorCode::NoError) {
             emit configValidated(true);
             return;
