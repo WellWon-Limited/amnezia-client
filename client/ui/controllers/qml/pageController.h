@@ -18,6 +18,14 @@ public:
     explicit PageController(ServersController* serversController, SettingsController* settingsController,
                             QObject *parent = nullptr);
 
+    // AVPN: page geometry is in content units. Popup constraints use window units.
+    Q_PROPERTY(qreal contentScale READ contentScale WRITE setContentScale NOTIFY contentScaleChanged)
+    Q_PROPERTY(qreal systemFontScale READ systemFontScale NOTIFY systemFontScaleChanged)
+    Q_PROPERTY(int windowBottomMargin READ windowBottomMargin NOTIFY safeAreaBottomMarginChanged)
+    qreal contentScale() const { return m_contentScale; }
+    void setContentScale(qreal scale);
+    qreal systemFontScale() const;
+    int windowBottomMargin();
     Q_PROPERTY(int safeAreaTopMargin READ getSafeAreaTopMargin NOTIFY safeAreaTopMarginChanged)
     Q_PROPERTY(int safeAreaBottomMargin READ getSafeAreaBottomMargin NOTIFY safeAreaBottomMarginChanged)
     Q_PROPERTY(int imeHeight READ getImeHeight NOTIFY imeHeightChanged)
@@ -69,7 +77,7 @@ public slots:
     int getSafeAreaTopMargin();
     int getSafeAreaBottomMargin();
     int getImeHeight();
-    qreal getImeShift() const { return m_imeShift; } // AVPN: живая позиция клавиатуры (iOS)
+    qreal getImeShift() const { return m_imeShift < 0 ? m_imeShift : m_imeShift / m_contentScale; } // AVPN
 
 private slots:
     void onShowErrorMessage(amnezia::ErrorCode errorCode);
@@ -108,6 +116,8 @@ signals:
     void escapePressed();
     void closeTopDrawer();
 
+    void contentScaleChanged(); // AVPN
+    void systemFontScaleChanged(); // AVPN
     void imeHeightChanged(int height);
     void imeShiftChanged(); // AVPN: живая позиция клавиатуры (см. imeShift)
     void safeAreaTopMarginChanged();
@@ -125,6 +135,7 @@ private:
     mutable int m_cachedNavigationBarHeight = -1;
     mutable bool m_cachedEdgeToEdgeEnabled = false;
     mutable bool m_edgeToEdgeCached = false;
+    qreal m_contentScale = 1; // AVPN
     int m_imeHeight = 0;
     qreal m_imeShift = -1; // AVPN: −1 = живого покадрового трекинга нет
 };

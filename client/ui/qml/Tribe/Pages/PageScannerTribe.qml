@@ -643,8 +643,8 @@ PageType {
         anchors.top: header.bottom
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.leftMargin: Theme.space.xl
-        anchors.rightMargin: Theme.space.xl
+        anchors.leftMargin: Theme.page.margin(root.width)
+        anchors.rightMargin: Theme.page.margin(root.width)
         height: Theme.scan.chip
         z: 2
         // the choice: the selected scope; the result: the scope it shows (0 = the pool's counts are not here yet)
@@ -678,8 +678,8 @@ PageType {
         height: (root.showBar ? bar.y : root.height) - y
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.leftMargin: Theme.space.xl
-        anchors.rightMargin: Theme.space.xl
+        anchors.leftMargin: Theme.page.margin(root.width)
+        anchors.rightMargin: Theme.page.margin(root.width)
 
         Flickable {
             id: list
@@ -1596,6 +1596,8 @@ PageType {
         MouseArea {
             anchors.fill: parent
             anchors.margins: -Theme.space.sm
+            anchors.topMargin: Math.min(-Theme.space.sm, Theme.tap.margin(link.height))
+            anchors.bottomMargin: anchors.topMargin
             enabled: !link.sending
             cursorShape: Qt.PointingHandCursor
             onClicked: { Haptic.play("light"); link.tapped() }

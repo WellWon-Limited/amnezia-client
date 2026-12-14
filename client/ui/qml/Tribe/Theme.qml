@@ -97,23 +97,38 @@ QtObject {
     readonly property FontLoader _inter: FontLoader { source: "qrc:/fonts/Inter-VariableFont.ttf" }
     readonly property FontLoader _mono: FontLoader { source: "qrc:/fonts/JetBrainsMono-VariableFont_wght.ttf" }
 
+    // Window fit and platform text preferences, supplied by main2.
+    readonly property QtObject ui: QtObject {
+        readonly property int designWidth: 393   // reference phone width
+        readonly property real minScale: 0.9     // narrowest phone
+        readonly property real maxScale: 1       // no enlargement on wide windows
+        readonly property real maxFontScale: 1.2 // keep Home on one screen
+    }
+    property real uiScale: 1   // width scale
+    property real fitScale: 1  // Windows height fit
+    property real fontScale: 1 // system text multiplier
+    function fontSize(px) {
+        // Keep text at least 10 px after both width scaling and Windows height fitting.
+        return Math.max(Math.ceil(10 / (uiScale * fitScale)), Math.round(px * fontScale))
+    }
+
     readonly property QtObject font: QtObject {
         readonly property string display: theme._manrope.status === FontLoader.Ready ? theme._manrope.name : "Manrope"
         readonly property string body: theme._inter.status === FontLoader.Ready ? theme._inter.name : "Inter"
         readonly property string mono: theme._mono.status === FontLoader.Ready ? theme._mono.name : "JetBrains Mono"
 
         // sizes (px)
-        readonly property int displayXl: 56
-        readonly property int displayL: 36
-        readonly property int h1: 28
-        readonly property int h2: 22
-        readonly property int h3: 18
-        readonly property int bodyL: 18
-        readonly property int bodyM: 16
-        readonly property int bodyS: 14
-        readonly property int caption: 12
-        readonly property int monoData: 13
-        readonly property int micro: 10      // dense secondary captions: card ms, «Авто» under the node name
+        readonly property int displayXl: theme.fontSize(56)
+        readonly property int displayL: theme.fontSize(36)
+        readonly property int h1: theme.fontSize(28)
+        readonly property int h2: theme.fontSize(22)
+        readonly property int h3: theme.fontSize(18)
+        readonly property int bodyL: theme.fontSize(18)
+        readonly property int bodyM: theme.fontSize(16)
+        readonly property int bodyS: theme.fontSize(14)
+        readonly property int caption: theme.fontSize(12)
+        readonly property int monoData: theme.fontSize(13)
+        readonly property int micro: theme.fontSize(10)
         // weights
         readonly property int wRegular: Font.Normal      // 400
         readonly property int wMedium: Font.Medium       // 500
@@ -137,19 +152,43 @@ QtObject {
         readonly property int x4: 64
     }
 
+    // Side margins for phone pages and centred wide columns.
+    readonly property QtObject page: QtObject {
+        readonly property int compactMax: 600 // switch to a centred column
+        readonly property int contentMax: 560 // maximum column width
+        function margin(w) {
+            const wWindow = w * theme.fitScale
+            const inset = wWindow < compactMax ? theme.space.lg : Math.max(theme.space.xl, (wWindow - contentMax) / 2)
+            return inset / theme.fitScale
+        }
+    }
+
+    // Home geometry at the original orb size.
+    readonly property QtObject scene: QtObject {
+        readonly property int gap: 12            // space between blocks
+        readonly property int captionGap: 12     // sphere to status line
+        readonly property int ringR: 160         // outer ring radius
+        readonly property int sphereR: 120       // sphere radius
+        readonly property real orbFloor: 0.25
+        readonly property int mountainOffset: -40 // from orb centre
+        readonly property int hintSize: 44       // visible Scanner shortcut
+    }
+
     // ─── Touch targets ────────────────────────────────────────────────────────
     readonly property QtObject tap: QtObject {
-        readonly property int min: 44           // minimum hit size (iOS HIG)
+        // Touch targets compensate for width scaling only.
+        readonly property int min: Math.ceil((Qt.platform.os === "android" ? 48 : 44) / theme.uiScale)
+        function margin(size) { return Math.min(0, (size - min) / 2) }
     }
 
     // ─── Label badge (TribeLabelBadge: ONLINE, Amnezia / Xray Reality) ───────────
     readonly property QtObject badge: QtObject {
-        readonly property int height: 17
-        readonly property int heightSmall: 15     // dense variant (server-list rows)
+        readonly property int height: Math.max(17, text + 6)
+        readonly property int heightSmall: Math.max(15, textSmall + 5)     // dense variant (server-list rows)
         readonly property int padX: 8             // = space.sm
         readonly property int padXSmall: 6
-        readonly property int text: 11            // caption − 1
-        readonly property int textSmall: 10       // caption − 2
+        readonly property int text: theme.fontSize(11)
+        readonly property int textSmall: theme.fontSize(10)
         readonly property int stackGap: 3         // vertical gap between stacked badges / text lines on a card
     }
 
@@ -157,6 +196,7 @@ QtObject {
     readonly property QtObject scan: QtObject {
         readonly property int hero: 248           // rings band under the header: the choice, a scan, its result (owner 25.11: one size)
         readonly property int rowHeight: 66       // TribeScanRow (= server-list row)
+        readonly property int figure: 56          // common width of signal, latency and caption
         readonly property int flag: 38
         readonly property int barHeight: 46       // country button and «Повторить» (TribeButton height)
         readonly property int menuWidth: 244

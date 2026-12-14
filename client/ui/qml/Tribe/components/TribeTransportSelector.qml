@@ -80,6 +80,14 @@ Rectangle {
 
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                containmentMask: QtObject {
+                    function contains(point: point): bool {
+                        const dx = Math.max(0, Theme.tap.min - segment.width) / 2
+                        const dy = Math.max(0, Theme.tap.min - segment.height) / 2
+                        return point.x >= -dx && point.x < segment.width + dx
+                            && point.y >= -dy && point.y < segment.height + dy
+                    }
+                }
                 opacity: segment.available ? 1.0 : 0.48
                 enabled: root.interactive
                 focusPolicy: Qt.StrongFocus

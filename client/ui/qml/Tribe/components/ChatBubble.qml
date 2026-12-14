@@ -54,7 +54,7 @@ Item {
             text: bubble.operatorName
             color: Theme.color.text3
             font.family: Theme.font.body
-            font.pixelSize: 11
+            font.pixelSize: Theme.badge.text
         }
 
         // медиа-карточки (у сообщения-вложения body пустой)
@@ -219,7 +219,7 @@ Item {
                         text: bubble.pending ? qsTr("отправка…") : bubble.time
                         color: "#FFFFFF"
                         font.family: Theme.font.mono
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.font.micro
                     }
                 }
 
@@ -311,7 +311,7 @@ Item {
                     text: bubble.pending ? qsTr("отправка…") : bubble.time
                     color: Theme.color.text3
                     font.family: Theme.font.mono
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.font.micro
                 }
             }
         }
@@ -356,7 +356,7 @@ Item {
                     text: bubble.pending ? qsTr("отправка…") : bubble.time
                     color: bubble.mine ? Qt.alpha(Theme.color.bg900, 0.55) : Theme.color.text3
                     font.family: Theme.font.mono
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.font.micro
                 }
             }
         }
@@ -367,37 +367,47 @@ Item {
             anchors.right: bubble.mine ? parent.right : undefined
             spacing: Theme.space.sm
             visible: bubble.failed
+            // Reserve the touch row so it cannot cover an attachment or the next message.
+            height: Theme.tap.min
 
             Text {
                 visible: bubble.failed
+                height: parent.height
+                verticalAlignment: Text.AlignVCenter
                 text: qsTr("Не отправлено")
                 color: Theme.color.danger
                 font.family: Theme.font.body
-                font.pixelSize: 10
+                font.pixelSize: Theme.font.micro
             }
             Text {
                 visible: bubble.failed
+                height: parent.height
+                verticalAlignment: Text.AlignVCenter
+                width: Math.max(implicitWidth, Theme.tap.min)
+                horizontalAlignment: Text.AlignHCenter
                 text: qsTr("Повторить")
                 color: Theme.color.accent
                 font.family: Theme.font.body
-                font.pixelSize: 10
+                font.pixelSize: Theme.font.micro
                 font.weight: Theme.font.wMedium
                 MouseArea {
                     anchors.fill: parent
-                    anchors.margins: -6   // удобная зона тапа
                     cursorShape: Qt.PointingHandCursor
                     onClicked: bubble.retryClicked()
                 }
             }
             Text {
                 visible: bubble.failed
+                height: parent.height
+                verticalAlignment: Text.AlignVCenter
+                width: Math.max(implicitWidth, Theme.tap.min)
+                horizontalAlignment: Text.AlignHCenter
                 text: qsTr("Убрать")
                 color: Theme.color.text3
                 font.family: Theme.font.body
-                font.pixelSize: 10
+                font.pixelSize: Theme.font.micro
                 MouseArea {
                     anchors.fill: parent
-                    anchors.margins: -6
                     cursorShape: Qt.PointingHandCursor
                     onClicked: bubble.discardClicked()
                 }

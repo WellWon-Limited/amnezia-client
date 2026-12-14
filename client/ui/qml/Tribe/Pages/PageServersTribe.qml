@@ -630,7 +630,7 @@ PageType {
         // Plan 18.11: on the countries level only (the artboard has no selector; kept so the protocol stays reachable).
         Text {
             visible: root.showTransportSelector && root.scopeKey === ""
-            Layout.leftMargin: Theme.space.xl
+            Layout.leftMargin: Theme.page.margin(root.width)
             Layout.topMargin: Theme.space.md
             text: qsTr("РЕЖИМ СОЕДИНЕНИЯ")
             color: Theme.color.text3
@@ -644,8 +644,8 @@ PageType {
             id: transportSelector
             visible: root.showTransportSelector && root.scopeKey === ""
             Layout.fillWidth: true
-            Layout.leftMargin: Theme.space.xl
-            Layout.rightMargin: Theme.space.xl
+            Layout.leftMargin: Theme.page.margin(root.width)
+            Layout.rightMargin: Theme.page.margin(root.width)
             Layout.topMargin: Theme.space.sm
             mode: root.transportMode
             awgAvailable: root.awgInPool
@@ -659,8 +659,8 @@ PageType {
         Text {
             visible: root.showTransportSelector && !ScanSwitches.scanner && root.scopeKey === ""
             Layout.fillWidth: true
-            Layout.leftMargin: Theme.space.xl
-            Layout.rightMargin: Theme.space.xl
+            Layout.leftMargin: Theme.page.margin(root.width)
+            Layout.rightMargin: Theme.page.margin(root.width)
             Layout.topMargin: Theme.space.sm
             text: root.transportMode === "awg"
                       ? qsTr("Только транспорт Amnezia (AmneziaWG)")
@@ -681,8 +681,8 @@ PageType {
         Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.leftMargin: Theme.space.xl
-            Layout.rightMargin: Theme.space.xl
+            Layout.leftMargin: Theme.page.margin(root.width)
+            Layout.rightMargin: Theme.page.margin(root.width)
 
             Component {
                 id: sectionLabel
@@ -849,7 +849,7 @@ PageType {
                                 elide: Text.ElideRight
                                 color: Theme.color.text3
                                 font.family: Theme.font.body
-                                font.pixelSize: Theme.font.caption - 1
+                                font.pixelSize: Theme.badge.text
                             }
                         }
 
@@ -1082,8 +1082,8 @@ PageType {
         RowLayout {
             id: bandRow
             anchors.fill: parent
-            anchors.leftMargin: Theme.space.xl
-            anchors.rightMargin: Theme.space.xl
+            anchors.leftMargin: Theme.page.margin(root.width)
+            anchors.rightMargin: Theme.page.margin(root.width)
             anchors.topMargin: Theme.space.md
             anchors.bottomMargin: Theme.space.md
             spacing: Theme.space.md

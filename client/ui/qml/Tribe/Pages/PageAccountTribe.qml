@@ -431,8 +431,8 @@ PageType {
         // утолщение плашки против главной (жалоба 2026-07-10). В рамке остаётся только
         // iOS-инсет чёлки. // AVPN
         anchors.topMargin: PageController.safeAreaTopMargin // iOS: натив-инсет
-        anchors.leftMargin: Theme.space.xl
-        anchors.rightMargin: Theme.space.xl
+        anchors.leftMargin: Theme.page.margin(root.width)
+        anchors.rightMargin: Theme.page.margin(root.width)
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         contentWidth: width
@@ -464,15 +464,17 @@ PageType {
             spacing: Theme.space.md
 
             Text {
+                Layout.fillWidth: true
+                elide: Text.ElideRight
                 text: qsTr("СТАТУС ДОСТУПА")
                 color: Theme.color.text3
                 font.family: Theme.font.body; font.pixelSize: Theme.font.caption
                 font.weight: Theme.font.wSemibold; font.letterSpacing: 1.4
             }
-            Item { Layout.fillWidth: true }
 
             Rectangle {
                 Layout.preferredWidth: langRow.implicitWidth + 2 * Theme.space.xs
+                Layout.minimumWidth: Layout.preferredWidth
                 Layout.preferredHeight: 32
                 radius: Theme.radius.pill
                 color: Theme.color.glass
@@ -489,7 +491,7 @@ PageType {
                             id: langSeg
                             required property var modelData
                             readonly property bool active: root.hasEngine && TribeEngine.appLang === modelData
-                            width: 34; height: 24
+                            width: Math.max(34, Theme.tap.min); height: 24
                             radius: Theme.radius.pill
                             color: active ? Theme.color.surface2 : "transparent"
                             Behavior on color { ColorAnimation { duration: Theme.motion.fast } }
@@ -505,6 +507,8 @@ PageType {
                             }
                             MouseArea {
                                 anchors.fill: parent
+                                anchors.topMargin: Theme.tap.margin(parent.height)
+                                anchors.bottomMargin: anchors.topMargin
                                 onClicked: if (root.hasEngine) TribeEngine.setAppLang(langSeg.modelData)
                             }
                         }
@@ -937,6 +941,7 @@ PageType {
                         MouseArea {
                             id: acctCopyMa
                             anchors.fill: parent
+                            anchors.margins: Theme.tap.margin(parent.height)
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 acctIdEdit.selectAll(); acctIdEdit.copy(); acctIdEdit.deselect()
@@ -994,6 +999,7 @@ PageType {
                         MouseArea {
                             id: devCopyMa
                             anchors.fill: parent
+                            anchors.margins: Theme.tap.margin(parent.height)
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 devIdEdit.selectAll(); devIdEdit.copy(); devIdEdit.deselect()
@@ -1153,6 +1159,8 @@ PageType {
             }
             MouseArea {
                 anchors.fill: parent
+                anchors.topMargin: Theme.tap.margin(parent.height)
+                anchors.bottomMargin: anchors.topMargin
                 cursorShape: Qt.PointingHandCursor
                 onClicked: root.requestAdminPanel()
             }
@@ -1208,7 +1216,7 @@ PageType {
         TribeCard {
             id: seatPanel
             elevated: true
-            width: parent.width - 2 * Theme.space.xl
+            width: parent.width - 2 * Theme.page.margin(root.width)
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
             anchors.bottomMargin: Theme.space.xl + PageController.safeAreaBottomMargin
@@ -1336,7 +1344,7 @@ PageType {
 
         TribeCard {
             elevated: true
-            width: parent.width - 2 * Theme.space.xl
+            width: parent.width - 2 * Theme.page.margin(root.width)
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
             anchors.bottomMargin: Theme.space.xl + PageController.safeAreaBottomMargin
@@ -1494,7 +1502,7 @@ PageType {
 
         TribeCard {
             elevated: true
-            width: parent.width - 2 * Theme.space.xl
+            width: parent.width - 2 * Theme.page.margin(root.width)
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
             anchors.bottomMargin: Theme.space.xl + PageController.safeAreaBottomMargin
@@ -1657,8 +1665,8 @@ PageType {
                 ColumnLayout {
                     anchors.fill: parent
                     anchors.topMargin: Theme.space.xl + PageController.safeAreaTopMargin
-                    anchors.leftMargin: Theme.space.xl
-                    anchors.rightMargin: Theme.space.xl
+                    anchors.leftMargin: Theme.page.margin(root.width)
+                    anchors.rightMargin: Theme.page.margin(root.width)
                     anchors.bottomMargin: Theme.space.lg
                     spacing: Theme.space.lg
 

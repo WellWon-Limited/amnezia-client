@@ -22,7 +22,7 @@ Popup {
 
     readonly property int keyboardHeight: {
         if (PageController.imeHeight > 0) {
-            return PageController.imeHeight
+            return Math.round(PageController.imeHeight * PageController.contentScale) // AVPN: window coordinates
         }
         if (Qt.platform.os === "ios" && Qt.inputMethod.visible) {
             const r = Qt.inputMethod.keyboardRectangle
@@ -34,9 +34,11 @@ Popup {
         return 0
     }
 
-    leftMargin: 25
-    rightMargin: 25
-    bottomMargin: 70 + SettingsController.safeAreaBottomMargin
+    // AVPN: the overlay positions the unscaled frame. Only its layout uses content units.
+    property real layoutScale: 1
+    leftMargin: 25 * layoutScale
+    rightMargin: leftMargin
+    bottomMargin: 70 + PageController.windowBottomMargin // AVPN
 
     width: parent.width - leftMargin - rightMargin
 
@@ -88,7 +90,7 @@ Popup {
     background: Rectangle {
         anchors.fill: parent
         color: AmneziaStyle.color.slateGray
-        radius: 22
+        radius: 22 * root.layoutScale // AVPN
     }
 
     Timer {
@@ -103,19 +105,19 @@ Popup {
     }
 
     contentItem: Item {
-        implicitWidth: contentLayout.implicitWidth
-        implicitHeight: contentLayout.implicitHeight
+        implicitWidth: contentLayout.implicitWidth * root.layoutScale // AVPN
+        implicitHeight: contentLayout.implicitHeight * root.layoutScale // AVPN
 
         anchors.fill: parent
 
         ColumnLayout {
             id: contentLayout
 
-            anchors.fill: parent
-            anchors.leftMargin: 20
-            anchors.rightMargin: 20
-            anchors.topMargin: 20
-            anchors.bottomMargin: 20
+            // AVPN: keep the keyboard and bottom constraints in window coordinates.
+            anchors.centerIn: parent
+            width: parent.width / root.layoutScale - 2 * 20
+            height: parent.height / root.layoutScale - 2 * 20
+            scale: root.layoutScale
 
             spacing: 16
 

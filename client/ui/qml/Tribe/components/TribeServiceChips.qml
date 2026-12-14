@@ -108,6 +108,8 @@ Row {
 
             MouseArea {
                 anchors.fill: parent
+                anchors.topMargin: Theme.tap.margin(parent.height)
+                anchors.bottomMargin: anchors.topMargin
                 onClicked: chips.recheck()
             }
         }

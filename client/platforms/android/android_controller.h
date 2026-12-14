@@ -119,6 +119,7 @@ signals:
     void authenticationResult(bool result);
     void imeInsetsChanged(int heightDp);
     void systemBarsInsetsChanged(int navBarHeightDp, int statusBarHeightDp);
+    void systemFontScaleChanged(); // AVPN
     void activityPaused();
     void activityResumed();
     // AVPN (upstream nodes, release C): the Xray service's lease status (contract §5, android-ipc-contract.md
@@ -170,6 +171,7 @@ private:
     static bool decodeQrCode(JNIEnv *env, jobject thiz, jstring data);
     static void onImeInsetsChanged(JNIEnv *env, jobject thiz, jint heightDp);
     static void onSystemBarsInsetsChanged(JNIEnv *env, jobject thiz, jint navBarHeightDp, jint statusBarHeightDp);
+    static void onFontScaleChanged(JNIEnv *, jobject); // AVPN
     static void onActivityPaused(JNIEnv *env, jobject thiz);
     static void onActivityResumed(JNIEnv *env, jobject thiz);
     static void onUpstreamStatus(JNIEnv *env, jobject thiz, jstring json); // AVPN (release C), optional native

@@ -12,6 +12,14 @@ Switch {
     id: control
     implicitWidth: 46
     implicitHeight: 26
+    containmentMask: QtObject {
+        function contains(point: point): bool {
+            const dx = Math.max(0, Theme.tap.min - control.width) / 2
+            const dy = Math.max(0, Theme.tap.min - control.height) / 2
+            return point.x >= -dx && point.x < control.width + dx
+                && point.y >= -dy && point.y < control.height + dy
+        }
+    }
 
     // взводится через короткий таймер после построения + первой раскладки (ширина уже известна) →
     // гасит анимацию при первом показе. Timer надёжнее onCompleted (тот срабатывает до layout,

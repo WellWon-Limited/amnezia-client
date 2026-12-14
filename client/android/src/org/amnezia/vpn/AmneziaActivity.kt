@@ -578,6 +578,14 @@ class AmneziaActivity : QtActivity() {
         }
     }
 
+    // AVPN: fontScale is handled in place by this activity (AndroidManifest).
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (qtInitialized.isCompleted) {
+            runCatching { QtAndroidController.onFontScaleChanged() }
+        }
+    }
+
     private fun setupImeInsetsListener() {
         ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { view, windowInsets ->
             val imeInsets = windowInsets.getInsets(WindowInsetsCompat.Type.ime())

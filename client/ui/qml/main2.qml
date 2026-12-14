@@ -72,7 +72,13 @@ Window  {
     readonly property bool winFit: Qt.platform.os === "windows" && GC.isDesktop()
     // клиентская высота, которая точно влезает: рабочая область минус заголовок и рамки (~48)
     readonly property int winClientMax: Math.min(Screen.desktopAvailableHeight, Screen.height - 40) - 48
-    readonly property real fitScale: (winFit && height < layoutMinHeight) ? height / layoutMinHeight : 1
+    readonly property real fitScale: (winFit && height > 0 && height < layoutMinHeight) ? height / layoutMinHeight : 1
+    // AVPN: the phone width adjustment composes with the Windows height fit.
+    readonly property real uiScale: Math.max(Theme.ui.minScale, Math.min(Theme.ui.maxScale, root.width / Theme.ui.designWidth))
+    Binding { target: Theme; property: "uiScale"; value: root.uiScale }
+    Binding { target: Theme; property: "fitScale"; value: root.fitScale }
+    Binding { target: Theme; property: "fontScale"; value: Math.min(Theme.ui.maxFontScale, PageController.systemFontScale) }
+    Binding { target: PageController; property: "contentScale"; value: appContent.scale }
     property bool winPlaced: false
     // Windows ставит новое окно со сдвигом вниз (каскад) — при первом показе поднимаем, если низ
     // окна ниже рабочей области.
@@ -144,10 +150,10 @@ Window  {
     // у всего сразу (страницы, шторки, тосты). Функции/FileDialog остаются на root (scope-вызовы).
     Item {
         id: appContent
-        // AVPN (Windows fit): при fitScale < 1 контент живёт в высоте вёрстки и уменьшается целиком
-        width: root.width / root.fitScale
-        height: root.height / root.fitScale
-        scale: root.fitScale
+        // AVPN: all pages lay out in unscaled coordinates.
+        width: root.width / scale
+        height: root.height / scale
+        scale: root.fitScale * root.uiScale
         transformOrigin: Item.TopLeft
         layer.enabled: root.roundedMac
         layer.effect: Fx.OpacityMask {
@@ -325,7 +331,7 @@ Window  {
             anchors.verticalCenter: parent.verticalCenter
             text: "v" + SettingsController.getAppVersion().split(" ")[0]
             color: Theme.color.text3
-            font.family: Theme.font.mono; font.pixelSize: 11
+            font.family: Theme.font.mono; font.pixelSize: Theme.badge.text // AVPN
         }
     }
 
@@ -342,6 +348,7 @@ Window  {
 
         PopupType {
             id: popupNotificationMessage
+            layoutScale: appContent.scale // AVPN: keep the overlay frame in window units
 
             MouseArea {
                 anchors.fill: parent
@@ -378,6 +385,7 @@ Window  {
 
         PopupType {
             id: popupErrorMessage
+            layoutScale: appContent.scale // AVPN: keep the overlay frame in window units
         }
     }
 
@@ -388,6 +396,8 @@ Window  {
 
         CaptchaDialogType {
             id: captchaDialog
+            parent: root.contentItem // AVPN: position against the window and native keyboard
+            layoutScale: appContent.scale // AVPN
 
             onCaptchaSolved: function(captchaId, solution) {
                 PageController.showBusyIndicator(true)

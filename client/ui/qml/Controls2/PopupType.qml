@@ -14,13 +14,15 @@ Popup {
     property string text
     property bool closeButtonVisible: true
 
-    leftMargin: 25
-    rightMargin: 25
-    bottomMargin: 70 + PageController.safeAreaBottomMargin
+    // AVPN: the overlay positions the unscaled frame. Only its layout uses content units.
+    property real layoutScale: 1
+    leftMargin: 25 * layoutScale
+    rightMargin: leftMargin
+    bottomMargin: 70 + PageController.windowBottomMargin // AVPN: overlay coordinates
 
-    width: parent.width - leftMargin - rightMargin
-
-    anchors.centerIn: parent
+    // AVPN: the top anchor lives inside appContent, already in content units.
+    width: parent.width * layoutScale - leftMargin - rightMargin
+    x: leftMargin / layoutScale
     modal: root.closeButtonVisible
     closePolicy: Popup.CloseOnEscape
 
@@ -41,7 +43,7 @@ Popup {
         anchors.fill: parent
 
         color: Theme.color.surface1            // AVPN: было "white"
-        radius: Theme.radius.lg
+        radius: Theme.radius.lg * root.layoutScale // AVPN
         border.width: 1
         border.color: Theme.color.border
     }
@@ -58,17 +60,19 @@ Popup {
     }
 
     contentItem: Item {
-        implicitWidth: content.implicitWidth
-        implicitHeight: content.implicitHeight
+        implicitWidth: content.implicitWidth * root.layoutScale // AVPN
+        implicitHeight: content.implicitHeight * root.layoutScale // AVPN
 
         anchors.fill: parent
 
         RowLayout {
             id: content
 
-            anchors.fill: parent
-            anchors.leftMargin: 16
-            anchors.rightMargin: 16
+            // AVPN: match the page transform inside the window-sized frame.
+            anchors.centerIn: parent
+            width: parent.width / root.layoutScale - 2 * 16
+            height: parent.height / root.layoutScale
+            scale: root.layoutScale
 
             CaptionTextType {
                 horizontalAlignment: Text.AlignLeft

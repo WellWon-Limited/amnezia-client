@@ -50,7 +50,7 @@ Rectangle {
         textFormat: Text.PlainText
         color: badge._fg
         font.family: Theme.font.body
-        font.pixelSize: Theme.font.caption - 1
+        font.pixelSize: Theme.badge.text
         font.weight: Theme.font.wBold
     }
 }

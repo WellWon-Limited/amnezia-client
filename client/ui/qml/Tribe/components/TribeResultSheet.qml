@@ -108,7 +108,7 @@ Item {
     TribeButton {
         variant: "primary"
         text: qsTr("Понятно")
-        width: parent.width - 2 * Theme.space.xl
+        width: parent.width - 2 * Theme.page.margin(sheet.width)
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: Theme.space.xl + PageController.safeAreaBottomMargin

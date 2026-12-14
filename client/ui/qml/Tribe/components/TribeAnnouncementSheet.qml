@@ -56,7 +56,7 @@ Item {
     // размеры считаются от фактической ширины, а не фикс-токенами, чтобы попап выглядел
     // как макет на любом экране. kl — legacy-макет (окно 985px), ks — слайды (телефон 500px).
     readonly property real kl: Math.max(0.36, width / 985)
-    readonly property real ks: Math.max(0.6, (width - 2 * Theme.space.lg) / 440)
+    readonly property real ks: Math.max(0.6, (width - 2 * Theme.page.margin(width)) / 440)
 
     // weblink/screen исполняет хост (у него гард ссылки и роутер вкладок).
     signal weblinkRequested(string value)
@@ -150,8 +150,8 @@ Item {
         id: richCard
         visible: sheet.rich
         anchors.fill: parent
-        anchors.leftMargin: Theme.space.lg
-        anchors.rightMargin: Theme.space.lg
+        anchors.leftMargin: Theme.page.margin(sheet.width)
+        anchors.rightMargin: Theme.page.margin(sheet.width)
         anchors.topMargin: sheet.safeTop + Theme.space.lg
         anchors.bottomMargin: sheet.safeBottom + Theme.space.lg
         radius: Theme.radius.xl
@@ -372,7 +372,7 @@ Item {
                             text: qsTr("ОБЪЯВЛЕНИЕ")
                             color: Theme.color.text1
                             font.family: Theme.font.body
-                            font.pixelSize: Math.max(9, Math.round(20 * sheet.kl))
+                            font.pixelSize: Math.max(Theme.font.micro, Math.round(20 * sheet.kl))
                             font.weight: Theme.font.wBold
                             font.letterSpacing: Theme.font.trackCaption
                                                 * Math.max(9, Math.round(20 * sheet.kl))
@@ -527,7 +527,7 @@ Item {
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.WordWrap
                 font.family: Theme.font.body
-                font.pixelSize: Math.round(17 * sheet.ks)
+                font.pixelSize: Math.max(Theme.font.micro, Math.round(17 * sheet.ks))
                 lineHeight: 1.4
             }
         }
@@ -581,7 +581,7 @@ Item {
                         color: Theme.color.text1
                         wrapMode: Text.WordWrap
                         font.family: Theme.font.body
-                        font.pixelSize: Math.round(17 * sheet.ks)
+                        font.pixelSize: Math.max(Theme.font.micro, Math.round(17 * sheet.ks))
                         font.weight: Theme.font.wBold
                     }
                     Text {
@@ -591,7 +591,7 @@ Item {
                         color: Theme.color.text2
                         wrapMode: Text.WordWrap
                         font.family: Theme.font.body
-                        font.pixelSize: Math.round(14.5 * sheet.ks)
+                        font.pixelSize: Math.max(Theme.font.micro, Math.round(14.5 * sheet.ks))
                         lineHeight: 1.35
                     }
                 }
@@ -611,7 +611,7 @@ Item {
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.WordWrap
                 font.family: Theme.font.body
-                font.pixelSize: Math.max(9, Math.round(12 * sheet.ks))
+                font.pixelSize: Math.max(Theme.font.micro, Math.round(12 * sheet.ks))
                 font.weight: Theme.font.wBold
                 font.letterSpacing: Theme.font.trackCaption
                                     * Math.max(9, Math.round(12 * sheet.ks))
@@ -676,7 +676,7 @@ Item {
             wrapMode: Text.WordWrap
             textFormat: Text.MarkdownText
             font.family: Theme.font.body
-            font.pixelSize: Math.round(16 * sheet.ks)
+            font.pixelSize: Math.max(Theme.font.micro, Math.round(16 * sheet.ks))
             lineHeight: 1.45
             onLinkActivated: function(link) { Qt.openUrlExternally(link) }
         }
@@ -691,7 +691,7 @@ Item {
             wrapMode: Text.WordWrap
             textFormat: Text.MarkdownText
             font.family: Theme.font.body
-            font.pixelSize: Math.max(9, Math.round(12 * sheet.ks))
+            font.pixelSize: Math.max(Theme.font.micro, Math.round(12 * sheet.ks))
             lineHeight: 1.35
             onLinkActivated: function(link) { Qt.openUrlExternally(link) }
         }

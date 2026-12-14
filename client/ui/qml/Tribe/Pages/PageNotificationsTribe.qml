@@ -89,8 +89,11 @@ PageType {
     TribeEdgeBack { onTriggered: root.back() }
 
     ColumnLayout {
+        id: page
         anchors.fill: parent
         anchors.topMargin: root.safeTop
+        anchors.leftMargin: Theme.page.margin(root.width)
+        anchors.rightMargin: anchors.leftMargin
         spacing: 0
 
         // ── шапка: круглая «назад» · заголовок · иконка «прочитать все» ──
@@ -100,7 +103,7 @@ PageType {
 
             Rectangle {
                 width: 44; height: 44; radius: 22
-                anchors.left: parent.left; anchors.leftMargin: Theme.space.md
+                anchors.left: parent.left
                 anchors.verticalCenter: parent.verticalCenter
                 color: backMa.pressed ? Qt.rgba(Theme.color.accent.r, Theme.color.accent.g, Theme.color.accent.b, 0.1)
                                       : "transparent"
@@ -132,7 +135,7 @@ PageType {
             // «Прочитать все» — двойная галочка (эталон), видна только при непрочитанных
             Rectangle {
                 width: 44; height: 44; radius: 22
-                anchors.right: parent.right; anchors.rightMargin: Theme.space.md
+                anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 visible: root.unreadTotal > 0
                 color: allMa.pressed ? Qt.rgba(Theme.color.accent.r, Theme.color.accent.g, Theme.color.accent.b, 0.1)
@@ -161,8 +164,6 @@ PageType {
         // ── сегмент-фильтр «Все / Непрочитанные N» ──
         Rectangle {
             Layout.fillWidth: true
-            Layout.leftMargin: Theme.space.lg
-            Layout.rightMargin: Theme.space.lg
             Layout.bottomMargin: Theme.space.xs
             implicitHeight: 50
             radius: 15
@@ -213,7 +214,7 @@ PageType {
                                     text: String(root.unreadTotal)
                                     color: "white"
                                     font.family: Theme.font.display
-                                    font.pixelSize: 11
+                                    font.pixelSize: Theme.badge.text
                                     font.weight: Theme.font.wExtra
                                 }
                             }
@@ -232,8 +233,6 @@ PageType {
             id: list
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.leftMargin: Theme.space.sm + 2
-            Layout.rightMargin: Theme.space.sm + 2
             clip: true
             spacing: 2
             boundsBehavior: Flickable.StopAtBounds
@@ -378,7 +377,7 @@ PageType {
                                     text: rowWrap.modelData.time
                                     color: Theme.color.text3
                                     font.family: Theme.font.mono
-                                    font.pixelSize: 11
+                                    font.pixelSize: Theme.badge.text
                                     font.weight: Theme.font.wSemibold
                                 }
                                 Rectangle {
@@ -516,7 +515,7 @@ PageType {
     // 1) вообще нет уведомлений
     Column {
         anchors.centerIn: parent
-        width: parent.width - 2 * Theme.space.x3
+        width: page.width
         spacing: Theme.space.md
         visible: root.pushItems.length === 0
 
@@ -554,7 +553,7 @@ PageType {
     // 2) уведомления есть, но фильтр пуст («Всё прочитано», эталон)
     Column {
         anchors.centerIn: parent
-        width: parent.width - 2 * Theme.space.x3
+        width: page.width
         spacing: Theme.space.md
         visible: root.pushItems.length > 0 && root.visibleItems.length === 0
 

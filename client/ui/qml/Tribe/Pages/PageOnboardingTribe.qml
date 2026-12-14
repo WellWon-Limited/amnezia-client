@@ -150,7 +150,7 @@ PageType {
             anchors.verticalCenter: parent.verticalCenter
             text: parent.label
             color: parent.tint
-            font.family: Theme.font.body; font.pixelSize: 10
+            font.family: Theme.font.body; font.pixelSize: Theme.font.micro
             font.weight: Theme.font.wBold
             font.capitalization: Font.AllUppercase
             font.letterSpacing: 0.09 * 10
@@ -297,7 +297,7 @@ PageType {
             ColumnLayout {
                 anchors.fill: parent
                 anchors.topMargin: root.safeTop + Theme.space.lg
-                anchors.leftMargin: Theme.space.xl; anchors.rightMargin: Theme.space.xl
+                anchors.leftMargin: Theme.page.margin(root.width); anchors.rightMargin: Theme.page.margin(root.width)
                 spacing: 0
 
                 BrandHeader { Layout.alignment: Qt.AlignHCenter }
@@ -483,7 +483,7 @@ PageType {
             ColumnLayout {
                 anchors.fill: parent
                 anchors.topMargin: root.safeTop + Theme.space.lg
-                anchors.leftMargin: Theme.space.xl; anchors.rightMargin: Theme.space.xl
+                anchors.leftMargin: Theme.page.margin(root.width); anchors.rightMargin: Theme.page.margin(root.width)
                 spacing: 0
 
                 BrandHeader { Layout.alignment: Qt.AlignHCenter }
@@ -551,7 +551,7 @@ PageType {
             ColumnLayout {
                 anchors.fill: parent
                 anchors.topMargin: root.safeTop + Theme.space.lg
-                anchors.leftMargin: Theme.space.xl; anchors.rightMargin: Theme.space.xl
+                anchors.leftMargin: Theme.page.margin(root.width); anchors.rightMargin: Theme.page.margin(root.width)
                 spacing: 0
 
                 BrandHeader { Layout.alignment: Qt.AlignHCenter }
@@ -642,7 +642,7 @@ PageType {
         visible: opacity > 0
         opacity: (root.screen > 0 && root.backReady) ? 1 : 0
         Behavior on opacity { NumberAnimation { duration: Theme.motion.fast } }
-        x: Theme.space.xl   // отступ слева = как у контента экранов
+        x: Theme.page.margin(root.width)
         y: root.safeTop + Theme.space.md
         width: 38; height: 38
         radius: Theme.radius.md
@@ -662,7 +662,7 @@ PageType {
         id: footer
         anchors.left: parent.left; anchors.right: parent.right
         anchors.bottom: parent.bottom
-        anchors.leftMargin: Theme.space.xl; anchors.rightMargin: Theme.space.xl
+        anchors.leftMargin: Theme.page.margin(root.width); anchors.rightMargin: Theme.page.margin(root.width)
         anchors.bottomMargin: Theme.space.lg + root.safeBottom
         spacing: Theme.space.lg
 

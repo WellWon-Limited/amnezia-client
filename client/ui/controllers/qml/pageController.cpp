@@ -1,4 +1,5 @@
 #include "pageController.h"
+#include <QtMath> // AVPN: round safe insets outwards
 
 #include "ui/utils/converter.h"
 #include "core/utils/errorStrings.h"
@@ -14,6 +15,7 @@
 
 #ifdef Q_OS_ANDROID
     #include "platforms/android/android_controller.h"
+    #include "platforms/android/android_utils.h" // AVPN: current activity configuration
 #endif
 #if defined Q_OS_MAC
     #include "ui/utils/macosUtil.h"
@@ -27,6 +29,10 @@
     #include <QTimer>       // AVPN: отложенный анти-сдвиг окна (см. конструктор)
 extern "C" int avpnSafeAreaTop();
 extern "C" int avpnSafeAreaBottom();
+// AVPN: Dynamic Type, implemented alongside the native insets.
+#include <functional>
+double avpnTextScale();
+void avpnObserveTextScale(QObject *owner, std::function<void()> changed);
 extern "C" void Avpn_resetKeyboardScroll();         // AVPN: сброс авто-сдвига окна (AvpnKeyboardFix.mm)
 extern "C" void Avpn_installKeyboardScrollKiller(); // AVPN: observer UIKeyboard* → сброс на каждом событии
 
@@ -70,9 +76,14 @@ PageController::PageController(ServersController* serversController, SettingsCon
     auto initialPageNavigationBarColor = getInitialPageNavigationBarColor();
     AndroidController::instance()->setNavigationBarColor(initialPageNavigationBarColor);
 
+    // AVPN: read the current Configuration at startup and after settings changes.
+    connect(AndroidController::instance(), &AndroidController::systemFontScaleChanged,
+            this, &PageController::systemFontScaleChanged);
+    connect(AndroidController::instance(), &AndroidController::activityResumed,
+            this, &PageController::systemFontScaleChanged);
     connect(AndroidController::instance(), &AndroidController::imeInsetsChanged, this, [this](int heightDp) {
         m_imeHeight = heightDp;
-        emit imeHeightChanged(heightDp);
+        emit imeHeightChanged(getImeHeight()); // AVPN
         emit safeAreaBottomMarginChanged();
     });
     connect(AndroidController::instance(), &AndroidController::systemBarsInsetsChanged, this, [this](int navBarHeightDp, int statusBarHeightDp) {
@@ -84,6 +95,7 @@ PageController::PageController(ServersController* serversController, SettingsCon
 #endif
 
 #ifdef Q_OS_IOS
+    avpnObserveTextScale(this, [this] { emit systemFontScaleChanged(); }); // AVPN
     // AVPN (Support-чат, 2026-07-10): imeHeight питался ТОЛЬКО с Android (imeInsetsChanged) —
     // на iOS всегда 0, поэтому при клавиатуре навбар не скрывался и iOS выталкивала весь UI
     // (вкл. нижнее меню) вверх. Высота клавиатуры — из QInputMethod::keyboardRectangle
@@ -162,7 +174,7 @@ void PageController::avpnSetImeHeight(int h)
         return;
     const bool wasZero = (m_imeHeight == 0);
     m_imeHeight = h;
-    emit imeHeightChanged(h);
+    emit imeHeightChanged(getImeHeight()); // AVPN
     emit safeAreaBottomMarginChanged();
     // Трекер keyboardLayoutGuide шлёт высоту ПОКАДРОВО — страховочные сбросы взводим
     // только на переходе 0→клавиатура, а не 60 раз в секунду.
@@ -343,22 +355,62 @@ int PageController::getNavigationBarHeight()
 #endif
 }
 
+// AVPN: retain native measurements, including while resizing with the keyboard up.
+void PageController::setContentScale(qreal scale)
+{
+    if (!qIsFinite(scale) || scale <= 0 || qFuzzyCompare(scale, m_contentScale))
+        return;
+    m_contentScale = scale;
+    emit contentScaleChanged();
+    emit safeAreaTopMarginChanged();
+    emit safeAreaBottomMarginChanged();
+    emit imeHeightChanged(getImeHeight());
+    emit imeShiftChanged();
+}
+
+qreal PageController::systemFontScale() const
+{
+#ifdef Q_OS_ANDROID
+    const auto activity = AndroidUtils::getActivity();
+    if (!activity.isValid())
+        return 1;
+    const auto resources = activity.callObjectMethod("getResources", "()Landroid/content/res/Resources;");
+    if (!resources.isValid())
+        return 1;
+    const auto config = resources.callObjectMethod("getConfiguration", "()Landroid/content/res/Configuration;");
+    if (config.isValid()) {
+        const auto scale = config.getField<jfloat>("fontScale");
+        if (scale > 0)
+            return scale;
+    }
+#elif defined(Q_OS_IOS)
+    return avpnTextScale();
+#endif
+    return 1;
+}
+
+
 int PageController::getSafeAreaTopMargin()
 {
 #ifdef Q_OS_ANDROID
     if (isEdgeToEdgeEnabled()) {
         int height = getStatusBarHeight();
         int result = height > 0 ? height : 40;
-        return result;
+        return qCeil(result / m_contentScale); // AVPN
     }
 #endif
 #ifdef Q_OS_IOS
-    return avpnSafeAreaTop(); // AVPN: реальный инсет выреза/Dynamic Island из UIKit
+    return qCeil(avpnSafeAreaTop() / m_contentScale); // AVPN
 #endif
     return 0;
 }
 
 int PageController::getSafeAreaBottomMargin()
+{
+    return qCeil(windowBottomMargin() / m_contentScale); // AVPN
+}
+
+int PageController::windowBottomMargin() // AVPN
 {
 #ifdef Q_OS_ANDROID
     if (isEdgeToEdgeEnabled()) {
@@ -379,7 +431,7 @@ int PageController::getSafeAreaBottomMargin()
 
 int PageController::getImeHeight()
 {
-    return m_imeHeight;
+    return qRound(m_imeHeight / m_contentScale); // AVPN
 }
 
 void PageController::onShowErrorMessage(ErrorCode errorCode)
