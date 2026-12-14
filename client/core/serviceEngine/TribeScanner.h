@@ -28,8 +28,8 @@
 //    internal/kill_switch_exemption shows "host_kill_switch" (the core's hostFailed detail). A poll refused by the service's IPC bounds
 //    (ipc_refused too_large / rate_limited / queue_full, rate_limited) is a skipped round; ipc_refused
 //    shutting_down and every other error are host failures.
-//  - A 404 of /v1/scan/manifest or /v1/scan/token = the server's switch is off: NoScan "scanner_off" (never
-//    the desktop service's text). Suppress new requests until the next config apply.
+//  - A manifest, token, pool or candidates 404 means NoScan "scanner_off". Only a newly advertised
+//    Scanner service ends the hold. Entry points stay visible.
 //  - Every asynchronous reply fed into the machine is bound to the scan that asked (scan id + scan token +
 //    network generation at request time): a stale live-probe result is dropped (its bytes still
 //    accounted); a stale probe-batch reply never touches the current scan - its grants are released at once.
@@ -717,13 +717,13 @@ private:
     static constexpr bool m_enabled = kScanHostOnThisBuild;
     bool m_connectOnOpen = true;
     bool m_returnHome = false;
-    bool m_serverOff = false;   // 404 from a scan endpoint, cleared on config apply
+    bool m_serverOff = false;
+    bool m_scannerOffSeen = false; // Config omitted or disabled Scanner at the 404 or during this hold.
 
     ScanNetwork m_lastNet;
     qint64 m_poolAt = -1;            // when /v1/scan/pool last answered (or was asked); the server allows 60 per hour
     QString m_poolOwner;             // R50 4: scanPoolOwnerTag of the account the pool in force was fetched for
     std::function<QString()> m_deviceToken; // configureApi: the device token now (whose pool is shown and kept)
-    bool m_poolUnsupported = false;  // an older server: no pool endpoint
     // The stub node of every /v1/scan/candidates provider row seen in this run (node id -> SubscriptionNode JSON, no
     // config): the engine keeps only its newest offered stubs (ServiceEngine::kMaxScanOffered), so a row of an early
     // batch is offered again right before its connect (ConnectRow) - a row on the screen can always be tapped.

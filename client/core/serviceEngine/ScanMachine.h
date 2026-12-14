@@ -968,7 +968,7 @@ public:
         now = clock(now);
         ScanStep s;
         const QString scope = scanScopeOf(cc);
-        if (!scanPhaseScanning(m_phase) && slotShown(scope, now)) {
+        if (!scannerOff() && !scanPhaseScanning(m_phase) && slotShown(scope, now)) {
             m_scopeRefused = false;
             // the finished result on the screen is this slot only when it is the stored one (a stopped scan that left
             // the scope's complete result stored is not: the stored one is shown)
@@ -1229,8 +1229,10 @@ private:
         } else {
             adoptNetwork(n, cached, now);
             materializeCurrent();
-            m_phase = ScanPhase::Idle;
-            m_noScanReason.clear();
+            if (!scannerOff()) {
+                m_phase = ScanPhase::Idle;
+                m_noScanReason.clear();
+            }
             m_emptyReason.clear();
             adoptCachedScope(now);
         }
@@ -1270,6 +1272,29 @@ public:
     }
 
     // --- the server's pool and batches (contract 1.14.0) ------------------------------------------------------
+    bool scannerOff() const
+    {
+        return m_phase == ScanPhase::NoScan && m_noScanReason == QLatin1String("scanner_off");
+    }
+
+    // The pool can answer before a scan starts or while one is already probing.
+    ScanStep setScannerOff(bool off, qint64 now)
+    {
+        now = clock(now);
+        ScanStep s;
+        if (off && !scannerOff()) {
+            if (m_phase == ScanPhase::Reach || m_phase == ScanPhase::Data)
+                cancelScan(now, s);
+            m_startedVpn = false; // leave a pending VPN connection alone, as for a manifest failure
+            toNoScan(QStringLiteral("scanner_off"), now, s);
+        } else if (!off && scannerOff()) {
+            m_phase = ScanPhase::Idle;
+            m_noScanReason.clear();
+        }
+        finishStep(s, now);
+        return s;
+    }
+
     // GET /v1/scan/pool (asked by the coordinator when the screen opens): the scope menu's countries and the
     // white-list rows' count over the whole pool, not only what this device's manifest delivered.
     ScanStep poolReady(const ScanPoolView &p, qint64 now)
@@ -1320,8 +1345,7 @@ public:
         return s;
     }
 
-    // No batch (an older server: 404 / invalid answer -> this session falls back for good; transport, rate limit ->
-    // only this scan): the scan runs over the device's own candidates (the local continuation / scope).
+    // A 404 stops the scan. Only invalid or unsupported batches disable the endpoint for the session.
     ScanStep candidatesUnavailable(const QString &requestId, const QString &reason, qint64 apiBytes, qint64 now)
     {
         now = clock(now);
@@ -1330,12 +1354,14 @@ public:
         if (requestId == m_candReqId)
             m_candReqId.clear();
         s.actions << appRequestDone(requestId, apiBytes, now).actions;
-        if (reason == QLatin1String("scanner_off") || reason == QLatin1String("invalid") || reason == QLatin1String("unsupported"))
-            m_serverBatch = ServerBatch::No;
-        if (current) {
+        if (current && reason == QLatin1String("scanner_off")) {
+            toNoScan(reason, now, s);
+        } else if (current) {
+            if (reason == QLatin1String("invalid") || reason == QLatin1String("unsupported"))
+                m_serverBatch = ServerBatch::No;
             // the scope's servers did not come: the scan goes on with the device's own rows of the scope - and with none,
             // nothing is checked: startHost ends it as a scan that could not start (review air-C, D2)
-            m_candFailed = reason == QLatin1String("scanner_off") ? QStringLiteral("scanner_off") : QStringLiteral("candidates_unavailable");
+            m_candFailed = QStringLiteral("candidates_unavailable");
             startHost(now, s);
         }
         finishStep(s, now);
@@ -2872,7 +2898,7 @@ private:
             return;
         // appSideOnlyWhenOpen (plan android-scan-process §3.5): nothing of the app side starts behind a closed screen;
         // nothingToCheck: the live node is not claimed by a scan that had nothing to check.
-        if (m_policy.appSideOnlyWhenOpen && !m_screenOpen)
+        if (scannerOff() || (m_policy.appSideOnlyWhenOpen && !m_screenOpen))
             return;
         if (m_policy.nothingToCheck && m_phase == ScanPhase::NoScan && m_noScanReason == QLatin1String(kScanNothingToCheck))
             return;

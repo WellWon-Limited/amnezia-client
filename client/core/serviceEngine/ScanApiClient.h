@@ -296,8 +296,7 @@ public:
 
     // --- the whole pool (contract 1.14.0) ----------------------------------------------------------------------
     // GET /v1/scan/pool: counts per country / function. ok false: reason scanner_off (404) | not_entitled |
-    // over_quota | rate_limited | unsupported (an older server: 404 is read as the switch, so the caller keeps its
-    // local menu) | transport | invalid.
+    // over_quota | rate_limited | transport | invalid.
     struct Pool {
         bool ok = false;
         QString reason;

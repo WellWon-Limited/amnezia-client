@@ -50,6 +50,9 @@ printf '%s\n' "$open" | grep -q 'TribeScanner.show()' || bad "the page must open
 printf '%s\n' "$open" | grep -qE 'retry\(|connectAndScan\(|open\(true\)|chooseCountry\(' && bad "opening the page must never scan"
 grep -qE '^\s*property string selected: ""' "$PAGE" || bad "the choice must start on «Все страны» (selected: \"\")"
 
+grep -A1 -F 'case "scanner_off":' "$TEXTS" | grep -qF 'action: "retry"' || bad "scanner_off must offer retry"
+grep -qF 'onScannerOffChanged: if (completed && scannerOff) showResult()' "$PAGE" || bad "a pool 404 must show the blocked state"
+
 scan="$(body_of 'function scanSelected(' "$PAGE")"
 take="$(body_of 'function takeSelected(' "$PAGE")"
 printf '%s\n' "$take" | grep -qF 'TribeScanner.chooseCountry(selected)' \

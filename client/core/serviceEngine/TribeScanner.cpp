@@ -30,6 +30,12 @@ namespace avpn {
 
 namespace {
 
+// Recovery evidence only. Scanner entry points are always available on supported builds.
+bool configAdvertisesScannerService()
+{
+    return TuningStore::flag(QStringLiteral("scanner"), false);
+}
+
 // The clock pair (header): monotonic inside the process, forward wall jumps taken, backward ones not.
 class SystemScanClock : public IScanClock
 {
@@ -311,6 +317,12 @@ int TribeScanner::pollsActive() const
 
 void TribeScanner::dispatch(const ScanStep &s)
 {
+    // Only accepted replies put the machine in scanner_off. Snapshot before asking for config.
+    if (!m_serverOff && m_m.scannerOff()) {
+        m_serverOff = true;
+        m_scannerOffSeen = !configAdvertisesScannerService();
+        emit serverSwitchedOff();
+    }
     m_machineWake = s.wakeAtMs; // the latest step describes the machine's current deadlines
     for (const ScanAction &a : s.actions)
         m_queue << a;
@@ -1103,12 +1115,6 @@ void TribeScanner::deliverManifest(const QString &id, const ScanApiClient::Manif
         noteAppPathNow(); // splitPathBudget: the admission below sees the app path as it is now
         dispatch(m_m.manifestReady(in, t));
     } else {
-        if (r.reason == QLatin1String("scanner_off")) {
-            // Block new requests until config is refreshed. The entry stays visible.
-            m_serverOff = true;
-            emitLog(QStringLiteral("scanner endpoint off until config refresh"));
-            emit serverSwitchedOff();
-        }
         QString reason = r.reason;
         if (m_policy.forwardHostReason && reason == QLatin1String("manifest_unavailable") && m_host
             && m_host->availability() == ScanHostAvailability::Unavailable) {
@@ -2127,8 +2133,7 @@ void TribeScanner::doCandidates(const ScanAction &a)
                                   .arg(v.unconnectableProviders.size()).arg(v.upstream.size()));
             self->dispatch(self->m_m.candidatesReady(id, v, r.bytes, self->now()));
         } else {
-            const QString reason = r.status == 404 ? QStringLiteral("unsupported") : r.reason; // the manifest answered: 404 = no endpoint
-            self->dispatch(self->m_m.candidatesUnavailable(id, reason, r.bytes, self->now()));
+            self->dispatch(self->m_m.candidatesUnavailable(id, r.reason, r.bytes, self->now()));
         }
     });
 }
@@ -2137,7 +2142,7 @@ void TribeScanner::doCandidates(const ScanAction &a)
 // over the whole pool. Its few bytes go into the Scanner's ledger like any request outside a scan.
 void TribeScanner::fetchPoolIfStale()
 {
-    if (!m_fetchPoolOnOpen || m_poolUnsupported || m_serverOff || !m_api || !m_api->configured())
+    if (!m_fetchPoolOnOpen || m_serverOff || !m_api || !m_api->configured())
         return;
     const qint64 t = now();
     // R50 4: the pool in force belongs to the account now - else it is not shown and is asked for again at once
@@ -2183,11 +2188,11 @@ void TribeScanner::fetchPoolIfStale()
             self->m_poolOwner = owner;
             self->dispatch(self->m_m.poolReady(
                 scanPoolOnDevice(p.view, !self->m_engine || self->m_engine->providerStubsRunnable()), self->now()));
+        } else {
+            self->m_poolAt = -1; // a failure must not consume the ten-minute freshness window
+            if (p.reason == QLatin1String("scanner_off"))
+                self->dispatch(self->m_m.setScannerOff(true, self->now()));
         }
-        else if (p.status == 404)
-            self->m_poolUnsupported = true;
-        else
-            self->m_poolAt = -1; // ask again at the next open
     });
 }
 
@@ -2254,8 +2259,7 @@ void TribeScanner::open(bool withCheck)
         return;
     }
     if (m_serverOff) {
-        emitLog(QStringLiteral("open: scanner off on the server, nothing requested"));
-        afterStep();
+        show();
         return;
     }
     m_suspendedOpen = false;
@@ -2286,11 +2290,6 @@ void TribeScanner::show()
 {
     if (!m_enabled) {
         emitLog(QStringLiteral("show ignored: scanner switch off"));
-        return;
-    }
-    if (m_serverOff) {
-        emitLog(QStringLiteral("show: scanner off on the server, nothing requested"));
-        afterStep();
         return;
     }
     // Android probe process (lateHostJoin): the page wants the host as open() does - the scan process is bound and the
@@ -2344,8 +2343,10 @@ void TribeScanner::closeScreen()
 void TribeScanner::stop() { dispatch(m_m.stopTapped(now())); }
 void TribeScanner::retry()
 {
-    if (m_serverOff)
-        return; // the server's switch is off: no retry loop of requests
+    if (m_serverOff) {
+        emit serverSwitchedOff(); // ask for config again through the engine's existing throttle
+        return;
+    }
     renewHostWish();  // lateHostJoin: the user's retry renews the wish (no automatic rebind after a loss)
     noteAppPathNow();
     dispatch(m_m.retryTapped(now()));
@@ -2593,7 +2594,14 @@ void TribeScanner::refreshSwitches()
 #ifdef Q_OS_ANDROID
     AndroidScanHost::refreshMode();
 #endif
-    m_serverOff = false; // A refreshed config can have exactly the same Scanner options.
+    if (m_serverOff) {
+        if (!configAdvertisesScannerService()) {
+            m_scannerOffSeen = true;
+        } else if (m_scannerOffSeen) {
+            m_serverOff = false;
+            dispatch(m_m.setScannerOff(false, now()));
+        }
+    }
     const bool coo = scanConnectOnOpenFlag();
     const bool home = TuningStore::flag(QLatin1String(kScannerReturnHomeFlag), false);
     if (coo == m_connectOnOpen && home == m_returnHome)
