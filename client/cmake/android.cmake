@@ -85,8 +85,9 @@ if(APP_ANDROID_MAX_SDK OR AVPN_DEV_TOOLS)
     file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/android/ DESTINATION ${APP_ANDROID_PACKAGE_SOURCE_DIR})
     # The staged copy is made at configure time: any edit under android/ must restage it (review, Sol F3).
     file(GLOB_RECURSE _avpn_android_staged LIST_DIRECTORIES false CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/android/*")
-    list(FILTER _avpn_android_staged EXCLUDE REGEX "/(build|\\.gradle|\\.cxx|__pycache__)/")
+        RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/android" "${CMAKE_CURRENT_SOURCE_DIR}/android/*")
+    list(FILTER _avpn_android_staged EXCLUDE REGEX "(^|/)(build|\\.gradle|\\.cxx|__pycache__)/")
+    list(TRANSFORM _avpn_android_staged PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/android/")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_avpn_android_staged})
 endif()
 
