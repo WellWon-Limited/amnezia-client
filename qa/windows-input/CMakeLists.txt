@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.21)
+project(RestoreInput LANGUAGES CXX)
+find_package(Qt6 6.10.1 EXACT REQUIRED COMPONENTS Widgets)
+add_executable(restore_input acceptance.cpp)
+target_compile_features(restore_input PRIVATE cxx_std_17)
+target_compile_definitions(restore_input PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(restore_input PRIVATE "${CMAKE_BINARY_DIR}/generated")
+target_link_libraries(restore_input PRIVATE Qt6::Widgets user32)
