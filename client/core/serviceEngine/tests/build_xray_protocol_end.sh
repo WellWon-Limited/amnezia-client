@@ -20,6 +20,9 @@ if [[ ${1:-} == --windows ]]; then
     sed -i '' -e 's/Q_OS_MACOS/AVPN_UNUSED_MACOS/g' -e 's/Q_OS_WIN/AVPN_TEST_WIN/g' \
       -e 's/QList<QNetworkInterface>/QList<TestAdapter>/g' -e 's/QNetworkInterface::allInterfaces/TestAdapter::allInterfaces/g' "$source"
   done
+  # Compile the actual VpnConnection callback helpers against our local QtRO service.
+  sed -n '/^void logIpcResult(/,/^} \/\/ namespace/{ /^} \/\/ namespace/!p; }' "$ROOT/client/vpnConnection.cpp" |
+    sed 's/Q_OS_MACOS/AVPN_UNUSED_MACOS/g; s/Q_OS_WIN/AVPN_TEST_WIN/g' > "$GEN/connection_helpers.h"
   INC_WIN=-DAVPN_TEST_WIN
 fi
 QTI=(-F"$QT/lib" -I"$QT/lib/QtCore.framework/Headers" -I"$QT/lib/QtNetwork.framework/Headers"

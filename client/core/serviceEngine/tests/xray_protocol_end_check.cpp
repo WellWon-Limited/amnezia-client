@@ -114,6 +114,7 @@ class FakeService : public IpcInterfaceSource
 public:
     bool createTunOk = true;
     bool failCreateProcess = false;
+    int externalProcess = -1;
     QStringList calls;
     std::function<void(const QString &)> onCall;
     std::vector<std::unique_ptr<FakeProcess>> processes;
@@ -127,6 +128,8 @@ public:
         note("createPrivilegedProcess");
         if (failCreateProcess)
             return -1;
+        if (externalProcess > 0)
+            return externalProcess;
         const int pid = int(processes.size()) + 1;
         processes.push_back(std::make_unique<FakeProcess>());
         hosts.push_back(std::make_unique<QRemoteObjectHost>(QUrl(avpn_test::processUrl(pid))));
@@ -487,15 +490,122 @@ static void ruSplitRoutes(FakeService &svc)
 #else
 #include "core/serviceEngine/DirectSplitList.h"
 
+#include "connection_helpers.h"
+#include <QSemaphore>
+
+// Run the slow process host independently so QtRO's real one-second delivery deadline can expire.
+class SlowProcessHost : public QThread
+{
+public:
+    static constexpr int pid = 4000;
+    QSemaphore ready;
+    bool enabled = false;
+    int kills = 0, closes = 0;
+    void run() override
+    {
+        FakeProcess process;
+        process.onClose = [] { QThread::msleep(2000); };
+        QRemoteObjectHost host{ QUrl(avpn_test::processUrl(pid)) };
+        enabled = host.enableRemoting(&process);
+        ready.release();
+        exec();
+        kills = process.kills;
+        closes = process.closes;
+    }
+};
+
+static void windowsLateAck(FakeService &svc)
+{
+    SlowProcessHost host;
+    host.start();
+    host.ready.acquire();
+    CHECK(host.enabled);
+    svc.externalProcess = host.pid;
+    XrayProtocol proto(protocolConfig());
+    CHECK(proto.start() == ErrorCode::NoError);
+    svc.externalProcess = -1;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    proto.stop();
+    CHECK(elapsed.elapsed() >= 800 && elapsed.elapsed() < 1800);
+    CHECK(proto.connectionState() == Vpn::Disconnected);
+    host.quit();
+    host.wait();
+    CHECK(host.kills == 1 && host.closes == 1);
+}
+
+// A callback must return before a cancel queued by the DNS service can be delivered.
+static void windowsDnsCallback(FakeService &svc)
+{
+    bool cancelled = false;
+    QObject receiver;
+    svc.onCall = [&](const QString &slot) {
+        if (slot == "flushDns")
+            QTimer::singleShot(0, &receiver, [&] { cancelled = true; });
+    };
+    withInterfaceNow([&](QSharedPointer<IpcInterfaceReplica> iface) {
+        logIpcResult(&receiver, iface->flushDns(), "flushed", "failed");
+        CHECK(!cancelled);
+    });
+    CHECK(waitFor([&] { return cancelled; }));
+    svc.onCall = nullptr;
+}
+
+// A pending switch may start as soon as the old protocol's terminal signal arrives.
+static void windowsReplacement(FakeService &svc, bool cancelDuringStop)
+{
+    svc.calls.clear();
+    svc.ipv6Ok = false;
+    XrayProtocol old(protocolConfig()), next(protocolConfig());
+    FakeProcess *tun = startTun(svc, &old);
+    CHECK(tun);
+    if (!tun)
+        return;
+    bool switched = false;
+    QObject::connect(&old, &VpnProtocol::connectionStateChanged, &old, [&](Vpn::ConnectionState state) {
+        if (state != Vpn::Disconnected && state != Vpn::Error)
+            return;
+        withInterfaceNow([&](QSharedPointer<IpcInterfaceReplica> iface) {
+            logIpcResult(&old, iface->flushDns(), "flushed", "failed");
+            logIpcResult(&old, iface->clearSavedRoutes(), "cleared", "failed");
+        });
+        if (!switched) {
+            switched = true;
+            svc.ipv6Ok = true;
+            QTimer::singleShot(0, &next, [&] {
+                stopForReplacement(&old);
+                auto *replacement = startTun(svc, &next);
+                CHECK(replacement);
+                if (replacement)
+                    replacement->writeErr(kStackLine);
+            });
+        }
+    });
+    svc.onCall = [&](const QString &slot) {
+        if (cancelDuringStop && slot == "restoreResolvers") {
+            svc.onCall = nullptr;
+            QTimer::singleShot(0, &old, &XrayProtocol::stop);
+        }
+    };
+    tun->writeErr(kStackLine);
+    CHECK(waitFor([&] { return next.connectionState() == Vpn::Connected; }));
+    svc.onCall = nullptr;
+    CHECK(svc.count("xrayStart") == 2 && svc.count("xrayStop") == 1);
+    CHECK(svc.count("clearSavedRoutes") == 1);
+    CHECK(svc.calls.lastIndexOf("xrayStop") < svc.calls.lastIndexOf("xrayStart"));
+    CHECK(svc.calls.lastIndexOf("clearSavedRoutes") < svc.calls.lastIndexOf("xrayStart"));
+    next.stop();
+}
+
 static void windowsSwitch(FakeService &svc)
 {
     auto cfg = protocolConfig();
     cfg.insert(amnezia::configKey::splitTunnelType, 2);
     cfg.insert(amnezia::configKey::splitTunnelSites, QJsonArray{ "95.167.0.0/16" });
     for (QString step : QStringList{ "updateResolvers", "routeAddList", "enablePeerTraffic", "status",
-                                     "Disconnected", "restoreResolvers", "close", "ipv6Failure", "connected" }) {
+                                     "restoreResolvers", "close", "ipv6Failure", "connected" }) {
         svc.calls.clear();
-        svc.ipv6Ok = step != "Disconnected" && step != "restoreResolvers" && step != "close" && step != "ipv6Failure";
+        svc.ipv6Ok = step != "restoreResolvers" && step != "close" && step != "ipv6Failure";
         avpn::RuSplitAppliedStore::reset();
         TestAdapter::lookups = 0;
         XrayProtocol proto(cfg);
@@ -505,21 +615,21 @@ static void windowsSwitch(FakeService &svc)
             return;
         if (step == "close")
             tun->onClose = [&] { QTimer::singleShot(0, &proto, &XrayProtocol::stop); };
-        // A switch during a service reply, or a stop delivered directly by Disconnected.
+        // A switch during a service reply.
         svc.onCall = [&](const QString &slot) {
             if (slot == step) {
                 svc.onCall = nullptr;
                 QTimer::singleShot(0, &proto, &XrayProtocol::stop);
             }
         };
-        QObject::connect(&proto, &VpnProtocol::connectionStateChanged, &proto, [&](Vpn::ConnectionState state) {
-            if (state == Vpn::Disconnected && step == "Disconnected")
-                proto.stop();
-        });
+        QList<Vpn::ConnectionState> states;
+        QObject::connect(&proto, &VpnProtocol::connectionStateChanged, &proto,
+                         [&](Vpn::ConnectionState state) { states.append(state); });
         tun->writeErr(kStackLine);
         CHECK(waitFor([&] { return proto.connectionState() != Vpn::Unknown; }));
         svc.onCall = nullptr;
         if (step == "ipv6Failure") {
+            CHECK(states == QList<Vpn::ConnectionState>{ Vpn::Error });
             CHECK(proto.connectionState() == Vpn::Error && proto.lastError() == ErrorCode::InternalError);
         } else if (step == "connected") {
             CHECK(proto.connectionState() == Vpn::Connected && svc.count("status") == 1);
@@ -548,6 +658,10 @@ int main(int argc, char **argv)
 
 #ifdef AVPN_TEST_WIN
     windowsSwitch(svc);
+    windowsDnsCallback(svc);
+    windowsReplacement(svc, true);
+    windowsReplacement(svc, false);
+    windowsLateAck(svc);
 #else
     destroyedInFailurePath(svc, "E1 routing setup failed", [](FakeProcess *tun) { tun->writeErr(kStackLine); }, true);
     destroyedInFailurePath(

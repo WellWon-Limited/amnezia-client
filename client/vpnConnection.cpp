@@ -54,10 +54,10 @@ namespace {
 // ever spun inside a protocol's callback, so a protocol is destroyed only by a command event of its own
 // (connectToVpn / disconnectFromVpn), never under its own stack. The requests go out in the same order as before
 // (the service handles them in order); only their results are logged when they come.
-// macOS only (the platform where it was measured); the other desktops keep upstream's waits.
+// AVPN: Windows uses the same nonblocking callback path. A cancel during flushDns could release the protocol.
 void logIpcResult(QObject *ctx, QRemoteObjectPendingReply<bool> reply, const char *ok, const char *failed)
 {
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
     auto *watcher = new QRemoteObjectPendingCallWatcher(reply, ctx);
     QObject::connect(watcher, &QRemoteObjectPendingCallWatcher::finished, ctx,
                      [ok, failed](QRemoteObjectPendingCallWatcher *call) {
@@ -76,13 +76,13 @@ void logIpcResult(QObject *ctx, QRemoteObjectPendingReply<bool> reply, const cha
 #endif
 }
 
-// The service's interface for the protocol callbacks. macOS: as it is now, never waited for - IpcClient::Interface()
+// The service's interface for the protocol callbacks. macOS and Windows: as it is now, never waited for - IpcClient::Interface()
 // calls waitForSource, which spins an event loop while the service restarts (review M1: the same door); a service that
 // is not up gets nothing, as after upstream's 1 s wait. Other desktops: upstream's IpcClient::withInterface.
 template <typename Func>
 void withInterfaceNow(Func func)
 {
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
     const QSharedPointer<IpcInterfaceReplica> iface = IpcClient::InterfaceIfReady();
     if (iface.isNull()) {
         qWarning() << "VpnConnection::onConnectionStateChanged: the service is not running - nothing sent";
@@ -93,6 +93,16 @@ void withInterfaceNow(Func func)
     IpcClient::withInterface(func);
 #endif
 }
+#ifdef Q_OS_WIN
+// AVPN: failSession has already ended this Xray and Error queued its route cleanup. Do not
+// turn replacing it into a second Disconnected callback (the controller only masks its signal).
+void stopForReplacement(VpnProtocol *protocol)
+{
+    if (dynamic_cast<XrayProtocol *>(protocol) && protocol->connectionState() == Vpn::Error)
+        return;
+    protocol->stop();
+}
+#endif
 } // namespace
 #endif
 
@@ -365,7 +375,12 @@ void VpnConnection::addSitesRoutes(const QString &gw, amnezia::RouteMode mode)
     }
     ips.removeDuplicates();
 
+#ifdef Q_OS_WIN
+    // AVPN: this can also run inline in the Connected callback.
+    withInterfaceNow([&](QSharedPointer<IpcInterfaceReplica> iface) {
+#else
     IpcClient::withInterface([&](QSharedPointer<IpcInterfaceReplica> iface) {
+#endif
         iface->routeAddList(gw, ips);
     });
 
@@ -483,7 +498,11 @@ void VpnConnection::connectToVpn(const QString &serverId, DockerContainer contai
         // лишний цикл протокола). Глотаем ТОЛЬКО это синхронное эхо (флаг строго вокруг вызовов);
         // любой асинхронный Disconnected по-прежнему доходит.
         m_swallowTransitionalDisconnected = true;
+#ifdef Q_OS_WIN
+        stopForReplacement(m_vpnProtocol.data()); // AVPN
+#else
         m_vpnProtocol->stop();
+#endif
         m_vpnProtocol.reset();
         m_swallowTransitionalDisconnected = false;
     }

@@ -217,7 +217,13 @@ void XrayProtocol::stop()
 // outlived the teardown (its IPC waits run the event loop; a disconnect delivered there destroys the protocol).
 void XrayProtocol::failSession(ErrorCode error)
 {
+#ifdef Q_OS_WIN
+    // AVPN: Error already confirms the stop on desktop. Disconnected would release a switch and
+    // run route cleanup a second time when Error follows it.
+    if (endSession(false))
+#else
     if (endSession(true))
+#endif
         setLastError(error);
 }
 
@@ -275,6 +281,30 @@ bool XrayProtocol::endSession(bool reportDisconnected)
 
     const QPointer<XrayProtocol> self(this);
     if (tearDown) {
+#ifdef Q_OS_WIN
+        // AVPN: all five calls affect the service's current session. Queue them in order on the
+        // same replica before processing any events, including a stop that releases a pending switch.
+        // After that point this owner can only observe replies, never stop the replacement.
+        if (const auto iface = IpcClient::InterfaceIfReady()) {
+            auto disableKillSwitch = iface->disableKillSwitch();
+            auto startRoutingIpv6 = iface->StartRoutingIpv6();
+            auto restoreResolvers = iface->restoreResolvers();
+            auto deleteTun = iface->deleteTun(tunName);
+            auto xrayStop = iface->xrayStop();
+            if (!xrayStop.waitForFinished() || !xrayStop.returnValue())
+                qWarning() << "Failed to stop xray";
+            if (!disableKillSwitch.returnValue())
+                qWarning() << "Failed to disable killswitch";
+            if (!startRoutingIpv6.returnValue())
+                qWarning() << "Failed to start routing ipv6";
+            if (!restoreResolvers.returnValue())
+                qWarning() << "Failed to restore resolvers";
+            if (!deleteTun.returnValue())
+                qWarning() << "Failed to delete tun";
+        } else {
+            qWarning() << "XrayProtocol: service unavailable during stop";
+        }
+#else
         IpcClient::withInterface([](QSharedPointer<IpcInterfaceReplica> iface) {
             auto disableKillSwitch = iface->disableKillSwitch();
             if (!disableKillSwitch.waitForFinished() || !disableKillSwitch.returnValue())
@@ -296,6 +326,7 @@ bool XrayProtocol::endSession(bool reportDisconnected)
             if (!xrayStop.waitForFinished() || !xrayStop.returnValue())
                 qWarning() << "Failed to stop xray";
         });
+#endif
         if (!self)
             return false; // AVPN: destroyed by a call the waits above delivered
     }
