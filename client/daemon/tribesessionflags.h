@@ -12,6 +12,7 @@ namespace avpn {
 // activate-message keys
 inline constexpr const char *kSessionKeyNetworkWatch = "tribeNetworkWatch";
 inline constexpr const char *kSessionKeyTunnelCrashRecover = "tribeTunnelCrashRecover";
+inline constexpr const char *kSessionKeyOrphanWatch = "tribeOrphanWatch"; // F9, orphanwatchpolicy.h
 
 // The server switch behind each key on this build's platform; nullptr = the platform has no such behaviour.
 inline const char *networkWatchFlagKey()
@@ -32,11 +33,24 @@ inline const char *tunnelCrashRecoverFlagKey()
 #endif
 }
 
+// F9: the daemon watches the session while no app is attached (orphanwatchpolicy.h). macOS daemon build and Windows.
+inline const char *orphanWatchFlagKey()
+{
+#if defined(Q_OS_WIN) || defined(MZ_WINDOWS)
+    return "orphan_watch_windows";
+#elif (defined(Q_OS_MACOS) || defined(MZ_MACOS)) && !defined(MACOS_NE)
+    return "orphan_watch_macos";
+#else
+    return nullptr;
+#endif
+}
+
 struct TribeSessionFlags {
     bool networkWatch = false; // windowsnetworkpolicy.h: physical default route + paired resume
     // windowsdaemon.cpp: a crash of the tunnel service is named to the app (ERROR_TUNNEL_SERVICE_CRASHED); off = the
     // generic ERROR_FATAL of the code before, so the daemon-to-app message stays as it was.
     bool tunnelCrashRecover = false;
+    bool orphanWatch = false;  // orphanwatchpolicy.h: the session without an app
 };
 
 inline TribeSessionFlags parseTribeSessionFlags(const QJsonObject &obj)
@@ -44,6 +58,7 @@ inline TribeSessionFlags parseTribeSessionFlags(const QJsonObject &obj)
     TribeSessionFlags f;
     f.networkWatch = obj.value(QLatin1String(kSessionKeyNetworkWatch)).toBool(false);
     f.tunnelCrashRecover = obj.value(QLatin1String(kSessionKeyTunnelCrashRecover)).toBool(false);
+    f.orphanWatch = obj.value(QLatin1String(kSessionKeyOrphanWatch)).toBool(false);
     return f;
 }
 
@@ -57,6 +72,8 @@ void insertTribeSessionFlags(QJsonObject &json, ReadFlag readFlag)
         json.insert(QLatin1String(kSessionKeyNetworkWatch), true);
     if (const char *k = tunnelCrashRecoverFlagKey(); k && readFlag(k))
         json.insert(QLatin1String(kSessionKeyTunnelCrashRecover), true);
+    if (const char *k = orphanWatchFlagKey(); k && readFlag(k))
+        json.insert(QLatin1String(kSessionKeyOrphanWatch), true);
 }
 
 } // namespace avpn

@@ -163,9 +163,9 @@ void WindowsNetworkWatcher::startRouteWatch() {
 
 void WindowsNetworkWatcher::routeNotified() { m_routeDebounce.start(); }
 
-void WindowsNetworkWatcher::evaluateRoutes() {
-  // The state follows the physical route with or without a session; only the report needs the session's switch
-  // (windowsnetworkpolicy.h routeWatchStep). Reading the table changes nothing the switch-off path does.
+// AVPN (F8/F9): the physical default route key of this moment (windowsnetworkpolicy.h); "" = none. readOk (optional):
+// false when the route table could not be read (the key is then "" but means nothing).
+QString avpn::windowsPhysicalDefaultRouteKey(bool* readOkOut) {
   QList<avpn::DefaultRouteRow> rows;
   PMIB_IPFORWARD_TABLE2 table = nullptr;
   const bool readOk = GetIpForwardTable2(AF_INET, &table) == NO_ERROR && table;
@@ -203,7 +203,17 @@ void WindowsNetworkWatcher::evaluateRoutes() {
   NET_LUID own = {};
   const quint64 ownLuid =
       ConvertInterfaceAliasToLuid(kOwnTunnelAlias, &own) == NO_ERROR ? own.Value : 0;
-  const QString key = readOk ? avpn::physicalDefaultRouteKey(rows, ownLuid) : QString();
+  if (readOkOut) {
+    *readOkOut = readOk;
+  }
+  return readOk ? avpn::physicalDefaultRouteKey(rows, ownLuid) : QString();
+}
+
+void WindowsNetworkWatcher::evaluateRoutes() {
+  // The state follows the physical route with or without a session; only the report needs the session's switch
+  // (windowsnetworkpolicy.h routeWatchStep). Reading the table changes nothing the switch-off path does.
+  bool readOk = false;
+  const QString key = avpn::windowsPhysicalDefaultRouteKey(&readOk);
   if (avpn::routeWatchStep(m_routeWatch, readOk, key, avpn::tribeDaemonSessionNetworkWatch())) {
     logger.info() << "physical default route changed - network change";
     emit networkChanged(QStringLiteral("route:") + key);

@@ -161,4 +161,11 @@ inline bool powerEventWakes(PowerPairState &st, quint32 event, bool pairedRule)
     }
 }
 
+#if defined(_WIN32)
+// The live reading (IP Helper), implemented in windowsnetworkwatcher.cpp - service only. Used by the network watcher
+// (F8) and by WireguardUtilsWindows::physicalUplinkState for the orphan watch (F9).
+// readOk (optional): false when the route table could not be read.
+QString windowsPhysicalDefaultRouteKey(bool *readOk = nullptr);
+#endif
+
 } // namespace avpn

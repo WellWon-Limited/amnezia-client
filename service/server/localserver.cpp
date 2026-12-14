@@ -9,6 +9,8 @@
 #include <QSharedPointer>
 #include <QString>
 
+#include <memory> // AVPN (F9): std::make_shared in newConnection (all platforms)
+
 #include "ipc.h"
 #include "killswitch.h"
 #include "logger.h"
@@ -157,7 +159,23 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
 
     QObject::connect(m_server.data(), &QLocalServer::newConnection, this, [this]() {
         qDebug() << "LocalServer new connection";
-        m_serverNode.addHostSideConnection(m_server->nextPendingConnection());
+        QLocalSocket *socket = m_server->nextPendingConnection();
+        if (!socket)
+            return;
+        // AVPN (F9, client/daemon/orphanwatchpolicy.h): an app process is connected to the service - the daemon's
+        // watch of a session without an app waits while any such connection is open. The app keeps this connection
+        // for its whole run (IpcClient), also when it adopted a daemon session without a daemon socket of its own.
+        avpn::tribeDaemonAppAttached(true);
+        auto released = std::make_shared<bool>(false);
+        auto release = [released]() {
+            if (!*released) {
+                *released = true;
+                avpn::tribeDaemonAppAttached(false);
+            }
+        };
+        QObject::connect(socket, &QLocalSocket::disconnected, this, release);
+        QObject::connect(socket, &QObject::destroyed, this, release);
+        m_serverNode.addHostSideConnection(socket);
 
         if (!m_isRemotingEnabled) {
             m_isRemotingEnabled = true;

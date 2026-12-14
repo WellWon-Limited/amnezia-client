@@ -46,6 +46,7 @@ class InterfaceConfig {
   bool m_killSwitchEnabled;
   bool m_tribeNetworkWatch = false; // AVPN (F8): server switch network_watch_windows for this session (tribesessionflags.h)
   bool m_tribeTunnelCrashRecover = false; // AVPN (F8): server switch tunnel_crash_recover_windows (tribesessionflags.h)
+  bool m_tribeOrphanWatch = false;  // AVPN (F9): server switch orphan_watch_macos / _windows (orphanwatchpolicy.h)
 #if defined(MZ_ANDROID) || defined(MZ_IOS)
   QString m_installationId;
 #endif
