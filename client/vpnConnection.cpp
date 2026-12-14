@@ -235,7 +235,11 @@ void VpnConnection::onConnectionStateChanged(Vpn::ConnectionState state)
     // macOS и Windows: там ветка «не-AWG» — чистый шум (RouterMac::routeAdd / RouterWin::routeAddList
     // отвергают пустой шлюз, routeDeleteList с пустым шлюзом ничего не удаляет; маршруты байпаса
     // ставит демон — монитор на macOS, bulk-окно §15 на Windows). Linux не трогаем без замера.
-#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+#ifdef Q_OS_WIN
+    // AVPN: the selected default can use a different protocol from the live tunnel.
+    if (m_connectContainer != DockerContainer::None)
+        container = m_connectContainer;
+#elif defined(Q_OS_MACOS)
     if (container == DockerContainer::None)
         container = m_connectContainer;
 #endif

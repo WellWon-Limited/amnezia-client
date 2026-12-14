@@ -371,15 +371,34 @@ ErrorCode InstallController::validateAndPrepareConfig(const QString &serverId)
 
 void InstallController::validateConfig(const QString &serverId)
 {
+#ifdef Q_OS_WIN
+    validateConfigFor(serverId, {});
+}
+
+// AVPN: bind the result to this worker, even if a manual validation overlaps it.
+void InstallController::validateConfigFor(const QString &serverId, std::function<void(bool)> complete)
+{
+#endif
     QFuture<ErrorCode> future = QtConcurrent::run([this, serverId]() {
         return validateAndPrepareConfig(serverId);
     });
 
     auto *watcher = new QFutureWatcher<ErrorCode>(this);
+#ifdef Q_OS_WIN
+    connect(watcher, &QFutureWatcher<ErrorCode>::finished, this, [this, watcher, complete]() {
+#else
     connect(watcher, &QFutureWatcher<ErrorCode>::finished, this, [this, watcher]() {
+#endif
         ErrorCode errorCode = watcher->result();
         watcher->deleteLater();
 
+#ifdef Q_OS_WIN
+        if (complete) {
+            if (errorCode != ErrorCode::NoError)
+                emit validationErrorOccurred(errorCode);
+            return complete(errorCode == ErrorCode::NoError);
+        }
+#endif
         if (errorCode == ErrorCode::NoError) {
             emit configValidated(true);
             return;

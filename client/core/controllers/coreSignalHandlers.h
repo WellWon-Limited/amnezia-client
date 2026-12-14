@@ -43,6 +43,9 @@ private:
     void initUpdateFoundHandler();
 
     CoreController* m_coreController;
+#ifdef Q_OS_WIN
+    quint64 m_restoreRequest = 0; // AVPN: invalidate a pending profile validation without affecting manual connects.
+#endif
 };
 
 #endif // CORESIGNALHANDLERS_H

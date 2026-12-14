@@ -438,6 +438,9 @@ void SecureServersRepository::setDefaultServer(const QString &serverId)
         return;
     }
 
+#ifdef Q_OS_WIN
+    emit defaultServerRequested(); // AVPN: the saved profile being restored may differ from this default.
+#endif
     if (m_defaultServerId == serverId) {
         return;
     }

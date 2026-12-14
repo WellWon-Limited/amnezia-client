@@ -492,6 +492,68 @@ static void ruSplitRoutes(FakeService &svc)
 
 #include "connection_helpers.h"
 #include <QSemaphore>
+#include <QHostInfo>
+#include <optional>
+#include "core/utils/containers/containerUtils.h"
+#include "core/utils/serverConfigUtils.h"
+#include "awg.h"
+
+struct RouteSession : QObject {
+    struct Config { DockerContainer defaultContainer; };
+    DockerContainer m_connectContainer, preferred;
+    RouteSession *m_serversRepository = this, *m_appSettingsRepository = this;
+    QString selected = "B";
+    QString defaultServerId() const { return selected; }
+    auto serverKind(const QString &) const { return serverConfigUtils::Native; }
+    std::optional<Config> nativeConfig(const QString &id) const { CHECK(id == selected); return Config{preferred}; }
+    std::optional<Config> selfHostedAdminConfig(const QString &) const { return {}; }
+    std::optional<Config> selfHostedUserConfig(const QString &) const { return {}; }
+    std::optional<Config> apiV2Config(const QString &) const { return {}; }
+    bool isSitesSplitTunnelingEnabled() const { return true; }
+    RouteMode routeMode() const { return RouteMode::VpnOnlyForwardSites; }
+    QVariantMap vpnSites(RouteMode mode) const { CHECK(mode == routeMode()); return {{"203.0.113.42", QVariant()}}; }
+    using SecureAppSettingsRepository = RouteSession;
+    static QStringList siteIpList(const QVariant &) { CHECK(false); return {}; }
+    void addVpnSite(RouteMode, const QString &, const QStringList &) { CHECK(false); }
+    QString remoteAddress() const { return "192.0.2.10"; }
+    QJsonObject m_vpnConfiguration = protocolConfig();
+    QSharedPointer<VpnProtocol> m_vpnProtocol;
+#include "routes.h"
+};
+
+static void windowsProfileRoutes(FakeService &svc)
+{
+    struct AwgStub : VpnProtocol {
+        using VpnProtocol::VpnProtocol;
+        ErrorCode start() override { return ErrorCode::NoError; }
+        void stop() override {}
+    };
+    CHECK(waitFor([] { return !IpcClient::InterfaceIfReady().isNull(); }));
+    for (auto actual : {DockerContainer::Xray, DockerContainer::Awg, DockerContainer::None}) {
+        RouteSession session;
+        session.m_connectContainer = actual;
+        session.preferred = actual == DockerContainer::Xray ? DockerContainer::Awg : DockerContainer::Xray;
+        session.m_vpnConfiguration.insert(configKey::splitTunnelType, int(session.routeMode()));
+        if (actual == DockerContainer::Awg)
+            session.m_vpnProtocol = QSharedPointer<AwgStub>::create(session.m_vpnConfiguration);
+        else
+            session.m_vpnProtocol = QSharedPointer<XrayProtocol>::create(session.m_vpnConfiguration);
+        svc.calls.clear();
+        svc.routeAdds.clear();
+        session.onConnectionStateChanged(Vpn::Connected);
+        CHECK(waitFor([&] { return svc.count("flushDns") == 1; }));
+        if (actual == DockerContainer::Awg) {
+            CHECK(!waitFor([&] { return !svc.routeAdds.isEmpty(); }, 1300));
+            CHECK(svc.count("routeDeleteList") == 0);
+        } else {
+            CHECK(waitFor([&] { return svc.routeAdds.size() == 2; }));
+            const QString gw = protocols::xray::defaultLocalAddr;
+            CHECK(svc.routeAdds.value(0) == qMakePair(gw, QStringList({"1.1.1.1", "1.0.0.1"})));
+            CHECK(svc.routeAdds.value(1) == qMakePair(gw, QStringList({"203.0.113.42"})));
+        }
+        CHECK(session.selected == "B");
+    }
+}
 
 // Run the slow process host independently so QtRO's real one-second delivery deadline can expire.
 class SlowProcessHost : public QThread
@@ -839,6 +901,7 @@ int main(int argc, char **argv)
 #ifdef AVPN_TEST_WIN
     windowsSwitch(svc);
     windowsDnsCallback(svc);
+    windowsProfileRoutes(svc);
     windowsReplacement(svc, true);
     windowsReplacement(svc, false);
     windowsQueuedDisconnect(svc);

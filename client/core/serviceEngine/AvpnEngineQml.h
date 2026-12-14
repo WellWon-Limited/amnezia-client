@@ -733,6 +733,7 @@ public:
     void savedProfileRequested(const QString &serverId);
     // This start is the first of a newer version and the person's last state was "VPN on" (RestoreAfterUpdate.h).
     bool updateRestoreExpected() const { return m_updateRestoreExpected; }
+    bool startupIntentUnchanged() const { return m_intentSerial == 0; }
 #endif
     // Orb tap: decideOrbTap (start / stop / ignored, journaled as orb_tap); programmatic
     // start()/stop() calls (Doctor, rotation) do not go through the policy.

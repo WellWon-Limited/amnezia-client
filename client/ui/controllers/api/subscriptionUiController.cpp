@@ -676,11 +676,18 @@ void SubscriptionUiController::emitCaptchaUpdateSuccess()
     const bool wasSubscriptionExpired = m_captchaState.wasSubscriptionExpired;
     const bool reloadServiceConfig = m_captchaState.reloadServiceConfig;
     const QString newCountryName = m_captchaState.newCountryName;
+#ifdef Q_OS_WIN
+    const auto complete = m_captchaState.restoreCompletion; // AVPN: snapshot before dismissing the dialog.
+#endif
 
     m_captchaState.isPending = false;
     emit captchaFlowDismissRequested();
 
     if (fromValidateConfig) {
+#ifdef Q_OS_WIN
+        if (complete)
+            return complete(true);
+#endif
         emit configValidated(true);
         return;
     }
@@ -720,6 +727,14 @@ void SubscriptionUiController::validateConfig()
         return;
     }
 
+#ifdef Q_OS_WIN
+    validateConfigFor(serverId, {});
+}
+
+// AVPN: keep the original refresh logic and carry the caller across a captcha challenge.
+void SubscriptionUiController::validateConfigFor(const QString &serverId, std::function<void(bool)> complete)
+{
+#endif
     bool hasInstalledContainers = m_serversController->hasInstalledContainers(serverId);
 
     SubscriptionController::CaptchaInfo captchaInfo;
@@ -735,9 +750,16 @@ void SubscriptionUiController::validateConfig()
         m_captchaState.isConnectEvent = true;
         m_captchaState.updateProtocolData = usedProtocolData;
         m_captchaState.isPending = true;
+#ifdef Q_OS_WIN
+        m_captchaState.restoreCompletion = complete;
+#endif
 
         emit captchaRequired(captchaInfo.captchaId, captchaInfo.captchaImageBase64,
                              captchaInfo.hint.isEmpty() ? tr("Enter the digits from the image to continue") : captchaInfo.hint);
+#ifdef Q_OS_WIN
+        if (complete)
+            return; // AVPN: still pending, not a terminal failure.
+#endif
         emit configValidated(false);
         return;
     }
@@ -748,9 +770,17 @@ void SubscriptionUiController::validateConfig()
         } else {
             emit errorOccurred(errorCode);
         }
+#ifdef Q_OS_WIN
+        if (complete)
+            return complete(false);
+#endif
         emit configValidated(false);
         return;
     }
+#ifdef Q_OS_WIN
+    if (complete)
+        return complete(true);
+#endif
     emit configValidated(true);
 }
 

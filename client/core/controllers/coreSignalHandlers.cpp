@@ -6,6 +6,7 @@
 #ifdef AVPN_ENGINE_ENABLED
     #include "core/serviceEngine/AvpnDeepLinkBridge.h" // AVPN: Android-диплинки Tribe → мост (не импорт)
 #ifdef Q_OS_WIN
+    #include <QPointer> // AVPN
     #include "core/serviceEngine/AvpnEngineQml.h" // AVPN: the tray and the orb share one stop.
     #include "core/serviceEngine/RestoreAfterUpdate.h" // AVPN
     #include "core/serviceEngine/TuningStore.h" // AVPN
@@ -266,6 +267,12 @@ void CoreSignalHandlers::initAutoConnectHandler()
     connect(m_coreController->m_connectionController, &ConnectionController::openConnectionRequested,
             engine, &avpn::AvpnEngineQml::savedProfileRequested);
 
+    // AVPN: a new manual request takes precedence even before its own validation completes.
+    const auto cancelRestore = [this]() { ++m_restoreRequest; };
+    connect(m_coreController->m_serversRepository, &SecureServersRepository::defaultServerRequested, this, cancelRestore);
+    connect(m_coreController->m_connectionUiController, &ConnectionUiController::prepareConfig, this, cancelRestore);
+    connect(m_coreController->m_connectionController, &ConnectionController::closeConnectionRequested, this, cancelRestore);
+
     auto *servers = m_coreController->m_serversController;
     const auto owner = avpn::startupOwner(m_coreController->m_settingsUiController->isAutoConnectEnabled(),
                                           servers->getDefaultServerId(), engine->updateRestoreExpected());
@@ -278,9 +285,25 @@ void CoreSignalHandlers::initAutoConnectHandler()
                 engine->start();
                 return;
             }
-            if (servers->indexOfServerId(serverId) < 0)
+            const auto request = ++m_restoreRequest;
+            if (servers->indexOfServerId(serverId) < 0
+                || m_coreController->m_connectionController->isConnectionSupported(serverId) != ErrorCode::NoError)
                 return;
-            ui->openConnectionTo(serverId); // the default server stays the person's choice (836)
+
+            // AVPN: keep background validation separate from the default profile's Preparing state and signals.
+            const auto complete = [self = QPointer<CoreSignalHandlers>(this), engine, servers, ui, serverId, request](bool valid) {
+                if (!self || self->m_restoreRequest != request)
+                    return;
+                ++self->m_restoreRequest;
+                if (valid && engine->startupIntentUnchanged() && !ui->isConnected() && !ui->isConnectionInProgress()
+                    && servers->indexOfServerId(serverId) >= 0)
+                    ui->openConnectionTo(serverId);
+            };
+            const auto kind = m_coreController->m_serversRepository->serverKind(serverId);
+            if (serverConfigUtils::isApiV2Subscription(kind) || serverConfigUtils::isLegacyApiSubscription(kind))
+                m_coreController->m_subscriptionUiController->validateConfigFor(serverId, complete);
+            else
+                m_coreController->m_installUiController->validateConfigFor(serverId, complete);
         });
         return;
     }

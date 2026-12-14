@@ -31,6 +31,7 @@ public:
     }
     static QPair<QString, QNetworkInterface> getGatewayAndIface() { return { testGateway(), QNetworkInterface() }; }
 #ifdef AVPN_TEST_WIN
+    static bool checkIpSubnetFormat(const QString &ip) { return !QHostAddress(ip).isNull(); }
     static int AdapterIndexTo(const QHostAddress &) { return 3; }
 #else
     static int AdapterIndexTo(const QHostAddress &) { return -1; }

@@ -6,6 +6,9 @@
 #include <QScopedPointer>
 #include <QSharedPointer>
 #include <QProcess>
+#ifdef Q_OS_WIN
+#include <functional> // AVPN
+#endif
 
 #include "core/utils/containerEnum.h"
 #include "core/utils/containers/containerUtils.h"
@@ -86,6 +89,9 @@ public:
     ErrorCode validateAndPrepareConfig(const QString &serverId);
 
     void validateConfig(const QString &serverId);
+#ifdef Q_OS_WIN
+    void validateConfigFor(const QString &serverId, std::function<void(bool)> complete); // AVPN
+#endif
 
     void addEmptyServer(const ServerCredentials &credentials);
 

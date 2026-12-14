@@ -25,6 +25,10 @@ windows_source "$SRC/AvpnIntentBridge.cpp" > "$SHIM/bridge"
 windows_source "$CLIENT/ui/utils/systemTrayNotificationHandler.cpp" > "$SHIM/tray"
 windows_source "$CLIENT/core/controllers/coreSignalHandlers.cpp" > "$SHIM/core"
 windows_source "$CLIENT/amneziaApplication.cpp" > "$SHIM/app"
+windows_source "$CLIENT/ui/controllers/api/subscriptionUiController.cpp" > "$SHIM/subscription"
+windows_source "$CLIENT/core/controllers/selfhosted/installController.cpp" > "$SHIM/install"
+sed -n '/^bool isLegacyApiSubscription(/,/^}/p; /^bool isApiV2Subscription(/,/^}/p' "$CLIENT/core/utils/serverConfigUtils.cpp" > "$SHIM/kinds.inc"
+sed -n '/^    bool startupIntentUnchanged()/p' "$SRC/AvpnEngineQml.h" > "$SHIM/intent.inc"
 python3 - "$SHIM" > "$SHIM/windows_handlers.inc" <<'PY'
 import re, sys
 from pathlib import Path
@@ -52,6 +56,15 @@ assert "observeSavedProfile(state, serverId);" in facade
 assert 'emit updateRestoreRequested(intent.value(QStringLiteral("AvpnIntent/serverId")).toString());' in facade
 assert "noteUserStart();" in body("facade", "void AvpnEngineQml::start(")
 assert "m_pendingProfileId.clear();" in body("facade", "void AvpnEngineQml::noteIntentChange(")
+assert "++m_intentSerial;" in body("facade", "void AvpnEngineQml::noteIntentChange(")
+assert "noteIntentChange();" in body("facade", "void AvpnEngineQml::stopSession(")
+for signal in ("defaultServerRequested", "prepareConfig", "closeConnectionRequested"):
+    assert "::" + signal + ", this, cancelRestore)" in startup
+subscription = body("subscription", "void SubscriptionUiController::validateConfigFor(")
+assert "validateAndUpdateConfig(serverId," in subscription and "getDefaultServerId" not in subscription
+assert "m_captchaState.restoreCompletion = complete;" in subscription
+assert "return complete(true);" in body("subscription", "void SubscriptionUiController::emitCaptchaUpdateSuccess(")
+assert "validateAndPrepareConfig(serverId)" in body("install", "void InstallController::validateConfigFor(")
 assert "noteUserStart(false);" in body("facade", "void AvpnEngineQml::startForDiagnostics(")
 assert "Avpn_recordGuiIntent" not in body("facade", "void AvpnEngineQml::stopSession(")
 assert re.search(r"if \(recordIntent\)\s*Avpn_recordGuiIntent\(true\);", body("facade", "void AvpnEngineQml::noteUserStart("))
@@ -61,8 +74,12 @@ with (src / "windows_startup.inc").open("w") as out:
                          ("facade", "AvpnEngineQml::observeSavedProfile")]:
         code = body(file, "void " + method + "(")
         print(code.replace("AvpnEngineQml::", "").replace("Vpn::ConnectionState", "Nat").replace("QSettings settings;", ""), file=out)
+    print('#include "intent.inc"', file=out)
+    print(body("facade", "void AvpnEngineQml::stop(").replace("AvpnEngineQml::", ""), file=out)
     tray_on = core.split("&NotificationHandler::connectRequested, this, ", 1)[1].split("});", 1)[0]
     print("void setup() { auto *engine = this; trayConnect =", tray_on, "};", file=out)
+    cancel = startup.split("const auto cancelRestore = ", 1)[1].split("};", 1)[0]
+    print("cancelRestore =", cancel, "};", file=out)
     code = startup[startup.index("auto *servers = "):]
     code = code.replace("connect(engine, &avpn::AvpnEngineQml::updateRestoreRequested, this, ", "restore = ")
     code = code.replace("QTimer::singleShot(1000, this, ", "automatic = ")

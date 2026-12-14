@@ -5,6 +5,9 @@
 #include <QQueue>
 #include <QSet>
 #include <QVariantMap>
+#ifdef Q_OS_WIN
+#include <functional> // AVPN
+#endif
 
 #include "core/controllers/serversController.h"
 #include "core/controllers/settingsController.h"
@@ -40,6 +43,11 @@ public:
     Q_PROPERTY(QList<QString> qrCodes READ getQrCodes NOTIFY vpnKeyExportReady)
     Q_PROPERTY(int qrCodesCount READ getQrCodesCount NOTIFY vpnKeyExportReady)
     Q_PROPERTY(QString vpnKey READ getVpnKey NOTIFY vpnKeyExportReady)
+
+#ifdef Q_OS_WIN
+    // AVPN: explicit profile validation must not emit the default profile's completion.
+    void validateConfigFor(const QString &serverId, std::function<void(bool)> complete);
+#endif
 
 public slots:
     bool exportNativeConfig(const QString &serverId, const QString &serverCountryCode, const QString &fileName);
@@ -129,6 +137,9 @@ private:
         bool reloadServiceConfig = false;
         bool wasSubscriptionExpired = false;
         bool fromValidateConfig = false;
+#ifdef Q_OS_WIN
+        std::function<void(bool)> restoreCompletion; // AVPN
+#endif
         SubscriptionController::ProtocolData updateProtocolData;
 
         bool isPending = false;

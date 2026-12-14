@@ -10,6 +10,9 @@
 #include "../HealthLoop.h"
 #include "../ServiceEngine.h"
 #include "../RestoreAfterUpdate.h"
+#include "core/utils/errorCodes.h"
+#include "core/utils/serverConfigUtils.h"
+#include <QPointer>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QUrl>
@@ -568,7 +571,31 @@ struct WindowsFacade : FacadeSim {
 #include "windows_handlers.inc"
 };
 
-struct WindowsStartup {
+namespace serverConfigUtils {
+#include "kinds.inc"
+}
+
+struct WindowsStartup : QObject {
+    using CoreSignalHandlers = WindowsStartup;
+    using ErrorCode = amnezia::ErrorCode;
+    WindowsStartup *m_serversRepository = this, *m_connectionController = this;
+    quint64 m_intentSerial = 0, m_restoreRequest = 0;
+    std::function<void()> cancelRestore;
+    struct Validator {
+        QString id;
+        std::function<void(bool)> reply;
+        void validateConfigFor(const QString &serverId, std::function<void(bool)> complete)
+        {
+            CHECK(!reply);
+            id = serverId;
+            reply = complete;
+        }
+    } subscription, install;
+    Validator *m_subscriptionUiController = &subscription, *m_installUiController = &install;
+    bool nativeProfile = false;
+    auto serverKind(const QString &) const { return nativeProfile ? serverConfigUtils::Native : serverConfigUtils::AmneziaPremiumV2; }
+    ErrorCode isConnectionSupported(const QString &) const { return ErrorCode::NoError; }
+    void stopSession() { noteIntentChange(); }
     using Vpn = Nat;
     WindowsStartup *m_coreController = this, *m_serversController = this, *m_connectionUiController = this;
     WindowsStartup *m_settingsUiController = this;
@@ -587,8 +614,8 @@ struct WindowsStartup {
     bool isConnected() const { return false; }
     QString getDefaultServerId() const { return selected; }
     int indexOfServerId(const QString &id) const { return profiles.indexOf(id); }
-    void setDefaultServer(const QString &id) { selected = id; }
-    void noteIntentChange() { m_pendingProfileId.clear(); }
+    void setDefaultServer(const QString &id) { cancelRestore(); selected = id; }
+    void noteIntentChange() { ++m_intentSerial; m_pendingProfileId.clear(); }
     void start() { ++starts; noteIntentChange(); Avpn_recordGuiIntent(true); }
     void openConnection() { ++opens; opened = selected; savedProfileRequested(opened); }
     void openConnectionTo(const QString &id) { ++opens; opened = id; savedProfileRequested(id); }
@@ -625,10 +652,37 @@ static void windowsStartupScenarios()
     after.selected = b;
     after.setup();
     after.update(old);
+    CHECK(after.opens == 0 && after.subscription.id == a && after.subscription.reply && !after.install.reply);
+    if (!after.subscription.reply) return;
+    after.subscription.reply(true);
+    after.subscription.reply(true);
     CHECK(after.opens == 1 && after.opened == a && after.starts == 0);
     CHECK(after.selected == b); // A active before the update, B made default afterwards: A comes back, B stays default (836)
     after.trayConnect(); // the next manual connect uses the default
     CHECK(after.opens == 2 && after.opened == b);
+
+    for (const QString &action : QStringList{"success", "off", "choose", "reselect", "connect", "failure"}) {
+        WindowsStartup pending(dir.filePath(action + ".ini"));
+        avpn::writeUpdateIntent(pending.settings, true, a);
+        pending.profiles = {a, b};
+        pending.selected = (action == "reselect" || action == "connect") ? b : a;
+        pending.setup();
+        pending.update(old);
+        CHECK(pending.opens == 0 && pending.subscription.id == a && pending.subscription.reply);
+        if (!pending.subscription.reply) continue;
+        if (action == "off") pending.stop();
+        if (action == "choose" || action == "reselect") pending.setDefaultServer(b);
+        if (action == "connect") pending.trayConnect();
+        pending.subscription.reply(action != "failure");
+        pending.subscription.reply(true); // no duplicate, including after a terminal failure
+        CHECK(pending.starts == 0);
+        if (action == "success")
+            CHECK(pending.opens == 1 && pending.opened == a);
+        else if (action == "connect")
+            CHECK(pending.opens == 1 && pending.opened == b);
+        else
+            CHECK(pending.opens == 0);
+    }
 
     WindowsStartup missing(path);
     missing.profiles = {b};
@@ -656,7 +710,10 @@ static void windowsStartupScenarios()
     upgraded.selected = b;
     upgraded.setup();
     CHECK(!upgraded.automatic && upgraded.restore);
+    upgraded.nativeProfile = true;
     upgraded.update(old);
+    CHECK(upgraded.opens == 0 && upgraded.install.id == a && upgraded.install.reply);
+    if (upgraded.install.reply) upgraded.install.reply(true);
     CHECK(upgraded.opens == 1 && upgraded.opened == a && upgraded.starts == 0 && !upgraded.validating && upgraded.selected == b);
 
     WindowsStartup tribe(path);
