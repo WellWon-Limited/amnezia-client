@@ -422,17 +422,14 @@ int main(int argc, char **argv)
         ps->setProperty("onboardingActive", false);
         eng.m_scannerEnabled = false;
         r = c.cmd("nav", {{"page", "scanner"}});
-        CHECK(!ok(r) && errOf(r).startsWith("scanner_off"), "nav scanner with the switch off: no button, refused");
+        CHECK(!ok(r) && errOf(r).startsWith("scanner_off"), "no Scanner on a build without a host");
         eng.m_scannerEnabled = true;
-        // doctor_legacy: the home has no «Сканер» button - the Servers page's one is taken
-        eng.m_doctorLegacy = true;
-        c.cmd("nav", {{"page", "connect"}});
+        c.cmd("nav", {{"page", "servers"}});
         r = c.cmd("nav", {{"page", "scanner"}});
         QObject *cur = qml.rootObjects().value(0)->findChild<QObject *>("tabBarStackView")->property("currentItem").value<QObject *>();
         CHECK(ok(r) && res(r).value("page").toString() == "PageScannerTribe" && cur
                   && cur->property("origin").toString() == "servers",
-              "nav scanner with doctor_legacy: through the Servers page's button");
-        eng.m_doctorLegacy = false;
+              "nav scanner through the Servers button");
         r = c.cmd("nav", {{"page", "connect"}});
         r = c.cmd("nav", {{"page", "scanner"}});
         cur = qml.rootObjects().value(0)->findChild<QObject *>("tabBarStackView")->property("currentItem").value<QObject *>();

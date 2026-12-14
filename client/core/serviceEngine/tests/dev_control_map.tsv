@@ -50,8 +50,8 @@ chain	client/core/controllers/coreController.cpp	setQmlContextProperty("TribeEng
 chain	client/core/controllers/coreController.cpp	setQmlContextProperty("TribeScanner", tribeScanner);
 chain	client/core/controllers/coreController.cpp	setQmlContextProperty("PageController", m_pageController);
 chain	client/ui/qml/Tribe/ScanSwitches.qml	readonly property bool scanner: hasEngine ? TribeEngine.scannerEnabled === true
-chain	client/ui/qml/Tribe/ScanSwitches.qml	readonly property bool replacesDoctor: scanner && !doctorLegacy
-chain	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	visible: ScanSwitches.replacesDoctor
+chain	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	visible: ScanSwitches.scanner
+chain	client/ui/qml/Tribe/Pages/PageConnectTribe.qml	visible: root.choiceFailsHere && ScanSwitches.scanner
 chain	client/ui/qml/Tribe/Pages/PageServersTribe.qml	visible: ScanSwitches.scanner
 chain	client/ui/qml/Pages2/PageStart.qml	if (!ScanSwitches.scanner) return
 chain	client/ui/qml/Pages2/PageStart.qml	visible: root.avpnNav && !root.onboardingActive && !root.kbActive

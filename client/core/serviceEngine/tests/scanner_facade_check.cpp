@@ -1132,9 +1132,7 @@ struct World {
 
     void start()
     {
-        QMap<QString, bool> f = flags;
-        f.insert(QStringLiteral("scanner"), true);
-        TuningStore::set({}, f);
+        TuningStore::set({}, flags);
         TribeScanner::Deps d;
         d.resolver = &resolver;
         d.engine = &engine;
@@ -2399,10 +2397,10 @@ static void caseCapsFromHost()
 static void caseScreenFields()
 {
     g_case = QStringLiteral("screen_fields");
-    TuningStore::set({}, {{QStringLiteral("scanner"), true}});
     World w;
     w.liveOn(QStringLiteral("4:xray"));
     w.start();
+    CHECK(w.s->enabled());
     CHECK(!w.s->returnHome());
     w.s->open();
     w.run(20000);
@@ -2418,10 +2416,10 @@ static void caseScreenFields()
     }
     CHECK(de && fi);
     // scanner_return_home (absent = false) as a property
-    TuningStore::set({}, {{QStringLiteral("scanner"), true}, {QStringLiteral("scanner_return_home"), true}});
+    TuningStore::set({}, {{QStringLiteral("scanner_return_home"), true}});
     w.s->refreshSwitches();
     CHECK(w.s->returnHome());
-    TuningStore::set({}, {{QStringLiteral("scanner"), true}});
+    TuningStore::set({}, {});
     w.s->refreshSwitches();
     CHECK(!w.s->returnHome());
 
@@ -2890,7 +2888,7 @@ static void caseManifestFailureBytes()
 }
 
 // A 404 of the scan endpoints = the server's switch is off: NoScan scanner_off (never the service text), and
-// nothing more is requested until the switches change.
+// nothing more is requested until the next config apply.
 static void caseScannerOff()
 {
     g_case = QStringLiteral("scanner_off_manifest");
@@ -2914,9 +2912,8 @@ static void caseScannerOff()
     CHECK_EQ(w.http.count("/v1/scan/manifest"), 1);
     CHECK_EQ(w.host.count("scan_start"), 0);
     CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("scanner_off"));
-    // the switches changed (a /v1/config apply): the Scanner may exist again
+    // Recovery must work even when both configs omit all Scanner options.
     w.server.manifestStatus = 0;
-    TuningStore::set({}, {{QStringLiteral("scanner"), true}, {QStringLiteral("doctor_legacy"), true}});
     w.s->refreshSwitches();
     w.s->close();
     w.run(31000); // the core's manual cooldown of that attempt (the live tunnel was checked meanwhile)
@@ -2924,7 +2921,6 @@ static void caseScannerOff()
     w.run(20000);
     CHECK_EQ(w.http.count("/v1/scan/manifest"), 2);
     CHECK_EQ(w.phase(), QStringLiteral("done"));
-    TuningStore::set({}, {{QStringLiteral("scanner"), true}});
 
     g_case = QStringLiteral("scanner_off_token");
     World t;

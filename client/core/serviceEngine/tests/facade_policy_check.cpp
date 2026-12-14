@@ -891,58 +891,34 @@ static void scannerRowTapMovesLiveTunnel()
     CHECK(decideScanRowConnect(false, QStringLiteral("9")) == ScanRowGate::IgnoreSwitchOff);
 }
 
-// Switches absent (the server switch v1_scanner off) = the Scanner does not exist; defaults as published.
-static void scannerSwitchesAbsentIsToday()
+static void scannerDefaultsWithoutConfig()
 {
     const auto from = [](const QMap<QString, bool> &m) {
         return scannerSwitchesFrom([&m](const QString &k, bool d) { return m.contains(k) ? m.value(k) : d; }, true);
     };
     const ScannerSwitches none = from({});
-    CHECK(!none.scanner);
-    CHECK(!none.returnHome);
-    CHECK(!none.doctorLegacy);
-    CHECK(!none.connectOnOpen); // with the Scanner absent there is nothing to connect for
-    CHECK(!none.awgMini);
-    CHECK(none.doctorSheet);    // the old Doctor sheet stays reachable as today
-    CHECK(none == ScannerSwitches());
-    // Other keys without `scanner` change nothing.
-    CHECK(from({{QStringLiteral("scanner_return_home"), true}, {QStringLiteral("doctor_legacy"), true},
-                {QStringLiteral("scanner_connect_on_open"), true}, {QStringLiteral("scanner_awg_mini"), true}})
-          == ScannerSwitches());
-    CHECK(from({{QStringLiteral("scanner"), false}}) == ScannerSwitches());
-    // scanner on, nothing else: stay in the Scanner, connect on open (compiled default), no AWG mini, the
-    // Doctor merged into the Scanner (no old sheet).
-    const ScannerSwitches on = from({{QStringLiteral("scanner"), true}});
-    CHECK(on.scanner);
-    CHECK(!on.returnHome);
-    CHECK(!on.doctorLegacy);
-    CHECK(on.connectOnOpen);
-    CHECK(!on.awgMini);
-    CHECK(!on.doctorSheet);
-    const ScannerSwitches all = from({{QStringLiteral("scanner"), true}, {QStringLiteral("scanner_return_home"), true},
-                                      {QStringLiteral("doctor_legacy"), true}, {QStringLiteral("scanner_connect_on_open"), false},
+    CHECK(none.scanner && !none.returnHome && none.connectOnOpen && !none.awgMini);
+    CHECK(from({{QStringLiteral("scanner"), false}}) == none);
+    const ScannerSwitches all = from({{QStringLiteral("scanner_return_home"), true},
+                                      {QStringLiteral("scanner_connect_on_open"), false},
                                       {QStringLiteral("scanner_awg_mini"), true}});
-    CHECK(all.returnHome && all.doctorLegacy && !all.connectOnOpen && all.awgMini && all.doctorSheet);
+    CHECK(all.scanner && all.returnHome && !all.connectOnOpen && all.awgMini);
 }
 
-// The Scanner exists only where this build has a probe host (IScanHost.h kScanHostOnThisBuild; android1 D5, owner
-// 16.11; Android's host is its probe process, gated at run time by its process mode). Without one every switch the server publishes reads
-// off - no entry point, the Doctor sheet reachable, as with the server switch off.
 static void scannerNeedsProbeHost()
 {
-    const QMap<QString, bool> all{{QStringLiteral("scanner"), true}, {QStringLiteral("scanner_return_home"), true},
-                                  {QStringLiteral("doctor_legacy"), true}, {QStringLiteral("scanner_connect_on_open"), true},
+    const QMap<QString, bool> all{{QStringLiteral("scanner_return_home"), true},
+                                  {QStringLiteral("scanner_connect_on_open"), true},
                                   {QStringLiteral("scanner_awg_mini"), true}};
     const auto flag = [&all](const QString &k, bool d) { return all.contains(k) ? all.value(k) : d; };
     const ScannerSwitches noHost = scannerSwitchesFrom(flag, /*hostOnBuild=*/false);
     CHECK(noHost == ScannerSwitches());
-    CHECK(!noHost.scanner && noHost.doctorSheet);
+    CHECK(!noHost.scanner);
     CHECK(scannerSwitchesFrom(flag, true).scanner);
-    CHECK(!scannerSwitchOn(true, false) && !scannerSwitchOn(false, true) && scannerSwitchOn(true, true));
 #if defined(MACOS_NE)
     CHECK(!kScanHostOnThisBuild);
 #else
-    CHECK(kScanHostOnThisBuild); // iOS, macOS service build, Windows, Linux, Android (its probe process; gated at run time)
+    CHECK(kScanHostOnThisBuild); // iOS, macOS service build, Windows, Linux, Android
 #endif
 }
 
@@ -1795,16 +1771,14 @@ static void scannerCheckRefusal()
     CHECK(scanCheckRefusalReason(QStringLiteral("rejected")) == QLatin1String("rejected"));
 }
 
-// The server's kill switch, immediate: 404 (scanner_off) -> one /v1/config refresh -> the refreshed switches turn
-// the Scanner off; ten 404s in a minute ask once. The fake keeps ConfigService::refreshIfStale's age gate (no
-// fetch while the last one is younger than maxAge): the app fetched its config seconds before the switch went off.
+// A 404 refreshes config without hiding the entry. Ten 404s within a minute ask once.
 struct FakeConfigService {
     int asks = 0;
     int fetches = 0;
     qint64 lastMaxAge = -1;
     qint64 now = 0;
     qint64 lastFetchMs = 0;
-    QMap<QString, bool> features{{QStringLiteral("scanner"), true}};
+    QMap<QString, bool> features{{QStringLiteral("scanner_return_home"), true}};
     void refreshIfStale(qint64 maxAgeMs)
     {
         ++asks;
@@ -1813,7 +1787,7 @@ struct FakeConfigService {
             return; // ConfigService::refreshIfStale: the config is "fresh", nothing is fetched
         ++fetches;
         lastFetchMs = now;
-        features.remove(QStringLiteral("scanner")); // the refreshed config: v1_scanner off = the switches absent
+        features.clear();
     }
 };
 static void scannerKillSwitchImmediate()
@@ -1823,20 +1797,19 @@ static void scannerKillSwitchImmediate()
         return scannerSwitchesFrom([&cfg](const QString &k, bool d) { return cfg.features.contains(k) ? cfg.features.value(k) : d; },
                                    true);
     };
-    CHECK(switches().scanner);
+    CHECK(switches().scanner && switches().returnHome);
     qint64 last = 0;
     const qint64 t0 = 1'700'000'000'000;
     cfg.lastFetchMs = t0 - 10'000; // the config came 10 s before the switch went off (seen in the real app, pass 4)
     cfg.now = t0;
     CHECK(facadeScannerOffRefresh(cfg, last, t0)); // the first 404
     CHECK(cfg.asks == 1 && cfg.fetches == 1);      // fetched although the config was only 10 s old
-    CHECK(!switches().scanner);                    // scannerEnabled false -> the page leaves, the entries go
+    CHECK(switches().scanner && !switches().returnHome);
     for (int i = 1; i < 10; ++i) {                 // nine more 404s within the minute
         cfg.now = t0 + i * 5000;
         CHECK(!facadeScannerOffRefresh(cfg, last, cfg.now));
     }
     CHECK(cfg.asks == 1 && cfg.fetches == 1);
-    cfg.features.insert(QStringLiteral("scanner"), true); // the switch came back on meanwhile
     cfg.now = t0 + kScannerOffRefreshMs;
     CHECK(facadeScannerOffRefresh(cfg, last, cfg.now)); // a minute later: once more
     CHECK(cfg.asks == 2 && cfg.fetches == 2);
@@ -2290,7 +2263,7 @@ int main()
     a5HintedCardRow();
     scannerRowTapConnectsWithVpnOff();
     scannerRowTapMovesLiveTunnel();
-    scannerSwitchesAbsentIsToday();
+    scannerDefaultsWithoutConfig();
     scannerNeedsProbeHost();
     scannerConnectOnOpen();
     scannerCancelPendingConnect();

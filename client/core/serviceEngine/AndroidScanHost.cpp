@@ -29,8 +29,6 @@
 // Upstream Amnezia has no counterpart.
 #include "AndroidScanHost.h"
 
-#include "NodeRotation.h" // xrayClientSupported(): Xray offered on Android
-#include "TuningStore.h"
 #ifdef AVPN_DEV_TOOLS
 #include "TribeScanner.h" // installDevAutorun (development builds only)
 #include <QFile>
@@ -498,6 +496,7 @@ std::shared_ptr<State> &sharedState()
 
 AndroidScanHost::AndroidScanHost() : m_state(sharedState())
 {
+    refreshMode(); // Disable the in-tunnel relay before exposing this host.
     m_state->host = this;
 }
 
@@ -585,8 +584,7 @@ void AndroidScanHost::setWanted(bool wanted)
 
 bool AndroidScanHost::processModeWanted()
 {
-    return androidScanProcessMode(TuningStore::flag(QStringLiteral("scanner"), false),
-                                  TuningStore::flag(QLatin1String(kScannerAndroidProbeProcessFlag), false), xrayClientSupported());
+    return androidScanProcessMode();
 }
 
 bool AndroidScanHost::refreshMode()

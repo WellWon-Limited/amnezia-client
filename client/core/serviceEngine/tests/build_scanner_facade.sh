@@ -132,7 +132,7 @@ if [ "${1:-}" = "--mutate" ]; then
     "manifest-404-as-service-off@@ScanApiClient.cpp@@            run->result.reason = QStringLiteral(\"scanner_off\");@@            run->result.reason = QStringLiteral(\"service_off\");"
     "token-404-as-unavailable@@ScanApiClient.cpp@@                                 : r.status == 404 ? QStringLiteral(\"scanner_off\")@@                                 : r.status == 404 ? QStringLiteral(\"manifest_unavailable\")"
     "server-off-not-sticky@@TribeScanner.cpp@@            m_serverOff = true;@@            ;"
-    "server-off-never-cleared@@TribeScanner.cpp@@    m_serverOff = false; // the switches changed@@    ; // the switches changed"
+    "server-off-never-cleared@@TribeScanner.cpp@@    m_serverOff = false;@@    ;"
     "stale-live-probe-delivered@@TribeScanner.cpp@@                         if (self->bindingCurrent(asked))\n                             self->dispatch(self->m_m.liveProbeResult@@                         if (true)\n                             self->dispatch(self->m_m.liveProbeResult"
     "stale-batch-applied@@TribeScanner.cpp@@        if (!self->bindingCurrent(asked)) {\n            // A reply of an older scan@@        if (false) {\n            // A reply of an older scan"
     "light-ask-id-ignored@@TribeScanner.cpp@@    if (askId != m_lightAskId) {@@    if (false) {"

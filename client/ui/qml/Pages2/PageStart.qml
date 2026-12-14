@@ -76,8 +76,7 @@ PageType {
             tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageConnectTribe.qml")
     }
 
-    // AVPN (Scanner): open the Scanner page (non-tab, back to `origin`: home | servers | chat). Only while the
-    // `scanner` switch is on. (The full check no longer opens it: it runs from Support, variant B 18.11.)
+    // AVPN Scanner: the full report runs in Support. This page opens the server choice.
     // Owner 02.12 (after 145): every entry opens the country choice WITHOUT a scan - only the page's rings and
     // «Сканировать» scan.
     function openScanner(origin) {
@@ -181,19 +180,6 @@ PageType {
         }
         // AVPN: «Панель администратора» (низ настроек, Dev.adminPanelVisible) → бенч соединения
         function onRequestAdminPanel() { tabBarStackView.goToTabBarPageUrl("../Tribe/Pages/PageAdminTribe.qml") }
-        // AVPN (Доктор v1): любая страница просит попап диагностики (главная/чат)
-        // AVPN (Scanner, variant B 18.11): with `scanner` on and `doctor_legacy` off a Doctor entry runs the full
-        // check with the report from Support (TribeScanner.checkFromSupport, no Scanner screen) and shows the chat
-        // the report lands in; otherwise the old sheet
-        function onRequestDoctor() {
-            if (ScanSwitches.replacesDoctor && typeof TribeScanner !== "undefined") {
-                TribeScanner.checkFromSupport()
-                if (!root.currentPageIs("PageSupportTribe.qml"))
-                    root.goAvpnTab(1)
-            } else {
-                doctorSheet.show()
-            }
-        }
         // AVPN (Scanner): «Сканер» (home) / «Запустить сканер» (servers) - the choice, no scan (owner 02.12, after 145)
         function onRequestScanner() {
             root.openScanner(root.currentPageIs("PageServersTribe.qml") ? "servers" : "home")
@@ -855,14 +841,6 @@ PageType {
         }
     }
 
-    // AVPN (Доктор v1): попап полной диагностики — глобальный хост (тест переживает смену
-    // вкладок; входы: кнопка «Доктор» на главной, чат — карточка run_diag / send_diag при
-    // включённом diag_v2 / пункт меню «+»). Спека: 2026-07-17-doctor-v1-design.md.
-    TribeDoctorSheet {
-        id: doctorSheet
-        z: 185   // под объявлениями/transferInResult; поверх вкладок и навигации
-    }
-
     // AVPN two tiers (plan 18.4, lab card «lock-sheet»): the Premium sheet - one global host for every page (the server
     // panel, the Scanner, the home card), above the tabs and below the announcements (190); the bottom nav stays usable
     // under it (the sheet's destruction contract covers a tab switch). Its one gold button opens the cabinet through
@@ -888,7 +866,7 @@ PageType {
     }
 
     // AVPN (Scanner): the one top shade of the app (TribeShadeHost; plan scanner-client-plan.md §4) — above the
-    // Doctor (185), announcements (190) and the transfer result (200); nothing shows with `scanner` off
+    // announcements (190) and the transfer result (200).
     TribeShadeHost {
         id: scanShade
         z: 210

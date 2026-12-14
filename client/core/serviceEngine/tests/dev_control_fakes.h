@@ -29,13 +29,12 @@ class FakeEngine : public QObject {
     Q_PROPERTY(QVariantMap currentNode MEMBER m_currentNode NOTIFY changed)
     Q_PROPERTY(QVariantList nodePool MEMBER m_nodePool NOTIFY changed)
     Q_PROPERTY(bool scannerEnabled MEMBER m_scannerEnabled NOTIFY changed)
-    Q_PROPERTY(bool doctorLegacy MEMBER m_doctorLegacy NOTIFY changed)
 public:
     QStringList calls;
     QString m_state = QStringLiteral("disconnected");
     bool m_busy = false, m_stopping = false, m_ownStopping = false, m_waitingUplink = false, m_adopting = false;
     bool m_verifying = false, m_dataFlowing = false, m_paused = false, m_whitelistMode = false;
-    bool m_scannerEnabled = true, m_doctorLegacy = false;
+    bool m_scannerEnabled = true;
     QString m_pathCheck, m_activeProto, m_transportMode = QStringLiteral("auto");
     int m_liveRttMs = -1;
     QVariantMap m_currentNode;

@@ -253,8 +253,7 @@ QtObject {
         const engine = { layout: "blocked", icon: "alert-circle", title: t.engineTitle, text: t.engineText,
                          action: "retry", primary: true }
         switch (reason) {
-        case "scanner_off":             // NO FRAME: the server switched the Scanner off (404); no button - the page
-                                        // closes itself when the engine's scannerEnabled turns false
+        case "scanner_off":             // A scan endpoint returned 404. Keep the page open.
             return { layout: "blocked", icon: "alert-circle", title: t.scannerOffTitle, text: t.scannerOffText, action: "none", primary: true }
         case "vpn_off":                 // state 20: last result + «Подключиться и проверить» (the bar)
             return { layout: "list" }

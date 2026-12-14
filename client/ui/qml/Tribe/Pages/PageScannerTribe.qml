@@ -430,9 +430,6 @@ PageType {
         // two tiers: the Premium marks (nodePremium) and the locked servers (tierAccess.lockedNodes) came or changed
         function onTierAccessChanged() { root.syncRows() }
     }
-    // the server switched the Scanner off while the page is open (scanner_off, then scannerEnabled false): leave
-    readonly property bool scannerOn: ScanSwitches.scanner
-    onScannerOnChanged: if (!scannerOn) goBack()
 
     // ── rows: diff the view into a ListModel so delegates, scroll and arrive animations survive updates ──
     ListModel { id: rowsModel }

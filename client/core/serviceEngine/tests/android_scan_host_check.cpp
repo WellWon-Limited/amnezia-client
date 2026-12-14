@@ -26,7 +26,7 @@ static int g_checks = 0, g_failures = 0;
 static void testCapsAndBounds()
 {
     const ScanHostCaps c = androidScanKnownCaps();
-    EXPECT(c.needsVpn && c.maxAwgConcurrent == 0 && c.maxLegConcurrent == 4 && c.maxFullConcurrent == 1, "android caps");
+    EXPECT(!c.needsVpn && c.maxAwgConcurrent == 0 && c.maxLegConcurrent == 4 && c.maxFullConcurrent == 1, "android caps");
     EXPECT(!c.canVerifyComposite && c.dnsPlan && c.reachStage && c.platform == QLatin1String("android"), "android caps flags");
     EXPECT(androidScanReplyTimeoutMs("{\"action\":\"scan_start\"}") == 6000, "start bound");
     EXPECT(androidScanReplyTimeoutMs("{\"action\":\"scan_add\"}") == 3500, "add bound");
@@ -130,12 +130,8 @@ static void testPending()
 
 static void testModeDecision()
 {
-    EXPECT(androidScanProcessMode(true, true, true), "process mode: scanner + switch + Xray offered");
-    EXPECT(!androidScanProcessMode(false, true, true), "no scanner: no process mode");
-    EXPECT(!androidScanProcessMode(true, false, true), "switch off: the public behaviour");
-    EXPECT(!androidScanProcessMode(true, true, false), "Xray not offered on Android: nothing to probe, no process mode");
-    EXPECT(QLatin1String(kScannerAndroidProbeProcessFlag) == QLatin1String("scanner_android_probe_process_v2"), "switch name (wire §3; _v2 since 152)");
-    const ScanHostCaps legacy = androidScanKnownCaps(), process = androidScanKnownCaps(true);
+    EXPECT(androidScanProcessMode(), "process mode without config or an Xray offer");
+    const ScanHostCaps legacy = androidScanKnownCaps(false), process = androidScanKnownCaps();
     EXPECT(legacy.needsVpn && !process.needsVpn, "known caps: needs_vpn only in the tunnel process (140)");
     EXPECT(process.maxFullConcurrent == legacy.maxFullConcurrent && process.maxLegConcurrent == legacy.maxLegConcurrent
                && process.maxAwgConcurrent == 0 && process.dnsPlan && process.platform == QLatin1String("android"),

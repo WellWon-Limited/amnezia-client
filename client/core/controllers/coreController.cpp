@@ -36,7 +36,7 @@
         #endif
     #endif
     #if defined(Q_OS_ANDROID)
-        #include "core/serviceEngine/AndroidScanHost.h" // AVPN Scanner (lane A3): the probe host in the Xray service
+        #include "core/serviceEngine/AndroidScanHost.h" // AVPN Scanner: :tribeScan
     #endif
     #if !defined(Q_OS_IOS) && !defined(Q_OS_ANDROID) && !defined(MACOS_NE) // AVPN Scanner (lanes L5/W3)
         #include "core/serviceEngine/DaemonScanHost.h" // the probe host in the root service (avpn.cmake: the same condition)
@@ -71,7 +71,7 @@ void installScanHost(avpn::AvpnEngineQml *engine) // AVPN
 #elif defined(Q_OS_IOS)
     engine->setScanHostFactory(avpn::iosScanKnownCaps(), []() -> avpn::IScanHost * { return new avpn::IosScanHost(); });
 #elif defined(Q_OS_ANDROID)
-    // AVPN Scanner (lane A3): probes run in :amneziaXrayService (decision A-7); NeedsVpn otherwise.
+    // AVPN Scanner: :tribeScan can probe with the VPN off.
     engine->setScanHostFactory(avpn::androidScanKnownCaps(), []() -> avpn::IScanHost * { return new avpn::AndroidScanHost(); });
 #elif !defined(MACOS_NE)
     avpn::ScanHostCaps desktop; // probes with the VPN off; the rest comes with the service's scan_caps

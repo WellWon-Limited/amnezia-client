@@ -8872,8 +8872,7 @@ void AvpnEngineQml::attachScanner(TribeScanner *scanner)
     scanner->setNetworkManagerFactory([this](QObject *parent) { return avpn::scanNetworkManagerLike(m_nam, parent); });
 #endif
     connect(scanner, &TribeScanner::shadeChanged, this, &AvpnEngineQml::shadeChanged);
-    // The server switched the Scanner off (404 of a scan endpoint): fetch /v1/config now (at most once a minute) so
-    // the entry points and the page go away with the refreshed switches, not 15 minutes later.
+    // Refresh config after a scan endpoint 404, at most once a minute. Keep the entry visible.
     connect(scanner, &TribeScanner::serverSwitchedOff, this, [this]() {
         if (!m_configSvc)
             return;
@@ -8926,17 +8925,9 @@ void AvpnEngineQml::shadeTapped()
         m_scanner->tapShade();
 }
 
-// The Scanner's client switches now: the server's switches AND a probe host on this build (kScanHostOnThisBuild). AVPN
-// android probe process (owner 16.11, 02.12): Android's probe host is its own process :tribeScan, which exists only in
-// process mode (features.scanner_android_probe_process_v2 on and Xray offered on Android) - otherwise every switch reads
-// off and Android shows the Doctor, exactly as the public build.
 ScannerSwitches AvpnEngineQml::scanSwitchesNow()
 {
-    bool hostOnBuild = kScanHostOnThisBuild;
-#if defined(Q_OS_ANDROID)
-    hostOnBuild = hostOnBuild && AndroidScanHost::processModeWanted();
-#endif
-    return scannerSwitchesFrom([](const QString &k, bool d) { return avpn::TuningStore::flag(k, d); }, hostOnBuild);
+    return scannerSwitchesFrom([](const QString &k, bool d) { return avpn::TuningStore::flag(k, d); }, kScanHostOnThisBuild);
 }
 
 void AvpnEngineQml::scanApplySwitches(const char *why)
@@ -8946,9 +8937,8 @@ void AvpnEngineQml::scanApplySwitches(const char *why)
     const bool wasOn = m_scanSwitches.scanner;
     m_scanSwitches = next;
     if (changedSwitches)
-        reliabilityEvent(QStringLiteral("scanner_switches scanner=%1 return_home=%2 doctor_legacy=%3 connect_on_open=%4 "
-                                        "awg_mini=%5 why=%6")
-                             .arg(int(next.scanner)).arg(int(next.returnHome)).arg(int(next.doctorLegacy))
+        reliabilityEvent(QStringLiteral("scanner_switches scanner=%1 return_home=%2 connect_on_open=%3 awg_mini=%4 why=%5")
+                             .arg(int(next.scanner)).arg(int(next.returnHome))
                              .arg(int(next.connectOnOpen)).arg(int(next.awgMini)).arg(QLatin1String(why)));
 #ifdef Q_OS_IOS
     if (next.scanner && !m_scanNetHooked) { // the app's path monitor starts only with the Scanner
@@ -13177,7 +13167,7 @@ void AvpnEngineQml::docStartSpeed()
     if (m_scanCheck.active) {
         // AVPN Scanner (plan §3): ONE sized /v1/probe through the live tunnel (TribeScanner::sampleSpeed, size
         // scan_check_speed_bytes of the manifest, compiled fallback 1 MiB) - own nodes and provider profiles alike;
-        // the old ~9.5 MB bench below stays with the old Doctor sheet (doctor_legacy) only.
+        // the old bench below is outside the Scanner report path.
         if (!m_scanner) {
             docStageDone(doctor::speedStageFromSample(false, 0, -1, false, QStringLiteral("no_base")));
             return;

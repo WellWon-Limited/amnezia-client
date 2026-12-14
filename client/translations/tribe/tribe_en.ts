@@ -1084,7 +1084,7 @@
 <context>
     <name>PageConnectTribe</name>
     <message>
-        <location filename="../../ui/qml/Tribe/Pages/PageConnectTribe.qml" line="+280"/>
+        <location filename="../../ui/qml/Tribe/Pages/PageConnectTribe.qml" line="+279"/>
         <source>12 дн.</source>
         <translation>12 d</translation>
     </message>
@@ -1200,12 +1200,12 @@
     </message>
     <message>
         <location line="+1"/>
-        <location line="+566"/>
+        <location line="+522"/>
         <source>Проверяем трафик…</source>
         <translation>Checking traffic…</translation>
     </message>
     <message>
-        <location line="-564"/>
+        <location line="-520"/>
         <source>Трафик шёл мимо VPN — пробуем другой путь</source>
         <translation>Traffic went around the VPN — trying another route</translation>
     </message>
@@ -1221,12 +1221,12 @@
     </message>
     <message>
         <location line="+3"/>
-        <location line="+557"/>
+        <location line="+513"/>
         <source>Отключаемся…</source>
         <translation>Disconnecting…</translation>
     </message>
     <message>
-        <location line="-556"/>
+        <location line="-512"/>
         <source>Проверяем…</source>
         <translation>Checking…</translation>
     </message>
@@ -1431,7 +1431,7 @@
         <translation>The service picks the fastest node</translation>
     </message>
     <message>
-        <location line="+273"/>
+        <location line="+229"/>
         <location line="+4"/>
         <source>Заменить сервер</source>
         <translation>Change server</translation>
@@ -1442,8 +1442,8 @@
         <translation>Installing…</translation>
     </message>
     <message>
-        <location line="-556"/>
-        <location line="+557"/>
+        <location line="-512"/>
+        <location line="+513"/>
         <source>Подключаемся…</source>
         <translation>Connecting…</translation>
     </message>
@@ -1451,11 +1451,6 @@
         <location line="+0"/>
         <source>Подбираем сервер…</source>
         <translation>Picking a server…</translation>
-    </message>
-    <message>
-        <location line="-69"/>
-        <source>Доктор</source>
-        <translation>Doctor</translation>
     </message>
 </context>
 <context>
@@ -2000,18 +1995,18 @@ A gift for every friend!</translation>
 <context>
     <name>PageSupportTribe</name>
     <message>
-        <location filename="../../ui/qml/Tribe/Pages/PageSupportTribe.qml" line="+129"/>
+        <location filename="../../ui/qml/Tribe/Pages/PageSupportTribe.qml" line="+126"/>
         <source>Не удалось загрузить вложение</source>
         <translation>Failed to load the attachment</translation>
     </message>
     <message>
         <location line="+9"/>
-        <location line="+514"/>
+        <location line="+506"/>
         <source>Фото или видео</source>
         <translation>Photo or video</translation>
     </message>
     <message>
-        <location line="-513"/>
+        <location line="-505"/>
         <source>Фото и видео</source>
         <translation>Photos and videos</translation>
     </message>
@@ -2036,7 +2031,7 @@ A gift for every friend!</translation>
         <translation>Account ID copied</translation>
     </message>
     <message>
-        <location line="+89"/>
+        <location line="+81"/>
         <source>Функция временно недоступна</source>
         <translation>This feature is temporarily unavailable</translation>
     </message>
@@ -2068,7 +2063,7 @@ You can attach a photo or video.</translation>
         <translation>Run diagnostics</translation>
     </message>
     <message>
-        <location line="+79"/>
+        <location line="+77"/>
         <source>Запустить диагностику?</source>
         <translation>Run diagnostics?</translation>
     </message>
@@ -2429,13 +2424,13 @@ You can attach a photo or video.</translation>
         <translation>No other server answers for you right now — staying on the current one</translation>
     </message>
     <message>
-        <location line="+107"/>
+        <location line="+106"/>
         <source>ru</source>
         <comment>plural rule of this translation: ru (one/few/many) or en (one/other)</comment>
         <translation>en</translation>
     </message>
     <message>
-        <location line="-201"/>
+        <location line="-200"/>
         <source>Подключаться к VPN можно как обычно, а Сканеру нужна обновлённая служба.</source>
         <translation>You can connect to the VPN as usual, but the Scanner needs the updated service.</translation>
     </message>
@@ -3137,221 +3132,6 @@ You can attach a photo or video.</translation>
     </message>
 </context>
 <context>
-    <name>TribeDoctorSheet</name>
-    <message>
-        <location filename="../../ui/qml/Tribe/components/TribeDoctorSheet.qml" line="+111"/>
-        <source>Проверяю вашу сеть</source>
-        <translation>Checking your network</translation>
-    </message>
-    <message>
-        <location line="+1"/>
-        <source>Подключаюсь к VPN</source>
-        <translation>Connecting to VPN</translation>
-    </message>
-    <message>
-        <location line="+1"/>
-        <source>Проверяю сервер</source>
-        <translation>Checking server</translation>
-    </message>
-    <message>
-        <location line="+1"/>
-        <source>Проверяю мессенджеры и видео</source>
-        <translation>Checking messengers and video</translation>
-    </message>
-    <message>
-        <location line="+2"/>
-        <source>Проверяю скорость</source>
-        <translation>Checking speed</translation>
-    </message>
-    <message>
-        <location line="+134"/>
-        <source>Провожу диагностику</source>
-        <translation>Running diagnostics</translation>
-    </message>
-    <message>
-        <location line="-1"/>
-        <source>Диагностика завершена</source>
-        <translation>Diagnostics complete</translation>
-    </message>
-    <message>
-        <location line="-164"/>
-        <location line="+7"/>
-        <source>Отклик: ~%1 мс</source>
-        <translation>Response: ~%1 ms</translation>
-    </message>
-    <message>
-        <location line="-6"/>
-        <source>Данные через туннель идут</source>
-        <translation>Data is flowing through the tunnel</translation>
-    </message>
-    <message>
-        <location line="+1"/>
-        <source>Данные через туннель не проходят</source>
-        <translation>Data is not getting through the tunnel</translation>
-    </message>
-    <message>
-        <location line="+2"/>
-        <location line="+8"/>
-        <source>Пинг через туннель: ~%1 мс</source>
-        <translation>Ping through the tunnel: ~%1 ms</translation>
-    </message>
-    <message>
-        <location line="-4"/>
-        <source>Работает стабильно — обе пробы прошли</source>
-        <translation>Stable — both checks passed</translation>
-    </message>
-    <message>
-        <location line="+1"/>
-        <source>Нестабильно — данные пропадают после подключения</source>
-        <translation>Unstable — data drops after connecting</translation>
-    </message>
-    <message>
-        <location line="+1"/>
-        <source>Не отвечает — данные не проходят</source>
-        <translation>Not responding — no data gets through</translation>
-    </message>
-    <message>
-        <location line="+7"/>
-        <source>Сервер отвечает напрямую: ~%1 мс</source>
-        <translation>The server responds directly: ~%1 ms</translation>
-    </message>
-    <message>
-        <location line="+1"/>
-        <source>Сервер не отвечает напрямую — возможна блокировка адреса</source>
-        <translation>The server does not respond directly — its address may be blocked</translation>
-    </message>
-    <message>
-        <location line="+2"/>
-        <source>Большие пакеты режутся — признак ограничений оператора</source>
-        <translation>Large packets are being cut — a sign of carrier restrictions</translation>
-    </message>
-    <message>
-        <location line="+10"/>
-        <source>Проверяю доступ к сайтам РФ</source>
-        <translation>Checking access to Russian websites</translation>
-    </message>
-    <message>
-        <location line="+2"/>
-        <source>Проверяю другие серверы</source>
-        <translation>Checking other servers</translation>
-    </message>
-    <message>
-        <location line="+134"/>
-        <source>Запустить диагностику?</source>
-        <translation>Run diagnostics?</translation>
-    </message>
-    <message>
-        <location line="+13"/>
-        <source>Диагностика запустит процесс проверки состояния подключений, скорости, лучших серверов, наличия ошибок и др. (полностью анонимно)</source>
-        <translation>Diagnostics will check your connections, speed, the best servers, errors and more (fully anonymous)</translation>
-    </message>
-    <message>
-        <location line="+12"/>
-        <source>Полная проверка переберёт все серверы — займёт 5–10 минут.</source>
-        <translation>A full check goes through every server — it takes 5–10 minutes.</translation>
-    </message>
-    <message>
-        <location line="+1"/>
-        <source>Займёт 1–2 минуты — не закрывайте приложение.</source>
-        <translation>Takes 1–2 minutes — keep the app open.</translation>
-    </message>
-    <message>
-        <location line="+17"/>
-        <source>Какой у вас интернет?</source>
-        <translation>What internet are you on?</translation>
-    </message>
-    <message>
-        <location line="+11"/>
-        <source>Wi-Fi</source>
-        <translation>Wi-Fi</translation>
-    </message>
-    <message>
-        <location line="+1"/>
-        <source>Мобильный</source>
-        <translation>Mobile</translation>
-    </message>
-    <message>
-        <location line="+49"/>
-        <source>Выберите вашего мобильного оператора:</source>
-        <translation>Choose your mobile carrier:</translation>
-    </message>
-    <message>
-        <location line="+62"/>
-        <source>Быстрая</source>
-        <translation>Quick</translation>
-    </message>
-    <message>
-        <location line="+1"/>
-        <source>Полная</source>
-        <translation>Full</translation>
-    </message>
-    <message>
-        <location line="+113"/>
-        <source>Сервер:</source>
-        <translation>Server:</translation>
-    </message>
-    <message>
-        <location line="+16"/>
-        <source> мс</source>
-        <translation> ms</translation>
-    </message>
-    <message>
-        <location line="+56"/>
-        <source>%1 — %2</source>
-        <translation>%1 — %2</translation>
-    </message>
-    <message>
-        <location line="+1"/>
-        <source>работает</source>
-        <translation>works</translation>
-    </message>
-    <message>
-        <location line="+1"/>
-        <source>не пропускает данные</source>
-        <translation>no data gets through</translation>
-    </message>
-    <message>
-        <location line="+1"/>
-        <source>недоступен</source>
-        <translation>unreachable</translation>
-    </message>
-    <message>
-        <location line="+12"/>
-        <source>Проверяем: %1, %2 из %3</source>
-        <translation>Checking: %1, %2 of %3</translation>
-    </message>
-    <message>
-        <location line="+43"/>
-        <source>Не закрывайте приложение — идёт проверка</source>
-        <translation>Keep the app open — check in progress</translation>
-    </message>
-    <message>
-        <location line="+101"/>
-        <source>Отчёт отправлен в тех. поддержку. Ожидайте ответа.</source>
-        <translation>Report sent to support. Please wait for a reply.</translation>
-    </message>
-    <message>
-        <location line="+35"/>
-        <source>Запустить диагностику</source>
-        <translation>Run diagnostics</translation>
-    </message>
-    <message>
-        <location line="+1"/>
-        <source>Понятно</source>
-        <translation>Got it</translation>
-    </message>
-    <message>
-        <location line="+0"/>
-        <source>Отменить</source>
-        <translation>Cancel</translation>
-    </message>
-    <message>
-        <location line="-626"/>
-        <source> с</source>
-        <translation> s</translation>
-    </message>
-</context>
-<context>
     <name>TribeHeader</name>
     <message>
         <location filename="../../ui/qml/Tribe/components/TribeHeader.qml" line="+38"/>
@@ -3792,7 +3572,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5212"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5225"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Label «%1» — measurement WITHOUT our tunnel. Turn off Tribe VPN first.</translation>
     </message>
@@ -3892,7 +3672,7 @@ You can attach a photo or video.</translation>
         <translation>Report sent to developer ✓</translation>
     </message>
     <message>
-        <location line="-3488"/>
+        <location line="-3491"/>
         <source>Предыдущей версии для возврата нет</source>
         <translation>There is no previous version to go back to</translation>
     </message>
@@ -3908,12 +3688,12 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+163"/>
-        <location line="+5060"/>
+        <location line="+5063"/>
         <source>Готово, перезапускаем приложение…</source>
         <translation>Done, restarting the app…</translation>
     </message>
     <message>
-        <location line="-5040"/>
+        <location line="-5043"/>
         <source>Обновление внутри приложения тут недоступно</source>
         <translation>In-app updates are not available here</translation>
     </message>
@@ -3999,12 +3779,12 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+1"/>
-        <location line="+4446"/>
+        <location line="+4449"/>
         <source>В выбранном режиме нет ни одного сервера — включите режим «Авто»</source>
         <translation>There is no server in the selected mode — switch to “Auto”</translation>
     </message>
     <message>
-        <location line="-4443"/>
+        <location line="-4446"/>
         <source>Нет сети — подключитесь, когда она появится</source>
         <translation>No network — connect when it is back</translation>
     </message>
@@ -4019,7 +3799,7 @@ You can attach a photo or video.</translation>
         <translation>No working server was found on this network — check the network and try again</translation>
     </message>
     <message>
-        <location line="+603"/>
+        <location line="+606"/>
         <source>Отправляем…</source>
         <translation>Sending…</translation>
     </message>
@@ -4117,12 +3897,12 @@ You can attach a photo or video.</translation>
     <message>
         <location line="+1176"/>
         <location line="+330"/>
-        <location line="+1204"/>
+        <location line="+1194"/>
         <source>Служба VPN установлена, но не запустилась</source>
         <translation>The VPN service is installed but did not start</translation>
     </message>
     <message>
-        <location line="-1512"/>
+        <location line="-1502"/>
         <source>Установка службы VPN отменена</source>
         <translation>VPN service installation cancelled</translation>
     </message>
@@ -4163,19 +3943,19 @@ You can attach a photo or video.</translation>
         <translation>This server is unavailable right now — connecting another one</translation>
     </message>
     <message>
-        <location line="-4467"/>
-        <location line="+4479"/>
+        <location line="-4470"/>
+        <location line="+4482"/>
         <source>Нет сети — подключимся, когда она появится</source>
         <translation>No network — we will connect when it is back</translation>
     </message>
     <message>
         <location line="-742"/>
-        <location line="+1218"/>
+        <location line="+1208"/>
         <source>Без службы VPN подключиться нельзя</source>
         <translation>The VPN cannot connect without its service</translation>
     </message>
     <message>
-        <location line="-474"/>
+        <location line="-464"/>
         <source>Этот сервер сейчас недоступен — выберите другой или «Авто»</source>
         <translation>This server is not available right now — choose another one or “Auto”</translation>
     </message>
@@ -4190,7 +3970,7 @@ You can attach a photo or video.</translation>
         <translation>Not enough live servers to switch</translation>
     </message>
     <message>
-        <location line="+785"/>
+        <location line="+775"/>
         <source>Xray недоступен в этой версии приложения</source>
         <translation>Xray is not available in this app version</translation>
     </message>
@@ -4266,7 +4046,7 @@ You can attach a photo or video.</translation>
         <translation>Could not activate the key</translation>
     </message>
     <message>
-        <location line="+689"/>
+        <location line="+712"/>
         <source>Не указано устройство</source>
         <translation>No device specified</translation>
     </message>
