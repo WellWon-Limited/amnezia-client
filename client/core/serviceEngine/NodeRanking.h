@@ -121,4 +121,13 @@ inline QList<PickerRow> pickerDisplay(QList<PickerRow> rows)
     return rows;
 }
 
+// AVPN: decorate only the resolved list name so siblings never inherit the entry suffix.
+inline QString pickerEntryName(const QString &name, const QString &proto, bool upstream,
+                               const QString &entry, const QString &suffix)
+{
+    if (!upstream && proto == QLatin1String("xray") && entry == QLatin1String("relay"))
+        return name + QLatin1Char(' ') + suffix;
+    return name;
+}
+
 } // namespace avpn

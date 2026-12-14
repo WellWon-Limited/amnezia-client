@@ -187,6 +187,7 @@ struct SubscriptionNode {
     int     mtu = 0;                     // 0 => дефолт платформы
     int     persistentKeepalive = 25;
     QString presharedKey;                // опц.
+    QString entry;                       // AVPN: "relay" or empty (direct or unknown).
 };
 
 enum class SubStatus { Active, Degraded };  // degraded = мягкий лимит/истечение → пул пуст/урезан

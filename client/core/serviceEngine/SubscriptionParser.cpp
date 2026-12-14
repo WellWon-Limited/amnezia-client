@@ -207,6 +207,10 @@ bool SubscriptionParser::parse(const QByteArray &json, Subscription &out, QStrin
         n.serverPubkey = no.value("server_pubkey").toString();
         n.awg = parseAwg(no.value("awg_params").toObject());
         n.proto = no.value("proto").toString(QStringLiteral("awg"));
+        // AVPN: only a known entry may affect the display name.
+        const QString entry = no.value("entry").toString();
+        if (entry == QLatin1String("relay"))
+            n.entry = entry;
         n.weight = no.value("weight").toDouble(1.0);
         n.manualOnly = no.value("manual_only").toBool(false); // AVPN: только ручной pin (§14.3)
 

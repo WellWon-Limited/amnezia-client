@@ -2069,6 +2069,7 @@ struct NodeDebugRow {
     // How the profile is shown (dto/Subscription.h::upstreamRowKind, contract 1.10.0): Country / Whitelist rows of
     // the manual list, Auto - the provider's balancer, kept in the pool for Auto and the Connect card, never a row.
     UpstreamKind upstreamKind = UpstreamKind::Unspecified;
+    QString entry; // AVPN: listener entry from the subscription.
 };
 
 // AVPN (A5, жалоба владельца 2026-09-23 «Connected, VPN работает, а карточка пишет «Умный выбор

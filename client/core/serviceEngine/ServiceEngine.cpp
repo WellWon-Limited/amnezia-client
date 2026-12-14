@@ -1389,6 +1389,7 @@ bool ServiceEngine::sameNodeContent(const SubscriptionNode &a, const Subscriptio
     }
     return a.weight == b.weight && a.manualOnly == b.manualOnly && a.transportRank == b.transportRank
         && a.health == b.health && a.hostId == b.hostId && a.location == b.location
+        && a.entry == b.entry // AVPN: a label change does not change tunnel identity.
         && a.name == b.name && a.region == b.region && a.countryCode == b.countryCode;
 }
 
@@ -2414,6 +2415,7 @@ DebugSnapshot ServiceEngine::debugSnapshot() const
     for (const SubscriptionNode &n : m_merged) { // upstream nodes: pack candidates after the subscription's
         NodeDebugRow row;
         row.nodeId = n.nodeId;
+        row.entry = n.entry; // AVPN: preserve the entry for each listener.
         row.region = n.region;
         row.name = n.name;         // AVPN: имя сервера (опц.)
         row.countryCode = n.countryCode; // AVPN: ISO-3166 alpha-2 → флаг-эмодзи в UI

@@ -2017,6 +2017,7 @@ private:
     //                       pinAndReconnectImpl(force, StartOrigin::User) - review F4.
     // Not Q_INVOKABLE on purpose: QML reaches them only through TribeScanner's machine.
     friend class ScanEngineAdapter;
+    QString relayEntrySuffix() const; // AVPN: shared by the Scanner and server list.
     void scanUserConnect();
     void scanCancelPendingConnect();
     bool scanOwnConnectShownConnected() const; // «Подключено» as the orb shows it (S1, build 140)
