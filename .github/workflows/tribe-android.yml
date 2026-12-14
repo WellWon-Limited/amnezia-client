@@ -69,8 +69,8 @@ env:
   # which are not on the amnezia remote and which CI must not rebuild (the libxray AAR built on Linux is not its
   # recipe's lock). An asset of a DRAFT release of this repository, made by deploy/tribe/android-ci-conan-seed.sh
   # --upload, which prints these two values. Refresh it whenever one of those recipes or its requires changes.
-  CONAN_SEED_ASSET_ID: '871753071'
-  CONAN_SEED_SHA256: 7b8729f31fe8a866977046d1d3f8be9ff8107463287f6eac061c950a39061113
+  CONAN_SEED_ASSET_ID: '878475867'
+  CONAN_SEED_SHA256: dd71a9e43a4600d0a4b0185d8580e3d3c8a1b0e27be1fdbdca7b06f5460f82d2
 
 jobs:
   # Draft release assets are visible only with push access, so this job alone gets contents: write. It runs no
