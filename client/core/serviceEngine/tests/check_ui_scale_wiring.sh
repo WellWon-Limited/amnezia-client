@@ -11,6 +11,7 @@ check main2.qml 'target: PageController; property: "contentScale"; value: appCon
 check main2.qml 'target: Theme; property: "uiScale"; value: root.uiScale'
 check main2.qml 'target: Theme; property: "fitScale"; value: root.fitScale'
 check Tribe/Theme.qml 'return Math.max(Math.ceil(10 / (uiScale * fitScale)), Math.round(px * fontScale))'
+check Tribe/Theme.qml 'return Math.max(Math.ceil(10 / (uiScale * fitScale)), px)'
 check Tribe/Theme.qml 'const wWindow = w * theme.fitScale'
 check Tribe/Theme.qml 'const inset = wWindow < compactMax ? theme.space.lg : Math.max(theme.space.xl, (wWindow - contentMax) / 2)'
 check Tribe/Theme.qml 'return inset / theme.fitScale'
