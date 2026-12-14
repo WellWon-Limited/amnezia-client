@@ -289,14 +289,17 @@ PageType {
     // верх съезжает под чёлку, и «чинится» только после пересоздания страницы (смена вкладки).
     readonly property real safeTop: Math.max(PageController.safeAreaTopMargin, SafeArea.margins.top)
 
-    // Centre the band from the top of the outer ring to the bottom of the sphere.
-    readonly property real sceneTop: autoVpnCard.y + autoVpnCard.height + Theme.scene.gap
-    readonly property real sceneBottom: statusSlot.y - Theme.scene.captionGap
-    readonly property real orbSpan: Theme.scene.ringR + Theme.scene.sphereR
-    // Fit the available band even below 60%. The floor only guards degenerate layouts.
+    // Share the remaining space between both gaps if the minimum sphere needs it.
+    readonly property real cardBottom: autoVpnCard.y + autoVpnCard.height
+    readonly property real orbGapLimit: Math.max(0, (statusSlot.y - cardBottom - 2 * Theme.scene.sphereR * Theme.scene.orbFloor) / 2)
+    readonly property real sceneTop: cardBottom + Math.min(Theme.scene.gap, orbGapLimit)
+    readonly property real sceneBottom: statusSlot.y - Math.min(Theme.scene.captionGap, orbGapLimit)
+    // Test the full span before hiding the two outer rings and glow, then fit only the sphere.
+    readonly property bool orbCompact: (sceneBottom - sceneTop) / (Theme.scene.ringR + Theme.scene.sphereR) < 0.4
+    readonly property real orbSpan: orbCompact ? 2 * Theme.scene.sphereR : Theme.scene.ringR + Theme.scene.sphereR
     readonly property real orbFit: (sceneBottom - sceneTop) / orbSpan
     readonly property real orbScale: Math.min(1, Math.max(Theme.scene.orbFloor, orbFit))
-    // Split any spare space equally above the ring and below the sphere.
+    // Anchor the sphere at the band bottom and centre the visible span when there is spare room.
     readonly property real orbCenterY: sceneBottom - Theme.scene.sphereR * orbScale
                                       - Math.max(0, sceneBottom - sceneTop - orbSpan * orbScale) / 2
     // The line under the orb (owner 09.12): ONE slot, never two lines. The tier line («Пробный Premium · до …») stands in
@@ -886,6 +889,7 @@ PageType {
         // внешнее свечение (КРУГЛОЕ — задаём радиусы = половине ширины, иначе квадрат)
         Fx.RadialGradient {
             anchors.centerIn: parent
+            visible: !root.orbCompact
             width: 360; height: 360
             horizontalRadius: width / 2
             verticalRadius: height / 2
@@ -914,6 +918,7 @@ PageType {
 
         // 2 ВНЕШНИХ контура (вне кнопки) — под сферой.
         Shape {
+            visible: !root.orbCompact
             anchors.centerIn: parent; width: 340; height: 340
             preferredRendererType: Shape.CurveRenderer; antialiasing: true
             ShapePath { fillColor: "transparent"; strokeWidth: 0.75            // r1 внешний (самый бледный)
@@ -959,6 +964,8 @@ PageType {
             id: spinnerArc
             anchors.centerIn: parent; width: 256; height: 256
             visible: orb.ringActive
+            // Keep the thick end of the spinning arc inside the compact sphere.
+            scale: root.orbCompact ? 1 - headW / (2 * Theme.scene.sphereR) : 1
             readonly property int  segs: 28
             readonly property real span: 180          // суммарный угол дуги, ° (50% круга)
             readonly property real step: span / segs
@@ -992,7 +999,14 @@ PageType {
             text: root.engineOwnStopping ? "Disconnecting…"
                   : root.showBusy ? (root.adopting ? "Checking…" : "Connecting…") : (root.isOn ? "Connected" : "Connect")
             color: root.isOn ? "white" : root.slate900
-            font.family: Theme.font.display; font.pixelSize: Theme.fontSize(26); font.weight: Theme.font.wBold
+            width: sphere.width * 0.88
+            horizontalAlignment: Text.AlignHCenter
+            fontSizeMode: Text.HorizontalFit
+            minimumPixelSize: Math.ceil(10 / (Theme.uiScale * Theme.fitScale * root.orbScale))
+            font.family: Theme.font.display; font.weight: Theme.font.wBold
+            font.pixelSize: Math.max(Theme.fontSize(26), minimumPixelSize)
+            // Preserve both ends of a state name that still overflows at the floor.
+            elide: Text.ElideMiddle
         }
 
         MouseArea { id: orbMa; anchors.fill: sphere; cursorShape: Qt.PointingHandCursor; onClicked: root.onOrbClicked() }

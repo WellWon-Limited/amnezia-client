@@ -464,15 +464,17 @@ PageType {
             spacing: Theme.space.md
 
             Text {
+                Layout.fillWidth: true
+                elide: Text.ElideRight
                 text: qsTr("СТАТУС ДОСТУПА")
                 color: Theme.color.text3
                 font.family: Theme.font.body; font.pixelSize: Theme.font.caption
                 font.weight: Theme.font.wSemibold; font.letterSpacing: 1.4
             }
-            Item { Layout.fillWidth: true }
 
             Rectangle {
                 Layout.preferredWidth: langRow.implicitWidth + 2 * Theme.space.xs
+                Layout.minimumWidth: Layout.preferredWidth
                 Layout.preferredHeight: 32
                 radius: Theme.radius.pill
                 color: Theme.color.glass
