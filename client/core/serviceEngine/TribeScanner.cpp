@@ -2532,6 +2532,11 @@ void TribeScanner::sampleSpeed(qint64 bytes, int timeoutMs, std::function<void(c
     const bool scanTokenOk = !m_active.token.isEmpty() && m_active.tokenExpiresAtMs > now() + 60000;
     const bool speedTokenOk = !m_speedToken.isEmpty() && m_speedTokenExpiresAtMs > now() + 60000;
     const bool tokenOk = scanTokenOk || speedTokenOk;
+#ifdef Q_OS_WIN
+    // A throttled token request never leaves the device. Do not reserve or persist any bytes for it.
+    if (!tokenOk && m_api->tokenRetryAt())
+        return fail("no_token");
+#endif
     const QString token = scanTokenOk ? m_active.token : m_speedToken;
     bool cellular = false;
     if (!admitOutsideScan(cost + (tokenOk ? 0 : qint64(t.costApiBytes)), &cellular))

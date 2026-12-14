@@ -248,6 +248,7 @@ struct Server {
     QJsonArray extraUpstream; // provider rows only /v1/scan/candidates offers (beyond the manifest's)
     QList<QJsonObject> candidateRequests;
     int manifestStatus = 0; // non-zero: /v1/scan/manifest answers this status (no body)
+    QByteArray acceptedDeviceToken = kDeviceToken;
     QByteArray tokenRetryAfter = "60";
     int tokenStatus = 0;    // non-zero: /v1/scan/token answers this status
     int batchPad = 0;     // extra bytes in the probe-batch answer (to pass its reservation)
@@ -310,7 +311,7 @@ struct Server {
                     return h.second;
             return QByteArray();
         };
-        if (auth() != QByteArray("Bearer ") + kDeviceToken) {
+        if (auth() != QByteArray("Bearer ") + acceptedDeviceToken) {
             out.status = 401;
             return out;
         }
@@ -1907,6 +1908,30 @@ static void caseTokenQuota()
     CHECK_EQ(w.http.count("/v1/scan/token"), 2);
     CHECK_EQ(w.host.count("scan_start"), 2);
 
+    // A reply to a previous login cannot grant a token or put the new login on hold.
+    const QString signedIn = w.token;
+    w.engine.cur = ScanCurrent(); // no live probe beside the manifest: only its HTTP bytes are charged
+    for (int status : {429, 200}) {
+        w.s->close();
+        w.run(31000);
+        const qint64 charged = w.ledgerSum();
+        const int sent = w.http.count("/v1/scan/token");
+        w.server.tokenStatus = status == 200 ? 0 : status;
+        w.s->show();
+        w.s->retry();
+        w.run(w.server.manifestLatency + 1);
+        CHECK_EQ(w.http.count("/v1/scan/token"), sent + 1);
+        CHECK_EQ(w.http.last("/v1/scan/token").resp.status, status);
+        w.token = QStringLiteral("other-account");
+        w.run(2000);
+        CHECK_EQ(w.s->api()->tokenRetryAt(), 0);
+        CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("manifest_unavailable"));
+        CHECK_EQ(w.s->view().value("bar").toMap().value("button").toString(), QStringLiteral("retry"));
+        CHECK_EQ(w.host.count("scan_start"), 2);
+        CHECK_EQ(w.ledgerSum() - charged, w.http.last("/v1/scan/manifest").resp.bytes + w.http.last("/v1/scan/token").resp.bytes);
+        w.token = signedIn;
+    }
+
     // An old request still in flight cannot apply its quota after an account switch.
     w.server.tokenStatus = 429;
     w.server.tokenRetryAfter.clear();
@@ -1922,6 +1947,18 @@ static void caseTokenQuota()
     CHECK_EQ(w.s->api()->tokenRetryAt(), before + w.server.latency + 3600000);
     w.token = QStringLiteral("other-account");
     CHECK_EQ(w.s->api()->tokenRetryAt(), 0);
+    w.server.acceptedDeviceToken = w.token.toUtf8();
+    w.server.tokenRetryAfter = "60";
+    w.s->api()->fetchToken(-1, w.clock.t, {});
+    w.run(100);
+    CHECK(w.s->api()->tokenRetryAt() > w.clock.t);
+    const int posts = w.http.count("/v1/scan/token");
+    w.token = first;
+    w.server.acceptedDeviceToken = w.token.toUtf8();
+    CHECK_EQ(w.s->api()->tokenRetryAt(), before + w.server.latency + 3600000);
+    w.s->api()->fetchToken(-1, w.clock.t, {});
+    w.run(100);
+    CHECK_EQ(w.http.count("/v1/scan/token"), posts);
 }
 #endif
 
@@ -2901,6 +2938,54 @@ static void caseSpeedSample()
     CHECK(!t.liveProbes.isEmpty() && t.liveProbes.last().scanToken.startsWith(QLatin1String("tsc1.POST-TOKEN")));
     CHECK_EQ(t.ledgerCount(), 2); // the token request and the sample, each at its worst case
     CHECK(t.logsClean());
+
+#ifdef Q_OS_WIN
+    g_case = QStringLiteral("speed_changed_login");
+    World changed;
+    changed.engine.liveBase = QString::fromLatin1(kTunnelBase);
+    changed.liveOn(QStringLiteral("4:xray"));
+    changed.start();
+    QString refused;
+    changed.s->sampleSpeed(mib, 8000, [&](const ScanSpeedSample &s) { refused = s.error; });
+    changed.token = QStringLiteral("other-account");
+    changed.run(1000);
+    CHECK_EQ(refused, QStringLiteral("no_token"));
+    CHECK(changed.liveProbes.isEmpty());
+    CHECK_EQ(changed.ledgerCount(), 1);
+    CHECK_EQ(sample(changed, mib).error, QStringLiteral("no_token"));
+    CHECK_EQ(changed.http.count("/v1/scan/token"), 2);
+
+    g_case = QStringLiteral("speed_token_cooldown");
+    World q;
+    q.engine.liveBase = QString::fromLatin1(kTunnelBase);
+    q.liveOn(QStringLiteral("4:xray"));
+    q.start();
+    q.server.tokenStatus = 429;
+    CHECK_EQ(sample(q, mib).error, QStringLiteral("no_token"));
+    CHECK_EQ(q.ledgerCount(), 1);
+    const QByteArray persisted = q.store.m.value(QLatin1String(kScanBudgetStoreKey));
+    const qint64 charged = q.ledgerSum();
+    for (int i = 0; i < 3; ++i)
+        CHECK_EQ(sample(q, mib).error, QStringLiteral("no_token"));
+    CHECK_EQ(q.http.count("/v1/scan/token"), 1);
+    CHECK(q.liveProbes.isEmpty());
+    CHECK_EQ(q.ledgerSum(), charged);
+    CHECK(q.store.m.value(QLatin1String(kScanBudgetStoreKey)) == persisted);
+    q.server.tokenStatus = 0;
+    q.run(60000);
+    CHECK(sample(q, mib).ok);
+    CHECK_EQ(q.http.count("/v1/scan/token"), 2);
+
+    // A cached speed token still authorizes a sample when another caller just hit the token limit.
+    q.server.tokenStatus = 429;
+    q.s->api()->fetchToken(-1, q.clock.t, {});
+    q.run(100);
+    CHECK(q.s->api()->tokenRetryAt() > q.clock.t);
+    const qint64 beforeCached = q.ledgerSum();
+    CHECK(sample(q, mib).ok);
+    CHECK_EQ(q.ledgerSum(), beforeCached + cost);
+    CHECK_EQ(q.http.count("/v1/scan/token"), 3);
+#endif
 
     g_case = QStringLiteral("speed_no_tunnel");
     World n;

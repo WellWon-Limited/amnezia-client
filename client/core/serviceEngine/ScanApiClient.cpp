@@ -29,6 +29,7 @@
 #include <QUrlQuery>
 #include <QUuid>
 
+#include <algorithm>
 #include <zlib.h>
 
 namespace avpn {
@@ -825,20 +826,39 @@ qint64 ScanApiClient::tokenNow() const
 
 qint64 ScanApiClient::tokenRetryAt() const
 {
-    return m_tokenRetryAt > tokenNow() && m_deviceToken && tokenOwner(m_deviceToken()) == m_tokenOwner ? m_tokenRetryAt : 0;
+    if (m_tokenDeadlines.isEmpty() || !m_deviceToken)
+        return 0;
+    const qint64 until = m_tokenDeadlines.value(tokenOwner(m_deviceToken()));
+    return until > tokenNow() ? until : 0;
+}
+
+bool ScanApiClient::tokenOwnerCurrent(const QByteArray &owner) const
+{
+    return m_deviceToken && tokenOwner(m_deviceToken()) == owner;
 }
 
 void ScanApiClient::noteTokenLimit(const IScanHttp::Response &r, const QByteArray &owner)
 {
     // The device quota applies to both POST callers. The backend sends integer seconds in both places.
-    if (r.status != 429 || !m_deviceToken || tokenOwner(m_deviceToken()) != owner)
+    if (r.status != 429)
         return;
     int seconds = r.header("retry-after").toInt();
     if (seconds <= 0)
         seconds = QJsonDocument::fromJson(r.body).object().value(QLatin1String("retry_after_s")).toInt();
-    const qint64 until = tokenNow() + qint64(qBound(1, seconds > 0 ? seconds : 60, 86400)) * 1000;
-    m_tokenRetryAt = m_tokenOwner == owner ? qMax(m_tokenRetryAt, until) : until;
-    m_tokenOwner = owner;
+    const qint64 now = tokenNow();
+    const qint64 until = now + qint64(qBound(1, seconds > 0 ? seconds : 60, 86400)) * 1000;
+    // Keep a small in-memory set across account switches, dropping expired deadlines first.
+    for (auto it = m_tokenDeadlines.begin(); it != m_tokenDeadlines.end();) {
+        if (it.value() <= now)
+            it = m_tokenDeadlines.erase(it);
+        else
+            ++it;
+    }
+    if (m_tokenDeadlines.size() >= 8 && !m_tokenDeadlines.contains(owner)) {
+        const auto earliest = std::min_element(m_tokenDeadlines.begin(), m_tokenDeadlines.end());
+        m_tokenDeadlines.erase(earliest);
+    }
+    m_tokenDeadlines.insert(owner, qMax(m_tokenDeadlines.value(owner), until));
 }
 #endif
 
@@ -867,6 +887,13 @@ void ScanApiClient::manifestToken(std::shared_ptr<ManifestRun> run)
         if (!self)
             return;
         run->spent += r.bytes;
+#ifdef Q_OS_WIN
+        if (!self->tokenOwnerCurrent(owner)) {
+            run->result.reason = QStringLiteral("manifest_unavailable");
+            self->manifestFinish(run); // settle the bytes, but never start a scan under a previous login
+            return;
+        }
+#endif
         if (self->retryCanceled(run, r, [self, run]() { if (self) self->manifestToken(run); }))
             return;
 #ifdef Q_OS_WIN
@@ -958,8 +985,12 @@ void ScanApiClient::fetchToken(qint64 costBytes, qint64 nowMs, std::function<voi
     QPointer<ScanApiClient> self(this);
 #ifdef Q_OS_WIN
     m_http->send(rq, [self, nowMs, done, owner = tokenOwner(dt)](const IScanHttp::Response &r) {
-        if (self)
-            self->noteTokenLimit(r, owner);
+        if (!self || !self->tokenOwnerCurrent(owner)) {
+            if (done)
+                done(QString(), 0, r.bytes);
+            return;
+        }
+        self->noteTokenLimit(r, owner);
 #else
     m_http->send(rq, [self, nowMs, done](const IScanHttp::Response &r) {
 #endif

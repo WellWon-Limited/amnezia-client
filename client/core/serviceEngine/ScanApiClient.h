@@ -418,8 +418,8 @@ private:
 #ifdef Q_OS_WIN
     qint64 tokenNow() const;
     void noteTokenLimit(const IScanHttp::Response &r, const QByteArray &owner);
-    qint64 m_tokenRetryAt = 0;
-    QByteArray m_tokenOwner;
+    bool tokenOwnerCurrent(const QByteArray &owner) const;
+    QHash<QByteArray, qint64> m_tokenDeadlines;
 #endif
     struct ManifestRun;
     void manifestGet(std::shared_ptr<ManifestRun> run, bool conditional);
