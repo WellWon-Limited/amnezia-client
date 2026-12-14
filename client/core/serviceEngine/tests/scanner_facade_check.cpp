@@ -2887,8 +2887,7 @@ static void caseManifestFailureBytes()
     CHECK(charged < w.s->machine().tunables().costManifestBytes);
 }
 
-// A 404 of the scan endpoints = the server's switch is off: NoScan scanner_off (never the service text), and
-// the refresh it requests must not by itself enable another scan.
+// After a scan endpoint returns 404, only the endpoint switch in a subsequent config can release the hold.
 static void caseScannerOff()
 {
     g_case = QStringLiteral("scanner_off_manifest");
@@ -2902,7 +2901,7 @@ static void caseScannerOff()
     int refreshes = 0;
     QObject::connect(w.s.get(), &TribeScanner::serverSwitchedOff, w.s.get(), [&] {
         ++refreshes;
-        w.s->refreshSwitches(); // same config as at the 404
+        w.s->refreshSwitches(); // missing or false endpoint switch
     });
     w.s->open();
     w.run(500);
@@ -2929,12 +2928,13 @@ static void caseScannerOff()
     CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
     CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("scanner_off"));
     w.server.manifestStatus = 0;
-    TuningStore::set({}, {{QStringLiteral("scanner"), false}});
+    TuningStore::set({}, {{QStringLiteral("v1_scanner"), false}, {QStringLiteral("scanner"), true}});
     w.s->refreshSwitches();
     w.s->retry();
     w.run(2000);
     CHECK_EQ(w.http.count("/v1/scan/manifest"), 1);
-    TuningStore::set({}, {{QStringLiteral("scanner"), true}});
+    CHECK(w.s->machine().scannerOff());
+    TuningStore::set({}, {{QStringLiteral("v1_scanner"), true}, {QStringLiteral("scanner"), false}});
     w.s->refreshSwitches();
     CHECK_EQ(w.http.count("/v1/scan/manifest"), 1);
     const auto probes = w.liveProbes.size();
@@ -2949,6 +2949,7 @@ static void caseScannerOff()
     g_case = QStringLiteral("scanner_off_token");
     World t;
     t.flags.insert(QStringLiteral("scanner"), true);
+    t.flags.insert(QStringLiteral("v1_scanner"), true);
     t.liveOn(QStringLiteral("4:xray"));
     t.start();
     t.s->open();
@@ -2961,16 +2962,13 @@ static void caseScannerOff()
     CHECK_EQ(t.http.count("/v1/scan/token"), 1);
     CHECK_EQ(t.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("scanner_off"));
     t.run(31000);
-    t.s->refreshSwitches(); // true was already present when the token failed
     CHECK(t.s->machine().scannerOff());
     t.s->retry();
     t.run(500);
     CHECK_EQ(t.http.count("/v1/scan/manifest"), 2);
     CHECK_EQ(t.http.count("/v1/scan/token"), 1);
 
-    TuningStore::set({}, {}); // the next config omits Scanner
-    t.s->refreshSwitches();
-    CHECK(t.s->machine().scannerOff());
+    // The endpoints recovered before the next config fetch. Neither flag ever went false.
     t.server.tokenStatus = 0;
     TuningStore::set({}, t.flags);
     t.s->refreshSwitches();
@@ -5035,7 +5033,7 @@ static void caseServerScope()
         CHECK_EQ(w.http.count("/v1/scan/pool"), 1);
         w.s->close();
         w.server.scopeApi = true;
-        TuningStore::set({}, {{QStringLiteral("scanner"), true}});
+        TuningStore::set({}, {{QStringLiteral("v1_scanner"), true}});
         w.s->refreshSwitches();
         w.s->show();
         w.run(1000); // well within the pool's ten-minute freshness window
@@ -5064,7 +5062,7 @@ static void caseServerScope()
         CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("scanner_off"));
         CHECK_EQ(w.host.count("scan_start"), 0);
         w.server.scopeApi = true;
-        TuningStore::set({}, {{QStringLiteral("scanner"), true}});
+        TuningStore::set({}, {{QStringLiteral("v1_scanner"), true}});
         w.s->refreshSwitches();
         w.s->retry();
         w.run(20000);

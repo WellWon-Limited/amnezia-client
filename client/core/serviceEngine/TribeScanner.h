@@ -28,8 +28,9 @@
 //    internal/kill_switch_exemption shows "host_kill_switch" (the core's hostFailed detail). A poll refused by the service's IPC bounds
 //    (ipc_refused too_large / rate_limited / queue_full, rate_limited) is a skipped round; ipc_refused
 //    shutting_down and every other error are host failures.
-//  - A manifest, token, pool or candidates 404 means NoScan "scanner_off". Only a newly advertised
-//    Scanner service ends the hold. Entry points stay visible.
+//  - A manifest, token, pool or candidates 404 means NoScan "scanner_off". Entry points stay visible.
+//    The hold ends on the first subsequent config apply with features.v1_scanner true, even if it was
+//    already true before the 404. A false or missing endpoint switch keeps the hold.
 //  - Every asynchronous reply fed into the machine is bound to the scan that asked (scan id + scan token +
 //    network generation at request time): a stale live-probe result is dropped (its bytes still
 //    accounted); a stale probe-batch reply never touches the current scan - its grants are released at once.
@@ -718,7 +719,6 @@ private:
     bool m_connectOnOpen = true;
     bool m_returnHome = false;
     bool m_serverOff = false;
-    bool m_scannerOffSeen = false; // Config omitted or disabled Scanner at the 404 or during this hold.
 
     ScanNetwork m_lastNet;
     qint64 m_poolAt = -1;            // when /v1/scan/pool last answered (or was asked); the server allows 60 per hour

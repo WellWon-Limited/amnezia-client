@@ -4505,6 +4505,13 @@ private:
             closeScanBudget(now, s);
         m_phase = ScanPhase::NoScan;
         m_noScanReason = reason;
+        if (scannerOff()) {
+            // A 404 ends the series. After recovery the next scan uses the current selection.
+            m_continuation = false;
+            m_moreKeepRows = false;
+            m_moreCountry.clear();
+            m_worksBase = 0;
+        }
         m_completed = false;
         m_cands.clear();
         m_deadline = -1;

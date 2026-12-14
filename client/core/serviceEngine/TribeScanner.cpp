@@ -30,12 +30,6 @@ namespace avpn {
 
 namespace {
 
-// Recovery evidence only. Scanner entry points are always available on supported builds.
-bool configAdvertisesScannerService()
-{
-    return TuningStore::flag(QStringLiteral("scanner"), false);
-}
-
 // The clock pair (header): monotonic inside the process, forward wall jumps taken, backward ones not.
 class SystemScanClock : public IScanClock
 {
@@ -317,10 +311,9 @@ int TribeScanner::pollsActive() const
 
 void TribeScanner::dispatch(const ScanStep &s)
 {
-    // Only accepted replies put the machine in scanner_off. Snapshot before asking for config.
+    // Only accepted replies put the machine in scanner_off. Set the hold before requesting config.
     if (!m_serverOff && m_m.scannerOff()) {
         m_serverOff = true;
-        m_scannerOffSeen = !configAdvertisesScannerService();
         emit serverSwitchedOff();
     }
     m_machineWake = s.wakeAtMs; // the latest step describes the machine's current deadlines
@@ -2594,13 +2587,9 @@ void TribeScanner::refreshSwitches()
 #ifdef Q_OS_ANDROID
     AndroidScanHost::refreshMode();
 #endif
-    if (m_serverOff) {
-        if (!configAdvertisesScannerService()) {
-            m_scannerOffSeen = true;
-        } else if (m_scannerOffSeen) {
-            m_serverOff = false;
-            dispatch(m_m.setScannerOff(false, now()));
-        }
+    if (m_serverOff && TuningStore::flag(QStringLiteral("v1_scanner"), false)) {
+        m_serverOff = false;
+        dispatch(m_m.setScannerOff(false, now()));
     }
     const bool coo = scanConnectOnOpenFlag();
     const bool home = TuningStore::flag(QLatin1String(kScannerReturnHomeFlag), false);
