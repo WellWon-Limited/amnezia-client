@@ -1,0 +1,29 @@
+name: Verify installed Windows update intent
+run-name: Installed Windows tray QA - ${{ github.event.head_commit.message }}
+on:
+  push:
+    branches: [qa/windows-tray-2539a21da]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  installed-app:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    env:
+      AVPN_API_URL: http://127.0.0.1:9
+    steps:
+      - name: Check out pinned QA scripts
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the original installer run, artifact and pinned SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python qa/installed-windows/verify.py
+      - name: Install original executable and exercise its tray and registry offline
+        shell: powershell
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber | Format-List
+          ./deploy/tribe/windows-tray-restore-qa.ps1
