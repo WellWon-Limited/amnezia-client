@@ -1,6 +1,5 @@
 {
-  "line": "legacy",
-  "url": "https://tribevpn.com/dl/TribeVPN_5.1.122.152-2539a21da_windows7_x64_signed.exe",
-  "sha256": "2159f33771c7a1011fa039c64cf039576f3ec2a330b4ebe37fda69998f531246",
-  "innerSha256": "af6a45621f224f57df17ad6bdc7e2cbead94a94cc64399f835394aa0ec66e708"
+  "line": "modern",
+  "url": "https://tribevpn.com/dl/TribeVPN_5.1.122.152-2539a21da_windows_x64.exe",
+  "sha256": "435a9b2a55616af8819613a03db08de9ab9966e17904e1e932a467c2431f5bcf"
 }
