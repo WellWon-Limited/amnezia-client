@@ -48,7 +48,17 @@ struct FakeProber : path::IPathProber {
     bool ready = true;      // the session of the host is in hand
     bool preparing = false; // it is being fetched
     int prepares = 0;       // prepare() calls (the manifest fetch of the real host starts there)
+#ifdef Q_OS_WIN
+    std::function<void()> onPrepare;
+    void prepare(const path::NetworkKey &) override
+    {
+        ++prepares;
+        if (onPrepare)
+            onPrepare();
+    }
+#else
     void prepare(const path::NetworkKey &) override { ++prepares; }
+#endif
     QList<std::pair<path::ProbeStamp, QString>> started;
     int cancels = 0;
     std::function<void(quint64, qint64)> sink; // the engine's byte sink (setSpendSink): the test spends through it
@@ -1203,6 +1213,57 @@ int main(int argc, char **argv)
         TuningStore::set({}, {{QStringLiteral("rebind_heal"), false}, {QStringLiteral("xray_client"), true},
                               {avpn::ServiceEngine::raceFlagKey(), true}}, {}, {});
         QString err;
+#ifdef Q_OS_WIN
+        // A manifest fetched by this tap consumes the cellular allowance and the hour balance once each.
+        const auto checkAdmission = [&](bool mobile, bool immediate, qint64 hour, int cap, bool admit, bool alreadyFetching = false) {
+            Rig r(pool);
+            FakeProber p;
+            p.ready = false;
+            qint64 charged = 0;
+            r.eng.setProber(&p);
+            if (mobile) {
+                path::NetworkObservation net;
+                net.medium = path::NetMedium::Cellular;
+                net.carrier = QStringLiteral("250-01");
+                r.eng.observeNetwork(net);
+            }
+            path::RaceTimings timings;
+            timings.cellularMaxBytes = cap;
+            r.eng.setRaceTimingsForTest(timings);
+            r.eng.setProbeBudget([&] { return hour < 0 ? qint64(-1) : qMax<qint64>(0, hour - charged); },
+                                 [&](qint64 bytes) { charged += bytes; });
+            const auto arrive = [&] {
+                p.sink(0, 34000);
+                p.ready = true;
+                p.preparing = false;
+            };
+            p.preparing = alreadyFetching;
+            p.onPrepare = [&] {
+                p.preparing = true;
+                if (immediate)
+                    arrive();
+            };
+            CHECK(r.eng.connect(err));
+            if (!immediate) {
+                CHECK(p.started.isEmpty());
+                arrive();
+                r.pass(100);
+            }
+            CHECK(charged == 34000 && p.prepares == 1);
+            CHECK(!p.started.isEmpty() == admit);
+            if (!admit)
+                CHECK(!r.tun.ups.isEmpty());
+        };
+        const int exact = int(path::PathRace::Costs{}.awg) + 34000;
+        checkAdmission(true, false, -1, exact - 1, false);
+        checkAdmission(true, true, -1, exact - 1, false);
+        checkAdmission(false, false, exact - 1, 0, false);
+        checkAdmission(true, false, exact, exact, true);
+        // Joining a fetch from a previous tap only costs the current hour, not a second cellular allowance.
+        checkAdmission(true, false, -1, exact - 1, true, true);
+        checkAdmission(true, false, exact - 1, exact, false, true);
+        checkAdmission(false, true, -1, 0, true);
+#endif
         {   // not ready, nothing coming: the owner starts at once
             Rig r(pool);
             FakeProber p;

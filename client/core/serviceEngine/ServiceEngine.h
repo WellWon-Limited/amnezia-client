@@ -321,6 +321,11 @@ public:
     {
         if (bytes <= 0)
             return;
+#ifdef Q_OS_WIN
+        // The on-demand session arrives before PathRace::begin, with no race number yet.
+        if (race == 0 && m_tapCellularLeft >= 0)
+            m_tapCellularLeft = qMax<qint64>(0, m_tapCellularLeft - bytes);
+#endif
         if (race != 0 && race == m_race.raceNumber())
             m_race.spent(bytes);
         if (m_chargeProbeBytes)
@@ -736,6 +741,9 @@ private:
     path::PathRace m_race;
     path::IPathProber *m_prober = nullptr;
     std::function<qint64()> m_probeBytesLeft;
+#ifdef Q_OS_WIN
+    qint64 m_tapCellularLeft = -1; // only the session fetch started by this tap consumes this allowance
+#endif
     std::function<ApiReach()> m_controlPlane;               // lane C: ConfigService::directApiReach (unset = Unknown)
     std::function<bool(const SubscriptionNode &)> m_hasStandbyEntry; // lane C: the node has a usable pack entry
     std::function<void(qint64)> m_chargeProbeBytes;

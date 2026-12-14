@@ -774,7 +774,8 @@ void ServiceEngine::beginRaceForTap()
     if (m_net.current().cellular())
         bytesLeft = bytesLeft < 0 ? rt.cellularMaxBytes : std::min<qint64>(bytesLeft, rt.cellularMaxBytes);
 #ifdef Q_OS_WIN
-    // Only a race left after the existing switch, choice and fresh-path checks needs a session.
+    // A fetch already in flight belongs to the previous tap. Its bytes still enter the hour ledger.
+    m_tapCellularLeft = m_net.current().cellular() && !m_prober->caps().preparing ? rt.cellularMaxBytes : -1;
     if (!race.isEmpty() && bytesLeft != 0)
         prepareProber();
 #endif
@@ -817,6 +818,16 @@ void ServiceEngine::beginRaceForTap()
 void ServiceEngine::launchRace(const QList<path::PathCandidate> &asked, qint64 bytesLeft, const QString &knownId, qint64 waitedMs)
 {
     const bool known = !knownId.isEmpty();
+#ifdef Q_OS_WIN
+    // Refresh after prepare(), whether the session arrived inline or during RaceWait. The hour
+    // ledger already includes the fetch, so intersect the two balances without charging it again.
+    bytesLeft = m_probeBytesLeft ? m_probeBytesLeft() : -1;
+    if (m_net.current().cellular()) {
+        const qint64 mobile = m_tapCellularLeft < 0 ? m_race.timings().cellularMaxBytes : m_tapCellularLeft;
+        bytesLeft = bytesLeft < 0 ? mobile : std::min(bytesLeft, mobile);
+    }
+    m_tapCellularLeft = -1;
+#endif
     // A path the owner raised (or is raising) in this attempt is never probed - one rule for a pending race too: the
     // list a race waited with may be stale by the time its session arrives.
     QList<path::PathCandidate> race;
