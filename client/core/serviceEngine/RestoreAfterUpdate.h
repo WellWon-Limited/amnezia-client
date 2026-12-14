@@ -1,10 +1,27 @@
 #pragma once
 
+#include <QSettings>
 #include <QString>
 #include <QVariant>
 #include <QVersionNumber>
 
 namespace avpn {
+
+// Resolve once, before either timer. Validation may outlive the update timer.
+enum class StartupOwner { AutoConnect, UpdateCheck };
+
+inline StartupOwner startupOwner(bool autoConnect, const QString &defaultServerId)
+{
+    return autoConnect && !defaultServerId.isEmpty() ? StartupOwner::AutoConnect : StartupOwner::UpdateCheck;
+}
+
+// Empty or absent serverId means Tribe, including installations predating profile tracking.
+inline void writeUpdateIntent(QSettings &settings, bool enabled, const QString &serverId = {})
+{
+    settings.setValue(QStringLiteral("AvpnIntent/serverId"), enabled ? serverId : QString());
+    settings.setValue(QStringLiteral("AvpnIntent/on"), enabled);
+    settings.sync();
+}
 
 // A target saved while idle does not turn a session off. Probe sweeps never own the user's choice.
 inline bool offlinePickStopsSession(bool userPick, bool wantConnected, bool connected)

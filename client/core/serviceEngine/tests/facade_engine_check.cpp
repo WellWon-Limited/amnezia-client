@@ -16,6 +16,7 @@
 #include "../TuningStore.h"
 
 #include <QCoreApplication>
+#include <QTemporaryDir>
 #include <cstdio>
 #include <functional>
 #include <memory>
@@ -567,9 +568,108 @@ struct WindowsFacade : FacadeSim {
 #include "windows_handlers.inc"
 };
 
+struct WindowsStartup {
+    using Vpn = Nat;
+    WindowsStartup *m_coreController = this, *m_serversController = this, *m_connectionUiController = this;
+    WindowsStartup *m_settingsUiController = this;
+    QSettings settings;
+    QString m_pendingProfileId, selected, opened;
+    QStringList profiles;
+    bool autoOn = false, validating = false;
+    int starts = 0, opens = 0;
+    std::function<void()> trayConnect, automatic;
+    std::function<void(const QString &)> restore;
+
+    explicit WindowsStartup(const QString &path) : settings(path, QSettings::IniFormat) {}
+    bool isAutoConnectEnabled() const { return autoOn; }
+    bool isConnectionInProgress() const { return validating; }
+    bool isConnected() const { return false; }
+    QString getDefaultServerId() const { return selected; }
+    int indexOfServerId(const QString &id) const { return profiles.indexOf(id); }
+    void setDefaultServer(const QString &id) { selected = id; }
+    void noteIntentChange() { m_pendingProfileId.clear(); }
+    void start() { ++starts; noteIntentChange(); Avpn_recordGuiIntent(true); }
+    void openConnection() { ++opens; opened = selected; savedProfileRequested(opened); }
+    void toggleConnection() { validating = true; }
+#include "windows_startup.inc"
+
+    void update(const QVariant &previous)
+    {
+        const bool on = settings.value(QStringLiteral("AvpnIntent/on"), false).toBool();
+        if (restore && avpn::shouldRestoreAfterUpdate(previous, QStringLiteral("5.1.152"), true, true, on, true, false))
+            restore(settings.value(QStringLiteral("AvpnIntent/serverId")).toString());
+    }
+};
+
+static void windowsStartupScenarios()
+{
+    QTemporaryDir dir;
+    CHECK(dir.isValid());
+    if (!dir.isValid()) return;
+    const auto path = dir.filePath(QStringLiteral("intent.ini"));
+    const auto old = QStringLiteral("5.1.151");
+    const auto a = QStringLiteral("import-A"), b = QStringLiteral("import-B");
+    WindowsStartup before(path);
+    before.selected = a;
+    before.setup();
+    before.Avpn_recordGuiIntent(false);
+    before.trayConnect();
+    before.selected = b;
+    before.observeSavedProfile(Nat::Connected, b);
+    CHECK(!before.settings.value(QStringLiteral("AvpnIntent/on")).toBool());
+    before.observeSavedProfile(Nat::Connected, a);
+    WindowsStartup after(path);
+    after.profiles = {b, a};
+    after.selected = b;
+    after.setup();
+    after.update(old);
+    CHECK(after.opens == 1 && after.opened == a && after.starts == 0);
+
+    WindowsStartup missing(path);
+    missing.profiles = {b};
+    missing.selected = b;
+    missing.setup();
+    missing.update(old);
+    CHECK(missing.opens == 0 && missing.starts == 0 && missing.selected == b);
+
+    WindowsStartup automatic(path);
+    automatic.autoOn = true;
+    automatic.selected = b;
+    automatic.setup();
+    CHECK(automatic.automatic && !automatic.restore);
+    if (automatic.automatic) automatic.automatic();
+    CHECK(automatic.validating);
+    automatic.update(old);
+    automatic.openConnection(); // upstream validation completes after the update check
+    CHECK(automatic.opens == 1 && automatic.opened == b && automatic.starts == 0);
+
+    WindowsStartup tribe(path);
+    tribe.setup();
+    tribe.trayConnect();
+    CHECK(tribe.starts == 1 && tribe.opens == 0);
+    WindowsStartup next(path);
+    next.selected = b;
+    next.setup();
+    next.update(old);
+    CHECK(next.starts == 1 && next.opens == 0);
+    next.settings.remove(QStringLiteral("AvpnIntent/serverId"));
+    next.update(QVariant()); // pre-tracking install with intent on
+    CHECK(next.starts == 2 && next.opens == 0);
+    next.trayConnect();
+    next.observeSavedProfile(Nat::Error, b);
+    next.observeSavedProfile(Nat::Connected, b);
+    CHECK(next.settings.value(QStringLiteral("AvpnIntent/serverId")).toString().isEmpty());
+    next.trayConnect();
+    next.noteIntentChange();
+    next.Avpn_recordGuiIntent(false);
+    next.observeSavedProfile(Nat::Connected, b);
+    CHECK(!next.settings.value(QStringLiteral("AvpnIntent/on")).toBool());
+}
+
 static void windowsIntentScenarios()
 {
     TuningStore::set({}, {}, {}, {});
+    windowsStartupScenarios();
     for (auto off : {&WindowsFacade::trayDisconnect, &WindowsFacade::trayQuit, &WindowsFacade::stop}) {
         WindowsFacade f;
         (f.*off)();

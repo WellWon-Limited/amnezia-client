@@ -4,6 +4,13 @@
 
 int main()
 {
+    using avpn::StartupOwner;
+    const auto profile = QStringLiteral("saved");
+    assert(avpn::startupOwner(true, profile) == StartupOwner::AutoConnect);
+    assert(avpn::startupOwner(false, profile) == StartupOwner::UpdateCheck);
+    assert(avpn::startupOwner(true, {}) == StartupOwner::UpdateCheck);
+    assert(avpn::startupOwner(false, {}) == StartupOwner::UpdateCheck);
+
     const auto previous = QStringLiteral("5.1.122.9");
     const auto current = QStringLiteral("5.1.122.10");
     for (int mask = 0; mask < 16; ++mask) {

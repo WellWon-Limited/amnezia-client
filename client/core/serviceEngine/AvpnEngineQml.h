@@ -729,6 +729,9 @@ public:
     Q_INVOKABLE void kickBootstrap();                // AVPN: поджать ретрай bootstrap (сеть появилась/foreground). No-op когда подписка загружена; туннель НЕ трогает
     Q_INVOKABLE void start();                        // «одна кнопка»: enroll→subscription→connect (async)
     Q_INVOKABLE void stop();
+#ifdef Q_OS_WIN
+    void savedProfileRequested(const QString &serverId);
+#endif
     // Orb tap: decideOrbTap (start / stop / ignored, journaled as orb_tap); programmatic
     // start()/stop() calls (Doctor, rotation) do not go through the policy.
     Q_INVOKABLE QString orbTap();
@@ -1030,6 +1033,9 @@ public:
     Q_INVOKABLE void legalDocFetch(const QString &doc, const QString &lang);
 
 signals:
+#ifdef Q_OS_WIN
+    void updateRestoreRequested(const QString &serverId);
+#endif
     // AVPN (2026-09-02): ход установки обновления — стадия для экрана обновления и причина отказа.
     void selfUpdateProgress(const QString &text);
     void selfUpdateFailed(const QString &reason);
@@ -2020,6 +2026,8 @@ private:
     void connectToNode(const QString &nodeId, const QStringList &attemptOrder, qint64 hintTtlMs,
                        bool machineUserOrigin, bool machineForce);
 #ifdef Q_OS_WIN
+    QString m_pendingProfileId;
+    void observeSavedProfile(Vpn::ConnectionState state, const QString &serverId);
     void startForDiagnostics();
     void noteUserStart(bool recordIntent = true);
     void stopSession();

@@ -7,6 +7,8 @@
     #include "core/serviceEngine/AvpnDeepLinkBridge.h" // AVPN: Android-диплинки Tribe → мост (не импорт)
 #ifdef Q_OS_WIN
     #include "core/serviceEngine/AvpnEngineQml.h" // AVPN: the tray and the orb share one stop.
+    #include "core/serviceEngine/RestoreAfterUpdate.h" // AVPN
+    #include "core/serviceEngine/TuningStore.h" // AVPN
 #endif
 #endif
 
@@ -257,10 +259,41 @@ void CoreSignalHandlers::initLanguageHandler()
 
 void CoreSignalHandlers::initAutoConnectHandler()
 {
+#if defined(Q_OS_WIN) && defined(AVPN_ENGINE_ENABLED)
+    // AVPN: only accepted profile requests reach this signal. Tribe and probes bypass it.
+    auto *engine = m_coreController->findChild<avpn::AvpnEngineQml *>(Qt::FindDirectChildrenOnly);
+    Q_ASSERT(engine);
+    connect(m_coreController->m_connectionController, &ConnectionController::openConnectionRequested,
+            engine, &avpn::AvpnEngineQml::savedProfileRequested);
+
+    auto *servers = m_coreController->m_serversController;
+    const auto owner = avpn::startupOwner(m_coreController->m_settingsUiController->isAutoConnectEnabled(),
+                                          servers->getDefaultServerId());
+    if (owner == avpn::StartupOwner::UpdateCheck) {
+        connect(engine, &avpn::AvpnEngineQml::updateRestoreRequested, this, [this, engine, servers](const QString &serverId) {
+            auto *ui = m_coreController->m_connectionUiController;
+            if (ui->isConnected() || ui->isConnectionInProgress())
+                return;
+            if (serverId.isEmpty()) {
+                engine->start();
+                return;
+            }
+            if (servers->indexOfServerId(serverId) < 0)
+                return;
+            servers->setDefaultServer(serverId);
+            if (servers->getDefaultServerId() == serverId)
+                ui->openConnection();
+        });
+        return;
+    }
+    // Auto-connect owns startup even while validateConfig() is pending.
+    QTimer::singleShot(1000, this, [this]() { m_coreController->m_connectionUiController->toggleConnection(); });
+#else
     if (m_coreController->m_settingsUiController->isAutoConnectEnabled()
         && !m_coreController->m_serversController->getDefaultServerId().isEmpty()) {
         QTimer::singleShot(1000, this, [this]() { m_coreController->m_connectionUiController->toggleConnection(); });
     }
+#endif
 }
 
 void CoreSignalHandlers::initAmneziaDnsToggledHandler()
@@ -446,15 +479,23 @@ void CoreSignalHandlers::initNotificationHandler()
             &NotificationHandler::setConnectionState);
 
     connect(m_coreController->m_notificationHandler, &NotificationHandler::raiseRequested, m_coreController->m_pageController, &PageController::raiseMainWindow);
-    connect(m_coreController->m_notificationHandler, &NotificationHandler::connectRequested, m_coreController->m_connectionUiController,
-            static_cast<void (ConnectionUiController::*)()>(&ConnectionUiController::openConnection));
 #if defined(Q_OS_WIN) && defined(AVPN_ENGINE_ENABLED)
     // AVPN: initControllers creates the facade as a direct child before initSignalHandlers.
     auto *engine = m_coreController->findChild<avpn::AvpnEngineQml *>(Qt::FindDirectChildrenOnly);
     Q_ASSERT(engine);
+    // AVPN: a Tribe-only installation has no Amnezia default.
+    connect(m_coreController->m_notificationHandler, &NotificationHandler::connectRequested, this, [this, engine]() {
+        if (m_coreController->m_serversController->getDefaultServerId().isEmpty()
+            && avpn::TuningStore::flag(QStringLiteral("restore_after_update"), true))
+            engine->start();
+        else
+            m_coreController->m_connectionUiController->openConnection();
+    });
     connect(m_coreController->m_notificationHandler, &NotificationHandler::disconnectRequested,
             engine, &avpn::AvpnEngineQml::stop);
 #else
+    connect(m_coreController->m_notificationHandler, &NotificationHandler::connectRequested, m_coreController->m_connectionUiController,
+            static_cast<void (ConnectionUiController::*)()>(&ConnectionUiController::openConnection));
     connect(m_coreController->m_notificationHandler, &NotificationHandler::disconnectRequested, m_coreController->m_connectionUiController,
             &ConnectionUiController::closeConnection);
 #endif

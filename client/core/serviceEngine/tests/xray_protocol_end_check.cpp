@@ -584,6 +584,7 @@ public:
             seat.observe(s, ended);
         }, Qt::QueuedConnection);
     }
+    QString m_connectServerId;
     bool m_swallowTransitionalDisconnected = false;
     SeatObserver seat;
     QSharedPointer<VpnProtocol> m_vpnProtocol;

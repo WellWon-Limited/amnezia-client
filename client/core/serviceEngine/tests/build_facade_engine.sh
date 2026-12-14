@@ -21,6 +21,7 @@ windows_source() {
     clang++ -E -P -x c++ -DQ_OS_WIN -DAVPN_ENGINE_ENABLED -DAMNEZIA_DESKTOP -
 }
 windows_source "$SRC/AvpnEngineQml.cpp" > "$SHIM/facade"
+windows_source "$SRC/AvpnIntentBridge.cpp" > "$SHIM/bridge"
 windows_source "$CLIENT/ui/utils/systemTrayNotificationHandler.cpp" > "$SHIM/tray"
 windows_source "$CLIENT/core/controllers/coreSignalHandlers.cpp" > "$SHIM/core"
 windows_source "$CLIENT/amneziaApplication.cpp" > "$SHIM/app"
@@ -43,6 +44,28 @@ for action in ("Disconnect", "Quit"):
 core = body("core", "void CoreSignalHandlers::initNotificationHandler(")
 assert re.search(r"&NotificationHandler::disconnectRequested,\s*engine,\s*&avpn::AvpnEngineQml::stop\);", core)
 assert "ConnectionUiController::closeConnection" not in core
+startup = body("core", "void CoreSignalHandlers::initAutoConnectHandler(")
+assert re.search(r"&ConnectionController::openConnectionRequested,\s*engine,\s*&avpn::AvpnEngineQml::savedProfileRequested", startup)
+facade = (src / "facade").read_text()
+assert "observeSavedProfile(state, serverId);" in facade
+assert 'emit updateRestoreRequested(intent.value(QStringLiteral("AvpnIntent/serverId")).toString());' in facade
+assert "noteUserStart();" in body("facade", "void AvpnEngineQml::start(")
+assert "m_pendingProfileId.clear();" in body("facade", "void AvpnEngineQml::noteIntentChange(")
+assert "noteUserStart(false);" in body("facade", "void AvpnEngineQml::startForDiagnostics(")
+assert "Avpn_recordGuiIntent" not in body("facade", "void AvpnEngineQml::stopSession(")
+assert re.search(r"if \(recordIntent\)\s*Avpn_recordGuiIntent\(true\);", body("facade", "void AvpnEngineQml::noteUserStart("))
+# Use the actual callbacks with a temporary INI and a manually completed validation.
+with (src / "windows_startup.inc").open("w") as out:
+    for file, method in [("bridge", "Avpn_recordGuiIntent"), ("facade", "AvpnEngineQml::savedProfileRequested"),
+                         ("facade", "AvpnEngineQml::observeSavedProfile")]:
+        code = body(file, "void " + method + "(")
+        print(code.replace("AvpnEngineQml::", "").replace("Vpn::ConnectionState", "Nat").replace("QSettings settings;", ""), file=out)
+    tray_on = core.split("&NotificationHandler::connectRequested, this, ", 1)[1].split("});", 1)[0]
+    print("void setup() { auto *engine = this; trayConnect =", tray_on, "};", file=out)
+    code = startup[startup.index("auto *servers = "):]
+    code = code.replace("connect(engine, &avpn::AvpnEngineQml::updateRestoreRequested, this, ", "restore = ")
+    code = code.replace("QTimer::singleShot(1000, this, ", "automatic = ")
+    print(code.replace("});", "};"), file=out)
 assert "stop();" in body("facade", "QString AvpnEngineQml::orbTap(")
 assert "stopSession();" in body("facade", "void AvpnEngineQml::sweepNodeFailed(")
 assert "Avpn_recordGuiIntent" not in body("facade", "void AvpnEngineQml::guardedStop(")

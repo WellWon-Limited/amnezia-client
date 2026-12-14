@@ -1814,7 +1814,9 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     if (m_conn) {
 #ifdef Q_OS_WIN
         // AVPN: carry the protocol's stop fact in the same queued event as its state.
-        connect(m_conn, &VpnConnection::nativeStateObserved, this, [this](Vpn::ConnectionState state, bool tunnelEnded) {
+        connect(m_conn, &VpnConnection::nativeStateObserved, this,
+                [this](Vpn::ConnectionState state, bool tunnelEnded, const QString &serverId) {
+            observeSavedProfile(state, serverId);
             applyNativeState(state, /*confirmsOwnStop=*/false, tunnelEnded);
         }, Qt::QueuedConnection);
 #else
@@ -2003,7 +2005,8 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
             if (!recorded || previous.toString() == current)
                 return;
             const bool switchOn = avpn::TuningStore::flag(QStringLiteral("restore_after_update"), true);
-            const bool intentOn = QSettings().value(QStringLiteral("AvpnIntent/on"), false).toBool();
+            const QSettings intent;
+            const bool intentOn = intent.value(QStringLiteral("AvpnIntent/on"), false).toBool();
             const auto activity = modeActivity();
             const bool idle = m_conn && m_intentSerial == 0 && !m_userIntentKnown
                 && m_engine.state() == avpn::EngineState::Disconnected && !m_engine.attemptRunning()
@@ -2012,7 +2015,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
             const bool tunnelPresent = activity.tunnel != ModeTunnel::Down && activity.tunnel != ModeTunnel::NotObserved;
             if (avpn::shouldRestoreAfterUpdate(previous, current, hadEngineSettings, switchOn, intentOn, idle, tunnelPresent)
                 && !UplinkMonitor::winTunnelAdapterUp())
-                start();
+                emit updateRestoreRequested(intent.value(QStringLiteral("AvpnIntent/serverId")).toString());
         });
     }
 #else
@@ -7356,6 +7359,24 @@ void AvpnEngineQml::start()
 // The user-start bookkeeping of start() (AVPN Scanner, plan §2.12: shared with connectToNode, the row tap
 // with the VPN off - review F4). Intent on, a fresh series of attempts; the tunnel is moved by reconcile().
 #ifdef Q_OS_WIN
+void AvpnEngineQml::savedProfileRequested(const QString &serverId)
+{
+    noteIntentChange();
+    m_pendingProfileId = serverId;
+}
+
+void AvpnEngineQml::observeSavedProfile(Vpn::ConnectionState state, const QString &serverId)
+{
+    if (m_pendingProfileId.isEmpty() || m_pendingProfileId != serverId)
+        return;
+    if (state == Vpn::Connected) {
+        QSettings settings;
+        avpn::writeUpdateIntent(settings, true, serverId);
+    }
+    if (state == Vpn::Connected || state == Vpn::Disconnected || state == Vpn::Error)
+        m_pendingProfileId.clear();
+}
+
 void AvpnEngineQml::startForDiagnostics()
 {
     noteUserStart(false);
@@ -7406,6 +7427,9 @@ void AvpnEngineQml::noteUserStart()
 // tap's chain) stops being the Scanner's the moment anything else touches the intent.
 void AvpnEngineQml::noteIntentChange()
 {
+#ifdef Q_OS_WIN
+    m_pendingProfileId.clear(); // A late Connected must never undo a newer stop or Tribe start.
+#endif
     ++m_intentSerial;
     m_resumeOnNewNetwork = false; // the person acted: a pending resume of a lost session is theirs no more
     // R3: a Scanner row's restore belongs to that one request: any other action on the intent (stop, Auto, another

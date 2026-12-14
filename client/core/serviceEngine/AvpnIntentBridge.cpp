@@ -6,7 +6,7 @@
 #ifdef Q_OS_IOS
 #include "platforms/ios/AvpnIntentController.h"
 #elif defined(Q_OS_WIN)
-#include <QSettings>
+#include "RestoreAfterUpdate.h"
 #endif
 
 namespace avpn {
@@ -58,8 +58,7 @@ extern "C" void Avpn_recordGuiIntent(bool enabled)
 {
 #ifdef Q_OS_WIN
     QSettings settings;
-    settings.setValue(QStringLiteral("AvpnIntent/on"), enabled);
-    settings.sync();
+    avpn::writeUpdateIntent(settings, enabled);
 #else
     Q_UNUSED(enabled)
 #endif
