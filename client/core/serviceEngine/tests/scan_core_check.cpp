@@ -3780,7 +3780,7 @@ static void findMore()
         ScanStep st = mm.manifestReady(manifestInputFrom(manifestArgs(w)), at);
         for (const ScanAction &a : st.actions)
             if (a.kind == ScanActionKind::RequestCandidates) {
-                const ScanStep f = mm.candidatesUnavailable(a.requestId, QStringLiteral("scanner_off"), 300, at + 1);
+                const ScanStep f = mm.candidatesUnavailable(a.requestId, QStringLiteral("unsupported"), 300, at + 1);
                 st.actions << f.actions;
             }
         return st;
@@ -3947,7 +3947,7 @@ static void findMoreOneOrder()
         ScanStep st = mm.manifestReady(manifestInputFrom(manifestArgs(w)), at);
         for (const ScanAction &x : st.actions)
             if (x.kind == ScanActionKind::RequestCandidates) {
-                const ScanStep f = mm.candidatesUnavailable(x.requestId, QStringLiteral("scanner_off"), 300, at + 1);
+                const ScanStep f = mm.candidatesUnavailable(x.requestId, QStringLiteral("unsupported"), 300, at + 1);
                 st.actions << f.actions;
             }
         return st;
@@ -4230,7 +4230,7 @@ static void connectedFirstInEveryList()
         ScanStep st = mm.manifestReady(manifestInputFrom(manifestArgs(w)), at);
         for (const ScanAction &a : st.actions)
             if (a.kind == ScanActionKind::RequestCandidates) {
-                const ScanStep f = mm.candidatesUnavailable(a.requestId, QStringLiteral("scanner_off"), 300, at + 1);
+                const ScanStep f = mm.candidatesUnavailable(a.requestId, QStringLiteral("unsupported"), 300, at + 1);
                 st.actions << f.actions;
             }
         return st;
@@ -4570,6 +4570,38 @@ static void serverBatches()
     m.retryTapped(kT0 + 70000);
     const ScanAction rn = actionOf(m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 70050), ScanActionKind::RequestCandidates);
     CHECK(rn.scopeCountry == "NL" && rn.batch == kScanScopeFirstBatch && rn.ids.isEmpty());
+    const ScanStep off = m.candidatesUnavailable(rn.requestId, QStringLiteral("scanner_off"), 300, kT0 + 70100);
+    CHECK(m.scannerOff() && actionOf(off, ScanActionKind::StartHostScan).candidates.isEmpty());
+    m.setScannerOff(false, kT0 + 70200);
+    m.filterChosen(QStringLiteral("DE"), kT0 + 110000);
+    m.retryTapped(kT0 + 110000);
+    const ScanStep again = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 110050);
+    const ScanAction de = actionOf(again, ScanActionKind::RequestCandidates);
+    CHECK(!de.requestId.isEmpty() && de.scopeCountry == "DE" && de.batch == kScanScopeFirstBatch);
+    ScanCandidatesView page;
+    ScanManifestNode node;
+    node.nodeId = QStringLiteral("4:xray");
+    page.nodes << node;
+    const ScanStep country = m.candidatesReady(de.requestId, page, 500, kT0 + 110100);
+    CHECK(actionOf(country, ScanActionKind::StartHostScan).candidates.size() == 1);
+    m.hostProgress(progressOf(m, {works(node.nodeId)}), kT0 + 111000);
+    m.tick(kT0 + 118200);
+    CHECK(m.view(kT0 + 118200).moreAvailable);
+
+    // A 404 on the next German batch must not carry its country or seen ids into a new scan.
+    m.moreTapped(QString(), kT0 + 150000);
+    const ScanStep next = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 150050);
+    const ScanAction more = actionOf(next, ScanActionKind::RequestCandidates);
+    CHECK(!more.requestId.isEmpty() && more.scopeCountry == "DE" && more.batch == kScanMoreBatch && more.ids.contains(node.nodeId));
+    m.candidatesUnavailable(more.requestId, QStringLiteral("scanner_off"), 300, kT0 + 150100);
+    CHECK(m.scannerOff());
+    m.setScannerOff(false, kT0 + 150200);
+    m.filterChosen(QStringLiteral("NL"), kT0 + 190000);
+    m.retryTapped(kT0 + 190000);
+    const ScanStep fresh = m.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 190050);
+    const ScanAction nl = actionOf(fresh, ScanActionKind::RequestCandidates);
+    CHECK(!nl.requestId.isEmpty() && nl.scopeCountry == "NL" && nl.batch == kScanScopeFirstBatch && nl.ids.isEmpty());
+    CHECK(m.view(kT0 + 190050).batch == 1);
 
     // the white lists: a scope of their own; an older server -> the device's own rows of that kind (none here)
     ScanMachine wl(w.caps);
@@ -4584,7 +4616,7 @@ static void serverBatches()
     wl.retryTapped(kT0 + 40000);
     const ScanAction rw = actionOf(wl.manifestReady(manifestInputFrom(manifestArgs(w)), kT0 + 40050), ScanActionKind::RequestCandidates);
     CHECK(rw.scopeCountry == QLatin1String(kScanScopeWhitelist));
-    const ScanStep fb = wl.candidatesUnavailable(rw.requestId, QStringLiteral("scanner_off"), 300, kT0 + 40100);
+    const ScanStep fb = wl.candidatesUnavailable(rw.requestId, QStringLiteral("unsupported"), 300, kT0 + 40100);
     CHECK(actionOf(fb, ScanActionKind::StartHostScan).candidates.isEmpty() && !wl.view(kT0 + 40100).scanning); // nothing to probe
     // the session fell back for good: the next scope scan does not ask again
     wl.filterChosen(QString(), kT0 + 80000);

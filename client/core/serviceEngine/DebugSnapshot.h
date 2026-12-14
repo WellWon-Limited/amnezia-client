@@ -7,7 +7,7 @@
 #include "ConfigCachePolicy.h" // kConfigRefreshThrottleMs - the one throttle of the config refresh
 #include "TransportModeGate.h"  // ModeTunnel - what the transport-mode gate is told about the tunnel
 #include "WhoamiVerdict.h" // timerFiredLate - the one "late timer = frozen process" rule (§29 п.5)
-#include "IScanHost.h" // kScanHostOnThisBuild / scannerSwitchOn - the Scanner exists only with a probe host on this build
+#include "IScanHost.h" // kScanHostOnThisBuild
 #include <QHash>
 #include <QPair>
 #include <QSettings> // round mac-E3: the one-shot restart-connect record
@@ -1314,42 +1314,34 @@ inline PinReconnectIntent pinReconnectIntent(bool tunnelUp, bool forceConnect)
     return {false, false};
 }
 
-// Client switches (REMOTE-TUNING §1; the server publishes them only while its switch v1_scanner is on and
-// ABSENT otherwise). Absent `scanner` = the Scanner does not exist: no entry point acts, every other
-// switch reads off and the old Doctor sheet stays where it is today.
-inline constexpr char kScannerSwitchKey[] = "scanner";
+// The build supplies the probe host. Server flags only tune its behaviour.
 inline constexpr char kScannerReturnHomeKey[] = "scanner_return_home";
-inline constexpr char kScannerDoctorLegacyKey[] = "doctor_legacy";
 inline constexpr char kScannerConnectOnOpenKey[] = "scanner_connect_on_open";
 inline constexpr char kScannerAwgMiniKey[] = "scanner_awg_mini";
 struct ScannerSwitches {
     bool scanner = false;
     bool returnHome = false;     // after «Подключено» from a row: home (false = stay in the Scanner, owner 15.11)
-    bool doctorLegacy = false;   // the old Doctor sheet for one more release
     bool connectOnOpen = false;  // REQ S3 (b): iPhone/Android open with the VPN off connects (compiled default on)
     bool awgMini = false;        // own AmneziaWG mini-probe
-    bool doctorSheet = true;     // the old Doctor sheet is reachable (today: always)
     bool operator==(const ScannerSwitches &o) const
     {
-        return scanner == o.scanner && returnHome == o.returnHome && doctorLegacy == o.doctorLegacy
-            && connectOnOpen == o.connectOnOpen && awgMini == o.awgMini && doctorSheet == o.doctorSheet;
+        return scanner == o.scanner && returnHome == o.returnHome
+            && connectOnOpen == o.connectOnOpen && awgMini == o.awgMini;
     }
     bool operator!=(const ScannerSwitches &o) const { return !(*this == o); }
 };
 // flag(key, compiledDefault) -> bool: TuningStore::flag in the app, a map in the tests. hostOnBuild: the app passes
-// kScanHostOnThisBuild (IScanHost.h) - without a probe host every switch reads off and the Doctor stays, as today.
+// kScanHostOnThisBuild (IScanHost.h). A hostless build ignores all three options.
 template <typename Flag>
 inline ScannerSwitches scannerSwitchesFrom(Flag flag, bool hostOnBuild)
 {
     ScannerSwitches s;
-    s.scanner = scannerSwitchOn(flag(QLatin1String(kScannerSwitchKey), false), hostOnBuild);
+    s.scanner = hostOnBuild;
     if (!s.scanner)
         return s;
     s.returnHome = flag(QLatin1String(kScannerReturnHomeKey), false);
-    s.doctorLegacy = flag(QLatin1String(kScannerDoctorLegacyKey), false);
     s.connectOnOpen = flag(QLatin1String(kScannerConnectOnOpenKey), true);
     s.awgMini = flag(QLatin1String(kScannerAwgMiniKey), false);
-    s.doctorSheet = s.doctorLegacy;
     return s;
 }
 
@@ -1836,11 +1828,9 @@ inline QString cellularGenerationForKind(const QString &kind, const QString &cel
 // the queue refused the report for another reason - support_diag off, too large twice, unsupported log type).
 // The server's kill switch, immediate: a 404 of the scan endpoints (TribeScanner::serverSwitchedOff) asks for a
 // fresh /v1/config at once through the existing refresh (ConfigService::refreshIfStale, the foreground path; no
-// new timer), at most once per kScannerOffRefreshMs - ten 404s in a minute are one request. The refreshed
-// switches then turn scannerEnabled off and the page leaves; the reverse waits for the periodic fetch.
+// new timer), at most once per kScannerOffRefreshMs. A refresh never hides the Scanner.
 // The throttle is the ask's own (lastAskMs): the refresh itself runs whatever the config's age (maxAge 0). With
-// maxAge = kScannerOffRefreshMs a config fetched less than a minute before the 404 was "fresh", nothing was asked,
-// and scanner_off stops every later scan request - the entry points stayed until the periodic fetch (~15 min).
+// maxAge = kScannerOffRefreshMs a recent config would suppress the refresh.
 inline constexpr qint64 kScannerOffRefreshMs = 60000;
 template <typename Config>
 inline bool facadeScannerOffRefresh(Config &config, qint64 &lastAskMs, qint64 nowMs)

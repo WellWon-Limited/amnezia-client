@@ -15,7 +15,6 @@ PageType {
 
     // «назад» из шапки/свайпа → PageStart (onRequestTab) вернёт на Главную.
     signal requestTab(int index)
-    signal requestDoctor()   // AVPN (Доктор v1): карточка run_diag / пункт меню «+» → попап (хост PageStart)
 
     // PageStart читает у текущей страницы: фокус в поле → навбар скрывается СРАЗУ,
     // до анимации клавиатуры (убирает двухфазный дёрг iOS, жалоба 2026-07-11).
@@ -84,13 +83,11 @@ PageType {
         mediaDialog.open()
     }
 
-    // AVPN (Scanner, variant B 18.11): the check with the report runs here, without the Scanner screen
-    // (TribeScanner.checkFromSupport); the Doctor entries of this page (run_diag card, «+» menu) take the same way
-    // through PageStart.onRequestDoctor. The thread is pinned to its end: the report message arrives there.
-    readonly property bool checkInSupport: ScanSwitches.replacesDoctor && typeof TribeScanner !== "undefined"
+    // AVPN: the bar, chat cards and attachment menu share the in-thread Scanner check.
+    readonly property bool checkInSupport: ScanSwitches.scanner && typeof TribeScanner !== "undefined"
                                            && typeof TribeScanner.checkFromSupport === "function"
     function runCheck() {
-        if (!root.checkInSupport) { root.requestDoctor(); return }
+        if (!root.checkInSupport) return
         TribeScanner.checkFromSupport()
         list.stick = true
         list.positionViewAtEnd()
@@ -234,9 +231,6 @@ PageType {
             }
         }
 
-        // AVPN (Scanner, variant B 18.11): «Проверить подключение и отправить отчёт» - the check with the report
-        // left the Scanner for here; pinned under the header, the report lands in this thread. Only with the
-        // Scanner on (`scanner` + not `doctor_legacy`); otherwise the «+» menu / run_diag keep the old Doctor sheet.
         TribeSupportCheckBar {
             Layout.fillWidth: true
             visible: root.checkInSupport
@@ -295,13 +289,7 @@ PageType {
                 onAttachmentClicked: function(attachmentId, kind) {
                     if (root.hasChat) TribeSupport.openAttachment(attachmentId)
                 }
-                // AVPN (store-flow D): действия server-driven карточки. open_url — внешний браузер
-                // (персональная ссылка из ответа поддержки); compose_send — отправить заготовленный
-                // сервером текст ОТ ИМЕНИ пользователя (тап = действие юзера; кнопка Т-3 карточки
-                // «Помочь с продлением»); run_diag / send_diag (Доктор v1) — запустить полную
-                // диагностику (тап по кнопке карточки = согласие; попап ведёт стадии и сам шлёт
-                // отчёт в тред). При выключенном diag_v2 send_diag падает на легаси-конфирм
-                // (только лог+снапшот). Неизвестный action — задизейбленная кнопка (ChatBubble).
+                // AVPN: the check posts its report here. Keep the separate log-only confirmation for send_diag.
                 onCardButtonClicked: function(btn) {
                     if (!btn || !root.hasChat) return
                     if (btn.action === "open_url" && (btn.url || "") !== "")
@@ -311,7 +299,8 @@ PageType {
                         list.stick = true
                         list.positionViewAtEnd()
                     } else if (btn.action === "run_diag" || btn.action === "send_diag") {
-                        if (root.hasEngine && TribeEngine.featureEnabled("diag_v2", true))
+                        if (root.checkInSupport && (btn.action === "run_diag"
+                                || (root.hasEngine && TribeEngine.featureEnabled("diag_v2", true))))
                             root.runCheck()
                         else if (btn.action === "send_diag" && root.diagEnabled)
                             diagConfirm.open()
@@ -703,9 +692,7 @@ PageType {
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
                             attachMenu.close()
-                            // AVPN (Доктор v1): полная диагностика; при выключенном diag_v2 —
-                            // легаси-путь (лог+снапшот через конфирм)
-                            if (root.hasEngine && TribeEngine.featureEnabled("diag_v2", true))
+                            if (root.checkInSupport && root.hasEngine && TribeEngine.featureEnabled("diag_v2", true))
                                 root.runCheck()
                             else
                                 diagConfirm.open()

@@ -57,6 +57,8 @@ PageType {
     readonly property var emptyView: view.empty || ({})
     readonly property string reason: emptyView.reason || ""
     readonly property bool noScan: phase === "no_scan"
+    readonly property bool scannerOff: noScan && reason === "scanner_off"
+    onScannerOffChanged: if (completed && scannerOff) showResult()
     // NoScan: every reason of the coordinator's vocabulary is mapped in ScanTexts.noScan() (one table): "list" = the
     // last result + the bar with the view's buttons; "blocked" = «Скан сейчас невозможен» (figures 21-26): the reason's
     // icon in the rings, title, text, one action, the last result below, no bar
@@ -326,9 +328,8 @@ PageType {
             if (typeof TribeScanner.show === "function") TribeScanner.show()
             else TribeScanner.open(false)
         }
-        // owner 24.11: the page opens on the choice with «Все страны» selected; only a scan that already runs (Support's
-        // check, the background scan of «Заменить сервер») is shown as it goes
-        pane = scanning ? "result" : "choose"
+        // Show an existing scan or the server's hold immediately, otherwise start on the country choice.
+        pane = scanning || scannerOff ? "result" : "choose"
         ScanReplace.pageOpened()   // this page owns the scan screen while it is open
         // owner 02.12 (after 145): every entry (the card, «Сканер», «Запустить сканер») opens the choice WITHOUT a scan;
         // only the rings and «Сканировать» scan. (145 scanned on open from the buttons whenever no pause held it - the
@@ -430,9 +431,6 @@ PageType {
         // two tiers: the Premium marks (nodePremium) and the locked servers (tierAccess.lockedNodes) came or changed
         function onTierAccessChanged() { root.syncRows() }
     }
-    // the server switched the Scanner off while the page is open (scanner_off, then scannerEnabled false): leave
-    readonly property bool scannerOn: ScanSwitches.scanner
-    onScannerOnChanged: if (!scannerOn) goBack()
 
     // ── rows: diff the view into a ListModel so delegates, scroll and arrive animations survive updates ──
     ListModel { id: rowsModel }
@@ -969,6 +967,7 @@ PageType {
                             text: root.block.action === "gotIt" ? (root.block.actionText || "")
                                   : parent.ensure ? (root.serviceBusy ? (root.svc.busy || "") : (root.svc.button || ""))
                                   : parent.act === "retryNow" ? ScanTexts.scanScope
+                                  : root.block.actionText && bar.retryEnabled ? root.block.actionText
                                   : bar.retryText
                             enabled: (root.block.action === "gotIt" || parent.act === "retryNow") ? true
                                      : (parent.ensure ? !root.serviceBusy : bar.retryEnabled)

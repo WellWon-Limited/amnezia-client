@@ -115,7 +115,6 @@
         <file>Tribe/components/TribeEdgeBack.qml</file>
         <file>Tribe/components/TribeFlag.qml</file>
         <file>Tribe/components/TribeAnnouncementSheet.qml</file>
-        <file>Tribe/components/TribeDoctorSheet.qml</file>
         <file>Tribe/components/TribeStrokeIcon.qml</file>
         <file>Tribe/components/TribeUpdateGate.qml</file>
         <file>Tribe/components/TribeUpdateSheet.qml</file>

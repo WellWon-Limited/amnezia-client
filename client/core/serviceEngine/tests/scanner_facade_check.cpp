@@ -244,7 +244,7 @@ struct Server {
     QHash<QString, QString> refuse; // profile id -> refusal code
     QHash<QString, QByteArray> configs; // profile id -> the normalized config a probe grant carries (+ its sha256)
     QJsonObject numbers;  // manifest numbers
-    bool scopeApi = false;  // contract 1.14.0: /v1/scan/pool and /v1/scan/candidates answer (else 404: an older server)
+    bool scopeApi = false;  // false: pool and candidates return scanner_off (404)
     QJsonArray extraUpstream; // provider rows only /v1/scan/candidates offers (beyond the manifest's)
     QList<QJsonObject> candidateRequests;
     int manifestStatus = 0; // non-zero: /v1/scan/manifest answers this status (no body)
@@ -1136,9 +1136,7 @@ struct World {
 
     void start()
     {
-        QMap<QString, bool> f = flags;
-        f.insert(QStringLiteral("scanner"), true);
-        TuningStore::set({}, f);
+        TuningStore::set({}, flags);
         TribeScanner::Deps d;
         d.resolver = &resolver;
         d.engine = &engine;
@@ -2507,10 +2505,10 @@ static void caseCapsFromHost()
 static void caseScreenFields()
 {
     g_case = QStringLiteral("screen_fields");
-    TuningStore::set({}, {{QStringLiteral("scanner"), true}});
     World w;
     w.liveOn(QStringLiteral("4:xray"));
     w.start();
+    CHECK(w.s->enabled());
     CHECK(!w.s->returnHome());
     w.s->open();
     w.run(20000);
@@ -2526,10 +2524,10 @@ static void caseScreenFields()
     }
     CHECK(de && fi);
     // scanner_return_home (absent = false) as a property
-    TuningStore::set({}, {{QStringLiteral("scanner"), true}, {QStringLiteral("scanner_return_home"), true}});
+    TuningStore::set({}, {{QStringLiteral("scanner_return_home"), true}});
     w.s->refreshSwitches();
     CHECK(w.s->returnHome());
-    TuningStore::set({}, {{QStringLiteral("scanner"), true}});
+    TuningStore::set({}, {});
     w.s->refreshSwitches();
     CHECK(!w.s->returnHome());
 
@@ -3055,8 +3053,7 @@ static void caseManifestFailureBytes()
     CHECK(charged < w.s->machine().tunables().costManifestBytes);
 }
 
-// A 404 of the scan endpoints = the server's switch is off: NoScan scanner_off (never the service text), and
-// nothing more is requested until the switches change.
+// After a scan endpoint returns 404, only the endpoint switch in a subsequent config can release the hold.
 static void caseScannerOff()
 {
     g_case = QStringLiteral("scanner_off_manifest");
@@ -3064,14 +3061,24 @@ static void caseScannerOff()
     w.server.manifestStatus = 404;
     w.liveOn(QStringLiteral("4:xray"));
     w.start();
+    ScanProcessPolicy policy;
+    policy.appSideOnlyWhenOpen = true;
+    w.s->setPolicy(policy);
+    int refreshes = 0;
+    QObject::connect(w.s.get(), &TribeScanner::serverSwitchedOff, w.s.get(), [&] {
+        ++refreshes;
+        w.s->refreshSwitches(); // missing or false endpoint switch
+    });
     w.s->open();
     w.run(500);
     CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
     CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("scanner_off"));
+    CHECK_EQ(refreshes, 1);
     for (int i = 0; i < 3; ++i) {
         w.s->retry();
         w.run(200);
     }
+    CHECK_EQ(refreshes, 4); // retry asks for config, never another manifest while off
     w.s->close();
     w.run(1000);
     w.s->open();
@@ -3080,20 +3087,35 @@ static void caseScannerOff()
     CHECK_EQ(w.http.count("/v1/scan/manifest"), 1);
     CHECK_EQ(w.host.count("scan_start"), 0);
     CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("scanner_off"));
-    // the switches changed (a /v1/config apply): the Scanner may exist again
-    w.server.manifestStatus = 0;
-    TuningStore::set({}, {{QStringLiteral("scanner"), true}, {QStringLiteral("doctor_legacy"), true}});
-    w.s->refreshSwitches();
     w.s->close();
-    w.run(31000); // the core's manual cooldown of that attempt (the live tunnel was checked meanwhile)
-    w.s->open();
+    w.run(31000);
+    w.s->show();
+    CHECK(w.s->screenOpen());
+    CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
+    CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("scanner_off"));
+    w.server.manifestStatus = 0;
+    TuningStore::set({}, {{QStringLiteral("v1_scanner"), false}, {QStringLiteral("scanner"), true}});
+    w.s->refreshSwitches();
+    w.s->retry();
+    w.run(2000);
+    CHECK_EQ(w.http.count("/v1/scan/manifest"), 1);
+    CHECK(w.s->machine().scannerOff());
+    TuningStore::set({}, {{QStringLiteral("v1_scanner"), true}, {QStringLiteral("scanner"), false}});
+    w.s->refreshSwitches();
+    CHECK_EQ(w.http.count("/v1/scan/manifest"), 1);
+    const auto probes = w.liveProbes.size();
+    w.s->retry();
+    CHECK(w.s->screenOpen());
     w.run(20000);
     CHECK_EQ(w.http.count("/v1/scan/manifest"), 2);
     CHECK_EQ(w.phase(), QStringLiteral("done"));
-    TuningStore::set({}, {{QStringLiteral("scanner"), true}});
+    CHECK(w.liveProbes.size() > probes);
+    w.s->close();
 
     g_case = QStringLiteral("scanner_off_token");
     World t;
+    t.flags.insert(QStringLiteral("scanner"), true);
+    t.flags.insert(QStringLiteral("v1_scanner"), true);
     t.liveOn(QStringLiteral("4:xray"));
     t.start();
     t.s->open();
@@ -3105,10 +3127,24 @@ static void caseScannerOff()
     t.run(500); // 304, then the token's 404
     CHECK_EQ(t.http.count("/v1/scan/token"), 1);
     CHECK_EQ(t.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("scanner_off"));
+    t.run(31000);
+    CHECK(t.s->machine().scannerOff());
     t.s->retry();
     t.run(500);
     CHECK_EQ(t.http.count("/v1/scan/manifest"), 2);
     CHECK_EQ(t.http.count("/v1/scan/token"), 1);
+
+    // The endpoints recovered before the next config fetch. Neither flag ever went false.
+    t.server.tokenStatus = 0;
+    TuningStore::set({}, t.flags);
+    t.s->refreshSwitches();
+    CHECK(!t.s->machine().scannerOff());
+    CHECK_EQ(t.http.count("/v1/scan/manifest"), 2);
+    t.s->retry();
+    t.run(20000);
+    CHECK_EQ(t.http.count("/v1/scan/manifest"), 3);
+    CHECK_EQ(t.phase(), QStringLiteral("done"));
+    TuningStore::set({}, {});
 }
 
 
@@ -4821,7 +4857,7 @@ static void caseBatchOperation()
 }
 
 // Contract 1.14.0 end to end: the pool feeds the scope menu when the screen opens; «Найти ещё» asks the server's
-// batch with `seen`, the provider rows' stub nodes go to the engine before the rows; an older server (404) falls back.
+// batch with `seen`, the provider rows' stub nodes go to the engine before the rows. A 404 stops the scan.
 // Owner 24.11: the Scanner opens on its country choice. The facade's view carries the fresh results per scope
 // (view.slots, the choice rows' « · M доступно · K мин назад»), and Stop cancels the scan WITHOUT closing the screen
 // (closeScreenRequested is the page's «leave»: the page goes back to its choice instead).
@@ -5145,21 +5181,60 @@ static void caseServerScope()
         w.s->close();
     }
     {
-        World w; // an older server: no pool, the batch request 404 -> the device's own continuation
+        g_case = QStringLiteral("scanner_off_pool");
+        World w;
         w.poolOnOpen = true;
         w.start();
-        w.s->open();
-        w.run(20000);
+        int refreshes = 0;
+        QObject::connect(w.s.get(), &TribeScanner::serverSwitchedOff, w.s.get(), [&] { ++refreshes; });
+        w.s->show();
+        w.run(1000);
+        CHECK_EQ(refreshes, 1);
+        CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
+        CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("scanner_off"));
+        w.s->close();
+        w.s->refreshSwitches();
+        w.s->show();
+        w.run(1000);
         CHECK_EQ(w.http.count("/v1/scan/pool"), 1);
-        w.clock.t += 31000;
-        w.s->findMore();
+        w.s->close();
+        w.server.scopeApi = true;
+        TuningStore::set({}, {{QStringLiteral("v1_scanner"), true}});
+        w.s->refreshSwitches();
+        w.s->show();
+        w.run(1000); // well within the pool's ten-minute freshness window
+        CHECK_EQ(w.http.count("/v1/scan/pool"), 2);
+        CHECK(!w.s->viewJson().value("bar").toObject().value("scope_countries").toArray().isEmpty());
+        CHECK_EQ(w.http.count("/v1/scan/manifest"), 0);
+        w.s->close();
+    }
+    {
+        g_case = QStringLiteral("scanner_off_candidates");
+        World w;
+        w.server.scopeApi = true;
+        w.poolOnOpen = true;
+        w.start();
+        int refreshes = 0;
+        QObject::connect(w.s.get(), &TribeScanner::serverSwitchedOff, w.s.get(), [&] { ++refreshes; });
+        w.s->show();
+        w.run(1000);
+        w.server.scopeApi = false;
+        w.s->chooseCountry(QStringLiteral("FI"));
+        w.s->retry();
         w.run(20000);
         CHECK_EQ(w.http.count("/v1/scan/candidates"), 1);
-        CHECK(w.engine.offered.isEmpty() && w.s->view().value(QStringLiteral("batch")).toInt() == 2);
-        w.clock.t += 31000;
-        w.s->findMore();
+        CHECK_EQ(refreshes, 1);
+        CHECK_EQ(w.phase(), QStringLiteral("no_scan"));
+        CHECK_EQ(w.s->view().value("empty").toMap().value("reason").toString(), QStringLiteral("scanner_off"));
+        CHECK_EQ(w.host.count("scan_start"), 0);
+        w.server.scopeApi = true;
+        TuningStore::set({}, {{QStringLiteral("v1_scanner"), true}});
+        w.s->refreshSwitches();
+        w.s->retry();
         w.run(20000);
-        CHECK_EQ(w.http.count("/v1/scan/candidates"), 1); // the session does not ask again
+        CHECK_EQ(w.http.count("/v1/scan/candidates"), 2);
+        CHECK_EQ(w.server.candidateRequests.size(), 1);
+        TuningStore::set({}, {});
         w.s->close();
     }
 }

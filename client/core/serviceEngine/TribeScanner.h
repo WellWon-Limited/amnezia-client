@@ -28,9 +28,9 @@
 //    internal/kill_switch_exemption shows "host_kill_switch" (the core's hostFailed detail). A poll refused by the service's IPC bounds
 //    (ipc_refused too_large / rate_limited / queue_full, rate_limited) is a skipped round; ipc_refused
 //    shutting_down and every other error are host failures.
-//  - A 404 of /v1/scan/manifest or /v1/scan/token = the server's switch is off: NoScan "scanner_off" (never
-//    the desktop service's text), and open / retry / connect-and-scan request nothing until refreshSwitches()
-//    sees the switches change.
+//  - A manifest, token, pool or candidates 404 means NoScan "scanner_off". Entry points stay visible.
+//    The hold ends on the first subsequent config apply with features.v1_scanner true, even if it was
+//    already true before the 404. A false or missing endpoint switch keeps the hold.
 //  - Every asynchronous reply fed into the machine is bound to the scan that asked (scan id + scan token +
 //    network generation at request time): a stale live-probe result is dropped (its bytes still
 //    accounted); a stale probe-batch reply never touches the current scan - its grants are released at once.
@@ -68,7 +68,7 @@
 //    stored manifests (ScanApiClient).
 //  - The Android probe process (android-scan-process-plan.md v3 + amendments A-1, A-2): every rule below is behind a
 //    ScanProcessPolicy flag (ScanTypes.h), all off = release 140; setPolicy() sets them together, only under
-//    Q_OS_ANDROID while process mode is on (refreshSwitches). lateHostJoin: the host is wanted only while needed
+//    Q_OS_ANDROID. lateHostJoin: the host is wanted only while needed
 //    (IScanHost::setWanted: the screen open and the app in front, or host work not settled), its element joins in
 //    Preparing / Connecting (networkSourceJoined, no second manifest) and the manifest waits for the join (no byte
 //    grant before it); silentHostRelease: a release the coordinator asked for, with nothing scanning and every record
@@ -291,8 +291,6 @@ public:
     std::function<void()> onFire;
 };
 
-inline constexpr char kScannerFlag[] = "scanner";
-inline constexpr char kDoctorLegacyFlag[] = "doctor_legacy";
 inline constexpr char kScannerReturnHomeFlag[] = "scanner_return_home";
 // The scan_caps field (host-only, desktop service, feat/scan-mac-host 49d708502) saying AmneziaWG probes are not
 // offered for this scan, its value the reason: "awg_unavailable":"awg_live_peer_unknown" (the probe binary
@@ -337,7 +335,6 @@ class TribeScanner : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(bool enabled READ enabled NOTIFY switchesChanged)
-    Q_PROPERTY(bool doctorLegacy READ doctorLegacy NOTIFY switchesChanged)
     Q_PROPERTY(bool connectOnOpen READ connectOnOpen NOTIFY switchesChanged)
     Q_PROPERTY(bool returnHome READ returnHome NOTIFY switchesChanged)
     // The view goes to QML as JSON (device round air7, 19.11): a QJsonArray reaches QML as a real JS array, while a
@@ -367,7 +364,6 @@ public:
 
     // --- QML ----------------------------------------------------------------------------------------------------
     bool enabled() const { return m_enabled; }
-    bool doctorLegacy() const { return m_doctorLegacy; }
     bool connectOnOpen() const { return m_connectOnOpen; }
     bool returnHome() const { return m_returnHome; }
     QJsonObject viewJson() const { return m_viewQml; }
@@ -722,17 +718,15 @@ private:
     QJsonObject m_viewQml;   // what QML reads: m_viewJson + now_ms
     QVariantMap m_shadeMap;
 
-    bool m_enabled = false;
-    bool m_doctorLegacy = false;
+    static constexpr bool m_enabled = kScanHostOnThisBuild;
     bool m_connectOnOpen = true;
     bool m_returnHome = false;
-    bool m_serverOff = false;   // a scan endpoint answered 404 (the server's switch): nothing requested until the switches change
+    bool m_serverOff = false;
 
     ScanNetwork m_lastNet;
     qint64 m_poolAt = -1;            // when /v1/scan/pool last answered (or was asked); the server allows 60 per hour
     QString m_poolOwner;             // R50 4: scanPoolOwnerTag of the account the pool in force was fetched for
     std::function<QString()> m_deviceToken; // configureApi: the device token now (whose pool is shown and kept)
-    bool m_poolUnsupported = false;  // an older server: no pool endpoint
     // The stub node of every /v1/scan/candidates provider row seen in this run (node id -> SubscriptionNode JSON, no
     // config): the engine keeps only its newest offered stubs (ServiceEngine::kMaxScanOffered), so a row of an early
     // batch is offered again right before its connect (ConnectRow) - a row on the screen can always be tapped.
@@ -776,7 +770,6 @@ private:
     QHash<QString, Lease> m_leases;          // candidate id -> its probe lease
     // --- the Android probe process ----------------------------------------------------------------------------------
     ScanProcessPolicy m_policy;              // all off = release 140
-    bool m_processMode = false;              // Android: features.scanner_android_probe_process_v2 and Xray offered
     NetworkManagerFactory m_namFactory;
     // ScanNamRef, never a QPointer: a scan manager is destroyed on the retirement thread, where a QPointer of it still
     // reads non-null while its destructor runs (device round 09.12).

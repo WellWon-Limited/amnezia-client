@@ -128,7 +128,7 @@ QtObject {
     readonly property string checkNotSaved: qsTr("Не удалось сохранить отчёт — освободите место на устройстве") // shade, warning: report_check_not_saved - not written to the device, not confirmed as delivered (NO FRAME)
     readonly property string checkRejected: qsTr("Сервер не принял отчёт. Он сохранён и уйдёт после обновления приложения") // shade, warning: report_check_rejected - refused by the server, kept on the device (NO FRAME)
     readonly property string vpnSwitching: qsTr("VPN сейчас переключается — проверим через несколько секунд") // title, NoScan host_busy / host_tunnel_changed / host_stop_pending / host_teardown_pending, button «Повторить» (NO FRAME)
-    readonly property string scannerOffTitle: qsTr("Сканер временно недоступен")               // title, NoScan scanner_off (the server's switch, 404), no button (NO FRAME)
+    readonly property string scannerOffTitle: qsTr("Сканер временно недоступен")               // title, NoScan scanner_off (the server's switch, 404) (NO FRAME)
     readonly property string scannerOffText: qsTr("Мы выключили его на время работ. Подключение к VPN работает как обычно.") // text, the same state (NO FRAME)
     readonly property string rejectedWaiting: qsTr("Есть неотправленные отчёты: %1 — отправятся вместе с логами") // chat, the logs confirm sheet: a quiet line while the server-refused reports wait (NO FRAME)
     // owner 18.11 (artboard «Правки 18.11»): «Найти ещё» continues the scan with the next batch (waits for the
@@ -255,9 +255,9 @@ QtObject {
         const engine = { layout: "blocked", icon: "alert-circle", title: t.engineTitle, text: t.engineText,
                          action: "retry", primary: true }
         switch (reason) {
-        case "scanner_off":             // NO FRAME: the server switched the Scanner off (404); no button - the page
-                                        // closes itself when the engine's scannerEnabled turns false
-            return { layout: "blocked", icon: "alert-circle", title: t.scannerOffTitle, text: t.scannerOffText, action: "none", primary: true }
+        case "scanner_off":             // A scan endpoint returned 404. Keep the page open.
+            return { layout: "blocked", icon: "alert-circle", title: t.scannerOffTitle, text: t.scannerOffText, action: "retry",
+                     actionText: qsTranslate("PageServersTribe", "Повторить"), primary: true }
         case "vpn_off":                 // state 20: last result + «Подключиться и проверить» (the bar)
             return { layout: "list" }
         case "cooldown":                // state 21

@@ -371,20 +371,14 @@ class AvpnEngineQml : public QObject {
     // релиза). Пусто/отсутствие ключа → фолбэк на вкомпиленный порядок (listOr «пусто=фолбэк»).
     Q_PROPERTY(QStringList onboardingBrandTiles READ onboardingBrandTiles NOTIFY changed)
     // AVPN Scanner (plan scanner-client-plan.md §4.4-4.5, REMOTE-TUNING §1): the client switches, read-only.
-    // All ABSENT while the server switch v1_scanner is off = the Scanner does not exist: scannerEnabled
-    // false, every other switch false, doctorSheetAvailable true (the Doctor sheet as today).
-    //  scannerEnabled       features.scanner (absent = false)
+    //  scannerEnabled       this build has a probe host
     //  scannerReturnHome    features.scanner_return_home: home after «Подключено» from a row (false = stay)
-    //  doctorLegacy         features.doctor_legacy: the old Doctor sheet stays for one release
     //  scannerConnectOnOpen features.scanner_connect_on_open (compiled default true, only with scanner on)
     //  scannerAwgMini       features.scanner_awg_mini (false)
-    //  doctorSheetAvailable the home «Доктор» / the sheet are reachable: !scannerEnabled || doctorLegacy
     Q_PROPERTY(bool scannerEnabled READ scannerEnabled NOTIFY scannerSwitchesChanged)
     Q_PROPERTY(bool scannerReturnHome READ scannerReturnHome NOTIFY scannerSwitchesChanged)
-    Q_PROPERTY(bool doctorLegacy READ doctorLegacy NOTIFY scannerSwitchesChanged)
     Q_PROPERTY(bool scannerConnectOnOpen READ scannerConnectOnOpen NOTIFY scannerSwitchesChanged)
     Q_PROPERTY(bool scannerAwgMini READ scannerAwgMini NOTIFY scannerSwitchesChanged)
-    Q_PROPERTY(bool doctorSheetAvailable READ doctorSheetAvailable NOTIFY scannerSwitchesChanged)
     // AVPN Scanner: the one notification shade (ShadeQueue.h, owned by TribeScanner; timing scan_shade_ms of
     // the manifest, compiled fallback before one): {visible, leaving, id, tone: info|success|warning,
     // text_key, args}. Empty while the scanner switch is off (then the toasts of today speak).
@@ -993,10 +987,8 @@ public:
     // ---- AVPN Scanner (CONNECT-INVARIANTS §32; plan scanner-client-plan.md §2.12, §3, §4.4) ----
     bool scannerEnabled() const { return m_scanSwitches.scanner; }
     bool scannerReturnHome() const { return m_scanSwitches.returnHome; }
-    bool doctorLegacy() const { return m_scanSwitches.doctorLegacy; }
     bool scannerConnectOnOpen() const { return m_scanSwitches.connectOnOpen; }
     bool scannerAwgMini() const { return m_scanSwitches.awgMini; }
-    bool doctorSheetAvailable() const { return m_scanSwitches.doctorSheet; }
     QVariantMap shade() const;
     // Enqueue a shade from anywhere (kind: "info" | "success" | "warning"; textId: the key the shade host
     // translates; args: its placeholders). No-op while the scanner switch is off.
@@ -2033,7 +2025,7 @@ private:
     void noteUserStart();        // the user-start bookkeeping shared by start() and connectToNode()
     void noteIntentChange();     // every action on the intent moves m_intentSerial (start/stop/pin/auto/rotate)
     void scanApplySwitches(const char *why);
-    static ScannerSwitches scanSwitchesNow(); // AVPN: the client switches; Android: only in probe-process mode
+    static ScannerSwitches scanSwitchesNow(); // AVPN: build capability and Scanner options
 #if defined(Q_OS_ANDROID)
     bool scanDefaultNetworkCellularOrUnknown() const; // AVPN android probe process: amendment A-2's fact
 #endif

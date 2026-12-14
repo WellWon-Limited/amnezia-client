@@ -678,16 +678,15 @@ QObject *App::showPage(const QString &name, QString *err)
         QObject *home = showPage(QStringLiteral("connect"), err);
         if (!home || !sig(home, "requestServerPicker", {}, err))
             return nullptr;
-    } else { // scanner: a «Сканер» button that is shown - the Servers page's (ScanSwitches.scanner), else the home one
-             // (ScanSwitches.replacesDoctor = scanner && !doctorLegacy), else the Servers page first
+    } else { // Use the Servers button when already there, otherwise the home button.
         QObject *e = engine(err);
         if (!e)
             return nullptr;
         if (!prop(e, "scannerEnabled").toBool()) {
-            *err = QStringLiteral("scanner_off: the Scanner switch is off (no Scanner button is shown)");
+            *err = QStringLiteral("scanner_off: this build has no probe host");
             return nullptr;
         }
-        if (currentPageName() != QLatin1String("PageServersTribe") && !prop(e, "doctorLegacy").toBool()) {
+        if (currentPageName() != QLatin1String("PageServersTribe")) {
             QObject *home = showPage(QStringLiteral("connect"), err);
             if (!home || !sig(home, "requestScanner", {}, err))
                 return nullptr;
@@ -698,8 +697,7 @@ QObject *App::showPage(const QString &name, QString *err)
         }
     }
     if (currentPageName() != file) {
-        *err = QStringLiteral("page_not_shown: ") + name
-            + (name == QLatin1String("scanner") ? QStringLiteral(" (the Scanner switch is off?)") : QString());
+        *err = QStringLiteral("page_not_shown: ") + name;
         return nullptr;
     }
     return currentPage();

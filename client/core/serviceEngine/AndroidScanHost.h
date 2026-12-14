@@ -15,8 +15,7 @@
 // availability and generation() come from it (the element is known outside a scan).
 //
 // The probe process (android-scan-process-plan.md v3 + amendments A-1, A-2; shared names android-scan-process-wire.md):
-// with features.scanner_android_probe_process_v2 on and Xray offered on Android (process mode) probes run in the
-// probe-only process :tribeScan instead (org.amnezia.vpn.TribeScanService), reached by direct JNI through
+// Probes always run in :tribeScan (org.amnezia.vpn.TribeScanService), reached by direct JNI through
 // org.amnezia.vpn.TribeScanServiceClient: message(id, request, ownTunnel), setWanted(on), scanInTunnelHost(on). Then
 // the host needs no VPN (known caps needs_vpn false), is bound only while the coordinator wants it
 // (IScanHost::setWanted), is Available only with open:true and a generation of source "scan_service", reports its
@@ -48,7 +47,7 @@ namespace avpn {
 // 0013: 1 full, 4 legs, no AmneziaWG runner in this release - plan §2.5), lowered later by the service's memory
 // headroom in its scan_caps. needsVpn: probes run inside the Xray tunnel process (release 140) - not in process mode,
 // where the probe process probes beside any tunnel and with the VPN off (android-scan-process-plan.md §3.1).
-inline ScanHostCaps androidScanKnownCaps(bool processMode = false)
+inline ScanHostCaps androidScanKnownCaps(bool processMode = androidScanProcessMode())
 {
     ScanHostCaps c;
     c.maxFullConcurrent = 1;
@@ -311,8 +310,7 @@ public:
     // physical network: the app path). Legacy: element() as in release 140 (starts on first read).
     static bool appGeneration(ScanNetSource &out, QString *kind = nullptr, QString *defaultKind = nullptr);
 
-    // Process mode wanted by the switches now (features.scanner, features.scanner_android_probe_process_v2, Xray offered
-    // on Android: NodeRotation.h::xrayClientSupported) - a pure read.
+    // The host is selected before the first availability or capability query.
     static bool processModeWanted();
 #ifdef AVPN_DEV_TOOLS
     // Development builds only (AVPN_DEV_TOOLS; never a release build): the iOS autorun's twin for the emulator, whose

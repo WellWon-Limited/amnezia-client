@@ -570,8 +570,7 @@ bool applyConfig(QNetworkAccessManager &nam)
     for (auto it = rc.numbers.cbegin(); it != rc.numbers.cend(); ++it)
         if (it.key().startsWith(QLatin1String("scan")))
             scanNums << QStringLiteral("%1=%2").arg(it.key()).arg(it.value());
-    out(QStringLiteral("features: scanner=%1 scanner_connect_on_open=%2 upstream_nodes=%3; scan numbers: %4")
-            .arg(int(TuningStore::flag(QStringLiteral("scanner"), false)))
+    out(QStringLiteral("features: scanner_connect_on_open=%1 upstream_nodes=%2; scan numbers: %3")
             .arg(int(TuningStore::flag(QStringLiteral("scanner_connect_on_open"), true)))
             .arg(int(TuningStore::flag(QStringLiteral("upstream_nodes"), false)))
             .arg(scanNums.join(QLatin1Char(' '))));
@@ -714,7 +713,7 @@ int doScan(QNetworkAccessManager &nam, const QString &scenario)
             out(QStringLiteral("[shade] %1 %2").arg(s.value(QStringLiteral("tone")).toString(), s.value(QStringLiteral("text_key")).toString()));
     });
     QObject::connect(&scanner, &TribeScanner::serverSwitchedOff, []() { out(QStringLiteral("[scanner] signal serverSwitchedOff")); });
-    check(scanner.enabled(), QStringLiteral("TribeScanner enabled by features.scanner from the real /v1/config"));
+    check(scanner.enabled(), QStringLiteral("TribeScanner enabled on a build with a host"));
     spin(500); // the constructor's scan_caps
 
     const auto terminal = [&]() {

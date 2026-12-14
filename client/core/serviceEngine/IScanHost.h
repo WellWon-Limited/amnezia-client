@@ -52,21 +52,13 @@ enum class ScanHostAvailability {
 // The one capability fact behind every Scanner entry point (home «Сканер» and its round button, the server list's
 // «Запустить сканер», the Support check, the coordinator's own opening): this build has a probe host the Scanner can
 // scan with. iOS: the tunnel extension / in-app host; macOS (service build), Windows, Linux: the root service's host.
-// Android: yes since the probe process :tribeScan (plan «процесс проб Android», owner 16.11 and 02.12: Android works like
-// iOS) - but only in its process mode (features.scanner_android_probe_process_v2 on and Xray offered on Android): the
-// engine and the coordinator add that runtime gate on Android (AvpnEngineQml::scanSwitchesNow, TribeScanner::
-// refreshSwitches); with it off Android keeps the Doctor, as the public build. The macOS NE build: no host.
-// Without a host the Scanner does not exist on this build, whatever the server's switch says (scannerSwitchOn).
+// Android uses :tribeScan even without Xray candidates. Only the macOS NE build lacks a host.
 inline constexpr bool kScanHostOnThisBuild =
 #if defined(MACOS_NE)
     false;
 #else
     true;
 #endif
-
-// The `scanner` switch as every reader takes it (the engine's scannerEnabled for QML, the coordinator's enabled): the
-// server's switch AND a probe host on this build.
-inline constexpr bool scannerSwitchOn(bool serverSwitch, bool hostOnBuild) { return serverSwitch && hostOnBuild; }
 
 inline const char *scanHostAvailabilityName(ScanHostAvailability a)
 {

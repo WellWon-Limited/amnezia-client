@@ -328,8 +328,7 @@ inline bool scanNetworkSourceAdded(const ScanNetwork &from, const ScanNetwork &t
 }
 
 // The android probe process's policy (plan android-scan-process-plan.md v3 §3.1, amendment A-2). Every flag defaults
-// to false = the behaviour of release 140 on every platform; they are set together, only under Q_OS_ANDROID, while
-// the client switch features.scanner_android_probe_process_v2 puts the Scanner into process mode.
+// to false on other platforms. Android sets them together for :tribeScan.
 //   lateHostJoin               the host's element joins the strict tuple when the host becomes Available during
 //                              Connecting / Preparing (event networkSourceJoined, no new manifest); no byte grant
 //                              before the join; the host is wanted only while needed (IScanHost::setWanted)
