@@ -92,11 +92,20 @@ object XrayDirectSplit {
     /** Writes the applied result of a start that asked for the split (never for NOT_WANTED); atomic (temp + rename). */
     fun recordApplied(filesDir: File, result: Int): Boolean {
         if (result == NOT_WANTED) return false
-        return runCatching {
-            val tmp = File(filesDir, "$APPLIED_FILE.tmp")
+        val tmp = File(filesDir, "$APPLIED_FILE.tmp")
+        val applied = File(filesDir, APPLIED_FILE)
+        val written = runCatching {
             tmp.writeText("$result\n", Charsets.US_ASCII)
-            tmp.renameTo(File(filesDir, APPLIED_FILE))
+            tmp.renameTo(applied)
         }.getOrDefault(false)
+        if (!written) {
+            runCatching { tmp.delete() }
+            // A replay must not inherit a positive result, even if only the file is writable.
+            if (!runCatching { applied.delete() }.getOrDefault(false)) {
+                runCatching { if (applied.isFile) applied.writeText("") }
+            }
+        }
+        return written
     }
 
     fun readListFile(filesDir: File): String? =

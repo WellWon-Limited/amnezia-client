@@ -252,10 +252,9 @@ object AwgDirectSplit {
         private var generation = 0L
 
         @Synchronized
-        fun install(watch: T): Long {
-            current?.let(stopWatch)
-            current = watch
-            return ++generation
+        fun install(watch: T, start: (T) -> Boolean = { true }) {
+            stopNow()
+            if (start(watch)) current = watch else stopWatch(watch)
         }
 
         /** The generation of the installed watch, null = none. */

@@ -368,7 +368,10 @@ has "$plan_fn" 'in.switchLeaseCapMs = pick.leaseUntilMs;' \
     || bad "A10: the written lease never outlives the proof of a spare it carries"
 has "$plan_fn" 'ci.leaseMs = avpn::watchPlanNumber(in.numbers, "ios_tw_switch_lease_min")' \
     || bad "A10: a spare's proof is measured against the plan's own switch lease"
-has "$plan_fn" 'ci.excluded.insert(leftNodeId);' \
+has "$plan_fn" 'PathLedger::fromJson(m_engine.pathLedgerJson(), avpn::ledgerTunablesTuned())' \
+    || bad "A10: the plan must honor the server's proof lifetime"
+has "$plan_fn" 'ci.excluded = m_watchFailures.freshNodes(' \
+    && has "$plan_fn" 'ci.excluded.insert(leftNodeId);' \
     || bad "A10: the node an adopted switch left is never a spare of the rewritten plan"
 has "$(code "$ENGINE/ServiceEngine.h") $(code "$ENGINE/ServiceEngine.cpp")" 'extensionSwitchCandidates' \
     && bad "A10: the engine produces no spare of its own (the rule reads the owner's order)"
@@ -380,7 +383,7 @@ adopt_fn="$(printf '%s\n' "$resume_fn" | sed -n '/ops.adoptSwitch = \[this\]/,/^
 order "$adopt_fn" 'm_engine.requestStop();' "m_engine.adoptTunnelConnected(nodeId, QStringLiteral(\"awg\"), endpoint);" \
     && order "$adopt_fn" "m_engine.adoptTunnelConnected(nodeId, QStringLiteral(\"awg\"), endpoint);" 'startDataPathVerification();' \
     && has "$adopt_fn" 'if (nodeId.isEmpty() || m_op != Op::None || m_opInFlight' \
-    && has "$adopt_fn" 'writeTunnelWatchPlan("adopt", from);' \
+    && order "$adopt_fn" 'm_watchFailures.note(from,' 'writeTunnelWatchPlan("adopt", from);' \
     || bad "A10: an adopted switch is a new leg of the owner with one data check, never over our own operation"
 has "$resume_fn" 'ops.restartToChoice = \[\] {};' && has "$resume_fn" 'ops.forgetNode = \[\](const QString &) {};' \
     && has "$resume_fn" 'ops.returnFacts = \[\] { return avpn::WatchReturnInputs{}; };' \

@@ -366,8 +366,8 @@ open class Wireguard : Protocol() {
             AwgDirectSplit.session.statsLine()?.let { Log.i(TAG, "direct_split stats $it (before uplink change)") }
             AwgDirectSplit.session.pathChanged()?.let { Log.i(TAG, "direct_split uplink_changed reset=$it") }
         }
-        uplinkSlot.install(watch)
-        watch.start()
+        // AVPN: leave the slot empty on registration failure so reconnect uses uplinkChanged.
+        uplinkSlot.install(watch) { it.start() }
     }
 
     private fun stopUplinkWatch() = uplinkSlot.stopNow()

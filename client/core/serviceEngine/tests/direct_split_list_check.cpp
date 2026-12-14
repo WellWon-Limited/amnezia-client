@@ -482,6 +482,10 @@ static void followSeeding()
 static void adoptedReapply()
 {
     using A = RuSplitApplied;
+    const bool core = directSplitCoreApplies(true, true, false, false, listOf(true, 10, true, true), true, true);
+    CHECK(!adoptedSplitNeedsReapply(true, true, true, true, A::NotApplied, core && !ruExitOf(QStringLiteral("ru")), false));
+    CHECK(adoptedSplitNeedsReapply(true, true, true, true, A::NotApplied, core && !ruExitOf(QStringLiteral("EE")), false));
+    CHECK(!adoptedSplitNeedsReapply(true, true, true, false, A::Applied, false, false));
     // the ROUND-1212 case: an Always-on replay without the split, the app opens with the switch on and the list written
     CHECK(adoptedSplitNeedsReapply(true, true, true, true, A::NotApplied, true, false));
     // the other direction: the replay still splits, the switch (or the mode) went off meanwhile

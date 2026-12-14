@@ -17,8 +17,17 @@ trap 'rm -rf "$SHIM"' EXIT
 printf '#pragma once\n#define QKEYCHAIN_EXPORT\n' > "$SHIM/qkeychain_export.h"
 # Wiring (review of PR #40, Neon F5): the facade's tick takes the due retry only while a start can go - the intent on
 # and no pause - so a paused tunnel keeps its due for later instead of losing it.
-grep -qF 'if (m_wantConnected && !m_paused && m_engine.takeFailoverRetryDue())' "$HERE/../AvpnEngineQml.cpp" \
+grep -qF 'if (m_wantConnected && !m_paused && m_engine.takeFailoverRetryDue(&switchedOff))' "$HERE/../AvpnEngineQml.cpp" \
   || { echo "FAIL wiring: the failover retry due is taken before the intent/pause check (AvpnEngineQml.cpp)"; exit 1; }
+# Check the Windows call site even on the macOS host.
+awk '
+  /^bool ServiceEngine::beginRaceForFailover\(/ { inside=1 }
+  inside && /^#ifndef Q_OS_WIN/ { guarded=1 }
+  inside && /^#endif/ { guarded=0 }
+  inside && /prepareProber\(\);/ { if (!guarded) exit 1; seen++ }
+  inside && /^}/ { inside=0 }
+  END { if (seen != 1) exit 1 }
+' "$HERE/../ServiceEngine.cpp"
 clang++ -std=c++17 -fPIC -include arm_acle.h -Wall -Wextra -Wno-unused-parameter \
   -I"$SHIM" \
   -I"$QT/include" -I"$QT/include/QtCore" -I"$QT/include/QtNetwork" \

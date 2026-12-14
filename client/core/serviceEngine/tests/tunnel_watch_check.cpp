@@ -1300,6 +1300,19 @@ static void stageTwo()
                   && watchEvidenceNetKey(QString(), QStringLiteral("cellular:250-02"), QStringLiteral("wifi")) == QLatin1String("wifi")
                   && watchEvidenceNetKey(QStringLiteral("unknown"), QStringLiteral("cellular:250-02"), QStringLiteral("cellular:250-02")) == QLatin1String("cellular:250-02"),
               "the extension's kind of network becomes the app's key; a kind it does not name is the network the phone is on");
+        WatchEvidence leftEvidence;
+        QVariantMap lost = list.first().toMap();
+        lost.insert("why", "no_data");
+        s = watchSwitchStamp(session, {lost, list.last()}, QStringLiteral("16"), now);
+        CHECK(s.noData, "the reason belongs to the switch that left our node");
+        const auto cell = watchPlanCellularKey(QStringLiteral("250-02"));
+        leftEvidence.note(QStringLiteral("16"), watchEvidenceNetKey(s.net, cell, QStringLiteral("wifi")), s.atMs, now);
+        CHECK(leftEvidence.freshNodes(cell, now).contains(QStringLiteral("16")), "config still excludes the left node");
+        CHECK(leftEvidence.freshNodes(cell, now + 240000).contains(QStringLiteral("16")), "foreground keeps the exclusion");
+        CHECK(leftEvidence.freshNodes(QStringLiteral("wifi"), now).isEmpty(), "another network is unaffected");
+        CHECK(leftEvidence.freshNodes(cell, now + 300001).isEmpty(), "the original switch time sets the expiry");
+        CHECK(!watchSwitchStamp(QVariantMap{{"switch_why", "network_change"}}, {}, QStringLiteral("16"), now).noData,
+              "moving with the network is not evidence of failure");
         // through the hand-over object: the stamp of the switch reaches the engine's entry point
         ResumeBench bench;
         bench.now = now;

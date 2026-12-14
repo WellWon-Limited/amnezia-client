@@ -365,16 +365,19 @@ private:
 struct WatchSwitchStamp {
     qint64 atMs = 0;
     QString net; // the extension's label of the network kind: "wifi", "cellular", ...; empty = not told
+    bool noData = false;
 };
 inline WatchSwitchStamp watchSwitchStamp(const QVariantMap &session, const QVariantList &switches, const QString &appNodeId, qint64 nowMs)
 {
     QVariant at = session.value(QStringLiteral("switch_ms"));
     QString net = session.value(QStringLiteral("switch_net")).toString();
+    QString why = session.value(QStringLiteral("switch_why")).toString();
     for (int i = switches.size() - 1; i >= 0; --i) {
         const QVariantMap entry = switches.at(i).toMap();
         if (!appNodeId.isEmpty() && entry.value(QStringLiteral("from")).toString() == appNodeId) {
             at = entry.value(QStringLiteral("utc_ms"));
             net = entry.value(QStringLiteral("net")).toString();
+            why = entry.value(QStringLiteral("why")).toString();
             break;
         }
     }
@@ -384,6 +387,7 @@ inline WatchSwitchStamp watchSwitchStamp(const QVariantMap &session, const QVari
     stamp.atMs = numeric && ms > 0 && ms <= double(nowMs) ? qint64(ms) : nowMs;
     const QString label = watchLabel(net);
     stamp.net = label == QLatin1String("unknown") ? QString() : label;
+    stamp.noData = why == QLatin1String("no_data");
     return stamp;
 }
 // The app files evidence under its own network keys ("wifi", "cellular:<MCC-MNC>"); the extension knows

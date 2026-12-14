@@ -149,6 +149,31 @@ class XrayDirectSplitTest {
     }
 
     @Test
+    fun failedPublicationRevokesThePreviousResult() {
+        val dir = Files.createTempDirectory("xray-applied").toFile()
+        val applied = dir.resolve(XrayDirectSplit.APPLIED_FILE)
+        val tmp = dir.resolve(XrayDirectSplit.APPLIED_FILE + ".tmp")
+        try {
+            assertTrue(XrayDirectSplit.recordApplied(dir, 10))
+            assertTrue(dir.setWritable(false))
+            assertFalse(XrayDirectSplit.recordApplied(dir, XrayDirectSplit.NO_RANGES))
+            assertEquals("", applied.readText())
+            assertTrue(dir.setWritable(true))
+            assertTrue(XrayDirectSplit.recordApplied(dir, 10))
+            assertTrue(tmp.mkdir())
+            assertFalse(XrayDirectSplit.recordApplied(dir, XrayDirectSplit.NO_RANGES))
+            assertFalse(applied.exists())
+            assertFalse(tmp.exists())
+            assertTrue(applied.mkdir()) // a regular file cannot replace a directory
+            assertFalse(XrayDirectSplit.recordApplied(dir, 20))
+            assertFalse(tmp.exists())
+        } finally {
+            dir.setWritable(true)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun appliedResultIsRecordedForTheApp() {
         val dir = Files.createTempDirectory("dsplit").toFile()
         try {

@@ -32,9 +32,9 @@ internal class AwgUplinkWatch(context: Context, private val onChange: () -> Unit
     private var stopped = false
 
     @Synchronized
-    fun start() {
-        if (stopped) return // stopped before it started: never register
-        val cm = cm ?: return
+    fun start(): Boolean {
+        if (stopped) return false
+        val cm = cm ?: return false
         runCatching {
             cm.activeNetwork?.let { n ->
                 val caps = cm.getNetworkCapabilities(n)
@@ -60,8 +60,8 @@ internal class AwgUplinkWatch(context: Context, private val onChange: () -> Unit
             .addCapability(NET_CAPABILITY_NOT_VPN)
             .build()
         val t = HandlerThread("awg-uplink-watch").also { it.start() }
-        val handler = Handler(t.looper)
-        runCatching {
+        return runCatching {
+            val handler = Handler(t.looper)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 cm.registerBestMatchingNetworkCallback(request, cb, handler)
             } else {
@@ -72,7 +72,7 @@ internal class AwgUplinkWatch(context: Context, private val onChange: () -> Unit
         }.onFailure {
             t.quitSafely()
             Log.w(TAG, "uplink watch not started: ${it.javaClass.simpleName}")
-        }
+        }.isSuccess
     }
 
     /** The service's reconnect starts swapping the TUN: a change seen meanwhile is left to it. */

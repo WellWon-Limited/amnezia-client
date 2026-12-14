@@ -387,7 +387,8 @@ public:
         return m_failoverRetry.waiting() ? std::max<qint64>(0, m_failoverRetry.dueAtMs - nowMs()) : 0;
     }
     int armFailoverRetry();
-    bool takeFailoverRetryDue();
+    // A disabled due retry ends the episode. The facade must also drop the pending intent.
+    bool takeFailoverRetryDue(bool *switchedOff = nullptr);
     void cancelFailoverRetry(const QString &why);
     // "checked N of M" of the running attempt (0/0 = no walk).
     int attemptChecked() const { return m_owner.running() ? m_owner.progressDone() : 0; }

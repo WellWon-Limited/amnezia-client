@@ -472,6 +472,23 @@ class AwgDirectSplitTest {
     }
 
     @Test
+    fun failedRegistrationLeavesReconnectInCharge() {
+        val slot = AwgDirectSplit.WatchSlot<AwgDirectSplit.UplinkGate> { it.close() }
+        val gate = AwgDirectSplit.UplinkGate()
+        slot.install(gate) { true }
+        val old = slot.installed()!!
+        slot.install(AwgDirectSplit.UplinkGate()) { false }
+        assertNull(slot.installed())
+        assertNull(slot.get())
+        fun reset(changed: Boolean) = slot.get()?.endSwap() ?: changed
+        assertTrue(reset(true))
+        assertFalse(reset(false))
+        slot.install(AwgDirectSplit.UplinkGate()) { true }
+        assertFalse(slot.stopIf(old))
+        assertFalse(reset(true))
+    }
+
+    @Test
     fun delayedStopNeverStopsTheNextSessionsWatch() {
         // Neon F1: session 1 connected (its 15 s stop is scheduled), stopped, session 2 started within 15 s
         val stopped = mutableListOf<String>()
