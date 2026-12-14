@@ -55,8 +55,8 @@ object Log {
         get() = _saveLogs
         set(value) {
             // AVPN (Android developer tools): the test flavour always writes the text log (cacheDir/logs, read through
-            // run-as, useSaveLogs below); the stored user switch is left as the user set it.
-            if (useSaveLogs(value) && !BuildConfig.AVPN_DEV_TOOLS) Prefs.save(PREFS_SAVE_LOGS_KEY, value)
+            // run-as): useSaveLogs below keeps it on; the stored user switch stays as the user set it.
+            if (useSaveLogs(value)) Prefs.save(PREFS_SAVE_LOGS_KEY, value)
         }
 
     // AVPN (emulator round 3, C1): the flag taken without writing it - for the value just read from the app's file and
