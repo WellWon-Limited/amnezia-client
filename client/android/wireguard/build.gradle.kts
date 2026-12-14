@@ -17,6 +17,7 @@ android {
 
 dependencies {
     compileOnly(project(":utils"))
+    testImplementation(project(":utils")) // AVPN AND-SW9: shared report format
     compileOnly(project(":protocolApi"))
     implementation(libs.kotlinx.coroutines)
     // AVPN (Android userspace RU split, §28-A): JVM unit tests of AwgDirectSplit (src/test). org.json: the android.jar

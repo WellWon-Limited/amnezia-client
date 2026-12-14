@@ -82,6 +82,9 @@
 #include "RouteReduce.h"          // AVPN «Доступ к сайтам РФ»: the split list cut to that budget (a subset)
 #include "RuApps.h"               // AVPN «Доступ к сайтам РФ», Android layer 1: Russian apps outside the tunnel
 #include "DirectSplitList.h"      // AVPN Android userspace split: the list file and the live «sites go direct» fact
+#ifdef Q_OS_ANDROID
+#include "RuSplitPolicy.h"
+#endif
 #include "AndroidServiceWatch.h"  // AVPN Android service watch (F4, §20a): the switch as the file the VPN service reads
 #include <QHostInfo>              // AVPN RU-direct: async-резолв хоста API для carve-out
 #include <QPointer>               // AVPN (разбор 2026-09-23): колбэк истечения фонового времени iOS
@@ -1551,8 +1554,30 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         // AVPN (D1, FailoverRetry.h): the wait of a failed failover is over (its time, or a new network) - the retry
         // is an ordinary start through reconcile(), nothing else raises the tunnel.
         // Only while a start can go (review of PR #40): a paused tunnel or an intent off keeps the due for later.
-        if (m_wantConnected && !m_paused && m_engine.takeFailoverRetryDue())
+        bool switchedOff = false;
+        if (m_wantConnected && !m_paused && m_engine.takeFailoverRetryDue(&switchedOff))
             QTimer::singleShot(0, this, [this]() { reconcile(); });
+        else if (switchedOff) {
+            // Review of the P2 fixes (Neon F2, F3): the engine's "ended why=switch_off" reaches the journal now, and a
+            // phone without a physical network keeps the intent and waits for it, as syncAttempt's Wait branch does.
+            for (const QString &line : m_engine.takeAttemptJournal())
+                reliabilityEvent(line);
+            const avpn::path::FailReason reason = m_retryFailure;
+            if (avpn::failedAttemptIntent(reason == avpn::path::FailReason::NoNetwork
+                                              || reason == avpn::path::FailReason::NothingProven,
+                                          uplinkUp(), m_engine.attemptAfterLiveLoss())
+                == avpn::FailedAttemptIntent::Wait) {
+                m_busy = false;
+                m_waitUplink = true;
+                reliabilityEvent(QStringLiteral("intent_kept why=failover_retry_switch_off_no_uplink reason=%1")
+                                     .arg(QLatin1String(avpn::path::failReasonName(reason))));
+                emit notice(tr("Нет сети — подключимся, когда она появится"));
+                QTimer::singleShot(0, this, [this]() { reconcile(); });
+            } else {
+                giveUpAttempt(reason);
+            }
+            emit changed();
+        }
     });
     m_transitionTimer.start();
     // AVPN (фикс-волна 2026-09-22, A1): ограниченные повторы запроса статуса и стопа (backoff).
@@ -4201,6 +4226,7 @@ bool AvpnEngineQml::syncAttempt()
             // attempt (30 / 60 / 120 s, at once on a new network), reconcile() waits for it, the tick below starts it.
             // The orb keeps its pending look (busy(): failoverRetryPending; a tap is a Stop); the person is told once per episode.
             const bool firstRound = m_engine.failoverRetryRound() == 0; // also the first round on a new network
+            m_retryFailure = r->reason;
             const int delayMs = m_engine.armFailoverRetry();
             m_busy = false; // the pending look between the attempts is failoverRetryPending() (busy()), not an operation
             reliabilityEvent(QStringLiteral("intent_kept why=failover_retry round=%1 delay_ms=%2 reason=%3")
@@ -4210,52 +4236,57 @@ bool AvpnEngineQml::syncAttempt()
                 emit notice(tr("Пока не нашли рабочий сервер в этой сети — продолжаем искать, VPN включится сам"));
         } else if (r->reason != avpn::path::FailReason::StoppedByUser) {
             m_engine.cancelFailoverRetry(QStringLiteral("gave_up")); // D1: an episode that has no retries left ends here, visibly
-            m_wantConnected = false;
-            m_busy = false;
-            reliabilityEvent(QStringLiteral("intent_off why=attempt_failed reason=%1")
-                                 .arg(QLatin1String(avpn::path::failReasonName(r->reason))));
-            if (avpn::failedAttemptIntent(r->reason == avpn::path::FailReason::NoNetwork
-                                              || r->reason == avpn::path::FailReason::NothingProven,
-                                          uplinkUp(), m_engine.attemptAfterLiveLoss())
-                == avpn::FailedAttemptIntent::DropAndResume) {
-                // a session lost by itself whose failover found nothing here: one new attempt on the next network
-                m_resumeOnNewNetwork = true;
-                m_resumeNetworkGen = m_engine.network().generation;
-                reliabilityEvent(QStringLiteral("resume_on_new_network armed net_gen=%1").arg(m_resumeNetworkGen));
-            }
-            if (std::exchange(m_exactRestoreReconnectNow, false)) {
-                // S6: the failed Scanner row does not leave the VPN off - the session before the tap comes back
-                // through the ordinary start with the restored choice
-                m_wantConnected = true;
-                reliabilityEvent(QStringLiteral("exact_row_failed_previous_session_restored"));
-                QTimer::singleShot(0, this, [this]() { reconcile(); });
-            }
-            switch (r->reason) {
-            case avpn::path::FailReason::ExactNodeFailed:
-                emit error(tr("Выбранный сервер сейчас не работает в этой сети — выберите другой или «Авто»"));
-                break;
-            case avpn::path::FailReason::NoCandidate:
-                // review E8 of 18.11: the mode is kept; an unavailable Xray is named, not replaced by Auto
-                emit error(m_engine.transportMode() == avpn::TransportMode::Xray && !avpn::xrayClientSupported()
-                               ? tr("Режим Xray сейчас недоступен — включите режим «Авто»")
-                               : tr("В выбранном режиме нет ни одного сервера — включите режим «Авто»"));
-                break;
-            case avpn::path::FailReason::NoNetwork:
-                emit error(tr("Нет сети — подключитесь, когда она появится"));
-                break;
-            case avpn::path::FailReason::PermissionDenied:
-                emit error(tr("Без разрешения на VPN подключиться нельзя — нажмите «Подключить» и разрешите настройку VPN"));
-                break;
-            default:
-                emit error(tr("В этой сети не удалось найти рабочий сервер — проверьте сеть и попробуйте снова"));
-                break;
-            }
+            giveUpAttempt(r->reason);
         }
     }
     syncAttemptBgHold(); // the owner's result was taken above: the attempt's hold ends with it (build 142)
     if (changedAny)
         emit changed();
     return changedAny;
+}
+
+void AvpnEngineQml::giveUpAttempt(avpn::path::FailReason reason)
+{
+    m_wantConnected = false;
+    m_busy = false;
+    reliabilityEvent(QStringLiteral("intent_off why=attempt_failed reason=%1")
+                         .arg(QLatin1String(avpn::path::failReasonName(reason))));
+    if (avpn::failedAttemptIntent(reason == avpn::path::FailReason::NoNetwork
+                                      || reason == avpn::path::FailReason::NothingProven,
+                                  uplinkUp(), m_engine.attemptAfterLiveLoss())
+        == avpn::FailedAttemptIntent::DropAndResume) {
+        // a session lost by itself whose failover found nothing here: one new attempt on the next network
+        m_resumeOnNewNetwork = true;
+        m_resumeNetworkGen = m_engine.network().generation;
+        reliabilityEvent(QStringLiteral("resume_on_new_network armed net_gen=%1").arg(m_resumeNetworkGen));
+    }
+    if (std::exchange(m_exactRestoreReconnectNow, false)) {
+        // S6: the failed Scanner row does not leave the VPN off - the session before the tap comes back
+        // through the ordinary start with the restored choice
+        m_wantConnected = true;
+        reliabilityEvent(QStringLiteral("exact_row_failed_previous_session_restored"));
+        QTimer::singleShot(0, this, [this]() { reconcile(); });
+    }
+    switch (reason) {
+    case avpn::path::FailReason::ExactNodeFailed:
+        emit error(tr("Выбранный сервер сейчас не работает в этой сети — выберите другой или «Авто»"));
+        break;
+    case avpn::path::FailReason::NoCandidate:
+        // review E8 of 18.11: the mode is kept; an unavailable Xray is named, not replaced by Auto
+        emit error(m_engine.transportMode() == avpn::TransportMode::Xray && !avpn::xrayClientSupported()
+                       ? tr("Режим Xray сейчас недоступен — включите режим «Авто»")
+                       : tr("В выбранном режиме нет ни одного сервера — включите режим «Авто»"));
+        break;
+    case avpn::path::FailReason::NoNetwork:
+        emit error(tr("Нет сети — подключитесь, когда она появится"));
+        break;
+    case avpn::path::FailReason::PermissionDenied:
+        emit error(tr("Без разрешения на VPN подключиться нельзя — нажмите «Подключить» и разрешите настройку VPN"));
+        break;
+    default:
+        emit error(tr("В этой сети не удалось найти рабочий сервер — проверьте сеть и попробуйте снова"));
+        break;
+    }
 }
 
 // The IPv4 subnet of the physical interface of `kind` ("a.b.c.0/nn"), read from the OS without any permission:
@@ -4613,6 +4644,8 @@ void AvpnEngineQml::writeTunnelWatchPlan(const char *why, const QString &leftNod
         ci.proofMaxAgeMs = avpn_ios::watchCandidateProofMaxAgeMs(avpn::TuningStore::numberOr(
             QStringLiteral("ios_tw_candidate_proof_max_age_h"), avpn_ios::kWatchCandidateProofMaxAgeDefaultH));
         ci.leaseMs = avpn::watchPlanNumber(in.numbers, "ios_tw_switch_lease_min") * 60LL * 1000LL; // the plan's own lease
+        const QString kind = networkKind();
+        ci.excluded = m_watchFailures.freshNodes(avpn::watchEvidenceNetKey(kind, in.cellularKey, kind), now);
         if (!leftNodeId.isEmpty())
             ci.excluded.insert(leftNodeId); // the node the extension has just left for want of data
         // The session is the node the tunnel stands on, whatever its health now: a node that turned degraded (or
@@ -4621,7 +4654,7 @@ void AvpnEngineQml::writeTunnelWatchPlan(const char *why, const QString &leftNod
         ci.choice = m_engine.userChoice();
         ci.mode = m_engine.transportMode();
         const QString network = m_engine.network().local;
-        const avpn::path::PathLedger ledger = avpn::path::PathLedger::fromJson(m_engine.pathLedgerJson());
+        const auto ledger = avpn::path::PathLedger::fromJson(m_engine.pathLedgerJson(), avpn::ledgerTunablesTuned());
         const avpn::SubscriptionNode *sessionNode = nullptr;
         for (const avpn::SubscriptionNode &n : m_engine.candidateNodes()) {
             if (!in.sessionNodeId.isEmpty() && n.nodeId == in.sessionNodeId && avpn::isSupportedProtoNode(n))
@@ -4721,6 +4754,23 @@ void AvpnEngineQml::setupTunnelWatchResume()
                              .arg(from.isEmpty() ? QStringLiteral("-") : from, nodeId)
                              .arg(stamp.atMs)
                              .arg(stamp.net.isEmpty() ? QStringLiteral("-") : stamp.net));
+        if (stamp.noData && featureEnabled(QStringLiteral("ios_tunnel_watch"), false)
+            && featureEnabled(QStringLiteral("ios_tunnel_watch_switch"), false)) {
+            const QString kind = networkKind();
+            const QString cell = avpn::watchPlanCellularKey(diagCarrier());
+            const QString here = avpn::watchEvidenceNetKey(kind, cell, kind);
+            m_watchFailures.note(from, avpn::watchEvidenceNetKey(stamp.net, cell, here), stamp.atMs, QDateTime::currentMSecsSinceEpoch());
+        }
+        if (featureEnabled(QStringLiteral("ios_tunnel_watch"), false) && featureEnabled(QStringLiteral("ios_tunnel_watch_switch"), false)) {
+            // every node the extension left for no data in this run (A -> B -> C while asleep: B too), never the one it stands on
+            const QString kind = networkKind();
+            const QString cell = avpn::watchPlanCellularKey(diagCarrier());
+            const QString here = avpn::watchEvidenceNetKey(kind, cell, kind);
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            for (const avpn::WatchLeftNode &left : stamp.noDataLeft)
+                if (left.nodeId != nodeId)
+                    m_watchFailures.note(left.nodeId, avpn::watchEvidenceNetKey(left.net, cell, here), left.atMs, nowMs);
+        }
         m_engine.requestStop(); // the left node's session ends in the owner; nothing native is stopped
         m_engine.adoptTunnelConnected(nodeId, QStringLiteral("awg"), endpoint);
         syncAttempt();
@@ -11061,16 +11111,16 @@ void AvpnEngineQml::refreshRuSitesDirectNow(const QString &st)
 #else
     const bool adopted = false;
 #endif
+    std::optional<QByteArray> text;
     if (connected && (adopted || rep.value(QStringLiteral("userspace_split")).toBool())) {
 #if defined(Q_OS_ANDROID)
         const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
 #else
         const QString dir = TribeJournalIos_appGroupDir();
 #endif
-        std::optional<QByteArray> text;
         QFile f(dir + QLatin1Char('/') + QLatin1String(avpn::kDirectSplitAppliedFile));
         if (!dir.isEmpty() && f.open(QIODevice::ReadOnly))
-            text = f.read(64);
+            text = f.read(adopted ? 128 : 64); // AVPN: count plus the Android SHA-256 line
         avpn::RuSplitAppliedStore::set(avpn::appliedFromFile(text, adopted));
     }
 #if defined(Q_OS_ANDROID)
@@ -11078,18 +11128,29 @@ void AvpnEngineQml::refreshRuSitesDirectNow(const QString &st)
     // default false): an adopted session (the service started it alone - Always-on, boot) runs the saved envelope's split;
     // when that differs from what a start now would do, restart it once through the switches' own path.
     if (connected && adopted && avpn::TuningStore::flag(QStringLiteral("android_split_reapply_adopted"), false)) {
-        const bool own = !m_serviceSessionMeta.value(QStringLiteral("node_id")).toString().isEmpty()
-                         && m_serviceSessionMeta.value(QStringLiteral("upstream")).toInt() != 1;
+        // The session's node may have left the pool (drained) while its tunnel runs: the switches still decide "no split"
+        // without it, only "split" needs the node's exit country (review of the P2 fixes, Sol F1).
+        const QString sessionNodeId = m_serviceSessionMeta.value(QStringLiteral("node_id")).toString();
+        const auto *node = m_engine.nodeById(sessionNodeId);
+        const bool ownSession = !sessionNodeId.isEmpty() && m_serviceSessionMeta.value(QStringLiteral("upstream")).toInt() != 1
+                                && !(node && avpn::isUpstreamNode(*node));
         const QSettings s;
         const bool modeOn = avpn::bypassModeOn(s);
         const bool liAutoOn = s.value(QStringLiteral("AvpnBypass/liAutoOn"), true).toBool();
-        const bool would = avpn::directSplitCoreApplies(true, avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false),
-                                                        false, !own, avpn::DirectSplitListStore::get(), modeOn, liAutoOn);
+        const auto list = avpn::DirectSplitListStore::get();
+        const bool core = avpn::directSplitCoreApplies(true, avpn::TuningStore::flag(avpn::kAndroidUserspaceSplitFlag, false),
+                                                       false, false, list, modeOn, liAutoOn);
+        const bool own = ownSession && (node || !core); // a node absent from the pool: known only when no split is wanted
+        const bool would = own && core && !avpn::ruExitOf(node->countryCode);
         if (avpn::adoptedSplitNeedsReapply(true, connected, adopted, own, avpn::RuSplitAppliedStore::get(), would,
-                                           m_adoptSplitReapplyAsked)) {
+                                           m_adoptSplitReapplyAsked, avpn::directSplitAppliedRevision(text), list.revision)) {
             m_adoptSplitReapplyAsked = true;
-            qInfo("[AVPN bypass] adopted session: its RU split (%s) differs from the switches (%s) - restarting it once",
-                  avpn::RuSplitAppliedStore::get() == avpn::RuSplitApplied::Applied ? "on" : "off", would ? "on" : "off");
+            const bool appliedOn = avpn::RuSplitAppliedStore::get() == avpn::RuSplitApplied::Applied;
+            if (appliedOn != would)
+                qInfo("[AVPN bypass] adopted session: its RU split (%s) differs from the switches (%s) - restarting it once",
+                      appliedOn ? "on" : "off", would ? "on" : "off");
+            else
+                qInfo("[AVPN bypass] adopted session: its RU list differs from the current list - restarting it once");
             QTimer::singleShot(0, this, [this] { reapplyBypass(); });
         }
     } else if (!(connected && adopted)) {
@@ -11161,6 +11222,8 @@ void AvpnEngineQml::rebuildDirectSplitList(bool modeOn, bool liAutoOn, const avp
     avpn::DirectSplitListState st;
     st.written = ok;
     st.ranges = ok ? avpn::directSplitListLines(text) : 0;
+    if (ok)
+        st.revision = avpn::directSplitRevision(text);
     st.sites = modeOn;
     st.liAuto = liAutoOn;
     avpn::DirectSplitListStore::set(st);

@@ -362,28 +362,56 @@ private:
 // switch, in every status reply's session (switch_ms, switch_net). The entry that says when the node the
 // app holds was left is preferred; a time that is missing, not positive or from the future is "now" (the
 // evidence then lasts longer, never shorter); a network label that is not a label is "unknown".
+// One node the extension left for lack of data during the run (review of the P2 fixes, Sol F2): A -> B -> C
+// while the app slept leaves evidence against B too, not only against the node the app held.
+struct WatchLeftNode {
+    QString nodeId;
+    qint64 atMs = 0;
+    QString net; // as WatchSwitchStamp::net
+};
 struct WatchSwitchStamp {
     qint64 atMs = 0;
     QString net; // the extension's label of the network kind: "wifi", "cellular", ...; empty = not told
+    bool noData = false;
+    QList<WatchLeftNode> noDataLeft; // every switch of the list made for no_data, oldest first
 };
+inline qint64 watchSwitchTime(const QVariant &at, qint64 nowMs)
+{
+    bool numeric = false;
+    const double ms = at.toDouble(&numeric);
+    return numeric && ms > 0 && ms <= double(nowMs) ? qint64(ms) : nowMs;
+}
+inline QString watchSwitchNet(const QString &net)
+{
+    const QString label = watchLabel(net);
+    return label == QLatin1String("unknown") ? QString() : label;
+}
 inline WatchSwitchStamp watchSwitchStamp(const QVariantMap &session, const QVariantList &switches, const QString &appNodeId, qint64 nowMs)
 {
     QVariant at = session.value(QStringLiteral("switch_ms"));
     QString net = session.value(QStringLiteral("switch_net")).toString();
+    QString why = session.value(QStringLiteral("switch_why")).toString();
     for (int i = switches.size() - 1; i >= 0; --i) {
         const QVariantMap entry = switches.at(i).toMap();
         if (!appNodeId.isEmpty() && entry.value(QStringLiteral("from")).toString() == appNodeId) {
             at = entry.value(QStringLiteral("utc_ms"));
             net = entry.value(QStringLiteral("net")).toString();
+            why = entry.value(QStringLiteral("why")).toString();
             break;
         }
     }
     WatchSwitchStamp stamp;
-    bool numeric = false;
-    const double ms = at.toDouble(&numeric);
-    stamp.atMs = numeric && ms > 0 && ms <= double(nowMs) ? qint64(ms) : nowMs;
-    const QString label = watchLabel(net);
-    stamp.net = label == QLatin1String("unknown") ? QString() : label;
+    stamp.atMs = watchSwitchTime(at, nowMs);
+    stamp.net = watchSwitchNet(net);
+    stamp.noData = why == QLatin1String("no_data");
+    for (const QVariant &v : switches) {
+        const QVariantMap entry = v.toMap();
+        const QString from = entry.value(QStringLiteral("from")).toString();
+        if (from.isEmpty() || entry.value(QStringLiteral("why")).toString() != QLatin1String("no_data"))
+            continue;
+        stamp.noDataLeft.append({from, watchSwitchTime(entry.value(QStringLiteral("utc_ms")), nowMs),
+                                 watchSwitchNet(entry.value(QStringLiteral("net")).toString())});
+    }
     return stamp;
 }
 // The app files evidence under its own network keys ("wifi", "cellular:<MCC-MNC>"); the extension knows

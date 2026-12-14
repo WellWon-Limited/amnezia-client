@@ -1209,6 +1209,8 @@ private:
     // The attempt owner's journal lines, its ledger (persisted) and its result for the person. true = something
     // changed for the UI.
     bool syncAttempt();
+    void giveUpAttempt(avpn::path::FailReason reason);
+    avpn::path::FailReason m_retryFailure = avpn::path::FailReason::NothingProven;
     // The network as the platform sees it with the tunnel down (the facade's one networkKind() source, the
     // physical interface's subnet, the macOS gateway hash, the cellular operator and generation).
     avpn::path::NetworkObservation currentNetworkObservation() const;
@@ -1248,6 +1250,9 @@ private:
     // iOS stage 2 (review 12.12): the session node's last copy the subscription listed in this process - the in-place
     // rule compares spares with it when the node has left the subscription (drained, demoted) while the tunnel runs.
     avpn::SubscriptionNode m_watchSessionNode;
+#ifdef Q_OS_IOS
+    avpn::WatchEvidence m_watchFailures;
+#endif
     void onTunnelWatchSnapshot(const QVariantMap &snapshot); // status reply with `watch` (contract C2)
     void onTunnelEngineDown();                         // status reply with `engine_down` (stage 2)
     qint64 freezeBoundaryMs() const;                   // build 142: the app's last freeze (hide / return)

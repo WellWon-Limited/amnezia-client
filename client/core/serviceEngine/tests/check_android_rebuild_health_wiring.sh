@@ -85,7 +85,10 @@ has "$(body "$SE" 'void ServiceEngine::requestStop()')" 'endLiveRebuild(' || bad
 
 # ---- H4 ----
 rec="$(code "$SVC" | awk '/private fun reconnect\(\) \{/ { on = 1 } on { print } on && /^    }$/ { exit }')"
-has "$rec" 'protocolState.value = RECONNECTING' && has "$rec" 'vpnProto?.protocol?.reconnectVpn(Builder(), ::protect)' \
+# AND-SW7: the rebuild goes through launchRebuild, which still reports RECONNECTING first
+lrb="$(code "$SVC" | awk '/private fun launchRebuild\(/ { on = 1 } on { print } on && /^    }$/ { exit }')"
+has "$rec" 'launchRebuild { vpnProto?.protocol?.reconnectVpn(Builder(), ::protect) }' \
+    && has "$lrb" 'protocolState.value = RECONNECTING' && has "$lrb" 'rebuild()' \
     || bad "H4: the service's in-place rebuild must stay as upstream has it"
 has "$(code "$WG")" 'start(config, vpnBuilder, protect, true)' || bad "H4: the rebuild must stay seamless (stopExistingVpn)"
 disc="$(code "$SVC" | awk '/private fun disconnect\(\) \{/ { on = 1 } on { print } on && /^    }$/ { exit }')"

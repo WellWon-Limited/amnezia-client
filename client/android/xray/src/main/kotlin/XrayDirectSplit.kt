@@ -1,6 +1,7 @@
 package org.amnezia.vpn.protocol.xray
 
 import java.io.File
+import org.amnezia.vpn.util.DirectSplitRevision
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -90,13 +91,22 @@ object XrayDirectSplit {
         }
 
     /** Writes the applied result of a start that asked for the split (never for NOT_WANTED); atomic (temp + rename). */
-    fun recordApplied(filesDir: File, result: Int): Boolean {
+    fun recordApplied(filesDir: File, result: Int, revision: String? = null): Boolean {
         if (result == NOT_WANTED) return false
-        return runCatching {
-            val tmp = File(filesDir, "$APPLIED_FILE.tmp")
-            tmp.writeText("$result\n", Charsets.US_ASCII)
-            tmp.renameTo(File(filesDir, APPLIED_FILE))
+        val tmp = File(filesDir, "$APPLIED_FILE.tmp")
+        val applied = File(filesDir, APPLIED_FILE)
+        val written = runCatching {
+            tmp.writeText(DirectSplitRevision.report(result, revision), Charsets.US_ASCII)
+            tmp.renameTo(applied)
         }.getOrDefault(false)
+        if (!written) {
+            runCatching { tmp.delete() }
+            // A replay must not inherit a positive result, even if only the file is writable.
+            if (!runCatching { applied.delete() }.getOrDefault(false)) {
+                runCatching { if (applied.isFile) applied.writeText("") }
+            }
+        }
+        return written
     }
 
     fun readListFile(filesDir: File): String? =

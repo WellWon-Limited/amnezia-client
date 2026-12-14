@@ -482,6 +482,30 @@ static void followSeeding()
 static void adoptedReapply()
 {
     using A = RuSplitApplied;
+    const auto oldList = directSplitRevision("77.88.8.0/24\n95.0.0.0/8\n");
+    CHECK(oldList == "f76486117cb8e5f1355d2e469b204eb2f54793f5a27dd77f19c9c27cca2e373f");
+    const auto newList = directSplitRevision("77.88.8.0/24\n96.0.0.0/8\n");
+    const QByteArray report = QByteArray("2\n") + oldList + "\n";
+    const auto running = directSplitAppliedRevision(report);
+    CHECK(running == oldList);
+    CHECK(directSplitAppliedFrom(report) == A::Applied);
+    CHECK(adoptedSplitNeedsReapply(true, true, true, true, A::Applied, true, false, running, newList));
+    CHECK(!adoptedSplitNeedsReapply(true, true, true, true, A::Applied, true, false, running, oldList));
+    CHECK(!adoptedSplitNeedsReapply(true, true, true, true, A::Applied, true, true, running, newList));
+    CHECK(!adoptedSplitNeedsReapply(false, true, true, true, A::Applied, true, false, running, newList));
+    CHECK(!adoptedSplitNeedsReapply(true, true, true, false, A::Applied, true, false, running, newList));
+    CHECK(!adoptedSplitNeedsReapply(true, true, true, true, A::Applied, true, false, running, {}));
+    for (const auto &legacy : {QByteArray("2\n"), report.left(64), QByteArray("2\n") + QByteArray(64, 'z')}) {
+        const auto unknown = directSplitAppliedRevision(legacy);
+        CHECK(unknown.isEmpty());
+        CHECK(!adoptedSplitNeedsReapply(true, true, true, true, A::Applied, true, false, unknown, newList));
+    }
+    const bool core = directSplitCoreApplies(true, true, false, false, listOf(true, 10, true, true), true, true);
+    CHECK(!adoptedSplitNeedsReapply(true, true, true, true, A::NotApplied, core && !ruExitOf(QStringLiteral("ru")), false));
+    CHECK(adoptedSplitNeedsReapply(true, true, true, true, A::NotApplied, core && !ruExitOf(QStringLiteral("EE")), false));
+    CHECK(!adoptedSplitNeedsReapply(true, true, true, false, A::Applied, false, false));
+    // Sol F1: a drained node (not in the pool) whose switches now say "no split" is known: the applied split goes once
+    CHECK(adoptedSplitNeedsReapply(true, true, true, true, A::Applied, false, false));
     // the ROUND-1212 case: an Always-on replay without the split, the app opens with the switch on and the list written
     CHECK(adoptedSplitNeedsReapply(true, true, true, true, A::NotApplied, true, false));
     // the other direction: the replay still splits, the switch (or the mode) went off meanwhile

@@ -48,7 +48,11 @@ done
 
 # ---- U2 ----
 sync="$(body "$FACADE" 'bool AvpnEngineQml::syncAttempt()')"
-[ "$(printf '%s\n' "$sync" | grep -cF 'uplinkUp(), m_engine.attemptAfterLiveLoss())')" = "2" ] \
+giveup="$(body "$FACADE" 'void AvpnEngineQml::giveUpAttempt(avpn::path::FailReason reason)')"
+# The give-up decision lives in giveUpAttempt (also reached from a retry switched off at its due tick).
+[ "$(printf '%s\n' "$sync" | grep -cF 'uplinkUp(), m_engine.attemptAfterLiveLoss())')" = "1" ] \
+    && [ "$(printf '%s\n' "$giveup" | grep -cF 'uplinkUp(), m_engine.attemptAfterLiveLoss())')" = "1" ] \
+    && has "$sync" 'giveUpAttempt(r->reason);' \
     || bad "U2: both failed-attempt decisions must read uplinkUp() as it is"
 has "$sync" 'm_waitUplink = true;' && has "$sync" 'intent_kept why=attempt_failed_no_uplink' \
     || bad "U2: the Wait branch must keep the request and wait for the uplink"

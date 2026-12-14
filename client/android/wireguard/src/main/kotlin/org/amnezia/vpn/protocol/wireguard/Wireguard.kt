@@ -237,7 +237,7 @@ open class Wireguard : Protocol() {
         if (!stopExistingVpn && tunnelHandle != -1) {
             Log.w(TAG, "Tunnel already up")
             // AVPN (§28-A, contract Addendum 3): a start that asked still answers with what is in force now
-            AwgDirectSplit.recordStart(context.filesDir, asked, AwgDirectSplit.session.confirmed())
+            AwgDirectSplit.recordStart(context.filesDir, asked, AwgDirectSplit.session)
             return
         }
 
@@ -294,7 +294,7 @@ open class Wireguard : Protocol() {
             }
         } else {
             // contract Addendum 3: every start that asked, Always-on and boot replays included; never one that did not
-            AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, AwgDirectSplit.session.confirmed())
+            AwgDirectSplit.recordStart(context.filesDir, directSplitWanted, AwgDirectSplit.session) // AVPN AND-SW9
         }
         launchStatusJob()
     }
@@ -366,8 +366,8 @@ open class Wireguard : Protocol() {
             AwgDirectSplit.session.statsLine()?.let { Log.i(TAG, "direct_split stats $it (before uplink change)") }
             AwgDirectSplit.session.pathChanged()?.let { Log.i(TAG, "direct_split uplink_changed reset=$it") }
         }
-        uplinkSlot.install(watch)
-        watch.start()
+        // AVPN: leave the slot empty on registration failure so reconnect uses uplinkChanged.
+        uplinkSlot.install(watch) { it.start() }
     }
 
     private fun stopUplinkWatch() = uplinkSlot.stopNow()
@@ -383,6 +383,8 @@ open class Wireguard : Protocol() {
     override fun stopVpn() {
         if (tunnelHandle == -1) {
             endDirectSplit() // AVPN (§28-A)
+            // AVPN AND-SW7. A stop between rebuilds has no handle left to close.
+            state.compareAndSet(org.amnezia.vpn.protocol.ProtocolState.DISCONNECTING, DISCONNECTED)
             Log.w(TAG, "Tunnel already down")
             return
         }

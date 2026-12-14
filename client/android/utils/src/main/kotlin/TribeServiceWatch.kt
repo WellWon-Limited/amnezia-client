@@ -110,6 +110,10 @@ class TribeServiceWatch {
          */
         fun needsUplink(cfg: ServiceWatchConfig, awg: Boolean, phase: Phase, appRegistered: Boolean): Boolean =
             cfg.on && awg && phase != Phase.DOWN && !appRegistered
+
+        // AVPN AND-SW7. AWG rebuilds only. Retaining the phase grants no immediate retry.
+        fun keepRebuild(cfg: ServiceWatchConfig, reconnecting: Boolean, appRegistered: Boolean): Boolean =
+            cfg.on && reconnecting && !appRegistered
     }
 
     /** The app's activity registered or unregistered just now: either way it watched until [nowMs]. */

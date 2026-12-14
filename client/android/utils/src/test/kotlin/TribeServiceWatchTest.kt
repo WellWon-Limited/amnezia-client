@@ -41,6 +41,46 @@ class TribeServiceWatchTest {
     }
 
     @Test
+    fun failedRebuildKeepsTheDeadlineAndBackoff() {
+        assertTrue(!TribeServiceWatch.keepRebuild(ServiceWatchConfig.OFF, true, false))
+        assertTrue(!TribeServiceWatch.keepRebuild(on, true, true))
+        assertTrue(!TribeServiceWatch.keepRebuild(on, false, false))
+        assertTrue(TribeServiceWatch.keepRebuild(on, true, false))
+        val l = Look()
+        l.enter(Phase.UP)
+        l.stall = 25
+        assertEquals("stall", assertIs<Decision.Reup>(l.at(on)).cause)
+        l.enter(Phase.STARTING)
+        assertEquals(Decision.None("wait"), l.after(20_000, on))
+        assertEquals(Decision.Reup(2, "no_handshake", 60_000), l.after(10_000, on))
+        val network = Look()
+        assertIs<Decision.None>(network.after(19_999, on))
+        assertEquals(Decision.Reup(1, "no_handshake", 30_000), network.after(1, on))
+    }
+
+    @Test
+    fun deathAndUnregisterReleaseOnlyTheirOwnRegistration() {
+        val clients = ServiceClients<Int, Any>()
+        val first = Any()
+        val second = Any()
+        var unlinked = 0
+        clients.register(1, first) { unlinked++ }
+        clients.register(1, second) { unlinked++ }
+        assertEquals(1, unlinked)
+        assertTrue(clients.unregister(1, first) == null)
+        assertTrue(clients[1] === second)
+        val l = Look()
+        l.app = clients.isNotEmpty()
+        assertEquals(Decision.None("app"), l.after(60_000, on))
+        clients.unregister(1, second)?.let { l.watch.appSeen(l.now) }
+        assertTrue(clients.unregister(1) == null)
+        assertEquals(2, unlinked)
+        l.app = clients.isNotEmpty()
+        assertEquals(Decision.None("app"), l.after(19_999, on))
+        assertIs<Decision.Reup>(l.after(1, on))
+    }
+
+    @Test
     fun switchOffNeverActs() {
         val l = Look()
         assertTrue(l.run(10 * 60_000, ServiceWatchConfig.OFF).isEmpty())

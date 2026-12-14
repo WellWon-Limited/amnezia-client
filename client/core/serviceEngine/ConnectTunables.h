@@ -417,8 +417,8 @@ inline path::LedgerTunables ledgerTunablesTuned()
     const path::LedgerTunables d;
     const auto sec = [](const char *key, long long defMs, long long loS, long long hiS) {
         const double raw = TuningStore::numberOr(QLatin1String(key), double(defMs / 1000));
-        const long long s = std::isfinite(raw) ? std::llround(raw) : defMs / 1000;
-        return qBound(loS, s, hiS) * 1000;
+        const double seconds = std::isfinite(raw) ? raw : double(defMs / 1000);
+        return std::llround(qBound(double(loS), seconds, double(hiS))) * 1000;
     };
     path::LedgerTunables t = d;
     t.probeOkTtlMs = sec("ledger_probe_ttl_s", d.probeOkTtlMs, 60, 86400);

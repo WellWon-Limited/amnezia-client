@@ -13,6 +13,7 @@ android {
 
 dependencies {
     compileOnly(project(":utils"))
+    testImplementation(project(":utils")) // AVPN AND-SW9: shared report format
     compileOnly(project(":protocolApi"))
     implementation(project(":xray:libXray"))
     implementation(libs.kotlinx.coroutines)

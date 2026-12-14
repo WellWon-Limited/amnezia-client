@@ -50,6 +50,11 @@ struct FakeProber : path::IPathProber {
     bool ready = true;
     QList<std::pair<path::ProbeStamp, QString>> started;
     int cancels = 0;
+#ifdef Q_OS_WIN
+    int prepares = 0;
+    qint64 sessionFetchLimit() const override { return 280576; }
+    void prepare(const path::NetworkKey &) override { ++prepares; }
+#endif
     path::ProberCaps caps() const override
     {
         path::ProberCaps c;
@@ -442,10 +447,15 @@ static void pureRules()
     {
         const path::LedgerTunables t = ledgerTunablesTuned();
         CHECK(t.probeOkTtlMs == 60000 && t.dataOkTtlMs == 3600000 && t.dataFreshMs == 3600000 && t.rankByFreshness);
+        PathLedger saved;
+        saved.record(QStringLiteral("n"), oldData, PathOutcome::DataOk, t0 - 2 * 3600000);
+        const auto plan = PathLedger::fromJson(saved.toJson(), ledgerTunablesTuned());
+        CHECK(saved.view(QStringLiteral("n"), oldData, t0).state == PathState::Working);
+        CHECK(plan.view(QStringLiteral("n"), oldData, t0).state == PathState::Unknown);
         const FailoverRetryPolicy rp = failoverRetryPolicyTuned();
         CHECK(rp.on && rp.baseS == 5 && rp.maxS == 5 && rp.maxRounds == 0 && rp.netSettleMs == 10000);
     }
-    TuningStore::set({ { QStringLiteral("ledger_probe_ttl_s"), 1e9 }, { QStringLiteral("ledger_data_ttl_s"), 1e12 },
+    TuningStore::set({ { QStringLiteral("ledger_probe_ttl_s"), 1e300 }, { QStringLiteral("ledger_data_ttl_s"), 1e300 },
                        { QStringLiteral("failover_retry_base_s"), 1e9 }, { QStringLiteral("failover_retry_max_s"), 1e9 },
                        { QStringLiteral("failover_retry_max_rounds"), 1e9 } }, {});
     {
@@ -454,6 +464,8 @@ static void pureRules()
         const FailoverRetryPolicy rp = failoverRetryPolicyTuned();
         CHECK(rp.baseS == 600 && rp.maxS == 3600 && rp.maxRounds == 1000);
     }
+    TuningStore::set({ { QStringLiteral("ledger_data_fresh_s"), -1e300 } }, {});
+    CHECK(ledgerTunablesTuned().dataFreshMs == 60000);
     // review of PR #40 (Neon F4): numbers past int and past long long clamp, never wrap
     TuningStore::set({ { QStringLiteral("failover_retry_base_s"), 1e12 }, { QStringLiteral("failover_retry_max_s"), -1e12 },
                        { QStringLiteral("failover_retry_max_rounds"), 1e300 }, { QStringLiteral("failover_retry_net_settle_ms"), -1e300 } }, {});
@@ -502,6 +514,21 @@ int main(int argc, char **argv)
         CHECK(failedAttemptIntent(true, true, r.eng.attemptAfterLiveLoss(), r.eng.failoverRetryLeft())
               == FailedAttemptIntent::DropAndResume);
     }
+
+#ifdef Q_OS_WIN
+    for (qint64 budget : { 280575LL, 280576LL }) {
+        TuningStore::set({}, flags(true, false, false));
+        Rig r(pool);
+        r.liveOn("17");
+        FakeProber p;
+        p.ready = false;
+        r.eng.setProber(&p);
+        r.eng.setProbeBudget([budget] { return budget; }, {});
+        r.liveDies();
+        CHECK(journalHas(r.journal, "failover_start decision=race"));
+        CHECK(p.prepares == (budget < p.sessionFetchLimit() ? 0 : 1));
+    }
+#endif
 
     // 2. failover_race on, nothing fresh known: the race runs NEXT to the lost tunnel (it is not taken down, the lost
     //    node is not probed); the first proof is the failover's first leg, ahead of the stale data proof.
@@ -721,6 +748,26 @@ int main(int argc, char **argv)
         CHECK(journalHas(r.journal, "failover_start decision=race") && journalHas(r.journal, "race_done reason=no_session"));
         r.confirmStop();
         CHECK(r.last() == QLatin1String("16"));
+    }
+
+    // The operator revoked a wait after it was armed: the first look ends it, before its due (review of the P2 fixes, Neon F1).
+    {
+        TuningStore::set({}, flags(false, true, false));
+        Rig r(pool);
+        r.liveOn("17");
+        r.liveDies();
+        r.confirmStop();
+        r.allFail();
+        CHECK(r.result().reason == path::FailReason::NothingProven);
+        CHECK(r.eng.armFailoverRetry() == 30000);
+        TuningStore::set({}, flags(false, false, false));
+        bool off = false;
+        r.pass(1000);
+        CHECK(!r.eng.takeFailoverRetryDue(&off) && off && !r.eng.failoverRetryEpisode() && !r.eng.failoverRetryWaiting());
+        CHECK(journalHas(r.eng.takeAttemptJournal(), "ended why=switch_off"));
+        CHECK(failedAttemptIntent(true, true, r.eng.attemptAfterLiveLoss(), r.eng.failoverRetryLeft())
+              == FailedAttemptIntent::DropAndResume);
+        CHECK(!r.eng.takeFailoverRetryDue(&off) && !off);
     }
 
     // 11. D1: a failover that finds nothing keeps the intent and is tried again after 30 / 60 / 120 / 120 s, each

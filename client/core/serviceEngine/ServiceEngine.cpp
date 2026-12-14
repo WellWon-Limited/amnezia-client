@@ -874,7 +874,9 @@ bool ServiceEngine::beginRaceForFailover(path::PathOutcome outcome, bool tunnelG
     m_raisedPaths.clear();
     if (in.tried.contains(lost))
         m_raisedPaths.insert(lost); // never probed by this race, whatever list it starts with later
+#ifndef Q_OS_WIN
     prepareProber();
+#endif
     m_race.setTimings(m_raceTimingsForTest ? *m_raceTimingsForTest : raceTimingsTuned());
     QList<path::PathCandidate> race;
     for (const path::RankedPath &r : order)
@@ -1191,10 +1193,22 @@ int ServiceEngine::armFailoverRetry()
     return delay;
 }
 
-bool ServiceEngine::takeFailoverRetryDue()
+bool ServiceEngine::takeFailoverRetryDue(bool *switchedOff)
 {
+    if (switchedOff)
+        *switchedOff = false;
     // not while the system is not fully awake: the facade holds every start of its own until the awake edge
-    if (!m_systemAwake || !failoverRetryTakeDue(m_failoverRetry, nowMs()))
+    if (!m_systemAwake)
+        return false;
+    // A wait the operator switched off ends at the first look, on the network it failed on (review of the P2 fixes,
+    // Neon F1): never at a later due that a new network would bring.
+    if (m_failoverRetry.waiting() && !failoverRetryPolicy().on) {
+        cancelFailoverRetry(QStringLiteral("switch_off"));
+        if (switchedOff)
+            *switchedOff = true;
+        return false;
+    }
+    if (!failoverRetryTakeDue(m_failoverRetry, nowMs()))
         return false;
     attemptJournal(QStringLiteral("failover_retry due round=%1 net_gen=%2")
                        .arg(m_failoverRetry.rounds).arg(m_net.current().generation));

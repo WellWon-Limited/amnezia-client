@@ -25,6 +25,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonObject>
@@ -59,6 +60,7 @@ struct DirectSplitListState {
     int ranges = 0;       // lines written
     bool sites = false;   // it includes the RU sites list (the mode «Доступ к сайтам РФ» with its right)
     bool liAuto = false;  // it includes the Li Auto ranges
+    QByteArray revision; // Android: exact bytes committed by the last successful seed
 };
 
 class DirectSplitListStore
@@ -193,6 +195,24 @@ inline std::optional<RuSplitApplied> directSplitAppliedFrom(const QByteArray &te
     return n > 0 ? RuSplitApplied::Applied : RuSplitApplied::NotApplied;
 }
 
+// Android (AND-SW9, DirectSplitRevision.kt): lowercase SHA-256 of the file bytes including
+// the final LF. The first line remains the range count for older readers.
+inline QByteArray directSplitRevision(const QByteArray &text)
+{
+    return QCryptographicHash::hash(text, QCryptographicHash::Sha256).toHex();
+}
+
+inline QByteArray directSplitAppliedRevision(const std::optional<QByteArray> &text)
+{
+    if (!text || directSplitAppliedFrom(*text) != RuSplitApplied::Applied)
+        return {};
+    const auto lines = text->split('\n');
+    if (lines.size() != 2 && !(lines.size() == 3 && lines.last().isEmpty()))
+        return {};
+    const auto &rev = lines.at(1);
+    return rev.size() == 64 && QByteArray::fromHex(rev).toHex() == rev ? rev : QByteArray{};
+}
+
 // The live fact "this session sends RU SITES direct" from the running start's config report
 // (VpnConnectionTunnelControl::lastConfigReport, RuSplitPolicy.h insertRuSplitReport) and its applied result: a split
 // mechanism is on and it carries the sites list (sites_direct; Li Auto alone does not count), and the tunnel side did
@@ -271,13 +291,16 @@ inline bool liveSitesDirect(const QJsonObject &configReport, RuSplitApplied appl
 //   alreadyAsked    asked once for this adopted session (the restart is our own start: its report ends "adopted").
 // true = call reapplyBypass() now.
 inline bool adoptedSplitNeedsReapply(bool flagOn, bool connected, bool adopted, bool ownSessionKnown, RuSplitApplied applied,
-                                     bool startWouldSplit, bool alreadyAsked)
+                                     bool startWouldSplit, bool alreadyAsked, const QByteArray &running = {},
+                                     const QByteArray &current = {})
 {
     if (!flagOn || !connected || !adopted || !ownSessionKnown || alreadyAsked)
         return false;
     if (applied == RuSplitApplied::Unknown)
         return false; // nothing known about the running session: never a guess
-    return (applied == RuSplitApplied::Applied) != startWouldSplit;
+    if ((applied == RuSplitApplied::Applied) != startWouldSplit)
+        return true;
+    return startWouldSplit && !running.isEmpty() && !current.isEmpty() && running != current;
 }
 
 // Review of PR #27 (F3): where the RU sites go direct for the checks that probe them (the Doctor's RU-sites stage and its

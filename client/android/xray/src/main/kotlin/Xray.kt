@@ -170,13 +170,16 @@ class Xray : Protocol() {
             // AVPN (Android userspace RU split, §28 on Android; XrayDirectSplit.kt): an own start with "directSplit"
             // carries the RU list as the core's rule (freedom "tribe-direct" last, one ip rule first) - never a provider
             // session. No list or no valid range = nothing added, all traffic through the tunnel, the start goes on.
+            // AVPN AND-SW9: retain exactly the input of this injection, even if the app replaces the file.
+            var splitText: String? = null
             val directRanges = XrayDirectSplit.apply(config, xrayJsonConfig, upstreamSession = session != null) {
-                XrayDirectSplit.readListFile(context.filesDir)
+                XrayDirectSplit.readListFile(context.filesDir).also { splitText = it }
             }
             if (directRanges != XrayDirectSplit.NOT_WANTED) {
                 Log.i(TAG, "direct_split ranges=$directRanges")
                 // AVPN (review of PR #27, F1): the app's «sites go direct» fact follows what this start applied
-                XrayDirectSplit.recordApplied(context.filesDir, directRanges)
+                val revision = org.amnezia.vpn.util.DirectSplitRevision.of(splitText)
+                XrayDirectSplit.recordApplied(context.filesDir, directRanges, revision)
             }
             val xrayConfig = parseConfig(config, xrayJsonConfig, upstreamSession = session != null)
 
