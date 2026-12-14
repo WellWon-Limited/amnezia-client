@@ -421,6 +421,8 @@ static void caseCaps()
     World w;
     check(!w.prober.caps().available, "unavailable before the host's caps are known");
 #ifdef Q_OS_WIN
+    check(w.prober.sessionFetchLimit() == qint64(ScanTunables().costManifestBytes) + ScanTunables().costApiBytes,
+          "session admission covers a full manifest and token request");
     w.prober.refreshCaps();
     spin(30);
     check(w.prober.caps().available && !w.prober.sessionReady() && w.api.sessions == 0,

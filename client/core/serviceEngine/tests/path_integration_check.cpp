@@ -49,6 +49,8 @@ struct FakeProber : path::IPathProber {
     bool preparing = false; // it is being fetched
     int prepares = 0;       // prepare() calls (the manifest fetch of the real host starts there)
 #ifdef Q_OS_WIN
+    qint64 fetchCost = 0;
+    qint64 sessionFetchLimit() const override { return fetchCost; }
     std::function<void()> onPrepare;
     void prepare(const path::NetworkKey &) override
     {
@@ -1214,6 +1216,34 @@ int main(int argc, char **argv)
                               {avpn::ServiceEngine::raceFlagKey(), true}}, {}, {});
         QString err;
 #ifdef Q_OS_WIN
+        // A cold tap must not start a manifest whose response cut exceeds either remaining balance.
+        for (const qint64 hour : { qint64(100), qint64(-1), qint64(280576) }) {
+            Rig r(pool);
+            FakeProber p;
+            p.ready = false;
+            p.fetchCost = 280576;
+            r.eng.setProber(&p);
+            path::NetworkObservation net;
+            net.medium = path::NetMedium::Cellular;
+            net.carrier = QStringLiteral("250-01");
+            r.eng.observeNetwork(net);
+            path::RaceTimings timings;
+            timings.cellularMaxBytes = hour < 0 ? 100 : 280576;
+            r.eng.setRaceTimingsForTest(timings);
+            r.eng.setProbeBudget([=] { return hour; }, {});
+            CHECK(r.eng.connect(err));
+            CHECK(p.prepares == (hour == p.fetchCost ? 1 : 0));
+            CHECK(p.started.isEmpty() && !r.tun.ups.isEmpty());
+        }
+        {   // Enough for a probe but not a fresh manifest: a ready session remains usable.
+            Rig r(pool);
+            FakeProber p;
+            p.fetchCost = 280576;
+            r.eng.setProber(&p);
+            r.eng.setProbeBudget([] { return path::PathRace::Costs{}.awg; }, {});
+            CHECK(r.eng.connect(err));
+            CHECK(p.prepares == 0 && !p.started.isEmpty());
+        }
         // A manifest fetched by this tap consumes the cellular allowance and the hour balance once each.
         const auto checkAdmission = [&](bool mobile, bool immediate, qint64 hour, int cap, bool admit, bool alreadyFetching = false) {
             Rig r(pool);

@@ -191,6 +191,12 @@ public:
     void warmUp();
 #ifdef Q_OS_WIN
     void refreshCaps() override { askHostCaps(); }
+    static qint64 manifestAndTokenLimit()
+    {
+        const ScanTunables t;
+        return qint64(t.costManifestBytes) + t.costApiBytes;
+    }
+    qint64 sessionFetchLimit() const override { return manifestAndTokenLimit(); }
 #endif
     void prepare(const path::NetworkKey &net) override
     {

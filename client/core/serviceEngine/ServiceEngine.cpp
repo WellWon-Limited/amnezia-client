@@ -776,7 +776,8 @@ void ServiceEngine::beginRaceForTap()
 #ifdef Q_OS_WIN
     // A fetch already in flight belongs to the previous tap. Its bytes still enter the hour ledger.
     m_tapCellularLeft = m_net.current().cellular() && !m_prober->caps().preparing ? rt.cellularMaxBytes : -1;
-    if (!race.isEmpty() && bytesLeft != 0)
+    // A cached session can still race below this bound. A new fetch must fit even on a full response.
+    if (!race.isEmpty() && (bytesLeft < 0 || (bytesLeft > 0 && bytesLeft >= m_prober->sessionFetchLimit())))
         prepareProber();
 #endif
     m_raceFirst = !known;
