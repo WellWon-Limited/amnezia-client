@@ -19,7 +19,14 @@ Switch {
         anchors.leftMargin: Theme.tap.margin(control.width); anchors.rightMargin: anchors.leftMargin
         anchors.topMargin: Theme.tap.margin(control.height); anchors.bottomMargin: anchors.topMargin
         enabled: control.enabled
-        onClicked: { control.toggle(); control.toggled() }
+        // A tap toggles; a horizontal drag sets the side it ends on, like the stock Switch.
+        property real pressX: 0
+        onPressed: (mouse) => pressX = mouse.x
+        onReleased: (mouse) => {
+            const dx = mouse.x - pressX
+            const flip = Math.abs(dx) >= Qt.styleHints.startDragDistance ? (dx > 0) !== control.checked : mouse.x >= 0 && mouse.x < width && mouse.y >= 0 && mouse.y < height
+            if (flip) { control.toggle(); control.toggled() }
+        }
     }
 
     // взводится через короткий таймер после построения + первой раскладки (ширина уже известна) →
