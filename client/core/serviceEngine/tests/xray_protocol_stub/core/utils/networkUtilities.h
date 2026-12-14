@@ -5,6 +5,20 @@
 #include <QNetworkInterface>
 #include <QPair>
 #include <QString>
+#ifdef AVPN_TEST_WIN
+#include "core/utils/constants/protocolConstants.h"
+struct TestAdapter {
+    static inline int lookups = 0;
+    static QList<TestAdapter> allInterfaces() { ++lookups; return { TestAdapter() }; }
+    int index() const { return 7; }
+    QList<QNetworkAddressEntry> addressEntries() const
+    {
+        QNetworkAddressEntry entry;
+        entry.setIp(QHostAddress(amnezia::protocols::xray::defaultLocalAddr));
+        return { entry };
+    }
+};
+#endif
 class NetworkUtilities
 {
 public:
@@ -16,6 +30,10 @@ public:
         return gw;
     }
     static QPair<QString, QNetworkInterface> getGatewayAndIface() { return { testGateway(), QNetworkInterface() }; }
+#ifdef AVPN_TEST_WIN
+    static int AdapterIndexTo(const QHostAddress &) { return 3; }
+#else
     static int AdapterIndexTo(const QHostAddress &) { return -1; }
+#endif
 };
 #endif

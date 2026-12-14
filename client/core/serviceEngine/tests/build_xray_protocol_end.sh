@@ -14,6 +14,14 @@ trap 'rm -rf "${GEN:?}"' EXIT
 mkdir -p "$GEN/proto"
 cp "$ROOT/client/core/protocols/xrayProtocol.cpp" "$ROOT/client/core/protocols/xrayProtocol.h" \
    "$ROOT/client/core/protocols/tun2socksOutputReader.h" "$STUB/vpnProtocol.h" "$GEN/proto/"
+# Exercise only the protocol's Windows branches on the host. Qt itself keeps its native platform.
+if [[ ${1:-} == --windows ]]; then
+  for source in "$GEN/proto/xrayProtocol.cpp" "$GEN/proto/xrayProtocol.h"; do
+    sed -i '' -e 's/Q_OS_MACOS/AVPN_UNUSED_MACOS/g' -e 's/Q_OS_WIN/AVPN_TEST_WIN/g' \
+      -e 's/QList<QNetworkInterface>/QList<TestAdapter>/g' -e 's/QNetworkInterface::allInterfaces/TestAdapter::allInterfaces/g' "$source"
+  done
+  INC_WIN=-DAVPN_TEST_WIN
+fi
 QTI=(-F"$QT/lib" -I"$QT/lib/QtCore.framework/Headers" -I"$QT/lib/QtNetwork.framework/Headers"
      -I"$QT/lib/QtRemoteObjects.framework/Headers" -I"$QT/include")
 INC=(-I"$STUB" -I"$GEN/proto" -I"$GEN" -I"$ROOT/client" -I"$ROOT/client/mozilla/shared")
@@ -32,7 +40,7 @@ for h in "$GEN/proto/vpnProtocol.h" "$ROOT/client/core/utils/errorCodes.h" "$ROO
   MOCS+=("$m")
 done
 OUT="$GEN/xray_protocol_end_check"
-clang++ -std=c++17 -fPIC -g -fsanitize=address -fno-omit-frame-pointer -Wall -Wno-deprecated-declarations \
+clang++ ${INC_WIN:-} -std=c++17 -fPIC -g -fsanitize=address -fno-omit-frame-pointer -Wall -Wno-deprecated-declarations \
   "${INC[@]}" "${QTI[@]}" \
   "$GEN/proto/xrayProtocol.cpp" "$HERE/xray_protocol_end_check.cpp" "${MOCS[@]}" \
   "$GEN"/moc_rep_*.cpp \

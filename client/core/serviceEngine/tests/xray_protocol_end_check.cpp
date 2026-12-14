@@ -62,10 +62,13 @@ static bool waitFor(P pred, int ms = 5000)
     return true;
 }
 
+#ifndef AVPN_TEST_WIN
 static void pump(int ms)
 {
     waitFor([]() { return false; }, ms);
 }
+
+#endif
 
 class FakeProcess : public IpcProcessInterfaceSource
 {
@@ -84,7 +87,13 @@ public:
     void start() override { started = true; }
     void terminate() override { ++terminates; }
     void kill() override { ++kills; }
-    void close() override { ++closes; }
+    std::function<void()> onClose;
+    void close() override
+    {
+        ++closes;
+        if (onClose)
+            onClose();
+    }
     void setArguments(const QStringList &) override {}
     void setInputChannelMode(QProcess::InputChannelMode) override {}
     void setNativeArguments(const QString &) override {}
@@ -146,7 +155,8 @@ public:
     bool createTun(const QString &, const QString &) override { return note("createTun") && createTunOk; }
     bool deleteTun(const QString &) override { return note("deleteTun"); }
     bool StartRoutingIpv6() override { return note("StartRoutingIpv6"); }
-    bool StopRoutingIpv6() override { return note("StopRoutingIpv6"); }
+    bool ipv6Ok = true;
+    bool StopRoutingIpv6() override { return note("StopRoutingIpv6") && ipv6Ok; }
     bool disableKillSwitch() override { return note("disableKillSwitch"); }
     bool disableAllTraffic() override { return note("disableAllTraffic"); }
     bool refreshKillSwitch(bool) override { return note("refreshKillSwitch"); }
@@ -159,7 +169,7 @@ public:
     bool restoreResolvers() override { return note("restoreResolvers"); }
     bool xrayStart(const QString &) override { return note("xrayStart"); }
     bool xrayStop() override { return note("xrayStop"); }
-    QJsonObject xrayRuntimeStatus(const QString &) override { return {}; }
+    QJsonObject xrayRuntimeStatus(const QString &) override { note("status"); return {}; }
     bool startNetworkCheck(const QString &, const QString &) override { return true; }
     bool stopNetworkCheck() override { return true; }
 
@@ -199,6 +209,7 @@ static FakeProcess *startTun(FakeService &svc, XrayProtocol *proto)
     return svc.last();
 }
 
+#ifndef AVPN_TEST_WIN
 // The quit path's disconnectFromVpn, delivered by a nested event loop of the teardown: the first teardown call
 // arms a zero-time deletion, so the protocol goes while stop() still waits on the service.
 static void destroyInsideTeardown(FakeService &svc, XrayProtocol *&proto, bool &destroyed)
@@ -473,6 +484,61 @@ static void ruSplitRoutes(FakeService &svc)
     std::fprintf(stderr, "E9 split without IPv4 ranges: %lld route call(s), the start goes on\n", (long long)adds.size());
 }
 
+#else
+#include "core/serviceEngine/DirectSplitList.h"
+
+static void windowsSwitch(FakeService &svc)
+{
+    auto cfg = protocolConfig();
+    cfg.insert(amnezia::configKey::splitTunnelType, 2);
+    cfg.insert(amnezia::configKey::splitTunnelSites, QJsonArray{ "95.167.0.0/16" });
+    for (QString step : QStringList{ "updateResolvers", "routeAddList", "enablePeerTraffic", "status",
+                                     "Disconnected", "restoreResolvers", "close", "ipv6Failure", "connected" }) {
+        svc.calls.clear();
+        svc.ipv6Ok = step != "Disconnected" && step != "restoreResolvers" && step != "close" && step != "ipv6Failure";
+        avpn::RuSplitAppliedStore::reset();
+        TestAdapter::lookups = 0;
+        XrayProtocol proto(cfg);
+        FakeProcess *tun = startTun(svc, &proto);
+        CHECK(tun);
+        if (!tun)
+            return;
+        if (step == "close")
+            tun->onClose = [&] { QTimer::singleShot(0, &proto, &XrayProtocol::stop); };
+        // A switch during a service reply, or a stop delivered directly by Disconnected.
+        svc.onCall = [&](const QString &slot) {
+            if (slot == step) {
+                svc.onCall = nullptr;
+                QTimer::singleShot(0, &proto, &XrayProtocol::stop);
+            }
+        };
+        QObject::connect(&proto, &VpnProtocol::connectionStateChanged, &proto, [&](Vpn::ConnectionState state) {
+            if (state == Vpn::Disconnected && step == "Disconnected")
+                proto.stop();
+        });
+        tun->writeErr(kStackLine);
+        CHECK(waitFor([&] { return proto.connectionState() != Vpn::Unknown; }));
+        svc.onCall = nullptr;
+        if (step == "ipv6Failure") {
+            CHECK(proto.connectionState() == Vpn::Error && proto.lastError() == ErrorCode::InternalError);
+        } else if (step == "connected") {
+            CHECK(proto.connectionState() == Vpn::Connected && svc.count("status") == 1);
+            proto.stop();
+        } else {
+            CHECK(proto.connectionState() == Vpn::Disconnected && proto.lastError() == ErrorCode::NoError);
+            CHECK(avpn::RuSplitAppliedStore::get() == avpn::RuSplitApplied::Unknown);
+            if (step == "updateResolvers")
+                CHECK(TestAdapter::lookups == 0);
+            if (step != "status")
+                CHECK(svc.count("status") == 0);
+        }
+        CHECK(svc.count("xrayStop") == 1);
+        CHECK(tun->kills == 1 && tun->closes == 1);
+        tun->onClose = nullptr;
+    }
+}
+#endif
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -480,6 +546,9 @@ int main(int argc, char **argv)
     QRemoteObjectHost host{ QUrl(avpn_test::serviceUrl()) };
     CHECK(host.enableRemoting(&svc));
 
+#ifdef AVPN_TEST_WIN
+    windowsSwitch(svc);
+#else
     destroyedInFailurePath(svc, "E1 routing setup failed", [](FakeProcess *tun) { tun->writeErr(kStackLine); }, true);
     destroyedInFailurePath(
             svc, "E2 retry could not create tun2socks",
@@ -493,6 +562,7 @@ int main(int argc, char **argv)
     destructorQuiet(svc);
     serviceGone(svc);
     ruSplitRoutes(svc);
+#endif
 
     if (g_failed) {
         std::fprintf(stderr, "xray_protocol_end_check: %d of %d checks FAILED\n", g_failed, g_checks);

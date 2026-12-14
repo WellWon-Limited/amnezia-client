@@ -257,6 +257,9 @@ bool XrayProtocol::endSession(bool reportDisconnected)
     // down once per started session: a second stop (~XrayProtocol after a failover stop) only reports
     // Disconnected; it used to stop the core twice.
     ++m_session;
+#ifdef Q_OS_WIN
+    const quint64 ending = m_session; // AVPN: a stop delivered by Disconnected supersedes this failure.
+#endif
     const bool tearDown = std::exchange(m_sessionOpen, false);
 #ifdef Q_OS_MACOS
     m_avpnBypassPending = false; // AVPN (release 147, F3): no RU ranges for a session that is over
@@ -297,38 +300,50 @@ bool XrayProtocol::endSession(bool reportDisconnected)
             return false; // AVPN: destroyed by a call the waits above delivered
     }
 
+#ifdef Q_OS_WIN
+    // AVPN: a nested stop already took the old process. Leave any replacement alone.
+    if (m_session != ending)
+        return false;
+#endif
     if (m_tun2socksProcess) {
         // AVPN: taken out first - a stop that a wait below delivers finds nothing left to end.
         const QSharedPointer<IpcProcessInterfaceReplica> process = std::exchange(m_tun2socksProcess, {});
-#ifndef Q_OS_WIN
         // AVPN (macOS quit 24.11.2026): terminate() + close() end the child in the service (SIGTERM, then
         // QProcess::close: SIGKILL and reap) - nothing is awaited from the child. One bounded round trip
         // (waitForFinished(0) returns at once in the service) only makes sure both requests left this process
         // before the replica and its socket go. The former waitForFinished(1000) ran on the main thread on quit
         // (~XrayProtocol after the VpnConnection thread had stopped): no reply could come, the default 30 s
         // passed, and the kill() after it never left this process - tun2socks stayed as an orphan of the
-        // service. A replica of another thread cannot send at all, so it is not used: the service ends the
-        // child itself when this process's connection to it closes (IpcServer::onProcessControllerLost).
+        // service. A replica of another thread cannot send at all, so it is not used. On macOS/Linux the
+        // service ends the child itself when this process's connection to it closes (IpcServer::onProcessControllerLost).
         // AVPN (round mac-D2): a replica that lost its source (the service is gone) has no one to send to.
         if (QThread::currentThread() == process->thread() && process->isReplicaValid()) {
+#ifdef Q_OS_WIN
+            // AVPN: Windows needs kill. Dropping the replica immediately can discard both queued requests.
+            process->kill();
+#else
             process->terminate();
+#endif
             process->close();
             auto delivered = process->waitForFinished(0);
             delivered.waitForFinished(tun2socksStopReplyMs);
         }
-#else
-        // terminate does not do anything useful on Windows
-        // so just kill the process
-        process->kill();
-        process->close();
-#endif
     }
     if (!self)
         return false; // AVPN: destroyed by a call the wait above delivered
 
+#ifdef Q_OS_WIN
+    if (m_session != ending)
+        return false; // AVPN: another stop ran while delivering kill/close.
+#endif
     if (reportDisconnected)
         setConnectionState(Vpn::ConnectionState::Disconnected);
+#ifdef Q_OS_WIN
+    // AVPN: direct receivers can stop or release this protocol before failSession reports Error.
+    return self && self->m_session == ending;
+#else
     return true;
+#endif
 }
 
 ErrorCode XrayProtocol::startTun2Socks(quint64 session)
@@ -512,6 +527,7 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                 }
 
 #ifdef Q_OS_WIN
+                if (ended()) return ErrorCode::NoError; // AVPN: updateResolvers ran the event loop.
                 int vpnAdapterIndex = -1;
                 QList<QNetworkInterface> netInterfaces = QNetworkInterface::allInterfaces();
                 for (auto &netInterface : netInterfaces) {
@@ -625,9 +641,9 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                 // AVPN (release 148): the split mode's resolvers into the tunnel FIRST and checked; failed -> no RU ranges
                 // go to the service below (the session stays a full tunnel). VpnConnection's Connected no longer adds
                 // them for this mode (it did, after the fact, for every Windows session).
+                if (ended()) return ErrorCode::NoError; // AVPN: routeAddList may have delivered a stop.
                 bool avpnWinDnsInTunnel = true;
                 if (m_routeMode == amnezia::RouteMode::VpnAllExceptSites) {
-                    if (ended()) return ErrorCode::NoError; // AVPN
                     const QStringList dnsHosts = avpnXrayWinDnsHosts(m_dnsServers);
                     if (!dnsHosts.isEmpty()) {
                         auto dnsRoutes = iface->routeAddList(m_vpnGateway, dnsHosts);
@@ -668,6 +684,7 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                         qCritical() << "Failed to enable peer traffic";
                         return ErrorCode::InternalError;
                     }
+                    if (ended()) return ErrorCode::NoError; // AVPN: enablePeerTraffic may have delivered a stop.
                     // AVPN (review of PR #27, F1 + follow-ups): the engine's fact follows what the SERVICE did with the
                     // ranges - startSession ran inside enablePeerTraffic: a refused peer transaction (kill switch), refused
                     // ranges or no adapter LUID left no seeding session. Applied only once routes are really placed: right
@@ -678,7 +695,9 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                         bool seeding = false;
                         if (!avpnRanges.isEmpty()) {
                             auto split = iface->xrayRuntimeStatus(QString());
-                            if (split.waitForFinished()) {
+                            const bool done = split.waitForFinished();
+                            if (ended()) return ErrorCode::NoError; // AVPN: never publish an old session's split status.
+                            if (done) {
                                 placed = avpn::winxray::splitPlaced(split.returnValue());
                                 seeding = avpn::winxray::splitSeeding(split.returnValue());
                             }
