@@ -1,0 +1,17 @@
+name: Windows background subscription verification
+on:
+  push:
+    branches:
+      - qa/windows-subscription-5a8788d52
+permissions:
+  contents: read
+jobs:
+  subscription:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check manual and background signals for success, failure and expiry
+        run: python deploy/tribe/qa-restore-subscription/run.py
