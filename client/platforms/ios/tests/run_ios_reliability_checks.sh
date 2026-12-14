@@ -14,6 +14,13 @@ xcrun clang++ -std=c++17 -pthread "$here/IosDataWatchTests.cpp" -o "$work/data-w
 xcrun clang++ -std=c++17 -pthread "$here/BackgroundTaskBookTests.cpp" -o "$work/bg-task-tests"
 "$work/bg-task-tests"
 "$work/data-watch-tests"
+# AVPN (audit 12.12, D2): the proven spares the app hands to the extension (IosWatchCandidates.h; needs Qt for macOS,
+# the same Qt the controller harness below accepts).
+if [ -d "${QT_ROOT:-$HOME/Qt/6.11.1/macos}" ] || [ -d "$HOME/Qt/6.10.2/macos" ]; then
+    bash "$here/run_ios_watch_candidates_checks.sh"
+else
+    echo "IosWatchCandidates: SKIPPED (no Qt for macOS; set QT_ROOT)"
+fi
 # Поведенческий харнесс настоящего ios_controller.mm / AvpnIntentController.mm (нужен Qt для macOS).
 if [ -d "${QT_ROOT:-$HOME/Qt/6.11.1/macos}" ] || [ -d "$HOME/Qt/6.10.2/macos" ]; then
     OUT="$work/harness" "$here/build_ios_controller_harness.sh"

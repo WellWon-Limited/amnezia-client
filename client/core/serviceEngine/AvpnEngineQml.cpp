@@ -144,6 +144,8 @@ void AvpnSystemSleep_install(std::function<void(avpn::SleepSignal)> sink);
 #endif
 #ifdef Q_OS_IOS
 #include "platforms/ios/AvpnIntentController.h"
+#include "AwgConfigBuilder.h"                    // AVPN (audit 12.12, D2): a candidate's configuration for the plan
+#include "platforms/ios/IosWatchCandidates.h"    // AVPN (audit 12.12, D2): proven spares for the extension's own switch
 #endif
 
 #if defined(Q_OS_MACOS) && !defined(MACOS_NE)
@@ -1614,6 +1616,18 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
             [this](const QString &reason, bool intentional) {
         reliabilityEvent(QStringLiteral("native_disconnect=%1 intentional=%2")
                           .arg(reason.left(64)).arg(intentional));
+#ifdef Q_OS_IOS
+        // D3 (owner decision 12.12, audit F2): iOS ended the session itself (reason 17) and no On-Demand rule of ours
+        // brings it back - the native names it only with features.ios_keep_intent_system_stop on
+        // (avpn_ios::systemStopKeepsIntent). Not the person's choice: the terminal state that follows is a component
+        // loss (classifyLoss -> Component): the intent stays and reconcile starts a new attempt of the owner (§13, §27).
+        if (avpn_ios::isSystemStopReason(reason.toStdString())) {
+            m_componentLost = true;
+            m_componentLostMs = QDateTime::currentMSecsSinceEpoch();
+            reliabilityEvent(QStringLiteral("system_stop intent_kept=%1").arg(int(m_wantConnected)));
+            return;
+        }
+#endif
         if (!intentional) return;
         // AVPN (A15, K2): натив гарантирует, что наш собственный стоп не intentional; если всё же
         // пришёл expected_app_stop во время СВОЕГО свитча движка — свитч не отменяем.
@@ -4517,7 +4531,7 @@ void AvpnEngineQml::syncAttemptBgHold()
 
 // Plan file for the extension (contract C1). why: start / config / foreground / pin / mode. The write
 // itself - whether, with which sequence number, the journal line - is TunnelWatchPlan.h::writeWatchPlan.
-void AvpnEngineQml::writeTunnelWatchPlan(const char *why)
+void AvpnEngineQml::writeTunnelWatchPlan(const char *why, const QString &leftNodeId)
 {
 #ifdef Q_OS_IOS
     const bool watch = featureEnabled(QStringLiteral("ios_tunnel_watch"), false);
@@ -4554,8 +4568,58 @@ void AvpnEngineQml::writeTunnelWatchPlan(const char *why)
     });
     // The white-list detector's own lists (WhitelistDetector.cpp); not set on the server - empty here,
     // and the extension uses its built-in targets, which are the same compiled defaults.
-    // Stage 2 (in-place switch by the extension) is inert: the attempt owner is the only one that chooses a path, so
-    // the app writes no candidates (the extension's own switch code and the plan's field go in stage 3).
+    // Stage 2 (reliability audit 12.12, F3; owner decision D2): the extension may move a dead session in place while the
+    // app is suspended - only to servers the attempt owner itself would try next AND this device has proven on the
+    // current network (IosWatchCandidates.h, pure and tested). With either switch off nothing of a node is written.
+    if (in.watch && in.watchSwitch) {
+        avpn_ios::WatchCandidateInputs ci;
+        ci.watch = in.watch;
+        ci.watchSwitch = in.watchSwitch;
+        ci.nowMs = now;
+        ci.proofMaxAgeMs = avpn_ios::watchCandidateProofMaxAgeMs(avpn::TuningStore::numberOr(
+            QStringLiteral("ios_tw_candidate_proof_max_age_h"), avpn_ios::kWatchCandidateProofMaxAgeDefaultH));
+        ci.leaseMs = avpn::watchPlanNumber(in.numbers, "ios_tw_switch_lease_min") * 60LL * 1000LL; // the plan's own lease
+        if (!leftNodeId.isEmpty())
+            ci.excluded.insert(leftNodeId); // the node the extension has just left for want of data
+        // The session is the node the tunnel stands on, whatever its health now: a node that turned degraded (or
+        // left the subscription) is exactly the one the spares are for. Never listed in this process - session_unknown.
+        ci.sessionPathId = in.sessionNodeId;
+        ci.choice = m_engine.userChoice();
+        ci.mode = m_engine.transportMode();
+        const QString network = m_engine.network().local;
+        const avpn::path::PathLedger ledger = avpn::path::PathLedger::fromJson(m_engine.pathLedgerJson());
+        const avpn::SubscriptionNode *sessionNode = nullptr;
+        for (const avpn::SubscriptionNode &n : m_engine.candidateNodes()) {
+            if (!in.sessionNodeId.isEmpty() && n.nodeId == in.sessionNodeId && avpn::isSupportedProtoNode(n))
+                sessionNode = &n;
+            // ServiceEngine::poolCandidate's admission for our own AmneziaWG nodes (the only kind switched in place)
+            if (!avpn::isSupportedProtoNode(n) || avpn::healthAggregate(n) <= 0.0)
+                continue;
+            const avpn::path::PathCandidate c = avpn::path::pathCandidateFromNode(n);
+            ci.pool << c;
+            if (network.isEmpty())
+                continue; // no network known: no evidence, nothing is proven
+            ci.evidence.insert(c.id.id, ledger.view(network, c.id, now));
+            if (c.kind == avpn::path::PathKind::OwnAwg)
+                ci.inners.insert(c.id.id, avpn::AwgConfigBuilder::buildInner({}, n, {}));
+        }
+        // A session node the subscription no longer lists (drained, demoted, capped) still carries the session: its
+        // last listed copy in this process describes the interface the tunnel was built with.
+        if (sessionNode)
+            m_watchSessionNode = *sessionNode;
+        else if (!in.sessionNodeId.isEmpty() && m_watchSessionNode.nodeId == in.sessionNodeId)
+            sessionNode = &m_watchSessionNode;
+        if (sessionNode) {
+            const avpn::path::PathCandidate sc = avpn::path::pathCandidateFromNode(*sessionNode);
+            ci.sessionKind = sc.kind;
+            if (sc.kind == avpn::path::PathKind::OwnAwg)
+                ci.sessionInner = avpn::AwgConfigBuilder::buildInner({}, *sessionNode, {});
+        }
+        const avpn_ios::WatchCandidatePick pick = avpn_ios::pickWatchCandidates(ci);
+        in.candidates = pick.candidates;
+        in.switchLeaseCapMs = pick.leaseUntilMs; // the lease never outlives the proof of a spare it carries
+        reliabilityEvent(avpn_ios::watchCandidateJournalLine(pick, QLatin1String(why)));
+    }
     in.sanityTargets = avpn::watchPlanSanityTargets(
         avpn::TuningStore::listOr(QStringLiteral("ios_tw_sanity_urls"), {}),
         avpn::TuningStore::listOr(QStringLiteral("whitelist_probe_domains"), {}),
@@ -4605,10 +4669,33 @@ void AvpnEngineQml::setupTunnelWatchResume()
     };
     // The app's own per-network memory forgets the node (§29 item 7, the same stored-copy function a
     // failed start uses); the key is the attempt's (computed with the tunnel down).
-    // Stage 2 is inert (the attempt owner is the only one that chooses a path): the extension never moves the
-    // session, so there is nothing to adopt and no way back to take; its no-data verdict reaches the owner through
-    // the app's own re-check (reenterVerifying -> the data check -> a lost live session).
-    ops.adoptSwitch = [](const QString &, const avpn::WatchSwitchStamp &) { return false; };
+    // Stage 2 (reliability audit 12.12, F3; owner decision D2): the extension moved the session to one of the proven
+    // spares the plan offered (writeTunnelWatchPlan). The attempt owner stays the only judge: the session it held ends
+    // as a stop of nothing native (no down()), and the tunnel where it stands now becomes the leg of a new attempt with
+    // one in-tunnel data check - the same entry a tunnel found alive at launch takes (tryAdoptObservedTunnel). A
+    // failed check is a lost live session and the owner's own failover. Our own start or stop in flight owns the
+    // tunnel: nothing is adopted then. No way back is taken automatically (returnFacts stays empty): the person's
+    // choice is the first leg again at the next attempt.
+    ops.adoptSwitch = [this](const QString &nodeId, const avpn::WatchSwitchStamp &stamp) {
+        if (nodeId.isEmpty() || m_op != Op::None || m_opInFlight || ownStopping() || m_latch.awaitingStopConfirm
+            || m_lastTunnelState != Vpn::Connected
+            || (m_engine.state() != avpn::EngineState::Connected && !m_engine.isVerifying()))
+            return false; // only a session the engine holds: the left node's session is the one that ends
+        const QString from = m_engine.currentNodeId();
+        const QString endpoint = IosController::Instance()->sessionMetadata().value(QStringLiteral("endpoint")).toString();
+        reliabilityEvent(QStringLiteral("watch_switch_adopt from=%1 to=%2 switch_ms=%3 net=%4")
+                             .arg(from.isEmpty() ? QStringLiteral("-") : from, nodeId)
+                             .arg(stamp.atMs)
+                             .arg(stamp.net.isEmpty() ? QStringLiteral("-") : stamp.net));
+        m_engine.requestStop(); // the left node's session ends in the owner; nothing native is stopped
+        m_engine.adoptTunnelConnected(nodeId, QStringLiteral("awg"), endpoint);
+        syncAttempt();
+        if (m_engine.isVerifying())
+            startDataPathVerification();
+        writeTunnelWatchPlan("adopt", from); // the spares are counted from the node the tunnel stands on now, the left one is not among them
+        emit changed();
+        return m_engine.isVerifying() || m_engine.state() == avpn::EngineState::Connected;
+    };
     ops.returnFacts = [] { return avpn::WatchReturnInputs{}; };
     ops.restartToChoice = [] {};
     ops.forgetNode = [](const QString &) {};

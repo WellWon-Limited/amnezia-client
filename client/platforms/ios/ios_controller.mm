@@ -1311,7 +1311,10 @@ void IosController::reportDisconnected()
         in.neStop.intentional = stop.value(QStringLiteral("intentional")).toBool();
         in.neStop.utcMs = stop.value(QStringLiteral("utc_ms")).toLongLong();
         in.nowMs = QDateTime::currentMSecsSinceEpoch();
-        const avpn_ios::DisconnectDecision decision = avpn_ios::decideDisconnect(in);
+        // AVPN D3 (audit 12.12): a stop by iOS itself (reason 17) that no On-Demand rule of ours brings back keeps the
+        // intent in the facade (avpn_ios::systemStopKeepsIntent; features.ios_keep_intent_system_stop, default off).
+        const avpn_ios::DisconnectDecision decision = avpn_ios::decideDisconnectWithSystemStop(
+            in, avpn::TuningStore::flag(QStringLiteral("ios_keep_intent_system_stop"), false), m_onDemandArmed);
         if (in.neStop.present) {
             // Разбор журнала 25.09: запись NE о последнем стопе — в лог, даже когда она не отнесена к
             // этой сессии (ночной стоп при холодном старте уходил в unknown_external без причины;

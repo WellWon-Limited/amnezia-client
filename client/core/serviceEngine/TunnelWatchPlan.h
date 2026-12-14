@@ -27,6 +27,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <algorithm>
+
 namespace avpn {
 
 constexpr int kWatchPlanSchema = 2; // 2: `seq`, `sanity_targets`
@@ -109,6 +111,9 @@ struct WatchPlanInputs {
     // Stage 2: where the extension may switch to, in the ladder's order. Written only with BOTH flags on
     // (a node's preshared key lies in the file; with the switch off nothing of a node is written).
     QList<WatchPlanCandidate> candidates;
+    // > 0: the switch lease ends no later than this (the freshest offered spare's proof leaves its window earlier -
+    // avpn_ios::pickWatchCandidates, review 12.12). 0 = the server's lease alone (every plan before stage 2).
+    qint64 switchLeaseCapMs = 0;
 };
 
 // Targets of the extension's request that bypasses the tunnel ("is the physical network a real path to
@@ -202,7 +207,10 @@ inline QJsonObject buildWatchPlan(const WatchPlanInputs &in)
         {QStringLiteral("written_ms"), double(in.nowMs)},
         {QStringLiteral("config_fetched_ms"), double(in.configFetchedMs > 0 ? in.configFetchedMs : 0)},
         {QStringLiteral("expires_ms"), double(in.nowMs + ttlH * 3600LL * 1000LL)},
-        {QStringLiteral("switch_lease_until_ms"), double(switching ? in.nowMs + leaseMin * 60LL * 1000LL : 0)},
+        {QStringLiteral("switch_lease_until_ms"),
+         double(switching ? (in.switchLeaseCapMs > 0 ? std::min<long long>(in.nowMs + leaseMin * 60LL * 1000LL, in.switchLeaseCapMs)
+                                                     : in.nowMs + leaseMin * 60LL * 1000LL)
+                          : 0)},
         {QStringLiteral("policy_max_age_ms"), double(policyH * 3600LL * 1000LL)},
         {QStringLiteral("pool_revision"), double(in.poolRevision)},
         {QStringLiteral("transport_mode"), watchPlanTransportMode(in.engineTransportMode)},

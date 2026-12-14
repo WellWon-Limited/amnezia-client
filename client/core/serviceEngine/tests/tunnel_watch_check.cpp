@@ -923,6 +923,17 @@ static void stageTwo()
         if (pair.first == QLatin1String("ios_tw_switch_lease_min"))
             pair.second = 10;
     CHECK(qint64(buildWatchPlan(shortLease).value("switch_lease_until_ms").toDouble()) == in.nowMs + 10LL * 60 * 1000, "the server's number, in minutes");
+    // review 12.12: the lease never outlives the proof of the spares it carries (cap from IosWatchCandidates.h)
+    WatchPlanInputs capped = in;
+    capped.switchLeaseCapMs = in.nowMs + 4LL * 3600 * 1000;
+    CHECK(qint64(buildWatchPlan(capped).value("switch_lease_until_ms").toDouble()) == in.nowMs + 4LL * 3600 * 1000, "a cap before the lease ends it");
+    capped.switchLeaseCapMs = in.nowMs + 9LL * 3600 * 1000;
+    CHECK(qint64(buildWatchPlan(capped).value("switch_lease_until_ms").toDouble()) == in.nowMs + 360LL * 60 * 1000, "a cap after the lease changes nothing");
+    capped.switchLeaseCapMs = 0;
+    CHECK(buildWatchPlan(capped) == buildWatchPlan(in), "no cap: the plan is the one before");
+    capped.switchLeaseCapMs = in.nowMs + 4LL * 3600 * 1000;
+    capped.watchSwitch = false;
+    CHECK(buildWatchPlan(capped).value("switch_lease_until_ms").toDouble() == 0, "the switch key off: no lease, cap or not");
     WatchPlanInputs keyOff = in;
     keyOff.watchSwitch = false;
     CHECK(buildWatchPlan(keyOff).value("switch_lease_until_ms").toDouble() == 0, "the switch key off: no lease");

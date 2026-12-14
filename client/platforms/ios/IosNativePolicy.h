@@ -208,6 +208,48 @@ inline DisconnectDecision decideDisconnect(const DisconnectInputs &in)
     return {"unknown_external", false};
 }
 
+// D3 (owner decision 12.12.2026, reliability audit F2): iOS itself ended the session - the extension's record says
+// NEProviderStopReason 17 (internalError: jetsam killed iOS's own nesessionmanager while the app was suspended) - and
+// no On-Demand rule of ours will bring it back (not armed: an Xray session before features.ios_on_demand_xray, a
+// provider session, a session that never earned the rule). That is not the person's choice and not another VPN
+// (reason 11): with features.ios_keep_intent_system_stop on, the facade keeps the intent and its reconcile starts a new
+// attempt when it sees the stop (the app opened or awake). Field before: 14 such stops on 3 iPhones in 30 days, VPN
+// off for a median 95 min until a tap (unknown_external -> intent_off why=external_loss).
+// The record belongs to this session by the strict rule (neStopMatchesSession) OR - because the app often sees the
+// stop only after a long suspension, when its session facts came from the profile, not from a runtime reply - by
+// the profile's configuration generation, written not before the first live observation of this session (a record of
+// an earlier run of the same profile is older than that). A runtime generation that is known and differs rejects it.
+// Never for our own stop or a fresh off/pause (steps 1-2 of decideDisconnect), never for an intentional record.
+inline constexpr int kNeStopReasonInternalError = 17;
+inline constexpr const char *kSystemStopReason = "system_stop_17";
+inline bool isSystemStopReason(const std::string &reason) { return reason == kSystemStopReason; }
+
+inline bool systemStopKeepsIntent(const DisconnectInputs &in, const DisconnectDecision &base, bool flagOn,
+                                  bool onDemandArmed)
+{
+    if (!flagOn || onDemandArmed) return false; // armed: iOS restarts it itself (§27) and the app adopts it
+    if (base.intentional || base.reason == "expected_app_stop" || base.reason == "user_intent") return false;
+    const NeStopRecord &s = in.neStop;
+    if (!s.present || s.reason != kNeStopReasonInternalError || s.intentional) return false;
+    if (neStopMatchesSession(in)) return true;
+    const bool runtimeKnown = !in.sessionConfigurationGeneration.empty();
+    if (runtimeKnown && !s.generation.empty() && s.generation != in.sessionGeneration) return false;
+    // the profile's configuration generation (the rule of configurationGenerationOf below)
+    const std::string cfg = in.sessionConfigurationGeneration.empty() ? in.sessionGeneration : in.sessionConfigurationGeneration;
+    if (cfg.empty() || s.configurationGeneration.empty() || s.configurationGeneration == "legacy") return false;
+    if (s.configurationGeneration != cfg) return false;
+    return in.liveSinceMs > 0 && s.utcMs >= in.liveSinceMs && (in.nowMs <= 0 || s.utcMs <= in.nowMs);
+}
+
+// The reason the native reports: the base decision, or the system stop above.
+inline DisconnectDecision decideDisconnectWithSystemStop(const DisconnectInputs &in, bool keepIntentFlag, bool onDemandArmed)
+{
+    const DisconnectDecision base = decideDisconnect(in);
+    if (systemStopKeepsIntent(in, base, keepIntentFlag, onDemandArmed))
+        return {kSystemStopReason, false};
+    return base;
+}
+
 // Не более одного disconnectReason на переход в Disconnected (K2) + множество поколений,
 // которые погасило приложение (ограничено, чтобы не расти бесконечно).
 class DisconnectReasonGate {
