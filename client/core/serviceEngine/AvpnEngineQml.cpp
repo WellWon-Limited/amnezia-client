@@ -1124,6 +1124,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // Поток RTT → m_signal (EWMA+гистерезис) → liveBars 0..5. Запуск — из onTick(), когда Connected.
     auto *xrayProbeNam = new TribeNetworkAccessManager(this);
     m_probe = new QualityProbe(m_nam, *xrayProbeNam, this);
+    xrayProbeNam->setParent(m_probe); // the probe's connections end before its manager goes (review, Neon F1)
 #ifdef Q_OS_IOS
     // Device round air-D (K1): on iOS every network change restarts what the AmneziaWG verdicts count (ServiceEngine).
     m_engine.setRestartEvidenceOnNetworkChange(true);
