@@ -8,6 +8,7 @@
 #include "core/utils/migrations.h"
 #include "core/utils/appUiConfig.h"
 #ifdef AVPN_ENGINE_ENABLED
+#include "core/utils/selfhosted/sshLibraryScope.h" // AVPN: libssh finalized after the application
 #include "core/serviceEngine/LaunchGuard.h" // AVPN (self-update v2): crash-loop после обновления → откат
 #endif
 #include "version.h"
@@ -101,6 +102,9 @@ int main(int argc, char *argv[])
     qputenv("ANDROID_OPENSSL_SUFFIX", "_3");
 #endif
 
+#ifdef Q_OS_WIN
+    SshLibraryScope sshLibrary(&ssh_init, &ssh_finalize); // AVPN: outlives app, see sshLibraryScope.h
+#endif
     AmneziaApplication app(argc, argv);
     // One exact version on every platform; server-side cohorts must not see
     // Qt's platform-specific default (for example a bare Apple build number).
@@ -109,10 +113,14 @@ int main(int argc, char *argv[])
 
     anchorOpenSSL();
 
+#ifdef Q_OS_WIN
+    sshLibrary.init();
+#else
     ssh_init();
     QObject::connect(&app, &QCoreApplication::aboutToQuit, []() {
         ssh_finalize();
     });
+#endif
 
 #if !defined(Q_OS_ANDROID) && !defined(Q_OS_IOS) && !defined(MACOS_NE)
     if (isAnotherInstanceRunning()) {
