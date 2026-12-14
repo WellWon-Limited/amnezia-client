@@ -10,16 +10,9 @@ import ".."   // Theme
 // на вкладку Анти-VPN (баг: тумблер «сам включался» визуально). // AVPN
 Switch {
     id: control
-    implicitWidth: 46
-    implicitHeight: 26
-    containmentMask: QtObject {
-        function contains(point: point): bool {
-            const dx = Math.max(0, Theme.tap.min - control.width) / 2
-            const dy = Math.max(0, Theme.tap.min - control.height) / 2
-            return point.x >= -dx && point.x < control.width + dx
-                && point.y >= -dy && point.y < control.height + dy
-        }
-    }
+    // Let Switch handle drag and focus across the full touch target while the track stays 46x26.
+    implicitWidth: Math.max(46, Theme.tap.min)
+    implicitHeight: Math.max(26, Theme.tap.min)
 
     // взводится через короткий таймер после построения + первой раскладки (ширина уже известна) →
     // гасит анимацию при первом показе. Timer надёжнее onCompleted (тот срабатывает до layout,
@@ -33,7 +26,9 @@ Switch {
     Timer { id: readyTimer; interval: 60; onTriggered: control.animReady = true }
 
     indicator: Rectangle {
-        width: control.width; height: control.height
+        width: 46; height: 26
+        x: control.width - width
+        y: (control.height - height) / 2
         radius: height / 2
         color: control.checked ? Theme.color.accent : Theme.color.surface3
         Behavior on color { enabled: control.animReady; ColorAnimation { duration: 180 } }
@@ -42,7 +37,7 @@ Switch {
             width: 20; height: 20; radius: 10
             color: "white"
             y: 3
-            x: control.checked ? control.width - width - 3 : 3
+            x: control.checked ? parent.width - width - 3 : 3
             Behavior on x { enabled: control.animReady; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
         }
     }

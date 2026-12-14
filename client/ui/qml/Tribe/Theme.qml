@@ -111,6 +111,10 @@ QtObject {
         // Keep text at least 10 px after both width scaling and Windows height fitting.
         return Math.max(Math.ceil(10 / (uiScale * fitScale)), Math.round(px * fontScale))
     }
+    // Header chrome that must stay on one line: the 10 px floor without the system text multiplier.
+    function floorSize(px) {
+        return Math.max(Math.ceil(10 / (uiScale * fitScale)), px)
+    }
 
     readonly property QtObject font: QtObject {
         readonly property string display: theme._manrope.status === FontLoader.Ready ? theme._manrope.name : "Manrope"

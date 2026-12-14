@@ -677,9 +677,9 @@ PageType {
                     id: statRow
                     anchors.centerIn: parent
                     spacing: Theme.space.sm
-                    Text { text: root.fmtTrafficLeft(); color: root.subLoadedNow ? Theme.color.text1 : Theme.color.text2; font.family: Theme.font.mono; font.pixelSize: 13; anchors.verticalCenter: parent.verticalCenter }
+                    Text { text: root.fmtTrafficLeft(); color: root.subLoadedNow ? Theme.color.text1 : Theme.color.text2; font.family: Theme.font.mono; font.pixelSize: Theme.floorSize(13); anchors.verticalCenter: parent.verticalCenter }
                     Rectangle { visible: root.subLoadedNow; width: 3; height: 3; radius: 1.5; color: root.slate500; anchors.verticalCenter: parent.verticalCenter }
-                    Text { visible: root.subLoadedNow; text: root.daysLeftText; color: Theme.color.text1; font.family: Theme.font.mono; font.pixelSize: 13; anchors.verticalCenter: parent.verticalCenter }
+                    Text { visible: root.subLoadedNow; text: root.daysLeftText; color: Theme.color.text1; font.family: Theme.font.mono; font.pixelSize: Theme.floorSize(13); anchors.verticalCenter: parent.verticalCenter }
                 }
                 MouseArea { id: statMa; anchors.fill: parent; hoverEnabled: true
                     anchors.topMargin: Theme.tap.margin(parent.height)
@@ -846,9 +846,7 @@ PageType {
                 // AVPN (Scanner, variant B 18.11): the «Сайты РФ» status left the Scanner with its card; when the
                 // engine's background RU check (RuSplitSentinel) says the sites do not open, the banner says so.
                 // WAITS FOR THE ENGINE: TribeEngine.ruSitesState "ok" | "bad" | "unknown" (not sent yet).
-                // The switch on and the site routes not applied (Android 13+ at a route budget of 0, owner 26-27.11): the
-                // same secondary line says what the mode does on this phone - at its normal size, wrapped, never cut (the
-                // card grows with it); no fitting to a box (phone 27.11: the shrink-to-fit cut the text and looped).
+                // Every caption keeps its normal size and wraps; the card grows with it (owner 27.11: no fitting or cutting; coordinator 14.12: no text cut on Home).
                 Text {
                     readonly property bool sitesBad: root.ruAccessOn && root.hasEngine && root.ruSitesDirect
                                                      && TribeEngine.ruSitesState === "bad"
@@ -859,9 +857,9 @@ PageType {
                           : root.ruAccessOn && root.ruSitesDirectNow ? qsTr("Российские сайты работают даже с VPN")
                           : root.ruAccessOn ? qsTr("Теперь VPN выключать не нужно.")
                                                : qsTr("Ozon, WB, Госуслуги, Банки, Kinopoisk")
-                    color: sitesBad ? Theme.color.warning : root.slate500; elide: Text.ElideRight
-                    wrapMode: root.ruAppsOnlyCaption ? Text.WordWrap : Text.NoWrap
-                    fontSizeMode: root.ruAppsOnlyCaption ? Text.FixedSize : Text.HorizontalFit; minimumPixelSize: Theme.font.micro
+                    color: sitesBad ? Theme.color.warning : root.slate500
+                    wrapMode: Text.WordWrap
+                    fontSizeMode: Text.FixedSize
                     font.family: Theme.font.body; font.pixelSize: Theme.badge.text
                 }
             }
