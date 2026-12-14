@@ -22,9 +22,14 @@
 //     server of Czechia, it failed, the fallback went to Poland): in each evidence group the other paths of that
 //     country go right after the server's own and before the other countries'.
 //  5. Auto order:
-//       a. working on this network: data proof before probe proof; probe proofs in the Scanner's list order (owner question
-//          12.12, review of PR #34: detail::scannerClass - working rows with a figure by that figure, lower first; then
-//          proofs without the Scanner's figure; slow rows last); then faster (the
+//       a. working on this network: by proof tier (PathLedger.h "Proof tier"): fresh data, then a probe proof in
+//          force, then stale data. With the server switch of the tier off (LedgerTunables::rankByFreshness, the
+//          compiled default) every data proof is "fresh" and this is the earlier "data proof before probe proof";
+//          with it on, a data proof older than dataFreshMs no longer outranks a probe the Scanner or the race passed
+//          minutes ago (owner 12.12.2026, reliability audit F6). Probe-tier paths in the Scanner's list order (owner
+//          question 12.12, review of PR #34: detail::scannerClass - working rows with a figure by that figure, lower
+//          first; then proofs without the Scanner's figure; slow rows last); then the stronger proof (a stale data proof
+//          beside the probe before a probe alone); then faster (the
 //          measured time to proof of that strength, PathLedger.h "Speed", in steps of kSpeedStepMs: closer than a step is the same speed), then the
 //          newest proof first, then by prior. Device round 19.11 (LTE): with "newest first" the path that connected last
 //          led for ever (Estonia 3 AmneziaWG, median 5.0 s) although Finland 1 Xray carried data there in 3.7 s;
@@ -251,18 +256,35 @@ inline bool priorLess(const RankedPath &a, const RankedPath &b, const QHash<QStr
     return a.path.id.id < b.path.id.id;
 }
 
+// The Scanner's class of a path whose order comes from its probe proof (PathLedger.h "Proof tier": kTierProbe): as
+// scannerClass, but a stale data proof beside the probe does not hide the Scanner's look at that probe (PR #40 review:
+// the probe in force is what ranks such a path).
+inline int probeTierClass(const PathView &v)
+{
+    if (!v.scanned)
+        return 1;
+    if (v.pingSlow)
+        return 2;
+    return v.pingMs >= 0 ? 0 : 1;
+}
+
 // Two working paths of one lane group: true = a before b. A strict weak ordering - one lexicographic key per path (review
-// of PR #34: comparing the figures only when both paths had one could form a cycle with a path without it): the kind's
-// turns in this attempt, the stronger proof, the Scanner's class and inside it its figure (lower first, none last) and its
-// speed class (ScanMachine::displayLess: equal ms - fast before medium), the speed step, the newest proof, then the prior
-// (a total order of its own).
+// of PR #34: comparing the figures only when both paths had one could form a cycle with a path without it; review of
+// PR #40: the same with the proof tier): the kind's turns in this attempt, the proof tier (PathLedger.h), then in the
+// probe tier the Scanner's class, its figure (lower first, none last) and speed class before the stronger proof, in the
+// other tiers the stronger proof first and then the Scanner's class, figure and speed class (ScanMachine::displayLess:
+// equal ms - fast before medium), the speed step, the newest proof, then the prior (a total order of its own). With the
+// tier switch off the tier only repeats the proof strength, so the order is the one before PR #40.
 inline bool workingLess(const RankedPath &a, const RankedPath &b, int aTried, int bTried, const QHash<QString, double> &crowd)
 {
     const auto key = [](const PathView &v, int tried) {
-        const int cls = scannerClass(v);
+        const bool probeTier = v.tier == kTierProbe;
+        const int cls = probeTier ? probeTierClass(v) : scannerClass(v);
         const int ping = cls == 1 ? 0 : v.pingMs < 0 ? std::numeric_limits<int>::max() : v.pingMs;
         const int speed = cls == 1 ? 0 : v.pingSpeed; // equal figures: fast before medium, as the list (follow-up review)
-        return std::make_tuple(tried, -int(v.strength), cls, ping, speed, speedStep(v), -v.lastSuccessMs);
+        const int strength = -int(v.strength);
+        return probeTier ? std::make_tuple(tried, -v.tier, cls, ping, speed, strength, speedStep(v), -v.lastSuccessMs)
+                         : std::make_tuple(tried, -v.tier, strength, cls, ping, speed, speedStep(v), -v.lastSuccessMs);
     };
     const auto ka = key(a.view, aTried), kb = key(b.view, bTried);
     if (ka != kb)
@@ -455,6 +477,54 @@ inline QList<RankedPath> selectPaths(const SelectInput &in)
     });
     out << quarantined;
     return out;
+}
+
+// ---- Failover of a live session (owner decisions D1 and D4 of 12.12.2026; reliability audit F5, F6) ----------------
+// How the attempt that follows a lost live session begins. Before this rule it always walked the ledger's order one
+// path at a time, whatever the age of the proofs (Android 148 smoke 12.12: three provider legs of ~7 s with no data,
+// then an AmneziaWG server with no data - 29 s). The race existed only in front of a tap.
+//   Walk         - as before: the owner chooses from the order at once (the switch is off, no probe host, an exact
+//                  server - the person's, nothing to race - or the same node is being raised again: a heal step of
+//                  §20, not a switch; nothing to choose from).
+//   KnownAtOnce  - the head of the order holds a FRESH proof on this network (PathView::freshProof: data within
+//                  dataFreshMs, or a probe - the Scanner's, an earlier race's - within probeOkTtlMs): it starts at
+//                  once, nothing is probed. Fresh evidence is used as it is.
+//   RaceFirst    - nothing fresh is known: the candidates are probed NEXT to the tunnel that is still up (probes go
+//                  beside it, CONNECT-INVARIANTS §32) and the owner's first leg goes to the first proven path; with
+//                  no proof within the race's wait (PathRace.h hedgeAfterMs) the owner walks as before.
+// The lost path itself is never a race candidate (§32 p. 3: the live node is not probed with the device's key from
+// another socket) - the engine leaves it out of the order it passes here.
+enum class FailoverStart { Walk, KnownAtOnce, RaceFirst };
+
+inline const char *failoverStartName(FailoverStart s)
+{
+    switch (s) {
+    case FailoverStart::Walk: return "walk";
+    case FailoverStart::KnownAtOnce: return "known";
+    case FailoverStart::RaceFirst: return "race";
+    }
+    return "";
+}
+
+struct FailoverStartInput {
+    bool raceOn = false;        // server switch features.failover_race_<platform>
+    bool proberAvailable = false; // a probe host exists on this platform / build (IPathProber::caps().available)
+    bool exactChoice = false;   // the person's exact server: never anything else
+    bool sameNodeReup = false;  // §20 step 2: the lost node is raised again first, nothing recorded against it
+    bool networkUsable = false;
+    bool headKnown = false;     // there is an order and its head is "working" here
+    bool headFresh = false;     // ... with a fresh proof (PathView::freshProof)
+    bool haveCandidates = false; // the order is not empty
+};
+
+inline FailoverStart decideFailoverStart(const FailoverStartInput &in)
+{
+    if (!in.raceOn || !in.proberAvailable || in.exactChoice || in.sameNodeReup || !in.networkUsable
+        || !in.haveCandidates)
+        return FailoverStart::Walk;
+    if (in.headKnown && in.headFresh)
+        return FailoverStart::KnownAtOnce;
+    return FailoverStart::RaceFirst;
 }
 
 // The order a probe race takes its candidates in: one of each kind before the second of any (stable inside a kind).

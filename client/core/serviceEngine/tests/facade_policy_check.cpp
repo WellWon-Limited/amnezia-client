@@ -1222,6 +1222,13 @@ static void stopNothingNative()
     CHECK(avpn::failedAttemptIntent(true, true, true) == FailedAttemptIntent::DropAndResume); // lost session, live net
     CHECK(avpn::failedAttemptIntent(true, true, false) == FailedAttemptIntent::Drop);   // a tap that found nothing
     CHECK(avpn::failedAttemptIntent(false, false, true) == FailedAttemptIntent::Drop);  // exact server, permission...
+    // owner decision D1 of 12.12.2026 (FailoverRetry.h): with retries left the lost session's failed failover keeps the
+    // intent; nothing else changes (a tap, no network, an exact server); no retries left = the honest failure as before
+    CHECK(avpn::failedAttemptIntent(true, true, true, /*retryLeft=*/true) == FailedAttemptIntent::KeepAndRetry);
+    CHECK(avpn::failedAttemptIntent(true, true, true, /*retryLeft=*/false) == FailedAttemptIntent::DropAndResume);
+    CHECK(avpn::failedAttemptIntent(true, true, false, true) == FailedAttemptIntent::Drop);
+    CHECK(avpn::failedAttemptIntent(true, false, true, true) == FailedAttemptIntent::Wait);
+    CHECK(avpn::failedAttemptIntent(false, true, true, true) == FailedAttemptIntent::Drop);
 }
 
 // Review round 20 R1 (Android): a person taps Connect, the physical network really goes away while the app connects
