@@ -10,24 +10,9 @@ import ".."   // Theme
 // на вкладку Анти-VPN (баг: тумблер «сам включался» визуально). // AVPN
 Switch {
     id: control
-    implicitWidth: 46
-    implicitHeight: 26
-    // The enlarged touch target. Qt Switch ignores presses outside its drawn bounds even with a mask.
-    MouseArea {
-        z: 1
-        anchors.fill: parent
-        anchors.leftMargin: Theme.tap.margin(control.width); anchors.rightMargin: anchors.leftMargin
-        anchors.topMargin: Theme.tap.margin(control.height); anchors.bottomMargin: anchors.topMargin
-        enabled: control.enabled
-        // A tap toggles; a horizontal drag sets the side it ends on, like the stock Switch.
-        property real pressX: 0
-        onPressed: (mouse) => pressX = mouse.x
-        onReleased: (mouse) => {
-            const dx = mouse.x - pressX
-            const flip = Math.abs(dx) >= Qt.styleHints.startDragDistance ? (dx > 0) !== control.checked : mouse.x >= 0 && mouse.x < width && mouse.y >= 0 && mouse.y < height
-            if (flip) { control.toggle(); control.toggled() }
-        }
-    }
+    // Let Switch handle drag and focus across the full touch target while the track stays 46x26.
+    implicitWidth: Math.max(46, Theme.tap.min)
+    implicitHeight: Math.max(26, Theme.tap.min)
 
     // взводится через короткий таймер после построения + первой раскладки (ширина уже известна) →
     // гасит анимацию при первом показе. Timer надёжнее onCompleted (тот срабатывает до layout,
@@ -41,7 +26,9 @@ Switch {
     Timer { id: readyTimer; interval: 60; onTriggered: control.animReady = true }
 
     indicator: Rectangle {
-        width: control.width; height: control.height
+        width: 46; height: 26
+        x: control.width - width
+        y: (control.height - height) / 2
         radius: height / 2
         color: control.checked ? Theme.color.accent : Theme.color.surface3
         Behavior on color { enabled: control.animReady; ColorAnimation { duration: 180 } }
@@ -50,7 +37,7 @@ Switch {
             width: 20; height: 20; radius: 10
             color: "white"
             y: 3
-            x: control.checked ? control.width - width - 3 : 3
+            x: control.checked ? parent.width - width - 3 : 3
             Behavior on x { enabled: control.animReady; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
         }
     }
