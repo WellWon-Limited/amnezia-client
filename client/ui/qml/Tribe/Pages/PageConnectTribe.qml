@@ -299,9 +299,9 @@ PageType {
 
     // s >= 10 * advanceWidth / (100 * uiScale * fitScale * boxWidth), plus 5% for pixel rounding.
     readonly property real orbMin: orbLabelMetrics.advanceWidth > 0
-        ? Math.max(Theme.scene.orbFloor, 1.05 * 10 * orbLabelMetrics.advanceWidth
-                   / (100 * Theme.uiScale * Theme.fitScale * 0.88 * 2 * Theme.scene.sphereR))
-        : Theme.scene.orbFloor
+        ? Math.min(1, Math.max(Theme.scene.orbFloor, 1.05 * 10 * orbLabelMetrics.advanceWidth
+                               / (100 * Theme.uiScale * Theme.fitScale * 0.88 * 2 * Theme.scene.sphereR)))
+        : Math.min(1, Theme.scene.orbFloor)
 
     // Measure both ends without reading the position of any bottom-anchored item.
     readonly property real topH: autoVpnCard.y + autoVpnCard.height
@@ -1427,15 +1427,13 @@ PageType {
                             color: root.slate500
                             font.family: Theme.font.mono; font.pixelSize: Theme.font.micro
                         }
-                        // The fallback warning can wrap to two lines and use the full width below the badges.
+                        // Let the card grow to show the full fallback warning below the badges.
                         Text {
                             width: subRow.visible ? infoCol.width : parent.width
                             visible: root.choiceElsewhere
                             text: qsTr("%1 в этой сети не отвечает").arg(String(root.curNode.choiceName || ""))
                             textFormat: Text.PlainText
                             wrapMode: Text.Wrap
-                            maximumLineCount: 2
-                            elide: Text.ElideRight
                             color: Theme.color.warning
                             font.family: Theme.font.body; font.pixelSize: Theme.font.caption
                         }
