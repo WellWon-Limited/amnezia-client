@@ -68,6 +68,12 @@ jobs:
           cmake -S qa/win153/gate -B build/gate -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
           cmake --build build/gate --parallel 2 || exit /b 1
           ctest --test-dir build/gate -V --no-tests=error || exit /b 1
+      - name: Select this VM's own adapter for the local test server
+        shell: pwsh
+        run: |
+          $cfg = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.IPv4Address } | Select-Object -First 1
+          if (!$cfg) { throw 'No local default adapter' }
+          "QA_LOCAL_V4=$($cfg.IPv4Address[0].IPAddress)" >> $env:GITHUB_ENV
       - name: Check scanner with the installed service and local failed or stalled targets
         shell: cmd
         run: |
