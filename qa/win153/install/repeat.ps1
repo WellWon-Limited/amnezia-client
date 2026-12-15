@@ -8,6 +8,7 @@ $service = Get-CimInstance Win32_Service -Filter "Name='Tribe-service'"
 if ($service.State -ne 'Running') { throw 'Service not running at start' }
 for ($i = 1; $i -le 6; $i++) {
     $app = Start-Process -FilePath $exe -PassThru
+    $null = $app.Handle
     $until = (Get-Date).AddSeconds(35)
     do {
         Start-Sleep -Milliseconds 400
@@ -19,7 +20,12 @@ for ($i = 1; $i -le 6; $i++) {
     $app.Refresh()
     if ($app.HasExited -or !$app.Responding) { throw "Unresponsive GUI at $i" }
     & (Join-Path $PSScriptRoot 'windows-tray-menu-qa.ps1') -App $app
-    if (!$app.WaitForExit(20000) -or $app.ExitCode -ne 0) { throw "Unexpected exit at $i code $($app.ExitCode)" }
+    if (!$app.WaitForExit(20000)) {
+        $app.Refresh()
+        Write-Host "GUI PID=$($app.Id) responding=$($app.Responding) window=$($app.MainWindowHandle)"
+        throw "Timed out after Quit at iteration $i"
+    }
+    if ($app.ExitCode -ne 0) { throw "Unexpected exit at $i code $($app.ExitCode)" }
     $now = Get-CimInstance Win32_Service -Filter "Name='Tribe-service'"
     if ($now.State -ne 'Running' -or $now.ProcessId -ne $service.ProcessId) { throw "Service changed at $i" }
     Write-Host "PASS iteration=$i GUI PID=$($app.Id) service PID=$($service.ProcessId)"

@@ -25,6 +25,20 @@ function Find-ShellWindow($class) {
         [Windows.Automation.AutomationElement]::ClassNameProperty,$class)
     return $root.FindFirst($children,$filter)
 }
+function Invoke-QuitCommand($item) {
+    $rect = $item.Current.BoundingRectangle
+    Write-Host "Quit enabled=$($item.Current.IsEnabled) offscreen=$($item.Current.IsOffscreen) box=$rect"
+    if (!$item.Current.IsEnabled) { throw 'Quit command was disabled' }
+    $pattern = $null
+    if ($item.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+        Write-Host 'Dispatching Quit via the menu UI Automation Invoke pattern'
+        $pattern.Invoke()
+    } else {
+        if ($rect.IsEmpty -or $rect.Width -lt 2 -or $rect.Height -lt 2) { throw 'Quit has no clickable bounds' }
+        Write-Host 'Dispatching Quit via mouse'
+        Click-Element $item $false
+    }
+}
 function Click-Element($item,[bool]$right) {
     $box = $item.Current.BoundingRectangle
     if ($box.IsEmpty -or $box.Width -lt 2 -or $box.Height -lt 2) { return }
@@ -66,7 +80,7 @@ foreach ($class in 'Shell_TrayWnd','NotifyIconOverflowWindow') {
         $quit = Get-QuitItem
         if ($quit) {
             Write-Host "Selecting real process-owned menu item '$($quit.Current.Name)', PID $($App.Id)"
-            Click-Element $quit $false
+            Invoke-QuitCommand $quit
             return
         }
         [Windows.Forms.SendKeys]::SendWait('{ESC}')
@@ -109,7 +123,7 @@ do {
     $quit = Get-QuitItem
     if ($quit) {
         Write-Host "Qt tray context notification opened actual menu item '$($quit.Current.Name)', PID $($App.Id)"
-        Click-Element $quit $false
+        Invoke-QuitCommand $quit
         return
     }
 } while ((Get-Date) -lt $until)
