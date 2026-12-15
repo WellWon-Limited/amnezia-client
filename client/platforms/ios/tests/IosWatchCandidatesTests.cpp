@@ -62,6 +62,8 @@ static PathView working(qint64 provenAgoMs, EvidenceStrength strength = Evidence
     v.state = PathState::Working;
     v.strength = strength;
     v.lastSuccessMs = kNow - provenAgoMs;
+    v.dataOkMs = strength == EvidenceStrength::Data ? v.lastSuccessMs : 0;
+    v.probeValid = strength == EvidenceStrength::Probe;
     v.speedMs = speedMs;
     return v;
 }
@@ -92,6 +94,8 @@ struct Fixture {
         const PathCandidate c = pathCandidateFromNode(n);
         in.pool << c;
         in.evidence.insert(c.id.id, v);
+        if (v.probeValid)
+            in.probeOkMs.insert(c.id.id, v.lastSuccessMs);
         if (c.kind == PathKind::OwnAwg)
             in.inners.insert(c.id.id, AwgConfigBuilder::buildInner({}, n, {}));
     }
@@ -205,9 +209,25 @@ static void ageCut()
     WatchCandidatePick p = pickWatchCandidates(f.in);
     CHECK(ids(p) == QStringList{QStringLiteral("19")}, "a 30 h old proof is too old at 24 h; a 5 min Scanner probe proof counts");
     CHECK(p.tooOld == 1, "the old one is counted as too old");
+    f.in.leaseMs = 6 * kHour;
+    CHECK(pickWatchCandidates(f.in).leaseUntilMs == kNow + 5 * 60000, "a five minute old scanner proof has only five minutes left");
+    f.in.ttl.probeOkTtlMs = 5 * 60000;
+    CHECK(pickWatchCandidates(f.in).candidates.isEmpty(), "a tuned probe lifetime ends at its deadline");
+    f.in.ttl.probeOkTtlMs = 10 * 60000;
+    f.in.leaseMs = 0;
     f.in.proofMaxAgeMs = watchCandidateProofMaxAgeMs(48);
     p = pickWatchCandidates(f.in);
     CHECK(ids(p).size() == 2, "the server number widens the window");
+    Fixture mixed = baseFixture();
+    mixed.in.ttl.dataOkTtlMs = kHour;
+    mixed.in.ttl.probeOkTtlMs = 24 * kHour;
+    mixed.in.leaseMs = 6 * kHour;
+    PathView both = working(59 * 60000);
+    both.probeValid = true;
+    mixed.add(awgNode(QStringLiteral("18"), QStringLiteral("SE"), QStringLiteral("se1.example.net")), both);
+    mixed.in.probeOkMs.insert(QStringLiteral("18"), kNow - 2 * kHour);
+    const auto picked = pickWatchCandidates(mixed.in);
+    CHECK(ids(picked).size() == 1 && picked.leaseUntilMs == 0, "an older 2h probe still covers the full lease under a 24h probe TTL");
 }
 
 // Review 12.12 (Sol F1): the app may stay suspended for the whole switch lease, and the extension reads no deadline of
@@ -308,7 +328,7 @@ static void ownerOrderAndCap()
 {
     Fixture f = baseFixture();
     // Owner's Auto order inside "working": data proof before probe proof, then faster.
-    f.add(awgNode(QStringLiteral("21"), QStringLiteral("DE"), QStringLiteral("de.example.net")), working(kHour, EvidenceStrength::Probe, 300));
+    f.add(awgNode(QStringLiteral("21"), QStringLiteral("DE"), QStringLiteral("de.example.net")), working(60000, EvidenceStrength::Probe, 300));
     f.add(awgNode(QStringLiteral("22"), QStringLiteral("SE"), QStringLiteral("se.example.net")), working(kHour, EvidenceStrength::Data, 3000));
     f.add(awgNode(QStringLiteral("23"), QStringLiteral("FI"), QStringLiteral("fi.example.net")), working(kHour, EvidenceStrength::Data, 800));
     for (int i = 0; i < 6; ++i)
@@ -342,8 +362,10 @@ static void planCarriesThem()
     plan.nowMs = kNow;
     plan.watch = true;
     plan.watchSwitch = true;
+    plan.proofNet = QStringLiteral("wifi");
     plan.candidates = p.candidates;
     const QJsonObject json = buildWatchPlan(plan);
+    CHECK(json.value(QStringLiteral("proof_net")).toString() == plan.proofNet, "the plan carries the proof network");
     const QJsonArray arr = json.value(QStringLiteral("candidates")).toArray();
     CHECK(arr.size() == 1 && arr.at(0).toObject().value(QStringLiteral("node_id")).toInt() == 18,
           "the plan writes the picked spare with its integer node id");

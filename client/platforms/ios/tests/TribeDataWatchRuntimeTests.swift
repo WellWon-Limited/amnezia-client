@@ -35,14 +35,14 @@ enum TribeDataWatchRuntimeTests {
         var snapshotCalls = 0
         /// Stage 2: the adapter executes the arbiter's commands on the tick, as the real one does
         /// (WireGuardAdapter.dataWatchTick): it asks the provider for the node's configuration.
-        var switchTarget: ((String) -> TribeDataWatchRuntime.SwitchTarget?)?
+        var switchTarget: ((String) -> String?)?
         var healResult = TribeCommandResult.denied
         /// The switch itself fails in the adapter (the endpoint does not resolve, the settings are refused).
         var switchFails = false
         /// Nodes on whose configuration the engine does not start (the adapter rolls back: rejected).
         var engineRejects: Set<String> = []
         var commands: [(command: TribeWatchCommand, result: TribeCommandResult)] = []
-        var switched: [(node: String, target: TribeDataWatchRuntime.SwitchTarget)] = []
+        var switched: [(node: String, target: String)] = []
         var lastInputs = TribeDataWatchInputs()
 
         func setDataWatchPolicy(_ policy: TribeDataWatchPolicy) {
@@ -120,6 +120,7 @@ enum TribeDataWatchRuntimeTests {
         var stateReads = 0
         var uplinkReads = 0
         var uplink = "cellular"
+        var afterUplinkSample: (() -> Void)?
         /// awg-apple tribe.17: the session's own handshake bytes (WGConfig.serviceTraffic in the provider).
         var sessionHandshakeTx: UInt64 = 0
         /// What the extension wrote into the plan file itself (only ever a scrubbed copy).
@@ -151,7 +152,14 @@ enum TribeDataWatchRuntimeTests {
                     self.probeResultPolls += 1
                     return self.probeResult
                 },
-                uplinkKind: { [unowned self] in self.uplinkReads += 1; return self.uplink },
+                uplinkKind: { [unowned self] in
+                    self.uplinkReads += 1
+                    let sampled = self.uplink
+                    let change = self.afterUplinkSample
+                    self.afterUplinkSample = nil
+                    change?()
+                    return sampled
+                },
                 sanityCheck: { [unowned self] targets, completion in
                     self.sanityAsked.append(targets)
                     if let answer = self.sanityAnswer { completion(answer) }
@@ -170,9 +178,10 @@ enum TribeDataWatchRuntimeTests {
 
         static let key32 = Data(repeating: 9, count: 32).base64EncodedString()
         /// A candidate entry as the app writes it.
-        static func candidate(_ node: Int) -> [String: Any] {
+        var updatedHosts: [Int: String] = [:]
+        static func candidate(_ node: Int, host: String? = nil) -> [String: Any] {
             ["node_id": node, "country": "FI",
-             "peer": ["hostName": "198.51.100.\(node)", "port": "585", "server_pub_key": key32, "persistent_keep_alive": "25",
+             "peer": ["hostName": host ?? "198.51.100.\(node)", "port": "585", "server_pub_key": key32, "persistent_keep_alive": "25",
                       "Jc": "4", "Jmin": "10", "Jmax": "50", "S1": "55", "S2": "66", "H1": "1", "H2": "2", "H3": "3", "H4": "4"]]
         }
         static let base = TribeSwitchBase(address: "10.8.1.7/32", dns: "1.1.1.1, 1.0.0.1", mtu: "1280", privateKey: "PRIVATE", allowedIPs: "0.0.0.0/0, ::/0")
@@ -191,8 +200,9 @@ enum TribeDataWatchRuntimeTests {
                 "policy_max_age_ms": 86_400_000, "expires_ms": wallMs + expiresInMs, "pool_revision": poolRevision,
                 "switch_lease_until_ms": switchOn ? wallMs + leaseInMs : 0,
                 "features": ["ios_tunnel_watch": watch, "ios_tunnel_watch_switch": switchOn, "ios_on_demand_bg_arm": false],
-                "numbers": numbers, "candidates": candidates.map { Bench.candidate($0) },
+                "numbers": numbers, "candidates": candidates.map { Bench.candidate($0, host: updatedHosts[$0]) },
                 "pin": ["country": pin > 0 ? "FI" : "", "node_id": pin],
+                "proof_net": uplink,
                 "net_keys": ["wifi": "wifi", "cellular": "cellular:250-02"],
                 "net_memory": Dictionary(uniqueKeysWithValues: memory.map { (($0.key == "cellular" ? "cellular:250-02" : $0.key), ["node_id": $0.value, "saved_ms": 1] as [String: Any]) }),
             ]
@@ -252,7 +262,9 @@ enum TribeDataWatchRuntimeTests {
             let b = Bench()
             tune(b)
             _ = b.runtime.prepare(nodeId: "16", proto: "awg", generation: "gen-2", clientIP: "10.8.1.7/32", resolver: "1.1.1.1", base: Bench.base)
-            return (b, b.runtime.chooseStart(source: source))
+            let choice = b.runtime.chooseStart(source: source)
+            b.runtime.reportStartChoice()
+            return (b, choice)
         }
         func deadRecords(_ state: [String: Any]) -> [String] { (state["dead"] as? [[String: Any]] ?? []).compactMap { $0["node_id"] as? String } }
         /// Pin and profile are node 12, the plan offers 16 and 9; the probe is silent up to the verdict.
@@ -414,7 +426,7 @@ enum TribeDataWatchRuntimeTests {
             dead(b, seconds: 8)
             check(b.adapter.commands.map { "\($0.command)" }.prefix(2).allSatisfy { $0.contains("heal") } && b.adapter.switched.first?.node == "12",
                   "two heals (refused by the shared budget), then the plan's first candidate: \(b.adapter.commands)")
-            if case .candidate(let text)? = b.adapter.switched.first?.target {
+            if let text = b.adapter.switched.first?.target {
                 check(text.contains("Endpoint = 198.51.100.12:585\n") && text.contains("PrivateKey = PRIVATE\n") && text.contains("Address = 10.8.1.7/32\n")
                       && text.contains("AllowedIPs = 0.0.0.0/0, ::/0\n") && text.contains("H4 = 4\n"),
                       "the adapter got the candidate's peer on the session's own interface: \(text)")
@@ -447,11 +459,13 @@ enum TribeDataWatchRuntimeTests {
             b.probeResult = "state=answered id=5 ms=40 late=0"
             dead(b, seconds: 60)
             check(b.adapter.switched.count == 1 && b.adapter.lastInputs.nodeId == "12", "trusted: no second switch")
-            check(b.adapter.lastInputs.candidates == ["9", "16"], "what is offered from the new node: the rest of the plan and the profile's node: \(b.adapter.lastInputs.candidates)")
+            check(b.adapter.lastInputs.candidates == ["9"], "only proven spares from the new node: \(b.adapter.lastInputs.candidates)")
             // The plan is rewritten without that node, then without the key, then it is rejected:
             // what the status reply says about the switch already made does not change.
+            b.uplink = "wifi"
             b.writePlan(switchOn: true, candidates: [9])
             b.runtime.statsTick(isXray: false, loggingEnabled: false, logXray: {}, logWireGuard: {})
+            check(b.runtime.switchTarget("16") == nil && b.runtime.switchTarget("9") != nil, "new network proof for 9 cannot authorize profile 16")
             check(b.runtime.sessionSwitch()?.nodeId == "12" && b.runtime.sessionSwitch()?.endpoint == "198.51.100.12:585", "a plan without the node: the identity stands")
             b.writePlan(switchOn: false)
             b.runtime.statsTick(isXray: false, loggingEnabled: false, logXray: {}, logWireGuard: {})
@@ -497,6 +511,76 @@ enum TribeDataWatchRuntimeTests {
             b.startSession()
             check(b.runtime.switchTarget("99") == nil && b.runtime.switchTarget("16") == nil && b.runtime.switchTarget("12") != nil,
                   "only an offered node has a configuration (the current one is never offered)")
+        }
+        run("plan_writer_excludes_dispatch") {
+            for start in [false, true] {
+                let b = Bench()
+                b.writePlan(switchOn: true, candidates: [12], pin: 12)
+                b.startSession()
+                let denied = TribeWatchPlanFile.withLock(in: b.directory, wait: false) {
+                    start ? b.runtime.chooseStart(source: nil) == nil : b.runtime.switchTarget("12") == nil
+                }
+                check(denied == true && b.runtime.sessionSwitch() == nil, "writer holds the plan lock, start=\(start)")
+                check(b.runtime.switchTarget("12") != nil, "the plan can be used after the writer leaves")
+            }
+        }
+        run("dispatch_revalidates_after_sampling") {
+            for event in ["handoff", "expiry", "revoke", "ownership"] {
+                for start in [false, true] {
+                    let b = Bench()
+                    b.uplink = "wifi"
+                    b.writePlan(switchOn: true, candidates: [12], pin: 12, leaseInMs: 60_000)
+                    b.startSession()
+                    b.afterUplinkSample = {
+                        switch event {
+                        case "handoff": b.uplink = "cellular"
+                        case "expiry": b.wallMs += 60_000
+                        case "revoke": b.writePlan(watch: false)
+                        default: b.runtime.noteAppStatusRequest()
+                        }
+                    }
+                    let denied = start ? b.runtime.chooseStart(source: nil) == nil : b.runtime.switchTarget("12") == nil
+                    check(denied && b.runtime.sessionSwitch() == nil, "late \(event) must deny start=\(start)")
+                }
+            }
+        }
+        run("handoff_during_configuration_parsing") {
+            for start in [true, false] {
+                let b = Bench()
+                b.writePlan(switchOn: true, candidates: [12], pin: 12)
+                b.startSession()
+                let denied = start
+                    ? b.runtime.chooseStart(source: nil, prepare: { _ in b.uplink = "wifi"; return true }) == nil
+                    : b.runtime.switchTarget("12", prepare: { _ in b.uplink = "wifi"; return true }) == nil
+                check(denied && b.uplink == "wifi" && b.runtime.sessionSwitch() == nil, "handoff while parsing, start=\(start)")
+            }
+        }
+        run("handoff_and_expiry_before_dispatch") {
+            let b = Bench()
+            b.uplink = "wifi"
+            b.writePlan(switchOn: true, candidates: [12], pin: 12, leaseInMs: 60_000)
+            b.startSession()
+            check(b.runtime.switchTarget("12") != nil, "valid on Wi-Fi")
+            b.uplink = "cellular"
+            check(b.runtime.switchTarget("12") == nil, "pending switch cancelled on LTE")
+            check(b.runtime.chooseStart(source: nil) == nil, "system start ignores Wi-Fi proof on LTE")
+            b.uplink = "unknown"
+            check(b.runtime.switchTarget("12") == nil, "unresolved uplink")
+            b.uplink = "wifi"
+            b.writePlan(switchOn: true, candidates: [9])
+            check(b.runtime.switchTarget("12") == nil, "pending switch cancelled when the plan changes")
+            b.writePlan(switchOn: true, candidates: [12], pin: 12, leaseInMs: 60_000)
+            b.runtime.refreshPlan()
+            check(b.runtime.switchTarget("12") != nil, "matching refreshed plan")
+            b.wallMs += 60_000
+            check(b.runtime.switchTarget("12") == nil, "lease expired between ticks")
+            check(b.runtime.chooseStart(source: nil) == nil, "system start ignores expired proof")
+            let (_, restarted) = prepared({ next in
+                next.uplink = "wifi"
+                next.writePlan(switchOn: true, candidates: [12], pin: 12)
+                next.uplink = "cellular"
+            }, source: nil)
+            check(restarted == nil, "a fresh extension cannot use the previous Wi-Fi plan on LTE")
         }
         run("switch_lease_lapses_and_the_keys_leave_the_file") {
             // Review finding R7: with the app not running a server-side "off" reached the extension
@@ -689,8 +773,11 @@ enum TribeDataWatchRuntimeTests {
             check(block?["switch_seq"] as? Int == 1 && list?.first?["why"] as? String == "os_start_plan_order" && list?.first?["from"] as? String == "16",
                   "the app is told as about any switch: \(String(describing: list))")
             // The configuration could not be built: the profile's node after all.
-            b.runtime.cancelStartChoice()
-            check(b.runtime.sessionSwitch() == nil && b.statusBlock().block?["switch_seq"] as? Int == 0, "a dropped choice leaves no trace of a switch")
+            let invalid = Bench()
+            invalid.writePlan(switchOn: true, candidates: [12], pin: 12)
+            invalid.startSession()
+            check(invalid.runtime.chooseStart(source: nil, prepare: { _ in false }) == nil
+                  && invalid.runtime.sessionSwitch() == nil, "a dropped choice leaves no trace of a switch")
             // A healthy profile node, another network, no key: nothing is chosen.
             let (healthy, none) = prepared({ $0.writePlan(switchOn: true, candidates: [12]) }, source: nil)
             check(none == nil && healthy.logs.allSatisfy { !$0.contains("start candidate") }, "no failure known: the profile's node, silently")
@@ -749,7 +836,7 @@ enum TribeDataWatchRuntimeTests {
             // A node left long after its verdict (the half-hour pause between rounds) is noted at the
             // moment it is left: the record must not have aged by then.
             let slow = Bench()
-            slow.writePlan(numbers: ["ios_tw_trial_probe_max_per_hour": 60], switchOn: true, candidates: [12])
+            slow.writePlan(numbers: ["ios_tw_trial_probe_max_per_hour": 60], switchOn: true, candidates: [12, 16])
             slow.startSession()
             slow.probeResult = "state=silent id=5 ms=0 late=0"
             untilSwitched(slow, 5, limit: 4500)
@@ -849,7 +936,7 @@ enum TribeDataWatchRuntimeTests {
             on.adapter.dataWatchEngineHandler?(true)
             check(on.lastState["enabled"] as? Bool == true, "with the watch on the file says so: \(on.lastState)")
         }
-        run("network_change_moves_an_unproven_node_to_the_choice_for_that_network") {
+        run("network_change_requires_matching_proof") {
             // Review finding R4: a round dropped at a change of network left the tunnel on whatever
             // candidate it stood on.
             let b = Bench()
@@ -862,24 +949,31 @@ enum TribeDataWatchRuntimeTests {
             b.uplink = "wifi"
             b.adapter.watch.notePathEvent(at: b.uptime, interfaceChanged: true, policy: b.adapter.policy)
             dead(b, seconds: 2)
-            check(b.adapter.switched.map { $0.node } == ["12", "16"] && b.adapter.switched.last?.target == .home, "on Wi-Fi nothing is known against the profile's node: back to it: \(b.adapter.switched.map { $0.node })")
-            check(b.logs.contains("Tribe watch: peer_switch from=12 to=16 why=network_change seq=2 net=wifi result=performed"), "journaled with its reason: \(b.logs.filter { $0.contains("peer_switch") })")
+            check(b.adapter.switched.map { $0.node } == ["12"] && b.adapter.lastInputs.candidates.isEmpty,
+                  "no peer change on a network with no matching proof")
             let deadNodes = (b.lastState["dead"] as? [[String: Any]] ?? []).compactMap { $0["node_id"] as? String }
             check(deadNodes == ["16"], "a node left for the network's sake is not recorded as dead: \(deadNodes)")
         }
-        run("exhausted_goes_back_to_the_profile_node_and_says_so") {
+        run("exhausted_can_return_to_a_proven_profile_node") {
             let b = Bench()
-            b.writePlan(numbers: ["ios_tw_trial_probe_max_per_hour": 60], switchOn: true, candidates: [12, 9])
+            b.writePlan(numbers: ["ios_tw_trial_probe_max_per_hour": 60], switchOn: true, candidates: [12, 9, 16])
             b.startSession()
+            b.updatedHosts[16] = "203.0.113.116"
+            b.writePlan(numbers: ["ios_tw_trial_probe_max_per_hour": 60], switchOn: true, candidates: [12, 9, 16])
+            b.runtime.refreshPlan()
             b.probeResult = "state=silent id=5 ms=0 late=0"
             untilSwitched(b, 3)
             check(b.adapter.switched.map { $0.node } == ["12", "9", "16"], "both candidates, then back: \(b.adapter.switched.map { $0.node })")
-            check(b.adapter.switched.last?.target == .home, "the way back is the configuration the session started with")
+            if let text = b.adapter.switched.last?.target {
+                check(text.contains("Endpoint = 203.0.113.116:585"), "use the newly proven endpoint for the same profile ID")
+            } else {
+                check(false, "a matching profile ID cannot authorize its saved configuration")
+            }
             check(b.logs.contains("Tribe watch: exhausted tried=3 round=1 stay=16 net=cellular"), "exhausted is journaled with the node the tunnel stays on: \(b.logs.filter { $0.contains("exhausted") })")
             check(b.logs.contains("Tribe watch: peer_switch from=9 to=16 why=exhausted_best seq=3 net=cellular result=performed"), "the return is journaled as such")
             check(b.records.contains { $0.event == "watch_exhausted" && $0.fields["tried"] as? Int == 3 }, "and in the ring")
             let made = b.runtime.sessionSwitch()
-            check(made?.seq == 3 && made?.nodeId == nil && made?.endpoint == nil && made?.why == "exhausted_best", "back on the profile's node: its own identity, and the reply still carries the switch number: \(String(describing: made))")
+            check(made?.seq == 3 && made?.nodeId == "16" && made?.endpoint == "203.0.113.116:585" && made?.why == "exhausted_best", "back on the profile's node: its own identity, and the reply still carries the switch number: \(String(describing: made))")
             check(b.runtime.statsSuffix.hasPrefix(" node=16 ") && b.statusBlock().block?["switch_seq"] as? Int == 3, "three switches were made")
             let before = b.adapter.commands.count
             dead(b, seconds: 150)

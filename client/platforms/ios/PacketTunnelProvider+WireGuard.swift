@@ -128,9 +128,9 @@ extension PacketTunnelProvider {
             // AVPN (build 141, data watch stage 2): the adapter asks for a candidate's configuration
             // only on an order of the watch's arbiter (never with the switch key off).
             adapter.dataWatchCandidate = { [weak self] nodeId in self?.tribeSwitchConfiguration(nodeId) }
-            let startConfiguration = tribeStartConfiguration(profile: tunnelConfiguration, startSource: tribeStartSource)
             wg_log(.info, message: "Tribe roaming policy: keepBackend=\(roaming.keepBackendOnPathLoss) pauseAfter=\(Int(roaming.pauseAfterUnsatisfiedSeconds))s stallProbe=\(Int(roaming.stallProbeSeconds))s stallRebind=\(Int(roaming.stallRebindSeconds))s")
 
+            let startConfiguration = tribeStartConfiguration(profile: tunnelConfiguration, startSource: tribeStartSource)
             adapter.start(tunnelConfiguration: startConfiguration) { adapterError in
                 guard let adapterError else {
                     let interfaceName = adapter.interfaceName ?? "unknown"
@@ -165,6 +165,7 @@ extension PacketTunnelProvider {
                     fatalError()
                 }
             }
+            tribeDataWatch.reportStartChoice()
         } catch {
             wg_log(.error, message: "Can't parse WG config: \(String(describing: error))")
             errorNotifier.notify(PacketTunnelProviderError.savedProtocolConfigurationIsInvalid)

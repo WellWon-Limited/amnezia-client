@@ -81,6 +81,14 @@ struct TribeWatchPlan {
     /// on working and switching does not: this is how a server-side "off" reaches a phone whose
     /// app is not running, hours and not a day later.
     var switchLeaseUntilMs: Int64
+    var proofNet: String
+
+    /// A plan can outlive a physical handoff or a deadline between two policy ticks.
+    func permitsSwitch(net: String, nowMs: Int64) -> Bool {
+        policy.enabled && policy.switchEnabled && proofNet == net
+            && expiresMs > nowMs && switchLeaseUntilMs > nowMs && !candidates.isEmpty
+    }
+
     /// The file still holds candidates (their keys) although nothing may be done with them: the
     /// switch key is off, the lease has lapsed or the list has expired.
     var holdsUnusableSecrets: Bool
@@ -117,7 +125,8 @@ struct TribeWatchPlan {
         var candidates: [TribeWatchCandidate] = []
         // A lease from the future beyond the clock slack is not a lease (clock trouble).
         let leaseAlive = lease > nowMs && lease - nowMs <= maxLeaseMs + futureSlackMs
-        if expires > nowMs && leaseAlive && policy.switchEnabled {
+        let proofNet = object["proof_net"] as? String ?? ""
+        if expires > nowMs && leaseAlive && policy.switchEnabled && (proofNet == "wifi" || proofNet == "cellular") {
             for raw in rawCandidates.prefix(maxCandidates) {
                 guard let entry = raw as? [String: Any], let candidate = TribeWatchCandidate(entry),
                       !candidates.contains(where: { $0.nodeId == candidate.nodeId }) else { continue }
@@ -140,7 +149,7 @@ struct TribeWatchPlan {
         return .success(TribeWatchPlan(policy: policy, sanityTargets: Array(targets.prefix(maxSanityTargets)), order: order,
                                        poolRevision: int(object["pool_revision"]) ?? 0, configFetchedMs: fetched,
                                        expiresMs: expires, candidates: candidates,
-                                       switchLeaseUntilMs: lease,
+                                       switchLeaseUntilMs: lease, proofNet: proofNet,
                                        holdsUnusableSecrets: !rawCandidates.isEmpty && candidates.isEmpty,
                                        pinNodeId: (int(pin["node_id"]) ?? 0) > 0 ? String(int(pin["node_id"]) ?? 0) : "",
                                        pinCountry: TribeWatchCandidate.label(pin["country"]) ?? "",
@@ -271,7 +280,7 @@ enum TribeStartChoice {
 
     static func choose(profileNodeId: String, plan: TribeWatchPlan?, net: String,
                        failures: [LastFailure], nowMs: Int64) -> (nodeId: String, why: String) {
-        guard let plan, plan.policy.enabled, plan.policy.switchEnabled, !plan.candidates.isEmpty else {
+        guard let plan, plan.permitsSwitch(net: net, nowMs: nowMs) else {
             return (profileNodeId, "profile")
         }
         let known = [profileNodeId] + plan.candidates.map { $0.nodeId }
