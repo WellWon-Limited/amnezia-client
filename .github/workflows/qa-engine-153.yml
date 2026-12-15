@@ -1,0 +1,55 @@
+name: Windows 153 scanner and connection checks
+on:
+  push:
+    branches: [qa/win153-836]
+    paths: ['qa/win153/core/**', 'qa/win153/dns/**', '.github/workflows/qa-engine-153.yml']
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: true
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: 'x64'
+      - name: Install release Qt and select MSVC
+        shell: pwsh
+        run: |
+          python -m pip install setuptools wheel "py7zr==0.22.*" "aqtinstall==3.3.0"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m aqt install-qt windows desktop 6.10.1 win64_msvc2022_64 --outputdir "$env:RUNNER_TEMP/Qt" --modules qtremoteobjects --base https://mirrors.ocf.berkeley.edu/qt/
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $qt = Join-Path $env:RUNNER_TEMP 'Qt/6.10.1/msvc2022_64'
+          if (!(Test-Path "$qt/bin/qmake.exe")) { throw 'Qt unavailable' }
+          "$qt/bin" >> $env:GITHUB_PATH
+          "CMAKE_PREFIX_PATH=$qt" >> $env:GITHUB_ENV
+      - name: Compare original 151 and 153 callbacks on cancellation during DNS flush
+        shell: cmd
+        run: |
+          python qa/win153/dns/extract.py || exit /b 1
+          cmake -S qa/win153/dns -B build/dns -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
+          cmake --build build/dns --parallel 3 || exit /b 1
+          ctest --test-dir build/dns -V --no-tests=error --repeat until-fail:20 --output-junit report.xml
+      - name: Build and run scanner, ranking, recovery and policy scenarios
+        if: always() && env.CMAKE_PREFIX_PATH != ''
+        shell: cmd
+        run: |
+          vcpkg install zlib:x64-windows openssl:x64-windows || exit /b 1
+          cmake -S qa/win153/core -B build/core -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_FACADE=ON "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_INSTALLATION_ROOT%/scripts/buildsystems/vcpkg.cmake" || exit /b 1
+          cmake --build build/core --parallel 3 -- -k 0
+          set buildExit=%ERRORLEVEL%
+          ctest --test-dir build/core -V -C Release --no-tests=error --output-junit report.xml || exit /b 1
+          exit /b %buildExit%
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: windows-qa-reports
+          path: build/*/report.xml
+          if-no-files-found: warn
+          retention-days: 7

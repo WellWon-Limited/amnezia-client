@@ -1,0 +1,4 @@
+class ProbeDns
+{
+    SLOT(bool flushDns());
+}
