@@ -177,6 +177,8 @@ static void notifyStatus(NETunnelProviderSession *session);
 @property (nonatomic, assign) BOOL rebindNoReply;
 @property (nonatomic, retain) NSDictionary *reassertReply; // awg-apple tribe.26
 @property (nonatomic, assign) BOOL reassertNoReply;
+@property (nonatomic, assign) int reassertReplyDelayMs;      // tribe.26 (review F8): the reply comes when the re-up ended
+@property (nonatomic, retain) NSDictionary *lastReassert;    // the last reassert message
 @property (nonatomic, assign) BOOL stopWritesUserInitiated;
 @property (nonatomic, copy) NSString *runtimeGeneration;
 @property (nonatomic, copy) NSString *configurationGeneration;
@@ -228,8 +230,10 @@ static void notifyStatus(NETunnelProviderSession *session);
         if (self.rebindNoReply) return YES; // NE не ответил вовсе
         reply = self.rebindReply;
     } else if ([action isEqual:@"reassert"]) {
+        self.lastReassert = message;
         if (self.reassertNoReply) return YES;
         reply = self.reassertReply ?: @{@"error": @"unknown_action"}; // an extension without the action answers so
+        if (self.reassertReplyDelayMs > 0) delayMs = self.reassertReplyDelayMs;
     } else if ([action isEqual:@"upstream_lease_set"]) {
         self.lastUpstreamLeaseSet = message;
         reply = self.upstreamLeaseSetReply;
@@ -1691,10 +1695,23 @@ static void test_reassert_performed()
 {
     HarnessSession *s = adoptLiveSession();
     s.reassertReply = @{@"reassert": @"performed"};
-    const quint64 seq = IosController::Instance()->reassertTunnel();
+    const quint64 seq = IosController::Instance()->reassertTunnel(QStringLiteral("gen-A"));
     CHECK(seq != 0, "reassert not sent to a live tunnel");
     spin(W(600, 3500));
     CHECK(obs.reasserts.size() == 1 && obs.reasserts[0].first == seq && obs.reasserts[0].second, "no reassertFinished(seq, true)");
+    // review F5: the request names the session its stall verdict was about
+    CHECK([s.lastReassert[@"generation"] isEqual:@"gen-A"], "the session generation is not in the reassert message");
+}
+// review F8: the extension answers when its re-up ended - a slow one within the deadline is still its outcome
+static void test_reassert_slow_reply()
+{
+    HarnessSession *s = adoptLiveSession();
+    s.reassertReply = @{@"reassert": @"performed"};
+    s.reassertReplyDelayMs = 200; // the harness deadline is 300 ms
+    const quint64 seq = IosController::Instance()->reassertTunnel();
+    spin(W(700, 9000));
+    CHECK(obs.reasserts.size() == 1 && obs.reasserts[0].first == seq && obs.reasserts[0].second, "a slow re-up's reply was not its outcome");
+    CHECK(obs.reassertDetails.size() == 1 && obs.reassertDetails[0] == QStringLiteral("performed"), "a slow reply reported twice or as no-reply");
 }
 static void test_reassert_denied_and_old_extension()
 {
@@ -2894,6 +2911,7 @@ static const Test kTests[] = {
     {"reassert_performed", test_reassert_performed},
     {"reassert_denied_and_old_extension", test_reassert_denied_and_old_extension},
     {"reassert_no_reply", test_reassert_no_reply},
+    {"reassert_slow_reply", test_reassert_slow_reply},
     {"start_no_sync_disconnected", test_start_no_sync_disconnected},
     {"start_superseded_by_off_stops", test_start_superseded_by_off_stops},
     {"start_superseded_by_resume_keeps", test_start_superseded_by_resume_keeps},

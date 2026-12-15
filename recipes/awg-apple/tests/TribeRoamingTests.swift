@@ -1401,57 +1401,224 @@ do {
 }
 
 // --- tribe.26 (iOS background stall 15.12): the stage-3 soft restart is a re-up in place ---
+// The ladder as the packaged adapter drives it (review F10): every step that makes a new device - the fresh port and the
+// soft restart since tribe.22, the re-up in place once its settings are confirmed - starts from zero counters and no
+// handshake (bootstrap thresholds), and the step's kind is read from the tracker's own count after the tick.
+func reupLadder(horizon: Int, inboundAt: Set<Int> = []) -> (ops: [(Int, [TribeSocketOp])], arbiter: TribeRecoveryArbiter, last: TribeStallSample) {
+    var arbiter = TribeRecoveryArbiter(jitter: 2, persistentHeal: true)
+    var tx: UInt64 = 0
+    var rx: UInt64 = 5000
+    var hs: Int64 = 100
+    var ops: [(Int, [TribeSocketOp])] = []
+    var last = s(0, rx, hs, 0)
+    for tick in 1...horizon {
+        tx += 1000
+        if inboundAt.contains(tick) { rx += 1000 }
+        last = s(tx, rx, hs, Double(tick))
+        guard case .perform(let action) = arbiter.tick(last, pathSatisfied: true, policy: seamless) else { continue }
+        let step = TribeRoaming.ladderSocketOps(for: action, persistentSteps: arbiter.tracker?.persistentSteps ?? 0,
+                                                reassertSupported: true)
+        ops.append((tick, step))
+        if step.contains(.restartBackend) || step.contains(.reassertBackend) {
+            tx = 0; rx = 0; hs = 0
+            arbiter.rebaseAfterBackendRestart(s(tx, rx, hs, Double(tick)))
+            last = s(tx, rx, hs, Double(tick))
+        }
+    }
+    return (ops, arbiter, last)
+}
+
 do {
     // What each ladder step does, by the tracker's count after the step.
-    check(TribeRoaming.ladderSocketOps(for: .rebindPort, persistentSteps: 0) == [.restartBackend], "first step: a new device")
-    check(TribeRoaming.ladderSocketOps(for: .softRestart, persistentSteps: 1) == [.restartBackend], "second stage: a new device, settings untouched")
-    check(TribeRoaming.ladderSocketOps(for: .rebindPort, persistentSteps: 2) == [.restartBackend], "stage-3 fresh port: a new device")
-    check(TribeRoaming.ladderSocketOps(for: .softRestart, persistentSteps: 3) == [.reassertBackend], "stage-3 soft restart: re-up in place")
-    check(TribeRoaming.ladderSocketOps(for: .bumpSockets, persistentSteps: 5) == [.bumpWithKeepalive], "a roam bump is never a re-up")
+    check(TribeRoaming.ladderSocketOps(for: .rebindPort, persistentSteps: 0, reassertSupported: true) == [.restartBackend], "first step: a new device")
+    check(TribeRoaming.ladderSocketOps(for: .softRestart, persistentSteps: 1, reassertSupported: true) == [.restartBackend], "second stage: a new device, settings untouched")
+    check(TribeRoaming.ladderSocketOps(for: .rebindPort, persistentSteps: 2, reassertSupported: true) == [.restartBackend], "stage-3 fresh port: a new device")
+    check(TribeRoaming.ladderSocketOps(for: .softRestart, persistentSteps: 3, reassertSupported: true) == [.reassertBackend], "stage-3 soft restart: re-up in place")
+    check(TribeRoaming.ladderSocketOps(for: .bumpSockets, persistentSteps: 5, reassertSupported: true) == [.bumpWithKeepalive], "a roam bump is never a re-up")
     check(TribeRoaming.socketOps(for: .softRestart) == [.restartBackend], "the GUI soft restart (soft_restart message) is unchanged")
+    // Review F9: the macOS extension builds the same package and keeps tribe.25's ladder.
+    check(TribeRoaming.ladderSocketOps(for: .softRestart, persistentSteps: 3, reassertSupported: false) == [.restartBackend], "no re-up where it is not supported")
+    check(!TribeRoaming.reassertSupported, "this host test runs on macOS: the default is off there")
 
-    // The 15.12 trace (device 269, node 20): outbound keeps growing, nothing comes in. The ladder's ops in order:
-    // new device at 6 s and 16 s, the stage-3 new device at +30 s, the first re-up in place at +60 s (106 s into the
-    // stall; the device needed one from 15:30:55 on and got none for five minutes), then alternating every 120 s.
-    let run = runPersistent(rate: 1000, horizon: 600)
-    var ops: [(Int, [TribeSocketOp])] = []
-    var steps = 0
-    for (at, action) in run.performed {
-        steps = action == .rebindPort && ops.isEmpty ? 0 : steps + 1
-        ops.append((Int(at), TribeRoaming.ladderSocketOps(for: action, persistentSteps: steps)))
+    // The 15.12 trace (device 269, node 20): outbound keeps growing, nothing comes in.
+    let run = reupLadder(horizon: 600)
+    print("  re-up ladder 1 KB/s: \(run.ops.map { "\($0.1 == [.reassertBackend] ? "reup" : "dev")@\($0.0)s" }.joined(separator: " "))")
+    check(run.ops.count >= 6, "the ladder keeps healing: \(run.ops)")
+    check(run.ops.prefix(3).allSatisfy { $0.1 == [.restartBackend] }, "fresh port, soft restart, stage-3 fresh port: new devices: \(run.ops)")
+    let kinds = run.ops.dropFirst(3).map { $0.1 }
+    check(kinds.enumerated().allSatisfy { $0.element == ($0.offset % 2 == 0 ? [.reassertBackend] : [.restartBackend]) },
+          "stage 3 alternates re-up in place and a new device: \(run.ops)")
+    if let first = run.ops.first(where: { $0.1 == [.reassertBackend] })?.0 {
+        check(first <= 150, "the first re-up in place within 150 s of the stall: \(first) s")
+    } else {
+        check(false, "no re-up in place: \(run.ops)")
     }
-    check(ops.map { $0.1 } == [[.restartBackend], [.restartBackend], [.restartBackend], [.reassertBackend],
-                                [.restartBackend], [.reassertBackend], [.restartBackend], [.reassertBackend]],
-          "the ladder's ops: \(ops)")
-    check(ops.first(where: { $0.1 == [.reassertBackend] })?.0 == 106, "first re-up in place 106 s into the stall: \(ops)")
 
-    // Settings of a re-up: a refusal fails it; no confirmation in 5 s fails it only when the endpoints moved.
-    check(TribeRoaming.reassertSettingsAccepted(confirmed: true, refused: false, endpointsUnchanged: false), "confirmed")
-    check(TribeRoaming.reassertSettingsAccepted(confirmed: false, refused: false, endpointsUnchanged: true), "same endpoints: the routes in force keep them out")
-    check(!TribeRoaming.reassertSettingsAccepted(confirmed: false, refused: false, endpointsUnchanged: false), "moved endpoints need confirmed settings")
-    check(!TribeRoaming.reassertSettingsAccepted(confirmed: false, refused: true, endpointsUnchanged: true), "a refusal is a failure")
-
-    // The app's request on its return to the foreground (provider message `reassert`).
-    var arb = TribeRecoveryArbiter(jitter: 0)
-    _ = arb.tick(s(0, 5000, 100, 1), pathSatisfied: true, policy: seamless)
+    // Review F5: the app's request is judged on the adapter's queue, on a sample read there.
+    var stalled = run.arbiter
+    check(stalled.tracker?.stalledNow == true, "the ladder sees a stall at the end of the trace")
+    let nextAt = run.last.at + 1
+    var withData = stalled
+    check(withData.requestReassert(s(run.last.txBytes + 500, run.last.rxBytes + 92, run.last.lastHandshakeSec, nextAt),
+                                   pathSatisfied: true, policy: seamless) == .notStalled, "inbound data since the judgement: nothing is touched")
+    var switched = stalled
+    check(switched.requestReassert(s(run.last.txBytes + 500, run.last.rxBytes, run.last.lastHandshakeSec, nextAt), pathSatisfied: true,
+                                   policy: seamless, peerSwitchAge: 3) == .notStalled, "a peer switch 3 s old: its node is not judged yet")
+    var fresh = TribeRecoveryArbiter(jitter: 0)
+    _ = fresh.tick(s(0, 5000, 100, 1), pathSatisfied: true, policy: seamless)
+    check(fresh.requestReassert(s(10, 5000, 100, 2), pathSatisfied: true, policy: seamless) == .notStalled, "10 bytes out and no established stall: not stalled")
     var off = seamless; off.stallRebindSeconds = 0
-    check(arb.requestReassert(s(10, 5000, 100, 2), pathSatisfied: true, policy: off) == .off, "the ladder's switch also covers the app's request")
+    check(stalled.requestReassert(run.last, pathSatisfied: true, policy: off) == .off, "the ladder's switch also covers the app's request")
     var probeOff = seamless; probeOff.stallProbeSeconds = 0
-    check(arb.requestReassert(s(10, 5000, 100, 2), pathSatisfied: true, policy: probeOff) == .off, "watchdog off: no re-up either")
-    check(arb.requestReassert(s(10, 5000, 100, 2), pathSatisfied: false, policy: seamless) == .offline, "no path: nothing to re-up on")
-    check(arb.requestReassert(nil, pathSatisfied: true, policy: seamless) == .notStarted, "no counters: not started")
-    check(arb.requestReassert(s(10, 5000, 100, 3), pathSatisfied: true, policy: seamless) == .performed, "a stalled session: performed")
-    check(arb.tracker?.stage == 3, "recorded as the episode's soft restart: the ladder's backoff counts from it")
-    check(arb.requestReassert(s(20, 5000, 100, 5), pathSatisfied: true, policy: seamless) == .budget(.cooldown), "the cooldown between two new devices applies")
-    // Not limited by the episode: the ladder already spent its soft restart, the app's request still runs.
-    var spent = runPersistent(rate: 1000, horizon: 50).arbiter
-    check(spent.budget.softRestartSpent, "the ladder spent the episode's soft restart")
-    check(spent.requestReassert(s(60_000, 0, 0, 51), pathSatisfied: true, policy: seamless) == .performed, "the app's re-up is not refused by the episode")
+    check(stalled.requestReassert(run.last, pathSatisfied: true, policy: probeOff) == .off, "watchdog off: no re-up either")
+    check(stalled.requestReassert(run.last, pathSatisfied: false, policy: seamless) == .offline, "no path: nothing to re-up on")
+    check(stalled.requestReassert(nil, pathSatisfied: true, policy: seamless) == .notStarted, "no counters: not started")
+    // Not limited by the episode (the ladder spent its soft restart): only the cooldown between two new devices.
+    let later = s(run.last.txBytes + 500, run.last.rxBytes, run.last.lastHandshakeSec, run.last.at + 25)
+    check(stalled.budget.softRestartSpent, "the ladder spent the episode's soft restart")
+    check(stalled.requestReassert(later, pathSatisfied: true, policy: seamless, peerSwitchAge: 300) == .performed, "a stalled session: performed")
+    check(stalled.tracker?.stage == 3, "recorded as the episode's soft restart: the ladder's backoff counts from it")
+    check(stalled.requestReassert(s(later.txBytes + 10, later.rxBytes, later.lastHandshakeSec, later.at + 1), pathSatisfied: true,
+                                  policy: seamless) != .performed, "a second request right after it is not performed")
+
     check(TribeReassertResult.performed.responsePayload == ["reassert": "performed"], "reply performed")
     check(TribeReassertResult.budget(.rollingCap).responsePayload == ["reassert": "denied", "reason": "budget"], "reply budget")
-    check(TribeReassertResult.off.responsePayload == ["reassert": "denied", "reason": "off"], "reply off")
+    check(TribeReassertResult.unconfirmed.responsePayload == ["reassert": "denied", "reason": "unconfirmed"], "reply unconfirmed")
+    check(TribeReassertResult.notStalled.responsePayload == ["reassert": "denied", "reason": "not_stalled"], "reply not stalled")
     var c = TribeRoamingCounters(); c.reasserts = 2
     check(c.asDictionary["reasserts"] == 2 && !c.summary.contains("reasserts"), "counted in the status reply, the adapter's log summary unchanged")
+}
+
+// --- tribe.26 (reviews of PR 49, F1-F4, F8, N5, N6): the re-up in place as one owned transaction ---
+// A fake adapter: one device runs on the settings in force; the system answers the settings call when the test says.
+// The invariant checked after every event: a device runs unless a replacement on confirmed settings failed, and the
+// device is never replaced before its settings were confirmed.
+final class FakeReup {
+    var events: [String] = []
+    var deviceRuns = true
+    var device = "old"
+    var settings = "old"
+    var current = true
+    var prepareOK = true
+    var replaceOK = true
+    var lateConfirms = 0
+    var answers: [(Bool) -> Void] = []
+    var bounds: [() -> Void] = []
+    var violations: [String] = []
+
+    func steps() -> TribeReassertDriver.Steps {
+        TribeReassertDriver.Steps(
+            prepare: { self.events.append("prepare"); return self.prepareOK },
+            applySettings: { answer in self.events.append("apply"); self.answers.append(answer) },
+            isCurrent: { self.current },
+            replaceBackend: {
+                self.events.append("replace")
+                if self.settings != "new" { self.violations.append("device replaced before its settings were confirmed") }
+                self.device = "new"
+                self.deviceRuns = self.replaceOK
+                return self.replaceOK
+            },
+            lateConfirmed: { self.lateConfirms += 1 },
+            later: { seconds, work in
+                if seconds != TribeReassertDriver.answerBound { self.violations.append("unexpected delay \(seconds)") }
+                self.bounds.append(work)
+            })
+    }
+    func answer(refused: Bool) {
+        let next = answers.removeFirst()
+        if !refused { settings = "new" }
+        next(refused)
+        checkInvariant()
+    }
+    func elapse() {
+        let next = bounds.removeFirst()
+        next()
+        checkInvariant()
+    }
+    func checkInvariant() {
+        if !deviceRuns && !events.contains("replace") { violations.append("no device and no replacement: \(events)") }
+    }
+}
+
+do {
+    // Confirmed: the device is replaced on the new settings, once.
+    let f = FakeReup(); let d = TribeReassertDriver(); var got: [TribeReassertResult] = []
+    d.run(f.steps()) { got.append($0) }
+    check(d.open && f.events == ["prepare", "apply"] && f.device == "old" && f.deviceRuns, "the device runs untouched while the system applies")
+    f.answer(refused: false)
+    f.elapse() // the bound of a finished transaction does nothing
+    check(got == [.performed] && f.device == "new" && f.violations.isEmpty && d.idle, "confirmed: performed once: \(got) \(f.violations)")
+}
+do {
+    // Refused (F3): nothing else happens - the previous settings and the running device stay.
+    let f = FakeReup(); let d = TribeReassertDriver(); var got: [TribeReassertResult] = []
+    d.run(f.steps()) { got.append($0) }
+    f.answer(refused: true)
+    check(got == [.refused] && f.device == "old" && f.deviceRuns && !f.events.contains("replace") && f.violations.isEmpty,
+          "refused: the running device kept: \(got) \(f.events)")
+}
+do {
+    // No answer within the bound (F1, F2, F8): the transaction ends unconfirmed with the device untouched; the call stays
+    // owned - no second re-up on top of it - and its late answer is reconciled once.
+    let f = FakeReup(); let d = TribeReassertDriver(); var got: [TribeReassertResult] = []
+    d.run(f.steps()) { got.append($0) }
+    f.elapse()
+    check(got == [.unconfirmed] && f.device == "old" && f.deviceRuns && !d.open && d.outstanding, "unconfirmed: nothing replaced, the call still owned")
+    var second: [TribeReassertResult] = []
+    d.run(f.steps()) { second.append($0) }
+    check(second == [.busy] && f.events.filter { $0 == "apply" }.count == 1, "no second settings call on top of an unanswered one")
+    f.answer(refused: false)
+    check(f.lateConfirms == 1 && got == [.unconfirmed] && d.idle && f.violations.isEmpty, "the late confirmation is reconciled once, the outcome unchanged")
+}
+do {
+    // A late refusal changes nothing; a late answer after the session changed is dropped.
+    let f = FakeReup(); let d = TribeReassertDriver()
+    d.run(f.steps(), completion: nil)
+    f.elapse()
+    f.answer(refused: true)
+    check(f.lateConfirms == 0 && f.device == "old" && d.idle, "a late refusal changes nothing")
+    let g = FakeReup(); let e = TribeReassertDriver()
+    e.run(g.steps(), completion: nil)
+    g.elapse()
+    g.current = false
+    g.answer(refused: false)
+    check(g.lateConfirms == 0 && e.idle, "a late answer for a session that is no longer current is dropped")
+}
+do {
+    // Superseded (F2, F7 in the extension): a stop, a pause, a switch or another settings write while the call runs.
+    let f = FakeReup(); let d = TribeReassertDriver(); var got: [TribeReassertResult] = []
+    d.run(f.steps()) { got.append($0) }
+    d.supersede()
+    f.answer(refused: false)
+    f.elapse()
+    check(got == [.superseded] && !f.events.contains("replace") && f.lateConfirms == 0 && d.idle, "superseded: its answer is dropped: \(got)")
+    let g = FakeReup(); let e = TribeReassertDriver(); var gotG: [TribeReassertResult] = []
+    e.run(g.steps()) { gotG.append($0) }
+    g.current = false // the session changed without a settings write (a stop)
+    g.answer(refused: false)
+    check(gotG == [.superseded] && !g.events.contains("replace"), "the session changed: nothing replaced")
+}
+do {
+    // Unresolved endpoints (F4): nothing is applied or touched.
+    let f = FakeReup(); f.prepareOK = false; let d = TribeReassertDriver(); var got: [TribeReassertResult] = []
+    d.run(f.steps()) { got.append($0) }
+    check(got == [.unresolved] && f.events == ["prepare"] && d.idle && f.bounds.isEmpty, "unresolved: nothing applied")
+}
+do {
+    // The new device does not start on confirmed settings: failed (the in-place restart's retries own it).
+    let f = FakeReup(); f.replaceOK = false; let d = TribeReassertDriver(); var got: [TribeReassertResult] = []
+    d.run(f.steps()) { got.append($0) }
+    f.answer(refused: false)
+    check(got == [.failed] && f.violations.isEmpty, "failed only after a replacement on confirmed settings")
+}
+do {
+    // One recovery (F6 in the extension): the app's request joins the ladder's re-up that runs; both end together.
+    let f = FakeReup(); let d = TribeReassertDriver(); var app: [TribeReassertResult] = []
+    d.run(f.steps(), completion: nil)
+    check(d.join { app.append($0) }, "the request joins the running re-up")
+    f.answer(refused: false)
+    check(app == [.performed] && f.events.filter { $0 == "replace" }.count == 1, "one replacement, one outcome for the app")
+    check(!d.join { _ in }, "nothing to join once it ended")
 }
 
 if failures == 0 { print("TribeRoamingTests: OK") } else { print("TribeRoamingTests: \(failures) failure(s)"); exit(1) }

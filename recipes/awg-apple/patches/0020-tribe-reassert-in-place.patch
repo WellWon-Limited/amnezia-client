@@ -1,64 +1,174 @@
 diff --git a/Sources/WireGuardKit/WireGuardAdapter.swift b/Sources/WireGuardKit/WireGuardAdapter.swift
 --- a/Sources/WireGuardKit/WireGuardAdapter.swift
 +++ b/Sources/WireGuardKit/WireGuardAdapter.swift
-@@ -424,6 +424,34 @@
-         }
-     }
+@@ -74,6 +74,10 @@
+     private var lastLoggedDenial: TribeRecoveryDenial?
+     // tribe.22: the in-place restart whose retries may still be waiting (TribeRestartDriver.stillPaused).
+     private var inPlaceRestartSeq: UInt64 = 0
++    // tribe.26: the re-up in place as one owned transaction (TribeReassertDriver) and when the data watch last moved the
++    // session to another peer (a request about the previous node's silence is no stall of the new one).
++    private let reassertDriver = TribeReassertDriver()
++    private var lastPeerSwitchAt: TimeInterval?
+     // tribe.9: interface of the last satisfied path (Wi-Fi <-> cellular = fresh port on return) and
+     // whether the pending coalesced roam step is a fresh port (path returned after a real loss).
+     private var lastPathInterface: String?
+@@ -295,6 +299,7 @@
+             self.stopStallWatchdog()
+             self.cancelPendingPause()
+             self.pathLostAt = nil
++            self.reassertDriver.supersede() // tribe.26: a re-up in flight ends with the session
  
-+    /// Tribe (tribe.26): re-up in place asked by the app (provider message `reassert`) when it returns to the
-+    /// foreground over a stalled AmneziaWG session, before its own data check: the backend stops, the session's
-+    /// network settings are resolved and applied again, a new backend starts on the same TUN (upstream's resume after
-+    /// a lost path). The stage-3 step of the stall ladder does the same (`TribeRoaming.ladderSocketOps`).
+             self.state = .stopped
+ 
+@@ -421,6 +426,49 @@
+             }
+             self.logHandler(.verbose, "softRestartBackend: performed (same TUN, no network settings change)")
+             completionHandler(.performed)
++        }
++    }
++
++    /// Tribe (tribe.26, iOS): re-up in place asked by the app (provider message `reassert`) when it returns to the
++    /// foreground over a stalled AmneziaWG session, before its own data check: the session's network settings resolved
++    /// and applied again under the running device, then a new device on them on the same TUN (TribeReassertDriver;
++    /// upstream's resume after a lost path). The completion runs when the re-up has ENDED, so the app's check never
++    /// runs during it; a re-up of the ladder that runs now is this request's too (one recovery).
 +    public func reassertBackendResult(completionHandler: @escaping (TribeReassertResult) -> Void) {
 +        workQueue.async {
-+            guard case .started(let handle, let settingsGenerator) = self.state else {
++            guard TribeRoaming.reassertSupported else {
++                completionHandler(.unsupported)
++                return
++            }
++            guard case .started(let handle, _) = self.state else {
 +                self.logHandler(.error, "reassertBackend: adapter not started (state=\(self.state))")
 +                completionHandler(.notStarted)
 +                return
 +            }
++            if self.reassertDriver.join({ result in
++                self.logHandler(.verbose, "reassertBackend: joined the running re-up: \(result.logDescription)")
++                completionHandler(result)
++            }) {
++                return
++            }
++            guard self.reassertDriver.idle else {
++                self.logHandler(.verbose, "reassertBackend: \(TribeReassertResult.busy.logDescription)")
++                completionHandler(.busy)
++                return
++            }
++            let now = ProcessInfo.processInfo.systemUptime
 +            let result = self.recovery.requestReassert(self.currentStallSample(handle: handle),
-+                                                       pathSatisfied: self.lastPathSatisfiable, policy: self.roamingPolicy)
++                                                       pathSatisfied: self.lastPathSatisfiable, policy: self.roamingPolicy,
++                                                       peerSwitchAge: self.lastPeerSwitchAt.map { now - $0 })
 +            guard result == .performed else {
 +                self.logHandler(.verbose, "reassertBackend: \(result.logDescription)")
 +                completionHandler(result)
 +                return
 +            }
-+            guard self.reassertBackendInPlace(handle: handle, settingsGenerator: settingsGenerator) == .performed else {
-+                self.logHandler(.verbose, "reassertBackend: \(TribeReassertResult.failed.logDescription)")
-+                completionHandler(.failed)
-+                return
++            self.beginReassert { result in
++                self.logHandler(.verbose, "reassertBackend: \(result.logDescription)")
++                completionHandler(result)
 +            }
-+            self.logHandler(.verbose, "reassertBackend: performed (network settings applied again, new device on the same TUN)")
-+            completionHandler(.performed)
-+        }
-+    }
-+
-     /// Tribe: roaming/stall counters for the app's stats reply and the diagnostics report.
-     public func roamingCounters(completionHandler: @escaping (TribeRoamingCounters) -> Void) {
-         workQueue.async {
-@@ -856,6 +884,11 @@
+         }
+     }
+ 
+@@ -488,6 +536,7 @@
+     /// - Returns: `PacketTunnelSettingsGenerator`.
+     private func setNetworkSettings(_ networkSettings: NEPacketTunnelNetworkSettings) throws {
+         self.logHandler(.verbose, "setNetworkSettings: applying")
++        self.reassertDriver.supersede() // tribe.26: these settings are applied after a re-up's: they are the ones in force
+         var systemError: Error?
+         let condition = NSCondition()
+ 
+@@ -792,6 +841,7 @@
+     }
+ 
+     private func pauseBackend(handle: Int32, settingsGenerator: PacketTunnelSettingsGenerator) {
++        self.reassertDriver.supersede() // tribe.26: a re-up in flight ends with the running session
+         self.stopStallWatchdog()
+         self.cancelPendingPause()
+         self.roamCounters.pauses += 1
+@@ -856,6 +906,10 @@
                  TribeBackendHook.before(.rebind, self.tribeBackendWillRestart) { wgBumpSockets(handle) }
              case .restartBackend:
                  return self.restartBackendInPlace(handle: handle, settingsGenerator: settingsGenerator)
 +            case .reassertBackend:
-+                // tribe.26: the settings and the engine come back on any failure but a total one; false = no backend.
-+                self.reassertBackendInPlace(handle: handle, settingsGenerator: settingsGenerator)
-+                if case .started = self.state { return true }
-+                return false
++                // tribe.26: the running device stays until the re-applied settings are confirmed (TribeReassertDriver).
++                self.beginReassert(completion: nil)
++                return true
              }
          }
          return true
-@@ -970,6 +1003,9 @@
+@@ -869,7 +923,11 @@
+     /// and up to 3 in-place retries run 2 s apart (TribeRestartDriver).
+     /// tribe.22 (review R53 2): when the retries are spent, "no backend runs" is told through the
+     /// engine-down owner (`noteNoBackendAfterRestart`); tribe.8-21 said nothing.
+-    private func restartBackendInPlace(handle: Int32, settingsGenerator: PacketTunnelSettingsGenerator) -> Bool {
++    /// tribe.26: `wgConfig` = the UAPI a re-up in place built and checked before its settings were applied (every
++    /// attempt starts on it); `reassert` = this restart is that re-up's new device (its journal line and counter).
++    @discardableResult
++    private func restartBackendInPlace(handle: Int32, settingsGenerator: PacketTunnelSettingsGenerator,
++                                       wgConfig fixedConfig: String? = nil, reassert: Bool = false) -> Bool {
+         self.inPlaceRestartSeq &+= 1
+         let seq = self.inPlaceRestartSeq
+         let driver = TribeRestartDriver(
+@@ -879,8 +937,14 @@
+             },
+             startBackend: { [weak self] in
+                 guard let self = self else { return false }
+-                let (wgConfig, resolutionResults) = settingsGenerator.uapiConfiguration()
+-                self.logEndpointResolutionResults(resolutionResults)
++                let wgConfig: String
++                if let fixedConfig {
++                    wgConfig = fixedConfig
++                } else {
++                    let (uapi, resolutionResults) = settingsGenerator.uapiConfiguration()
++                    self.logEndpointResolutionResults(resolutionResults)
++                    wgConfig = uapi
++                }
+                 do {
+                     self.state = .started(try self.startWireGuardBackend(wgConfig: wgConfig), settingsGenerator)
+                     return true
+@@ -892,6 +956,7 @@
+             started: { [weak self] afterRetry in
+                 guard let self = self, case .started(let newHandle, _) = self.state else { return }
+                 self.roamCounters.softRestarts += 1
++                if reassert { self.roamCounters.reasserts += 1 }
+                 self.previousWatchdogSample = nil
+                 if afterRetry {
+                     self.recovery.noteBackendResumed()
+@@ -906,7 +971,9 @@
+                 if let sample = self.currentStallSample(handle: newHandle) {
+                     self.recovery.rebaseAfterBackendRestart(sample)
+                 }
+-                self.logHandler(.verbose, "Tribe roaming: backend soft-restarted in place (same TUN, no network settings change) (\(self.roamCounters.summary))")
++                self.logHandler(.verbose, reassert
++                    ? "Tribe roaming: backend re-upped in place (network settings applied again, new device on the same TUN) (\(self.roamCounters.summary))"
++                    : "Tribe roaming: backend soft-restarted in place (same TUN, no network settings change) (\(self.roamCounters.summary))")
+             },
+             paused: { [weak self] in
+                 guard let self = self else { return }
+@@ -938,6 +1005,9 @@
+ 
+     private func stallTick() {
+         if self.dataWatchEngineDown != nil { self.dataWatchRetryEngine(); return } // tribe.14, stage 2
++        // tribe.26: one owner of recovery while a re-up in place waits for the system's answer (at most
++        // TribeReassertDriver.answerBound): neither the ladder nor the watch acts on top of it.
++        if self.reassertDriver.open { return }
+         guard case .started(let handle, let settingsGenerator) = self.state,
+               let sample = self.currentStallSample(handle: handle) else { return }
+         if !self.everHadHandshake && sample.lastHandshakeSec > 0 {
+@@ -970,6 +1040,11 @@
              // tribe.9 ladder: fresh port (first step) -> soft restart (second) -> persistent cycle.
              // The fixed prefixes feed the app's TribeNEJournal.event(forAdapterLog:) labels.
              let steps = self.recovery.tracker?.persistentSteps ?? 0
-+            // tribe.26: the stage-3 soft restart is a re-up in place (network settings applied again).
-+            let ops = TribeRoaming.ladderSocketOps(for: action, persistentSteps: steps)
++            // tribe.26 (iOS): the stage-3 soft restart is a re-up in place (network settings applied again). While an
++            // earlier re-up's settings call is still unanswered it is the tribe.25 new device instead.
++            var ops = TribeRoaming.ladderSocketOps(for: action, persistentSteps: steps)
++            if ops == [.reassertBackend] && !self.reassertDriver.idle { ops = TribeRoaming.socketOps(for: action) }
 +            let stepName = ops == [.reassertBackend] ? "re-up in place" : action.logName
              switch action {
              case .none, .bumpSockets:
                  break
-@@ -980,9 +1016,9 @@
+@@ -980,9 +1055,9 @@
                  self.logHandler(.verbose, "Tribe roaming: still stalled after the fresh port, soft restart of the backend (\(self.roamCounters.summary))")
              default:
                  self.roamCounters.stallPersistent += 1
@@ -70,108 +180,126 @@ diff --git a/Sources/WireGuardKit/WireGuardAdapter.swift b/Sources/WireGuardKit/
          }
      }
  
-@@ -1055,23 +1091,44 @@
-     /// (`dataWatchEngineHandler`) and keeps retrying the previous configuration on the tick.
-     private func switchBackend(handle: Int32, from oldGenerator: PacketTunnelSettingsGenerator,
-                                to tunnelConfiguration: TunnelConfiguration) -> TribeCommandResult {
-+        return self.replaceBackend(handle: handle, from: oldGenerator, to: tunnelConfiguration, sameNode: false)
-+    }
-+
-+    /// tribe.26 (iOS background stall, 15.12): re-up in place = the switch sequence with the session's OWN
-+    /// configuration: its endpoints resolved again (DNS64 of the network the phone is on now), the backend stopped,
-+    /// the network settings applied again (routes with the endpoint's exclusion, DNS, MTU), a new backend on the same
-+    /// TUN; on a failure the previous settings and backend come back, and with no backend at all the engine-down owner
-+    /// retries on the tick. This is what a stop/start of the same node changes and an in-place restart does not (the
-+    /// field case: five new devices without a reply, the stop/start answered at once), and what upstream does on every
-+    /// return of a lost path (`temporaryShutdown` -> `setNetworkSettings` -> `wgTurnOn`). Like upstream's resume it
-+    /// does not mark the session reasserting (the app reads Reasserting as Connecting).
-+    @discardableResult
-+    private func reassertBackendInPlace(handle: Int32, settingsGenerator: PacketTunnelSettingsGenerator) -> TribeCommandResult {
-+        return self.replaceBackend(handle: handle, from: settingsGenerator, to: settingsGenerator.tunnelConfiguration, sameNode: true)
-+    }
-+
-+    private func replaceBackend(handle: Int32, from oldGenerator: PacketTunnelSettingsGenerator,
-+                                to tunnelConfiguration: TunnelConfiguration, sameNode: Bool) -> TribeCommandResult {
-         var newGenerator: PacketTunnelSettingsGenerator?
-         var started: (handle: Int32, generator: PacketTunnelSettingsGenerator, new: Bool)?
--        defer { self.packetTunnelProvider?.reasserting = false }
-+        defer { if !sameNode { self.packetTunnelProvider?.reasserting = false } }
-         let outcome = TribeSwitchSequence.run(TribeSwitchSteps(
-             prepare: {
-                 newGenerator = try? self.makeSettingsGenerator(with: tunnelConfiguration)
-                 return newGenerator != nil
-             },
-             stopEngine: {
--                self.packetTunnelProvider?.reasserting = true
-+                if !sameNode { self.packetTunnelProvider?.reasserting = true }
-                 // What runs next to the backend (the Scanner's probe sessions, patch 0015) ends first:
-                 // the engine is about to stop and come up with another peer.
-                 TribeBackendHook.before(.restart, self.tribeBackendWillRestart) { wgTurnOff(handle) }
-             },
-             applySettings: { new in
-                 guard let generator = new ? newGenerator : oldGenerator else { return false }
--                return self.applySettingsConfirmed(generator.generateNetworkSettings())
-+                // tribe.26: the same session's settings again: unconfirmed in 5 s is enough while the endpoints are
-+                // where the routes in force already keep them (TribeRoaming.reassertSettingsAccepted).
-+                let unchanged = sameNode && generator.resolvedEndpoints == oldGenerator.resolvedEndpoints
-+                return self.applySettingsConfirmed(generator.generateNetworkSettings(), unconfirmedAccepted: unchanged)
-             },
-             startEngine: { new in
-                 guard let generator = new ? newGenerator : oldGenerator,
-@@ -1083,27 +1140,37 @@
-         if let started {
-             self.state = .started(started.handle, started.generator)
-             self.roamCounters.softRestarts += 1
-+            if sameNode && started.new { self.roamCounters.reasserts += 1 }
-             self.previousWatchdogSample = nil
+@@ -1087,6 +1162,7 @@
              if let first = self.currentStallSample(handle: started.handle) { self.recovery.rebaseAfterBackendRestart(first) }
--            // Back on the previous node: for the watch that is a restart of the same node's backend.
--            if !started.new && self.dataWatchPolicy.enabled { self.dataWatch.noteBackendRestarted(at: now, policy: self.dataWatchPolicy) }
-+            // Back on the previous node (or a re-up of the same one): for the watch that is a restart of the same node's backend.
-+            if (!started.new || sameNode) && self.dataWatchPolicy.enabled { self.dataWatch.noteBackendRestarted(at: now, policy: self.dataWatchPolicy) }
-+            if sameNode && started.new {
-+                self.logHandler(.verbose, "Tribe roaming: backend re-upped in place (network settings applied again, new device on the same TUN) (\(self.roamCounters.summary))")
-+            }
+             // Back on the previous node: for the watch that is a restart of the same node's backend.
+             if !started.new && self.dataWatchPolicy.enabled { self.dataWatch.noteBackendRestarted(at: now, policy: self.dataWatchPolicy) }
++            if started.new { self.lastPeerSwitchAt = now } // tribe.26 (review F5)
          } else if !outcome.engineUp {
              // No engine runs. The path handler resumes a paused adapter on a path event (settings,
              // then engine); the tick retries in between.
-             self.state = .temporaryShutdown(oldGenerator)
-             self.dataWatchEngineDown = (oldGenerator, outcome.settingsInForce, TribeEngineRetry(at: now))
--            self.logHandler(.error, "Tribe watch: switch \(outcome.result.rawValue), no engine could be started; retrying the previous node")
-+            self.logHandler(.error, sameNode
-+                ? "Tribe roaming: re-up in place failed, no engine could be started; retrying the session's configuration"
-+                : "Tribe watch: switch \(outcome.result.rawValue), no engine could be started; retrying the previous node")
-             self.dataWatchEngineHandler?(true)
-         }
-         if outcome.result != .performed {
--            self.logHandler(.error, "Tribe watch: switch \(outcome.result.rawValue), the tunnel is on the previous node")
-+            self.logHandler(.error, sameNode
-+                ? "Tribe roaming: re-up in place failed (\(outcome.result.rawValue)), the settings in force are the previous ones"
-+                : "Tribe watch: switch \(outcome.result.rawValue), the tunnel is on the previous node")
-         }
-         return outcome.result
-     }
- 
-     /// As `setNetworkSettings`, but a call the system did not confirm within 5 s is a FAILURE: an
+@@ -1105,6 +1181,7 @@
      /// engine must never be started on settings that may not be in force.
--    private func applySettingsConfirmed(_ networkSettings: NEPacketTunnelNetworkSettings) -> Bool {
-+    /// tribe.26: `unconfirmedAccepted` = a re-up in place whose endpoints did not move: no answer in 5 s is not a failure
-+    /// there (`TribeRoaming.reassertSettingsAccepted`), a refusal still is.
-+    private func applySettingsConfirmed(_ networkSettings: NEPacketTunnelNetworkSettings, unconfirmedAccepted: Bool = false) -> Bool {
+     private func applySettingsConfirmed(_ networkSettings: NEPacketTunnelNetworkSettings) -> Bool {
          guard let provider = self.packetTunnelProvider else { return false }
++        self.reassertDriver.supersede() // tribe.26: these settings are applied after a re-up's: they are the ones in force
          let condition = NSCondition()
          var done = false
-@@ -1121,10 +1188,12 @@
-         while !done {
-             if !condition.wait(until: deadline) { break }
-         }
--        guard done, systemError == nil else {
-+        guard TribeRoaming.reassertSettingsAccepted(confirmed: done && systemError == nil, refused: done && systemError != nil,
-+                                                    endpointsUnchanged: unconfirmedAccepted) else {
-             self.logHandler(.error, "Tribe watch: network settings not confirmed (\(done ? "refused" : "no answer in 5 s"))")
-             return false
-         }
-+        if !done { self.logHandler(.error, "Tribe roaming: network settings not confirmed in 5 s; the same endpoints, proceeding") }
-         self.lastNetworkSettingsUpdateAt = Date()
+         var systemError: Error?
+@@ -1129,6 +1206,106 @@
          return true
      }
+ 
++    // MARK: - Tribe re-up in place (tribe.26, iOS, workQueue only)
++
++    /// The re-up in place of the running session (TribeReassertDriver): the ladder's stage-3 step (`completion` nil) or
++    /// the app's request. Nothing blocks the queue: the system's answer to the settings call comes back to it.
++    private func beginReassert(completion: ((TribeReassertResult) -> Void)?) {
++        guard case .started(_, let generator) = self.state else {
++            completion?(.notStarted)
++            return
++        }
++        var prepared: (generator: PacketTunnelSettingsGenerator, wgConfig: String)?
++        let steps = TribeReassertDriver.Steps(
++            prepare: { [weak self] in
++                prepared = self?.prepareReassert(generator)
++                return prepared != nil
++            },
++            applySettings: { [weak self] answer in
++                guard let self = self, let provider = self.packetTunnelProvider, let prepared else {
++                    answer(true)
++                    return
++                }
++                let networkSettings = prepared.generator.generateNetworkSettings()
++                self.logNetworkSettingsSummary(networkSettings, context: "reassert")
++                // The running device keeps running meanwhile (upstream's update() applies settings the same way).
++                provider.setTunnelNetworkSettings(networkSettings) { [weak self] error in
++                    guard let self = self else { return }
++                    self.workQueue.async {
++                        if let error { self.logHandler(.error, "Tribe roaming: re-up in place: network settings refused (\(error.localizedDescription))") }
++                        answer(error != nil)
++                    }
++                }
++            },
++            isCurrent: { [weak self] in
++                // The same session's configuration still runs (a roam's new device keeps it; a switch, a pause, a stop,
++                // an update do not).
++                guard let self = self, case .started(_, let running) = self.state else { return false }
++                return running === generator
++            },
++            replaceBackend: { [weak self] in
++                guard let self = self, let prepared, case .started(let handle, _) = self.state else { return false }
++                self.lastNetworkSettingsUpdateAt = Date()
++                return self.restartBackendInPlace(handle: handle, settingsGenerator: prepared.generator,
++                                                  wgConfig: prepared.wgConfig, reassert: true)
++            },
++            lateConfirmed: { [weak self] in
++                guard let self = self, let prepared, case .started(let handle, let running) = self.state else { return }
++                self.lastNetworkSettingsUpdateAt = Date()
++                if prepared.generator.resolvedEndpoints == running.resolvedEndpoints {
++                    self.logHandler(.verbose, "Tribe roaming: re-up in place: network settings confirmed late; the running device has the same endpoints, kept")
++                } else {
++                    // The routes in force now keep the re-resolved endpoints out of the tunnel: the device moves to them.
++                    self.logHandler(.verbose, "Tribe roaming: re-up in place: network settings confirmed late with moved endpoints; new device on them")
++                    self.restartBackendInPlace(handle: handle, settingsGenerator: prepared.generator,
++                                               wgConfig: prepared.wgConfig, reassert: true)
++                }
++            },
++            later: { [weak self] seconds, work in self?.workQueue.asyncAfter(deadline: .now() + seconds, execute: work) })
++        self.reassertDriver.run(steps) { [weak self] result in
++            if result != .performed {
++                self?.logHandler(.error, "Tribe roaming: re-up in place \(result.logDescription)")
++            }
++            completion?(result)
++        }
++    }
++
++    /// Review F4: the session's configuration with its endpoints resolved as the backend uses them - DNS64 of the
++    /// network the phone is on now (`withReresolvedIP`, what every UAPI build does) - so the routes that keep the
++    /// endpoints out of the tunnel and the device's peer agree; its UAPI is built and checked here, before anything is
++    /// touched. nil = an endpoint does not resolve: the re-up changes nothing.
++    private func prepareReassert(_ generator: PacketTunnelSettingsGenerator) -> (generator: PacketTunnelSettingsGenerator, wgConfig: String)? {
++        let configuration = generator.tunnelConfiguration
++        let base: PacketTunnelSettingsGenerator
++        do {
++            base = try self.makeSettingsGenerator(with: configuration)
++        } catch {
++            self.logHandler(.error, "Tribe roaming: re-up in place: endpoints unresolved (\(error.localizedDescription))")
++            return nil
++        }
++        var effective: [Endpoint?] = []
++        for endpoint in base.resolvedEndpoints {
++            guard let endpoint else {
++                effective.append(nil)
++                continue
++            }
++            do {
++                effective.append(try endpoint.withReresolvedIP())
++            } catch {
++                self.logHandler(.error, "Tribe roaming: re-up in place: endpoint unresolved on this network (\(error.localizedDescription))")
++                return nil
++            }
++        }
++        let prepared = PacketTunnelSettingsGenerator(tunnelConfiguration: configuration, resolvedEndpoints: effective)
++        let (wgConfig, resolutionResults) = prepared.uapiConfiguration()
++        self.logEndpointResolutionResults(resolutionResults)
++        for result in resolutionResults {
++            if case .some(.failure) = result { return nil }
++        }
++        self.logResolvedEndpoints(effective, context: "reassert")
++        return (prepared, wgConfig)
++    }
++
+     private func startBackendForSwitch(_ generator: PacketTunnelSettingsGenerator) -> Int32? {
+         let (wgConfig, resolutionResults) = generator.uapiConfiguration()
+         self.logEndpointResolutionResults(resolutionResults)

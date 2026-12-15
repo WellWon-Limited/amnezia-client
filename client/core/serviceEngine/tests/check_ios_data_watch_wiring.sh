@@ -437,6 +437,17 @@ grep -Fq '_xray_pins["3.1.5-tribe.26"] = _xray_pins["3.1.5-tribe.25"]' "$RECIPE/
 [ "$(grep -c '^diff --git ' "$RECIPE/patches/0020-tribe-reassert-in-place.patch")" = "1" ] \
     && grep -q '^diff --git a/Sources/WireGuardKit/WireGuardAdapter.swift ' "$RECIPE/patches/0020-tribe-reassert-in-place.patch" \
     || bad "E7: patch 0020 must change the adapter and nothing else"
+# tribe.26, reviews of PR 49 (F1-F4, F9, N5): what 0020 adds - the re-up is TribeReassertDriver's transaction (never
+# the switch sequence and its rollback, never a blocking settings wait), every other settings write, a pause and a stop
+# supersede it, and the ladder asks TribeRoaming.ladderSocketOps (iOS only) for its step.
+P20_ADDED="$(grep '^+' "$RECIPE/patches/0020-tribe-reassert-in-place.patch" | grep -v '^+++' || true)"
+printf '%s\n' "$P20_ADDED" | grep -q 'TribeSwitchSequence\|condition.wait' && bad "E7: the re-up in place must not run the switch sequence or wait on the queue"
+printf '%s\n' "$P20_ADDED" | grep -Fq 'self.reassertDriver.run(steps)' || bad "E7: the re-up in place must be TribeReassertDriver's transaction"
+[ "$(printf '%s\n' "$P20_ADDED" | grep -c 'self.reassertDriver.supersede()')" -ge 4 ] \
+    || bad "E7: setNetworkSettings, applySettingsConfirmed, a pause and a stop must supersede a re-up"
+printf '%s\n' "$P20_ADDED" | grep -Fq 'TribeRoaming.ladderSocketOps(for: action, persistentSteps: steps)' \
+    || bad "E7: the ladder's step must come from TribeRoaming.ladderSocketOps (re-up in place on iOS only)"
+printf '%s\n' "$P20_ADDED" | grep -Fq 'guard TribeRoaming.reassertSupported else' || bad "E7: the app's re-up request must be iOS only"
 list22e7="$(awk '/^  "3\.1\.5-tribe\.22":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')"
 for v in 23 24 25; do
     lv="$(awk -v key="  \"3.1.5-tribe.$v\":" '$0 == key { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')"

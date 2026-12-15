@@ -194,6 +194,8 @@ static void testRebindReply()
     assert(!rebindPerformed(true, true, "denied", true, true)); // новый формат главнее legacy ok
     assert(!rebindPerformed(true, true, "", false, false));
     // awg-apple tribe.26: reply to {"action":"reassert"}
+    // review F8: the app's deadline outlasts the extension's own bound (5 s answer bound + a 10 s switch ahead on its queue)
+    assert(NativeTimings().reassertReplyDeadlineMs > 10000 + 5000);
     assert(reassertPerformed(true, true, "performed"));
     assert(!reassertPerformed(true, true, "denied"));
     assert(!reassertPerformed(true, false, ""));   // {"error":"unknown_action"} of an older extension

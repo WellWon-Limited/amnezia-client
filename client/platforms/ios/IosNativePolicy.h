@@ -23,7 +23,12 @@ struct NativeTimings {
     int connectDeadlineMs = 10000;       // дедлайн фазы load/save/start существующего профиля
     int permissionPromptCapMs = 120000;  // потолок ожидания системного диалога «Разрешить VPN»
     int rebindReplyDeadlineMs = 3000;    // K4: нет ответа NE на rebind за 3 с = rebindFinished(false)
-    int reassertReplyDeadlineMs = 8000;  // tribe.26: the re-up applies network settings (up to 5 s) - its reply may take longer
+    // tribe.26 (review F8): the extension replies when its re-up in place ENDED, and its own bound ends it: no answer to
+    // the settings call within 5 s (TribeReassertDriver.answerBound) = "unconfirmed", the running device untouched. Ahead
+    // of it on the adapter's queue at most one blocking operation can wait: a data-watch switch with its rollback (two
+    // confirmed settings calls, 5 s each). So a live extension answers within 10 + 5 s plus the new device's start; this
+    // deadline only catches an extension that does not answer at all (a refused message is answered at once: "no-reply").
+    int reassertReplyDeadlineMs = 2 * 5000 + 5000 + 5000;
     int statusDeadlineMs = 3000;         // владение заявкой status (IosStatusRequest)
     int armRetryGapMs = 5000;            // On-Demand: a failed arming is tried again no sooner than this (armRetryDue)
 };

@@ -1771,11 +1771,12 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // awg-apple tribe.26: the extension's reply to the re-up in place asked by a thaw check starts that check.
     connect(IosController::Instance(), &IosController::reassertFinished, this,
             [this](quint64 seq, bool performed, const QString &detail) {
-        const bool start = avpn::thawCheckAfterReassert(m_thawReassertSeq, seq, m_engine.isVerifying());
+        const bool start = avpn::thawCheckAfterReassert(m_thawReassert, seq, m_verifyEpoch, m_engine.currentNodeId(),
+                                                        m_engine.isVerifying());
         reliabilityEvent(QStringLiteral("thaw_reassert_result performed=%1 detail=%2 check=%3")
                              .arg(int(performed)).arg(detail).arg(int(start)));
-        if (seq == m_thawReassertSeq)
-            m_thawReassertSeq = 0;
+        if (seq == m_thawReassert.seq)
+            m_thawReassert = avpn::ThawReassertPending();
         if (!start)
             return;
         refreshDataFlowing();
@@ -4801,6 +4802,12 @@ void AvpnEngineQml::setupTunnelWatchResume()
     ops.engineConnected = [this] { return m_engine.state() == avpn::EngineState::Connected; };
     ops.reenterVerifying = [this] { return m_engine.reenterVerifying(); };
     ops.startVerification = [this] {
+        // awg-apple tribe.26 (review F6): a re-up in place asked by the thaw judgement for this check is still running:
+        // its reply starts the one data check (DebugSnapshot.h thawReassertLive) - none during the re-up.
+        if (avpn::thawReassertLive(m_thawReassert, m_verifyEpoch, m_engine.currentNodeId(), m_engine.isVerifying())) {
+            reliabilityEvent(QStringLiteral("watch_resume_check_deferred seq=%1").arg(m_thawReassert.seq));
+            return;
+        }
         refreshDataFlowing();
         startDataPathVerification();
         emit changed();
@@ -4894,9 +4901,13 @@ void AvpnEngineQml::checkStalledTunnelAfterThaw(qint64 stallSec, qint64 requestS
     // awg-apple tribe.26 (DebugSnapshot.h thawCheckAfterReassert): the extension re-ups the session in place first; the
     // check starts on its reply. Nothing to send to (an old extension answers unknown_action, which is a reply too) =
     // the check at once, as before.
-    m_thawReassertSeq = IosController::Instance()->reassertTunnel();
-    if (m_thawReassertSeq != 0) {
-        reliabilityEvent(QStringLiteral("thaw_reassert_sent node=%1 seq=%2").arg(m_engine.currentNodeId()).arg(m_thawReassertSeq));
+    const QString generation = IosController::Instance()->sessionMetadata().value(QStringLiteral("generation")).toString();
+    m_thawReassert = avpn::ThawReassertPending();
+    m_thawReassert.seq = IosController::Instance()->reassertTunnel(generation);
+    m_thawReassert.verifyEpoch = m_verifyEpoch;
+    m_thawReassert.nodeId = m_engine.currentNodeId();
+    if (m_thawReassert.seq != 0) {
+        reliabilityEvent(QStringLiteral("thaw_reassert_sent node=%1 seq=%2").arg(m_engine.currentNodeId()).arg(m_thawReassert.seq));
         emit changed();
         return;
     }

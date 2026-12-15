@@ -35,6 +35,8 @@ struct Constants {
   static let kActionIsServerReachable = "isServerReachable"
   static let kMessageKeyAction = "action"
   static let kMessageKeyTunnelId = "tunnelId"
+  // AVPN (awg-apple tribe.26, review F5): the session generation a `reassert` request is about.
+  static let kMessageKeyGeneration = "generation"
   static let kMessageKeyConfig = "config"
   static let kMessageKeyErrorCode = "errorCode"
   static let kMessageKeyHost = "host"
@@ -339,9 +341,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
       }
 
       // AVPN (awg-apple tribe.26): the app's return to the foreground over a stalled AmneziaWG session, before its own
-      // data check. Reply: {"reassert":"performed"} | {"reassert":"denied","reason":"budget"|"not_started"|"offline"|"off"|"failed"}.
+      // data check. Reply when the re-up ended: {"reassert":"performed"} | {"reassert":"denied","reason":...}.
       if action == Constants.kActionReassert {
-          handleReassertAppMessage(completionHandler: completionHandler)
+          handleReassertAppMessage(message, completionHandler: completionHandler)
       }
 
       // AVPN (upstream nodes, contract section 2): the lease of a provisional start, handed over by the app.

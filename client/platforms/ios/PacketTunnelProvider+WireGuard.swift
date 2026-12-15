@@ -283,16 +283,23 @@ extension PacketTunnelProvider {
         }
     }
 
-    // AVPN (awg-apple tribe.26, iOS background stall 15.12): re-up in place in the NE - the backend stops, the
-    // session's endpoints are resolved and its network settings applied again, a new device starts on the same TUN; on
-    // a failure the previous settings and device come back. What a stop/start of the same node changes and an in-place
-    // soft restart does not. Shared GUI/NE budget (rolling cap, cooldown between two new devices). Reply:
-    // {"reassert":"performed"} | {"reassert":"denied","reason":"budget"|"not_started"|"offline"|"off"|"failed"}.
-    func handleReassertAppMessage(completionHandler: ((Data?) -> Void)? = nil) {
+    // AVPN (awg-apple tribe.26, iOS background stall 15.12): re-up in place in the NE - the session's endpoints resolved
+    // and its network settings applied again under the running device, then a new device on them on the same TUN
+    // (TribeReassertDriver); a re-up that does not complete leaves what ran. What a stop/start of the same node changes
+    // and an in-place soft restart does not. Shared GUI/NE budget (rolling cap, cooldown between two new devices). The
+    // reply comes when the re-up ENDED: {"reassert":"performed"} | {"reassert":"denied","reason":...}
+    // (TribeReassertResult.responsePayload). Review F5: `generation` = the session the app's stall verdict was about
+    // (its sessionMetadata "generation"); another session here answers "stale" and touches nothing.
+    func handleReassertAppMessage(_ message: [String: Any], completionHandler: ((Data?) -> Void)? = nil) {
         guard let completionHandler = completionHandler else { return }
         guard protoType == .wireguard, let wgAdapter = wgAdapter else {
             wg_log(.info, message: "AVPN reassert: denied (no WireGuard adapter)")
             completionHandler(try? JSONSerialization.data(withJSONObject: TribeReassertResult.notStarted.responsePayload, options: []))
+            return
+        }
+        if let generation = message[Constants.kMessageKeyGeneration] as? String, !generation.isEmpty, generation != tribeRuntimeGeneration {
+            wg_log(.info, message: "AVPN reassert: denied (stale: the request is about another session)")
+            completionHandler(try? JSONSerialization.data(withJSONObject: ["reassert": "denied", "reason": "stale"], options: []))
             return
         }
         wgAdapter.reassertBackendResult { result in

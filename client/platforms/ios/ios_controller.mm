@@ -1800,7 +1800,7 @@ bool IosController::rebindTunnel()
 
 // AVPN (awg-apple tribe.26, iOS background stall 15.12): re-up in place of the live extension's session - the same
 // channel and reply discipline as rebindTunnel (retained manager + provider message, exactly-once against a deadline).
-quint64 IosController::reassertTunnel()
+quint64 IosController::reassertTunnel(const QString &generation)
 {
     if (QThread::currentThread() != thread())
         return 0;
@@ -1815,7 +1815,7 @@ quint64 IosController::reassertTunnel()
     NSString *actionValue = [NSString stringWithUTF8String:Action::reassert];
     NSString *tunnelIdKey = [NSString stringWithUTF8String:MessageKey::tunnelId];
     NSString *tunnelIdValue = !m_tunnelId.isEmpty() ? m_tunnelId.toNSString() : @"";
-    NSDictionary *message = @{actionKey : actionValue, tunnelIdKey : tunnelIdValue};
+    NSDictionary *message = @{actionKey : actionValue, tunnelIdKey : tunnelIdValue, @"generation" : generation.toNSString()};
     const auto finished = std::make_shared<std::atomic_bool>(false);
     const quint64 seq = ++m_reassertSeq;
     QTimer::singleShot(avpn_ios::nativeTimings().reassertReplyDeadlineMs, this, [this, finished, seq] {

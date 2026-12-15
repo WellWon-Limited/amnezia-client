@@ -766,11 +766,25 @@ inline ThawStallJudgement judgeThawStall(const ThawStallCheckInput &in)
 // and starts its data check when the reply comes (performed or not; no reply within the native deadline is a reply
 // too). Before, the check ran at once on the tunnel the extension had been failing to heal, and its failure (4 s) sent
 // the session to the failover: the visible search on the person's return. The data check is the same one; only the
-// moment moves. A reply starts the check only for the latest request and only while the session is still being checked
-// (a tap, a stop or another check in between owns the session).
-inline bool thawCheckAfterReassert(quint64 pendingSeq, quint64 replySeq, bool engineVerifying)
+// moment moves. The extension answers when its re-up ENDED (awg-apple TribeReassertDriver), so the check never runs during
+// it; the native deadline only catches an extension that does not answer at all (IosNativePolicy.h).
+// Reviews of PR 49 (F6, F7): the request belongs to ONE check of ONE session - the verification epoch and the node it
+// was sent under. A stop, a new start, a sleep or another check moves the epoch (every start of a check does), so a
+// late reply or deadline of an older request never restarts the check of another session. While the request is live,
+// the data watch's resume re-check waits for it too (one recovery, one data check after it).
+struct ThawReassertPending {
+    quint64 seq = 0;     // reassertTunnel()'s number (0 = none)
+    int verifyEpoch = 0; // the facade's verification epoch when it was sent
+    QString nodeId;      // the node of the session it was sent for
+};
+inline bool thawReassertLive(const ThawReassertPending &pending, int verifyEpochNow, const QString &nodeNow, bool engineVerifying)
 {
-    return pendingSeq != 0 && replySeq == pendingSeq && engineVerifying;
+    return pending.seq != 0 && pending.verifyEpoch == verifyEpochNow && pending.nodeId == nodeNow && engineVerifying;
+}
+inline bool thawCheckAfterReassert(const ThawReassertPending &pending, quint64 replySeq, int verifyEpochNow,
+                                   const QString &nodeNow, bool engineVerifying)
+{
+    return replySeq == pending.seq && thawReassertLive(pending, verifyEpochNow, nodeNow, engineVerifying);
 }
 
 // AND-76 (Android, 02.12.2026): the AmneziaWG service judges its own counters every second (TribeDataStall.kt, the iOS

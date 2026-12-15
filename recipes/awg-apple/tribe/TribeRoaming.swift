@@ -467,6 +467,11 @@ public struct TribeStallTracker: Equatable {
         lastDemandAtBeforeWindow = first.at
     }
 
+    /// tribe.26 (review F5): no inbound data since the sample the tracker judged last (`stalledNow` is about that one).
+    public func inboundUnchanged(_ sample: TribeStallSample) -> Bool {
+        sample.rxBytes == lastRx
+    }
+
     /// tribe.8: the backend was restarted in place (soft restart): the counters start from zero on
     /// the new device. Rebase them WITHOUT treating the drop as progress; the stall clock, the stage
     /// and the stage-3 backoff keep running (only real data on the new device resets them). The demand
@@ -887,29 +892,59 @@ public enum TribeRebindResult: Equatable {
 }
 
 /// tribe.26: result of a GUI-requested re-up in place (provider message `reassert`): the app asks it when it returns
-/// to the foreground and finds the live AmneziaWG session stalled, before its own data check.
+/// to the foreground and finds the live AmneziaWG session stalled, before its own data check. The reply comes when
+/// the re-up has ENDED (TribeReassertDriver): the app's check never runs during it.
 public enum TribeReassertResult: Equatable {
+    /// The settings were confirmed and a new device runs on them.
     case performed
     case notStarted
     case offline
     /// The stall ladder is switched off by the server (`ios_roam_stall_probe_s=0` or `ios_roam_stall_rebind_s=0`).
     case off
     case budget(TribeRecoveryDenial)
-    /// No backend runs on the re-applied settings nor on the previous ones (the adapter retries on its tick and
-    /// raises the engine-down fact).
+    /// The settings were confirmed, the new device did not start: the in-place restart's retries and its engine-down
+    /// owner run (TribeRestartDriver).
     case failed
+    /// Review F5: the extension does not see a stall now (inbound data since its last judgement, no established stall,
+    /// or a peer switch younger than one stall probe): nothing is touched.
+    case notStalled
+    /// A settings call of an earlier re-up is still unanswered by the system: no second one on top of it.
+    case busy
+    /// The endpoints could not be resolved as the backend would use them: nothing is touched.
+    case unresolved
+    /// The system refused the settings: the previous settings and the running device stay.
+    case refused
+    /// No answer from the system within `TribeReassertDriver.answerBound`: the running device stays untouched; a late
+    /// answer is reconciled by the adapter.
+    case unconfirmed
+    /// A stop, a pause, a peer switch or another settings write came first: the re-up's outcome is dropped.
+    case superseded
+    /// Review F9: the re-up in place is iOS only (the macOS extension keeps tribe.25's ladder).
+    case unsupported
 
-    /// Reply body: {"reassert":"performed"} |
-    /// {"reassert":"denied","reason":"budget"|"not_started"|"offline"|"off"|"failed"}.
-    public var responsePayload: [String: String] {
+    public var reason: String {
         switch self {
-        case .performed: return ["reassert": "performed"]
-        case .notStarted: return ["reassert": "denied", "reason": "not_started"]
-        case .offline: return ["reassert": "denied", "reason": "offline"]
-        case .off: return ["reassert": "denied", "reason": "off"]
-        case .budget: return ["reassert": "denied", "reason": "budget"]
-        case .failed: return ["reassert": "denied", "reason": "failed"]
+        case .performed: return ""
+        case .notStarted: return "not_started"
+        case .offline: return "offline"
+        case .off: return "off"
+        case .budget: return "budget"
+        case .failed: return "failed"
+        case .notStalled: return "not_stalled"
+        case .busy: return "busy"
+        case .unresolved: return "unresolved"
+        case .refused: return "refused"
+        case .unconfirmed: return "unconfirmed"
+        case .superseded: return "superseded"
+        case .unsupported: return "unsupported"
         }
+    }
+
+    /// Reply body: {"reassert":"performed"} | {"reassert":"denied","reason":"budget"|"not_started"|"offline"|"off"|
+    /// "failed"|"not_stalled"|"busy"|"unresolved"|"refused"|"unconfirmed"|"superseded"|"unsupported"|"stale"} ("stale" =
+    /// the provider's own check: the request names another session generation).
+    public var responsePayload: [String: String] {
+        self == .performed ? ["reassert": "performed"] : ["reassert": "denied", "reason": reason]
     }
 
     public var logDescription: String {
@@ -919,7 +954,14 @@ public enum TribeReassertResult: Equatable {
         case .offline: return "denied (path unsatisfied)"
         case .off: return "denied (stall ladder off)"
         case .budget(let reason): return "denied by recovery budget (\(reason.rawValue))"
-        case .failed: return "denied (no backend after the re-up)"
+        case .failed: return "failed (no device on the re-applied settings; the in-place restart retries)"
+        case .notStalled: return "denied (no stall now)"
+        case .busy: return "denied (an earlier settings call is still unanswered)"
+        case .unresolved: return "denied (endpoints unresolved, nothing touched)"
+        case .refused: return "failed (settings refused, the running device kept)"
+        case .unconfirmed: return "ended unconfirmed (no answer from the system, the running device kept)"
+        case .superseded: return "superseded (the session changed meanwhile)"
+        case .unsupported: return "denied (not on this platform)"
         }
     }
 }
@@ -1148,15 +1190,20 @@ public struct TribeRecoveryArbiter: Equatable {
     /// tribe.26: GUI-requested re-up in place (provider message `reassert`, the app's return to the foreground over a
     /// stalled session). A stage-3 step asked from outside: not limited by the episode (the app asks it once per return
     /// to the foreground), the rolling cap and the cooldown between two new devices apply. Recorded as the episode's
-    /// soft restart, so the ladder's next step counts its backoff from it. On `.performed` the caller re-ups the
-    /// backend and then calls `rebaseAfterBackendRestart` with the new device's first sample.
-    public mutating func requestReassert(_ sample: TribeStallSample?, pathSatisfied: Bool, policy: TribeRoamingPolicy) -> TribeReassertResult {
+    /// soft restart, so the ladder's next step counts its backoff from it.
+    /// Review F5: judged on the adapter's queue right before the budget is spent, on a sample read there: the ladder
+    /// must see a stall now (`stalledNow` of its last judgement, no inbound data since), and a peer switch must be at
+    /// least one stall probe old (`peerSwitchAge`; the switched-to node's silence is not yet a stall). Otherwise nothing
+    /// is touched (`notStalled`): a status read before a heal or a switch never restarts a tunnel that works now.
+    public mutating func requestReassert(_ sample: TribeStallSample?, pathSatisfied: Bool, policy: TribeRoamingPolicy,
+                                         peerSwitchAge: TimeInterval? = nil) -> TribeReassertResult {
         guard policy.stallProbeSeconds > 0, policy.stallRebindSeconds > 0 else { return .off }
         guard pathSatisfied else { return .offline }
         guard let sample else { return .notStarted }
+        guard let current = tracker, current.stalledNow, current.inboundUnchanged(sample) else { return .notStalled }
+        if let peerSwitchAge, peerSwitchAge < policy.stallProbeSeconds { return .notStalled }
         budget.observe(sample, proofWindow: proofWindow)
         if let denial = budget.request(at: sample.at, kind: .softRestart, persistent: true) { return .budget(denial) }
-        if tracker == nil { tracker = TribeStallTracker(first: sample) }
         tracker?.noteExternalStep(.softRestart, at: sample.at, tx: sample.txBytes)
         lastStepAt = sample.at
         return .performed
@@ -1221,10 +1268,9 @@ public enum TribeSocketOp: Equatable {
     case bumpWithKeepalive
     /// tribe.8: wgTurnOff + wgTurnOn on the same TUN fd (no setTunnelNetworkSettings).
     case restartBackend
-    /// tribe.26: re-up in place - the backend stops, the session's network settings are resolved and applied again
-    /// (confirmed), a new backend starts on the same TUN; on a failure the previous settings and backend come back
-    /// (the adapter runs it through TribeSwitchSequence with the session's own configuration). Upstream's resume
-    /// after a lost path, on demand.
+    /// tribe.26: re-up in place (iOS) - the session's network settings resolved and applied again while the running
+    /// device keeps running, then a new device on them on the same TUN (TribeReassertDriver). Upstream's resume after a
+    /// lost path, on demand.
     case reassertBackend
 }
 
@@ -1253,19 +1299,20 @@ public enum TribeRoaming {
     /// DNS, MTU) on top of a new device - upstream does exactly that on every return of a lost path (resume). So the
     /// stage-3 soft restart is a re-up in place; the first two steps and the stage-3 fresh port stay as they were, and
     /// `numbers.ios_roam_stall_rebind_s=0` still switches stages 2 and 3 off together.
-    public static func ladderSocketOps(for action: TribeStallAction, persistentSteps: Int) -> [TribeSocketOp] {
-        if action == .softRestart && persistentSteps >= 2 { return [.reassertBackend] }
+    /// Review F9: iOS only (`reassertSupported`); the macOS extension, which builds the same package, keeps tribe.25.
+    public static func ladderSocketOps(for action: TribeStallAction, persistentSteps: Int,
+                                       reassertSupported: Bool = TribeRoaming.reassertSupported) -> [TribeSocketOp] {
+        if reassertSupported && action == .softRestart && persistentSteps >= 2 { return [.reassertBackend] }
         return socketOps(for: action)
     }
 
-    /// tribe.26: a re-up in place applies the SAME session's settings again. A system that does not confirm them within
-    /// its 5 s is then not a failure when the endpoints resolve as before (the routes in force already keep them out of
-    /// the tunnel: upstream's `setNetworkSettings` proceeds the same way); a refusal always is, and so is an
-    /// unconfirmed apply after the endpoints moved (DNS64 on another network: the new exclusion must be in force before
-    /// an engine sends to the new address).
-    public static func reassertSettingsAccepted(confirmed: Bool, refused: Bool, endpointsUnchanged: Bool) -> Bool {
-        if refused { return false }
-        return confirmed || endpointsUnchanged
+    /// tribe.26 (review F9): the re-up in place exists on iOS only.
+    public static var reassertSupported: Bool {
+        #if os(iOS)
+        return true
+        #else
+        return false
+        #endif
     }
 
     /// tribe.9: what a (re)appearing path gets. After a REAL loss (the path was unsatisfied) or a
@@ -1378,6 +1425,140 @@ public struct TribeRestartDriver {
                 self.retry(left: left - 1)
             }
         }
+    }
+}
+
+// MARK: - Re-up in place (tribe.26, iOS)
+
+/// tribe.26 (reviews of PR 49): the re-up in place as ONE transaction the adapter owns on its workQueue, without
+/// blocking it: the system's answer to the settings call comes back as an event, and the queue serves status requests,
+/// path events and a stop meanwhile. The adapter's operations are injected (the adapter and the host test run this
+/// same code).
+///  1. `prepare`: the session's own configuration with its endpoints resolved as the backend will use them (DNS64 of
+///     the network the phone is on now) and its UAPI built and checked; a failure changes nothing (`unresolved`).
+///  2. `applySettings`: the prepared network settings go to the system WHILE THE RUNNING DEVICE KEEPS RUNNING (upstream's
+///     `update(tunnelConfiguration:)` applies settings under a running backend the same way). Nothing else happens until
+///     the system answers.
+///  3. Confirmed: `replaceBackend` - a new device on the prepared configuration on the same TUN (the in-place restart
+///     with its retries and engine-down owner, TribeRestartDriver). Refused: nothing else happens, the settings in force
+///     and the running device stay (`refused`).
+///  4. No answer within `answerBound` (upstream's own bound for setTunnelNetworkSettings): the transaction ends
+///     `unconfirmed`, the running device untouched. The system call stays owned: no second re-up starts on top of it
+///     (`busy`), and its late answer is reconciled (`lateConfirmed`) unless the session changed or another settings
+///     write came first (`isCurrent`, `supersede`) - then it is dropped.
+/// So no step stops a device before its replacement's settings are confirmed, and there is no rollback that can fail:
+/// a re-up that does not complete leaves exactly what ran before it. Exactly one outcome per transaction reaches every
+/// caller waiting on it (the app's request joins a re-up of the ladder that runs: one recovery, one data check after it).
+public final class TribeReassertDriver {
+    public static let answerBound: TimeInterval = 5
+
+    public struct Steps {
+        /// Builds the prepared configuration (endpoints as the backend uses them, UAPI checked). false = nothing to do.
+        public var prepare: () -> Bool
+        /// Hands the prepared settings to the system; `answer(refused)` is called once on the adapter's queue when the
+        /// system answers (any time later, or never).
+        public var applySettings: (_ answer: @escaping (_ refused: Bool) -> Void) -> Void
+        /// The session the transaction was started for is still the adapter's (same configuration, started).
+        public var isCurrent: () -> Bool
+        /// The prepared settings are in force: replace the device on them. true = a device runs.
+        public var replaceBackend: () -> Bool
+        /// The prepared settings were confirmed after the transaction had ended (`unconfirmed`) and the session is
+        /// still current: make the running device agree with them.
+        public var lateConfirmed: () -> Void
+        /// workQueue.asyncAfter.
+        public var later: (_ seconds: TimeInterval, _ work: @escaping () -> Void) -> Void
+
+        public init(prepare: @escaping () -> Bool, applySettings: @escaping (_ answer: @escaping (_ refused: Bool) -> Void) -> Void,
+                    isCurrent: @escaping () -> Bool, replaceBackend: @escaping () -> Bool, lateConfirmed: @escaping () -> Void,
+                    later: @escaping (_ seconds: TimeInterval, _ work: @escaping () -> Void) -> Void) {
+            self.prepare = prepare
+            self.applySettings = applySettings
+            self.isCurrent = isCurrent
+            self.replaceBackend = replaceBackend
+            self.lateConfirmed = lateConfirmed
+            self.later = later
+        }
+    }
+
+    /// A transaction runs: its outcome is pending.
+    public private(set) var open = false
+    /// The system has not answered the last settings call (also after its transaction ended `unconfirmed`).
+    public private(set) var outstanding = false
+    private var token: UInt64 = 0
+    private var waiting: [(TribeReassertResult) -> Void] = []
+    private var steps: Steps?
+
+    public init() {}
+
+    /// A new transaction may start: none runs and no settings call is unanswered.
+    public var idle: Bool { !open && !outstanding }
+
+    /// The caller waits for the transaction that runs now (one recovery: its outcome is the caller's too).
+    /// false = none runs.
+    @discardableResult
+    public func join(_ completion: @escaping (TribeReassertResult) -> Void) -> Bool {
+        guard open else { return false }
+        waiting.append(completion)
+        return true
+    }
+
+    /// Starts a transaction. The outcome goes to `completion` (nil: a step of the ladder, nobody waits).
+    public func run(_ steps: Steps, completion: ((TribeReassertResult) -> Void)?) {
+        guard idle else {
+            completion?(.busy)
+            return
+        }
+        token &+= 1
+        let mine = token
+        self.steps = steps
+        waiting = completion.map { [$0] } ?? []
+        guard steps.prepare() else {
+            finish(.unresolved)
+            return
+        }
+        open = true
+        outstanding = true
+        steps.applySettings { [weak self] refused in self?.answered(mine, refused: refused) }
+        steps.later(TribeReassertDriver.answerBound) { [weak self] in self?.boundElapsed(mine) }
+    }
+
+    /// Another settings write, a stop, a pause or a peer switch: the transaction that runs ends `superseded`, and the
+    /// answer of a settings call still outstanding is dropped when it comes (the later write is the one in force).
+    public func supersede() {
+        token &+= 1
+        outstanding = false
+        if open { finish(.superseded) }
+    }
+
+    private func answered(_ answerToken: UInt64, refused: Bool) {
+        guard answerToken == token, outstanding, let steps else { return } // superseded meanwhile: dropped
+        outstanding = false
+        guard open else {
+            // Late: the transaction already ended `unconfirmed` with the running device untouched.
+            if !refused && steps.isCurrent() { steps.lateConfirmed() }
+            return
+        }
+        guard steps.isCurrent() else {
+            finish(.superseded)
+            return
+        }
+        if refused {
+            finish(.refused)
+            return
+        }
+        finish(steps.replaceBackend() ? .performed : .failed)
+    }
+
+    private func boundElapsed(_ boundToken: UInt64) {
+        guard boundToken == token, open else { return }
+        finish(.unconfirmed)
+    }
+
+    private func finish(_ result: TribeReassertResult) {
+        open = false
+        let callers = waiting
+        waiting = []
+        callers.forEach { $0(result) }
     }
 }
 
