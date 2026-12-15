@@ -1598,6 +1598,7 @@ private:
     quint64                     m_judgedAttempt = 0;   // the attempt whose result syncAttempt judged last (startRefusal)
     quint64                     m_notStartedAttempt = 0; // S1 rule 2: the attempt that ended inside connect()
     qint64                      m_thawStallArmedMs = 0;   // T1: the real return the one stall judgement is armed for
+    quint64                     m_thawReassertSeq = 0;    // tribe.26: the re-up in place a thaw check waits for (0 = none)
     bool                        m_stallEpisodeJudged = false; // AND-76 (Android): this stall episode started its check
     // K3: после liveSessionFound ждём реальный статус профиля ограниченно (без вечного m_busy);
     // Disconnected/Error до Connected — не внешний обрыв, а сорвавшийся Connect (повтор старта).

@@ -193,6 +193,11 @@ static void testRebindReply()
     assert(rebindPerformed(true, true, "performed", false, false));
     assert(!rebindPerformed(true, true, "denied", true, true)); // новый формат главнее legacy ok
     assert(!rebindPerformed(true, true, "", false, false));
+    // awg-apple tribe.26: reply to {"action":"reassert"}
+    assert(reassertPerformed(true, true, "performed"));
+    assert(!reassertPerformed(true, true, "denied"));
+    assert(!reassertPerformed(true, false, ""));   // {"error":"unknown_action"} of an older extension
+    assert(!reassertPerformed(false, false, ""));  // no reply
     assert(rebindPerformed(true, false, "", true, true));   // старый NE того же бандла: {"ok":true}
     assert(!rebindPerformed(true, false, "", true, false));
     assert(!rebindPerformed(true, false, "", false, false));

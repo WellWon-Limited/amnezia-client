@@ -2198,6 +2198,11 @@ static void t1ThawStallCheck()
     CHECK(judgeThawStall(x) == ThawStallJudgement::Disarm);  // Xray, a provider, not connected
     x = in; x.thresholdSec = 0;
     CHECK(judgeThawStall(x) == ThawStallJudgement::Disarm);  // awg_probe_dead_stall_s off
+    // awg-apple tribe.26: the check of a Check starts on the extension's reply to its re-up in place
+    CHECK(thawCheckAfterReassert(3, 3, true));               // the reply to the pending request, the session still checked
+    CHECK(!thawCheckAfterReassert(3, 2, true));              // a reply to an older request
+    CHECK(!thawCheckAfterReassert(0, 0, true));              // nothing pending (no request was sent: the check ran at once)
+    CHECK(!thawCheckAfterReassert(3, 3, false));             // a tap or a stop took the session meanwhile
 }
 
 // AND-76 (Android): the service's stall verdict starts the data check once per stall episode, at the threshold

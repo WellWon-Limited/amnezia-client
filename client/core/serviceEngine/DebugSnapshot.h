@@ -760,6 +760,19 @@ inline ThawStallJudgement judgeThawStall(const ThawStallCheckInput &in)
     return ThawStallJudgement::Disarm; // the first status after the return said no: judged
 }
 
+// awg-apple tribe.26 (iOS background stall 15.12): a Check above first asks the extension to re-up the session in place
+// (provider message `reassert`: the network settings applied again on top of a new device, what a stop/start of the same
+// node changes - field 15.12: five in-place restarts in five minutes without a reply, the stop/start answered at once)
+// and starts its data check when the reply comes (performed or not; no reply within the native deadline is a reply
+// too). Before, the check ran at once on the tunnel the extension had been failing to heal, and its failure (4 s) sent
+// the session to the failover: the visible search on the person's return. The data check is the same one; only the
+// moment moves. A reply starts the check only for the latest request and only while the session is still being checked
+// (a tap, a stop or another check in between owns the session).
+inline bool thawCheckAfterReassert(quint64 pendingSeq, quint64 replySeq, bool engineVerifying)
+{
+    return pendingSeq != 0 && replySeq == pendingSeq && engineVerifying;
+}
+
 // AND-76 (Android, 02.12.2026): the AmneziaWG service judges its own counters every second (TribeDataStall.kt, the iOS
 // extension's data_stall_s) and sends the verdict with every statistics update. As soon as that verdict - read as the
 // live probe's corroboration reads it (fresh: ServiceEngine::freshDataStallSec) - reaches awg_probe_dead_stall_s, the

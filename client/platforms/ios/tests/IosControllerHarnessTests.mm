@@ -175,6 +175,8 @@ static void notifyStatus(NETunnelProviderSession *session);
 @property (nonatomic, assign) int statusReplyDelayMs;
 @property (nonatomic, retain) NSDictionary *rebindReply;
 @property (nonatomic, assign) BOOL rebindNoReply;
+@property (nonatomic, retain) NSDictionary *reassertReply; // awg-apple tribe.26
+@property (nonatomic, assign) BOOL reassertNoReply;
 @property (nonatomic, assign) BOOL stopWritesUserInitiated;
 @property (nonatomic, copy) NSString *runtimeGeneration;
 @property (nonatomic, copy) NSString *configurationGeneration;
@@ -225,6 +227,9 @@ static void notifyStatus(NETunnelProviderSession *session);
     } else if ([action isEqual:@"rebind"]) {
         if (self.rebindNoReply) return YES; // NE не ответил вовсе
         reply = self.rebindReply;
+    } else if ([action isEqual:@"reassert"]) {
+        if (self.reassertNoReply) return YES;
+        reply = self.reassertReply ?: @{@"error": @"unknown_action"}; // an extension without the action answers so
     } else if ([action isEqual:@"upstream_lease_set"]) {
         self.lastUpstreamLeaseSet = message;
         reply = self.upstreamLeaseSetReply;
@@ -363,13 +368,15 @@ struct Observed {
     std::vector<Vpn::ConnectionState> states;
     std::vector<std::pair<QString, bool>> reasons;
     std::vector<bool> rebinds;
+    std::vector<std::pair<quint64, bool>> reasserts; // awg-apple tribe.26: reassertFinished(seq, performed)
+    std::vector<QString> reassertDetails;
     std::vector<bool> prompts; // permissionPromptPending(bool)
     std::vector<bool> parks;   // startAwaitsTeardown(bool) - air-B 24.11
     int live = 0;
     qint64 lastHandshake = 0;
     bool has(Vpn::ConnectionState s) const { for (auto x : states) if (x == s) return true; return false; }
     int count(Vpn::ConnectionState s) const { int n = 0; for (auto x : states) if (x == s) ++n; return n; }
-    void clear() { log.clear(); states.clear(); reasons.clear(); rebinds.clear(); prompts.clear(); parks.clear(); live = 0; }
+    void clear() { log.clear(); states.clear(); reasons.clear(); rebinds.clear(); reasserts.clear(); reassertDetails.clear(); prompts.clear(); parks.clear(); live = 0; }
 };
 static Observed obs;
 
@@ -385,6 +392,10 @@ static void wireObservers()
         obs.log.push_back("reason:" + r.toStdString() + ":" + (i ? "1" : "0"));
     });
     QObject::connect(c, &IosController::handshakeChanged, [](qint64 h) { obs.lastHandshake = h; });
+    QObject::connect(c, &IosController::reassertFinished, [](quint64 seq, bool performed, const QString &detail) {
+        obs.reasserts.emplace_back(seq, performed);
+        obs.reassertDetails.push_back(detail);
+    });
 }
 
 // Подписка на новые сигналы через QMetaObject по имени — компилируется и против старого хедера.
@@ -1675,6 +1686,41 @@ static void test_rebind_no_reply()
     CHECK(obs.rebinds.size() == 1, "rebindFinished эмитится больше одного раза");
 }
 
+// awg-apple tribe.26: re-up in place (provider message reassert) - one outcome per sent request, with its number.
+static void test_reassert_performed()
+{
+    HarnessSession *s = adoptLiveSession();
+    s.reassertReply = @{@"reassert": @"performed"};
+    const quint64 seq = IosController::Instance()->reassertTunnel();
+    CHECK(seq != 0, "reassert not sent to a live tunnel");
+    spin(W(600, 3500));
+    CHECK(obs.reasserts.size() == 1 && obs.reasserts[0].first == seq && obs.reasserts[0].second, "no reassertFinished(seq, true)");
+}
+static void test_reassert_denied_and_old_extension()
+{
+    HarnessSession *s = adoptLiveSession();
+    s.reassertReply = @{@"reassert": @"denied", @"reason": @"budget"};
+    const quint64 a = IosController::Instance()->reassertTunnel();
+    spin(W(600, 3500));
+    CHECK(obs.reasserts.size() == 1 && obs.reasserts[0].first == a && !obs.reasserts[0].second, "a denial is not performed");
+    CHECK(!obs.reassertDetails.empty() && obs.reassertDetails[0] == QStringLiteral("denied/budget"), "the reason reaches the journal");
+    s.reassertReply = nil; // an extension of an older build: {"error":"unknown_action"}
+    const quint64 b = IosController::Instance()->reassertTunnel();
+    spin(W(600, 3500));
+    CHECK(b > a && obs.reasserts.size() == 2 && obs.reasserts[1].first == b && !obs.reasserts[1].second, "an old extension's answer is a reply, not performed");
+}
+static void test_reassert_no_reply()
+{
+    HarnessSession *s = adoptLiveSession();
+    s.reassertNoReply = YES;
+    const quint64 seq = IosController::Instance()->reassertTunnel();
+    CHECK(seq != 0, "reassert not sent");
+    spin(W(700, 9000));
+    CHECK(obs.reasserts.size() == 1 && obs.reasserts[0].first == seq && !obs.reasserts[0].second, "no reply: reassertFinished(false) at the deadline");
+    spin(300);
+    CHECK(obs.reasserts.size() == 1, "reassertFinished more than once");
+}
+
 // C9: после startVPNTunnel статус не перечитывается синхронно (ложный Disconnected для Starting).
 static void test_start_no_sync_disconnected()
 {
@@ -2845,6 +2891,9 @@ static const Test kTests[] = {
     {"rebind_performed", test_rebind_performed},
     {"rebind_denied", test_rebind_denied},
     {"rebind_no_reply", test_rebind_no_reply},
+    {"reassert_performed", test_reassert_performed},
+    {"reassert_denied_and_old_extension", test_reassert_denied_and_old_extension},
+    {"reassert_no_reply", test_reassert_no_reply},
     {"start_no_sync_disconnected", test_start_no_sync_disconnected},
     {"start_superseded_by_off_stops", test_start_superseded_by_off_stops},
     {"start_superseded_by_resume_keeps", test_start_superseded_by_resume_keeps},
@@ -2943,6 +2992,7 @@ int main(int argc, char **argv)
     t.connectDeadlineMs = 300;
     t.permissionPromptCapMs = 5000;
     t.rebindReplyDeadlineMs = 300;
+    t.reassertReplyDeadlineMs = 300;
     t.statusDeadlineMs = 200;
     t.armRetryGapMs = 150;
 #endif

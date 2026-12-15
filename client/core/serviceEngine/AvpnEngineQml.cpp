@@ -1767,6 +1767,22 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         m_engine.onRebindResult(performed);
     });
 #endif
+#ifdef Q_OS_IOS
+    // awg-apple tribe.26: the extension's reply to the re-up in place asked by a thaw check starts that check.
+    connect(IosController::Instance(), &IosController::reassertFinished, this,
+            [this](quint64 seq, bool performed, const QString &detail) {
+        const bool start = avpn::thawCheckAfterReassert(m_thawReassertSeq, seq, m_engine.isVerifying());
+        reliabilityEvent(QStringLiteral("thaw_reassert_result performed=%1 detail=%2 check=%3")
+                             .arg(int(performed)).arg(detail).arg(int(start)));
+        if (seq == m_thawReassertSeq)
+            m_thawReassertSeq = 0;
+        if (!start)
+            return;
+        refreshDataFlowing();
+        startDataPathVerification();
+        emit changed();
+    });
+#endif
 
     // AVPN (Task E): консьюмер «намерений» фонового iOS App Intent (Task 8). Интент в фоне уже
     // реально опустил/поднял туннель и записал флаг в App Group; при выходе в foreground натив-слой
@@ -4875,6 +4891,15 @@ void AvpnEngineQml::checkStalledTunnelAfterThaw(qint64 stallSec, qint64 requestS
     reliabilityEvent(QStringLiteral("thaw_stall_check node=%1 stall_s=%2 threshold_s=%3 thaw_ago_ms=%4")
                          .arg(m_engine.currentNodeId()).arg(in.stallSec).arg(in.thresholdSec)
                          .arg(QDateTime::currentMSecsSinceEpoch() - in.armedForThawMs));
+    // awg-apple tribe.26 (DebugSnapshot.h thawCheckAfterReassert): the extension re-ups the session in place first; the
+    // check starts on its reply. Nothing to send to (an old extension answers unknown_action, which is a reply too) =
+    // the check at once, as before.
+    m_thawReassertSeq = IosController::Instance()->reassertTunnel();
+    if (m_thawReassertSeq != 0) {
+        reliabilityEvent(QStringLiteral("thaw_reassert_sent node=%1 seq=%2").arg(m_engine.currentNodeId()).arg(m_thawReassertSeq));
+        emit changed();
+        return;
+    }
     refreshDataFlowing();
     startDataPathVerification();
     emit changed();

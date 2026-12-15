@@ -23,6 +23,7 @@ struct NativeTimings {
     int connectDeadlineMs = 10000;       // дедлайн фазы load/save/start существующего профиля
     int permissionPromptCapMs = 120000;  // потолок ожидания системного диалога «Разрешить VPN»
     int rebindReplyDeadlineMs = 3000;    // K4: нет ответа NE на rebind за 3 с = rebindFinished(false)
+    int reassertReplyDeadlineMs = 8000;  // tribe.26: the re-up applies network settings (up to 5 s) - its reply may take longer
     int statusDeadlineMs = 3000;         // владение заявкой status (IosStatusRequest)
     int armRetryGapMs = 5000;            // On-Demand: a failed arming is tried again no sooner than this (armRetryDue)
 };
@@ -553,6 +554,15 @@ inline bool rebindPerformed(bool hasResponse, bool hasRebindKey, const std::stri
     if (!hasResponse) return false;
     if (hasRebindKey) return rebind == "performed";
     return hasLegacyOk && legacyOk;
+}
+
+// ---------------------------------------------------------------------------------------------
+// awg-apple tribe.26: the extension's reply to {"action":"reassert"} (re-up in place).
+//   {"reassert":"performed"} -> true; {"reassert":"denied","reason":...}, an old extension without the action
+//   ({"error":"unknown_action"}) or no reply -> false.
+inline bool reassertPerformed(bool hasResponse, bool hasReassertKey, const std::string &reassert)
+{
+    return hasResponse && hasReassertKey && reassert == "performed";
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -12,6 +12,8 @@
 #       (reenterVerifying -> startDataPathVerification);
 #   T4  nothing in it reads the data watch's flag or hold;
 #   T5  the live probe's corroboration reads the same two engine functions.
+#   T6  (awg-apple tribe.26) a Check first asks the extension to re-up the session in place (reassertTunnel) and the
+#       data check starts on its reply, through the pure rule (thawCheckAfterReassert); with nothing to send to, at once.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SE="$HERE/.."
@@ -47,5 +49,13 @@ printf '%s\n' "$fn" | grep -qE 'watchFlag|ios_tunnel_watch|tunnelWatchFrozen|m_w
 probe="$(body_of 'bool ServiceEngine::feedProbeResult(bool ok)' "$SE/ServiceEngine.cpp")"
 has "$probe" 'const qint64 dataStallSec = freshDataStallSec(nowEpoch);' && has "$probe" 'inNetworkGrace(nowEpoch),' \
     || bad "T5: the live probe's corroboration must read the same freshness and grace"
+send_at="$(printf '%s\n' "$fn" | grep -nF 'm_thawReassertSeq = IosController::Instance()->reassertTunnel();' | head -1 | cut -d: -f1)"
+check_at="$(printf '%s\n' "$fn" | grep -nF 'startDataPathVerification();' | tail -1 | cut -d: -f1)"
+[ -n "$send_at" ] && [ -n "$act_at" ] && [ -n "$check_at" ] && [ "$act_at" -lt "$send_at" ] && [ "$send_at" -lt "$check_at" ] \
+    && has "$fn" 'if (m_thawReassertSeq != 0) {' \
+    || bad "T6: a Check asks the re-up in place first, the check at once only when nothing was sent"
+reply="$(printf '%s\n' "$F" | tr -s ' \n' ' ' | grep -oF 'connect(IosController::Instance(), &IosController::reassertFinished, this, [this](quint64 seq, bool performed, const QString &detail) { const bool start = avpn::thawCheckAfterReassert(m_thawReassertSeq, seq, m_engine.isVerifying());' || true)"
+[ -n "$reply" ] || bad "T6: the extension's reply goes through thawCheckAfterReassert"
+[ "$(printf '%s\n' "$F" | grep -c 'reassertTunnel()')" = "1" ] || bad "T6: only the thaw judgement asks a re-up in place"
 [ "$fail" = "0" ] && echo "check_thaw_stall_check_wiring: OK"
 exit "$fail"

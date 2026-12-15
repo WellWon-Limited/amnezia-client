@@ -34,6 +34,7 @@ const char* Action::stop = "stop";
 const char* Action::getTunnelId = "getTunnelId";
 const char* Action::getStatus = "status";
 const char* Action::rebind = "rebind"; // AVPN BUG-4 auto-heal
+const char* Action::reassert = "reassert"; // AVPN (awg-apple tribe.26): re-up in place
 
 const char* MessageKey::action = "action";
 const char* MessageKey::tunnelId = "tunnelId";
@@ -1795,6 +1796,52 @@ bool IosController::rebindTunnel()
         [tunnel release];
     });
     return true;
+}
+
+// AVPN (awg-apple tribe.26, iOS background stall 15.12): re-up in place of the live extension's session - the same
+// channel and reply discipline as rebindTunnel (retained manager + provider message, exactly-once against a deadline).
+quint64 IosController::reassertTunnel()
+{
+    if (QThread::currentThread() != thread())
+        return 0;
+    NETunnelProviderManager *tunnel = retainedCurrentTunnel();
+    if (!tunnel)
+        return 0;
+    if (tunnel.connection.status != NEVPNStatusConnected) {
+        [tunnel release];
+        return 0;
+    }
+    NSString *actionKey = [NSString stringWithUTF8String:MessageKey::action];
+    NSString *actionValue = [NSString stringWithUTF8String:Action::reassert];
+    NSString *tunnelIdKey = [NSString stringWithUTF8String:MessageKey::tunnelId];
+    NSString *tunnelIdValue = !m_tunnelId.isEmpty() ? m_tunnelId.toNSString() : @"";
+    NSDictionary *message = @{actionKey : actionValue, tunnelIdKey : tunnelIdValue};
+    const auto finished = std::make_shared<std::atomic_bool>(false);
+    const quint64 seq = ++m_reassertSeq;
+    QTimer::singleShot(avpn_ios::nativeTimings().reassertReplyDeadlineMs, this, [this, finished, seq] {
+        if (finished->exchange(true)) return;
+        qWarning() << "IosController::reassertTunnel : no extension reply in time";
+        emit reassertFinished(seq, false, QStringLiteral("no-reply"));
+    });
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        sendVpnExtensionMessage(tunnel, message, [this, finished, seq](NSDictionary *response) {
+            id reassert = response[@"reassert"];
+            id reason = response[@"reason"];
+            const bool hasKey = [reassert isKindOfClass:[NSString class]];
+            const bool performed = avpn_ios::reassertPerformed(
+                response != nil, hasKey, hasKey ? std::string([(NSString *)reassert UTF8String] ?: "") : std::string());
+            const QString detail = hasKey ? QString::fromNSString((NSString *)reassert)
+                                   + ([reason isKindOfClass:[NSString class]] ? QLatin1Char('/') + QString::fromNSString((NSString *)reason) : QString())
+                                 : response ? QStringLiteral("unknown") : QStringLiteral("no-reply");
+            QMetaObject::invokeMethod(this, [this, finished, performed, detail, seq] {
+                if (finished->exchange(true)) return;
+                qInfo() << "IosController::reassertTunnel : extension replied" << detail << "performed" << performed;
+                emit reassertFinished(seq, performed, detail);
+            }, Qt::QueuedConnection);
+        });
+        [tunnel release];
+    });
+    return seq;
 }
 
 void IosController::vpnStatusDidChange(void *pNotification)
