@@ -9,8 +9,9 @@ import Foundation
 // state a terminal lease answer already leaves the tunnel in (decision E).
 //
 // Applies only to a session whose saved profile says `tribeSessionMetadata.keep_tunnel = 1` (own Xray, written by the
-// app at connect while features.ios_on_demand_xray is on). Without the key every decision here equals build 146:
-// `next(keepTunnel: false, ...)` is XrayRoamRestart.next for every input.
+// app at connect while features.ios_on_demand_xray is on) or, from build 154, `keep_tunnel_upstream = 1` on a provider
+// session (written while features.ios_on_demand_upstream is on; keepTunnelUpstream). Without the key every decision
+// here equals build 146: `next(keepTunnel: false, ...)` is XrayRoamRestart.next for every input.
 //
 // Pure (Foundation only): the rules, the numbers and the ledger. The restart itself is XrayRoamDriver, the
 // orchestration XrayCoreRecoveryEngine (XraySocketCallbackLifecycle.swift) - the provider and the host test run the
@@ -152,11 +153,28 @@ enum XrayStartOutcome {
 }
 
 enum XrayCoreRecovery {
-    /// The profile's key: an own Xray session whose extension keeps the tunnel. A provider session never qualifies,
-    /// whatever its metadata says.
+    /// The profile's key: an own Xray session whose extension keeps the tunnel (`keep_tunnel`). A provider session
+    /// qualifies only by its own key (build 154, keepTunnelUpstream) - never by `keep_tunnel`, whatever its metadata says.
     static func keepTunnel(metadata: [String: Any]) -> Bool {
-        guard metadata["upstream"] == nil else { return false }
+        guard metadata["upstream"] == nil else { return keepTunnelUpstream(metadata: metadata) }
         return (metadata["keep_tunnel"] as? NSNumber)?.intValue == 1
+    }
+
+    /// Build 154 (features.ios_on_demand_upstream, off by default; CONNECT-INVARIANTS §31 p. 14): a provider session
+    /// whose profile says `keep_tunnel_upstream = 1` (written by the app at connect while the switch is on) keeps its
+    /// tunnel like a keep-tunnel own Xray session, keeps its seat over a stop by the system and may be started by iOS
+    /// from its saved lease (UpstreamOsStart.resume). Without the key: build 153 on every path.
+    static func keepTunnelUpstream(metadata: [String: Any]) -> Bool {
+        guard metadata["upstream"] != nil else { return false }
+        return (metadata["keep_tunnel_upstream"] as? NSNumber)?.intValue == 1
+    }
+
+    /// Build 154: whether a stop of a session releases its seat. Every intentional stop does (the person, the app, another
+    /// VPN, the profile disabled or removed); a stop by the system (reason 17, sleep, no network, app update, ...)
+    /// of a keep-upstream session keeps it - iOS starts the profile again and the next extension goes on with the
+    /// lease (the server frees the seat at its TTL if nobody comes back).
+    static func releasesSeatOnStop(intentional: Bool, keepUpstream: Bool) -> Bool {
+        intentional || !keepUpstream
     }
 
     /// What follows a start of the core inside the session. `attempt` (1 = the first start of this run) decides

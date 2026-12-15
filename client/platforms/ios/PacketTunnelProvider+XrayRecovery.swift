@@ -54,7 +54,12 @@ extension PacketTunnelProvider {
         XrayCoreRecoveryEngine.Ops(
             // Both halves of the restart present the ticket of the tunnel session they belong to: the stop and
             // the start move the generation only while that session is the current one and its stop has not begun.
-            stopCore: { [weak self] in self?.stopXray(restartOf: tunnel) { } },
+            // AVPN (build 154): a keep-upstream session's meter keeps the bytes of the core being stopped (as the
+            // restart of a session without the key does, PacketTunnelProvider.swift); nothing for any other session.
+            stopCore: { [weak self] in
+                self?.noteUpstreamBytesBeforeCoreRestart()
+                self?.stopXray(restartOf: tunnel) { }
+            },
             startCore: { [weak self] done in
                 guard let self else { done(XrayErrors.supersededSession); return }
                 self.startXray(preservingCounters: true, restartOf: tunnel, completionHandler: done)

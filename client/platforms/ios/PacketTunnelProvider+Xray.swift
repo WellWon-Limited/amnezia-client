@@ -249,14 +249,18 @@ extension PacketTunnelProvider {
         // AVPN (upstream nodes): what this start is (PacketTunnelProvider+Upstream.swift). A core restart
         // inside the session keeps the renewer it has; a broken lease fails the start - provider traffic
         // never runs unaccounted.
-        let upstreamPlan: UpstreamStartPlan = preservingCounters ? .none : upstreamStartPlan()
+        var upstreamPlan: UpstreamStartPlan = preservingCounters ? .none : upstreamStartPlan()
         // AVPN (build 147, P1; review F3): a provider profile started by iOS itself is refused here - before the
         // meter, the settings, the core, hev and the renewer - with any lease state (UpstreamLeaseMachine.swift).
-        if !preservingCounters, UpstreamOsStart.decide(startSource: tribeStartSource, plan: upstreamPlan) == .refuse {
+        // AVPN (build 154, features.ios_on_demand_upstream): a profile with `keep_tunnel_upstream` resumes its lease or
+        // holds instead (PacketTunnelProvider+Upstream.swift); every other profile: the rule above, unchanged.
+        let upstreamOsStart: UpstreamOsStart = preservingCounters ? .proceed : upstreamOsStartDecision(upstreamPlan)
+        if upstreamOsStart == .refuse {
             recordXrayStartFailure("provider profile started by the system: refused, connect in the app")
             report(.failed(error: XrayErrors.upstreamOsStart, settingsAppliedByThisStart: false, generation: 0))
             return
         }
+        let upstreamHoldCode = upstreamApplyOsStart(upstreamOsStart, plan: &upstreamPlan) // AVPN (build 154)
         if case .invalid(let why) = upstreamPlan {
             recordXrayStartFailure("upstream lease invalid: \(why)")
             report(.failed(error: XrayErrors.upstreamLeaseInvalid, settingsAppliedByThisStart: false, generation: 0))
@@ -343,6 +347,13 @@ extension PacketTunnelProvider {
                 self?.xrayNetworkSettingsApplied = true // in-place restarts keep the hold settings (XrayNetworkSettingsStep)
                 failed(error)
             }
+        }
+        // AVPN (build 154): a keep-upstream start iOS asked for without a live lease: hold settings, no core, answered
+        // as started (S2 above) - no loop of system starts, nothing passes the tunnel.
+        if let holdCode = upstreamHoldCode {
+            upstreamEnterStartHold(code: holdCode)
+            fail(XrayErrors.upstreamOsStart)
+            return
         }
         // AVPN (device verification builds only; nil in every other build): an injected failure of an in-place
         // restart, and of a start asked by iOS before its settings.
@@ -499,6 +510,9 @@ extension PacketTunnelProvider {
                         // AVPN (upstream nodes): core and hev run - the lease owner starts (a core
                         // restart on an uplink change keeps the renewer it has).
                         if error == nil && !preservingCounters { self.attachUpstreamRenewer(upstreamPlan) }
+                        // AVPN (build 154): a resumed lease whose first start failed after its settings (answered as
+                        // started, recovered in place) gets its renewer with the core that came up.
+                        if error == nil && preservingCounters { self.attachOwedUpstreamRenewer() }
                         if let error { failed(error) } else { report(.started) } // AVPN (build 147): the outcome
                     }
                 }

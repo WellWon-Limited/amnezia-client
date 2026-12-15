@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit // UpstreamResumePoint.leaseRef only
 
 // AVPN upstream nodes (plan provider-pool, release A, lane L3): the seat lease of one upstream session
 // as a pure state machine - the Swift twin of client/core/serviceEngine/UpstreamLeaseMachine.h (the
@@ -88,6 +89,9 @@ struct UpstreamRenewal: Equatable {
     var configChanged = false
     var appliedBytes: Int64 = 0
     var shadowBytes: Int64 = 0
+    // Contract 1.32.0 (additive, optional): the renewal brought back a lease that had passed its TTL unreplaced. Only told
+    // in the log - a granted renewal is a granted renewal, revived or not; a server without the field never sends it.
+    var revived = false
 }
 
 struct UpstreamMeter: Equatable {
@@ -283,7 +287,11 @@ struct UpstreamLeaseMachine {
     // = now + expires_in_ms (the server's own expires_at is not in the envelope: the first renewal
     // answer anchors the server clock). No LeaseReady/RestartByteCounters: the owner's counters already
     // start at tunnel bring-up, and bytes carried before a late hand-over belong to the first report.
-    mutating func adopt(lease: UpstreamLeaseEnvelope, profileId: String, nowMs: Int64) -> UpstreamLeaseStep {
+    // Build 154 (features.ios_on_demand_upstream): `renewDueNow` = a lease resumed by a start of the extension that iOS
+    // asked for (UpstreamOsStart.resume): its first renewal goes at once - the lease may have run out while no extension
+    // ran, and only the server's answer says whether the seat is still this session's. false = as before.
+    mutating func adopt(lease: UpstreamLeaseEnvelope, profileId: String, nowMs: Int64,
+                        renewDueNow: Bool = false) -> UpstreamLeaseStep {
         var s = UpstreamLeaseStep()
         if busy && phase != .provisional { return s }
         reset()
@@ -302,7 +310,7 @@ struct UpstreamLeaseMachine {
         anchorLocalMs = now + max(0, min(lease.expiresInMs, maxMs))
         hasServerAnchor = false
         deadlineMs = anchorLocalMs
-        nextRenewMs = now + renewDelayMs(lease.renewAfterS)
+        nextRenewMs = renewDueNow ? now : now + renewDelayMs(lease.renewAfterS)
         retryAtMs = 0
         failures = 0
         expiryAttempted = false
@@ -689,10 +697,120 @@ struct UpstreamLeaseMachine {
 enum UpstreamOsStart: Equatable {
     case proceed
     case refuse
+    // Build 154 (features.ios_on_demand_upstream; CONNECT-INVARIANTS §31 p. 14): a profile with `keep_tunnel_upstream`
+    // started by iOS (its On-Demand rule after a system stop or a dead extension process) continues the lease of the
+    // session it belongs to - the saved envelope with the seq, epoch and deadline the extension last recorded for it
+    // (UpstreamResumePoint); its first renewal goes at once and the server's answer decides (granted - the session
+    // goes on; lease_gone or another terminal code - the core stops, the tunnel holds: decision E).
+    case resume(UpstreamLeaseEnvelope)
+    // ...and without a live point of that very lease (an intentional stop released the seat, a terminal answer ended
+    // it, another start replaced the profile's session, a provisional start never had an envelope): no core, hold
+    // settings - full capture, nothing passes - and the start answered as started, so iOS does not start it again and
+    // again. `code` goes into the status reply as the terminal code; the app leaves the node when it reads it.
+    case hold(code: String)
 
+    // The rule of build 153 (also the rule of every profile without `keep_tunnel_upstream`).
     static func decide(startSource: String?, plan: UpstreamStartPlan) -> UpstreamOsStart {
         guard startSource == nil else { return .proceed }
         if case .none = plan { return .proceed } // AWG, own Xray: nothing of the upstream lane applies
         return .refuse
     }
+
+    static let holdCodeNoResume = "resume_unavailable"
+
+    // `keepUpstream` = the profile's `keep_tunnel_upstream` (XrayCoreRecovery.keepTunnelUpstream); `point` = the
+    // extension's record (nil = none or unreadable); `configurationGeneration` = `generation` of the profile's
+    // metadata (a fresh UUID per start by the app). Without the key: the rule above, exactly.
+    static func decide(startSource: String?, plan: UpstreamStartPlan, keepUpstream: Bool,
+                       point: UpstreamResumePoint?, configurationGeneration: String, nowUtcMs: Int64) -> UpstreamOsStart {
+        let base = decide(startSource: startSource, plan: plan)
+        guard keepUpstream, base == .refuse else { return base }
+        guard let point, !configurationGeneration.isEmpty, point.configurationGeneration == configurationGeneration else {
+            return .hold(code: holdCodeNoResume)
+        }
+        if let terminal = point.terminalCode { return .hold(code: terminal.isEmpty ? holdCodeNoResume : terminal) }
+        guard case .active(let profileId, var lease) = plan, point.profileId == profileId,
+              point.leaseRef == UpstreamResumePoint.leaseRef(lease.leaseId) else {
+            return .hold(code: holdCodeNoResume)
+        }
+        lease.seq = max(lease.seq, point.seq)
+        if point.epoch > 0 { lease.epoch = point.epoch }
+        lease.expiresInMs = max(0, point.deadlineUtcMs - nowUtcMs)
+        return .resume(lease)
+    }
+}
+
+// Build 154 (features.ios_on_demand_upstream; CONNECT-INVARIANTS §31 p. 14): what a keep-upstream session's extension
+// records of its lease so that the NEXT process of the extension, started by iOS, can go on with it. The file
+// TribeUpstreamResume.json in the App Group container, written only by the extension. It holds less than the
+// extension already holds: no renew token, no lease id (only the first 16 hex of the id's SHA-256, to tell the lease
+// of the profile's envelope from another one), no config. Cleared by every intentional stop (the seat is released
+// then); a stop by the system keeps it.
+struct UpstreamResumePoint: Equatable {
+    static let fileName = "TribeUpstreamResume.json"
+    static let schema = 1
+
+    var configurationGeneration = ""  // `generation` of the profile's metadata
+    var profileId = ""
+    var leaseRef = ""
+    var seq: Int64 = 0                // the last seq the server accepted
+    var epoch: Int64 = 0              // the accounting epoch in force
+    var deadlineUtcMs: Int64 = 0      // wall-clock estimate of the lease's end, at the last record
+    var terminalCode: String?         // nil = live; a terminal answer ended the lease (the next start holds)
+
+    static func leaseRef(_ leaseId: String) -> String {
+        SHA256.hash(data: Data(leaseId.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    var dictionary: [String: Any] {
+        var d: [String: Any] = ["schema_version": Self.schema, "configuration_generation": configurationGeneration,
+                                "profile_id": profileId, "lease_ref": leaseRef, "seq": seq, "epoch": epoch,
+                                "deadline_utc_ms": deadlineUtcMs]
+        if let terminalCode { d["terminal"] = terminalCode }
+        return d
+    }
+
+    // nil = no record, another schema, or a field missing or of the wrong type: never resumed from.
+    init?(dictionary d: [String: Any]) {
+        guard UpstreamLeaseWire.jsonInt(d["schema_version"], 1, 1) == Int64(Self.schema),
+              let generation = d["configuration_generation"] as? String, !generation.isEmpty,
+              let profileId = d["profile_id"] as? String, !profileId.isEmpty,
+              let leaseRef = d["lease_ref"] as? String, leaseRef.count == 16,
+              let seq = UpstreamLeaseWire.jsonInt(d["seq"], 0, UpstreamLeaseWire.maxInteger),
+              let epoch = UpstreamLeaseWire.jsonInt(d["epoch"], 0, UpstreamLeaseWire.maxInteger),
+              let deadline = UpstreamLeaseWire.jsonInt(d["deadline_utc_ms"], 0, UpstreamLeaseWire.maxInteger) else {
+            return nil
+        }
+        let terminal = d["terminal"]
+        if !UpstreamLeaseWire.isAbsent(terminal) {
+            guard let code = terminal as? String else { return nil }
+            terminalCode = code
+        }
+        configurationGeneration = generation
+        self.profileId = profileId
+        self.leaseRef = leaseRef
+        self.seq = seq
+        self.epoch = epoch
+        deadlineUtcMs = deadline
+    }
+
+    init(configurationGeneration: String, profileId: String, progress: UpstreamLeaseProgress, nowUtcMs: Int64) {
+        self.configurationGeneration = configurationGeneration
+        self.profileId = profileId
+        leaseRef = Self.leaseRef(progress.leaseId)
+        seq = progress.seq
+        epoch = progress.epoch
+        deadlineUtcMs = nowUtcMs + max(0, progress.expiresInMs)
+        terminalCode = progress.terminalCode
+    }
+}
+
+// The renewer's view of its lease after an adopt, a granted renewal or a terminal answer (UpstreamLeaseRenewer
+// .onProgress). In memory only; the provider turns it into an UpstreamResumePoint.
+struct UpstreamLeaseProgress: Equatable {
+    var leaseId = ""
+    var seq: Int64 = 0
+    var epoch: Int64 = 0
+    var expiresInMs: Int64 = 0
+    var terminalCode: String?
 }

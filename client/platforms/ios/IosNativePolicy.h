@@ -382,7 +382,10 @@ inline bool localStopSupersededByNewSession(const LocalStopInfo &stop, bool obse
 // Build 147 (plan ios-ondemand-xray, CONNECT-INVARIANTS §27): the rule is armed only for a session that is
 // proven to work AND that the saved profile alone can bring back - onDemandEarned() below. An own Xray
 // session qualifies once its extension keeps the tunnel (`keep_tunnel` in the profile metadata, written
-// at connect while features.ios_on_demand_xray is on); a provider (upstream) session never does.
+// at connect while features.ios_on_demand_xray is on). A provider (upstream) session qualifies only by its own key
+// (build 154, features.ios_on_demand_upstream, off by default: `keep_tunnel_upstream` written at connect while the
+// switch is on) once its extension says it can resume the lease after a stop by the system (`upstream_resume` in
+// the status reply); without the switch or the key it never does - the rule of build 153.
 inline bool shouldStartOnDemandArm(bool haveTunnel, bool sessionConnected, bool sessionEarned,
                                    bool localStopRequested, bool changePending)
 {
@@ -403,6 +406,9 @@ inline std::string configurationGenerationOf(const std::string &configurationGen
 //   WireGuard (AmneziaWG / WireGuard): a confirmed handshake - as since build 129.
 //   Xray (own node): data through the exit (the facade's dataFlowing level, §29), noted for the profile
 //     that is current now, the server switch on now, `keep_tunnel` in the profile, not a provider session.
+//   Xray (provider node, build 154): the same data proof, features.ios_on_demand_upstream on now,
+//     `keep_tunnel_upstream` in the profile and the extension's `upstream_resume` (an extension of build 153
+//     never says it, so a new app over an old extension never arms a provider session).
 //   Other (OpenVPN, SSXray): never.
 enum class OnDemandProto { WireGuard, Xray, Other };
 struct OnDemandSessionFacts {
@@ -411,6 +417,9 @@ struct OnDemandSessionFacts {
     bool xrayFlagOn = false;          // features.ios_on_demand_xray, read when the facts are taken (never cached)
     bool keepTunnel = false;          // profile metadata: keep_tunnel = 1
     bool upstream = false;            // profile metadata: a provider (upstream) session
+    bool upstreamFlagOn = false;      // features.ios_on_demand_upstream, read when the facts are taken (never cached)
+    bool keepTunnelUpstream = false;  // profile metadata: keep_tunnel_upstream = 1 (build 154)
+    bool upstreamResumeReady = false; // the extension's last status reply: upstream_resume = true (build 154)
     bool dataProven = false;          // Xray: the facade says data flows through the exit (a level)
     std::string provenGeneration;     // configuration generation the proof was noted for
     std::string sessionGeneration;    // configuration generation of the current profile
@@ -423,9 +432,14 @@ inline const char *onDemandSkipReason(const OnDemandSessionFacts &f)
     case OnDemandProto::WireGuard:
         return f.handshakeConfirmed ? "" : "not_proven";
     case OnDemandProto::Xray:
-        if (f.upstream) return "upstream";
-        if (!f.xrayFlagOn) return "flag_off";
-        if (!f.keepTunnel) return "no_keep_tunnel";
+        if (f.upstream) {
+            // Build 154: without the switch or the key - the rule of build 153, reason and all.
+            if (!f.upstreamFlagOn || !f.keepTunnelUpstream) return "upstream";
+            if (!f.upstreamResumeReady) return "upstream_no_resume";
+        } else {
+            if (!f.xrayFlagOn) return "flag_off";
+            if (!f.keepTunnel) return "no_keep_tunnel";
+        }
         if (!f.dataProven) return "not_proven";
         if (f.provenGeneration.empty() || f.provenGeneration != f.sessionGeneration) return "stale_proof";
         return "";
@@ -440,10 +454,19 @@ inline bool onDemandEarned(const OnDemandSessionFacts &f)
     return onDemandSkipReason(f)[0] == '\0';
 }
 
+// An Xray session whose profile may ever be armed (its extension keeps the tunnel): an own one with
+// `keep_tunnel`, a provider one with the switch on and `keep_tunnel_upstream` (build 154). The proof and the
+// extension's word on the resume are waited for (IosBackgroundArm), the profile's key is not.
+inline bool xrayOnDemandCapable(const OnDemandSessionFacts &f)
+{
+    if (f.proto != OnDemandProto::Xray) return false;
+    return f.upstream ? f.upstreamFlagOn && f.keepTunnelUpstream : f.keepTunnel;
+}
+
 // The profile a FRESH load returned: the rule is saved only onto the profile that earned it - of the
 // transport whose proof started this arming (`earnedBy`). A WireGuard profile is eligible for a handshake
-// proof, as before; an Xray profile for a data proof only, with `keep_tunnel`, without `upstream` and with
-// the very configuration generation the proof was noted for (a replacement by the app itself is already
+// proof, as before; an Xray profile for a data proof only, with `keep_tunnel` (a provider profile: with
+// `keep_tunnel_upstream` instead, build 154) and with the very configuration generation the proof was noted for (a replacement by the app itself is already
 // refused by the operation check of decideOnDemandArm). Review round 2 (F5): the transport was not asked,
 // so an Xray session's data proof could arm a WireGuard profile found by the fresh load - one that had
 // shown no handshake.
@@ -453,14 +476,15 @@ struct FreshProfile {
     bool hasWireGuard = false;
     bool keepTunnel = false;
     bool upstream = false;
+    bool keepTunnelUpstream = false; // build 154: keep_tunnel_upstream = 1
     std::string generation;
 };
 inline bool freshProfileOnDemandEligible(const FreshProfile &p, OnDemandProto earnedBy,
                                          const std::string &provenGeneration)
 {
     if (p.hasXray)
-        return earnedBy == OnDemandProto::Xray && p.keepTunnel && !p.upstream && !p.generation.empty()
-               && p.generation == provenGeneration;
+        return earnedBy == OnDemandProto::Xray && (p.upstream ? p.keepTunnelUpstream : p.keepTunnel)
+               && !p.generation.empty() && p.generation == provenGeneration;
     if (p.hasOpenVpn) return false;
     return earnedBy == OnDemandProto::WireGuard && p.hasWireGuard;
 }

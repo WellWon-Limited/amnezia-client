@@ -200,7 +200,27 @@ private func testGateAndAnswers() {
     expect(!XrayCoreRecovery.keepTunnel(metadata: ["keep_tunnel": NSNumber(value: 0)]), "keep_tunnel = 0")
     expect(!XrayCoreRecovery.keepTunnel(metadata: ["keep_tunnel": "1"]), "a string is not the key")
     expect(!XrayCoreRecovery.keepTunnel(metadata: ["keep_tunnel": NSNumber(value: 1), "upstream": NSNumber(value: 1)]),
-           "a provider session never keeps the tunnel, whatever its metadata says")
+           "a provider session never keeps the tunnel by the own-node key")
+    // Build 154: a provider session by its own key only; the key on an own session means nothing.
+    let provider: [String: Any] = ["upstream": NSNumber(value: 1), "keep_tunnel_upstream": NSNumber(value: 1)]
+    expect(XrayCoreRecovery.keepTunnelUpstream(metadata: provider) && XrayCoreRecovery.keepTunnel(metadata: provider),
+           "a keep-upstream provider session keeps the tunnel")
+    expect(!XrayCoreRecovery.keepTunnelUpstream(metadata: ["upstream": NSNumber(value: 1)]) &&
+           !XrayCoreRecovery.keepTunnel(metadata: ["upstream": NSNumber(value: 1)]), "a provider session without the key: build 153")
+    expect(!XrayCoreRecovery.keepTunnelUpstream(metadata: ["upstream": NSNumber(value: 1), "keep_tunnel_upstream": NSNumber(value: 0)]),
+           "keep_tunnel_upstream = 0")
+    expect(!XrayCoreRecovery.keepTunnelUpstream(metadata: ["upstream": NSNumber(value: 1), "keep_tunnel_upstream": "1"]),
+           "a string is not the key")
+    expect(!XrayCoreRecovery.keepTunnelUpstream(metadata: ["keep_tunnel_upstream": NSNumber(value: 1)]) &&
+           !XrayCoreRecovery.keepTunnel(metadata: ["keep_tunnel_upstream": NSNumber(value: 1)]),
+           "the provider key on an own session keeps nothing")
+    let upJson = try! JSONSerialization.jsonObject(with: Data("{\"upstream\":1,\"keep_tunnel_upstream\":1}".utf8)) as! [String: Any]
+    expect(XrayCoreRecovery.keepTunnelUpstream(metadata: upJson), "the provider key as JSON")
+    // Build 154: every intentional stop releases the seat; a stop by the system keeps it only with the key.
+    expect(XrayCoreRecovery.releasesSeatOnStop(intentional: true, keepUpstream: true), "intentional, key: released")
+    expect(XrayCoreRecovery.releasesSeatOnStop(intentional: true, keepUpstream: false), "intentional, no key: released")
+    expect(XrayCoreRecovery.releasesSeatOnStop(intentional: false, keepUpstream: false), "system stop, no key: released (build 153)")
+    expect(!XrayCoreRecovery.releasesSeatOnStop(intentional: false, keepUpstream: true), "system stop, key: the seat is kept")
     // As the profile hands it over: JSON through NSDictionary.
     let json = try! JSONSerialization.jsonObject(with: Data("{\"schema_version\":1,\"keep_tunnel\":1}".utf8)) as! [String: Any]
     expect(XrayCoreRecovery.keepTunnel(metadata: json), "the key as JSON")

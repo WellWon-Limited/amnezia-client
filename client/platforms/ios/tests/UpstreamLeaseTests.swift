@@ -1108,6 +1108,186 @@ private func testOsStartOfProviderProfile() {
     }
 }
 
+// MARK: - build 154 (features.ios_on_demand_upstream): resume of a provider lease after a stop by the system
+
+private func resumePoint(generation: String = "cfg-1", profileId: String = "p1", leaseId: String = kLease, seq: Int64 = 9,
+                         epoch: Int64 = 8, deadline: Int64 = kS0 + 600_000, terminal: String? = nil) -> UpstreamResumePoint {
+    var p = UpstreamResumePoint(configurationGeneration: generation, profileId: profileId,
+                                progress: UpstreamLeaseProgress(leaseId: leaseId, seq: seq, epoch: epoch, expiresInMs: 0,
+                                                                terminalCode: terminal),
+                                nowUtcMs: 0)
+    p.deadlineUtcMs = deadline
+    return p
+}
+
+private func testOsStartResumeDecision() {
+    let active: UpstreamStartPlan = .active(profileId: "p1", lease: lease(seq: 5, epoch: 7))
+    let plans: [(String, UpstreamStartPlan)] = [("none", .none), ("pending", .pending(profileId: "p1")), ("active", active),
+                                                ("invalid", .invalid(why: "x"))]
+    // Without the key: the rule of build 153, whatever the point says.
+    for (name, plan) in plans {
+        for source in [nil, "app", "app_cold", ""] as [String?] {
+            expect(UpstreamOsStart.decide(startSource: source, plan: plan, keepUpstream: false, point: resumePoint(),
+                                          configurationGeneration: "cfg-1", nowUtcMs: kS0)
+                   == UpstreamOsStart.decide(startSource: source, plan: plan), "no key = build 153 (\(name), \(source ?? "os"))")
+        }
+        // With the key, a start that names its source is never touched.
+        for source in ["app", "app_cold", "siri", ""] {
+            expect(UpstreamOsStart.decide(startSource: source, plan: plan, keepUpstream: true, point: nil,
+                                          configurationGeneration: "cfg-1", nowUtcMs: kS0) == .proceed,
+                   "a named start proceeds with the key (\(name), \(source))")
+        }
+    }
+    expect(UpstreamOsStart.decide(startSource: nil, plan: .none, keepUpstream: true, point: resumePoint(),
+                                  configurationGeneration: "cfg-1", nowUtcMs: kS0) == .proceed, "an own session proceeds")
+    // With the key, a start by iOS: resume the very lease from the point.
+    var expected = lease(seq: 9, epoch: 8)
+    expected.expiresInMs = 600_000
+    expect(UpstreamOsStart.decide(startSource: nil, plan: active, keepUpstream: true, point: resumePoint(),
+                                  configurationGeneration: "cfg-1", nowUtcMs: kS0) == .resume(expected),
+           "resume: seq and epoch of the point, the deadline from the wall clock")
+    // The point is behind the envelope (cannot happen, but never go back): the larger seq; epoch 0 keeps the envelope's.
+    var behind = lease(seq: 5, epoch: 7)
+    behind.expiresInMs = 0
+    expect(UpstreamOsStart.decide(startSource: nil, plan: active, keepUpstream: true,
+                                  point: resumePoint(seq: 2, epoch: 0, deadline: kS0 - 1),
+                                  configurationGeneration: "cfg-1", nowUtcMs: kS0) == .resume(behind),
+           "seq never goes back; a past deadline resumes with 0 ms left (the server decides)")
+    let hold = UpstreamOsStart.hold(code: UpstreamOsStart.holdCodeNoResume)
+    let holds: [(String, UpstreamStartPlan, UpstreamResumePoint?, String, UpstreamOsStart)] = [
+        ("no point (an intentional stop cleared it)", active, nil, "cfg-1", hold),
+        ("the point of another start of the app", active, resumePoint(generation: "cfg-0"), "cfg-1", hold),
+        ("a profile without a generation", active, resumePoint(), "", hold),
+        ("the point of another profile", active, resumePoint(profileId: "p2"), "cfg-1", hold),
+        ("the point of another lease", active, resumePoint(leaseId: "leaseBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"), "cfg-1", hold),
+        ("a provisional start", .pending(profileId: "p1"), resumePoint(), "cfg-1", hold),
+        ("an invalid envelope", .invalid(why: "x"), resumePoint(), "cfg-1", hold),
+        ("a lease a terminal answer ended", active, resumePoint(terminal: "lease_gone"), "cfg-1", .hold(code: "lease_gone")),
+        ("over quota", active, resumePoint(terminal: "over_quota"), "cfg-1", .hold(code: "over_quota")),
+        ("an empty terminal code", active, resumePoint(terminal: ""), "cfg-1", hold),
+    ]
+    for (name, plan, point, generation, want) in holds {
+        expect(UpstreamOsStart.decide(startSource: nil, plan: plan, keepUpstream: true, point: point,
+                                      configurationGeneration: generation, nowUtcMs: kS0) == want, "hold: \(name)")
+    }
+}
+
+private func testResumePointRecord() {
+    let p = UpstreamResumePoint(configurationGeneration: "cfg-1", profileId: "p1",
+                                progress: UpstreamLeaseProgress(leaseId: kLease, seq: 9, epoch: 8, expiresInMs: 600_000,
+                                                                terminalCode: nil),
+                                nowUtcMs: kS0)
+    expect(p.deadlineUtcMs == kS0 + 600_000 && p.leaseRef.count == 16 && p.leaseRef == UpstreamResumePoint.leaseRef(kLease),
+           "point from progress")
+    expect(UpstreamResumePoint.leaseRef(kLease) != UpstreamResumePoint.leaseRef(kLease + "B"), "the ref tells leases apart")
+    let d = p.dictionary
+    expect(Set(d.keys) == ["schema_version", "configuration_generation", "profile_id", "lease_ref", "seq", "epoch",
+                           "deadline_utc_ms"], "the record holds no token, lease id, api base or config: \(d.keys.sorted())")
+    let text = canonical(d)
+    expect(!text.contains(kLease) && !text.contains("tlr1") && !text.contains("example.net"), "no secret in the record")
+    // Round trip through JSON as the file is written and read.
+    let data = try! JSONSerialization.data(withJSONObject: d)
+    let back = UpstreamResumePoint(dictionary: try! JSONSerialization.jsonObject(with: data) as! [String: Any])
+    expect(back == p, "round trip")
+    var ended = p
+    ended.terminalCode = "lease_gone"
+    expect(UpstreamResumePoint(dictionary: ended.dictionary) == ended && str(ended.dictionary["terminal"]) == "lease_gone",
+           "terminal round trip")
+    // Rejected: another schema, a missing or mistyped field - never resumed from.
+    var bad = d; bad["schema_version"] = 2
+    expect(UpstreamResumePoint(dictionary: bad) == nil, "schema 2")
+    for key in ["configuration_generation", "profile_id", "lease_ref", "seq", "epoch", "deadline_utc_ms", "schema_version"] {
+        var missing = d; missing.removeValue(forKey: key)
+        expect(UpstreamResumePoint(dictionary: missing) == nil, "missing \(key)")
+    }
+    bad = d; bad["lease_ref"] = "abc"
+    expect(UpstreamResumePoint(dictionary: bad) == nil, "short lease_ref")
+    bad = d; bad["seq"] = "9"
+    expect(UpstreamResumePoint(dictionary: bad) == nil, "seq as a string")
+    bad = d; bad["seq"] = -1
+    expect(UpstreamResumePoint(dictionary: bad) == nil, "negative seq")
+    bad = d; bad["configuration_generation"] = ""
+    expect(UpstreamResumePoint(dictionary: bad) == nil, "empty generation")
+    bad = d; bad["terminal"] = 5
+    expect(UpstreamResumePoint(dictionary: bad) == nil, "terminal of the wrong type")
+    bad = d; bad["terminal"] = NSNull()
+    expect(UpstreamResumePoint(dictionary: bad) == p, "terminal null = live")
+}
+
+private func testAdoptRenewDueNowAndRevived() {
+    var m = UpstreamLeaseMachine(expiryPolicy: .renewUntilGone)
+    var s = m.adopt(lease: lease(expiresIn: 0), profileId: "3f9c2a7b1d4e8f60", nowMs: kT, renewDueNow: true)
+    expect(s.actions.isEmpty && s.wakeAtMs == kT, "a resumed lease: the first renewal is due at once, got \(s.wakeAtMs)")
+    s = m.tick(nowMs: kT)
+    expect(s.find(.sendRenew)?.meter.seq == 6, "renewal sent at once with the next seq")
+    var m2 = UpstreamLeaseMachine(expiryPolicy: .renewUntilGone)
+    expect(m2.adopt(lease: lease(), profileId: "p", nowMs: kT).wakeAtMs == kT + 300_000, "default: after renew_after_s")
+    // contract 1.32.0: the optional `revived` of a granted renewal - absent or of the wrong type = false, never a failure.
+    let base = renewBody(seq: 6)
+    let plain = UpstreamLeaseWire.classifyRenewReply(httpStatus: 200, body: Data(base.utf8))
+    expect(plain.kind == .granted && !plain.renewal.revived, "today's answer: not revived")
+    let rev = UpstreamLeaseWire.classifyRenewReply(httpStatus: 200, body: Data(base.replacingOccurrences(of: "{", with: #"{"revived":true,"#).utf8))
+    expect(rev.kind == .granted && rev.renewal.revived && rev.renewal.seq == 6, "revived: true")
+    let odd = UpstreamLeaseWire.classifyRenewReply(httpStatus: 200, body: Data(base.replacingOccurrences(of: "{", with: #"{"revived":"yes","#).utf8))
+    expect(odd.kind == .granted && !odd.renewal.revived, "revived of the wrong type is ignored")
+    let off = UpstreamLeaseWire.classifyRenewReply(httpStatus: 200, body: Data(base.replacingOccurrences(of: "{", with: #"{"revived":false,"#).utf8))
+    expect(off.kind == .granted && !off.renewal.revived, "revived: false")
+}
+
+private final class ProgressLog {
+    private let lock = NSLock()
+    private var items: [UpstreamLeaseProgress] = []
+    func add(_ p: UpstreamLeaseProgress) { lock.lock(); items.append(p); lock.unlock() }
+    var all: [UpstreamLeaseProgress] { lock.lock(); defer { lock.unlock() }; return items }
+}
+
+private func testRenewerProgress() {
+    let transport = FakeTransport(), clock = TestClock(), bytes = Bytes()
+    let log = ProgressLog()
+    let renewer = makeRenewer(transport, clock, bytes)
+    renewer.onProgress = { log.add($0) }
+    renewer.startActive(lease: lease(seq: 5, epoch: 7))
+    renewer.drainProgress()
+    expect(log.all == [UpstreamLeaseProgress(leaseId: kLease, seq: 5, epoch: 7, expiresInMs: 900_000, terminalCode: nil)],
+           "adopt reports the lease \(log.all)")
+    clock.advance(300_000)
+    renewer.fireForTest() // a transport failure: nothing reported
+    renewer.drainForTest()
+    renewer.drainProgress()
+    expect(log.all.count == 1, "a failed renewal reports nothing")
+    clock.advance(15_000)
+    transport.answer(200, renewBody(seq: 6, epoch: 8))
+    renewer.fireForTest()
+    renewer.drainForTest()
+    renewer.drainProgress()
+    expect(log.all.count == 2 && log.all.last?.seq == 6 && log.all.last?.epoch == 8 && log.all.last?.terminalCode == nil,
+           "a granted renewal reports the new seq and epoch \(log.all)")
+    clock.advance(300_000)
+    transport.answer(404, #"{"code":"lease_gone"}"#)
+    renewer.fireForTest()
+    renewer.drainForTest()
+    renewer.drainProgress()
+    expect(log.all.last?.terminalCode == "lease_gone" && log.all.last?.expiresInMs == 0, "a terminal answer reports the end \(log.all)")
+    renewer.stop()
+    // A resumed lease: due at once, reported at the adopt.
+    let t2 = FakeTransport(), log2 = ProgressLog()
+    let r2 = makeRenewer(t2, clock, bytes)
+    r2.onProgress = { log2.add($0) }
+    t2.answer(200, renewBody(seq: 10))
+    r2.startActive(lease: lease(seq: 9, epoch: 7, expiresIn: 0), renewDueNow: true)
+    r2.fireForTest()
+    r2.drainForTest()
+    r2.drainProgress()
+    expect(t2.snapshot.count == 1 && t2.snapshot.first?.body.contains(#""seq":10"#) == true, "a resumed lease renews at once")
+    expect(log2.all.count == 2 && log2.all.last?.seq == 10, "adopt + renewal reported \(log2.all)")
+    r2.stop()
+    // Nobody listening (every session without the key): nothing to drain, nothing breaks.
+    let r3 = makeRenewer(FakeTransport(), clock, bytes)
+    r3.startActive(lease: lease())
+    r3.drainProgress()
+    r3.stop()
+}
+
 @main
 struct UpstreamLeaseTestsMain {
     static func main() {
@@ -1139,6 +1319,10 @@ struct UpstreamLeaseTestsMain {
         testReleaseAfterTerminalRenewal()
         testTerminalMemoAfterRenewerGone()
         testOsStartOfProviderProfile()
+        testOsStartResumeDecision()
+        testResumePointRecord()
+        testAdoptRenewDueNowAndRevived()
+        testRenewerProgress()
         if failures > 0 {
             fputs("Upstream lease tests: \(failures) of \(checks) checks FAILED\n", stderr)
             exit(1)
