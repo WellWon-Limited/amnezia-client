@@ -1260,6 +1260,13 @@ PageType {
                         font.pixelSize: Theme.font.micro
                         text: "999" + qsTr(" мс")
                     }
+                    TextMetrics {
+                        id: minNameMetrics
+                        font.family: Theme.font.display
+                        font.weight: Theme.font.wBold
+                        font.pixelSize: Theme.font.bodyS
+                        text: nodeName.text
+                    }
 
                     Item {
                         id: cluster
@@ -1276,7 +1283,9 @@ PageType {
                                             msText.visible ? msText.implicitWidth : 0)
                             spacing: Theme.badge.stackGap
                             Item {
-                                width: sigCol.width; height: nodeName.height
+                                width: sigCol.width
+                                // Keep the bars on the first line even when the name wraps.
+                                height: nodeName.height / Math.max(1, nodeName.lineCount)
                                 LoadBars {
                                     id: topBars
                                     anchors.horizontalCenter: parent.horizontalCenter
@@ -1339,7 +1348,7 @@ PageType {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.rightMargin: scanHint.visible ? scanHint.width + Theme.space.md : 0
-                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.top: parent.top
                         spacing: Theme.badge.stackGap
                         Text {
                             id: nodeName
@@ -1350,10 +1359,13 @@ PageType {
                                   : !root.subLoadedNow ? (root.subOfflineNow ? qsTr("Нет связи с Tribe")
                                                                              : qsTr("Загружаем серверы…"))
                                   : qsTr("Умный выбор сервера")
-                            color: "white"; elide: Text.ElideRight
+                            color: "white"
                             // the tag and the bars are on this line: a long name steps down to the body size before it is
-                            // cut (device round 13, B1: «Великобритани…»); it is elided only when it is truly too long
-                            fontSizeMode: Text.HorizontalFit
+                            // cut (device round 13, B1: «Великобритани…»); a name that does not fit even at the body size wraps
+                            // onto a second line at the full heading size instead of being cut (owner rule: no cut text on Home)
+                            readonly property bool needsWrap: minNameMetrics.advanceWidth > nodeName.width
+                            fontSizeMode: needsWrap ? Text.FixedSize : Text.HorizontalFit
+                            wrapMode: needsWrap ? Text.Wrap : Text.NoWrap
                             minimumPixelSize: Theme.font.bodyS
                             font.family: Theme.font.display; font.pixelSize: Theme.font.h3; font.weight: Theme.font.wBold
                         }
@@ -1419,20 +1431,21 @@ PageType {
                                 font.family: Theme.font.mono; font.pixelSize: Theme.font.micro
                             }
                         }
-                        // The chosen server does not answer on this network (no node connected): the line has the whole text column
-                        // under the badge, not what the badge leaves on its row (device round 13, B3: «в этой сети не отве…»)
+                        // The chosen server does not answer on this network: the line has the whole text column under the badge,
+                        // not what the badge leaves on its row (device round 13, B3: «в этой сети не отве…»); without badges it
+                        // keeps clear of the signal column, and it wraps rather than being cut
                         Text {
-                            width: parent.width
+                            width: subRow.visible ? parent.width : nodeName.width
                             visible: root.curNode.hasNode && !(root.curNode.auto === true && !root.choiceElsewhere) && root.choiceFailsHere
                             text: qsTr("в этой сети не отвечает")
                             textFormat: Text.PlainText
-                            elide: Text.ElideRight
+                            wrapMode: Text.Wrap
                             color: root.slate500
                             font.family: Theme.font.mono; font.pixelSize: Theme.font.micro
                         }
                         // Let the card grow to show the full fallback warning below the badges.
                         Text {
-                            width: subRow.visible ? infoCol.width : parent.width
+                            width: subRow.visible ? infoCol.width : nodeName.width
                             visible: root.choiceElsewhere
                             text: qsTr("%1 в этой сети не отвечает").arg(String(root.curNode.choiceName || ""))
                             textFormat: Text.PlainText
