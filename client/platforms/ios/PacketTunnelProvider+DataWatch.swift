@@ -97,11 +97,8 @@ extension PacketTunnelProvider {
     /// The adapter's question during an in-place switch (asked on its work queue).
     func tribeSwitchConfiguration(_ nodeId: String) -> TunnelConfiguration? {
         var configuration: TunnelConfiguration?
-        guard tribeDataWatch.switchTarget(nodeId, prepare: { target in
-            switch target {
-            case .home: configuration = tribeHomeConfiguration
-            case .candidate(let text): configuration = tribeCandidateConfiguration(wgQuick: text)
-            }
+        guard tribeDataWatch.switchTarget(nodeId, prepare: { text in
+            configuration = tribeCandidateConfiguration(wgQuick: text)
             if configuration == nil { tribeDataWatch.markRejected(nodeId) }
             return configuration != nil
         }) != nil else { return nil }
@@ -110,7 +107,7 @@ extension PacketTunnelProvider {
 
     /// The status reply tells the app where the tunnel actually stands, on EVERY reply: the number
     /// of the last switch of this run (the app adopts a switch by it, from an ordinary poll too)
-    /// and, while the tunnel is not on the profile's node, that node's id and endpoint. Without a
+    /// and the selected node's actual id and endpoint, even for the profile ID. Without a
     /// switch nothing is touched.
     func tribeApplySessionOverride(_ metadata: inout [String: Any]) {
         guard let made = tribeDataWatch.sessionSwitch() else { return }
