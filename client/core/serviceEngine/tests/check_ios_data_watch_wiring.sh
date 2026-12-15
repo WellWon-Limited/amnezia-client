@@ -302,7 +302,7 @@ has "$wgfile" 'let startConfiguration = tribeStartConfiguration(profile: tunnelC
 has "$(code "$IOS/PacketTunnelProvider.swift")" 'tribeStartSource = options?\["tribeStartSource"\] as? String' \
     && [ "$(cat "$IOS"/*.swift | grep -v '^[[:space:]]*//' | grep -c 'tribeStartSource = ')" = "1" ] \
     || bad "E6: the start source must be exactly what the start options carry, set in one place"
-has "$glue" 'guard let choice = tribeDataWatch.chooseStart(source: startSource) else { return profile }' \
+has "$glue" 'guard tribeDataWatch.chooseStart(source: startSource, prepare:' && has "$glue" 'let chosen else { return profile }' \
     || bad "E6: which node a start raises is decided by the runtime's tested choice (a start by the app: the profile's node)"
 cat "$IOS"/*.swift "$RECIPE"/tribe/*.swift | grep -v '^[[:space:]]*//' | grep -q 'activationAttemptId != nil\|startedByApp' \
     && bad "E6: nothing may tell an app start from a system start by the activation id (iOS passes one to every start)"
@@ -368,7 +368,7 @@ has "$plan_fn" 'in.switchLeaseCapMs = pick.leaseUntilMs;' \
     || bad "A10: the written lease never outlives the proof of a spare it carries"
 has "$plan_fn" 'ci.leaseMs = avpn::watchPlanNumber(in.numbers, "ios_tw_switch_lease_min")' \
     || bad "A10: a spare's proof is measured against the plan's own switch lease"
-has "$plan_fn" 'PathLedger::fromJson(m_engine.pathLedgerJson(), avpn::ledgerTunablesTuned())' \
+has "$plan_fn" 'ci.ttl = avpn::ledgerTunablesTuned();' && has "$plan_fn" 'PathLedger::fromJson(m_engine.pathLedgerJson(), ci.ttl)' \
     || bad "A10: the plan must honor the server's proof lifetime"
 has "$plan_fn" 'ci.excluded = m_watchFailures.freshNodes(' \
     && has "$plan_fn" 'ci.excluded.insert(leftNodeId);' \
@@ -542,6 +542,7 @@ grep -q 'features.value("ios_tunnel_watch").toBool()\|"ios_tunnel_watch", true' 
 ctor="$(body_of "$FACADE" 'AvpnEngineQml::AvpnEngineQml(')"
 has "$ctor" 'writeTunnelWatchPlan("config")' || bad "A3: a fresh config must rewrite the plan"
 has "$ctor" 'writeTunnelWatchPlan("foreground")' || bad "A3: a return to the foreground must rewrite the plan"
+has "$(body_of "$FACADE" 'void AvpnEngineQml::onTunnelUpEffects()')" 'writeTunnelWatchPlan("connected")' || bad "A3: a completed fallback must refresh the plan"
 has "$(body_of "$FACADE" 'void AvpnEngineQml::guardedStart()')" 'writeTunnelWatchPlan("start")' || bad "A3: every start must rewrite the plan"
 has "$(body_of "$FACADE" 'void AvpnEngineQml::persistPin()')" 'writeTunnelWatchPlan("pin")' || bad "A3: a pin change must rewrite the plan"
 has "$(body_of "$FACADE" 'void AvpnEngineQml::setTransportMode(')" 'writeTunnelWatchPlan("mode")' || bad "A3: a mode change must rewrite the plan"
