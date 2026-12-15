@@ -128,6 +128,16 @@ enum SharedStateTests {
             ("softRestartBackend: denied by recovery budget (episode)", "gui_soft_restart_denied"),
             ("softRestartBackend: denied (backend restart failed)", "gui_soft_restart_denied"),
             ("softRestartBackend: adapter not started (state=stopped)", "gui_soft_restart_not_started"),
+            // awg-apple tribe.26: re-up in place.
+            ("Tribe roaming: persistent heal step 3 (re-up in place) after backoff, inbound frozen (tx=7260 rx=0) (x)", "stall_persistent"),
+            ("Tribe roaming: backend re-upped in place (network settings applied again, new device on the same TUN) (x)", "reassert"),
+            ("Tribe roaming: re-up in place failed (failed), the settings in force are the previous ones", "reassert_failed"),
+            ("Tribe roaming: re-up in place failed, no engine could be started; retrying the session's configuration", "reassert_failed"),
+            ("Tribe roaming: network settings not confirmed in 5 s; the same endpoints, proceeding", "reassert_unconfirmed"),
+            ("reassertBackend: performed (network settings applied again, new device on the same TUN)", "gui_reassert"),
+            ("reassertBackend: denied by recovery budget (cooldown)", "gui_reassert_denied"),
+            ("reassertBackend: denied (stall ladder off)", "gui_reassert_denied"),
+            ("reassertBackend: adapter not started (state=stopped)", "gui_reassert_not_started"),
             // awg-apple tribe.9/tribe.10: exact adapter strings from patches 0007/0008.
             ("Tribe roaming: path returned, fresh local port + keepalive on the live device (x)", "roam_fresh_port"),
             ("Tribe roaming: path restored after 900 ms, fresh local port on the live device (x)", "path_change"),

@@ -8,6 +8,7 @@ and macOS Network Extension targets compile.
 
 | Version | Patches | Notes |
 |---|---|---|
+| `3.1.5-tribe.26` | the patches of tribe.25 + 0020 | iOS background stall (15.12, builds 148/152): re-up in place - the stall ladder's stage-3 soft restart and the app's new provider message `reassert` apply the session's network settings again on top of a new device (section "tribe.26 behaviour"). TribeRoaming.swift + adapter only; Go archive of tribe.25 |
 | `3.1.5-tribe.25` | the patches of tribe.22 (+ shared core 0017 and engine 0016) | release 152: tribe.24 built with Go 1.27.5 (tribe.23's toolchain) - the version the app requires |
 | `3.1.5-tribe.24` | the patches of tribe.22 (+ shared core 0017 and engine 0016) | fork PR #34, superseded by tribe.25 before release; tribe.22 + path_ms of the Scanner's probe (owner question 12.12): core 0017 reports the probe's TCP sockets (connect, first byte), engine 0016 (`tribescan/pathtime.go`) turns the first proxy socket into the data item's `path_ms` = device -> server latency. No Swift or adapter change |
 | `3.1.5-tribe.23` | the patches of tribe.22 | fork PR #32 (11.12.2026), superseded by tribe.25 before release: tribe.22 byte for byte (patches, Swift sources, Xray core, AWG core v3.1.20261116) built with Go 1.27.5, the 1.27 line's security release; the wrapper's Go runtime diffs apply to it unchanged |
@@ -61,6 +62,45 @@ Rules:
   version rebuilt from the recipe therefore gets its own upstream pair again. Every patch must apply to the
   new upstream at its recorded lines (the recipe's patch tool takes no offset or fuzz); a patch whose code
   upstream changed is redone as a new patch file, never edited.
+
+## tribe.26 behaviour (patch 0020 + TribeRoaming.swift)
+
+Field 15.12 (device 269, node 20, build 148): the phone joined a Wi-Fi in the background; from then on the ladder
+made five new devices on the same TUN in five minutes (roam, fresh port, soft restart, stage-3 steps 2/3/4), every
+handshake initiation left the socket without an error and none was answered, also after the path moved back to
+cellular. A stop/start of the same node with the same peer (the person opened the app) answered within a second.
+Since tribe.22 a fresh port and a soft restart are one operation (a new device), so stage 3 repeated it while the
+system context stayed as it was; what the stop/start adds is the network settings applied again (routes, among them
+the endpoint's own exclusion, DNS, MTU) - exactly what upstream does on every return of a lost path
+(`temporaryShutdown` -> `setNetworkSettings` -> `wgTurnOn`), and what tribe.4 removed for short flaps.
+
+- **Re-up in place** (`TribeSocketOp.reassertBackend`, `WireGuardAdapter.reassertBackendInPlace`): the data watch's
+  switch sequence (`TribeSwitchSequence`, tribe.14) with the session's own configuration: endpoints resolved again
+  (DNS64 of the current network), backend stopped (through the backend hook, `.restart`), the settings applied and
+  confirmed, a new backend on the same TUN; on a failure the previous settings and backend come back, with no
+  backend at all the engine-down owner retries on the tick (`dataWatchEngineDown`). Like upstream's resume it does not
+  set `reasserting` (the app maps Reasserting to Connecting). Settings unconfirmed within 5 s are accepted only when the
+  endpoints did not move (`TribeRoaming.reassertSettingsAccepted`): the routes in force already exclude them (with
+  ~10 800 RU exclusions the system was seen to take more than 5 s).
+- **Where the ladder uses it** (`TribeRoaming.ladderSocketOps`): only the stage-3 soft restart (persistentSteps >= 2).
+  The first step, the second stage and the stage-3 fresh port stay a plain new device; roams are unchanged (a short
+  flap never re-applies settings, §23 item 1). At 1 KB/s of demand: new device at 6 s and 16 s, new device at +30 s,
+  the first re-up 106 s into the stall, then alternating every 120 s. `numbers.ios_roam_stall_rebind_s=0` switches it
+  off with stages 2 and 3; no new key.
+- **The app's request** (provider message `{"action":"reassert"}`, `reassertBackendResult`,
+  `TribeRecoveryArbiter.requestReassert`): the app sends it when it returns to the foreground over a stalled
+  AmneziaWG session and starts its data check on the reply. Not limited by the episode (one per return), the rolling
+  cap and the cooldown between new devices apply; recorded as the episode's soft restart. Reply
+  `{"reassert":"performed"}` | `{"reassert":"denied","reason":"budget"|"not_started"|"offline"|"off"|"failed"}`
+  (`off` = the ladder is switched off by the server).
+- New counter `reasserts` in the status reply (each one also counts in `soft_restarts`); log lines
+  `persistent heal step N (re-up in place)`, `backend re-upped in place`, `re-up in place failed`,
+  `network settings not confirmed in 5 s; the same endpoints, proceeding`, `reassertBackend: ...` (journal labels
+  `stall_persistent`, `reassert`, `reassert_failed`, `reassert_unconfirmed`, `gui_reassert[_denied|_not_started]`).
+- Not proven yet: that the settings re-applied are what the stop/start fixed (and not, say, the NE process or the
+  carrier path recovering at that second). Device proof: a stage-3 `backend re-upped in place` line followed by
+  `Received handshake response` within the second on a stall that the new devices before it did not heal, and a
+  capture on the node showing whether the stalled initiations arrived at all.
 
 ## tribe.7 behaviour (patch 0005 + TribeRoaming.swift)
 

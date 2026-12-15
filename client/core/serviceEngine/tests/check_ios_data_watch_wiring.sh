@@ -424,9 +424,19 @@ order "$cfg_start" '#ifdef Q_OS_IOS' 'freezeCachedFeatures(c.features, /\*ios=\*
 # (the adapter half; TribeRoaming.swift is the other).
 # tribe.24 (path_ms of the Scanner's probe: shared core 0017 + engine 0016 in build()) = tribe.22's package patches unchanged.
 # tribe.23 (Go 1.27.5, 11.12.2026) = tribe.22's patches unchanged, only the toolchain moves.
-# tribe.25 (release 152) = tribe.24 on Go 1.27.5: the version the app requires.
-grep -Fq 'self.requires("awg-apple/3.1.5-tribe.25")' "$ROOT/conanfile.py" || bad "E7: the root conanfile must require tribe.25"
-grep -q '^    version = "3\.1\.5-tribe\.25"$' "$RECIPE/conanfile.py" || bad "E7: the recipe version must be tribe.25"
+# tribe.25 (release 152) = tribe.24 on Go 1.27.5.
+# tribe.26 (iOS background stall 15.12) = tribe.25's patches unchanged + 0020 last (the adapter's re-up in place): the
+# version the app requires.
+grep -Fq 'self.requires("awg-apple/3.1.5-tribe.26")' "$ROOT/conanfile.py" || bad "E7: the root conanfile must require tribe.26"
+grep -q '^    version = "3\.1\.5-tribe\.26"$' "$RECIPE/conanfile.py" || bad "E7: the recipe version must be tribe.26"
+list25e7="$(awk '/^  "3\.1\.5-tribe\.25":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')"
+list26e7="$(awk '/^  "3\.1\.5-tribe\.26":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')"
+[ -n "$list25e7" ] && [ "$list26e7" = "$list25e7
+patches/0020-tribe-reassert-in-place.patch" ] || bad "E7: tribe.26 must carry tribe.25's package patches unchanged, in the same order, and 0020 last"
+grep -Fq '_xray_pins["3.1.5-tribe.26"] = _xray_pins["3.1.5-tribe.25"]' "$RECIPE/conanfile.py" || bad "E7: tribe.26 must be tribe.25's pins"
+[ "$(grep -c '^diff --git ' "$RECIPE/patches/0020-tribe-reassert-in-place.patch")" = "1" ] \
+    && grep -q '^diff --git a/Sources/WireGuardKit/WireGuardAdapter.swift ' "$RECIPE/patches/0020-tribe-reassert-in-place.patch" \
+    || bad "E7: patch 0020 must change the adapter and nothing else"
 list22e7="$(awk '/^  "3\.1\.5-tribe\.22":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')"
 for v in 23 24 25; do
     lv="$(awk -v key="  \"3.1.5-tribe.$v\":" '$0 == key { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')"

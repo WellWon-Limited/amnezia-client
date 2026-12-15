@@ -161,12 +161,22 @@ enum TribeNEJournal {
             if message.contains("denied") { return "gui_soft_restart_denied" }
             return "gui_soft_restart"
         }
+        // awg-apple tribe.26: the app's re-up in place (provider message `reassert`).
+        if message.hasPrefix("reassertBackend:") {
+            if message.contains("adapter not started") { return "gui_reassert_not_started" }
+            if message.contains("denied") { return "gui_reassert_denied" }
+            return "gui_reassert"
+        }
         guard message.hasPrefix("Tribe roaming:") else { return nil }
         if message.contains("stall recovery denied") { return "stall_denied" }
         // awg-apple tribe.9: fresh local port on a path that returned after a loss / interface change.
         if message.contains("path returned") { return "roam_fresh_port" }
         // tribe.8: stage-3 watchdog step (U9) and the in-place restart itself (NE or GUI).
         if message.contains("persistent heal") { return "stall_persistent" }
+        // tribe.26: re-up in place (the network settings applied again on top of a new device; ladder or app).
+        if message.contains("re-up in place failed") { return "reassert_failed" }
+        if message.contains("re-upped in place") { return "reassert" }
+        if message.contains("network settings not confirmed") { return "reassert_unconfirmed" }
         if message.contains("soft restart") && message.contains("failed") { return "soft_restart_failed" }
         if message.contains("soft-restarted in place") { return "soft_restart" }
         if message.contains("pausing backend") { return "pause" }

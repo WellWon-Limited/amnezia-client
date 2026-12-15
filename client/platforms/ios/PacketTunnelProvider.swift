@@ -28,6 +28,10 @@ struct Constants {
   // AVPN (U6, awg-apple tribe.8): мягкий рестарт бэкенда — wgTurnOff+wgTurnOn на том же TUN-fd
   // без setTunnelNetworkSettings; utun и потоки приложений (звонки) живут.
   static let kActionSoftRestart = "soft_restart"
+  // AVPN (awg-apple tribe.26, iOS background stall 15.12): re-up in place - a new device on the same TUN on top of the
+  // session's network settings applied again (the stall ladder's stage-3 step, asked by the app on its return to the
+  // foreground over a stalled session). Reply: {"reassert":"performed"} | {"reassert":"denied","reason":...}.
+  static let kActionReassert = "reassert"
   static let kActionIsServerReachable = "isServerReachable"
   static let kMessageKeyAction = "action"
   static let kMessageKeyTunnelId = "tunnelId"
@@ -332,6 +336,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
       // "reason":"budget"|"not_started"|"offline"|"failed"}.
       if action == Constants.kActionSoftRestart {
           handleSoftRestartAppMessage(completionHandler: completionHandler)
+      }
+
+      // AVPN (awg-apple tribe.26): the app's return to the foreground over a stalled AmneziaWG session, before its own
+      // data check. Reply: {"reassert":"performed"} | {"reassert":"denied","reason":"budget"|"not_started"|"offline"|"off"|"failed"}.
+      if action == Constants.kActionReassert {
+          handleReassertAppMessage(completionHandler: completionHandler)
       }
 
       // AVPN (upstream nodes, contract section 2): the lease of a provisional start, handed over by the app.
