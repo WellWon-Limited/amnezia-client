@@ -184,6 +184,8 @@ enum UpstreamLeaseWire {
             guard let value = jsonInt(shadow, 0, maxInteger) else { return (nil, "shadow_bytes") }
             r.shadowBytes = value
         }
+        // Contract 1.32.0 (additive, optional): a value of another type is ignored, never a failed answer.
+        r.revived = jsonBool(o["revived"]) ?? false
         return (r, "")
     }
 

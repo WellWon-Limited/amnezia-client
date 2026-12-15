@@ -109,6 +109,11 @@ final class UpstreamLeaseRenewer {
     private var released = false // the final release was taken (or the renewer was ended without one): at most once
     private var scope: UpstreamMeterScope = .tunnel
     private var meterTags: [String] = []
+    // Build 154 (features.ios_on_demand_upstream): the lease's progress (an adopt, a granted renewal, a terminal answer)
+    // for the provider's resume point. Set once, before the first start* call; nil = nobody listens (every session
+    // without `keep_tunnel_upstream`). Called on its own serial queue, in order, never under the state queue.
+    var onProgress: ((UpstreamLeaseProgress) -> Void)?
+    private let progressQueue = DispatchQueue(label: "hk.wellwon.vpn.upstream-lease.progress")
 
     init(profileId: String,
          transport: UpstreamLeaseTransport,
@@ -135,8 +140,9 @@ final class UpstreamLeaseRenewer {
     // MARK: - lifecycle (any thread)
 
     // A start envelope with `upstream_lease`: the session is accounted from now on.
-    func startActive(lease: UpstreamLeaseEnvelope) {
-        queue.sync { adoptLocked(lease) }
+    // `renewDueNow` (build 154): a lease resumed by a start iOS asked for - its first renewal goes at once.
+    func startActive(lease: UpstreamLeaseEnvelope, renewDueNow: Bool = false) {
+        queue.sync { adoptLocked(lease, renewDueNow: renewDueNow) }
     }
 
     // A provisional start (no `upstream_lease` yet): "pending", bytes counted from tunnel start.
@@ -234,6 +240,11 @@ final class UpstreamLeaseRenewer {
         }
     }
 
+    // Build 154: waits until every progress report handed out so far was delivered (a stop clears the resume point after).
+    func drainProgress() {
+        progressQueue.sync {}
+    }
+
     // MARK: - test hooks
 
     // Runs the tick a timer would run (tests drive time through `nowMs`).
@@ -249,7 +260,7 @@ final class UpstreamLeaseRenewer {
 
     // MARK: - state queue only
 
-    private func adoptLocked(_ lease: UpstreamLeaseEnvelope) {
+    private func adoptLocked(_ lease: UpstreamLeaseEnvelope, renewDueNow: Bool = false) {
         // Scope fixed here for the life of the lease (contract section 4).
         var effective = lease
         let available = lease.meterScope == .proxy && !lease.meterTags.isEmpty && statsAvailable()
@@ -260,9 +271,23 @@ final class UpstreamLeaseRenewer {
         }
         scope = effective.meterScope
         meterTags = scope == .proxy ? lease.meterTags : []
-        let step = machine.adopt(lease: effective, profileId: profileId, nowMs: nowMs())
-        log("Tribe upstream: active seq=\(lease.seq) epoch=\(lease.epoch) scope=\(scope.rawValue)")
+        let step = machine.adopt(lease: effective, profileId: profileId, nowMs: nowMs(), renewDueNow: renewDueNow)
+        log("Tribe upstream: active seq=\(lease.seq) epoch=\(lease.epoch) scope=\(scope.rawValue)\(renewDueNow ? " resumed" : "")")
         apply(step)
+        reportProgressLocked()
+    }
+
+    // Build 154: the progress after an adopt or an applied renewal answer (granted or refused; a transport failure
+    // changes nothing of it).
+    private func reportProgressLocked() {
+        guard let onProgress, !machine.leaseId.isEmpty else { return }
+        var p = UpstreamLeaseProgress()
+        p.leaseId = machine.leaseId
+        p.seq = machine.lastAcceptedSeq
+        p.epoch = machine.accountingEpoch
+        p.expiresInMs = machine.phase == .active ? max(0, machine.deadlineMs - nowMs()) : 0
+        p.terminalCode = machine.phase == .left ? machine.leaveReason : nil
+        progressQueue.async { onProgress(p) }
     }
 
     private func statusLocked() -> UpstreamLeaseStatus {
@@ -343,6 +368,7 @@ final class UpstreamLeaseRenewer {
                 self.log("Tribe upstream: renew seq=\(seq) -> \(Self.describe(reply, result))")
                 self.feedBytesLocked()
                 self.apply(self.machine.onRenewReply(requestId: requestId, reply: reply, nowMs: self.nowMs()))
+                if reply.kind != .failed { self.reportProgressLocked() } // AVPN (build 154): the resume point
             }
         }
     }
@@ -380,7 +406,9 @@ final class UpstreamLeaseRenewer {
 
     private static func describe(_ reply: UpstreamRenewReply, _ result: UpstreamLeaseWire.HTTPResult) -> String {
         switch reply.kind {
-        case .granted: return reply.renewal.rebaseline ? "rebaseline" : "ok"
+        case .granted:
+            let revived = reply.renewal.revived ? " revived" : "" // contract 1.32.0, optional
+            return (reply.renewal.rebaseline ? "rebaseline" : "ok") + revived
         case .refused: return "refused code=\(reply.error.code.rawValue)"
         case .failed:
             return result.errorCode.isEmpty ? "failed \(reply.why)" : "failed \(reply.why) error=\(result.errorCode)"

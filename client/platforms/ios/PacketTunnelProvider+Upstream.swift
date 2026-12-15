@@ -21,6 +21,11 @@ final class TribeUpstreamState {
     private var proxyMeterStorage = UpstreamProxyMeterAccumulator()
     private var lastStatsErrorStorage = ""
     private var terminalStorage = UpstreamTerminalMemo()
+    // Build 154 (features.ios_on_demand_upstream): this session's resume identity (nil = not a keep-upstream session:
+    // nothing is recorded) and whether its first renewal is due at once (a lease resumed by a start iOS asked for).
+    private var resumeIdentityStorage: (generation: String, profileId: String)?
+    private var resumeDueStorage = false
+    private var owedPlanStorage: UpstreamStartPlan?
 
     var renewer: UpstreamLeaseRenewer? {
         get { renewerSlot.current }
@@ -84,6 +89,53 @@ final class TribeUpstreamState {
 
     var terminalStatus: UpstreamLeaseStatus? {
         lock.lock(); defer { lock.unlock() }; return terminalStorage.status
+    }
+
+    var resumeIdentity: (generation: String, profileId: String)? {
+        get { lock.lock(); defer { lock.unlock() }; return resumeIdentityStorage }
+        set { lock.lock(); resumeIdentityStorage = newValue; lock.unlock() }
+    }
+
+    var resumeDue: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return resumeDueStorage }
+        set { lock.lock(); resumeDueStorage = newValue; lock.unlock() }
+    }
+
+    // The plan of a resumed start whose renewer is not attached yet (its first start failed and the recovery owns the
+    // core); taken by the first core that comes up, or dropped by the next start.
+    var owedPlan: UpstreamStartPlan? {
+        get { lock.lock(); defer { lock.unlock() }; return owedPlanStorage }
+        set { lock.lock(); owedPlanStorage = newValue; lock.unlock() }
+    }
+
+    func takeOwedPlan() -> UpstreamStartPlan? {
+        lock.lock(); defer { lock.unlock() }
+        let plan = owedPlanStorage
+        owedPlanStorage = nil
+        return plan
+    }
+}
+
+// Build 154 (features.ios_on_demand_upstream; CONNECT-INVARIANTS §31 p. 14): the resume point's file
+// (UpstreamResumePoint, TribeUpstreamResume.json in the App Group container). The extension is its only writer; writes
+// go in order on one queue, a clear waits for that queue (an intentional stop must not leave a live point behind).
+enum UpstreamResumeStore {
+    static let queue = DispatchQueue(label: "hk.wellwon.vpn.upstream-resume")
+
+    static func read() -> UpstreamResumePoint? {
+        guard let store = TribeSharedState.appGroup else { return nil }
+        return UpstreamResumePoint(dictionary: store.read(UpstreamResumePoint.fileName))
+    }
+
+    static func write(_ point: UpstreamResumePoint) {
+        queue.async { try? TribeSharedState.appGroup?.write(point.dictionary, UpstreamResumePoint.fileName) }
+    }
+
+    static func clear() {
+        queue.sync {
+            guard let store = TribeSharedState.appGroup else { return }
+            try? FileManager.default.removeItem(at: store.directory.appendingPathComponent(UpstreamResumePoint.fileName))
+        }
     }
 }
 
@@ -200,12 +252,72 @@ extension PacketTunnelProvider {
         return .active(profileId: profileId, lease: lease)
     }
 
+    // Build 154: what a start does with the provider lane - the rule of build 153, and for a profile with
+    // `keep_tunnel_upstream` started by iOS the resume of its lease or a hold (UpstreamOsStart.decide).
+    func upstreamOsStartDecision(_ plan: UpstreamStartPlan) -> UpstreamOsStart {
+        let provider = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        let metadata = provider?[UpstreamProviderKeys.metadata] as? [String: Any] ?? [:]
+        let keepUpstream = XrayCoreRecovery.keepTunnelUpstream(metadata: metadata)
+        guard keepUpstream, tribeStartSource == nil else {
+            return UpstreamOsStart.decide(startSource: tribeStartSource, plan: plan)
+        }
+        return UpstreamOsStart.decide(startSource: nil, plan: plan, keepUpstream: true, point: UpstreamResumeStore.read(),
+                                      configurationGeneration: metadata["generation"] as? String ?? "",
+                                      nowUtcMs: Int64(Date().timeIntervalSince1970 * 1000))
+    }
+
+    // Build 154: what the decision does to this start (startXray): a resumed lease replaces the envelope's lease and its
+    // first renewal is due at once; a hold starts no provider lane (returns its code). Every start clears the earlier
+    // start's `resumeDue`.
+    func upstreamApplyOsStart(_ decision: UpstreamOsStart, plan: inout UpstreamStartPlan) -> String? {
+        tribeUpstream.resumeDue = false
+        tribeUpstream.owedPlan = nil
+        switch decision {
+        case .proceed, .refuse:
+            return nil
+        case .resume(let lease):
+            if case .active(let profileId, _) = plan { plan = .active(profileId: profileId, lease: lease) }
+            tribeUpstream.resumeDue = true
+            tribeUpstream.owedPlan = plan
+            xrayLog(.info, message: "Tribe upstream: started by the system; resuming the lease, renewal due now")
+            return nil
+        case .hold(let code):
+            plan = .none
+            return code
+        }
+    }
+
+    // Build 154: a keep-upstream start iOS asked for without a live point of its lease - no core, no renewer; the start
+    // applies hold settings and is answered as started (PacketTunnelProvider+Xray.swift), the status reply says
+    // `terminal` with `code`, and no network change or recovery restarts the core (as after a terminal answer).
+    func upstreamEnterStartHold(code: String) {
+        tribeUpstream.renewer?.stop()
+        tribeUpstream.renewer = nil
+        tribeUpstream.resetTerminal()
+        tribeUpstream.recordTerminal(code: code)
+        tribeUpstream.coreStoppedByLease = true
+        tribeUpstream.resumeIdentity = nil
+        xrayLog(.error, message: "Tribe upstream: started by the system without a live lease (\(code)); hold, no core")
+        TribeSharedState.appGroup?.recordAsync(source: "ne", event: "upstream_resume",
+                                               fields: ["generation": tribeRuntimeGeneration, "result": "hold", "code": code])
+    }
+
+    // Build 154: the in-place restart that brought up the core of a resumed start whose own first start failed.
+    func attachOwedUpstreamRenewer() {
+        guard tribeUpstream.renewer == nil, let plan = tribeUpstream.takeOwedPlan() else { return }
+        attachUpstreamRenewer(plan)
+    }
+
     // The core and hev run: start owning the lease. Called once per tunnel start (not on a core restart).
     func attachUpstreamRenewer(_ plan: UpstreamStartPlan) {
+        tribeUpstream.owedPlan = nil
         tribeUpstream.renewer?.stop()
         tribeUpstream.renewer = nil
         tribeUpstream.coreStoppedByLease = false
         tribeUpstream.resetTerminal()
+        let resumeDue = tribeUpstream.resumeDue
+        tribeUpstream.resumeDue = false
+        tribeUpstream.resumeIdentity = nil
         let profileId: String
         switch plan {
         case .none, .invalid:
@@ -213,6 +325,11 @@ extension PacketTunnelProvider {
         case .pending(let id), .active(let id, _):
             profileId = id
         }
+        // Build 154: a keep-upstream session records its lease for the next extension iOS may start (resume point);
+        // every other session records nothing.
+        let metadata = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?[UpstreamProviderKeys.metadata] as? [String: Any] ?? [:]
+        let generation = metadata["generation"] as? String ?? ""
+        let keepUpstream = xrayKeepTunnel && XrayCoreRecovery.keepTunnelUpstream(metadata: metadata) && !generation.isEmpty
         let renewer = UpstreamLeaseRenewer(
             profileId: profileId,
             transport: XrayCoreSocksTransport(provider: self),
@@ -223,6 +340,18 @@ extension PacketTunnelProvider {
             },
             onTerminal: { [weak self] code in self?.upstreamLeaseTerminal(code: code) },
             log: { xrayLog(.info, message: $0) })
+        if keepUpstream {
+            if !resumeDue { UpstreamResumeStore.clear() } // a start by the app: the point of an earlier session is gone
+            tribeUpstream.resumeIdentity = (generation, profileId)
+            renewer.onProgress = { [weak self] progress in
+                // Only while this session is the one recorded (a newer start or a stop changes the identity).
+                guard let identity = self?.tribeUpstream.resumeIdentity, identity.generation == generation,
+                      identity.profileId == profileId else { return }
+                UpstreamResumeStore.write(UpstreamResumePoint(configurationGeneration: generation, profileId: profileId,
+                                                              progress: progress,
+                                                              nowUtcMs: Int64(Date().timeIntervalSince1970 * 1000)))
+            }
+        }
         // AVPN (review R43 F2): a stop that came while this start was still under way took the slot - nothing of the
         // stopped session may outlive it (the renewer would keep a seat renewed for a tunnel that is gone).
         guard tribeUpstream.attachRenewer(renewer) else {
@@ -230,7 +359,11 @@ extension PacketTunnelProvider {
             return
         }
         if case .active(_, let lease) = plan {
-            renewer.startActive(lease: lease)
+            renewer.startActive(lease: lease, renewDueNow: resumeDue)
+            if resumeDue {
+                TribeSharedState.appGroup?.recordAsync(source: "ne", event: "upstream_resume",
+                                                       fields: ["generation": tribeRuntimeGeneration, "result": "resumed"])
+            }
         } else {
             renewer.startPending()
         }
@@ -323,6 +456,13 @@ extension PacketTunnelProvider {
             return coreStopped && drained
         }
         tribeUpstream.socks = nil
+        // Build 154: the next start iOS asks for holds without a core (UpstreamOsStart.hold); the renewer's own progress
+        // says the same - this covers a leave it does not report (renew_rejected).
+        if let identity = tribeUpstream.resumeIdentity, var point = UpstreamResumeStore.read(),
+           point.configurationGeneration == identity.generation {
+            point.terminalCode = code
+            UpstreamResumeStore.write(point)
+        }
         xrayLog(.error, message: "Tribe upstream: lease ended (\(code)); core stopped, tunnel kept (core_stop_ok=\(stopped))")
         TribeSharedState.appGroup?.recordAsync(source: "ne", event: "upstream_terminal",
                                                fields: ["generation": tribeRuntimeGeneration, "code": code])
@@ -336,13 +476,30 @@ extension PacketTunnelProvider {
     // Review E5 of 18.11: one release, after the teardown. The final report is read while the core still counts,
     // the core stops, and only then the DELETE goes over the extension's direct path (its own sockets never enter
     // its tunnel) - a provider that failed its data check can no longer swallow the release.
-    func stopXrayThenReleaseUpstream(completionHandler: @escaping () -> Void) {
+    // Build 154: `intentional` = the stop's reason is the person's, the app's, another VPN's or the profile's
+    // (stopTunnel). A keep-upstream session stopped by the system keeps its seat and its resume point - no release; every
+    // other stop releases and clears the point (XrayCoreRecovery.releasesSeatOnStop).
+    func stopXrayThenReleaseUpstream(intentional: Bool = true, completionHandler: @escaping () -> Void) {
+        let keepUpstream = tribeUpstream.resumeIdentity != nil
+        tribeUpstream.resumeIdentity = nil // nothing of this session is recorded from here on
+        let release = XrayCoreRecovery.releasesSeatOnStop(intentional: intentional, keepUpstream: keepUpstream)
         // AVPN (review R43 F2): take and close in one step - a start still queued cannot attach a renewer after this.
         guard let renewer = tribeUpstream.takeRenewerForStop() else {
+            if release && keepUpstream { UpstreamResumeStore.clear() }
+            stopXray(completionHandler: completionHandler)
+            return
+        }
+        guard release else {
+            renewer.stop() // no release: the lease goes on in the next extension iOS starts (or ends at its TTL)
+            xrayLog(.info, message: "Tribe upstream: stopped by the system; seat and resume point kept")
             stopXray(completionHandler: completionHandler)
             return
         }
         let prepared = renewer.prepareRelease()
+        if keepUpstream { // build 154: no progress is recorded after this; the point goes with the released seat
+            renewer.drainProgress()
+            UpstreamResumeStore.clear()
+        }
         stopXray {
             guard let prepared else {
                 completionHandler()
@@ -363,7 +520,12 @@ extension PacketTunnelProvider {
             }
             return
         }
-        response["upstream"] = renewer.status().dictionary
+        let status = renewer.status()
+        response["upstream"] = status.dictionary
+        // Build 154: this session can be started by iOS and go on with its lease (a keep-upstream session that holds a
+        // granted lease and records it). The app arms the On-Demand rule of a provider session only after this; an
+        // extension without build 154 never says it (an old extension behind a new app is never armed).
+        if tribeUpstream.resumeIdentity != nil, status.state == "active" { response["upstream_resume"] = true }
     }
 
     // {"action":"upstream_lease_set","upstream_lease":{...}} -> the reply {"upstream":{...}} (the same

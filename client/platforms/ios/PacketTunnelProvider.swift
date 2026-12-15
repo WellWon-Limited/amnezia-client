@@ -148,7 +148,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     // AVPN (build 147, plan ios-ondemand-xray; CONNECT-INVARIANTS §27): the saved profile says
     // `tribeSessionMetadata.keep_tunnel = 1` (own Xray, features.ios_on_demand_xray on at connect) - this
     // extension then never ends the tunnel itself: in-place core recovery and hold (XrayCoreRecovery.swift,
-    // PacketTunnelProvider+XrayRecovery.swift). false = every Xray path is the one of build 146.
+    // PacketTunnelProvider+XrayRecovery.swift). false = every Xray path is the one of build 146. Build 154: a
+    // provider session qualifies only by `keep_tunnel_upstream = 1` (features.ios_on_demand_upstream on at connect;
+    // XrayCoreRecovery.keepTunnelUpstream) - it then also keeps its seat over a stop by the system and resumes its
+    // lease when iOS starts the profile again (PacketTunnelProvider+Upstream.swift).
     var xrayKeepTunnel = false
     let xrayRecovery = XrayCoreRecoveryEngine()
 
@@ -479,7 +482,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         case .xray:
             // AVPN (upstream nodes, contract section 6; review E5 of 18.11): the core stops first, then the seat is
             // released (<= 1.5 s) over the extension's direct path - never through the tunnel being abandoned.
-            stopXrayThenReleaseUpstream(completionHandler: completionHandler)
+            stopXrayThenReleaseUpstream(intentional: stop["intentional"] as? Bool ?? true, completionHandler: completionHandler) // AVPN (build 154): a system stop of a keep-upstream session keeps its seat
         }
     }
   

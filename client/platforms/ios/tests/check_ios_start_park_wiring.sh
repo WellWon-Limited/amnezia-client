@@ -34,6 +34,11 @@
 #       only; stopTunnel (and a new startTunnel) ends the tunnel session before the stop's generation move; a hev
 #       exit and a start's outcome reach the recovery with the ticket of the tunnel session they happened in. The
 #       restart of a session without the key presents no ticket (build 146).
+#   P13 (build 154, features.ios_on_demand_upstream) the provider lane's start decision (the rule of build 153 for
+#       every profile without keep_tunnel_upstream) comes before the meter; a start without a live lease holds through
+#       fail() before any settings and the core; a provider session keeps its tunnel only by its own key; a stop
+#       releases the seat by releasesSeatOnStop and clears the resume point after the renewer stopped; the point never
+#       holds a secret; upstream_resume is told only by a recording session with a granted lease.
 #   P12 (build 147, review round 3 F2 / F10) the recovery engine changes what it keeps for a session in two places
 #       only: `reset` replaces it whole, `inSession` compares the ticket and changes it in one critical section;
 #       every attempt, timer and hold names the tunnel session it was decided for.
@@ -237,13 +242,13 @@ has "$(sbody "$RECP" 'func xrayEngineDownReply() -> Data? {')" 'guard xrayKeepTu
     || bad "P8: engine_down is told only by a keep-tunnel session whose core is down"
 
 # ---- P9 (build 147, review F3) ----
-before "$sx" 'UpstreamOsStart.decide(startSource: tribeStartSource, plan: upstreamPlan) == .refuse' 'beginUpstreamMeter(upstreamPlan)' \
+before "$sx" 'if upstreamOsStart == .refuse {' 'beginUpstreamMeter(upstreamPlan)' \
     || bad "P9: a provider profile started by iOS is refused before the meter (and the renewer slot) opens"
-before "$sx" 'UpstreamOsStart.decide(startSource: tribeStartSource, plan: upstreamPlan) == .refuse' 'xrayRuntimeSession.beginSession(' \
+before "$sx" 'if upstreamOsStart == .refuse {' 'xrayRuntimeSession.beginSession(' \
     || bad "P9: ... before a runtime session begins"
-before "$sx" 'UpstreamOsStart.decide(startSource: tribeStartSource, plan: upstreamPlan) == .refuse' 'setTunnelNetworkSettings(' \
+before "$sx" 'if upstreamOsStart == .refuse {' 'setTunnelNetworkSettings(' \
     || bad "P9: ... before any network settings"
-before "$sx" 'UpstreamOsStart.decide(startSource: tribeStartSource, plan: upstreamPlan) == .refuse' 'self.setupAndStartXray(' \
+before "$sx" 'if upstreamOsStart == .refuse {' 'self.setupAndStartXray(' \
     || bad "P9: ... before the core starts"
 has "$(code "$IOS/UpstreamLeaseMachine.swift")" 'guard startSource == nil else { return .proceed }' \
     || bad "P9: a start that names its source (the app, our commands) is never refused"
@@ -281,7 +286,7 @@ has "$sx" 'guard let admitted = xrayRuntimeSession.beginRestart(tunnel: restartT
     || bad "P11: a restart that names its tunnel session takes its generation through beginRestart"
 [ "$(printf '%s\n' "$sx" | grep -c 'xrayRuntimeSession.beginSession(')" = "1" ] && [ "$(printf '%s\n' "$sx" | grep -c 'xrayRuntimeSession.beginRestart(')" = "1" ] \
     || bad "P11: startXray takes a generation in exactly two places (a start, a ticketed restart)"
-before "$sx" 'UpstreamOsStart.decide(startSource: tribeStartSource, plan: upstreamPlan) == .refuse' 'xrayRuntimeSession.beginRestart(' \
+before "$sx" 'if upstreamOsStart == .refuse {' 'xrayRuntimeSession.beginRestart(' \
     || bad "P11: nothing is begun before the provider-profile refusal"
 has "$stopx" 'guard let admitted = xrayRuntimeSession.beginRestartStop(tunnel: restartTunnel) else {' \
     || bad "P11: the restart's stop of the core is admitted by its tunnel session's ticket"
@@ -294,7 +299,7 @@ before "$stopx" 'xrayRuntimeSession.beginRestartStop(tunnel: restartTunnel)' 'Xr
 has "$rts" 'func beginRestartStop(tunnel ticket: UInt64) -> (generation: UInt64, hevRun: UInt64)? {' \
     || bad "P11: the ticketed stop lives beside the generation"
 recp="$(code "$RECP")"
-has "$recp" 'stopCore: { [weak self] in self?.stopXray(restartOf: tunnel) { } },' \
+has "$recp" 'self?.stopXray(restartOf: tunnel) { }' \
     || bad "P11: the keep-tunnel recovery's stop presents its tunnel session's ticket"
 has "$roam" 'stopCore: { [weak self] in self?.stopXray { } },' || bad "P11: the stop of a session without the key presents no ticket (build 146)"
 has "$recp" 'self.startXray(preservingCounters: true, restartOf: tunnel, completionHandler: done)' \
@@ -305,7 +310,7 @@ before "$begin" 'let tunnel = xrayRuntimeSession.beginTunnel()' 'xrayRecovery.re
     || bad "P11: the recovery engine serves the tunnel session that just began"
 cancel="$(sbody "$PTP" 'private func cancelPendingNetworkChangeHandling() {')"
 before "$cancel" 'xrayRuntimeSession.endTunnel()' 'xrayRecovery.reset(ops: nil)' || bad "P11: a start and a stop end the tunnel session"
-before "$stop" 'cancelPendingNetworkChangeHandling()' 'stopXrayThenReleaseUpstream(completionHandler: completionHandler)' \
+before "$stop" 'cancelPendingNetworkChangeHandling()' 'stopXrayThenReleaseUpstream(intentional: stop["intentional"] as? Bool ?? true, completionHandler: completionHandler)' \
     || bad "P11: the tunnel session ends before the stop's own generation move"
 has "$hevx" 'guard let tunnel = xrayRuntimeSession.failReportingTunnel(generation: generation) else { return }' \
     || bad "P11: a hev exit is reported with the tunnel session its generation was begun in"
@@ -337,7 +342,31 @@ for call in 'inSession(token, "hold")' 'inSession(token, "schedule")' 'inSession
     has "$engine" "$call" || bad "P12: $call - the change is made for the ticket the caller came with"
 done
 
+# ---- P13 (build 154, features.ios_on_demand_upstream; CONNECT-INVARIANTS §31 p. 14) ----
+UPS="$IOS/PacketTunnelProvider+Upstream.swift"
+ups="$(code "$UPS")"
+before "$sx" 'let upstreamOsStart: UpstreamOsStart = preservingCounters ? .proceed : upstreamOsStartDecision(upstreamPlan)' 'beginUpstreamMeter(upstreamPlan)' \
+    || bad "P13: the provider lane's start decision comes before the meter"
+has "$(sbody "$UPS" 'func upstreamOsStartDecision(')" 'return UpstreamOsStart.decide(startSource: tribeStartSource, plan: plan)' \
+    || bad "P13: a profile without keep_tunnel_upstream (or a start by the app) keeps the rule of build 153"
+before "$sx" 'if let holdCode = upstreamHoldCode {' 'let settings = NEPacketTunnelNetworkSettings(' \
+    && before "$sx" 'if let holdCode = upstreamHoldCode {' 'self.setupAndStartXray(' \
+    || bad "P13: a start without a live lease holds before any settings of the session and before the core"
+has "$sx" 'fail(XrayErrors.upstreamOsStart)' || bad "P13: the hold goes through fail() (hold settings, answered as started)"
+has "$(code "$IOS/XrayCoreRecovery.swift")" 'guard metadata["upstream"] == nil else { return keepTunnelUpstream(metadata: metadata) }' \
+    || bad "P13: a provider session keeps its tunnel only by its own key"
+has "$(sbody "$UPS" 'func stopXrayThenReleaseUpstream(')" 'let release = XrayCoreRecovery.releasesSeatOnStop(intentional: intentional, keepUpstream: keepUpstream)' \
+    || bad "P13: whether a stop releases the seat is releasesSeatOnStop"
+before "$(sbody "$UPS" 'func stopXrayThenReleaseUpstream(')" 'let prepared = renewer.prepareRelease()' 'renewer.drainProgress()' \
+    || bad "P13: the resume point is cleared after the renewer stopped (no progress lands after the clear)"
+point="$(code "$IOS/UpstreamLeaseMachine.swift" | awk '/^struct UpstreamResumePoint/ { on = 1 } on { print } on && /^}$/ { exit }')"
+if printf '%s\n' "$point" | grep -E '"(renew_token|lease_id|api_base|config)"' > /dev/null; then
+    bad "P13: the resume point never holds the renew token, the lease id, the API base or a config"
+fi
+has "$ups" 'if tribeUpstream.resumeIdentity != nil, status.state == "active" { response["upstream_resume"] = true }' \
+    || bad "P13: upstream_resume is told only by a recording keep-upstream session with a granted lease"
+
 if [ "$fail" -ne 0 ]; then
     exit 1
 fi
-echo "ios start park wiring: OK (P1 controller, P2 facade, P3 extension + app log, P4 owner + engine, P5 hev stop + renewer, P6 roam restart + keep-tunnel gate, P7 settings kept, P8 no self-cancel with the key, P9 provider OS start refused, P10 fault hook not in release, P11 one tunnel-session identity, P12 recovery state changed under its ticket)"
+echo "ios start park wiring: OK (P1 controller, P2 facade, P3 extension + app log, P4 owner + engine, P5 hev stop + renewer, P6 roam restart + keep-tunnel gate, P7 settings kept, P8 no self-cancel with the key, P9 provider OS start refused, P10 fault hook not in release, P11 one tunnel-session identity, P12 recovery state changed under its ticket, P13 provider resume and hold)"
