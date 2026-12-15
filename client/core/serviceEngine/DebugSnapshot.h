@@ -766,7 +766,8 @@ inline ThawStallJudgement judgeThawStall(const ThawStallCheckInput &in)
 // and starts its data check when the reply comes (performed or not; no reply within the native deadline is a reply
 // too). Before, the check ran at once on the tunnel the extension had been failing to heal, and its failure (4 s) sent
 // the session to the failover: the visible search on the person's return. The data check is the same one; only the
-// moment moves. The extension answers when its re-up ENDED (awg-apple TribeReassertDriver), so the check never runs during
+// moment moves. The extension answers once the system has answered its re-up's network settings (awg-apple
+// TribeSettingsSettle), so the check never runs during
 // it; the native deadline only catches an extension that does not answer at all (IosNativePolicy.h).
 // Reviews of PR 49 (F6, F7): the request belongs to ONE check of ONE session - the verification epoch and the node it
 // was sent under. A stop, a new start, a sleep or another check moves the epoch (every start of a check does), so a

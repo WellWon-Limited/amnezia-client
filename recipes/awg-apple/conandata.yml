@@ -1,10 +1,10 @@
 patches:
   "3.1.5-tribe.26":
     # tribe.25's patches byte for byte + 0020 (iOS background stall, 15.12): the stage-3 soft restart of the stall
-    # ladder and the app's new provider message `reassert` re-up the backend in place - the session's endpoints resolved
-    # again, its network settings applied again, a new device on the same TUN, the previous settings and device back
-    # on a failure (the data watch's switch sequence with the session's own configuration). TribeRoaming.swift adds the
-    # ladder's op choice, the settings rule and the app's request (snapshot of tribe.22-25's file:
+    # ladder (iOS only) and the app's new provider message `reassert` re-up the backend in place - upstream's own pause +
+    # resume on demand (wgTurnOff, the session's network settings applied again, wgTurnOn on the same TUN), the resume
+    # of a lost path's return moved unchanged into one function both call. TribeRoaming.swift adds the ladder's op
+    # choice, the app's request and the wait for the system's settings answer (snapshot of tribe.22-25's file:
     # tribe/snapshots/3.1.5-tribe.25). 0020 is recorded on the adapter as 0001-0019 leave it. No Go change.
     - patch_file: "patches/0001-tribe-dnsfwd-warmup-rebind.patch"
     - patch_file: "patches/0002-xray-socket-protection-result.patch"

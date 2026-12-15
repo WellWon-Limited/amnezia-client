@@ -101,10 +101,10 @@ public:
     bool rebindTunnel();
 
     // AVPN (awg-apple tribe.26, iOS background stall 15.12): provider message {"action":"reassert"} to the LIVE
-    // extension: re-up in place (the session's network settings applied again under the running device, then a new
-    // device on them on the same TUN; a re-up that does not complete leaves what ran). `generation` = the session the
-    // stall verdict was about (sessionMetadata "generation"; another session answers "stale"). The extension answers when
-    // the re-up ENDED. Returns the request's number (> 0) when it is sent - its outcome is reassertFinished(seq, ...),
+    // extension: re-up in place (upstream's pause + resume on demand: the session's network settings applied again, a
+    // new device on the same TUN). `generation` = the session the stall verdict was about (sessionMetadata
+    // "generation"; another session answers "stale"). The extension answers once the system has answered the settings.
+    // Returns the request's number (> 0) when it is sent - its outcome is reassertFinished(seq, ...),
     // exactly once; 0 = nothing to send to (no manager, not Connected, or called off the controller's thread), no
     // signal follows.
     quint64 reassertTunnel(const QString &generation = QString());

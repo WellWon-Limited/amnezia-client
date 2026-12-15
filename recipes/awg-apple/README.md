@@ -74,41 +74,37 @@ system context stayed as it was; what the stop/start adds is the network setting
 the endpoint's own exclusion, DNS, MTU) - exactly what upstream does on every return of a lost path
 (`temporaryShutdown` -> `setNetworkSettings` -> `wgTurnOn`), and what tribe.4 removed for short flaps.
 
-- **Re-up in place** (`TribeSocketOp.reassertBackend`, `TribeReassertDriver`, the adapter's `beginReassert`): ONE
-  transaction the adapter owns on its workQueue, without blocking it (reviews of PR 49):
-  1. the session's own configuration is prepared with its endpoints resolved as the backend uses them - DNS64 of the
-     current network (`withReresolvedIP`) - so the routes that keep them out of the tunnel and the device's peer agree;
-     its UAPI is built and checked; an endpoint that does not resolve changes nothing (`unresolved`);
-  2. the prepared network settings go to the system WHILE THE RUNNING DEVICE KEEPS RUNNING (upstream's
-     `update(tunnelConfiguration:)` applies settings the same way); nothing else happens until the system answers;
-  3. confirmed: a new device on them on the same TUN (the in-place restart with its retries and engine-down owner,
-     `TribeRestartDriver`); refused: nothing else - the previous settings and the running device stay (`refused`);
-  4. no answer within 5 s (`TribeReassertDriver.answerBound`, upstream's own bound): the transaction ends
-     `unconfirmed`, the running device untouched; the call stays owned - no second re-up on top of it (`busy`; the
-     ladder takes its tribe.25 new device instead) - and its late answer is reconciled (same endpoints: recorded; moved
-     endpoints: a new device on them) unless a stop, a pause, a peer switch or another settings write came first, which
-     all supersede it.
-  No step stops a device before its replacement's settings are confirmed and there is no rollback that can fail: a
-  re-up that does not complete leaves exactly what ran. The ladder and the data watch do not act while the transaction
-  waits. Like upstream's resume it does not set `reasserting` (the app maps Reasserting to Connecting).
+- **Re-up in place** (`TribeSocketOp.reassertBackend`, the adapter's `reupBackend`): upstream's own pause + resume, on
+  demand - the code every return of a lost path runs with `ios_awg_seamless_roaming=false`: `pauseBackend` (wgTurnOff),
+  then the resume of a paused adapter, moved unchanged into `resumeBackend` and called from both places: the session's
+  network settings applied again (`setNetworkSettings`: 5 s, then it proceeds - a slow apply never skips the new
+  device), the endpoints re-resolved for the UAPI only, wgTurnOn on the same TUN. Synchronous on the adapter's queue: a
+  path event waits behind it and then finds a started adapter, as after any resume; the generator keeps the
+  configuration's own endpoints (DNS64 results never reach later roams). No device after it: the engine-down owner
+  (tribe.14/22) retries the same configuration on the tick and the app is told (`engine_down`). Like upstream's resume it
+  does not set `reasserting` (the app maps Reasserting to Connecting). Reviews of PR 49: a transaction of its own
+  (prepared endpoints, an asynchronous settings call, a 5 s bound) was tried and dropped - it fought ordinary roaming.
 - **Where the ladder uses it** (`TribeRoaming.ladderSocketOps`): only the stage-3 soft restart (persistentSteps >= 2),
   and only on iOS (`TribeRoaming.reassertSupported`; the macOS extension builds this package and keeps tribe.25's
   ladder). The first step, the second stage and the stage-3 fresh port stay a plain new device; roams are unchanged (a
-  short flap never re-applies settings, §23 item 1). At 1 KB/s of demand, with every new device starting from zero
-  counters (bootstrap thresholds): new devices at 6, 31 and 61 s, the first re-up at 121 s, then alternating every
-  120 s. `numbers.ios_roam_stall_rebind_s=0` switches it off with stages 2 and 3; no new key.
+  short flap never re-applies settings, §23 item 1). The resume re-arms the episode (as after any resume), so a long
+  stall repeats the ladder: at 1 KB/s of demand, with every new device starting from zero counters, new devices at 6,
+  31 and 61 s, the first re-up at 121 s, then the same cycle every ~121 s (rolling cap: at most 4 new devices in any
+  120 s). `numbers.ios_roam_stall_rebind_s=0` switches it off with stages 2 and 3; no new key.
 - **The app's request** (provider message `{"action":"reassert","generation":...}`, `reassertBackendResult`,
   `TribeRecoveryArbiter.requestReassert`): the app sends it when it returns to the foreground over a stalled
-  AmneziaWG session and starts its data check on the reply, which comes when the re-up ENDED. Judged on the adapter's
-  queue right before the budget is spent: the ladder must see a stall now (no inbound data since its last judgement), a
-  peer switch must be at least one stall probe old, and the request must name the running session (`generation`, the
-  provider answers `stale` otherwise). A re-up of the ladder that runs is joined (one recovery). Not limited by the
-  episode; the rolling cap and the cooldown between new devices apply; recorded as the episode's soft restart. Reply
-  `{"reassert":"performed"}` | `{"reassert":"denied","reason":...}` (`TribeReassertResult.responsePayload`).
-- New counter `reasserts` in the status reply (each one also counts in `soft_restarts`); log lines
-  `persistent heal step N (re-up in place)`, `backend re-upped in place`, `re-up in place <outcome>`,
-  `re-up in place: ...` details, `reassertBackend: ...` (journal labels `stall_persistent`, `reassert`,
-  `reassert_failed|_unconfirmed|_superseded|_denied|_late|_detail`, `gui_reassert[_joined|_denied|_failed|_not_started]`).
+  AmneziaWG session and starts its data check on the reply. Judged on the adapter's queue about the device that runs
+  now: the ladder sees a stall (no inbound data since its last judgement) and that device is at least one stall probe
+  old (bootstrap probe without a handshake) - a device a step or a switch just made is never restarted on its
+  predecessor's verdict; the request must name the running session (`generation`, the provider answers `stale`
+  otherwise). Not limited by the episode; the rolling cap and the cooldown between new devices apply. The reply waits
+  until the system has answered the network settings handed to it (`TribeSettingsSettle`: the latest call's answer, no
+  timer), so the app's check never runs while they are applied. Reply `{"reassert":"performed"}` |
+  `{"reassert":"denied","reason":...}` (`TribeReassertResult.responsePayload`).
+- New counter `reasserts` in the status reply (each one also counts in `resumes`); log lines
+  `persistent heal step N (re-up in place)`, `backend re-upped in place`, `re-up in place failed`,
+  `reassertBackend: ...` (journal labels `stall_persistent`, `reassert`, `reassert_failed`,
+  `gui_reassert[_wait|_denied|_failed|_not_started]`).
 - Not proven yet: that the settings re-applied are what the stop/start fixed (and not, say, the NE process or the
   carrier path recovering at that second). Device proof: a stage-3 `backend re-upped in place` line followed by
   `Received handshake response` within the second on a stall that the new devices before it did not heal, and a

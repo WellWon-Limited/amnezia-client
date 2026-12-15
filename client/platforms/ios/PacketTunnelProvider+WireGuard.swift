@@ -283,12 +283,11 @@ extension PacketTunnelProvider {
         }
     }
 
-    // AVPN (awg-apple tribe.26, iOS background stall 15.12): re-up in place in the NE - the session's endpoints resolved
-    // and its network settings applied again under the running device, then a new device on them on the same TUN
-    // (TribeReassertDriver); a re-up that does not complete leaves what ran. What a stop/start of the same node changes
-    // and an in-place soft restart does not. Shared GUI/NE budget (rolling cap, cooldown between two new devices). The
-    // reply comes when the re-up ENDED: {"reassert":"performed"} | {"reassert":"denied","reason":...}
-    // (TribeReassertResult.responsePayload). Review F5: `generation` = the session the app's stall verdict was about
+    // AVPN (awg-apple tribe.26, iOS background stall 15.12): re-up in place in the NE - upstream's pause + resume on
+    // demand (wgTurnOff, the session's network settings applied again, wgTurnOn on the same TUN): what a stop/start of
+    // the same node changes and an in-place soft restart does not. Shared GUI/NE budget (rolling cap, cooldown between two
+    // new devices). The reply comes once the system has answered the settings: {"reassert":"performed"} |
+    // {"reassert":"denied","reason":...} (TribeReassertResult.responsePayload). Review F5: `generation` = the session the app's stall verdict was about
     // (its sessionMetadata "generation"); another session here answers "stale" and touches nothing.
     func handleReassertAppMessage(_ message: [String: Any], completionHandler: ((Data?) -> Void)? = nil) {
         guard let completionHandler = completionHandler else { return }

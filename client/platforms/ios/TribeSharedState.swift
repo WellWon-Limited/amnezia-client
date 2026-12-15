@@ -161,12 +161,11 @@ enum TribeNEJournal {
             if message.contains("denied") { return "gui_soft_restart_denied" }
             return "gui_soft_restart"
         }
-        // awg-apple tribe.26: the app's re-up in place (provider message `reassert`). Its reply comes when the re-up
-        // ended: performed, joined the ladder's re-up that ran, denied before anything was touched, or ended otherwise
-        // (refused, unconfirmed, superseded, no new device: the adapter's "re-up in place" line says which).
+        // awg-apple tribe.26: the app's re-up in place (provider message `reassert`): performed, denied before anything
+        // was touched, failed (no device after the resume), or its reply waiting for the system's settings answer.
         if message.hasPrefix("reassertBackend:") {
             if message.contains("adapter not started") { return "gui_reassert_not_started" }
-            if message.contains("joined") { return "gui_reassert_joined" }
+            if message.contains("reply waits") { return "gui_reassert_wait" }
             if message.contains("denied") { return "gui_reassert_denied" }
             if message.contains("performed") { return "gui_reassert" }
             return "gui_reassert_failed"
@@ -177,16 +176,9 @@ enum TribeNEJournal {
         if message.contains("path returned") { return "roam_fresh_port" }
         // tribe.8: stage-3 watchdog step (U9) and the in-place restart itself (NE or GUI).
         if message.contains("persistent heal") { return "stall_persistent" }
-        // tribe.26: re-up in place (the network settings applied again under the running device, then a new device on
-        // them; ladder or app). Outcome lines "re-up in place <outcome>" (TribeReassertResult.logDescription) and the
-        // detail lines "re-up in place: ...".
+        // tribe.26: re-up in place (upstream's pause + resume on demand; ladder or app).
         if message.contains("re-upped in place") { return "reassert" }
         if message.contains("re-up in place failed") { return "reassert_failed" }
-        if message.contains("re-up in place ended unconfirmed") { return "reassert_unconfirmed" }
-        if message.contains("re-up in place superseded") { return "reassert_superseded" }
-        if message.contains("re-up in place denied") { return "reassert_denied" }
-        if message.contains("re-up in place: network settings confirmed late") { return "reassert_late" }
-        if message.contains("re-up in place:") { return "reassert_detail" }
         if message.contains("soft restart") && message.contains("failed") { return "soft_restart_failed" }
         if message.contains("soft-restarted in place") { return "soft_restart" }
         if message.contains("pausing backend") { return "pause" }

@@ -437,17 +437,29 @@ grep -Fq '_xray_pins["3.1.5-tribe.26"] = _xray_pins["3.1.5-tribe.25"]' "$RECIPE/
 [ "$(grep -c '^diff --git ' "$RECIPE/patches/0020-tribe-reassert-in-place.patch")" = "1" ] \
     && grep -q '^diff --git a/Sources/WireGuardKit/WireGuardAdapter.swift ' "$RECIPE/patches/0020-tribe-reassert-in-place.patch" \
     || bad "E7: patch 0020 must change the adapter and nothing else"
-# tribe.26, reviews of PR 49 (F1-F4, F9, N5): what 0020 adds - the re-up is TribeReassertDriver's transaction (never
-# the switch sequence and its rollback, never a blocking settings wait), every other settings write, a pause and a stop
-# supersede it, and the ladder asks TribeRoaming.ladderSocketOps (iOS only) for its step.
+# tribe.26, reviews of PR 49: the re-up in place is upstream's own pause + resume (pauseBackend, then the resume of a
+# lost path's return, moved into resumeBackend unchanged and called from both places): no transaction of its own, no
+# second settings call, no endpoint prepared ahead (the generator keeps the configuration's endpoints, so DNS64 results
+# never reach later roams), no fixed bound that skips the new device; a re-up without a device goes to the engine-down
+# owner; the app's reply waits for the system's answer to the settings; iOS only.
 P20_ADDED="$(grep '^+' "$RECIPE/patches/0020-tribe-reassert-in-place.patch" | grep -v '^+++' || true)"
-printf '%s\n' "$P20_ADDED" | grep -q 'TribeSwitchSequence\|condition.wait' && bad "E7: the re-up in place must not run the switch sequence or wait on the queue"
-printf '%s\n' "$P20_ADDED" | grep -Fq 'self.reassertDriver.run(steps)' || bad "E7: the re-up in place must be TribeReassertDriver's transaction"
-[ "$(printf '%s\n' "$P20_ADDED" | grep -c 'self.reassertDriver.supersede()')" -ge 4 ] \
-    || bad "E7: setNetworkSettings, applySettingsConfirmed, a pause and a stop must supersede a re-up"
-printf '%s\n' "$P20_ADDED" | grep -Fq 'TribeRoaming.ladderSocketOps(for: action, persistentSteps: steps)' \
-    || bad "E7: the ladder's step must come from TribeRoaming.ladderSocketOps (re-up in place on iOS only)"
-printf '%s\n' "$P20_ADDED" | grep -Fq 'guard TribeRoaming.reassertSupported else' || bad "E7: the app's re-up request must be iOS only"
+printf '%s\n' "$P20_ADDED" | grep -q 'TribeReassertDriver\|answerBound\|withReresolvedIP\|PacketTunnelSettingsGenerator(\|TribeSwitchSequence\|condition.wait' \
+    && bad "E7: the re-up in place must not prepare endpoints, build a generator, run a transaction of its own or wait on a bound"
+[ "$(printf '%s\n' "$P20_ADDED" | grep -c 'setTunnelNetworkSettings(')" = "1" ] \
+    && printf '%s\n' "$P20_ADDED" | grep -Fq 'self.packetTunnelProvider?.setTunnelNetworkSettings(networkSettings) { [weak self] error in' \
+    || bad "E7: the only settings call the re-up makes is upstream's setNetworkSettings"
+for want in 'self.pauseBackend(handle: handle, settingsGenerator: settingsGenerator)' \
+            'if self.resumeBackend(settingsGenerator: settingsGenerator, path: nil) {' \
+            'self.resumeBackend(settingsGenerator: settingsGenerator, path: path)' \
+            'return self.reupBackend(handle: handle, settingsGenerator: settingsGenerator)' \
+            'self.dataWatchEngineDown = (settingsGenerator, true, TribeEngineRetry(at: ProcessInfo.processInfo.systemUptime))' \
+            'self.dataWatchEngineHandler?(true)' \
+            'if self.settingsSettle.wait(reply) {' \
+            'self.workQueue.async { self.settingsSettle.answer(call).forEach { $0() } }' \
+            'if !TribeRoaming.reassertSupported {' \
+            'let ops = TribeRoaming.ladderSocketOps(for: action, persistentSteps: steps)'; do
+    printf '%s\n' "$P20_ADDED" | grep -Fq -- "$want" || bad "E7: patch 0020 lost: $want"
+done
 list22e7="$(awk '/^  "3\.1\.5-tribe\.22":/ { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')"
 for v in 23 24 25; do
     lv="$(awk -v key="  \"3.1.5-tribe.$v\":" '$0 == key { on = 1; next } on && /^  "/ { exit } on && /patch_file/ { print $3 }' "$RECIPE/conandata.yml" | tr -d '"')"

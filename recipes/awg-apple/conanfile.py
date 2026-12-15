@@ -85,8 +85,9 @@ class AwgApple(ConanFile):
     # (tribescan/pathtime.go), both shared in ../amnezia-libxray/patches.
     # tribe.23 (11.12.2026, fork PR #32): tribe.22 byte for byte built with Go 1.27.5 (the 1.27 line's security release).
     # tribe.25 (release 152): tribe.24 built with Go 1.27.5 - one version with both changes.
-    # tribe.26: tribe.25 + adapter patch 0020 and TribeRoaming.swift (re-up in place: the stage-3 soft restart and the
-    # app's `reassert` message apply the session's network settings again on top of a new device). No Go change.
+    # tribe.26: tribe.25 + adapter patch 0020 and TribeRoaming.swift (re-up in place on iOS: the stage-3 soft restart and
+    # the app's `reassert` message run upstream's pause + resume - the session's network settings applied again on top
+    # of a new device). No Go change.
     version = "3.1.5-tribe.26"
     settings = "os", "arch", "compiler"
 
