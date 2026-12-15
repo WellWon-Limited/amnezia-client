@@ -12,6 +12,9 @@ static int savedEdges = 0;
 static int activeEdgeWrites = 0;
 class ConfigStore {
 public:
+    static inline QByteArray sig;
+    static QByteArray signature() { return sig; }
+    static void saveSignature(const QByteArray &value) { sig = value; }
     static QByteArray loadConfig() { return cachedConfig; }
     static void saveConfig(const QByteArray &body, qint64 receivedAtMs)
     {
@@ -112,6 +115,7 @@ private slots:
     void init()
     {
         avpn::cachedConfig.clear();
+        avpn::ConfigStore::sig.clear();
         avpn::cachedConfigAtMs = 0;
         avpn::savedConfigs = 0;
         avpn::storedActiveEdge.clear();
@@ -180,6 +184,26 @@ private slots:
     }
     // 5.1.109: this is the cache of a build before 139 (no receive time stored) - frozen as on 138.
     // A copy with a receive time inside the bound is trusted: the S4.1 tests below.
+    void coldSurvivalRollback()
+    {
+        LoopbackOnlyNam network;
+        ConfigServer edge([](int) { return httpAnswer("200 OK", R"({"features":{"ios_session_survival":false}})"); });
+        avpn::ConfigStore::sig = "previous";
+        {
+            avpn::ConfigService live(&network, edge.base(), "key", {edge.base()}, nullptr, true);
+            live.start();
+            QTRY_VERIFY(live.isFresh());
+            QCOMPARE(avpn::ConfigStore::signature(), QByteArray("fixture-signature"));
+        }
+        for (bool valid : {true, false}) {
+            if (!valid) avpn::ConfigStore::sig = "bad";
+            avpn::ConfigService cold(&network, edge.base(), "key", {edge.base()}, nullptr, true);
+            cold.start();
+            QVERIFY(!cold.isFresh());
+            QCOMPARE(cold.cachedSurvivalRollback(), valid);
+        }
+    }
+
     void cachedXrayDoesNotThawUntilFreshSignedResponse()
     {
         const QByteArray cached = R"({"features":{"xray_client":true,"node_scan":true,"upstream_nodes":true}})";

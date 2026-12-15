@@ -102,17 +102,7 @@ extension PacketTunnelProvider {
                 TribeSharedState.appGroup?.recordAsync(source: "ne", event: event, fields: all)
             },
             log: { xrayLog(.error, message: $0) },
-            queue: networkChangeApplyQueue, survival: survivalMetadata != nil,
-            installHold: { [weak self] done in
-                guard let self, self.xrayRecovery.serves(tunnel), !self.tribeStartSlot.sessionStopping else { return }
-                let once = XrayOnce()
-                DispatchQueue.global().asyncAfter(deadline: .now() + XrayCoreRecoveryPolicy.osStartSettingsWaitSeconds) {
-                    if once.take() { done(false) }
-                }
-                self.setTunnelNetworkSettings(self.xrayHoldNetworkSettings()) { error in
-                    if once.take() { done(error == nil) }
-                }
-            })
+            queue: networkChangeApplyQueue, survival: survivalMetadata != nil)
     }
 
     /// The one gate in front of every restart of a keep-tunnel session's core, whoever asks (review F5).
@@ -140,15 +130,16 @@ extension PacketTunnelProvider {
             generationCurrent: { [xrayRuntimeSession] in xrayRuntimeSession.isCurrent(generation: $0) },
             stopping: { [tribeStartSlot] in tribeStartSlot.sessionStopping },
             log: { xrayLog(.error, message: $0) },
-            veto: {
-                guard let expected else { return nil }
-                guard xrayRecovery.serves(tunnel), survivalBinding == expected, survivalStartAllowed else {
-                    if outcome.error == nil {
-                        networkChangeApplyQueue.async { [weak self] in self?.stopXray(restartOf: tunnel) {} }
-                    }
-                    return XrayErrors.supersededSession
+            commit: { reply in
+                guard let expected else { reply(); return nil }
+                if let store = TribeSharedState.appGroup,
+                   store.commitStart(allowed: {
+                       xrayRecovery.serves(tunnel) && survivalBinding == expected && survivalStartAllowed
+                   }, reply: reply) { return nil }
+                if outcome.error == nil {
+                    networkChangeApplyQueue.async { [weak self] in self?.stopXray(restartOf: tunnel) {} }
                 }
-                return nil
+                return XrayErrors.supersededSession
             },
             answer: completionHandler)
     }

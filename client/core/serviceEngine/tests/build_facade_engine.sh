@@ -22,7 +22,7 @@ windows_source() {
 }
 windows_source "$SRC/AvpnEngineQml.cpp" > "$SHIM/facade"
 sed -E '/^[[:space:]]*#[[:space:]]*include/d' "$SRC/AvpnEngineQml.cpp" |
-  clang++ -E -P -x c++ -DQ_OS_IOS -DAVPN_ENGINE_ENABLED - > "$SHIM/ios"
+  clang++ -E -P -x c++ -DQ_OS_IOS -DAVPN_ENGINE_ENABLED - > "$SHIM/ios_facade.ii"
 sed -n '/^        const bool survival = avpn::TuningStore::iosSessionSurvival();/,/^        }$/p' \
   "$SRC/VpnConnectionTunnelControl.cpp" > "$SHIM/ios_envelope.inc"
 windows_source "$SRC/AvpnIntentBridge.cpp" > "$SHIM/bridge"
@@ -47,9 +47,16 @@ def body(file, signature):
     return code[start:code.index("\n}", start) + 2]
 
 with (src / "ios_handlers.inc").open("w") as out:
-    for signature in ("bool AvpnEngineQml::restoringSession(", "QString AvpnEngineQml::orbTap(",
+    envelope = (src / "ios_envelope.inc").read_text()
+    assert envelope.count("const bool survival =") == 1 and envelope.endswith("\n        }\n")
+    for signature in ("bool AvpnEngineQml::tryAdoptObservedTunnel(", "void AvpnEngineQml::stop(",
+                      "bool AvpnEngineQml::restoringSession(", "QString AvpnEngineQml::orbTap(",
                       "void AvpnEngineQml::selectAutoImpl("):
-        print(body("ios", signature).replace("AvpnEngineQml::", "", 1), file=out)
+        print(body("ios_facade.ii", signature).replace("AvpnEngineQml::", "", 1), file=out)
+    gate = body("ios_facade.ii", "void AvpnEngineQml::reconcile()")
+    gate = gate[:gate.index("    if (m_engine.attemptRunning()")]
+    assert "waitForIosRestore" in gate
+    print(gate.replace("AvpnEngineQml::", "") + "    ++pastGate;\n}", file=out)
 
 for signature in ("void AvpnEngineQml::stop(", "void AvpnEngineQml::switchToNodeImpl(",
                   "void AvpnEngineQml::selectAutoImpl(", "bool AvpnEngineQml::kickDevice("):

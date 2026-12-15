@@ -333,8 +333,9 @@ private:
     NETunnelProviderManager *retainedCurrentTunnel();
     NETunnelProviderManager *selectOurManager(NSArray<NETunnelProviderManager *> *managers);
     void restoreSessionMetadata(NETunnelProviderManager *manager);
-    void saveSurvivalRule(NETunnelProviderManager *manager, std::function<void(bool)> finish);
+    std::function<void()> saveSurvivalRule(NETunnelProviderManager *manager, std::function<void(bool)> finish);
     void reconcileSurvival(NETunnelProviderManager *manager);
+    bool replaceSurvival(NETunnelProviderManager *manager);
     NSDictionary *providerMetadata();
 
     NSString *m_serverAddress {};
@@ -381,6 +382,7 @@ private:
     bool m_localStopRequested = false;
     avpn_ios::LocalStopInfo m_localStopInfo;        // AVPN (REV-3): чью сессию гасили
     uint64_t m_connectAwaitingTeardown = 0;         // AVPN (REV-2): операция ждёт Disconnected
+    uint64_t m_replacingSurvival = 0;
     bool m_waitingForSystem = false;
     bool m_survivalRollback = false;
     QString m_claimedHold;

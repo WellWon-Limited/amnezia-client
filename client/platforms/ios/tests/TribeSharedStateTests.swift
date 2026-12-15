@@ -8,11 +8,25 @@ enum SharedStateTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let gui = TribeSharedState(directory: directory)
         let intent = TribeSharedState(directory: directory)
+        precondition(intent.read("TribeIntentState.json").isEmpty)
+        precondition(!intent.commitStart(allowed: { intent.isCurrent("missing") }) {
+            preconditionFailure("unreadable intent authorized a start")
+        })
         let enable = try intent.begin(action: "resume")
         let bound = try intent.update(enable, fields: ["configuration_generation": "A"])
         let observed = intent.boundResume(intent.read("TribeIntentState.json"))
         precondition(bound && observed == enable && gui.isCurrent(enable))
+        var replies = 0
+        precondition(intent.commitStart(allowed: { intent.isCurrent(enable) }) {
+            do {
+                _ = try gui.begin(action: "off", lockTimeout: 0)
+                preconditionFailure("OFF interleaved with success")
+            } catch TribeSharedStateError.lockBusy { replies += 1 }
+            catch { preconditionFailure("unexpected lock error") }
+        })
         let pause = try gui.begin(action: "pause")
+        precondition(!intent.commitStart(allowed: { intent.isCurrent(enable) }) { replies += 1 })
+        precondition(replies == 1)
         do {
             _ = try intent.begin(action: "resume", replacing: observed, configuration: "A")
             preconditionFailure("Resume overwrote a newer pause")

@@ -236,15 +236,16 @@ has "$(sbody "$XR" 'func handleXrayStatusMessage(completionHandler: ((Data?) -> 
 has "$(sbody "$RECP" 'func xrayEngineDownReply() -> Data? {')" 'guard xrayKeepTunnel, xrayRecovery.engineDown else { return nil }' \
     || bad "P8: engine_down is told only by a keep-tunnel session whose core is down"
 
-before "$start" 'guard tribeStartSource != nil || survivalStartAllowed' 'let tunnel = xrayBeginRecoverySession()' \
+before "$start" 'guard survivalMetadata == nil || survivalStartAllowed' 'let tunnel = xrayBeginRecoverySession()' \
     || bad "survival: stale OS start must be refused"
-has "$(sbody "$RECP" 'func xrayAnswerStart(')" 'survivalBinding == expected, survivalStartAllowed' || bad "validate the final OS answer"
+has "$(sbody "$RECP" 'func xrayAnswerStart(')" 'survivalBinding == expected && survivalStartAllowed' || bad "validate the final OS answer"
 before "$tun" 'self.survivalMetadata != nil, !self.survivalStartAllowed' 'self?.xrayRuntimeSession.enterHev(' \
     || bad "survival: check intent again before forwarding"
 hold="$(sbody "$REC" 'static func holdSettings(')"
 has "$hold" 'NEIPv4Route.default()' && has "$hold" 'NEIPv6Route.default()' && has "$hold" 'NEDNSSettings(' \
     && ! has "$hold" 'excludedRoutes' && has "$hold" 'matchDomains = [""]' && has "$sx" 'applyXraySplitTunnel(' \
-    && has "$(code "$RECP")" 'self.setTunnelNetworkSettings(self.xrayHoldNetworkSettings())' \
+    && has "$sx" 'settings = XrayCoreRecovery.holdSettings(fullDNS: true, dns: dnsArray)' \
+    && ! has "$(code "$RECP")" 'self.setTunnelNetworkSettings(' \
     || bad "survival: hold needs full capture"
 has "$xr" 'XrayCoreRecovery.advertise(&m)' && has "$(code "$IOS/PacketTunnelProvider+DataWatch.swift")" 'XrayCoreRecovery.advertise(&metadata)' || bad "both replies must advertise the wire contract"
 has "$(body "$FACADE" 'void AvpnEngineQml::guardedStop(')" 'disconnectVpn();' || bad "a down tunnel may still own a rule"

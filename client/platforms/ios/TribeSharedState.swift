@@ -88,6 +88,15 @@ struct TribeSharedState {
         return previous["generation"] as? String
     }
 
+    // Never wait behind a suspended writer or release the lock between validation and delivery.
+    func commitStart(allowed: () -> Bool, reply: () -> Void) -> Bool {
+        (try? locked(timeout: 0) {
+            guard allowed() else { return false }
+            reply()
+            return true
+        }) == true
+    }
+
     func isCurrent(_ generation: String) -> Bool {
         read("TribeIntentState.json")["generation"] as? String == generation
     }

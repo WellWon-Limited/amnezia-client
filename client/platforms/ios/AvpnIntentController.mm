@@ -48,6 +48,8 @@ bool writeRecord(NSDictionary *record, NSString *name)
 {
     NSURL *url = [containerURL() URLByAppendingPathComponent:name];
     NSData *data = [NSJSONSerialization dataWithJSONObject:record options:0 error:nil];
+    // Step 1: after reboot the extension refuses an unreadable intent before routing.
+    // No internal retry. Unlock and reopen the app to reconcile the saved profile.
     return url && data && [data writeToURL:url options:NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication error:nil];
 }
 QVariantMap mapFromRecord(NSDictionary *record)
@@ -124,11 +126,11 @@ bool Avpn_bindSurvival(const QString &command, const QString &configuration)
     return writeRecord(r, @"TribeIntentState.json");
 }
 
-static bool recordGuiAction(NSString *action)
+static bool recordGuiAction(NSString *action, bool ordered = false)
 {
     @autoreleasepool {
         SharedLock lock;
-        if (lock.fd < 0) return false;
+        if (lock.fd < 0 || (ordered && !lock.locked)) return false;
         NSString *generation = [[NSUUID UUID] UUIDString];
         return writeRecord(@{@"schema_version": @1, @"generation": generation, @"ack_generation": generation,
                       @"source": @"gui", @"action": action, @"applied": @YES,
@@ -142,7 +144,7 @@ extern "C" void Avpn_recordGuiIntent(bool enabled)
 
 bool Avpn_recordSurvivalStop(bool pause)
 {
-    return recordGuiAction(pause ? @"pause" : @"off");
+    return recordGuiAction(pause ? @"pause" : @"off", true);
 }
 
 extern "C" void Avpn_consumeIntentFlags(void)

@@ -2382,6 +2382,11 @@ static void test_survival_restore()
     ctl->disconnectVpn();
     spin(100);
     CHECK(!m.onDemandRules.count && !g_sysOnDemand && !ctl->waitingForSystem(), "OFF while down");
+    const int stops = s.stopCalls;
+    s.hStatus = NEVPNStatusConnected;
+    notifyStatus(s);
+    spin(100);
+    CHECK(s.stopCalls == stops + 1 && s.hStatus == NEVPNStatusDisconnected, "late system success after OFF");
 }
 
 static void test_survival_rollback()
@@ -2615,13 +2620,28 @@ static void test_survival_replace_stop()
     ctl->disconnectVpn();
     spin(30);
     setIntent("new", "resume");
-    ctl->connectVpn(amnezia::Proto::Xray, ownXrayConfig(true));
-    spin(150);
+    auto cfg = ownXrayConfig(true);
+    auto md = cfg.value("tribeSessionMetadata").toObject();
+    md.insert("survival_version", 1);
+    cfg.insert("tribeSessionMetadata", md);
+    g_saveDelayMs = 5;
+    ctl->connectVpn(amnezia::Proto::Xray, cfg);
+    spin(400);
+    NSDictionary *saved = providerConfig(m)[@"tribeSessionMetadata"];
+    CHECK(s.stopCalls == 1 && s.startCalls == 2 && [saved[@"survival_intent"] isEqual:@"new"]
+          && ctl->survivalSession() && !g_sysOnDemand, "restart under the new command before earning a rule");
+    NSMutableDictionary *runtime = [NSMutableDictionary dictionaryWithDictionary:saved];
+    runtime[@"configuration_generation"] = profileGeneration(m);
+    runtime[@"generation"] = @"run-2";
+    runtime[@"survival_capability"] = @(AVPN_SURVIVAL_CAPABILITY);
+    s.statusReply = @{@"session_metadata": runtime};
+    ctl->checkStatus();
+    spin(60);
     ctl->noteSessionDataProven(true);
     spin(150);
-    CHECK(!s.stopCalls && g_sysOnDemand && g_rules.count == 1 && ctl->survivalArmed()
+    CHECK(g_sysOnDemand && g_rules.count == 1 && ctl->survivalArmed()
           && g_intent.value("configuration_generation").toString() == QString::fromNSString(profileGeneration(m)),
-          "new command owns the surviving profile");
+          "new command owns the replacement profile");
 }
 
 static void test_survival_settings_disabled()

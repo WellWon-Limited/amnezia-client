@@ -147,6 +147,7 @@ extension PacketTunnelProvider {
         tribeApplySessionOverride(&metadata)
         if let phase {
             XrayCoreRecovery.advertise(&metadata)
+            metadata["survival_intent"] = survivalBinding?.command
             metadata["survival_phase"] = phase
         }
         return try? JSONSerialization.data(withJSONObject: ["session_metadata": metadata, "engine_down": true], options: [])

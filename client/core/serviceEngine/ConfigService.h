@@ -31,7 +31,7 @@ public:
     // true после первого конфига, пришедшего из сети (подпись проверена); LKG-кеш — false.
     // Тихая установка и подтверждение «жива» опираются только на свежий конфиг (ревью 2026-09-22).
     bool isFresh() const { return m_fresh; }
-#ifdef Q_OS_IOS
+#if defined(Q_OS_IOS) || defined(AVPN_TEST_IOS_CACHE)
     bool cachedSurvivalRollback() const { return m_cachedSurvivalRollback; }
 #endif
     bool isPinned() const { return m_pinned; }
@@ -182,7 +182,7 @@ private:
     QTimer       m_refreshTimer;
     bool         m_configInFlight = false;
     bool         m_fresh = false;
-#ifdef Q_OS_IOS
+#if defined(Q_OS_IOS) || defined(AVPN_TEST_IOS_CACHE)
     bool m_cachedSurvivalRollback = false;
 #endif
     bool         m_pinned = false;      // 5.1.108: AVPN_API_URL pins the edge (see the constructor)

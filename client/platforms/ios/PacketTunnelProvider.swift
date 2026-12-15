@@ -414,7 +414,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             survivalBinding = survivalMetadata.flatMap {
                 XrayCoreRecovery.Binding($0, TribeSharedState.appGroup?.read("TribeIntentState.json") ?? [:])
             }
-            guard tribeStartSource != nil || survivalStartAllowed else {
+            guard survivalMetadata == nil || survivalStartAllowed else {
                 xrayLog(.error, message: "System start denied: missing, unreadable or superseded intent")
                 completionHandler(XrayErrors.supersededSession)
                 return
@@ -422,7 +422,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             let tunnel = xrayBeginRecoverySession()
             let expected = survivalBinding
             startXray(outcome: { [weak self] outcome in
-                guard let self else { completionHandler(outcome.error ?? XrayErrors.supersededSession); return }
+                guard let self else { completionHandler(outcome.error ?? (expected == nil ? nil : XrayErrors.supersededSession)); return }
                 self.xrayAnswerStart(outcome, tunnel: tunnel, expected: expected, completionHandler: completionHandler)
             })
 

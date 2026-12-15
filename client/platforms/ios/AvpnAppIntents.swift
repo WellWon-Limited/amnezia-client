@@ -116,7 +116,7 @@ private func avpnPerform(pause: Bool) async throws {
             .providerConfiguration?["tribeSessionMetadata"] as? [String: Any]
         let versioned = (metadata?["survival_version"] as? NSNumber)?.intValue == 1
         if let observing {
-            if wasActive { return }
+            if wasActive && versioned && previous["configuration_generation"] as? String == metadata?["generation"] as? String { return }
             let cfg = versioned ? metadata?["generation"] as? String : nil
             generation = try store.begin(action: "resume", replacing: observing, configuration: cfg)
             operation = AvpnIntentOperation(store: store, generation: generation)
@@ -133,7 +133,14 @@ private func avpnPerform(pause: Bool) async throws {
         }
         if !pause {
             // A previous stop must actually reach terminal; .reasserting is an active session.
-            while manager.connection.status == .disconnecting {
+            if versioned && wasActive {
+                try store.locked {
+                    try operation.check()
+                    manager.connection.stopVPNTunnel()
+                }
+            }
+            while manager.connection.status == .disconnecting ||
+                    (versioned && wasActive && manager.connection.status != .disconnected && manager.connection.status != .invalid) {
                 try await Task.sleep(nanoseconds: 100_000_000)
                 try operation.check()
             }

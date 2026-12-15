@@ -159,7 +159,7 @@ enum XrayCoreRecovery {
         #endif
     }
 
-    static func holdSettings(fullDNS: Bool) -> NEPacketTunnelNetworkSettings {
+    static func holdSettings(fullDNS: Bool, dns: [String] = []) -> NEPacketTunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "254.1.1.1")
         settings.mtu = 9000
         let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.0.0"])
@@ -168,7 +168,7 @@ enum XrayCoreRecovery {
         let ipv6 = NEIPv6Settings(addresses: [], networkPrefixLengths: [])
         ipv6.includedRoutes = [NEIPv6Route.default()]
         settings.ipv6Settings = ipv6
-        settings.dnsSettings = NEDNSSettings(servers: ["1.1.1.1"])
+        settings.dnsSettings = NEDNSSettings(servers: dns.isEmpty ? ["1.1.1.1"] : dns)
         if fullDNS { settings.dnsSettings?.matchDomains = [""] }
         return settings
     }
@@ -293,12 +293,12 @@ extension XrayCoreRecoveryEngine {
     /// answer is reported for THAT session, so a replacement that began meanwhile is neither held nor restarted.
     func answerStart(_ outcome: XrayStartOutcome, tunnel: UInt64, keepTunnel: Bool, osStart: Bool,
                      classify: (Error) -> XrayCoreFailureClass, generationCurrent: (UInt64) -> Bool,
-                     stopping: () -> Bool, log: (String) -> Void, veto: () -> Error? = { nil },
+                     stopping: () -> Bool, log: (String) -> Void,
+                     commit: (() -> Void) -> Error? = { $0(); return nil },
                      answer: (Error?) -> Void) {
-        if let error = veto() { answer(error); return }
+
         guard case .failed(let error, let settingsApplied, let generation) = outcome else {
-            noteCoreStarted(tunnel: tunnel)
-            answer(nil)
+            if let error = commit({ noteCoreStarted(tunnel: tunnel); answer(nil) }) { answer(error) }
             return
         }
         let decision = XrayCoreRecovery.osStartAnswer(
@@ -311,7 +311,7 @@ extension XrayCoreRecoveryEngine {
             return
         }
         log("Tribe recovery (xray): start asked by the system failed after its settings (\(error)); answered as started, tunnel kept")
-        answer(nil)
+        if let denial = commit({ answer(nil) }) { answer(denial); return }
         fault(cause: "os_start", error: error, tunnel: tunnel)
     }
 }
