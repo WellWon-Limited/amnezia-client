@@ -62,7 +62,7 @@ jobs:
           if (!(Test-Path "$qt/bin/qmake.exe")) { throw 'Qt unavailable' }
           "$qt/bin" >> $env:GITHUB_PATH
           "CMAKE_PREFIX_PATH=$qt" >> $env:GITHUB_ENV
-      - name: Check scanner with the installed service and only closed loopback targets
+      - name: Check scanner with the installed service and local failed or stalled targets
         shell: cmd
         run: |
           cmake -S qa/win153/service -B build/probe -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1

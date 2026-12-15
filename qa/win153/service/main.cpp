@@ -5,6 +5,7 @@
 #include <QEventLoop>
 #include <QJsonDocument>
 #include <QTcpServer>
+#include <QTcpSocket>
 #include <QTimer>
 #include "core/serviceEngine/DaemonScanHost.h"
 #include "core/serviceEngine/ScanHostContract.h"
@@ -28,7 +29,7 @@ static QJsonObject vless(const QString &tag, int port)
                                                                      {"users", QJsonArray{QJsonObject{{"id", "6b0e6e1c-0f5b-4e1e-9d1a-2a3b4c5d6e7f"},
                                                                                                       {"encryption", "none"}}}}}}}}}};
 }
-static ScanStartRequest fixture(int n) {
+static ScanStartRequest fixture(int n, int holdPort) {
     const int vlessPort = closedLoopbackPort();
     const int probePort = closedLoopbackPort();
     ScanStartRequest req;
@@ -65,7 +66,7 @@ static ScanStartRequest fixture(int n) {
     ScanHostCandidate leg;
     leg.id = QStringLiteral("leg-1");
     leg.kind = ScanProbeKind::XrayLeg;
-    leg.config = QString::fromUtf8(QJsonDocument(QJsonObject{{"outbound", vless("leg", vlessPort)}, {"dns", QJsonArray()}})
+    leg.config = QString::fromUtf8(QJsonDocument(QJsonObject{{"outbound", vless("leg", holdPort ? holdPort : vlessPort)}, {"dns", QJsonArray()}})
                                        .toJson(QJsonDocument::Compact));
     leg.costBytes = 83456;
     req.candidates = {full, reach, leg};
@@ -110,10 +111,23 @@ int main(int argc, char **argv)
     if (caps.kind != ScanHostReplyKind::Caps || caps.caps.needsVpn || !caps.kinds.contains("xray_full") ||
         !caps.kinds.contains("xray_leg")) return 3;
     for (int n = 1; n <= 6; ++n) {
-        auto req = fixture(n);
+        // Observe an actual stalled connection before cancellation. No bytes are
+        // forwarded. A completed cancel must release the socket on the service side.
+        const bool interrupt = n % 2 == 0;
+        QTcpServer holder;
+        if (interrupt && !holder.listen(QHostAddress::LocalHost, 0)) return 10;
+        auto req = fixture(n, interrupt ? holder.serverPort() : 0);
         auto ack = ask(host, scanEncodeStart(req));
         if (ack.kind != ScanHostReplyKind::Ack || ack.scanId != req.scanId || ack.accepted != 3) return 4;
-        const bool interrupt = n % 2 == 0;
+        QTcpSocket *peer = nullptr;
+        if (interrupt) {
+            for (int i = 0; i < 100 && !holder.hasPendingConnections(); ++i) pauseMs(50);
+            peer = holder.nextPendingConnection();
+            if (!peer || peer->state() != QAbstractSocket::ConnectedState) {
+                qCritical() << "No open loopback connection before cancellation";
+                return 11;
+            }
+        }
         bool final = false, cancelled = false, attempted = false;
         QSet<QString> seen;
         QElapsedTimer clock;
@@ -137,6 +151,14 @@ int main(int argc, char **argv)
                 cancelled = true;
                 final = cancel.finalTotals;
             }
+        }
+        if (interrupt) {
+            for (int i = 0; i < 80 && peer->state() != QAbstractSocket::UnconnectedState; ++i) pauseMs(50);
+            if (peer->state() != QAbstractSocket::UnconnectedState || holder.hasPendingConnections()) {
+                qCritical() << "Loopback socket remained after cancellation";
+                return 12;
+            }
+            qInfo() << "Confirmed local socket open and released, cycle" << n;
         }
         qInfo() << "Loopback scan" << n << "early cancel" << interrupt << "final" << final << "items" << seen.size()
                 << "attempted" << attempted << "elapsed ms" << clock.elapsed();
