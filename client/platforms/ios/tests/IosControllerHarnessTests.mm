@@ -2795,6 +2795,156 @@ static void test_xray_engine_down_reply_reaches_facade_signal()
     CHECK(m.isOnDemandEnabled && g_sysOnDemand == 1, "the rule was touched by an engine_down reply");
 }
 
+// Build 154 (features.ios_on_demand_upstream): both switches as the server says them now (TuningStore::set replaces
+// the whole map, so a scenario names both).
+static void setOnDemandSwitches(bool xray, bool upstream)
+{
+    avpn::TuningStore::set({}, {{QStringLiteral("ios_on_demand_xray"), xray}, {QStringLiteral("ios_on_demand_upstream"), upstream}});
+}
+
+// The extension's status reply of a keep-upstream session with a granted lease (build 154): `upstream_resume`.
+static NSDictionary *xrayStatusReplyResume(bool resume)
+{
+    NSMutableDictionary *r = [[xrayStatusReply() mutableCopy] autorelease];
+    if (resume) r[@"upstream_resume"] = @YES;
+    return r;
+}
+
+// A started provider session, Connected, the system's rule store modelled (rule off after the start).
+static NETunnelProviderManager *connectedProvider(HarnessSession **session, bool upstreamSwitch)
+{
+    setOnDemandSwitches(true, upstreamSwitch);
+    CHECK(IosController::Instance()->setUpstreamStart(upstreamStart(true)), "valid start refused");
+    HarnessSession *s = nullptr;
+    NETunnelProviderManager *m = startXrayConnect(xrayConfigFor(QStringLiteral("up:3f9c2a7b1d4e8f60")), &s);
+    s.statusReply = xrayStatusReply();
+    s.stopWritesUserInitiated = YES;
+    g_sysOnDemand = m.isOnDemandEnabled ? 1 : 0;
+    CHECK([providerConfig(m)[@"tribeSessionMetadata"][@"upstream"] intValue] == 1 && s.hStatus == NEVPNStatusConnected,
+          "the provider session did not come up");
+    CHECK(!g_nativeLog.empty() && g_nativeLog.front() == "save:od=0", "the provider start saved the profile with the rule armed");
+    if (session) *session = s;
+    return m;
+}
+
+// The switch on: the key reaches the saved profile, and the proven session is armed only once its extension says
+// it can resume the lease - an extension of build 153 never says it.
+static void test_on_demand_upstream_armed_after_resume_and_proof()
+{
+    HarnessSession *s = nullptr;
+    NETunnelProviderManager *m = connectedProvider(&s, true);
+    CHECK([providerConfig(m)[@"tribeSessionMetadata"][@"keep_tunnel_upstream"] intValue] == 1, "keep_tunnel_upstream did not reach the saved profile");
+    CHECK(providerConfig(m)[@"tribeSessionMetadata"][@"keep_tunnel"] == nil, "the own-node key on a provider profile");
+    ArmEvents events;
+    QTimer poll;
+    startStatusPoll(&poll);
+    const int loads = g_instanceLoads;
+    IosController::Instance()->noteSessionDataProven(true);
+    spin(300);
+    CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0, "armed before the extension said it can resume");
+    CHECK(g_instanceLoads == loads && g_nativeLog.size() == 1, "the profile was loaded or saved before the resume word");
+    CHECK(events.count("on_demand_arm result=skipped proto=xray proof=data why=upstream_no_resume") == 1, "why=upstream_no_resume not journaled once");
+    s.statusReply = xrayStatusReplyResume(true);
+    spin(250);
+    CHECK(m.isOnDemandEnabled && g_sysOnDemand == 1, "the proven keep-upstream session is not armed after the resume word");
+    CHECK(g_nativeLog.back() == "save:od=1" && s.stopCalls == 0, "the arming was not saved or it stopped the tunnel");
+    CHECK(events.count("on_demand_arm result=armed proto=xray proof=data") == 1, "the arming is not journaled once");
+    // The word falls (a terminal answer, the lease gone): the rule stays, nothing is loaded or saved again.
+    const size_t saves = g_nativeLog.size();
+    s.statusReply = xrayStatusReply();
+    spin(200);
+    CHECK(m.isOnDemandEnabled && g_nativeLog.size() == saves, "a fall of the resume word touched the armed rule");
+}
+
+// The resume word first, the data proof later: the proof arms.
+static void test_on_demand_upstream_resume_before_proof_arms()
+{
+    HarnessSession *s = nullptr;
+    NETunnelProviderManager *m = connectedProvider(&s, true);
+    s.statusReply = xrayStatusReplyResume(true);
+    QTimer poll;
+    startStatusPoll(&poll);
+    spin(200);
+    CHECK(!m.isOnDemandEnabled && g_nativeLog.size() == 1, "armed without the data proof");
+    IosController::Instance()->noteSessionDataProven(true);
+    spin(200);
+    CHECK(m.isOnDemandEnabled && g_sysOnDemand == 1, "the proof after the resume word did not arm");
+}
+
+// A new app over an old extension (build 153 never says upstream_resume): never armed.
+static void test_on_demand_upstream_old_extension_never_armed()
+{
+    HarnessSession *s = nullptr;
+    NETunnelProviderManager *m = connectedProvider(&s, true);
+    QTimer poll;
+    startStatusPoll(&poll);
+    NSMutableDictionary *r = [[xrayStatusReply() mutableCopy] autorelease];
+    r[@"upstream_resume"] = @"true"; // not a bool: not the word
+    s.statusReply = r;
+    const int loads = g_instanceLoads;
+    IosController::Instance()->noteSessionDataProven(true);
+    spin(400);
+    CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0, "armed without the extension's word");
+    CHECK(g_instanceLoads == loads && g_nativeLog.size() == 1, "the profile was loaded or saved for an arming");
+}
+
+// The switch off = build 153: no key in the profile, and even an extension that says it can resume is not armed.
+static void test_on_demand_upstream_flag_off_is_build_153()
+{
+    HarnessSession *s = nullptr;
+    NETunnelProviderManager *m = connectedProvider(&s, false);
+    CHECK(providerConfig(m)[@"tribeSessionMetadata"][@"keep_tunnel_upstream"] == nil, "keep_tunnel_upstream written with the switch off");
+    s.statusReply = xrayStatusReplyResume(true);
+    ArmEvents events;
+    QTimer poll;
+    startStatusPoll(&poll);
+    const int loads = g_instanceLoads;
+    IosController::Instance()->noteSessionDataProven(true);
+    spin(400);
+    CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0, "a provider session was armed with the switch off");
+    CHECK(g_instanceLoads == loads && g_nativeLog.size() == 1, "the provider profile was loaded or saved for an arming");
+    CHECK(events.count("on_demand_arm result=skipped proto=xray proof=data why=upstream") == 1, "why=upstream not journaled once");
+}
+
+// The switch goes off after the connect (the profile keeps the key): the next arming decision is build 153's.
+static void test_on_demand_upstream_switch_off_after_connect()
+{
+    HarnessSession *s = nullptr;
+    NETunnelProviderManager *m = connectedProvider(&s, true);
+    s.statusReply = xrayStatusReplyResume(true);
+    QTimer poll;
+    startStatusPoll(&poll);
+    setOnDemandSwitches(true, false);
+    IosController::Instance()->noteSessionDataProven(true);
+    spin(400);
+    CHECK(!m.isOnDemandEnabled && g_sysOnDemand == 0, "armed with the provider switch off now");
+}
+
+// The app's stop of an armed provider session removes the rule before it stops the tunnel (the user can always
+// turn it off; the stop is intentional, so the extension releases the seat).
+static void test_on_demand_upstream_stop_disarms_before_stop()
+{
+    HarnessSession *s = nullptr;
+    NETunnelProviderManager *m = connectedProvider(&s, true);
+    s.statusReply = xrayStatusReplyResume(true);
+    QTimer poll;
+    startStatusPoll(&poll);
+    IosController::Instance()->noteSessionDataProven(true);
+    spin(250);
+    CHECK(g_sysOnDemand == 1, "precondition: armed");
+    poll.stop();
+    obs.clear();
+    g_nativeLog.clear();
+    g_saveDelayMs = 80;
+    setIntent("i-off", "off");
+    IosController::Instance()->disconnectVpn();
+    spin(40);
+    CHECK(s.stopCalls == 0, "stopTunnel before the rule was removed: iOS would raise the provider tunnel again");
+    spin(200);
+    CHECK(s.stopCalls == 1 && g_sysOnDemand == 0 && !m.isOnDemandEnabled, "the rule was not removed or the tunnel not stopped");
+    CHECK(g_nativeLog.size() == 2 && g_nativeLog[0] == "save:od=0" && g_nativeLog[1] == "stop", "order: remove the rule, then stop");
+}
+
 // One journal line per session and result, AmneziaWG as Xray.
 static void test_on_demand_arm_journal_line()
 {
@@ -2921,6 +3071,13 @@ static const Test kTests[] = {
     {"xray_bg_arm_not_capable_holds_nothing", test_xray_bg_arm_not_capable_holds_nothing},
     {"xray_engine_down_reply_reaches_facade_signal", test_xray_engine_down_reply_reaches_facade_signal},
     {"on_demand_arm_journal_line", test_on_demand_arm_journal_line},
+    // Build 154 (features.ios_on_demand_upstream): On-Demand for a keep-upstream provider session
+    {"on_demand_upstream_armed_after_resume_and_proof", test_on_demand_upstream_armed_after_resume_and_proof},
+    {"on_demand_upstream_resume_before_proof_arms", test_on_demand_upstream_resume_before_proof_arms},
+    {"on_demand_upstream_old_extension_never_armed", test_on_demand_upstream_old_extension_never_armed},
+    {"on_demand_upstream_flag_off_is_build_153", test_on_demand_upstream_flag_off_is_build_153},
+    {"on_demand_upstream_switch_off_after_connect", test_on_demand_upstream_switch_off_after_connect},
+    {"on_demand_upstream_stop_disarms_before_stop", test_on_demand_upstream_stop_disarms_before_stop},
 #endif
 };
 

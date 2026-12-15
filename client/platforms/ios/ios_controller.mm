@@ -418,6 +418,12 @@ NSDictionary *IosController::providerMetadata()
         metadata.insert(QStringLiteral("upstream"), 1);
         metadata.insert(QStringLiteral("profile_id"), QString::fromStdString(m_upstreamStart->profileId));
         metadata.insert(QStringLiteral("config_sha256"), QString::fromStdString(m_upstreamStart->configSha256));
+        // Build 154 (features.ios_on_demand_upstream, off by default; CONNECT-INVARIANTS §31 p. 14): the key goes
+        // into the saved profile; its extension then keeps the tunnel, keeps the seat over a stop by the system and
+        // resumes the lease when iOS starts the profile again; only such a provider profile may get the On-Demand
+        // rule. Off = the metadata of build 153 byte for byte.
+        if (avpn::TuningStore::flag(QStringLiteral("ios_on_demand_upstream"), false))
+            metadata.insert(QStringLiteral("keep_tunnel_upstream"), 1);
     }
     const QByteArray encoded = QJsonDocument(metadata).toJson(QJsonDocument::Compact);
     NSDictionary *value = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:encoded.constData() length:encoded.size()] options:0 error:nil];
@@ -895,6 +901,8 @@ avpn_ios::FreshProfile freshProfileOf(NETunnelProviderManager *tunnel)
         id keep = metadata[@"keep_tunnel"];
         p.keepTunnel = [keep respondsToSelector:@selector(intValue)] && [keep intValue] == 1;
         p.upstream = metadata[@"upstream"] != nil;
+        id keepUpstream = metadata[@"keep_tunnel_upstream"]; // build 154
+        p.keepTunnelUpstream = [keepUpstream respondsToSelector:@selector(intValue)] && [keepUpstream intValue] == 1;
         id generation = metadata[@"generation"];
         if ([generation isKindOfClass:[NSString class]]) p.generation = [(NSString *)generation UTF8String];
     }
@@ -922,6 +930,10 @@ avpn_ios::OnDemandSessionFacts IosController::onDemandFacts() const
     f.xrayFlagOn = avpn::TuningStore::flag(QStringLiteral("ios_on_demand_xray"), false);
     f.keepTunnel = m_sessionMetadata.value(QStringLiteral("keep_tunnel")).toInt() == 1;
     f.upstream = m_sessionMetadata.contains(QStringLiteral("upstream"));
+    // Build 154: the provider switch as of NOW, the profile's key, the extension's last word on the resume.
+    f.upstreamFlagOn = avpn::TuningStore::flag(QStringLiteral("ios_on_demand_upstream"), false);
+    f.keepTunnelUpstream = m_sessionMetadata.value(QStringLiteral("keep_tunnel_upstream")).toInt() == 1;
+    f.upstreamResumeReady = m_upstreamResumeReady;
     f.dataProven = m_dataProven;
     f.provenGeneration = m_dataProvenGeneration.toStdString();
     f.sessionGeneration = sessionConfigurationGeneration().toStdString();
@@ -932,6 +944,7 @@ void IosController::resetOnDemandProof(bool sessionEnded)
 {
     m_dataProven = false;
     m_dataProvenGeneration.clear();
+    m_upstreamResumeReady = false; // build 154: the next session's extension says it again
     m_armFailures = 0;
     m_armLastAttemptMs = 0;
     if (sessionEnded) m_lastArmJournal.clear();
@@ -948,6 +961,18 @@ void IosController::noteSessionDataProven(bool proven)
     // Only an Xray session is armed by this proof (AmneziaWG keeps its own trigger: the confirmed
     // handshake); a rule this process already holds armed is not loaded again on every edge.
     if (proven && m_proto == amnezia::Proto::Xray && !m_onDemandArmed)
+        armOnDemandForConfirmedSession();
+}
+
+// Build 154 (features.ios_on_demand_upstream): the extension's word that it can resume the provider session's lease
+// after a stop by the system, from every accepted status reply. A rise is a moment the session may have earned its
+// rule (the data proof may have come first); a fall arms nothing and removes nothing (an armed rule stays, as for
+// a lost data proof - its extension holds the tunnel and the seat, or ends in the hold of a terminal answer).
+void IosController::noteUpstreamResume(bool ready)
+{
+    const bool rose = ready && !m_upstreamResumeReady;
+    m_upstreamResumeReady = ready;
+    if (rose && m_dataProven && m_proto == amnezia::Proto::Xray && !m_onDemandArmed)
         armOnDemandForConfirmedSession();
 }
 
@@ -1434,6 +1459,9 @@ void IosController::checkStatus()
         const QString coreLogTail = stringFromResponse(response, @"core_log_tail");
         // AVPN (upstream nodes, contract section 5): absent for every non-upstream session.
         const avpn_ios::UpstreamStatusFields upstreamStatus = upstreamStatusFromObject(response[@"upstream"]);
+        // Build 154: the extension can resume this session's lease after a stop by the system (absent = no: every
+        // extension of build 153, a session without keep_tunnel_upstream, no granted lease, a lease that ended).
+        const bool upstreamResume = [response[@"upstream_resume"] isKindOfClass:[NSNumber class]] && [response[@"upstream_resume"] boolValue];
         // AVPN (diag 2026-09-03): счётчики привязки сокетов ядра — извлекаем ЗДЕСЬ (response
         // живёт только в этом хендлере), в GUI-лямбду уходят готовые числа.
         const long long xrayProtectBound = (long long)[xrayCore[@"protect_bound"] longLongValue];
@@ -1463,7 +1491,7 @@ void IosController::checkStatus()
 
         QMetaObject::invokeMethod(this, [this, gen, request, metadata, txBytes, rxBytes, last_handshake_time_sec, dataStallSec, requestSentMs, runtimeState, engineDown, // AVPN: capture list - status generation/request (C5/H7), session metadata, data stall (tribe.17), xray runtime (D3), roam counters
                                          startFailure, ifaceName, coreLogTail, roamSummary, roamSoftRestarts, roamResumes,
-                                         xrayProtectBound, xrayProtectUnbound, xrayProtectRejected, upstreamStatus]() { // AVPN (upstream nodes): + upstreamStatus
+                                         xrayProtectBound, xrayProtectUnbound, xrayProtectRejected, upstreamStatus, upstreamResume]() { // AVPN (upstream nodes): + upstreamStatus, upstreamResume (build 154)
             // AVPN: ответ чужого (старого) поколения сессии — выбросить целиком.
             // AVPN (C5/H7): владение заявкой (complete — exactly-once) и применение полезной нагрузки
             // (accept — request новее последнего применённого) разделены: ответ, опоздавший за
@@ -1481,6 +1509,7 @@ void IosController::checkStatus()
             }
             clearLocalStopIfNewSession(false); // AVPN (REV-3): runtime-поколение новой NE-сессии
             if (upstreamStatus.present) emitUpstreamStatus(upstreamStatus, false); // AVPN (upstream nodes)
+            noteUpstreamResume(upstreamResume); // build 154
             if (engineDown) { // AVPN (iOS data watch, build 141, stage 2)
                 emit tunnelEngineDown();
                 return; // no counters in this reply: nothing below may judge a handshake by it
@@ -2140,7 +2169,7 @@ void IosController::noteAppBackground(bool bgArmFlag, int maxHoldMs)
     // Build 147 (§27): an own Xray session that may be armed waits for its proof the same way. Capability
     // is read from the profile (the key was written at connect with the switch on, never for a provider).
     const avpn_ios::OnDemandSessionFacts facts = onDemandFacts();
-    const bool armCapable = wireGuard || (facts.proto == avpn_ios::OnDemandProto::Xray && facts.keepTunnel && !facts.upstream);
+    const bool armCapable = wireGuard || avpn_ios::xrayOnDemandCapable(facts); // build 154: + a keep-upstream provider session
     const bool proofAwaiting = wireGuard ? m_handshakeAwaiting : !avpn_ios::onDemandEarned(facts);
     emit onDemandBackgroundEvent(QString::fromStdString(avpn_ios::describeOnDemandState(
         m_onDemandArmed, sessionUp, wireGuard, m_onDemandChangePending, proofAwaiting)));

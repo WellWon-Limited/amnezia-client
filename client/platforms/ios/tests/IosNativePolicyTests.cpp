@@ -422,6 +422,58 @@ static void testOnDemandEarned()
     assert(!onDemandEarned(x) && std::string(onDemandSkipReason(x)) == "upstream");
     x.xrayFlagOn = false;
     assert(std::string(onDemandSkipReason(x)) == "upstream"); // the provider reason is told first
+
+    // Build 154 (features.ios_on_demand_upstream): a provider session by its own switch, its own key and the
+    // extension's word on the resume - then the same data proof of the same profile. Without the switch or the
+    // key the reason of build 153 ("upstream") is told, whatever else is true.
+    OnDemandSessionFacts up = xrayFacts();
+    up.upstream = true;
+    up.keepTunnel = false;
+    up.xrayFlagOn = false; // the own-node switch does not matter for a provider session
+    up.upstreamFlagOn = true;
+    up.keepTunnelUpstream = true;
+    up.upstreamResumeReady = true;
+    assert(onDemandEarned(up) && std::string(onDemandSkipReason(up)).empty());
+    assert(xrayOnDemandCapable(up));
+    OnDemandSessionFacts u = up;
+    u.upstreamFlagOn = false; // switch off now (the profile still has the key)
+    assert(!onDemandEarned(u) && std::string(onDemandSkipReason(u)) == "upstream" && !xrayOnDemandCapable(u));
+    u = up;
+    u.keepTunnelUpstream = false; // connected while the switch was off (or by build 153)
+    assert(!onDemandEarned(u) && std::string(onDemandSkipReason(u)) == "upstream" && !xrayOnDemandCapable(u));
+    u = up;
+    u.keepTunnel = true; // the own-node key on a provider profile changes nothing
+    u.keepTunnelUpstream = false;
+    u.xrayFlagOn = true;
+    assert(!onDemandEarned(u) && std::string(onDemandSkipReason(u)) == "upstream" && !xrayOnDemandCapable(u));
+    u = up;
+    u.upstreamResumeReady = false; // an old extension, no granted lease, or a lease that ended
+    assert(!onDemandEarned(u) && std::string(onDemandSkipReason(u)) == "upstream_no_resume" && xrayOnDemandCapable(u));
+    u = up;
+    u.dataProven = false;
+    assert(!onDemandEarned(u) && std::string(onDemandSkipReason(u)) == "not_proven");
+    u = up;
+    u.provenGeneration = "cfg-0";
+    assert(!onDemandEarned(u) && std::string(onDemandSkipReason(u)) == "stale_proof");
+    u = up;
+    u.upstreamResumeReady = false;
+    u.dataProven = false;
+    assert(std::string(onDemandSkipReason(u)) == "upstream_no_resume"); // the resume is told before the proof
+    // The provider facts are not own-node or WireGuard facts.
+    x = xrayFacts();
+    x.upstreamFlagOn = true;
+    x.keepTunnelUpstream = true;
+    x.upstreamResumeReady = true;
+    x.xrayFlagOn = false;
+    assert(!onDemandEarned(x) && std::string(onDemandSkipReason(x)) == "flag_off");
+    x = xrayFacts();
+    x.keepTunnel = false;
+    x.keepTunnelUpstream = true;
+    assert(!xrayOnDemandCapable(x));
+    assert(xrayOnDemandCapable(xrayFacts()));
+    OnDemandSessionFacts awgUp = awg;
+    awgUp.upstreamFlagOn = true;
+    assert(!xrayOnDemandCapable(awgUp));
     x = xrayFacts();
     x.keepTunnel = false; // connected while the switch was off (or by build 146): the extension would cancel
     assert(!onDemandEarned(x) && std::string(onDemandSkipReason(x)) == "no_keep_tunnel");
@@ -472,6 +524,21 @@ static void testOnDemandEarned()
     FreshProfile upstreamXray = ownXray;
     upstreamXray.upstream = true;
     assert(!freshProfileOnDemandEligible(upstreamXray, byXray, "cfg-1"));
+    // Build 154: a provider profile by its own key only, of the very generation, for a data proof only.
+    FreshProfile keepUpstream = upstreamXray;
+    keepUpstream.keepTunnel = false;
+    keepUpstream.keepTunnelUpstream = true;
+    assert(freshProfileOnDemandEligible(keepUpstream, byXray, "cfg-1"));
+    assert(!freshProfileOnDemandEligible(keepUpstream, byXray, "cfg-0"));
+    assert(!freshProfileOnDemandEligible(keepUpstream, byXray, ""));
+    assert(!freshProfileOnDemandEligible(keepUpstream, byWg, "cfg-1"));
+    FreshProfile keepUpstreamNoGeneration = keepUpstream;
+    keepUpstreamNoGeneration.generation.clear();
+    assert(!freshProfileOnDemandEligible(keepUpstreamNoGeneration, byXray, ""));
+    FreshProfile ownWithUpstreamKey = ownXray; // the provider key on an own profile changes nothing
+    ownWithUpstreamKey.keepTunnel = false;
+    ownWithUpstreamKey.keepTunnelUpstream = true;
+    assert(!freshProfileOnDemandEligible(ownWithUpstreamKey, byXray, "cfg-1"));
     FreshProfile ovpn;
     ovpn.hasOpenVpn = true;
     assert(!freshProfileOnDemandEligible(ovpn, byWg, "") && !freshProfileOnDemandEligible(ovpn, byXray, "")

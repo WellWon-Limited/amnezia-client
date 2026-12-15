@@ -294,6 +294,7 @@ private:
     avpn_ios::OnDemandSessionFacts onDemandFacts() const;
     QString sessionConfigurationGeneration() const;
     void resetOnDemandProof(bool sessionEnded);
+    void noteUpstreamResume(bool ready); // build 154: the extension's upstream_resume from a status reply
     void noteOnDemandArmFailure();
     void retryOnDemandArmIfDue();
     void journalOnDemandArm(const char *result, const avpn_ios::OnDemandSessionFacts &facts, const char *why);
@@ -376,6 +377,7 @@ private:
     // last journaled arming line (one per session and result).
     bool m_dataProven = false;
     QString m_dataProvenGeneration;
+    bool m_upstreamResumeReady = false; // build 154: the last accepted status reply said upstream_resume
     int m_armFailures = 0;
     long long m_armLastAttemptMs = 0;
     QString m_lastArmJournal;
