@@ -8,6 +8,7 @@
 #include <QTcpSocket>
 #include <QTimer>
 #include "core/serviceEngine/DaemonScanHost.h"
+#include "core/serviceEngine/XrayPlatformGate.h"
 #include "core/serviceEngine/ScanHostContract.h"
 
 using namespace avpn;
@@ -103,6 +104,12 @@ int main(int argc, char **argv)
     });
     if (qEnvironmentVariable("GITHUB_ACTIONS") != "true" || qEnvironmentVariable("AVPN_API_URL") != "http://127.0.0.1:9")
         return 2;
+    auto install = qEnvironmentVariable("ProgramFiles") + "/TribeVPN";
+    if (!windowsXrayRuntimePresentIn(install) || !windowsUpstreamGeoPresentIn(install)) {
+        qCritical() << "Incomplete runtime or mismatched provider geo data";
+        return 13;
+    }
+    qInfo() << "Installed Xray runtime and provider geo files verified";
     DaemonScanHost host(DaemonScanHost::serviceTransport());
     for (int i = 0; i < 80 && host.availability() != ScanHostAvailability::Available; ++i) pauseMs(50);
     if (host.availability() != ScanHostAvailability::Available) qFatal("Adapter: %s", qPrintable(host.unavailableReason()));

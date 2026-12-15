@@ -2,7 +2,7 @@ name: Windows 153 installed scanner service checks
 on:
   push:
     branches: [qa/win153-836]
-    paths: ['qa/win153/service/**', '.github/workflows/qa-service-153.yml']
+    paths: ['qa/win153/gate/**', 'qa/win153/service/**', '.github/workflows/qa-service-153.yml']
 permissions:
   contents: read
   actions: read
@@ -62,6 +62,12 @@ jobs:
           if (!(Test-Path "$qt/bin/qmake.exe")) { throw 'Qt unavailable' }
           "$qt/bin" >> $env:GITHUB_PATH
           "CMAKE_PREFIX_PATH=$qt" >> $env:GITHUB_ENV
+      - name: Verify native file links and the two Windows release gates
+        shell: cmd
+        run: |
+          cmake -S qa/win153/gate -B build/gate -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
+          cmake --build build/gate --parallel 2 || exit /b 1
+          ctest --test-dir build/gate -V --no-tests=error || exit /b 1
       - name: Check scanner with the installed service and local failed or stalled targets
         shell: cmd
         run: |
