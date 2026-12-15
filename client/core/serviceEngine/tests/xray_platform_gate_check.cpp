@@ -1,6 +1,6 @@
 // AVPN (upstream nodes, release C, lane P1): the per-platform Xray gate (XrayPlatformGate.h) and the real
 // callers in NodeRotation.h, compiled for each platform with -DAVPN_TEST_XRAY_PLATFORM=<Apple|Android|
-// Windows|Other> (build_xray_platform_gate.sh builds this file five times: four forced + the host's own).
+// Windows|Other> (including both Windows 7 variants).
 // QtCore only. Proves:
 //  - the full switch matrix of the pure decisions on every platform;
 //  - Apple (iOS/macOS) reads exactly what it read before release C: xray_client AND the runtime; the new
@@ -204,8 +204,27 @@ static void windowsRuntimeFiles()
     check(kAndroidXrayRuntimeBundled, "android runtime is a compile-time fact");
 }
 
-int main()
+int main(int argc, char **argv)
 {
+    if (argc == 2 && QByteArray(argv[1]) == "--marker") {
+#if defined(AVPN_WIN7) && defined(AVPN_DEV_TOOLS) && AVPN_DEV_TOOLS
+        constexpr bool allowMarker = true;
+#else
+        constexpr bool allowMarker = false;
+#endif
+        const QMap<QString, bool> flags{{QStringLiteral("xray_client"), true}, {QLatin1String(kWindows7XraySwitch), false}};
+        TuningStore::set({}, flags);
+        xrayPlatformRuntimeReady().store(true);
+        check(xrayPlatformEnabledBy(flags) == allowMarker, "device marker: config gate");
+        check(xrayClientSupported() == allowMarker, "device marker: node selection");
+        xrayPlatformRuntimeReady().store(false);
+        check(!xrayClientSupported(), "device marker still requires the runtime");
+        xrayPlatformRuntimeReady().store(true);
+        TuningStore::reset();
+        check(!xrayClientSupported(), "device marker still requires the global switch");
+        std::printf("Windows 7 marker (allowed=%d): %d ok, %d failed\n", allowMarker, g_ok, g_fail);
+        return g_fail == 0 ? 0 : 1;
+    }
     pureMatrix();
     compiledPlatformMatrix();
     windowsRuntimeFiles();
