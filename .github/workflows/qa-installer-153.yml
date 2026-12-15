@@ -1,0 +1,58 @@
+name: Windows 153 installed application checks
+on:
+  push:
+    branches: [qa/win153-836]
+    paths: ['qa/win153/install/**', '.github/workflows/qa-installer-153.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installed:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - line: modern
+            artifact: '16919177042'
+            digest: '034dcb63f53f7f43ff24dbf04f956352ed801b4bb29e6692ea6d94ca51da8f55'
+          - line: legacy
+            artifact: '16913521768'
+            digest: 'd01b41ad22528fe5a08aab781edb706be0e3b099cc8b3edd1abdbd3eca9d8d0d'
+    env:
+      TRIBE_QA_INSTALLER_TYPE: ${{ matrix.line }}
+      AVPN_API_URL: http://127.0.0.1:9
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Fetch exact installer for aafe086c4
+        shell: cmd
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/%GITHUB_REPOSITORY%/actions/artifacts/${{ matrix.artifact }}/zip > "%RUNNER_TEMP%\TribeVPN-qa-installer.exe"
+      - name: Verify bytes and isolate from production
+        shell: powershell
+        run: |
+          $hash = (Get-FileHash "$env:RUNNER_TEMP/TribeVPN-qa-installer.exe").Hash
+          if ($hash -ne '${{ matrix.digest }}') { throw "Unexpected SHA256 $hash" }
+          Write-Host "Verified SHA256=$hash"
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber
+          ./qa/win153/install/tray.ps1 -PrepareOnly
+      - name: Install, start and stop the actual GUI, restart and quit from the tray
+        shell: powershell
+        run: ./qa/win153/install/tray.ps1
+      - name: Verify application and service versions and check integrity
+        shell: pwsh
+        run: ./qa/win153/install/inventory.ps1
+      - name: Repeat launch and quit, check service stability and unexpected exits
+        shell: powershell
+        run: ./qa/win153/install/repeat.ps1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: inventory-${{ matrix.line }}
+          path: ${{ runner.temp }}/installed-signatures.csv
+          if-no-files-found: warn
+          retention-days: 7
