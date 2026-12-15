@@ -93,5 +93,7 @@ jobs:
               Where-Object { $_.Message -match 'AmneziaVPN.exe|Tribe-service.exe' }
           $events | ForEach-Object { Write-Host $_.TimeCreated $_.Id ($_.Message.Substring(0,[Math]::Min(390,$_.Message.Length))) }
           if ((Get-Service Tribe-service).Status -ne 'Running') { throw 'Stopped service' }
+          $current = Get-CimInstance Win32_Service -Filter "Name='Tribe-service'"
+          if ($current.ProcessId -ne [int]$env:QA_SERVICE_PID) { throw 'Service PID changed during scanning' }
           if ($scm | Where-Object { $_.Id -ne 7036 }) { throw 'Unexpected service failure' }
           if ($events) { throw 'Windows recorded a crash or hang' }

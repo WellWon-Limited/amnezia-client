@@ -19,7 +19,11 @@ while (!$p.HasExited -and (Get-Date) -lt $until) {
     $procs = @(Get-Process -Name TribeVPN-qa-installer,TribeVPN-installer -ErrorAction SilentlyContinue)
     foreach ($proc in $procs) {
         $filter = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$proc.Id)
-        foreach ($win in $root.FindAll([Windows.Automation.TreeScope]::Children,$filter)) {
+        # A finishing wizard can vanish during the desktop search itself.
+        try {
+            $windows = $root.FindAll([Windows.Automation.TreeScope]::Children,$filter)
+        } catch [Windows.Automation.ElementNotAvailableException] { continue }
+        foreach ($win in $windows) {
             try {
                 $buttons = @($win.FindAll([Windows.Automation.TreeScope]::Descendants,$button) |
                     Where-Object { $_.Current.IsEnabled -and !$_.Current.IsOffscreen })
@@ -40,6 +44,9 @@ Start-Sleep -Seconds 5
 sc.exe queryex Tribe-service
 sc.exe qfailure Tribe-service
 if ((Get-Service Tribe-service).Status -ne 'Running') { throw 'Wizard left service stopped' }
+$svc = Get-CimInstance Win32_Service -Filter "Name='Tribe-service'"
+if (!$svc.ProcessId) { throw 'No running service PID' }
+"QA_SERVICE_PID=$($svc.ProcessId)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 $gui = Get-Process -Name AmneziaVPN -ErrorAction Stop
 if (!$gui.Responding) { throw 'GUI unresponsive after install' }
 Write-Host "PASS wizard started service and GUI, PID=$($gui.Id)"

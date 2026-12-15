@@ -161,6 +161,10 @@ int main(int argc, char **argv)
             attempted |= p.progress.access.attempted;
             final = p.progress.finalTotals;
             if (!final && !cancelled && (interrupt || p.progress.done)) {
+                if (interrupt && peer->state() != QAbstractSocket::ConnectedState) {
+                    qCritical() << "Local server disconnected before cancellation";
+                    return 15;
+                }
                 if (ask(host, scanEncodeFreeze(req.scanId)).kind != ScanHostReplyKind::FreezeAck) return 7;
                 auto cancel = ask(host, scanEncodeCancel(req.scanId));
                 if (cancel.kind != ScanHostReplyKind::Ack) return 8;
