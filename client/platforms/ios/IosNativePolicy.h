@@ -23,6 +23,14 @@ struct NativeTimings {
     int connectDeadlineMs = 10000;       // дедлайн фазы load/save/start существующего профиля
     int permissionPromptCapMs = 120000;  // потолок ожидания системного диалога «Разрешить VPN»
     int rebindReplyDeadlineMs = 3000;    // K4: нет ответа NE на rebind за 3 с = rebindFinished(false)
+    // tribe.26 (reviews of PR 49, F8): the extension replies once the system has answered the network settings of its
+    // re-up (upstream's pause + resume: the settings wait 5 s and then the device starts; the reply waits for the answer
+    // itself, TribeSettingsSettle). Measured in the journals of 13-15.12 (5 iPhones, 40 applies, ~10.8k routes; 14 with a
+    // measurable end, 1 s resolution): the system answered within 1 s (median) and 4 s (worst); the two applies it never answered were starts the
+    // system was stopping at the same moment. Ahead of the re-up on the adapter's queue at most one blocking operation
+    // waits: a data-watch switch with its rollback (two confirmed settings calls, 5 s each). 20 s is above both: this
+    // deadline only catches an extension (or a settings call) that does not answer at all.
+    int reassertReplyDeadlineMs = 2 * 5000 + 5000 + 5000;
     int statusDeadlineMs = 3000;         // владение заявкой status (IosStatusRequest)
     int armRetryGapMs = 5000;            // On-Demand: a failed arming is tried again no sooner than this (armRetryDue)
 };
@@ -553,6 +561,15 @@ inline bool rebindPerformed(bool hasResponse, bool hasRebindKey, const std::stri
     if (!hasResponse) return false;
     if (hasRebindKey) return rebind == "performed";
     return hasLegacyOk && legacyOk;
+}
+
+// ---------------------------------------------------------------------------------------------
+// awg-apple tribe.26: the extension's reply to {"action":"reassert"} (re-up in place).
+//   {"reassert":"performed"} -> true; {"reassert":"denied","reason":...}, an old extension without the action
+//   ({"error":"unknown_action"}) or no reply -> false.
+inline bool reassertPerformed(bool hasResponse, bool hasReassertKey, const std::string &reassert)
+{
+    return hasResponse && hasReassertKey && reassert == "performed";
 }
 
 // ---------------------------------------------------------------------------------------------

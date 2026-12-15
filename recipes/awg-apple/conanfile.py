@@ -85,7 +85,10 @@ class AwgApple(ConanFile):
     # (tribescan/pathtime.go), both shared in ../amnezia-libxray/patches.
     # tribe.23 (11.12.2026, fork PR #32): tribe.22 byte for byte built with Go 1.27.5 (the 1.27 line's security release).
     # tribe.25 (release 152): tribe.24 built with Go 1.27.5 - one version with both changes.
-    version = "3.1.5-tribe.25"
+    # tribe.26: tribe.25 + adapter patch 0020 and TribeRoaming.swift (re-up in place on iOS: the stage-3 soft restart and
+    # the app's `reassert` message run upstream's pause + resume - the session's network settings applied again on top
+    # of a new device). No Go change.
+    version = "3.1.5-tribe.26"
     settings = "os", "arch", "compiler"
 
     # Upstream wrapper version (the version's prefix) -> its archive, its tag commit and the AWG core the
@@ -126,6 +129,11 @@ class AwgApple(ConanFile):
         # tribe.20 is the released file of 5.1.112 / 142; tribe.21 was built from the same file (dea025cda).
         "3.1.4-tribe.20": "3.1.4-tribe.20",
         "3.1.5-tribe.21": "3.1.4-tribe.20",
+        # tribe.22 is the file of 143 (bf9025db0..56c73ef7c); tribe.23-25 were built from the same file (release 152).
+        "3.1.5-tribe.22": "3.1.5-tribe.25",
+        "3.1.5-tribe.23": "3.1.5-tribe.25",
+        "3.1.5-tribe.24": "3.1.5-tribe.25",
+        "3.1.5-tribe.25": "3.1.5-tribe.25",
     }
 
     # Xray core + Go toolchain per released version. Absent = the tribe.3-tribe.11 pins (the
@@ -193,6 +201,8 @@ class AwgApple(ConanFile):
                                         dial_timing=True)
     # tribe.25 = tribe.24 on Go 1.27.5 (release 152).
     _xray_pins["3.1.5-tribe.25"] = dict(_xray_pins["3.1.5-tribe.24"], go="1.27.5")
+    # tribe.26 = tribe.25 + adapter patch 0020 and TribeRoaming.swift; core, toolchain and shared patches identical.
+    _xray_pins["3.1.5-tribe.26"] = _xray_pins["3.1.5-tribe.25"]
 
     @property
     def _pins(self):

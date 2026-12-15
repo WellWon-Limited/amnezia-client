@@ -29,6 +29,7 @@ struct Action
     static const char *getTunnelId;
     static const char *getStatus;
     static const char *rebind; // AVPN BUG-4 auto-heal: wgSetConfig listen_port=0 в живом NE
+    static const char *reassert; // AVPN (awg-apple tribe.26): re-up in place - network settings again + a new device
 };
 
 struct MessageKey
@@ -98,6 +99,15 @@ public:
     // true = сообщение отправляется живому туннелю; итог (K4) — сигнал rebindFinished(bool).
     // false = отправлять некому (нет менеджера / туннель не Connected), сигнала не будет.
     bool rebindTunnel();
+
+    // AVPN (awg-apple tribe.26, iOS background stall 15.12): provider message {"action":"reassert"} to the LIVE
+    // extension: re-up in place (upstream's pause + resume on demand: the session's network settings applied again, a
+    // new device on the same TUN). `generation` = the session the stall verdict was about (sessionMetadata
+    // "generation"; another session answers "stale"). The extension answers once the system has answered the settings.
+    // Returns the request's number (> 0) when it is sent - its outcome is reassertFinished(seq, ...),
+    // exactly once; 0 = nothing to send to (no manager, not Connected, or called off the controller's thread), no
+    // signal follows.
+    quint64 reassertTunnel(const QString &generation = QString());
 
     // AVPN (upstream nodes, contract client-envelope-contract.md; the engine lane calls these).
     // setUpstreamStart: arms the NEXT connectVpn of an upstream node - right before the connect,
@@ -223,6 +233,10 @@ signals:
     // Ревью REV-5: итог вызова, который перекрыт более новым rebindTunnel(), не эмитится —
     // запоздалый false прошлого шага не закрывает ожидание нового.
     void rebindFinished(bool performed);
+    // AVPN (awg-apple tribe.26): outcome of reassertTunnel() number `seq`: performed = {"reassert":"performed"};
+    // false = denied (detail "denied/<reason>"), no reply within nativeTimings().reassertReplyDeadlineMs ("no-reply"),
+    // or a send error. Every sent request gets exactly one.
+    void reassertFinished(quint64 seq, bool performed, const QString &detail);
     // AVPN (C4): true — натив создаёт НОВЫЙ профиль и ждёт completion saveToPreferences (на первом
     // запуске iOS показывает системный диалог «Разрешить VPN»); дедлайн коннекта в это время не
     // тикает (потолок NativeTimings::permissionPromptCapMs). false — ожидание закончилось
@@ -390,6 +404,7 @@ private:
     // запуск того же профиля; снимается первым принятым status-ответом новой сессии.
     bool m_sessionRuntimeEnded = false;
     uint64_t m_rebindSeq = 0; // AVPN (REV-5): итог только последнего rebindTunnel()
+    quint64 m_reassertSeq = 0; // AVPN (tribe.26): number of the last reassertTunnel()
     // AVPN (iOS data watch, build 141): the On-Demand arming in the background (IosBackgroundArm.h) - the
     // hold of background time (reason OnDemandArm), when it began and its bound; judged on the status poll.
     std::atomic<bool> m_watchSnapshotWanted { false }; // set by requestStatusSnapshot, cleared by the reply that answers it

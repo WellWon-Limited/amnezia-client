@@ -65,7 +65,9 @@ class AmneziaVPN(ConanFile):
             # watch (patches 0012 and 0016).
             # tribe.25 (release 152): tribe.24 (tribe.22 + path_ms, core 0017 + engine 0016, fork PR #34) built with
             # Go 1.27.5 (fork PR #32's tribe.23 = tribe.22 on Go 1.27.5); one version carries both.
-            self.requires("awg-apple/3.1.5-tribe.25")
+            # tribe.26: tribe.25 + adapter patch 0020 (re-up in place: the stall ladder's stage-3 soft restart and the
+            # app's `reassert` message apply the session's network settings again on top of a new device).
+            self.requires("awg-apple/3.1.5-tribe.26")
             # Cut geo pair, shipped as appex resources and passed as datDir.
             self.requires("tribe-xray-geo/1.0.0")
             self.requires("hev-socks5-tunnel/2.15.0-tribe.2", options={"as_framework": True})

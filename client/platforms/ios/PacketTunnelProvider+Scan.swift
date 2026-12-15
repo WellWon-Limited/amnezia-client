@@ -130,6 +130,7 @@ extension PacketTunnelProvider {
         Constants.kActionStatus,
         Constants.kActionRebind,
         Constants.kActionSoftRestart,
+        Constants.kActionReassert,
         UpstreamProviderKeys.actionLeaseSet,
     ]
 

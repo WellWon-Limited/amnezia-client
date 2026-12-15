@@ -2198,6 +2198,20 @@ static void t1ThawStallCheck()
     CHECK(judgeThawStall(x) == ThawStallJudgement::Disarm);  // Xray, a provider, not connected
     x = in; x.thresholdSec = 0;
     CHECK(judgeThawStall(x) == ThawStallJudgement::Disarm);  // awg_probe_dead_stall_s off
+    // awg-apple tribe.26: the check of a Check starts on the extension's reply to its re-up in place
+    ThawReassertPending p;
+    p.seq = 3; p.verifyEpoch = 7; p.nodeId = QStringLiteral("20");
+    CHECK(thawCheckAfterReassert(p, 3, 7, QStringLiteral("20"), true));   // the reply to the pending request, the same check
+    CHECK(!thawCheckAfterReassert(p, 2, 7, QStringLiteral("20"), true));  // a reply (or deadline) of an older request
+    CHECK(!thawCheckAfterReassert(ThawReassertPending(), 0, 7, QStringLiteral("20"), true)); // nothing pending (the check ran at once)
+    CHECK(!thawCheckAfterReassert(p, 3, 7, QStringLiteral("20"), false)); // a tap or a stop took the session meanwhile
+    // Reviews of PR 49 (F7): a stop, a new start, a sleep or another check moved the epoch; another node's session
+    CHECK(!thawCheckAfterReassert(p, 3, 8, QStringLiteral("20"), true));  // stop + new connection, its own check Verifying
+    CHECK(!thawCheckAfterReassert(p, 3, 7, QStringLiteral("18"), true));  // the session is on another node now
+    // F6: while the request is live the data watch's resume re-check waits for it; once it is not, nothing waits
+    CHECK(thawReassertLive(p, 7, QStringLiteral("20"), true));
+    CHECK(!thawReassertLive(p, 8, QStringLiteral("20"), true));
+    CHECK(!thawReassertLive(ThawReassertPending(), 0, QString(), true));
 }
 
 // AND-76 (Android): the service's stall verdict starts the data check once per stall episode, at the threshold

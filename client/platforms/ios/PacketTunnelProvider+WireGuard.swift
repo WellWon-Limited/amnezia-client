@@ -283,6 +283,30 @@ extension PacketTunnelProvider {
         }
     }
 
+    // AVPN (awg-apple tribe.26, iOS background stall 15.12): re-up in place in the NE - upstream's pause + resume on
+    // demand (wgTurnOff, the session's network settings applied again, wgTurnOn on the same TUN): what a stop/start of
+    // the same node changes and an in-place soft restart does not. Shared GUI/NE budget (rolling cap, cooldown between two
+    // new devices). The reply comes once the system has answered the settings: {"reassert":"performed"} |
+    // {"reassert":"denied","reason":...} (TribeReassertResult.responsePayload). Review F5: `generation` = the session the app's stall verdict was about
+    // (its sessionMetadata "generation"); another session here answers "stale" and touches nothing.
+    func handleReassertAppMessage(_ message: [String: Any], completionHandler: ((Data?) -> Void)? = nil) {
+        guard let completionHandler = completionHandler else { return }
+        guard protoType == .wireguard, let wgAdapter = wgAdapter else {
+            wg_log(.info, message: "AVPN reassert: denied (no WireGuard adapter)")
+            completionHandler(try? JSONSerialization.data(withJSONObject: TribeReassertResult.notStarted.responsePayload, options: []))
+            return
+        }
+        if let generation = message[Constants.kMessageKeyGeneration] as? String, !generation.isEmpty, generation != tribeRuntimeGeneration {
+            wg_log(.info, message: "AVPN reassert: denied (stale: the request is about another session)")
+            completionHandler(try? JSONSerialization.data(withJSONObject: ["reassert": "denied", "reason": "stale"], options: []))
+            return
+        }
+        wgAdapter.reassertBackendResult { result in
+            wg_log(.info, message: "AVPN reassert: backend \(result.logDescription)")
+            completionHandler(try? JSONSerialization.data(withJSONObject: result.responsePayload, options: []))
+        }
+    }
+
     func handleWireguardAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)? = nil) {
         guard let completionHandler = completionHandler else { return }
         if messageData.count == 1 && messageData[0] == 0 {

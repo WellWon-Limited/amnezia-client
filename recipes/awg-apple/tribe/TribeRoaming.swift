@@ -467,6 +467,11 @@ public struct TribeStallTracker: Equatable {
         lastDemandAtBeforeWindow = first.at
     }
 
+    /// tribe.26 (review F5): no inbound data since the sample the tracker judged last (`stalledNow` is about that one).
+    public func inboundUnchanged(_ sample: TribeStallSample) -> Bool {
+        sample.rxBytes == lastRx
+    }
+
     /// tribe.8: the backend was restarted in place (soft restart): the counters start from zero on
     /// the new device. Rebase them WITHOUT treating the drop as progress; the stall clock, the stage
     /// and the stage-3 backoff keep running (only real data on the new device resets them). The demand
@@ -886,6 +891,61 @@ public enum TribeRebindResult: Equatable {
     }
 }
 
+/// tribe.26: result of a GUI-requested re-up in place (provider message `reassert`): the app asks it when it returns
+/// to the foreground and finds the live AmneziaWG session stalled, before its own data check. The reply waits until the
+/// system has answered the network settings the adapter handed it (TribeSettingsSettle): the app's check never runs
+/// while they are still being applied.
+public enum TribeReassertResult: Equatable {
+    /// Upstream's pause + resume ran: the settings were applied again and a new device runs on them.
+    case performed
+    case notStarted
+    case offline
+    /// The stall ladder is switched off by the server (`ios_roam_stall_probe_s=0` or `ios_roam_stall_rebind_s=0`).
+    case off
+    case budget(TribeRecoveryDenial)
+    /// No device after the resume: the engine-down owner retries the session's configuration on the tick and the app
+    /// is told (`engine_down`).
+    case failed
+    /// Reviews of PR 49 (F5): the extension does not see a stall of the device that runs now (inbound data since its
+    /// last judgement, no established stall, or a device younger than one stall probe): nothing is touched.
+    case notStalled
+    /// Review F9: iOS only (the macOS extension keeps tribe.25's ladder).
+    case unsupported
+
+    public var reason: String {
+        switch self {
+        case .performed: return ""
+        case .notStarted: return "not_started"
+        case .offline: return "offline"
+        case .off: return "off"
+        case .budget: return "budget"
+        case .failed: return "failed"
+        case .notStalled: return "not_stalled"
+        case .unsupported: return "unsupported"
+        }
+    }
+
+    /// Reply body: {"reassert":"performed"} | {"reassert":"denied","reason":"budget"|"not_started"|"offline"|"off"|
+    /// "failed"|"not_stalled"|"unsupported"|"stale"} ("stale" = the provider's own check: the request names another
+    /// session generation).
+    public var responsePayload: [String: String] {
+        self == .performed ? ["reassert": "performed"] : ["reassert": "denied", "reason": reason]
+    }
+
+    public var logDescription: String {
+        switch self {
+        case .performed: return "performed"
+        case .notStarted: return "denied (adapter not started)"
+        case .offline: return "denied (path unsatisfied)"
+        case .off: return "denied (stall ladder off)"
+        case .budget(let reason): return "denied by recovery budget (\(reason.rawValue))"
+        case .failed: return "failed (no device after the resume; the engine-down owner retries)"
+        case .notStalled: return "denied (no stall of the running device now)"
+        case .unsupported: return "denied (not on this platform)"
+        }
+    }
+}
+
 /// Result of a GUI-requested soft restart of the backend (provider message `soft_restart`, tribe.8).
 public enum TribeSoftRestartResult: Equatable {
     case performed
@@ -923,6 +983,9 @@ public enum TribeSoftRestartResult: Equatable {
 public struct TribeRecoveryArbiter: Equatable {
     public private(set) var budget: TribeRecoveryBudget
     public private(set) var tracker: TribeStallTracker?
+    /// tribe.26 (review F5): when the device that runs now was started by an in-place step or a switch (the tracker
+    /// keeps the stall clock across it); nil = since the tracker was seeded.
+    public private(set) var deviceStartedAt: TimeInterval?
     /// Steps after the first fresh port (soft restart, then the stage-3 cycle). false = fresh port only.
     public let persistentHeal: Bool
     /// tribe.16: the second stage of the last policy seen by `tick` (the echo window of TribeDataFlow
@@ -987,6 +1050,7 @@ public struct TribeRecoveryArbiter: Equatable {
     public mutating func rebaseAfterBackendRestart(_ sample: TribeStallSample) {
         budget.observe(sample, proofWindow: proofWindow)
         tracker?.rebaseCounters(sample)
+        deviceStartedAt = sample.at // tribe.26 (F5): the tracker's verdict so far is about the previous device
     }
 
     /// tribe.8: the backend came back from a long-offline pause (new device, new handshake):
@@ -994,6 +1058,7 @@ public struct TribeRecoveryArbiter: Equatable {
     public mutating func noteBackendResumed() {
         budget.resetEpisode()
         tracker = nil
+        deviceStartedAt = nil // a fresh tracker judges the new device from its own first sample
     }
 
     /// Watchdog (re)start or pause: the next sample seeds a fresh tracker. The budget persists.
@@ -1107,6 +1172,31 @@ public struct TribeRecoveryArbiter: Equatable {
         return .performed
     }
 
+    /// tribe.26: GUI-requested re-up in place (provider message `reassert`, the app's return to the foreground over a
+    /// stalled session). A stage-3 step asked from outside: not limited by the episode (the app asks it once per return
+    /// to the foreground), the rolling cap and the cooldown between two new devices apply. Recorded as the episode's
+    /// soft restart.
+    /// Reviews of PR 49 (F5): judged on the adapter's queue right before the budget is spent, on a sample read there,
+    /// about the device that runs NOW: the ladder sees a stall (`stalledNow` of its last judgement, no inbound data
+    /// since), and that device is at least one stall probe old (the bootstrap probe while it has no handshake) - a device
+    /// a step or a switch just made is judged on its own silence, never on its predecessor's verdict. Otherwise nothing
+    /// is touched (`notStalled`).
+    public mutating func requestReassert(_ sample: TribeStallSample?, pathSatisfied: Bool, policy: TribeRoamingPolicy) -> TribeReassertResult {
+        guard policy.stallProbeSeconds > 0, policy.stallRebindSeconds > 0 else { return .off }
+        guard pathSatisfied else { return .offline }
+        guard let sample else { return .notStarted }
+        guard let current = tracker, current.stalledNow, current.inboundUnchanged(sample) else { return .notStalled }
+        if let started = deviceStartedAt {
+            let probe = sample.lastHandshakeSec > 0 ? policy.stallProbeSeconds : Swift.max(12, policy.stallProbeSeconds)
+            if sample.at - started < probe { return .notStalled }
+        }
+        budget.observe(sample, proofWindow: proofWindow)
+        if let denial = budget.request(at: sample.at, kind: .softRestart, persistent: true) { return .budget(denial) }
+        tracker?.noteExternalStep(.softRestart, at: sample.at, tx: sample.txBytes)
+        lastStepAt = sample.at
+        return .performed
+    }
+
     /// tribe.14 (data watch, stage 2): an in-place switch of the peer. It is a new device like a
     /// soft restart, but on ANOTHER node, so the episode of the node being left does not limit it;
     /// the rolling cap of interventions and the cooldown between two new devices do. On
@@ -1137,6 +1227,9 @@ public struct TribeRoamingCounters: Equatable {
     /// tribe.8: stage-3 watchdog steps (U9) and in-place backend restarts (U6, NE or GUI).
     public var stallPersistent: UInt64 = 0
     public var softRestarts: UInt64 = 0
+    /// tribe.26: re-ups in place (the network settings applied again on top of a new device; ladder or app). Each one
+    /// is also counted in `softRestarts` (a new device on the same TUN).
+    public var reasserts: UInt64 = 0
     /// tribe.16: `TribeRecoveryArbiter.dataQuietSeconds` at the moment of the read (-1 = unknown).
     /// A reading, not a counter: never in `asDictionary` / `summary` (they are journaled on change).
     public var dataQuietSeconds: Int64 = -1
@@ -1147,7 +1240,7 @@ public struct TribeRoamingCounters: Equatable {
         ["path_lost": pathLost, "path_restored": pathRestored, "roam_bumps": roamBumps, "roam_fresh_ports": roamFreshPorts,
          "stall_bumps": stallBumps, "stall_rebinds": stallRebinds, "pauses": pauses, "resumes": resumes,
          "recovery_used": recoveryUsed, "recovery_denied": recoveryDenied, "recovery_interventions": recoveryInterventions,
-         "stall_persistent": stallPersistent, "soft_restarts": softRestarts]
+         "stall_persistent": stallPersistent, "soft_restarts": softRestarts, "reasserts": reasserts]
     }
 
     public var summary: String {
@@ -1163,6 +1256,10 @@ public enum TribeSocketOp: Equatable {
     case bumpWithKeepalive
     /// tribe.8: wgTurnOff + wgTurnOn on the same TUN fd (no setTunnelNetworkSettings).
     case restartBackend
+    /// tribe.26: re-up in place (iOS) - upstream's own pause + resume on demand: wgTurnOff, the session's network
+    /// settings applied again (`setNetworkSettings`), wgTurnOn on the same TUN - the path every return of a lost path
+    /// takes with `ios_awg_seamless_roaming=false`.
+    case reassertBackend
 }
 
 public enum TribeRoaming {
@@ -1179,6 +1276,31 @@ public enum TribeRoaming {
         case .bumpSockets: return [.bumpWithKeepalive]
         case .rebindPort, .softRestart: return [.restartBackend]
         }
+    }
+
+    /// tribe.26 (iOS background stall, 15.12): what the stall ladder's step does. `persistentSteps` = the tracker's count
+    /// after the step (1 = the second stage's soft restart, 2 and more = stage 3).
+    /// Since tribe.22 a fresh port and a soft restart are the same operation, a new device on the same TUN, so stage 3
+    /// repeated it every 30-120 s while the system context stayed as it was (field 15.12: five new devices in five
+    /// minutes without one handshake reply; a stop/start of the same node with the same peer answered at once). The
+    /// difference of that stop/start is the network settings applied again (routes with the endpoint's own exclusion,
+    /// DNS, MTU) on top of a new device - upstream does exactly that on every return of a lost path (resume). So the
+    /// stage-3 soft restart is a re-up in place; the first two steps and the stage-3 fresh port stay as they were, and
+    /// `numbers.ios_roam_stall_rebind_s=0` still switches stages 2 and 3 off together.
+    /// Review F9: iOS only (`reassertSupported`); the macOS extension, which builds the same package, keeps tribe.25.
+    public static func ladderSocketOps(for action: TribeStallAction, persistentSteps: Int,
+                                       reassertSupported: Bool = TribeRoaming.reassertSupported) -> [TribeSocketOp] {
+        if reassertSupported && action == .softRestart && persistentSteps >= 2 { return [.reassertBackend] }
+        return socketOps(for: action)
+    }
+
+    /// tribe.26 (review F9): the re-up in place exists on iOS only.
+    public static var reassertSupported: Bool {
+        #if os(iOS)
+        return true
+        #else
+        return false
+        #endif
     }
 
     /// tribe.9: what a (re)appearing path gets. After a REAL loss (the path was unsatisfied) or a
@@ -1291,6 +1413,47 @@ public struct TribeRestartDriver {
                 self.retry(left: left - 1)
             }
         }
+    }
+}
+
+// MARK: - Network settings in flight (tribe.26)
+
+/// tribe.26 (reviews of PR 49: Astra F8, Neon F1): the replies that must wait until the system has answered the network
+/// settings the adapter handed it. The adapter's `setNetworkSettings` (upstream's, used by start, update, the resume
+/// after a lost path and the re-up in place) waits 5 s and then proceeds without the answer - the device is started, the
+/// settings keep being applied. The answer is the completion: a reply that waits here is sent when the LATEST call has
+/// been answered (an earlier call's late answer settles nothing: the later settings are the ones in force). One owner,
+/// the adapter's queue; no timer.
+public struct TribeSettingsSettle {
+    public private(set) var issued: UInt64 = 0
+    private var answered: UInt64 = 0
+    private var waiters: [() -> Void] = []
+
+    public init() {}
+
+    /// No call is waiting for the system's answer.
+    public var settled: Bool { answered == issued }
+
+    /// A call is handed to the system; its number goes to `answer`.
+    public mutating func begin() -> UInt64 {
+        issued &+= 1
+        return issued
+    }
+
+    /// The system answered call `call`: the waiters to run now (none while a later call is still unanswered).
+    public mutating func answer(_ call: UInt64) -> [() -> Void] {
+        guard call == issued else { return [] }
+        answered = call
+        let ready = waiters
+        waiters = []
+        return ready
+    }
+
+    /// true = `waiter` waits for the answer of the latest call; false = nothing is in flight, run it now.
+    public mutating func wait(_ waiter: @escaping () -> Void) -> Bool {
+        guard !settled else { return false }
+        waiters.append(waiter)
+        return true
     }
 }
 

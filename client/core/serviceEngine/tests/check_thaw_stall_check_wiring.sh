@@ -12,6 +12,10 @@
 #       (reenterVerifying -> startDataPathVerification);
 #   T4  nothing in it reads the data watch's flag or hold;
 #   T5  the live probe's corroboration reads the same two engine functions.
+#   T6  (awg-apple tribe.26) a Check first asks the extension to re-up the session in place (reassertTunnel) and the
+#       data check starts on its reply, through the pure rule (thawCheckAfterReassert); with nothing to send to, at once.
+#       The request is bound to the check's verification epoch and node (reviews of PR 49, F7), and the data watch's
+#       resume re-check waits for a live request instead of starting its own check during the re-up (F6).
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SE="$HERE/.."
@@ -47,5 +51,19 @@ printf '%s\n' "$fn" | grep -qE 'watchFlag|ios_tunnel_watch|tunnelWatchFrozen|m_w
 probe="$(body_of 'bool ServiceEngine::feedProbeResult(bool ok)' "$SE/ServiceEngine.cpp")"
 has "$probe" 'const qint64 dataStallSec = freshDataStallSec(nowEpoch);' && has "$probe" 'inNetworkGrace(nowEpoch),' \
     || bad "T5: the live probe's corroboration must read the same freshness and grace"
+send_at="$(printf '%s\n' "$fn" | grep -nF 'm_thawReassert.seq = IosController::Instance()->reassertTunnel(generation);' | head -1 | cut -d: -f1)"
+check_at="$(printf '%s\n' "$fn" | grep -nF 'startDataPathVerification();' | tail -1 | cut -d: -f1)"
+[ -n "$send_at" ] && [ -n "$act_at" ] && [ -n "$check_at" ] && [ "$act_at" -lt "$send_at" ] && [ "$send_at" -lt "$check_at" ] \
+    && has "$fn" 'if (m_thawReassert.seq != 0) {' \
+    || bad "T6: a Check asks the re-up in place first, the check at once only when nothing was sent"
+for want in 'm_thawReassert.verifyEpoch = m_verifyEpoch;' 'm_thawReassert.nodeId = m_engine.currentNodeId();' \
+            'IosController::Instance()->sessionMetadata().value(QStringLiteral("generation")).toString();'; do
+    has "$fn" "$want" || bad "T6: the request is bound to its check and session: $want"
+done
+reply="$(printf '%s\n' "$F" | tr -s ' \n' ' ' | grep -oF 'connect(IosController::Instance(), &IosController::reassertFinished, this, [this](quint64 seq, bool performed, const QString &detail) { const bool start = avpn::thawCheckAfterReassert(m_thawReassert, seq, m_verifyEpoch, m_engine.currentNodeId(), m_engine.isVerifying());' || true)"
+[ -n "$reply" ] || bad "T6: the extension's reply goes through thawCheckAfterReassert with the epoch and the node"
+[ "$(printf '%s\n' "$F" | grep -c 'reassertTunnel(')" = "1" ] || bad "T6: only the thaw judgement asks a re-up in place"
+resume="$(printf '%s\n' "$F" | tr -s ' \n' ' ' | grep -oF 'ops.startVerification = [this] { if (avpn::thawReassertLive(m_thawReassert, m_verifyEpoch, m_engine.currentNodeId(), m_engine.isVerifying())) {' || true)"
+[ -n "$resume" ] || bad "T6: the data watch's resume re-check waits for a live re-up request (one data check after it)"
 [ "$fail" = "0" ] && echo "check_thaw_stall_check_wiring: OK"
 exit "$fail"
