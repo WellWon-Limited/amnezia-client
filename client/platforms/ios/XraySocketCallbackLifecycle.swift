@@ -452,11 +452,13 @@ final class XrayCoreRecoveryEngine {
         let record: (String, [String: Any]) -> Void       // journal: xray_core_fault / xray_core_recovery
         let log: (String) -> Void
         let queue: DispatchQueue                          // serial; never the main queue
+        var survival = false
     }
 
     /// What the engine keeps for the tunnel session it serves. Written only by `reset` and inside `inSession`.
     private struct Session {
         var ledger = XrayCoreRecoveryLedger()
+        var stoppedForHold = false
         var inFlight = false                                    // an attempt runs: claimed in `attempt`, released by its completion
         var pending: (mark: TimerMark, item: DispatchWorkItem)? // the timer of the backoff schedule, one at a time
         var deferred: (cause: String, reassert: Bool)?          // an attempt came due on an unusable path: the next usable update runs it
@@ -487,6 +489,12 @@ final class XrayCoreRecoveryEngine {
     }
 
     var ledgerSnapshot: XrayCoreRecoveryLedger { lock.lock(); defer { lock.unlock() }; return session.ledger }
+    var survivalPhase: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        if session.ledger.held { return session.stoppedForHold ? "hold" : "entering_hold" }
+        return session.ledger.recovering ? "recovering" : nil
+    }
     var engineDown: Bool { XrayCoreRecovery.engineDown(ledgerSnapshot) }
     var held: Bool { ledgerSnapshot.held }
     var hasPendingAttempt: Bool {
@@ -646,8 +654,15 @@ final class XrayCoreRecoveryEngine {
         guard entered != nil else { return }
         cancelled?.cancel()
         ops.stopCore()
+        if ops.survival {
+            // Full capture was confirmed before the start reply. Never replace it during a fault.
+            guard !ops.sessionStopping(), inSession(token, "stopped", { s -> Bool? in
+                s.stoppedForHold = true
+                return true
+            }) == true else { return }
+        }
         ops.record("xray_core_recovery", ["result": "hold", "cause": cause, "error": "\(error)"])
-        ops.log("Tribe recovery (xray): HOLD (\(error)): core stopped, tunnel and its settings kept, no retry until the session ends")
+        ops.log("Tribe recovery (xray): HOLD (\(error)): core stopped, no retry until the session ends")
     }
 
     /// The timer of the backoff schedule: one pending attempt at a time. It takes the slot only in the session it was

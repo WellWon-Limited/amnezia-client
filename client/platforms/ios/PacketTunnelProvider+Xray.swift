@@ -195,6 +195,11 @@ extension PacketTunnelProvider {
     // routes path), -1 = the file could not be read or had no valid range - everything goes through the tunnel and
     // the start goes on, as on the AmneziaWG path. Journal: ne `direct_split` with ranges and proto.
     func applyXrayDirectSplit(_ xrayConfig: XrayConfig, jsonDict: inout [String: Any]) -> Int {
+        // AVPN: a saved exclusion list must cease forwarding when the core stops.
+        if survivalMetadata != nil, xrayConfig.splitTunnelType == 2, let sites = xrayConfig.splitTunnelSites {
+            let ranges = sites.filter(XrayDirectSplit.isValidRange)
+            return XrayDirectSplit.inject(into: &jsonDict, ranges: ranges) ? ranges.count : -1
+        }
         guard let fileName = xrayConfig.directSplitFile else { return 0 }
         var ranges = [String]()
         if fileName == (fileName as NSString).lastPathComponent,
@@ -352,7 +357,7 @@ extension PacketTunnelProvider {
         }
 
         // Tunnel settings
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "254.1.1.1")
+        var settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "254.1.1.1")
         settings.mtu = 9000
 
         settings.ipv4Settings = {
@@ -378,8 +383,13 @@ extension PacketTunnelProvider {
             settings.dnsSettings = !dnsArray.isEmpty
             ? NEDNSSettings(servers: dnsArray)
             : NEDNSSettings(servers: ["1.1.1.1"])
-            applyXrayIPv6Policy(xrayConfig, settings: settings)
-            applyXraySplitTunnel(xrayConfig, settings: settings)
+            // AVPN: only acknowledge a survival start with the routes we can keep in hold.
+            if survivalMetadata != nil {
+                settings = XrayCoreRecovery.holdSettings(fullDNS: true, dns: dnsArray)
+            } else {
+                applyXrayIPv6Policy(xrayConfig, settings: settings)
+                applyXraySplitTunnel(xrayConfig, settings: settings)
+            }
 
             // AVPN backend-first (Task 6): cache the network-change reconnect debounce for this tunnel
             // session (used by scheduleNetworkChangeHandling in PacketTunnelProvider.swift). Fallback
@@ -620,6 +630,14 @@ extension PacketTunnelProvider {
             core["last_start_failure"] = failure
         }
         var response = xrayRuntimeSession.payload(core: core) // AVPN (upstream nodes): var for the upstream status
+        // AVPN: identify the runtime even before the first failure.
+        if var m = survivalMetadata {
+            XrayCoreRecovery.advertise(&m)
+            m["survival_intent"] = survivalBinding?.command
+            m["configuration_generation"] = m["generation"]
+            m["generation"] = tribeRuntimeGeneration
+            response["session_metadata"] = m
+        }
         appendUpstreamStatus(to: &response) // AVPN (upstream nodes): contract section 5
         completionHandler(try? JSONSerialization.data(withJSONObject: response, options: []))
     }
@@ -937,6 +955,19 @@ extension PacketTunnelProvider {
                 }
                 // AVPN (review R43 F2): a stop may have come after the queueing. Under the session's lock (the one its
                 // generation move takes): a stopped generation neither answers success nor attaches nor runs hev.
+                // AVPN: OFF may have landed during settings, core startup or the wait for hev.
+                if let self, self.survivalMetadata != nil, !self.survivalStartAllowed {
+                    self.xrayNativeLifecycleGate.withExclusive {
+                        if self.xrayRuntimeSession.isCurrent(generation: sessionGeneration) {
+                            self.xrayRuntimeSession.exitHev(generation: sessionGeneration)
+                            _ = self.xrayRuntimeSession.fail(generation: sessionGeneration)
+                            _ = self.retireXrayCallback(identity: callbackIdentity, stopCore: true)
+                        }
+                    }
+                    XrayHevRuns.shared.exit(run)
+                    completionHandler(XrayErrors.supersededSession)
+                    return
+                }
                 guard self?.xrayRuntimeSession.enterHev(generation: sessionGeneration, run: run) == true else {
                     XrayHevRuns.shared.exit(run)
                     completionHandler(XrayErrors.supersededSession)

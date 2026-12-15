@@ -26,6 +26,11 @@ public:
         listsRef() = lists;
         stringsRef() = strings;
     }
+    static bool iosSessionSurvival()
+    {
+        QMutexLocker l(&mutex());
+        return featuresRef().value(QStringLiteral("ios_session_survival"), false);
+    }
     static double numberOr(const QString &key, double def)
     {
         QMutexLocker l(&mutex());

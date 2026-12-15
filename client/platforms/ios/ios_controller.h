@@ -81,6 +81,17 @@ public:
     // every decision reads it itself (onDemandFacts), so a switch turned off while the level stays true or
     // while an arming is in flight is seen (review round 2 F3).
     void noteSessionDataProven(bool proven);
+    // AVPN: the profile owns the runtime even during rollback.
+    bool survivalSession() const;
+    bool survivalSwitch(bool pilot) const;
+    bool survivalCapable() const;
+    bool survivalArmed() const;
+    bool ruleArmed() const { return survivalSession() ? survivalArmed() : m_onDemandArmed; }
+    bool waitingForSystem() const { return m_waitingForSystem; }
+    void supersedeSystemWait() { m_waitingForSystem = false; }
+    bool survivalRecovering() const;
+    bool claimTerminalHold();
+    void survivalConfigChanged(bool enabled);
     // The macOS harness has no UIKit: it says here whether the app is on the screen.
     void setAppActiveProbe(std::function<bool()> probe) { m_appActiveProbe = std::move(probe); }
     // AVPN (review of 136): the facade provides the physical uplink state (UplinkMonitor).
@@ -178,6 +189,7 @@ signals:
     // AVPN (iOS data watch, build 141, stage 2): the status reply said `engine_down` - a failed in-place
     // switch left the tunnel without an engine (the extension keeps retrying). Emitted for every such
     // reply; the facade restarts the tunnel by its ordinary restart, once.
+    void survivalRecoveryChanged(bool recovering);
     void tunnelEngineDown();
     // AVPN (iOS data watch, build 141): journal lines of the On-Demand arming in the background
     // (on_demand_state ..., on_demand_bg_arm result=...); the facade writes them to the tester journal.
@@ -321,6 +333,9 @@ private:
     NETunnelProviderManager *retainedCurrentTunnel();
     NETunnelProviderManager *selectOurManager(NSArray<NETunnelProviderManager *> *managers);
     void restoreSessionMetadata(NETunnelProviderManager *manager);
+    std::function<void()> saveSurvivalRule(NETunnelProviderManager *manager, std::function<void(bool)> finish);
+    void reconcileSurvival(NETunnelProviderManager *manager);
+    bool replaceSurvival(NETunnelProviderManager *manager);
     NSDictionary *providerMetadata();
 
     NSString *m_serverAddress {};
@@ -367,6 +382,13 @@ private:
     bool m_localStopRequested = false;
     avpn_ios::LocalStopInfo m_localStopInfo;        // AVPN (REV-3): чью сессию гасили
     uint64_t m_connectAwaitingTeardown = 0;         // AVPN (REV-2): операция ждёт Disconnected
+    uint64_t m_replacingSurvival = 0;
+    bool m_waitingForSystem = false;
+    bool m_survivalRollback = false;
+    QString m_claimedHold;
+    enum class RuleIO { Ready, Saving, Unknown };
+    RuleIO m_ruleIO = RuleIO::Ready;
+    std::function<void()> m_afterRuleWrite;
     bool m_onDemandArmed = false;                   // On-Demand: этот процесс взвёл правило
     bool m_onDemandChangePending = false;           // On-Demand: идёт load/save взвода
     uint64_t m_onDemandArmToken = 0;                // On-Demand: поколение попытки взвода (дедлайн)

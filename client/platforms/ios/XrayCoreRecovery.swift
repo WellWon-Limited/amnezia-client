@@ -1,4 +1,5 @@
 import Foundation
+import NetworkExtension
 
 // AVPN (build 147, plan ios-ondemand-xray; CONNECT-INVARIANTS §27): an Xray extension whose profile may get the
 // iOS On-Demand rule never ends its tunnel itself. A tunnel that goes down with the rule armed is raised again by
@@ -152,6 +153,49 @@ enum XrayStartOutcome {
 }
 
 enum XrayCoreRecovery {
+    static func advertise(_ metadata: inout [String: Any]) {
+        #if os(iOS) || SURVIVAL_HOST_TEST
+        if survival(metadata) { metadata["survival_capability"] = Int(AVPN_SURVIVAL_CAPABILITY) }
+        #endif
+    }
+
+    static func holdSettings(fullDNS: Bool, dns: [String] = []) -> NEPacketTunnelNetworkSettings {
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "254.1.1.1")
+        settings.mtu = 9000
+        let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.0.0"])
+        ipv4.includedRoutes = [NEIPv4Route.default()]
+        settings.ipv4Settings = ipv4
+        let ipv6 = NEIPv6Settings(addresses: [], networkPrefixLengths: [])
+        ipv6.includedRoutes = [NEIPv6Route.default()]
+        settings.ipv6Settings = ipv6
+        settings.dnsSettings = NEDNSSettings(servers: dns.isEmpty ? ["1.1.1.1"] : dns)
+        if fullDNS { settings.dnsSettings?.matchDomains = [""] }
+        return settings
+    }
+
+    static func survival(_ metadata: [String: Any]) -> Bool {
+        keepTunnel(metadata: metadata) && (metadata["survival_version"] as? NSNumber)?.intValue == 1
+    }
+
+    struct Binding: Equatable {
+        let command: String
+        let configuration: String
+
+        init?(_ metadata: [String: Any], _ intent: [String: Any]) {
+            guard let cfg = metadata["generation"] as? String, !cfg.isEmpty,
+                  let id = intent["generation"] as? String, !id.isEmpty else { return nil }
+            command = id
+            configuration = cfg
+        }
+    }
+
+    static func startAllowed(_ metadata: [String: Any], _ intent: [String: Any], expected: Binding? = nil) -> Bool {
+        guard survival(metadata) else { return true }
+        guard let current = Binding(metadata, intent), expected == nil || expected == current else { return false }
+        return intent["action"] as? String == "resume" && intent["failed"] as? Bool != true
+            && intent["configuration_generation"] as? String == current.configuration
+    }
+
     /// The profile's key: an own Xray session whose extension keeps the tunnel. A provider session never qualifies,
     /// whatever its metadata says.
     static func keepTunnel(metadata: [String: Any]) -> Bool {
@@ -249,10 +293,12 @@ extension XrayCoreRecoveryEngine {
     /// answer is reported for THAT session, so a replacement that began meanwhile is neither held nor restarted.
     func answerStart(_ outcome: XrayStartOutcome, tunnel: UInt64, keepTunnel: Bool, osStart: Bool,
                      classify: (Error) -> XrayCoreFailureClass, generationCurrent: (UInt64) -> Bool,
-                     stopping: () -> Bool, log: (String) -> Void, answer: (Error?) -> Void) {
+                     stopping: () -> Bool, log: (String) -> Void,
+                     commit: (() -> Void) -> Error? = { $0(); return nil },
+                     answer: (Error?) -> Void) {
+
         guard case .failed(let error, let settingsApplied, let generation) = outcome else {
-            noteCoreStarted(tunnel: tunnel)
-            answer(nil)
+            if let error = commit({ noteCoreStarted(tunnel: tunnel); answer(nil) }) { answer(error) }
             return
         }
         let decision = XrayCoreRecovery.osStartAnswer(
@@ -265,7 +311,7 @@ extension XrayCoreRecoveryEngine {
             return
         }
         log("Tribe recovery (xray): start asked by the system failed after its settings (\(error)); answered as started, tunnel kept")
-        answer(nil)
+        if let denial = commit({ answer(nil) }) { answer(denial); return }
         fault(cause: "os_start", error: error, tunnel: tunnel)
     }
 }

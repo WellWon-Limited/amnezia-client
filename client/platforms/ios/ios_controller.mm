@@ -1,4 +1,5 @@
 #include "ios_controller.h"
+#include "SurvivalWire.h" // AVPN
 
 #include <QDebug>
 #include <QDateTime>
@@ -382,6 +383,141 @@ NETunnelProviderManager *IosController::selectOurManager(NSArray<NETunnelProvide
     return selected;
 }
 
+// AVPN: never infer a saved rule from the mutable manager used to submit it.
+static bool onDemandIntentOff();
+#if defined(Q_OS_IOS)
+static bool connectRule(NETunnelProviderManager *m)
+{
+    NEOnDemandRule *rule = m.onDemandRules.firstObject;
+    return m.enabled && m.onDemandEnabled && m.onDemandRules.count == 1
+        && [rule isKindOfClass:[NEOnDemandRuleConnect class]]
+        && rule.interfaceTypeMatch == NEOnDemandRuleInterfaceTypeAny;
+}
+
+static bool survivalProfile(NETunnelProviderManager *m, const QString &identity, const QString &generation)
+{
+    NSDictionary *p = ((NETunnelProviderProtocol *)m.protocolConfiguration).providerConfiguration;
+    NSDictionary *md = p[@"tribeSessionMetadata"];
+    return !identity.isEmpty() && [managerIdentity(m) isEqual:identity.toNSString()]
+        && p[@"xray"] && !p[@"upstream_lease"] && [md isKindOfClass:[NSDictionary class]]
+        && !md[@"upstream"] && [md[@"keep_tunnel"] isEqual:@1] && [md[@"survival_version"] isEqual:@1]
+        && !generation.isEmpty() && [md[@"generation"] isEqual:generation.toNSString()];
+}
+#endif
+
+bool IosController::survivalSession() const
+{
+#if defined(Q_OS_IOS)
+    return m_proto == amnezia::Proto::Xray && !m_sessionMetadata.contains("upstream")
+        && m_sessionMetadata.value("keep_tunnel").toInt() == 1
+        && m_sessionMetadata.value("survival_version").toInt() == 1;
+#else
+    return false;
+#endif
+}
+
+bool IosController::survivalSwitch(bool pilot) const
+{
+    return avpn_ios::survivalSwitch(survivalSession(), !m_survivalRollback && avpn::TuningStore::iosSessionSurvival(), pilot);
+}
+
+bool IosController::survivalCapable() const
+{
+    return survivalSession() && !m_sessionRuntimeEnded
+        && (m_sessionMetadata.value("survival_capability").toInt() & 1)
+        && !m_sessionMetadata.value("configuration_generation").toString().isEmpty();
+}
+
+bool IosController::survivalArmed() const
+{
+#if defined(Q_OS_IOS)
+    return survivalSession() && m_ruleIO == RuleIO::Ready && connectRule(m_currentTunnel)
+        && survivalProfile(m_currentTunnel, QString::fromNSString(managerIdentity(m_currentTunnel)),
+                           sessionConfigurationGeneration());
+#else
+    return false;
+#endif
+}
+
+// Serialize the write and its observation. A newer command can replace the continuation,
+// never the observation. Invalidate older loadAll snapshots before mutating this manager.
+std::function<void()> IosController::saveSurvivalRule(NETunnelProviderManager *manager, std::function<void(bool)> finish)
+{
+    m_ruleIO = RuleIO::Saving;
+    ++m_reconcileGeneration;
+    m_reconcileScheduled = false;
+    // The write and its read-back share one deadline. Late callbacks may
+    // request a fresh observation, never complete a newer transaction.
+    auto completed = std::make_shared<bool>(false);
+    const auto complete = [this, completed, finish](bool read) {
+        if (*completed) { requestReconcileStatus(); return; }
+        *completed = true;
+        auto next = std::move(m_afterRuleWrite);
+        m_afterRuleWrite = {};
+        m_ruleIO = read ? RuleIO::Ready : RuleIO::Unknown;
+        finish(read);
+        if (next) next();
+        else if (!m_onDemandDisarmsInFlight) requestReconcileStatus();
+    };
+    [manager saveToPreferencesWithCompletionHandler:^(NSError *) {
+        [manager retain];
+        QMetaObject::invokeMethod(this, [this, manager, completed, complete] {
+            if (*completed) requestReconcileStatus();
+            else [manager loadFromPreferencesWithCompletionHandler:^(NSError *error) {
+                const bool read = error == nil;
+                QMetaObject::invokeMethod(this, [complete, read] { complete(read); }, Qt::QueuedConnection);
+            }];
+            [manager release];
+        }, Qt::QueuedConnection);
+    }];
+    return [completed, complete] { if (!*completed) complete(false); };
+}
+
+bool IosController::survivalRecovering() const
+{
+    const auto phase = m_sessionMetadata.value("survival_phase").toString();
+    return survivalCapable() && (phase == "recovering" || phase == "entering_hold");
+}
+
+bool IosController::claimTerminalHold()
+{
+    const QString runtime = m_sessionMetadata.value("generation").toString();
+    const auto phase = m_sessionMetadata.value("survival_phase").toString();
+    if (!survivalCapable() || (phase != "hold" && phase != "hold_failed")
+        || runtime.isEmpty() || runtime == m_claimedHold || m_localStopRequested || onDemandIntentOff()
+        || !m_currentTunnel || m_currentTunnel.connection.status != NEVPNStatusConnected) return false;
+    m_claimedHold = runtime;
+    return true;
+}
+
+void IosController::survivalConfigChanged(bool enabled)
+{
+    m_survivalRollback = !enabled;
+    if (!enabled && survivalSession()) requestReconcileStatus();
+}
+
+void IosController::reconcileSurvival(NETunnelProviderManager *manager)
+{
+#if defined(Q_OS_IOS)
+    const bool own = survivalSession();
+    if (m_ruleIO == RuleIO::Saving) return;
+    m_ruleIO = RuleIO::Ready;
+    if (m_waitingForSystem && (!survivalArmed() || m_survivalRollback || onDemandIntentOff())) {
+        m_waitingForSystem = false;
+        if (!manager || manager.connection.status == NEVPNStatusDisconnected)
+            emit disconnectReason(QStringLiteral("restoration_ended"), true);
+    }
+    if (!own || m_onDemandDisarmsInFlight) return;
+    if (onDemandIntentOff() && (manager.onDemandRules.count || manager.onDemandEnabled
+                                 || (!m_localStopRequested &&
+                                     (sessionPhase(manager.connection.status) == avpn_ios::SessionPhase::Starting
+                                      || sessionPhase(manager.connection.status) == avpn_ios::SessionPhase::Live))))
+        stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop::IntentCleanup);
+    else if (m_survivalRollback && (manager.onDemandRules.count || manager.onDemandEnabled))
+        stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop::Rollback);
+#endif
+}
+
 void IosController::restoreSessionMetadata(NETunnelProviderManager *manager)
 {
     NETunnelProviderProtocol *proto = (NETunnelProviderProtocol *)manager.protocolConfiguration;
@@ -411,6 +547,10 @@ NSDictionary *IosController::providerMetadata()
 {
     QJsonObject metadata = m_rawConfig.value(QStringLiteral("tribeSessionMetadata")).toObject();
     metadata.insert(QStringLiteral("generation"), QUuid::createUuid().toString(QUuid::WithoutBraces));
+#if defined(Q_OS_IOS)
+    if (!m_upstreamStart && metadata.value("survival_version").toInt() == 1)
+        metadata.insert("survival_intent", m_operationIntentGeneration);
+#endif
     // AVPN (upstream nodes, contract section 1): an upstream start says so in its metadata.
     if (m_upstreamStart) {
         metadata.insert(QStringLiteral("node_id"), QString::fromStdString(m_upstreamStart->nodeId));
@@ -457,7 +597,7 @@ void IosController::requestReconcileStatus()
 // того же запроса принимаем; после исчерпания — честное «статус неизвестен» (только лог).
 void IosController::scheduleReconcileLoad(int attempt)
 {
-    if (m_connectPending || m_reconcileScheduled) return;
+    if (m_connectPending || m_reconcileScheduled || m_ruleIO == RuleIO::Saving) return;
     m_reconcileScheduled = true;
     const uint64_t request = ++m_reconcileGeneration;
     const uint64_t operation = m_operationGeneration;
@@ -485,11 +625,13 @@ void IosController::scheduleReconcileLoad(int attempt)
                     if (manager) {
                         setCurrentTunnel(manager);
                         restoreSessionMetadata(manager);
+                        reconcileSurvival(manager);
                         vpnStatusDidChange(manager.connection);
                     } else if (!m_currentTunnel || m_currentTunnel.connection.status == NEVPNStatusDisconnected ||
                                m_currentTunnel.connection.status == NEVPNStatusInvalid) {
                         setCurrentTunnel(nil);
                         restoreSessionMetadata(nil);
+                        reconcileSurvival(nil);
                         // AVPN (C2): отсутствие профиля (первый запуск / профиль удалён) — НЕ решение
                         // пользователя выключить VPN: intentional=false, один раз на переход.
                         emitDisconnectReason(QStringLiteral("profile_missing"), false);
@@ -528,7 +670,17 @@ bool IosController::connectVpn(amnezia::Proto proto, const QJsonObject& configur
         }, Qt::QueuedConnection);
         return true;
     }
+    if (m_ruleIO == RuleIO::Saving) {
+        const uint64_t op = ++m_operationGeneration;
+        auto previous = std::move(m_afterRuleWrite);
+        m_afterRuleWrite = [this, op, proto, configuration, previous] {
+            if (previous) previous();
+            if (op == m_operationGeneration) connectVpn(proto, configuration);
+        };
+        return true;
+    }
     const uint64_t operation = ++m_operationGeneration;
+    m_waitingForSystem = false;
     ++m_reconcileGeneration;
     m_reconcileScheduled = false;
     m_connectPending = true;
@@ -600,7 +752,8 @@ bool IosController::connectVpn(amnezia::Proto proto, const QJsonObject& configur
                     const avpn_ios::ConnectOverExisting existing = manager
                         ? avpn_ios::decideConnectOverExisting(sessionPhase(manager.connection.status))
                         : avpn_ios::ConnectOverExisting::StartNew;
-                    if (existing == avpn_ios::ConnectOverExisting::AwaitTeardown) {
+                    if (existing == avpn_ios::ConnectOverExisting::AwaitTeardown
+                        || (existing == avpn_ios::ConnectOverExisting::AdoptLive && replaceSurvival(manager))) {
                         // AVPN (ревью REV-2): профиль гасится (стоп из Настроек/Shortcut, хвост нашего
                         // стопа). Он не живой: liveSessionFound здесь терял нажатие Connect (фасад ждал
                         // Connected, а приходил Disconnected = «внешний обрыв»). Ждём реальный
@@ -618,6 +771,7 @@ bool IosController::connectVpn(amnezia::Proto proto, const QJsonObject& configur
                         m_connectPending = false;
                         ++m_connectDeadlineToken;
                         restoreSessionMetadata(manager);
+                        reconcileSurvival(manager);
 #if defined(Q_OS_IOS)
                         Avpn_recordLifecycle(QStringLiteral("live_session_found"), {{QStringLiteral("status"), int(manager.connection.status)},
                             {QStringLiteral("session_generation"), m_sessionMetadata.value(QStringLiteral("generation"))}});
@@ -699,7 +853,13 @@ void IosController::disconnectVpn()
         }, Qt::QueuedConnection);
         return;
     }
+    // Start the stop deadline now. Only the preference read waits behind a write.
     ++m_operationGeneration;
+    m_waitingForSystem = false;
+    if (survivalSession()) {
+        ++m_onDemandArmToken;
+        m_onDemandChangePending = false;
+    }
     ++m_reconcileGeneration;
     m_reconcileScheduled = false;
     m_connectPending = false;
@@ -761,10 +921,11 @@ void IosController::stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop mode)
     using avpn_ios::OnDemandStop;
     NETunnelProviderManager *tunnel = m_currentTunnel;
     if (!tunnel) return;
+    if (m_ruleIO == RuleIO::Saving && mode != OnDemandStop::AppStop && mode != OnDemandStop::AppStopWasDown) return;
     bool roundTrip = false;
 #if defined(Q_OS_IOS)
     roundTrip = avpn_ios::stopNeedsOnDemandDisarm(tunnel.onDemandEnabled, tunnel.onDemandRules.count > 0,
-                                                  m_onDemandArmed, m_onDemandChangePending);
+                                                  m_onDemandArmed, m_onDemandChangePending) || survivalSession();
 #endif
     if (!roundTrip) {
         if (mode == OnDemandStop::AppStop) [(NETunnelProviderSession *)tunnel.connection stopTunnel];
@@ -772,19 +933,26 @@ void IosController::stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop mode)
     }
     const uint64_t operation = m_operationGeneration;
     const std::string stopGeneration = m_sessionMetadata.value(QStringLiteral("generation")).toString().toStdString();
-    struct Progress { bool decided = false; bool stopPerformed = false; bool counted = true; };
+    struct Progress { bool decided = false; bool stopPerformed = false; bool counted = true; std::function<void()> expire; };
     const auto progress = std::make_shared<Progress>();
     ++m_onDemandDisarmsInFlight;
 
     // Гасит сессию, если стоп ещё нужен. late — правило снялось уже ПОСЛЕ стопа по дедлайну:
     // сессия, которую iOS успела поднять по ещё взведённому правилу, — всё ещё наш стоп.
     const auto stopIfWanted = [this, operation, mode, progress](bool late) {
+        if (mode == OnDemandStop::Rollback || mode == OnDemandStop::Retire) return;
         NETunnelProviderManager *current = m_currentTunnel;
         const bool wanted = mode == OnDemandStop::IntentCleanup ? onDemandIntentOff()
                                                                 : operation == m_operationGeneration;
         const avpn_ios::SessionPhase phase =
                 current ? sessionPhase(current.connection.status) : avpn_ios::SessionPhase::Down;
         if (!avpn_ios::stopAfterOnDemandDisarm(wanted, phase)) return;
+        if (survivalSession() && mode == OnDemandStop::IntentCleanup) {
+            if (m_localStopRequested) return;
+            markLocalStopRequested();
+            noteAppStopForCurrentSession();
+        }
+        if (late && progress->stopPerformed && survivalSession() && m_localStopRequested) return;
         if (mode != OnDemandStop::IntentCleanup && (mode == OnDemandStop::AppStopWasDown || late)) {
             markLocalStopRequested();
             noteAppStopForCurrentSession();
@@ -806,11 +974,16 @@ void IosController::stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop mode)
     };
     // Запрос к системному демону завершён (успехом или отказом): счётчик, отменённый стоп.
     const auto done = [this, operation, mode, progress, stopGeneration] {
+        progress->expire = {};
         if (progress->counted) {
             progress->counted = false;
             --m_onDemandDisarmsInFlight;
         }
-        if (mode == OnDemandStop::IntentCleanup || progress->stopPerformed) return;
+        if (mode == OnDemandStop::Rollback) {
+            if (!m_survivalRollback && survivalCapable() && !survivalArmed()) armOnDemandForConfirmedSession();
+            return;
+        }
+        if (mode == OnDemandStop::Retire || mode == OnDemandStop::IntentCleanup || progress->stopPerformed) return;
         if (operation == m_operationGeneration) return; // стоп актуален, просто гасить было нечего
         // Стоп отменён более новой операцией. Если это Connect, адоптировавший сессию (других
         // снятий в полёте нет — новый стоп шёл бы тем же путём), флаг стопа ей не принадлежит.
@@ -821,41 +994,77 @@ void IosController::stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop mode)
         }
         NETunnelProviderManager *current = m_currentTunnel;
         const bool connected = current && current.connection.status == NEVPNStatusConnected;
+        if (m_ruleIO != RuleIO::Ready) return;
         if (avpn_ios::rearmAfterCancelledStop(progress->stopPerformed, avpn_ios::onDemandEarned(onDemandFacts()), connected))
             armOnDemandForConfirmedSession();
     };
     // Молчание демона не должно съесть стоп: по дедлайну гасим и с ещё взведённым правилом.
-    QTimer::singleShot(avpn_ios::nativeTimings().reconcileDeadlineMs, this, [settle] { settle("timeout", false); });
+    QTimer::singleShot(avpn_ios::nativeTimings().reconcileDeadlineMs, this, [settle, progress] {
+        settle("timeout", false);
+        if (auto expire = std::move(progress->expire)) expire();
+    });
     // Ответ не пришёл вовсе (демон убит посреди запроса): снятие перестаём считать «в полёте»,
     // иначе оно навсегда запретило бы взвод правила.
     QTimer::singleShot(5 * avpn_ios::nativeTimings().reconcileDeadlineMs, this, [this, progress] {
+        if (auto expire = std::move(progress->expire)) expire();
         if (!progress->counted) return;
         progress->counted = false;
         --m_onDemandDisarmsInFlight;
     });
-    [tunnel retain];
     // Свежая загрузка обязательна: (1) правило мог взвести другой процесс; (2) если туннель погас
     // из-за другого VPN-приложения, наш профиль уже не активный, а у экземпляра в памяти isEnabled
     // ещё YES — его сохранение отобрало бы «активный VPN» у чужого приложения. Отказ сохранения
     // (экземпляр устарел) — один повтор.
     const auto attempt = std::make_shared<std::function<void(int)>>();
-    *attempt = [this, tunnel, settle, done, attempt](int round) {
-        [tunnel loadFromPreferencesWithCompletionHandler:^(NSError *loadError) {
-            const bool loadFailed = loadError != nil;
-            QMetaObject::invokeMethod(this, [this, tunnel, settle, done, attempt, round, loadFailed] {
+    const bool removeRules = survivalSession();
+    const QString identity = removeRules ? QString::fromNSString(managerIdentity(tunnel)) : QString();
+    const QString configuration = sessionConfigurationGeneration();
+    const auto stillCurrent = [this, operation, mode, removeRules, identity, configuration, tunnel] {
+#if defined(Q_OS_IOS)
+        if (removeRules)
+            return operation == m_operationGeneration && survivalSession()
+                && sessionConfigurationGeneration() == configuration
+                && m_ruleIO != RuleIO::Saving && survivalProfile(tunnel, identity, configuration)
+                && (mode != OnDemandStop::Rollback || m_survivalRollback)
+                && (mode != OnDemandStop::IntentCleanup || onDemandIntentOff());
+#endif
+        return true;
+    };
+    const std::weak_ptr<std::function<void(int)>> weakAttempt = attempt;
+    *attempt = [this, tunnel, settle, done, weakAttempt, removeRules, stillCurrent, progress](int round) {
+        auto attempt = weakAttempt.lock();
+        auto answered = std::make_shared<bool>(false);
+        const auto loaded = [this, tunnel, settle, done, attempt, round, removeRules, stillCurrent, answered, progress](bool loadFailed) {
+                if (*answered) return;
+                *answered = true;
                 const auto finish = [tunnel, done, attempt] { done(); [tunnel release]; *attempt = nullptr; };
                 if (loadFailed) {
+                    if (removeRules && !round && stillCurrent()) return (*attempt)(1);
                     settle("load_failed", false);
                     finish();
                     return;
                 }
-                if (!tunnel.onDemandEnabled) { // правило не взведено: сохранять нечего
+                if (!stillCurrent()) { finish(); return; }
+                const bool recover = removeRules && m_ruleIO == RuleIO::Unknown;
+                if (recover) m_ruleIO = RuleIO::Ready;
+                if (!tunnel.onDemandEnabled && !(removeRules && tunnel.onDemandRules.count)) {
                     m_onDemandArmed = false;
                     settle("not_armed", true);
                     finish();
+                    if (recover) requestReconcileStatus();
                     return;
                 }
                 tunnel.onDemandEnabled = NO;
+                if (removeRules) {
+                    tunnel.onDemandRules = nil;
+                    progress->expire = saveSurvivalRule(tunnel, [tunnel, stillCurrent, settle, finish, attempt, round](bool read) {
+                        const bool removed = read && !tunnel.onDemandEnabled && !tunnel.onDemandRules.count;
+                        if (!removed && !round && stillCurrent()) return (*attempt)(1);
+                        if (stillCurrent()) settle(removed ? "removed" : "unconfirmed", removed);
+                        finish();
+                    });
+                    return;
+                }
                 [tunnel saveToPreferencesWithCompletionHandler:^(NSError *saveError) {
                     const bool saveFailed = saveError != nil;
                     QMetaObject::invokeMethod(this, [this, settle, finish, attempt, round, saveFailed] {
@@ -868,10 +1077,22 @@ void IosController::stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop mode)
                         finish();
                     }, Qt::QueuedConnection);
                 }];
-            }, Qt::QueuedConnection);
+        };
+        if (removeRules) progress->expire = [loaded] { loaded(true); };
+        [tunnel loadFromPreferencesWithCompletionHandler:^(NSError *loadError) {
+            const bool failed = loadError != nil;
+            QMetaObject::invokeMethod(this, [loaded, failed] { loaded(failed); }, Qt::QueuedConnection);
         }];
     };
-    (*attempt)(0);
+    const auto begin = [attempt, tunnel] { [tunnel retain]; (*attempt)(0); };
+    if (removeRules && m_ruleIO == RuleIO::Saving) {
+        auto previous = std::move(m_afterRuleWrite);
+        m_afterRuleWrite = [this, operation, previous, begin, done] {
+            if (previous) previous();
+            if (operation == m_operationGeneration) begin();
+            else done();
+        };
+    } else begin();
 }
 
 // On-Demand (2026-09-30): рукопожатие подтверждено — сессия доказанно рабочая, взводим правило
@@ -919,7 +1140,9 @@ avpn_ios::OnDemandSessionFacts IosController::onDemandFacts() const
     f.handshakeConfirmed = m_handshakeConfirmed;
     // The switch as of NOW, from the store the connect read it from when it wrote `keep_tunnel` (review
     // round 2 F3: it used to be the value the facade passed on the last edge of the data level).
-    f.xrayFlagOn = avpn::TuningStore::flag(QStringLiteral("ios_on_demand_xray"), false);
+    f.xrayFlagOn = survivalSwitch(avpn::TuningStore::flag(QStringLiteral("ios_on_demand_xray"), false));
+    if (survivalSession()) f.xrayFlagOn &= survivalCapable()
+        && m_sessionMetadata.value("survival_capability").toInt() == AVPN_SURVIVAL_CAPABILITY;
     f.keepTunnel = m_sessionMetadata.value(QStringLiteral("keep_tunnel")).toInt() == 1;
     f.upstream = m_sessionMetadata.contains(QStringLiteral("upstream"));
     f.dataProven = m_dataProven;
@@ -947,7 +1170,7 @@ void IosController::noteSessionDataProven(bool proven)
     m_dataProvenGeneration = proven ? sessionConfigurationGeneration() : QString();
     // Only an Xray session is armed by this proof (AmneziaWG keeps its own trigger: the confirmed
     // handshake); a rule this process already holds armed is not loaded again on every edge.
-    if (proven && m_proto == amnezia::Proto::Xray && !m_onDemandArmed)
+    if (proven && m_proto == amnezia::Proto::Xray && (!ruleArmed() || survivalCapable()))
         armOnDemandForConfirmedSession();
 }
 
@@ -985,6 +1208,12 @@ void IosController::journalOnDemandArm(const char *result, const avpn_ios::OnDem
 void IosController::armOnDemandForConfirmedSession()
 {
 #if defined(Q_OS_IOS)
+    if (m_ruleIO != RuleIO::Ready || (survivalSession() && m_onDemandDisarmsInFlight)) return;
+    if (survivalSession() && m_sessionMetadata.value("survival_capability").toInt() != AVPN_SURVIVAL_CAPABILITY) {
+        journalOnDemandArm("skipped", onDemandFacts(), "extension_capability");
+        return;
+    }
+    if (survivalArmed() && Avpn_currentIntent().value("configuration_generation").toString() == sessionConfigurationGeneration()) return;
     NETunnelProviderManager *tunnel = m_currentTunnel;
     const bool connected = tunnel && tunnel.connection.status == NEVPNStatusConnected;
     const avpn_ios::OnDemandSessionFacts facts = onDemandFacts();
@@ -1001,6 +1230,15 @@ void IosController::armOnDemandForConfirmedSession()
                                      avpn_ios::nativeTimings().armRetryGapMs))
         return;
     const uint64_t operation = m_operationGeneration;
+    const bool verify = survivalSession();
+    const QString identity = verify ? QString::fromNSString(managerIdentity(tunnel)) : QString();
+    const QString command = verify ? Avpn_currentIntentGeneration() : QString();
+    const auto matches = [this, tunnel, identity, command, generation = sessionConfigurationGeneration()] {
+        return survivalCapable() && tunnel == m_currentTunnel && !command.isEmpty() && command == Avpn_currentIntentGeneration()
+            && generation == sessionConfigurationGeneration() && !m_localStopRequested && !onDemandIntentOff()
+            && [managerIdentity(m_currentTunnel) isEqual:identity.toNSString()]
+            && isOurManager(tunnel) && tunnel.enabled && survivalProfile(tunnel, identity, generation);
+    };
     const uint64_t token = ++m_onDemandArmToken;
     m_onDemandChangePending = true;
     // What the proof stands for: the freshly loaded profile must be of this transport and, for Xray, of this
@@ -1010,7 +1248,9 @@ void IosController::armOnDemandForConfirmedSession()
     const std::string provenGeneration = facts.provenGeneration;
     // Ответ демона может не прийти (его как раз и убивает jetsam): попытка не должна навсегда
     // запретить следующие.
-    QTimer::singleShot(avpn_ios::nativeTimings().reconcileDeadlineMs, this, [this, token] {
+    auto expiry = verify ? std::make_shared<std::function<void()>>() : nullptr;
+    QTimer::singleShot(avpn_ios::nativeTimings().reconcileDeadlineMs, this, [this, token, expiry] {
+        if (expiry && *expiry) return (*expiry)(); // also releases a queued OFF after token invalidation
         if (token != m_onDemandArmToken || !m_onDemandChangePending) return;
         m_onDemandChangePending = false;
         Avpn_recordLifecycle(QStringLiteral("on_demand_arm_timeout"), QVariantMap());
@@ -1019,21 +1259,30 @@ void IosController::armOnDemandForConfirmedSession()
     [tunnel retain];
     [tunnel loadFromPreferencesWithCompletionHandler:^(NSError *loadError) {
         const bool loadFailed = loadError != nil;
-        QMetaObject::invokeMethod(this, [this, tunnel, loadFailed, operation, token, xray, earnedBy, provenGeneration] {
+        QMetaObject::invokeMethod(this, [this, tunnel, loadFailed, operation, token, xray, earnedBy, provenGeneration, verify, matches, command, expiry] {
             const bool live = token == m_onDemandArmToken; // иначе попытка списана дедлайном
             // Build 147: the Xray proof is a level that can drop while the tunnel stays Connected (the
             // handshake proof ends only with the session) - it must still stand when the load returns.
             const avpn_ios::OnDemandSessionFacts now = onDemandFacts();
             const bool stillEarned = !xray || avpn_ios::onDemandEarned(now);
             const bool freshEligible = !loadFailed
+                    && (!verify || (matches() && m_onDemandChangePending
+                                    && (!tunnel.onDemandRules.count || tunnel.onDemandEnabled)))
                     && avpn_ios::freshProfileOnDemandEligible(freshProfileOf(tunnel), earnedBy, provenGeneration);
             const avpn_ios::OnDemandArm decision = avpn_ios::decideOnDemandArm(
                     loadFailed || !live, operation == m_operationGeneration,
                     tunnel.connection.status == NEVPNStatusConnected, m_localStopRequested, onDemandIntentOff(),
-                    m_onDemandDisarmsInFlight > 0, stillEarned && freshEligible, tunnel.onDemandEnabled);
+                    m_onDemandDisarmsInFlight > 0, stillEarned && freshEligible, verify ? connectRule(tunnel) : tunnel.onDemandEnabled);
+            if (verify && decision != avpn_ios::OnDemandArm::Skip
+                && !Avpn_bindSurvival(command, sessionConfigurationGeneration())) {
+                m_onDemandChangePending = false;
+                noteOnDemandArmFailure();
+                [tunnel release];
+                return;
+            }
             if (decision != avpn_ios::OnDemandArm::Arm) {
                 if (decision == avpn_ios::OnDemandArm::AlreadyArmed) {
-                    m_onDemandArmed = true;
+                    if (!verify) m_onDemandArmed = true;
                     m_armFailures = 0;
                     journalOnDemandArm("already", now, "");
                 } else if (live && loadFailed) {
@@ -1054,7 +1303,22 @@ void IosController::armOnDemandForConfirmedSession()
             tunnel.onDemandRules = @[rule];
             [rule release];
             tunnel.onDemandEnabled = YES;
-            m_onDemandArmed = true; // с этого момента любой стоп обязан снять правило
+            if (verify) {
+                *expiry = saveSurvivalRule(tunnel, [this, token, tunnel](bool read) {
+                    if (token == m_onDemandArmToken) {
+                        m_onDemandChangePending = false;
+                        const bool armed = read && survivalArmed();
+                        if (armed) {
+                            m_armFailures = 0;
+                            journalOnDemandArm("armed", onDemandFacts(), "");
+                        } else noteOnDemandArmFailure();
+                        endBackgroundArmHold(armed ? "armed" : "not_needed", "");
+                    }
+                    [tunnel release];
+                });
+                return;
+            }
+            m_onDemandArmed = true;
             [tunnel saveToPreferencesWithCompletionHandler:^(NSError *saveError) {
                 const bool saveFailed = saveError != nil;
                 QMetaObject::invokeMethod(this, [this, tunnel, saveFailed, token] {
@@ -1191,6 +1455,22 @@ void IosController::clearLocalStopIfNewSession(bool observedConnecting)
 #endif
 }
 
+// A Connect operation cannot transfer the extension's immutable command ticket.
+bool IosController::replaceSurvival(NETunnelProviderManager *manager)
+{
+#if defined(Q_OS_IOS)
+    if (m_proto != amnezia::Proto::Xray || m_upstreamStart) return false;
+    NSDictionary *p = ((NETunnelProviderProtocol *)manager.protocolConfiguration).providerConfiguration;
+    if (!p[@"xray"] || p[@"upstream_lease"]) return false;
+    NSDictionary *md = p[@"tribeSessionMetadata"];
+    if ([md isKindOfClass:[NSDictionary class]] && md[@"upstream"]) return false;
+    return m_rawConfig.value("tribeSessionMetadata").toObject().value("survival_version").toInt() == 1
+        || ([md isKindOfClass:[NSDictionary class]] && [md[@"survival_version"] isEqual:@1]);
+#else
+    return false;
+#endif
+}
+
 void IosController::beginAwaitTeardown(uint64_t operation)
 {
     m_connectAwaitingTeardown = operation;
@@ -1233,6 +1513,16 @@ IosController::TeardownStep IosController::continueConnectAfterTeardown()
     }
     const avpn_ios::SessionPhase phase = sessionPhase(m_currentTunnel.connection.status);
     if (phase == avpn_ios::SessionPhase::TearingDown) return TeardownStep::Waiting; // фасад в Op::Starting
+    if (phase != avpn_ios::SessionPhase::Down && replaceSurvival(m_currentTunnel)) {
+        if (m_replacingSurvival != operation) {
+            m_replacingSurvival = operation;
+            restoreSessionMetadata(m_currentTunnel);
+            markLocalStopRequested();
+            noteAppStopForCurrentSession();
+            stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop::AppStop);
+        }
+        return TeardownStep::Waiting;
+    }
     m_connectAwaitingTeardown = 0;
     if (phase == avpn_ios::SessionPhase::Down) {
         // Старая сессия погашена. Её Disconnected поглощаем без disconnectReason: нажатие Connect
@@ -1263,6 +1553,7 @@ IosController::TeardownStep IosController::continueConnectAfterTeardown()
     ++m_connectDeadlineToken;
     restoreSessionMetadata(m_currentTunnel);
 #if defined(Q_OS_IOS)
+    reconcileSurvival(m_currentTunnel);
     Avpn_recordLifecycle(QStringLiteral("live_session_found"), {{QStringLiteral("status"), int(m_currentTunnel.connection.status)},
         {QStringLiteral("session_generation"), m_sessionMetadata.value(QStringLiteral("generation"))}});
 #endif
@@ -1313,8 +1604,18 @@ void IosController::reportDisconnected()
         in.nowMs = QDateTime::currentMSecsSinceEpoch();
         // AVPN D3 (audit 12.12): a stop by iOS itself (reason 17) that no On-Demand rule of ours brings back keeps the
         // intent in the facade (avpn_ios::systemStopKeepsIntent; features.ios_keep_intent_system_stop, default off).
-        const avpn_ios::DisconnectDecision decision = avpn_ios::decideDisconnectWithSystemStop(
-            in, avpn::TuningStore::flag(QStringLiteral("ios_keep_intent_system_stop"), false), m_onDemandArmed);
+        const bool versioned = survivalSession();
+        if (versioned) {
+            if (!avpn_ios::survivalStopMatches(in)) in.neStop.present = false;
+            else in.neStop.generation = in.sessionGeneration;
+        }
+        m_waitingForSystem = avpn_ios::waitForOnDemand(in, survivalArmed() && !m_survivalRollback);
+        const auto decision = m_waitingForSystem ? avpn_ios::DisconnectDecision{"on_demand_restore", false}
+            : avpn_ios::decideDisconnectWithSystemStop(in,
+                survivalSwitch(avpn::TuningStore::flag(QStringLiteral("ios_keep_intent_system_stop"), false)), ruleArmed());
+        if (versioned && decision.intentional && survivalArmed())
+            stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop::Retire);
+        if (m_waitingForSystem) requestReconcileStatus();
         if (in.neStop.present) {
             // Разбор журнала 25.09: запись NE о последнем стопе — в лог, даже когда она не отнесена к
             // этой сессии (ночной стоп при холодном старте уходил в unknown_external без причины;
@@ -1471,16 +1772,39 @@ void IosController::checkStatus()
             m_statusRequests.complete(gen, request);
             if (m_statusGeneration.load() != gen || !m_statusRequests.accept(gen, request))
                 return;
-            if (metadata.value(QStringLiteral("schema_version")).toInt() == 1 &&
+            const bool versioned = survivalSession();
+            const auto cfg = metadata.value("configuration_generation").toString();
+            if (versioned && !cfg.isEmpty() && cfg != sessionConfigurationGeneration()) return;
+            if (versioned && cfg.isEmpty() && survivalCapable()) {
+                m_sessionRuntimeEnded = true;
+                restoreSessionMetadata(m_currentTunnel);
+            }
+            const bool capable = survivalCapable();
+            if ((!versioned || !cfg.isEmpty()) && metadata.value(QStringLiteral("schema_version")).toInt() == 1 &&
                 !metadata.value(QStringLiteral("generation")).toString().isEmpty()) {
+                const bool recovering = survivalRecovering();
                 m_sessionRuntimeEnded = false; // AVPN (REV-4): runtime-поколение живой сессии
                 if (m_sessionMetadata != metadata) {
                     m_sessionMetadata = metadata;
                     emit sessionMetadataChanged(metadata);
                 }
+                if (recovering != survivalRecovering()) emit survivalRecoveryChanged(!recovering);
+                if (!capable && survivalCapable() && m_dataProven && !engineDown)
+                    armOnDemandForConfirmedSession();
             }
             clearLocalStopIfNewSession(false); // AVPN (REV-3): runtime-поколение новой NE-сессии
+            if (versioned && onDemandIntentOff()) {
+                // A fresh runtime can supersede the stop marker of the previous one.
+                if (!m_onDemandDisarmsInFlight && !m_localStopRequested)
+                    stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop::IntentCleanup);
+                return;
+            }
             if (upstreamStatus.present) emitUpstreamStatus(upstreamStatus, false); // AVPN (upstream nodes)
+            if (versioned && m_sessionMetadata.value("survival_capability").toInt() != AVPN_SURVIVAL_CAPABILITY
+                && survivalArmed() && !m_onDemandDisarmsInFlight)
+                stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop::Retire);
+            if (engineDown && survivalRecovering())
+                return;
             if (engineDown) { // AVPN (iOS data watch, build 141, stage 2)
                 emit tunnelEngineDown();
                 return; // no counters in this reply: nothing below may judge a handshake by it
@@ -1820,7 +2144,21 @@ void IosController::vpnStatusDidChange(void *pNotification)
         return;
     }
 
+    // The start reply can precede OFF while its native Connected arrives after disarm.
+    if (survivalSession() && (session.status == NEVPNStatusConnected || session.status == NEVPNStatusConnecting
+                              || session.status == NEVPNStatusReasserting) && onDemandIntentOff()) {
+        clearLocalStopIfNewSession(session.status == NEVPNStatusConnecting);
+        if (!m_onDemandDisarmsInFlight && !m_localStopRequested)
+            stopTunnelHonoringOnDemand(avpn_ios::OnDemandStop::IntentCleanup);
+        return;
+    }
+    if (session.status == NEVPNStatusDisconnected && survivalSession() && m_ruleIO != RuleIO::Ready) {
+        if (m_ruleIO == RuleIO::Unknown) requestReconcileStatus();
+        return; // loadAll after read-back delivers the current status and reason together
+    }
     qDebug() << "IosController::vpnStatusDidChange" << iosStatusToState(session.status) << session;
+        if (session.status == NEVPNStatusConnected || session.status == NEVPNStatusInvalid)
+            m_waitingForSystem = false;
 
         if (session.status != NEVPNStatusDisconnected && session.status != NEVPNStatusInvalid) {
             // AVPN (K2): сессия наблюдается не в Disconnected — следующий Disconnected будет новым
@@ -2143,7 +2481,7 @@ void IosController::noteAppBackground(bool bgArmFlag, int maxHoldMs)
     const bool armCapable = wireGuard || (facts.proto == avpn_ios::OnDemandProto::Xray && facts.keepTunnel && !facts.upstream);
     const bool proofAwaiting = wireGuard ? m_handshakeAwaiting : !avpn_ios::onDemandEarned(facts);
     emit onDemandBackgroundEvent(QString::fromStdString(avpn_ios::describeOnDemandState(
-        m_onDemandArmed, sessionUp, wireGuard, m_onDemandChangePending, proofAwaiting)));
+        ruleArmed(), sessionUp, wireGuard, m_onDemandChangePending, proofAwaiting)));
     if (m_bgArmHeld)
         return; // still holding from the previous transition
     avpn_ios::BgArmInputs in;
@@ -2151,7 +2489,7 @@ void IosController::noteAppBackground(bool bgArmFlag, int maxHoldMs)
     in.haveTunnel = tunnel != nil;
     in.sessionUp = sessionUp;
     in.armCapable = armCapable;
-    in.armed = m_onDemandArmed;
+    in.armed = ruleArmed();
     in.changePending = m_onDemandChangePending;
     in.proofAwaiting = proofAwaiting;
     in.localStopRequested = m_localStopRequested;
@@ -2204,7 +2542,7 @@ void IosController::tickBackgroundArmHold()
     in.nowMs = QDateTime::currentMSecsSinceEpoch();
     in.heldSinceMs = m_bgArmSinceMs;
     in.maxHoldMs = m_bgArmMaxMs;
-    in.armed = m_onDemandArmed && !m_onDemandChangePending; // saved, not only asked for
+    in.armed = ruleArmed() && !m_onDemandChangePending;
     in.sessionUp = st == NEVPNStatusConnecting || st == NEVPNStatusConnected || st == NEVPNStatusReasserting;
     in.localStopRequested = m_localStopRequested;
     in.proofAwaiting = isWireGuardBasedProto(m_proto) ? m_handshakeAwaiting
@@ -2619,6 +2957,7 @@ void IosController::startTunnel()
     // On-Demand: новая сессия (возможно, другая нода) правило ещё не заслужила — взведём после
     // подтверждённого рукопожатия. Сохранение здесь и так идёт, отдельного вызова не добавляем.
     tunnel.onDemandEnabled = NO;
+    if (survivalSession()) tunnel.onDemandRules = nil;
     m_onDemandArmed = false;
 #endif
     [tunnel saveToPreferencesWithCompletionHandler:^(NSError *saveError) {
@@ -2696,7 +3035,8 @@ void IosController::startTunnel()
                                         // и движок получал ложный терминал для Op::Starting. Реальный статус
                                         // придёт NEVPNStatusDidChangeNotification (Connecting → Connected).
                                     }
-                                } else if (sessionPhase(tunnel.connection.status) == avpn_ios::SessionPhase::TearingDown) {
+                                } else if (sessionPhase(tunnel.connection.status) == avpn_ios::SessionPhase::TearingDown
+                                           || replaceSurvival(tunnel)) {
                                     // AVPN (ревью REV-2): профиль гасится — не живой; ждём его Disconnected
                                     // и стартуем (заявка и дедлайн коннекта возвращаются).
                                     m_connectPending = true;

@@ -83,8 +83,9 @@ private func avpnPerform(pause: Bool) async throws {
     // правило только после паузы, которая его сняла; выключение в приложении запись перезаписывает.
     let previous = store.read("TribeIntentState.json")
     let pausedWithRule = previous["action"] as? String == "pause" && previous["rearm_on_demand"] as? Bool == true
-    let generation = try store.begin(action: pause ? "pause" : "resume")
-    let operation = AvpnIntentOperation(store: store, generation: generation)
+    let observing = pause ? nil : store.boundResume(previous)
+    var generation = try observing ?? store.begin(action: pause ? "pause" : "resume")
+    var operation = AvpnIntentOperation(store: store, generation: generation)
     do {
         let managers: [NETunnelProviderManager] = try await operation.wait { finish in
             NETunnelProviderManager.loadAllFromPreferences { managers, error in
@@ -111,6 +112,15 @@ private func avpnPerform(pause: Bool) async throws {
             manager.loadFromPreferences { error in finish(error.map { .failure($0) } ?? .success(())) }
         }
         let wasActive = manager.connection.status == .connected || manager.connection.status == .connecting || manager.connection.status == .reasserting
+        let metadata = (manager.protocolConfiguration as? NETunnelProviderProtocol)?
+            .providerConfiguration?["tribeSessionMetadata"] as? [String: Any]
+        let versioned = (metadata?["survival_version"] as? NSNumber)?.intValue == 1
+        if let observing {
+            if wasActive && versioned && previous["configuration_generation"] as? String == metadata?["generation"] as? String { return }
+            let cfg = versioned ? metadata?["generation"] as? String : nil
+            generation = try store.begin(action: "resume", replacing: observing, configuration: cfg)
+            operation = AvpnIntentOperation(store: store, generation: generation)
+        }
         guard try store.update(generation, fields: ["was_active": wasActive]) else { throw AvpnTunnelError.superseded }
         if !pause && !manager.isEnabled {
             manager.isEnabled = true
@@ -123,7 +133,14 @@ private func avpnPerform(pause: Bool) async throws {
         }
         if !pause {
             // A previous stop must actually reach terminal; .reasserting is an active session.
-            while manager.connection.status == .disconnecting {
+            if versioned && wasActive {
+                try store.locked {
+                    try operation.check()
+                    manager.connection.stopVPNTunnel()
+                }
+            }
+            while manager.connection.status == .disconnecting ||
+                    (versioned && wasActive && manager.connection.status != .disconnected && manager.connection.status != .invalid) {
                 try await Task.sleep(nanoseconds: 100_000_000)
                 try operation.check()
             }
@@ -132,11 +149,12 @@ private func avpnPerform(pause: Bool) async throws {
             // Повторная пауза сохраняет отметку первой (правило уже снято, вернуть его всё ещё надо).
             _ = try? store.update(generation, fields: ["rearm_on_demand": true])
         }
-        if pause && manager.isOnDemandEnabled {
+        if pause && (manager.isOnDemandEnabled || (versioned && !(manager.onDemandRules ?? []).isEmpty)) {
             // On-Demand (2026-09-30): сначала снять правило и дождаться сохранения, иначе iOS
             // поднимет туннель обратно сразу после паузы. Отказ сохранения (профиль устарел) —
             // перечитать и повторить; паузу сбой сохранения не отменяет.
             manager.isOnDemandEnabled = false
+            if versioned { manager.onDemandRules = nil }
             var disarmed: Void? = try? await operation.wait { finish in
                 manager.saveToPreferences { error in finish(error.map { .failure($0) } ?? .success(())) }
             }
@@ -145,12 +163,20 @@ private func avpnPerform(pause: Bool) async throws {
                     manager.loadFromPreferences { error in finish(error.map { .failure($0) } ?? .success(())) }
                 }
                 manager.isOnDemandEnabled = false
+                if versioned { manager.onDemandRules = nil }
                 disarmed = try? await operation.wait { finish in
                     manager.saveToPreferences { error in finish(error.map { .failure($0) } ?? .success(())) }
                 }
             }
             store.record(source: "intent", event: disarmed == nil ? "on_demand_disarm_failed" : "on_demand_disarmed",
                          fields: ["generation": generation])
+        }
+        if pause && versioned && ProcessInfo.processInfo.systemUptime >= operation.expires {
+            try store.locked {
+                guard store.isCurrent(generation) else { throw AvpnTunnelError.superseded }
+                manager.connection.stopVPNTunnel()
+            }
+            throw AvpnTunnelError.timeout
         }
         try store.locked {
             try operation.check()
@@ -183,6 +209,7 @@ private func avpnPerform(pause: Bool) async throws {
     } catch {
         // A failed command is not replayed as a successful GUI action. Its generation still
         // cancels older starts, and a requested OFF remains fail-closed until a newer action.
+        if generation == observing { throw error }
         _ = try? store.update(generation, fields: ["applied": false, "failed": true])
         store.record(source: "intent", event: "action_failed", fields: ["generation": generation])
         throw error

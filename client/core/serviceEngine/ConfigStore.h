@@ -45,6 +45,10 @@ public:
         settings().setValue(kLkgConfigAtKey, receivedAtMs);
     }
     static QByteArray loadConfig() { return settings().value(kLkgConfigKey).toByteArray(); }
+#ifdef Q_OS_IOS
+    static void saveSignature(const QByteArray &sig) { settings().setValue(QStringLiteral("avpn/lkgConfigSig"), sig); }
+    static QByteArray signature() { return settings().value(QStringLiteral("avpn/lkgConfigSig")).toByteArray(); }
+#endif
     // 0 = unknown: a cache written by a build before 139 carries no receive time.
     static qint64 configReceivedAtMs() { return settings().value(kLkgConfigAtKey).toLongLong(); }
 

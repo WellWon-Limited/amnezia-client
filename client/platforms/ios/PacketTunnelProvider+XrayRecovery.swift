@@ -40,6 +40,31 @@ extension PacketTunnelProvider {
 
     // MARK: - session
 
+    var survivalMetadata: [String: Any]? {
+        #if os(iOS)
+        if let m = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["tribeSessionMetadata"] as? [String: Any],
+           XrayCoreRecovery.survival(m) { return m }
+        #endif
+        return nil
+    }
+
+    var survivalStartAllowed: Bool {
+        guard let m = survivalMetadata else { return true }
+        guard let store = TribeSharedState.appGroup else { return false }
+        let intent = store.read("TribeIntentState.json")
+        guard let survivalBinding, XrayCoreRecovery.Binding(m, intent) == survivalBinding else { return false }
+        if tribeStartSource != nil {
+            return intent["action"] as? String == "resume" && intent["failed"] as? Bool != true
+        }
+        let stop = store.read("TribeLastStop.json")
+        if stop["intentional"] as? Bool == true,
+           let cfg = m["generation"] as? String, stop["configuration_generation"] as? String == cfg,
+           ((stop["utc_ms"] as? NSNumber)?.int64Value ?? 0) >= ((intent["created_ms"] as? NSNumber)?.int64Value ?? 0) {
+            return false
+        }
+        return XrayCoreRecovery.startAllowed(m, intent, expected: survivalBinding)
+    }
+
     /// startTunnel of an Xray profile: a new tunnel session (its ticket is returned - review round 2 F1 / F2,
     /// TunnelRuntimeSession.beginTunnel) and the recovery starts over for it; only a keep-tunnel session gets its
     /// operations (without them every entry below does nothing).
@@ -77,7 +102,7 @@ extension PacketTunnelProvider {
                 TribeSharedState.appGroup?.recordAsync(source: "ne", event: event, fields: all)
             },
             log: { xrayLog(.error, message: $0) },
-            queue: networkChangeApplyQueue)
+            queue: networkChangeApplyQueue, survival: survivalMetadata != nil)
     }
 
     /// The one gate in front of every restart of a keep-tunnel session's core, whoever asks (review F5).
@@ -97,29 +122,32 @@ extension PacketTunnelProvider {
     /// network settings (real or hold settings) and nothing superseded or stopped it (XrayCoreRecovery.osStartAnswer);
     /// the failure then goes to the recovery (R-class) or to hold (T2). After stopTunnel began the slot turns any
     /// success into an error anyway - a stop always wins.
-    func xrayAnswerStart(_ outcome: XrayStartOutcome, tunnel: UInt64, completionHandler: @escaping (Error?) -> Void) {
+    func xrayAnswerStart(_ outcome: XrayStartOutcome, tunnel: UInt64, expected: XrayCoreRecovery.Binding?,
+                         completionHandler: @escaping (Error?) -> Void) {
         xrayRecovery.answerStart(
             outcome, tunnel: tunnel, keepTunnel: xrayKeepTunnel, osStart: tribeStartSource == nil,
             classify: { Self.xrayFailureClass($0) },
             generationCurrent: { [xrayRuntimeSession] in xrayRuntimeSession.isCurrent(generation: $0) },
             stopping: { [tribeStartSlot] in tribeStartSlot.sessionStopping },
             log: { xrayLog(.error, message: $0) },
+            commit: { reply in
+                guard let expected else { reply(); return nil }
+                if let store = TribeSharedState.appGroup,
+                   store.commitStart(allowed: {
+                       xrayRecovery.serves(tunnel) && survivalBinding == expected && survivalStartAllowed
+                   }, reply: reply) { return nil }
+                if outcome.error == nil {
+                    networkChangeApplyQueue.async { [weak self] in self?.stopXray(restartOf: tunnel) {} }
+                }
+                return XrayErrors.supersededSession
+            },
             answer: completionHandler)
     }
 
     /// S2: the fixed part of the Xray settings - the tunnel address, the default IPv4 route, `::/0` without an IPv6
     /// source (§24), DNS 1.1.1.1 - and no split routes: everything the phone sends is captured and stalls.
     func xrayHoldNetworkSettings() -> NEPacketTunnelNetworkSettings {
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "254.1.1.1")
-        settings.mtu = 9000
-        let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.0.0"])
-        ipv4.includedRoutes = [NEIPv4Route.default()]
-        settings.ipv4Settings = ipv4
-        let ipv6 = NEIPv6Settings(addresses: [], networkPrefixLengths: [])
-        ipv6.includedRoutes = [NEIPv6Route.default()]
-        settings.ipv6Settings = ipv6
-        settings.dnsSettings = NEDNSSettings(servers: ["1.1.1.1"])
-        return settings
+        XrayCoreRecovery.holdSettings(fullDNS: survivalMetadata != nil)
     }
 
     // MARK: - socket protection (R3)
@@ -142,6 +170,11 @@ extension PacketTunnelProvider {
     /// The status reply while no core runs: `engine_down` with the session metadata (the tribe.22 contract of the
     /// AmneziaWG path, one builder). nil = a core runs, or the session has no key: the reply is as before.
     func xrayEngineDownReply() -> Data? {
+        if survivalMetadata != nil {
+            guard let phase = xrayRecovery.survivalPhase else { return nil }
+            let stopped = xrayRuntimeSession.snapshot().state == .stopped
+            return tribeEngineDownPayload(phase: phase == "hold" && !stopped ? "entering_hold" : phase)
+        }
         guard xrayKeepTunnel, xrayRecovery.engineDown else { return nil }
         return tribeEngineDownPayload()
     }

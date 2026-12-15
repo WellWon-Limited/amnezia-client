@@ -230,11 +230,41 @@ has "$engine" 'endTunnel: { _ in },' || bad "P8: the recovery engine hands the d
 start="$(sbody "$PTP" 'override func startTunnel(')"
 has "$start" 'xrayKeepTunnel = XrayCoreRecovery.keepTunnel(metadata: metadata)' || bad "P8: the key is read from the profile's metadata at startTunnel"
 before "$start" 'let tunnel = xrayBeginRecoverySession()' 'startXray(outcome: { [weak self] outcome in' || bad "P8: the recovery starts over before the Xray start"
-has "$start" 'self.xrayAnswerStart(outcome, tunnel: tunnel, completionHandler: completionHandler)' || bad "P8: the Xray start is answered through xrayAnswerStart"
+has "$start" 'self.xrayAnswerStart(outcome, tunnel: tunnel, expected: expected, completionHandler: completionHandler)' || bad "P8: preserve the start binding"
 has "$(sbody "$XR" 'func handleXrayStatusMessage(completionHandler: ((Data?) -> Void)? = nil) {')" 'if let down = xrayEngineDownReply() {' \
     || bad "P8: the Xray status reply says engine_down first"
 has "$(sbody "$RECP" 'func xrayEngineDownReply() -> Data? {')" 'guard xrayKeepTunnel, xrayRecovery.engineDown else { return nil }' \
     || bad "P8: engine_down is told only by a keep-tunnel session whose core is down"
+
+before "$start" 'guard survivalMetadata == nil || survivalStartAllowed' 'let tunnel = xrayBeginRecoverySession()' \
+    || bad "survival: stale OS start must be refused"
+has "$(sbody "$RECP" 'func xrayAnswerStart(')" 'survivalBinding == expected && survivalStartAllowed' || bad "validate the final OS answer"
+before "$tun" 'self.survivalMetadata != nil, !self.survivalStartAllowed' 'self?.xrayRuntimeSession.enterHev(' \
+    || bad "survival: check intent again before forwarding"
+hold="$(sbody "$REC" 'static func holdSettings(')"
+has "$hold" 'NEIPv4Route.default()' && has "$hold" 'NEIPv6Route.default()' && has "$hold" 'NEDNSSettings(' \
+    && ! has "$hold" 'excludedRoutes' && has "$hold" 'matchDomains = [""]' && has "$sx" 'applyXraySplitTunnel(' \
+    && has "$sx" 'settings = XrayCoreRecovery.holdSettings(fullDNS: true, dns: dnsArray)' \
+    && ! has "$(code "$RECP")" 'self.setTunnelNetworkSettings(' \
+    || bad "survival: hold needs full capture"
+has "$xr" 'XrayCoreRecovery.advertise(&m)' && has "$(code "$IOS/PacketTunnelProvider+DataWatch.swift")" 'XrayCoreRecovery.advertise(&metadata)' || bad "both replies must advertise the wire contract"
+has "$(body "$FACADE" 'void AvpnEngineQml::guardedStop(')" 'disconnectVpn();' || bad "a down tunnel may still own a rule"
+has "$(body "$FACADE" 'void AvpnEngineQml::pauseForShopping(')" 'm_survivalPause' || bad "pause must supersede a restoration"
+has "$fac" 'm_configSvc->cachedSurvivalRollback()' || bad "cold rollback must reach controller"
+before "$tun" '!self.survivalStartAllowed' 'self.retireXrayCallback(identity: callbackIdentity, stopCore: true)' || bad "survival: retire denied core"
+has "$(body "$FACADE" 'QString AvpnEngineQml::orbTap()')" '|| restoringSession()' || bad "restore tap must cancel"
+for pick in selectAutoImpl switchToNodeImpl pinAndReconnectImpl; do
+    has "$(body "$FACADE" "void AvpnEngineQml::$pick(")" 'return stop();' || bad "$pick must cancel restoration"
+done
+has "$(body "$FACADE" 'void AvpnEngineQml::resumeFromPause()')" 'if (m_survivalPause)' || bad "pause lost on profile change"
+has "$(body "$FACADE" 'void AvpnEngineQml::onTunnelEngineDown()')" 'survivalCapable()' || bad "legacy engine_down must restart"
+has "$(body "$CTL" 'void IosController::reconcileSurvival(')" 'SessionPhase::Starting' || bad "clean up a starting tunnel"
+if has "$(body "$CTL" 'bool IosController::setupXray()')" 'md.remove("survival_version")'; then bad "split profiles must survive"; fi
+up="$(body "$CLIENT/core/serviceEngine/VpnConnectionTunnelControl.cpp" 'TunnelResult VpnConnectionTunnelControl::up(')"
+before "$up" 'if (xrayNode)' 'if (survival) meta.insert(QStringLiteral("survival_version"), 1)' &&
+    has "$up" 'survival || avpn::TuningStore::flag(QStringLiteral("ios_on_demand_xray"), false)' &&
+    ! has "$(body "$CLIENT/core/serviceEngine/VpnConnectionTunnelControl.cpp" 'TunnelResult VpnConnectionTunnelControl::upUpstream(')" 'survival_version' || bad "survival envelope must be own-Xray only"
+has "$(body "$CTL" 'avpn_ios::OnDemandSessionFacts IosController::onDemandFacts()')" 'survival_capability' || bad "profile cannot self-authorize"
 
 # ---- P9 (build 147, review F3) ----
 before "$sx" 'UpstreamOsStart.decide(startSource: tribeStartSource, plan: upstreamPlan) == .refuse' 'beginUpstreamMeter(upstreamPlan)' \

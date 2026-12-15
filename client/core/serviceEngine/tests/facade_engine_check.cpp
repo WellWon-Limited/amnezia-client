@@ -6,6 +6,7 @@
 //  Scanner rows (path engine): a row is one exact path - raised as it is, never a fallback to another row.
 // Каждый блок содержит и «контроль старого поведения»: прежняя последовательность фасада на том же
 // движке воспроизводит дефект (иначе тест ничего бы не доказывал).
+#include <QJsonObject>
 #include "../DebugSnapshot.h"
 #include "../HealthLoop.h"
 #include "../ServiceEngine.h"
@@ -17,6 +18,9 @@
 #include <QNetworkRequest>
 #include <QUrl>
 #include "../TuningStore.h"
+#include "../SystemAwake.h"
+#include "platforms/ios/IosNativePolicy.h"
+#include "platforms/ios/IosBackgroundArm.h"
 
 #include <QCoreApplication>
 #include <QDebug>
@@ -530,6 +534,61 @@ static void connectOwn(FacadeSim &f, const char *node)
     CHECK(f.connectedOn(QString::fromLatin1(node)));
     f.journal.clear();
 }
+
+struct RestoreFacade {
+    struct IosController {
+        static IosController *Instance() { static IosController controller; return &controller; }
+        bool waiting = true;
+        bool waitingForSystem() const { return waiting; }
+        int disconnects = 0;
+        void disconnectVpn() { ++disconnects; }
+        void requestReconcileStatus() { CHECK(false); }
+        QVariantMap sessionMetadata() const {
+            return {{"node_id", "9:xray"}, {"proto", "xray"}, {"endpoint", "example:443"}, {"generation", "run"}};
+        }
+        bool survivalSession() const { return true; }
+    };
+    using Vpn = Nat;
+    Nat m_lastTunnelState = Nat::Disconnected;
+    TeardownLatch m_latch;
+    SessionGeneration m_stopGeneration;
+    ExactRowRequest m_exactReq;
+    QTimer m_pauseTimer, m_statusRetryTimer, m_liveSessionTimer, m_stopRetryTimer;
+    bool m_userIntentKnown = true, m_wasConnected = false, m_waitUplink = false, m_opInFlight = false;
+    int m_statusRequestAttempts = 0, m_stopRetries = 0, pastGate = 0, verifications = 0;
+    struct Probe { void cancel() {} } *m_probe = nullptr;
+    struct Tunnel { void adoptUpstreamSession() {} } m_tunnel;
+    QVariantMap Avpn_currentIntent() { return {{"action", stops ? "off" : "resume"}}; }
+    bool Avpn_recordSurvivalStop(bool pause) { CHECK(!pause); ++stops; return true; }
+    void Avpn_recordGuiIntent(bool) { CHECK(false); }
+    void cancelStartPreparation() {}
+    void restoreChoiceBeforeRow(const ExactRowRequest &) { CHECK(false); }
+    QString choiceJournal() { return {}; }
+    ObservedTunnel observedTunnelOf(Nat s) { return observedOf(s); }
+    void guardedStop(const char *) { CHECK(false); }
+    bool heldBySystemSleep(SleepHeld) { return false; }
+    void restoreAdoptedUpstreamNode() {}
+    void identifyAdoptedSession() {}
+    void syncAttempt() {}
+    void startDataPathVerification() { ++verifications; }
+    enum class Op { None, Stopping };
+    Op m_op = Op::None;
+    ServiceEngine m_engine;
+    bool m_wantConnected = true, m_paused = false, m_needsRestart = false, m_busy = false;
+    bool m_preparingStart = false, m_liveSessionPending = false;
+    int stops = 0;
+    QString state() { return QStringLiteral("disconnected"); }
+    bool ownStopping() { return false; }
+    bool waitingUplink() { return false; }
+    bool failoverRetryPending() { return false; }
+    void noteIntentChange() {}
+    void persistPin() {}
+    void reliabilityEvent(const QString &) {}
+    void syncIntent() {}
+    void changed() {}
+    void start() { CHECK(false); }
+#include "ios_handlers.inc"
+};
 
 // Production Windows handlers compiled against the desktop simulation, with no GUI, registry or network.
 struct WindowsFacade : FacadeSim {
@@ -1223,7 +1282,73 @@ static void ownStopJoinScenarios()
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    RestoreFacade orb, automatic;
+    CHECK(orb.restoringSession() && orb.orbTap() == "stop" && orb.stops == 1 && !orb.restoringSession());
+    automatic.selectAutoImpl(true);
+    CHECK(automatic.stops == 1 && !automatic.restoringSession());
+    CHECK(RestoreFacade::IosController::Instance()->disconnects == 2);
+    CHECK(automatic.pastGate == 1 && orb.pastGate == 1);
+    orb.m_lastTunnelState = Nat::Connected;
+    CHECK(!orb.tryAdoptObservedTunnel("late", false));
+    for (int enabled : {-1, 0, 1}) for (int pilots = 0; pilots < 8; ++pilots) {
+        QMap<QString, bool> flags{{"ios_on_demand_xray", bool(pilots & 1)},
+            {"ios_on_demand_bg_arm", bool(pilots & 2)}, {"ios_keep_intent_system_stop", bool(pilots & 4)}};
+        if (enabled >= 0) flags.insert("ios_session_survival", enabled != 0);
+        TuningStore::set({}, flags);
+        QJsonObject xcfg, m_lastConfigReport;
+#include "ios_envelope.inc"
+        const auto md = xcfg.value("tribeSessionMetadata").toObject();
+        CHECK(md.contains("survival_version") == (enabled == 1));
+        CHECK(md.contains("keep_tunnel") == (enabled == 1 || (pilots & 1)));
+        auto effective = [&](const char *key) {
+            return avpn_ios::survivalSwitch(md.contains("survival_version"), survival, TuningStore::flag(key, false));
+        };
+        avpn_ios::OnDemandSessionFacts facts;
+        facts.proto = avpn_ios::OnDemandProto::Xray;
+        facts.xrayFlagOn = effective("ios_on_demand_xray");
+        facts.keepTunnel = md.contains("keep_tunnel");
+        facts.dataProven = true;
+        facts.sessionGeneration = facts.provenGeneration = "cfg";
+        CHECK(avpn_ios::onDemandEarned(facts) == (enabled == 1 || (pilots & 1)));
+        avpn_ios::BgArmInputs bg;
+        bg.flagOn = effective("ios_on_demand_bg_arm");
+        bg.haveTunnel = bg.sessionUp = bg.armCapable = bg.proofAwaiting = true;
+        CHECK((avpn_ios::decideBackgroundArm(bg).start == avpn_ios::BgArmStart::Hold) == (enabled == 1 || (pilots & 2)));
+        avpn_ios::DisconnectInputs stop;
+        stop.sessionGeneration = stop.neStop.configurationGeneration = "cfg";
+        stop.neStop.present = true;
+        stop.neStop.reason = 17;
+        stop.liveSinceMs = stop.neStop.utcMs = stop.nowMs = 100;
+        CHECK(avpn_ios::isSystemStopReason(avpn_ios::decideDisconnectWithSystemStop(
+            stop, effective("ios_keep_intent_system_stop"), false).reason) == (enabled == 1 || (pilots & 4)));
+    }
+    TuningStore::reset();
 
+    {
+        FakeTunnel tun;
+        RestoreFacade facade;
+        auto &eng = facade.m_engine;
+        eng.setTunnel(&tun);
+        QString err;
+        CHECK(eng.loadSubscription(subJson3(7), err));
+        CHECK(eng.connect(err));
+        CHECK(eng.onTunnelConnected() && eng.verifySucceeded());
+        for (int i = 0; i < 2; ++i) {
+            CHECK(waitForIosRestore(true, true, false, false));
+            eng.requestStop();
+            eng.onTunnelDisconnected();
+            facade.m_lastTunnelState = Nat::Disconnected;
+            RestoreFacade::IosController::Instance()->waiting = true;
+            facade.reconcile();
+            CHECK(facade.pastGate == 0);
+            RestoreFacade::IosController::Instance()->waiting = false;
+            facade.m_lastTunnelState = Nat::Connected;
+            CHECK(facade.tryAdoptObservedTunnel("restore", false));
+            CHECK(facade.verifications == i + 1);
+            CHECK(eng.isVerifying());
+            CHECK(tun.upCalls == 1 && tun.downCalls == 0);
+        }
+    }
     windowsIntentScenarios();
     ownStopJoinScenarios();
 

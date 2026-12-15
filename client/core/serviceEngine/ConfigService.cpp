@@ -67,8 +67,14 @@ void ConfigService::start()
             // cache that still says true - until a fresh verified response authorizes it again.
             // AVPN (iOS data watch, build 141): on iOS the tunnel-side switch of the server is frozen the
             // same way (ConfigCachePolicy.h::freezeCachedFeatures).
-#ifdef Q_OS_IOS
+#if defined(Q_OS_IOS) || defined(AVPN_TEST_IOS_CACHE)
             freezeCachedFeatures(c.features, /*ios=*/true);
+            const auto signature = ConfigStore::signature();
+            const bool verified = !signature.isEmpty() && verifyDetached(m_pubKeyHex, lkg, signature);
+            m_cachedSurvivalRollback = iosCachedRollback(c.features, verified);
+            if (!iosSurvivalFromCache(c.features, verified,
+                                      decideXrayClient(false, m_cachedXraySigned, m_cachedAtMs, nowMs(), m_cachedMaxAgeMs).allowed))
+                c.features.remove(QStringLiteral("ios_session_survival"));
 #else
             freezeCachedFeatures(c.features, /*ios=*/false);
 #endif
@@ -395,6 +401,10 @@ void ConfigService::applyBody(const QByteArray &body, const QByteArray &sigB64, 
     m_cachedAgeMs = -1;
     m_refetchOwed = false;
     ConfigStore::saveConfig(body, nowMs());
+#if defined(Q_OS_IOS) || defined(AVPN_TEST_IOS_CACHE)
+    if (featureFlag(c, QStringLiteral("ios_session_survival"), false) || !ConfigStore::signature().isEmpty())
+        ConfigStore::saveSignature(sigB64);
+#endif
     if (!m_pinned && !c.edges.isEmpty())
         ConfigStore::saveEdges(c.edges);
     emit configApplied(m_config);
