@@ -221,7 +221,7 @@ private enum FakeError: Error, Equatable { case transient, unreadable, supersede
 private final class FakeCore: @unchecked Sendable {
     let engine = XrayCoreRecoveryEngine()
     let queue = DispatchQueue(label: "test.recovery")
-    var captures = 0
+    var duringStop: (() -> Void)?
     private let lock = NSLock()
     private var clock: TimeInterval = 1000
     private var scheduled: [(delay: TimeInterval, item: DispatchWorkItem)] = []
@@ -255,7 +255,7 @@ private final class FakeCore: @unchecked Sendable {
 
     func ops() -> XrayCoreRecoveryEngine.Ops {
         XrayCoreRecoveryEngine.Ops(
-            stopCore: { [self] in lock.lock(); stops += 1; lock.unlock() },
+            stopCore: { [self] in lock.lock(); stops += 1; lock.unlock(); duringStop?() },
             startCore: { [self] done in
                 lock.lock()
                 starts += 1
@@ -285,7 +285,7 @@ private final class FakeCore: @unchecked Sendable {
             after: { [self] delay, item in lock.lock(); scheduled.append((delay, item)); lock.unlock() },
             record: { [self] event, fields in lock.lock(); records.append((event, fields)); lock.unlock() },
             log: { _ in },
-            queue: queue, captureHold: { [self] in captures += 1 })
+            queue: queue, survival: true)
     }
 
     func fail(next errors: [Error?]) { lock.lock(); results = errors; lock.unlock() }
@@ -426,7 +426,7 @@ private func testEngineFaultAndBackoff() {
 }
 
 private func testEngineHoldAndGate() {
-    let own: [String: Any] = ["keep_tunnel": 1, "survival_version": 1, "survival_intent": "a"]
+    let own: [String: Any] = ["keep_tunnel": 1, "survival_version": 1, "generation": "A"]
     expect(XrayCoreRecovery.survival(own), "versioned own session")
     var provider = own
     provider["upstream"] = 1
@@ -434,7 +434,13 @@ private func testEngineHoldAndGate() {
     for action in ["off", "pause"] {
         expect(!XrayCoreRecovery.startAllowed(own, ["generation": "b", "action": action]), "later stop")
     }
-    expect(XrayCoreRecovery.startAllowed(own, ["generation": "c", "action": "resume"]), "new resume")
+    let resume: [String: Any] = ["generation": "c", "action": "resume", "configuration_generation": "A"]
+    expect(XrayCoreRecovery.startAllowed(own, resume), "bound resume")
+    expect(!XrayCoreRecovery.startAllowed(own, ["generation": "c", "action": "resume"]), "unbound resume")
+    var other = own
+    other["generation"] = "B"
+    expect(!XrayCoreRecovery.startAllowed(other, resume), "wrong configuration")
+    expect(XrayCoreRecovery.startAllowed(["keep_tunnel": 1], [:]), "153 profile")
     expect(!XrayCoreRecovery.startAllowed(own, [:]), "unknown shared intent")
     // T2: a restart refused for a reason a retry cannot change -> hold. Review F5: after it a fired timer, an uplink
     // change and a usable path give ZERO core starts.
@@ -444,9 +450,11 @@ private func testEngineHoldAndGate() {
         c.fail(next: [FakeError.transient, FakeError.unreadable])
         c.engine.fault(cause: "hev_exit", error: FakeError.transient, tunnel: c.tunnel) // at once: transient -> 2 s
         c.drain()
+        var entering = false
+        c.duringStop = { [unowned c] in entering = c.engine.survivalPhase == "entering_hold" }
         c.fireLast()                                                    // the scheduled attempt: unreadable -> hold
         expect(c.engine.held && c.engine.engineDown && c.starts == 2, "hold after the deterministic failure (starts \(c.starts))")
-        expect(c.captures == 1, "terminal hold replaces split settings")
+        expect(entering && c.engine.survivalPhase == "hold", "stop finishes before hold")
         expect(c.count("xray_core_recovery", "result", "hold") == 1, "the hold is journaled once")
         let stopsAtHold = c.stops
         expect(stopsAtHold >= 3, "the core is stopped on the way into hold")
@@ -1072,7 +1080,7 @@ private func testEngineReplacedBeforeEverySection() {
         expect(c.engine.held && c.starts == 6, "the script ends in hold after six starts (starts \(c.starts))")
     }
     let all: Set<String> = ["started", "uplink", "core_lost", "path", "hold", "schedule", "timer", "attempt", "fault",
-                            "may_restart", "wait_path", "attempt_done"]
+                            "may_restart", "wait_path", "attempt_done", "stopped"]
     expect(Set(sections) == all, "the script reaches every section of the engine: missing \(all.subtracting(sections)), unknown \(Set(sections).subtracting(all))")
     for index in sections.indices {
         let c = FakeCore()

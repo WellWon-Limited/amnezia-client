@@ -395,7 +395,15 @@ public:
                   QNetworkAccessManager *nam, QObject *parent = nullptr);
 
     QString state() const;
-    bool busy() const { return m_busy || failoverRetryPending(); }
+    bool busy() const {
+#ifdef Q_OS_IOS
+        if (restoringSession()) return true;
+#endif
+        return m_busy || failoverRetryPending();
+    }
+#ifdef Q_OS_IOS
+    bool restoringSession() const;
+#endif
     // AVPN (owner decision D1 of 12.12.2026, FailoverRetry.h): the intent is on and the next attempt of a failed
     // failover waits for its time. A visible pending state, like waitingUplink: the orb looks busy between the
     // attempts and a tap cancels it (decideOrbTap) - the VPN is never shown as simply off while it is still wanted.
@@ -2000,6 +2008,9 @@ private:
     QTimer                       m_pauseTimer;           // singleShot: истёк → бездействие → resume
     bool                         m_paused = false;       // туннель реально down, ждём авто-возврат
     bool                         m_wasConnected = false; // был ли активный туннель ДО паузы (нужно ли поднимать)
+#ifdef Q_OS_IOS
+    bool m_survivalPause = false;
+#endif
     // AVPN: кэш последних async-ответов /v1/devices и /v1/account (см. refreshDevices/refreshAccount).
     QVariantList                 m_devices;
     QVariantMap                  m_account;

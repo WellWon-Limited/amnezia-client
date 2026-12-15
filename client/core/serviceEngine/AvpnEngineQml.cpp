@@ -1321,7 +1321,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
             [this](const avpn::RemoteConfig &c) {
                 avpn::TuningStore::set(c.numbers, c.features, c.lists, c.urls); // AVPN backend-first (T19)
 #ifdef Q_OS_IOS
-                if (m_configSvc->isFresh())
+                if (m_configSvc->isFresh() || m_configSvc->cachedSurvivalRollback())
                     IosController::Instance()->survivalConfigChanged(avpn::TuningStore::iosSessionSurvival());
 #endif
 #if AVPN_DESKTOP_AWG_STATS
@@ -1641,6 +1641,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     connect(IosController::Instance(), &IosController::survivalRecoveryChanged, this, [this](bool recovering) {
         ++m_verifyEpoch;
         m_engine.resetHealthSampling();
+        if (IosController::Instance()->sessionMetadata().value("survival_phase").toString() == "hold") return;
         if (!recovering && m_engine.isVerifying() && m_lastTunnelState == Vpn::Connected && m_wantConnected && !m_paused)
             startDataPathVerification();
     });
@@ -1807,6 +1808,9 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         const bool pause = action.value(QStringLiteral("action")).toString() == QLatin1String("pause");
         const AppliedIntentState intent = appliedIntentState(pause, action.value(QStringLiteral("was_active")).toBool());
         m_paused = intent.paused;
+#ifdef Q_OS_IOS
+        m_survivalPause = false;
+#endif
         m_wasConnected = intent.resumeAfterPause;
         m_wantConnected = intent.wantConnected;
         m_userIntentKnown = true;
@@ -4988,7 +4992,7 @@ void AvpnEngineQml::onTunnelEngineDown()
     in.tunnelConnected = m_lastTunnelState == Vpn::Connected;
     if (!avpn::decideEngineDownRestart(in))
         return;
-    if (IosController::Instance()->survivalSession()) {
+    if (IosController::Instance()->survivalCapable()) {
         adoptNativeIdentity();
         if (!IosController::Instance()->claimTerminalHold()) return;
     }
@@ -5151,6 +5155,9 @@ bool AvpnEngineQml::tryAdoptObservedTunnel(const char *why, bool ourStopPending)
         // авто-коннект приложения (§13): мы лишь отражаем факт и выравниваем intent-запись, чтобы
         // она не оставалась "off" (корень «липкого intent», C2).
         m_userIntentKnown = true;
+#ifdef Q_OS_IOS
+        if (!IosController::Instance()->survivalSession())
+#endif
         Avpn_recordGuiIntent(true);
     }
     if (m_latch.awaitingStopConfirm) { // адопт при взведённом стопе = другое runtime-поколение
@@ -7706,12 +7713,22 @@ void AvpnEngineQml::noteIntentChange()
 // what the orb shows, as upstream (decideOrbTap); every tap is journaled (orb_tap) so a double tap
 // can be told apart from an app-side restart. Returns the decision name for the QML haptic.
 // Programmatic start()/stop() (Doctor, rotation, test tools) do not go through this policy.
+#ifdef Q_OS_IOS
+bool AvpnEngineQml::restoringSession() const
+{
+    return avpn::waitForIosRestore(IosController::Instance()->waitingForSystem(), m_wantConnected, m_paused, m_needsRestart);
+}
+#endif
 QString AvpnEngineQml::orbTap()
 {
     const QString st = state();
     const OrbTap d = decideOrbTap(st == QLatin1String("connected"), m_busy, m_wantConnected, ownStopping(),
                                   m_op != Op::None, m_preparingStart, m_liveSessionPending,
-                                  waitingUplink() || failoverRetryPending());
+                                  waitingUplink() || failoverRetryPending()
+#ifdef Q_OS_IOS
+                                  || restoringSession()
+#endif
+                                  );
     reliabilityEvent(QStringLiteral("orb_tap state=%1 busy=%2 decision=%3 pending=%4 waiting_uplink=%5 retry_wait=%6")
                          .arg(st).arg(int(m_busy)).arg(QLatin1String(orbTapName(d)))
                          .arg(int(m_liveSessionPending)).arg(int(waitingUplink())).arg(int(failoverRetryPending())));
@@ -8770,6 +8787,10 @@ void AvpnEngineQml::guardedStop(const char *why)
     // any leg - has no Disconnected to wait for: the stop is confirmed at once and the operation settles through the
     // one function (the orb stayed dead until a relaunch).
     if (how == avpn::FacadeStop::ConfirmedAtOnce) {
+#ifdef Q_OS_IOS
+        if ((m_paused || !m_wantConnected) && IosController::Instance()->survivalSession())
+            IosController::Instance()->disconnectVpn();
+#endif
         m_engine.requestStop();
         m_latch.awaitingStopConfirm = false;
         settleOperation("stop_nothing_native");
@@ -9086,6 +9107,9 @@ void AvpnEngineQml::switchToNodeImpl(const QString &nodeId, bool persist)
         return;
     }
     if (persist) persistPin();
+#ifdef Q_OS_IOS
+    if (persist && IosController::Instance()->survivalSession()) return stop();
+#endif
     // Намерение: офлайн. Если онлайн — reconcile сделает guardedStop (орб OFF); офлайн — no-op.
     // Цель (pin) запомнена → следующий ручной Connect поднимет именно её.
 #ifdef Q_OS_WIN
@@ -9141,6 +9165,9 @@ void AvpnEngineQml::pinAndReconnectImpl(const QString &nodeId, bool persist, boo
     const bool up = avpn::isTunnelUpStateName(st); // AVPN awg31-xray-v1: verifying = туннель поднят
     // DebugSnapshot.h::pinReconnectIntent (AVPN Scanner, review F4): down + forceConnect = connect.
     const PinReconnectIntent intent = pinReconnectIntent(up, forceConnect);
+#ifdef Q_OS_IOS
+    if (restoringSession()) return stop();
+#endif
     if (intent.wantConnected) {
         m_wantConnected = true;
         m_needsRestart = intent.needsRestart; // поднят: stop→Disconnected→start; лежит: reconcile просто стартует
@@ -9182,6 +9209,9 @@ void AvpnEngineQml::selectAutoImpl(bool persist)
     noteIntentChange(); // AVPN Scanner
     m_engine.clearPin();
     if (persist) persistPin();
+#ifdef Q_OS_IOS
+    if (persist && IosController::Instance()->survivalSession()) return stop();
+#endif
 #ifdef Q_OS_WIN
     if (offlinePickStopsSession(persist, m_wantConnected, m_lastTunnelState == Vpn::Connected)) {
         reliabilityEvent(QStringLiteral("intent_off why=select_auto"));
@@ -11614,7 +11644,11 @@ void AvpnEngineQml::pauseForShopping(int seconds)
 
     // AVPN (аудит N7): не роняем туннель ПОВЕРХ незавершённой операции — down() поверх поднимающегося
     // = iOS-churn (§2). Пауза в момент перехода бессмысленна (туннель ещё/уже не несёт трафик) — игнор.
-    if (m_opInFlight)
+    if (m_opInFlight
+#ifdef Q_OS_IOS
+        && !IosController::Instance()->survivalSession()
+#endif
+        )
         return;
 
     // Запоминаем, был ли активный туннель: только тогда есть смысл поднимать его обратно по таймауту.
@@ -11627,16 +11661,19 @@ void AvpnEngineQml::pauseForShopping(int seconds)
 
     m_paused = true;
 #ifdef Q_OS_IOS
-    if (IosController::Instance()->survivalSession()) {
-        m_wasConnected |= IosController::Instance()->waitingForSystem();
+    m_survivalPause = IosController::Instance()->survivalSession();
+    if (m_survivalPause) {
+        m_wasConnected |= m_wantConnected;
         if (!Avpn_recordSurvivalStop(true)) reliabilityEvent(QStringLiteral("pause_intent_write_failed"));
-        if (m_lastTunnelState == Vpn::Disconnected) IosController::Instance()->disconnectVpn();
     }
 #endif
     // Реально опускаем туннель: на паузе utun-детект ДОЛЖЕН показывать туннель опущенным (трафик
     // покупки идёт мимо VPN). AVPN (аудит N7): через guardedStop() — та же последовательность
     // (healthTimer.stop + requestStop + down), но с Op::Stopping/opInFlight/watchdog, т.е. внутри
     // reconcile-машины; на пришедшем Disconnected reconcile no-op по гейту m_paused.
+#ifdef Q_OS_IOS
+    if (!m_survivalPause || m_op != Op::Stopping)
+#endif
     guardedStop("pause_shopping");
 
     m_pauseTimer.start(qMax(1, seconds) * 1000);
@@ -11653,7 +11690,7 @@ void AvpnEngineQml::resumeFromPause()
     // Поднимаем туннель обратно только если до паузы он был активен. Иначе — просто снимаем флаг.
     if (m_wasConnected) {
 #ifdef Q_OS_IOS
-        if (IosController::Instance()->survivalSession()) Avpn_recordGuiIntent(true);
+        if (m_survivalPause) Avpn_recordGuiIntent(true);
 #endif
         m_wantConnected = true;
         reconcile();

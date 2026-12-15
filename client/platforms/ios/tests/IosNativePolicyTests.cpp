@@ -416,7 +416,13 @@ static void testOnDemandEarned()
         loss.neStop.generation = loss.sessionGeneration = "runtime";
         loss.neStop.utcMs = loss.nowMs = loss.liveSinceMs = 100;
         loss.neStop.intentional = reason == 1 || reason == 8 || reason == 11 || reason == 7;
-        assert(waitForOnDemand(loss, true) == (!loss.neStop.intentional || reason == 1));
+        loss.neStop.configurationGeneration = loss.sessionConfigurationGeneration = "cfg";
+        assert(waitForOnDemand(loss, true) == !loss.neStop.intentional);
+        loss.neStop.generation = "restarted";
+        assert(waitForOnDemand(loss, true) == !loss.neStop.intentional);
+        loss.neStop.generation = "runtime";
+        loss.neStop.configurationGeneration = "other";
+        assert(waitForOnDemand(loss, true));
         assert(!waitForOnDemand(loss, false));
     }
     loss.localStopRequested = true;

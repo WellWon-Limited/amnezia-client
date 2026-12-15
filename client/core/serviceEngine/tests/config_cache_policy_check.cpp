@@ -258,6 +258,11 @@ int main()
     CHECK(!iosSurvivalFromCache(flags, false, true));
     CHECK(!iosSurvivalFromCache(flags, true, false));
     CHECK(!iosSurvivalFromCache({}, true, true));
+    CHECK(!iosCachedRollback(flags, true));
+    CHECK(!iosCachedRollback({}, false));
+    CHECK(iosCachedRollback({}, true));
+    flags[QStringLiteral("ios_session_survival")] = false;
+    CHECK(iosCachedRollback(flags, true));
     cachedFeaturesThatMoveSessionsAreFrozen();
     freshAnswerWins();
     cachedTrueInsideAndPastTheBound();

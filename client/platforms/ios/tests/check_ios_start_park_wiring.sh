@@ -238,12 +238,30 @@ has "$(sbody "$RECP" 'func xrayEngineDownReply() -> Data? {')" 'guard xrayKeepTu
 
 before "$start" 'guard tribeStartSource != nil || survivalStartAllowed' 'let tunnel = xrayBeginRecoverySession()' \
     || bad "survival: stale OS start must be refused"
-before "$tun" 'guard self?.survivalStartAllowed' 'self?.xrayRuntimeSession.enterHev(' \
+before "$tun" 'self.survivalMetadata != nil, !self.survivalStartAllowed' 'self?.xrayRuntimeSession.enterHev(' \
     || bad "survival: check intent again before forwarding"
 hold="$(sbody "$RECP" 'func xrayHoldNetworkSettings()')"
 has "$hold" 'NEIPv4Route.default()' && has "$hold" 'NEIPv6Route.default()' && has "$hold" 'NEDNSSettings(' \
-    && ! has "$hold" 'excludedRoutes' && has "$(code "$RECP")" 'let settings = self.xrayHoldNetworkSettings()' \
+    && ! has "$hold" 'excludedRoutes' && has "$hold" 'matchDomains = [""]' && has "$sx" 'matchDomains = [""]' \
     || bad "survival: hold needs full capture"
+has "$xr" 'm["survival_capability"] = 1' && has "$(code "$IOS/PacketTunnelProvider+DataWatch.swift")" 'metadata["survival_capability"] = 1' || bad "ship recovery only"
+has "$(body "$FACADE" 'void AvpnEngineQml::guardedStop(')" 'disconnectVpn();' || bad "a down tunnel may still own a rule"
+has "$(body "$FACADE" 'void AvpnEngineQml::pauseForShopping(')" 'm_survivalPause' || bad "pause must supersede a restoration"
+has "$fac" 'm_configSvc->cachedSurvivalRollback()' || bad "cold rollback must reach controller"
+before "$tun" '!self.survivalStartAllowed' 'self.retireXrayCallback(identity: callbackIdentity, stopCore: true)' || bad "survival: retire denied core"
+has "$(body "$FACADE" 'QString AvpnEngineQml::orbTap()')" '|| restoringSession()' || bad "restore tap must cancel"
+for pick in selectAutoImpl switchToNodeImpl pinAndReconnectImpl; do
+    has "$(body "$FACADE" "void AvpnEngineQml::$pick(")" 'return stop();' || bad "$pick must cancel restoration"
+done
+has "$(body "$FACADE" 'void AvpnEngineQml::resumeFromPause()')" 'if (m_survivalPause)' || bad "pause lost on profile change"
+has "$(body "$FACADE" 'void AvpnEngineQml::onTunnelEngineDown()')" 'survivalCapable()' || bad "legacy engine_down must restart"
+has "$(body "$CTL" 'void IosController::reconcileSurvival(')" 'SessionPhase::Starting' || bad "clean up a starting tunnel"
+has "$(body "$CTL" 'bool IosController::setupXray()')" 'md.remove("survival_version")' || bad "split profiles cannot hold"
+up="$(body "$CLIENT/core/serviceEngine/VpnConnectionTunnelControl.cpp" 'TunnelResult VpnConnectionTunnelControl::up(')"
+before "$up" 'if (xrayNode)' 'if (survival) meta.insert(QStringLiteral("survival_version"), 1)' &&
+    has "$up" 'survival || avpn::TuningStore::flag(QStringLiteral("ios_on_demand_xray"), false)' &&
+    ! has "$(body "$CLIENT/core/serviceEngine/VpnConnectionTunnelControl.cpp" 'TunnelResult VpnConnectionTunnelControl::upUpstream(')" 'survival_version' || bad "survival envelope must be own-Xray only"
+has "$(body "$CTL" 'avpn_ios::OnDemandSessionFacts IosController::onDemandFacts()')" 'survival_capability' || bad "profile cannot self-authorize"
 
 # ---- P9 (build 147, review F3) ----
 before "$sx" 'UpstreamOsStart.decide(startSource: tribeStartSource, plan: upstreamPlan) == .refuse' 'beginUpstreamMeter(upstreamPlan)' \

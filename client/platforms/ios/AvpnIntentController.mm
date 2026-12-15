@@ -113,6 +113,17 @@ void Avpn_ackIntentAction(const QString &generation)
         writeRecord(record, @"TribeIntentState.json");
     }
 }
+bool Avpn_bindSurvival(const QString &command, const QString &configuration)
+{
+    SharedLock lock;
+    if (!lock.locked || command.isEmpty() || configuration.isEmpty()) return false;
+    NSMutableDictionary *r = [NSMutableDictionary dictionaryWithDictionary:readRecord(@"TribeIntentState.json")];
+    if (![r[@"generation"] isEqual:command.toNSString()] || ![r[@"action"] isEqual:@"resume"]) return false;
+    if ([r[@"configuration_generation"] isEqual:configuration.toNSString()]) return true;
+    r[@"configuration_generation"] = configuration.toNSString();
+    return writeRecord(r, @"TribeIntentState.json");
+}
+
 static bool recordGuiAction(NSString *action)
 {
     @autoreleasepool {

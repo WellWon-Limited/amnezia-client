@@ -69,7 +69,9 @@ void ConfigService::start()
             // same way (ConfigCachePolicy.h::freezeCachedFeatures).
 #ifdef Q_OS_IOS
             freezeCachedFeatures(c.features, /*ios=*/true);
-            if (!iosSurvivalFromCache(c.features, verifyDetached(m_pubKeyHex, lkg, ConfigStore::signature()),
+            const bool verified = verifyDetached(m_pubKeyHex, lkg, ConfigStore::signature());
+            m_cachedSurvivalRollback = iosCachedRollback(c.features, verified);
+            if (!iosSurvivalFromCache(c.features, verified,
                                       decideXrayClient(false, m_cachedXraySigned, m_cachedAtMs, nowMs(), m_cachedMaxAgeMs).allowed))
                 c.features.remove(QStringLiteral("ios_session_survival"));
 #else

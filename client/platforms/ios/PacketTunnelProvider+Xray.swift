@@ -379,7 +379,13 @@ extension PacketTunnelProvider {
             ? NEDNSSettings(servers: dnsArray)
             : NEDNSSettings(servers: ["1.1.1.1"])
             applyXrayIPv6Policy(xrayConfig, settings: settings)
-            applyXraySplitTunnel(xrayConfig, settings: settings)
+            // AVPN: capture once, before forwarding. Never replace live routes to enter hold.
+            if survivalMetadata != nil {
+                settings.ipv6Settings = xrayHoldNetworkSettings().ipv6Settings
+                settings.dnsSettings?.matchDomains = [""]
+            } else {
+                applyXraySplitTunnel(xrayConfig, settings: settings)
+            }
 
             // AVPN backend-first (Task 6): cache the network-change reconnect debounce for this tunnel
             // session (used by scheduleNetworkChangeHandling in PacketTunnelProvider.swift). Fallback
@@ -622,6 +628,7 @@ extension PacketTunnelProvider {
         var response = xrayRuntimeSession.payload(core: core) // AVPN (upstream nodes): var for the upstream status
         // AVPN: identify the runtime even before the first failure.
         if var m = survivalMetadata {
+            m["survival_capability"] = 1
             m["configuration_generation"] = m["generation"]
             m["generation"] = tribeRuntimeGeneration
             response["session_metadata"] = m
@@ -944,8 +951,19 @@ extension PacketTunnelProvider {
                 // AVPN (review R43 F2): a stop may have come after the queueing. Under the session's lock (the one its
                 // generation move takes): a stopped generation neither answers success nor attaches nor runs hev.
                 // AVPN: OFF may have landed during settings, core startup or the wait for hev.
-                guard self?.survivalStartAllowed == true,
-                      self?.xrayRuntimeSession.enterHev(generation: sessionGeneration, run: run) == true else {
+                if let self, self.survivalMetadata != nil, !self.survivalStartAllowed {
+                    self.xrayNativeLifecycleGate.withExclusive {
+                        if self.xrayRuntimeSession.isCurrent(generation: sessionGeneration) {
+                            self.xrayRuntimeSession.exitHev(generation: sessionGeneration)
+                            _ = self.xrayRuntimeSession.fail(generation: sessionGeneration)
+                            _ = self.retireXrayCallback(identity: callbackIdentity, stopCore: true)
+                        }
+                    }
+                    XrayHevRuns.shared.exit(run)
+                    completionHandler(XrayErrors.supersededSession)
+                    return
+                }
+                guard self?.xrayRuntimeSession.enterHev(generation: sessionGeneration, run: run) == true else {
                     XrayHevRuns.shared.exit(run)
                     completionHandler(XrayErrors.supersededSession)
                     return

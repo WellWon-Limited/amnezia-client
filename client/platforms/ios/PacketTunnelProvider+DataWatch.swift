@@ -145,7 +145,10 @@ extension PacketTunnelProvider {
         metadata["configuration_generation"] = metadata["generation"]
         metadata["generation"] = tribeRuntimeGeneration
         tribeApplySessionOverride(&metadata)
-        if let phase { metadata["survival_phase"] = phase }
+        if let phase {
+            metadata["survival_capability"] = 1
+            metadata["survival_phase"] = phase
+        }
         return try? JSONSerialization.data(withJSONObject: ["session_metadata": metadata, "engine_down": true], options: [])
     }
 

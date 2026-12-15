@@ -49,6 +49,11 @@ inline void freezeCachedFeatures(QMap<QString, bool> &features, bool ios)
         features.insert(QStringLiteral("ios_tunnel_watch_switch"), false);
 }
 
+inline bool iosCachedRollback(const QMap<QString, bool> &features, bool verified)
+{
+    return verified && !features.value(QStringLiteral("ios_session_survival"), false);
+}
+
 // Only for new profiles. Cache expiry never revokes a saved rule.
 inline bool iosSurvivalFromCache(const QMap<QString, bool> &features, bool verified, bool xrayTrusted)
 {

@@ -158,10 +158,9 @@ enum XrayCoreRecovery {
 
     static func startAllowed(_ metadata: [String: Any], _ intent: [String: Any]) -> Bool {
         guard survival(metadata) else { return true }
-        guard let original = metadata["survival_intent"] as? String, !original.isEmpty,
-              let current = intent["generation"] as? String, !current.isEmpty,
-              let action = intent["action"] as? String else { return false }
-        return action == "resume" || (current == original && action != "off" && action != "pause")
+        guard let cfg = metadata["generation"] as? String, !cfg.isEmpty,
+              let current = intent["generation"] as? String, !current.isEmpty else { return false }
+        return intent["action"] as? String == "resume" && intent["configuration_generation"] as? String == cfg
     }
 
     /// The profile's key: an own Xray session whose extension keeps the tunnel. A provider session never qualifies,

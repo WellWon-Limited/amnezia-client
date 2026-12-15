@@ -256,16 +256,20 @@ inline bool survivalSwitch(bool versioned, bool enabled, bool pilot)
     return versioned ? enabled : pilot;
 }
 
+inline bool survivalStopMatches(const DisconnectInputs &in)
+{
+    const auto &s = in.neStop;
+    const auto &cfg = in.sessionConfigurationGeneration.empty() ? in.sessionGeneration : in.sessionConfigurationGeneration;
+    if (!s.present || cfg.empty() || cfg == "legacy" || s.configurationGeneration != cfg
+        || s.utcMs <= 0 || s.utcMs > in.nowMs || s.utcMs < in.liveSinceMs) return false;
+    return in.liveSinceMs > 0 || neStopMatchesSession(in);
+}
+
 inline bool waitForOnDemand(const DisconnectInputs &in, bool armed)
 {
     if (!armed || in.localStopRequested || in.appStoppedGeneration
         || in.intentAction == "off" || in.intentAction == "pause") return false;
-    const auto &stop = in.neStop;
-    if (stop.present && stop.intentional && stop.reason != 1 && in.sessionConfigurationGeneration.empty()
-        && !in.sessionGeneration.empty() && stop.configurationGeneration == in.sessionGeneration
-        && in.liveSinceMs > 0 && stop.utcMs >= in.liveSinceMs) return false;
-    const auto base = decideDisconnect(in);
-    return !base.intentional || base.reason == "ne_stop_1";
+    return !survivalStopMatches(in) || !in.neStop.intentional;
 }
 
 // Не более одного disconnectReason на переход в Disconnected (K2) + множество поколений,
@@ -545,7 +549,7 @@ inline bool stopNeedsOnDemandDisarm(bool managerSaysEnabled, bool profileHasRule
 // только сессию, которую iOS подняла за время сохранения; IntentCleanup — правило взвелось уже
 // после паузы/выключения из другого процесса: снять и погасить, НЕ помечая стоп своим (причина
 // обрыва остаётся решением пользователя).
-enum class OnDemandStop { AppStop, AppStopWasDown, IntentCleanup, Rollback };
+enum class OnDemandStop { AppStop, AppStopWasDown, IntentCleanup, Rollback, Retire };
 
 // После снятия правила: гасим, только если стоп всё ещё актуален (не пришла новая операция; для
 // IntentCleanup — намерение всё ещё «выкл») и сессия не опущена сама.

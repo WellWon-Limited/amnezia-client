@@ -31,6 +31,9 @@ public:
     // true после первого конфига, пришедшего из сети (подпись проверена); LKG-кеш — false.
     // Тихая установка и подтверждение «жива» опираются только на свежий конфиг (ревью 2026-09-22).
     bool isFresh() const { return m_fresh; }
+#ifdef Q_OS_IOS
+    bool cachedSurvivalRollback() const { return m_cachedSurvivalRollback; }
+#endif
     bool isPinned() const { return m_pinned; }
     // The edge requests go to: the session edge while a tunnel carries requests (EdgeWalk.h::apiSessionEdgeFor), else
     // the walk's direct edge.
@@ -179,6 +182,9 @@ private:
     QTimer       m_refreshTimer;
     bool         m_configInFlight = false;
     bool         m_fresh = false;
+#ifdef Q_OS_IOS
+    bool m_cachedSurvivalRollback = false;
+#endif
     bool         m_pinned = false;      // 5.1.108: AVPN_API_URL pins the edge (see the constructor)
     SubscriptionEdgeStreak m_subscriptionStreak; // decision 2026-11-05, see reportSubscriptionOutcome
     // 5.1.109: what the cached signed copy says and when it was received - the inputs of

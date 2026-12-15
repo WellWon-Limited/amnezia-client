@@ -84,7 +84,9 @@ public:
     // AVPN: the profile owns the runtime even during rollback.
     bool survivalSession() const;
     bool survivalSwitch(bool pilot) const;
-    bool survivalArmed() const { return survivalSession() && m_onDemandArmed; }
+    bool survivalCapable() const;
+    bool survivalArmed() const;
+    bool ruleArmed() const { return survivalSession() ? survivalArmed() : m_onDemandArmed; }
     bool waitingForSystem() const { return m_waitingForSystem; }
     void supersedeSystemWait() { m_waitingForSystem = false; }
     bool survivalRecovering() const;
@@ -331,6 +333,7 @@ private:
     NETunnelProviderManager *retainedCurrentTunnel();
     NETunnelProviderManager *selectOurManager(NSArray<NETunnelProviderManager *> *managers);
     void restoreSessionMetadata(NETunnelProviderManager *manager);
+    void saveSurvivalRule(NETunnelProviderManager *manager, std::function<void(bool)> finish);
     void reconcileSurvival(NETunnelProviderManager *manager);
     NSDictionary *providerMetadata();
 
@@ -381,6 +384,9 @@ private:
     bool m_waitingForSystem = false;
     bool m_survivalRollback = false;
     QString m_claimedHold;
+    enum class RuleIO { Ready, Saving, Unknown };
+    RuleIO m_ruleIO = RuleIO::Ready;
+    std::function<void()> m_afterRuleWrite;
     bool m_onDemandArmed = false;                   // On-Demand: этот процесс взвёл правило
     bool m_onDemandChangePending = false;           // On-Demand: идёт load/save взвода
     uint64_t m_onDemandArmToken = 0;                // On-Demand: поколение попытки взвода (дедлайн)
