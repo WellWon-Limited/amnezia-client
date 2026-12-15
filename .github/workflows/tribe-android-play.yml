@@ -350,7 +350,8 @@ jobs:
         bad=0
         for so in "$work/lib/lib/$ABI"/*.so; do
           while read -r al; do
-            if (( al < 16384 )); then  # al is hex (0x4000); bash arithmetic reads it echo "::error::$(basename "$so") LOAD align $al < 16 KB"; bad=1; fi
+            # al is hex (0x4000); bash arithmetic reads it
+            if (( al < 16384 )); then echo "::error::$(basename "$so") LOAD align $al < 16 KB"; bad=1; fi
           done < <("$readelf" -lW "$so" | awk '/LOAD/ { print $NF }')
         done
         [[ "$bad" -eq 0 ]] || exit 1
