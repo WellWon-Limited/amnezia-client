@@ -96,6 +96,10 @@ static void pauseMs(int ms)
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    qInstallMessageHandler([](QtMsgType severity, const QMessageLogContext &, const QString &msg) {
+        fprintf(stderr, "Qt %d %s\n", int(severity), qPrintable(msg));
+        fflush(stderr);
+    });
     if (qEnvironmentVariable("GITHUB_ACTIONS") != "true" || qEnvironmentVariable("AVPN_API_URL") != "http://127.0.0.1:9")
         return 2;
     DaemonScanHost host(DaemonScanHost::serviceTransport());

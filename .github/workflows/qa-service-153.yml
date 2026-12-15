@@ -43,6 +43,9 @@ jobs:
       - name: Install, start and stop the actual GUI, restart and quit from the tray
         shell: powershell
         run: ./qa/win153/install/tray.ps1
+      - name: Record service state after tray exit
+        shell: pwsh
+        run: sc.exe queryex Tribe-service
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
         with:
           arch: 'x64'
@@ -62,12 +65,21 @@ jobs:
         run: |
           cmake -S qa/win153/service -B build/probe -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
           cmake --build build/probe --parallel 3 || exit /b 1
+          sc.exe queryex Tribe-service
+          powershell -NoProfile -Command "if ((Get-Service Tribe-service).Status -eq 'Stopped') { Write-Host 'Unexpected stop before IPC, diagnostic restart'; Start-Service Tribe-service; Start-Sleep 3 }"
+          sc.exe queryex Tribe-service
           ctest --test-dir build/probe -V --no-tests=error || exit /b 1
       - name: Check service and any crashes after scanning
         if: always()
         shell: pwsh
         run: |
-          if ((Get-Service Tribe-service).Status -ne 'Running') { throw 'Stopped service' }
+          sc.exe queryex Tribe-service
+          $scm = Get-WinEvent -FilterHashtable @{LogName='System';Id=7031,7034,7036,7023,7024} -MaxEvents 300 -ErrorAction SilentlyContinue |
+              Where-Object { $_.Message -match 'Tribe' }
+          $scm | Format-List TimeCreated,Id,Message
           $events = Get-WinEvent -FilterHashtable @{LogName='Application';Id=1000,1001,1002} -ErrorAction SilentlyContinue |
               Where-Object { $_.Message -match 'AmneziaVPN.exe|Tribe-service.exe' }
+          $events | ForEach-Object { Write-Host $_.TimeCreated $_.Id ($_.Message.Substring(0,[Math]::Min(390,$_.Message.Length))) }
+          if ((Get-Service Tribe-service).Status -ne 'Running') { throw 'Stopped service' }
+          if ($scm | Where-Object { $_.Id -ne 7036 }) { throw 'Unexpected service failure' }
           if ($events) { throw 'Windows recorded a crash or hang' }
