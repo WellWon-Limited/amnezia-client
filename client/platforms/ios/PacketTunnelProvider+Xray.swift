@@ -379,13 +379,7 @@ extension PacketTunnelProvider {
             ? NEDNSSettings(servers: dnsArray)
             : NEDNSSettings(servers: ["1.1.1.1"])
             applyXrayIPv6Policy(xrayConfig, settings: settings)
-            // AVPN: capture once, before forwarding. Never replace live routes to enter hold.
-            if survivalMetadata != nil {
-                settings.ipv6Settings = xrayHoldNetworkSettings().ipv6Settings
-                settings.dnsSettings?.matchDomains = [""]
-            } else {
-                applyXraySplitTunnel(xrayConfig, settings: settings)
-            }
+            applyXraySplitTunnel(xrayConfig, settings: settings)
 
             // AVPN backend-first (Task 6): cache the network-change reconnect debounce for this tunnel
             // session (used by scheduleNetworkChangeHandling in PacketTunnelProvider.swift). Fallback
@@ -628,7 +622,7 @@ extension PacketTunnelProvider {
         var response = xrayRuntimeSession.payload(core: core) // AVPN (upstream nodes): var for the upstream status
         // AVPN: identify the runtime even before the first failure.
         if var m = survivalMetadata {
-            m["survival_capability"] = 1
+            XrayCoreRecovery.advertise(&m)
             m["configuration_generation"] = m["generation"]
             m["generation"] = tribeRuntimeGeneration
             response["session_metadata"] = m

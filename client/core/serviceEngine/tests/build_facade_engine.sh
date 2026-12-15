@@ -21,6 +21,10 @@ windows_source() {
     clang++ -E -P -x c++ -DQ_OS_WIN -DAVPN_ENGINE_ENABLED -DAMNEZIA_DESKTOP -
 }
 windows_source "$SRC/AvpnEngineQml.cpp" > "$SHIM/facade"
+sed -E '/^[[:space:]]*#[[:space:]]*include/d' "$SRC/AvpnEngineQml.cpp" |
+  clang++ -E -P -x c++ -DQ_OS_IOS -DAVPN_ENGINE_ENABLED - > "$SHIM/ios"
+sed -n '/^        const bool survival = avpn::TuningStore::iosSessionSurvival();/,/^        }$/p' \
+  "$SRC/VpnConnectionTunnelControl.cpp" > "$SHIM/ios_envelope.inc"
 windows_source "$SRC/AvpnIntentBridge.cpp" > "$SHIM/bridge"
 windows_source "$CLIENT/ui/utils/systemTrayNotificationHandler.cpp" > "$SHIM/tray"
 windows_source "$CLIENT/core/controllers/coreSignalHandlers.cpp" > "$SHIM/core"
@@ -41,6 +45,11 @@ def body(file, signature):
     code = (src / file).read_text()
     start = code.index(signature)
     return code[start:code.index("\n}", start) + 2]
+
+with (src / "ios_handlers.inc").open("w") as out:
+    for signature in ("bool AvpnEngineQml::restoringSession(", "QString AvpnEngineQml::orbTap(",
+                      "void AvpnEngineQml::selectAutoImpl("):
+        print(body("ios", signature).replace("AvpnEngineQml::", "", 1), file=out)
 
 for signature in ("void AvpnEngineQml::stop(", "void AvpnEngineQml::switchToNodeImpl(",
                   "void AvpnEngineQml::selectAutoImpl(", "bool AvpnEngineQml::kickDevice("):

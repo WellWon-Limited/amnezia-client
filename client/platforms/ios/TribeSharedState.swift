@@ -4,6 +4,7 @@ import Darwin
 enum TribeSharedStateError: Error {
     /// Another process (GUI, App Intents, NE) holds the lock longer than the caller's budget.
     case lockBusy
+    case superseded
 }
 
 /// Small, credential-free records shared by GUI, App Intents and NE. Atomic replacement plus
@@ -65,16 +66,26 @@ struct TribeSharedState {
     }
 
     func begin(action: String, now: Date = Date(),
-               lockTimeout: TimeInterval = TribeSharedState.defaultLockTimeout) throws -> String {
+               lockTimeout: TimeInterval = TribeSharedState.defaultLockTimeout,
+               replacing: String? = nil, configuration: String? = nil) throws -> String {
         try locked(timeout: lockTimeout) {
+            if let replacing, !isCurrent(replacing) { throw TribeSharedStateError.superseded }
             let generation = UUID().uuidString
-            try write(["schema_version": 1, "generation": generation, "action": action,
+            var record: [String: Any] = ["schema_version": 1, "generation": generation, "action": action,
                        "source": "intent", "applied": false,
                        "created_ms": Int64(now.timeIntervalSince1970 * 1000),
-                       "deadline_ms": Int64(now.addingTimeInterval(90).timeIntervalSince1970 * 1000)],
-                      "TribeIntentState.json")
+                       "deadline_ms": Int64(now.addingTimeInterval(90).timeIntervalSince1970 * 1000)]
+            if let configuration { record["configuration_generation"] = configuration }
+            try write(record, "TribeIntentState.json")
             return generation
         }
+    }
+
+    // An armed resume is an observation until a fresh manager actually needs a start.
+    func boundResume(_ previous: [String: Any]) -> String? {
+        guard previous["action"] as? String == "resume", previous["failed"] as? Bool != true,
+              let cfg = previous["configuration_generation"] as? String, !cfg.isEmpty else { return nil }
+        return previous["generation"] as? String
     }
 
     func isCurrent(_ generation: String) -> Bool {

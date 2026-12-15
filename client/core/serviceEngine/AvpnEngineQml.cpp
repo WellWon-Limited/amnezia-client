@@ -7807,8 +7807,10 @@ void AvpnEngineQml::stop()
         return;
     }
 #ifdef Q_OS_IOS
-    if (m_lastTunnelState == Vpn::Disconnected && IosController::Instance()->survivalSession())
-        IosController::Instance()->disconnectVpn();
+    if (IosController::Instance()->survivalSession()) {
+        if (m_op == Op::Stopping) IosController::Instance()->requestReconcileStatus();
+        else IosController::Instance()->disconnectVpn();
+    }
 #endif
     reconcile();
     // как в start(): направление (stopping) сменилось сразу, даже если reconcile ранне-вышел
@@ -11672,7 +11674,9 @@ void AvpnEngineQml::pauseForShopping(int seconds)
     // (healthTimer.stop + requestStop + down), но с Op::Stopping/opInFlight/watchdog, т.е. внутри
     // reconcile-машины; на пришедшем Disconnected reconcile no-op по гейту m_paused.
 #ifdef Q_OS_IOS
-    if (!m_survivalPause || m_op != Op::Stopping)
+    if (m_survivalPause && m_op == Op::Stopping)
+        IosController::Instance()->requestReconcileStatus();
+    else
 #endif
     guardedStop("pause_shopping");
 

@@ -1,4 +1,5 @@
 import Foundation
+import NetworkExtension
 
 // AVPN (build 147, plan ios-ondemand-xray §8; CONNECT-INVARIANTS §27): the rules of a keep-tunnel Xray session
 // (XrayCoreRecovery.swift) and the recovery engine (XrayCoreRecoveryEngine, XraySocketCallbackLifecycle.swift) over a
@@ -222,6 +223,7 @@ private final class FakeCore: @unchecked Sendable {
     let engine = XrayCoreRecoveryEngine()
     let queue = DispatchQueue(label: "test.recovery")
     var duringStop: (() -> Void)?
+    var install: (@escaping (Bool) -> Void) -> Void = { $0(true) }
     private let lock = NSLock()
     private var clock: TimeInterval = 1000
     private var scheduled: [(delay: TimeInterval, item: DispatchWorkItem)] = []
@@ -285,7 +287,7 @@ private final class FakeCore: @unchecked Sendable {
             after: { [self] delay, item in lock.lock(); scheduled.append((delay, item)); lock.unlock() },
             record: { [self] event, fields in lock.lock(); records.append((event, fields)); lock.unlock() },
             log: { _ in },
-            queue: queue, survival: true)
+            queue: queue, survival: true, installHold: { [self] in install($0) })
     }
 
     func fail(next errors: [Error?]) { lock.lock(); results = errors; lock.unlock() }
@@ -428,6 +430,32 @@ private func testEngineFaultAndBackoff() {
 private func testEngineHoldAndGate() {
     let own: [String: Any] = ["keep_tunnel": 1, "survival_version": 1, "generation": "A"]
     expect(XrayCoreRecovery.survival(own), "versioned own session")
+    var wire = own
+    XrayCoreRecovery.advertise(&wire)
+    expect(wire["survival_capability"] as? Int == 3, "recovery and rule ownership")
+    for keep in [0, 1] {
+        var old: [String: Any] = ["keep_tunnel": keep, "generation": "A"]
+        XrayCoreRecovery.advertise(&old)
+        expect(old["survival_capability"] == nil && XrayCoreRecovery.startAllowed(old, [:]), "153 app profile")
+    }
+    for success in [true, false] {
+        let c = FakeCore()
+        var finish: ((Bool) -> Void)?
+        c.install = { done in
+            let settings = XrayCoreRecovery.holdSettings(fullDNS: true)
+            expect(settings.ipv4Settings?.includedRoutes?.first?.destinationSubnetMask == "0.0.0.0"
+                && settings.ipv6Settings?.includedRoutes?.first?.destinationNetworkPrefixLength.intValue == 0
+                && (settings.ipv4Settings?.excludedRoutes ?? []).isEmpty
+                && (settings.ipv6Settings?.excludedRoutes ?? []).isEmpty
+                && settings.dnsSettings?.matchDomains == [""], "full hold routes")
+            finish = done
+        }
+        c.engine.fault(cause: "os_start", error: FakeError.unreadable, tunnel: c.tunnel)
+        c.drain()
+        expect(c.engine.survivalPhase == "entering_hold" && finish != nil, "wait for route installation")
+        finish?(success)
+        expect(c.engine.survivalPhase == (success ? "hold" : "hold_failed"), "route result")
+    }
     var provider = own
     provider["upstream"] = 1
     expect(!XrayCoreRecovery.survival(provider), "provider veto")
@@ -1135,6 +1163,21 @@ private func testAnswerStart() {
     let failedAfter = XrayStartOutcome.failed(error: FakeError.transient, settingsAppliedByThisStart: true, generation: 7)
     let failedBefore = XrayStartOutcome.failed(error: FakeError.transient, settingsAppliedByThisStart: false, generation: 7)
     let unreadableHeld = XrayStartOutcome.failed(error: FakeError.unreadable, settingsAppliedByThisStart: true, generation: 7)
+    let profile: [String: Any] = ["keep_tunnel": 1, "survival_version": 1, "generation": "A"]
+    let initial: [String: Any] = ["action": "resume", "generation": "one", "configuration_generation": "A"]
+    let expected = XrayCoreRecovery.Binding(profile, initial)!
+    for (field, value) in [("action", "off"), ("action", "pause"), ("generation", "two"), ("configuration_generation", "B")] {
+        var changed = initial
+        changed[field] = value
+        let c = FakeCore()
+        var rejected = false
+        c.engine.answerStart(unreadableHeld, tunnel: c.tunnel, keepTunnel: true, osStart: true,
+            classify: { _ in .deterministic }, generationCurrent: { _ in true }, stopping: { false }, log: { _ in },
+            veto: { XrayCoreRecovery.startAllowed(profile, changed, expected: expected) ? nil : FakeError.superseded },
+            answer: { rejected = $0 != nil })
+        c.drain()
+        expect(rejected && !c.engine.held && c.starts == 0, "superseded OS answer")
+    }
     do { // a start that came up
         let c = FakeCore()
         expect(run(.started, keep: true, os: true, core: c) == ["started"] && c.starts == 0, "a good start is answered once")

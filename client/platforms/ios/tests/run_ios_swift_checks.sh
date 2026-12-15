@@ -43,6 +43,7 @@ xcrun --sdk macosx swiftc -Onone -parse-as-library \
 # asked by iOS (XrayCoreRecovery.swift) - and the recovery engine over a fake clock and scheduler.
 echo "== 1-recovery хостовый Swift-тест восстановления ядра Xray на месте (keep_tunnel) =="
 xcrun --sdk macosx swiftc -Onone -parse-as-library \
+    -D SURVIVAL_HOST_TEST -import-objc-header "$IOS_DIR/SurvivalWire.h" \
     -o "$WORK_DIR/xray_core_recovery_tests" \
     "$IOS_DIR/XraySocketCallbackLifecycle.swift" \
     "$IOS_DIR/XrayCoreRecovery.swift" \

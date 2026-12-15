@@ -453,12 +453,14 @@ final class XrayCoreRecoveryEngine {
         let log: (String) -> Void
         let queue: DispatchQueue                          // serial; never the main queue
         var survival = false
+        var installHold: (@escaping (Bool) -> Void) -> Void = { $0(false) }
     }
 
     /// What the engine keeps for the tunnel session it serves. Written only by `reset` and inside `inSession`.
     private struct Session {
         var ledger = XrayCoreRecoveryLedger()
         var stoppedForHold = false
+        var holdFailed = false
         var inFlight = false                                    // an attempt runs: claimed in `attempt`, released by its completion
         var pending: (mark: TimerMark, item: DispatchWorkItem)? // the timer of the backoff schedule, one at a time
         var deferred: (cause: String, reassert: Bool)?          // an attempt came due on an unusable path: the next usable update runs it
@@ -492,6 +494,7 @@ final class XrayCoreRecoveryEngine {
     var survivalPhase: String? {
         lock.lock()
         defer { lock.unlock() }
+        if session.holdFailed { return "hold_failed" }
         if session.ledger.held { return session.stoppedForHold ? "hold" : "entering_hold" }
         return session.ledger.recovering ? "recovering" : nil
     }
@@ -655,11 +658,21 @@ final class XrayCoreRecoveryEngine {
         cancelled?.cancel()
         ops.stopCore()
         if ops.survival {
-            let stopped = inSession(token, "stopped") { s -> Bool? in
-                s.stoppedForHold = true
-                return true
+            guard serves(token), !ops.sessionStopping() else { return }
+            ops.installHold { [weak self] installed in
+                guard let self, !ops.sessionStopping() else { return }
+                let accepted = self.inSession(token, "stopped") { s -> Bool? in
+                    guard !s.stoppedForHold, !s.holdFailed else { return nil }
+                    s.stoppedForHold = installed
+                    s.holdFailed = !installed
+                    return true
+                }
+                guard accepted == true else { return }
+                let result = installed ? "hold" : "hold_failed"
+                ops.record("xray_core_recovery", ["result": result, "cause": cause, "error": "\(error)"])
+                ops.log("Tribe recovery (xray): \(result), core stopped")
             }
-            guard stopped == true else { return }
+            return
         }
         ops.record("xray_core_recovery", ["result": "hold", "cause": cause, "error": "\(error)"])
         ops.log("Tribe recovery (xray): HOLD (\(error)): core stopped, no retry until the session ends")

@@ -1,3 +1,4 @@
+#include "../../platforms/ios/SurvivalWire.h" // AVPN
 #include "wireguard-go-version.h"
 #include "wireguard.h"
 #include "WireGuardKitC.h"

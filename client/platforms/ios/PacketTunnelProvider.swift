@@ -53,6 +53,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     /// `tribeStartSource` of the start options (the app and our commands always pass one), nil
     /// when the start carried none (iOS: Settings, On-Demand).
     var tribeStartSource: String?
+    var survivalBinding: XrayCoreRecovery.Binding?
 
     // AVPN (D5): the adapter reference is cleared from the adapter's own workQueue (stop
     // completion) and read from the provider's message queue; guard every access with a lock.
@@ -410,14 +411,19 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             // failed after this start applied network settings is answered as started and recovers in place
             // (xrayAnswerStart, PacketTunnelProvider+XrayRecovery.swift). Without the key: the error, as before.
             // AVPN: reject a stale On-Demand start before installing any routes.
+            survivalBinding = survivalMetadata.flatMap {
+                XrayCoreRecovery.Binding($0, TribeSharedState.appGroup?.read("TribeIntentState.json") ?? [:])
+            }
             guard tribeStartSource != nil || survivalStartAllowed else {
+                xrayLog(.error, message: "System start denied: missing, unreadable or superseded intent")
                 completionHandler(XrayErrors.supersededSession)
                 return
             }
             let tunnel = xrayBeginRecoverySession()
+            let expected = survivalBinding
             startXray(outcome: { [weak self] outcome in
-                guard let self else { completionHandler(outcome.error); return }
-                self.xrayAnswerStart(outcome, tunnel: tunnel, completionHandler: completionHandler)
+                guard let self else { completionHandler(outcome.error ?? XrayErrors.supersededSession); return }
+                self.xrayAnswerStart(outcome, tunnel: tunnel, expected: expected, completionHandler: completionHandler)
             })
 
         }

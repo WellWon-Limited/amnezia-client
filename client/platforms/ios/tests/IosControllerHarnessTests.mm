@@ -10,6 +10,8 @@
 // доказательство, что тесты ловят дефект). HARNESS_OLD=1 — API старого кода (bool performIfCurrent,
 // без IosNativePolicy.h).
 #include "ios_controller.h"
+#include "SurvivalWire.h"
+#include <QJsonArray>
 #include "AvpnIntentController.h"
 #include "HarnessSwift.h" // шим StoreKit2Helper (генерируется build_ios_controller_harness.sh)
 #import <NetworkExtension/NetworkExtension.h>
@@ -2305,12 +2307,16 @@ static void startStatusPoll(QTimer *poll)
 
 static NETunnelProviderManager *survivalSession(HarnessSession **s, bool capable = true)
 {
-    avpn::TuningStore::set({}, {{"ios_session_survival", true}});
+    avpn::TuningStore::set({}, {{"ios_session_survival", true}, {"xray_ipv6_capture", false}});
     auto cfg = ownXrayConfig(true);
     auto md = cfg.value("tribeSessionMetadata").toObject();
     md.insert("survival_version", 1);
     cfg.insert("tribeSessionMetadata", md);
+    cfg.insert("splitTunnelType", 2);
+    cfg.insert("splitTunnelSites", QJsonArray{"192.0.2.0/24"});
     auto *m = startXrayConnect(cfg, s);
+    CHECK(xrayBlob(m).value("splitTunnelType").toInt() == 2 && providerConfig(m)[@"tribeSessionMetadata"][@"survival_version"],
+          "retain the system split and the survival contract together");
     g_sysOnDemand = 0;
     CHECK(!m.onDemandRules.count && !m.onDemandEnabled, "new profile needs proof");
     g_rules = [@[] copy];
@@ -2319,7 +2325,7 @@ static NETunnelProviderManager *survivalSession(HarnessSession **s, bool capable
         NSMutableDictionary *md = [NSMutableDictionary dictionaryWithDictionary:providerConfig(m)[@"tribeSessionMetadata"]];
         md[@"configuration_generation"] = profileGeneration(m);
         md[@"generation"] = @"run-1";
-        md[@"survival_capability"] = @3;
+        md[@"survival_capability"] = @(AVPN_SURVIVAL_CAPABILITY);
         reply[@"session_metadata"] = md;
     }
     (*s).statusReply = reply;
@@ -2420,7 +2426,7 @@ static void test_survival_hold()
     NSMutableDictionary *md = [providerConfig(m)[@"tribeSessionMetadata"] mutableCopy];
     md[@"configuration_generation"] = profileGeneration(m);
     md[@"generation"] = @"runtime";
-    md[@"survival_capability"] = @3;
+    md[@"survival_capability"] = @(AVPN_SURVIVAL_CAPABILITY);
     md[@"survival_phase"] = @"recovering";
     s.statusReply = @{@"session_metadata": md, @"engine_down": @YES};
     ctl->checkStatus();
@@ -2505,6 +2511,81 @@ static void test_survival_cancel_rollback()
     ctl->survivalConfigChanged(true);
     spin(300);
     CHECK(g_sysOnDemand && g_rules.count == 1 && ctl->survivalArmed() && !s.stopCalls, "cancelled rollback rearmed");
+}
+
+static void test_survival_missing_arm(bool readBack)
+{
+    HarnessSession *s = nullptr;
+    survivalSession(&s);
+    auto *ctl = IosController::Instance();
+    if (!readBack) g_saveMode = SaveMode::Never;
+    ctl->noteSessionDataProven(true);
+    if (readBack) g_instanceLoadDrop = 1;
+    spin(45);
+    CHECK(g_sysOnDemand == int(readBack) && !ctl->survivalArmed(), "arm awaiting daemon");
+    g_saveMode = SaveMode::Deliver;
+    setIntent("cancel", readBack ? "pause" : "off");
+    ctl->disconnectVpn();
+    spin(260);
+    CHECK(!g_rules.count && !g_sysOnDemand && s.stopCalls == 1, "deadline includes pending arm");
+}
+
+static void test_survival_lost_disarm()
+{
+    HarnessSession *s = nullptr;
+    survivalSession(&s);
+    auto *ctl = IosController::Instance();
+    ctl->noteSessionDataProven(true);
+    spin(80);
+    CHECK(ctl->survivalArmed(), "earned");
+    obs.clear();
+    setIntent("cancel", "off");
+    ctl->disconnectVpn();
+    g_instanceLoadDrop = 1;
+    spin(60);
+    s.hStatus = NEVPNStatusDisconnected;
+    notifyStatus(s);
+    spin(260);
+    CHECK(!g_rules.count && !g_sysOnDemand && obs.has(Vpn::Disconnected), "retry delivers deferred terminal");
+}
+
+static void coldSurvival(bool rollback)
+{
+    auto *s = newSession(NEVPNStatusConnected);
+    auto *m = newManager(@"mgr", @"saved", s);
+    auto *p = (NETunnelProviderProtocol *)m.protocolConfiguration;
+    p.providerConfiguration = @{@"tribeManagerId": @"mgr", @"xray": [NSData data],
+        @"tribeSessionMetadata": @{@"schema_version": @1, @"generation": @"saved",
+            @"keep_tunnel": @1, @"survival_version": @1, @"proto": @"xray", @"node_id": @"9"}};
+    m.protocolConfiguration = p;
+    m.enabled = YES;
+    m.onDemandEnabled = YES;
+    g_sysOnDemand = 1;
+    g_rules = [@[[[[NEOnDemandRuleConnect alloc] init] autorelease]] copy];
+    m.onDemandRules = g_rules;
+    g_managers = [@[m] retain];
+    setIntent("old", "resume");
+    g_intent.insert("configuration_generation", "saved");
+    auto *ctl = IosController::Instance();
+    ctl->survivalConfigChanged(!rollback);
+    ctl->initialize();
+    spin(100);
+    CHECK(ctl->survivalSession() && ctl->survivalArmed() == !rollback, "cold preference ownership");
+    if (!rollback) {
+        s.hStatus = NEVPNStatusDisconnected;
+        notifyStatus(s);
+        spin(60);
+        CHECK(ctl->waitingForSystem(), "OS owns the restart after a cold launch");
+        s.hStatus = NEVPNStatusConnecting;
+        notifyStatus(s);
+        s.hStatus = NEVPNStatusConnected;
+        notifyStatus(s);
+        s.statusReply = xrayStatusReply();
+        ctl->checkStatus();
+        spin(120);
+        CHECK(!ctl->waitingForSystem() && !ctl->survivalCapable(), "153 extension never owns recovery");
+    }
+    CHECK(!g_rules.count && !g_sysOnDemand && !s.stopCalls && !s.startCalls, "retire only the rule");
 }
 
 static void test_survival_off()
@@ -3171,6 +3252,11 @@ static const Test kTests[] = {
     {"survival_legacy", test_survival_legacy},
     {"survival_order", test_survival_order},
     {"survival_cancel_rollback", test_survival_cancel_rollback},
+    {"survival_missing_save", [] { test_survival_missing_arm(false); }},
+    {"survival_missing_read", [] { test_survival_missing_arm(true); }},
+    {"survival_lost_disarm", test_survival_lost_disarm},
+    {"survival_cold_rollback", [] { coldSurvival(true); }},
+    {"survival_cold_legacy", [] { coldSurvival(false); }},
     {"survival_off", test_survival_off},
     {"survival_replace_stop", test_survival_replace_stop},
     {"survival_confirm", test_survival_confirm},

@@ -146,7 +146,7 @@ extension PacketTunnelProvider {
         metadata["generation"] = tribeRuntimeGeneration
         tribeApplySessionOverride(&metadata)
         if let phase {
-            metadata["survival_capability"] = 1
+            XrayCoreRecovery.advertise(&metadata)
             metadata["survival_phase"] = phase
         }
         return try? JSONSerialization.data(withJSONObject: ["session_metadata": metadata, "engine_down": true], options: [])

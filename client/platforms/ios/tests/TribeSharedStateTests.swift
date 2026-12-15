@@ -9,7 +9,14 @@ enum SharedStateTests {
         let gui = TribeSharedState(directory: directory)
         let intent = TribeSharedState(directory: directory)
         let enable = try intent.begin(action: "resume")
+        let bound = try intent.update(enable, fields: ["configuration_generation": "A"])
+        let observed = intent.boundResume(intent.read("TribeIntentState.json"))
+        precondition(bound && observed == enable && gui.isCurrent(enable))
         let pause = try gui.begin(action: "pause")
+        do {
+            _ = try intent.begin(action: "resume", replacing: observed, configuration: "A")
+            preconditionFailure("Resume overwrote a newer pause")
+        } catch TribeSharedStateError.superseded {}
         precondition(!intent.isCurrent(enable))
         let staleApplied = try intent.update(enable, fields: ["applied": true])
         precondition(!staleApplied)

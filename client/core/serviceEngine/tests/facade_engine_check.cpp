@@ -6,6 +6,7 @@
 //  Scanner rows (path engine): a row is one exact path - raised as it is, never a fallback to another row.
 // Каждый блок содержит и «контроль старого поведения»: прежняя последовательность фасада на том же
 // движке воспроизводит дефект (иначе тест ничего бы не доказывал).
+#include <QJsonObject>
 #include "../DebugSnapshot.h"
 #include "../HealthLoop.h"
 #include "../ServiceEngine.h"
@@ -530,6 +531,33 @@ static void connectOwn(FacadeSim &f, const char *node)
     CHECK(f.connectedOn(QString::fromLatin1(node)));
     f.journal.clear();
 }
+
+struct RestoreFacade {
+    struct IosController {
+        static IosController *Instance() { static IosController controller; return &controller; }
+        bool waitingForSystem() const { return true; }
+        bool survivalSession() const { return true; }
+    };
+    enum class Op { None };
+    Op m_op = Op::None;
+    ServiceEngine m_engine;
+    bool m_wantConnected = true, m_paused = false, m_needsRestart = false, m_busy = false;
+    bool m_preparingStart = false, m_liveSessionPending = false;
+    int stops = 0;
+    QString state() { return QStringLiteral("disconnected"); }
+    bool ownStopping() { return false; }
+    bool waitingUplink() { return false; }
+    bool failoverRetryPending() { return false; }
+    void noteIntentChange() {}
+    void persistPin() {}
+    void reliabilityEvent(const QString &) {}
+    void syncIntent() {}
+    void changed() {}
+    void stop() { ++stops; m_wantConnected = false; }
+    void start() { CHECK(false); }
+    void reconcile() { CHECK(false); }
+#include "ios_handlers.inc"
+};
 
 // Production Windows handlers compiled against the desktop simulation, with no GUI, registry or network.
 struct WindowsFacade : FacadeSim {
@@ -1223,6 +1251,22 @@ static void ownStopJoinScenarios()
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    RestoreFacade orb, automatic;
+    CHECK(orb.restoringSession() && orb.orbTap() == "stop" && orb.stops == 1 && !orb.restoringSession());
+    automatic.selectAutoImpl(true);
+    CHECK(automatic.stops == 1 && !automatic.restoringSession());
+    for (int enabled : {-1, 0, 1}) for (int pilots = 0; pilots < 8; ++pilots) {
+        QMap<QString, bool> flags{{"ios_on_demand_xray", bool(pilots & 1)},
+            {"ios_on_demand_bg_arm", bool(pilots & 2)}, {"ios_keep_intent_system_stop", bool(pilots & 4)}};
+        if (enabled >= 0) flags.insert("ios_session_survival", enabled != 0);
+        TuningStore::set({}, flags);
+        QJsonObject xcfg, m_lastConfigReport;
+#include "ios_envelope.inc"
+        const auto md = xcfg.value("tribeSessionMetadata").toObject();
+        CHECK(md.contains("survival_version") == (enabled == 1));
+        CHECK(md.contains("keep_tunnel") == (enabled == 1 || (pilots & 1)));
+    }
+    TuningStore::reset();
 
     {
         ServiceEngine eng;
