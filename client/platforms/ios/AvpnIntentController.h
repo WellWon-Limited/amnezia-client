@@ -15,4 +15,5 @@ AvpnIntentPerform Avpn_performIfCurrent(const QString &generation, const std::fu
 void Avpn_ackIntentAction(const QString &generation);
 void Avpn_recordLifecycle(const QString &event, const QVariantMap &fields = {});
 QString Avpn_lifecycleLogTail();
+bool Avpn_recordSurvivalStop(bool pause);
 extern "C" void Avpn_recordGuiIntent(bool enabled);

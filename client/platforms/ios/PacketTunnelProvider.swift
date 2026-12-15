@@ -409,6 +409,11 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             // AVPN (build 147, §27): the start reports its stage; a start asked by iOS of a keep-tunnel profile that
             // failed after this start applied network settings is answered as started and recovers in place
             // (xrayAnswerStart, PacketTunnelProvider+XrayRecovery.swift). Without the key: the error, as before.
+            // AVPN: reject a stale On-Demand start before installing any routes.
+            guard tribeStartSource != nil || survivalStartAllowed else {
+                completionHandler(XrayErrors.supersededSession)
+                return
+            }
             let tunnel = xrayBeginRecoverySession()
             startXray(outcome: { [weak self] outcome in
                 guard let self else { completionHandler(outcome.error); return }

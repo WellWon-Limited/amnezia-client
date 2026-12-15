@@ -252,6 +252,12 @@ static void cachedFeaturesThatMoveSessionsAreFrozen()
 
 int main()
 {
+    QMap<QString, bool> flags{{QStringLiteral("ios_session_survival"), true}};
+    freezeCachedFeatures(flags, true);
+    CHECK(iosSurvivalFromCache(flags, true, true));
+    CHECK(!iosSurvivalFromCache(flags, false, true));
+    CHECK(!iosSurvivalFromCache(flags, true, false));
+    CHECK(!iosSurvivalFromCache({}, true, true));
     cachedFeaturesThatMoveSessionsAreFrozen();
     freshAnswerWins();
     cachedTrueInsideAndPastTheBound();

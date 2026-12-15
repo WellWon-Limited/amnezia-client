@@ -2289,6 +2289,134 @@ static void startStatusPoll(QTimer *poll)
     poll->start(30);
 }
 
+static NETunnelProviderManager *survivalSession(HarnessSession **s)
+{
+    avpn::TuningStore::set({}, {{"ios_session_survival", true}});
+    auto cfg = ownXrayConfig(true);
+    auto md = cfg.value("tribeSessionMetadata").toObject();
+    md.insert("survival_version", 1);
+    cfg.insert("tribeSessionMetadata", md);
+    auto *m = startXrayConnect(cfg, s);
+    g_sysOnDemand = 0;
+    CHECK(!m.onDemandRules.count && !m.onDemandEnabled, "new profile needs proof");
+    (*s).statusReply = xrayStatusReply();
+    return m;
+}
+
+static void test_survival_confirm()
+{
+    HarnessSession *s = nullptr;
+    auto *m = survivalSession(&s);
+    auto *ctl = IosController::Instance();
+    g_saveMode = SaveMode::ErrorOnce;
+    ctl->noteSessionDataProven(true);
+    spin(100);
+    CHECK(!ctl->survivalArmed(), "failed save is not proof");
+    ctl->noteSessionDataProven(false);
+    s.hStatus = NEVPNStatusConnecting;
+    notifyStatus(s);
+    s.hStatus = NEVPNStatusConnected;
+    notifyStatus(s);
+    m.onDemandRules = nil;
+    const int loads = g_instanceLoads;
+    g_onInstanceLoad = [loads](NETunnelProviderManager *p) {
+        if (g_instanceLoads == loads + 2) p.onDemandRules = nil;
+    };
+    ctl->noteSessionDataProven(true);
+    spin(120);
+    CHECK(g_instanceLoads == loads + 2 && !ctl->survivalArmed(), "read back the actual Connect rule");
+}
+
+static void test_survival_restore()
+{
+    HarnessSession *s = nullptr;
+    auto *m = survivalSession(&s);
+    auto *ctl = IosController::Instance();
+    ctl->noteSessionDataProven(true);
+    spin(120);
+    CHECK(ctl->survivalArmed(), "single switch arms after proof");
+    s.hStatus = NEVPNStatusDisconnected;
+    notifyStatus(s);
+    spin(60);
+    CHECK(ctl->waitingForSystem() && s.startCalls == 1, "system owns restoration");
+    setIntent("later", "off");
+    ctl->disconnectVpn();
+    spin(100);
+    CHECK(!m.onDemandRules.count && !g_sysOnDemand && !ctl->waitingForSystem(), "OFF while down");
+}
+
+static void test_survival_rollback()
+{
+    HarnessSession *s = nullptr;
+    auto *m = survivalSession(&s);
+    auto *ctl = IosController::Instance();
+    ctl->noteSessionDataProven(true);
+    spin(120);
+    avpn::TuningStore::reset();
+    ctl->requestReconcileStatus();
+    spin(80);
+    CHECK(ctl->survivalArmed(), "cache absence is not rollback");
+    ctl->survivalConfigChanged(false);
+    spin(120);
+    CHECK(!m.onDemandRules.count && !g_sysOnDemand && !s.stopCalls, "rollback only removes rules");
+    ctl->requestReconcileStatus();
+    spin(80);
+    CHECK(ctl->survivalSession() && !ctl->survivalArmed(), "live profile keeps ownership");
+}
+
+static void test_survival_pause()
+{
+    HarnessSession *s = nullptr;
+    auto *m = survivalSession(&s);
+    auto *ctl = IosController::Instance();
+    g_saveDelayMs = 100;
+    ctl->noteSessionDataProven(true);
+    spin(40);
+    CHECK(!ctl->survivalArmed(), "save still pending");
+    setIntent("later", "pause");
+    ctl->disconnectVpn();
+    spin(500);
+    CHECK(!ctl->survivalArmed() && !m.onDemandRules.count && !g_sysOnDemand && s.stopCalls, "late arm cleaned");
+}
+
+static void test_survival_hold()
+{
+    HarnessSession *s = nullptr;
+    auto *m = survivalSession(&s);
+    auto *ctl = IosController::Instance();
+    NSMutableDictionary *md = [providerConfig(m)[@"tribeSessionMetadata"] mutableCopy];
+    md[@"configuration_generation"] = profileGeneration(m);
+    md[@"generation"] = @"runtime";
+    md[@"survival_phase"] = @"recovering";
+    s.statusReply = @{@"session_metadata": md, @"engine_down": @YES};
+    ctl->checkStatus();
+    spin(100);
+    CHECK(ctl->survivalRecovering() && !ctl->claimTerminalHold(), "retries belong to the extension");
+    md[@"survival_phase"] = @"hold";
+    s.statusReply = @{@"session_metadata": md, @"engine_down": @YES};
+    ctl->checkStatus();
+    spin(100);
+    CHECK(ctl->claimTerminalHold() && !ctl->claimTerminalHold(), "one restart per held runtime");
+    [md release];
+}
+
+static void test_survival_settings_disabled()
+{
+    HarnessSession *s = nullptr;
+    auto *m = survivalSession(&s);
+    auto *ctl = IosController::Instance();
+    ctl->noteSessionDataProven(true);
+    spin(100);
+    m.onDemandEnabled = NO;
+    g_sysOnDemand = 0;
+    ctl->requestReconcileStatus();
+    spin(100);
+    CHECK(!ctl->survivalArmed(), "Settings disabled On-Demand");
+    s.hStatus = NEVPNStatusDisconnected;
+    notifyStatus(s);
+    CHECK(!ctl->waitingForSystem(), "disabled rule cannot own restoration");
+}
+
 static void test_on_demand_xray_armed_after_data_proof()
 {
     HarnessSession *s = nullptr;
@@ -2897,6 +3025,12 @@ static const Test kTests[] = {
     {"arm_cleanup_when_pause_lands_during_save", test_arm_cleanup_when_pause_lands_during_save},
 #ifndef HARNESS_OLD
     // Build 147 (plan ios-ondemand-xray): On-Demand for an own Xray session
+    {"survival_confirm", test_survival_confirm},
+    {"survival_restore", test_survival_restore},
+    {"survival_rollback", test_survival_rollback},
+    {"survival_pause", test_survival_pause},
+    {"survival_hold", test_survival_hold},
+    {"survival_settings_disabled", test_survival_settings_disabled},
     {"on_demand_xray_armed_after_data_proof", test_on_demand_xray_armed_after_data_proof},
     {"on_demand_xray_not_armed_before_proof", test_on_demand_xray_not_armed_before_proof},
     {"on_demand_xray_not_armed_without_keep_tunnel", test_on_demand_xray_not_armed_without_keep_tunnel},

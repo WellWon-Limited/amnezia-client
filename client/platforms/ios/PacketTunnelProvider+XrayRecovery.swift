@@ -40,6 +40,19 @@ extension PacketTunnelProvider {
 
     // MARK: - session
 
+    var survivalMetadata: [String: Any]? {
+        #if os(iOS)
+        if let m = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["tribeSessionMetadata"] as? [String: Any],
+           XrayCoreRecovery.survival(m) { return m }
+        #endif
+        return nil
+    }
+
+    var survivalStartAllowed: Bool {
+        guard let m = survivalMetadata else { return true }
+        return XrayCoreRecovery.startAllowed(m, TribeSharedState.appGroup?.read("TribeIntentState.json") ?? [:])
+    }
+
     /// startTunnel of an Xray profile: a new tunnel session (its ticket is returned - review round 2 F1 / F2,
     /// TunnelRuntimeSession.beginTunnel) and the recovery starts over for it; only a keep-tunnel session gets its
     /// operations (without them every entry below does nothing).
@@ -77,7 +90,16 @@ extension PacketTunnelProvider {
                 TribeSharedState.appGroup?.recordAsync(source: "ne", event: event, fields: all)
             },
             log: { xrayLog(.error, message: $0) },
-            queue: networkChangeApplyQueue)
+            queue: networkChangeApplyQueue,
+            captureHold: { [weak self] in
+                guard let self, self.survivalMetadata != nil, self.xrayRecovery.serves(tunnel),
+                      !self.tribeStartSlot.sessionStopping else { return }
+                let settings = self.xrayHoldNetworkSettings()
+                settings.dnsSettings?.matchDomains = [""]
+                self.setTunnelNetworkSettings(settings) { error in
+                    if let error { xrayLog(.error, message: "Tribe hold capture failed: \(error)") }
+                }
+            })
     }
 
     /// The one gate in front of every restart of a keep-tunnel session's core, whoever asks (review F5).
@@ -142,6 +164,11 @@ extension PacketTunnelProvider {
     /// The status reply while no core runs: `engine_down` with the session metadata (the tribe.22 contract of the
     /// AmneziaWG path, one builder). nil = a core runs, or the session has no key: the reply is as before.
     func xrayEngineDownReply() -> Data? {
+        if survivalMetadata != nil {
+            let state = xrayRecovery.ledgerSnapshot
+            guard state.recovering || state.held else { return nil }
+            return tribeEngineDownPayload(phase: state.held ? "hold" : "recovering")
+        }
         guard xrayKeepTunnel, xrayRecovery.engineDown else { return nil }
         return tribeEngineDownPayload()
     }

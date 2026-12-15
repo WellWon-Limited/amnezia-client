@@ -402,6 +402,29 @@ static avpn_ios::OnDemandSessionFacts xrayFacts()
 static void testOnDemandEarned()
 {
     using namespace avpn_ios;
+    for (bool legacy : {false, true}) {
+        assert(survivalSwitch(true, true, legacy));
+        assert(!survivalSwitch(true, false, legacy));
+        assert(survivalSwitch(false, true, legacy) == legacy);
+    }
+    DisconnectInputs loss;
+    loss.haveLiveBaseline = true;
+    for (int reason = 0; reason <= 17; ++reason) {
+        loss.neStop = {};
+        loss.neStop.present = true;
+        loss.neStop.reason = reason;
+        loss.neStop.generation = loss.sessionGeneration = "runtime";
+        loss.neStop.utcMs = loss.nowMs = loss.liveSinceMs = 100;
+        loss.neStop.intentional = reason == 1 || reason == 8 || reason == 11 || reason == 7;
+        assert(waitForOnDemand(loss, true) == (!loss.neStop.intentional || reason == 1));
+        assert(!waitForOnDemand(loss, false));
+    }
+    loss.localStopRequested = true;
+    assert(!waitForOnDemand(loss, true));
+    loss.localStopRequested = false;
+    loss.intentAction = "pause";
+    loss.intentGeneration = "new";
+    assert(!waitForOnDemand(loss, true));
     // AmneziaWG / WireGuard: by the confirmed handshake alone, as since build 129 - nothing of the Xray
     // facts matters (switch off, no key, no data proof).
     OnDemandSessionFacts awg;

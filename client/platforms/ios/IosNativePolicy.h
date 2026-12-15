@@ -250,6 +250,24 @@ inline DisconnectDecision decideDisconnectWithSystemStop(const DisconnectInputs 
     return base;
 }
 
+// A versioned profile keeps its owner across config changes. Legacy profiles keep all three pilots.
+inline bool survivalSwitch(bool versioned, bool enabled, bool pilot)
+{
+    return versioned ? enabled : pilot;
+}
+
+inline bool waitForOnDemand(const DisconnectInputs &in, bool armed)
+{
+    if (!armed || in.localStopRequested || in.appStoppedGeneration
+        || in.intentAction == "off" || in.intentAction == "pause") return false;
+    const auto &stop = in.neStop;
+    if (stop.present && stop.intentional && stop.reason != 1 && in.sessionConfigurationGeneration.empty()
+        && !in.sessionGeneration.empty() && stop.configurationGeneration == in.sessionGeneration
+        && in.liveSinceMs > 0 && stop.utcMs >= in.liveSinceMs) return false;
+    const auto base = decideDisconnect(in);
+    return !base.intentional || base.reason == "ne_stop_1";
+}
+
 // Не более одного disconnectReason на переход в Disconnected (K2) + множество поколений,
 // которые погасило приложение (ограничено, чтобы не расти бесконечно).
 class DisconnectReasonGate {
@@ -527,7 +545,7 @@ inline bool stopNeedsOnDemandDisarm(bool managerSaysEnabled, bool profileHasRule
 // только сессию, которую iOS подняла за время сохранения; IntentCleanup — правило взвелось уже
 // после паузы/выключения из другого процесса: снять и погасить, НЕ помечая стоп своим (причина
 // обрыва остаётся решением пользователя).
-enum class OnDemandStop { AppStop, AppStopWasDown, IntentCleanup };
+enum class OnDemandStop { AppStop, AppStopWasDown, IntentCleanup, Rollback };
 
 // После снятия правила: гасим, только если стоп всё ещё актуален (не пришла новая операция; для
 // IntentCleanup — намерение всё ещё «выкл») и сессия не опущена сама.

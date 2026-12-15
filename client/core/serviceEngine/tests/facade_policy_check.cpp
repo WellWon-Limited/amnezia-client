@@ -2233,6 +2233,11 @@ static void and76StallWatch()
 
 int main()
 {
+    CHECK(waitForIosRestore(true, true, false, false));
+    CHECK(!waitForIosRestore(false, true, false, false));
+    CHECK(!waitForIosRestore(true, false, false, false));
+    CHECK(!waitForIosRestore(true, true, true, false));
+    CHECK(!waitForIosRestore(true, true, false, true));
     and76StallWatch();
     f2cStatusTakesOverARebuild();
     t1NotificationStartIsAdopted();

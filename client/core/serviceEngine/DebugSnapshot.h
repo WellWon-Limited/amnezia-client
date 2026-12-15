@@ -796,6 +796,11 @@ inline bool whitelistTriggerFromAttempt(int legStartFailures, bool attemptEndedN
     return legStartFailures > 0 || attemptEndedNothingProven;
 }
 
+inline bool waitForIosRestore(bool nativeWaiting, bool wanted, bool paused, bool replacing)
+{
+    return nativeWaiting && wanted && !paused && !replacing;
+}
+
 enum class LossClass { Own, External, NoNetwork, Component };
 inline LossClass classifyLoss(bool weAreOperating, const QString &engineStateBeforeCallback,
                               bool engineInterruptedSwitch, bool componentLost, bool uplinkUp)

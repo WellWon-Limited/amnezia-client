@@ -69,6 +69,9 @@ void ConfigService::start()
             // same way (ConfigCachePolicy.h::freezeCachedFeatures).
 #ifdef Q_OS_IOS
             freezeCachedFeatures(c.features, /*ios=*/true);
+            if (!iosSurvivalFromCache(c.features, verifyDetached(m_pubKeyHex, lkg, ConfigStore::signature()),
+                                      decideXrayClient(false, m_cachedXraySigned, m_cachedAtMs, nowMs(), m_cachedMaxAgeMs).allowed))
+                c.features.remove(QStringLiteral("ios_session_survival"));
 #else
             freezeCachedFeatures(c.features, /*ios=*/false);
 #endif
@@ -395,6 +398,9 @@ void ConfigService::applyBody(const QByteArray &body, const QByteArray &sigB64, 
     m_cachedAgeMs = -1;
     m_refetchOwed = false;
     ConfigStore::saveConfig(body, nowMs());
+#ifdef Q_OS_IOS
+    ConfigStore::saveSignature(sigB64);
+#endif
     if (!m_pinned && !c.edges.isEmpty())
         ConfigStore::saveEdges(c.edges);
     emit configApplied(m_config);

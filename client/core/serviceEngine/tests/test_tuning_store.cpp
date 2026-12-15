@@ -12,6 +12,12 @@ static int g_fail = 0;
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    CHECK(!avpn::TuningStore::iosSessionSurvival(), "survival defaults off");
+    avpn::TuningStore::set({}, {{"ios_session_survival", true}});
+    CHECK(avpn::TuningStore::iosSessionSurvival(), "signed enable");
+    avpn::TuningStore::set({}, {{"ios_on_demand_xray", true}});
+    CHECK(!avpn::TuningStore::iosSessionSurvival(), "omission replaces true");
+    avpn::TuningStore::reset();
 
     // (а) пустой store → все геттеры возвращают def; flag() без def → true (kill-switch default)
     CHECK(avpn::TuningStore::numberOr("probe_interval_s", 30.0) == 30.0, "empty store: numberOr => def");

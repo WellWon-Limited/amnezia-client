@@ -452,6 +452,7 @@ final class XrayCoreRecoveryEngine {
         let record: (String, [String: Any]) -> Void       // journal: xray_core_fault / xray_core_recovery
         let log: (String) -> Void
         let queue: DispatchQueue                          // serial; never the main queue
+        var captureHold: () -> Void = { }
     }
 
     /// What the engine keeps for the tunnel session it serves. Written only by `reset` and inside `inSession`.
@@ -646,8 +647,9 @@ final class XrayCoreRecoveryEngine {
         guard entered != nil else { return }
         cancelled?.cancel()
         ops.stopCore()
+        if serves(token), !ops.sessionStopping() { ops.captureHold() }
         ops.record("xray_core_recovery", ["result": "hold", "cause": cause, "error": "\(error)"])
-        ops.log("Tribe recovery (xray): HOLD (\(error)): core stopped, tunnel and its settings kept, no retry until the session ends")
+        ops.log("Tribe recovery (xray): HOLD (\(error)): core stopped, no retry until the session ends")
     }
 
     /// The timer of the backoff schedule: one pending attempt at a time. It takes the slot only in the session it was

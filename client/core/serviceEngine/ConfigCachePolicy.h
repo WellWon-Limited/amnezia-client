@@ -49,6 +49,12 @@ inline void freezeCachedFeatures(QMap<QString, bool> &features, bool ios)
         features.insert(QStringLiteral("ios_tunnel_watch_switch"), false);
 }
 
+// Only for new profiles. Cache expiry never revokes a saved rule.
+inline bool iosSurvivalFromCache(const QMap<QString, bool> &features, bool verified, bool xrayTrusted)
+{
+    return verified && xrayTrusted && features.value(QStringLiteral("ios_session_survival"), false);
+}
+
 // numbers.xray_client_cache_max_age_h - how long the cached signed xray_client=true is honoured.
 inline constexpr char kXrayCacheMaxAgeKey[] = "xray_client_cache_max_age_h";
 inline constexpr double kXrayCacheMaxAgeDefaultH = 72.0;

@@ -1320,6 +1320,10 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     connect(m_configSvc, &avpn::ConfigService::configApplied, this,
             [this](const avpn::RemoteConfig &c) {
                 avpn::TuningStore::set(c.numbers, c.features, c.lists, c.urls); // AVPN backend-first (T19)
+#ifdef Q_OS_IOS
+                if (m_configSvc->isFresh())
+                    IosController::Instance()->survivalConfigChanged(avpn::TuningStore::iosSessionSurvival());
+#endif
 #if AVPN_DESKTOP_AWG_STATS
                 // AVPN desktop AWG live stats (review of PR #35): the switch rolled back mid-session takes effect now -
                 // the fed stats and the health loop's samples of them go, as if the feed had never run.
@@ -1563,6 +1567,9 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         if (m_permissionPromptPending)
             return; // the person reads the system's VPN dialog: no deadline runs meanwhile
 #endif
+#ifdef Q_OS_IOS
+        if (!IosController::Instance()->survivalRecovering())
+#endif
         m_engine.attemptTick();
         if (syncAttempt())
             QTimer::singleShot(0, this, [this]() { reconcile(); });
@@ -1631,6 +1638,12 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
             &AvpnEngineQml::onTunnelWatchSnapshot, Qt::QueuedConnection);
     connect(IosController::Instance(), &IosController::onDemandBackgroundEvent, this,
             [this](const QString &line) { reliabilityEvent(line); }, Qt::QueuedConnection);
+    connect(IosController::Instance(), &IosController::survivalRecoveryChanged, this, [this](bool recovering) {
+        ++m_verifyEpoch;
+        m_engine.resetHealthSampling();
+        if (!recovering && m_engine.isVerifying() && m_lastTunnelState == Vpn::Connected && m_wantConnected && !m_paused)
+            startDataPathVerification();
+    });
     connect(IosController::Instance(), &IosController::tunnelEngineDown, this,
             &AvpnEngineQml::onTunnelEngineDown, Qt::QueuedConnection);
     // T1 (owner road 26.11; review C5): every AmneziaWG status reply's stall verdict - the first one asked after a real
@@ -2218,7 +2231,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                         // the On-Demand arming may hold background time (features.ios_on_demand_bg_arm).
                         if (!m_hiddenSeen)
                             IosController::Instance()->noteAppBackground(
-                                featureEnabled(QStringLiteral("ios_on_demand_bg_arm"), false),
+                                IosController::Instance()->survivalSwitch(featureEnabled(QStringLiteral("ios_on_demand_bg_arm"), false)),
                                 avpn::iosOnDemandBgArmMaxSTuned() * 1000);
 #endif
                         m_hiddenSeen = true;
@@ -4672,7 +4685,7 @@ void AvpnEngineQml::writeTunnelWatchPlan(const char *why, const QString &leftNod
     in.configFetchedMs = avpn::ConfigStore::configReceivedAtMs();
     in.watch = watch;
     in.watchSwitch = featureEnabled(QStringLiteral("ios_tunnel_watch_switch"), false);
-    in.bgArm = featureEnabled(QStringLiteral("ios_on_demand_bg_arm"), false);
+    in.bgArm = IosController::Instance()->survivalSwitch(featureEnabled(QStringLiteral("ios_on_demand_bg_arm"), false));
     in.poolRevision = m_engine.poolRevision();
     in.engineTransportMode = avpn::transportModeToString(m_engine.transportMode());
     in.pinNodeId = m_engine.pinnedNodeId();
@@ -4771,7 +4784,8 @@ void AvpnEngineQml::setupTunnelWatchResume()
     // In the background, with the arming flag on and nothing of ours in flight (the restart guard does not
     // hold), the app is awake only for the On-Demand arming.
     ops.backgroundArmOnly = [this] {
-        return m_hiddenSeen && featureEnabled(QStringLiteral("ios_on_demand_bg_arm"), false) && !m_restartGuard.held();
+        return m_hiddenSeen && IosController::Instance()->survivalSwitch(featureEnabled(QStringLiteral("ios_on_demand_bg_arm"), false))
+            && !m_restartGuard.held();
     };
     ops.nowMs = [] { return QDateTime::currentMSecsSinceEpoch(); };
     ops.timeoutMs = [] { return qint64(avpn::iosTwResumeWaitMsTuned()); };
@@ -4928,6 +4942,7 @@ void AvpnEngineQml::onAndroidDataStall(qint64 stallSec, qint64 measuredAtMs)
 bool AvpnEngineQml::tunnelWatchFrozen(const char *site)
 {
 #ifdef Q_OS_IOS
+    if (IosController::Instance()->survivalRecovering()) return true;
     return m_watchResume && m_watchResume->held(site, m_lastTransitionTickMs, m_transitionTimer.interval());
 #else
     Q_UNUSED(site);
@@ -4973,6 +4988,10 @@ void AvpnEngineQml::onTunnelEngineDown()
     in.tunnelConnected = m_lastTunnelState == Vpn::Connected;
     if (!avpn::decideEngineDownRestart(in))
         return;
+    if (IosController::Instance()->survivalSession()) {
+        adoptNativeIdentity();
+        if (!IosController::Instance()->claimTerminalHold()) return;
+    }
     reliabilityEvent(QStringLiteral("extension_engine_down node=%1 -> restart").arg(m_engine.currentNodeId()));
     m_needsRestart = true;
     m_restartRequestedMs = QDateTime::currentMSecsSinceEpoch();
@@ -5109,6 +5128,12 @@ void AvpnEngineQml::adoptNativeIdentity()
 // true = движок принял факт «подключено» (адопт выполнен).
 bool AvpnEngineQml::tryAdoptObservedTunnel(const char *why, bool ourStopPending)
 {
+#ifdef Q_OS_IOS
+    if (IosController::Instance()->survivalSession()) {
+        const auto action = Avpn_currentIntent().value("action").toString();
+        if (action == "off" || action == "pause" || (m_userIntentKnown && !m_wantConnected)) return false;
+    } else
+#endif
     if (!avpn::TuningStore::flag(QStringLiteral("adopt_live_tunnel")))
         return false;
 #if defined(Q_OS_IOS) || defined(MACOS_NE)
@@ -7034,6 +7059,11 @@ void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnSto
         ++m_verifyEpoch; // AVPN awg31-xray-v1: верификация xray старой сессии отменена
     {
         const QString pinBefore = m_engine.pinnedNodeId();
+#ifdef Q_OS_IOS
+        // Cancel even an adopted leg still checking. A path failure would start the next leg.
+        if (avpn::waitForIosRestore(IosController::Instance()->waitingForSystem(), m_wantConnected, m_paused, m_needsRestart))
+            m_engine.requestStop();
+#endif
         m_engine.onTunnelDisconnected();
         // 5.1.109 (R7e): the engine applied a deferred pool body between the runtimes of its own switch
         // (GAP-1) - the same post-processing as applyPendingReseed: RTT view and the pin (a pin the mode
@@ -7089,6 +7119,12 @@ void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnSto
                                                          /*terminalState=*/true, /*tunnelStarts=*/false);
         const LossClass loss = classifyLoss(weAreOperating, engineStillSwitching ? est : engineStateBefore,
                                             interrupted, componentLost, uplinkUp());
+#ifdef Q_OS_IOS
+        if (s == Vpn::Disconnected && avpn::waitForIosRestore(IosController::Instance()->waitingForSystem(),
+                                                               m_wantConnected, m_paused, m_needsRestart)) {
+            reliabilityEvent(QStringLiteral("waiting_for_on_demand"));
+        } else
+#endif
         if (loss == LossClass::External) {
             m_wantConnected = false;
             // U10: кто снял намерение. Review of 136: our own native stop of a dead adopted session.
@@ -7611,6 +7647,9 @@ void AvpnEngineQml::noteUserStart()
         Avpn_recordGuiIntent(true);
 #else
     Avpn_recordGuiIntent(true);
+#ifdef Q_OS_IOS
+    IosController::Instance()->supersedeSystemWait();
+#endif
 #endif
     m_userIntentKnown = true;
     // AVPN (Task 7): явный start() выходит из паузы (пользователь сам поднял VPN).
@@ -7703,6 +7742,11 @@ void AvpnEngineQml::stop()
     const avpn::ExactRowRequest cancelledRow = m_exactReq;
     noteIntentChange(); // AVPN Scanner
 #ifndef Q_OS_WIN
+#ifdef Q_OS_IOS
+    if (IosController::Instance()->survivalSession()) {
+        if (!Avpn_recordSurvivalStop(false)) reliabilityEvent(QStringLiteral("off_intent_write_failed"));
+    } else
+#endif
     Avpn_recordGuiIntent(false);
 #endif
     m_userIntentKnown = true;
@@ -7745,6 +7789,10 @@ void AvpnEngineQml::stop()
         guardedStop("user");
         return;
     }
+#ifdef Q_OS_IOS
+    if (m_lastTunnelState == Vpn::Disconnected && IosController::Instance()->survivalSession())
+        IosController::Instance()->disconnectVpn();
+#endif
     reconcile();
     // как в start(): направление (stopping) сменилось сразу, даже если reconcile ранне-вышел
     // (отмена недоехавшего коннекта) — эмитим, чтобы орб мгновенно перестал показывать Connecting. // AVPN
@@ -7775,6 +7823,10 @@ void AvpnEngineQml::reconcile()
         return;          // во время авто-паузы туннель ведёт pause-логика — не вмешиваемся
     if (m_opInFlight)
         return;          // операция в полёте — ждём терминального колбэка (debounce, анти-шторм)
+#ifdef Q_OS_IOS
+    if (avpn::waitForIosRestore(IosController::Instance()->waitingForSystem(), m_wantConnected, m_paused, m_needsRestart))
+        return;
+#endif
     // AVPN (ревью 2026-07-11, гонка «двойной up»): движок ведёт СВОЙ внутренний двухфазный свитч
     // (failover onDead → requestSwitch → down() → на Disconnected continuePendingSwitch → up()),
     // state=Switching держится до Connected/Error. Терминальный Disconnected от down() уже снял
@@ -10275,6 +10327,9 @@ bool AvpnEngineQml::unnamedProviderSession() const
 
 void AvpnEngineQml::startDataPathVerification()
 {
+#ifdef Q_OS_IOS
+    if (IosController::Instance()->survivalRecovering()) return;
+#endif
     // AVPN (24.11.2026, cause F): a raised path is not checked while the system is not fully awake (24.11: a check
     // begun in the second the Mac slept stayed "checking" for 1004 s and was decided in a dark wake). The attempt owner
     // marked the check void and runs it again on the awake edge (AttemptOwner.h "System asleep"): its rerun comes back
@@ -11571,6 +11626,13 @@ void AvpnEngineQml::pauseForShopping(int seconds)
     m_wasConnected = avpn::isTunnelUpStateName(st);
 
     m_paused = true;
+#ifdef Q_OS_IOS
+    if (IosController::Instance()->survivalSession()) {
+        m_wasConnected |= IosController::Instance()->waitingForSystem();
+        if (!Avpn_recordSurvivalStop(true)) reliabilityEvent(QStringLiteral("pause_intent_write_failed"));
+        if (m_lastTunnelState == Vpn::Disconnected) IosController::Instance()->disconnectVpn();
+    }
+#endif
     // Реально опускаем туннель: на паузе utun-детект ДОЛЖЕН показывать туннель опущенным (трафик
     // покупки идёт мимо VPN). AVPN (аудит N7): через guardedStop() — та же последовательность
     // (healthTimer.stop + requestStop + down), но с Op::Stopping/opInFlight/watchdog, т.е. внутри
@@ -11590,6 +11652,9 @@ void AvpnEngineQml::resumeFromPause()
     m_paused = false;
     // Поднимаем туннель обратно только если до паузы он был активен. Иначе — просто снимаем флаг.
     if (m_wasConnected) {
+#ifdef Q_OS_IOS
+        if (IosController::Instance()->survivalSession()) Avpn_recordGuiIntent(true);
+#endif
         m_wantConnected = true;
         reconcile();
     }

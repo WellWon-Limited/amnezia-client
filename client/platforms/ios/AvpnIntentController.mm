@@ -113,16 +113,25 @@ void Avpn_ackIntentAction(const QString &generation)
         writeRecord(record, @"TribeIntentState.json");
     }
 }
-extern "C" void Avpn_recordGuiIntent(bool enabled)
+static bool recordGuiAction(NSString *action)
 {
     @autoreleasepool {
         SharedLock lock;
-        if (lock.fd < 0) return;
+        if (lock.fd < 0) return false;
         NSString *generation = [[NSUUID UUID] UUIDString];
-        writeRecord(@{@"schema_version": @1, @"generation": generation, @"ack_generation": generation,
-                      @"source": @"gui", @"action": enabled ? @"resume" : @"off", @"applied": @YES,
+        return writeRecord(@{@"schema_version": @1, @"generation": generation, @"ack_generation": generation,
+                      @"source": @"gui", @"action": action, @"applied": @YES,
                       @"created_ms": @((long long)([[NSDate date] timeIntervalSince1970] * 1000))}, @"TribeIntentState.json");
     }
+}
+extern "C" void Avpn_recordGuiIntent(bool enabled)
+{
+    recordGuiAction(enabled ? @"resume" : @"off");
+}
+
+bool Avpn_recordSurvivalStop(bool pause)
+{
+    return recordGuiAction(pause ? @"pause" : @"off");
 }
 
 extern "C" void Avpn_consumeIntentFlags(void)

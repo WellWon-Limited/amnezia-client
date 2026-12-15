@@ -602,7 +602,8 @@ has "$setup" 'ops.watchFlag = \[this\] { return featureEnabled(QStringLiteral("i
     || bad "A5: the hand-over reads features.ios_tunnel_watch, default false"
 has "$setup" 'ops.nodeScanFlag = \[this\] { return featureEnabled(QStringLiteral("node_scan"), false); };' \
     || bad "A5: the hand-over reads features.node_scan, default false"
-has "$setup" 'return m_hiddenSeen && featureEnabled(QStringLiteral("ios_on_demand_bg_arm"), false) && !m_restartGuard.held();' \
+has "$setup" 'return m_hiddenSeen && IosController::Instance()->survivalSwitch(featureEnabled(QStringLiteral("ios_on_demand_bg_arm"), false))' \
+    && has "$setup" '&& !m_restartGuard.held();' \
     || bad "A5: the background hold is: in the background, the arming flag on, nothing of ours in flight"
 has "$ctor" 'beginTunnelWatchFreeze\|noteAppForeground' && bad "A5: a return to the screen needs no call of its own (a thaw is recognised by the overdue tick)"
 

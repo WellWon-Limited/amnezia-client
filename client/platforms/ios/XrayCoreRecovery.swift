@@ -152,6 +152,18 @@ enum XrayStartOutcome {
 }
 
 enum XrayCoreRecovery {
+    static func survival(_ metadata: [String: Any]) -> Bool {
+        keepTunnel(metadata: metadata) && (metadata["survival_version"] as? NSNumber)?.intValue == 1
+    }
+
+    static func startAllowed(_ metadata: [String: Any], _ intent: [String: Any]) -> Bool {
+        guard survival(metadata) else { return true }
+        guard let original = metadata["survival_intent"] as? String, !original.isEmpty,
+              let current = intent["generation"] as? String, !current.isEmpty,
+              let action = intent["action"] as? String else { return false }
+        return action == "resume" || (current == original && action != "off" && action != "pause")
+    }
+
     /// The profile's key: an own Xray session whose extension keeps the tunnel. A provider session never qualifies,
     /// whatever its metadata says.
     static func keepTunnel(metadata: [String: Any]) -> Bool {

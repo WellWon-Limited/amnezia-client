@@ -236,6 +236,15 @@ has "$(sbody "$XR" 'func handleXrayStatusMessage(completionHandler: ((Data?) -> 
 has "$(sbody "$RECP" 'func xrayEngineDownReply() -> Data? {')" 'guard xrayKeepTunnel, xrayRecovery.engineDown else { return nil }' \
     || bad "P8: engine_down is told only by a keep-tunnel session whose core is down"
 
+before "$start" 'guard tribeStartSource != nil || survivalStartAllowed' 'let tunnel = xrayBeginRecoverySession()' \
+    || bad "survival: stale OS start must be refused"
+before "$tun" 'guard self?.survivalStartAllowed' 'self?.xrayRuntimeSession.enterHev(' \
+    || bad "survival: check intent again before forwarding"
+hold="$(sbody "$RECP" 'func xrayHoldNetworkSettings()')"
+has "$hold" 'NEIPv4Route.default()' && has "$hold" 'NEIPv6Route.default()' && has "$hold" 'NEDNSSettings(' \
+    && ! has "$hold" 'excludedRoutes' && has "$(code "$RECP")" 'let settings = self.xrayHoldNetworkSettings()' \
+    || bad "survival: hold needs full capture"
+
 # ---- P9 (build 147, review F3) ----
 before "$sx" 'UpstreamOsStart.decide(startSource: tribeStartSource, plan: upstreamPlan) == .refuse' 'beginUpstreamMeter(upstreamPlan)' \
     || bad "P9: a provider profile started by iOS is refused before the meter (and the renewer slot) opens"

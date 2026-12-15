@@ -620,6 +620,12 @@ extension PacketTunnelProvider {
             core["last_start_failure"] = failure
         }
         var response = xrayRuntimeSession.payload(core: core) // AVPN (upstream nodes): var for the upstream status
+        // AVPN: identify the runtime even before the first failure.
+        if var m = survivalMetadata {
+            m["configuration_generation"] = m["generation"]
+            m["generation"] = tribeRuntimeGeneration
+            response["session_metadata"] = m
+        }
         appendUpstreamStatus(to: &response) // AVPN (upstream nodes): contract section 5
         completionHandler(try? JSONSerialization.data(withJSONObject: response, options: []))
     }
@@ -937,7 +943,9 @@ extension PacketTunnelProvider {
                 }
                 // AVPN (review R43 F2): a stop may have come after the queueing. Under the session's lock (the one its
                 // generation move takes): a stopped generation neither answers success nor attaches nor runs hev.
-                guard self?.xrayRuntimeSession.enterHev(generation: sessionGeneration, run: run) == true else {
+                // AVPN: OFF may have landed during settings, core startup or the wait for hev.
+                guard self?.survivalStartAllowed == true,
+                      self?.xrayRuntimeSession.enterHev(generation: sessionGeneration, run: run) == true else {
                     XrayHevRuns.shared.exit(run)
                     completionHandler(XrayErrors.supersededSession)
                     return

@@ -1224,6 +1224,23 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
 
+    {
+        ServiceEngine eng;
+        FakeTunnel tun;
+        eng.setTunnel(&tun);
+        QString err;
+        CHECK(eng.loadSubscription(subJson3(7), err));
+        CHECK(eng.connect(err));
+        CHECK(eng.onTunnelConnected() && eng.verifySucceeded());
+        for (int i = 0; i < 2; ++i) {
+            CHECK(waitForIosRestore(true, true, false, false));
+            eng.requestStop();
+            eng.onTunnelDisconnected();
+            CHECK(eng.adoptTunnelConnected("9:xray", "xray", "example:443"));
+            CHECK(eng.isVerifying());
+            CHECK(tun.upCalls == 1 && tun.downCalls == 0);
+        }
+    }
     windowsIntentScenarios();
     ownStopJoinScenarios();
 

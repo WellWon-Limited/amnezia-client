@@ -18,7 +18,7 @@ int main(int argc, char **argv)
         "probe_targets": [{"target":"telegram","kind":"tcp","host":"web.telegram.org","port":443,"interval_s":60}],
         "subscription_refresh_interval_s": 43200,
         "edges": ["https://api.tribevpn.com","https://vpn.wellwon.hk"],
-        "features": {"support_chat": true, "xray": false},
+        "features": {"support_chat": true, "xray": false, "ios_session_survival": true},
         "urls": {"cabinet":"https://tribevpn.com/account"},
         "numbers": {"edge_fail_threshold": 3},
         "lists": {"bench_http_ru": ["https://ya.ru"]},
@@ -28,6 +28,7 @@ int main(int argc, char **argv)
     avpn::RemoteConfig c;
     QString err;
     CHECK(avpn::parseConfig(full, c, err), "full parses");
+    CHECK(avpn::featureFlag(c, "ios_session_survival", false), "signed survival feature");
     CHECK(c.valid, "valid flag set");
     CHECK(c.minAppVersion.value("ios") == "5.1.0", "min ios");
     CHECK(c.recommendedVersion.value("ios") == "5.2.0", "recommended ios");

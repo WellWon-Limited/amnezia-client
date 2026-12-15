@@ -221,6 +221,7 @@ private enum FakeError: Error, Equatable { case transient, unreadable, supersede
 private final class FakeCore: @unchecked Sendable {
     let engine = XrayCoreRecoveryEngine()
     let queue = DispatchQueue(label: "test.recovery")
+    var captures = 0
     private let lock = NSLock()
     private var clock: TimeInterval = 1000
     private var scheduled: [(delay: TimeInterval, item: DispatchWorkItem)] = []
@@ -284,7 +285,7 @@ private final class FakeCore: @unchecked Sendable {
             after: { [self] delay, item in lock.lock(); scheduled.append((delay, item)); lock.unlock() },
             record: { [self] event, fields in lock.lock(); records.append((event, fields)); lock.unlock() },
             log: { _ in },
-            queue: queue)
+            queue: queue, captureHold: { [self] in captures += 1 })
     }
 
     func fail(next errors: [Error?]) { lock.lock(); results = errors; lock.unlock() }
@@ -425,6 +426,16 @@ private func testEngineFaultAndBackoff() {
 }
 
 private func testEngineHoldAndGate() {
+    let own: [String: Any] = ["keep_tunnel": 1, "survival_version": 1, "survival_intent": "a"]
+    expect(XrayCoreRecovery.survival(own), "versioned own session")
+    var provider = own
+    provider["upstream"] = 1
+    expect(!XrayCoreRecovery.survival(provider), "provider veto")
+    for action in ["off", "pause"] {
+        expect(!XrayCoreRecovery.startAllowed(own, ["generation": "b", "action": action]), "later stop")
+    }
+    expect(XrayCoreRecovery.startAllowed(own, ["generation": "c", "action": "resume"]), "new resume")
+    expect(!XrayCoreRecovery.startAllowed(own, [:]), "unknown shared intent")
     // T2: a restart refused for a reason a retry cannot change -> hold. Review F5: after it a fired timer, an uplink
     // change and a usable path give ZERO core starts.
     do {
@@ -435,6 +446,7 @@ private func testEngineHoldAndGate() {
         c.drain()
         c.fireLast()                                                    // the scheduled attempt: unreadable -> hold
         expect(c.engine.held && c.engine.engineDown && c.starts == 2, "hold after the deterministic failure (starts \(c.starts))")
+        expect(c.captures == 1, "terminal hold replaces split settings")
         expect(c.count("xray_core_recovery", "result", "hold") == 1, "the hold is journaled once")
         let stopsAtHold = c.stops
         expect(stopsAtHold >= 3, "the core is stopped on the way into hold")
