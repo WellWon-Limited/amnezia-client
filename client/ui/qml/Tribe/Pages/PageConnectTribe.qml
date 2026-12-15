@@ -1228,8 +1228,8 @@ PageType {
                         }
                     }
                 }
-                // Слева имя, под ним бейдж протокола и мелкая подпись («Авто» / статус без узла);
-                // справа компактный кластер: ONLINE вплотную к палочкам (сверху) и мс (снизу). // AVPN
+                // AVPN: The left side shows the name above the badges or the status when no node is selected.
+                // ONLINE follows the protocol. The right column holds the bars above the latency.
                 // Владелец, тест 5.1.102 (2026-11-05): строки «IP: …» больше нет; «данные идут» — бейдж
                 // ONLINE. 5.1.108: протокол переехал под имя и виден до подключения (shownProto),
                 // ONLINE — по свойству движка dataFlowing (живая проба через туннель или whoami works).
@@ -1253,27 +1253,42 @@ PageType {
                                                  infoCol.dead, Number(TribeEngine.liveRttMs), Number(TribeEngine.liveBars),
                                                  root.curNode.measuredRttMs === undefined ? -1 : Number(root.curNode.measuredRttMs))
                         : ({ ms: -1, bars: -1, failed: false })
-                    readonly property real cellH: Theme.badge.height
+                    // Reserve three digits even before the first measurement.
+                    TextMetrics {
+                        id: msMetrics
+                        font.family: Theme.font.mono
+                        font.pixelSize: Theme.font.micro
+                        text: "999" + qsTr(" мс")
+                    }
+                    TextMetrics {
+                        id: minNameMetrics
+                        font.family: Theme.font.display
+                        font.weight: Theme.font.wBold
+                        font.pixelSize: Theme.font.bodyS
+                        text: nodeName.text
+                    }
 
                     Item {
                         id: cluster
                         anchors.right: parent.right
                         anchors.top: textCol.top
                         width: sigCol.visible ? sigCol.width : 0
-                        height: nodeName.height
+                        height: sigCol.visible ? sigCol.implicitHeight : 0
 
-                        Row {
+                        Column {
                             id: sigCol
                             visible: infoCol.sig
                             anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
-                            layoutDirection: Qt.RightToLeft
-                            spacing: Theme.space.sm
+                            width: Math.max(topBars.width, Math.ceil(msMetrics.advanceWidth),
+                                            msText.visible ? msText.implicitWidth : 0)
+                            spacing: Theme.badge.stackGap
                             Item {
-                                width: topBars.width; height: infoCol.cellH
+                                width: sigCol.width
+                                // Keep the bars on the first line even when the name wraps.
+                                height: nodeName.height / Math.max(1, nodeName.lineCount)
                                 LoadBars {
                                     id: topBars
-                                    anchors.right: parent.right
+                                    anchors.horizontalCenter: parent.horizontalCenter
                                     // owner 02.12: the bars stand on the base line of their cell, as in every list
                                     anchors.bottom: parent.bottom
                                     // мёртвая связь → красные; своя нода — живая проба (мин. 1), провайдерская —
@@ -1283,11 +1298,11 @@ PageType {
                                 }
                             }
                             Item {
-                                width: msText.visible ? msText.implicitWidth : 0; height: infoCol.cellH
+                                width: sigCol.width; height: Theme.badge.heightSmall
                                 // число мс — виден, когда проба дошла. // AVPN
                                 Text {
                                     id: msText
-                                    anchors.right: parent.right
+                                    anchors.horizontalCenter: parent.horizontalCenter
                                     anchors.verticalCenter: parent.verticalCenter
                                     visible: Number(infoCol.fig.ms) >= 0
                                     text: Number(infoCol.fig.ms) + qsTr(" мс")
@@ -1333,7 +1348,7 @@ PageType {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.rightMargin: scanHint.visible ? scanHint.width + Theme.space.md : 0
-                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.top: parent.top
                         spacing: Theme.badge.stackGap
                         Text {
                             id: nodeName
@@ -1344,38 +1359,39 @@ PageType {
                                   : !root.subLoadedNow ? (root.subOfflineNow ? qsTr("Нет связи с Tribe")
                                                                              : qsTr("Загружаем серверы…"))
                                   : qsTr("Умный выбор сервера")
-                            color: "white"; elide: Text.ElideRight
+                            color: "white"
                             // the tag and the bars are on this line: a long name steps down to the body size before it is
-                            // cut (device round 13, B1: «Великобритани…»); it is elided only when it is truly too long
-                            fontSizeMode: Text.HorizontalFit
+                            // cut (device round 13, B1: «Великобритани…»); a name that does not fit even at the body size wraps
+                            // onto a second line at the full heading size instead of being cut (owner rule: no cut text on Home)
+                            readonly property bool needsWrap: minNameMetrics.advanceWidth > nodeName.width
+                            fontSizeMode: needsWrap ? Text.FixedSize : Text.HorizontalFit
+                            wrapMode: needsWrap ? Text.Wrap : Text.NoWrap
                             minimumPixelSize: Theme.font.bodyS
                             font.family: Theme.font.display; font.pixelSize: Theme.font.h3; font.weight: Theme.font.wBold
                         }
                         // Вторая строка: бейдж протокола (5.1.108 — под именем, до подключения тоже) и
                         // мелкая подпись. AVPN (реш. владельца 2026-09-02): «Авто» — только когда сервер
                         // выбрал движок, тем же кеглем/цветом, что мс; без узла — статус подбора.
-                        Row {
+                        Flow {
                             id: subRow
                             // The badge's own condition, read by the badge and by this row: a child's `visible` is its
                             // EFFECTIVE visibility (it includes this row's), so the row reading it was a binding loop
                             // that also kept the row hidden when the protocol came after it (android1 D3, shot 29)
                             readonly property bool hasProto: root.shownProto.length > 0
-                            // AVPN two tiers (owner 02.12): one badge row under the name - [Premium] [protocol] [ONLINE],
-                            // small badges so the row fits beside the signal; no «Авто» caption
+                            // AVPN two tiers (owner 02.12): keep [Premium] [protocol] [ONLINE] in order, without an Auto caption.
+                            // Wrap whole badges to the left of the signal. Flow uses the same gap on both axes.
                             readonly property bool premium: root.curNode.hasNode && root.curNode.premium === true
-                            width: parent.width
+                            width: nodeName.width
                             visible: hasProto || premium || root.dataFlowingNow || subText.text.length > 0
                             spacing: Theme.space.sm
                             TribePremiumBadge {
                                 id: premiumBadge
                                 small: true
-                                anchors.verticalCenter: parent.verticalCenter
                                 visible: subRow.premium
                             }
                             TribeLabelBadge {
                                 id: protoBadge
                                 small: true
-                                anchors.verticalCenter: parent.verticalCenter
                                 visible: subRow.hasProto
                                 readonly property bool xray: root.shownProto === "xray"
                                 // AVPN upstream nodes: a provider profile is Xray, not necessarily Reality -
@@ -1391,7 +1407,6 @@ PageType {
                             TribeLabelBadge {
                                 id: onlineBadge
                                 small: true
-                                anchors.verticalCenter: parent.verticalCenter
                                 visible: root.dataFlowingNow
                                 label: qsTr("ONLINE")
                                 fg: Theme.color.connected
@@ -1399,10 +1414,10 @@ PageType {
                             }
                             Text {
                                 id: subText
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: subRow.width - (subRow.hasProto ? protoBadge.width + subRow.spacing : 0)
-                                                    - (premiumBadge.visible ? premiumBadge.width + subRow.spacing : 0)
-                                                    - (onlineBadge.visible ? onlineBadge.width + subRow.spacing : 0)
+                                // With a protocol, let the caption move to its own line before eliding it.
+                                width: subRow.hasProto ? Math.min(implicitWidth, subRow.width) : subRow.width
+                                height: Math.max(implicitHeight, Theme.badge.heightSmall)
+                                verticalAlignment: Text.AlignVCenter
                                 visible: text.length > 0
                                 elide: Text.ElideRight
                                 // owner 02.12 (plan 18.6): no «Авто» under the server's name
@@ -1416,20 +1431,21 @@ PageType {
                                 font.family: Theme.font.mono; font.pixelSize: Theme.font.micro
                             }
                         }
-                        // The chosen server does not answer on this network (no node connected): the line has the whole text column
-                        // under the badge, not what the badge leaves on its row (device round 13, B3: «в этой сети не отве…»)
+                        // The chosen server does not answer on this network: the line has the whole text column under the badge,
+                        // not what the badge leaves on its row (device round 13, B3: «в этой сети не отве…»); without badges it
+                        // keeps clear of the signal column, and it wraps rather than being cut
                         Text {
-                            width: parent.width
+                            width: subRow.visible ? parent.width : nodeName.width
                             visible: root.curNode.hasNode && !(root.curNode.auto === true && !root.choiceElsewhere) && root.choiceFailsHere
                             text: qsTr("в этой сети не отвечает")
                             textFormat: Text.PlainText
-                            elide: Text.ElideRight
+                            wrapMode: Text.Wrap
                             color: root.slate500
                             font.family: Theme.font.mono; font.pixelSize: Theme.font.micro
                         }
                         // Let the card grow to show the full fallback warning below the badges.
                         Text {
-                            width: subRow.visible ? infoCol.width : parent.width
+                            width: subRow.visible ? infoCol.width : nodeName.width
                             visible: root.choiceElsewhere
                             text: qsTr("%1 в этой сети не отвечает").arg(String(root.curNode.choiceName || ""))
                             textFormat: Text.PlainText
