@@ -67,6 +67,9 @@ foreach(name IN ITEMS path_integration engine_reliability)
     target_link_libraries(${name} PRIVATE engine_checks)
 endforeach()
 
+if(WIN32)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/../gate/runtime.cmake")
+endif()
 set(check_args_scan_vectors --dir "${tests}/vectors")
 foreach(name IN ITEMS windows_recovery attempt_churn crash_guard restart_guard node_ranking
         path_engine network_key_physical uplink_known_down desktop_awg_stats win_app_path

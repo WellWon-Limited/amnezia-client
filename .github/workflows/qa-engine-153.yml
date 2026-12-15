@@ -2,7 +2,7 @@ name: Windows 153 scanner and connection checks
 on:
   push:
     branches: [qa/win153-836]
-    paths: ['qa/win153/core/**', 'qa/win153/dns/**', '.github/workflows/qa-engine-153.yml']
+    paths: ['qa/win153/core/**', 'qa/win153/gate/runtime.cmake', 'qa/win153/dns/**', '.github/workflows/qa-engine-153.yml']
 permissions:
   contents: read
 jobs:
@@ -40,7 +40,9 @@ jobs:
         if: always() && env.CMAKE_PREFIX_PATH != ''
         shell: cmd
         run: |
-          vcpkg install zlib:x64-windows openssl:x64-windows || exit /b 1
+          set "OPENSSL_ROOT_DIR=C:\Program Files\OpenSSL"
+          set "PATH=%OPENSSL_ROOT_DIR%\bin;%PATH%"
+          vcpkg install zlib:x64-windows || exit /b 1
           cmake -S qa/win153/core -B build/core -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_FACADE=ON "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_INSTALLATION_ROOT%/scripts/buildsystems/vcpkg.cmake" || exit /b 1
           cmake --build build/core --parallel 3 -- -k 0
           set buildExit=%ERRORLEVEL%
