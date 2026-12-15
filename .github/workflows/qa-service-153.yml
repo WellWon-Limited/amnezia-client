@@ -42,7 +42,9 @@ jobs:
           ./qa/win153/install/tray.ps1 -PrepareOnly
       - name: Install, start and stop the actual GUI, restart and quit from the tray
         shell: powershell
-        run: ./qa/win153/install/tray.ps1
+        run: |
+          ./qa/win153/service/setup.ps1
+          ./qa/win153/install/tray.ps1 -AlreadyInstalled
       - name: Record service state after tray exit
         shell: pwsh
         run: sc.exe queryex Tribe-service
@@ -65,8 +67,6 @@ jobs:
         run: |
           cmake -S qa/win153/service -B build/probe -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
           cmake --build build/probe --parallel 3 || exit /b 1
-          sc.exe queryex Tribe-service
-          powershell -NoProfile -Command "if ((Get-Service Tribe-service).Status -eq 'Stopped') { Write-Host 'Unexpected stop before IPC, diagnostic restart'; Start-Service Tribe-service; Start-Sleep 3 }"
           sc.exe queryex Tribe-service
           ctest --test-dir build/probe -V --no-tests=error || exit /b 1
       - name: Check service and any crashes after scanning
