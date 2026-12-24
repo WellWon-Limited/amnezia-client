@@ -10,6 +10,8 @@
 #include "../HealthLoop.h"
 #include "../ServiceEngine.h"
 #include "../RestoreAfterUpdate.h"
+#include "../ConnectTunables.h"
+#include "../SystemAwake.h"
 #include "core/utils/errorCodes.h"
 #include "core/utils/serverConfigUtils.h"
 #include <QPointer>
@@ -26,6 +28,21 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <type_traits>
+#include <vector>
+
+namespace avpn {
+// What the facade asks the uplink monitor besides uplinkUp(): authoritative (macOS) or a fallback (Windows).
+struct UplinkMonitor {
+    bool strict = true;
+    static UplinkMonitor *instance()
+    {
+        static UplinkMonitor m;
+        return &m;
+    }
+    bool authoritative() const { return strict; }
+};
+} // namespace avpn
 
 using namespace avpn;
 
@@ -1220,12 +1237,17 @@ static void ownStopJoinScenarios()
     }
 }
 
+#include "wake_facade_sim.h" // the wake probe of the facade: WakeSim, wakeScenarios, macWakeScenarios
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
 
     windowsIntentScenarios();
     ownStopJoinScenarios();
+    wakeScenarios<MacWake>();
+    wakeScenarios<WindowsWake>();
+    macWakeScenarios();
 
     // --- AVPN Scanner, review F4: VPN off -> row tap -> connect() on the tapped node ---
     {

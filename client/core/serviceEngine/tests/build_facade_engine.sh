@@ -111,6 +111,45 @@ assert '"disconnectFromVpn"' in exit_body
 assert not re.search(r"disconnectRequested|Avpn_recordGuiIntent|\bstop\(", exit_body)
 PY
 
+# The wake path of the facade (CONNECT-INVARIANTS §18) as each desktop compiles it: the production handlers and the code
+# they meet (the tick, the uplink and reachability hooks, reconcile, the stop, the judgement of an attempt's result) for
+# the simulation in wake_facade_sim.h.
+sed -E '/^[[:space:]]*#[[:space:]]*include/d' "$SRC/AvpnEngineQml.cpp" |
+  clang++ -E -P -x c++ -DQ_OS_MACOS -DAVPN_ENGINE_ENABLED -DAMNEZIA_DESKTOP - > "$SHIM/facade_macos"
+python3 - "$SHIM" <<'PY'
+import sys
+from pathlib import Path
+src = Path(sys.argv[1])
+common = ["void daemonWakeEvent", "void onDaemonWakeup", "void onDaemonNetworkChanged", "void wakeLivenessProbe",
+          "bool holdWakeProbeForUplink", "void wakeProbeUplinkBack", "void endWakeProbeChain", "void wakeTunnelDead",
+          "void wakeKick", "bool wakeProbeEngineLive", "bool syncAttempt", "void giveUpAttempt", "void settleOperation",
+          "void noteIntentChange", "void reconcile", "void guardedStop", "void stop"]
+systems = {"macos": ("facade_macos", ["bool noteSleepSignal", "bool heldBySystemSleep", "void enterSystemSleep",
+                                      "void leaveSystemSleep"]),
+           "windows": ("facade", ["void stopSession"])}
+for system, (file, extra) in systems.items():
+    code = (src / file).read_text()
+    def cut(start, end):
+        return code.split(start, 1)[1].split(end, 1)[0]
+    with (src / ("wake_" + system + ".inc")).open("w") as out:
+        for name in common + extra:
+            kind, method = name.split()
+            signature = kind + " AvpnEngineQml::" + method + "("
+            assert code.count(signature) == 1, signature
+            start = code.index(signature)
+            line = code[start:code.index("\n", start)]
+            text = line if line.endswith("}") else code[start:code.index("\n}", start) + 2]
+            print(text.replace("AvpnEngineQml::", "", 1), file=out)
+        print("void transitionTick() { m_engine.attemptTick();",
+              cut("m_engine.attemptTick();", "});\n    m_transitionTimer.start();"), "}", file=out)
+        print("void onUplinkChanged(bool up) {",
+              cut("&avpn::UplinkMonitor::changed, this, [this](bool up) {",
+                  "});\n    connect(m_conn, &VpnConnection::daemonLost"), "}", file=out)
+        print("void onReachability(QNetworkInformation::Reachability r) {",
+              cut("[this](QNetworkInformation::Reachability r) {",
+                  "});\n            connect(ni, &QNetworkInformation::transportMediumChanged"), "}", file=out)
+PY
+
 clang++ -std=c++17 -fPIC -include arm_acle.h \
   -I"$SHIM" \
   -I"$QT/include" -I"$QT/include/QtCore" -I"$QT/include/QtNetwork" \

@@ -263,6 +263,41 @@ static void wakeEvaluationRule()
                 }
 }
 
+// The schedule of a probe chain: after a sleep longer than the session's lifetime one probe decides, only with the
+// uplink up; every other entry (-1) and every shorter sleep keep the schedule of before.
+static void wakeProbePlanTable()
+{
+    for (const int tunedNow : { 0, 2, 5 }) {
+        for (const qint64 asleepS : { qint64(-1), qint64(0), qint64(179) }) {
+            const WakeProbePlan p = wakeProbePlan(asleepS);
+            CHECK(p.timeoutMs == 4000 && !p.needUplink && wakeProbeRetries(p, tunedNow) == tunedNow);
+        }
+        for (const qint64 asleepS : { qint64(180), qint64(7200) }) {
+            const WakeProbePlan p = wakeProbePlan(asleepS);
+            CHECK(p.timeoutMs == 2500 && p.needUplink && wakeProbeRetries(p, tunedNow) == 0);
+        }
+    }
+}
+
+// Who acts on the verdict "dead", all 16 inputs: an attempt in flight decides itself; the engine recovers a session its
+// owner holds unless it is an exact server or a tunnel adopted without a protocol; the rest is the facade's restart.
+static void wakeDeadActionTable()
+{
+    int failover = 0, restart = 0, nothing = 0;
+    for (const bool holds : { false, true })
+        for (const bool moving : { false, true })
+            for (const bool exact : { false, true })
+                for (const bool noProto : { false, true }) {
+                    const WakeDead a = wakeDeadAction(holds, moving, exact, noProto);
+                    CHECK(a == (moving ? WakeDead::Nothing
+                                : holds && !exact && !noProto ? WakeDead::EngineFailover : WakeDead::FacadeRestart));
+                    failover += a == WakeDead::EngineFailover;
+                    restart += a == WakeDead::FacadeRestart;
+                    nothing += a == WakeDead::Nothing;
+                }
+    CHECK(failover == 1 && restart == 7 && nothing == 8);
+}
+
 // F1 (review of 558d79086): our wake restart failed before the sleep and waits for the network - pending, tries left,
 // the failed attempt dropped the intent. In a dark wake the network "returns" (QNetworkInformation Online -> wakeKick)
 // and the retry is held. On the awake edge it goes on exactly once; a second proof of the same wake (the service's
@@ -563,6 +598,8 @@ int main(int argc, char **argv)
     appOwnsTheFact();
     killSwitch();
     wakeEvaluationRule();
+    wakeProbePlanTable();
+    wakeDeadActionTable();
     heldWakeRestartResumedOnce();
     lateServiceWakeupThroughOneDecision();
     postedPressIsNoPerson();

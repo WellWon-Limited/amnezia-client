@@ -2312,6 +2312,10 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         // Windows, the NE build) nothing changes here.
         if (avpn::UplinkMonitor::instance()->authoritative())
             syncAttempt();
+#if defined(AMNEZIA_DESKTOP) && !defined(MACOS_NE)
+        if (up)
+            wakeProbeUplinkBack(); // the wake probe that waits for the network (the same settle time as below)
+#endif
         if (!up || !m_wantConnected || !m_waitUplink)
             return;
         // F1: the pending look stays through the 1.5 s the network needs to settle: busy replaces "waiting", so the
@@ -7067,6 +7071,10 @@ void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnSto
     // Round mac-D3: the tunnel starts again - the drop a component loss explained is over (DebugSnapshot.h).
     if (s == Vpn::Preparing || s == Vpn::Connecting || s == Vpn::Connected)
         componentLossExplains(m_componentLost, m_componentLostMs, 0, false, /*tunnelStarts=*/true);
+#if defined(AMNEZIA_DESKTOP) && !defined(MACOS_NE)
+    if (s == Vpn::Disconnected || s == Vpn::Error)
+        endWakeProbeChain(); // whatever step it is at: it was about the tunnel that is gone
+#endif
     const bool liveSessionLost = m_liveSessionPending && (s == Vpn::Disconnected || s == Vpn::Error);
     if (s == Vpn::Connected || s == Vpn::Disconnected || s == Vpn::Error) {
         m_liveSessionPending = false;
@@ -8368,11 +8376,11 @@ void AvpnEngineQml::onDaemonWakeup()
     if (noteSleepSignal(avpn::SleepSignal::ServicePoweredOn))
         return;
 #endif
-    daemonWakeEvent("wakeup");
+    daemonWakeEvent("wakeup", -1);
 }
-void AvpnEngineQml::onDaemonNetworkChanged() { daemonWakeEvent("networkChanged"); }
+void AvpnEngineQml::onDaemonNetworkChanged() { daemonWakeEvent("networkChanged", -1); }
 
-void AvpnEngineQml::daemonWakeEvent(const char *why)
+void AvpnEngineQml::daemonWakeEvent(const char *why, qint64 asleepS)
 {
     // AVPN (24.11.2026, cause F): a BSSID change in a Power Nap dark wake (Wi-Fi associates for seconds with the lid
     // closed) is no reason to probe or restart: nothing passes there. Held; the awake edge looks at the network and the
@@ -8400,7 +8408,12 @@ void AvpnEngineQml::daemonWakeEvent(const char *why)
         return;
     m_wakeProbing = true;
     m_wakeProbeAttempt = 0;                      // новый цикл проб — счётчик повторов с нуля
+    m_wakeProbeHold = 0;
+    m_wakeProbePlan = avpn::wakeProbePlan(asleepS);
     qInfo() << "[wake]" << why << "— probing tunnel liveness";
+    reliabilityEvent(QStringLiteral("wake_probe plan=%1 asleep_s=%2 uplink=%3")
+                         .arg(m_wakeProbePlan.needUplink ? QStringLiteral("long") : QStringLiteral("normal"))
+                         .arg(asleepS).arg(int(uplinkUp())));
     // Сети после сна нужно время (реассоциация Wi-Fi, DHCP) — пробуем чуть отложенно.
     const int epoch = ++m_wakeProbeEpoch; // a sleep before the probe ends this chain (enterSystemSleep)
     QTimer::singleShot(2500, this, [this, epoch]() { wakeLivenessProbe(epoch); });
@@ -8415,11 +8428,14 @@ void AvpnEngineQml::wakeLivenessProbe(int epoch)
         m_wakeProbeAttempt = 0;
         return;
     }
+    // After a long sleep one probe decides (SystemAwake.h wakeProbePlan): it is not sent into a network that is not back.
+    if (holdWakeProbeForUplink())
+        return;
     // Сначала проверка живости, потом рестарт (спека §2.1 шаг 2): HEAD generate_204 ЧЕРЕЗ туннель
     // (full-tunnel — весь трафик в нём). Успех = туннель пережил сон сам (как у ванили его держал
     // демон) → НИЧЕГО не делаем. Async + transferTimeout — никакого nested QEventLoop (§1).
     QNetworkRequest req{QUrl(QStringLiteral("https://connectivitycheck.gstatic.com/generate_204"))};
-    req.setTransferTimeout(4000);
+    req.setTransferTimeout(m_wakeProbePlan.timeoutMs);
     QNetworkReply *r = m_nam->head(req);
     connect(r, &QNetworkReply::finished, this, [this, r, epoch]() {
         r->deleteLater();
@@ -8437,10 +8453,14 @@ void AvpnEngineQml::wakeLivenessProbe(int epoch)
         }
         if (!avpn::liveSessionToProbe(m_wantConnected, m_lastTunnelState == Vpn::Connected, wakeProbeEngineLive()))
             return;                              // за время пробы состояние уехало
+        // ... and its failure is no verdict when the network went away under it: the one probe is sent again.
+        if (holdWakeProbeForUplink())
+            return;
         // AVPN seamless roaming (§23.9): смена BSSID на mesh — секундный провал радио; одна
         // неудачная проба через 2.5 с = ещё не «мёртв». Повторяем пробу (кап
         // numbers.wake_probe_retries, 0 = как раньше) с шагом 4 с и только потом рестарт.
-        if (m_wakeProbeAttempt < avpn::wakeProbeRetriesTuned()) {
+        // After a long sleep there is no retry: the first probe decides (SystemAwake.h wakeProbeRetries).
+        if (m_wakeProbeAttempt < avpn::wakeProbeRetries(m_wakeProbePlan, avpn::wakeProbeRetriesTuned())) {
             ++m_wakeProbeAttempt;
             m_wakeProbing = true;
             qInfo() << "[wake] probe failed — retry" << m_wakeProbeAttempt << "before restart";
@@ -8448,17 +8468,87 @@ void AvpnEngineQml::wakeLivenessProbe(int epoch)
             return;
         }
         m_wakeProbeAttempt = 0;
-        // Мёртв → штатный рестарт ЧЕРЕЗ reconcile (спека §2.1 шаг 3, паттерн pinAndReconcile):
-        // m_needsRestart → guardedStop→Disconnected→guardedStart; m_op взведён → §13-гард
-        // weAreOperating держит намерение; сторож — движковый клампованный, не жёсткие 20с.
-        qInfo() << "[wake] tunnel dead after a wake or a network change — restarting (our operation)";
-        m_wakeRestartPending = true;
-        m_wakeTries = 1;
-        m_needsRestart = true;
-        m_restartRequestedMs = QDateTime::currentMSecsSinceEpoch(); // волна-4 (P1-6)
-        m_restartOrigin = QStringLiteral("wake");
-        reconcile();
+        wakeTunnelDead();
     });
+}
+
+// The plan needs the physical uplink and there is none: no probe and no verdict now. The chain stays in flight and sends
+// its one probe when the uplink returns (wakeProbeUplinkBack).
+bool AvpnEngineQml::holdWakeProbeForUplink()
+{
+    if (!m_wakeProbePlan.needUplink || uplinkUp())
+        return false;
+    m_wakeProbing = true;
+    m_wakeProbeHold = 1;
+    reliabilityEvent(QStringLiteral("wake_probe held why=no_uplink"));
+    return true;
+}
+
+// The uplink returned (UplinkMonitor::changed - the source uplinkUp() reads, so no return is missed): a chain that waits
+// for it sends its probe after the settle time of every start that waits for the network (1.5 s: DHCP and DNS settle).
+void AvpnEngineQml::wakeProbeUplinkBack()
+{
+    if (m_wakeProbeHold <= 0)
+        return;
+    const int epoch = m_wakeProbeEpoch; // a sleep meanwhile ends the chain (enterSystemSleep)
+    const int back = ++m_wakeProbeHold; // the uplink went away and returned again: the later return counts
+    QTimer::singleShot(1500, this, [this, epoch, back]() {
+        if (epoch != m_wakeProbeEpoch || back != m_wakeProbeHold)
+            return;
+        m_wakeProbeHold = 0;
+        qInfo() << "[wake] the network is back - the held probe goes";
+        wakeLivenessProbe(epoch); // the network gone again by now: held again
+    });
+}
+
+// The tunnel went down: the chain in flight was about a session that is gone, whatever step it is at - its delay, a
+// request on the way, the wait before a retry or for the uplink. Every step reads the epoch, so none of them acts any
+// more: the late failure of a probe sent through the old tunnel is no verdict on the session that replaced it, and a
+// waiting chain does not join the probes of the next one.
+void AvpnEngineQml::endWakeProbeChain()
+{
+    ++m_wakeProbeEpoch;
+    m_wakeProbeHold = 0;
+    m_wakeProbing = false;
+    m_wakeProbeAttempt = 0;
+}
+
+void AvpnEngineQml::wakeTunnelDead()
+{
+#if defined(Q_OS_MACOS)
+    const bool adoptedNoProto = m_adoptedNoProto;
+#else
+    const bool adoptedNoProto = false; // only the macOS app adopts a tunnel without a protocol
+#endif
+    // The real engine state on every desktop: wakeProbeEngineLive() is a constant true on Windows / Linux.
+    const avpn::WakeDead action =
+        avpn::wakeDeadAction(m_engine.ownerHoldsLiveSession(), m_engine.inTransition(),
+                             m_engine.userChoice().kind == avpn::path::UserChoice::Kind::ExactPath, adoptedNoProto);
+    if (action == avpn::WakeDead::Nothing) {
+        qInfo() << "[wake] tunnel dead - an attempt of the engine is in flight and decides";
+        return;
+    }
+    if (action == avpn::WakeDead::EngineFailover && m_engine.wakeSessionLost(QStringLiteral("wake_probe"))) {
+        // The engine's failover of a session lost by itself; the facade follows it as after every other loss the
+        // engine takes (onUpstreamLeave, finishVerify). Nothing of the facade's wake restart is armed.
+        qInfo() << "[wake] tunnel dead after a wake or a network change - the engine recovers the session";
+        ++m_verifyEpoch; // a check of the lost session is over
+        syncAttempt();
+        m_busy = m_engine.attemptRunning() || m_op != Op::None;
+        emit changed();
+        QTimer::singleShot(0, this, [this]() { reconcile(); });
+        return;
+    }
+    // Мёртв → штатный рестарт ЧЕРЕЗ reconcile (спека §2.1 шаг 3, паттерн pinAndReconcile):
+    // m_needsRestart → guardedStop→Disconnected→guardedStart; m_op взведён → §13-гард
+    // weAreOperating держит намерение; сторож — движковый клампованный, не жёсткие 20с.
+    qInfo() << "[wake] tunnel dead after a wake or a network change — restarting (our operation)";
+    m_wakeRestartPending = true;
+    m_wakeTries = 1;
+    m_needsRestart = true;
+    m_restartRequestedMs = QDateTime::currentMSecsSinceEpoch(); // волна-4 (P1-6)
+    m_restartOrigin = QStringLiteral("wake");
+    reconcile();
 }
 
 void AvpnEngineQml::wakeKick()
@@ -8547,6 +8637,7 @@ void AvpnEngineQml::enterSystemSleep()
     ++m_wakeProbeEpoch;      // so is a wake probe chain in flight - its verdict would be about a sleeping network
     m_wakeProbing = false;
     m_wakeProbeAttempt = 0;
+    m_wakeProbeHold = 0;
     if (m_probe)
         m_probe->cancel();   // the live probe in flight
     // A restart a wake probe asked for and nobody has carried out yet: the awake edge probes again and decides.
@@ -8584,9 +8675,10 @@ void AvpnEngineQml::leaveSystemSleep()
     //    restores the intent the failed restart dropped and decides its tries itself - review F1 of 558d79086).
     if (e.resumeWakeRestart)
         wakeKick();
-    // 4. One liveness probe of the live session (§18: alive - nothing; dead - a restart through reconcile).
+    // 4. One liveness probe of the live session (§18: alive - nothing; dead - wakeTunnelDead). The length of the sleep
+    //    decides its schedule (SystemAwake.h wakeProbePlan).
     if (e.probeTunnel && avpn::TuningStore::flag(QStringLiteral("wake_restart")))
-        daemonWakeEvent("awake");
+        daemonWakeEvent("awake", asleepMs >= 0 ? asleepMs / 1000 : -1);
     // 5. The intent once: a start or a restart that was held.
     if (e.reconcile)
         QTimer::singleShot(0, this, [this]() { reconcile(); });

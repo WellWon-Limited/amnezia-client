@@ -1410,8 +1410,13 @@ private:
     void hookDaemonWakeSignals();     // подписка + срез ванильного пути (зов: onConnectionStateChanged/Connected)
     void onDaemonWakeup();            // сигнал wakeup реплики демона (queued)
     void onDaemonNetworkChanged();    // сигнал networkChanged реплики (та же обработка)
-    void daemonWakeEvent(const char *why);
-    void wakeLivenessProbe(int epoch); // async HEAD через туннель; мёртв → needsRestart+reconcile; epoch: the chain's
+    // asleepS: the measured sleep of the awake edge (macOS); -1 = every other entry (SystemAwake.h wakeProbePlan)
+    void daemonWakeEvent(const char *why, qint64 asleepS);
+    void wakeLivenessProbe(int epoch); // async HEAD через туннель; мёртв → wakeTunnelDead; epoch: the chain's
+    bool holdWakeProbeForUplink();    // no uplink and the plan needs it: the chain waits (true)
+    void wakeProbeUplinkBack();       // the uplink returned: the chain that waits for it sends its probe
+    void endWakeProbeChain();         // the tunnel went down: the chain in flight ends at whatever step it is
+    void wakeTunnelDead();            // the verdict "dead": who acts on it (SystemAwake.h wakeDeadAction)
     void wakeKick();                  // ретрай подъёма по появлению сети (кап tries)
     bool wakeProbeEngineLive() const; // the engine's input of SystemAwake.h wakeProbeDecision (per platform)
 #endif
@@ -1898,7 +1903,10 @@ private:
     // wakeTries — счётчик против капа wakeRestartMaxTriesTuned. Не-macOS: не используются.
     bool                         m_wakeProbing = false;
     int                          m_wakeProbeAttempt = 0;   // AVPN seamless roaming: повторы пробы до рестарта
-    int                          m_wakeProbeEpoch = 0;     // AVPN (24.11.2026): the probe chain in flight; a sleep ends it
+    int                          m_wakeProbeEpoch = 0;     // AVPN (24.11.2026): the probe chain in flight; a sleep or the tunnel's end ends it
+    avpn::WakeProbePlan          m_wakeProbePlan;          // its schedule (SystemAwake.h)
+    // > 0: the chain waits for the physical uplink; every return counts up, the last one sends the probe
+    int                          m_wakeProbeHold = 0;
     bool                         m_wakeRestartPending = false;
     int                          m_wakeTries = 0;
     bool                         m_transferredAway = false; // AVPN: 410 transferred (подписка уехала на другое устройство)

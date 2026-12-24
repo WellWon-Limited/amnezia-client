@@ -273,6 +273,18 @@ public:
     void attemptTick();
     // Stage 2: a race that runs before the owner's first leg is part of the attempt (the orb is busy, reconcile waits).
     bool attemptRunning() const { return m_owner.running() || m_raceFirst; }
+    // The wake probe's two questions (SystemAwake.h wakeDeadAction). ownerHoldsLiveSession: the live session is the
+    // attempt owner's - raised by its attempt, or adopted and past its data check. inTransition: an attempt of the
+    // engine is in flight (a race in front of it, a leg starting, its data check, the switch between two legs).
+    bool ownerHoldsLiveSession() const
+    {
+        return m_state == EngineState::Connected && m_owner.phase() == path::AttemptPhase::Connected;
+    }
+    bool inTransition() const
+    {
+        return attemptRunning() || m_state == EngineState::Selecting || m_state == EngineState::Connecting
+            || m_state == EngineState::Verifying || m_state == EngineState::Switching;
+    }
     // B1: the owner has a leg the platform may be running (starting, checking, connected or being stopped).
     // H3: the facade's intent epoch (DebugSnapshot.h IntentEpoch); every attempt the owner begins is stamped with the
     // one in force at that moment and its result carries the stamp.
@@ -449,6 +461,10 @@ public:
     // reason: failover reason for onDead; any non-health-DEAD reason goes straight to step 3 of
     // the ladder (other transport of the same location, then another location).
     bool verifyFailed(const QString &reason = QStringLiteral("verify failed (failover)"));
+    // The wake probe (desktop, CONNECT-INVARIANTS §18) found the live session dead: its failover, exactly as after any
+    // loss of a live session. A sleep is no evidence against a server - nothing is recorded, the same server stays
+    // "working". true = the attempt owner received the loss; false = it does not hold a live session now, nothing changed.
+    bool wakeSessionLost(const QString &why);
     // Plan v3 step 5 (review): the data-path check could not decide (whoami 429/404, or no answer
     // and generate_204 passed). In an attempt's check the path engine gets an Inconclusive outcome (it
     // decides); otherwise Connected exactly as without the check, nothing proven.
