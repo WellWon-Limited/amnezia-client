@@ -133,6 +133,8 @@ struct WakeSim {
     qint64 m_restartRequestedMs = -1, m_lastOwnOpMs = 0;
     QString m_restartOrigin, m_pendingProfileId;
     path::FailReason m_retryFailure = path::FailReason::None;
+    bool m_componentLost = false; // the service (the daemon) is gone: explains the next loss
+#include "start_origin.inc" // AvpnEngineQml.h: StartOrigin, m_startOrigin, m_attemptOrigin, endPersonStart()
 
     // --- what the wake path only calls ----------------------------------------------------------------------------
     void reliabilityEvent(const QString &s) { journal << s; }
@@ -145,7 +147,7 @@ struct WakeSim {
     void syncAttemptBgHold() { }
     void syncRestartGuard() { }
     void startDataPathVerification() { }
-    void cancelStartPreparation() { }
+    virtual void cancelStartPreparation() { }
     void cancelSeatFirst() { }
     void armWatchdog(int) { }
     void awaitNativeStatus() { }
@@ -183,8 +185,8 @@ struct WakeSim {
         home.subnet = QStringLiteral("192.168.1.0/24");
         m_engine.observeNetwork(path::withPhysicalUplink(home, UplinkMonitor::instance()->authoritative(), uplink));
     }
-    // guardedStart past its preparation
-    void guardedStart()
+    // guardedStart past its preparation (and past the service step: service_facade_sim.h)
+    virtual void guardedStart()
     {
         ++facadeStarts;
         m_adoptedNoProto = false;
@@ -212,7 +214,8 @@ struct WakeSim {
     bool everWakeRestart = false; // the facade's wake restart was seen armed after any step
     int facadeStarts = 0;
     int directDeactivates = 0;
-    qint64 sinceTick = 0;
+    qint64 sinceTick = 0, dueClock = 0;
+    int dueAtOnce = 0;
 
     WakeSim(bool authoritative, bool retryOn)
     {
@@ -229,24 +232,31 @@ struct WakeSim {
         syncIntent();
     }
     virtual ~WakeSim() = default;
+    // The Connected case of applyNativeState (service_facade_sim.h runs the production lines, with the adoption).
+    virtual void nativeConnected(bool ourStopPendingBefore)
+    {
+        Q_UNUSED(ourStopPendingBefore)
+        m_engine.onTunnelConnected();
+        m_wakeRestartPending = false;
+        m_wakeTries = 0;
+    }
     // AvpnEngineQml::applyNativeState, the part the wake path meets (its call of endWakeProbeChain and the reset of the
     // wake restart on Connected are held by check_system_sleep_wiring.sh)
     void native(Vpn::ConnectionState s)
     {
         const QString before = m_engine.debugSnapshot().state;
         const bool ours = m_op != Op::None;
+        const bool ourStopPendingBefore = m_latch.awaitingStopConfirm;
         observeTunnelState(m_latch, observedTunnelOf(m_lastTunnelState), observedTunnelOf(s), /*errorProvesTeardown=*/true);
         m_lastTunnelState = s;
         if (s == Vpn::Connected) {
-            m_engine.onTunnelConnected();
-            m_wakeRestartPending = false;
-            m_wakeTries = 0;
+            nativeConnected(ourStopPendingBefore);
         } else if (s == Vpn::Disconnected) {
             m_engine.onTunnelDisconnected();
             endWakeProbeChain();
             const QString est = m_engine.debugSnapshot().state;
             const LossClass loss = classifyLoss(ours, engineOwnTransitionState(est) ? est : before,
-                                                m_engine.attemptRunning(), /*componentLost=*/false, uplink);
+                                                m_engine.attemptRunning(), std::exchange(m_componentLost, false), uplink);
             if (loss == LossClass::External) {
                 m_wantConnected = false;
                 reliabilityEvent(QStringLiteral("intent_off why=external_loss"));
@@ -291,6 +301,13 @@ struct WakeSim {
                 continue;
             }
             const std::function<void()> run = timers.takeAt(i).run;
+            dueAtOnce = clock == dueClock ? dueAtOnce + 1 : 0;
+            dueClock = clock;
+            if (dueAtOnce > 20000) { // the code queues itself for ever at one moment: a failure, not a hang that eats memory
+                fprintf(stderr, "FAIL: an endless loop of queued calls\n");
+                fflush(nullptr);
+                std::_Exit(3);
+            }
             run();
             seen();
             i = 0;
@@ -424,7 +441,11 @@ static void toggledUnderChain(F &f, int started)
 }
 
 struct MacWake : WakeSim {
-    explicit MacWake(bool retryOn = true) : WakeSim(/*authoritative=*/true, retryOn) { connectLive(); }
+    explicit MacWake(bool retryOn = true, bool live = true) : WakeSim(/*authoritative=*/true, retryOn)
+    {
+        if (live)
+            connectLive();
+    }
 #include "wake_macos.inc"
     void sleepFor(qint64 ms)
     {

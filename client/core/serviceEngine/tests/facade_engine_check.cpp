@@ -12,6 +12,8 @@
 #include "../RestoreAfterUpdate.h"
 #include "../ConnectTunables.h"
 #include "../SystemAwake.h"
+#include "../DaemonAdoptHint.h"
+#include "../MacServiceInstaller.h"
 #include "core/utils/errorCodes.h"
 #include "core/utils/serverConfigUtils.h"
 #include <QPointer>
@@ -1238,6 +1240,7 @@ static void ownStopJoinScenarios()
 }
 
 #include "wake_facade_sim.h" // the wake probe of the facade: WakeSim, wakeScenarios, macWakeScenarios
+#include "service_facade_sim.h" // the macOS service step of the facade: MacService, serviceScenarios
 
 int main(int argc, char **argv)
 {
@@ -1248,6 +1251,7 @@ int main(int argc, char **argv)
     wakeScenarios<MacWake>();
     wakeScenarios<WindowsWake>();
     macWakeScenarios();
+    serviceScenarios();
 
     // --- AVPN Scanner, review F4: VPN off -> row tap -> connect() on the tapped node ---
     {

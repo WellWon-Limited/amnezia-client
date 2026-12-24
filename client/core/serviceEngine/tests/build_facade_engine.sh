@@ -13,6 +13,10 @@ SHIM="$(mktemp -d)"
 trap 'rm -rf "$SHIM"' EXIT
 printf '#pragma once\n#define QKEYCHAIN_EXPORT\n' > "$SHIM/qkeychain_export.h"
 SRC="$HERE/.."
+# AVPN_FACADE_SRC=<tree>: the facade's production text (AvpnEngineQml.{cpp,h}) comes from another source tree, the
+# scenarios and everything else from here. A run on the tree of before a fix shows which scenarios fail without it.
+FACADE="${AVPN_FACADE_SRC:+$AVPN_FACADE_SRC/client/core/serviceEngine}"
+FACADE="${FACADE:-$SRC}"
 # Preprocess the Windows branches without exposing host Qt headers to Q_OS_WIN.
 # Compile the small facade handlers in the simulator. Check the GUI wiring separately.
 set -o pipefail
@@ -20,7 +24,7 @@ windows_source() {
   sed -E '/^[[:space:]]*#[[:space:]]*include/d' "$1" |
     clang++ -E -P -x c++ -DQ_OS_WIN -DAVPN_ENGINE_ENABLED -DAMNEZIA_DESKTOP -
 }
-windows_source "$SRC/AvpnEngineQml.cpp" > "$SHIM/facade"
+windows_source "$FACADE/AvpnEngineQml.cpp" > "$SHIM/facade"
 windows_source "$SRC/AvpnIntentBridge.cpp" > "$SHIM/bridge"
 windows_source "$CLIENT/ui/utils/systemTrayNotificationHandler.cpp" > "$SHIM/tray"
 windows_source "$CLIENT/core/controllers/coreSignalHandlers.cpp" > "$SHIM/core"
@@ -32,7 +36,7 @@ windows_source "$CLIENT/ui/controllers/api/subscriptionUiController.h" > "$SHIM/
 windows_source "$CLIENT/core/controllers/api/subscriptionController.h" > "$SHIM/api_h"
 windows_source "$CLIENT/core/controllers/selfhosted/installController.h" > "$SHIM/install_h"
 sed -n '/^bool isLegacyApiSubscription(/,/^}/p; /^bool isApiV2Subscription(/,/^}/p' "$CLIENT/core/utils/serverConfigUtils.cpp" > "$SHIM/kinds.inc"
-sed -n '/^    bool startupIntentUnchanged()/p' "$SRC/AvpnEngineQml.h" > "$SHIM/intent.inc"
+sed -n '/^    bool startupIntentUnchanged()/p' "$FACADE/AvpnEngineQml.h" > "$SHIM/intent.inc"
 python3 - "$SHIM" > "$SHIM/windows_handlers.inc" <<'PY'
 import re, sys
 from pathlib import Path
@@ -114,7 +118,9 @@ PY
 # The wake path of the facade (CONNECT-INVARIANTS §18) as each desktop compiles it: the production handlers and the code
 # they meet (the tick, the uplink and reachability hooks, reconcile, the stop, the judgement of an attempt's result) for
 # the simulation in wake_facade_sim.h.
-sed -E '/^[[:space:]]*#[[:space:]]*include/d' "$SRC/AvpnEngineQml.cpp" |
+grep -E '^    enum class StartOrigin \{|^    StartOrigin +m_(start|attempt)Origin = |^    void endPersonStart\(\)' "$FACADE/AvpnEngineQml.h" \
+  > "$SHIM/start_origin.inc"
+sed -E '/^[[:space:]]*#[[:space:]]*include/d' "$FACADE/AvpnEngineQml.cpp" |
   clang++ -E -P -x c++ -DQ_OS_MACOS -DAVPN_ENGINE_ENABLED -DAMNEZIA_DESKTOP - > "$SHIM/facade_macos"
 python3 - "$SHIM" <<'PY'
 import sys
@@ -148,6 +154,40 @@ for system, (file, extra) in systems.items():
         print("void onReachability(QNetworkInformation::Reachability r) {",
               cut("[this](QNetworkInformation::Reachability r) {",
                   "});\n            connect(ni, &QNetworkInformation::transportMediumChanged"), "}", file=out)
+
+# The service step of the macOS desktop app (Connect and the Scanner's service button) for service_facade_sim.h: whole
+# functions, and out of the larger ones the lines the step meets. "optional" = a name a tree from before the fix of
+# 25.12.2026 does not have.
+code = (src / "facade_macos").read_text()
+def function(signature, optional=False):
+    if optional and signature not in code:
+        return ""
+    assert code.count(signature) == 1, signature
+    start = code.index(signature)
+    return code[start:code.index("\n}", start) + 2].replace("AvpnEngineQml::", "", 1)
+def within(name, start, end):
+    body = function("void AvpnEngineQml::" + name + "(")
+    assert start in body and end in body.split(start, 1)[1], (name, start, end)
+    return start + body.split(start, 1)[1].split(end, 1)[0]
+with (src / "service_macos.inc").open("w") as out:
+    for signature in ("void AvpnEngineQml::startSvcWorker(", "void AvpnEngineQml::finishSvcInstall(",
+                      "void AvpnEngineQml::finishScannerSvc(", "void AvpnEngineQml::scannerEnsureService(",
+                      "bool AvpnEngineQml::offerServiceRepair(", "bool AvpnEngineQml::takeServiceRepairOffer(",
+                      "void AvpnEngineQml::noteUserStart(", "void AvpnEngineQml::start(",
+                      "bool AvpnEngineQml::tryAdoptObservedTunnel(", "void AvpnEngineQml::reapplyBypass(",
+                      "void AvpnEngineQml::syncKillSwitchHold("):
+        print(function(signature), file=out)
+    for signature in ("bool AvpnEngineQml::serviceAnswerStands(", "void AvpnEngineQml::reconcileAfterServiceAnswer(",
+                      "static avpn::MacServicePlan macServicePlanNow("):
+        print(function(signature, optional=True), file=out)
+    print("bool serviceStep() { bool passed = false; [&]() {",
+          within("guardedStart", "if (m_svcInstallInFlight)", "refreshXrayRuntimeGate("),
+          "passed = true; }(); return passed; }", file=out)
+    print("void attemptBegins() {", within("guardedStart", "m_attemptOrigin = ", "\n"), "}", file=out)
+    print("void pickOrigin(StartOrigin origin) {",
+          within("pinAndReconnectImpl", "cancelSeatFirst();", "if (pinReconnectSelectOnly("), "}", file=out)
+    print("void connectedCase(bool ourStopPendingBefore) {",
+          within("applyNativeState", "if (!m_engine.onTunnelConnected()", "hookDaemonWakeSignals();"), "}", file=out)
 PY
 
 clang++ -std=c++17 -fPIC -include arm_acle.h \
