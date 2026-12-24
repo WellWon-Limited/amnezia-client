@@ -27,6 +27,20 @@ bool IpcClient::interfaceValid()
     return rep && rep->state() == QRemoteObjectReplica::Valid;
 }
 
+// AVPN (25.12.2026): see ipcClient.h. The replica lives as long as its thread's IpcClient and is never acquired again.
+void IpcClient::whenInterfaceValid(QObject *ctx, std::function<void(IpcInterfaceReplica *)> f)
+{
+    IpcInterfaceReplica *rep = Instance().m_interface.data();
+    if (!rep)
+        return;
+    QObject::connect(rep, &QRemoteObjectReplica::stateChanged, ctx, [rep, f](QRemoteObjectReplica::State s) {
+        if (s == QRemoteObjectReplica::Valid)
+            f(rep);
+    });
+    if (rep->state() == QRemoteObjectReplica::Valid)
+        f(rep);
+}
+
 QSharedPointer<IpcInterfaceReplica> IpcClient::Interface()
 {
     QSharedPointer<IpcInterfaceReplica> rep = Instance().m_interface;

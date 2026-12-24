@@ -1604,6 +1604,16 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     m_killSwitchHoldTimer.start();
     QTimer::singleShot(0, this, [this]() { syncKillSwitchHold(); });
     QTimer::singleShot(0, this, [this]() { takeRestartConnectAtLaunch(); }); // round mac-E3: once per launch
+    // The service starts with its log closed and is told once per app start (CoreController::initLogging) or journal
+    // switch: one that was replaced or restarted under the running app stayed silent (24.12.2026). The same value,
+    // sent each time the service answers. Straight to the replica: Logger::setServiceLogsEnabled may wait for the source.
+    QTimer::singleShot(0, this, [this]() {
+        IpcClient::whenInterfaceValid(this, [this](IpcInterfaceReplica *rep) {
+            const bool on = avpn::TribeJournal::active() || (m_store && m_store->isSaveLogs());
+            rep->setLogsEnabled(on);
+            reliabilityEvent(QStringLiteral("svc_logs sent on=%1").arg(int(on)));
+        });
+    });
 #endif
     m_statusRetryTimer.setSingleShot(true);
     connect(&m_statusRetryTimer, &QTimer::timeout, this, [this]() {
