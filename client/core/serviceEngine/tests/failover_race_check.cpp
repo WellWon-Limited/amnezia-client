@@ -954,6 +954,90 @@ int main(int argc, char **argv)
               == (retryOn ? FailedAttemptIntent::KeepAndRetry : FailedAttemptIntent::Drop));
     }
 
+    // 15. The wake probe found the live session dead (ServiceEngine::wakeSessionLost, CONNECT-INVARIANTS §18): the
+    //     failover of a session lost by itself. Nothing is recorded against the server and it is raised again first;
+    //     never raced (a re-up of the same server), also with the race's switch on; taken once.
+    for (const bool raceOn : { false, true }) {
+        TuningStore::set({}, flags(raceOn, true, false));
+        Rig r(pool);
+        FakeProber prober;
+        r.eng.setProber(&prober);
+        r.liveOn("17");
+        CHECK(r.eng.ownerHoldsLiveSession() && !r.eng.inTransition());
+        const int downs = r.tun.downs;
+        CHECK(r.eng.wakeSessionLost(QStringLiteral("wake_probe")));
+        r.journal << r.eng.takeAttemptJournal();
+        CHECK(r.journal.filter(QStringLiteral("wake_lost node=17 why=wake_probe")).size() == 1);
+        CHECK(r.journal.filter(QStringLiteral("live_lost node=17 outcome=inconclusive tunnel_gone=0 failover=1")).size() == 1);
+        CHECK(r.eng.state() == EngineState::Switching && r.eng.attemptRunning() && r.tun.downs == downs + 1);
+        CHECK(r.eng.inTransition() && !r.eng.ownerHoldsLiveSession() && r.eng.attemptAfterLiveLoss());
+        CHECK(r.eng.pathStateHere(QStringLiteral("17")) == QLatin1String("working") && prober.started.isEmpty());
+        // a second verdict while the failover runs - stopping, starting, checking - is not taken
+        CHECK(!r.eng.wakeSessionLost(QStringLiteral("wake_probe")));
+        r.confirmStop();
+        CHECK(r.last() == QLatin1String("17") && r.tun.ups.size() == 2);
+        CHECK(r.eng.state() == EngineState::Connecting && !r.eng.wakeSessionLost(QStringLiteral("wake_probe")));
+        r.up();
+        CHECK(r.eng.isVerifying() && r.eng.inTransition() && !r.eng.wakeSessionLost(QStringLiteral("wake_probe")));
+        r.journal.clear();
+        r.journal << r.eng.takeAttemptJournal();
+        CHECK(!journalHas(r.journal, "wake_lost") && !journalHas(r.journal, "live_lost") && r.tun.downs == downs + 1);
+        CHECK(r.eng.verifySucceeded(150) && r.result().connected && r.eng.ownerHoldsLiveSession());
+    }
+
+    // 16. The evening of 14.12 with the hand-over: dead after the wake, the uplink goes away under the recovery, returns
+    //     nine minutes later, no server answers. Switch on: waited for, then retried. Off: the start with the uplink is a
+    //     plain one (block 14) and its failure still drops the intent - the hand-over alone does not cure this course.
+    //     With the uplink up all along the refusal is DropAndResume, not the bare Drop of the facade's restart.
+    for (const bool retryOn : { true, false }) {
+        TuningStore::set({}, flags(false, retryOn, false));
+        Rig r(pool);
+        r.liveOn("17");
+        CHECK(r.eng.wakeSessionLost(QStringLiteral("wake_probe")));
+        r.eng.observeNetwork(path::withPhysicalUplink(wifi("192.168.1.1"), /*authoritative=*/true, /*up=*/false));
+        r.confirmStop();
+        const path::AttemptResult res = r.result();
+        CHECK(!res.connected && res.reason == path::FailReason::NoNetwork);
+        CHECK(failedAttemptIntent(true, /*uplinkUp=*/false, r.eng.attemptAfterLiveLoss(), r.eng.failoverRetryLeft())
+              == FailedAttemptIntent::Wait);
+        CHECK(journalHas(r.journal, "failover_retry episode why=no_network") == retryOn);
+        r.pass(9 * 60 * 1000);
+        r.eng.observeNetwork(path::withPhysicalUplink(wifi("192.168.1.1"), true, true));
+        r.now += 1500;
+        QString err;
+        CHECK(r.eng.connect(err) && r.eng.attemptAfterLiveLoss() == retryOn);
+        r.allFail();
+        CHECK(r.result().reason == path::FailReason::NothingProven);
+        CHECK(failedAttemptIntent(true, true, r.eng.attemptAfterLiveLoss(), r.eng.failoverRetryLeft())
+              == (retryOn ? FailedAttemptIntent::KeepAndRetry : FailedAttemptIntent::Drop));
+
+        Rig u(pool);
+        u.liveOn("17");
+        CHECK(u.eng.wakeSessionLost(QStringLiteral("wake_probe")));
+        u.confirmStop();
+        u.allFail();
+        CHECK(u.result().reason == path::FailReason::NothingProven);
+        CHECK(failedAttemptIntent(true, true, u.eng.attemptAfterLiveLoss(), u.eng.failoverRetryLeft())
+              == (retryOn ? FailedAttemptIntent::KeepAndRetry : FailedAttemptIntent::DropAndResume));
+    }
+
+    // 17. An adopted tunnel: while its data check runs the owner does not hold it - nothing is taken, nothing is fed.
+    //     Past the check the owner holds it like any other, a session of an unknown server included.
+    for (const bool known : { true, false }) {
+        TuningStore::set({}, flags(false, true, false));
+        Rig r(pool);
+        CHECK(!r.eng.wakeSessionLost(QStringLiteral("wake_probe"))); // no session at all
+        CHECK(known ? r.eng.adoptTunnelConnected(QStringLiteral("17"), QStringLiteral("awg"), QStringLiteral("1.1.1.17:585"))
+                    : r.eng.adoptTunnelConnected());
+        r.eng.takeAttemptJournal();
+        CHECK(r.eng.isVerifying() && !r.eng.wakeSessionLost(QStringLiteral("wake_probe")));
+        CHECK(r.eng.takeAttemptJournal().isEmpty() && r.tun.downs == 0 && r.eng.isVerifying());
+        CHECK(r.eng.verifySucceeded(100) && r.eng.currentIdentityKnown() == known && r.eng.ownerHoldsLiveSession());
+        CHECK(r.eng.wakeSessionLost(QStringLiteral("wake_probe")) && r.tun.downs == 1);
+        r.confirmStop();
+        CHECK(r.tun.ups.size() == 1 && r.eng.attemptRunning());
+    }
+
     TuningStore::reset();
     std::printf("failover_race_check: %d/%d passed\n", g_total - g_failed, g_total);
     return g_failed ? 1 : 0;
