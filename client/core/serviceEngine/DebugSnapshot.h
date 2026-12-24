@@ -1986,6 +1986,31 @@ inline MacServiceStep macServiceStepAfterConfirm(const MacServicePlan &p, bool a
         return MacServiceStep::Install;
     return p.outdatedOnly ? MacServiceStep::ConnectWithOld : MacServiceStep::StayOff;
 }
+// A service dialog pumps events, so its answer meets other facts than its question did (25.12.2026). Two rules, both on
+// facts read after the answer; when either says no, reconcile() decides again from the top (CONNECT-INVARIANTS §25).
+// 1. May anything be started or installed at all: the facts reconcile() requires before a start.
+inline bool macServiceAnswerStands(bool held, bool operationOrAttempt, ObservedTunnel t)
+{
+    return !held && !operationOrAttempt
+        && (t == ObservedTunnel::Unknown || t == ObservedTunnel::Disconnected || t == ObservedTunnel::Error);
+}
+// 2. Is the step still about the same service: asked = the plan the dialog was opened for, now = the plan as it is after
+// the answer. The installer runs only when it is still asked for with the same wording, and the update of an older working
+// service only while the start it was offered to is still the person's. A decline ends the connect only while the
+// service still cannot carry one. After a declined update the start goes on through reconcile(), never from here.
+inline bool macServiceStepStillDue(const MacServicePlan &asked, MacServiceStep step, const MacServicePlan &now, bool personStart)
+{
+    switch (step) {
+    case MacServiceStep::Install:
+        return now.needInstall && now.required == asked.required && now.repair == asked.repair
+            && (!asked.outdatedOnly || personStart);
+    case MacServiceStep::StayOff:
+        return now.needInstall;
+    case MacServiceStep::ConnectWithOld:
+        break;
+    }
+    return false;
+}
 // The Scanner's tap must never cost the user the tunnel (§32): the installer replaces and restarts the root
 // service (tribe-svc-install.sh bootstraps it again), which ends a live tunnel - so an install / update runs from the
 // Scanner only while the VPN is off and not coming up; Connect does its own update with the tunnel down anyway.

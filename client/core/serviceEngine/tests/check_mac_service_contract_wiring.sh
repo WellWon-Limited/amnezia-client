@@ -31,6 +31,11 @@
 #      install's token: the installer writes "pending:<token>" and the same token into VERSION.staged, the service
 #      reads the staged token at its start and heals only over it (compare-and-swap), the app reads "pending:<token>"
 #      as pending.
+#   C9 (25.12.2026, the night of three dialogs; behaviour: service_facade_sim.h, service_logs_watch_check.cpp): the step
+#      is taken before a dialog opens; every dialog's answer is followed by a fresh look at the facade's and the
+#      service's facts before an installer runs, and Connect never goes on into the attempt from under a dialog; one
+#      worker; only noteUserStart says "a person's Connect", every end of it is in place, and only a declined dialog
+#      records a decline; the service's logging state is sent by the one watch of the connection.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../../.." && pwd)"
@@ -47,7 +52,10 @@ has "$inc" 'rep->state() == QRemoteObjectReplica::SignatureMismatch' || bad "C1:
 if printf '%s\n' "$inc" | grep -qiE 'version|marker'; then bad "C1: the incompatibility compares versions"; fi
 # C2
 gs="$(body "$ENG" 'void AvpnEngineQml::guardedStart()')"
-has "$gs" 'avpn::macServiceOutdated(), m_svcUpgradeDeclined,' && has "$gs" 'IpcClient::interfaceIncompatible(), pend.repairDue, pend.starting);' || bad "C2: Connect does not pass the replica's fact into macServicePlan"
+pnow="$(body "$ENG" 'static avpn::MacServicePlan macServicePlanNow(bool upgradeDeclined, const avpn::MacServicePendingState &pend)')"
+has "$pnow" 'avpn::macServiceInstalled(), avpn::macServiceRunning(), avpn::macServiceOutdated(), upgradeDeclined,' \
+  && has "$pnow" 'IpcClient::interfaceIncompatible(), pend.repairDue, pend.starting);' \
+  && has "$gs" 'const avpn::MacServicePlan plan = macServicePlanNow(m_svcUpgradeDeclined || !personStart, pend);' || bad "C2: Connect does not pass the replica's fact into macServicePlan"
 has "$gs" 'avpn::macInstallServiceConfirm(&cerr, plan.required, plan.repair);' || bad "C2: the dialog is not worded as required for an incompatible service"
 has "$gs" 'avpn::macServiceStepAfterConfirm(plan, accepted);' || bad "C2: the step after the dialog is not the tested decision"
 grep -qF 'IpcClient::interfaceIncompatible(), repairDue, pend.starting); // round mac-E2' "$ENG" || bad "C2: the Scanner's tap does not pass the fact"
@@ -81,11 +89,11 @@ has "$sw" 'ok = step == avpn::MacServiceWaitStep::Done;' || bad "C5: the wait fo
 has "$gs" 'startSvcWorker(needInstall, [this, needInstall](bool ok, const QString &ierr) { finishSvcInstall(ok, ierr, needInstall); });' \
   || bad "C5: Connect does not tell the finish whether the installer ran"
 has "$fs" 'avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled());' || bad "C5: Connect's finish is not the tested step"
-has "$fs" 'if (after == avpn::MacServiceAfterStep::OfferRepair && m_wantConnected && takeServiceRepairOffer("connect")) {' && has "$fs" 'if (offerServiceRepair(&cerr)) {' \
+has "$fs" 'if (after == avpn::MacServiceAfterStep::OfferRepair && m_wantConnected && takeServiceRepairOffer("connect")) {' && has "$fs" 'const bool accepted = offerServiceRepair(&cerr);' \
   && has "$fs" 'finishSvcInstall(ok2, e2, /*ranInstaller=*/true); });' || bad "C5: Connect does not offer the repair after a failed wait"
 if printf '%s\n' "$fs" | grep -qF 'finishSvcInstall(ok2, e2, /*ranInstaller=*/false)'; then bad "C5: a repair that loops into another wait"; fi
 fsc="$(body "$ENG" 'void AvpnEngineQml::finishScannerSvc(bool ok, const QString &err, bool ranInstaller)')"
-has "$fsc" 'avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled());' && has "$fsc" 'if (offerServiceRepair(&cerr)) {' \
+has "$fsc" 'avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled());' && has "$fsc" 'const bool accepted = offerServiceRepair(&cerr);' \
   && has "$fsc" 'finishScannerSvc(ok2, e2, /*ranInstaller=*/true); });' || bad "C5: the Scanner's tap does not repair after a failed wait"
 grep -qF 'pend.repairDue, pend.starting));' "$ENG" || bad "C5: the Scanner's button does not know the pending marker"
 osr="$(body "$ENG" 'bool AvpnEngineQml::offerServiceRepair(QString *errOut)')"
@@ -188,5 +196,43 @@ has "$nb" 'g_avpnInstallTokenAtStart = avpn::macServiceStagedToken(QString::from
   || bad "C8/F3: the service does not take its install's token at its start"
 has "$hm" 'g_avpnBinaryInodeAtStart, g_avpnInstallTokenAtStart,' || bad "C8/F3: the heal is not tied to the install's token"
 grep -qF 'macServiceRenameExcl(newPath, markerPath)' "$DIAG" || bad "C8/F3: the heal's commit is not a compare-and-swap"
+# C9
+code="$(grep -v '^[[:space:]]*//' "$ENG")"
+# The first line of the text $1 that contains $2, after line number $3.
+at() { printf '%s\n' "$1" | awk -v want="$2" -v after="$3" 'NR > after && index($0, want) { print NR; exit }'; }
+ordered() { # <what> <text> <line 1> <line 2> ...: each is there, in this order
+  local what="$1" text="$2" last=0 n; shift 2
+  for l in "$@"; do
+    n="$(at "$text" "$l" "$last")"
+    [ -n "$n" ] || { bad "C9: $what: missing or out of order: $l"; return; }
+    last="$n"
+  done
+}
+ordered "Connect's dialog" "$gs" 'if (m_svcInstallInFlight)' 'm_svcInstallInFlight = true;' 'avpn::macInstallServiceConfirm(' \
+  'macServicePlanNow(m_svcUpgradeDeclined || !personStillWaits, avpn::macServicePendingNow());' \
+  'if (!m_wantConnected || !serviceAnswerStands()' '|| !avpn::macServiceStepStillDue(plan, step, planAfter, personStillWaits)) {' \
+  'reconcileAfterServiceAnswer(accepted);' 'startSvcWorker(needInstall,' 'm_attemptOrigin = std::exchange(m_startOrigin, StartOrigin::Automatic);'
+ordered "the Scanner's dialog" "$sea" 'if (m_svcInstallInFlight) {' 'm_svcInstallInFlight = true;' 'avpn::macInstallServiceConfirm(' \
+  'const bool stands = serviceAnswerStands();' 'macServicePlanNow(/*upgradeDeclined=*/false, avpn::macServicePendingNow());' \
+  'macServiceStepStillDue(plan, avpn::MacServiceStep::Install, planAfter, /*personStart=*/true)' 'reconcileAfterServiceAnswer(accepted);' \
+  'startSvcWorker(ranInstaller,'
+ordered "Connect's repair dialog" "$fs" 'offerServiceRepair(&cerr);' 'if (!m_wantConnected || !serviceAnswerStands()' \
+  '|| avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled()) != avpn::MacServiceAfterStep::OfferRepair) {' \
+  'reconcileAfterServiceAnswer(accepted);' 'startSvcWorker(true,'
+ordered "the Scanner's repair dialog" "$fsc" 'offerServiceRepair(&cerr);' 'after = avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled());' \
+  'if (after == avpn::MacServiceAfterStep::OfferRepair && !serviceAnswerStands()) {' 'reconcileAfterServiceAnswer(accepted);' 'startSvcWorker(true,'
+# (a dialog added later without the look after it changes these counts)
+[ "$(printf '%s\n' "$code" | grep -c 'macInstallServiceConfirm(')" = 3 ] && [ "$(printf '%s\n' "$code" | grep -c 'offerServiceRepair(&cerr)')" = 2 ] \
+  || bad "C9: another number of service dialogs than the four this check knows"
+rar="$(body "$ENG" 'void AvpnEngineQml::reconcileAfterServiceAnswer(bool accepted)')"
+ordered "after an answer that does not stand" "$rar" 'm_svcInstallInFlight = false;' 'QTimer::singleShot(0, this, [this]() { reconcile(); });'
+ordered "the worker" "$sw" 'if (m_svcInstalling) {' 'm_svcInstalling = true;' 'm_svcInstalling = false;' 'done(ok, ierr);'
+[ "$(printf '%s\n' "$code" | grep -c 'm_svcInstalling = ')" = 2 ] || bad "C9: the worker's flag is set or reset outside the worker"
+[ "$(printf '%s\n' "$code" | grep -cE 'm_startOrigin = .*StartOrigin::User')" = 1 ] \
+  && has "$nus" 'm_startOrigin = m_lastTunnelState == Vpn::Connected ? StartOrigin::Automatic : StartOrigin::User;' \
+  || bad "C9: a person's Connect is claimed outside noteUserStart"
+[ "$(printf '%s\n' "$code" | grep -c 'endPersonStart();')" = 5 ] || bad "C9: a person's Connect ends at another number of places than up, parked, network back, sleep, wake retry"
+[ "$(printf '%s\n' "$code" | grep -c 'm_svcUpgradeDeclined = true;')" = 2 ] || bad "C9: a declined update is recorded outside the two update dialogs"
+[ "$(printf '%s\n' "$code" | grep -c 'IpcClient::whenInterfaceValid(')" = 1 ] || bad "C9: the service's logging state is not sent by one watch"
 [ "$fail" = 0 ] && echo "check_mac_service_contract_wiring: ok"
 exit "$fail"

@@ -1849,6 +1849,41 @@ static void scannerServicePlan()
     CHECK(QLatin1String(macServiceActionName(true, true, true)) == QLatin1String("update"));
     // Connect after a refusal in this session: keeps the old service; the Scanner's tap passes false and asks again.
     CHECK(!macServicePlan(true, true, true, true).act);
+    // 25.12.2026: a dialog pumps events - its answer acts only on the facts read after it. Whether anything may start at
+    // all: every combination, only "not held, nothing runs, the tunnel is down or never seen" stands.
+    for (const bool held : { false, true })
+        for (const bool busy : { false, true })
+            for (const ObservedTunnel t : { ObservedTunnel::Unknown, ObservedTunnel::Connected, ObservedTunnel::Disconnected,
+                                            ObservedTunnel::Error, ObservedTunnel::Transitional })
+                CHECK(macServiceAnswerStands(held, busy, t)
+                      == (!held && !busy && t != ObservedTunnel::Connected && t != ObservedTunnel::Transitional));
+    {
+        const MacServicePlan update = old, missing = macServicePlan(false, false, true, false), none = macServicePlan(true, true, false, false);
+        const MacServicePlan required = macServicePlan(true, true, true, false, /*incompatible=*/true);
+        const MacServicePlan repair = macServicePlan(true, false, true, false, false, /*repairDue=*/true);
+        const MacServicePlan stoppedOld = macServicePlan(true, false, true, /*upgradeDeclined=*/true);
+        const MacServicePlan starting = macServicePlan(true, true, true, false, false, true, /*starting=*/true);
+        const MacServicePlan automatic = macServicePlan(true, true, true, /*upgradeDeclined=*/true);
+        using Step = MacServiceStep;
+        for (const MacServicePlan &p : { update, missing, required, repair }) // the same step is still asked for
+            CHECK(macServiceStepStillDue(p, Step::Install, p, /*personStart=*/true));
+        for (const MacServicePlan &p : { missing, required, repair })
+            CHECK(macServiceStepStillDue(p, Step::Install, p, false)); // not the optional update: whose start does not matter
+        for (const MacServicePlan &p : { update, missing, required, repair }) { // the service recovered
+            CHECK(!macServiceStepStillDue(p, Step::Install, none, true));
+            CHECK(!macServiceStepStillDue(p, Step::StayOff, none, true));
+        }
+        CHECK(!macServiceStepStillDue(repair, Step::Install, starting, true));
+        CHECK(!macServiceStepStillDue(update, Step::Install, automatic, false)); // the start is not the person's any more
+        CHECK(!macServiceStepStillDue(update, Step::Install, stoppedOld, false));
+        CHECK(macServiceStepStillDue(update, Step::Install, stoppedOld, true));
+        CHECK(!macServiceStepStillDue(update, Step::Install, required, true)); // another question than the one answered
+        CHECK(!macServiceStepStillDue(missing, Step::Install, repair, true));
+        CHECK(macServiceStepStillDue(missing, Step::StayOff, missing, true));
+        CHECK(macServiceStepStillDue(repair, Step::StayOff, missing, false)); // declined, and still no usable service
+        for (const MacServicePlan &now : { update, automatic, none, required })
+            CHECK(!macServiceStepStillDue(update, Step::ConnectWithOld, now, true)); // always through reconcile()
+    }
     // The Scanner's tap never restarts the service under a live tunnel: install / update only with the VPN off.
     CHECK(!macServiceTapAllowed(old, /*vpnOnOrComing=*/true));
     CHECK(macServiceTapAllowed(old, false));
