@@ -385,6 +385,44 @@ static void replacementUntouched(F &f, int probes, int downs)
     CHECK(!f.everWakeRestart && f.facadeStarts == 0 && !f.m_wakeProbing);
 }
 
+// The person switches the VPN off and on: the old tunnel goes down, a new session is up and checked in about a second.
+template <typename F>
+static void toggleOffOn(F &f)
+{
+    f.stop();
+    f.pass(400);
+    CHECK(f.m_lastTunnelState == F::Vpn::Disconnected && !f.m_wakeProbing);
+    f.m_wantConnected = true; // start(): the intent, then the ordinary reconcile
+    f.syncIntent();
+    f.reconcile();
+    f.pass(700);
+    CHECK(f.live() && f.m_tunnel.ups.size() == 2 && f.m_tunnel.downs == 1 && f.facadeStarts == 1);
+}
+// A chain that is `started` ms old when the person toggles leaves nothing behind: its timers and its request act on
+// nothing, and a networkChanged of the new session starts a chain of its own - not joined to the dead one, by the normal
+// plan, with all its probes - whose verdict is the only one.
+template <typename F>
+static void toggledUnderChain(F &f, int started)
+{
+    f.pass(started);
+    const int probes = f.probes(), chains = f.count("wake_probe plan=");
+    toggleOffOn(f);
+    const bool requestOnTheWay = probes > 0 && !f.probe(probes - 1).answered;
+    f.onDaemonNetworkChanged();
+    CHECK(f.count("wake_probe plan=") == chains + 1 && f.count("wake_probe plan=normal asleep_s=-1") >= 1);
+    f.pass(2400); // no timer of the old chain sends a probe meanwhile
+    CHECK(f.probes() == probes && f.m_wakeProbing);
+    f.pass(200);
+    CHECK(f.probes() == probes + 1 && f.probe(probes).timeoutMs == 4000);
+    f.pass(2 * 8000); // the second and the third probe: the old chain's attempts do not count
+    CHECK(f.probes() == probes + 3 && f.m_tunnel.downs == 1 && f.count("wake_lost") == 0);
+    CHECK(!requestOnTheWay || f.probe(probes - 1).answered);
+    f.lastProbeAlive();
+    f.pass(30000);
+    CHECK(f.live() && f.probes() == probes + 3 && f.m_tunnel.downs == 1 && f.m_tunnel.ups.size() == 2);
+    CHECK(f.count("wake_lost") == 0 && !f.everWakeRestart && f.facadeStarts == 1 && !f.m_wakeProbing);
+}
+
 struct MacWake : WakeSim {
     explicit MacWake(bool retryOn = true) : WakeSim(/*authoritative=*/true, retryOn) { connectLive(); }
 #include "wake_macos.inc"
@@ -482,6 +520,12 @@ static void wakeScenarios()
         f.lastProbeAlive();
         replacementUntouched(f, 2, downs);
     }
+    // Review R1, the person's toggle: at the start delay, with the request on the way, in the wait before a retry.
+    for (const int started : { 300, 2600, 7000 }) {
+        F f;
+        f.onDaemonWakeup();
+        toggledUnderChain(f, started);
+    }
     // Review R3: wake_probe_retries is read at every failure - a config that comes during the chain applies to it.
     {
         F f;
@@ -511,6 +555,40 @@ static void wakeScenarios()
             f.pass(35000);
             CHECK(f.live() && f.count("failover_retry ended why=connected") == 1);
         }
+    }
+    // Review R4: the network goes away under the recovery and returns, the start that comes with it runs to its end and
+    // no server answers. The retry switch on - kept, a retry armed; off - the intent is dropped as before the hand-over
+    // (the start with the uplink is an ordinary one), nothing armed. Without an authoritative uplink (Windows) no episode
+    // opened at the wait, so the switch does not reach this start.
+    for (const bool retryOn : { true, false }) {
+        F f(retryOn);
+        f.serversAnswer = false;
+        f.onDaemonWakeup();
+        for (int i = 0; i < 300 && f.count("wake_lost") == 0; ++i)
+            f.pass(100);
+        f.setUplink(false);
+        for (int i = 0; i < 600 && f.m_engine.attemptRunning(); ++i)
+            f.pass(100);
+        CHECK(!f.m_engine.attemptRunning() && f.m_wantConnected && f.m_waitUplink && f.facadeStarts == 0);
+        CHECK(f.count("intent_kept why=attempt_failed_no_uplink") == 1);
+        f.pass(5000);
+        const int ups = int(f.m_tunnel.ups.size());
+        f.setUplink(true);
+        f.pass(1400);
+        CHECK(f.facadeStarts == 0);
+        f.pass(200);
+        CHECK(f.facadeStarts == 1 && f.m_engine.attemptRunning() && int(f.m_tunnel.ups.size()) > ups);
+        for (int i = 0; i < 600 && f.m_engine.attemptRunning(); ++i)
+            f.pass(100);
+        const bool kept = retryOn && mac;
+        CHECK(!f.m_engine.attemptRunning() && f.m_wantConnected == kept && f.m_engine.failoverRetryWaiting() == kept);
+        CHECK(f.count("intent_kept why=failover_retry round=1 delay_ms=30000 reason=nothing_proven") == int(kept));
+        CHECK(f.count("intent_off why=attempt_failed reason=nothing_proven") == int(!kept));
+        CHECK(f.count("resume_on_new_network armed") == 0);
+        CHECK(!f.everWakeRestart && f.count("guarded_stop") == 0 && f.count("wake_lost") == 1);
+        f.serversAnswer = true;
+        f.pass(35000);
+        CHECK(f.live() == kept && f.facadeStarts == 1 + int(kept) && !f.everWakeRestart);
     }
     // Plan addendum A2, overlapping events: the pair of the same wake comes again while the recovery runs; it finds
     // nothing (or loses the network under it); the uplink returns; the person presses Stop; one more network event.
@@ -592,6 +670,12 @@ static void macWakeScenarios()
         CHECK(f.count("wake_lost node=9") == 1);
         f.pass(2000);
         CHECK(f.live() && f.probes() == 1 && f.m_tunnel.ups.last() == QLatin1String("9") && !f.everWakeRestart);
+    }
+    for (const int started : { 300, 2600 }) { // ... and the person's toggle under the long plan
+        MacWake f;
+        f.sleepFor(night);
+        toggledUnderChain(f, started);
+        CHECK(f.count("wake_probe plan=long") == 1 && f.count("wake_probe plan=normal") == 1);
     }
     { // review R1 with the long plan: its one request is on the way when the session is replaced
         MacWake f;
