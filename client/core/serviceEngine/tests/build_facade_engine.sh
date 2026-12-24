@@ -187,7 +187,9 @@ with (src / "service_macos.inc").open("w") as out:
     print("void pickOrigin(StartOrigin origin) {",
           within("pinAndReconnectImpl", "cancelSeatFirst();", "if (pinReconnectSelectOnly("), "}", file=out)
     print("void connectedCase(bool ourStopPendingBefore) {",
-          within("applyNativeState", "if (!m_engine.onTunnelConnected()", "hookDaemonWakeSignals();"), "}", file=out)
+          within("applyNativeState", "if (!m_engine.onTunnelConnected()", "if (m_rttProbe)"), "}", file=out)
+    kept = 'reliabilityEvent(QStringLiteral("loss class=component intent kept"));'
+    print("void lossCase(LossClass loss) {", within("applyNativeState", "if (loss == LossClass::External) {", kept), kept, "} }", file=out)
 PY
 
 clang++ -std=c++17 -fPIC -include arm_acle.h \

@@ -114,6 +114,7 @@ struct MacService : MacWake, ServiceWorld {
     void logServiceDiag(const char *) { }
     void restartForServiceUpdate() { ++appRestarts; }
     void identifyAdoptedSession() { }
+    void hookDaemonWakeSignals() { }
     void scannerEnsureServiceRunningChanged() { }
     void scanServiceDone(const QString &result, const QString &) { scanResults << result; }
 
@@ -126,6 +127,7 @@ struct MacService : MacWake, ServiceWorld {
     };
     QList<Dialog> dialogs;
     int depth = 0, passwords = 0, installs = 0, workers = 0, workersNow = 0, workersAtOnce = 0, appRestarts = 0;
+    int preparations = 0, startsOnDialogStack = 0;
     QStringList scanResults;
     std::function<void()> underDialog; // happens while the first dialog is open (a dialog pumps events)
     QList<bool> answers;               // one per dialog in the order they close; the last one stays
@@ -177,6 +179,7 @@ struct MacService : MacWake, ServiceWorld {
         }
         return true;
     }
+    void lossEffects(LossClass loss, const QString &) override { lossCase(loss); }
     void nativeConnected(bool ourStopPendingBefore) override
     {
         connectedCase(ourStopPendingBefore);
@@ -192,6 +195,7 @@ struct MacService : MacWake, ServiceWorld {
         if (m_exiting)
             return;
         if (!m_startPrepared) {
+            ++preparations;
             QTimer::singleShot(0, this, [this] {
                 m_startPrepared = m_wantConnected;
                 reconcile();
@@ -199,8 +203,11 @@ struct MacService : MacWake, ServiceWorld {
             return;
         }
         m_adoptedNoProto = false;
+        const int asked = D();
         if (!serviceStep())
             return;
+        if (D() != asked)
+            ++startsOnDialogStack; // the attempt begins in the call that opened a dialog, not from a queued reconcile()
         m_startPrepared = false;
         attemptBegins();
         scanNotifyNetwork(); // the start observes the network it begins on
@@ -765,6 +772,234 @@ static void serviceScenarios()
             CHECK(f.scanResults == QStringList{ QLatin1String(c.result) } && f.stepFree() && !f.m_busy);
             CHECK(f.live() == c.live && f.m_wantConnected == c.live && f.m_tunnel.downs == 0);
             CHECK(f.facadeStarts == int(c.live && c.connectWaits));
+        });
+
+    // ---- Review of the diff, round 1 (25.12.2026) --------------------------------------------------------------------
+    const Facts stoppedOlder{ true, false, true };
+    scenario("R1a", "a person's Connect over a stopped older service, which comes up under the dialog, decline", [&] {
+        MacService f(stoppedOlder);
+        f.answers = { false };
+        f.underDialog = [&] { f.svc.running = true; f.pass(1000); };
+        f.start();
+        f.pass(20000);
+        CHECK(f.counts(1, 0, 0) && f.live() && f.facadeStarts == 1 && f.count("intent_off") == 0 && f.stepFree());
+        CHECK(f.m_svcUpgradeDeclined); // the same dialog, the same answer: Connect does not ask again in this session
+    });
+    scenario("R1b", "... an unfinished install heals into the older service under the repair dialog, decline", [&] {
+        MacService f({ true, true, true, /*pending=*/true });
+        f.answers = { false };
+        f.underDialog = [&] { f.svc = Facts::older(); f.pass(1000); };
+        f.start();
+        f.pass(20000);
+        CHECK(f.counts(1, 0, 0) && f.live() && f.facadeStarts == 1 && f.count("intent_off") == 0 && f.m_svcUpgradeDeclined);
+    });
+    scenario("R1c", "guard: ... an automatic start, decline: connects, the person's next Connect is still offered the update", [&] {
+        MacService f(Facts::current());
+        f.served();
+        f.answers = { false };
+        f.svc = stoppedOlder;
+        f.underDialog = [&] { f.svc.running = true; f.pass(1000); };
+        f.serviceLost();
+        f.pass(20000);
+        CHECK(f.counts(1, 0, 0) && f.live() && f.facadeStarts == 1 && !f.m_svcUpgradeDeclined);
+    });
+    // The wait gave up on a "pending" service; under the repair dialog launchd starts it again (its start window, as
+    // macServicePendingNow says it), and it heals its marker a little later.
+    const auto unfinished = [](MacService &f) { // the state at the end of the first wait: pending, not starting
+        f.svc = { true, false, false, /*pending=*/true, /*starting=*/true };
+        MacService::QTimer::singleShot(4000, &f, [&f] { f.svc.starting = false; });
+    };
+    const auto startsAgain = [](MacService &f) {
+        f.svc.running = f.svc.starting = true;
+        MacService::QTimer::singleShot(3000, &f, [&f] { f.svc = Facts::current(); });
+    };
+    for (const bool scanner : { false, true })
+        for (const bool accept : { true, false }) {
+            const QString name = QStringLiteral("R2%1").arg(QLatin1Char("abcd"[int(scanner) * 2 + int(!accept)]));
+            const QString what = QStringLiteral("the service enters its start window under the repair dialog of %1, %2")
+                                     .arg(scanner ? QStringLiteral("the Scanner (a Connect waits)") : QStringLiteral("Connect"),
+                                          accept ? QStringLiteral("accept") : QStringLiteral("decline"));
+            scenario(qPrintable(name), qPrintable(what), [&] {
+                MacService f(Facts::current());
+                unfinished(f);
+                f.answers = { accept };
+                f.underDialog = [&] { startsAgain(f); };
+                if (scanner)
+                    f.scannerEnsureService();
+                f.start();
+                f.pass(30000);
+                CHECK(f.counts(1, 0, 0) && f.dialogs.first().repair);
+                CHECK(f.live() && f.facadeStarts == 1 && f.count("intent_off") == 0 && f.stepFree() && !f.m_busy);
+                CHECK(!scanner || f.scanResults == QStringList{ accept ? QStringLiteral("ok") : QStringLiteral("declined") });
+            });
+        }
+    for (const bool scanner : { false, true })
+        scenario(scanner ? "R2f" : "R2e", scanner ? "... the Scanner, accept, that start fails too: offered again, then installed"
+                                                  : "... Connect, accept, that start fails too: offered again, then installed", [&] {
+            MacService f(Facts::current());
+            unfinished(f);
+            f.underDialog = [&] {
+                f.svc.starting = true;
+                MacService::QTimer::singleShot(4000, &f, [&f] { f.svc.starting = false; });
+            };
+            if (scanner)
+                f.scannerEnsureService();
+            else
+                f.start();
+            f.pass(40000);
+            CHECK(f.counts(2, 1, 1) && f.stepFree() && f.live() == !scanner);
+            CHECK(!scanner || f.scanResults == QStringList{ QStringLiteral("ok") });
+        });
+    scenario("R2g", "guard: a service that read \"starting\" before the dialog too (its age is unknown): accept installs", [&] {
+        MacService f({ true, true, false, /*pending=*/true, /*starting=*/true });
+        f.start();
+        f.pass(30000);
+        CHECK(f.counts(1, 1, 1) && f.live() && f.facadeStarts == 1);
+    });
+    // The preparation belongs to the start it was made for.
+    scenario("R3a", "adopted under the dialog: the preparation ends with the request, the next start prepares again", [&] {
+        MacService f(Facts::older());
+        f.underDialog = [&] { f.native(Vpn::Connected); f.pass(1000); };
+        f.start();
+        f.pass(5000);
+        CHECK(f.counts(1, 0, 0) && f.live() && f.preparations == 1 && !f.m_startPrepared);
+        f.serviceLost();
+        f.pass(5000);
+        CHECK(f.counts(1, 0, 0) && f.live() && f.facadeStarts == 1 && f.preparations == 2);
+    });
+    scenario("R3b", "... adopted and lost under the dialog", [&] {
+        MacService f(Facts::older());
+        f.underDialog = [&] { f.native(Vpn::Connected); f.pass(1000); f.serviceLost(); f.pass(1000); };
+        f.start();
+        f.pass(20000);
+        CHECK(f.counts(1, 0, 0) && f.live() && f.facadeStarts == 1 && f.preparations == 2);
+    });
+    scenario("R4", "a start while the tunnel is Reconnecting, then the service lost with the uplink there", [&] {
+        MacService f(Facts::older());
+        f.answers = { false };
+        f.adoptLive();
+        f.native(Vpn::Reconnecting);
+        f.start();
+        f.serviceLost();
+        f.pass(5000);
+        CHECK(f.counts(0, 0, 0) && f.live() && f.facadeStarts == 1);
+    });
+    scenario("R5", "a declined update goes on from a queued reconcile(), not in the call that opened the dialog", [&] {
+        MacService f(Facts::older());
+        f.answers = { false };
+        int startsUnderDialog = -1;
+        f.underDialog = [&] { startsUnderDialog = f.facadeStarts; };
+        f.start();
+        f.pass(5000);
+        CHECK(f.counts(1, 0, 0) && f.live() && f.facadeStarts == 1 && startsUnderDialog == 0);
+        CHECK(f.startsOnDialogStack == 0 && f.count("svc_answer reconcile accepted=0 intent_on=1") == 1);
+    });
+    // No question while nothing may start: the wait for launchd ends in a dark wake, or while the app leaves.
+    scenario("R6a", "sleep during the wait of Connect: no dialog until the wake, then one", [&] {
+        MacService f(Facts::stopped());
+        f.start();
+        f.pass(1000);
+        f.noteSleepSignal(SleepSignal::WillSleep);
+        f.pass(20000);
+        CHECK(f.counts(0, 0, 0) && f.stepFree() && f.m_wantConnected);
+        f.noteSleepSignal(SleepSignal::DidWake);
+        f.pass(20000);
+        CHECK(f.counts(1, 1, 1) && f.live() && f.facadeStarts == 1);
+    });
+    scenario("R6b", "... during the wait of the Scanner's button", [&] {
+        MacService f(Facts::stopped());
+        f.scannerEnsureService();
+        f.pass(1000);
+        f.noteSleepSignal(SleepSignal::WillSleep);
+        f.pass(20000);
+        CHECK(f.counts(0, 0, 0) && f.stepFree() && f.scanResults == QStringList{ QStringLiteral("busy") });
+    });
+    scenario("R6c", "the app leaves during the wait: no dialog", [&] {
+        MacService f(Facts::stopped());
+        f.start();
+        f.pass(1000);
+        f.m_exiting = true;
+        f.pass(20000);
+        CHECK(f.counts(0, 0, 0) && f.facadeStarts == 0);
+    });
+    // An accepted repair that was not carried out is not "already offered": the wake asks again instead of an error.
+    for (const bool afterWait : { false, true })
+        scenario(afterWait ? "R6e" : "R6d", afterWait ? "sleep under the repair dialog after a wait, accept before the wake"
+                                                      : "sleep under the first repair dialog, accept before the wake", [&] {
+            MacService f(afterWait ? Facts::stopped() : Facts{ true, true, true, /*pending=*/true });
+            f.underDialog = [&] { f.noteSleepSignal(SleepSignal::WillSleep); };
+            f.start();
+            f.pass(20000);
+            CHECK(f.counts(1, 0, 0) && f.facadeStarts == 0 && f.m_wantConnected);
+            f.noteSleepSignal(SleepSignal::DidWake);
+            f.pass(20000);
+            CHECK(f.counts(2, 1, 1) && f.live() && f.facadeStarts == 1 && f.count("intent_off") == 0);
+        });
+    scenario("R7", "a tunnel adopted under the repair dialog of Connect is still being checked: the orb stays busy", [&] {
+        MacService f(Facts::stopped());
+        f.underDialog = [&] { f.native(Vpn::Connected); };
+        bool seen = false;
+        f.start();
+        for (int i = 0; i < 100 && !seen; ++i) {
+            f.pass(100);
+            if (f.D() == 1 && f.m_engine.isVerifying()) {
+                seen = true;
+                CHECK(f.m_busy);
+            }
+        }
+        f.pass(20000);
+        CHECK(seen && f.counts(1, 0, 0) && f.live() && !f.m_busy);
+    });
+    scenario("R8a", "Stop ends a Connect that nothing has served", [&] {
+        MacService f(Facts::older());
+        f.start();
+        f.stop();
+        CHECK(f.m_startOrigin != MacService::StartOrigin::User);
+        f.pass(5000);
+        CHECK(f.counts(0, 0, 0) && f.facadeStarts == 0);
+    });
+    scenario("R8b", "guard: Stop and Connect again under the dialog, accept: the person's start, it installs", [&] {
+        MacService f(Facts::older());
+        f.underDialog = [&] { f.stop(); f.pass(1000); f.start(); f.pass(1000); };
+        f.start();
+        f.pass(20000);
+        CHECK(f.counts(1, 1, 1) && f.live() && f.facadeStarts == 1);
+    });
+    scenario("R8c", "guard: a declined install leaves the intent off; a pending wake retry does not ask for an update", [&] {
+        MacService f({ false, false, true });
+        f.answers = { false };
+        f.start();
+        f.pass(5000);
+        CHECK(f.counts(1, 0, 0) && !f.m_wantConnected);
+        f.svc = Facts::older();
+        f.m_wakeRestartPending = true;
+        f.wakeKick();
+        f.pass(5000);
+        CHECK(f.counts(1, 0, 0) && f.live() && f.facadeStarts == 1);
+    });
+    // The resets that the ones above would hide: neither a loss nor an optional update is involved here.
+    scenario("R9a", "Stop under the dialog of a missing service, accept: no password", [&] {
+        MacService f({ false, false, true });
+        f.underDialog = [&] { f.stop(); };
+        f.start();
+        f.pass(20000);
+        CHECK(f.counts(1, 0, 0) && f.facadeStarts == 0 && !f.m_wantConnected && f.stepFree());
+    });
+    for (const bool overLive : { false, true })
+        scenario(overLive ? "R9c" : "R9b", overLive ? "a start over a tunnel that is up, then a change restarts it"
+                                                    : "tap, a live tunnel is adopted, then a change restarts it", [&] {
+            MacService f(Facts::older());
+            f.answers = { false };
+            if (overLive)
+                f.adoptLive();
+            f.start();
+            if (!overLive)
+                f.native(Vpn::Connected);
+            f.pass(1000);
+            CHECK(f.live() && f.D() == 0 && f.facadeStarts == 0);
+            f.reapplyBypass();
+            f.pass(5000);
+            CHECK(f.counts(0, 0, 0) && f.live() && f.facadeStarts == 1);
         });
     g_service = nullptr;
 }

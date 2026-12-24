@@ -240,6 +240,16 @@ struct WakeSim {
         m_wakeRestartPending = false;
         m_wakeTries = 0;
     }
+    // What applyNativeState does with a loss (service_facade_sim.h runs the production lines).
+    virtual void lossEffects(LossClass loss, const QString &)
+    {
+        if (loss == LossClass::External) {
+            m_wantConnected = false;
+            reliabilityEvent(QStringLiteral("intent_off why=external_loss"));
+        } else if (loss == LossClass::NoNetwork && m_wantConnected) {
+            m_waitUplink = true;
+        }
+    }
     // AvpnEngineQml::applyNativeState, the part the wake path meets (its call of endWakeProbeChain and the reset of the
     // wake restart on Connected are held by check_system_sleep_wiring.sh)
     void native(Vpn::ConnectionState s)
@@ -257,12 +267,7 @@ struct WakeSim {
             const QString est = m_engine.debugSnapshot().state;
             const LossClass loss = classifyLoss(ours, engineOwnTransitionState(est) ? est : before,
                                                 m_engine.attemptRunning(), std::exchange(m_componentLost, false), uplink);
-            if (loss == LossClass::External) {
-                m_wantConnected = false;
-                reliabilityEvent(QStringLiteral("intent_off why=external_loss"));
-            } else if (loss == LossClass::NoNetwork && m_wantConnected) {
-                m_waitUplink = true;
-            }
+            lossEffects(loss, before);
         }
         settleOperation("native_terminal");
         syncAttempt();
