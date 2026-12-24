@@ -111,6 +111,7 @@ struct WatchPlanInputs {
     // Stage 2: where the extension may switch to, in the ladder's order. Written only with BOTH flags on
     // (a node's preshared key lies in the file; with the switch off nothing of a node is written).
     QList<WatchPlanCandidate> candidates;
+    QString proofNet; // Physical uplink shared by all candidates. Never expose the local ledger fingerprint.
     // > 0: the switch lease ends no later than this (the freshest offered spare's proof leaves its window earlier -
     // avpn_ios::pickWatchCandidates, review 12.12). 0 = the server's lease alone (every plan before stage 2).
     qint64 switchLeaseCapMs = 0;
@@ -229,6 +230,8 @@ inline QJsonObject buildWatchPlan(const WatchPlanInputs &in)
         {QStringLiteral("numbers"), numbers},
         {QStringLiteral("candidates"), candidates}, // empty unless the switch key is on
     };
+    if (!candidates.isEmpty() && !in.proofNet.isEmpty())
+        plan.insert(QStringLiteral("proof_net"), in.proofNet);
     if (!in.sanityTargets.isEmpty())
         plan.insert(QStringLiteral("sanity_targets"), QJsonArray::fromStringList(in.sanityTargets));
     return plan;

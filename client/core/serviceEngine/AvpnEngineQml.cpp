@@ -4709,7 +4709,16 @@ void AvpnEngineQml::writeTunnelWatchPlan(const char *why, const QString &leftNod
         ci.choice = m_engine.userChoice();
         ci.mode = m_engine.transportMode();
         const QString network = m_engine.network().local;
-        const auto ledger = avpn::path::PathLedger::fromJson(m_engine.pathLedgerJson(), avpn::ledgerTunablesTuned());
+        // Unknown observations can retain a previous ledger key. Do not relabel old proof during a handoff.
+        const auto observed = currentNetworkObservation();
+        if (!network.isEmpty() && network == avpn::path::localNetworkKey(observed)) {
+            if (observed.medium == avpn::path::NetMedium::Wifi)
+                in.proofNet = QStringLiteral("wifi");
+            else if (observed.medium == avpn::path::NetMedium::Cellular)
+                in.proofNet = QStringLiteral("cellular");
+        }
+        ci.ttl = avpn::ledgerTunablesTuned();
+        const auto ledger = avpn::path::PathLedger::fromJson(m_engine.pathLedgerJson(), ci.ttl);
         const avpn::SubscriptionNode *sessionNode = nullptr;
         for (const avpn::SubscriptionNode &n : m_engine.candidateNodes()) {
             if (!in.sessionNodeId.isEmpty() && n.nodeId == in.sessionNodeId && avpn::isSupportedProtoNode(n))
@@ -4719,9 +4728,14 @@ void AvpnEngineQml::writeTunnelWatchPlan(const char *why, const QString &leftNod
                 continue;
             const avpn::path::PathCandidate c = avpn::path::pathCandidateFromNode(n);
             ci.pool << c;
-            if (network.isEmpty())
-                continue; // no network known: no evidence, nothing is proven
-            ci.evidence.insert(c.id.id, ledger.view(network, c.id, now));
+            if (in.proofNet.isEmpty() || in.proofNet != kind)
+                continue; // no matching physical network, no evidence
+            const auto view = ledger.view(network, c.id, now);
+            ci.evidence.insert(c.id.id, view);
+            if (view.probeValid) {
+                if (const auto *entry = ledger.entry(network, c.id.id))
+                    ci.probeOkMs.insert(c.id.id, entry->probeOkMs);
+            }
             if (c.kind == avpn::path::PathKind::OwnAwg)
                 ci.inners.insert(c.id.id, avpn::AwgConfigBuilder::buildInner({}, n, {}));
         }
@@ -10007,6 +10021,10 @@ void AvpnEngineQml::refreshDataFlowing()
 // Побочные эффекты реального «Подключено» — единая точка для awg (Vpn::Connected) и xray (после verify).
 void AvpnEngineQml::onTunnelUpEffects()
 {
+#ifdef Q_OS_IOS
+    // Async selection and fallback may have replaced the initial leg (including Xray -> AWG).
+    writeTunnelWatchPlan("connected");
+#endif
     cancelStartPreparation();
     m_healthTimer.start(); // Cold adoption also needs a health driver.
     // AVPN (Task 9): контекстный запрос разрешения на пуши — в момент очевидной ценности (VPN

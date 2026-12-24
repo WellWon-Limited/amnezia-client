@@ -27,11 +27,7 @@ extension PacketTunnelProvider {
                 defer { free(raw) }
                 return String(cString: raw)
             },
-            uplinkKind: { [weak self] in
-                // "satisfied/cellular/exp" -> "cellular"
-                let parts = (self?.tribeUplinkDescription() ?? "").split(separator: "/")
-                return parts.count > 1 ? String(parts[1]) : "unknown"
-            },
+            uplinkKind: { [weak self] in self?.tribeWatchUplinkKind() ?? "unknown" },
             sanityCheck: { [weak self] targets, completion in
                 TribeSanityRunner.run(targets, interface: { self?.tribeCurrentPhysicalInterface() }, completion: completion)
             },
@@ -77,11 +73,11 @@ extension PacketTunnelProvider {
     /// only with the switch permission on. The decision is the runtime's (host-tested).
     func tribeStartConfiguration(profile: TunnelConfiguration, startSource: String?) -> TunnelConfiguration {
         tribeHomeConfiguration = profile
-        guard let choice = tribeDataWatch.chooseStart(source: startSource) else { return profile }
-        guard let chosen = tribeCandidateConfiguration(wgQuick: choice.wgQuick) else {
-            tribeDataWatch.cancelStartChoice()
-            return profile
-        }
+        var chosen: TunnelConfiguration?
+        guard tribeDataWatch.chooseStart(source: startSource, prepare: { text in
+            chosen = tribeCandidateConfiguration(wgQuick: text)
+            return chosen != nil
+        }) != nil, let chosen else { return profile }
         return chosen
     }
 
@@ -100,23 +96,18 @@ extension PacketTunnelProvider {
 
     /// The adapter's question during an in-place switch (asked on its work queue).
     func tribeSwitchConfiguration(_ nodeId: String) -> TunnelConfiguration? {
-        switch tribeDataWatch.switchTarget(nodeId) {
-        case .home?:
-            return tribeHomeConfiguration
-        case .candidate(let text)?:
-            guard let configuration = tribeCandidateConfiguration(wgQuick: text) else {
-                tribeDataWatch.markRejected(nodeId) // never offered again while the plan lives
-                return nil
-            }
-            return configuration
-        case nil:
-            return nil
-        }
+        var configuration: TunnelConfiguration?
+        guard tribeDataWatch.switchTarget(nodeId, prepare: { text in
+            configuration = tribeCandidateConfiguration(wgQuick: text)
+            if configuration == nil { tribeDataWatch.markRejected(nodeId) }
+            return configuration != nil
+        }) != nil else { return nil }
+        return configuration
     }
 
     /// The status reply tells the app where the tunnel actually stands, on EVERY reply: the number
     /// of the last switch of this run (the app adopts a switch by it, from an ordinary poll too)
-    /// and, while the tunnel is not on the profile's node, that node's id and endpoint. Without a
+    /// and the selected node's actual id and endpoint, even for the profile ID. Without a
     /// switch nothing is touched.
     func tribeApplySessionOverride(_ metadata: inout [String: Any]) {
         guard let made = tribeDataWatch.sessionSwitch() else { return }

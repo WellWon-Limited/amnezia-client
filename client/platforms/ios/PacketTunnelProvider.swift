@@ -702,6 +702,19 @@ extension PacketTunnelProvider {
         return "\(path.status)/\(kind)\(path.isExpensive ? "/exp" : "")"
     }
 
+    /// AVPN: the watch needs the active physical path. An available fallback interface
+    /// during a handoff is not evidence that the tunnel uses that network.
+    func tribeWatchUplinkKind() -> String {
+        let path = pathMonitor.currentPath
+        guard path.status == .satisfied, let iface = primaryPhysicalInterface(for: path),
+              path.usesInterfaceType(iface.type) else { return "unknown" }
+        switch iface.type {
+        case .wifi: return "wifi"
+        case .cellular: return "cellular"
+        default: return "unknown"
+        }
+    }
+
     /// AVPN (build 147, §27): a recovery attempt runs only on a usable path (the monitor is private to this file).
     func xrayCurrentPathUsable() -> Bool {
         let status = pathMonitor.currentPath.status

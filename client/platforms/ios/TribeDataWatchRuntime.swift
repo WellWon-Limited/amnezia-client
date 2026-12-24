@@ -123,20 +123,12 @@ final class TribeDataWatchRuntime {
     private var engineDown = false
     /// The stamp of the plan file the candidates were last taken out of (once per file).
     private var scrubbedStamp: String?
-    /// "host:port" of the node the tunnel stands on when that is not the profile's node. Kept apart
+    /// "host:port" of the peer actually chosen, including a return to the profile ID. Kept apart
     /// from the plan: a plan that is rewritten, rejected or expires later must not change what the
     /// status reply says about a switch already made.
     private var actualEndpoint: String?
     /// The candidate last handed to the adapter (it becomes `actualEndpoint` if the switch is performed).
     private var handedOut: (node: String, endpoint: String)?
-
-    /// What the adapter needs to move the tunnel to `nodeId`.
-    enum SwitchTarget: Equatable {
-        /// The node of the profile: the configuration the session started with.
-        case home
-        /// A candidate of the plan: its wg-quick text.
-        case candidate(String)
-    }
 
     /// The provider gives its side once, before the first session.
     func configure(_ deps: TribeDataWatchDeps) {
@@ -220,25 +212,74 @@ final class TribeDataWatchRuntime {
     // MARK: - Stage 2: where the tunnel stands and where it may go
 
     /// The nodes offered to the arbiter: the plan's candidates except the node the tunnel is on,
-    /// and the profile's node whenever the tunnel has left it. Empty unless the switch key is on, the
+    /// including the profile peer only with its own proof. Empty unless the switch key is on, the
     /// lease and the list are alive and the provider told what a switch keeps. A candidate whose
     /// configuration was rejected is not offered again while the plan lives.
-    private func offeredLocked() -> [String] {
-        guard policy.enabled, policy.switchEnabled, switchBase != nil, let plan else { return [] }
-        var ids = plan.candidates.map { $0.nodeId }.filter { $0 != nodeId && !rejected.contains($0) }
-        if nodeId != homeNodeId && !ids.contains(homeNodeId) { ids.append(homeNodeId) }
-        return ids
+    private func offeredLocked(net: String, nowMs: Int64) -> [String] {
+        guard policy.enabled, policy.switchEnabled, switchBase != nil, let plan,
+              plan.permitsSwitch(net: net, nowMs: nowMs) else { return [] }
+        return plan.candidates.map { $0.nodeId }.filter { $0 != nodeId && !rejected.contains($0) }
     }
 
-    /// For the adapter's question "what is the configuration of this node"; nil = not a node the
-    /// arbiter was offered.
-    func switchTarget(_ node: String) -> SwitchTarget? {
-        lock.lock(); defer { lock.unlock() }
-        guard offeredLocked().contains(node), let base = switchBase else { return nil }
-        if node == homeNodeId { return .home }
-        guard let candidate = plan?.candidates.first(where: { $0.nodeId == node }) else { return nil }
-        handedOut = (node, candidate.endpoint)
-        return .candidate(candidate.wgQuick(base: base))
+    /// Prepare a command without holding the runtime lock across file I/O or configuration parsing.
+    private struct DispatchContext {
+        let data: Data
+        let plan: TribeWatchPlan
+        let base: TribeSwitchBase
+        let generation: String
+        let from: String
+        let net: String
+        let deps: TribeDataWatchDeps
+    }
+
+    private func dispatchContext() -> DispatchContext? {
+        lock.lock()
+        guard policy.switchEnabled, let data = planData, let plan, let base = switchBase, let deps else {
+            lock.unlock()
+            return nil
+        }
+        let session = generation
+        let from = nodeId
+        lock.unlock()
+        return DispatchContext(data: data, plan: plan, base: base, generation: session,
+                               from: from, net: deps.uplinkKind(), deps: deps)
+    }
+
+    /// The last provider-side check, on the caller's executor, after preparing the configuration.
+    /// No state read, DNS work or configuration parsing between the final path sample and commit.
+    private func commitDispatch(_ context: DispatchContext, to node: String, commit: () -> Void) -> Bool {
+        let deps = context.deps
+        guard let directory = deps.containerDirectory() else { return false }
+        // The app revokes plans under this same lock. Never wait for a writer on the adapter queue.
+        // Lock order: plan file first, then runtime state only after the bounded read has finished.
+        return TribeWatchPlanFile.withLock(in: directory, wait: false) {
+            let url = directory.appendingPathComponent(TribeWatchPlan.fileName)
+            guard let file = try? FileHandle(forReadingFrom: url) else { return false }
+            let data = try? file.read(upToCount: TribeWatchPlan.maxBytes + 1)
+            try? file.close()
+            guard data == context.data else { return false }
+            lock.lock(); defer { lock.unlock() }
+            guard generation == context.generation, nodeId == context.from, planData == context.data,
+                  !(inputs.appSeenAt.map { deps.uptime() - $0 <= policy.appAliveSeconds } ?? false),
+                  deps.uplinkKind() == context.net,
+                  offeredLocked(net: context.net, nowMs: deps.nowMs()).contains(node) else { return false }
+            commit()
+            return true
+        } ?? false
+    }
+
+    func switchTarget(_ node: String, prepare: (String) -> Bool = { _ in true }) -> String? {
+        guard let context = dispatchContext() else { return nil }
+        lock.lock()
+        let offered = offeredLocked(net: context.net, nowMs: context.deps.nowMs()).contains(node)
+        lock.unlock()
+        guard offered, let candidate = context.plan.candidates.first(where: { $0.nodeId == node }) else { return nil }
+        // The profile ID can survive an endpoint or key rotation. Only the plan's peer was proven.
+        let target = candidate.wgQuick(base: context.base)
+        guard prepare(target), commitDispatch(context, to: node, commit: {
+            handedOut = (node, candidate.endpoint)
+        }) else { return nil }
+        return target
     }
 
     /// The provider could not build a configuration from this candidate (the package's strict
@@ -251,8 +292,8 @@ final class TribeDataWatchRuntime {
 
     /// What the status reply says about switches of this run of the extension - on EVERY reply,
     /// so that the app learns of a switch from an ordinary poll too. nil = no switch was made (the
-    /// reply is then the one of build 139). `nodeId` / `endpoint` are set while the tunnel is NOT
-    /// on the profile's node: the app recognises a node by its id and its "host:port".
+    /// reply is then the one of build 139). `nodeId` / `endpoint` describe the peer actually used
+    /// even for the profile ID: the app recognises a node by its id and its "host:port".
     /// `atMs` / `net`: when and on which kind of network that last switch was made - the app files
     /// its evidence against the node that was left under them, whenever it learns of the switch.
     func sessionSwitch() -> (seq: Int, why: String, atMs: Int64, net: String, nodeId: String?, endpoint: String?)? {
@@ -268,12 +309,18 @@ final class TribeDataWatchRuntime {
     /// What the previous run of the extension left: the nodes it judged dead and the switches of
     /// the last hour. Read from its file once, and only when the plan permits switching (with the
     /// keys off nothing is read); what this run has learned meanwhile is kept.
-    private func loadDeadLocked(_ deps: TribeDataWatchDeps) {
-        guard !deadLoaded else { return }
-        deadLoaded = true
+    private func loadDead(_ deps: TribeDataWatchDeps) {
+        lock.lock()
+        let session = generation
+        let loaded = deadLoaded
+        lock.unlock()
+        guard !loaded else { return }
         let previous = deps.readState()
         let now = deps.nowMs()
         var merged = TribeStartChoice.failures(state: previous, nowMs: now)
+        lock.lock(); defer { lock.unlock() }
+        guard !deadLoaded, session == generation else { return }
+        deadLoaded = true
         for record in dead { merged = TribeStartChoice.noting(record, in: merged, nowMs: now) }
         dead = merged
         switchTimesMs = TribeSwitchHistory.fresh(TribeSwitchHistory.read(state: previous, nowMs: now) + switchTimesMs, nowMs: now)
@@ -286,33 +333,40 @@ final class TribeDataWatchRuntime {
     /// recorded as the first switch of this run, so the app adopts it like any other.
     /// nil = the profile's node; nothing is read and nothing is written in that case unless the
     /// plan permits switching.
-    func chooseStart(source: String?) -> (nodeId: String, why: String, wgQuick: String)? {
-        guard TribeStartChoice.startedBySystem(source: source), let deps = currentDeps else { return nil }
+    func chooseStart(source: String?, prepare: (String) -> Bool = { _ in true }) -> (nodeId: String, why: String, wgQuick: String)? {
+        guard TribeStartChoice.startedBySystem(source: source), let context = dispatchContext() else { return nil }
+        let deps = context.deps
+        let net = context.net
         lock.lock()
-        guard policy.enabled, policy.switchEnabled, let base = switchBase, let plan, !plan.candidates.isEmpty else {
-            lock.unlock()
-            return nil
-        }
-        lock.unlock()
-        let net = deps.uplinkKind()
-        lock.lock()
-        loadDeadLocked(deps)
         let home = homeNodeId
-        let choice = TribeStartChoice.choose(profileNodeId: home, plan: plan, net: net, failures: dead, nowMs: deps.nowMs())
-        guard choice.nodeId != home, let candidate = plan.candidates.first(where: { $0.nodeId == choice.nodeId }) else {
-            lock.unlock()
-            return nil
-        }
-        nodeId = choice.nodeId
-        actualEndpoint = candidate.endpoint
-        switchSeq = 1
-        switches = [["from": home, "to": choice.nodeId, "why": "os_start_\(choice.why)", "utc_ms": deps.nowMs(), "net": net]]
-        let labels = (generation, proto)
+        let failures = dead
         lock.unlock()
-        deps.log("Tribe watch: start candidate=\(choice.nodeId) why=\(choice.why) profile=\(home) net=\(net)")
-        deps.record("peer_switch", ["from": home, "to": choice.nodeId, "why": "os_start_\(choice.why)", "seq": 1, "net": net,
-                                    "result": TribeCommandResult.performed.rawValue, "generation": labels.0])
-        return (choice.nodeId, choice.why, candidate.wgQuick(base: base))
+        let choice = TribeStartChoice.choose(profileNodeId: home, plan: context.plan, net: net, failures: failures, nowMs: deps.nowMs())
+        guard choice.nodeId != home,
+              let candidate = context.plan.candidates.first(where: { $0.nodeId == choice.nodeId }) else { return nil }
+        let text = candidate.wgQuick(base: context.base)
+        guard prepare(text), commitDispatch(context, to: choice.nodeId, commit: {
+            nodeId = choice.nodeId
+            actualEndpoint = candidate.endpoint
+            switchSeq = 1
+            switches = [["from": home, "to": choice.nodeId, "why": "os_start_\(choice.why)", "utc_ms": deps.nowMs(), "net": net]]
+        }) else { return nil }
+        return (choice.nodeId, choice.why, text)
+    }
+
+    /// Keep logging and shared-file work out of the interval between validation and adapter.start.
+    func reportStartChoice() {
+        lock.lock()
+        let first = switches.first
+        let session = generation
+        let deps = self.deps
+        lock.unlock()
+        guard let deps, let home = first?["from"] as? String, let node = first?["to"] as? String,
+              let net = first?["net"] as? String, let reason = first?["why"] as? String, reason.hasPrefix("os_start_") else { return }
+        let why = reason.dropFirst("os_start_".count)
+        deps.log("Tribe watch: start candidate=\(node) why=\(why) profile=\(home) net=\(net)")
+        deps.record("peer_switch", ["from": home, "to": node, "why": reason, "seq": 1, "net": net,
+                                    "result": TribeCommandResult.performed.rawValue, "generation": session])
     }
 
     // MARK: - The provider's 10 s statistics tick
@@ -380,17 +434,7 @@ final class TribeDataWatchRuntime {
             next.handshakeTxAllowanceBytes = Swift.max(next.handshakeTxAllowanceBytes, deps.sessionHandshakeTxBytes())
             nextTargets = (plan.sanityTargets.isEmpty ? TribeSanityTarget.builtIn : plan.sanityTargets).compactMap { TribeSanityTarget(url: $0) }
             state = next.enabled ? "on" : "off"
-            lock.lock()
-            if plan.order != lastOrder {
-                // A new plan from the app: the arbiter's long pause ends, rejected candidates
-                // get another chance (the app may have new data for them).
-                planEpoch += 1
-                rejected = []
-            }
-            lastOrder = plan.order
-            self.plan = plan
-            if next.switchEnabled { loadDeadLocked(deps) }
-            lock.unlock()
+            if next.switchEnabled { loadDead(deps) }
             // The permission to switch is gone (key off, lease lapsed, list expired) and the file
             // still holds the candidates' keys: take them out. Not while the app is alive (it is
             // about to write a plan of its own), once per file.
@@ -406,6 +450,19 @@ final class TribeDataWatchRuntime {
             }
         }
         lock.lock()
+        // Publish the authorization and the exact bytes it came from together.
+        if case .success(let plan) = parsed {
+            if plan.order != lastOrder {
+                // A new plan from the app: the arbiter's long pause ends, rejected candidates
+                // get another chance (the app may have new data for them).
+                planEpoch += 1
+                rejected = []
+            }
+            lastOrder = plan.order
+            self.plan = plan
+        } else {
+            self.plan = nil
+        }
         planStamp = stamp
         planData = data
         let wasEnabled = policy.enabled
@@ -555,18 +612,6 @@ final class TribeDataWatchRuntime {
         return (switchSeq, switches)
     }
 
-    /// The configuration of the node chosen at a start by the system could not be built: the
-    /// tunnel comes up on the profile's node after all.
-    func cancelStartChoice() {
-        lock.lock()
-        nodeId = homeNodeId
-        actualEndpoint = nil
-        switchSeq = 0
-        switches = []
-        lock.unlock()
-        currentDeps?.log("Tribe watch: start candidate dropped (configuration rejected), the profile's node is used")
-    }
-
     // MARK: - The rule's side (adapter workQueue: field reads and cheap C calls)
 
     private func currentInputs(handle: Int32) -> TribeDataWatchInputs {
@@ -574,6 +619,7 @@ final class TribeDataWatchRuntime {
         let flying = probeInFlight
         let late = lateWatch
         let previousLate = previousLateWatch
+        let needsUplink = policy.switchEnabled
         let deps = self.deps
         lock.unlock()
         guard let deps else { return TribeDataWatchInputs() }
@@ -624,10 +670,11 @@ final class TribeDataWatchRuntime {
             }
             lock.unlock()
         }
+        let net = needsUplink ? deps.uplinkKind() : "unknown"
         lock.lock()
         var current = inputs
         current.nodeId = nodeId
-        current.candidates = offeredLocked()
+        current.candidates = offeredLocked(net: net, nowMs: deps.nowMs())
         current.planEpoch = planEpoch
         switchTimesMs = TribeSwitchHistory.fresh(switchTimesMs, nowMs: deps.nowMs())
         current.switchesLastHour = switchTimesMs.count
@@ -636,7 +683,7 @@ final class TribeDataWatchRuntime {
         // Where a start on the network the phone is on NOW would go (the rule uses it only right
         // after a change of network, for a node that has not proved itself).
         if let (plan, home, dead) = choosing {
-            current.networkChoice = TribeStartChoice.choose(profileNodeId: home, plan: plan, net: deps.uplinkKind(),
+            current.networkChoice = TribeStartChoice.choose(profileNodeId: home, plan: plan, net: net,
                                                             failures: dead, nowMs: deps.nowMs()).nodeId
         }
         return current
@@ -709,7 +756,6 @@ final class TribeDataWatchRuntime {
         if case .switchPeer(let to, let why) = command, result == .performed {
             switched = true
             nodeId = to
-            // The way back to the profile's node hands out no candidate: its endpoint is the profile's.
             actualEndpoint = handedOut?.node == to ? handedOut?.endpoint : nil
             switchSeq += 1
             switches.append(["from": from, "to": to, "why": why.rawValue, "utc_ms": deps.nowMs(), "net": net])

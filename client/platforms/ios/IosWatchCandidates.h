@@ -105,6 +105,7 @@ inline bool watchCandidateInPlace(const QJsonObject &sessionInner, const QJsonOb
 struct WatchCandidateInputs {
     bool watch = false;          // features.ios_tunnel_watch
     bool watchSwitch = false;    // features.ios_tunnel_watch_switch (frozen to false on a cached config)
+    avpn::path::LedgerTunables ttl;
     qint64 nowMs = 0;            // the ledger's wall clock
     qint64 proofMaxAgeMs = 0;    // watchCandidateProofMaxAgeMs(numbers.ios_tw_candidate_proof_max_age_h)
     qint64 leaseMs = 0;          // how long the plan lets the extension switch (numbers.ios_tw_switch_lease_min)
@@ -116,6 +117,7 @@ struct WatchCandidateInputs {
     // network, the person's choice, the mode in force).
     QList<avpn::path::PathCandidate> pool;
     QHash<QString, avpn::path::PathView> evidence;
+    QHash<QString, qint64> probeOkMs; // lastSuccessMs can hide a still-valid older probe
     avpn::path::UserChoice choice;
     avpn::TransportMode mode = avpn::TransportMode::Auto;
     // buildInner of each own AmneziaWG path of the pool, by path id (missing = not offered) and its country.
@@ -195,7 +197,16 @@ inline WatchCandidatePick pickWatchCandidates(const WatchCandidateInputs &in)
         if (r.view.refused || r.view.inQuarantine || r.view.strength == EvidenceStrength::None)
             continue; // never with a failure or a refusal running (the "working" group has none; kept explicit)
         ++out.working;
-        if (r.view.lastSuccessMs <= 0 || in.nowMs - r.view.lastSuccessMs > in.proofMaxAgeMs) {
+        // Each success has its own lifetime. A newer scanner pass cannot renew an older data proof.
+        const auto expiry = [&](qint64 at, qint64 ttl) -> qint64 {
+            if (at <= 0 || at > in.nowMs)
+                return 0;
+            return at + std::min<qint64>({ttl, in.proofMaxAgeMs, in.ttl.evidenceTtlMs});
+        };
+        qint64 proofUntil = expiry(r.view.dataOkMs, in.ttl.dataOkTtlMs);
+        if (r.view.probeValid)
+            proofUntil = std::max(proofUntil, expiry(in.probeOkMs.value(r.path.id.id), in.ttl.probeOkTtlMs));
+        if (proofUntil <= in.nowMs) {
             ++out.tooOld;
             continue;
         }
@@ -212,7 +223,7 @@ inline WatchCandidatePick pickWatchCandidates(const WatchCandidateInputs &in)
             dup = dup || avpn::watchPlanNodeId(e.candidate.nodeId) == node;
         if (dup)
             continue;
-        eligible.append({{r.path.id.id, r.path.country, peer}, r.view.lastSuccessMs + in.proofMaxAgeMs});
+        eligible.append({{r.path.id.id, r.path.country, peer}, proofUntil});
     }
     // The extension reads no deadline of a proof - the plan's switch lease is the only one it obeys, shared by all the
     // spares. So the lease never outlives the proof of a spare it carries: it ends at the lease the server set when a

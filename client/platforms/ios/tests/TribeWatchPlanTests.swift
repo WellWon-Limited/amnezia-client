@@ -18,6 +18,7 @@ enum TribeWatchPlanTests {
             "schema": 2, "seq": 5, "written_ms": now - 1000, "config_fetched_ms": now - hour, "expires_ms": now + 24 * hour,
             "policy_max_age_ms": 24 * hour, "pool_revision": 100, "transport_mode": "auto",
             "pin": ["country": "", "node_id": 0], "session": ["node_id": 12, "proto": "awg", "country": "EE"],
+            "proof_net": "cellular",
             "net_keys": ["wifi": "wifi", "cellular": "cellular:250-02"], "net_memory": [String: Any](),
             "features": ["ios_tunnel_watch": true, "ios_tunnel_watch_switch": false, "ios_on_demand_bg_arm": false],
             "numbers": ["ios_tw_cycle_s": 25, "ios_tw_cycle_min_tx_bytes": 2048],
@@ -133,12 +134,15 @@ enum TribeWatchPlanTests {
         check(choose(twoSpare, failed: Choice.LastFailure(nodeId: "12", net: "cellular", wallMs: now - 1000)) == "16/profile", "another node's failure does not move the start")
         // the pin comes first; it is left only for a failure proven on this network
         let pinOn9 = parsed([candidate(12), candidate(9)]) { $0["pin"] = ["country": "FI", "node_id": 9] }
+        check(choose(pinOn9, net: "wifi") == "16/profile", "a pin does not extend proof across networks")
+        check(parsed([candidate(12)]) { $0["proof_net"] = nil }?.policy.switchEnabled == false, "legacy plans lack proof scope")
+        check(parsed([candidate(12)]) { $0["proof_net"] = "unknown" }?.policy.switchEnabled == false, "unknown proof scope")
         check(choose(pinOn9) == "9/pin", "the pinned node first, even when the profile holds another")
         check(choose(pinOn9, failed: Choice.LastFailure(nodeId: "9", net: "cellular", wallMs: now - 1000)) == "16/profile", "the pinned node is proven dead here: the next source")
         check(choose(parsed([candidate(12)]) { $0["pin"] = ["country": "US", "node_id": 77] }) == "16/profile", "a pin the extension cannot raise is not invented")
         // the app's memory of this network
         let remembered = parsed([candidate(12), candidate(9)]) { $0["net_memory"] = ["cellular:250-02": ["node_id": 9, "saved_ms": 1], "wifi": ["node_id": 12, "saved_ms": 1]] }
-        check(choose(remembered) == "9/memory" && choose(remembered, net: "wifi") == "12/memory", "the node the app remembers for this kind of network")
+        check(choose(remembered) == "9/memory" && choose(remembered, net: "wifi") == "16/profile", "the node the app remembers for this kind of network")
         check(choose(remembered, net: "unknown") == "16/profile", "an unknown network has no memory")
         check(choose(remembered, failed: Choice.LastFailure(nodeId: "9", net: "cellular", wallMs: now - 1000)) == "16/profile", "a remembered node that failed here is skipped")
         // everything failed that could be told: the profile's node
