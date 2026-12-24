@@ -141,8 +141,8 @@ inline WakeProbePlan wakeProbePlan(qint64 asleepS, int tunedRetries)
 }
 
 // Who acts on the verdict "dead" of the wake probe. The recovery of a session lost by itself belongs to the engine
-// (ServiceEngine::wakeSessionLost: its failover, the same server first, with the retry policy that keeps the person's
-// intent). The facade's own restart is an ordinary start: its failure drops the intent (owner's Mac 14.12: "nothing
+// (ServiceEngine::wakeSessionLost: its failover - the lost server is not blamed and stays a proven path of the order -
+// with the retry policy that keeps the person's intent). The facade's own restart is an ordinary start: its failure drops the intent (owner's Mac 14.12: "nothing
 // proven" nine minutes after the wake, the VPN off until a tap). It stays only where the engine cannot take the loss.
 // ownerHoldsLive: the engine is Connected and its attempt owner holds this session (ServiceEngine::ownerHoldsLiveSession).
 // engineInTransition: an attempt of the engine is in flight, its data check included - it decides, no second owner.
