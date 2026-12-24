@@ -121,7 +121,7 @@ import sys
 from pathlib import Path
 src = Path(sys.argv[1])
 common = ["void daemonWakeEvent", "void onDaemonWakeup", "void onDaemonNetworkChanged", "void wakeLivenessProbe",
-          "bool holdWakeProbeForUplink", "void wakeProbeUplinkBack", "void endHeldWakeProbe", "void wakeTunnelDead",
+          "bool holdWakeProbeForUplink", "void wakeProbeUplinkBack", "void endWakeProbeChain", "void wakeTunnelDead",
           "void wakeKick", "bool wakeProbeEngineLive", "bool syncAttempt", "void giveUpAttempt", "void settleOperation",
           "void noteIntentChange", "void reconcile", "void guardedStop", "void stop"]
 systems = {"macos": ("facade_macos", ["bool noteSleepSignal", "bool heldBySystemSleep", "void enterSystemSleep",

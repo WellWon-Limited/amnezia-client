@@ -52,7 +52,7 @@ wakeEv="$(body "$FAC" 'void AvpnEngineQml::daemonWakeEvent(const char *why, qint
 wakeDead="$(body "$FAC" 'void AvpnEngineQml::wakeTunnelDead()')"
 wakeHold="$(body "$FAC" 'bool AvpnEngineQml::holdWakeProbeForUplink()')"
 wakeBack="$(body "$FAC" 'void AvpnEngineQml::wakeProbeUplinkBack()')"
-wakeEnd="$(body "$FAC" 'void AvpnEngineQml::endHeldWakeProbe()')"
+wakeEnd="$(body "$FAC" 'void AvpnEngineQml::endWakeProbeChain()')"
 onWakeup="$(body "$FAC" 'void AvpnEngineQml::onDaemonWakeup()')"
 probe="$(body "$FAC" 'void AvpnEngineQml::wakeLivenessProbe(int epoch)')"
 kick="$(body "$FAC" 'void AvpnEngineQml::wakeKick()')"
@@ -206,11 +206,11 @@ grep -qF 'Not covered by the gate (by decision of the review of' "$FAC" || bad "
 has "$fac" 'void AvpnEngineQml::onDaemonNetworkChanged() { daemonWakeEvent("networkChanged", -1); }' \
     || bad "W1: networkChanged claims a measured sleep"
 has "$leave" 'const qint64 asleepMs = m_systemAwake.lastAsleepMs();' || bad "W1: the awake edge does not measure the sleep"
-has "$wakeEv" 'm_wakeProbePlan = avpn::wakeProbePlan(asleepS, avpn::wakeProbeRetriesTuned());' \
+has "$wakeEv" 'm_wakeProbePlan = avpn::wakeProbePlan(asleepS);' \
     || bad "W1: the chain's schedule is not wakeProbePlan's"
 [ "$(cnt "$fac" 'm_wakeProbePlan = ')" = "1" ] || bad "W1: the schedule of a chain is set from another place"
-has "$probe" 'req.setTransferTimeout(m_wakeProbePlan.timeoutMs);' && has "$probe" 'if (m_wakeProbeAttempt < m_wakeProbePlan.retries) {' \
-    || bad "W1: the probe does not run by the chain's plan"
+has "$probe" 'req.setTransferTimeout(m_wakeProbePlan.timeoutMs);' && has "$probe" 'if (m_wakeProbeAttempt < avpn::wakeProbeRetries(m_wakeProbePlan, avpn::wakeProbeRetriesTuned())) {' \
+    || bad "W1: the probe does not run by the chain's plan, or does not read the tuned retries at the failure"
 
 # ---- W2 ------------------------------------------------------------------------------------------------
 [ "$(cnt "$probe" 'if (holdWakeProbeForUplink())')" = "2" ] || bad "W2: the uplink is not asked both before the probe and at its failure"
@@ -227,7 +227,11 @@ has "$upl" 'wakeProbeUplinkBack();' || bad "W2: the return of the uplink does no
 [ "$(cnt "$fac" 'wakeProbeUplinkBack();')" = "1" ] || bad "W2: a waiting chain is resumed from another place"
 has "$enter" 'm_wakeProbeHold = 0;' || bad "W2: a chain that waits survives 'will sleep'"
 nat="$(body "$FAC" 'void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnStop,')"
-[ "$(at "$nat" 'endHeldWakeProbe();')" -gt 0 ] && has "$wakeEnd" '++m_wakeProbeEpoch;' || bad "W2: a chain that waits outlives its session"
+ne=$(at "$nat" 'endWakeProbeChain();')
+[ "$ne" -gt 1 ] && [ "$(printf '%s\n' "$nat" | sed -n "$((ne - 1))p" | tr -s ' ')" = " if (s == Vpn::Disconnected || s == Vpn::Error)" ] \
+    || bad "W2: a probe chain outlives its tunnel (Disconnected / Error do not end it)"
+first "$wakeEnd" | grep -qF '++m_wakeProbeEpoch;' || bad "W2: the tunnel's end spares some step of the probe chain"
+has "$wakeBack" 'if (epoch != m_wakeProbeEpoch || back != m_wakeProbeHold)' || bad "W2: the uplink's settle timer acts for an ended chain"
 has "$nat" 'm_wakeRestartPending = false;' || bad "W2: Connected no longer closes the facade's wake restart"
 
 # ---- W3 ------------------------------------------------------------------------------------------------

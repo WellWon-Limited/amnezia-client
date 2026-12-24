@@ -267,14 +267,14 @@ static void wakeEvaluationRule()
 // uplink up; every other entry (-1) and every shorter sleep keep the schedule of before.
 static void wakeProbePlanTable()
 {
-    for (const int retries : { 0, 2, 5 }) {
+    for (const int tunedNow : { 0, 2, 5 }) {
         for (const qint64 asleepS : { qint64(-1), qint64(0), qint64(179) }) {
-            const WakeProbePlan p = wakeProbePlan(asleepS, retries);
-            CHECK(p.timeoutMs == 4000 && p.retries == retries && !p.needUplink);
+            const WakeProbePlan p = wakeProbePlan(asleepS);
+            CHECK(p.timeoutMs == 4000 && !p.needUplink && wakeProbeRetries(p, tunedNow) == tunedNow);
         }
         for (const qint64 asleepS : { qint64(180), qint64(7200) }) {
-            const WakeProbePlan p = wakeProbePlan(asleepS, retries);
-            CHECK(p.timeoutMs == 2500 && p.retries == 0 && p.needUplink);
+            const WakeProbePlan p = wakeProbePlan(asleepS);
+            CHECK(p.timeoutMs == 2500 && p.needUplink && wakeProbeRetries(p, tunedNow) == 0);
         }
     }
 }

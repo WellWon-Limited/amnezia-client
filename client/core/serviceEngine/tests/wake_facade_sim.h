@@ -199,7 +199,7 @@ struct WakeSim {
     virtual void reconcile() = 0;
     virtual void settleOperation(const char *why) = 0;
     virtual bool syncAttempt() = 0;
-    virtual void endHeldWakeProbe() = 0;
+    virtual void endWakeProbeChain() = 0;
     virtual void transitionTick() = 0;
     virtual void onUplinkChanged(bool up) = 0;
     virtual void onReachability(QNetworkInformation::Reachability r) = 0;
@@ -229,7 +229,7 @@ struct WakeSim {
         syncIntent();
     }
     virtual ~WakeSim() = default;
-    // AvpnEngineQml::applyNativeState, the part the wake path meets (its call of endHeldWakeProbe and the reset of the
+    // AvpnEngineQml::applyNativeState, the part the wake path meets (its call of endWakeProbeChain and the reset of the
     // wake restart on Connected are held by check_system_sleep_wiring.sh)
     void native(Vpn::ConnectionState s)
     {
@@ -243,7 +243,7 @@ struct WakeSim {
             m_wakeTries = 0;
         } else if (s == Vpn::Disconnected) {
             m_engine.onTunnelDisconnected();
-            endHeldWakeProbe();
+            endWakeProbeChain();
             const QString est = m_engine.debugSnapshot().state;
             const LossClass loss = classifyLoss(ours, engineOwnTransitionState(est) ? est : before,
                                                 m_engine.attemptRunning(), /*componentLost=*/false, uplink);
@@ -364,6 +364,27 @@ struct WakeSim {
     }
 };
 
+// Another recovery of the engine (a health DEAD, a provider that asks to leave) replaces the session under a probe
+// chain: the tunnel goes down and a new one is up within a second. Returns the stops sent so far.
+template <typename F>
+static int replaceSession(F &f)
+{
+    CHECK(f.m_engine.wakeSessionLost(QStringLiteral("other")));
+    f.syncAttempt();
+    f.pass(1000);
+    CHECK(f.live() && f.m_tunnel.ups.size() == 2 && !f.m_wakeProbing);
+    return f.m_tunnel.downs;
+}
+// ... and nothing of the old chain acts on it: past the old request's timeout and every retry.
+template <typename F>
+static void replacementUntouched(F &f, int probes, int downs)
+{
+    f.pass(30000);
+    CHECK(f.live() && f.m_tunnel.downs == downs && f.m_tunnel.ups.size() == 2 && f.probes() == probes);
+    CHECK(f.count("wake_lost") == 1 && f.count("wake_lost node=9 why=other") == 1 && f.count("guarded_stop") == 0);
+    CHECK(!f.everWakeRestart && f.facadeStarts == 0 && !f.m_wakeProbing);
+}
+
 struct MacWake : WakeSim {
     explicit MacWake(bool retryOn = true) : WakeSim(/*authoritative=*/true, retryOn) { connectLive(); }
 #include "wake_macos.inc"
@@ -434,6 +455,42 @@ static void wakeScenarios()
         CHECK(!f.m_engine.wakeSessionLost(QStringLiteral("again")));
         f.pass(3000);
         CHECK(f.live() && f.facadeStarts == 0 && !f.everWakeRestart);
+    }
+    // Review R1: the session is replaced while the chain is at its delay (500 ms), has its request on the way (2600), or
+    // waits before a retry (2500 + 4000 + 500).
+    for (const int at : { 500, 2600, 7000 }) {
+        F f;
+        f.onDaemonWakeup();
+        f.pass(at);
+        const int probes = f.probes();
+        CHECK(probes == (at < 2500 ? 0 : 1) && f.m_wakeProbing);
+        const int downs = replaceSession(f);
+        CHECK(at != 2600 || !f.probe(0).answered); // the old request is still on the way
+        replacementUntouched(f, probes, downs);
+    }
+    { // ... and a chain of the new session runs undisturbed by the old request's late failure
+        F f;
+        f.onDaemonWakeup();
+        f.pass(2600);
+        const int downs = replaceSession(f);
+        f.pass(1000);
+        f.onDaemonNetworkChanged(); // its probe is due after the old request's timeout
+        f.pass(2400);
+        CHECK(f.probe(0).answered && f.probes() == 1 && f.m_wakeProbing);
+        f.pass(200);
+        CHECK(f.probes() == 2);
+        f.lastProbeAlive();
+        replacementUntouched(f, 2, downs);
+    }
+    // Review R3: wake_probe_retries is read at every failure - a config that comes during the chain applies to it.
+    {
+        F f;
+        f.onDaemonWakeup();
+        f.pass(2600);
+        TuningStore::set({ { QStringLiteral("wake_probe_retries"), 0.0 } },
+                         { { QStringLiteral("rebind_heal"), false }, { platformSwitchKey(kFailoverRetrySwitch), true } }, {}, {});
+        f.pass(4000);
+        CHECK(f.count("wake_lost node=9 why=wake_probe") == 1 && f.probes() == 1);
     }
     // The recovery finds nothing with the uplink up: kept and retried with the switch on, the visible refusal with one
     // attempt armed for the next network with it off - never the bare drop of 14.12.
@@ -535,6 +592,14 @@ static void macWakeScenarios()
         CHECK(f.count("wake_lost node=9") == 1);
         f.pass(2000);
         CHECK(f.live() && f.probes() == 1 && f.m_tunnel.ups.last() == QLatin1String("9") && !f.everWakeRestart);
+    }
+    { // review R1 with the long plan: its one request is on the way when the session is replaced
+        MacWake f;
+        f.sleepFor(night);
+        f.pass(2600);
+        const int downs = replaceSession(f);
+        CHECK(f.probes() == 1 && !f.probe(0).answered);
+        replacementUntouched(f, 1, downs);
     }
     // Wi-Fi is not back yet when the probe is due (12.12 02:23), or goes away while it runs (plan addendum A1): no
     // verdict; one probe 1.5 s after the uplink returned decides.

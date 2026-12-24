@@ -131,19 +131,27 @@ constexpr qint64 kSessionLifetimeS = 180;
 
 struct WakeProbePlan {
     int timeoutMs = 4000;    // the transfer timeout of one probe
-    int retries = 0;         // failed probes that are tried again (4 s apart) before the verdict "dead"
-    bool needUplink = false; // no probe and no verdict without the physical uplink: the chain waits for it
+    bool needUplink = false; // the long-sleep plan: no probe and no verdict without the physical uplink, and no retry
 };
 
-inline WakeProbePlan wakeProbePlan(qint64 asleepS, int tunedRetries)
+inline WakeProbePlan wakeProbePlan(qint64 asleepS)
 {
-    return asleepS >= kSessionLifetimeS ? WakeProbePlan{ 2500, 0, true } : WakeProbePlan{ 4000, tunedRetries, false };
+    return asleepS >= kSessionLifetimeS ? WakeProbePlan{ 2500, true } : WakeProbePlan{ 4000, false };
+}
+
+// Failed probes that are tried again (4 s apart) before the verdict "dead". tunedNow: numbers.wake_probe_retries as it
+// is at THIS failure - a refreshed config applies to the chain in flight.
+inline int wakeProbeRetries(const WakeProbePlan &plan, int tunedNow)
+{
+    return plan.needUplink ? 0 : tunedNow;
 }
 
 // Who acts on the verdict "dead" of the wake probe. The recovery of a session lost by itself belongs to the engine
-// (ServiceEngine::wakeSessionLost: its failover - the lost server is not blamed and stays a proven path of the order -
-// with the retry policy that keeps the person's intent). The facade's own restart is an ordinary start: its failure drops the intent (owner's Mac 14.12: "nothing
-// proven" nine minutes after the wake, the VPN off until a tap). It stays only where the engine cannot take the loss.
+// (ServiceEngine::wakeSessionLost: its failover; the lost server is not blamed and stays a proven path of the order). The
+// facade's own restart is an ordinary start: its failure drops the intent (owner's Mac 14.12: "nothing proven" nine
+// minutes after the wake, the VPN off until a tap). It stays only where the engine cannot take the loss. What keeps the
+// intent when the failover finds nothing is its retry, features.failover_retry_<platform>. With that switch off a
+// failover that loses the network under it ends as before: the start that comes with the uplink is an ordinary one.
 // ownerHoldsLive: the engine is Connected and its attempt owner holds this session (ServiceEngine::ownerHoldsLiveSession).
 // engineInTransition: an attempt of the engine is in flight, its data check included - it decides, no second owner.
 // exactChoice: the person picked an exact server (a Scanner row); adoptedNoProto: a tunnel adopted without a protocol
