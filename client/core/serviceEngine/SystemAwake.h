@@ -119,6 +119,46 @@ inline WakeProbe wakeProbeDecision(bool intentOn, bool tunnelUp, bool engineConn
     return probing ? WakeProbe::Joined : WakeProbe::Start;
 }
 
+// The schedule of one probe chain (CONNECT-INVARIANTS §18; owner's Mac 04.12-23.12.2026, 19 wakes in the journal).
+// After a sleep longer than the lifetime of a WireGuard session (REJECT_AFTER_TIME) the keys of the old session are not
+// valid on the server any more. The patience that exists for a radio dip (BSSID roaming, numbers.wake_probe_retries)
+// then says nothing about the session: one that survived answered the first probe, one that did not answer it stayed
+// dead for the whole 22 s or came back later than a fresh session is up (1-4 s). So after such a sleep one probe
+// decides - and only with the physical network up: a probe is never judged against a network that has not returned.
+// asleepS: the measured sleep of the awake edge; -1 = not an awake edge or unknown (every other entry: the service's
+// wakeup while already awake, networkChanged, Windows, Linux) - the schedule of before, unchanged.
+constexpr qint64 kSessionLifetimeS = 180;
+
+struct WakeProbePlan {
+    int timeoutMs = 4000;    // the transfer timeout of one probe
+    int retries = 0;         // failed probes that are tried again (4 s apart) before the verdict "dead"
+    bool needUplink = false; // no probe and no verdict without the physical uplink: the chain waits for it
+};
+
+inline WakeProbePlan wakeProbePlan(qint64 asleepS, int tunedRetries)
+{
+    return asleepS >= kSessionLifetimeS ? WakeProbePlan{ 2500, 0, true } : WakeProbePlan{ 4000, tunedRetries, false };
+}
+
+// Who acts on the verdict "dead" of the wake probe. The recovery of a session lost by itself belongs to the engine
+// (ServiceEngine::wakeSessionLost: its failover, the same server first, with the retry policy that keeps the person's
+// intent). The facade's own restart is an ordinary start: its failure drops the intent (owner's Mac 14.12: "nothing
+// proven" nine minutes after the wake, the VPN off until a tap). It stays only where the engine cannot take the loss.
+// ownerHoldsLive: the engine is Connected and its attempt owner holds this session (ServiceEngine::ownerHoldsLiveSession).
+// engineInTransition: an attempt of the engine is in flight, its data check included - it decides, no second owner.
+// exactChoice: the person picked an exact server (a Scanner row); adoptedNoProto: a tunnel adopted without a protocol
+// (macOS, CONNECT-INVARIANTS §19) - its stop must go to the service directly, through the facade's guarded stop.
+enum class WakeDead : quint8 { EngineFailover, FacadeRestart, Nothing };
+
+inline WakeDead wakeDeadAction(bool ownerHoldsLive, bool engineInTransition, bool exactChoice, bool adoptedNoProto)
+{
+    if (engineInTransition)
+        return WakeDead::Nothing;
+    if (ownerHoldsLive && !exactChoice && !adoptedNoProto)
+        return WakeDead::EngineFailover;
+    return WakeDead::FacadeRestart;
+}
+
 // What the one evaluation of the awake edge does (the facade carries it out, in this order).
 struct WakeEvaluation {
     bool observeNetwork = true;     // the platform network as it is now, once: the path engine first, then the Scanner

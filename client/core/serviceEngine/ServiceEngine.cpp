@@ -2035,6 +2035,16 @@ bool ServiceEngine::verifyFailed(const QString &reason) // AVPN awg31-xray-v1
     return true;
 }
 
+bool ServiceEngine::wakeSessionLost(const QString &why)
+{
+    if (!ownerHoldsLiveSession())
+        return false; // an attempt of the engine is in flight, or the owner has no session to lose: the caller decides
+    attemptJournal(QStringLiteral("wake_lost node=%1 why=%2")
+                       .arg(m_currentNodeId.isEmpty() ? QStringLiteral("?") : m_currentNodeId, why));
+    loseLiveSession(path::PathOutcome::Inconclusive, /*tunnelGone=*/false, /*restart=*/true, why);
+    return true;
+}
+
 bool ServiceEngine::adoptTunnelConnected(const QString &nodeId, const QString &proto,
                                          const QString &endpoint)
 {
