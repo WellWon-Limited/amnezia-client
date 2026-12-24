@@ -211,16 +211,22 @@ ordered() { # <what> <text> <line 1> <line 2> ...: each is there, in this order
 ordered "Connect's dialog" "$gs" 'if (m_svcInstallInFlight)' 'm_svcInstallInFlight = true;' 'avpn::macInstallServiceConfirm(' \
   'macServicePlanNow(m_svcUpgradeDeclined || !personStillWaits, avpn::macServicePendingNow());' \
   'if (!m_wantConnected || !serviceAnswerStands()' '|| !avpn::macServiceStepStillDue(plan, step, planAfter, personStillWaits)) {' \
-  'reconcileAfterServiceAnswer(accepted);' 'startSvcWorker(needInstall,' 'm_attemptOrigin = std::exchange(m_startOrigin, StartOrigin::Automatic);'
+  'reconcileAfterServiceAnswer(accepted);' 'return;' 'startSvcWorker(needInstall,' 'm_attemptOrigin = std::exchange(m_startOrigin, StartOrigin::Automatic);'
 ordered "the Scanner's dialog" "$sea" 'if (m_svcInstallInFlight) {' 'm_svcInstallInFlight = true;' 'avpn::macInstallServiceConfirm(' \
   'const bool stands = serviceAnswerStands();' 'macServicePlanNow(/*upgradeDeclined=*/false, avpn::macServicePendingNow());' \
   'macServiceStepStillDue(plan, avpn::MacServiceStep::Install, planAfter, /*personStart=*/true)' 'reconcileAfterServiceAnswer(accepted);' \
   'startSvcWorker(ranInstaller,'
-ordered "Connect's repair dialog" "$fs" 'offerServiceRepair(&cerr);' 'if (!m_wantConnected || !serviceAnswerStands()' \
-  '|| avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled()) != avpn::MacServiceAfterStep::OfferRepair) {' \
-  'reconcileAfterServiceAnswer(accepted);' 'startSvcWorker(true,'
-ordered "the Scanner's repair dialog" "$fsc" 'offerServiceRepair(&cerr);' 'after = avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled());' \
-  'if (after == avpn::MacServiceAfterStep::OfferRepair && !serviceAnswerStands()) {' 'reconcileAfterServiceAnswer(accepted);' 'startSvcWorker(true,'
+# a declined update never goes on from the stack of its dialog: what follows the hand-over to reconcile() is the return
+[ "$(printf '%s\n' "$gs" | grep -A1 -F 'reconcileAfterServiceAnswer(accepted);' | grep -c '^ *return;$')" = 1 ] \
+  || bad "C9: Connect goes on after it handed the answer to reconcile()"
+ordered "Connect's repair dialog" "$fs" 'm_wantConnected && !serviceAnswerStands()) {' 'reconcileAfterServiceAnswer(/*accepted=*/false);' 'return;' \
+  'takeServiceRepairOffer("connect")' 'const bool startingBefore = avpn::macServicePendingNow().starting;' 'offerServiceRepair(&cerr);' 'if (!m_wantConnected || !serviceAnswerStands()' \
+  '|| avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled()) != avpn::MacServiceAfterStep::OfferRepair' \
+  '|| (!startingBefore && avpn::macServicePendingNow().starting)) {' 'reconcileAfterServiceAnswer(accepted);' 'return;' 'startSvcWorker(true,'
+ordered "the Scanner's repair dialog" "$fsc" 'OfferRepair && !serviceAnswerStands()) {' 'reconcileAfterServiceAnswer(/*accepted=*/false);' 'return;' \
+  'takeServiceRepairOffer("scanner")' 'const bool startingBefore = avpn::macServicePendingNow().starting;' 'offerServiceRepair(&cerr);' 'after = avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled());' \
+  'const bool stands = serviceAnswerStands();' 'const bool startsNow = !startingBefore && avpn::macServicePendingNow().starting;' \
+  'if (after == avpn::MacServiceAfterStep::OfferRepair && (!stands || startsNow)) {' 'reconcileAfterServiceAnswer(accepted);' 'return;' 'startSvcWorker(true,'
 # (a dialog added later without the look after it changes these counts)
 [ "$(printf '%s\n' "$code" | grep -c 'macInstallServiceConfirm(')" = 3 ] && [ "$(printf '%s\n' "$code" | grep -c 'offerServiceRepair(&cerr)')" = 2 ] \
   || bad "C9: another number of service dialogs than the four this check knows"
@@ -231,7 +237,7 @@ ordered "the worker" "$sw" 'if (m_svcInstalling) {' 'm_svcInstalling = true;' 'm
 [ "$(printf '%s\n' "$code" | grep -cE 'm_startOrigin = .*StartOrigin::User')" = 1 ] \
   && has "$nus" 'm_startOrigin = m_lastTunnelState == Vpn::Connected ? StartOrigin::Automatic : StartOrigin::User;' \
   || bad "C9: a person's Connect is claimed outside noteUserStart"
-[ "$(printf '%s\n' "$code" | grep -c 'endPersonStart();')" = 5 ] || bad "C9: a person's Connect ends at another number of places than up, parked, network back, sleep, wake retry"
+[ "$(printf '%s\n' "$code" | grep -c 'endPersonStart();')" = 7 ] || bad "C9: a person's Connect ends at another number of places than up, Stop, parked, network back, service lost, sleep, wake retry"
 [ "$(printf '%s\n' "$code" | grep -c 'm_svcUpgradeDeclined = true;')" = 2 ] || bad "C9: a declined update is recorded outside the two update dialogs"
 [ "$(printf '%s\n' "$code" | grep -c 'IpcClient::whenInterfaceValid(')" = 1 ] || bad "C9: the service's logging state is not sent by one watch"
 [ "$fail" = 0 ] && echo "check_mac_service_contract_wiring: ok"

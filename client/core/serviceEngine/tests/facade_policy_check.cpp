@@ -1881,6 +1881,10 @@ static void scannerServicePlan()
         CHECK(!macServiceStepStillDue(missing, Step::Install, repair, true));
         CHECK(macServiceStepStillDue(missing, Step::StayOff, missing, true));
         CHECK(macServiceStepStillDue(repair, Step::StayOff, missing, false)); // declined, and still no usable service
+        for (const MacServicePlan &p : { missing, required, repair, stoppedOld }) // it came up older but working meanwhile
+            CHECK(!macServiceStepStillDue(p, Step::StayOff, update, true) && !macServiceStepStillDue(p, Step::StayOff, automatic, false));
+        CHECK(macServiceStepStillDue(stoppedOld, Step::StayOff, stoppedOld, true));
+        CHECK(!macServiceStepStillDue(repair, Step::StayOff, starting, true));
         for (const MacServicePlan &now : { update, automatic, none, required })
             CHECK(!macServiceStepStillDue(update, Step::ConnectWithOld, now, true)); // always through reconcile()
     }

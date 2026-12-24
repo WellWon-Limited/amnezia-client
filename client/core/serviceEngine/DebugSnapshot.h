@@ -1997,7 +1997,8 @@ inline bool macServiceAnswerStands(bool held, bool operationOrAttempt, ObservedT
 // 2. Is the step still about the same service: asked = the plan the dialog was opened for, now = the plan as it is after
 // the answer. The installer runs only when it is still asked for with the same wording, and the update of an older working
 // service only while the start it was offered to is still the person's. A decline ends the connect only while the
-// service still cannot carry one. After a declined update the start goes on through reconcile(), never from here.
+// service still cannot carry one: over one that came up older but working (outdatedOnly) it is a declined update. After
+// a declined update the start goes on through reconcile(), never from here.
 inline bool macServiceStepStillDue(const MacServicePlan &asked, MacServiceStep step, const MacServicePlan &now, bool personStart)
 {
     switch (step) {
@@ -2005,7 +2006,7 @@ inline bool macServiceStepStillDue(const MacServicePlan &asked, MacServiceStep s
         return now.needInstall && now.required == asked.required && now.repair == asked.repair
             && (!asked.outdatedOnly || personStart);
     case MacServiceStep::StayOff:
-        return now.needInstall;
+        return now.needInstall && !now.outdatedOnly;
     case MacServiceStep::ConnectWithOld:
         break;
     }

@@ -7009,6 +7009,9 @@ void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnSto
         m_wakeTries = 0;
         hookDaemonWakeSignals();
 #endif
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE)
+        m_startPrepared = false; // a start that was prepared and waited (a service dialog): the next one prepares itself
+#endif
         if (m_rttProbe)
             m_rttProbe->cancel(); // подключились → off-tunnel ICMP больше не нужен (был бы внутри туннеля)
         // AVPN upstream nodes (contract §2): a provisional session confirms its seat through the tunnel now
@@ -7117,6 +7120,7 @@ void AvpnEngineQml::applyNativeState(Vpn::ConnectionState s, bool confirmsOwnSto
             m_waitUplink = true;
             reliabilityEvent(QStringLiteral("loss class=no_network intent kept"));
         } else if (loss == LossClass::Component && m_wantConnected) {
+            endPersonStart(); // the start comes from the loss (a tap while the lost session was reconnecting)
             reliabilityEvent(QStringLiteral("loss class=component intent kept")); // reconcile starts a new attempt
         } else if (!weAreOperating && !engineStillSwitching && m_wantConnected) {
             reliabilityEvent(QStringLiteral("engine_switch_lost state_before=%1 attempt=%2")
@@ -7743,6 +7747,7 @@ void AvpnEngineQml::stop()
     m_wasConnected = false;
     // Намерение: хотим быть офлайн. reconcile() опустит туннель, если он поднят.
     m_wantConnected = false;
+    endPersonStart(); // a Connect nothing has served yet is over; a new tap (also under an open service dialog) sets it again
     syncIntent(); // I1: the value changed (wanted off): the attempt that runs now cannot serve what comes after this stop
     m_needsRestart = false;
     m_waitUplink = false;
@@ -7991,15 +7996,16 @@ void AvpnEngineQml::guardedStart()
             m_svcInstallInFlight = true; // before the dialog, which pumps events: a second entry stops at the check above
             const bool accepted = avpn::macInstallServiceConfirm(&cerr, plan.required, plan.repair);
             const avpn::MacServiceStep step = avpn::macServiceStepAfterConfirm(plan, accepted);
-            if (step == avpn::MacServiceStep::ConnectWithOld) {
-                m_svcUpgradeDeclined = true;
-                reliabilityEvent(QStringLiteral("svc_upgrade_declined old_daemon_kept"));
-            }
             // Nothing continues on facts from before the dialog: the intent, the tunnel, whose start this is now and the
             // service itself are read again. No path that opened a dialog reaches the connect below.
             const bool personStillWaits = m_startOrigin == StartOrigin::User;
             const avpn::MacServicePlan planAfter =
                 macServicePlanNow(m_svcUpgradeDeclined || !personStillWaits, avpn::macServicePendingNow());
+            // Also an install or a repair the person declined while the service came up older but working: the same no.
+            if (step == avpn::MacServiceStep::ConnectWithOld || (!accepted && planAfter.outdatedOnly && personStillWaits)) {
+                m_svcUpgradeDeclined = true;
+                reliabilityEvent(QStringLiteral("svc_upgrade_declined old_daemon_kept"));
+            }
             if (!m_wantConnected || !serviceAnswerStands()
                 || !avpn::macServiceStepStillDue(plan, step, planAfter, personStillWaits)) {
                 reconcileAfterServiceAnswer(accepted);
@@ -8133,6 +8139,8 @@ bool AvpnEngineQml::serviceAnswerStands() const
 void AvpnEngineQml::reconcileAfterServiceAnswer(bool accepted)
 {
     m_svcInstallInFlight = false;
+    if (accepted)
+        m_svcRepairLatch = avpn::MacServiceRepairLatch(); // a repair accepted but not carried out may be offered again
     reliabilityEvent(QStringLiteral("svc_answer reconcile accepted=%1 intent_on=%2").arg(int(accepted)).arg(int(m_wantConnected)));
     emit changed();
     QTimer::singleShot(0, this, [this]() { reconcile(); });
@@ -8313,13 +8321,23 @@ void AvpnEngineQml::finishSvcInstall(bool ok, const QString &err, bool ranInstal
     const avpn::MacServiceAfterStep after = avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled());
     if (after != avpn::MacServiceAfterStep::Proceed)
         logServiceDiag(ranInstaller ? "connect_install_failed" : "connect_wait");
+    if (after == avpn::MacServiceAfterStep::OfferRepair && m_wantConnected && !serviceAnswerStands()) {
+        // The wait ended in a dark wake, over a tunnel or while the app leaves: nobody is asked now, no offer is spent.
+        reliabilityEvent(QStringLiteral("svc_repair not_offered origin=connect why=no_start_now"));
+        m_busy = m_op != Op::None || m_engine.attemptRunning();
+        reconcileAfterServiceAnswer(/*accepted=*/false);
+        return;
+    }
     if (after == avpn::MacServiceAfterStep::OfferRepair && m_wantConnected && takeServiceRepairOffer("connect")) {
         QString cerr;
+        const bool startingBefore = avpn::macServicePendingNow().starting;
         const bool accepted = offerServiceRepair(&cerr); // m_svcInstallInFlight stays set across the dialog
-        // As in guardedStart: the answer acts only on the facts read after it - a service that came up meanwhile is
-        // neither reinstalled nor a reason to end the connect.
+        // As in guardedStart: the answer acts only on the facts read after it - a service that came up meanwhile, or
+        // entered its start window (then reconcile() waits for it: plan.waitStart), is neither reinstalled nor a
+        // reason to end the connect.
         if (!m_wantConnected || !serviceAnswerStands()
-            || avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled()) != avpn::MacServiceAfterStep::OfferRepair) {
+            || avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled()) != avpn::MacServiceAfterStep::OfferRepair
+            || (!startingBefore && avpn::macServicePendingNow().starting)) {
             m_busy = m_op != Op::None || m_engine.attemptRunning();
             reconcileAfterServiceAnswer(accepted);
             return;
@@ -9622,14 +9640,30 @@ void AvpnEngineQml::finishScannerSvc(bool ok, const QString &err, bool ranInstal
     if (after != avpn::MacServiceAfterStep::Proceed)
         logServiceDiag(ranInstaller ? "scanner_install_failed" : "scanner_wait");
     QString cerr;
+    if (after == avpn::MacServiceAfterStep::OfferRepair && !serviceAnswerStands()) { // as on Connect: nobody is asked now
+        reliabilityEvent(QStringLiteral("svc_repair not_offered origin=scanner why=no_start_now"));
+        m_scanSvcBusy = false;
+        reconcileAfterServiceAnswer(/*accepted=*/false);
+        emit scannerEnsureServiceRunningChanged();
+        scanServiceDone(QStringLiteral("busy"), QString()); // only refreshes the button
+        return;
+    }
     if (after == avpn::MacServiceAfterStep::OfferRepair && !takeServiceRepairOffer("scanner"))
         after = avpn::MacServiceAfterStep::Fail;
     if (after == avpn::MacServiceAfterStep::OfferRepair) {
+        const bool startingBefore = avpn::macServicePendingNow().starting;
         const bool accepted = offerServiceRepair(&cerr); // m_svcInstallInFlight / m_scanSvcBusy stay set across the dialog
         // The answer acts only on the facts read after it: a service that came up meanwhile ends this step as a success.
         after = avpn::macServiceAfterWorker(ranInstaller, ok, avpn::macServiceSettled());
-        if (after == avpn::MacServiceAfterStep::OfferRepair && !serviceAnswerStands()) {
-            m_scanSvcBusy = false; // no install under a tunnel that came up, and its intent stays on
+        const bool stands = serviceAnswerStands();
+        const bool startsNow = !startingBefore && avpn::macServicePendingNow().starting; // the start window, as on Connect
+        if (after == avpn::MacServiceAfterStep::OfferRepair && stands && startsNow && accepted) {
+            m_svcRepairLatch = avpn::MacServiceRepairLatch(); // not carried out: may be offered again if this start fails too
+            startSvcWorker(false, [this](bool ok2, const QString &e2) { finishScannerSvc(ok2, e2, /*ranInstaller=*/false); });
+            return;
+        }
+        if (after == avpn::MacServiceAfterStep::OfferRepair && (!stands || startsNow)) {
+            m_scanSvcBusy = false; // no install under a tunnel that came up; a Connect that waits goes on by its own facts
             reconcileAfterServiceAnswer(accepted);
             emit scannerEnsureServiceRunningChanged();
             scanServiceDone(accepted ? QStringLiteral("vpn_on") : QStringLiteral("declined"), accepted ? QString() : cerr);

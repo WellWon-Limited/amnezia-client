@@ -1974,8 +1974,10 @@ private:
     // Who asked for the next start (set by start/reprobe/rotate/Doctor) and the snapshot for the current attempt
     // (guardedStart); the engine's own heals inside the attempt inherit it. One-shot (25.12.2026): User = a Connect made
     // with the VPN off that nothing has served yet - only such a start offers the update of a working macOS service. It
-    // ends (endPersonStart) with its attempt, with a tunnel that is up, and when another event decides when the start
-    // goes: the network's return, the wake.
+    // ends (endPersonStart) with its attempt, with a tunnel that is up, with the person's Stop, and when another event
+    // decides when the start goes: the network's return, a lost service, the wake. An intent dropped otherwise (a
+    // declined install, an external loss) may leave it: it is read only while the intent is on, and the one automatic
+    // step that turns an off intent on (wakeKick) ends it. A dialog that is open does not: the tap still waits.
     StartOrigin                  m_startOrigin = StartOrigin::Automatic;
     StartOrigin                  m_attemptOrigin = StartOrigin::Automatic;
     void endPersonStart() { if (m_startOrigin == StartOrigin::User) m_startOrigin = StartOrigin::Automatic; }
