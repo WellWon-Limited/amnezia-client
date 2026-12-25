@@ -216,6 +216,7 @@ struct WakeSim {
     int directDeactivates = 0;
     qint64 sinceTick = 0, dueClock = 0;
     int dueAtOnce = 0;
+    quint64 turn = 0; // queued calls run so far: what runs in one call has the same number
 
     WakeSim(bool authoritative, bool retryOn)
     {
@@ -313,6 +314,7 @@ struct WakeSim {
                 fflush(nullptr);
                 std::_Exit(3);
             }
+            ++turn;
             run();
             seen();
             i = 0;

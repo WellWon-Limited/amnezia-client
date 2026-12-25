@@ -78,7 +78,7 @@ static LaunchdJobFacts launchdFactsNow()
                              finished ? p.exitCode() : -1, finished && p.exitStatus() == QProcess::NormalExit);
 }
 
-static MacServiceStartPhase startPhaseNow()
+static MacServiceStartPhase startPhaseNow(bool *ageUnknown)
 {
     const LaunchdJobFacts launchd = launchdFactsNow();
     qint64 ageMs = -1;
@@ -91,6 +91,7 @@ static MacServiceStartPhase startPhaseNow()
         else
             ps.kill();
     }
+    *ageUnknown = launchd.pid > 0 && ageMs < 0;
     const QMap<QString, QString> start =
         parseMacServiceState(readMacServiceOwnFile(QString::fromLatin1(kMacServiceStartFile), 8192, /*owner=*/0));
     // review F2: a job loaded with no pid yet is Starting while the installer's own record is within the window
@@ -105,7 +106,7 @@ MacServicePendingState macServicePendingNow()
     s.repairDue = macServiceRepairDue();
     if (!s.repairDue)
         return s;
-    s.phase = startPhaseNow();
+    s.phase = startPhaseNow(&s.ageUnknown);
     s.repairDue = macServiceRepairDue(); // healed while the phase was read (the service heals before its ready record)
     s.starting = s.repairDue && s.phase == MacServiceStartPhase::Starting;
     return s;

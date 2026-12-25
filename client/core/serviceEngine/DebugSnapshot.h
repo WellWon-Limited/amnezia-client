@@ -1933,9 +1933,6 @@ inline MacServicePendingConnect macServicePendingConnectAfter(bool wantConnected
         return MacServicePendingConnect::None;
     return after == MacServiceAfterStep::Proceed ? MacServicePendingConnect::Resume : MacServicePendingConnect::Cancel;
 }
-// What the start does after the confirmation the plan asked for: Install (accepted - the existing install path, the
-// connect goes on by itself after it), ConnectWithOld (a compatible older service declined - wave 3), StayOff (no
-// service, or an incompatible one, declined - the app stays off with one honest line).
 // Round mac-E3: an install that cured an INCOMPATIBLE service ends with the app restarting itself - a new process is the
 // only state in which every replica on every thread is provably new (device E2: a replica that met the old service never
 // recovers in place, not even acquired again on its node). A compatible older service replaced: no restart (its replica
@@ -1979,38 +1976,43 @@ inline RestartConnectStep restartConnectStep(const RestartConnectRecord &r, qint
         return RestartConnectStep::Drop;
     return RestartConnectStep::Honour;
 }
-enum class MacServiceStep { Install, ConnectWithOld, StayOff };
-inline MacServiceStep macServiceStepAfterConfirm(const MacServicePlan &p, bool accepted)
+// A service dialog pumps events, so its answer meets other facts than its question did (25.12.2026). The one rule for all
+// four dialogs (Connect and the Scanner, the first question and the repair after a failed wait; AvpnEngineQml
+// judgeServiceAnswer reads the facts after the answer). An answer acts only if, read after it:
+//   1. something may start or be installed at all (mayStart: AvpnEngineQml serviceAnswerStands, and on Connect the intent);
+//   2. the service still calls for exactly the action that was asked (asked = the plan of the question, now = the plan
+//      after the answer). A service within its start window calls for waiting (waitStart), never for an install;
+//   3. for the update of an older working service, the start is still the person's and is not parked for the network
+//      (personStart; the Scanner's tap is always a person's).
+// Otherwise reconcile() decides again from the top (Reconcile). A "no" to any of the questions while the service is, or
+// has become, older but working is a declined update: not asked again in this session, and the connect goes on through it.
+// A "no" ends the connect (StayOff) only while the service still cannot carry one.
+enum class MacServiceStep { Reconcile, Install, StayOff };
+struct MacServiceVerdict {
+    MacServiceStep step = MacServiceStep::Reconcile;
+    bool updateDeclined = false;
+    MacServicePlan now;
+};
+inline MacServiceVerdict macServiceStepAfterAnswer(const MacServicePlan &asked, bool accepted, const MacServicePlan &now,
+                                                   bool mayStart, bool personStart)
 {
-    if (accepted)
-        return MacServiceStep::Install;
-    return p.outdatedOnly ? MacServiceStep::ConnectWithOld : MacServiceStep::StayOff;
+    MacServiceVerdict v;
+    v.now = now;
+    v.updateDeclined = !accepted && (asked.outdatedOnly || (now.outdatedOnly && personStart));
+    if (!mayStart || !now.needInstall)
+        return v;
+    const bool update = asked.outdatedOnly || now.outdatedOnly;
+    if (!accepted)
+        v.step = update ? MacServiceStep::Reconcile : MacServiceStep::StayOff;
+    else if (now.required == asked.required && now.repair == asked.repair && (!update || personStart))
+        v.step = MacServiceStep::Install;
+    return v;
 }
-// A service dialog pumps events, so its answer meets other facts than its question did (25.12.2026). Two rules, both on
-// facts read after the answer; when either says no, reconcile() decides again from the top (CONNECT-INVARIANTS §25).
-// 1. May anything be started or installed at all: the facts reconcile() requires before a start.
-inline bool macServiceAnswerStands(bool held, bool operationOrAttempt, ObservedTunnel t)
+// Rule 1, the tunnel's half: nothing runs and the tunnel is down or was never seen, as reconcile() requires of a start.
+inline bool macServiceTunnelDown(bool operationOrAttempt, ObservedTunnel t)
 {
-    return !held && !operationOrAttempt
+    return !operationOrAttempt
         && (t == ObservedTunnel::Unknown || t == ObservedTunnel::Disconnected || t == ObservedTunnel::Error);
-}
-// 2. Is the step still about the same service: asked = the plan the dialog was opened for, now = the plan as it is after
-// the answer. The installer runs only when it is still asked for with the same wording, and the update of an older working
-// service only while the start it was offered to is still the person's. A decline ends the connect only while the
-// service still cannot carry one: over one that came up older but working (outdatedOnly) it is a declined update. After
-// a declined update the start goes on through reconcile(), never from here.
-inline bool macServiceStepStillDue(const MacServicePlan &asked, MacServiceStep step, const MacServicePlan &now, bool personStart)
-{
-    switch (step) {
-    case MacServiceStep::Install:
-        return now.needInstall && now.required == asked.required && now.repair == asked.repair
-            && (!asked.outdatedOnly || personStart);
-    case MacServiceStep::StayOff:
-        return now.needInstall && !now.outdatedOnly;
-    case MacServiceStep::ConnectWithOld:
-        break;
-    }
-    return false;
 }
 // The Scanner's tap must never cost the user the tunnel (§32): the installer replaces and restarts the root
 // service (tribe-svc-install.sh bootstraps it again), which ends a live tunnel - so an install / update runs from the

@@ -14,7 +14,8 @@ trap 'rm -rf "$SHIM"' EXIT
 printf '#pragma once\n#define QKEYCHAIN_EXPORT\n' > "$SHIM/qkeychain_export.h"
 SRC="$HERE/.."
 # AVPN_FACADE_SRC=<tree>: the facade's production text (AvpnEngineQml.{cpp,h}) comes from another source tree, the
-# scenarios and everything else from here. A run on the tree of before a fix shows which scenarios fail without it.
+# scenarios and everything else from here. A run on a variant of it shows which scenarios fail without a line. (A tree with
+# another DebugSnapshot.h needs its own: put this tests folder into an export of that tree and run it there.)
 FACADE="${AVPN_FACADE_SRC:+$AVPN_FACADE_SRC/client/core/serviceEngine}"
 FACADE="${FACADE:-$SRC}"
 # Preprocess the Windows branches without exposing host Qt headers to Q_OS_WIN.
@@ -118,7 +119,7 @@ PY
 # The wake path of the facade (CONNECT-INVARIANTS §18) as each desktop compiles it: the production handlers and the code
 # they meet (the tick, the uplink and reachability hooks, reconcile, the stop, the judgement of an attempt's result) for
 # the simulation in wake_facade_sim.h.
-grep -E '^    enum class StartOrigin \{|^    StartOrigin +m_(start|attempt)Origin = |^    void endPersonStart\(\)' "$FACADE/AvpnEngineQml.h" \
+grep -E '^    enum class (StartOrigin|ServiceAsker) \{|^    StartOrigin +m_(start|attempt)Origin = |^    void endPersonStart\(\)' "$FACADE/AvpnEngineQml.h" \
   > "$SHIM/start_origin.inc"
 sed -E '/^[[:space:]]*#[[:space:]]*include/d' "$FACADE/AvpnEngineQml.cpp" |
   clang++ -E -P -x c++ -DQ_OS_MACOS -DAVPN_ENGINE_ENABLED -DAMNEZIA_DESKTOP - > "$SHIM/facade_macos"
@@ -177,7 +178,8 @@ with (src / "service_macos.inc").open("w") as out:
                       "bool AvpnEngineQml::tryAdoptObservedTunnel(", "void AvpnEngineQml::reapplyBypass(",
                       "void AvpnEngineQml::syncKillSwitchHold("):
         print(function(signature), file=out)
-    for signature in ("bool AvpnEngineQml::serviceAnswerStands(", "void AvpnEngineQml::reconcileAfterServiceAnswer(",
+    for signature in ("bool AvpnEngineQml::serviceAnswerStands(", "bool AvpnEngineQml::serviceTunnelDown(", "avpn::MacServiceVerdict AvpnEngineQml::judgeServiceAnswer(",
+                      "void AvpnEngineQml::scannerServiceNotInstalled(", "void AvpnEngineQml::reconcileAfterServiceAnswer(",
                       "static avpn::MacServicePlan macServicePlanNow("):
         print(function(signature, optional=True), file=out)
     print("bool serviceStep() { bool passed = false; [&]() {",

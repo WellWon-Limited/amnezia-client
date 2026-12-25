@@ -16,6 +16,7 @@ struct ServiceFacts {
     bool pending = false;  // the installer's "pending" marker
     bool starting = false; // ... while launchd is still starting the service
     bool incompatible = false;
+    bool ageUnknown = false; // ... by a process whose age cannot be read
     static ServiceFacts older() { return { true, true, true }; }
     static ServiceFacts current() { return {}; }
     static ServiceFacts stopped() { return { true, false, false }; }
@@ -39,6 +40,7 @@ MacServicePendingState macServicePendingNow()
     MacServicePendingState s;
     s.repairDue = g_service->svc.pending;
     s.starting = s.repairDue && g_service->svc.starting;
+    s.ageUnknown = g_service->svc.ageUnknown;
     s.phase = s.starting ? MacServiceStartPhase::Starting : MacServiceStartPhase::NotRunning;
     return s;
 }
@@ -81,6 +83,8 @@ struct MacService : MacWake, ServiceWorld {
             self->workersAtOnce = qMax(self->workersAtOnce, ++self->workersNow);
             QTimer::singleShot(5000, self, [this] {
                 body();
+                if (const auto then = std::exchange(self->afterLastPoll, nullptr))
+                    then();
                 --self->workersNow;
                 delete this;
             });
@@ -127,8 +131,11 @@ struct MacService : MacWake, ServiceWorld {
     };
     QList<Dialog> dialogs;
     int depth = 0, passwords = 0, installs = 0, workers = 0, workersNow = 0, workersAtOnce = 0, appRestarts = 0;
-    int preparations = 0, startsOnDialogStack = 0;
+    int preparations = 0;
+    int startsOnDialogStack = 0; // attempts that began in the call a dialog was opened from, not from a queued reconcile()
+    quint64 dialogTurn = ~quint64(0);
     QStringList scanResults;
+    std::function<void()> afterLastPoll; // happens after the first worker's last look, before its end reaches the facade
     std::function<void()> underDialog; // happens while the first dialog is open (a dialog pumps events)
     QList<bool> answers;               // one per dialog in the order they close; the last one stays
     QStringList record;                // "<ms since recordFrom> lease|want|attempt <value>"
@@ -166,6 +173,7 @@ struct MacService : MacWake, ServiceWorld {
         if (events)
             events();
         --depth;
+        dialogTurn = turn;
         return answers.size() > 1 ? answers.takeFirst() : answers.first();
     }
     bool runInstaller() override
@@ -203,11 +211,10 @@ struct MacService : MacWake, ServiceWorld {
             return;
         }
         m_adoptedNoProto = false;
-        const int asked = D();
         if (!serviceStep())
             return;
-        if (D() != asked)
-            ++startsOnDialogStack; // the attempt begins in the call that opened a dialog, not from a queued reconcile()
+        if (turn == dialogTurn)
+            ++startsOnDialogStack;
         m_startPrepared = false;
         attemptBegins();
         scanNotifyNetwork(); // the start observes the network it begins on
@@ -226,10 +233,11 @@ struct MacService : MacWake, ServiceWorld {
     }
     bool counts(int d, int a, int i) const
     {
-        const bool ok = D() == d && maxDepth() == qMin(d, 1) && depth == 0 && passwords == a && installs == i && workersAtOnce <= 1;
+        const bool ok = D() == d && maxDepth() == qMin(d, 1) && depth == 0 && passwords == a && installs == i && workersAtOnce <= 1
+            && startsOnDialogStack == 0;
         if (!ok)
-            fprintf(stderr, "  D=%d depth=%d A=%d I=%d workers_at_once=%d (expected D=%d depth<=1 A=%d I=%d)\n", D(),
-                    maxDepth(), passwords, installs, workersAtOnce, d, a, i);
+            fprintf(stderr, "  D=%d depth=%d A=%d I=%d workers_at_once=%d starts_on_dialog_stack=%d (expected D=%d depth<=1 A=%d I=%d)\n", D(),
+                    maxDepth(), passwords, installs, workersAtOnce, startsOnDialogStack, d, a, i);
         return ok;
     }
     bool stepFree() const { return !m_svcInstallInFlight && !m_svcInstalling && !m_scanSvcBusy; }
@@ -851,7 +859,7 @@ static void serviceScenarios()
             CHECK(!scanner || f.scanResults == QStringList{ QStringLiteral("ok") });
         });
     scenario("R2g", "guard: a service that read \"starting\" before the dialog too (its age is unknown): accept installs", [&] {
-        MacService f({ true, true, false, /*pending=*/true, /*starting=*/true });
+        MacService f({ true, true, false, /*pending=*/true, /*starting=*/true, false, /*ageUnknown=*/true });
         f.start();
         f.pass(30000);
         CHECK(f.counts(1, 1, 1) && f.live() && f.facadeStarts == 1);
@@ -892,7 +900,7 @@ static void serviceScenarios()
         f.start();
         f.pass(5000);
         CHECK(f.counts(1, 0, 0) && f.live() && f.facadeStarts == 1 && startsUnderDialog == 0);
-        CHECK(f.startsOnDialogStack == 0 && f.count("svc_answer reconcile accepted=0 intent_on=1") == 1);
+        CHECK(f.count("svc_answer reconcile accepted=0 intent_on=1") == 1);
     });
     // No question while nothing may start: the wait for launchd ends in a dark wake, or while the app leaves.
     scenario("R6a", "sleep during the wait of Connect: no dialog until the wake, then one", [&] {

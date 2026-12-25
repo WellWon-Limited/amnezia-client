@@ -1379,12 +1379,21 @@ private:
     // The privileged part of the service step in a background QThread (shared by Connect and the Scanner).
     // One at a time: m_svcInstallInFlight = the service step is taken (a dialog or a worker), m_svcInstalling = a worker runs.
     void startSvcWorker(bool needInstall, std::function<void(bool, const QString &)> done);
-    // After every service dialog (it pumps events): may its answer still start or install anything (DebugSnapshot.h
-    // macServiceAnswerStands)? Not about the intent: the Scanner's install is valid with the intent off.
+    // The one look after every service dialog (it pumps events): the facts as they are now into the one rule
+    // (DebugSnapshot.h macServiceStepAfterAnswer); a declined update is recorded here and nowhere else.
+    // afterWait = the question was the repair after a failed wait for launchd.
+    enum class ServiceAsker { Connect, Scanner };
+    avpn::MacServiceVerdict judgeServiceAnswer(ServiceAsker who, const avpn::MacServicePlan &asked, bool accepted, bool afterWait);
+    // May anything be started or installed now: not asleep, paused or leaving, and no tunnel in the way (DebugSnapshot.h
+    // macServiceTunnelDown)? Not about the intent: the Scanner's install is valid with the intent off.
     bool serviceAnswerStands() const;
+    bool serviceTunnelDown() const;
     // The answer met other facts: the step is given back and reconcile() decides from the top of the event loop.
     void reconcileAfterServiceAnswer(bool accepted);
     void finishScannerSvc(bool ok, const QString &err, bool ranInstaller);
+    // The end of a Scanner's step without an installer run: it waits again for a service that is starting, or gives the
+    // step back and tells the button why.
+    void scannerServiceNotInstalled(bool accepted, const avpn::MacServicePlan &now, const QString &err);
     // Release 148: the service is installed but does not run after the wait - the repair dialog (one confirmation, then
     // the bundled installer with one administrator password); false = declined (errOut: the honest line).
     bool offerServiceRepair(QString *errOut);
