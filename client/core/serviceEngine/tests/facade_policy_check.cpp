@@ -1901,6 +1901,21 @@ static void scannerServicePlan()
                     CHECK(step(repair, true, now, person, mayStart) != Step::Install || (now.repair && mayStart));
                 }
     }
+    // 25.12.2026: the waits of one step. Starting is waited for twice at most, then it is a repair however young it looks;
+    // not running after a wait is a repair at once; a service that runs, one to replace and none at all are as without a wait.
+    for (int waits = 0; waits < 5; ++waits) {
+        const MacServicePlan young = macServicePlan(true, true, true, false, false, /*repairDue=*/true, /*starting=*/true, waits);
+        const MacServicePlan loaded = macServicePlan(true, false, true, false, false, true, true, waits); // launchd has no pid yet
+        for (const MacServicePlan &p : { young, loaded })
+            CHECK(p.waitStart == (waits < 2) && p.repair == (waits >= 2) && p.needInstall == (waits >= 2) && p.act);
+        CHECK(macServicePlan(true, false, false, false, false, false, false, waits).repair == (waits > 0));
+        CHECK(macServicePlan(true, false, true, false, false, true, false, waits).repair);
+        CHECK(!macServicePlan(true, true, false, false, false, false, false, waits).act);
+        CHECK(macServicePlan(true, true, true, false, false, false, false, waits).outdatedOnly);
+        CHECK(macServicePlan(true, true, true, false, /*incompatible=*/true, true, true, waits).required);
+        const MacServicePlan none = macServicePlan(false, false, true, false, false, false, false, waits);
+        CHECK(none.needInstall && !none.repair && !none.waitStart);
+    }
     // The Scanner's tap never restarts the service under a live tunnel: install / update only with the VPN off.
     CHECK(!macServiceTapAllowed(old, /*vpnOnOrComing=*/true));
     CHECK(macServiceTapAllowed(old, false));

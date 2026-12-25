@@ -59,7 +59,6 @@ bool macServiceRepairDue();
 struct MacServicePendingState {
     bool repairDue = false;
     bool starting = false;
-    bool ageUnknown = false; // the running process's age could not be read: its "starting" does not end by itself
     MacServiceStartPhase phase = MacServiceStartPhase::NotRunning;
 };
 MacServicePendingState macServicePendingNow();

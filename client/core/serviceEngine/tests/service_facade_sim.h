@@ -16,7 +16,6 @@ struct ServiceFacts {
     bool pending = false;  // the installer's "pending" marker
     bool starting = false; // ... while launchd is still starting the service
     bool incompatible = false;
-    bool ageUnknown = false; // ... by a process whose age cannot be read
     static ServiceFacts older() { return { true, true, true }; }
     static ServiceFacts current() { return {}; }
     static ServiceFacts stopped() { return { true, false, false }; }
@@ -40,7 +39,6 @@ MacServicePendingState macServicePendingNow()
     MacServicePendingState s;
     s.repairDue = g_service->svc.pending;
     s.starting = s.repairDue && g_service->svc.starting;
-    s.ageUnknown = g_service->svc.ageUnknown;
     s.phase = s.starting ? MacServiceStartPhase::Starting : MacServiceStartPhase::NotRunning;
     return s;
 }
@@ -858,8 +856,8 @@ static void serviceScenarios()
             CHECK(f.counts(2, 1, 1) && f.stepFree() && f.live() == !scanner);
             CHECK(!scanner || f.scanResults == QStringList{ QStringLiteral("ok") });
         });
-    scenario("R2g", "guard: a service that read \"starting\" before the dialog too (its age is unknown): accept installs", [&] {
-        MacService f({ true, true, false, /*pending=*/true, /*starting=*/true, false, /*ageUnknown=*/true });
+    scenario("R2g", "guard: a service that reads \"starting\" for ever: it is asked about, accept installs", [&] {
+        MacService f({ true, true, false, /*pending=*/true, /*starting=*/true });
         f.start();
         f.pass(30000);
         CHECK(f.counts(1, 1, 1) && f.live() && f.facadeStarts == 1);
@@ -1036,13 +1034,6 @@ static void serviceScenarios()
                 CHECK(!scanner || f.scanResults == QStringList{ QStringLiteral("ok") });
             });
         }
-    scenario("S1e", "a service of unknown age before the repair dialog is a fresh start after it, accept: waited for", [&] {
-        MacService f({ true, true, false, /*pending=*/true, /*starting=*/true, false, /*ageUnknown=*/true });
-        f.underDialog = [&] { f.svc.ageUnknown = false; startsAgain(f); };
-        f.start();
-        f.pass(30000);
-        CHECK(f.counts(1, 0, 0) && f.live() && f.facadeStarts == 1 && f.stepFree());
-    });
     scenario("S1f", "the service enters its start window under the Scanner's first repair dialog, accept: the button waits", [&] {
         MacService f({ true, false, false, /*pending=*/true });
         f.underDialog = [&] { startsAgain(f); };

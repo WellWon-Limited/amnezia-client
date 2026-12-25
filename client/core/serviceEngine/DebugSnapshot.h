@@ -1881,9 +1881,19 @@ struct MacServicePlan {
 // progress, not a broken install: no repair dialog, no installer - the service worker waits (macServiceWaitStep) while
 // the service heals its own marker at its first ready (MacServiceDiag.h healMacServiceMarker). "pending" is not
 // "outdated" either (it never equals the bundled marker). An incompatible running service is still required.
+// 25.12.2026, the bound of the waiting: waits = the waits for launchd (startSvcWorker without the installer) this service
+// step has had - one Connect or one action of the Scanner, from its first look to its end. A service that is starting is
+// waited for before anyone is asked or an accepted repair runs, also when its age cannot be read (it reads "starting"),
+// but kMacServiceStartWaits times at most: the ordinary wait and one more, for a service that began to start after the
+// wait's last look or while the question was open. After that the repair is due however young its process looks - a
+// service that crashes and starts for ever always reaches the question. A service that does not run after a wait and is
+// not starting is due for repair at once.
+inline constexpr int kMacServiceStartWaits = 2;
 inline MacServicePlan macServicePlan(bool installed, bool running, bool outdated, bool upgradeDeclined, bool incompatible = false,
-                                     bool repairDue = false, bool starting = false)
+                                     bool repairDue = false, bool starting = false, int waits = 0)
 {
+    repairDue = repairDue || (waits > 0 && !running);
+    starting = starting && waits < kMacServiceStartWaits;
     MacServicePlan p;
     p.required = installed && running && incompatible;
     p.waitStart = installed && repairDue && starting && !p.required;
@@ -1981,7 +1991,8 @@ inline RestartConnectStep restartConnectStep(const RestartConnectRecord &r, qint
 // judgeServiceAnswer reads the facts after the answer). An answer acts only if, read after it:
 //   1. something may start or be installed at all (mayStart: AvpnEngineQml serviceAnswerStands, and on Connect the intent);
 //   2. the service still calls for exactly the action that was asked (asked = the plan of the question, now = the plan
-//      after the answer). A service within its start window calls for waiting (waitStart), never for an install;
+//      after the answer). A service that is starting calls for waiting (waitStart), not for an install, until the waits
+//      of this step are used up (macServicePlan);
 //   3. for the update of an older working service, the start is still the person's and is not parked for the network
 //      (personStart; the Scanner's tap is always a person's).
 // Otherwise reconcile() decides again from the top (Reconcile). A "no" to any of the questions while the service is, or
