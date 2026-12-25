@@ -1302,7 +1302,7 @@ private:
     // потому что его остановил сам Доктор; пикер передаёт false — «офлайн = только цель»).
     // Plan v3 step 5 (review): who asked for the start - network memory is read/written only for
     // starts the user asked for (see StartOrigin).
-    enum class StartOrigin { User, AutoTap, Rotate, Doctor };
+    enum class StartOrigin { User, AutoTap, Rotate, Doctor, Automatic };
     // pinBefore: the pin as it was before the caller changed it itself (connectToNode), for the seat-first rollback.
     void pinAndReconnectImpl(const QString &nodeId, bool persist, bool forceConnect = false,
                              StartOrigin origin = StartOrigin::User, const QString *pinBefore = nullptr,
@@ -1375,10 +1375,27 @@ private:
     // ok → reconcile() продолжает старт (намерение живо); fail → error + счёт попытки.
     // ranInstaller (release 148): the worker ran the bundled installer (else it only waited for launchd) - the step
     // after it is DebugSnapshot.h macServiceAfterWorker (a wait that found nothing offers the repair).
-    void finishSvcInstall(bool ok, const QString &err, bool ranInstaller);
+    // waits = the waits for launchd this service step has had, with the one that ends here (DebugSnapshot.h macServicePlan:
+    // two at most). It lives only in the worker's callback: every step begins at 0, whatever way the last one ended.
+    void finishSvcInstall(bool ok, const QString &err, bool ranInstaller, int waits);
     // The privileged part of the service step in a background QThread (shared by Connect and the Scanner).
+    // One at a time: m_svcInstallInFlight = the service step is taken (a dialog or a worker), m_svcInstalling = a worker runs.
     void startSvcWorker(bool needInstall, std::function<void(bool, const QString &)> done);
-    void finishScannerSvc(bool ok, const QString &err, bool ranInstaller);
+    // The one look after every service dialog (it pumps events): the facts as they are now into the one rule
+    // (DebugSnapshot.h macServiceStepAfterAnswer); a declined update is recorded here and nowhere else.
+    // waits: as in finishSvcInstall.
+    enum class ServiceAsker { Connect, Scanner };
+    avpn::MacServiceVerdict judgeServiceAnswer(ServiceAsker who, const avpn::MacServicePlan &asked, bool accepted, int waits);
+    // May anything be started or installed now: not asleep, paused or leaving, and no tunnel in the way (DebugSnapshot.h
+    // macServiceTunnelDown)? Not about the intent: the Scanner's install is valid with the intent off.
+    bool serviceAnswerStands() const;
+    bool serviceTunnelDown() const;
+    // The answer met other facts: the step is given back and reconcile() decides from the top of the event loop.
+    void reconcileAfterServiceAnswer(bool accepted);
+    void finishScannerSvc(bool ok, const QString &err, bool ranInstaller, int waits);
+    // The end of a Scanner's step without an installer run: it waits again for a service that is starting, or gives the
+    // step back and tells the button why.
+    void scannerServiceNotInstalled(bool accepted, const avpn::MacServicePlan &now, const QString &err, int waits);
     // Release 148: the service is installed but does not run after the wait - the repair dialog (one confirmation, then
     // the bundled installer with one administrator password); false = declined (errOut: the honest line).
     bool offerServiceRepair(QString *errOut);
@@ -1965,10 +1982,16 @@ private:
     QHash<QString, qint64>       m_accessAsnByNet;            // local network key -> access ASN of the last direct acquire
     QString                      m_lastWhoamiFacts;
     bool                         m_whoamiTiebreak = false;         // generate_204 runs as the whoami tiebreak
-    // Who asked for the next start (set by start/reprobe/rotate/pin/Doctor) and the snapshot for the
-    // current attempt (guardedStart); the engine's own heals inside the attempt inherit it.
-    StartOrigin                  m_startOrigin = StartOrigin::User;
-    StartOrigin                  m_attemptOrigin = StartOrigin::User;
+    // Who asked for the next start (set by start/reprobe/rotate/Doctor) and the snapshot for the current attempt
+    // (guardedStart); the engine's own heals inside the attempt inherit it. One-shot (25.12.2026): User = a Connect made
+    // with the VPN off that nothing has served yet - only such a start offers the update of a working macOS service. It
+    // ends (endPersonStart) with its attempt, with a tunnel that is up, with the person's Stop, and when another event
+    // decides when the start goes: the network's return, a lost service, the wake. An intent dropped otherwise (a
+    // declined install, an external loss) may leave it: it is read only while the intent is on, and the one automatic
+    // step that turns an off intent on (wakeKick) ends it. A dialog that is open does not: the tap still waits.
+    StartOrigin                  m_startOrigin = StartOrigin::Automatic;
+    StartOrigin                  m_attemptOrigin = StartOrigin::Automatic;
+    void endPersonStart() { if (m_startOrigin == StartOrigin::User) m_startOrigin = StartOrigin::Automatic; }
     int                          m_lastVerifyTtfbMs = -1;          // first byte of the data check that passed
     int                          m_lastUpstreamTtfbMs = -1;
     int                          m_attemptCheckedShown = 0;

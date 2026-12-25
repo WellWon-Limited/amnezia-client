@@ -3,6 +3,7 @@
 
 #include <QLocalSocket>
 #include <QObject>
+#include <functional> // AVPN
 
 #include "rep_ipc_interface_replica.h"
 #include "rep_ipc_process_interface_replica.h"
@@ -27,6 +28,9 @@ public:
     // A replica that met a mismatched service never recovers in place, not even acquired again on its node (device E2):
     // the app restarts itself after curing it (AvpnEngineQml::restartForServiceUpdate). This thread's replica is valid.
     static bool interfaceValid();
+    // AVPN (25.12.2026): f runs each time this thread's replica becomes valid (at once if it is valid now) - a service
+    // that was replaced or restarted under the running app gets its state again. f must not wait (see InterfaceIfReady).
+    static void whenInterfaceValid(QObject *ctx, std::function<void(IpcInterfaceReplica *)> f);
 
     template <typename Func>
     static auto withInterface(Func func)

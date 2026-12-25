@@ -1849,6 +1849,73 @@ static void scannerServicePlan()
     CHECK(QLatin1String(macServiceActionName(true, true, true)) == QLatin1String("update"));
     // Connect after a refusal in this session: keeps the old service; the Scanner's tap passes false and asks again.
     CHECK(!macServicePlan(true, true, true, true).act);
+    // 25.12.2026: a dialog pumps events - its answer acts only on the facts read after it. Whether anything may start at
+    // all: every combination, only "nothing runs, the tunnel is down or never seen" may.
+    for (const bool busy : { false, true })
+        for (const ObservedTunnel t : { ObservedTunnel::Unknown, ObservedTunnel::Connected, ObservedTunnel::Disconnected,
+                                        ObservedTunnel::Error, ObservedTunnel::Transitional })
+            CHECK(macServiceTunnelDown(busy, t) == (!busy && t != ObservedTunnel::Connected && t != ObservedTunnel::Transitional));
+    {
+        const MacServicePlan update = old, missing = macServicePlan(false, false, true, false), none = macServicePlan(true, true, false, false);
+        const MacServicePlan required = macServicePlan(true, true, true, false, /*incompatible=*/true);
+        const MacServicePlan repair = macServicePlan(true, false, true, false, false, /*repairDue=*/true);
+        const MacServicePlan stoppedOld = macServicePlan(true, false, true, /*upgradeDeclined=*/true);
+        const MacServicePlan starting = macServicePlan(true, true, true, false, false, true, /*starting=*/true);
+        const MacServicePlan automatic = macServicePlan(true, true, true, /*upgradeDeclined=*/true);
+        const MacServicePlan stopped2 = macServicePlan(true, false, false, false); // settled, not running: the wait's
+        using Step = MacServiceStep;
+        const auto step = [](const MacServicePlan &asked, bool accepted, const MacServicePlan &now, bool person = true, bool mayStart = true) {
+            return macServiceStepAfterAnswer(asked, accepted, now, mayStart, person).step;
+        };
+        const std::vector<MacServicePlan> all = { update, automatic, missing, required, repair, stoppedOld, starting, stopped2, none };
+        for (const MacServicePlan &asked : { update, missing, required, repair }) {
+            CHECK(step(asked, true, asked) == Step::Install); // the same action is still called for
+            for (const MacServicePlan &now : { none, starting, stopped2 }) // recovered, or it is waited for: never an install
+                for (const bool accepted : { true, false })
+                    CHECK(step(asked, accepted, now) == Step::Reconcile && step(asked, accepted, now, false) == Step::Reconcile);
+            for (const MacServicePlan &now : all) // nothing may start: nothing is installed, and no answer ends the connect
+                for (const bool accepted : { true, false })
+                    CHECK(step(asked, accepted, now, true, /*mayStart=*/false) == Step::Reconcile);
+        }
+        for (const MacServicePlan &asked : { missing, required, repair }) {
+            CHECK(step(asked, true, asked, false) == Step::Install); // not an update: whose start it is does not matter
+            CHECK(step(asked, false, asked) == Step::StayOff && step(asked, false, asked, false) == Step::StayOff);
+            for (const bool person : { true, false }) { // it came up older but working: a "no" is a declined update
+                const MacServiceVerdict v = macServiceStepAfterAnswer(asked, false, update, true, person);
+                CHECK(v.step == Step::Reconcile && v.updateDeclined == person);
+                CHECK(step(asked, true, automatic, person) == Step::Reconcile);
+            }
+            CHECK(step(asked, true, update, /*person=*/false) == Step::Reconcile); // an update needs a person's start
+        }
+        CHECK(step(update, true, automatic, false) == Step::Reconcile && step(update, true, update, false) == Step::Reconcile);
+        CHECK(step(update, true, stoppedOld) == Step::Install && step(update, true, stoppedOld, false) == Step::Reconcile);
+        CHECK(step(update, true, required) == Step::Reconcile && step(missing, true, repair) == Step::Reconcile); // another question
+        CHECK(step(missing, true, required) == Step::Reconcile);
+        CHECK(step(repair, false, missing, false) == Step::StayOff && step(stoppedOld, false, stoppedOld) == Step::StayOff);
+        for (const MacServicePlan &now : all)
+            for (const bool person : { true, false })
+                for (const bool mayStart : { true, false }) {
+                    const MacServiceVerdict v = macServiceStepAfterAnswer(update, false, now, mayStart, person);
+                    CHECK(v.updateDeclined && v.step == Step::Reconcile); // a declined update goes on only through reconcile()
+                    CHECK(!macServiceStepAfterAnswer(update, true, now, mayStart, person).updateDeclined);
+                    CHECK(step(repair, true, now, person, mayStart) != Step::Install || (now.repair && mayStart));
+                }
+    }
+    // 25.12.2026: the waits of one step. Starting is waited for twice at most, then it is a repair however young it looks;
+    // not running after a wait is a repair at once; a service that runs, one to replace and none at all are as without a wait.
+    for (int waits = 0; waits < 5; ++waits) {
+        const MacServicePlan young = macServicePlan(true, true, true, false, false, /*repairDue=*/true, /*starting=*/true, waits);
+        const MacServicePlan loaded = macServicePlan(true, false, true, false, false, true, true, waits); // launchd has no pid yet
+        for (const MacServicePlan &p : { young, loaded })
+            CHECK(p.waitStart == (waits < 2) && p.repair == (waits >= 2) && p.needInstall == (waits >= 2) && p.act);
+        CHECK(macServicePlan(true, false, false, false, false, false, false, waits).repair == (waits > 0));
+        CHECK(macServicePlan(true, false, true, false, false, true, false, waits).repair);
+        CHECK(!macServicePlan(true, true, false, false, false, false, false, waits).act);
+        CHECK(macServicePlan(true, true, true, false, false, false, false, waits).outdatedOnly);
+        CHECK(macServicePlan(true, true, true, false, /*incompatible=*/true, true, true, waits).required);
+        const MacServicePlan none = macServicePlan(false, false, true, false, false, false, false, waits);
+        CHECK(none.needInstall && !none.repair && !none.waitStart);
+    }
     // The Scanner's tap never restarts the service under a live tunnel: install / update only with the VPN off.
     CHECK(!macServiceTapAllowed(old, /*vpnOnOrComing=*/true));
     CHECK(macServiceTapAllowed(old, false));
@@ -1863,8 +1930,8 @@ static void scannerServicePlan()
     for (bool declined : {false, true}) {
         const MacServicePlan inc = macServicePlan(true, true, /*outdated=*/true, declined, /*incompatible=*/true);
         CHECK(inc.required && inc.act && inc.needInstall && !inc.outdatedOnly);
-        CHECK(macServiceStepAfterConfirm(inc, /*accepted=*/true) == MacServiceStep::Install);   // the install path
-        CHECK(macServiceStepAfterConfirm(inc, /*accepted=*/false) == MacServiceStep::StayOff);  // off, one honest line
+        CHECK(macServiceStepAfterAnswer(inc, /*accepted=*/true, inc, true, true).step == MacServiceStep::Install);   // the install path
+        CHECK(macServiceStepAfterAnswer(inc, /*accepted=*/false, inc, true, true).step == MacServiceStep::StayOff);  // off, one honest line
     }
     CHECK(macServicePlan(true, true, /*outdated=*/false, false, /*incompatible=*/true).required); // the fact, not a version
     // ... a failed install is the existing StayOff of finishSvcInstall; the next Connect asks again: nothing remembered
@@ -1872,10 +1939,12 @@ static void scannerServicePlan()
     // A compatible older service keeps the wave-3 rule: a decline connects through it, a declined session is not asked again.
     const MacServicePlan older = macServicePlan(true, true, true, false, /*incompatible=*/false);
     CHECK(!older.required && older.outdatedOnly);
-    CHECK(macServiceStepAfterConfirm(older, false) == MacServiceStep::ConnectWithOld);
+    CHECK(macServiceStepAfterAnswer(older, false, older, true, true).step == MacServiceStep::Reconcile
+          && macServiceStepAfterAnswer(older, false, older, true, true).updateDeclined);
     CHECK(!macServicePlan(true, true, true, true, false).act);
     // No service at all: a decline stays off (as before).
-    CHECK(macServiceStepAfterConfirm(macServicePlan(false, false, true, false, false), false) == MacServiceStep::StayOff);
+    const MacServicePlan noService = macServicePlan(false, false, true, false, false);
+    CHECK(macServiceStepAfterAnswer(noService, false, noService, true, true).step == MacServiceStep::StayOff);
     // An incompatible service that is not running is not "running and incompatible": the existing install / start rules.
     CHECK(!macServicePlan(true, false, false, false, true).required);
 
@@ -1899,8 +1968,8 @@ static void scannerServicePlan()
         const bool running = m & 1, declined = m & 2, incompatible = m & 4;
         const MacServicePlan pend = macServicePlan(true, running, /*outdated=*/true, declined, incompatible, /*repairDue=*/true);
         CHECK(pend.repair && pend.act && pend.needInstall && !pend.outdatedOnly);
-        CHECK(macServiceStepAfterConfirm(pend, /*accepted=*/false) == MacServiceStep::StayOff);
-        CHECK(macServiceStepAfterConfirm(pend, true) == MacServiceStep::Install);
+        CHECK(macServiceStepAfterAnswer(pend, /*accepted=*/false, pend, true, true).step == MacServiceStep::StayOff);
+        CHECK(macServiceStepAfterAnswer(pend, true, pend, true, true).step == MacServiceStep::Install);
         CHECK(QLatin1String(macServiceActionName(true, running, true, true)) == QLatin1String("repair"));
     }
     // Review F2: a Connect tapped while the Scanner's service step ran waited for that step. It resumes only when the
