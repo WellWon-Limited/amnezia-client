@@ -1129,5 +1129,150 @@ static void serviceScenarios()
         f.pass(20000);
         CHECK(f.counts(1, 0, 0) && f.workers == 0 && f.stepFree() && f.scanResults == QStringList{ QStringLiteral("busy") });
     });
+
+    // ---- Review of the diff, round 3 (25.12.2026): the waits of one step are bounded (macServicePlan, two) ------------
+    // "starting" is all the facade sees: a young process and one whose age cannot be read look the same. A wait takes 5 s.
+    const Facts startsForEver{ true, true, false, /*pending=*/true, /*starting=*/true };
+    const auto tap = [](MacService &f, bool scanner) { scanner ? f.scannerEnsureService() : f.start(); };
+    const auto name = [](const char *n, bool scanner) { return QByteArray(n) + (scanner ? "s" : "c"); };
+    const auto what = [](const char *w, bool scanner) { return QByteArray(scanner ? "the Scanner: " : "Connect: ") + w; };
+    for (const bool s : { false, true }) {
+        scenario(name("U1", s), what("the wait fails, the service starts under the repair dialog, accept: one more wait, no install", s), [&] {
+            MacService f(Facts::stopped());
+            f.underDialog = [&] { f.svc.pending = true; startsAgain(f); };
+            tap(f, s);
+            f.pass(5000);
+            CHECK(f.D() == 1 && f.workers == 2 && f.passwords == 0);
+            f.pass(30000);
+            CHECK(f.counts(1, 0, 0) && f.workers == 2 && f.stepFree() && f.live() == !s);
+            CHECK(!s || f.scanResults == QStringList{ QStringLiteral("ok") });
+        });
+        scenario(name("U2", s), what("a service that starts for ever: two waits, one question, decline, nothing after it", s), [&] {
+            MacService f(startsForEver);
+            f.answers = { false };
+            tap(f, s);
+            f.pass(4900);
+            CHECK(f.D() == 0 && f.workers == 1);
+            f.pass(5000);
+            CHECK(f.D() == 0 && f.workers == 2);
+            f.pass(200);
+            CHECK(f.counts(1, 0, 0) && f.dialogs.first().repair && f.workers == 2);
+            f.pass(120000);
+            CHECK(f.counts(1, 0, 0) && f.workers == 2 && f.stepFree() && !f.m_wantConnected && !f.m_busy && f.facadeStarts == 0);
+            CHECK(!s || f.scanResults == QStringList{ QStringLiteral("declined") });
+        });
+        scenario(name("U3", s), what("... accept: installed after the second wait", s), [&] {
+            MacService f(startsForEver);
+            tap(f, s);
+            f.pass(9900);
+            CHECK(f.D() == 0 && f.passwords == 0 && f.workers == 2);
+            f.pass(30000);
+            CHECK(f.counts(1, 1, 1) && f.workers == 3 && f.stepFree() && f.live() == !s);
+        });
+        scenario(name("U4", s), what("guard: ... it comes up during the second wait: no question", s), [&] {
+            MacService f(startsForEver);
+            tap(f, s);
+            f.pass(7000);
+            f.svc = Facts::current();
+            f.pass(30000);
+            CHECK(f.counts(0, 0, 0) && f.workers == 2 && f.stepFree() && f.live() == !s);
+        });
+        scenario(name("U5", s), what("... it comes up under the question, accept: not reinstalled", s), [&] {
+            MacService f(startsForEver);
+            f.underDialog = [&] { f.svc = Facts::current(); };
+            tap(f, s);
+            f.pass(30000);
+            CHECK(f.counts(1, 0, 0) && f.workers == 2 && f.stepFree() && f.live() == !s);
+        });
+        scenario(name("U6", s), what("... the next tap is a step of its own: two waits and a question again", s), [&] {
+            MacService f(startsForEver);
+            f.answers = { false };
+            tap(f, s);
+            f.pass(30000);
+            CHECK(f.counts(1, 0, 0) && f.workers == 2);
+            tap(f, s);
+            f.pass(9900);
+            CHECK(f.counts(1, 0, 0) && f.workers == 4);
+            f.pass(30000);
+            CHECK(f.counts(2, 0, 0) && f.workers == 4 && f.stepFree());
+        });
+        scenario(name("U7", s), what("... sleep during the second wait: no question before the wake", s), [&] {
+            MacService f(startsForEver);
+            tap(f, s);
+            f.pass(7000);
+            f.noteSleepSignal(SleepSignal::WillSleep);
+            f.pass(60000);
+            CHECK(f.counts(0, 0, 0) && f.workers == 2 && f.stepFree() && f.m_wantConnected == !s);
+            f.noteSleepSignal(SleepSignal::DidWake);
+            f.pass(30000);
+            CHECK(f.counts(int(!s), int(!s), int(!s)) && f.workers == (s ? 2 : 5) && f.stepFree() && f.live() == !s);
+        });
+    }
+    for (const bool s : { false, true }) {
+        const auto startsAndFails = [](MacService &f) { f.svc.pending = f.svc.running = f.svc.starting = true; };
+        scenario(name("U10", s), what("a start under the question that never ends: one more wait, asked again, accept: installed", s), [&] {
+            MacService f(Facts::stopped());
+            f.underDialog = [&] { startsAndFails(f); };
+            tap(f, s);
+            f.pass(40000);
+            CHECK(f.counts(2, 1, 1) && f.workers == 3 && f.stepFree() && f.live() == !s);
+        });
+        scenario(name("U11", s), what("sleep during the first wait: the second does not begin in the sleep", s), [&] {
+            MacService f(startsForEver);
+            tap(f, s);
+            f.pass(2000);
+            f.noteSleepSignal(SleepSignal::WillSleep);
+            f.pass(60000);
+            CHECK(f.counts(0, 0, 0) && f.workers == 1 && f.stepFree());
+        });
+    }
+    scenario("U12", "Connect: the network lost and a start under the question, decline: waited for, not asked again, then off", [&] {
+        MacService f(Facts::stopped());
+        f.answers = { false };
+        f.underDialog = [&] {
+            f.setUplink(false);
+            f.native(Vpn::Disconnected);
+            f.svc.pending = f.svc.running = f.svc.starting = true;
+        };
+        f.start();
+        f.pass(7000);
+        CHECK(f.D() == 1 && f.workers == 2 && f.m_busy); // the orb shows the wait
+        f.pass(60000);
+        CHECK(f.counts(1, 0, 0) && f.workers == 2 && f.stepFree() && !f.m_wantConnected && !f.m_busy);
+    });
+    for (const bool s : { false, true })
+        scenario(name("U13", s), what("guard: the service is removed during the wait: no repair is asked", s), [&] {
+            MacService f(startsForEver);
+            MacService::QTimer::singleShot(3000, &f, [&f] { f.svc = { false, false, true }; });
+            tap(f, s);
+            f.pass(30000);
+            CHECK(f.counts(int(!s), int(!s), int(!s)) && (s || !f.dialogs.first().repair) && f.stepFree() && f.live() == !s);
+            CHECK(!s || f.scanResults == QStringList{ QStringLiteral("busy") });
+        });
+    scenario("U14", "Stop during the first wait: no second one", [&] {
+        MacService f(startsForEver);
+        f.start();
+        f.pass(2000);
+        f.stop();
+        f.pass(60000);
+        CHECK(f.counts(0, 0, 0) && f.workers == 1 && f.stepFree() && !f.m_wantConnected && !f.m_busy);
+    });
+    scenario("U8", "Stop during the second wait: no question, and the step ends with it", [&] {
+        MacService f(startsForEver);
+        f.start();
+        f.pass(7000);
+        f.stop();
+        f.pass(60000);
+        CHECK(f.counts(0, 0, 0) && f.workers == 2 && f.stepFree() && !f.m_wantConnected && !f.m_busy);
+    });
+    scenario("U9", "a Connect under the Scanner's step over a service that starts for ever, decline: it ends with the step", [&] {
+        MacService f(startsForEver);
+        f.answers = { false };
+        f.scannerEnsureService();
+        f.start();
+        f.pass(120000);
+        CHECK(f.counts(1, 0, 0) && f.workers == 2 && f.stepFree() && !f.m_wantConnected);
+        CHECK(f.scanResults == QStringList{ QStringLiteral("declined") });
+    });
     g_service = nullptr;
 }
