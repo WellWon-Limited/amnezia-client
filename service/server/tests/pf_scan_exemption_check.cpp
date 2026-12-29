@@ -61,6 +61,7 @@ struct Rule {
     QSet<int> toPorts;
     QSet<QString> groups;
     QSet<QString> users;
+    bool stateless = false;
     QString text;
 };
 
@@ -159,6 +160,7 @@ static bool parseRule(const QStringList &t, Rule &r)
         } else if (w == QLatin1String("flags")) {
             i += 2;
         } else if (w == QLatin1String("no")) {
+            r.stateless = t.value(i + 1) == QLatin1String("state");
             i += 2; // no state
         } else {
             std::fprintf(stderr, "pf model: unknown word '%s' in: %s\n", qPrintable(w), qPrintable(t.join(QLatin1Char(' '))));
@@ -218,7 +220,7 @@ static Anchor parseAnchor(const QString &text)
         line = line.trimmed();
         if (line.isEmpty() || line.startsWith(QLatin1String("set ")))
             continue;
-        const QRegularExpressionMatch m = QRegularExpression(QStringLiteral("^(\\w+)\\s*=\\s*\"(.*)\"$")).match(line);
+        const QRegularExpressionMatch m = QRegularExpression(QStringLiteral("^(\\w+)\\s*=\\s*\"?([^\"]*)\"?$")).match(line);
         if (m.hasMatch()) {
             macros.insert(m.captured(1), m.captured(2));
             continue;
@@ -294,6 +296,17 @@ int main(int argc, char **argv)
     CHECK(order.indexOf(QStringLiteral("160.allowScan")) < order.indexOf(QStringLiteral("400.allowPIA")));
     auto fileAnchor = [&](const QString &name) { return parseAnchor(read(QStringLiteral("tribe.%1.conf").arg(name))); };
     auto rulesAnchor = [&](const QStringList &rules) { return parseAnchor(rules.join(QLatin1Char('\n'))); };
+
+    // Every shipped rule is stateless. pf keeps state by default, and its table holds 10000 entries: a stateful
+    // loopback rule filled it under a burst of local connections, and new ones stalled for seconds.
+    for (const QString &name : order) {
+        const Anchor an = fileAnchor(name);
+        for (const Rule &r : an.rules) {
+            if (!r.stateless)
+                std::fprintf(stderr, "  %s keeps state: %s\n", qPrintable(name), qPrintable(r.text));
+            CHECK(r.stateless);
+        }
+    }
 
     // The exemption rule itself: one quick pass, the service's identity, the uplink; unsafe names give none.
     const QStringList ex = MacOSFirewall::scanExemptionRules(QStringLiteral("en0"));
