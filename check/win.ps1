@@ -44,16 +44,18 @@ function Crashes($from, $what) { $e = @(Get-WinEvent -FilterHashtable @{ LogName
   Check ($e.Count -eq 0) "no crashes: $what" }
 function Install($f, $ver) { $t0 = Get-Date; Start-Process "$W\$f.exe"; $ok = $false; $sh = New-Object -ComObject WScript.Shell
   foreach ($i in 1..60) { Start-Sleep 2; $v = (Get-Item $exe -EA SilentlyContinue).VersionInfo.FileVersion
-    if ($v -eq $ver -and (Get-Service Tribe-service -EA SilentlyContinue).Status -eq 'Running' -and -not (Get-Process $f -EA SilentlyContinue)) { $ok = $true; break }
-    $q = Get-Process $f -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
-    if ($q) { $sh.AppActivate($q.Id) | Out-Null; Start-Sleep -Milliseconds 300; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}') } }
-  Check $ok "$ver installed through its windows, service running, $($i * 2)s"
+    if ($v -eq $ver -and (Get-Service Tribe-service -EA SilentlyContinue).Status -eq 'Running' -and -not (Get-Process $f, 'TribeVPN-installer' -EA SilentlyContinue)) { $ok = $true; break }
+    $q = Get-Process 'TribeVPN-installer', $f -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1; if ($i -in 3, 8, 20) { Full "i-$f-$i" }
+    if ($q) { $sh.AppActivate($q.Id) | Out-Null; Start-Sleep -Milliseconds 300; [System.Windows.Forms.SendKeys]::SendWait($(if ($q.ProcessName -eq $f -and $f -eq 'new' -and $env:LINE -eq '7') { 'y' } else { '{ENTER}' })) } }
+  if (-not $ok) { Full "i-$f-end" }
+  $script:inst = $ok; Check $ok "$ver installed through its windows, service running, $($i * 2)s"
   foreach ($i in 1..12) { $w1 = Get-Process AmneziaVPN -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0; if ($w1) { break }; Start-Sleep 1 }
   Start-Sleep 6; $w1 = Get-Process AmneziaVPN -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0
   Check $w1 "$ver the window opened by the installer is there: pid=$($w1.Id)"; Full "0-after-$f"; Crashes $t0 "$ver after its installer"
   if (-not $w1) { $t1 = Get-Date; Start-Process $exe; Start-Sleep 12; $w1 = Get-Process AmneziaVPN -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0; Check $w1 "$ver opened by hand: pid=$($w1.Id)"; Full "0-hand-$f"; Crashes $t1 "$ver opened by hand" } }
 Install 'old' '5.1.121.151'
 Install 'new' $ver
+if (-not $script:inst) { Log 'RESULT FAIL=1'; exit 1 }
 # The start crash of 157 itself: a second copy knocks while the first one is starting.
 foreach ($gap in 0, 150, 400, 800, 1500, 2500) { Get-Process AmneziaVPN -EA SilentlyContinue | Stop-Process -Force; Start-Sleep 2; $t2 = Get-Date
   Start-Process $exe; Start-Sleep -Milliseconds $gap; Start-Process $exe; Start-Sleep 9
