@@ -31,8 +31,9 @@ Item {
                 return
             if (action === "orb")
                 menuHost.home().onOrbClicked()
-            else if (action === "servers" && !menuHost.host.currentPageIs("PageServersTribe.qml"))
-                menuHost.home().requestServerPicker()
+            else if (action === "servers" && !menuHost.host.currentPageIs("PageServersTribe.qml")
+                     && !(ScanSwitches.scanner && menuHost.host.currentPageIs("PageScannerTribe.qml")))
+                menuHost.home().onServerCardClicked()
             else if (action === "scanner" && !menuHost.host.currentPageIs("PageScannerTribe.qml"))
                 menuHost.home().requestScanner()
             else if (action === "settings" && !menuHost.host.currentPageIs("PageAccountTribe.qml"))
