@@ -9,7 +9,7 @@ name: 'Tribe Android'
 # Docs: tribe-backend native/docs/amnezia-fork/BUILD-ANDROID.md, section 5a "Подпись в GitHub Actions".
 #
 # Three jobs, so the release key never shares a job with the build:
-#   seed  - fetches the Conan seed (draft release asset, pinned sha256) with the only write-scoped token of the run.
+#   seed  - resolves the ref to one commit, which every leg builds (a branch may move between two legs), and fetches the Conan seed (draft release asset, pinned sha256) with the only write-scoped token of the run.
 #   build - (one leg per processor) checks out and builds the code (Conan prebuilts, Gradle plugins - third-party code runs here).
 #           It has NO secrets: Gradle packages with a throwaway key generated in the job, the APK goes to the
 #           artifact tribe-android-build-<abi>. It also decides whether this run may be signed (output signable).
@@ -84,7 +84,22 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
     steps:
+    - name: 'Resolve the ref to one commit'
+      id: commit
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REF: ${{ inputs.ref || github.sha }}
+      run: |
+        set -euo pipefail
+        sha=$(gh api --method GET "repos/$GITHUB_REPOSITORY/commits" -f sha="$REF" -F per_page=1 --jq '.[0].sha')
+        [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref '$REF' is not a commit of this repository"; exit 1; }
+        echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        echo "$REF = $sha"
+
     - name: 'Fetch the Conan seed (draft release asset)'
       shell: bash
       env:
@@ -139,7 +154,7 @@ jobs:
     - name: 'Get sources'
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
-        ref: ${{ inputs.ref || github.sha }}
+        ref: ${{ needs.seed.outputs.sha }}
         submodules: 'true'
         fetch-depth: 1
         persist-credentials: false

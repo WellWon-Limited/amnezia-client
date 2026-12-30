@@ -3,8 +3,9 @@
 # (build_apk_update_policy.sh, TribeUpdatePolicyTest); these lines hold what the tests cannot see:
 #   A1  the permissions, the job and the receiver are in the oss manifest only - the Play build gets none of them;
 #   A2  the engine orders only by a fresh config and only while the switch is on, never through the macOS updater;
-#   A3  the job needs an unmetered network, and the session is committed only while the VPN is off and no screen is open;
-#   A4  the processors CI builds, signs and the app asks for are one list.
+#   A3  the job needs an unmetered network and downloads over it, and the session is committed only while the VPN is off
+#       and no screen is open, under the order it belongs to; a session that is not committed is abandoned;
+#   A4  the processors CI builds, signs and the app asks for are one list, built from one commit.
 # Run by the check sweep (every check_*.sh of this directory).
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -38,9 +39,13 @@ grep -A6 '^void AvpnEngineQml::maybeAutoUpdate()' "$CLIENT/core/serviceEngine/Av
 
 # ---- A3 ----
 has "$auto" 'setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)' || bad "A3: the job must need an unmetered network"
-has "$auto" 'mayCommit = { offer || (!stopRequested && startedActivities == 0 && !TribeSelfUpdate.vpnRuns(app)) }' \
-    || bad "A3: the VPN and the screen must be looked at again right before the commit"
-has "$self" 'if (!mayCommit()) { session.abandon()' || bad "A3: commitSession must honour mayCommit"
+has "$auto" 'network.openConnection(' && ! has "$auto" 'URL(order.url).openConnection(' \
+    || bad "A3: the download must use the job's own network"
+has "$auto" 'book.handOver(order.id, session) { previous -> if (run.stopped || (!offer && (startedActivities > 0 || TribeSelfUpdate.vpnRuns(app)))) throw MomentPassed()' \
+    || bad "A3: the order, the VPN and the screen must be looked at again right before the commit"
+has "$self" 'catch (e: Exception) { runCatching { installer.abandonSession(sessionId) } throw e }' \
+    || bad "A3: a session that was not committed must be abandoned"
+grep -rl 'org.tribevpn.update"' "$KT" | grep -v '/TribeAutoUpdate.kt$' && bad "A3: the order is written by UpdateOrderBook only"
 [ "$(grep -c 'setRequireUserAction(' "$KT"/*.kt | awk -F: '{n += $2} END {print n}')" -eq 1 ] \
     || bad "A3: one place opens an install session (TribeSelfUpdate.commitSession)"
 
@@ -50,6 +55,7 @@ built="$(sed -nE 's/.*\{ abi: ([^,]+), +qt:.*/\1/p' "$WF" | sort)"
 signed="$(sed -nE 's/.*\{ abi: ([^,]+), +sha256:.*/\1/p' "$WF" | sort)"
 [ -n "$app" ] && [ "$app" = "$built" ] && [ "$app" = "$signed" ] \
     || bad "A4: processors differ: app [$(echo $app)], built [$(echo $built)], signed [$(echo $signed)]"
+has "$(cat "$WF")" 'ref: ${{ needs.seed.outputs.sha }}' || bad "A4: every leg must build the commit the seed job resolved"
 
 [ "$fail" -eq 0 ] && echo "android auto update wiring: OK"
 exit "$fail"
