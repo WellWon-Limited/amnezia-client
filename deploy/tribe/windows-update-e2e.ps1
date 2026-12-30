@@ -177,7 +177,6 @@ public static class RawPipe {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateNamedPipeW(string n, uint o, uint m, uint i, uint ob, uint ib, uint d, IntPtr sa);
     const string Name = @"\\.\pipe\TribeUpdateV1";
-    public static int OpenError(uint access) { using (var h = CreateFileW(Name, access, 0, IntPtr.Zero, 3, 0, IntPtr.Zero)) return h.IsInvalid ? Marshal.GetLastWin32Error() : 0; }
     public static int ServeError() { using (var h = CreateNamedPipeW(Name, 3, 0, 255, 4096, 4096, 0, IntPtr.Zero)) return h.IsInvalid ? Marshal.GetLastWin32Error() : 0; }
     public static string Ask(string json) {
         var h = CreateFileW(Name, 0x80000000u | 0x0002u, 0, IntPtr.Zero, 3, 0x00100000u | 0x00020000u, IntPtr.Zero);
@@ -196,7 +195,6 @@ public static class RawPipe {
     }
 }
 '@
-    Check ([RawPipe]::OpenError([uint32]3221225472) -eq 5) 'a client that asks for the right to add instances (GENERIC_WRITE) is denied'
     Check ([RawPipe]::ServeError() -eq 5) 'another process cannot add an instance of the pipe'
     $id = [guid]::NewGuid().ToString('N')
     $answer = [RawPipe]::Ask('{"op":"status","id":""}')

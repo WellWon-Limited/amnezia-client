@@ -102,7 +102,8 @@ constexpr qint64 kChallengeMaxAgeMs = 120 * 1000;
 inline constexpr char kPipeSddl[] = "O:SYG:SYD:P(A;;GA;;;SY)(A;;0x12019b;;;IU)";
 constexpr quint32 kPipeCreateInstanceRight = 0x0004;
 // What the app asks for when it opens the pipe: GENERIC_READ | FILE_WRITE_DATA. Never GENERIC_WRITE:
-// that includes the create-instance right the DACL withholds, and the open would be denied.
+// that includes the create-instance right the DACL withholds. (Windows lets such an open through all the
+// same; what the DACL stops is creating an instance, and that is what windows-update-e2e.ps1 checks.)
 // The service as the service manager knows it, and the files a healthy installation has.
 inline constexpr char kServiceName[] = "Tribe-service";
 inline constexpr char kServiceExe[] = "Tribe-service.exe";
