@@ -47,6 +47,11 @@ function Install($f, $ver) { $t0 = Get-Date; Start-Process "$W\$f.exe"; $ok = $f
   if (-not $w1) { $t1 = Get-Date; Start-Process $exe; Start-Sleep 12; $w1 = Get-Process AmneziaVPN -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0; Check $w1 "$ver opened by hand: pid=$($w1.Id)"; Full "0-hand-$f"; Crashes $t1 "$ver opened by hand" } }
 Install 'old' '5.1.121.151'
 Install 'new' '5.1.127.157'
+$cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe' -EA SilentlyContinue | Select-Object -First 1
+Log "cdb: $($cdb.FullName)"
+Get-ChildItem "$env:LOCALAPPDATA\CrashDumps" -EA SilentlyContinue | ForEach-Object { Log "dump $($_.Name) $($_.Length)"
+  if ($cdb) { & $cdb.FullName -z $_.FullName -y 'srv*C:\sym*https://msdl.microsoft.com/download/symbols' -c '.lines -d; .ecxr; r; u @rip-40 @rip+20; kn 60; ~*kn 14; lm; q' 2>&1 | Where-Object { $_ -notmatch 'https?://|token|private' } | Select-Object -First 420 | ForEach-Object { Write-Host "DBG $_" } } }
+if ($env:STACK_ONLY) { Log "RESULT FAIL=$script:fail"; exit 0 }
 function Svc($when) { $x = $null; foreach ($i in 1..30) { $x = Get-Service Tribe-service -EA SilentlyContinue; if ($x.Status -eq 'Running') { break }; Start-Sleep 1 }
   Check ($x.Status -eq 'Running') "service runs ${when}: status=$($x.Status) start=$($x.StartType) after ${i}s" }
 Svc 'after the install'; sc.exe qc Tribe-service | ForEach-Object { Log "  $_" }; sc.exe queryex Tribe-service | ForEach-Object { Log "  $_" }
@@ -64,5 +69,4 @@ foreach ($u in 'https://www.google.com/generate_204', 'https://www.youtube.com/'
 Get-NetAdapter | Where-Object InterfaceDescription -match 'WireGuard|Wintun|Tribe|Amnezia' | ForEach-Object { Log "adapter $($_.Name) $($_.Status)" }
 if ($y) { Click 190 $y }; Start-Sleep 8; Shot '6-stopped'; $t = Trace; Check ($t.ip -eq $base.ip) "direct exit back after stop: $($t.text)"
 Log 'journal:'; Ring | Select-Object -Last 40 | ForEach-Object { Write-Host "   $($_.Substring(0, [Math]::Min(210, $_.Length)))" }
-Get-ChildItem "$env:LOCALAPPDATA\CrashDumps", 'C:\ProgramData\Microsoft\Windows\WER\ReportQueue', 'C:\ProgramData\Microsoft\Windows\WER\ReportArchive' -EA SilentlyContinue | Where-Object Name -match 'Tribe|Amnezia' | ForEach-Object { Log "  $($_.FullName)"; if ($_.PSIsContainer) { Get-Content (Join-Path $_.FullName 'Report.wer') -EA SilentlyContinue | Where-Object { $_ -match '^(Sig|LoadedModule)' } | Select-Object -First 60 | ForEach-Object { Log "    $_" } } }
 Log "RESULT FAIL=$script:fail"; exit $script:fail
