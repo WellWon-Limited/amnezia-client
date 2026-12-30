@@ -29,11 +29,12 @@ Get-File ($dl + 'TribeVPN_5.1.121.151-98a6a1e49_windows_x64.exe') "$W\old.exe" '
 New-Item -ItemType Directory -Force "$W\a", "$W\a7" | Out-Null
 $ver = '5.1.128.158'
 if ($env:RED157) { $ver = '5.1.127.157'; Get-File ($dl + 'TribeVPN_5.1.127.157-d4118f01a_windows_x64.exe') "$W\new.exe" '9e65bc4bb7c8a8ca3854fa26269b0fd9e6e12894ae14c46c3e6cb522178c8a00' }
-elseif ($env:LINE -eq '7') { gh run download $env:RUN7 -R $env:GITHUB_REPOSITORY -p '*windows7_x64*' -D "$W\a7" } else { gh run download $env:RUN10 -R $env:GITHUB_REPOSITORY -p '*windows_x64*' -D "$W\a" }
-$f10 = Get-ChildItem "$W\a" -Recurse -Filter '*windows_x64*.exe' | Select-Object -First 1; $f7 = Get-ChildItem "$W\a7" -Recurse -Filter '*windows7*.exe' | Select-Object -First 1
-if ($f10) { Copy-Item $f10.FullName "$W\new.exe" }; if ($f7) { Copy-Item $f7.FullName "$W\win7.exe" }
-if ($env:LINE -eq '7' -and -not $env:RED157) { Move-Item "$W\win7.exe" "$W\new.exe" -Force }
-Check (Test-Path "$W\new.exe") "158 from CI: $($f10.Name)$($f7.Name) $((Get-FileHash "$W\new.exe" -EA SilentlyContinue).Hash)"
+else { $run = if ($env:LINE -eq '7') { $env:RUN7 } else { $env:RUN10 }; $mask = if ($env:LINE -eq '7') { 'windows7_x64' } else { 'windows_x64' }
+  # The artifact is the raw exe, not a zip: gh run download cannot take it.
+  $art = (gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$run/artifacts" | ConvertFrom-Json).artifacts | Where-Object name -match "$mask.*\.exe" | Select-Object -First 1
+  curl.exe -fsSL -m 400 -H "Authorization: Bearer $env:GH_TOKEN" -o "$W\new.exe" "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($art.id)/zip"
+  $h = (Get-FileHash "$W\new.exe" -EA SilentlyContinue).Hash; Check ($h -and "sha256:$h" -ieq $art.digest) "158 from CI run ${run}: $($art.name) $h, digest $($art.digest)"
+  if ($script:fail) { exit 1 } }
 $base = Trace; Log "direct exit $($base.text)"
 # Both versions through the installer's own windows, Enter on each of them: 151 on the clean machine, 157 over the running 151.
 $exe = Join-Path $env:ProgramFiles 'TribeVPN\AmneziaVPN.exe'
