@@ -30,11 +30,14 @@ Get-File ($dl + 'TribeVPN_5.1.127.157-e6a14e976_windows7_x64_signed.exe') "$W\wi
 foreach ($f in 'new', 'win7') { $g = Get-AuthenticodeSignature "$W\$f.exe"; Check ($g.Status -eq 'Valid' -and $g.SignerCertificate.Subject -match 'Wellwon Limited' -and $g.TimeStamperCertificate) "Windows trusts the signature of ${f}: $($g.Status), $(($g.SignerCertificate.Subject -split ',')[0])" }
 $base = Trace; Log "direct exit $($base.text)"
 foreach ($f in 'old', 'new') { $p = Start-Process "$W\$f.exe" -ArgumentList 'install', '--accept-licenses', '--accept-messages', '--confirm-command' -PassThru -NoNewWindow -RedirectStandardOutput "$W\$f.log" -RedirectStandardError "$W\$f.err"; $null = $p.Handle; $done = $p.WaitForExit(300000); Check ($done -and $p.ExitCode -eq 0) "install $f exit $($p.ExitCode)" }
-Start-Sleep 5; Check ((Get-Service Tribe-service -EA SilentlyContinue).Status -eq 'Running') 'service runs'
+function Svc($when) { $x = $null; foreach ($i in 1..30) { $x = Get-Service Tribe-service -EA SilentlyContinue; if ($x.Status -eq 'Running') { break }; Start-Sleep 1 }
+  Check ($x.Status -eq 'Running') "service runs ${when}: status=$($x.Status) start=$($x.StartType) after ${i}s" }
+Svc 'after the install'; sc.exe qc Tribe-service | ForEach-Object { Log "  $_" }; sc.exe queryex Tribe-service | ForEach-Object { Log "  $_" }
+Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager' } -MaxEvents 400 -EA SilentlyContinue | Where-Object Message -match 'Tribe' | Select-Object -First 8 | ForEach-Object { Log "  $($_.TimeCreated.ToUniversalTime().ToString('HH:mm:ss')) $($_.Id) $($_.Message -replace '\s+', ' ')" }
 $exe = Join-Path $env:ProgramFiles 'TribeVPN\AmneziaVPN.exe'; Log "app version $((Get-Item $exe).VersionInfo.FileVersion)"
 Start-Process $exe; Start-Sleep 15; Shot '1-first'
-foreach ($i in 1..4) { Click 190 667; Start-Sleep 3; Shot "2-next$i" }
-Start-Sleep 5; Shot '3-home'
+foreach ($i in 1..3) { Click 190 667; Start-Sleep 3; Shot "2-next$i" }
+Start-Sleep 5; Shot '3-home'; Svc 'with the app open'
 $n0 = @(Ring).Count; $res = $null
 foreach ($y in 340, 380, 300, 420) { Click 190 $y; Start-Sleep 2; Shot "4-tap$y"; if (@(Ring | Where-Object { $_ -match 'orb_tap|attempt_start|attempt_begin' }).Count) { Log "the button is at y=$y"; break } }
 foreach ($k in 1..50) { $res = Ring | Where-Object { $_ -match 'attempt_result ' } | Select-Object -Last 1; if ($res) { break }; Start-Sleep 1 }
