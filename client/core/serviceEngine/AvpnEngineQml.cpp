@@ -1393,7 +1393,13 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                 if (m_configSvc && m_configSvc->isFresh()) {
                     m_freshConfig = true;
                     avpn::LaunchGuard::instance().onConfigApplied(); // «жива»: окно + свежий конфиг
+#if defined(Q_OS_ANDROID)
+                    // At once: the event loop may stop with the screen, and a recalled version must not be
+                    // installed by Android's job after this config was seen.
+                    orderAndroidAutoUpdate();
+#else
                     QTimer::singleShot(0, this, [this] { maybeAutoUpdate(); });
+#endif
                     if (m_updateCheckTimer.isActive())
                         QTimer::singleShot(0, this, [this] { finishUpdateCheck(true); });
                 }

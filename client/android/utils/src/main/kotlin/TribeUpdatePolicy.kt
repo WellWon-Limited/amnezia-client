@@ -66,13 +66,14 @@ object TribeUpdatePolicy {
      */
     fun next(
         order: UpdateOrder, fileReady: Boolean, vpnOn: Boolean, uiVisible: Boolean, silent: Boolean, canNotify: Boolean,
-        readyForMs: Long
+        now: Long
     ): Step {
-        val canAsk = canNotify && order.question == Question.NONE
+        val canAsk = canNotify && order.past.question == Question.NONE
         return when {
             order.finished -> Step.STOP
             !fileReady -> Step.DOWNLOAD
-            vpnOn -> if (canAsk && readyForMs >= ASK_WITH_VPN_AFTER_MS) Step.ASK else Step.WAIT
+            !order.past.mayInstall(now) -> Step.WAIT
+            vpnOn -> if (canAsk && now - order.readyAt >= ASK_WITH_VPN_AFTER_MS) Step.ASK else Step.WAIT
             uiVisible -> Step.WAIT
             silent || canAsk -> Step.INSTALL
             else -> Step.WAIT

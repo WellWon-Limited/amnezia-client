@@ -31,6 +31,7 @@ import org.amnezia.vpn.util.Log
 
 private const val TAG = "TribeSelfUpdate"
 private const val UPDATE_ACTION_STATUS = "org.amnezia.vpn.TRIBE_SELF_UPDATE_STATUS"
+private const val EXTRA_VERSION = "version"
 private const val UPDATE_PENDING_MARKER = "self_update_pending"
 internal const val UPDATE_CHANNEL_ID = "tribe_update"
 private const val UPDATE_NOTIFICATION_ID = 0x7e1b
@@ -111,7 +112,7 @@ object TribeSelfUpdate {
         Thread({
             try {
                 commitSession(app, file, versionName, ask = false) { _, commit ->
-                    commit(Intent(UPDATE_ACTION_STATUS).setPackage(app.packageName))
+                    commit(Intent(UPDATE_ACTION_STATUS).setPackage(app.packageName).putExtra(EXTRA_VERSION, versionName))
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "install session failed: $e")
@@ -179,7 +180,6 @@ object TribeSelfUpdate {
                 val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: ""
                 Log.i(TAG, "installer status $status $message")
                 if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-                    TribeAutoUpdate.personAsked() // whatever the answer, this version is not installed behind it
                     @Suppress("DEPRECATION")
                     val confirm: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
                         intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
@@ -190,6 +190,8 @@ object TribeSelfUpdate {
                     }
                     runCatching { ctx.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                         .onFailure { report(PackageInstaller.STATUS_FAILURE, "confirmation: $it"); return }
+                    // whatever the answer, this version is not installed behind it
+                    TribeAutoUpdate.personAsked(app, intent.getStringExtra(EXTRA_VERSION) ?: "")
                     report(status, message)
                     return
                 }
