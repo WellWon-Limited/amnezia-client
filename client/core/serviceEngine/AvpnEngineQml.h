@@ -318,6 +318,8 @@ class AvpnEngineQml : public QObject {
     // Рекомендованная версия строго новее текущей и не отозвана (кнопка «Обновить» у «отозвана»).
     Q_PROPERTY(bool newerAvailable READ newerAvailable NOTIFY changed)
     Q_PROPERTY(QString previousVersion READ previousVersion NOTIFY changed)
+    // «Проверить обновления…» (the macOS menu bar): a check the person asked for is under way (checkForUpdates)
+    Q_PROPERTY(bool updateChecking READ updateChecking NOTIFY updateCheckingChanged)
     Q_PROPERTY(QString rollbackNotice READ rollbackNotice NOTIFY rollbackNoticeChanged)
     // AVPN backend-first (T10): интервал авто-self-heal чипов сервисов (PageConnectTribe.qml) —
     // server-tunable (numbers.probe_services_interval_ms), фолбэк вкомпиленные 180000мс (3 мин).
@@ -569,6 +571,10 @@ public:
     QString availableVersion() const;
     // Запускает установку обновления (idempotent: повторный вызов во время установки — no-op).
     Q_INVOKABLE void startSelfUpdate();
+    // Ask the server for the versions now (the config request of the periodic refresh) and say the result through
+    // updateCheckFinished. A second call while one runs does nothing.
+    Q_INVOKABLE void checkForUpdates();
+    bool updateChecking() const { return m_updateCheckTimer.isActive(); }
 
     // AVPN backend-first (T10): интервал авто-self-heal чипов сервисов — см. Q_PROPERTY выше.
     int probeServicesIntervalMs() const
@@ -1043,6 +1049,8 @@ signals:
     void selfUpdateFailed(const QString &reason);
     void selfUpdateInstalled();
     void selfUpdateChanged();
+    void updateCheckingChanged();
+    void updateCheckFinished(const QString &outcome); // "newer" | "recalled" | "latest" | "offline"
     void autoUpdateChanged();
     void bypassMasterOnChanged();
     // AVPN two tiers: the tier / access block / locked nodes / promised-day progress changed (Q_PROPERTY tierAccess)
@@ -1869,6 +1877,8 @@ private:
     QString m_selfUpdateTarget;                // версия, которую ставим
     bool    m_selfUpdateTunnelCancel = false;  // тихая установка отложена переходом туннеля/тумблером (не попытка, без паузы)
     bool    m_daemonProbed = false;            // проба демона на старте отработала: Unknown ≠ «VPN выкл»
+    void finishUpdateCheck(bool answered);
+    QTimer  m_updateCheckTimer;                // the deadline of checkForUpdates; active = a check runs
     bool    m_freshConfig = false;             // был хотя бы один /v1/config из сети (не LKG-кеш)
     bool    tunnelSteadyForUpdate() const;     // туннель не в переходе (вкл или выкл) — можно перезапускаться
     QString m_rollbackNotice;                  // одноразовое «версию X вернули к Y»

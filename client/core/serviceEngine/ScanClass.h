@@ -67,6 +67,7 @@ struct ScanVerdict {
     ScanClass cls = ScanClass::NotVerified;
     ScanSpeed speed = ScanSpeed::None;
     int ms = -1;           // what the row shows (-1 = none)
+    int viaMs = -1;        // only without ms: the measured round trip THROUGH the path (rtt_ms), shown under its own label
     QString reason;        // stable code of the decisive rule (journal, report)
     bool exclusionCandidate = false; // NotVerified only for lack of comparable access facts (see rule 4)
     ScanClass exclusionClass = ScanClass::NotVerified; // what it is if the exclusion proof holds
@@ -221,6 +222,10 @@ inline ScanVerdict scanClassify(const ScanClassifyInput &in, const ScanTunables 
     // the sized body (q below).
     const int warm = f.rttMs >= 0 ? f.rttMs : f.ttfb1Ms;
     v.ms = f.pathMs >= 0 ? f.pathMs : (awg && f.handshakeMs >= 0) ? f.handshakeMs : -1;
+    // A path without a device -> server figure (a composite provider profile, QUIC / Hysteria) still has one measured
+    // number: the warm request's round trip through it. The row shows that one labelled «через VPN», like the connected
+    // row's; it never ranks a row and never stands for the server's ping. ttfb1 carries the handshakes: not a round trip.
+    v.viaMs = v.ms < 0 && f.rttMs >= 0 ? f.rttMs : -1;
     const bool slow = (f.ttfb1Ms >= 0 && f.ttfb1Ms > t.slowTtfbMs) || (f.t64Ms >= 0 && f.t64Ms > t.slowT64Ms);
     if (slow) {
         v.cls = ScanClass::Slow;

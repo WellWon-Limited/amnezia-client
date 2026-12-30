@@ -873,6 +873,12 @@ PageType {
         safeTop: Math.max(PageController.safeAreaTopMargin, SafeArea.margins.top)
     }
 
+    // AVPN (macOS menu bar): the menu's requests on the screen; only the macOS desktop build has the TribeMenu object
+    Loader {
+        active: typeof TribeMenu !== "undefined"
+        sourceComponent: TribeMenuHost { host: root; pages: tabBarStackView; shade: scanShade }
+    }
+
     function maybeShowAnnouncement() {
         if (typeof TribeEngine === "undefined" || announceSheet.opened) return
         if (!root.avpnNav || root.onboardingActive) return

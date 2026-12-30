@@ -1117,6 +1117,8 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     // health-loop driver: периодический tick (3–5с).
     m_healthTimer.setInterval(4000);
     connect(&m_healthTimer, &QTimer::timeout, this, &AvpnEngineQml::onTick);
+    m_updateCheckTimer.setSingleShot(true);
+    connect(&m_updateCheckTimer, &QTimer::timeout, this, [this] { finishUpdateCheck(false); });
     // 5.1.108: ONLINE badge - one cached value for both pages, recomputed whenever its inputs may
     // have changed (engine/tunnel state and pathCheck ride changed(), the live probe its own signal).
     connect(this, &AvpnEngineQml::changed, this, &AvpnEngineQml::refreshDataFlowing);
@@ -1392,6 +1394,8 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                     m_freshConfig = true;
                     avpn::LaunchGuard::instance().onConfigApplied(); // «жива»: окно + свежий конфиг
                     QTimer::singleShot(0, this, [this] { maybeAutoUpdate(); });
+                    if (m_updateCheckTimer.isActive())
+                        QTimer::singleShot(0, this, [this] { finishUpdateCheck(true); });
                 }
 #ifdef Q_OS_IOS
                 // AVPN (iOS data watch, 141): a fresh signed config is in force - rewrite the extension's
@@ -2615,6 +2619,33 @@ QString AvpnEngineQml::availableVersion() const
 void AvpnEngineQml::startSelfUpdate()
 {
     startSelfUpdateInternal(/*background=*/false);
+}
+
+// The person asks: the request the 15-minute refresh makes, now. The edge walk may need several edges to get an answer
+// (transportFailed is one silent edge, not the end), so only a deadline says «no connection» - at once when the device is
+// known to have no network.
+void AvpnEngineQml::checkForUpdates()
+{
+    if (m_updateCheckTimer.isActive() || !m_configSvc)
+        return;
+    constexpr int kUpdateCheckDeadlineMs = 20000;
+    m_updateCheckTimer.start(uplinkUp() ? kUpdateCheckDeadlineMs : 0);
+    emit updateCheckingChanged();
+    m_configSvc->resumeEdgeWalk();
+    m_configSvc->refreshIfStale(0);
+}
+
+void AvpnEngineQml::finishUpdateCheck(bool answered)
+{
+    if (answered && !m_updateCheckTimer.isActive())
+        return; // the deadline was first
+    m_updateCheckTimer.stop();
+    emit updateCheckingChanged();
+    const QString outcome = !answered ? QStringLiteral("offline")
+        : (newerAvailable() || m_updateState == 1 || m_updateState == 2) ? QStringLiteral("newer")
+        : m_updateState == 3 ? QStringLiteral("recalled") : QStringLiteral("latest");
+    qInfo().noquote() << "[selfupdate] check asked by the person:" << outcome << availableVersion();
+    emit updateCheckFinished(outcome);
 }
 
 // ── AVPN (self-update v2) ─────────────────────────────────────────────────────────────────────

@@ -431,6 +431,7 @@ struct ScanRowView {
     ScanSpeed speed = ScanSpeed::None;  // word under the transport badge: fast «быстро», medium «средне»
     int bars = 0;                       // 5 / 3 / 2 / 0 (LoadBars level; failed rows: LoadBars `failed`)
     int ms = -1;                        // -1 = no figure («~N мс» never invented)
+    int viaMs = -1;                     // only without ms: the round trip through the path (ScanVerdict::viaMs)
     bool fromCache = false;
     bool dimmed = false;                // «Не удалось»
     bool tappable = true;
@@ -2407,6 +2408,7 @@ private:
         ScanClass base = ScanClass::Works;
         ScanSpeed speed = ScanSpeed::None;
         int sortMs = -1;
+        int viaMs = -1; // ScanVerdict::viaMs: display only, never ranks
         int liveMs = -1;
         bool cached = false;
         qint64 cachedAt = 0;
@@ -2688,6 +2690,7 @@ private:
             r.base = cr.cls;
             r.speed = cr.speed;
             r.sortMs = cr.ms;
+            r.viaMs = cr.viaMs;
             r.cached = true;
             r.batch = cr.batch;
             r.cachedAt = cached.savedAtMs;
@@ -2810,6 +2813,7 @@ private:
                 r.base = ScanClass::Works;
                 r.speed = scanSpeedOfLive(c.liveRttMs, m_t);
                 r.sortMs = c.liveRttMs;
+                r.viaMs = -1;
                 r.liveMs = c.liveRttMs;
                 r.fromLive = true;
                 r.liveVerified = false;
@@ -2838,6 +2842,7 @@ private:
                     if (!r.liveVerified)
                         r.speed = scanSpeedOfLive(c.liveRttMs, m_t);
                     r.sortMs = c.liveRttMs;
+                    r.viaMs = -1;
                     if (!r.liveVerified)
                         r.base = ScanClass::Works;
                 }
@@ -3123,6 +3128,7 @@ private:
                 r.base = ScanClass::Works;
                 r.speed = scanSpeedOfLive(m_current.liveRttMs, m_t);
                 r.sortMs = m_current.liveRttMs;
+                r.viaMs = -1;
                 continue;
             }
             // «Сканировать» (m_tapScan) clears the lot. The page that opens WITH a scan (opened, a network change that restarts
@@ -3640,6 +3646,7 @@ private:
             r.base = v.cls;
             r.speed = v.speed;
             r.sortMs = v.ms;
+            r.viaMs = v.viaMs;
             r.fromLive = false;
             r.liveVerified = false;
             r.crowdWorks = c.c.crowdWorks;
@@ -4375,6 +4382,7 @@ private:
             r.base = v.exclusionClass;
             r.speed = v.speed;
             r.sortMs = v.ms;
+            r.viaMs = v.viaMs;
             r.fromLive = false;
             r.cached = false;
             r.crowdWorks = c.c.crowdWorks;
@@ -4479,6 +4487,7 @@ private:
             cr.cls = x.base;
             cr.speed = x.speed;
             cr.ms = x.sortMs;
+            cr.viaMs = x.viaMs;
             cr.crowdWorks = x.crowdWorks;
             cr.fullProof = fullProofOf(x);
             cr.batch = rowBatch(x);
@@ -4626,6 +4635,7 @@ private:
         v.speed = r.base == ScanClass::Slow ? ScanSpeed::Slow : r.speed;
         v.bars = scanSpeedBars(v.speed);
         v.ms = r.sortMs;
+        v.viaMs = r.viaMs;
         v.fromCache = r.cached;
         v.arrival = r.arrival;
         v.crowdWorks = r.crowdWorks;
@@ -4640,6 +4650,7 @@ private:
             v.state = ScanRowState::Connected;
             v.current = true;
             v.ms = m_current.liveRttMs;
+            v.viaMs = -1;
         }
         if (!rowVerified(r)) {
             // Connected, but not counted as verified until the sized check through the tunnel (F2).
@@ -4919,6 +4930,7 @@ private:
                 e.row.speed = ScanSpeed::None;
                 e.row.bars = 0;
                 e.row.ms = -1;
+                e.row.viaMs = -1;
             } else if (u && (!scanning || !e.row.verified)) {
                 e.row = unverifiedViewOf(u->c, u->reason); // its verdict is «Не проверено» (once final)
                 e.cachedAt = -1;
@@ -5387,6 +5399,8 @@ inline QJsonObject scanRowViewToJson(const ScanRowView &r)
     o.insert(QStringLiteral("speed"), QLatin1String(scanSpeedName(r.speed)));
     o.insert(QStringLiteral("bars"), r.bars);
     o.insert(QStringLiteral("ms"), r.ms);
+    if (r.ms < 0 && r.viaMs >= 0)
+        o.insert(QStringLiteral("via_ms"), r.viaMs);
     if (r.workedAtMs > 0)
         o.insert(QStringLiteral("worked_at_ms"), double(r.workedAtMs)); // owner 12.12: «работал N мин назад»
     QJsonArray flags;

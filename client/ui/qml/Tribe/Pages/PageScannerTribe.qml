@@ -455,6 +455,7 @@ PageType {
             version: r.version !== undefined ? String(r.version) : (r.transport === "awg" ? (vmap[String(r.id)] || "") : ""),
             rstate: String(r.state || "works"), speed: String(r.speed || "none"),
             bars: Number(r.bars || 0), ms: r.ms === undefined ? -1 : Number(r.ms),
+            viaMs: r.via_ms === undefined ? -1 : Number(r.via_ms),
             fromCache: f.cache === true, dimmed: f.dimmed === true, tappable: f.not_tappable !== true,
             verifying: f.verifying === true, current: f.current === true,
             unverified: f.unverified === true, liveUnverified: f.live_unverified === true, crowd: f.crowd === true,
@@ -1380,6 +1381,7 @@ PageType {
                     speed: slot.model.speed ?? "none"
                     bars: slot.model.bars ?? 0
                     ms: slot.model.ms ?? -1
+                    viaMs: slot.model.viaMs ?? -1
                     // a cached row is drawn as cache whenever no scan runs: the whole last result, or a row of it the
                     // finished scan did not judge again (it stays in its place)
                     cached: (slot.model.fromCache ?? false) && !slot.scanning
