@@ -73,9 +73,28 @@ run() {
     echo "qml_gate run: FAIL — no Qt platform plugins at $plugins (install that Qt or set QT_BIN / QT_ROOT)"
     rm -rf -- "${sandbox:?}"; return 2
   fi
+  # HOME does not isolate enough on macOS (HARDENING-BACKLOG H-10): the preferences go through cfprefsd, and the app
+  # reaches the socket of the installed service - this may be a Mac whose VPN is on. The sandbox has no network and no
+  # socket outside its own folder, writes nothing else, and starts no other program.
+  local real; real="$(cd "$sandbox" && pwd -P)"
+  cat > "$sandbox/gate.sb" <<SB
+(version 1)
+(allow default)
+(deny network*)
+(allow network* (local unix-socket (subpath "$real")) (remote unix-socket (subpath "$real")))
+(deny file-write*)
+(allow file-write* (subpath "$real") (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper"))
+(deny process-exec*)
+(allow process-exec* (literal "$(cd "$(dirname "$bin")" && pwd -P)/$(basename "$bin")"))
+(deny file-read* (subpath "/private/tmp/local:Avpn") (subpath "/private/var/run/avpn") (subpath "/private/var/run/amneziawg")
+  (subpath "$HOME/Library/Preferences") (subpath "$HOME/Library/Application Support/AVPN.ORG") (subpath "$HOME/Library/Keychains"))
+(deny mach-lookup (global-name "com.apple.cfprefsd.agent") (global-name "com.apple.cfprefsd.daemon")
+  (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc") (global-name "com.apple.usernotifications.usernotificationservice")
+  (global-name "com.apple.xpc.smd") (global-name "com.apple.backgroundtaskmanagement") (global-name "com.apple.coreservices.appleevents"))
+SB
   HOME="$sandbox/home" TMPDIR="$sandbox/tmp/" QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}" \
     QT_QPA_PLATFORM_PLUGIN_PATH="${QT_QPA_PLATFORM_PLUGIN_PATH:-$plugins}" \
-    "$bin" >"$log" 2>&1 &
+    /usr/bin/sandbox-exec -f "$sandbox/gate.sb" "$bin" >"$log" 2>&1 &
   pid=$!
   local waited=0
   while [ "$waited" -lt "$secs" ]; do
