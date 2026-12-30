@@ -7,10 +7,9 @@
 #include <systemconfiguration/scdynamicstore.h>
 #include <systemconfiguration/scpreferences.h>
 
-#include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <net/if.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 #include <QScopeGuard>
 
@@ -226,9 +225,11 @@ static bool giveBackRemembered(SCDynamicStoreRef store, CFStringRef path,
   return ok;
 }
 
+// `known`: false when the store did not answer (an absent entry is an answer).
 static avpn::MacServiceDns dnsInStore(SCDynamicStoreRef store,
-                                      CFStringRef path) {
+                                      CFStringRef path, bool* known) {
   CFPropertyListRef value = SCDynamicStoreCopyValue(store, path);
+  *known = value || SCError() == kSCStatusNoKey;
   const avpn::MacServiceDns out = parseDns(value);
   if (value) {
     CFRelease(value);
@@ -236,34 +237,21 @@ static avpn::MacServiceDns dnsInStore(SCDynamicStoreRef store,
   return out;
 }
 
-// Does a tunnel interface carry this Mac's traffic? The kernel answers for a UDP
-// socket: nothing is sent. No route (no network) = no.
-static bool trafficGoesThroughTunnel() {
-  const int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) {
-    return false;
-  }
-  auto fdGuard = qScopeGuard([&] { close(fd); });
-  sockaddr_in to = {};
-  to.sin_len = sizeof(to);
-  to.sin_family = AF_INET;
-  to.sin_port = htons(53);
-  inet_pton(AF_INET, "1.1.1.1", &to.sin_addr);
-  sockaddr_in from = {};
-  socklen_t len = sizeof(from);
+// Is another VPN up? A tunnel interface with an IPv4 address: the system's own utun
+// interfaces have none, and none of ours exists before the first session.
+static bool otherTunnelIsUp() {
   ifaddrs* list = nullptr;
-  if (connect(fd, (sockaddr*)&to, sizeof(to)) != 0 ||
-      getsockname(fd, (sockaddr*)&from, &len) != 0 || getifaddrs(&list) != 0) {
-    return false;
+  if (getifaddrs(&list) != 0) {
+    return true;  // unknown: touch nothing that may be somebody's
   }
-  auto listGuard = qScopeGuard([&] { freeifaddrs(list); });
+  auto guard = qScopeGuard([&] { freeifaddrs(list); });
   for (const ifaddrs* i = list; i; i = i->ifa_next) {
+    const QByteArray name(i->ifa_name);
     if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET &&
-        ((const sockaddr_in*)i->ifa_addr)->sin_addr.s_addr ==
-            from.sin_addr.s_addr) {
-      const QByteArray name(i->ifa_name);
-      return name.startsWith("utun") || name.startsWith("ipsec") ||
-             name.startsWith("ppp");
+        (i->ifa_flags & IFF_UP) &&
+        (name.startsWith("utun") || name.startsWith("ipsec") ||
+         name.startsWith("ppp"))) {
+      return true;
     }
   }
   return false;
@@ -286,8 +274,17 @@ bool DnsUtilsMacos::restoreResolvers() {
         kCFAllocatorSystemDefault, nullptr,
         CFSTR("Setup:/Network/Service/%s/DNS"), qPrintable(uuid));
 
+    bool known = false;
+    const bool ours = dnsInStore(m_scStore, path, &known).marked;
+    if (!known) {  // kept: the next stop tries again
+      logger.error() << "DNS config not read for" << uuid
+                     << SCErrorString(SCError());
+      allBack = false;
+      CFRelease(path);
+      continue;
+    }
     // Somebody else's value (System Settings, another VPN) or none: it stays.
-    if (!dnsInStore(m_scStore, path).marked) {
+    if (!ours) {
       m_prevServices.remove(uuid);
       CFRelease(path);
       continue;
@@ -299,7 +296,7 @@ bool DnsUtilsMacos::restoreResolvers() {
     const avpn::MacServiceDns remembered{backup.m_domain, backup.m_search,
                                          backup.m_servers, backup.m_sortlist};
     bool back = false;
-    if (avpn::macDnsGiveBack(remembered, parseDns(recorded)) ==
+    if (avpn::macDnsGiveBack(remembered) ==
         avpn::MacDnsGiveBack::Remembered) {
       back = giveBackRemembered(m_scStore, path, backup.m_raw);
     } else {
@@ -338,7 +335,7 @@ void DnsUtilsMacos::clearLeftovers() {
   if (!keys) {
     return;
   }
-  const bool otherTunnel = trafficGoesThroughTunnel();
+  const bool otherTunnel = otherTunnelIsUp();
   int given = 0;
   for (CFIndex i = 0; i < CFArrayGetCount(keys); i++) {
     CFStringRef path = (CFStringRef)CFArrayGetValueAtIndex(keys, i);
