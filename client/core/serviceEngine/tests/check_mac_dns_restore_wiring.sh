@@ -11,7 +11,7 @@ code() { grep -v '^[[:space:]]*//' "$1" || true; }
 at() { printf '%s\n' "$1" | grep -nF -- "$2" | head -1 | cut -d: -f1 | sed 's/^$/0/'; }
 dns="$(code "$ROOT/client/platforms/macos/daemon/dnsutilsmacos.cpp" | awk '/^bool DnsUtilsMacos::restoreResolvers\(\)/{on=1} on{print} on&&/^}$/{exit}')"
 printf '%s\n' "$dns" | grep -F 'avpn::macDnsGiveBack(' > /dev/null || bad "D1: the rule is not asked"
-printf '%s\n' "$dns" | grep -F 'if (!dnsInStore(m_scStore, path).marked)' > /dev/null || bad "D1: an entry that is not ours is replaced"
+printf '%s\n' "$dns" | grep -F 'if (!ours) {' > /dev/null || bad "D1: an entry that is not ours is replaced"
 grep -F 'CFDictionarySetValue(dnsConfig, sessionMark(), kCFBooleanTrue);' "$ROOT/client/platforms/macos/daemon/dnsutilsmacos.cpp" > /dev/null || bad "D1: a session's entry carries no mark"
 printf '%s\n' "$dns" | grep -F 'giveBackRecorded(m_scStore, path, recorded);' > /dev/null || bad "D1: the recorded DNS is not given back"
 srv="$(code "$ROOT/service/server/localserver.cpp")"

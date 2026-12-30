@@ -15,7 +15,7 @@
 // copies it to the store). Memory is used only for a value that is neither ours nor on record (another program's).
 // Only an entry of ours is ever replaced: whoever wrote over it while the tunnel was up (the person in System
 // Settings, another VPN) keeps his. Ours carry a key of their own; builds up to 156, and Amnezia, write the same entry
-// without it, so at the service start an unmarked one is a leftover only when no other tunnel carries the traffic.
+// without it, so at the service start an unmarked one is a leftover only when no other VPN is up.
 
 #include <QString>
 #include <QStringList>
@@ -51,17 +51,18 @@ inline bool isSessionDns(const MacServiceDns &d)
 
 enum class MacDnsGiveBack { Recorded, Remembered };
 
-// `remembered`: what the store held when the session began. `recorded`: what macOS has on record for the service
-// (empty: nothing set by hand - the entry is removed and DHCP's resolvers are in force again).
-inline MacDnsGiveBack macDnsGiveBack(const MacServiceDns &remembered, const MacServiceDns &recorded)
+// `remembered`: what the store held when the session began, given back whole (it may carry keys this struct does not
+// know). Nothing or a session's entry: what macOS has on record (nothing set by hand - the entry is removed and DHCP's
+// resolvers are in force again).
+inline MacDnsGiveBack macDnsGiveBack(const MacServiceDns &remembered)
 {
-    if (remembered.isEmpty() || isSessionDns(remembered) || remembered == recorded)
+    if (remembered.isEmpty() || isSessionDns(remembered))
         return MacDnsGiveBack::Recorded;
     return MacDnsGiveBack::Remembered;
 }
 
 // At the service start no tunnel of ours runs yet: a session's entry that is still in the store is a leftover.
-// `otherTunnel`: some tunnel interface carries this Mac's traffic, the unmarked entry may be that VPN's live one.
+// `otherTunnel`: another VPN is up, the unmarked entry may be its live one.
 inline bool isLeftoverSessionDns(const MacServiceDns &inStore, const MacServiceDns &recorded, bool otherTunnel)
 {
     return inStore.marked || (!otherTunnel && isSessionDns(inStore) && !(inStore == recorded));
