@@ -29,7 +29,7 @@ connect() { # <mode> <label>
   local s k r="" e; s="$(date -u +%Y-%m-%dT%H:%M:%S)"; open -a "$APP"
   for k in $(seq 1 45); do r="$(ring "$s" | grep 'attempt_result ' | tail -1)"; [ -n "$r" ] && break; sleep 1; done
   e="$(eip)"; [ -n "$(echo "$e" | grep -v da39a3ee5e6b)" ] || { sleep 3; e="$(eip)"; }
-  case "$r" in *result=connected*) if [ "$e" != "$BASE" ] && [ "$e" != da39a3ee5e6b ]; then ok "$2 ($1): connected in ${k}s, exit $(trace), tun2socks=[$(pgrep -x tun2socks)] awg=[$(pgrep -x amneziawg-go)]"; else bad "$2 ($1): says connected, exit not changed: $(trace)"; fi;;
+  case "$r" in *result=connected*) if [ "$1" = xray ] && [ -z "$(pgrep -x tun2socks)" ]; then bad "$2 ($1): connected, but not by Xray: awg=[$(pgrep -x amneziawg-go)]"; ring "$s" | grep -iE "mode|transport|xray|adopt|plan|attempt" | tail -40; elif [ "$e" != "$BASE" ] && [ "$e" != da39a3ee5e6b ]; then ok "$2 ($1): connected in ${k}s, exit $(trace), tun2socks=[$(pgrep -x tun2socks)] awg=[$(pgrep -x amneziawg-go)]"; else bad "$2 ($1): says connected, exit not changed: $(trace)"; fi;;
     *) bad "$2 ($1): ${r:-no verdict} exit $(trace) service $(up) app=[$(apid)] tun2socks=[$(pgrep -x tun2socks)] awg=[$(pgrep -x amneziawg-go)]"; ring "$s" | tail -30;; esac; }
 sites() { local u c; for u in https://www.google.com/generate_204 https://www.youtube.com/ https://github.com/ https://ya.ru/ https://www.cloudflare.com/; do c="$(curl -s -o /dev/null -m 12 -w '%{http_code} %{time_total}s' "$u")"; case "$c" in 2*|3*) echo "   $u $c";; *) bad "$1: $u $c";; esac; done; }
 stopped() { # <label>
@@ -48,6 +48,7 @@ for k in $(seq 1 10); do pgrep -x Tribe-service >/dev/null || bad "service died 
 [ "$(stat -f %i $DEST/Tribe-service)" != "$I0" ] && ok "service file replaced, alive 20 s" || bad "service file not replaced"
 [ "$(cat $DEST/VERSION)" = df819ce1e6b11be8 ] && ok "service marker is 158's" || bad "marker $(cat $DEST/VERSION)"
 stopped "after the update"
+if [ -n "$XRAY_ONLY" ]; then connect xray "158"; ps -axo comm | grep -iE "tun2|xray|awg|amnezia|tribe" | sort -u; stopped "158 xray"; connect xray "158 second"; ring 0 | tail -60; log "RESULT FAIL=$FAIL"; exit $FAIL; fi
 connect awg "158"; sites "158 awg"; shot 2-awg-158; stopped "158 awg"
 connect xray "158"; sites "158 xray"; shot 3-xray-158
 log "== load through Xray: 60 connections at once, 3 rounds"
