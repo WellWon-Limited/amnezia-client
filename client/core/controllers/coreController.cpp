@@ -277,12 +277,6 @@ void CoreController::initControllers()
                                                amnApp->networkManager(), this);
     setQmlContextProperty("TribeEngine", avpnEngine);
 
-#if defined(Q_OS_MACOS) && !defined(MACOS_NE) // AVPN: the menu bar (platforms/macos/TribeMenuBar.h)
-    auto *tribeMenu = new avpn::TribeMenuBar(avpnEngine, m_pageController, m_engine, this);
-    setQmlContextProperty("TribeMenu", tribeMenu);
-    connect(this, &CoreController::translationsUpdated, tribeMenu, &avpn::TribeMenuBar::retranslate);
-#endif
-
     // AVPN (haptics, спека 2026-07-11): семантический тактильный отклик для QML-слоя Tribe.
     setQmlContextProperty("TribeHaptics", new avpn::TribeHaptics(this));
 
@@ -386,6 +380,13 @@ void CoreController::initControllers()
 
     m_pageController = new PageController(m_serversController, m_settingsController, this);
     setQmlContextProperty("PageController", m_pageController);
+#if defined(AVPN_ENGINE_ENABLED) && defined(Q_OS_MACOS) && !defined(MACOS_NE) // AVPN: the menu bar (TribeMenuBar.h)
+    if (m_engine) { // after PageController: the menu shows and closes the window through it
+        auto *tribeMenu = new avpn::TribeMenuBar(avpnEngine, m_pageController, m_engine, this);
+        setQmlContextProperty("TribeMenu", tribeMenu);
+        connect(this, &CoreController::translationsUpdated, tribeMenu, &avpn::TribeMenuBar::retranslate);
+    }
+#endif
 
     m_serversUiController = new ServersUiController(m_serversController, m_settingsController, m_serversModel, m_containersModel, m_defaultServerContainersModel, this);
     setQmlContextProperty("ServersUiController", m_serversUiController);

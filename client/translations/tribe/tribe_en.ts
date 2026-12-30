@@ -4251,7 +4251,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>avpn::TribeMenuBar</name>
     <message>
-        <location filename="../../platforms/macos/TribeMenuBar.cpp" line="+114"/>
+        <location filename="../../platforms/macos/TribeMenuBar.cpp" line="+115"/>
         <source>Скрыть %1</source>
         <translation>Hide %1</translation>
     </message>

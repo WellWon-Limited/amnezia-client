@@ -80,8 +80,8 @@ inline MacMenuState macMenuState(const MacMenuInput &in)
     out.navEnabled = in.navReady;
     out.serversEnabled = in.navReady && !refused;
     out.scannerEnabled = out.serversEnabled && in.scannerEnabled;
-    out.closeEnabled = in.windowShown;
-    out.minimizeEnabled = in.windowShown && !in.windowMinimized;
+    // a minimized window has no buttons on screen to press
+    out.closeEnabled = out.minimizeEnabled = in.windowShown && !in.windowMinimized;
     return out;
 }
 

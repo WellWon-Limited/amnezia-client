@@ -111,7 +111,8 @@ int main()
     CHECK(!macMenuState(in).scannerEnabled && macMenuState(in).serversEnabled, "a build without the Scanner");
     in = ready();
     in.windowMinimized = true;
-    CHECK(!macMenuState(in).minimizeEnabled && macMenuState(in).closeEnabled, "minimized");
+    CHECK(!macMenuState(in).minimizeEnabled && !macMenuState(in).closeEnabled, "minimized");
+    in.windowMinimized = false;
     in.windowShown = false;
     CHECK(!macMenuState(in).minimizeEnabled && !macMenuState(in).closeEnabled, "no window");
 

@@ -16,6 +16,13 @@ void macShowAboutPanel(const QString &version, const QString &build)
     }];
 }
 
+void macReleaseSettingsKey()
+{
+    for (NSMenuItem *item in NSApp.mainMenu.itemArray.firstObject.submenu.itemArray)
+        if (item.hidden && [item.keyEquivalent isEqualToString:@","])
+            item.keyEquivalent = @"";
+}
+
 void macRetitleStandardItems(const QString &services, const QString &hide, const QString &hideOthers, const QString &showAll)
 {
     NSMenu *app = NSApp.mainMenu.itemArray.firstObject.submenu;

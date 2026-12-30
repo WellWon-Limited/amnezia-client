@@ -25,6 +25,7 @@ TribeMenuBar::TribeMenuBar(AvpnEngineQml *engine, PageController *pages, QQmlApp
     : QObject(parent), m_engine(engine), m_pages(pages)
 {
     build();
+    macReleaseSettingsKey();
     retranslate();
     QCoreApplication::installTranslator(&m_translator);
 
@@ -244,10 +245,12 @@ void TribeMenuBar::showWindow()
 {
     if (!m_window || !m_pages)
         return;
-    if (!m_window->isVisible() || m_window->visibility() == QWindow::Minimized) {
+    if (!m_window->isVisible()) {
         emit m_pages->raiseMainWindow(); // the tray's «Show»; it would also undo a maximized window
         return;
     }
+    if (m_window->windowStates() & Qt::WindowMinimized) // show() alone leaves a minimized window in the Dock
+        m_window->setWindowStates(m_window->windowStates() & ~Qt::WindowMinimized);
     m_window->raise();
     m_window->requestActivate();
 }

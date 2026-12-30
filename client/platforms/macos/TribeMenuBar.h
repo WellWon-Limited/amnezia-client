@@ -77,6 +77,8 @@ private:
 
 // TribeMenuNative.mm
 void macShowAboutPanel(const QString &version, const QString &build);
+// Qt keeps its own hidden settings item with Cmd+, in the application menu; AppKit then drops the key of ours.
+void macReleaseSettingsKey();
 void macRetitleStandardItems(const QString &services, const QString &hide, const QString &hideOthers, const QString &showAll);
 // Development builds' test channel: the menu bar as AppKit holds it, and a press of one of its items.
 QJsonObject macMenuDump();
