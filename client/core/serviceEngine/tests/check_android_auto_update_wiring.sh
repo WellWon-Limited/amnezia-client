@@ -28,7 +28,7 @@ self="$(code "$KT/TribeSelfUpdate.kt")"
 has "$self" 'fun isSupported(): Boolean = !BuildConfig.IS_PLAY_BUILD' || bad "A1: isSupported must be false in the Play build"
 has "$auto" 'if (!TribeSelfUpdate.isSupported() || Application.getProcessName() != app.packageName) return' \
     || bad "A1: init must do nothing in the Play build"
-has "$auto" 'if (!TribeSelfUpdate.isSupported() || version.isEmpty()' || bad "A1: order must do nothing in the Play build"
+[ "$(printf '%s\n' "$auto" | grep -c 'if (!TribeSelfUpdate.isSupported()) return$')" -eq 2 ] || bad "A1: order and cancel must do nothing in the Play build"
 
 # ---- A2 ----
 engine="$(sed -n '/^void AvpnEngineQml::orderAndroidAutoUpdate()/,/^}/p' "$CLIENT/core/serviceEngine/AvpnEngineQml.cpp")"
@@ -36,6 +36,11 @@ has "$engine" 'if (!autoUpdate())' && has "$engine" 'if (!m_freshConfig) return;
     || bad "A2: the order must follow the switch, the fresh config and newerAvailable()"
 grep -A6 '^void AvpnEngineQml::maybeAutoUpdate()' "$CLIENT/core/serviceEngine/AvpnEngineQml.cpp" | tr -s ' \n' ' ' \
     | grep -qF '#if defined(Q_OS_ANDROID) orderAndroidAutoUpdate(); return; #endif' || bad "A2: maybeAutoUpdate must end in the order on Android"
+has "$(cat "$CLIENT/core/serviceEngine/AvpnEngineQml.cpp")" 'm_freshConfig = true; avpn::LaunchGuard::instance().onConfigApplied();' \
+    && grep -A8 'onConfigApplied(); //' "$CLIENT/core/serviceEngine/AvpnEngineQml.cpp" | tr -s ' \n' ' ' | grep -q 'defined(Q_OS_ANDROID).* orderAndroidAutoUpdate(); #else' \
+    || bad "A2: a fresh config must reach the order at once (a recalled version)"
+has "$auto" 'if (version.isEmpty() || !TribeUpdatePolicy.urlAllowed(url)) return cancel(app)' \
+    || bad "A2: a config that names nothing installable must withdraw the order"
 
 # ---- A3 ----
 has "$auto" 'setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)' || bad "A3: the job must need an unmetered network"

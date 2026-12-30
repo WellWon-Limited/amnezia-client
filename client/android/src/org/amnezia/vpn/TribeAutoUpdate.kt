@@ -32,6 +32,8 @@ import org.amnezia.vpn.util.TribeUpdatePolicy
 import org.amnezia.vpn.util.TribeUpdatePolicy.Step
 import org.amnezia.vpn.util.UpdateOrder
 import org.amnezia.vpn.util.UpdateOrderBook
+import org.amnezia.vpn.util.UpdateState
+import org.amnezia.vpn.util.VersionPast
 
 // AVPN (release 157, owner 30.12.2026): the site APK updates itself (oss flavour only; Play updates its own).
 // The engine reads the signed /v1/config and leaves an order here: this address, exactly this version. Everything after
@@ -46,6 +48,7 @@ import org.amnezia.vpn.util.UpdateOrderBook
 
 private const val TAG = "TribeAutoUpdate"
 private const val STATE_FILE = "org.tribevpn.update"
+private const val PAST = "past." // + version
 
 private const val JOB_ONCE = 0x7e1c
 private const val JOB_PERIODIC = 0x7e1d
@@ -83,7 +86,8 @@ object TribeAutoUpdate {
                 // Scheduling a running job restarts it: a download in progress is left alone.
                 if (--startedActivities > 0) return
                 val order = book.current() ?: return
-                if (!order.finished && order.readyAt > 0) scheduleOnce(app, AFTER_SCREEN_MS)
+                if (!order.finished && order.readyAt > 0 && order.past.mayInstall(System.currentTimeMillis()))
+                    scheduleOnce(app, AFTER_SCREEN_MS)
             }
 
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
@@ -98,7 +102,9 @@ object TribeAutoUpdate {
     @JvmStatic
     fun order(context: Context, url: String, version: String) {
         val app = context.applicationContext
-        if (!TribeSelfUpdate.isSupported() || version.isEmpty() || !TribeUpdatePolicy.urlAllowed(url)) return
+        if (!TribeSelfUpdate.isSupported()) return
+        // Whatever the config names now, it is not the version ordered before.
+        if (version.isEmpty() || !TribeUpdatePolicy.urlAllowed(url)) return cancel(app)
         val order = book.current()?.takeIf { it.url == url && it.version == version } ?: run {
             cancel(app)
             Log.i(TAG, "order $version")
@@ -133,10 +139,11 @@ object TribeAutoUpdate {
         return if (ours) file.absolutePath else ""
     }
 
-    // Android shows its dialog for the person's own «Обновить»: that is this version's question.
-    internal fun personAsked() {
-        val order = book.current() ?: return
-        runCatching { book.change(order.id) { it.copy(question = Question.CLOSED) } } // withdrawn: nothing to note
+    // Android shows its dialog for the person's own «Обновить»: that is this version's question, and the notification
+    // of ours that waits with the same question goes. versionName: with the build number, orders are without it.
+    internal fun personAsked(app: Context, versionName: String) {
+        val session = book.personAsked(versionName.split('.').take(3).joinToString("."))
+        dropSession(app, session, keepPending = true)
     }
 
     internal fun begin(network: Network?): UpdateRun? =
@@ -173,9 +180,9 @@ object TribeAutoUpdate {
                 uiVisible = startedActivities > 0,
                 silent = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && TribeSelfUpdate.canInstall(app),
                 canNotify = canNotify(app),
-                readyForMs = System.currentTimeMillis() - order.readyAt
+                now = System.currentTimeMillis()
             )
-            Log.i(TAG, "${order.version}: $step (vpn=$vpnOn screens=$startedActivities ${order.question})")
+            Log.i(TAG, "${order.version}: $step (vpn=$vpnOn screens=$startedActivities ${order.past})")
             when (step) {
                 Step.STOP -> return unschedule(app)
                 Step.WAIT -> return
@@ -286,7 +293,7 @@ object TribeAutoUpdate {
 
     private fun commit(app: Context, run: UpdateRun, order: UpdateOrder, offer: Boolean) {
         if (!verify(app, order.id)) return
-        TribeSelfUpdate.commitSession(app, readyFile(app), order.version, ask = offer) { session, commit ->
+        val handOver = { session: Int, commit: (Intent) -> Unit ->
             book.handOver(order.id, session) { previous ->
                 // The file took a while to copy: Android may have stopped the job, the person may be back.
                 if (run.stopped || (!offer && (startedActivities > 0 || TribeSelfUpdate.vpnRuns(app))))
@@ -298,48 +305,41 @@ object TribeAutoUpdate {
                 dropSession(app, previous, keepPending = true) // an unanswered offer gives way
             }
         }
+        try {
+            TribeSelfUpdate.commitSession(app, readyFile(app), order.version, ask = offer, handOver)
+        } catch (e: Exception) { // no room for the copy, or Android takes no session
+            if (e !is MomentPassed && e !is OrderWithdrawn)
+                book.change(order.id) { it.setback(System.currentTimeMillis()) }
+            throw e
+        }
     }
 
     // TribeUpdateReceiver: PackageInstaller's answers to the sessions committed above.
     internal fun onStatus(app: Context, intent: Intent) {
         if (intent.action != ACTION_AUTO_STATUS) return
-        try {
-            answered(app, intent)
-        } catch (e: OrderWithdrawn) {
-            Log.i(TAG, "answer to a withdrawn order")
-        }
-    }
-
-    private fun answered(app: Context, intent: Intent) {
         val session = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         Log.i(TAG, "installer status $status ${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: ""}")
-        val order = book.current()?.takeIf { session >= 0 && it.session == session } ?: return // abandoned or superseded
-        when (status) {
-            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                val offer = intent.getBooleanExtra(EXTRA_OFFER, false)
-                val confirm = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
-                // Shown and noted in one step: a withdrawal takes the notification away again.
-                val after = book.change(order.id) {
-                    val shown = confirm != null && it.question == Question.NONE && notifyReady(app, it.version, confirm)
-                    it.asked(offer, shown).copy(session = if (shown) session else -1)
+        if (status == PackageInstaller.STATUS_SUCCESS) return // the new version cleans up (onPackageReplaced)
+        val now = System.currentTimeMillis()
+        // What belongs to the session (notification, marker) changes in one step with the order: neither a withdrawal
+        // nor the next session can come in between. An answer to an abandoned or replaced session does nothing.
+        book.answer(session) {
+            val after = when {
+                status == PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                    val confirm = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
+                    val shown = confirm != null && it.past.question == Question.NONE && notifyReady(app, it.version, confirm)
+                    val asked = it.asked(intent.getBooleanExtra(EXTRA_OFFER, false), shown, now)
+                    if (shown) return@answer asked
+                    asked
                 }
-                if (after.session < 0) dropSession(app, session)
+                // The person's refusal is an answer, not a failure: this version is not brought up again.
+                status == PackageInstaller.STATUS_FAILURE_ABORTED -> it.closed()
+                TribeUpdatePolicy.installerRefusedFile(status) -> it.badFile()
+                else -> it.setback(now)
             }
-            PackageInstaller.STATUS_SUCCESS -> Unit // the new version cleans up (onPackageReplaced)
-            else -> {
-                TribeSelfUpdate.forgetPending(app)
-                NotificationManagerCompat.from(app).cancel(READY_NOTIFICATION_ID)
-                book.change(order.id) {
-                    val over = it.copy(session = -1)
-                    when {
-                        // The person's refusal is an answer, not a failure: this version is not brought up again.
-                        status == PackageInstaller.STATUS_FAILURE_ABORTED -> over.copy(question = Question.CLOSED)
-                        TribeUpdatePolicy.installerRefusedFile(status) -> over.badFile()
-                        else -> over // no room, blocked by the phone: the periodic job tries again
-                    }
-                }
-            }
+            dropSession(app, session)
+            after.copy(session = -1)
         }
     }
 
@@ -397,25 +397,35 @@ object TribeAutoUpdate {
         val file = app.getSharedPreferences(STATE_FILE, Context.MODE_PRIVATE)
         return UpdateOrderBook(
             load = {
-                file.getString("version", null)?.let { version ->
-                    UpdateOrder(
-                        id = file.getLong("id", 0),
-                        url = file.getString("url", "") ?: "",
-                        version = version,
-                        etag = file.getString("etag", null),
-                        refusedEtag = file.getString("refusedEtag", null),
-                        readyAt = file.getLong("readyAt", 0),
-                        question = Question.valueOf(file.getString("question", null) ?: Question.NONE.name),
-                        failures = file.getInt("failures", 0),
-                        session = file.getInt("session", -1)
-                    )
-                }
+                val past = file.all.filterKeys { it.startsWith(PAST) }.map { (key, value) ->
+                    val (question, setbacks, retryAt) = (value as String).split('|')
+                    key.removePrefix(PAST) to VersionPast(Question.valueOf(question), setbacks.toInt(), retryAt.toLong())
+                }.toMap()
+                UpdateState(
+                    file.getString("version", null)?.let { version ->
+                        UpdateOrder(
+                            id = file.getLong("id", 0),
+                            url = file.getString("url", "") ?: "",
+                            version = version,
+                            etag = file.getString("etag", null),
+                            refusedEtag = file.getString("refusedEtag", null),
+                            readyAt = file.getLong("readyAt", 0),
+                            failures = file.getInt("failures", 0),
+                            session = file.getInt("session", -1),
+                            past = past[version] ?: VersionPast()
+                        )
+                    }, past
+                )
             },
-            save = { o ->
+            save = { state ->
                 file.edit().clear().apply {
-                    if (o != null) putLong("id", o.id).putString("url", o.url).putString("version", o.version)
-                        .putString("etag", o.etag).putString("refusedEtag", o.refusedEtag).putLong("readyAt", o.readyAt)
-                        .putString("question", o.question.name).putInt("failures", o.failures).putInt("session", o.session)
+                    for ((version, p) in state.past) if (p != VersionPast())
+                        putString(PAST + version, "${p.question}|${p.setbacks}|${p.retryAt}")
+                    state.order?.let { o ->
+                        putLong("id", o.id).putString("url", o.url).putString("version", o.version)
+                            .putString("etag", o.etag).putString("refusedEtag", o.refusedEtag).putLong("readyAt", o.readyAt)
+                            .putInt("failures", o.failures).putInt("session", o.session)
+                    }
                 }.commit()
             }
         )
