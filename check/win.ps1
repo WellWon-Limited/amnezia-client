@@ -25,9 +25,15 @@ function Trace() { $t = (curl.exe -s -m 8 https://www.cloudflare.com/cdn-cgi/tra
 function Get-File($u, $o, $h) { curl.exe -fsS -m 240 -o $o $u; $a = (Get-FileHash $o -Algorithm SHA256).Hash.ToLower(); Check ($a -eq $h) "download $(Split-Path $o -Leaf) $($a.Substring(0,8))" }
 $dl = 'https://tribevpn.com/dl/'
 Get-File ($dl + 'TribeVPN_5.1.121.151-98a6a1e49_windows_x64.exe') "$W\old.exe" '5c0293cecc3ba102e8c20bb60fb426588ae085661ebadc2d3ee454cd80be021e'
-Get-File ($dl + 'TribeVPN_5.1.127.157-d4118f01a_windows_x64.exe') "$W\new.exe" '9e65bc4bb7c8a8ca3854fa26269b0fd9e6e12894ae14c46c3e6cb522178c8a00'
-Get-File ($dl + 'TribeVPN_5.1.127.157-e6a14e976_windows7_x64_signed.exe') "$W\win7.exe" '8da110e7c58e71312247c501722abe7a36fced010371cd16ce1186ef928fcdb3'
-foreach ($f in 'new', 'win7') { $g = Get-AuthenticodeSignature "$W\$f.exe"; Check ($g.Status -eq 'Valid' -and $g.SignerCertificate.Subject -match 'Wellwon Limited' -and $g.TimeStamperCertificate) "Windows trusts the signature of ${f}: $($g.Status), $(($g.SignerCertificate.Subject -split ',')[0])" }
+# The unsigned CI artifacts of 158 (before the signature) or, with SIGNED=1, the published files.
+New-Item -ItemType Directory -Force "$W\a", "$W\a7" | Out-Null
+$ver = '5.1.128.158'
+if ($env:RED157) { $ver = '5.1.127.157'; Get-File ($dl + 'TribeVPN_5.1.127.157-d4118f01a_windows_x64.exe') "$W\new.exe" '9e65bc4bb7c8a8ca3854fa26269b0fd9e6e12894ae14c46c3e6cb522178c8a00' }
+elseif ($env:LINE -eq '7') { gh run download $env:RUN7 -R $env:GITHUB_REPOSITORY -p '*windows7_x64*' -D "$W\a7" } else { gh run download $env:RUN10 -R $env:GITHUB_REPOSITORY -p '*windows_x64*' -D "$W\a" }
+$f10 = Get-ChildItem "$W\a" -Recurse -Filter '*windows_x64*.exe' | Select-Object -First 1; $f7 = Get-ChildItem "$W\a7" -Recurse -Filter '*windows7*.exe' | Select-Object -First 1
+if ($f10) { Copy-Item $f10.FullName "$W\new.exe" }; if ($f7) { Copy-Item $f7.FullName "$W\win7.exe" }
+if ($env:LINE -eq '7' -and -not $env:RED157) { Move-Item "$W\win7.exe" "$W\new.exe" -Force }
+Check (Test-Path "$W\new.exe") "158 from CI: $($f10.Name)$($f7.Name) $((Get-FileHash "$W\new.exe" -EA SilentlyContinue).Hash)"
 $base = Trace; Log "direct exit $($base.text)"
 # Both versions through the installer's own windows, Enter on each of them: 151 on the clean machine, 157 over the running 151.
 $exe = Join-Path $env:ProgramFiles 'TribeVPN\AmneziaVPN.exe'
@@ -46,7 +52,14 @@ function Install($f, $ver) { $t0 = Get-Date; Start-Process "$W\$f.exe"; $ok = $f
   Check $w1 "$ver the window opened by the installer is there: pid=$($w1.Id)"; Full "0-after-$f"; Crashes $t0 "$ver after its installer"
   if (-not $w1) { $t1 = Get-Date; Start-Process $exe; Start-Sleep 12; $w1 = Get-Process AmneziaVPN -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0; Check $w1 "$ver opened by hand: pid=$($w1.Id)"; Full "0-hand-$f"; Crashes $t1 "$ver opened by hand" } }
 Install 'old' '5.1.121.151'
-Install 'new' '5.1.127.157'
+Install 'new' $ver
+# The start crash of 157 itself: a second copy knocks while the first one is starting.
+foreach ($gap in 0, 150, 400, 800, 1500, 2500) { Get-Process AmneziaVPN -EA SilentlyContinue | Stop-Process -Force; Start-Sleep 2; $t2 = Get-Date
+  Start-Process $exe; Start-Sleep -Milliseconds $gap; Start-Process $exe; Start-Sleep 9
+  $w2 = @(Get-Process AmneziaVPN -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0); Check ($w2.Count -ge 1) "two launches $gap ms apart: windows=$($w2.Count)"
+  Crashes $t2 "two launches $gap ms apart" }
+Full '0-two-launches'
+if ($env:RED157) { Log "RESULT FAIL=$script:fail"; exit $script:fail }
 $cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe' -EA SilentlyContinue | Select-Object -First 1
 Log "cdb: $($cdb.FullName)"
 Get-ChildItem "$env:LOCALAPPDATA\CrashDumps" -EA SilentlyContinue | ForEach-Object { Log "dump $($_.Name) $($_.Length)"
