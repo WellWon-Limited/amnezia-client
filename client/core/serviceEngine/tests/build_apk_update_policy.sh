@@ -12,4 +12,4 @@ clang++ -std=c++17 -fPIC \
   -Wl,-rpath,"$QT/lib" \
   -o "$OUT"
 echo ">>> build ok: $OUT"
-"$OUT"
+"$OUT" "$HERE/vectors/apk_update_policy.tsv"

@@ -205,6 +205,7 @@ Item {
                 text: root.mode === "blocked"
                       ? (root.hasEngine && TribeEngine.canRollback ? qsTr("Вернём %1").arg(TribeEngine.previousVersion)
                                                                    : qsTr("Поставьте новую версию"))
+                      : UpdateSwitches.androidAuto ? qsTr("Установим сами")   // when the VPN is off (TribeAutoUpdate.kt)
                       : qsTr("Не выключая VPN")   // macOS ставит через туннель; iOS — TestFlight через VPN
                 textFormat: Text.PlainText
                 color: Theme.color.text3

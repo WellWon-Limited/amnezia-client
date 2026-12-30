@@ -4,7 +4,7 @@
 <context>
     <name>AvpnApkUpdate</name>
     <message>
-        <location filename="../../core/serviceEngine/ApkUpdatePolicy.h" line="+106"/>
+        <location filename="../../core/serviceEngine/ApkUpdatePolicy.h" line="+139"/>
         <source>Скачанный файл повреждён. Попробуйте ещё раз.</source>
         <translation>The downloaded file is damaged. Please try again.</translation>
     </message>
@@ -12,6 +12,11 @@
         <location line="+3"/>
         <source>Скачанный файл не прошёл проверку подписи — установка отменена.</source>
         <translation>The downloaded file failed the signature check, so the installation was cancelled.</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Скачанный файл не подходит процессору этого телефона. Скачайте приложение с сайта tribevpn.com.</source>
+        <translation>The downloaded file does not match this phone&apos;s processor. Download the app from tribevpn.com.</translation>
     </message>
     <message>
         <location line="+2"/>
@@ -50,7 +55,7 @@
         <translation>Android rejected the update. Download the app from the website again.</translation>
     </message>
     <message>
-        <location filename="../../platforms/android/avpn_selfupdate_android.cpp" line="+96"/>
+        <location filename="../../platforms/android/avpn_selfupdate_android.cpp" line="+119"/>
         <source>Обновление внутри приложения тут недоступно</source>
         <translation>In-app updates are not available here</translation>
     </message>
@@ -60,7 +65,7 @@
         <translation>Allow Tribe VPN to install apps: turn on the switch in the settings that just opened, come back and tap “Update” again.</translation>
     </message>
     <message>
-        <location line="+11"/>
+        <location line="+20"/>
         <source>Скачиваем обновление…</source>
         <translation>Downloading the update…</translation>
     </message>
@@ -76,8 +81,8 @@
     </message>
     <message>
         <location line="+25"/>
-        <source>Устанавливаем…</source>
-        <translation>Installing…</translation>
+        <source>Устанавливаем… Приложение закроется, откройте его снова.</source>
+        <translation>Installing… The app will close, open it again.</translation>
     </message>
 </context>
 <context>
@@ -3283,7 +3288,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>TribeMenuHost</name>
     <message>
-        <location filename="../../ui/qml/Tribe/components/TribeMenuHost.qml" line="+61"/>
+        <location filename="../../ui/qml/Tribe/components/TribeMenuHost.qml" line="+62"/>
         <source>Не удалось проверить обновления — нет связи с Tribe</source>
         <translation>Could not check for updates — no connection to Tribe</translation>
     </message>
@@ -3481,11 +3486,16 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+2"/>
+        <source>Установим сами</source>
+        <translation>We&apos;ll install it</translation>
+    </message>
+    <message>
+        <location line="+1"/>
         <source>Не выключая VPN</source>
         <translation>Keep the VPN on</translation>
     </message>
     <message>
-        <location line="-1"/>
+        <location line="-2"/>
         <source>Поставьте новую версию</source>
         <translation>Please install the new version</translation>
     </message>
@@ -3556,12 +3566,17 @@ You can attach a photo or video.</translation>
         <translation>Update</translation>
     </message>
     <message>
-        <location line="+40"/>
+        <location line="+39"/>
         <source>Обновлять автоматически</source>
         <translation>Update automatically</translation>
     </message>
     <message>
-        <location line="+9"/>
+        <location line="+10"/>
+        <source>Скачиваем новую версию по Wi-Fi и ставим, когда VPN выключен, а приложение закрыто. Иногда Android попросит подтвердить.</source>
+        <translation>We download the new version over Wi-Fi and install it when the VPN is off and the app is closed. Android may sometimes ask you to confirm.</translation>
+    </message>
+    <message>
+        <location line="+1"/>
         <source>Ставим новую версию сами, VPN выключать не нужно. Если что-то пойдёт не так — вернём прежнюю.</source>
         <translation>We install new versions ourselves, no need to turn off the VPN. If something goes wrong, we will restore the previous one.</translation>
     </message>
@@ -3602,7 +3617,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5541"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5565"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Label «%1» — measurement WITHOUT our tunnel. Turn off Tribe VPN first.</translation>
     </message>
@@ -3702,7 +3717,7 @@ You can attach a photo or video.</translation>
         <translation>Report sent to developer ✓</translation>
     </message>
     <message>
-        <location line="-3670"/>
+        <location line="-3690"/>
         <source>Предыдущей версии для возврата нет</source>
         <translation>There is no previous version to go back to</translation>
     </message>
@@ -3717,13 +3732,13 @@ You can attach a photo or video.</translation>
         <translation>Restoring the previous version…</translation>
     </message>
     <message>
-        <location line="+163"/>
-        <location line="+5387"/>
+        <location line="+167"/>
+        <location line="+5403"/>
         <source>Готово, перезапускаем приложение…</source>
         <translation>Done, restarting the app…</translation>
     </message>
     <message>
-        <location line="-5367"/>
+        <location line="-5383"/>
         <source>Обновление внутри приложения тут недоступно</source>
         <translation>In-app updates are not available here</translation>
     </message>
@@ -3758,7 +3773,7 @@ You can attach a photo or video.</translation>
         <translation>Downloading the update…</translation>
     </message>
     <message>
-        <location line="+518"/>
+        <location line="+534"/>
         <source>Текущий сервер</source>
         <translation>Current server</translation>
     </message>
@@ -3978,8 +3993,8 @@ You can attach a photo or video.</translation>
         <translation>This server is unavailable right now — connecting another one</translation>
     </message>
     <message>
-        <location line="-7634"/>
-        <location line="+2725"/>
+        <location line="-7658"/>
+        <location line="+2749"/>
         <location line="+4921"/>
         <source>Нет сети — подключимся, когда она появится</source>
         <translation>No network — we will connect when it is back</translation>

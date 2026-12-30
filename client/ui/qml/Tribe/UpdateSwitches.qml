@@ -3,13 +3,12 @@ pragma Singleton
 import QtQuick
 
 // AVPN (emulator round 26.11.2026, D4): the update switches as QML reads them, in one place.
-// «Обновлять автоматически» is the silent install of a new version, so it exists only where the app installs itself
-// (desktop macOS, avpn::SelfUpdate). canSelfUpdate is true on Android too since the site APK updates itself in the app
-// (241138564), but there Android always asks the person in its own dialog: no silent install, no switch
-// (BUILD-ANDROID.md 7b), and the engine never reads the setting (maybeAutoUpdate needs SelfUpdate). Settings showed the
-// switch on Android because only the update sheet carried the Android term; both now read autoUpdateShown.
+// «Обновлять автоматически» exists where the app installs a new version itself: desktop macOS (avpn::SelfUpdate) and,
+// since release 157 (owner 30.12.2026), the Android site APK (TribeAutoUpdate.kt; the Play build has canSelfUpdate
+// false). What the switch promises differs: macOS replaces the app under a live tunnel, Android waits for the VPN off.
 QtObject {
     readonly property bool hasEngine: typeof TribeEngine !== "undefined"
     readonly property bool autoUpdateShown: hasEngine && TribeEngine.canSelfUpdate === true
-                                            && Qt.platform.os !== "android"
+    // Android and the switch is on: the version comes by itself, at another moment than a tap on «Обновить».
+    readonly property bool androidAuto: autoUpdateShown && Qt.platform.os === "android" && TribeEngine.autoUpdate === true
 }

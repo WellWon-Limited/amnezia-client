@@ -1885,7 +1885,8 @@ private:
     void    ensureSelfUpdate();
     void    startSelfUpdateInternal(bool background);
 #if defined(Q_OS_ANDROID)
-    void    startAndroidSelfUpdate();          // AVPN (2026-11-16): site APK, always on the person's tap
+    void    startAndroidSelfUpdate();          // AVPN (2026-11-16): site APK on the person's tap
+    void    orderAndroidAutoUpdate();          // AVPN (release 157): the same without a tap (TribeAutoUpdate.kt)
     bool    m_androidUpdateWired = false;
 #endif
     void    maybeAutoUpdate();

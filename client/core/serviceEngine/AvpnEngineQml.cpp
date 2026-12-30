@@ -2662,6 +2662,10 @@ void AvpnEngineQml::setAutoUpdate(bool on)
     s.setValue(QStringLiteral("AvpnSettings/autoUpdate"), on);
     s.sync();
     emit autoUpdateChanged();
+#if defined(Q_OS_ANDROID)
+    orderAndroidAutoUpdate(); // off withdraws the order and drops the downloaded file
+    return;
+#endif
     if (on)
         QTimer::singleShot(0, this, [this] { maybeAutoUpdate(); });
     else if (m_selfUpdate && m_selfUpdate->running() && m_selfUpdateBackground) {
@@ -2747,6 +2751,10 @@ void AvpnEngineQml::launchGuardFlushReport()
 // после неудачи, никогда — версию, с которой уже откатывались, и версию из blocked_versions.
 void AvpnEngineQml::maybeAutoUpdate()
 {
+#if defined(Q_OS_ANDROID)
+    orderAndroidAutoUpdate();
+    return;
+#endif
     if (!avpn::SelfUpdate::isSupported() || !autoUpdate())
         return;
     if (m_updateState != 1 && m_updateState != 3)
@@ -2895,7 +2903,7 @@ void AvpnEngineQml::ensureSelfUpdate()
 void AvpnEngineQml::startSelfUpdateInternal(bool background)
 {
 #if defined(Q_OS_ANDROID)
-    // Android always shows its own confirmation, so there is no silent background attempt.
+    // The attempt without a tap is not made here: it is an order to Android's job (orderAndroidAutoUpdate).
     if (!background)
         startAndroidSelfUpdate();
     return;
@@ -3048,6 +3056,22 @@ void AvpnEngineQml::startAndroidSelfUpdate()
     up->start(configUrl(QStringLiteral("store_android"), QStringLiteral("https://tribevpn.com/dl/TribeVPN.apk")),
               m_remoteCfg.recommendedVersion.value(QStringLiteral("android")));
     emit selfUpdateChanged();
+}
+
+// AVPN (release 157, owner 30.12.2026): the update without a tap. The engine only says what: the version the fresh
+// signed config recommends, or nothing. When and how is TribeAutoUpdate.kt - Qt's event loop stops with the screen, so
+// a download started here would not live to its end.
+void AvpnEngineQml::orderAndroidAutoUpdate()
+{
+    if (!autoUpdate()) {
+        avpn::AndroidSelfUpdate::setAutomatic(QString(), QString());
+        return;
+    }
+    if (!m_freshConfig)
+        return; // the cached config may name a version recalled since
+    const QString target = newerAvailable() ? m_remoteCfg.recommendedVersion.value(QStringLiteral("android")) : QString();
+    avpn::AndroidSelfUpdate::setAutomatic(
+        configUrl(QStringLiteral("store_android"), QStringLiteral("https://tribevpn.com/dl/TribeVPN.apk")), target);
 }
 #endif
 

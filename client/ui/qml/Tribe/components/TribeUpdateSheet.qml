@@ -236,8 +236,7 @@ Item {
         RowLayout {
             Layout.fillWidth: true
             Layout.topMargin: Theme.space.xs
-            // Android always asks the person in its own dialog: no silent install, no rollback (2026-11-16). The condition
-            // is kept once, for Settings too (UpdateSwitches.qml).
+            // The condition is kept once, for Settings too (UpdateSwitches.qml).
             visible: UpdateSwitches.autoUpdateShown
             spacing: Theme.space.md
 
@@ -255,7 +254,9 @@ Item {
                 }
                 Text {
                     Layout.fillWidth: true
-                    text: qsTr("Ставим новую версию сами, VPN выключать не нужно. Если что-то пойдёт не так — вернём прежнюю.")
+                    text: Qt.platform.os === "android"
+                        ? qsTr("Скачиваем новую версию по Wi-Fi и ставим, когда VPN выключен, а приложение закрыто. Иногда Android попросит подтвердить.")
+                        : qsTr("Ставим новую версию сами, VPN выключать не нужно. Если что-то пойдёт не так — вернём прежнюю.")
                     textFormat: Text.PlainText
                     color: Theme.color.text3
                     font.family: Theme.font.body
