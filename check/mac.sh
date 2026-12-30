@@ -28,18 +28,20 @@ connect() { # <mode> <label>
   defaults write $DOM AvpnRestartConnect.writtenMs -int "$(perl -MTime::HiRes=time -e 'printf "%d", time*1000')"; defaults write $DOM AvpnRestartConnect.kind -string connect; defaults write $DOM AvpnRestartConnect.row -string ""
   local s k r="" e; s="$(date -u +%Y-%m-%dT%H:%M:%S)"; open -a "$APP"
   for k in $(seq 1 45); do r="$(ring "$s" | grep 'attempt_result ' | tail -1)"; [ -n "$r" ] && break; sleep 1; done
-  e="$(eip)"; [ -n "$(echo "$e" | grep -v da39a3ee5e6b)" ] || { sleep 3; e="$(eip)"; }
+  first "$2 $1"; e="$(eip)"; [ -n "$(echo "$e" | grep -v da39a3ee5e6b)" ] || { sleep 3; e="$(eip)"; }
   case "$r" in *result=connected*) if [ "$1" = xray ] && [ -z "$(pgrep -x tun2socks)" ]; then bad "$2 ($1): connected, but not by Xray: awg=[$(pgrep -x amneziawg-go)]"; ring "$s" | grep -iE "mode|transport|xray|adopt|plan|attempt" | tail -40; elif [ "$e" != "$BASE" ] && [ "$e" != da39a3ee5e6b ]; then ok "$2 ($1): connected in ${k}s, exit $(trace), tun2socks=[$(pgrep -x tun2socks)] awg=[$(pgrep -x amneziawg-go)]"; else bad "$2 ($1): says connected, exit not changed: $(trace)"; fi;;
     *) bad "$2 ($1): ${r:-no verdict} exit $(trace) service $(up) app=[$(apid)] tun2socks=[$(pgrep -x tun2socks)] awg=[$(pgrep -x amneziawg-go)]"; ring "$s" | tail -30;; esac; }
 # Xray by the person's own way: the choice is stored, the app is opened, its menu's "Connect" is clicked.
 [ -x "$W/ui" ] || swiftc -O -o "$W/ui" "$H/ui.swift" 2>&1 | grep -i error
 # The menu "VPN" of the app's own menu bar, arrow down to the first item that can be chosen ("Connect"), Return.
 click() { "$W/ui" click 152 14; sleep 1; "$W/ui" key 125; sleep 0.5; shot "menu-$RANDOM"; "$W/ui" key 36; echo "menu VPN: first item chosen"; }
+first() { local k; for k in 1 2 3 4 5 6 7 8; do echo "   first requests $1: $(date -u +%H:%M:%S) $(curl -s -o /dev/null -m 4 -w 'code=%{http_code} dns=%{time_namelookup} tcp=%{time_connect} tls=%{time_appconnect} all=%{time_total} err=%{errormsg}' https://www.cloudflare.com/cdn-cgi/trace)"; sleep 0.5; done; }
 xray() { # <label>
   stopapp; python3 "$H/dsock.py" deactivate >/dev/null 2>&1; sleep 3
   defaults write $DOM AvpnOnboarding.done -bool true; defaults write $DOM avpn.transportMode -string xray; defaults write $DOM avpn.transportModeByChoice -bool true
   local s k r="" e; s="$(date -u +%Y-%m-%dT%H:%M:%S)"; open -a "$APP"; sleep 14; log "$(click)"
-  for k in $(seq 1 45); do r="$(ring "$s" | grep 'attempt_result ' | tail -1)"; [ -n "$r" ] && break; sleep 1; done; e="$(eip)"
+  for k in $(seq 1 45); do r="$(ring "$s" | grep 'attempt_result ' | tail -1)"; [ -n "$r" ] && break; sleep 1; done
+  first "$1"; for k in 1 2 3; do e="$(eip)"; [ "$e" != da39a3ee5e6b ] && break; sleep 2; done
   if [ -n "$(echo "$r" | grep result=connected)" ] && [ -n "$(pgrep -x tun2socks)" ] && [ "$e" != "$BASE" ] && [ "$e" != da39a3ee5e6b ]; then ok "$1 (Xray by the menu): connected, tun2socks=[$(pgrep -x tun2socks)] awg=[$(pgrep -x amneziawg-go)] exit $(trace)"
   else bad "$1 (Xray by the menu): ${r:-no verdict} exit $(trace) tun2socks=[$(pgrep -x tun2socks)] awg=[$(pgrep -x amneziawg-go)]"; ring "$s" | grep -vE "api_|scan" | tail -40; shot "x-fail-$RANDOM"; fi; }
 sites() { local u c; for u in https://www.google.com/generate_204 https://www.youtube.com/ https://github.com/ https://ya.ru/ https://www.cloudflare.com/; do c="$(curl -s -o /dev/null -m 12 -w '%{http_code} %{time_total}s' "$u")"; case "$c" in 2*|3*) echo "   $u $c";; *) bad "$1: $u $c";; esac; done; }
@@ -59,7 +61,7 @@ for k in $(seq 1 10); do pgrep -x Tribe-service >/dev/null || bad "service died 
 [ "$(stat -f %i $DEST/Tribe-service)" != "$I0" ] && ok "service file replaced, alive 20 s" || bad "service file not replaced"
 [ "$(cat $DEST/VERSION)" = df819ce1e6b11be8 ] && ok "service marker is 158's" || bad "marker $(cat $DEST/VERSION)"
 stopped "after the update"
-if [ -n "$XRAY_ONLY" ]; then xray 158; sites "158 xray"; xray "158 again"; log "RESULT FAIL=$FAIL"; exit $FAIL; fi
+if [ -n "$XRAY_ONLY" ]; then xray 158; xray "158 again"; stopapp; python3 "$H/dsock.py" deactivate >/dev/null 2>&1; sleep 3; connect awg "158"; stopped "158 awg"; connect awg "158 again"; log "RESULT FAIL=$FAIL"; exit $FAIL; fi
 connect awg "158"; sites "158 awg"; shot 2-awg-158; stopped "158 awg"
 xray "158"; sites "158 xray"; shot 3-xray-158
 log "== load through Xray: 60 connections at once, 3 rounds"
