@@ -7,6 +7,11 @@
 #include <systemconfiguration/scdynamicstore.h>
 #include <systemconfiguration/scpreferences.h>
 
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <QScopeGuard>
 
 #include "leakdetector.h"
@@ -107,6 +112,13 @@ static void cfDictSetStringList(CFMutableDictionaryRef dict, CFStringRef name,
   CFRelease(array);
 }
 
+// AVPN (release 157, macdnsrestore.h): the key only our own entries carry.
+static CFStringRef sessionMark() {
+  static const CFStringRef mark = CFStringCreateWithCString(
+      kCFAllocatorSystemDefault, avpn::kSessionDnsMark, kCFStringEncodingUTF8);
+  return mark;
+}
+
 bool DnsUtilsMacos::updateResolvers(const QString& ifname,
                                     const QList<QHostAddress>& resolvers) {
   Q_UNUSED(ifname);
@@ -130,6 +142,7 @@ bool DnsUtilsMacos::updateResolvers(const QString& ifname,
   }
   cfDictSetStringList(dnsConfig, kSCPropNetDNSServerAddresses, list);
   cfDictSetString(dnsConfig, kSCPropNetDNSDomainName, "lan");
+  CFDictionarySetValue(dnsConfig, sessionMark(), kCFBooleanTrue);  // AVPN
 
   // Backup each network service's DNS config, and replace it with ours.
   for (CFIndex i = 0; i < CFArrayGetCount(netServices); i++) {
@@ -187,6 +200,7 @@ static avpn::MacServiceDns parseDns(CFTypeRef ref) {
   if (CFTypeRef v = CFDictionaryGetValue(config, kSCPropNetDNSSortList)) {
     out.sortlist = cfParseStringList(v);
   }
+  out.marked = CFDictionaryContainsKey(config, sessionMark());
   return out;
 }
 
@@ -195,6 +209,64 @@ static bool giveBackRecorded(SCDynamicStoreRef store, CFStringRef path,
                              CFDictionaryRef recorded) {
   return recorded ? SCDynamicStoreSetValue(store, path, recorded)
                   : SCDynamicStoreRemoveValue(store, path);
+}
+
+// Another program's entry, exactly as it was.
+static bool giveBackRemembered(SCDynamicStoreRef store, CFStringRef path,
+                               const QByteArray& raw) {
+  CFDataRef data = raw.toCFData();
+  CFPropertyListRef entry = CFPropertyListCreateWithData(
+      kCFAllocatorSystemDefault, data, kCFPropertyListImmutable, nullptr,
+      nullptr);
+  CFRelease(data);
+  const bool ok = entry && SCDynamicStoreSetValue(store, path, entry);
+  if (entry) {
+    CFRelease(entry);
+  }
+  return ok;
+}
+
+static avpn::MacServiceDns dnsInStore(SCDynamicStoreRef store,
+                                      CFStringRef path) {
+  CFPropertyListRef value = SCDynamicStoreCopyValue(store, path);
+  const avpn::MacServiceDns out = parseDns(value);
+  if (value) {
+    CFRelease(value);
+  }
+  return out;
+}
+
+// Does a tunnel interface carry this Mac's traffic? The kernel answers for a UDP
+// socket: nothing is sent. No route (no network) = no.
+static bool trafficGoesThroughTunnel() {
+  const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) {
+    return false;
+  }
+  auto fdGuard = qScopeGuard([&] { close(fd); });
+  sockaddr_in to = {};
+  to.sin_len = sizeof(to);
+  to.sin_family = AF_INET;
+  to.sin_port = htons(53);
+  inet_pton(AF_INET, "1.1.1.1", &to.sin_addr);
+  sockaddr_in from = {};
+  socklen_t len = sizeof(from);
+  ifaddrs* list = nullptr;
+  if (connect(fd, (sockaddr*)&to, sizeof(to)) != 0 ||
+      getsockname(fd, (sockaddr*)&from, &len) != 0 || getifaddrs(&list) != 0) {
+    return false;
+  }
+  auto listGuard = qScopeGuard([&] { freeifaddrs(list); });
+  for (const ifaddrs* i = list; i; i = i->ifa_next) {
+    if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET &&
+        ((const sockaddr_in*)i->ifa_addr)->sin_addr.s_addr ==
+            from.sin_addr.s_addr) {
+      const QByteArray name(i->ifa_name);
+      return name.startsWith("utun") || name.startsWith("ipsec") ||
+             name.startsWith("ppp");
+    }
+  }
+  return false;
 }
 
 bool DnsUtilsMacos::restoreResolvers() {
@@ -207,41 +279,45 @@ bool DnsUtilsMacos::restoreResolvers() {
     if (prefs) CFRelease(prefs);
   });
 
-  for (const QString& uuid : m_prevServices.keys()) {
+  bool allBack = true;
+  const QStringList services = m_prevServices.keys();
+  for (const QString& uuid : services) {
     CFStringRef path = CFStringCreateWithFormat(
         kCFAllocatorSystemDefault, nullptr,
         CFSTR("Setup:/Network/Service/%s/DNS"), qPrintable(uuid));
 
+    // Somebody else's value (System Settings, another VPN) or none: it stays.
+    if (!dnsInStore(m_scStore, path).marked) {
+      m_prevServices.remove(uuid);
+      CFRelease(path);
+      continue;
+    }
+
     logger.debug() << "Restoring DNS config for" << uuid;
-    const DnsBackup& backup = m_prevServices[uuid];
+    const DnsBackup backup = m_prevServices[uuid];
     CFDictionaryRef recorded = copyRecordedDns(prefs, uuid);
     const avpn::MacServiceDns remembered{backup.m_domain, backup.m_search,
                                          backup.m_servers, backup.m_sortlist};
+    bool back = false;
     if (avpn::macDnsGiveBack(remembered, parseDns(recorded)) ==
         avpn::MacDnsGiveBack::Remembered) {
-      CFMutableDictionaryRef config;
-      config = CFDictionaryCreateMutable(kCFAllocatorSystemDefault, 0,
-                                         &kCFCopyStringDictionaryKeyCallBacks,
-                                         &kCFTypeDictionaryValueCallBacks);
-
-      cfDictSetString(config, kSCPropNetDNSDomainName, backup.m_domain);
-      cfDictSetStringList(config, kSCPropNetDNSSearchDomains, backup.m_search);
-      cfDictSetStringList(config, kSCPropNetDNSServerAddresses,
-                          backup.m_servers);
-      cfDictSetStringList(config, kSCPropNetDNSSortList, backup.m_sortlist);
-      SCDynamicStoreSetValue(m_scStore, path, config);
-      CFRelease(config);
+      back = giveBackRemembered(m_scStore, path, backup.m_raw);
     } else {
-      giveBackRecorded(m_scStore, path, recorded);
+      back = giveBackRecorded(m_scStore, path, recorded);
     }
     if (recorded) {
       CFRelease(recorded);
     }
     CFRelease(path);
+    if (back) {
+      m_prevServices.remove(uuid);
+    } else {  // kept: the next stop tries again
+      logger.error() << "DNS config not restored for" << uuid
+                     << SCErrorString(SCError());
+      allBack = false;
+    }
   }
-
-  m_prevServices.clear();
-  return true;
+  return allBack;
 }
 
 void DnsUtilsMacos::clearLeftovers() {
@@ -262,6 +338,7 @@ void DnsUtilsMacos::clearLeftovers() {
   if (!keys) {
     return;
   }
+  const bool otherTunnel = trafficGoesThroughTunnel();
   int given = 0;
   for (CFIndex i = 0; i < CFArrayGetCount(keys); i++) {
     CFStringRef path = (CFStringRef)CFArrayGetValueAtIndex(keys, i);
@@ -271,7 +348,8 @@ void DnsUtilsMacos::clearLeftovers() {
     }
     CFDictionaryRef recorded =
         copyRecordedDns(prefs, cfParseString(path).section('/', 3, 3));
-    if (avpn::isLeftoverSessionDns(parseDns(value), parseDns(recorded)) &&
+    if (avpn::isLeftoverSessionDns(parseDns(value), parseDns(recorded),
+                                   otherTunnel) &&
         giveBackRecorded(store, path, recorded)) {
       given++;
     }
@@ -299,6 +377,19 @@ void DnsUtilsMacos::backupService(const QString& uuid) {
     }
     CFRelease(path);
   });
+
+  // AVPN (release 157)
+  if (!avpn::macDnsRemember(parseDns(config), m_prevServices.contains(uuid))) {
+    return;
+  }
+  if (config) {
+    if (CFDataRef raw = CFPropertyListCreateData(
+            kCFAllocatorSystemDefault, config, kCFPropertyListBinaryFormat_v1_0,
+            0, nullptr)) {
+      backup.m_raw = QByteArray::fromCFData(raw);
+      CFRelease(raw);
+    }
+  }
 
   // Parse the DNS protocol entry and save it for later.
   if (config) {
