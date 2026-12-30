@@ -4,4 +4,7 @@
     <string name="tribeUpdateChannel">App updates</string>
     <string name="tribeUpdateDoneTitle">Tribe VPN updated</string>
     <string name="tribeUpdateDoneText">Version %1$s is installed. Tap to open.</string>
+    <string name="tribeUpdateReadyTitle">Tribe VPN update is ready</string>
+    <string name="tribeUpdateReadyText">Version %1$s is downloaded. Tap to install.</string>
+    <string name="tribeUpdateReadyVpnText">Version %1$s is downloaded. Tap to install: the VPN will pause for a few seconds.</string>
 </resources>

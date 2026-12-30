@@ -21,6 +21,7 @@
 namespace
 {
     constexpr auto SELF_UPDATE_CLASS = "org/amnezia/vpn/TribeSelfUpdate";
+    constexpr auto AUTO_UPDATE_CLASS = "org/amnezia/vpn/TribeAutoUpdate";
 
     QJniObject androidContext()
     {
@@ -82,11 +83,33 @@ void AndroidSelfUpdate::fail(const QString &reason)
     emit failed(reason);
 }
 
+QString AndroidSelfUpdate::urlForThisPhone(const QString &url)
+{
+    const QString abis = QJniObject::callStaticObjectMethod(SELF_UPDATE_CLASS, "supportedAbis",
+                                                           "()Ljava/lang/String;").toString();
+    return ApkUpdate::apkUrlForAbis(url, abis);
+}
+
+void AndroidSelfUpdate::setAutomatic(const QString &url, const QString &version)
+{
+    const QJniObject ctx = androidContext();
+    if (!isSupported() || !ctx.isValid())
+        return;
+    if (version.isEmpty()) {
+        QJniObject::callStaticMethod<void>(AUTO_UPDATE_CLASS, "cancel", "(Landroid/content/Context;)V", ctx.object());
+        return;
+    }
+    QJniObject::callStaticMethod<void>(
+        AUTO_UPDATE_CLASS, "order", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V", ctx.object(),
+        QJniObject::fromString(urlForThisPhone(url)).object<jstring>(),
+        QJniObject::fromString(version).object<jstring>());
+}
+
 void AndroidSelfUpdate::start(const QString &url, const QString &expectedVersion)
 {
     if (m_running)
         return;
-    const QUrl u(url);
+    const QUrl u(urlForThisPhone(url));
     if (!ApkUpdate::urlAllowed(u)) {
         qWarning() << "[selfupdate-android] update link rejected:" << url;
         emit failed(ApkUpdate::installStatusText(ApkUpdate::kStatusFailure));
@@ -118,6 +141,15 @@ void AndroidSelfUpdate::start(const QString &url, const QString &expectedVersion
     m_attempt = 0;
     m_url = u;
     m_expectedVersion = expectedVersion;
+    // The automatic update may have brought this version already.
+    const QString ready = QJniObject::callStaticObjectMethod(
+        AUTO_UPDATE_CLASS, "readyApk", "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+        ctx.object(), QJniObject::fromString(expectedVersion).object<jstring>()).toString();
+    if (!ready.isEmpty()) {
+        qInfo() << "[selfupdate-android] already downloaded" << expectedVersion;
+        verifyAndInstall(ready);
+        return;
+    }
     emit progress(QCoreApplication::translate("AvpnApkUpdate", "Скачиваем обновление…"));
     qInfo() << "[selfupdate-android] downloading" << u.toString() << "expected" << expectedVersion;
     beginDownload();
@@ -238,7 +270,7 @@ void AndroidSelfUpdate::verifyAndInstall(const QString &path)
         fail(ApkUpdate::installStatusText(ApkUpdate::kStatusFailure));
         return;
     }
-    emit progress(QCoreApplication::translate("AvpnApkUpdate", "Устанавливаем…"));
+    emit progress(QCoreApplication::translate("AvpnApkUpdate", "Устанавливаем… Приложение закроется, откройте его снова."));
 }
 
 void AndroidSelfUpdate::onInstallStatus(int status, const QString &message)

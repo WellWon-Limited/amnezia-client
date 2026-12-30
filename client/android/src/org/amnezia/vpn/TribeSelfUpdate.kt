@@ -17,19 +17,22 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import java.io.File
 import java.security.MessageDigest
+import java.util.zip.ZipFile
+import org.amnezia.vpn.util.ApkFacts
 import org.amnezia.vpn.util.Log
 
 // AVPN (owner decision 2026-11-16): in-app update of the site APK (oss flavor only; Play updates
 // itself). C++ (platforms/android/avpn_selfupdate_android.cpp) downloads the APK from /dl/, asks
 // inspect() and decides with avpn::ApkUpdate (core/serviceEngine/ApkUpdatePolicy.h), then calls
-// install(). Android shows its own confirmation; we never bypass it. After the update Android
-// kills the process; TribeUpdateReceiver posts "updated, tap to open" (an app cannot relaunch
-// itself from the background on Android 10+).
+// install(). Android 12+ may install without its own question (UPDATE_PACKAGES_WITHOUT_USER_ACTION,
+// oss manifest); here the person has just tapped «Обновить». The update without a tap is
+// TribeAutoUpdate.kt. After the update Android kills the process; TribeUpdateReceiver posts
+// "updated, tap to open" (an app cannot relaunch itself from the background on Android 10+).
 
 private const val TAG = "TribeSelfUpdate"
 private const val UPDATE_ACTION_STATUS = "org.amnezia.vpn.TRIBE_SELF_UPDATE_STATUS"
 private const val UPDATE_PENDING_MARKER = "self_update_pending"
-private const val UPDATE_CHANNEL_ID = "tribe_update"
+internal const val UPDATE_CHANNEL_ID = "tribe_update"
 private const val UPDATE_NOTIFICATION_ID = 0x7e1b
 
 object TribeSelfUpdate {
@@ -56,24 +59,48 @@ object TribeSelfUpdate {
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode }
             .getOrDefault(Long.MAX_VALUE)
 
-    // "ok|<package>|<versionCode>|<versionName>|<1 if signed by our certificate else 0>" or "err|<why>".
+    internal fun workDir(context: Context) = File(context.cacheDir, "tribe-update")
+
+    // The tunnel lives as long as a VPN service process of ours is in the foreground (TribeRestoreReceiver's test).
+    internal fun vpnRuns(context: Context): Boolean =
+        VpnProto.entries.map { it.processName }.distinct().any { AmneziaVpnService.isRunning(context, it) }
+
+    // The processors of this phone, best first: "arm64-v8a,armeabi-v7a". ApkUpdatePolicy.h apkUrlForAbis picks the file.
     @JvmStatic
-    fun inspect(context: Context, path: String): String {
-        return runCatching {
-            val pm = context.packageManager
-            val apk = pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNING_CERTIFICATES)
-                ?: return "err|parse"
-            val own = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-            val match = certDigests(apk.signingInfo).intersect(certDigests(own.signingInfo)).isNotEmpty()
-            val name = (apk.versionName ?: "").replace("|", "")
-            "ok|${apk.packageName}|${apk.longVersionCode}|$name|${if (match) 1 else 0}"
-        }.getOrElse {
-            Log.e(TAG, "inspect failed: $it")
-            "err|exception"
+    fun supportedAbis(): String = Build.SUPPORTED_ABIS.joinToString(",")
+
+    // null: not an APK Android can read.
+    internal fun apkFacts(context: Context, path: String): ApkFacts? = runCatching {
+        val pm = context.packageManager
+        val apk = pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNING_CERTIFICATES) ?: return null
+        val own = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        val abis = ZipFile(path).use { zip ->
+            zip.entries().asSequence().map { it.name }.filter { it.startsWith("lib/") }
+                .map { it.split('/')[1] }.toSet()
         }
+        ApkFacts(
+            packageName = apk.packageName,
+            versionCode = apk.longVersionCode,
+            versionName = apk.versionName ?: "",
+            signerMatches = certDigests(apk.signingInfo).intersect(certDigests(own.signingInfo)).isNotEmpty(),
+            abiMatches = Build.SUPPORTED_ABIS.any { it in abis }
+        )
+    }.getOrElse {
+        Log.e(TAG, "inspect failed: $it")
+        null
     }
 
-    // Copies the APK into a PackageInstaller session off the UI thread and commits it. Statuses come
+    // "ok|<package>|<versionCode>|<versionName>|<1 if signed by our certificate else 0>|<1 if it has this phone's
+    // processor else 0>" or "err|<why>".
+    @JvmStatic
+    fun inspect(context: Context, path: String): String {
+        val f = apkFacts(context, path) ?: return "err|parse"
+        fun bit(b: Boolean) = if (b) 1 else 0
+        return "ok|${f.packageName}|${f.versionCode}|${f.versionName.replace("|", "")}|" +
+            "${bit(f.signerMatches)}|${bit(f.abiMatches)}"
+    }
+
+    // Hands the APK to a PackageInstaller session off the UI thread and commits it. Statuses come
     // back through nativeOnInstallStatus (PackageInstaller.STATUS_*; -1 = waiting for the person).
     @JvmStatic
     fun install(context: Context, path: String, versionName: String): Boolean {
@@ -83,36 +110,61 @@ object TribeSelfUpdate {
         registerStatusReceiver(app)
         Thread({
             try {
-                val installer = app.packageManager.packageInstaller
-                val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
-                    setAppPackageName(app.packageName)
-                    setInstallReason(PackageManager.INSTALL_REASON_USER)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
-                        setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+                commitSession(app, file, versionName, ask = false) {
+                    Intent(UPDATE_ACTION_STATUS).setPackage(app.packageName)
                 }
-                val sessionId = installer.createSession(params)
-                installer.openSession(sessionId).use { session ->
-                    file.inputStream().use { input ->
-                        session.openWrite("base.apk", 0, file.length()).use { out ->
-                            input.copyTo(out)
-                            session.fsync(out)
-                        }
-                    }
-                    File(app.filesDir, UPDATE_PENDING_MARKER).writeText(versionName)
-                    val intent = Intent(UPDATE_ACTION_STATUS).setPackage(app.packageName)
-                    val pending = PendingIntent.getBroadcast(
-                        app, sessionId, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-                    )
-                    session.commit(pending.intentSender)
-                }
-                Log.i(TAG, "session $sessionId committed for $versionName")
             } catch (e: Exception) {
                 Log.e(TAG, "install session failed: $e")
-                File(app.filesDir, UPDATE_PENDING_MARKER).delete()
+                forgetPending(app)
                 report(PackageInstaller.STATUS_FAILURE, e.javaClass.simpleName)
             }
         }, "tribe-self-update").start()
         return true
+    }
+
+    // Copies the APK into a session and commits it; blocking. ask: Android's dialog in any case. Android 12+ installs
+    // without the dialog when all of this holds (SessionParams.setRequireUserAction): NOT_REQUIRED here, the permission
+    // UPDATE_PACKAGES_WITHOUT_USER_ACTION, «install unknown apps» granted, the app updates itself, and the APK's target
+    // SDK is recent (29 on Android 12 ... 35 on Android 17). Otherwise the answer is STATUS_PENDING_USER_ACTION.
+    internal fun commitSession(
+        app: Context, file: File, versionName: String, ask: Boolean, mayCommit: () -> Boolean = { true },
+        statusIntent: (sessionId: Int) -> Intent
+    ) {
+        val installer = app.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+            setAppPackageName(app.packageName)
+            setInstallReason(PackageManager.INSTALL_REASON_USER)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+                setRequireUserAction(
+                    if (ask) PackageInstaller.SessionParams.USER_ACTION_REQUIRED
+                    else PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED
+                )
+        }
+        val sessionId = installer.createSession(params)
+        installer.openSession(sessionId).use { session ->
+            file.inputStream().use { input ->
+                session.openWrite("base.apk", 0, file.length()).use { out ->
+                    input.copyTo(out)
+                    session.fsync(out)
+                }
+            }
+            if (!mayCommit()) {
+                session.abandon()
+                Log.i(TAG, "session $sessionId not committed: the moment has passed")
+                return
+            }
+            val pending = PendingIntent.getBroadcast(
+                app, sessionId, statusIntent(sessionId), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            )
+            File(app.filesDir, UPDATE_PENDING_MARKER).writeText(versionName)
+            session.commit(pending.intentSender)
+        }
+        Log.i(TAG, "session $sessionId committed for $versionName")
+    }
+
+    // No update of ours is under way any more: no "updated" notification for a later reinstall.
+    internal fun forgetPending(context: Context) {
+        File(context.filesDir, UPDATE_PENDING_MARKER).delete()
     }
 
     private fun registerStatusReceiver(app: Context) {
@@ -123,6 +175,7 @@ object TribeSelfUpdate {
                 val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: ""
                 Log.i(TAG, "installer status $status $message")
                 if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                    TribeAutoUpdate.personAsked(ctx) // whatever the answer, this version is not installed behind it
                     @Suppress("DEPRECATION")
                     val confirm: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
                         intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
@@ -136,7 +189,7 @@ object TribeSelfUpdate {
                     report(status, message)
                     return
                 }
-                if (status != PackageInstaller.STATUS_SUCCESS) File(ctx.filesDir, UPDATE_PENDING_MARKER).delete()
+                if (status != PackageInstaller.STATUS_SUCCESS) forgetPending(ctx)
                 report(status, message)
             }
         }
@@ -165,20 +218,15 @@ object TribeSelfUpdate {
     // Called by TribeUpdateReceiver after Android replaced the package. Only for updates this app
     // started itself (marker), never for adb / store / site reinstalls.
     internal fun onPackageReplaced(context: Context) {
-        File(context.cacheDir, "tribe-update").deleteRecursively()
         val marker = File(context.filesDir, UPDATE_PENDING_MARKER)
-        if (!marker.isFile) return
+        val ours = marker.isFile
+        TribeAutoUpdate.cancel(context) // the order is carried out (or overtaken by a reinstall)
         marker.delete()
+        workDir(context).deleteRecursively()
+        if (!ours) return
         val nm = NotificationManagerCompat.from(context)
         if (!nm.areNotificationsEnabled()) return
-        val manager = context.getSystemService(NotificationManager::class.java)
-        if (manager.getNotificationChannel(UPDATE_CHANNEL_ID) == null) {
-            manager.createNotificationChannel(
-                NotificationChannel(
-                    UPDATE_CHANNEL_ID, context.getString(R.string.tribeUpdateChannel), NotificationManager.IMPORTANCE_DEFAULT
-                )
-            )
-        }
+        ensureChannel(context)
         val launch = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return
         val tap = PendingIntent.getActivity(context, 0, launch, PendingIntent.FLAG_IMMUTABLE)
         val version = runCatching {
@@ -195,6 +243,16 @@ object TribeSelfUpdate {
             .onFailure { Log.w(TAG, "update notification failed: $it") }
     }
 
+    internal fun ensureChannel(context: Context) {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        if (manager.getNotificationChannel(UPDATE_CHANNEL_ID) != null) return
+        manager.createNotificationChannel(
+            NotificationChannel(
+                UPDATE_CHANNEL_ID, context.getString(R.string.tribeUpdateChannel), NotificationManager.IMPORTANCE_DEFAULT
+            )
+        )
+    }
+
     @JvmStatic private external fun nativeOnInstallStatus(status: Int, message: String)
 }
 
@@ -202,5 +260,6 @@ object TribeSelfUpdate {
 class TribeUpdateReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) TribeSelfUpdate.onPackageReplaced(context)
+        else TribeAutoUpdate.onStatus(context.applicationContext, intent)
     }
 }

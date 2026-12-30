@@ -11,7 +11,13 @@
 //   2. Install only our package, signed by the SAME certificate as the running app (Android would
 //      refuse otherwise anyway; we refuse before the system dialog), strictly newer versionCode.
 //   3. When the server names a version (recommended_version), the APK must be exactly that version.
-//   4. Never silently: the system confirmation is Android's own; the app never bypasses it.
+//   4. The APK carries this phone's processor. One APK per processor is published (tribe-android.yml); arm64-v8a
+//      keeps the stable link every installed phone downloads, the others have the processor in the name.
+//   5. Without a tap only while «Обновлять автоматически» is on, the VPN is off and no screen of ours is open
+//      (owner 30.12.2026, replaces "never silently"): an update ends the process and the tunnel. Android 12+ may
+//      install without its own dialog; wherever it asks, the person answers.
+// The update without a tap runs while Qt does not (TribeAutoUpdate.kt); it repeats urlAllowed and verdict in Kotlin
+// (TribeUpdatePolicy.kt). tests/vectors/apk_update_policy.tsv holds the cases both must agree on.
 
 #include <QCoreApplication>
 #include <QString>
@@ -45,6 +51,28 @@ inline bool urlAllowed(const QUrl &url)
     return url.path().endsWith(QLatin1String(".apk"), Qt::CaseInsensitive);
 }
 
+// The processors we publish (the matrix of .github/workflows/tribe-android.yml; tests/check_android_auto_update_wiring.sh).
+inline constexpr const char *kPublishedAbis[] = {"arm64-v8a", "armeabi-v7a", "x86_64", "x86"};
+
+// store_android names the arm64-v8a file; a phone whose best processor is another one gets the file next to it:
+// TribeVPN.apk -> TribeVPN-armeabi-v7a.apk. abis: Build.SUPPORTED_ABIS, best first, comma-separated.
+inline QString apkUrlForAbis(const QString &url, const QString &abis)
+{
+    if (!url.endsWith(QLatin1String(".apk"), Qt::CaseInsensitive))
+        return url;
+    const QStringList supported = abis.split(QLatin1Char(','), Qt::SkipEmptyParts);
+    for (const QString &abi : supported) {
+        for (const char *published : kPublishedAbis) {
+            if (abi != QLatin1String(published))
+                continue;
+            if (published == kPublishedAbis[0])
+                return url;
+            return url.chopped(4) + QLatin1Char('-') + abi + url.right(4);
+        }
+    }
+    return url;
+}
+
 inline bool sizeAllowed(qint64 bytes)
 {
     return bytes <= kMaxApkBytes;
@@ -57,14 +85,16 @@ struct ApkInfo
     qint64 versionCode = -1;
     QString versionName;
     bool signerMatches = false;
+    bool abiMatches = false;
 };
 
-// Kotlin TribeSelfUpdate.inspect(): "ok|<package>|<versionCode>|<versionName>|<1|0>" or "err|<why>".
+// Kotlin TribeSelfUpdate.inspect(): "ok|<package>|<versionCode>|<versionName>|<signer 1|0>|<processor 1|0>" or
+// "err|<why>".
 inline ApkInfo parseInspect(const QString &line)
 {
     ApkInfo info;
     const QStringList p = line.split(QLatin1Char('|'));
-    if (p.size() != 5 || p.at(0) != QLatin1String("ok"))
+    if (p.size() != 6 || p.at(0) != QLatin1String("ok"))
         return info;
     bool ok = false;
     const qint64 code = p.at(2).toLongLong(&ok);
@@ -75,10 +105,11 @@ inline ApkInfo parseInspect(const QString &line)
     info.versionCode = code;
     info.versionName = p.at(3);
     info.signerMatches = p.at(4) == QLatin1String("1");
+    info.abiMatches = p.at(5) == QLatin1String("1");
     return info;
 }
 
-enum class Verdict { Ok, Unreadable, WrongPackage, WrongSigner, NotNewer, WrongVersion };
+enum class Verdict { Ok, Unreadable, WrongPackage, WrongSigner, WrongAbi, NotNewer, WrongVersion };
 
 inline Verdict verdict(const ApkInfo &apk, const QString &ownPackage, qint64 installedCode,
                        const QString &expectedVersion)
@@ -89,6 +120,8 @@ inline Verdict verdict(const ApkInfo &apk, const QString &ownPackage, qint64 ins
         return Verdict::WrongPackage;
     if (!apk.signerMatches)
         return Verdict::WrongSigner;
+    if (!apk.abiMatches)
+        return Verdict::WrongAbi;
     if (apk.versionCode <= installedCode)
         return Verdict::NotNewer;
     if (!expectedVersion.isEmpty() && apk.versionName != expectedVersion
@@ -107,6 +140,8 @@ inline QString verdictText(Verdict v)
     case Verdict::WrongPackage:
     case Verdict::WrongSigner:
         return QCoreApplication::translate("AvpnApkUpdate", "Скачанный файл не прошёл проверку подписи — установка отменена.");
+    case Verdict::WrongAbi:
+        return QCoreApplication::translate("AvpnApkUpdate", "Скачанный файл не подходит процессору этого телефона. Скачайте приложение с сайта tribevpn.com.");
     case Verdict::NotNewer:
         return QCoreApplication::translate("AvpnApkUpdate", "У вас уже последняя версия.");
     case Verdict::WrongVersion:

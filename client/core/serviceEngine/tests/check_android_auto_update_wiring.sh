@@ -1,0 +1,55 @@
+#!/bin/bash
+# AVPN (release 157, owner 30.12.2026): the site APK updates itself without a tap. The decisions are tested as pure code
+# (build_apk_update_policy.sh, TribeUpdatePolicyTest); these lines hold what the tests cannot see:
+#   A1  the permissions, the job and the receiver are in the oss manifest only - the Play build gets none of them;
+#   A2  the engine orders only by a fresh config and only while the switch is on, never through the macOS updater;
+#   A3  the job needs an unmetered network, and the session is committed only while the VPN is off and no screen is open;
+#   A4  the processors CI builds, signs and the app asks for are one list.
+# Run by the check sweep (every check_*.sh of this directory).
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CLIENT="$(cd "$HERE/../../.." && pwd)"
+AND="$CLIENT/android"
+KT="$AND/src/org/amnezia/vpn"
+WF="$CLIENT/../.github/workflows/tribe-android.yml"
+fail=0
+bad() { echo "FAIL: $1"; fail=1; }
+code() { grep -v '^[[:space:]]*//' "$1" || true; }
+has() { printf '%s\n' "$1" | tr -s ' \n' ' ' | grep -F -- "$2" > /dev/null; }
+
+# ---- A1 ----
+for word in REQUEST_INSTALL_PACKAGES UPDATE_PACKAGES_WITHOUT_USER_ACTION TribeAutoUpdateJob TribeUpdateReceiver; do
+    grep -q "$word\"" "$AND/oss/AndroidManifest.xml" || bad "A1: $word is missing in the oss manifest"
+    grep -q "android:name=\"[^\"]*$word\"" "$AND/AndroidManifest.xml" && bad "A1: $word is in the main manifest: the Play build would get it"
+done
+auto="$(code "$KT/TribeAutoUpdate.kt")"
+self="$(code "$KT/TribeSelfUpdate.kt")"
+has "$self" 'fun isSupported(): Boolean = !BuildConfig.IS_PLAY_BUILD' || bad "A1: isSupported must be false in the Play build"
+has "$auto" 'if (!TribeSelfUpdate.isSupported() || Application.getProcessName() != app.packageName) return' \
+    || bad "A1: init must do nothing in the Play build"
+has "$auto" 'if (!TribeSelfUpdate.isSupported() || version.isEmpty()' || bad "A1: order must do nothing in the Play build"
+
+# ---- A2 ----
+engine="$(sed -n '/^void AvpnEngineQml::orderAndroidAutoUpdate()/,/^}/p' "$CLIENT/core/serviceEngine/AvpnEngineQml.cpp")"
+has "$engine" 'if (!autoUpdate())' && has "$engine" 'if (!m_freshConfig) return;' && has "$engine" 'newerAvailable()' \
+    || bad "A2: the order must follow the switch, the fresh config and newerAvailable()"
+grep -A6 '^void AvpnEngineQml::maybeAutoUpdate()' "$CLIENT/core/serviceEngine/AvpnEngineQml.cpp" | tr -s ' \n' ' ' \
+    | grep -qF '#if defined(Q_OS_ANDROID) orderAndroidAutoUpdate(); return; #endif' || bad "A2: maybeAutoUpdate must end in the order on Android"
+
+# ---- A3 ----
+has "$auto" 'setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)' || bad "A3: the job must need an unmetered network"
+has "$auto" 'mayCommit = { ask || (!stopRequested && startedActivities == 0 && !TribeSelfUpdate.vpnRuns(app)) }' \
+    || bad "A3: the VPN and the screen must be looked at again right before the commit"
+has "$self" 'if (!mayCommit()) { session.abandon()' || bad "A3: commitSession must honour mayCommit"
+[ "$(grep -c 'setRequireUserAction(' "$KT"/*.kt | awk -F: '{n += $2} END {print n}')" -eq 1 ] \
+    || bad "A3: one place opens an install session (TribeSelfUpdate.commitSession)"
+
+# ---- A4 ----
+app="$(sed -nE 's/.*kPublishedAbis\[\] = \{(.*)\};/\1/p' "$CLIENT/core/serviceEngine/ApkUpdatePolicy.h" | tr -d '" ' | tr ',' '\n' | sort)"
+built="$(sed -nE 's/.*\{ abi: ([^,]+), +qt:.*/\1/p' "$WF" | sort)"
+signed="$(sed -nE 's/.*\{ abi: ([^,]+), +sha256:.*/\1/p' "$WF" | sort)"
+[ -n "$app" ] && [ "$app" = "$built" ] && [ "$app" = "$signed" ] \
+    || bad "A4: processors differ: app [$(echo $app)], built [$(echo $built)], signed [$(echo $signed)]"
+
+[ "$fail" -eq 0 ] && echo "android auto update wiring: OK"
+exit "$fail"

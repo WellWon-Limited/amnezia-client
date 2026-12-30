@@ -23,6 +23,7 @@ class AmneziaApplication : QtApplication(), CameraXConfig.Provider {
         VpnStateStore.init(this)
         Log.d(TAG, "Create Amnezia application")
         ServiceNotification.createNotificationChannel(this)
+        TribeAutoUpdate.init(this) // AVPN (release 157): the site APK updates itself while no screen of ours is open
     }
 
     override fun getCameraXConfig(): CameraXConfig = CameraXConfig.Builder

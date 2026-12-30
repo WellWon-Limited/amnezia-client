@@ -408,7 +408,9 @@ jobs:
       run: |
         set -euo pipefail
         [[ "$APK_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the build job passed no APK hash for $ABI"; exit 1; }
-        APK_NAME="TribeVPN-$VERSION-$CODE-$ABI$([[ "$DEV" == "true" ]] && echo '-devtools')-ci-throwaway-key.apk"
+        suffix=''
+        [[ "$DEV" == "true" ]] && suffix='-devtools'
+        APK_NAME="TribeVPN-$VERSION-$CODE-$ABI$suffix-ci-throwaway-key.apk"
         echo "APK_NAME=$APK_NAME" >> "$GITHUB_ENV"
         got=$(sha256sum "$RUNNER_TEMP/in/$APK_NAME" | cut -d' ' -f1)
         [[ "$got" == "$APK_SHA256" ]] || { echo "::error::artifact hash $got != build job $APK_SHA256"; exit 1; }

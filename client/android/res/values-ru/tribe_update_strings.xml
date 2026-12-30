@@ -4,4 +4,7 @@
     <string name="tribeUpdateChannel">Обновления приложения</string>
     <string name="tribeUpdateDoneTitle">Tribe VPN обновлён</string>
     <string name="tribeUpdateDoneText">Установлена версия %1$s. Нажмите, чтобы открыть.</string>
+    <string name="tribeUpdateReadyTitle">Обновление Tribe VPN готово</string>
+    <string name="tribeUpdateReadyText">Версия %1$s скачана. Нажмите, чтобы установить.</string>
+    <string name="tribeUpdateReadyVpnText">Версия %1$s скачана. Нажмите, чтобы установить: VPN прервётся на несколько секунд.</string>
 </resources>

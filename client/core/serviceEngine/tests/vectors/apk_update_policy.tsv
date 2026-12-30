@@ -1,0 +1,29 @@
+# AVPN: cases of the site APK's checks, read by apk_update_policy_check.cpp (ApkUpdatePolicy.h) and TribeUpdatePolicyTest.kt.
+# url<TAB>yes|no<TAB>address
+# verdict<TAB>expected<TAB>inspect line<TAB>own package<TAB>installed versionCode<TAB>expected version
+url	yes	https://tribevpn.com/dl/TribeVPN.apk
+url	yes	https://TRIBEVPN.com/dl/TribeVPN-armeabi-v7a.apk
+url	yes	https://tribevpn.com:443/dl/TribeVPN.apk
+url	no	http://tribevpn.com/dl/TribeVPN.apk
+url	no	https://tribevpn.com.evil.example/dl/TribeVPN.apk
+url	no	https://cdn.tribevpn.com/dl/TribeVPN.apk
+url	no	https://tribevpn.com:8443/dl/TribeVPN.apk
+url	no	https://user@tribevpn.com/dl/TribeVPN.apk
+url	no	https://tribevpn.com@evil.example/dl/TribeVPN.apk
+url	no	https://tribevpn.com/dl/TribeVPN.exe
+url	no	https://tribevpn.com/dl/?f=TribeVPN.apk
+url	no	file:///sdcard/TribeVPN.apk
+url	no	TribeVPN.apk
+verdict	Ok	ok|com.tribevpn.client|2194|5.1.127.157|1|1	com.tribevpn.client	2191	5.1.127
+verdict	Ok	ok|com.tribevpn.client|2194|5.1.127.157|1|1	com.tribevpn.client	2191	5.1.127.157
+verdict	Ok	ok|com.tribevpn.client|2194|5.1.127.157|1|1	com.tribevpn.client	2193	
+verdict	NotNewer	ok|com.tribevpn.client|2194|5.1.127.157|1|1	com.tribevpn.client	2194	5.1.127
+verdict	NotNewer	ok|com.tribevpn.client|2194|5.1.127.157|1|1	com.tribevpn.client	2195	5.1.127
+verdict	WrongVersion	ok|com.tribevpn.client|2194|5.1.127.157|1|1	com.tribevpn.client	2191	5.1.12
+verdict	WrongVersion	ok|com.tribevpn.client|2194|5.1.127.157|1|1	com.tribevpn.client	2191	5.1.128
+verdict	WrongVersion	ok|com.tribevpn.client|2194|5.1.127.157|1|1	com.tribevpn.client	2191	5.1.127.158
+verdict	WrongSigner	ok|com.tribevpn.client|2194|5.1.127.157|0|1	com.tribevpn.client	2191	5.1.127
+verdict	WrongSigner	ok|com.tribevpn.client|2190|5.1.120.150|0|0	com.tribevpn.client	2191	5.1.127
+verdict	WrongAbi	ok|com.tribevpn.client|2194|5.1.127.157|1|0	com.tribevpn.client	2191	5.1.127
+verdict	WrongPackage	ok|org.example.app|2194|5.1.127.157|1|1	com.tribevpn.client	2191	5.1.127
+verdict	Unreadable	err|parse	com.tribevpn.client	2191	5.1.127
