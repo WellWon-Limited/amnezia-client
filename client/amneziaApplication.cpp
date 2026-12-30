@@ -249,6 +249,8 @@ void AmneziaApplication::init()
 #else
     m_coreController->pageController()->showOnStartup();
 #endif
+    if (m_raiseRequested) // AVPN: the person opened the app again while it was starting (startLocalServer)
+        emit m_coreController->pageController()->raiseMainWindow();
 
 // Android TextArea clipboard workaround
 // Text from TextArea always has "text/html" mime-type:
@@ -379,7 +381,12 @@ void AmneziaApplication::startLocalServer() {
                 clientConnection->deleteLater();
 #endif
         }
-        emit m_coreController->pageController()->raiseMainWindow(); //TODO
+        // AVPN: a second copy can knock while this one is still starting: init() waits for the service in a nested
+        // event loop and there is no core yet (Windows, 30.12: the installer started the app twice, the first copy
+        // crashed here and the second left as "already running"). init() answers such a knock when the window exists.
+        m_raiseRequested = true;
+        if (m_coreController && m_coreController->pageController())
+            emit m_coreController->pageController()->raiseMainWindow(); //TODO
     });
 }
 #endif

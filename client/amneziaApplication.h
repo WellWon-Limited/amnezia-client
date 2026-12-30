@@ -56,6 +56,7 @@ private:
     SecureQSettings* m_settings;
 
     QScopedPointer<CoreController> m_coreController;
+    bool m_raiseRequested = false; // AVPN: a second copy knocked (startLocalServer)
 
     QSharedPointer<ContainerProps> m_containerProps;
     QSharedPointer<ProtocolProps> m_protocolProps;

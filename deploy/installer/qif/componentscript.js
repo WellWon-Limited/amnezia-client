@@ -114,8 +114,17 @@ Component.prototype.createOperations = function()
     }
 }
 
+// AVPN: "Finish" is clicked more than once in an update over the running app: by installationFinishedPageIsShown above and
+// by FinishedPageCallback of controlscript.js. The service and the app are started once.
+var finishHandled = false;
+
 Component.prototype.installationFinished = function()
 {
+    if (finishHandled) {
+        return;
+    }
+    finishHandled = true;
+
     var command = "";
     var args = [];
 
@@ -123,6 +132,7 @@ Component.prototype.installationFinished = function()
 
         if (!installer.gainAdminRights()) {
             console.log("Fatal error! Cannot get admin rights!")
+            finishHandled = false; // AVPN: the person may press "Finish" again
             return
         }
 
