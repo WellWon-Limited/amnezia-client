@@ -135,7 +135,9 @@ jobs:
     - name: 'First-run UI screenshot'
       shell: pwsh
       timeout-minutes: 5
-      run: ./deploy/tribe/windows-ui-screenshot.ps1 -OutDir "${{ runner.temp }}/ui-shot"
+      run: |
+        $exe = (Get-ChildItem deploy/build/*_windows_x64.exe | Select-Object -First 1).FullName
+        ./deploy/tribe/windows-ui-screenshot.ps1 -OutDir "${{ runner.temp }}/ui-shot" -Installer $exe
 
     - name: 'Upload first-run screenshot'
       if: always()

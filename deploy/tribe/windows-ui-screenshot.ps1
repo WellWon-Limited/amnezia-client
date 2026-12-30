@@ -4,7 +4,8 @@
 # онбординга уходят за край — жалоба 16.10.2026).
 param(
     [string]$OutDir = (Join-Path $env:RUNNER_TEMP 'ui-shot'),
-    [int]$WaitSec = 25
+    [int]$WaitSec = 25,
+    [string]$Installer = '' # installs it first when the app is not there (the smoke test ends with an uninstall)
 )
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -22,6 +23,15 @@ public static class Win {
 [Win]::SetProcessDPIAware() | Out-Null
 
 $exe = Join-Path $env:ProgramFiles 'TribeVPN\AmneziaVPN.exe'
+if (-not (Test-Path $exe) -and $Installer) {
+    # a copy with a .exe name: the CI artifact and the build output are both accepted
+    $setup = Join-Path $OutDir 'TribeVPN-Setup.exe'
+    Copy-Item $Installer $setup -Force
+    # as RunTool of the smoke test: console, no stdin; the exit code decides
+    $i = Start-Process -FilePath $setup -ArgumentList 'install', '--accept-licenses', '--accept-messages', '--confirm-command' -PassThru -Wait -NoNewWindow
+    if ($i.ExitCode -ne 0) { throw "the installer returned $($i.ExitCode)" }
+    Remove-Item $setup -Force -ErrorAction SilentlyContinue
+}
 Get-Process -Name AmneziaVPN -ErrorAction SilentlyContinue | Stop-Process -Force
 $p = Start-Process -FilePath $exe -PassThru
 Start-Sleep -Seconds $WaitSec
