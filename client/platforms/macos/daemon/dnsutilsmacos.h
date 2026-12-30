@@ -13,6 +13,7 @@
 #include <QString>
 
 #include "daemon/dnsutils.h"
+#include "macdnsrestore.h"  // AVPN (release 157)
 
 class DnsUtilsMacos final : public DnsUtils {
   Q_OBJECT
@@ -24,6 +25,10 @@ class DnsUtilsMacos final : public DnsUtils {
   bool updateResolvers(const QString& ifname,
                        const QList<QHostAddress>& resolvers) override;
   bool restoreResolvers() override;
+
+  // AVPN (release 157): the service start, before any session - gives back the DNS of
+  // the services a session of a killed or replaced service process left ours on.
+  static void clearLeftovers();
 
  private:
   void backupResolvers();

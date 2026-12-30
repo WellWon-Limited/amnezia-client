@@ -25,6 +25,7 @@
     #include <QTimer>
     #include <unistd.h>
 
+    #include "../../client/platforms/macos/daemon/dnsutilsmacos.h" // AVPN (release 157): DNS left by an earlier session
     #include "../../client/core/serviceEngine/MacServiceDiag.h" // AVPN (release 148): the start record, the ready probe
     #include "../../client/core/serviceEngine/MacServiceSelfProbe.h" // AVPN (release 149, review F1): the own round trip
 #endif
@@ -183,6 +184,10 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
             m_serverNode.enableRemoting(m_ipcServer.scanHost()); // AVPN (Scanner): IpcScanInterface
         }
     });
+
+#ifdef Q_OS_MACOS
+    DnsUtilsMacos::clearLeftovers(); // AVPN (release 157): before the daemon and any session (macdnsrestore.h)
+#endif
 
     // Init Mozilla Wireguard Daemon
     if (!server.initialize()) {
