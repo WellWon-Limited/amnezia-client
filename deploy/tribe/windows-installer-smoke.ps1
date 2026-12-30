@@ -208,14 +208,25 @@ function BackupThere() {
     return (Test-Path (Join-Path $stageRoot 'previous\files\AmneziaVPN.exe')) -and (Test-Path (Join-Path $stageRoot 'previous\complete'))
 }
 
+# Empties the stage folder. One leftover is allowed, as in the service and the runner (they remove what they can and
+# go on): the split tunnel driver is loaded until a reboot, so the installer moves its replaced file into its temporary
+# folder (tmp\) under a random suffix and Windows refuses to delete it. Anything else that stays is a failure.
+function ClearStage([switch]$KeepCopies) {
+    if (-not (Test-Path $stageRoot)) { return }
+    Get-ChildItem -LiteralPath $stageRoot -Force | Where-Object { -not ($KeepCopies -and $_.Name -like 'previous*') } |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    $held = @(Get-ChildItem -LiteralPath $stageRoot -Recurse -Force -File | Where-Object {
+        -not ($KeepCopies -and $_.FullName -like (Join-Path $stageRoot 'previous*')) -and
+        $_.FullName -notlike (Join-Path $stageRoot 'tmp\mullvad-split-tunnel.sys.*') })
+    if ($held.Count) { throw "the stage folder could not be emptied: $($held.FullName -join ', ')" }
+}
+
 # -SimulateFailure: the install "fails" after it ran (rollback). -SimulateRestoreFailure: ... and the copy back
 # "fails" too (status failed, the copy must stay). -BadHash: the stage names another sha256 (refusal).
 # -KeepCopies: a new stage the way the service makes it over an earlier one - everything goes except the
 # copies of the previous installation (previous*).
 function RunSilentUpdate($label, $file, $version, [switch]$SimulateFailure, [switch]$SimulateRestoreFailure, [switch]$BadHash, [switch]$KeepCopies) {
-    if ($KeepCopies -and (Test-Path $stageRoot)) {
-        Get-ChildItem -LiteralPath $stageRoot -Force | Where-Object { $_.Name -notlike 'previous*' } | Remove-Item -Recurse -Force
-    } elseif (Test-Path $stageRoot) { Remove-Item $stageRoot -Recurse -Force }
+    ClearStage -KeepCopies:$KeepCopies
     New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
     Copy-Item $file (Join-Path $stageRoot 'TribeVPN-Setup.exe') -Force
     Copy-Item $runnerSrc (Join-Path $stageRoot 'runner.ps1') -Force
