@@ -153,7 +153,60 @@ bool DnsUtilsMacos::updateResolvers(const QString& ifname,
   return true;
 }
 
+// AVPN (release 157, macdnsrestore.h): what macOS has on record for a service's DNS
+// (System Settings, networksetup, a profile); nullptr when nothing is set by hand.
+static CFDictionaryRef copyRecordedDns(SCPreferencesRef prefs,
+                                       const QString& uuid) {
+  if (prefs == nullptr) {
+    return nullptr;
+  }
+  CFStringRef path = CFStringCreateWithFormat(
+      kCFAllocatorSystemDefault, nullptr, CFSTR("/NetworkServices/%s/DNS"),
+      qPrintable(uuid));
+  CFDictionaryRef dns = SCPreferencesPathGetValue(prefs, path);
+  CFRelease(path);
+  return dns ? CFDictionaryCreateCopy(kCFAllocatorSystemDefault, dns) : nullptr;
+}
+
+static avpn::MacServiceDns parseDns(CFTypeRef ref) {
+  avpn::MacServiceDns out;
+  if (ref == nullptr || CFGetTypeID(ref) != CFDictionaryGetTypeID()) {
+    return out;
+  }
+  CFDictionaryRef config = (CFDictionaryRef)ref;
+  if (CFTypeRef v = CFDictionaryGetValue(config, kSCPropNetDNSDomainName)) {
+    out.domain = cfParseString(v);
+  }
+  if (CFTypeRef v = CFDictionaryGetValue(config, kSCPropNetDNSSearchDomains)) {
+    out.search = cfParseStringList(v);
+  }
+  if (CFTypeRef v =
+          CFDictionaryGetValue(config, kSCPropNetDNSServerAddresses)) {
+    out.servers = cfParseStringList(v);
+  }
+  if (CFTypeRef v = CFDictionaryGetValue(config, kSCPropNetDNSSortList)) {
+    out.sortlist = cfParseStringList(v);
+  }
+  return out;
+}
+
+// Puts the recorded entry back as it is, or removes ours (DHCP's resolvers apply).
+static bool giveBackRecorded(SCDynamicStoreRef store, CFStringRef path,
+                             CFDictionaryRef recorded) {
+  return recorded ? SCDynamicStoreSetValue(store, path, recorded)
+                  : SCDynamicStoreRemoveValue(store, path);
+}
+
 bool DnsUtilsMacos::restoreResolvers() {
+  if (m_prevServices.isEmpty()) {
+    return true;
+  }
+  SCPreferencesRef prefs = SCPreferencesCreate(
+      kCFAllocatorSystemDefault, CFSTR("amneziavpn"), nullptr);
+  auto prefsGuard = qScopeGuard([&] {
+    if (prefs) CFRelease(prefs);
+  });
+
   for (const QString& uuid : m_prevServices.keys()) {
     CFStringRef path = CFStringCreateWithFormat(
         kCFAllocatorSystemDefault, nullptr,
@@ -161,7 +214,11 @@ bool DnsUtilsMacos::restoreResolvers() {
 
     logger.debug() << "Restoring DNS config for" << uuid;
     const DnsBackup& backup = m_prevServices[uuid];
-    if (backup.isValid()) {
+    CFDictionaryRef recorded = copyRecordedDns(prefs, uuid);
+    const avpn::MacServiceDns remembered{backup.m_domain, backup.m_search,
+                                         backup.m_servers, backup.m_sortlist};
+    if (avpn::macDnsGiveBack(remembered, parseDns(recorded)) ==
+        avpn::MacDnsGiveBack::Remembered) {
       CFMutableDictionaryRef config;
       config = CFDictionaryCreateMutable(kCFAllocatorSystemDefault, 0,
                                          &kCFCopyStringDictionaryKeyCallBacks,
@@ -175,13 +232,58 @@ bool DnsUtilsMacos::restoreResolvers() {
       SCDynamicStoreSetValue(m_scStore, path, config);
       CFRelease(config);
     } else {
-      SCDynamicStoreRemoveValue(m_scStore, path);
+      giveBackRecorded(m_scStore, path, recorded);
+    }
+    if (recorded) {
+      CFRelease(recorded);
     }
     CFRelease(path);
   }
 
   m_prevServices.clear();
   return true;
+}
+
+void DnsUtilsMacos::clearLeftovers() {
+  SCDynamicStoreRef store = SCDynamicStoreCreate(
+      kCFAllocatorSystemDefault, CFSTR("amneziavpn"), nullptr, nullptr);
+  SCPreferencesRef prefs = SCPreferencesCreate(
+      kCFAllocatorSystemDefault, CFSTR("amneziavpn"), nullptr);
+  auto guard = qScopeGuard([&] {
+    if (prefs) CFRelease(prefs);
+    if (store) CFRelease(store);
+  });
+  if (!store || !prefs) {
+    logger.error() << "DNS leftovers: no system configuration";
+    return;
+  }
+  CFArrayRef keys = SCDynamicStoreCopyKeyList(
+      store, CFSTR("Setup:/Network/Service/[0-9A-F-]+/DNS"));
+  if (!keys) {
+    return;
+  }
+  int given = 0;
+  for (CFIndex i = 0; i < CFArrayGetCount(keys); i++) {
+    CFStringRef path = (CFStringRef)CFArrayGetValueAtIndex(keys, i);
+    CFPropertyListRef value = SCDynamicStoreCopyValue(store, path);
+    if (!value) {
+      continue;
+    }
+    CFDictionaryRef recorded =
+        copyRecordedDns(prefs, cfParseString(path).section('/', 3, 3));
+    if (avpn::isLeftoverSessionDns(parseDns(value), parseDns(recorded)) &&
+        giveBackRecorded(store, path, recorded)) {
+      given++;
+    }
+    if (recorded) {
+      CFRelease(recorded);
+    }
+    CFRelease(value);
+  }
+  CFRelease(keys);
+  if (given > 0) {
+    logger.info() << "DNS leftovers of an earlier session given back:" << given;
+  }
 }
 
 void DnsUtilsMacos::backupService(const QString& uuid) {

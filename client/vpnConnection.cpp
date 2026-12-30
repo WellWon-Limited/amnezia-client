@@ -307,11 +307,22 @@ void VpnConnection::onConnectionStateChanged(Vpn::ConnectionState state)
             } break;
             case Vpn::ConnectionState::Disconnected:
             case Vpn::ConnectionState::Error: {
-                logIpcResult(this, iface->flushDns(), "VpnConnection::onConnectionStateChanged: Successfully flushed DNS",
-                             "VpnConnection::onConnectionStateChanged: Failed to flush DNS");
+                const auto flushNames = [&] {
+                    logIpcResult(this, iface->flushDns(), "VpnConnection::onConnectionStateChanged: Successfully flushed DNS",
+                                 "VpnConnection::onConnectionStateChanged: Failed to flush DNS");
+                };
+#ifndef Q_OS_MACOS
+                flushNames();
+#endif
                 logIpcResult(this, iface->clearSavedRoutes(),
                              "VpnConnection::onConnectionStateChanged: Successfully cleared saved routes",
                              "VpnConnection::onConnectionStateChanged: Failed to clear saved routes");
+#ifdef Q_OS_MACOS
+                // AVPN (release 157): after the routes, as the service's own teardown does. The flush makes mDNSResponder ask
+                // again at once: with the tunnel's routes still there it opened its next connection into the dead tunnel
+                // and every name on the Mac waited for it (Mac mini, 30.12: 22.244 flush, 22.248 connect, 22.257 routes gone).
+                flushNames();
+#endif
             } break;
             default:
                 break;
