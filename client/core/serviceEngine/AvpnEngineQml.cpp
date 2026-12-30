@@ -2776,14 +2776,26 @@ void AvpnEngineQml::maybeAutoUpdate()
     // AVPN (release 148): Windows installs silently only with a fresh signed offer (canSelfUpdate) and
     // never while the person wants the VPN (tunnelSteadyForUpdate's Windows branch), nor while an earlier
     // hand-off is not settled (no attempt is counted for it).
-    if (!canSelfUpdate() || !autoUpdate() || selfUpdateBusy() || winHandOffUnsettled())
+    if (winHandOffUnsettled()) {
+        // The service did not answer about the last hand-off when it was asked: asked again here, on every
+        // config refresh, not only at the next start.
+        if (!selfUpdateBusy())
+            winUpdateSettle(0);
+        return;
+    }
+    if (!canSelfUpdate() || !autoUpdate() || selfUpdateBusy())
         return;
 #else
     if (!avpn::SelfUpdate::isSupported() || !autoUpdate())
         return;
 #endif
+#if AVPN_WIN_SELF_UPDATE
+    if (m_updateState == 0) // below the mandatory minimum (2) the update is needed most
+        return;
+#else
     if (m_updateState != 1 && m_updateState != 3)
         return;
+#endif
     if (m_selfUpdate && m_selfUpdate->running())
         return;
     if (!m_freshConfig || !m_daemonProbed)
@@ -3361,6 +3373,12 @@ void AvpnEngineQml::winUpdateApply(const avpn::WinUpdate::PendingRecord &rec, bo
     winForgetPending(s);
     reliabilityEvent(QStringLiteral("selfupdate_win result state=%1 answered=%2 target=%3 detail=%4")
                          .arg(avpn::WinUpdate::stateName(status.state)).arg(answered ? 1 : 0).arg(rec.target, status.detail.left(160)));
+    if (action == avpn::WinUpdate::LaunchAction::Later) {
+        // It gave way to a VPN session or another person of this PC: not an attempt, the usual pause.
+        const QString attemptsKey = QStringLiteral("AvpnUpdate/attempts_") + rec.target;
+        s.setValue(attemptsKey, qMax(0, s.value(attemptsKey, 0).toInt() - 1));
+        s.setValue(QStringLiteral("AvpnUpdate/lastFail_") + rec.target, QDateTime::currentSecsSinceEpoch());
+    }
     if (action == avpn::WinUpdate::LaunchAction::NoticeAndLink) {
         const QString notice = avpn::WinUpdate::statusNotice(status, rec.target, QStringLiteral(APP_VERSION));
         // This version did not take: no more silent attempts for it (the button still works).

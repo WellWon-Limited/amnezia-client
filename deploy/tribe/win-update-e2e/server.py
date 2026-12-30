@@ -6,6 +6,7 @@ http://127.0.0.1:18480/v1/config   - the signed config, contract 1.24.0: windows
   python server.py keys <dir>    a throw-away Ed25519 config key (prints its public hex) and a TLS root + leaf
   python server.py serve <dir>   serves; <dir>/offer.json is read again for every request:
       {"version": "5.1.127", "url": "https://tribevpn.com/dl/x.exe", "sha256": "...", "recalled": false}
+      "silent": true = the body says nothing about the silent update, as production does today
       recalled = the answer to a challenge says the switch is off (the ordinary body still offers).
 """
 
@@ -90,6 +91,14 @@ def serve(d):
                 "urls": {"windows_exe_url": offer["url"], "windows_exe_sha256": offer["sha256"].lower()},
                 "numbers": {"windows_update_issued_at": int(time.time())},
             }
+            if offer.get("silent") is True:  # production before the contract: nothing of the update in the body
+                doc = {
+                    "recommended_version": doc["recommended_version"],
+                    "features": {},
+                    "numbers": {},
+                    "urls": {"store_windows": "https://tribevpn.com/dl/TribeVPN.exe"},
+                }
+                nonce = ""
             if re.fullmatch(r"[0-9a-f]{32}", nonce) and not recalled:
                 doc["windows_update_nonce"] = nonce
             body = json.dumps(doc).encode()

@@ -15,8 +15,9 @@
 #   2. The new installation is accepted only if AmneziaVPN.exe has the target version, the service
 #      binaries are there and Tribe-service runs from this folder; otherwise the copy is restored and
 #      the service re-registered (status rolled_back), or, if even that fails, status failed.
-#   3. The copy of the previous installation is removed ONLY after a new or restored installation
-#      passed the health check (status ok / rolled_back). After a failed restore it stays where it is,
+#   3. The copy of the previous installation is removed ONLY after a restored installation passed the
+#      health check, or after the new app has started and asked the service about this update. After a
+#      failed restore it stays where it is,
 #      the task stays registered and the restore is tried again at the next boots.
 #   3a. A newer copy never overwrites a kept one. It is built beside it (previous.new), flushed to
 #      disk, marked complete, and only then takes the name by two renames: the kept copy steps aside
@@ -66,6 +67,8 @@ $Installer = Join-Path $StageDir 'TribeVPN-Setup.exe'
 $StageFile = Join-Path $StageDir 'stage.json'
 $GoFile = Join-Path $StageDir 'go'               # the permission (WinUpdatePolicy.h kGoFile)
 $StartedFile = Join-Path $StageDir 'started'     # ... claimed by the runner (kStartedFile)
+$InstallingFile = Join-Path $StageDir 'installing' # ... past the point of no return (kInstallingFile). Before it
+                                                 # starts a tunnel the service renames "started" itself (kYieldedFile)
 $LockFile = Join-Path $StageDir 'runner.lock'    # open for as long as a runner lives (kRunnerLockFile)
 $InstallerTemp = Join-Path $StageDir 'tmp'
 # Everything named previous* is a rollback copy; the service never deletes these names. A copy is ONE
@@ -85,6 +88,8 @@ $script:StagedAt = 0
 $script:RequestId = '00000000000000000000000000000000'
 $script:InstallDir = ''
 $script:PreviousVersion = ''
+$script:LastStatus = ''      # this run's own verdict: a file held by an antivirus does not change it
+$script:Unsaved = $false     # ... and it did not reach the disk
 
 function Log([string]$Text) {
     try { Add-Content -LiteralPath $LogFile -Value ('{0:o} {1}' -f (Get-Date), $Text) -Encoding UTF8 } catch { }
@@ -94,19 +99,41 @@ function WriteResult([string]$Status, [string]$Detail) {
     $line = ('{0} {1} {2} {3} {4}' -f $Status, $script:Version, $script:StagedAt, $script:RequestId, $Detail).Trim()
     # On disk before anything it announces happens: after a power cut this line decides what the next boot does.
     $bytes = [System.Text.Encoding]::ASCII.GetBytes($line + "`r`n")
-    $stream = [System.IO.File]::Open($ResultFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
-    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    $script:LastStatus = $Status
+    $script:Unsaved = $true
+    for ($i = 0; $i -lt 10 -and $script:Unsaved; $i++) {
+        try {
+            $stream = [System.IO.File]::Open($ResultFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+            try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+            $script:Unsaved = $false
+        } catch { Log "result not written: $($_.Exception.Message)"; Wait-Secs 1 }
+    }
     Log "result: $line"
+    if ($script:Unsaved -and $Status -eq 'installing') {
+        $script:LastStatus = ''
+        throw [System.Exception]::new('refused:the state could not be written to disk')
+    }
 }
 
+function ResultText { return (Get-Content -LiteralPath $ResultFile -Raw -ErrorAction Stop) }  # seam
+
+# '' = nothing (or only a torn write) is there; 'unreadable' = something is there and cannot be read now.
 function ReadResultStatus {
     if (-not (Test-Path -LiteralPath $ResultFile)) { return '' }
-    $line = (Get-Content -LiteralPath $ResultFile -Raw -ErrorAction SilentlyContinue)
-    if (-not $line) { return '' }
-    $status = ($line.Trim() -split '\s+')[0]
-    if (@('installing', 'ok', 'rolled_back', 'failed', 'refused') -cnotcontains $status) { return '' }   # a torn write says nothing
-    return $status
+    for ($i = 0; $i -lt 10; $i++) {
+        try {
+            $line = ResultText
+            if (-not $line) { return '' }
+            $status = ($line.Trim() -split '\s+')[0]
+            if (@('installing', 'ok', 'rolled_back', 'failed', 'refused') -cnotcontains $status) { return '' }
+            return $status
+        } catch { Log "result not readable: $($_.Exception.Message)"; Wait-Secs 1 }
+    }
+    return 'unreadable'
 }
+
+# What this run said last, otherwise what the disk says.
+function CurrentStatus { if ($script:LastStatus) { return $script:LastStatus }; return (ReadResultStatus) }
 
 function Marketing([string]$V) {
     if (-not $V) { return '' }
@@ -193,13 +220,18 @@ function OurProcesses([string]$Name) {
     })
 }
 
-# The person's app: wait for the process the service saw on the pipe, then close what is left.
-function CloseApp([int]$GuiPid) {
+# The app of the person who asked: wait for the process the service saw on the pipe, then close what is left in
+# their session. Nobody else's app is ever closed (OtherPersonsApp puts the update off instead).
+function CloseApp([int]$GuiPid, [int]$Session) {
     if ($GuiPid -gt 4) {
         $gui = Get-Process -Id $GuiPid -ErrorAction SilentlyContinue
         if ($gui) { [void]$gui.WaitForExit(60000) }
     }
-    OurProcesses 'AmneziaVPN' | Stop-Process -Force -ErrorAction SilentlyContinue
+    OurProcesses 'AmneziaVPN' | Where-Object { $_.SessionId -eq $Session } | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+
+function OtherPersonsApp([int]$Session) {
+    return (@(OurProcesses 'AmneziaVPN' | Where-Object { $_.SessionId -ne $Session -and $_.SessionId -ne 0 }).Count -gt 0)
 }
 
 function AppOpen { return (@(OurProcesses 'AmneziaVPN').Count -gt 0) }  # seam
@@ -243,6 +275,22 @@ function ServiceProcessId {
     return [int]$svc.ProcessId
 }
 
+# Every file the installer brought is there with its size: tribe-files.txt, written into the package by
+# cmake/sign_binaries.cmake ("tribe-files <count>", then "<size> <path>" lines). Without the list: not proven
+# when it is $Required (a version installed by this script has one), otherwise the other signs decide.
+function FilesComplete([bool]$Required) {
+    $list = Join-Path $script:InstallDir 'tribe-files.txt'
+    if (-not (Test-Path -LiteralPath $list)) { if ($Required) { Log 'health: no file list' }; return (-not $Required) }
+    $lines = @(Get-Content -LiteralPath $list -Encoding UTF8 | Where-Object { $_ })
+    if ($lines.Count -lt 2 -or $lines[0] -notmatch '^tribe-files (\d+)$' -or [int]$Matches[1] -ne $lines.Count - 1) { Log 'health: the file list is cut'; return $false }
+    foreach ($line in $lines[1..($lines.Count - 1)]) {
+        $size, $path = $line -split ' ', 2
+        $file = Get-Item -LiteralPath (Join-Path $script:InstallDir $path) -Force -ErrorAction SilentlyContinue
+        if (-not $file -or $file.Length -ne [long]$size) { Log "health: $path is missing or cut"; return $false }
+    }
+    return $true
+}
+
 # The installation in InstallDir is complete, of version $Want, and its service runs from it.
 function InstallHealthy([string]$Want) {
     foreach ($name in @('AmneziaVPN.exe', 'Tribe-service.exe', 'maintenancetool.exe')) {
@@ -250,6 +298,7 @@ function InstallHealthy([string]$Want) {
     }
     $have = Marketing (InstalledVersion)
     if (-not $have -or $have -ne (Marketing $Want)) { Log "health: version '$have' is not '$Want'"; return $false }
+    if (-not (FilesComplete ($have -eq (Marketing $script:Version)))) { return $false }
     $svc = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
     if (-not $svc -or -not $svc.PathName -or ($svc.PathName -notlike ('*' + $script:InstallDir + '\*'))) {
         Log "health: $ServiceName is not registered from $($script:InstallDir)"; return $false
@@ -284,20 +333,34 @@ function RemoveUninstallKey([string]$Key) {
     Remove-Item -LiteralPath ('Registry::' + $Key) -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# What can still write into or delete from the install folder: the installer, the maintenance tool, and the
+# scripts they leave behind to finish after them (cscript, cmd).
+function InstallerTools {
+    $dir = $script:InstallDir.TrimEnd('\') + '\'
+    @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+        $exe = [string]$_.ExecutablePath; $cmd = [string]$_.CommandLine
+        $_.ProcessId -ne $PID -and (
+            $exe -ieq $Installer -or
+            $exe.StartsWith($InstallerTemp, [System.StringComparison]::OrdinalIgnoreCase) -or
+            ($exe.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) -and $_.Name -ieq 'maintenancetool.exe') -or
+            ($_.SessionId -eq 0 -and @('cscript.exe', 'wscript.exe', 'cmd.exe') -contains $_.Name -and
+             ($cmd.IndexOf($script:InstallDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+              $cmd.IndexOf($InstallerTemp, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+              $cmd -match 'uninstall[^\\]*\.vbs')))
+    })
+}
+
+# $true = none of them runs. They get five minutes, then they are ended; $false = one is still there: nothing may
+# be restored under it.
 function WaitForInstallerTools {
-    # The old maintenance tool's deferred cleanup removes the whole folder after it exits; restoring
-    # while it still runs would lose the restored files.
-    for ($i = 0; $i -lt 60; $i++) {
-        $busy = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
-            $_.Path -and ($_.Path -ieq $Installer -or
-                          ($_.Path.StartsWith($script:InstallDir.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase) -and
-                           $_.ProcessName -ieq 'maintenancetool'))
-        })
-        if ($busy.Count -eq 0) { return }
-        Start-Sleep -Seconds 1
+    for ($i = 0; $i -lt 160; $i++) {
+        try { $busy = @(InstallerTools) } catch { Log "processes: $($_.Exception.Message)"; Start-Sleep -Seconds 2; continue }
+        if ($busy.Count -eq 0) { return $true }
+        if ($i -ge 150) { $busy | ForEach-Object { Log "ending $($_.Name) $($_.ProcessId)"; Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }
+        Start-Sleep -Seconds 2
     }
-    Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -ieq $Installer } |
-        Stop-Process -Force -ErrorAction SilentlyContinue
+    Log 'the installer or the maintenance tool still runs'
+    return $false
 }
 
 # Stops and unregisters what runs from the install folder, so its files can be replaced.
@@ -439,7 +502,7 @@ function Rollback([string]$Why) {
     Log "rollback: $Why"
     if (-not (BackupUsable)) { WriteResult 'failed' "no usable copy of the previous installation; $Why"; return }
     $script:PreviousVersion = BackupVersion
-    WaitForInstallerTools
+    if (-not (WaitForInstallerTools)) { WriteResult 'failed' "the installer still runs; $Why"; return }
     StopInstalled
     # A mirror, not "delete, then copy": the install folder is never emptied before its content is back.
     if (Test-Path -LiteralPath (Join-Path $StageDir 'simulate-restore-failure')) {
@@ -456,9 +519,11 @@ function Rollback([string]$Why) {
         RemoveUninstallKey $key
         Log "removed uninstall key $key"
     }
-    Get-ChildItem -LiteralPath (Join-Path $Previous 'reg') -Filter '*.reg' -ErrorAction SilentlyContinue | ForEach-Object {
-        $rcReg = Invoke-Reg @('import', $_.FullName)
-        Log "reg import $($_.Name) -> $rcReg"
+    $registry = $true
+    foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $Previous 'reg') -Filter '*.reg' -ErrorAction SilentlyContinue)) {
+        $rcReg = Invoke-Reg @('import', $file.FullName)
+        Log "reg import $($file.Name) -> $rcReg"
+        if ($rcReg -ne 0) { $registry = $false }
     }
     $link = StartMenuLink
     $savedLink = Join-Path $Previous 'startmenu.lnk'
@@ -466,7 +531,9 @@ function Rollback([string]$Why) {
         Copy-Item -LiteralPath $savedLink -Destination $link -Force -ErrorAction SilentlyContinue
     }
     RegisterService
-    if (InstallHealthy $script:PreviousVersion) {
+    if ((InstallHealthy $script:PreviousVersion) -and -not $registry) {
+        WriteResult 'failed' "the entry in the list of programs was not restored; $Why"
+    } elseif (InstallHealthy $script:PreviousVersion) {
         WriteResult 'rolled_back' $Why
     } else {
         WriteResult 'failed' "restore not healthy; $Why"
@@ -484,10 +551,11 @@ function SettledByInstall {
     return ''
 }
 
-# The copies of previous installations go ONLY here (the one a restore uses and the one kept from
-# before it), and only for a status that was written after a health check passed.
+# The copies of previous installations go here only after a restore that passed the health check. After "ok" they
+# stay: that the new app starts is proven by the app itself - its first question to the service about this update
+# (tribe_update_win.cpp dropKeptCopy) removes them.
 function DropBackup([string]$Status) {
-    if ($Status -ne 'ok' -and $Status -ne 'rolled_back') {
+    if ($Status -ne 'rolled_back') {
         Log "backup kept (status '$Status')"
         return
     }
@@ -517,12 +585,14 @@ function RestoreAttempts {
 }
 
 function Finish([bool]$PersonWaits) {
-    $status = ReadResultStatus
+    $status = CurrentStatus
     if ($PersonWaits) { try { Relaunch $status } catch { Log "relaunch: $($_.Exception.Message)" } }
     RemoveIfThere @($Installer, $InstallerTemp)
     DropBackup $status
     $attempts = RestoreAttempts
-    if ($status -eq 'failed' -and (BackupUsable) -and $attempts -lt $RestoreBootRetries) {
+    if ($script:Unsaved -or @('ok', 'rolled_back', 'refused', 'failed') -cnotcontains $status) {
+        Log 'the outcome is not on disk or not known: the next boot looks again'
+    } elseif ($status -eq 'failed' -and (BackupUsable) -and $attempts -lt $RestoreBootRetries) {
         Log "restore will be tried again at the next boot ($attempts of $RestoreBootRetries used)"
     } else {
         [void](Invoke-Schtasks @('/Delete', '/TN', $RunnerTask, '/F'))
@@ -564,6 +634,7 @@ function Invoke-Locked {
         $script:PreviousVersion = BackupVersion
 
         $status = ReadResultStatus
+        if ($status -eq 'unreadable') { Log 'nothing is decided without the last result: the task stays'; return }
         if ($status -eq 'installing') {
             # The machine went down in the middle (boot trigger), or this script was killed and the service
             # started it again. Finish: keep a healthy new version, otherwise put the old one back. An app
@@ -598,12 +669,13 @@ function Invoke-Locked {
         try {
             [System.IO.File]::Move($GoFile, $StartedFile)
         } catch {
-            if ((Test-Path -LiteralPath $StartedFile) -and (BackupUsable) -and -not (InstallHealthy (BackupVersion))) {
+            $claimed = (Test-Path -LiteralPath $StartedFile) -or (Test-Path -LiteralPath $InstallingFile)
+            if ($claimed -and (BackupUsable) -and -not (InstallHealthy (BackupVersion))) {
                 # Claimed, and the disk does not say how far that run got: the installation does.
                 $settled = SettledByInstall
                 if ($settled) { WriteResult $settled 'after reboot, no record of the state' } else { Rollback 'interrupted, no record of the state' }
                 Finish $false
-            } elseif (Test-Path -LiteralPath $StartedFile) {
+            } elseif ($claimed) {
                 # Claimed by a run that ended before it installed anything (the machine went down).
                 WriteResult 'refused' 'interrupted before the installation started'
                 Finish $true
@@ -622,7 +694,8 @@ function Invoke-Locked {
         # The app quits right after the service staged this. It is closed BEFORE any check below can
         # refuse, so every refusal ends with one app (re)started, never with two or none.
         $personWaits = $true
-        CloseApp ([int]$stage.guiPid)
+        $session = [int]$stage.sessionId
+        CloseApp ([int]$stage.guiPid) $session
 
         # The service hashed this copy already; check again right before running it.
         $hash = (Get-FileHash -LiteralPath $Installer -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -647,6 +720,14 @@ function Invoke-Locked {
         $why = Backup
         if ($why) { throw [System.Exception]::new("refused:$why") }
 
+        # The point of no return, right before the installer stops the services. A tunnel the service started
+        # since the request took the permission away by the same rename: the session stays, the update waits.
+        # From here on the service starts no tunnel until this run has a verdict.
+        if (OtherPersonsApp $session) { throw [System.Exception]::new('refused:later: Tribe is open for another person of this PC') }
+        try {
+            [System.IO.File]::Move($StartedFile, $InstallingFile)
+        } catch { throw [System.Exception]::new('refused:later: a VPN session started') }
+        CloseApp 0 $session   # opened again during the copy, without a tunnel: started again at the end
         WriteResult 'installing' ''
         Log "installing $($script:Version) over $($script:PreviousVersion)"
         $exit = RunInstaller
@@ -657,7 +738,7 @@ function Invoke-Locked {
         if (Test-Path -LiteralPath (Join-Path $StageDir 'simulate-failure')) {
             # Test hook for the CI smoke (only SYSTEM / Administrators can write into this directory).
             Rollback "simulated failure (installer exit $exit)"
-        } elseif ($exit -eq '0' -and (InstallHealthy $script:Version)) {
+        } elseif ($exit -eq '0' -and (WaitForInstallerTools) -and (InstallHealthy $script:Version)) {
             WriteResult 'ok' ''
         } else {
             Rollback "installer exit $exit"
@@ -669,9 +750,9 @@ function Invoke-Locked {
             WriteResult 'refused' $msg.Substring(8)
         } elseif ($msg.StartsWith('failed:')) {
             WriteResult 'failed' $msg.Substring(7)
-        } elseif ((ReadResultStatus) -eq 'installing') {
+        } elseif ((CurrentStatus) -eq 'installing') {
             try { Rollback "runner error: $msg" } catch { WriteResult 'failed' "runner error: $msg" }
-        } elseif (-not (ReadResultStatus)) {
+        } elseif (-not (CurrentStatus)) {
             WriteResult 'refused' "runner error: $msg"
         }
     }

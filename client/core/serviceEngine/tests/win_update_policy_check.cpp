@@ -377,6 +377,53 @@ int main()
     CHECK(!permanentRefusal(Code::Busy) && !permanentRefusal(Code::Download) && !permanentRefusal(Code::HashMismatch),
           "busy / download / hash are retryable");
     CHECK(permanentRefusal(Code::Publisher), "a file that is not signed by us will not be tried again in this run");
+    // The server says nothing about the silent update: the body api.tribevpn.com served on 30.12.2026, before
+    // the contract of the silent update reached it. Release 157 ships into exactly this.
+    {
+        QFile f(QStringLiteral(TRIBE_SILENT_CONFIG));
+        CHECK(f.open(QIODevice::ReadOnly), "the recorded server answer is there");
+        const QByteArray body = f.readAll();
+        const Offer o = parseOffer(body);
+        CHECK(o.parsed && !o.switchOn && o.url.isEmpty() && o.sha256.isEmpty() && o.issuedAt == 0 && o.nonce.isEmpty(),
+              "server silent: nothing of the silent update is in the body");
+        CHECK(!o.version.isEmpty() && compareVersions(QStringLiteral("5.1.100"), o.version) != 0, "... while it does recommend a newer version");
+        for (const char *own : {"5.1.100.1", "5.1.156.156", "5.1.157.157"})
+            CHECK(!appEligible(true, o, QLatin1String(own), false), "server silent: no self-install, the card opens the link");
+        CHECK(judgeOffer(o, "5.1.100.1") == Code::NoOffer, "server silent: the service refuses too");
+        QJsonObject root = QJsonDocument::fromJson(body).object();
+        QJsonObject features = root.value(QStringLiteral("features")).toObject();
+        features.insert(QStringLiteral("windows_self_update"), true);
+        root.insert(QStringLiteral("features"), features);
+        CHECK(!appEligible(true, parseOffer(QJsonDocument(root).toJson()), "5.1.100.1", false), "the switch alone, without a file: still the link");
+        CHECK(afterLaunch(PendingRecord(), true, Status(), "5.1.157.157", kNow) == LaunchAction::None, "server silent: nothing was handed over, nothing is asked");
+    }
+    // A VPN session against an update that is being prepared: one rename decides.
+    CHECK(tunnelMayStart(true, false, RunStatus::None, true), "the update has not begun to install: it gives way");
+    CHECK(tunnelMayStart(false, false, RunStatus::None, false), "no update at all: the tunnel starts");
+    CHECK(!tunnelMayStart(false, true, RunStatus::None, true) && !tunnelMayStart(false, true, RunStatus::Installing, true),
+          "the installer is at work: no tunnel starts under it");
+    CHECK(tunnelMayStart(false, true, RunStatus::Ok, true) && tunnelMayStart(false, true, RunStatus::RolledBack, true),
+          "the verdict is written: the relaunched app connects at once");
+    CHECK(tunnelMayStart(false, true, RunStatus::Installing, false), "the runner is dead: the VPN is not held hostage");
+    {
+        const QString app = QStringLiteral("C:\\Program Files\\TribeVPN\\AmneziaVPN.exe");
+        CHECK(!openForAnotherPerson({{app, 1}}, app, 1) && !openForAnotherPerson({}, app, 1), "only the person who asks has the app open");
+        CHECK(openForAnotherPerson({{app, 1}, {app.toUpper(), 2}}, app, 1), "another session has it open");
+        CHECK(!openForAnotherPerson({{QStringLiteral("C:\\Program Files\\AmneziaVPN\\AmneziaVPN.exe"), 2}, {app, 0}}, app, 1),
+              "the original Amnezia and a session-0 leftover are nobody's open Tribe");
+        CHECK(deferral(Code::OtherPerson) && !fallbackLinkAfter(Code::OtherPerson) && !permanentRefusal(Code::OtherPerson), "another person: later, no page");
+    }
+    {
+        PendingRecord rec;
+        rec.id = kId; rec.target = QStringLiteral("5.1.118"); rec.at = kIssued; rec.background = true;
+        Status st;
+        st.state = State::Refused;
+        st.detail = QStringLiteral("later: a VPN session started");
+        CHECK(afterLaunch(rec, true, st, "5.1.117.147", kNow) == LaunchAction::Later, "a background update gave way: no notice, tried again");
+        rec.background = false;
+        CHECK(afterLaunch(rec, true, st, "5.1.117.147", kNow) == LaunchAction::NoticeAndLink, "a tapped one is explained");
+    }
+
     CHECK(deferral(Code::VpnUp) && deferral(Code::Stale) && !deferral(Code::Publisher) && !deferral(Code::TaskError),
           "a tunnel that is up is 'later', a refusal is not");
     {
@@ -905,8 +952,8 @@ int main()
         const qsizetype dropEnd = ps.indexOf(QLatin1String("\n}\n"), drop);
         CHECK(drop > 0 && dropEnd > drop, "runner has DropBackup");
         const QString dropBody = ps.mid(drop, dropEnd - drop);
-        CHECK(dropBody.contains(QLatin1String("if ($Status -ne 'ok' -and $Status -ne 'rolled_back') {")),
-              "DropBackup acts only on a status written after a health check");
+        CHECK(dropBody.contains(QLatin1String("if ($Status -ne 'rolled_back') {")),
+              "DropBackup acts only after a restore that passed the health check; after 'ok' the service does, asked by the new app");
         CHECK(dropBody.contains(QLatin1String("RemoveIfThere @($Previous, $PreviousOld, $PreviousNew, $RestoreAttemptsFile)")),
               "DropBackup is where the copies go");
         const qsizetype backup = ps.indexOf(QLatin1String("function Backup {"));
@@ -933,13 +980,14 @@ int main()
               "the install folder is never emptied before the restore");
         // F5 at source level: the app is closed before the first refusal can be thrown.
         const qsizetype close = ps.indexOf(QLatin1String("CloseApp ([int]$stage.guiPid)"));
-        const qsizetype firstRefusal = ps.indexOf(QLatin1String("throw [System.Exception]::new('"));
+        const qsizetype firstRefusal = ps.indexOf(QLatin1String("throw [System.Exception]::new('"), ps.indexOf(QLatin1String("function Invoke-Locked")));
         CHECK(close > 0 && firstRefusal > close, "the app is closed before any check can refuse");
+        CHECK(ps.count(QStringLiteral("'refused:%1 ").arg(QLatin1String(kLaterDetail))) == 2, "the runner's two 'not now' refusals carry the word the app knows");
         CHECK(ps.contains(QLatin1String("download.xml")) && ps.contains(QLatin1String("relaunch.xml")),
               "runner relaunches the app or, without a working app, opens the download page");
         CHECK(ps.contains(QLatin1String("$StageMaxAgeSecs = 3 * 60 ")) && kRunnerClaimMs < 3 * 60 * 1000 && kRunnerStartLimitSecs > 3 * 60,
               "the runner claims whatever the service still waits for, and nothing much older");
-        for (const char *name : {kGoFile, kStartedFile, kRunnerLockFile})
+        for (const char *name : {kGoFile, kStartedFile, kInstallingFile, kRunnerLockFile})
             CHECK(ps.contains(QStringLiteral("Join-Path $StageDir '%1'").arg(QLatin1String(name))), "the runner and the service mean the same file");
         QFile c(QStringLiteral(TRIBE_COMPONENT_JS));
         CHECK(c.open(QIODevice::ReadOnly) && QString::fromUtf8(c.readAll()).contains(QLatin1String("TribeSilentUpdate")),

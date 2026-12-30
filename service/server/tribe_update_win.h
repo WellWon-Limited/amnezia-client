@@ -52,6 +52,11 @@ QT_END_NAMESPACE
 
 namespace avpn {
 
+// Asked by the service right before it starts any tunnel (AmneziaWG or Xray). true = start it; an update that
+// is still preparing has given way and will install nothing (WinUpdatePolicy.h kYieldedFile). false = the
+// installer is at work and would end the session in a moment.
+bool updateLetsTunnelStart();
+
 class TribeUpdateHost : public QObject
 {
 public:

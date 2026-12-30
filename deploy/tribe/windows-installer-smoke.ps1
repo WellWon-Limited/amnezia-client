@@ -225,7 +225,7 @@ function RunSilentUpdate($label, $file, $version, [switch]$SimulateFailure, [swi
     if ($BadHash) { $sha = ('0' * 64) }
     $script:requestId = [guid]::NewGuid().ToString('N')
     $stage = @{ requestId = $script:requestId; version = (Marketing $version); sha256 = $sha;
-                guiPid = 0; userSid = ''; sessionId = 0; stagedAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); installDir = $installDir }
+                guiPid = 0; userSid = ''; sessionId = (Get-Process -Id $PID).SessionId; stagedAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); installDir = $installDir }
     ($stage | ConvertTo-Json -Compress) | Set-Content (Join-Path $stageRoot 'stage.json') -Encoding ascii
     Set-Content (Join-Path $stageRoot 'go') $script:requestId -Encoding ascii   # the service's permission, claimed by the runner
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -257,8 +257,10 @@ function RunSilentUpdate($label, $file, $version, [switch]$SimulateFailure, [swi
     } else {
         Check (-not (RunnerTaskThere)) "${label}: one-shot task removed"
     }
-    if ($status -eq 'ok' -or $status -eq 'rolled_back') {
+    if ($status -eq 'rolled_back') {
         Check (-not (Test-Path (Join-Path $stageRoot 'previous'))) "${label}: rollback copy cleaned up after the health check"
+    } elseif ($status -eq 'ok') {
+        Check (BackupThere) "${label}: the copy of the previous installation waits for the first start of the new app"
     }
     return $status
 }

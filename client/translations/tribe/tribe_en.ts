@@ -83,7 +83,7 @@
 <context>
     <name>AvpnWinUpdate</name>
     <message>
-        <location filename="../../core/serviceEngine/WinUpdatePolicy.h" line="+1175"/>
+        <location filename="../../core/serviceEngine/WinUpdatePolicy.h" line="+1213"/>
         <source>Скачанный файл повреждён — установка отменена.</source>
         <translation>The downloaded file is damaged, so nothing was installed.</translation>
     </message>
@@ -99,6 +99,11 @@
     </message>
     <message>
         <location line="+2"/>
+        <source>Tribe открыт у другого пользователя этого компьютера. Закройте его там и обновите ещё раз.</source>
+        <translation>Tribe is open for another user of this computer. Close it there and update again.</translation>
+    </message>
+    <message>
+        <location line="+3"/>
         <source>Не удалось скачать обновление. Открываем страницу загрузки.</source>
         <translation>Could not download the update. Opening the download page.</translation>
     </message>
@@ -3632,7 +3637,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5863"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5883"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Label «%1» — measurement WITHOUT our tunnel. Turn off Tribe VPN first.</translation>
     </message>
@@ -3732,7 +3737,7 @@ You can attach a photo or video.</translation>
         <translation>Report sent to developer ✓</translation>
     </message>
     <message>
-        <location line="-3967"/>
+        <location line="-3987"/>
         <source>Предыдущей версии для возврата нет</source>
         <translation>There is no previous version to go back to</translation>
     </message>
@@ -3747,13 +3752,13 @@ You can attach a photo or video.</translation>
         <translation>Restoring the previous version…</translation>
     </message>
     <message>
-        <location line="+181"/>
-        <location line="+5666"/>
+        <location line="+193"/>
+        <location line="+5674"/>
         <source>Готово, перезапускаем приложение…</source>
         <translation>Done, restarting the app…</translation>
     </message>
     <message>
-        <location line="-5642"/>
+        <location line="-5650"/>
         <source>Обновление внутри приложения тут недоступно</source>
         <translation>In-app updates are not available here</translation>
     </message>
@@ -3793,12 +3798,12 @@ You can attach a photo or video.</translation>
         <translation>During installation the VPN will turn off for a minute or two and then turn on again.</translation>
     </message>
     <message>
-        <location line="+74"/>
+        <location line="+76"/>
         <source>Устанавливаем — Tribe откроется сам через минуту-две…</source>
         <translation>Installing. Tribe will reopen by itself in a minute or two…</translation>
     </message>
     <message>
-        <location line="+660"/>
+        <location line="+666"/>
         <source>Текущий сервер</source>
         <translation>Current server</translation>
     </message>
@@ -4018,8 +4023,8 @@ You can attach a photo or video.</translation>
         <translation>This server is unavailable right now — connecting another one</translation>
     </message>
     <message>
-        <location line="-7925"/>
-        <location line="+3016"/>
+        <location line="-7945"/>
+        <location line="+3036"/>
         <location line="+4921"/>
         <source>Нет сети — подключимся, когда она появится</source>
         <translation>No network — we will connect when it is back</translation>

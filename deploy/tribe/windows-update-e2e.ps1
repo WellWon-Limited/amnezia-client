@@ -53,7 +53,7 @@ function RunTool($Exe, [string[]]$ArgList, [int]$TimeoutSec = 900) {
 }
 
 # Signs a copy of $From as site file $Name with $Cert ($null = unsigned) and offers it as version $Version.
-function Offer($From, $Name, $Cert, $Version, [switch]$Recalled) {
+function Offer($From, $Name, $Cert, $Version, [switch]$Recalled, [switch]$Silent) {
     $file = Join-Path $site $Name
     Copy-Item -LiteralPath $From -Destination $file -Force
     if ($Cert) {
@@ -61,7 +61,7 @@ function Offer($From, $Name, $Cert, $Version, [switch]$Recalled) {
         if ($s.Status -ne 'Valid') { throw "signing $Name -> $($s.Status) $($s.StatusMessage)" }
     }
     $sha = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
-    @{ version = $Version; url = "https://tribevpn.com/dl/$Name"; sha256 = $sha; recalled = [bool]$Recalled } |
+    @{ version = $Version; url = "https://tribevpn.com/dl/$Name"; sha256 = $sha; recalled = [bool]$Recalled; silent = [bool]$Silent } |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $work 'offer.json') -Encoding ASCII
 }
 
@@ -164,6 +164,14 @@ try {
     Start-Sleep -Seconds 2
     Copy-Item -LiteralPath $testService -Destination $svcExe -Force
     Copy-Item -LiteralPath $testClient -Destination $appExe -Force
+    $listFile = Join-Path $installDir 'tribe-files.txt'
+    Check (Test-Path -LiteralPath $listFile) 'the installation carries the list of its files'
+    $swapped = 'AmneziaVPN.exe', 'Tribe-service.exe'   # the two files this test put there itself
+    $list = @(Get-Content -LiteralPath $listFile | ForEach-Object {
+        $size, $path = $_ -split ' ', 2
+        if ($swapped -contains $path) { "$((Get-Item -LiteralPath (Join-Path $installDir $path)).Length) $path" } else { $_ }
+    })
+    Set-Content -LiteralPath $listFile -Value $list -Encoding ASCII
     Start-Service -Name 'Tribe-service'
     Start-Sleep -Seconds 3
     Check ((InstalledVersion) -eq $oldVersion -and (ServiceState) -eq 'Running') "the installation is $oldVersion with its service running"
@@ -201,6 +209,14 @@ public static class RawPipe {
     Check ($answer -match '"code":0') "a status question is answered ($answer)"
     $answer = [RawPipe]::Ask('{"op":"stage","id":"' + $id + '","path":"C:\\\\Windows\\\\System32\\\\cmd.exe","body":"e30=","sig":"c2ln"}')
     Check ($answer -match '"code":8') "a stage request from a process that is not our app is refused ($answer)"
+
+    Step 'A server that says nothing about the silent update (production before the switch)'
+    Offer $Installer 'TribeVPN-silent.exe' $ours $realVersion -Silent
+    $r = RunClient 'background'
+    Check ($r -eq 'no-offer 1') "server silent: a newer version is recommended, nothing is started ($r)"
+    $asked = @(Get-Content -LiteralPath (Join-Path $work 'server.err') | Where-Object { $_ -match 'TribeVPN-silent|windows_update_nonce' }).Count
+    Check ($asked -eq 0) "server silent: nothing is downloaded and no challenge is asked ($asked requests)"
+    CheckUntouched 'server silent'
 
     Step 'An app that checks nothing itself: every refusal is the service''s own'
     $asUser = Join-Path $relaunchDir 'raw.exe'
@@ -298,14 +314,14 @@ public class Broken { public static int Main() {
     & robocopy.exe $installDir (Join-Path $copy 'files') /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
     Set-Content -LiteralPath (Join-Path $copy 'version.txt') -Value "$oldVersion.1" -Encoding ASCII
     Set-Content -LiteralPath (Join-Path $copy 'complete') -Value $line[3] -Encoding ASCII
-    Remove-Item -LiteralPath (Join-Path $installDir 'maintenancetool.exe') -Force
+    foreach ($f in 'maintenancetool.exe', 'tun2socks.exe') { Remove-Item -LiteralPath (Join-Path $installDir $f) -Force }
     Set-Content -LiteralPath (Join-Path $stageRoot 'result.txt') -Value "installing $($line[1]) $($line[2]) $($line[3])" -Encoding ASCII
     Offer $Installer 'TribeVPN-good.exe' $ours $realVersion
     $r = RunClient 'asked'
     Check ($r -eq 'failed 7') "killed runner: the new request is told that an install is not finished ($r)"
     $s = WaitResult
     Check ($s -eq 'rolled_back') "killed runner: finished by the restore ($s)"
-    Check ((InstalledVersion) -eq $oldVersion -and (ServiceState) -eq 'Running' -and (Test-Path -LiteralPath (Join-Path $installDir 'maintenancetool.exe'))) 'killed runner: the previous installation is complete and its service runs'
+    Check ((InstalledVersion) -eq $oldVersion -and (ServiceState) -eq 'Running' -and (Test-Path -LiteralPath (Join-Path $installDir 'maintenancetool.exe')) -and (Test-Path -LiteralPath (Join-Path $installDir 'tun2socks.exe'))) 'killed runner: the previous installation is complete and its service runs'
     Check (-not (RunnerTask)) 'killed runner: no update task is left'
 
     Step 'The service died between its commit and the start of the runner'
@@ -334,8 +350,22 @@ public class Broken { public static int Main() {
     Check ((ServiceState) -eq 'Running' -and (Get-FileHash -LiteralPath $svcExe).Hash -eq $realService) 'update: the new service is installed and runs'
     $gui = @(Get-Process -Name AmneziaVPN -ErrorAction SilentlyContinue)
     Check ($gui.Count -eq 1 -and $gui[0].SessionId -eq $session) "update: the new app runs once, in the person's session ($(@($gui | ForEach-Object { $_.SessionId }) -join ' '))"
-    Check (-not (RunnerTask) -and -not (Test-Path -LiteralPath (Join-Path $stageRoot 'previous'))) 'update: the task and the rollback copy are gone'
+    Check (-not (RunnerTask)) 'update: the task is gone'
+    Check (Test-Path -LiteralPath (Join-Path $stageRoot 'previous\complete')) 'update: the copy of the previous version waits for the new app'
     $gui | Stop-Process -Force -ErrorAction SilentlyContinue
+    # The real new app over the real new service. Its hand-off record is written here: the update above was asked by
+    # the test client, which has settings of its own.
+    $settings = 'HKCU:\Software\AVPN.ORG\AVPN\AvpnWinUpdate'
+    New-Item -Path $settings -Force | Out-Null
+    Set-ItemProperty -Path $settings -Name pendingId -Value ($r -split ' ')[1]
+    Set-ItemProperty -Path $settings -Name pendingTarget -Value $realVersion
+    Set-ItemProperty -Path $settings -Name pendingAt -Value ([string][DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+    Start-Process -FilePath $appExe
+    for ($i = 0; $i -lt 90 -and (Test-Path -LiteralPath (Join-Path $stageRoot 'previous')); $i += 3) { Start-Sleep -Seconds 3 }
+    Check (-not (Test-Path -LiteralPath (Join-Path $stageRoot 'previous'))) 'update: the new app started and asked, the copy is gone'
+    Start-Sleep -Seconds 3
+    Check (@(Get-Item -Path $settings -ErrorAction SilentlyContinue | ForEach-Object { $_.Property }) -notcontains 'pendingId') 'update: the app has settled its record'
+    Get-Process -Name AmneziaVPN -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
     Step 'Uninstall'
     Check ((RunTool (Join-Path $installDir 'maintenancetool.exe') @('purge', '--default-answer', '--confirm-command')) -eq 0) 'the updated version uninstalls'

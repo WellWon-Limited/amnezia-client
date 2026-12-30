@@ -29,6 +29,7 @@
 #include <sddl.h>
 #include <shlobj.h>
 #include <softpub.h>
+#include <tlhelp32.h>
 #include <wincrypt.h>
 #include <wintrust.h>
 #include <winver.h>
@@ -385,6 +386,27 @@ bool vpnUp()
     return up;
 }
 
+// Every running copy of our app, whoever started it.
+QList<WinUpdate::RunningApp> runningApps()
+{
+    QList<WinUpdate::RunningApp> out;
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return out;
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        if (QString::fromWCharArray(entry.szExeFile).compare(QLatin1String(WinUpdate::kAppExe), Qt::CaseInsensitive) != 0)
+            continue;
+        QString sid, image;
+        DWORD session = 0;
+        if (processIdentity(entry.th32ProcessID, &sid, &session, &image))
+            out.append({QDir::toNativeSeparators(image), quint32(session)});
+    }
+    CloseHandle(snapshot);
+    return out;
+}
+
 // The runner of an earlier update is still at work (it relaunches the app before it cleans up): it
 // holds its lock file open for as long as its process lives.
 bool runnerActive(const QString &root)
@@ -537,7 +559,7 @@ void dropUnclaimedCommit(const QString &root)
     const auto there = [&root](const char *name) { return GetFileAttributesW(stagePath(root, name).c_str()) != INVALID_FILE_ATTRIBUTES; };
     if (there(WinUpdate::kGoFile) && !permissionTakenBack(root))
         return;
-    if (there(WinUpdate::kStartedFile) || !readStageRecord(root).present
+    if (there(WinUpdate::kStartedFile) || there(WinUpdate::kInstallingFile) || !readStageRecord(root).present
         || WinUpdate::parseRunResult(readFirstLine(root + QStringLiteral("\\result.txt"))).status != WinUpdate::RunStatus::None)
         return;
     qWarning() << "[update] a request of the previous service was never started: dropped";
@@ -546,7 +568,37 @@ void dropUnclaimedCommit(const QString &root)
     runnerTask({QStringLiteral("/Delete"), QStringLiteral("/F")});
 }
 
+// The new version's app is up and asks about its update: the copy of the version before it is not needed any
+// more. The "complete" mark goes first, so a half-deleted copy is never taken for a usable one.
+void dropKeptCopy(const QString &root)
+{
+    for (const char *name : {"previous", "previous.old", "previous.new"}) {
+        const QString copy = root + QLatin1Char('\\') + QLatin1String(name);
+        if (!QFileInfo::exists(copy))
+            continue;
+        QFile::remove(copy + QStringLiteral("\\complete"));
+        QDir(copy).removeRecursively();
+        qInfo() << "[update] the new version has started:" << name << "removed";
+    }
+    QFile::remove(root + QStringLiteral("\\previous-restore-attempts.txt"));
+}
+
 } // namespace
+
+bool updateLetsTunnelStart()
+{
+    const QString root = TribeUpdateHost::stageRoot();
+    const bool yielded = MoveFileExW(stagePath(root, WinUpdate::kStartedFile).c_str(), stagePath(root, WinUpdate::kYieldedFile).c_str(),
+                                     MOVEFILE_REPLACE_EXISTING) != 0;
+    const bool pastReturn = !yielded && GetFileAttributesW(stagePath(root, WinUpdate::kInstallingFile).c_str()) != INVALID_FILE_ATTRIBUTES;
+    const bool may = WinUpdate::tunnelMayStart(yielded, pastReturn,
+                                               pastReturn ? WinUpdate::parseRunResult(readFirstLine(root + QStringLiteral("\\result.txt"))).status
+                                                          : WinUpdate::RunStatus::None,
+                                               pastReturn && runnerActive(root));
+    if (yielded || !may)
+        qInfo() << "[update] a tunnel is starting:" << (may ? "a pending update gives way" : "refused, the installer is at work");
+    return may;
+}
 
 QString TribeUpdateHost::stageRoot()
 {
@@ -743,39 +795,6 @@ WinUpdate::Status TribeUpdateHost::statusOf(const QString &requestId) const
                                     requestId, QDateTime::currentSecsSinceEpoch());
 }
 
-QJsonObject TribeUpdateHost::serve(QLocalSocket *socket, const QJsonObject &message)
-{
-    const WinUpdate::Request rq = WinUpdate::parseRequest(message);
-    switch (rq.op) {
-    case WinUpdate::Op::Status: {
-        // "Not committed" must stay true after it was said: the challenge of the id that is asked about
-        // ends here, and without it no commit of that id is ever accepted.
-        if (WinUpdate::statusQuestionEnds(m_challenge, rq.id))
-            endChallenge(QStringLiteral("its status was asked"));
-        return WinUpdate::answerOf(Code::Staged, statusOf(rq.id));
-    }
-    case WinUpdate::Op::Stage: {
-        QString nonce;
-        const Code code = stage(rq, socket, &nonce);
-        WinUpdate::Status st;
-        st.requestId = rq.id;
-        return WinUpdate::answerOf(code, st, nonce);
-    }
-    case WinUpdate::Op::Commit: {
-        const Code code = commit(rq, socket);
-        WinUpdate::Status st;
-        st.requestId = rq.id;
-        if (code == Code::Staged)
-            st = statusOf(rq.id);
-        return WinUpdate::answerOf(code, st);
-    }
-    case WinUpdate::Op::Invalid:
-        break;
-    }
-    qWarning() << "[update] malformed request dropped";
-    return WinUpdate::answerOf(Code::BadRequest, WinUpdate::Status());
-}
-
 namespace {
 
 // The connected pipe client, if it is a person's app of THIS installation in a desktop session.
@@ -799,6 +818,47 @@ bool callerOf(QLocalSocket *socket, const QString &appExe, Peer *peer, QString *
 }
 
 } // namespace
+
+QJsonObject TribeUpdateHost::serve(QLocalSocket *socket, const QJsonObject &message)
+{
+    const WinUpdate::Request rq = WinUpdate::parseRequest(message);
+    switch (rq.op) {
+    case WinUpdate::Op::Status: {
+        // "Not committed" must stay true after it was said: the challenge of the id that is asked about
+        // ends here, and without it no commit of that id is ever accepted.
+        if (WinUpdate::statusQuestionEnds(m_challenge, rq.id))
+            endChallenge(QStringLiteral("its status was asked"));
+        const WinUpdate::Status st = statusOf(rq.id);
+        if (st.state == WinUpdate::State::Ok && !rq.id.isEmpty()) {
+            Peer peer;
+            QString why;
+            const QString app = QDir::toNativeSeparators(QCoreApplication::applicationDirPath()) + QLatin1Char('\\') + QLatin1String(WinUpdate::kAppExe);
+            if (callerOf(socket, app, &peer, &why))
+                dropKeptCopy(stageRoot());
+        }
+        return WinUpdate::answerOf(Code::Staged, st);
+    }
+    case WinUpdate::Op::Stage: {
+        QString nonce;
+        const Code code = stage(rq, socket, &nonce);
+        WinUpdate::Status st;
+        st.requestId = rq.id;
+        return WinUpdate::answerOf(code, st, nonce);
+    }
+    case WinUpdate::Op::Commit: {
+        const Code code = commit(rq, socket);
+        WinUpdate::Status st;
+        st.requestId = rq.id;
+        if (code == Code::Staged)
+            st = statusOf(rq.id);
+        return WinUpdate::answerOf(code, st);
+    }
+    case WinUpdate::Op::Invalid:
+        break;
+    }
+    qWarning() << "[update] malformed request dropped";
+    return WinUpdate::answerOf(Code::BadRequest, WinUpdate::Status());
+}
 
 // Phase 1: who, what, over what, the file. Ends with a challenge; commits nothing.
 WinUpdate::Code TribeUpdateHost::stage(const WinUpdate::Request &rq, QLocalSocket *socket, QString *nonce)
@@ -845,7 +905,8 @@ WinUpdate::Code TribeUpdateHost::stage(const WinUpdate::Request &rq, QLocalSocke
         case WinUpdate::StageGate::Installing:
             // Its runner was killed (an antivirus, a person): it is started again and finishes - keeps a
             // healthy new version, puts the previous one back otherwise. It would do so at the next boot.
-            if (!runnerActive(root) && writeRunnerFiles(root) && createRunnerTask(root) == 0)
+            // Not under a tunnel: a restore would end it.
+            if (!runnerActive(root) && !vpnUp() && writeRunnerFiles(root) && createRunnerTask(root) == 0)
                 runnerTask({QStringLiteral("/Run")});
             return answer(Code::Busy, QStringLiteral("an install is not finished"));
         case WinUpdate::StageGate::Unhealthy:
@@ -1007,6 +1068,10 @@ WinUpdate::Code TribeUpdateHost::commit(const WinUpdate::Request &rq, QLocalSock
     if (WinUpdate::vpnForbidsCommit(rq.asked, vpnUp())) {
         QFile::remove(copy);
         return answer(Code::VpnUp, QStringLiteral("a tunnel is up and nobody asked for the update"));
+    }
+    if (WinUpdate::openForAnotherPerson(runningApps(), installDir + QLatin1Char('\\') + QLatin1String(WinUpdate::kAppExe), peer.session)) {
+        QFile::remove(copy);
+        return answer(Code::OtherPerson, QStringLiteral("the app is open in another session"));
     }
 
     // Commit. The last request's result goes first (the runner reads result.txt as the state of the

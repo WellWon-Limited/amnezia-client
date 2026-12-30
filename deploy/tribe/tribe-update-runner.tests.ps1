@@ -49,6 +49,11 @@ function New-World([string]$OldVersion = '5.1.117.147', [string]$NewVersion = '5
         ServiceRuns = $true     # does Tribe-service run (now, and after an install / a restore)
         FreeBytes = 100GB
         FlushFails = $false     # the backup cannot be flushed to disk
+        ImportRc = 0            # reg.exe import of the saved uninstall entry
+        ToolsGone = $true       # did the installer and the maintenance tool end
+        ReadBlocked = $false    # result.txt is there and cannot be read (an antivirus holds it)
+        Apps = @()              # running AmneziaVPN.exe of this installation: @{ Id; SessionId }
+        DuringBackup = $null    # what happens on the PC while the copy is being made
         Moves = 0               # renames of copy folders so far
         CutAtMove = 0           # the power goes at this rename (0 = never): it throws and the run ends
         # what the installer does to the install folder, and its exit code
@@ -71,12 +76,14 @@ function Invoke-RunnerIn($W) {
     function Invoke-Reg([string[]]$ArgList) {
         [void]$W.Calls.Add('reg ' + $ArgList[0])
         if ($ArgList[0] -eq 'export') { Set-Content -LiteralPath $ArgList[2] -Value 'saved uninstall key' }
+        if ($ArgList[0] -eq 'import') { return $W.ImportRc }
         return 0
     }
     function Invoke-Mirror([string]$From, [string]$To, [int]$Retries, [int]$WaitSecs) {
         $restore = ($To -eq $W.Install)
         if ($restore) { $rc = $W.RestoreRc } else { $rc = $W.BackupRc }
         if ($restore) { [void]$W.Calls.Add("restore rc=$rc") } else { [void]$W.Calls.Add("backup rc=$rc") }
+        if (-not $restore -and $W.DuringBackup) { & $W.DuringBackup $W }
         if ($rc -ge 8) { return $rc }
         if (Test-Path -LiteralPath $To) { Remove-Item -LiteralPath $To -Recurse -Force }
         Copy-Item -LiteralPath $From -Destination $To -Recurse -Force
@@ -96,8 +103,9 @@ function Invoke-RunnerIn($W) {
         [void]$W.Calls.Add('move ' + (Split-Path -Leaf $From) + ' -> ' + (Split-Path -Leaf $To))
         & $realMove $From $To
     }
-    function OurProcesses([string]$Name) { return @() }
-    function CloseApp([int]$GuiPid) { [void]$W.Calls.Add("close app $GuiPid") }
+    function OurProcesses([string]$Name) { return @($W.Apps | ForEach-Object { [pscustomobject]$_ }) }
+    function CloseApp([int]$GuiPid, [int]$Session) { [void]$W.Calls.Add("close app $GuiPid session $Session") }
+    function ResultText { if ($W.ReadBlocked) { throw 'the file is in use' }; return (Get-Content -LiteralPath $ResultFile -Raw) }
     function StopOurAppsInSession0 { }
     function InstalledVersion {
         $f = Join-Path $W.Install 'version.txt'
@@ -114,7 +122,7 @@ function Invoke-RunnerIn($W) {
     function FreeBytes { return $W.FreeBytes }
     function UninstallKeys { return @('HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{tribe}') }
     function RemoveUninstallKey([string]$Key) { [void]$W.Calls.Add('remove uninstall key') }
-    function WaitForInstallerTools { }
+    function WaitForInstallerTools { return $W.ToolsGone }
     function StopInstalled { [void]$W.Calls.Add('stop installed') }
     function RegisterService { [void]$W.Calls.Add('register service') }
     function RunInstaller { [void]$W.Calls.Add('installer'); return (& $W.Installer $W) }
@@ -165,9 +173,9 @@ $w = New-World
 Invoke-RunnerIn $w
 Check ((Result $w) -eq "ok 5.1.118 $($w.Now) $Id") 'ok: result line carries status, version, stage time and the request id'
 Check ((InstalledApp $w) -eq 'new app') 'ok: the new version is installed'
-Check (-not (BackupThere $w)) 'ok: the copy of the previous installation is removed after the health check'
+Check (BackupThere $w) 'ok: the copy of the previous installation waits for the first start of the new app'
 Check (-not (Test-Path -LiteralPath (Join-Path $w.Stage 'TribeVPN-Setup.exe'))) 'ok: the staged installer is removed'
-Check ((IndexOfCall $w 'close app 4242') -ge 0 -and (IndexOfCall $w 'close app 4242') -lt (IndexOfCall $w 'backup*')) 'ok: the app is closed before the backup'
+Check ((IndexOfCall $w 'close app 4242*') -ge 0 -and (IndexOfCall $w 'close app 4242*') -lt (IndexOfCall $w 'backup*')) 'ok: the app is closed before the backup'
 Check ((Called $w 'schtasks /Create /TN \TribeVPN\Relaunch /XML *relaunch.xml /F') -eq 1) 'ok: the app is relaunched'
 Check ((Called $w 'schtasks /Delete /TN \TribeVPN\Update /F') -eq 1) 'ok: the one-shot task is removed'
 Remove-World $w
@@ -238,7 +246,7 @@ Invoke-RunnerIn $w
 Check ((Status $w) -eq 'refused') 'backup failure: status refused'
 Check ((Result $w) -like "refused 5.1.118 $($w.Now) $Id backup copy failed*") 'backup failure: the reason is in the result'
 Check ((InstalledApp $w) -eq 'old AmneziaVPN.exe' -and (Called $w 'installer') -eq 0) 'backup failure: the installer never ran, nothing changed'
-Check ((IndexOfCall $w 'close app 4242') -ge 0 -and (IndexOfCall $w 'close app 4242') -lt (IndexOfCall $w 'backup*')) 'backup failure: the app was closed before the refusal'
+Check ((IndexOfCall $w 'close app 4242*') -ge 0 -and (IndexOfCall $w 'close app 4242*') -lt (IndexOfCall $w 'backup*')) 'backup failure: the app was closed before the refusal'
 Check ((Called $w 'schtasks /Create /TN \TribeVPN\Relaunch /XML *relaunch.xml /F') -eq 1) 'backup failure: the app is relaunched'
 Check ((BackupContent $w) -eq 'copy kept from an earlier failed restore') 'backup failure: an older kept copy is not replaced by an incomplete one'
 Check ((Called $w 'schtasks /Delete /TN \TribeVPN\Update /F') -eq 1) 'backup failure: the one-shot task is removed'
@@ -248,14 +256,14 @@ $w = New-World
 $w.FreeBytes = 1MB
 Invoke-RunnerIn $w
 Check ((Status $w) -eq 'refused' -and (Called $w 'installer') -eq 0 -and (Called $w 'backup*') -eq 0) 'no disk space: refused before anything is copied'
-Check ((Called $w 'close app 4242') -eq 1 -and (Called $w 'schtasks /Create /TN \TribeVPN\Relaunch /XML *relaunch.xml /F') -eq 1) 'no disk space: app closed, then relaunched'
+Check ((Called $w 'close app 4242*') -eq 1 -and (Called $w 'schtasks /Create /TN \TribeVPN\Relaunch /XML *relaunch.xml /F') -eq 1) 'no disk space: app closed, then relaunched'
 Remove-World $w
 
 $w = New-World
 Add-Content -LiteralPath (Join-Path $w.Stage 'TribeVPN-Setup.exe') -Value 'tampered'
 Invoke-RunnerIn $w
 Check ((Status $w) -eq 'refused' -and (Called $w 'installer') -eq 0) 'installer changed after the service hashed it: refused, not run'
-Check ((Called $w 'close app 4242') -eq 1 -and (Called $w 'schtasks /Create /TN \TribeVPN\Relaunch /XML *relaunch.xml /F') -eq 1) 'installer changed: app closed, then relaunched'
+Check ((Called $w 'close app 4242*') -eq 1 -and (Called $w 'schtasks /Create /TN \TribeVPN\Relaunch /XML *relaunch.xml /F') -eq 1) 'installer changed: app closed, then relaunched'
 Remove-World $w
 
 $w = New-World
@@ -323,7 +331,7 @@ $w.ServiceRuns = $false
 Invoke-RunnerIn $w
 Check ((Result $w) -like "refused 5.1.118 $($w.Now) $Id the installation is not healthy*") 'unhealthy installation, no kept copy: refused with the reason'
 Check ((Called $w 'backup*') -eq 0 -and (Called $w 'installer') -eq 0 -and -not (Test-Path -LiteralPath (CopyDir $w))) 'unhealthy installation, no kept copy: no copy is taken, the installer never runs'
-Check ((IndexOfCall $w 'close app 4242') -ge 0 -and (Called $w 'schtasks /Create /TN \TribeVPN\Relaunch /XML *relaunch.xml /F') -eq 1) 'unhealthy installation, no kept copy: app closed, then relaunched'
+Check ((IndexOfCall $w 'close app 4242*') -ge 0 -and (Called $w 'schtasks /Create /TN \TribeVPN\Relaunch /XML *relaunch.xml /F') -eq 1) 'unhealthy installation, no kept copy: app closed, then relaunched'
 Remove-World $w
 
 # --- 6b. F1: the rotation is crash-safe - a power cut at either rename leaves a complete copy ------
@@ -397,7 +405,7 @@ New-KeptCopy $w 'old copy' 'previous' $w.Old
 Set-Content -LiteralPath (Join-Path $w.Stage 'result.txt') -Value "installing 5.1.118 $($w.Now) $Id" -Encoding ASCII
 $w.Calls.Clear(); Invoke-RunnerIn $w
 Check ((Result $w) -eq "ok 5.1.118 $($w.Now) $Id after reboot") 'reboot mid-install, new version healthy: ok'
-Check (-not (BackupThere $w)) 'reboot mid-install, healthy: the copy is removed'
+Check (BackupThere $w) 'reboot mid-install, healthy: the copy waits for the first start of the new app'
 Remove-World $w
 
 $w = New-World
@@ -425,8 +433,8 @@ Remove-World $w
 # --- 9. the permission: exactly one of the runner and the service gets it ------------------------
 $w = New-World
 Invoke-RunnerIn $w
-Check ((Test-Path -LiteralPath (Join-Path $w.Stage 'started')) -and -not (Test-Path -LiteralPath (Join-Path $w.Stage 'go'))) 'claim: the runner renames "go" to "started"'
-Check ((ReadText (Join-Path $w.Stage 'started')) -eq $Id) 'claim: ... and it is the permission of this request'
+Check ((Test-Path -LiteralPath (Join-Path $w.Stage 'installing')) -and -not (Test-Path -LiteralPath (Join-Path $w.Stage 'go'))) 'claim: the runner renames "go" to "started" and then to "installing"'
+Check ((ReadText (Join-Path $w.Stage 'installing')) -eq $Id) 'claim: ... and it is the permission of this request'
 Remove-World $w
 
 # the service waited too long, took the permission back and told the app that nothing happens
@@ -491,7 +499,7 @@ foreach ($case in @(@{ v = '5.1.118.148'; s = 'ok'; n = 'the target version' }, 
     Set-Content -LiteralPath (Join-Path $w.Install 'AmneziaVPN.exe') -Value 'installed by hand'
     Invoke-RunnerIn $w
     Check ((Status $w) -eq $case.s -and (InstalledApp $w) -eq 'installed by hand' -and (Called $w 'restore*') -eq 0 -and (Called $w 'stop installed') -eq 0) "boot retry, $($case.n) installed by hand: left alone"
-    Check (-not (BackupThere $w) -and (Called $w 'schtasks /Delete /TN \TribeVPN\Update /F') -eq 1) "boot retry, $($case.n) installed by hand: the old copy and the task go"
+    Check ((BackupThere $w) -eq ($case.s -eq 'ok') -and (Called $w 'schtasks /Delete /TN \TribeVPN\Update /F') -eq 1) "boot retry, $($case.n) installed by hand: the task goes, the old copy too unless the app has still to prove itself"
     Remove-World $w
 }
 # ... the same version as the copy, healthy: the restore may finish its work (files it had not copied)
@@ -500,6 +508,90 @@ New-KeptCopy $w 'copy kept from a failed restore' 'previous' $w.Old
 Set-Content -LiteralPath (Join-Path $w.Stage 'result.txt') -Value "failed 5.1.118 $($w.Now) $Id restore copy failed" -Encoding ASCII
 Invoke-RunnerIn $w
 Check ((Status $w) -eq 'rolled_back' -and (Called $w 'restore*') -eq 1) 'boot retry over the same version as the copy: restored'
+Remove-World $w
+
+# --- 12. a VPN session started while the copy was being made wins: nothing is installed -----------------
+$w = New-World
+$w.DuringBackup = { param($w) Move-Item -LiteralPath (Join-Path $w.Stage 'started') -Destination (Join-Path $w.Stage 'yielded') }   # what the service does before it starts a tunnel
+Invoke-RunnerIn $w
+Check ((Result $w) -eq "refused 5.1.118 $($w.Now) $Id later: a VPN session started") 'a session during the copy: the update is put off'
+Check ((Called $w 'installer') -eq 0 -and (Called $w 'stop installed') -eq 0 -and (InstalledApp $w) -eq 'old AmneziaVPN.exe') 'a session during the copy: no service is stopped, nothing is installed'
+Remove-World $w
+$w = New-World
+$w.Installer = { param($w) $script:MarkAtInstall = (Test-Path -LiteralPath (Join-Path $w.Stage 'installing')) -and -not (Test-Path -LiteralPath (Join-Path $w.Stage 'started'))
+                           Set-Content -LiteralPath (Join-Path $w.Install 'version.txt') -Value ($w.New + '.148'); '0' }
+Invoke-RunnerIn $w
+Check ($script:MarkAtInstall) 'the installer starts only after the runner took the mark the service would have taken for a tunnel'
+Remove-World $w
+
+# --- 13. another person's app: not closed, the update waits ------------------------------------------
+$w = New-World
+$w.Apps = @(@{ Id = 77; SessionId = 2 })
+Invoke-RunnerIn $w
+Check ((Result $w) -eq "refused 5.1.118 $($w.Now) $Id later: Tribe is open for another person of this PC") 'another session runs the app: the update is put off'
+Check ((Called $w 'installer') -eq 0 -and (Called $w 'close app*session 2') -eq 0) 'another session runs the app: it is not closed'
+Remove-World $w
+$w = New-World
+$w.Apps = @(@{ Id = 78; SessionId = 1 })
+Invoke-RunnerIn $w
+Check ((Status $w) -eq 'ok' -and (Called $w 'close app 4242 session 1') -eq 1) 'the same person''s app is closed and the update goes on'
+Remove-World $w
+
+# --- 14. never a restore while the installer or the maintenance tool can still delete files ------------
+$w = New-World
+$w.Installer = (WreckingInstaller)
+$w.ToolsGone = $false
+Invoke-RunnerIn $w
+Check ((Status $w) -eq 'failed' -and (Called $w 'restore*') -eq 0 -and (BackupThere $w)) 'the installer still runs: nothing is restored, the copy stays'
+Check ((Called $w 'schtasks /Delete /TN \TribeVPN\Update /F') -eq 0) 'the installer still runs: the next boot restores'
+$w.ToolsGone = $true
+Invoke-RunnerIn $w
+Check ((Status $w) -eq 'rolled_back' -and (InstalledApp $w) -eq 'old AmneziaVPN.exe') '... and it does'
+Remove-World $w
+
+# --- 15. a result that cannot be read decides nothing ----------------------------------------------------
+$w = New-World
+New-KeptCopy $w 'kept' 'previous' $w.Old
+Set-Content -LiteralPath (Join-Path $w.Stage 'result.txt') -Value "failed 5.1.118 $($w.Now) $Id restore copy failed" -Encoding ASCII
+$w.ReadBlocked = $true
+Invoke-RunnerIn $w
+Check ((Called $w 'schtasks*') -eq 0 -and (Called $w 'restore*') -eq 0 -and (BackupThere $w)) 'unreadable result: the recovery task and the copy stay, nothing is touched'
+Remove-World $w
+$w = New-World
+$w.Installer = (WreckingInstaller); $w.RestoreRc = 16; $w.ReadBlocked = $true   # ... already while this very run ends
+Invoke-RunnerIn $w
+Check ((Status $w) -eq 'failed' -and (Called $w 'schtasks /Delete /TN \TribeVPN\Update /F') -eq 0) 'failed restore, result unreadable at the end: the recovery task stays'
+Remove-World $w
+
+# --- 16. the uninstall entry did not come back ------------------------------------------------------------
+$w = New-World
+$w.Installer = (WreckingInstaller); $w.ImportRc = 1
+Invoke-RunnerIn $w
+Check ((Status $w) -eq 'failed' -and (BackupThere $w) -and (Called $w 'register service') -eq 1) 'registry import failed: not a success, the saved entry stays, the service runs'
+Check ((Called $w 'schtasks /Delete /TN \TribeVPN\Update /F') -eq 0) 'registry import failed: tried again at the next boot'
+Remove-World $w
+
+# --- 17. the whole set of files, and the copy until the new app has started -----------------------------------
+$w = New-World
+Invoke-RunnerIn $w
+Check ((Status $w) -eq 'ok' -and (BackupThere $w)) 'installed: the copy of the previous version stays until the new app has started (the service drops it then)'
+. $RunnerScript -StageDir $w.Stage -DefineOnly
+function Log([string]$Text) { }
+$script:InstallDir = $w.Install
+Check (-not (FilesComplete $true)) 'file list: a new version without its list is not proven complete'
+Check (FilesComplete $false) 'file list: a version from before the lists is judged by the other signs'
+New-Item -ItemType Directory -Force -Path (Join-Path $w.Install 'plugins') | Out-Null
+Set-Content -LiteralPath (Join-Path $w.Install 'tun2socks.exe') -Value 'abc' -NoNewline -Encoding ASCII
+Set-Content -LiteralPath (Join-Path $w.Install 'plugins\q.dll'.Replace('\', [System.IO.Path]::DirectorySeparatorChar)) -Value 'abcd' -NoNewline -Encoding ASCII
+$list = Join-Path $w.Install 'tribe-files.txt'
+Set-Content -LiteralPath $list -Value @('tribe-files 2', '3 tun2socks.exe', '4 plugins/q.dll') -Encoding ASCII
+Check (FilesComplete $true) 'file list: every file is there with its size'
+Set-Content -LiteralPath (Join-Path $w.Install 'tun2socks.exe') -Value '' -NoNewline -Encoding ASCII
+Check (-not (FilesComplete $true)) 'file list: a cut file is a broken installation'
+Remove-Item -LiteralPath (Join-Path $w.Install 'tun2socks.exe')
+Check (-not (FilesComplete $false)) 'file list: a quarantined file is a broken installation'
+Set-Content -LiteralPath $list -Value @('tribe-files 2', '4 plugins/q.dll') -Encoding ASCII
+Check (-not (FilesComplete $true)) 'file list: a cut list proves nothing'
 Remove-World $w
 
 # --- 11. the real installer seam: its temporary folder is inside the protected directory -------------

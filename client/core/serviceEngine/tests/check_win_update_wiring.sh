@@ -91,7 +91,7 @@ for clock in 'currentSecsSinceEpoch(), &offer' 'offerFresh' 'judgeOfferNow' 'kOf
     has "$SVC$POLICY$APP" "$clock" && bad "W4: a wall-clock acceptance is back ($clock)"
 done
 has "$stage" 'writeFileDurable' && bad "W4: the stage step must not write the stage record"
-[ "$(printf '%s\n' "$stage" | grep -c 'QStringLiteral("/Run")')" -le 1 ] && flat "$stage" | grep -F 'case WinUpdate::StageGate::Installing: if (!runnerActive(root) && writeRunnerFiles(root) && createRunnerTask(root) == 0) runnerTask({QStringLiteral("/Run")}); return answer(Code::Busy,' > /dev/null \
+[ "$(printf '%s\n' "$stage" | grep -c 'QStringLiteral("/Run")')" -le 1 ] && flat "$stage" | grep -F 'case WinUpdate::StageGate::Installing: if (!runnerActive(root) && !vpnUp() && writeRunnerFiles(root) && createRunnerTask(root) == 0) runnerTask({QStringLiteral("/Run")}); return answer(Code::Busy,' > /dev/null \
     || bad "W4: the stage step starts the task only to finish an installation whose runner died"
 has "$stage" 'schtasks' && bad "W4: the stage step must not touch Task Scheduler"
 hash="$(at "$stage" 'WinUpdate::sha256Equal(got, offer.sha256)')"
@@ -163,7 +163,8 @@ flat "$ENGINE" | grep -F 'if (c != avpn::WinUpdate::Code::Unconfirmed) {' > /dev
 flat "$ENGINE" | grep -F 'if (winHandOffUnsettled()) {' > /dev/null || bad "W6: a second hand-off must not start over an unsettled one"
 flat "$ENGINE" | grep -F 'bool AvpnEngineQml::winHandOffUnsettled() const { return avpn::WinUpdate::requestIdValid(winPendingRecord(QSettings()).id); }' \
     > /dev/null || bad "W6: 'unsettled' must mean the durable record is there"
-has "$ENGINE" '|| selfUpdateBusy() || winHandOffUnsettled())' || bad "W6: no background attempt over an unsettled hand-off"
+flat "$ENGINE" | grep -F 'if (winHandOffUnsettled()) { if (!selfUpdateBusy()) winUpdateSettle(0); return; } if (!canSelfUpdate() || !autoUpdate() || selfUpdateBusy()) return;' > /dev/null \
+    || bad "W6: no background attempt over an unsettled hand-off, and every config refresh asks about it"
 flat "$ENGINE" | grep -F 'if (!rec.background) openDownloadLink();' > /dev/null \
     || bad "W6: an update that did not install must open the download page"
 has "$ENGINE" 'rq.aboutToCommit = [this, target = offer.version](const QString &requestId) {' \
@@ -250,6 +251,30 @@ name='L"AmneziaWGTunnel$TribeVPN"'
 { has "$SVC" "$name" && has "$(code "$CLIENT/platforms/windows/daemon/windowsdaemon.h")" "#define TUNNEL_SERVICE_NAME $name"; } \
     || bad "W11: the service must look at the tunnel service the daemon runs"
 flat "$ENGINE" | grep -F 'rq.asked = [this] { return !m_selfUpdateBackground; };' > /dev/null || bad "W11: 'asked' is the person's tap"
+
+# ---- W13: an update never ends a session or somebody else's app ----
+other="$(at "$commit" 'WinUpdate::openForAnotherPerson(runningApps(),')"
+{ [ "$other" -gt "$gateVpn" ] && [ "$go" -gt "$other" ]; } || bad "W13: the commit is refused while another person has the app open"
+TUN="$(code "$CLIENT/platforms/windows/daemon/windowstunnelservice.cpp")"
+ask="$(at "$TUN" 'avpn::updateLetsTunnelStart()')"; create="$(at "$TUN" 'CreateService(scm, TUNNEL_SERVICE_NAME')"; stop="$(at "$TUN" 'if (!stopAndDeleteTunnelService(service))')"
+{ [ "$ask" -gt 0 ] && [ "$create" -gt "$ask" ] && [ "$stop" -gt "$ask" ]; } || bad "W13: the AmneziaWG tunnel asks the update before it touches anything"
+flat "$(code "$REPO/ipc/ipcserver.cpp")" | grep -F 'if (!avpn::updateLetsTunnelStart()) return false; #endif m_scanHost.stopAllBeforeTunnelChange("xray_start");' > /dev/null \
+    || bad "W13: the Xray session asks the update before it touches anything"
+flat "$SVC" | grep -F 'if (st.state == WinUpdate::State::Ok && !rq.id.isEmpty()) { Peer peer;' > /dev/null || bad "W13: the kept copy goes at the new app's question only"
+[ "$(printf '%s\n' "$SVC" | grep -cF 'dropKeptCopy(stageRoot());')" = "1" ] || bad "W13: one place drops the kept copy after an update"
+
+# ---- W14: a silent server = the Windows app of release 156 ----
+# Nothing of the updater runs without a hand-off record or an eligible offer, and an offer needs the server's switch
+# (win_update_policy_check.cpp "server silent", on the body the server really served).
+gate="$(at "$ENGINE" 'if (!avpn::WinUpdate::appEligible(!body.isEmpty(), offer, QStringLiteral(APP_VERSION), m_winUpdateRefused)) {')"
+start="$(at "$ENGINE" 'up->start(rq);')"
+{ [ "$gate" -gt 0 ] && [ "$start" -gt "$gate" ] && [ "$(printf '%s\n' "$ENGINE" | grep -cF 'up->start(rq);')" = "1" ]; } || bad "W14: the one start of the updater is behind the offer"
+[ "$(printf '%s\n' "$ENGINE" | grep -cF 'fetchUpdateAuthorization(')" = "1" ] || bad "W14: the challenge question belongs to a started update only"
+[ "$(printf '%s\n' "$ENGINE" | grep -cF 'queryStatus(')" = "1" ] || bad "W14: one place asks the service for a status"
+flat "$ENGINE" | grep -F 'if (!avpn::WinUpdate::requestIdValid(rec.id)) { m_winSettling = false; return; } avpn::WinSelfUpdate::instance()->queryStatus(' > /dev/null \
+    || bad "W14: ... and only about a recorded hand-off"
+flat "$ENGINE" | grep -F 'bool AvpnEngineQml::silentUpdateAvailable() const { return featureEnabled(QString::fromLatin1(avpn::WinUpdate::kFeatureKey), false); }' > /dev/null \
+    || bad "W14: no switch in the settings while the server is silent"
 
 # ---- W12: the Windows 7 line has no silent update ----
 grep -qF 'if(WIN32 AND NOT AVPN_WIN7)' "$CLIENT/cmake/avpn.cmake" || bad "W12: the app half must not be built into the Windows 7 line"

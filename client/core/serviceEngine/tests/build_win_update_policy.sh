@@ -12,6 +12,7 @@ clang++ -std=c++17 -fPIC -Wall -Wextra -Wno-unused-parameter \
   -F"$QT/lib" \
   -DTRIBE_RUNNER_PS1="\"$REPO/deploy/tribe/tribe-update-runner.ps1\"" \
   -DTRIBE_COMPONENT_JS="\"$REPO/deploy/installer/qif/componentscript.js\"" \
+  -DTRIBE_SILENT_CONFIG="\"$HERE/fixtures/config_server_silent.json\"" \
   "$HERE/../Ed25519Verify.cpp" "$HERE/win_update_policy_check.cpp" \
   -framework QtCore -framework Foundation \
   -L"$SSL/lib" -lcrypto \

@@ -23,8 +23,8 @@
 //      (never the mutable /dl/TribeVPN.exe); urls.windows_exe_sha256: 64 hex.
 //   4. The installed result is accepted only when the new version is really there and its service
 //      runs; otherwise the runner puts the previous installation back (tribe-update-runner.ps1).
-//      The copy of the previous installation is deleted only after a new or restored installation
-//      passed the health check - never after a failed restore. An update starts only over an
+//      The copy of the previous installation is deleted only after a restored installation passed the
+//      health check or the new app started and asked about this update - never after a failed restore. An update starts only over an
 //      installation proven healthy (stageGate here, the runner's own check before its copy), so a
 //      copy is never taken of a damaged installation; a newer copy takes the place of a kept one by
 //      rename and the kept one stays beside it until a health check passed.
@@ -114,6 +114,15 @@ inline constexpr char kMaintenanceExe[] = "maintenancetool.exe";
 inline constexpr char kGoFile[] = "go";
 inline constexpr char kStartedFile[] = "started";
 inline constexpr char kRevokedFile[] = "revoked";
+// Between the claim and the installer the same file decides again, between the runner and a VPN session:
+// before it stops anything the runner renames kStartedFile to kInstallingFile; before the
+// service starts any tunnel it renames it to kYieldedFile. One rename wins: either the session starts and
+// the update is put off, or the installer runs and no tunnel starts under it.
+inline constexpr char kInstallingFile[] = "installing";
+inline constexpr char kYieldedFile[] = "yielded";
+// The runner's detail of a refusal that means "not now" (tribe-update-runner.ps1): nothing is wrong with
+// the update, it is tried again later.
+inline constexpr char kLaterDetail[] = "later:";
 constexpr int kRunnerClaimMs = 45 * 1000;
 // Held open by a running runner (no sharing) until its process ends: a new stage waits for it.
 inline constexpr char kRunnerLockFile[] = "runner.lock";
@@ -329,6 +338,7 @@ enum class Code : int {
     Challenged = 11,   // verified and copied; the answer carries the challenge and a commit must follow
     Publisher = 12,    // the installer does not carry a valid Authenticode signature of our company
     VpnUp = 13,        // a background install while a tunnel is up: later, not now
+    OtherPerson = 14,  // the app is open in another person's session: it is never closed for an update
     Unconfirmed = 102, // app side only: the service did not say whether the request was committed
     ServiceOld = 100,  // app side only: the service has no update interface (older build)
     Download = 101,    // app side only: the download failed
@@ -508,7 +518,7 @@ inline bool permanentRefusal(Code c)
 // Not a failed attempt but "later": the background install is tried again without a pause.
 inline bool deferral(Code c)
 {
-    return c == Code::Stale || c == Code::VpnUp;
+    return c == Code::Stale || c == Code::VpnUp || c == Code::OtherPerson;
 }
 
 // ── the runner's result (result.txt in the SYSTEM-only stage directory) ─────────────────────────
@@ -560,6 +570,31 @@ inline RunResult parseRunResult(const QString &line)
     r.requestId = p.at(3);
     r.detail = p.mid(4).join(QLatin1Char(' '));
     return r;
+}
+
+// May the service start a tunnel now. yielded = it has just taken the runner's permission away (the rename
+// started -> yielded worked); pastReturn = the runner's kInstallingFile is there.
+inline bool tunnelMayStart(bool yielded, bool pastReturn, RunStatus last, bool runnerAlive)
+{
+    if (yielded || !pastReturn)
+        return true;
+    return !runnerAlive || (last != RunStatus::None && last != RunStatus::Installing);
+}
+
+// A running app of this installation (service side).
+struct RunningApp
+{
+    QString image;
+    quint32 session = 0;
+};
+
+// Is the app open for somebody else than the person of this session.
+inline bool openForAnotherPerson(const QList<RunningApp> &running, const QString &appExe, quint32 session)
+{
+    for (const RunningApp &a : running)
+        if (a.session != 0 && a.session != session && a.image.compare(appExe, Qt::CaseInsensitive) == 0)
+            return true;
+    return false;
 }
 
 // ── the durable status of a request (invariant 7) ───────────────────────────────────────────
@@ -1003,7 +1038,7 @@ inline bool settledInProcess(Reconcile r)
 inline bool fallbackLinkAfter(Code c)
 {
     return c != Code::Staged && c != Code::Challenged && c != Code::Unconfirmed && c != Code::NotNewer
-        && c != Code::Busy && c != Code::VpnUp;
+        && c != Code::Busy && c != Code::VpnUp && c != Code::OtherPerson;
 }
 
 // The app's durable record of a hand-off (QSettings AvpnWinUpdate/pending*). It is written right
@@ -1027,6 +1062,7 @@ enum class LaunchAction {
     None,          // no record: nothing to do, no service question
     Wait,          // not decided yet: ask again, keep the record
     Done,          // the target is installed: forget the record
+    Later,         // a background update gave way to a VPN session or another person: forget it, try later
     NoticeAndLink, // it did not install: tell the person and (tapped update) open the download page
     Forget,        // nothing can be learned any more: drop the record silently
 };
@@ -1045,7 +1081,8 @@ inline LaunchAction afterLaunch(const PendingRecord &rec, bool answered, const S
     case State::RolledBack:
     case State::Failed:
     case State::Refused:
-        return LaunchAction::NoticeAndLink;
+        return rec.background && st.state == State::Refused && st.detail.startsWith(QLatin1String(kLaterDetail))
+            ? LaunchAction::Later : LaunchAction::NoticeAndLink;
     case State::Staged:
     case State::Installing:
     case State::Indeterminate:
@@ -1178,6 +1215,9 @@ inline QString codeText(Code c)
         return QCoreApplication::translate("AvpnWinUpdate", "У вас уже последняя версия.");
     case Code::Busy:
         return QCoreApplication::translate("AvpnWinUpdate", "Обновление уже устанавливается. Подождите пару минут.");
+    case Code::OtherPerson:
+        return QCoreApplication::translate(
+            "AvpnWinUpdate", "Tribe открыт у другого пользователя этого компьютера. Закройте его там и обновите ещё раз.");
     case Code::Download:
         return QCoreApplication::translate("AvpnWinUpdate",
                                            "Не удалось скачать обновление. Открываем страницу загрузки.");
