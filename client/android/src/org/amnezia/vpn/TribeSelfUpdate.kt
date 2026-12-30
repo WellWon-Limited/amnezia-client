@@ -110,8 +110,8 @@ object TribeSelfUpdate {
         registerStatusReceiver(app)
         Thread({
             try {
-                commitSession(app, file, versionName, ask = false) {
-                    Intent(UPDATE_ACTION_STATUS).setPackage(app.packageName)
+                commitSession(app, file, versionName, ask = false) { _, commit ->
+                    commit(Intent(UPDATE_ACTION_STATUS).setPackage(app.packageName))
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "install session failed: $e")
@@ -122,13 +122,15 @@ object TribeSelfUpdate {
         return true
     }
 
-    // Copies the APK into a session and commits it; blocking. ask: Android's dialog in any case. Android 12+ installs
-    // without the dialog when all of this holds (SessionParams.setRequireUserAction): NOT_REQUIRED here, the permission
+    // Copies the APK into a session, then handOver calls commit with the intent for the answers; blocking. Whatever fails
+    // on the way, handOver's own refusal included, the session is abandoned: its copy would stay on the phone.
+    // ask: Android's dialog in any case. Android 12+ installs without the dialog when all of this holds
+    // (SessionParams.setRequireUserAction): NOT_REQUIRED here, the permission
     // UPDATE_PACKAGES_WITHOUT_USER_ACTION, «install unknown apps» granted, the app updates itself, and the APK's target
     // SDK is recent (29 on Android 12 ... 35 on Android 17). Otherwise the answer is STATUS_PENDING_USER_ACTION.
     internal fun commitSession(
-        app: Context, file: File, versionName: String, ask: Boolean, mayCommit: () -> Boolean = { true },
-        statusIntent: (sessionId: Int) -> Intent
+        app: Context, file: File, versionName: String, ask: Boolean,
+        handOver: (sessionId: Int, commit: (Intent) -> Unit) -> Unit
     ) {
         val installer = app.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
@@ -141,23 +143,25 @@ object TribeSelfUpdate {
                 )
         }
         val sessionId = installer.createSession(params)
-        installer.openSession(sessionId).use { session ->
-            file.inputStream().use { input ->
-                session.openWrite("base.apk", 0, file.length()).use { out ->
-                    input.copyTo(out)
-                    session.fsync(out)
+        try {
+            installer.openSession(sessionId).use { session ->
+                file.inputStream().use { input ->
+                    session.openWrite("base.apk", 0, file.length()).use { out ->
+                        input.copyTo(out)
+                        session.fsync(out)
+                    }
+                }
+                handOver(sessionId) { statusIntent ->
+                    val pending = PendingIntent.getBroadcast(
+                        app, sessionId, statusIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                    )
+                    File(app.filesDir, UPDATE_PENDING_MARKER).writeText(versionName)
+                    session.commit(pending.intentSender)
                 }
             }
-            if (!mayCommit()) {
-                session.abandon()
-                Log.i(TAG, "session $sessionId not committed: the moment has passed")
-                return
-            }
-            val pending = PendingIntent.getBroadcast(
-                app, sessionId, statusIntent(sessionId), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            )
-            File(app.filesDir, UPDATE_PENDING_MARKER).writeText(versionName)
-            session.commit(pending.intentSender)
+        } catch (e: Exception) {
+            runCatching { installer.abandonSession(sessionId) }
+            throw e
         }
         Log.i(TAG, "session $sessionId committed for $versionName")
     }
@@ -175,7 +179,7 @@ object TribeSelfUpdate {
                 val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: ""
                 Log.i(TAG, "installer status $status $message")
                 if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-                    TribeAutoUpdate.personAsked(ctx) // whatever the answer, this version is not installed behind it
+                    TribeAutoUpdate.personAsked() // whatever the answer, this version is not installed behind it
                     @Suppress("DEPRECATION")
                     val confirm: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
                         intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)

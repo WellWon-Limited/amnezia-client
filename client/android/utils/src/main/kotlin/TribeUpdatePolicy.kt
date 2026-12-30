@@ -42,30 +42,40 @@ object TribeUpdatePolicy {
         else -> ApkVerdict.Ok
     }
 
+    /** The site serves another file than the ordered one (a rollout in progress, a mix-up): wait, do not give up. */
+    fun retryLater(verdict: ApkVerdict): Boolean =
+        verdict == ApkVerdict.WrongVersion || verdict == ApkVerdict.NotNewer || verdict == ApkVerdict.WrongAbi
+
+    /** PackageInstaller refused the file itself: STATUS_FAILURE_INVALID, _CONFLICT, _INCOMPATIBLE. */
+    fun installerRefusedFile(status: Int): Boolean = status == 4 || status == 5 || status == 7
+
     enum class Step {
-        /** Nothing until the engine sends another version: Android has put its question, or this one failed too often. */
+        /** Nothing until the engine sends another version: the question was answered, or the file is bad. */
         STOP,
         DOWNLOAD,
         /** The file is ready, the moment is not: an update ends the process and the tunnel. */
         WAIT,
-        /** The VPN stays on: offer Android's dialog behind a notification, once. Unanswered, INSTALL may still come. */
+        /** The VPN stays on: offer Android's dialog behind a notification. Unanswered, INSTALL may still come. */
         ASK,
         INSTALL
     }
 
     /**
-     * asked: Android put its question for this version (it does not install without one, or the person refused).
-     * offered: the notification of Step.ASK has been shown.
+     * silent: Android 12+ with «install unknown apps» granted - it is expected to install without its dialog.
+     * canNotify: a notification would be shown, so a question can be put. A version gets one question in total.
      */
     fun next(
-        fileReady: Boolean, asked: Boolean, offered: Boolean, failures: Int, vpnOn: Boolean, uiVisible: Boolean,
+        order: UpdateOrder, fileReady: Boolean, vpnOn: Boolean, uiVisible: Boolean, silent: Boolean, canNotify: Boolean,
         readyForMs: Long
-    ): Step =
-        when {
-            asked || failures >= MAX_FAILURES -> Step.STOP
+    ): Step {
+        val canAsk = canNotify && order.question == Question.NONE
+        return when {
+            order.finished -> Step.STOP
             !fileReady -> Step.DOWNLOAD
-            vpnOn -> if (!offered && readyForMs >= ASK_WITH_VPN_AFTER_MS) Step.ASK else Step.WAIT
+            vpnOn -> if (canAsk && readyForMs >= ASK_WITH_VPN_AFTER_MS) Step.ASK else Step.WAIT
             uiVisible -> Step.WAIT
-            else -> Step.INSTALL
+            silent || canAsk -> Step.INSTALL
+            else -> Step.WAIT
         }
+    }
 }
