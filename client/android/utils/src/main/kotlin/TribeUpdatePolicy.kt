@@ -43,21 +43,28 @@ object TribeUpdatePolicy {
     }
 
     enum class Step {
-        /** Nothing until the engine sends another version: asked already, or this one failed too often. */
+        /** Nothing until the engine sends another version: Android has put its question, or this one failed too often. */
         STOP,
         DOWNLOAD,
         /** The file is ready, the moment is not: an update ends the process and the tunnel. */
         WAIT,
-        /** Android's dialog behind one notification. */
+        /** The VPN stays on: offer Android's dialog behind a notification, once. Unanswered, INSTALL may still come. */
         ASK,
         INSTALL
     }
 
-    fun next(fileReady: Boolean, asked: Boolean, failures: Int, vpnOn: Boolean, uiVisible: Boolean, readyForMs: Long): Step =
+    /**
+     * asked: Android put its question for this version (it does not install without one, or the person refused).
+     * offered: the notification of Step.ASK has been shown.
+     */
+    fun next(
+        fileReady: Boolean, asked: Boolean, offered: Boolean, failures: Int, vpnOn: Boolean, uiVisible: Boolean,
+        readyForMs: Long
+    ): Step =
         when {
             asked || failures >= MAX_FAILURES -> Step.STOP
             !fileReady -> Step.DOWNLOAD
-            vpnOn -> if (readyForMs >= ASK_WITH_VPN_AFTER_MS) Step.ASK else Step.WAIT
+            vpnOn -> if (!offered && readyForMs >= ASK_WITH_VPN_AFTER_MS) Step.ASK else Step.WAIT
             uiVisible -> Step.WAIT
             else -> Step.INSTALL
         }

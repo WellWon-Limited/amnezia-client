@@ -26,9 +26,9 @@ class TribeUpdatePolicyTest {
         assertTrue(cases.size >= 25)
     }
 
-    private fun next(ready: Boolean = true, asked: Boolean = false, failures: Int = 0, vpn: Boolean = false,
-                     ui: Boolean = false, readyMs: Long = 0) =
-        TribeUpdatePolicy.next(ready, asked, failures, vpn, ui, readyMs)
+    private fun next(ready: Boolean = true, asked: Boolean = false, offered: Boolean = false, failures: Int = 0,
+                     vpn: Boolean = false, ui: Boolean = false, readyMs: Long = 0) =
+        TribeUpdatePolicy.next(ready, asked, offered, failures, vpn, ui, readyMs)
 
     @Test
     fun installsWithoutATapOnlyWithTheVpnOffAndNoScreenOpen() {
@@ -45,10 +45,12 @@ class TribeUpdatePolicyTest {
     }
 
     @Test
-    fun aVpnThatStaysOnIsAskedAboutOnceAfterADay() {
+    fun aVpnThatStaysOnGetsOneOfferAfterADay() {
         assertEquals(Step.WAIT, next(vpn = true, readyMs = 24L * 3_600_000 - 1))
         assertEquals(Step.ASK, next(vpn = true, readyMs = 24L * 3_600_000))
-        assertEquals(Step.STOP, next(vpn = true, readyMs = 48L * 3_600_000, asked = true))
+        assertEquals(Step.WAIT, next(vpn = true, readyMs = 48L * 3_600_000, offered = true))
+        // not answered, and then the VPN goes off: the switch is on, so it installs itself
+        assertEquals(Step.INSTALL, next(vpn = false, readyMs = 48L * 3_600_000, offered = true))
     }
 
     @Test

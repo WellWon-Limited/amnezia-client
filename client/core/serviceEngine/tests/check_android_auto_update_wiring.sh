@@ -38,7 +38,7 @@ grep -A6 '^void AvpnEngineQml::maybeAutoUpdate()' "$CLIENT/core/serviceEngine/Av
 
 # ---- A3 ----
 has "$auto" 'setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)' || bad "A3: the job must need an unmetered network"
-has "$auto" 'mayCommit = { ask || (!stopRequested && startedActivities == 0 && !TribeSelfUpdate.vpnRuns(app)) }' \
+has "$auto" 'mayCommit = { offer || (!stopRequested && startedActivities == 0 && !TribeSelfUpdate.vpnRuns(app)) }' \
     || bad "A3: the VPN and the screen must be looked at again right before the commit"
 has "$self" 'if (!mayCommit()) { session.abandon()' || bad "A3: commitSession must honour mayCommit"
 [ "$(grep -c 'setRequireUserAction(' "$KT"/*.kt | awk -F: '{n += $2} END {print n}')" -eq 1 ] \
