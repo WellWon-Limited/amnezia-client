@@ -221,7 +221,7 @@ const QStringList &actionCommands()
                                QStringLiteral("choose"), QStringLiteral("auto"), QStringLiteral("mode"), QStringLiteral("country"),
                                QStringLiteral("scan.open"), QStringLiteral("scan.select"), QStringLiteral("scan.start"),
                                QStringLiteral("scan.stop"), QStringLiteral("scan.connect"), QStringLiteral("scan.back"),
-                               QStringLiteral("window.show"), QStringLiteral("quit")};
+                               QStringLiteral("window.show"), QStringLiteral("menu.press"), QStringLiteral("quit")};
     return l;
 }
 
@@ -440,6 +440,8 @@ void App::handle(const QString &cmd, const QJsonObject &args, QObject *ctx, cons
     else if (cmd == QLatin1String("scan.connect")) r = cmdScanConnect(args, &err);
     else if (cmd == QLatin1String("scan.back")) r = cmdScanBack(&err);
     else if (cmd == QLatin1String("window.show")) r = cmdWindowShow(&err);
+    else if (cmd == QLatin1String("menu")) r = cmdMenu(&err);
+    else if (cmd == QLatin1String("menu.press")) r = cmdMenuPress(args, &err);
     else if (cmd == QLatin1String("shot")) r = cmdShot(args, &err);
     else if (cmd == QLatin1String("mark")) r = cmdMark(args, &err);
     else err = QStringLiteral("unknown_command: ") + cmd;
@@ -451,7 +453,7 @@ QJsonObject App::cmdHelp()
     QJsonArray c;
     for (const char *n : {"help", "state", "connect", "stop", "replace", "nav", "servers", "choose", "auto", "mode", "country", "scan.open",
                           "scan.select", "scan.start", "scan.stop", "scan.rows", "scan.connect", "scan.back",
-                          "window.show", "shot", "mark", "wait", "quit"})
+                          "window.show", "menu", "menu.press", "shot", "mark", "wait", "quit"})
         c << QString::fromLatin1(n);
     return {{QStringLiteral("commands"), c}, {QStringLiteral("protocol"), 1}};
 }
@@ -1138,6 +1140,26 @@ QJsonObject App::cmdWindowShow(QString *err)
     auto *w = qobject_cast<QWindow *>(window());
     return {{QStringLiteral("visible"), w && w->isVisible()},
             {QStringLiteral("minimized"), w && bool(w->windowStates() & Qt::WindowMinimized)}};
+}
+
+QJsonObject App::cmdMenu(QString *err)
+{
+    if (!m_env.menuDump) {
+        *err = QStringLiteral("no_menu_bar: macOS only");
+        return {};
+    }
+    return m_env.menuDump();
+}
+
+QJsonObject App::cmdMenuPress(const QJsonObject &args, QString *err)
+{
+    if (!m_env.menuPress) {
+        *err = QStringLiteral("no_menu_bar: macOS only");
+        return {};
+    }
+    if (!m_env.menuPress(args.value(QStringLiteral("menu")).toString(), args.value(QStringLiteral("item")).toString(), err))
+        return {};
+    return {{QStringLiteral("pressed"), true}, {QStringLiteral("page"), currentPageName()}};
 }
 
 QJsonObject App::cmdShot(const QJsonObject &args, QString *err)

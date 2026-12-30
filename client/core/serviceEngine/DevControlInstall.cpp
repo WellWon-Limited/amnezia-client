@@ -4,6 +4,9 @@
 #include "DevControlApp.h"
 #include "TribeJournal.h"
 #include "version.h" // APP_VERSION
+#ifdef Q_OS_MACOS
+#include "platforms/macos/TribeMenuBar.h"
+#endif
 
 #include <QCoreApplication>
 #include <QDebug>
@@ -40,6 +43,11 @@ Server *install(QQmlEngine *qml, QObject *parent)
         if (auto *engine = qobject_cast<avpn::AvpnEngineQml *>(o))
             engine->notePersonPresent();
     };
+
+#ifdef Q_OS_MACOS
+    env.menuDump = &macMenuDump;
+    env.menuPress = &macMenuPress;
+#endif
 
     auto *app = new App(env, parent);
     auto *server = new Server(env.dataDir, app, app);

@@ -27,6 +27,8 @@
 //                    (the result -> the choice, the choice -> out); open = nav scanner. scan.rows also gives the rings'
 //                    count (view.available), the stopped scan's mark (view.partial), the scopes and their fresh results.
 //   window.show      PageController.raiseMainWindow() - the tray's «Show».
+//   menu             read-only: the macOS menu bar as AppKit holds it (titles, enabled, checked, keys).
+//   menu.press       {menu, item}: performs that menu item's own action (AppKit), refused while it is disabled.
 //   quit             QCoreApplication::quit() - what the tray's «Quit» does (systemTrayNotificationHandler.cpp).
 // Before every command that acts for the person (connect, stop, nav, servers, choose, auto, mode, scan.*, window.show,
 // quit) the channel tells the engine that a person is here (AppEnv::personPresent = notePersonPresent: the system-sleep
@@ -66,6 +68,8 @@ struct AppEnv {
     // AvpnEngineQml::notePersonPresent() - the engine's one entry for "a person is here" (SystemAwake.h): called
     // before every command that acts for the person, never a faked input event
     std::function<void()> personPresent;
+    std::function<QJsonObject()> menuDump; // macOS (platforms/macos/TribeMenuBar.h), unset elsewhere
+    std::function<bool(const QString &menu, const QString &item, QString *why)> menuPress;
 };
 
 class App : public QObject, public Handler {
@@ -108,6 +112,8 @@ private:
     QJsonObject cmdScanConnect(const QJsonObject &args, QString *err);
     QJsonObject cmdScanBack(QString *err);
     QJsonObject cmdWindowShow(QString *err);
+    QJsonObject cmdMenu(QString *err);
+    QJsonObject cmdMenuPress(const QJsonObject &args, QString *err);
     QJsonObject cmdShot(const QJsonObject &args, QString *err);
     QJsonObject cmdMark(const QJsonObject &args, QString *err);
     void cmdWait(const QJsonObject &args, QObject *ctx, const Done &done);

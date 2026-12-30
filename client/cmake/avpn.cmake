@@ -199,6 +199,12 @@ if(APPLE AND NOT IOS AND NOT MACOS_NE)
     list(APPEND HEADERS ${CMAKE_CURRENT_LIST_DIR}/../platforms/macos/AvpnLaunchRefs.h)
     list(APPEND SOURCES ${CMAKE_CURRENT_LIST_DIR}/../platforms/macos/AvpnLaunchRefs.mm)
     list(APPEND AVPN_ENGINE_SRC ${CMAKE_CURRENT_LIST_DIR}/../platforms/macos/AvpnLaunchRefs.mm)
+    # AVPN: the menu bar (Tribe VPN, VPN, Окно, Помощь).
+    list(APPEND HEADERS ${CMAKE_CURRENT_LIST_DIR}/../platforms/macos/TribeMenuBar.h)
+    list(APPEND SOURCES ${CMAKE_CURRENT_LIST_DIR}/../platforms/macos/TribeMenuBar.cpp
+                        ${CMAKE_CURRENT_LIST_DIR}/../platforms/macos/TribeMenuNative.mm)
+    list(APPEND AVPN_ENGINE_SRC ${CMAKE_CURRENT_LIST_DIR}/../platforms/macos/TribeMenuBar.cpp
+                                ${CMAKE_CURRENT_LIST_DIR}/../platforms/macos/TribeMenuNative.mm)
     find_library(AVPN_FW_CORESERVICES CoreServices) # LSSharedFileList (login items)
     list(APPEND LIBS ${AVPN_FW_CORESERVICES})
 endif()

@@ -370,6 +370,9 @@ PageType {
         return "server_choice"
     }
 
+    // the update card's button, also for the macOS menu bar
+    function openUpdate() { updateGate.openSoft() }
+
     function onOrbClicked() {
         if (!previewSim && typeof TribeEngine !== "undefined") {
             // AVPN (белые списки): тап по коннекту при активном режиме — вернуть попап-объяснение
@@ -1183,7 +1186,7 @@ PageType {
             id: updateCard
             width: parent.width
             suppressed: root.whitelistModeNow
-            onUpdateRequested: updateGate.openSoft()
+            onUpdateRequested: root.openUpdate()
         }
 
         Rectangle {

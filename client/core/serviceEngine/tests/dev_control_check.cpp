@@ -321,7 +321,7 @@ int main(int argc, char **argv)
         CHECK(!ok(r) && errOf(r).startsWith("unknown_command") && r.value("id").toString() == "u1",
               "unknown command -> error with the id");
         r = c.ask("{\"id\":42,\"cmd\":\"help\"}");
-        CHECK(ok(r) && r.value("id").toInt() == 42 && res(r).value("commands").toArray().size() == 23, "help"); // 23: + country (two tiers)
+        CHECK(ok(r) && r.value("id").toInt() == 42 && res(r).value("commands").toArray().size() == 25, "help"); // 25: + menu, menu.press
         c.send("\n\r\n");
         r = c.ask("{\"cmd\":\"help\"}");
         CHECK(ok(r) && r.value("id").isNull(), "empty lines are skipped; absent id -> null");

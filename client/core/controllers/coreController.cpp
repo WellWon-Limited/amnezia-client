@@ -43,6 +43,10 @@
     #endif
 #endif
 
+#if defined(AVPN_ENGINE_ENABLED) && defined(Q_OS_MACOS) && !defined(MACOS_NE)
+    #include "platforms/macos/TribeMenuBar.h" // AVPN: the menu bar of the desktop app
+#endif
+
 #if defined(Q_OS_ANDROID)
     #include "core/utils/installedAppsImageProvider.h"
     #include "platforms/android/android_controller.h"
@@ -272,6 +276,12 @@ void CoreController::initControllers()
     auto *avpnEngine = new avpn::AvpnEngineQml(m_vpnConnection.get(), m_appSettingsRepository,
                                                amnApp->networkManager(), this);
     setQmlContextProperty("TribeEngine", avpnEngine);
+
+#if defined(Q_OS_MACOS) && !defined(MACOS_NE) // AVPN: the menu bar (platforms/macos/TribeMenuBar.h)
+    auto *tribeMenu = new avpn::TribeMenuBar(avpnEngine, m_pageController, m_engine, this);
+    setQmlContextProperty("TribeMenu", tribeMenu);
+    connect(this, &CoreController::translationsUpdated, tribeMenu, &avpn::TribeMenuBar::retranslate);
+#endif
 
     // AVPN (haptics, спека 2026-07-11): семантический тактильный отклик для QML-слоя Tribe.
     setQmlContextProperty("TribeHaptics", new avpn::TribeHaptics(this));
