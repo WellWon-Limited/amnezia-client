@@ -37,7 +37,7 @@ connect() { # <mode> <label>
 click() { "$W/ui" click 152 14; sleep 1; "$W/ui" key 125; sleep 0.5; shot "menu-$RANDOM"; "$W/ui" key 36; echo "menu VPN: first item chosen"; }
 xray() { # <label>
   stopapp; python3 "$H/dsock.py" deactivate >/dev/null 2>&1; sleep 3
-  defaults write $DOM avpn.transportMode -string xray; defaults write $DOM avpn.transportModeByChoice -bool true
+  defaults write $DOM AvpnOnboarding.done -bool true; defaults write $DOM avpn.transportMode -string xray; defaults write $DOM avpn.transportModeByChoice -bool true
   local s k r="" e; s="$(date -u +%Y-%m-%dT%H:%M:%S)"; open -a "$APP"; sleep 14; log "$(click)"
   for k in $(seq 1 45); do r="$(ring "$s" | grep 'attempt_result ' | tail -1)"; [ -n "$r" ] && break; sleep 1; done; e="$(eip)"
   if [ -n "$(echo "$r" | grep result=connected)" ] && [ -n "$(pgrep -x tun2socks)" ] && [ "$e" != "$BASE" ] && [ "$e" != da39a3ee5e6b ]; then ok "$1 (Xray by the menu): connected, tun2socks=[$(pgrep -x tun2socks)] awg=[$(pgrep -x amneziawg-go)] exit $(trace)"
