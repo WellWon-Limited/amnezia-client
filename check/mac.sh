@@ -31,6 +31,36 @@ connect() { # <mode> <label>
   e="$(eip)"; [ -n "$(echo "$e" | grep -v da39a3ee5e6b)" ] || { sleep 3; e="$(eip)"; }
   case "$r" in *result=connected*) if [ "$1" = xray ] && [ -z "$(pgrep -x tun2socks)" ]; then bad "$2 ($1): connected, but not by Xray: awg=[$(pgrep -x amneziawg-go)]"; ring "$s" | grep -iE "mode|transport|xray|adopt|plan|attempt" | tail -40; elif [ "$e" != "$BASE" ] && [ "$e" != da39a3ee5e6b ]; then ok "$2 ($1): connected in ${k}s, exit $(trace), tun2socks=[$(pgrep -x tun2socks)] awg=[$(pgrep -x amneziawg-go)]"; else bad "$2 ($1): says connected, exit not changed: $(trace)"; fi;;
     *) bad "$2 ($1): ${r:-no verdict} exit $(trace) service $(up) app=[$(apid)] tun2socks=[$(pgrep -x tun2socks)] awg=[$(pgrep -x amneziawg-go)]"; ring "$s" | tail -30;; esac; }
+# Xray by the person's own way: the choice is stored, the app is opened, its menu's "Connect" is clicked.
+click() { osascript -e 'tell application "System Events" to tell (first process whose name contains "Tribe" and background only is false)
+repeat with b in menu bar items of menu bar 1
+repeat with m in menu items of menu 1 of b
+try
+if name of m is in {"Connect", "Подключить"} then
+click m
+return "clicked " & name of m
+end if
+end try
+end repeat
+end repeat
+set r to ""
+repeat with b in menu bar items of menu bar 1
+set r to r & (name of b) & ": "
+repeat with m in menu items of menu 1 of b
+try
+set r to r & (name of m) & ", "
+end try
+end repeat
+end repeat
+return "no item: " & r
+end tell' 2>&1; }
+xray() { # <label>
+  stopapp; python3 "$H/dsock.py" deactivate >/dev/null 2>&1; sleep 3
+  defaults write $DOM avpn.transportMode -string xray; defaults write $DOM avpn.transportModeByChoice -bool true
+  local s k r="" e; s="$(date -u +%Y-%m-%dT%H:%M:%S)"; open -a "$APP"; sleep 14; log "$(click)"
+  for k in $(seq 1 45); do r="$(ring "$s" | grep 'attempt_result ' | tail -1)"; [ -n "$r" ] && break; sleep 1; done; e="$(eip)"
+  if [ -n "$(echo "$r" | grep result=connected)" ] && [ -n "$(pgrep -x tun2socks)" ] && [ "$e" != "$BASE" ] && [ "$e" != da39a3ee5e6b ]; then ok "$1 (Xray by the menu): connected, tun2socks=[$(pgrep -x tun2socks)] awg=[$(pgrep -x amneziawg-go)] exit $(trace)"
+  else bad "$1 (Xray by the menu): ${r:-no verdict} exit $(trace) tun2socks=[$(pgrep -x tun2socks)] awg=[$(pgrep -x amneziawg-go)]"; ring "$s" | grep -vE "api_|scan" | tail -40; shot "x-fail-$RANDOM"; fi; }
 sites() { local u c; for u in https://www.google.com/generate_204 https://www.youtube.com/ https://github.com/ https://ya.ru/ https://www.cloudflare.com/; do c="$(curl -s -o /dev/null -m 12 -w '%{http_code} %{time_total}s' "$u")"; case "$c" in 2*|3*) echo "   $u $c";; *) bad "$1: $u $c";; esac; done; }
 stopped() { # <label>
   stopapp; sleep 4; python3 "$H/dsock.py" deactivate >/dev/null 2>&1; sleep 3; local d e; d="$(dns)"; e="$(eip)"
@@ -48,13 +78,13 @@ for k in $(seq 1 10); do pgrep -x Tribe-service >/dev/null || bad "service died 
 [ "$(stat -f %i $DEST/Tribe-service)" != "$I0" ] && ok "service file replaced, alive 20 s" || bad "service file not replaced"
 [ "$(cat $DEST/VERSION)" = df819ce1e6b11be8 ] && ok "service marker is 158's" || bad "marker $(cat $DEST/VERSION)"
 stopped "after the update"
-if [ -n "$XRAY_ONLY" ]; then connect xray "158"; ps -axo comm | grep -iE "tun2|xray|awg|amnezia|tribe" | sort -u; stopped "158 xray"; connect xray "158 second"; ring 0 | tail -60; log "RESULT FAIL=$FAIL"; exit $FAIL; fi
+if [ -n "$XRAY_ONLY" ]; then xray 158; sites "158 xray"; xray "158 again"; log "RESULT FAIL=$FAIL"; exit $FAIL; fi
 connect awg "158"; sites "158 awg"; shot 2-awg-158; stopped "158 awg"
-connect xray "158"; sites "158 xray"; shot 3-xray-158
+xray "158"; sites "158 xray"; shot 3-xray-158
 log "== load through Xray: 60 connections at once, 3 rounds"
 for k in 1 2 3; do for i in $(seq 1 60); do curl -s -o /dev/null -m 20 -w '%{http_code}\n' "https://www.google.com/generate_204?$k$i" & done | sort | uniq -c | tr '\n' ' '; echo; done
 sudo pfctl -a 'tribe/400.allowPIA' -sr 2>/dev/null | sed -E 's/([0-9]+\.[0-9]+)\.[0-9]+\.[0-9]+/\1.x.x/g' | head -5; sudo pfctl -sA 2>/dev/null | head -5
-log "== quick reconnects"; for k in 1 2 3 4; do connect xray "158 reconnect $k"; done
+log "== quick reconnects"; for k in 1 2 3 4; do xray "158 reconnect $k"; done
 connect auto "158 auto"; sites "158 auto"; stopped "158 end"
 log "== two launches at once"; stopapp; for k in 1 2; do "$APP/Contents/MacOS/TribeVPN" >/dev/null 2>&1 & sleep 0.2; done; sleep 10; [ "$(pgrep -f '^/Applications/Tribe VPN.app/Contents/MacOS/TribeVPN' | wc -l | tr -d ' ')" = 1 ] && ok "two launches: one app runs" || bad "two launches: $(apid)"; stopapp
 C="$(sudo find /Library/Logs/DiagnosticReports ~/Library/Logs/DiagnosticReports -newer "$W/mark" \( -iname '*tribe*' -o -iname '*tun2socks*' -o -iname '*amneziawg*' -o -iname '*.panic' \) 2>/dev/null)"
