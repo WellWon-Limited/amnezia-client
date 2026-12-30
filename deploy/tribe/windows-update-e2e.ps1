@@ -325,12 +325,13 @@ public class Broken { public static int Main() {
     Check (-not (RunnerTask)) 'killed runner: no update task is left'
 
     Step 'The service died between its commit and the start of the runner'
-    Stop-Service -Name 'Tribe-service' -Force
-    Remove-Item -LiteralPath (Join-Path $stageRoot 'result.txt'), (Join-Path $stageRoot 'started') -Force -ErrorAction SilentlyContinue
+    # Its files as such a commit leaves them, then the process is killed: the service manager starts the next one.
+    Remove-Item -LiteralPath (Join-Path $stageRoot 'result.txt'), (Join-Path $stageRoot 'installing'), (Join-Path $stageRoot 'started') -Force -ErrorAction SilentlyContinue
     Set-Content -LiteralPath (Join-Path $stageRoot 'go') -Value $line[3] -Encoding ASCII
     Check ((StageText 'stage.json') -ne '') 'dead commit: its record is there'
-    Start-Service -Name 'Tribe-service'
-    Start-Sleep -Seconds 5
+    Stop-Process -Name 'Tribe-service' -Force
+    Start-Sleep -Seconds 12
+    Check ((ServiceState) -eq 'Running') 'dead commit: the service is back'
     $answer = [RawPipe]::Ask('{"op":"status","id":"' + $line[3] + '"}')
     Check ($answer -match '"state":"unknown"') "dead commit: the app hears that nothing was committed ($answer)"
     Check (-not (Test-Path -LiteralPath (Join-Path $stageRoot 'go')) -and (StageText 'stage.json') -eq '') 'dead commit: the permission and the record are gone'

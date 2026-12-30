@@ -110,6 +110,7 @@ jobs:
     # installer; a test config key, site and certificate. A refusal for every wrong installer, a rollback of a
     # broken one, then the update. Red step = the silent update must not be switched on for this build.
     - name: 'Silent update end to end'
+      id: silent_update
       shell: powershell
       timeout-minutes: 60
       run: |
@@ -122,6 +123,7 @@ jobs:
     # Release 148: + the silent update as SYSTEM - refusal, rollback, a failed restore that keeps the copy
     # and its retry, then the real update.
     - name: 'Installer smoke test'
+      if: success() || steps.silent_update.conclusion == 'failure' # its own verdict either way
       shell: pwsh
       timeout-minutes: 60
       run: |
