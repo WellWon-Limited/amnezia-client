@@ -298,7 +298,8 @@ $r = RunSilentUpdate 'обновление поверх сбоя' $setup $newVer
 Check ($r -eq 'failed') "обновление поверх сбоя: статус failed, новая установка не начата (получили '$r')"
 Check ((BackupThere) -and ((Get-Item (Join-Path $stageRoot 'previous\complete')).LastWriteTimeUtc -eq $keptStamp)) 'обновление поверх сбоя: сохранённая копия та же, не заменена копией повреждённой установки'
 Check (-not (Test-Path (Join-Path $stageRoot 'previous.new'))) 'обновление поверх сбоя: недостроенной копии нет'
-Check ((Marketing (InstalledFileVersion)) -ne (Marketing $newVersion)) 'обновление поверх сбоя: новая версия не поставлена'
+# (the files on disk are the new version's already: the run before installed them and "failed" to restore)
+Check (-not (Test-Path (Join-Path $stageRoot 'installer.log'))) 'обновление поверх сбоя: установщик не запускался'
 & schtasks.exe /Run /TN '\TribeVPN\Update' | Out-Host   # what the boot trigger does after a restart
 $r = WaitRunner 'повтор восстановления' @('installing', 'failed') 30   # the run starts from "failed"
 Check ($r -eq 'rolled_back') "повтор восстановления: статус rolled_back (получили '$r')"
