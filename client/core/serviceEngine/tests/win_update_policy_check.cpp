@@ -376,11 +376,44 @@ int main()
     CHECK(permanentRefusal(Code::ServiceOld) && permanentRefusal(Code::BadSignature), "old service / bad signature are final");
     CHECK(!permanentRefusal(Code::Busy) && !permanentRefusal(Code::Download) && !permanentRefusal(Code::HashMismatch),
           "busy / download / hash are retryable");
-    CHECK(reconnectAfterUpdate("5.1.118", 1000, 1000 + 120, "5.1.118.148"), "reconnect after a fresh update to the target");
-    CHECK(!reconnectAfterUpdate("5.1.118", 1000, 1000 + kReconnectFreshSecs + 1, "5.1.118.148"), "stale record dropped");
-    CHECK(!reconnectAfterUpdate("5.1.118", 1000, 1000 + 120, "5.1.117.147"), "rolled back: no reconnect");
-    CHECK(!reconnectAfterUpdate("5.1.118", 1000, 900, "5.1.118"), "future-dated record dropped");
-    CHECK(!reconnectAfterUpdate(QString(), 1000, 1001, "5.1.118"), "empty record dropped");
+    CHECK(permanentRefusal(Code::Publisher), "a file that is not signed by us will not be tried again in this run");
+    CHECK(deferral(Code::VpnUp) && deferral(Code::Stale) && !deferral(Code::Publisher) && !deferral(Code::TaskError),
+          "a tunnel that is up is 'later', a refusal is not");
+    {
+        PendingRecord rec;
+        rec.id = kId;
+        rec.at = 1000;
+        CHECK(relaunchedByUpdate(rec, 1000 + 120), "a start two minutes after the hand-off is the update's relaunch");
+        CHECK(!relaunchedByUpdate(rec, 1000 + kRelaunchFreshSecs + 1), "... a start much later is not");
+        CHECK(!relaunchedByUpdate(rec, 999), "... nor one before it (the clock was set back)");
+        CHECK(!relaunchedByUpdate(PendingRecord(), 1000), "... nor one without a hand-off");
+    }
+
+    // --- the second anchor: our Authenticode signature, on top of the signed hash ---
+    {
+        Publisher ours{true, QStringLiteral("Wellwon Limited"), QStringLiteral("Wellwon Limited"), QStringLiteral("HK")};
+        CHECK(publisherTrusted(ours), "our certificate, verified by the system");
+        Publisher p = ours;
+        p.verified = false;
+        CHECK(!publisherTrusted(p), "our name without a verified signature is nothing");
+        p = ours;
+        p.organization = QStringLiteral("Some Other Company");
+        CHECK(!publisherTrusted(p), "another organisation");
+        p = ours;
+        p.commonName = QStringLiteral("Wellwon Limited ");
+        CHECK(!publisherTrusted(p), "a look-alike name");
+        p = ours;
+        p.country = QStringLiteral("US");
+        CHECK(!publisherTrusted(p), "a company of the same name elsewhere");
+        CHECK(!publisherTrusted(Publisher()), "an unsigned installer");
+        CHECK(fallbackLinkAfter(Code::Publisher), "refused for its signature: the download page is the way");
+    }
+
+    // --- a tunnel that is up ---
+    CHECK(vpnForbidsCommit(false, true), "nobody asked and a tunnel is up: the service refuses");
+    CHECK(!vpnForbidsCommit(true, true) && !vpnForbidsCommit(false, false) && !vpnForbidsCommit(true, false),
+          "the person's own tap, or no tunnel: allowed");
+    CHECK(!fallbackLinkAfter(Code::VpnUp), "waiting for the VPN to go down opens no page");
 
     // --- runner result line (now with the request id) ---
     {
@@ -602,9 +635,15 @@ int main()
         bad.remove(QStringLiteral("path"));
         CHECK(parseRequest(bad).op == Op::Invalid, "a stage request without a path is refused");
         // the commit request: id + the server's answer to the challenge, nothing else
-        const QJsonObject cq = commitRequest(kId, body, QByteArrayLiteral("c2ln"));
-        CHECK(cq.keys() == QStringList({QStringLiteral("body"), QStringLiteral("id"), QStringLiteral("op"), QStringLiteral("sig")}),
-              "the commit request is exactly op, id, body, sig");
+        const QJsonObject cq = commitRequest(kId, body, QByteArrayLiteral("c2ln"), /*asked=*/true);
+        CHECK(cq.keys() == QStringList({QStringLiteral("asked"), QStringLiteral("body"), QStringLiteral("id"), QStringLiteral("op"), QStringLiteral("sig")}),
+              "the commit request is exactly asked, op, id, body, sig");
+        CHECK(parseRequest(cq).asked && !parseRequest(commitRequest(kId, body, QByteArrayLiteral("c2ln"), false)).asked, "'asked' survives the wire");
+        bad = cq;
+        bad.remove(QStringLiteral("asked"));
+        CHECK(!parseRequest(bad).asked, "a commit that does not say so was not asked for");
+        bad.insert(QStringLiteral("asked"), QStringLiteral("true"));
+        CHECK(!parseRequest(bad).asked, "... only a strict true counts");
         const Request commitParsed = parseRequest(cq);
         CHECK(commitParsed.op == Op::Commit && commitParsed.id == kId && commitParsed.body == body && commitParsed.path.isEmpty(),
               "the commit request survives the wire and carries no path");
@@ -686,6 +725,7 @@ int main()
     // --- F1: a new stage starts only over an installation proven healthy ---
     {
         InstallFacts good;
+        good.standardDir = true;
         good.appExe = good.serviceExe = good.maintenanceTool = true;
         good.appVersion = QStringLiteral("5.1.117.147");
         good.serviceVersion = QStringLiteral("5.1.117.147");
@@ -706,6 +746,9 @@ int main()
         f.appVersion = QString();
         CHECK(!installationHealthy(f), "an app whose version cannot be read: not healthy");
         CHECK(!installationHealthy(InstallFacts()), "no facts: not healthy");
+        f = good;
+        f.standardDir = false;
+        CHECK(!installationHealthy(f), "a folder the installer does not update (and others may write to): nothing is staged");
 
         CHECK(stageGate(RunStatus::Installing, false, true) == StageGate::Installing
                   && stageGate(RunStatus::Installing, true, false) == StageGate::Installing, "no new stage while the runner installs");
@@ -832,6 +875,7 @@ int main()
         CHECK(parseOffer(configBody()).storeUrl == QLatin1String("https://tribevpn.com/dl/TribeVPN.exe"), "download page from the signed body");
     }
     CHECK(interactiveUserSid(QStringLiteral("S-1-5-21-3623811015-3361044348-30300820-1013")), "person SID accepted");
+    CHECK(interactiveUserSid(QStringLiteral("S-1-12-1-1234567890-1234567890-1234567890-1234567890")), "a Microsoft Entra account is a person");
     CHECK(!interactiveUserSid(QStringLiteral("S-1-5-18")), "LocalSystem is not a person");
     CHECK(!interactiveUserSid(QStringLiteral("S-1-5-19")), "LocalService is not a person");
     CHECK(!interactiveUserSid(QStringLiteral("S-1-5-21-1-2-3-1001\"><x")), "injection in a SID refused");
@@ -893,8 +937,10 @@ int main()
         CHECK(close > 0 && firstRefusal > close, "the app is closed before any check can refuse");
         CHECK(ps.contains(QLatin1String("download.xml")) && ps.contains(QLatin1String("relaunch.xml")),
               "runner relaunches the app or, without a working app, opens the download page");
-        CHECK(ps.contains(QLatin1String("$StageMaxAgeSecs = 30 * 60")) && kRunnerStartLimitSecs == 30 * 60,
-              "the runner's start limit and the service's 'never ran' limit are the same number");
+        CHECK(ps.contains(QLatin1String("$StageMaxAgeSecs = 3 * 60 ")) && kRunnerClaimMs < 3 * 60 * 1000 && kRunnerStartLimitSecs > 3 * 60,
+              "the runner claims whatever the service still waits for, and nothing much older");
+        for (const char *name : {kGoFile, kStartedFile, kRunnerLockFile})
+            CHECK(ps.contains(QStringLiteral("Join-Path $StageDir '%1'").arg(QLatin1String(name))), "the runner and the service mean the same file");
         QFile c(QStringLiteral(TRIBE_COMPONENT_JS));
         CHECK(c.open(QIODevice::ReadOnly) && QString::fromUtf8(c.readAll()).contains(QLatin1String("TribeSilentUpdate")),
               "componentscript.js reads the silent installer value");

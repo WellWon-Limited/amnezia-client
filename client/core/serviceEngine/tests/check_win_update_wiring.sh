@@ -154,7 +154,7 @@ stageApp="$(printf '%s\n' "$APP" | sed -n '/^void WinSelfUpdate::stage(/,/^}/p')
 has "$stageApp" 'aboutToCommit' && bad "W6: the durable record belongs to the commit, not to the stage request"
 has "$stageApp" 'fail(WinUpdate::Code::NoAnswer);' || bad "W6: an unanswered stage request ends as 'no answer' (nothing was committed)"
 commitApp="$(printf '%s\n' "$APP" | sed -n '/^void WinSelfUpdate::commit(/,/^}/p')"
-rec1="$(at "$commitApp" 'm_rq.aboutToCommit(requestId);')"; sent="$(at "$commitApp" 'call(WinUpdate::commitRequest(requestId, body, signature)')"
+rec1="$(at "$commitApp" 'm_rq.aboutToCommit(requestId);')"; sent="$(at "$commitApp" 'call(WinUpdate::commitRequest(requestId, body, signature, m_rq.asked ?')"
 { [ "$rec1" -gt 0 ] && [ "$sent" -gt "$rec1" ]; } || bad "W6: the durable record must be written before the commit request leaves"
 flat "$ENGINE" | grep -F 'if (avpn::WinUpdate::fallbackLinkAfter(c)) openDownloadLink();' > /dev/null \
     || bad "W6: the download link after a failure must be behind fallbackLinkAfter"
@@ -165,12 +165,12 @@ flat "$ENGINE" | grep -F 'bool AvpnEngineQml::winHandOffUnsettled() const { retu
 has "$ENGINE" '|| selfUpdateBusy() || winHandOffUnsettled())' || bad "W6: no background attempt over an unsettled hand-off"
 flat "$ENGINE" | grep -F 'if (!rec.background) openDownloadLink();' > /dev/null \
     || bad "W6: an update that did not install must open the download page"
-has "$ENGINE" 'rq.aboutToCommit = [this, target = offer.version, background](const QString &requestId) {' \
+has "$ENGINE" 'rq.aboutToCommit = [this, target = offer.version](const QString &requestId) {' \
     || bad "W6: the durable record must be written by the engine before the commit"
 quit="$(printf '%s\n' "$ENGINE" | sed -n '/connect(up, &avpn::WinSelfUpdate::committed, this/,/^        });/p')"
 has "$quit" 'QCoreApplication::quit' || bad "W6: 'committed' is what makes the app quit"
 settled="$(printf '%s\n' "$ENGINE" | sed -n '/connect(up, &avpn::WinSelfUpdate::settled, this/,/^        });/p')"
-has "$settled" 'winUpdateApply(winPendingRecord(st), /*answered=*/true, status);' || bad "W6: a finished run must get the outcome of its own state"
+has "$settled" 'winUpdateApply(winPendingRecord(QSettings()), /*answered=*/true, status);' || bad "W6: a finished run must get the outcome of its own state"
 has "$settled" 'quit' && bad "W6: a finished run must not make the app quit"
 
 # ---- W7 ----
@@ -193,7 +193,7 @@ has "$stage" 'stageReplaceable' && bad "W8: 'a new stage after any finished one'
 facts="$(printf '%s\n' "$SVC" | sed -n '/^WinUpdate::InstallFacts installFacts(/,/^}/p')"
 has "$facts" 'f.appVersion = fileVersionOf(app);' || bad "W8: the app's version is read from the file on disk"
 has "$facts" 'f.serviceVersion = QStringLiteral(APP_VERSION);' || bad "W8: ... and compared with the running service's own"
-grep -qF 'version' "$REPO/service/server/CMakeLists.txt" && grep -qE 'target_link_libraries\(\$\{PROJECT\} PRIVATE version\)' "$REPO/service/server/CMakeLists.txt" \
+grep -qF 'version' "$REPO/service/server/CMakeLists.txt" && grep -qE 'target_link_libraries\(\$\{PROJECT\} PRIVATE version wintrust crypt32 shell32 ole32\)' "$REPO/service/server/CMakeLists.txt" \
     || bad "W8: the service must link version.lib (GetFileVersionInfoW)"
 
 # ---- W9 ----
@@ -224,6 +224,37 @@ open="$(at "$callApp" 'openServicePipe(&why)')"; write="$(at "$callApp" 'socket-
 has "$callApp" 'connectToServer' && bad "W9: the app must not connect by name without the proof"
 has "$APP" 'connectToServer' && bad "W9: the app must not connect by name without the proof"
 has "$callApp" 'finish(WinUpdate::answerFor(answer, askedId), answer);' || bad "W9: an answer counts only for the request that was asked about"
+
+# ---- W10: the second anchor ----
+trust="$(at "$stage" 'WinUpdate::publisherTrusted(publisher)')"
+{ [ "$trust" -gt "$hash" ] && [ "$made" -gt "$trust" ]; } || bad "W10: our signature is checked on the hashed copy, before the challenge (got $hash $trust $made)"
+has "$stage" 'publisherOf(copy)' || bad "W10: the signature is read from the service's own copy"
+flat "$stage" | grep -F 'if (!WinUpdate::publisherTrusted(publisher)) { QFile::remove(copy); return answer(Code::Publisher,' > /dev/null \
+    || bad "W10: a file not signed by us must be deleted and refused"
+sig="$(printf '%s\n' "$SVC" | sed -n '/^WinUpdate::Publisher publisherOf(/,/^}/p')"
+has "$sig" 'if (WinVerifyTrust(noWindow, &action, &data) == ERROR_SUCCESS) {' || bad "W10: the signer is read only from a signature the system verified"
+
+# ---- W11: the VPN gate and the claim ----
+gateVpn="$(at "$commit" 'WinUpdate::vpnForbidsCommit(rq.asked, vpnUp())')"
+go="$(at "$commit" 'writeFileDurable(goFile,')"; claim="$(at "$commit" 'if (!runnerClaimed(root))')"
+staged="$(at "$commit" 'return answer(Code::Staged,')"
+{ [ "$gateVpn" -gt "$judge" ] && [ "$go" -gt "$gateVpn" ] && [ "$claim" -gt "$run" ] && [ "$staged" -gt "$claim" ]; } \
+    || bad "W11: judgeCommit -> VPN gate -> permission -> task -> the runner's claim -> 'committed' (got $judge $gateVpn $go $run $claim $staged)"
+has "$SVC" 'return !MoveFileExW(go.c_str(), revoked.c_str(), MOVEFILE_REPLACE_EXISTING);' || bad "W11: the permission is taken back by the rename the runner would make"
+has "$stage" 'runnerActive(root)' || bad "W11: a new stage must wait for the last runner to end"
+name='L"AmneziaWGTunnel$TribeVPN"'
+{ has "$SVC" "$name" && has "$(code "$CLIENT/platforms/windows/daemon/windowsdaemon.h")" "#define TUNNEL_SERVICE_NAME $name"; } \
+    || bad "W11: the service must look at the tunnel service the daemon runs"
+flat "$ENGINE" | grep -F 'rq.asked = [this] { return !m_selfUpdateBackground; };' > /dev/null || bad "W11: 'asked' is the person's tap"
+
+# ---- W12: the Windows 7 line has no silent update ----
+grep -qF 'if(WIN32 AND NOT AVPN_WIN7)' "$CLIENT/cmake/avpn.cmake" || bad "W12: the app half must not be built into the Windows 7 line"
+grep -B1 -A2 'if(WIN32 AND NOT AVPN_WIN7)' "$REPO/service/server/CMakeLists.txt" | grep -F 'target_sources' > /dev/null \
+    || bad "W12: the service half must not be built into the Windows 7 line"
+ENGH="$(code "$CLIENT/core/serviceEngine/AvpnEngineQml.h")"
+flat "$ENGH" | grep -F '#if defined(Q_OS_WIN) && !defined(AVPN_WIN7) #define AVPN_WIN_SELF_UPDATE 1' > /dev/null || bad "W12: AVPN_WIN_SELF_UPDATE is Windows 10/11 only"
+printf '%s\n' "$ENGINE" | awk '/^#if/{d++; s[d]=$0; on=on+($0 ~ /AVPN_WIN_SELF_UPDATE/)} /WinSelfUpdate|WinUpdate::/{ if(!on) {print; bad=1} } /^#endif/{on=on-(s[d] ~ /AVPN_WIN_SELF_UPDATE/); d--} END{exit bad}' \
+    || bad "W12: the engine uses the updater outside AVPN_WIN_SELF_UPDATE"
 
 [ "$fail" -eq 0 ] && echo "win update wiring: OK"
 exit "$fail"

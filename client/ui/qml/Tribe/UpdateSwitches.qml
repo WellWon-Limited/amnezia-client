@@ -8,8 +8,10 @@ import QtQuick
 // (241138564), but there Android always asks the person in its own dialog: no silent install, no switch
 // (BUILD-ANDROID.md 7b), and the engine never reads the setting (maybeAutoUpdate needs SelfUpdate). Settings showed the
 // switch on Android because only the update sheet carried the Android term; both now read autoUpdateShown.
+// Release 157: Windows installs silently too, while the server's switch is on. There canSelfUpdate is true only at the
+// moment a new version is offered, so the switch asks silentUpdateAvailable (desktop macOS: the same value as before).
 QtObject {
     readonly property bool hasEngine: typeof TribeEngine !== "undefined"
-    readonly property bool autoUpdateShown: hasEngine && TribeEngine.canSelfUpdate === true
+    readonly property bool autoUpdateShown: hasEngine && TribeEngine.silentUpdateAvailable === true
                                             && Qt.platform.os !== "android"
 }

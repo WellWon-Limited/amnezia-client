@@ -26,7 +26,7 @@ namespace {
 constexpr int kProbeMs = 10000;         // the service answers in well under a second when it has the endpoint
 constexpr int kStageReplyMs = 120000;   // copy + hash of ~120 MB, generous
 constexpr int kAuthorizeMs = 30000;     // /v1/config asked with the service's challenge (it lives kChallengeMaxAgeMs)
-constexpr int kCommitReplyMs = 60000;   // signature check + Task Scheduler
+constexpr int kCommitReplyMs = 150000;  // signature check + Task Scheduler + the runner's claim (WinUpdate::kRunnerClaimMs)
 constexpr int kDropMs = 5000;           // telling the service a prepared request is given up
 constexpr int kReconcileRounds = 6;     // a commit request without an answer: its status is asked this many times
 constexpr int kReconcileAskMs = 20000;
@@ -467,7 +467,7 @@ void WinSelfUpdate::commit(const QString &requestId, const QByteArray &body, con
     if (m_rq.aboutToCommit)
         m_rq.aboutToCommit(requestId);
     const quint64 gen = m_generation;
-    call(WinUpdate::commitRequest(requestId, body, signature), requestId, kCommitReplyMs,
+    call(WinUpdate::commitRequest(requestId, body, signature, m_rq.asked ? m_rq.asked() : false), requestId, kCommitReplyMs,
          [this, gen, requestId](bool answered, const WinUpdate::Answer &answer) {
              if (gen != m_generation)
                  return;
@@ -480,7 +480,8 @@ void WinSelfUpdate::commit(const QString &requestId, const QByteArray &body, con
              }
              qInfo() << "[selfupdate-win] service answered the commit request with" << int(answer.code);
              if (answer.code != WinUpdate::Code::Staged) {
-                 fail(answer.code == WinUpdate::Code::Challenged ? WinUpdate::Code::BadRequest : answer.code);
+                 const WinUpdate::Code c = answer.code == WinUpdate::Code::Challenged ? WinUpdate::Code::BadRequest : answer.code;
+                 fail(c, WinUpdate::deferral(c));
                  return;
              }
              // running() stays true: the app quits next and the card keeps showing the install instead

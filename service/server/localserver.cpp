@@ -184,7 +184,7 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
         }
     });
 
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) && !defined(AVPN_WIN7)
     // AVPN (release 148): the silent self-update endpoint - a named pipe of its own, not a QtRO source:
     // the service must know which client is connected (tribe_update_win.h).
     m_updateHost.listen();

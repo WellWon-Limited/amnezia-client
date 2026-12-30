@@ -5,11 +5,14 @@
 // Tests: tests/win_update_policy_check.cpp (build_win_update_policy.sh) - no Windows needed; where the
 // rules are applied: tests/check_win_update_wiring.sh.
 //
-// Why so strict: the installer is not Authenticode-signed and it runs as LocalSystem. The trust
-// anchor is the sha256 in the Ed25519-signed /v1/config body (urls.windows_exe_sha256); the
-// service checks the signature itself with the compiled-in production key, hashes ITS OWN copy
-// of the file in a SYSTEM-only directory and never takes a path or an argument to execute from
+// Why so strict: the installer runs as LocalSystem. Two independent anchors, both checked by the
+// service on ITS OWN copy of the file in a SYSTEM-only directory: the sha256 in the Ed25519-signed
+// /v1/config body (urls.windows_exe_sha256; the compiled-in production key) and the Authenticode
+// signature of our company (publisherTrusted). It never takes a path or an argument to execute from
 // the caller (the update pipe accepts every interactive user of the PC).
+//
+// Not in the Windows 7 line (AVPN_WIN7): its installer is another file with another server key
+// (windows7) and its PowerShell cannot run the runner. That build has neither half of this code.
 //
 // Invariants (any violation = nothing runs, the old installation is not touched):
 //   1. The offer comes only from a body signed by the production config key; a lease-style body
@@ -47,6 +50,15 @@
 //      writes a byte, that the process serving its connection is the Tribe service the service
 //      manager runs from this installation (serverIsTribeService) and that every answer names the
 //      request it asked about (answerFor).
+//   9. An unsigned installer, or one signed by anybody but our company, is refused even when the
+//      signed config names its hash (publisherTrusted): a stolen config key alone installs nothing.
+//  10. The service refuses a background commit while a tunnel is up, whatever the app believes
+//      (vpnForbidsCommit); only the person's own tap installs over a running VPN.
+//  11. "Committed" is said only after the runner CLAIMED the request (kGoFile -> kStartedFile, one
+//      rename). A PC that does not let the runner start (a policy against scripts, a broken Task
+//      Scheduler) ends in a refusal with the app still open - the app never quits for a runner that
+//      is not there. The service takes the permission back by renaming the same file, so exactly one
+//      side wins.
 
 #include "Ed25519Verify.h"
 
@@ -96,8 +108,16 @@ inline constexpr char kServiceName[] = "Tribe-service";
 inline constexpr char kServiceExe[] = "Tribe-service.exe";
 inline constexpr char kAppExe[] = "AmneziaVPN.exe";
 inline constexpr char kMaintenanceExe[] = "maintenancetool.exe";
-// The runner refuses a stage older than this (tribe-update-runner.ps1: never install unasked long
-// after the tap); a stage this old with no result means the task never ran.
+// The claim (invariant 11): the service writes kGoFile, starts the task and waits for the runner to
+// rename it to kStartedFile; after kRunnerClaimMs it renames it to kRevokedFile itself.
+inline constexpr char kGoFile[] = "go";
+inline constexpr char kStartedFile[] = "started";
+inline constexpr char kRevokedFile[] = "revoked";
+constexpr int kRunnerClaimMs = 45 * 1000;
+// Held open by a running runner (no sharing) until its process ends: a new stage waits for it.
+inline constexpr char kRunnerLockFile[] = "runner.lock";
+// A stage this old with no result means the runner died without a word. (It claims only stages
+// younger than its own, shorter limit - $StageMaxAgeSecs in tribe-update-runner.ps1.)
 constexpr qint64 kRunnerStartLimitSecs = 30 * 60;
 // The app's durable record of a handed-off update is dropped unanswered after this: the runner
 // refuses to start after kRunnerStartLimitSecs and Task Scheduler ends it after 1 h, so by then no
@@ -105,8 +125,9 @@ constexpr qint64 kRunnerStartLimitSecs = 30 * 60;
 constexpr qint64 kPendingKeepSecs = 2 * 60 * 60;
 // A stage younger than this is "in progress": a second request is refused (code Busy).
 constexpr qint64 kStageBusySecs = 15 * 60;
-// The person's connect is carried over the update's relaunch only while this fresh.
-constexpr qint64 kReconnectFreshSecs = 15 * 60;
+// A start this soon after a hand-off is the update's relaunch: the person's connection comes back
+// (RestoreAfterUpdate.h), also when the previous version was put back.
+constexpr qint64 kRelaunchFreshSecs = 30 * 60;
 
 inline constexpr char kFeatureKey[] = "windows_self_update";
 inline constexpr char kUrlKey[] = "windows_exe_url";
@@ -305,11 +326,38 @@ enum class Code : int {
     Stale = 9,         // the body is not the server's answer to the pending challenge (or came too late)
     Unhealthy = 10,    // the installation is not proven healthy: nothing is installed over it
     Challenged = 11,   // verified and copied; the answer carries the challenge and a commit must follow
+    Publisher = 12,    // the installer does not carry a valid Authenticode signature of our company
+    VpnUp = 13,        // a background install while a tunnel is up: later, not now
     Unconfirmed = 102, // app side only: the service did not say whether the request was committed
     ServiceOld = 100,  // app side only: the service has no update interface (older build)
     Download = 101,    // app side only: the download failed
     NoAnswer = 103,    // app side only: no answer to the STAGE request - nothing is committed without our commit
 };
+
+// The signer of the installer, read from a signature the system has already verified (WinVerifyTrust
+// over the service's copy). The organisation, not one certificate: ours is reissued every year.
+struct Publisher
+{
+    bool verified = false; // WinVerifyTrust accepted the file and its chain
+    QString commonName;    // CN
+    QString organization;  // O
+    QString country;       // C
+};
+inline constexpr char kPublisherName[] = "Wellwon Limited";
+inline constexpr char kPublisherCountry[] = "HK";
+
+inline bool publisherTrusted(const Publisher &p)
+{
+    return p.verified && p.commonName == QLatin1String(kPublisherName) && p.organization == QLatin1String(kPublisherName)
+        && p.country == QLatin1String(kPublisherCountry);
+}
+
+// Invariant 10. asked = the person tapped "Update" (the app says so; it can only ever be one of our
+// own apps, and the person at it can press the button anyway).
+inline bool vpnForbidsCommit(bool asked, bool vpnUp)
+{
+    return vpnUp && !asked;
+}
 
 inline bool versionBlocked(const QStringList &blocked, const QString &version)
 {
@@ -453,17 +501,13 @@ inline bool backgroundInstallAllowed(bool wantConnected, bool tunnelDown, bool i
 inline bool permanentRefusal(Code c)
 {
     return c == Code::ServiceOld || c == Code::BadSignature || c == Code::NoOffer || c == Code::NotNewer
-        || c == Code::Unhealthy;
+        || c == Code::Unhealthy || c == Code::Publisher;
 }
 
-// The person's connect crosses the relaunch: only to the version that was being installed and
-// only while fresh.
-inline bool reconnectAfterUpdate(const QString &recordTarget, qint64 writtenSecs, qint64 nowSecs,
-                                 const QString &runningVersion)
+// Not a failed attempt but "later": the background install is tried again without a pause.
+inline bool deferral(Code c)
 {
-    if (recordTarget.isEmpty() || writtenSecs <= 0 || nowSecs < writtenSecs || nowSecs - writtenSecs > kReconnectFreshSecs)
-        return false;
-    return compareVersions(recordTarget, runningVersion) == 0;
+    return c == Code::Stale || c == Code::VpnUp;
 }
 
 // ── the runner's result (result.txt in the SYSTEM-only stage directory) ─────────────────────────
@@ -649,6 +693,8 @@ inline Status durableStatus(const StageRecord &stage, const RunResult &result, c
 // What the service sees of its own installation, read natively at the moment of the request.
 struct InstallFacts
 {
+    bool standardDir = false;     // <Program Files>\TribeVPN: the one folder the installer updates, and
+                                  // one that only administrators can write to
     bool appExe = false;          // <install dir>\AmneziaVPN.exe is there
     bool serviceExe = false;      // ... Tribe-service.exe
     bool maintenanceTool = false; // ... maintenancetool.exe
@@ -661,7 +707,7 @@ struct InstallFacts
 // this installation's running app - step 1 of the stage request.)
 inline bool installationHealthy(const InstallFacts &f)
 {
-    return f.appExe && f.serviceExe && f.maintenanceTool && !marketingVersion(f.appVersion).isEmpty()
+    return f.standardDir && f.appExe && f.serviceExe && f.maintenanceTool && !marketingVersion(f.appVersion).isEmpty()
         && compareVersions(f.appVersion, f.serviceVersion) == 0;
 }
 
@@ -703,7 +749,7 @@ inline bool stageEntryKeptUntilCommit(const QString &name)
 
 // ── the wire (one request per connection on \\.\pipe\TribeUpdateV1) ──────────────────────────
 // request: {"op":"stage","id":<32 hex>,"path":<installer>,"body":<base64>,"sig":<X-Tribe-Sig>}
-//          {"op":"commit","id":<32 hex>,"body":<base64>,"sig":<X-Tribe-Sig>}
+//          {"op":"commit","id":<32 hex>,"body":<base64>,"sig":<X-Tribe-Sig>,"asked":<bool>}
 //          {"op":"status","id":<32 hex or "">}
 // answer:  {"code":<Code>,"state":..,"id":..,"version":..,"stagedAt":..,"detail":..,"nonce":..}
 // stage  -> Challenged + nonce: the file is copied and verified, NOTHING is committed.
@@ -748,6 +794,7 @@ struct Request
     QString path;
     QByteArray body;
     QByteArray sig;
+    bool asked = false; // commit: the person tapped "Update"; absent = a background install
 };
 
 inline QJsonObject stageRequest(const QString &id, const QString &path, const QByteArray &body, const QByteArray &sig)
@@ -759,12 +806,13 @@ inline QJsonObject stageRequest(const QString &id, const QString &path, const QB
                        {QStringLiteral("sig"), QString::fromLatin1(sig)}};
 }
 
-inline QJsonObject commitRequest(const QString &id, const QByteArray &body, const QByteArray &sig)
+inline QJsonObject commitRequest(const QString &id, const QByteArray &body, const QByteArray &sig, bool asked)
 {
     return QJsonObject{{QStringLiteral("op"), QStringLiteral("commit")},
                        {QStringLiteral("id"), id},
                        {QStringLiteral("body"), QString::fromLatin1(body.toBase64())},
-                       {QStringLiteral("sig"), QString::fromLatin1(sig)}};
+                       {QStringLiteral("sig"), QString::fromLatin1(sig)},
+                       {QStringLiteral("asked"), asked}};
 }
 
 inline QJsonObject statusRequest(const QString &id)
@@ -793,6 +841,7 @@ inline Request parseRequest(const QJsonObject &o)
     if (decoded.decodingStatus != QByteArray::Base64DecodingStatus::Ok || (stage && r.path.isEmpty()))
         return r;
     r.body = decoded.decoded;
+    r.asked = commit && o.value(QLatin1String("asked")).toBool(false);
     r.op = stage ? Op::Stage : Op::Commit;
     return r;
 }
@@ -953,7 +1002,7 @@ inline bool settledInProcess(Reconcile r)
 inline bool fallbackLinkAfter(Code c)
 {
     return c != Code::Staged && c != Code::Challenged && c != Code::Unconfirmed && c != Code::NotNewer
-        && c != Code::Busy;
+        && c != Code::Busy && c != Code::VpnUp;
 }
 
 // The app's durable record of a hand-off (QSettings AvpnWinUpdate/pending*). It is written right
@@ -966,6 +1015,12 @@ struct PendingRecord
     qint64 at = 0;
     bool background = false;
 };
+
+// This start is the relaunch of an update that was handed over a moment ago (any outcome).
+inline bool relaunchedByUpdate(const PendingRecord &rec, qint64 nowSecs)
+{
+    return requestIdValid(rec.id) && rec.at > 0 && nowSecs >= rec.at && nowSecs - rec.at <= kRelaunchFreshSecs;
+}
 
 enum class LaunchAction {
     None,          // no record: nothing to do, no service question
@@ -1101,10 +1156,11 @@ inline QString downloadTaskXml(const QString &userSid, const QString &explorerEx
                        + QLatin1Char('"')));
 }
 
-// A string SID of a person (S-1-5-21-...), never a service or system account.
+// A string SID of a person - a local or domain account (S-1-5-21-...) or a Microsoft Entra one
+// (S-1-12-1-...) -, never a service or system account.
 inline bool interactiveUserSid(const QString &sid)
 {
-    static const QRegularExpression re(QStringLiteral("^S-1-5-21(-[0-9]{1,10}){3,5}$"));
+    static const QRegularExpression re(QStringLiteral("^S-1-(5-21|12-1)(-[0-9]{1,10}){3,5}$"));
     return re.match(sid).hasMatch();
 }
 

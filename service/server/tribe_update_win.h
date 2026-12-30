@@ -23,7 +23,8 @@
 //   4. THE FILE: opened as the caller (their rights and links, never SYSTEM's), without following a
 //      reparse point, proven on the handle to be a plain file on a local drive, read once by that
 //      handle into a SYSTEM-only directory (protected DACL: SYSTEM + Administrators); the COPY is
-//      hashed against the signed sha256; mismatch = deleted.
+//      hashed against the signed sha256 and must carry a valid Authenticode signature of our company
+//      (WinVerifyTrust + WinUpdate::publisherTrusted); anything else = deleted.
 //   5. WHEN: a stage request commits nothing. It ends with a one-time challenge; the commit request must
 //      bring /v1/config asked with that challenge - signed by the production key, repeating the
 //      challenge, still offering the copied file - within WinUpdate::kChallengeMaxAgeMs of monotonic time
@@ -33,7 +34,9 @@
 //      SYSTEM task "\TribeVPN\Update". From stage.json on the request is committed; its status is answered
 //      from the files at the moment of the question. There is one pending challenge at most; a status
 //      question about its id, the next stage request and a service restart end it - "not committed"
-//      cannot turn into "committed" later.
+//      cannot turn into "committed" later. A background commit is refused while a tunnel is up. The
+//      answer "committed" waits until the runner has claimed the request (one rename); if it does not
+//      start, the service takes the permission back by the same rename and nothing happened.
 // The service never installs anything itself: the installer stops this service first thing.
 #pragma once
 

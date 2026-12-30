@@ -2,8 +2,8 @@
 # installer as LocalSystem and puts the previous installation back if the new one is not healthy.
 #
 # Started only by the one-shot scheduled task "\TribeVPN\Update" that Tribe-service registers
-# (service/server/tribe_update_win.cpp) after it has checked the signed config, its recency and the
-# installer's sha256. The service writes this file, stage.json, the installer copy, relaunch.xml and
+# (service/server/tribe_update_win.cpp) after it has checked the signed config, the installer's sha256
+# and our signature on it, and the server's word of that moment. The service writes this file, stage.json, the installer copy, relaunch.xml and
 # download.xml into a SYSTEM-only directory; nothing here comes from the app or the person. The task
 # is not a child of Tribe-service, so the installer stopping that service does not stop this script.
 #
@@ -31,6 +31,13 @@
 #      started puts something in front of them again: the app (which then asks the service for the
 #      outcome and opens the download page when the update did not install), or - when there is no
 #      working app to start - the download page itself.
+#   6. Nothing starts without the service's permission of this very request: the file "go", renamed to
+#      "started" by the runner or taken back by the service - whoever renames it first. A run that finds
+#      the permission taken back touches nothing, not even the app.
+#   7. Never a downgrade: a kept copy is not restored over a healthy installation of a newer version
+#      (the person installed one by hand after a failed restore).
+#   8. The installer and everything it starts get a temporary folder inside the SYSTEM-only stage
+#      directory: what it unpacks and runs there cannot be swapped by an ordinary user.
 # result.txt (one line, read by the service at the moment the app asks):
 #   "<status> <version> <stagedAt> <requestId> <detail>", status = ok | rolled_back | failed |
 #   refused | installing (WinUpdatePolicy.h parseRunResult).
@@ -50,12 +57,17 @@ $ServiceName = 'Tribe-service'
 $TunnelService = 'AmneziaWGTunnel$TribeVPN'
 $InstallerArgs = @('install', '--accept-licenses', '--accept-messages', '--confirm-command', 'TribeSilentUpdate=1')
 $InstallTimeoutMs = 20 * 60 * 1000
-$StageMaxAgeSecs = 30 * 60
+$StageMaxAgeSecs = 3 * 60   # the service waits 45 s for the claim, so anything older is not its request
 $RestoreBootRetries = 2
 
 $LogFile = Join-Path $StageDir 'runner.log'
 $ResultFile = Join-Path $StageDir 'result.txt'
 $Installer = Join-Path $StageDir 'TribeVPN-Setup.exe'
+$StageFile = Join-Path $StageDir 'stage.json'
+$GoFile = Join-Path $StageDir 'go'               # the permission (WinUpdatePolicy.h kGoFile)
+$StartedFile = Join-Path $StageDir 'started'     # ... claimed by the runner (kStartedFile)
+$LockFile = Join-Path $StageDir 'runner.lock'    # open for as long as a runner lives (kRunnerLockFile)
+$InstallerTemp = Join-Path $StageDir 'tmp'
 # Everything named previous* is a rollback copy; the service never deletes these names. A copy is ONE
 # folder, so that it changes its name in one rename:
 #   <copy>\files\          the installation, mirrored
@@ -96,6 +108,13 @@ function Marketing([string]$V) {
     $p = $V.Trim() -split '\.'
     if ($p.Count -lt 3) { return '' }
     return ('{0}.{1}.{2}' -f [int]$p[0], [int]$p[1], [int]$p[2])
+}
+
+# $A is a newer version than $B ($false when either is not a version).
+function NewerThan([string]$A, [string]$B) {
+    $x = Marketing $A; $y = Marketing $B
+    if (-not $x -or -not $y) { return $false }
+    return ([version]$x) -gt ([version]$y)
 }
 
 function NowSecs { return [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }  # seam
@@ -200,7 +219,21 @@ function EnsureServiceRunning {
     }
     try { $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(30)) } catch { }
     $svc.Refresh()
-    return ($svc.Status -eq 'Running')
+    if ($svc.Status -ne 'Running') { return $false }
+    # Running means the same process a while later: a service that dies at start is started again every
+    # two seconds by the service manager and looks "Running" in between.
+    $before = ServiceProcessId
+    Wait-Secs 8
+    $after = ServiceProcessId
+    if ($before -le 0 -or $before -ne $after) { Log "service: process $before became $after"; return $false }
+    return $true
+}
+
+# 0 = it does not run.
+function ServiceProcessId {
+    $svc = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+    if (-not $svc -or $svc.State -ne 'Running') { return 0 }
+    return [int]$svc.ProcessId
 }
 
 # The installation in InstallDir is complete, of version $Want, and its service runs from it.
@@ -293,6 +326,11 @@ function RegisterService {
 # Runs the staged installer; returns its exit code as text, or 'timeout'.
 function RunInstaller {
     $out = Join-Path $StageDir 'installer.log'
+    # Not C:\Windows\Temp, where any user can create files and folders: the installer unpacks scripts and
+    # helpers into its temporary folder and runs them as SYSTEM. Inherited by everything it starts.
+    New-Item -ItemType Directory -Path $InstallerTemp -Force | Out-Null
+    $env:TEMP = $InstallerTemp
+    $env:TMP = $InstallerTemp
     $p = Start-Process -FilePath $Installer -ArgumentList $InstallerArgs -PassThru -NoNewWindow `
         -RedirectStandardOutput $out -RedirectStandardError "$out.err"
     $null = $p.Handle
@@ -425,6 +463,17 @@ function Rollback([string]$Why) {
     }
 }
 
+# After a reboot: is there a healthy installation that a kept copy must not replace? The target or
+# anything newer = the update is there; another version newer than the copy = the person installed it
+# by hand. Returns the status that says so, '' = the copy is still the way back.
+function SettledByInstall {
+    $installed = InstalledVersion
+    if (-not (Marketing $installed) -or -not (InstallHealthy $installed)) { return '' }
+    if ((Marketing $installed) -eq (Marketing $script:Version) -or (NewerThan $installed $script:Version)) { return 'ok' }
+    if (NewerThan $installed (BackupVersion)) { return 'rolled_back' }
+    return ''
+}
+
 # The copies of previous installations go ONLY here (the one a restore uses and the one kept from
 # before it), and only for a status that was written after a health check passed.
 function DropBackup([string]$Status) {
@@ -460,7 +509,7 @@ function RestoreAttempts {
 function Finish([bool]$PersonWaits) {
     $status = ReadResultStatus
     if ($PersonWaits) { try { Relaunch $status } catch { Log "relaunch: $($_.Exception.Message)" } }
-    RemoveIfThere @($Installer)
+    RemoveIfThere @($Installer, $InstallerTemp)
     DropBackup $status
     $attempts = RestoreAttempts
     if ($status -eq 'failed' -and (BackupUsable) -and $attempts -lt $RestoreBootRetries) {
@@ -472,10 +521,31 @@ function Finish([bool]$PersonWaits) {
 }
 
 function Invoke-Runner {
+    $lock = $null
+    try {
+        try {
+            $lock = [System.IO.File]::Open($LockFile, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        } catch {
+            Log "another runner is at work: $($_.Exception.Message)"
+            return
+        }
+        Invoke-Locked
+    } finally {
+        if ($lock) { $lock.Dispose() }
+    }
+}
+
+function Invoke-Locked {
     $personWaits = $false
     try {
         Log "runner start (pid $PID)"
-        $stage = Get-Content -LiteralPath (Join-Path $StageDir 'stage.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not (Test-Path -LiteralPath $StageFile)) {
+            # The service took its request back (or never finished writing it): nothing to do, ever.
+            Log 'no stage record'
+            [void](Invoke-Schtasks @('/Delete', '/TN', $RunnerTask, '/F'))
+            return
+        }
+        $stage = Get-Content -LiteralPath $StageFile -Raw -Encoding UTF8 | ConvertFrom-Json
         $script:Version = [string]$stage.version
         $script:StagedAt = [long]$stage.stagedAt
         $script:RequestId = [string]$stage.requestId
@@ -488,14 +558,18 @@ function Invoke-Runner {
             # The machine went down in the middle (boot trigger). Finish: keep a healthy new version,
             # otherwise put the old one back.
             StopOurAppsInSession0
-            if (InstallHealthy $script:Version) { WriteResult 'ok' 'after reboot' } else { Rollback 'interrupted by reboot' }
+            $settled = SettledByInstall
+            if ($settled) { WriteResult $settled 'after reboot' } else { Rollback 'interrupted by reboot' }
             Finish $false
             return
         }
         if ($status -eq 'failed' -and (BackupUsable)) {
             # A restore failed earlier and its copy was kept: try again now that nothing holds the files.
             $attempts = RestoreAttempts
-            if ($attempts -lt $RestoreBootRetries) {
+            $settled = SettledByInstall
+            if ($settled) {
+                WriteResult $settled 'a newer version was installed by hand'
+            } elseif ($attempts -lt $RestoreBootRetries) {
                 Set-Content -LiteralPath $RestoreAttemptsFile -Value ($attempts + 1) -Encoding ASCII
                 Rollback "restore retried after reboot ($($attempts + 1))"
             }
@@ -505,6 +579,20 @@ function Invoke-Runner {
         if ($status) {
             Log "already finished ($status): boot trigger left over"
             Finish $false
+            return
+        }
+        # The permission. Whoever renames the file first decides: this run, or the service that has waited
+        # too long and told the app that nothing happens.
+        try {
+            [System.IO.File]::Move($GoFile, $StartedFile)
+        } catch {
+            if (Test-Path -LiteralPath $StartedFile) {
+                # Claimed by a run that ended before it installed anything (the machine went down).
+                WriteResult 'refused' 'interrupted before the installation started'
+                Finish $true
+            } else {
+                Log 'the service took the request back'
+            }
             return
         }
         $age = (NowSecs) - $script:StagedAt

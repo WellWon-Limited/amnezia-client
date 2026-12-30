@@ -12,7 +12,7 @@
 #include "platforms/android/avpn_selfupdate_android.h" // AVPN (2026-11-16): site APK self-update
 #include <QJniObject> // AVPN «Доступ к сайтам РФ», layer 1: our own package name (never excluded)
 #endif
-#ifdef Q_OS_WIN
+#if AVPN_WIN_SELF_UPDATE
 #include "platforms/windows/avpn_selfupdate_win.h" // AVPN (release 148): silent self-update through the service
 #include "WinUpdatePolicy.h"
 #include <QDesktopServices>
@@ -653,6 +653,32 @@ QString ScanEngineAdapter::liveProbeBase(const ScanCurrent &c) const
         return {}; // the manifest's tunnel_api_base (the lease's for a provider profile)
     return whoamiBaseUrl(m_e->m_baseUrl, c.transport == ScanTransport::Xray, !qgetenv("AVPN_API_URL").isEmpty());
 }
+
+#if AVPN_WIN_SELF_UPDATE
+// AVPN (release 148): the durable record of a silent update handed to the service (startWindowsSelfUpdate).
+namespace {
+const QString kWinPendingId = QStringLiteral("AvpnWinUpdate/pendingId");
+const QString kWinPendingTarget = QStringLiteral("AvpnWinUpdate/pendingTarget");
+const QString kWinPendingAt = QStringLiteral("AvpnWinUpdate/pendingAt");
+const QString kWinPendingBackground = QStringLiteral("AvpnWinUpdate/pendingBackground");
+
+avpn::WinUpdate::PendingRecord winPendingRecord(const QSettings &st)
+{
+    avpn::WinUpdate::PendingRecord rec;
+    rec.id = st.value(kWinPendingId).toString();
+    rec.target = st.value(kWinPendingTarget).toString();
+    rec.at = st.value(kWinPendingAt, 0).toLongLong();
+    rec.background = st.value(kWinPendingBackground, false).toBool();
+    return rec;
+}
+
+void winForgetPending(QSettings &st)
+{
+    for (const QString &key : {kWinPendingId, kWinPendingTarget, kWinPendingAt, kWinPendingBackground})
+        st.remove(key);
+}
+} // namespace
+#endif
 
 AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *store,
                              QNetworkAccessManager *nam, QObject *parent)
@@ -1343,6 +1369,9 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                 if (!m_subRefreshTimer.isActive() || m_subRefreshTimer.interval() != refreshMs)
                     m_subRefreshTimer.start(refreshMs);
                 m_remoteCfg = c;
+#if AVPN_WIN_SELF_UPDATE
+                emit canSelfUpdateChanged(); // AVPN: a signed offer, or the server's switch, may have changed
+#endif
                 // AVPN «Доступ к сайтам РФ» (RouteBudget.h): the server's route budget (client number
                 // android_bypass_route_budget; absent = the compiled one). A change re-reads the switch and its row.
                 {
@@ -1397,9 +1426,6 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                 if (m_configSvc && m_configSvc->isFresh()) {
                     m_freshConfig = true;
                     avpn::LaunchGuard::instance().onConfigApplied(); // «жива»: окно + свежий конфиг
-#if defined(Q_OS_WIN)
-                    emit canSelfUpdateChanged(); // AVPN (release 148): a fresh signed offer may have arrived
-#endif
                     QTimer::singleShot(0, this, [this] { maybeAutoUpdate(); });
                 }
 #ifdef Q_OS_IOS
@@ -1624,7 +1650,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         });
     });
 #endif
-#if defined(Q_OS_WIN)
+#if AVPN_WIN_SELF_UPDATE
     // AVPN (release 148): the launch recovery of a silent update runs only when THIS installation handed one
     // to the service (its durable record, written right before the hand-off - and a hand-off needs the server
     // switch on). No record = nothing of the update runs at start: no service question, no timers.
@@ -2085,15 +2111,23 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
         settings.setValue(key, current);
         settings.sync();
         const bool recorded = settings.status() == QSettings::NoError;
+        // The silent update closed the person's session itself: the start it makes afterwards brings the connection
+        // back even when the version is the same one (rolled back or refused).
+#if AVPN_WIN_SELF_UPDATE
+        const bool relaunched = avpn::WinUpdate::relaunchedByUpdate(winPendingRecord(settings), QDateTime::currentSecsSinceEpoch());
+#else
+        const bool relaunched = false;
+#endif
+        const bool transition = recorded && (previous.toString() != current || relaunched);
         // Known before the startup owner is chosen (CoreSignalHandlers::initAutoConnectHandler); the 1.2 s check below
         // still decides with the live engine and tunnel facts.
-        m_updateRestoreExpected = recorded && previous.toString() != current
+        m_updateRestoreExpected = transition
             && avpn::shouldRestoreAfterUpdate(previous, current, hadEngineSettings,
                                               avpn::TuningStore::flag(QStringLiteral("restore_after_update"), true),
-                                              settings.value(QStringLiteral("AvpnIntent/on"), false).toBool(), true, false);
-        QTimer::singleShot(1200, this, [this, previous, current, recorded, hadEngineSettings] {
+                                              settings.value(QStringLiteral("AvpnIntent/on"), false).toBool(), true, false, relaunched);
+        QTimer::singleShot(1200, this, [this, previous, current, transition, relaunched, hadEngineSettings] {
             bootstrap();
-            if (!recorded || previous.toString() == current)
+            if (!transition)
                 return;
             const bool switchOn = avpn::TuningStore::flag(QStringLiteral("restore_after_update"), true);
             const QSettings intent;
@@ -2104,7 +2138,7 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
                 && !activity.wantConnected && !activity.operationInFlight && !activity.preparingStart
                 && !activity.paused && !m_liveSessionPending;
             const bool tunnelPresent = activity.tunnel != ModeTunnel::Down && activity.tunnel != ModeTunnel::NotObserved;
-            if (avpn::shouldRestoreAfterUpdate(previous, current, hadEngineSettings, switchOn, intentOn, idle, tunnelPresent)
+            if (avpn::shouldRestoreAfterUpdate(previous, current, hadEngineSettings, switchOn, intentOn, idle, tunnelPresent, relaunched)
                 && !UplinkMonitor::winTunnelAdapterUp())
                 emit updateRestoreRequested(intent.value(QStringLiteral("AvpnIntent/serverId")).toString());
         });
@@ -2653,6 +2687,12 @@ void AvpnEngineQml::setAutoUpdate(bool on)
         m_selfUpdateTunnelCancel = true; // выключили тумблер — не попытка, не пауза
         m_selfUpdate->cancel();
     }
+#if AVPN_WIN_SELF_UPDATE
+    if (!on && selfUpdateBusy() && m_selfUpdateBackground) {
+        m_selfUpdateTunnelCancel = true; // switched off: neither an attempt nor a pause, as above
+        avpn::WinSelfUpdate::instance()->cancel();
+    }
+#endif
 }
 
 bool AvpnEngineQml::canRollback() const
@@ -2732,7 +2772,7 @@ void AvpnEngineQml::launchGuardFlushReport()
 // после неудачи, никогда — версию, с которой уже откатывались, и версию из blocked_versions.
 void AvpnEngineQml::maybeAutoUpdate()
 {
-#if defined(Q_OS_WIN)
+#if AVPN_WIN_SELF_UPDATE
     // AVPN (release 148): Windows installs silently only with a fresh signed offer (canSelfUpdate) and
     // never while the person wants the VPN (tunnelSteadyForUpdate's Windows branch), nor while an earlier
     // hand-off is not settled (no attempt is counted for it).
@@ -2804,7 +2844,7 @@ void AvpnEngineQml::maybeAutoUpdate()
 
 bool AvpnEngineQml::tunnelSteadyForUpdate() const
 {
-#if defined(Q_OS_WIN)
+#if AVPN_WIN_SELF_UPDATE
     // AVPN (release 148): the Windows installer stops the tunnel service first thing, so a background
     // install waits for the VPN to be off and wanted off (WinUpdatePolicy.h backgroundInstallAllowed).
     {
@@ -2903,7 +2943,7 @@ void AvpnEngineQml::startSelfUpdateInternal(bool background)
         startAndroidSelfUpdate();
     return;
 #endif
-#if defined(Q_OS_WIN)
+#if AVPN_WIN_SELF_UPDATE
     startWindowsSelfUpdate(background); // AVPN (release 148)
     return;
 #endif
@@ -3058,7 +3098,7 @@ void AvpnEngineQml::startAndroidSelfUpdate()
 }
 #endif
 
-#if defined(Q_OS_WIN)
+#if AVPN_WIN_SELF_UPDATE
 // ── AVPN (release 148): Windows silent self-update ──────────────────────────────────────────────
 // Design: ~/avpn-build/rel-147/plans/windows-selfupdate.md. The app downloads the installer named by
 // the fresh signed config and hands it to Tribe-service (which reads the caller from the pipe connection
@@ -3070,34 +3110,18 @@ void AvpnEngineQml::startAndroidSelfUpdate()
 // download link is opened only when the service refused or said the id was never committed; the record is
 // settled against the service's durable status - after the relaunch (winUpdateAfterLaunch) or, when the
 // runner's last word reaches this very process, at once (winUpdateApply); each state has its own outcome.
-namespace {
-const QString kWinPendingId = QStringLiteral("AvpnWinUpdate/pendingId");
-const QString kWinPendingTarget = QStringLiteral("AvpnWinUpdate/pendingTarget");
-const QString kWinPendingAt = QStringLiteral("AvpnWinUpdate/pendingAt");
-const QString kWinPendingBackground = QStringLiteral("AvpnWinUpdate/pendingBackground");
-
-avpn::WinUpdate::PendingRecord winPendingRecord(const QSettings &st)
-{
-    avpn::WinUpdate::PendingRecord rec;
-    rec.id = st.value(kWinPendingId).toString();
-    rec.target = st.value(kWinPendingTarget).toString();
-    rec.at = st.value(kWinPendingAt, 0).toLongLong();
-    rec.background = st.value(kWinPendingBackground, false).toBool();
-    return rec;
-}
-
-void winForgetPending(QSettings &st)
-{
-    for (const QString &key : {kWinPendingId, kWinPendingTarget, kWinPendingAt, kWinPendingBackground})
-        st.remove(key);
-}
-} // namespace
-
 bool AvpnEngineQml::canSelfUpdate() const
 {
     const QByteArray body = m_configSvc ? m_configSvc->freshSignedBody() : QByteArray();
     return avpn::WinUpdate::appEligible(!body.isEmpty(), avpn::WinUpdate::parseOffer(body), QStringLiteral(APP_VERSION),
                                         m_winUpdateRefused);
+}
+
+// The "update automatically" switch exists wherever this PC may install by itself, not only at the moment a
+// new version is offered. The server's switch off = no silent install = no switch.
+bool AvpnEngineQml::silentUpdateAvailable() const
+{
+    return featureEnabled(QString::fromLatin1(avpn::WinUpdate::kFeatureKey), false);
 }
 
 bool AvpnEngineQml::selfUpdateBusy() const
@@ -3123,9 +3147,13 @@ void AvpnEngineQml::startWindowsSelfUpdate(bool background)
     if (!m_winUpdateWired) {
         m_winUpdateWired = true;
         connect(up, &avpn::WinSelfUpdate::progress, this, [this](const QString &t) {
-            m_selfUpdateStage = t;
+            // Tapped with the VPN on: said before it happens, for as long as the update runs.
+            const QString text = !m_selfUpdateBackground && m_wantConnected
+                ? t + QLatin1Char(' ') + tr("Во время установки VPN отключится на минуту-две и включится снова.")
+                : t;
+            m_selfUpdateStage = text;
             emit selfUpdateChanged();
-            emit selfUpdateProgress(t);
+            emit selfUpdateProgress(text);
         });
         connect(up, &avpn::WinSelfUpdate::downloadProgress, this, [this](int pct) {
             if (m_selfUpdatePercent == pct)
@@ -3135,15 +3163,14 @@ void AvpnEngineQml::startWindowsSelfUpdate(bool background)
         });
         connect(up, &avpn::WinSelfUpdate::failed, this, [this, up](const QString &reason, int code) {
             const bool background = m_selfUpdateBackground;
-            const bool tunnelCancel = std::exchange(m_selfUpdateTunnelCancel, false);
             const avpn::WinUpdate::Code c = avpn::WinUpdate::Code(code);
+            const bool tunnelCancel = std::exchange(m_selfUpdateTunnelCancel, false) || c == avpn::WinUpdate::Code::VpnUp;
             m_selfUpdateBackground = false;
             m_selfUpdateStage.clear();
             m_selfUpdatePercent = -1;
             QSettings st;
             if (c != avpn::WinUpdate::Code::Unconfirmed) {
                 // The service refused or never committed: nothing will be installed, nothing to settle later.
-                st.remove(QStringLiteral("AvpnWinUpdate/reconnectTarget"));
                 winForgetPending(st);
             } // Unconfirmed: the durable record stays - the next start asks the service by its id
             if (avpn::WinUpdate::permanentRefusal(c) && !m_winUpdateRefused) {
@@ -3180,14 +3207,11 @@ void AvpnEngineQml::startWindowsSelfUpdate(bool background)
             m_selfUpdateStage.clear();
             m_selfUpdatePercent = -1;
             m_selfUpdateTarget.clear();
-            QSettings st;
-            st.remove(QStringLiteral("AvpnWinUpdate/reconnectTarget"));
-            st.sync();
             avpn::WinUpdate::Status status;
             status.state = avpn::WinUpdate::stateFromName(state);
             status.version = version;
             status.detail = detail;
-            winUpdateApply(winPendingRecord(st), /*answered=*/true, status);
+            winUpdateApply(winPendingRecord(QSettings()), /*answered=*/true, status);
             emit selfUpdateChanged();
         });
         connect(up, &avpn::WinSelfUpdate::committed, this, [this]() {
@@ -3251,82 +3275,45 @@ void AvpnEngineQml::startWindowsSelfUpdate(bool background)
         m_configSvc->fetchUpdateAuthorization(nonce, answer);
     };
     // The durable record of this hand-off, written before the commit request leaves the app.
-    rq.aboutToCommit = [this, target = offer.version, background](const QString &requestId) {
+    rq.aboutToCommit = [this, target = offer.version](const QString &requestId) {
         QSettings st;
         st.setValue(kWinPendingId, requestId);
         st.setValue(kWinPendingTarget, target);
         st.setValue(kWinPendingAt, QDateTime::currentSecsSinceEpoch());
-        st.setValue(kWinPendingBackground, background);
+        st.setValue(kWinPendingBackground, m_selfUpdateBackground);
         st.sync();
     };
-    if (background) {
-        rq.mayCommit = [this] {
-            const bool ok = tunnelSteadyForUpdate();
-            if (!ok)
-                m_selfUpdateTunnelCancel = true;
-            return ok;
-        };
-    } else {
-        // A tap installs even with the VPN on (the screen said it reconnects); the person's connect crosses
-        // the relaunch as a one-shot record (WinUpdatePolicy.h reconnectAfterUpdate).
-        rq.mayCommit = [this, target = offer.version] {
-            QSettings st;
-            if (m_wantConnected) {
-                st.setValue(QStringLiteral("AvpnWinUpdate/reconnectTarget"), target);
-                st.setValue(QStringLiteral("AvpnWinUpdate/reconnectAt"), QDateTime::currentSecsSinceEpoch());
-            } else {
-                st.remove(QStringLiteral("AvpnWinUpdate/reconnectTarget"));
-            }
-            st.sync();
-            return true;
-        };
-    }
+    // A tap installs even with the VPN on (the screen said it comes back); anything else waits until the
+    // VPN is off. Read when asked, not when the download began: a tap may join a running background one.
+    // The person's connection returns after the relaunch by RestoreAfterUpdate.h.
+    rq.asked = [this] { return !m_selfUpdateBackground; };
+    rq.mayCommit = [this] {
+        const bool ok = !m_selfUpdateBackground || tunnelSteadyForUpdate();
+        if (!ok)
+            m_selfUpdateTunnelCancel = true;
+        return ok;
+    };
     m_selfUpdateBackground = background;
     m_selfUpdateTunnelCancel = false;
     m_selfUpdateTarget = offer.version;
     m_selfUpdatePercent = -1;
-    m_selfUpdateStage = m_wantConnected && !background
-        ? tr("Скачиваем обновление. Во время установки VPN отключится на минуту-две и включится снова")
-        : tr("Скачиваем обновление…");
-    emit selfUpdateChanged();
-    up->start(rq);
+    up->start(rq); // its first progress() sets the stage text
 }
 
-// Once per launch and only with a durable hand-off record (the constructor checks it): the connect the
-// person had before a tapped update, their desktop shortcut (the SYSTEM-run installer cannot write it into
-// their profile), then the outcome of the hand-off by its id.
+// Once per launch and only with a durable hand-off record (the constructor checks it): the person's desktop
+// shortcut (the SYSTEM-run installer cannot write it into their profile), then the outcome of the hand-off by
+// its id. Their connection is brought back by the update-restore block of the constructor.
 void AvpnEngineQml::winUpdateAfterLaunch()
 {
     QSettings st;
     if (!avpn::WinUpdate::requestIdValid(winPendingRecord(st).id))
         return;
-    const QString target = st.value(QStringLiteral("AvpnWinUpdate/reconnectTarget")).toString();
-    const qint64 at = st.value(QStringLiteral("AvpnWinUpdate/reconnectAt"), 0).toLongLong();
-    st.remove(QStringLiteral("AvpnWinUpdate/reconnectTarget"));
-    st.remove(QStringLiteral("AvpnWinUpdate/reconnectAt"));
     const QString link = st.value(QStringLiteral("AvpnWinUpdate/desktopLink")).toString();
     st.remove(QStringLiteral("AvpnWinUpdate/desktopLink"));
     st.sync();
     if (!link.isEmpty() && !QFileInfo::exists(link)) {
         const bool made = QFile::link(QCoreApplication::applicationFilePath(), link); // a .lnk on Windows
         reliabilityEvent(QStringLiteral("selfupdate_win desktop_link restored=%1").arg(made ? 1 : 0));
-    }
-    if (avpn::WinUpdate::reconnectAfterUpdate(target, at, QDateTime::currentSecsSinceEpoch(), QStringLiteral(APP_VERSION))) {
-        // Wait for this process's service replica (at most 20 s), then the same Connect as the button.
-        auto *wait = new QTimer(this);
-        wait->setInterval(500);
-        auto polls = std::make_shared<int>(0);
-        connect(wait, &QTimer::timeout, this, [this, wait, polls]() {
-            const bool valid = IpcClient::interfaceValid();
-            if (!valid && ++*polls < 40)
-                return;
-            wait->stop();
-            wait->deleteLater();
-            reliabilityEvent(QStringLiteral("selfupdate_win reconnect %1").arg(valid ? QStringLiteral("started") : QStringLiteral("no_service")));
-            if (valid && !m_wantConnected)
-                start();
-        });
-        wait->start();
     }
     winUpdateSettle(0);
 }

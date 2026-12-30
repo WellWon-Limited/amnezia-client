@@ -2,6 +2,7 @@
 #include "tribe_update_win.h"
 
 #include "version.h"
+#include "xray.h"
 
 #include "../../client/core/serviceEngine/ConfigPubKey.h"
 #include "../../client/core/serviceEngine/WinUpdatePolicy.h"
@@ -18,6 +19,7 @@
 #include <QLocalSocket>
 #include <QProcess>
 #include <QRandomGenerator>
+#include <QThread>
 #include <QTimer>
 #include <QWinEventNotifier>
 
@@ -25,6 +27,10 @@
 
 #include <aclapi.h>
 #include <sddl.h>
+#include <shlobj.h>
+#include <softpub.h>
+#include <wincrypt.h>
+#include <wintrust.h>
 #include <winver.h>
 
 #include <iterator>
@@ -36,6 +42,10 @@ namespace avpn {
 namespace {
 
 using WinUpdate::Code;
+
+#ifndef TUNNEL_SERVICE_NAME
+#define TUNNEL_SERVICE_NAME L"AmneziaWGTunnel$TribeVPN" // client/platforms/windows/daemon/windowsdaemon.h
+#endif
 
 constexpr int kRequestReadMs = 15000; // a connection that has not sent its request by then is dropped
 constexpr int kMaxConnections = 8;    // at once; the app opens one at a time
@@ -54,6 +64,17 @@ QString windowsDir()
     wchar_t buf[MAX_PATH] = {};
     const UINT n = GetWindowsDirectoryW(buf, MAX_PATH);
     return (n > 0 && n < MAX_PATH) ? QString::fromWCharArray(buf, int(n)) : QStringLiteral("C:\\Windows");
+}
+
+// "" = unknown.
+QString programFilesDir()
+{
+    PWSTR path = nullptr;
+    QString out;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &path)) && path)
+        out = QString::fromWCharArray(path);
+    CoTaskMemFree(path);
+    return out;
 }
 
 // SYSTEM + Administrators full control, inherited by everything inside; protected (no ACE from the
@@ -303,11 +324,102 @@ QString fileVersionOf(const QString &path)
         .arg(HIWORD(info->dwFileVersionLS)).arg(LOWORD(info->dwFileVersionLS));
 }
 
+QString subjectPart(PCCERT_CONTEXT cert, const char *oid)
+{
+    wchar_t text[256] = {};
+    const DWORD n = CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, 0, const_cast<char *>(oid), text, DWORD(std::size(text)));
+    return n > 1 ? QString::fromWCharArray(text) : QString(); // n counts the terminator; 1 = no such part
+}
+
+// The Authenticode signer of a file, as the system verifies it (hash of the PE, chain to a root this PC
+// trusts for code signing, time stamp). WinUpdatePolicy.h publisherTrusted judges who it is. No
+// revocation request: the signed config names this very file and is the recall. A root this PC has not
+// used yet is fetched by the system from Windows Update; without it the verdict is "not verified".
+WinUpdate::Publisher publisherOf(const QString &path)
+{
+    WinUpdate::Publisher out;
+    const std::wstring p = QDir::toNativeSeparators(path).toStdWString();
+    WINTRUST_FILE_INFO file = {};
+    file.cbStruct = sizeof(file);
+    file.pcwszFilePath = p.c_str();
+    WINTRUST_DATA data = {};
+    data.cbStruct = sizeof(data);
+    data.dwUIChoice = WTD_UI_NONE;
+    data.fdwRevocationChecks = WTD_REVOKE_NONE;
+    data.dwUnionChoice = WTD_CHOICE_FILE;
+    data.pFile = &file;
+    data.dwStateAction = WTD_STATEACTION_VERIFY;
+    data.dwProvFlags = WTD_REVOCATION_CHECK_NONE;
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    const HWND noWindow = static_cast<HWND>(INVALID_HANDLE_VALUE);
+    if (WinVerifyTrust(noWindow, &action, &data) == ERROR_SUCCESS) {
+        CRYPT_PROVIDER_DATA *provider = WTHelperProvDataFromStateData(data.hWVTStateData);
+        CRYPT_PROVIDER_SGNR *signer = provider ? WTHelperGetProvSignerFromChain(provider, 0, FALSE, 0) : nullptr;
+        CRYPT_PROVIDER_CERT *cert = signer ? WTHelperGetProvCertFromChain(signer, 0) : nullptr;
+        if (cert && cert->pCert) {
+            out.verified = true;
+            out.commonName = subjectPart(cert->pCert, szOID_COMMON_NAME);
+            out.organization = subjectPart(cert->pCert, szOID_ORGANIZATION_NAME);
+            out.country = subjectPart(cert->pCert, szOID_COUNTRY_NAME);
+        }
+    }
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(noWindow, &action, &data);
+    return out;
+}
+
+// A tunnel of ours is up (or on its way up) right now: the AmneziaWG tunnel service, or this service's
+// own Xray session.
+bool vpnUp()
+{
+    bool up = Xray::getInstance().runtimeStatus(QString()).value(QStringLiteral("running")).toBool();
+    if (SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)) {
+        if (SC_HANDLE service = OpenServiceW(scm, TUNNEL_SERVICE_NAME, SERVICE_QUERY_STATUS)) {
+            SERVICE_STATUS status = {};
+            if (QueryServiceStatus(service, &status) && status.dwCurrentState != SERVICE_STOPPED)
+                up = true;
+            CloseServiceHandle(service);
+        }
+        CloseServiceHandle(scm);
+    }
+    return up;
+}
+
+// The runner of an earlier update is still at work (it relaunches the app before it cleans up): it
+// holds its lock file open for as long as its process lives.
+bool runnerActive(const QString &root)
+{
+    const std::wstring p = (root + QLatin1Char('\\') + QLatin1String(WinUpdate::kRunnerLockFile)).toStdWString();
+    const HANDLE h = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return GetLastError() == ERROR_SHARING_VIOLATION;
+    CloseHandle(h);
+    return false;
+}
+
+// Waits for the runner to claim the request (WinUpdatePolicy.h invariant 11). false = it did not and now
+// cannot: the permission was taken back by the same rename the runner would have made.
+bool runnerClaimed(const QString &root)
+{
+    const auto nameOf = [&root](const char *name) { return (root + QLatin1Char('\\') + QLatin1String(name)).toStdWString(); };
+    const std::wstring go = nameOf(WinUpdate::kGoFile), started = nameOf(WinUpdate::kStartedFile), revoked = nameOf(WinUpdate::kRevokedFile);
+    const ULONGLONG until = GetTickCount64() + ULONGLONG(WinUpdate::kRunnerClaimMs);
+    while (GetTickCount64() < until) {
+        if (GetFileAttributesW(started.c_str()) != INVALID_FILE_ATTRIBUTES)
+            return true;
+        QThread::msleep(200);
+    }
+    // Anything but a rename that worked leaves the request with the runner: its status is then asked by id.
+    return !MoveFileExW(go.c_str(), revoked.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 // What this service sees of its own installation right now (WinUpdatePolicy.h installationHealthy).
 WinUpdate::InstallFacts installFacts(const QString &installDir)
 {
     WinUpdate::InstallFacts f;
     const QString app = installDir + QLatin1Char('\\') + QLatin1String(WinUpdate::kAppExe);
+    const QString standard = programFilesDir();
+    f.standardDir = !standard.isEmpty() && installDir.compare(standard + QStringLiteral("\\TribeVPN"), Qt::CaseInsensitive) == 0;
     f.appExe = QFileInfo(app).isFile();
     f.serviceExe = QFileInfo(installDir + QLatin1Char('\\') + QLatin1String(WinUpdate::kServiceExe)).isFile();
     f.maintenanceTool = QFileInfo(installDir + QLatin1Char('\\') + QLatin1String(WinUpdate::kMaintenanceExe)).isFile();
@@ -689,6 +801,8 @@ WinUpdate::Code TribeUpdateHost::stage(const WinUpdate::Request &rq, QLocalSocke
                               && last.stagedAt == prev.stagedAt;
         if (WinUpdate::stageBusy(prevAt, now) && !finished)
             return answer(Code::Busy, QStringLiteral("a stage is in progress"));
+        if (runnerActive(root))
+            return answer(Code::Busy, QStringLiteral("the runner of the last update is still at work"));
     }
     // This request takes the place of a pending one (the caller is this installation's app).
     endChallenge(QStringLiteral("a newer request took its place"));
@@ -754,6 +868,13 @@ WinUpdate::Code TribeUpdateHost::stage(const WinUpdate::Request &rq, QLocalSocke
         if (!WinUpdate::sha256Equal(got, offer.sha256)) {
             QFile::remove(copy);
             return answer(Code::HashMismatch, QStringLiteral("sha256 %1, signed %2").arg(got, offer.sha256));
+        }
+        // ... and it is signed by us (the second anchor: invariant 9).
+        const WinUpdate::Publisher publisher = publisherOf(copy);
+        if (!WinUpdate::publisherTrusted(publisher)) {
+            QFile::remove(copy);
+            return answer(Code::Publisher, QStringLiteral("signature verified %1, signer CN=%2 O=%3 C=%4")
+                                               .arg(publisher.verified ? 1 : 0).arg(publisher.commonName, publisher.organization, publisher.country));
         }
     }
 
@@ -831,6 +952,10 @@ WinUpdate::Code TribeUpdateHost::commit(const WinUpdate::Request &rq, QLocalSock
         QFile::remove(copy);
         return answer(verdict, QStringLiteral("authorization"));
     }
+    if (WinUpdate::vpnForbidsCommit(rq.asked, vpnUp())) {
+        QFile::remove(copy);
+        return answer(Code::VpnUp, QStringLiteral("a tunnel is up and nobody asked for the update"));
+    }
 
     // Commit. The last request's result goes first (the runner reads result.txt as the state of the
     // stage it finds), then stage.json makes this one committed; it is taken back if the task cannot
@@ -843,7 +968,10 @@ WinUpdate::Code TribeUpdateHost::commit(const WinUpdate::Request &rq, QLocalSock
     const WinUpdate::Offer authorized = WinUpdate::parseOffer(rq.body);
     stageJson.insert(QStringLiteral("stagedAt"), QDateTime::currentSecsSinceEpoch());
     stageJson.insert(QStringLiteral("issuedAt"), authorized.issuedAt); // the server's clock at its answer: for the record
-    if (!writeFileDurable(stageFile, QJsonDocument(stageJson).toJson(QJsonDocument::Compact))) {
+    // The permission the runner claims by renaming it; then the record.
+    const QString goFile = root + QLatin1Char('\\') + QLatin1String(WinUpdate::kGoFile);
+    if (!writeFileDurable(goFile, rq.id.toLatin1()) || !writeFileDurable(stageFile, QJsonDocument(stageJson).toJson(QJsonDocument::Compact))) {
+        QFile::remove(goFile);
         QFile::remove(copy);
         return answer(Code::FileError, QStringLiteral("stage record"));
     }
@@ -859,9 +987,19 @@ WinUpdate::Code TribeUpdateHost::commit(const WinUpdate::Request &rq, QLocalSock
             runTool(schtasks, {QStringLiteral("/Delete"), QStringLiteral("/TN"), task, QStringLiteral("/F")});
     }
     if (rc != 0) {
+        QFile::remove(goFile);
         QFile::remove(stageFile);
         QFile::remove(copy);
         return answer(Code::TaskError, QStringLiteral("task %1: %2").arg(rc).arg(out));
+    }
+    // "Committed" is said only for a runner that is really there. A PC that does not let it start (a policy
+    // against PowerShell scripts, say) ends here with nothing touched and the app still open.
+    if (!runnerClaimed(root)) {
+        runTool(schtasks, {QStringLiteral("/End"), QStringLiteral("/TN"), task});
+        runTool(schtasks, {QStringLiteral("/Delete"), QStringLiteral("/TN"), task, QStringLiteral("/F")});
+        QFile::remove(stageFile);
+        QFile::remove(copy);
+        return answer(Code::TaskError, QStringLiteral("the runner did not start"));
     }
     return answer(Code::Staged, QStringLiteral("%1 -> %2 for %3").arg(QStringLiteral(APP_VERSION), taken.offer.version, peer.sid));
 }

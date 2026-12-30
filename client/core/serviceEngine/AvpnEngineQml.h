@@ -53,7 +53,14 @@ class QNetworkAccessManager;
 
 namespace avpn {
 
-#if defined(Q_OS_WIN)
+// AVPN: the Windows silent self-update exists in the Windows 10/11 build only. The Windows 7 line keeps the
+// download link: its installer is another file and its PowerShell cannot run the update runner.
+#if defined(Q_OS_WIN) && !defined(AVPN_WIN7)
+#define AVPN_WIN_SELF_UPDATE 1
+#else
+#define AVPN_WIN_SELF_UPDATE 0
+#endif
+#if AVPN_WIN_SELF_UPDATE
 namespace WinUpdate { // AVPN (Windows silent self-update): WinUpdatePolicy.h
 struct PendingRecord;
 struct Status;
@@ -284,6 +291,9 @@ class AvpnEngineQml : public QObject {
     // AVPN (release 148): on Windows it depends on the fresh signed config and on the service's answer,
     // so it notifies (other platforms never emit canSelfUpdateChanged: unchanged for them).
     Q_PROPERTY(bool canSelfUpdate READ canSelfUpdate NOTIFY canSelfUpdateChanged)
+    // AVPN: this build may install new versions without asking, so it has the "update automatically" switch
+    // (macOS: always; Windows: while the server's switch is on).
+    Q_PROPERTY(bool silentUpdateAvailable READ silentUpdateAvailable NOTIFY canSelfUpdateChanged)
     // AVPN (self-update v2, реш. владельца 2026-09-22): тихая установка рекомендованной версии
     // при выключенном туннеле (тумблер, default ON; QSettings AvpnSettings/autoUpdate), ход
     // установки для UI (стадия + процент скачивания), отозванная сервером текущая версия
@@ -544,16 +554,21 @@ public:
     Q_INVOKABLE QString configUrl(const QString &key, const QString &def) const;
     int     updateState() const { return m_updateState; }
     QString storeUrl() const;
-#if defined(Q_OS_ANDROID) || defined(Q_OS_WIN)
+#if defined(Q_OS_ANDROID) || AVPN_WIN_SELF_UPDATE
     // AVPN (2026-11-16): the site APK (oss flavor) updates itself; Play builds go to the store.
     // AVPN (release 148): Windows - only with a fresh signed offer (WinUpdatePolicy.h appEligible).
     bool canSelfUpdate() const;
 #else
     bool canSelfUpdate() const { return avpn::SelfUpdate::isSupported(); }
 #endif
+#if AVPN_WIN_SELF_UPDATE
+    bool silentUpdateAvailable() const;
+#else
+    bool silentUpdateAvailable() const { return avpn::SelfUpdate::isSupported(); }
+#endif
     bool autoUpdate() const;
     Q_INVOKABLE void setAutoUpdate(bool on);
-#if defined(Q_OS_ANDROID) || defined(Q_OS_WIN)
+#if defined(Q_OS_ANDROID) || AVPN_WIN_SELF_UPDATE
     bool selfUpdateBusy() const;
 #else
     bool selfUpdateBusy() const { return m_selfUpdate && m_selfUpdate->running(); }
@@ -1888,10 +1903,10 @@ private:
     void    startAndroidSelfUpdate();          // AVPN (2026-11-16): site APK, always on the person's tap
     bool    m_androidUpdateWired = false;
 #endif
-#if defined(Q_OS_WIN)
+#if AVPN_WIN_SELF_UPDATE
     // AVPN (release 148): silent self-update through the service (platforms/windows/avpn_selfupdate_win.cpp).
     void    startWindowsSelfUpdate(bool background);
-    void    winUpdateAfterLaunch();            // only with a durable hand-off record: reconnect, desktop shortcut
+    void    winUpdateAfterLaunch();            // only with a durable hand-off record: the desktop shortcut
     void    winUpdateSettle(int round);        // ... and the outcome of that hand-off by its request id
     void    winUpdateApply(const avpn::WinUpdate::PendingRecord &rec, bool answered,
                            const avpn::WinUpdate::Status &status); // each final state's own outcome

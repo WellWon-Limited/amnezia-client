@@ -173,7 +173,7 @@ CheckInstalledFresh 'после установки из TribeVPN.exe'
 
 # Silent self-update (release 148): the same path Tribe-service starts - the one-shot SYSTEM task runs
 # deploy/tribe/tribe-update-runner.ps1 in session 0 over the installed published version. The service's
-# own checks (signature, hash of its copy) are unit-tested on the Mac (WinUpdatePolicy.h); here the stage
+# half (pipe, caller, signatures, challenge) runs in windows-update-e2e.ps1; here the stage
 # is written the way tribe_update_win.cpp writes it, then the real task, runner and installer run as SYSTEM.
 $stageRoot = Join-Path $env:SystemRoot 'System32\config\systemprofile\AppData\Local\TribeVPN\update'
 $runnerSrc = Join-Path $PSScriptRoot 'tribe-update-runner.ps1'
@@ -195,6 +195,7 @@ function WaitRunner($label, [string[]]$pending = @('installing'), [int]$cycles =
         if ($status -and ($pending -notcontains $status)) { break }
     }
     Start-Sleep -Seconds 25  # the runner relaunches, cleans up and settles its task after writing the result
+    for ($i = 0; $i -lt 12 -and (Get-ScheduledTask -TaskPath '\TribeVPN\' -TaskName 'Update' -ErrorAction SilentlyContinue | Where-Object { $_.State -eq 'Running' }); $i++) { Start-Sleep -Seconds 5 }
     Write-Host "${label}: result = $(if (Test-Path $result) { (Get-Content $result -Raw).Trim() })"
     if (Test-Path (Join-Path $stageRoot 'runner.log')) { Get-Content (Join-Path $stageRoot 'runner.log') | Out-Host }
     $s0 = @(Get-Process -Name AmneziaVPN -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq 0 })
@@ -226,6 +227,7 @@ function RunSilentUpdate($label, $file, $version, [switch]$SimulateFailure, [swi
     $stage = @{ requestId = $script:requestId; version = (Marketing $version); sha256 = $sha;
                 guiPid = 0; userSid = ''; sessionId = 0; stagedAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); installDir = $installDir }
     ($stage | ConvertTo-Json -Compress) | Set-Content (Join-Path $stageRoot 'stage.json') -Encoding ascii
+    Set-Content (Join-Path $stageRoot 'go') $script:requestId -Encoding ascii   # the service's permission, claimed by the runner
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $runner = Join-Path $stageRoot 'runner.ps1'
     $taskArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$runner&quot; -StageDir &quot;$stageRoot&quot;"

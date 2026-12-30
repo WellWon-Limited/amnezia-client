@@ -81,6 +81,54 @@
     </message>
 </context>
 <context>
+    <name>AvpnWinUpdate</name>
+    <message>
+        <location filename="../../core/serviceEngine/WinUpdatePolicy.h" line="+1175"/>
+        <source>Скачанный файл повреждён — установка отменена.</source>
+        <translation>The downloaded file is damaged, so nothing was installed.</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>У вас уже последняя версия.</source>
+        <translation>You already have the latest version.</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Обновление уже устанавливается. Подождите пару минут.</source>
+        <translation>The update is already being installed. Please wait a couple of minutes.</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Не удалось скачать обновление. Открываем страницу загрузки.</source>
+        <translation>Could not download the update. Opening the download page.</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Не хватило места или доступа для обновления. Открываем страницу загрузки.</source>
+        <translation>Not enough space or access for the update. Opening the download page.</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Служба Tribe не ответила — возможно, обновление уже устанавливается. Подождите пару минут и не запускайте установщик вручную.</source>
+        <translation>The Tribe service did not answer; the update may already be installing. Wait a couple of minutes and do not run the installer yourself.</translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>Обновить автоматически не получилось. Открываем страницу загрузки.</source>
+        <translation>The automatic update did not work. Opening the download page.</translation>
+    </message>
+    <message>
+        <location line="+17"/>
+        <source>Версия %1 не установилась — вернули %2. Скачайте установщик с сайта.</source>
+        <translation>Version %1 could not be installed, so %2 was restored. Download the installer from the website.</translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <source>Версия %1 не установилась. Скачайте установщик с сайта.</source>
+        <translation>Version %1 could not be installed. Download the installer from the website.</translation>
+    </message>
+</context>
+<context>
     <name>ChatBubble</name>
     <message>
         <location filename="../../ui/qml/Tribe/components/ChatBubble.qml" line="+152"/>
@@ -103,22 +151,22 @@
         <translation>%1 — update the app</translation>
     </message>
     <message>
-        <location line="+70"/>
+        <location line="+74"/>
         <source>Не отправлено</source>
         <translation>Not sent</translation>
     </message>
     <message>
-        <location line="+7"/>
+        <location line="+11"/>
         <source>Повторить</source>
         <translation>Retry</translation>
     </message>
     <message>
-        <location line="+14"/>
+        <location line="+17"/>
         <source>Убрать</source>
         <translation>Discard</translation>
     </message>
     <message>
-        <location line="-175"/>
+        <location line="-186"/>
         <location line="+92"/>
         <location line="+45"/>
         <source>отправка…</source>
@@ -141,12 +189,12 @@
         <location filename="../../ui/qml/Tribe/Pages/PageAccountTribe.qml" line="+142"/>
         <location line="+7"/>
         <location line="+257"/>
-        <location line="+986"/>
+        <location line="+988"/>
         <source>Движок недоступен — обновите приложение</source>
         <translation>Engine unavailable — update the app</translation>
     </message>
     <message>
-        <location line="-1236"/>
+        <location line="-1238"/>
         <location line="+12"/>
         <location line="+20"/>
         <source>Проверяем…</source>
@@ -175,13 +223,13 @@
     </message>
     <message>
         <location line="-3"/>
-        <location line="+300"/>
+        <location line="+302"/>
         <source>Истекла</source>
         <translation>Expired</translation>
     </message>
     <message>
-        <location line="-278"/>
-        <location line="+959"/>
+        <location line="-280"/>
+        <location line="+961"/>
         <source>Устройство</source>
         <translation>Device</translation>
     </message>
@@ -227,13 +275,13 @@
         <translation>Manage subscription</translation>
     </message>
     <message>
-        <location line="-503"/>
-        <location line="+544"/>
+        <location line="-505"/>
+        <location line="+546"/>
         <source>Введите код активации</source>
         <translation>Enter activation code</translation>
     </message>
     <message>
-        <location line="-531"/>
+        <location line="-533"/>
         <location line="+240"/>
         <source>Переносим доступ на это устройство…</source>
         <translation>Transferring access to this device…</translation>
@@ -265,7 +313,7 @@
         <translation>The new device is activated. This device is disconnected — to get access back, activate a new code or transfer access back.</translation>
     </message>
     <message>
-        <location line="+67"/>
+        <location line="+69"/>
         <source>СТАТУС ДОСТУПА</source>
         <translation>ACCESS STATUS</translation>
     </message>
@@ -366,7 +414,7 @@
         <translation>Create a one-time link and open it on another device. This device will be disconnected automatically.</translation>
     </message>
     <message>
-        <location line="-734"/>
+        <location line="-736"/>
         <source>Нет данных</source>
         <translation>No data</translation>
     </message>
@@ -382,7 +430,7 @@
         <translation>Transfer temporarily unavailable</translation>
     </message>
     <message>
-        <location line="+186"/>
+        <location line="+188"/>
         <source>ID: %1</source>
         <translation>ID: %1</translation>
     </message>
@@ -1099,7 +1147,7 @@
         <translation>∞</translation>
     </message>
     <message>
-        <location line="+93"/>
+        <location line="+119"/>
         <source>Серверы сервиса запускаются — пробный доступ появится в ближайшем обновлении, аккаунт не нужен</source>
         <translation>Our servers are starting up — trial access will arrive in an upcoming update, no account needed</translation>
     </message>
@@ -1154,7 +1202,7 @@
         <translation>Access activated on this device</translation>
     </message>
     <message>
-        <location line="+364"/>
+        <location line="+378"/>
         <source>Доступ к сайтам РФ</source>
         <translation>Access to Russian sites</translation>
     </message>
@@ -1174,7 +1222,7 @@
         <translation>Tired of turning the VPN off?</translation>
     </message>
     <message>
-        <location line="+17"/>
+        <location line="+15"/>
         <source>Сайты РФ сейчас не открываются</source>
         <translation>Russian sites are not opening right now</translation>
     </message>
@@ -1194,18 +1242,18 @@
         <translation>Access to Russian sites — available on the Premium plan</translation>
     </message>
     <message>
-        <location line="+209"/>
+        <location line="+220"/>
         <source>Нет сети — подключимся, когда она появится</source>
         <translation>No network — we will connect when it is back</translation>
     </message>
     <message>
         <location line="+1"/>
-        <location line="+520"/>
+        <location line="+531"/>
         <source>Проверяем трафик…</source>
         <translation>Checking traffic…</translation>
     </message>
     <message>
-        <location line="-518"/>
+        <location line="-529"/>
         <source>Трафик шёл мимо VPN — пробуем другой путь</source>
         <translation>Traffic went around the VPN — trying another route</translation>
     </message>
@@ -1221,12 +1269,12 @@
     </message>
     <message>
         <location line="+3"/>
-        <location line="+511"/>
+        <location line="+522"/>
         <source>Отключаемся…</source>
         <translation>Disconnecting…</translation>
     </message>
     <message>
-        <location line="-510"/>
+        <location line="-521"/>
         <source>Проверяем…</source>
         <translation>Checking…</translation>
     </message>
@@ -1246,7 +1294,7 @@
         <translation>Connected, but traffic is not getting through</translation>
     </message>
     <message>
-        <location line="-943"/>
+        <location line="-992"/>
         <source>обещанный день до %1 в %2</source>
         <translation>promised day until %1 at %2</translation>
     </message>
@@ -1276,12 +1324,12 @@
         <translation>Access ended on %1 at %2</translation>
     </message>
     <message>
-        <location line="+246"/>
+        <location line="+272"/>
         <source>Прошлый обещанный день ещё не оплачен</source>
         <translation>The previous promised day is not paid yet</translation>
     </message>
     <message>
-        <location line="-153"/>
+        <location line="-179"/>
         <source>Нет связи</source>
         <translation>No connection</translation>
     </message>
@@ -1296,7 +1344,7 @@
         <translation>Loading…</translation>
     </message>
     <message>
-        <location line="+583"/>
+        <location line="+621"/>
         <source>Российские приложения — напрямую, сайты РФ — через VPN.</source>
         <translation>Russian apps connect directly; Russian sites go through the VPN.</translation>
     </message>
@@ -1306,7 +1354,7 @@
         <translation>Russian sites work even with the VPN on</translation>
     </message>
     <message>
-        <location line="+235"/>
+        <location line="+246"/>
         <source>Ищем рабочий сервер — пробуем %1 из %2</source>
         <translation>Looking for a working server — trying %1 of %2</translation>
     </message>
@@ -1321,7 +1369,7 @@
         <translation>Connect — tap the button above</translation>
     </message>
     <message>
-        <location line="+250"/>
+        <location line="+266"/>
         <source>ONLINE</source>
         <translation>ONLINE</translation>
     </message>
@@ -1331,17 +1379,17 @@
         <translation>Open the Scanner - find a working server</translation>
     </message>
     <message>
-        <location line="-1092"/>
+        <location line="-1157"/>
         <source>Доступ закончился в %1 — VPN до %2, %3</source>
         <translation>Access ended at %1 — VPN until %2, %3</translation>
     </message>
     <message>
-        <location line="+1122"/>
+        <location line="+1187"/>
         <source>Сервер</source>
         <translation>Server</translation>
     </message>
     <message>
-        <location line="+40"/>
+        <location line="+41"/>
         <source>Xray Reality</source>
         <translation>Xray Reality</translation>
     </message>
@@ -1361,7 +1409,7 @@
         <translation>Amnezia</translation>
     </message>
     <message>
-        <location line="-42"/>
+        <location line="-43"/>
         <source>Нет связи с Tribe</source>
         <translation>No connection to Tribe</translation>
     </message>
@@ -1386,17 +1434,18 @@
         <translation>One moment…</translation>
     </message>
     <message>
-        <location line="-118"/>
+        <location line="-165"/>
+        <location line="+47"/>
         <source> мс</source>
         <translation> ms</translation>
     </message>
     <message>
-        <location line="+145"/>
+        <location line="+142"/>
         <source>%1 в этой сети не отвечает</source>
         <translation>%1 is not responding on this network</translation>
     </message>
     <message>
-        <location line="+47"/>
+        <location line="+45"/>
         <source>Российский сервер: доступность сервисов — как внутри РФ</source>
         <translation>Russian server: service availability matches what you get inside Russia</translation>
     </message>
@@ -1421,17 +1470,17 @@
         <translation>Renew access</translation>
     </message>
     <message>
-        <location line="-146"/>
+        <location line="-140"/>
         <source>в этой сети не отвечает</source>
         <translation>not responding on this network</translation>
     </message>
     <message>
-        <location line="-11"/>
+        <location line="-12"/>
         <source>Сервис подберёт быстрейший узел</source>
         <translation>The service picks the fastest node</translation>
     </message>
     <message>
-        <location line="+231"/>
+        <location line="+226"/>
         <location line="+4"/>
         <source>Заменить сервер</source>
         <translation>Change server</translation>
@@ -1442,8 +1491,8 @@
         <translation>Installing…</translation>
     </message>
     <message>
-        <location line="-510"/>
-        <location line="+511"/>
+        <location line="-521"/>
+        <location line="+522"/>
         <source>Подключаемся…</source>
         <translation>Connecting…</translation>
     </message>
@@ -1585,17 +1634,17 @@
         <translation>Open support chat</translation>
     </message>
     <message>
-        <location line="+93"/>
+        <location line="+92"/>
         <source>Уведомления</source>
         <translation>Notifications</translation>
     </message>
     <message>
-        <location line="+119"/>
+        <location line="+114"/>
         <source>+%1 дней</source>
         <translation>+%1 days</translation>
     </message>
     <message>
-        <location line="+71"/>
+        <location line="+67"/>
         <source>Прочитал</source>
         <translation>Got it</translation>
     </message>
@@ -1608,7 +1657,7 @@
         <translation>Notifications</translation>
     </message>
     <message>
-        <location line="+55"/>
+        <location line="+53"/>
         <source>Все</source>
         <translation>All</translation>
     </message>
@@ -1618,7 +1667,7 @@
         <translation>Unread</translation>
     </message>
     <message>
-        <location line="+68"/>
+        <location line="+66"/>
         <source>СЕГОДНЯ</source>
         <translation>TODAY</translation>
     </message>
@@ -2002,12 +2051,12 @@ A gift for every friend!</translation>
     </message>
     <message>
         <location line="+9"/>
-        <location line="+506"/>
+        <location line="+508"/>
         <source>Фото или видео</source>
         <translation>Photo or video</translation>
     </message>
     <message>
-        <location line="-505"/>
+        <location line="-507"/>
         <source>Фото и видео</source>
         <translation>Photos and videos</translation>
     </message>
@@ -2049,12 +2098,12 @@ You can attach a photo or video.</translation>
         <translation>Loading conversation…</translation>
     </message>
     <message>
-        <location line="+117"/>
+        <location line="+118"/>
         <source>Сообщение…</source>
         <translation>Message…</translation>
     </message>
     <message>
-        <location line="+77"/>
+        <location line="+78"/>
         <source>Готовим медиа…</source>
         <translation>Preparing media…</translation>
     </message>
@@ -3140,7 +3189,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>TribeHeader</name>
     <message>
-        <location filename="../../ui/qml/Tribe/components/TribeHeader.qml" line="+39"/>
+        <location filename="../../ui/qml/Tribe/components/TribeHeader.qml" line="+40"/>
         <source>Назад</source>
         <translation>Back</translation>
     </message>
@@ -3537,7 +3586,12 @@ You can attach a photo or video.</translation>
         <translation>Update automatically</translation>
     </message>
     <message>
-        <location line="+9"/>
+        <location line="+11"/>
+        <source>Ставим новую версию сами, когда VPN выключен. Если что-то пойдёт не так — вернём прежнюю.</source>
+        <translation>We install the new version ourselves while the VPN is off. If something goes wrong, we restore the previous one.</translation>
+    </message>
+    <message>
+        <location line="+1"/>
         <source>Ставим новую версию сами, VPN выключать не нужно. Если что-то пойдёт не так — вернём прежнюю.</source>
         <translation>We install new versions ourselves, no need to turn off the VPN. If something goes wrong, we will restore the previous one.</translation>
     </message>
@@ -3578,7 +3632,7 @@ You can attach a photo or video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5390"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5863"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Label «%1» — measurement WITHOUT our tunnel. Turn off Tribe VPN first.</translation>
     </message>
@@ -3588,7 +3642,7 @@ You can attach a photo or video.</translation>
         <translation>Sweep: node pool is empty — refresh your subscription</translation>
     </message>
     <message>
-        <location line="+141"/>
+        <location line="+157"/>
         <source>восстановление…</source>
         <translation>recovering…</translation>
     </message>
@@ -3638,12 +3692,12 @@ You can attach a photo or video.</translation>
         <translation>cycle 1/%1 · disconnecting…</translation>
     </message>
     <message>
-        <location line="+45"/>
+        <location line="+53"/>
         <source>цикл %1/%2 · подключение…</source>
         <translation>cycle %1/%2 · connecting…</translation>
     </message>
     <message>
-        <location line="+17"/>
+        <location line="+21"/>
         <source>цикл %1/%2 · рукопожатие…</source>
         <translation>cycle %1/%2 · handshake…</translation>
     </message>
@@ -3658,7 +3712,7 @@ You can attach a photo or video.</translation>
         <translation>cycle %1/%2 · disconnecting…</translation>
     </message>
     <message>
-        <location line="+34"/>
+        <location line="+38"/>
         <source>Тест коннекта прерван: %1</source>
         <translation>Connect test interrupted: %1</translation>
     </message>
@@ -3678,7 +3732,7 @@ You can attach a photo or video.</translation>
         <translation>Report sent to developer ✓</translation>
     </message>
     <message>
-        <location line="-3613"/>
+        <location line="-3967"/>
         <source>Предыдущей версии для возврата нет</source>
         <translation>There is no previous version to go back to</translation>
     </message>
@@ -3693,13 +3747,13 @@ You can attach a photo or video.</translation>
         <translation>Restoring the previous version…</translation>
     </message>
     <message>
-        <location line="+163"/>
-        <location line="+5197"/>
+        <location line="+181"/>
+        <location line="+5666"/>
         <source>Готово, перезапускаем приложение…</source>
         <translation>Done, restarting the app…</translation>
     </message>
     <message>
-        <location line="-5177"/>
+        <location line="-5642"/>
         <source>Обновление внутри приложения тут недоступно</source>
         <translation>In-app updates are not available here</translation>
     </message>
@@ -3734,7 +3788,17 @@ You can attach a photo or video.</translation>
         <translation>Downloading the update…</translation>
     </message>
     <message>
-        <location line="+518"/>
+        <location line="+59"/>
+        <source>Во время установки VPN отключится на минуту-две и включится снова.</source>
+        <translation>During installation the VPN will turn off for a minute or two and then turn on again.</translation>
+    </message>
+    <message>
+        <location line="+74"/>
+        <source>Устанавливаем — Tribe откроется сам через минуту-две…</source>
+        <translation>Installing. Tribe will reopen by itself in a minute or two…</translation>
+    </message>
+    <message>
+        <location line="+660"/>
         <source>Текущий сервер</source>
         <translation>Current server</translation>
     </message>
@@ -3774,12 +3838,12 @@ You can attach a photo or video.</translation>
         <translation>“%1” recently did not work on this network — connected via “%2”</translation>
     </message>
     <message>
-        <location line="+32"/>
+        <location line="+33"/>
         <source>Пока не нашли рабочий сервер в этой сети — продолжаем искать, VPN включится сам</source>
         <translation>No working server found on this network yet — still searching, the VPN will turn on by itself</translation>
     </message>
     <message>
-        <location line="+25"/>
+        <location line="+36"/>
         <source>Выбранный сервер сейчас не работает в этой сети — выберите другой или «Авто»</source>
         <translation>The selected server does not work on this network right now — choose another one or “Auto”</translation>
     </message>
@@ -3790,12 +3854,12 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+1"/>
-        <location line="+4564"/>
+        <location line="+4858"/>
         <source>В выбранном режиме нет ни одного сервера — включите режим «Авто»</source>
         <translation>There is no server in the selected mode — switch to “Auto”</translation>
     </message>
     <message>
-        <location line="-4561"/>
+        <location line="-4855"/>
         <source>Нет сети — подключитесь, когда она появится</source>
         <translation>No network — connect when it is back</translation>
     </message>
@@ -3810,7 +3874,7 @@ You can attach a photo or video.</translation>
         <translation>No working server was found on this network — check the network and try again</translation>
     </message>
     <message>
-        <location line="+709"/>
+        <location line="+722"/>
         <source>Отправляем…</source>
         <translation>Sending…</translation>
     </message>
@@ -3825,7 +3889,7 @@ You can attach a photo or video.</translation>
         <translation>Recording, sent at %1</translation>
     </message>
     <message>
-        <location line="+1184"/>
+        <location line="+1216"/>
         <source>Этот отчёт уже доставлен</source>
         <translation>This report has already been delivered</translation>
     </message>
@@ -3851,17 +3915,17 @@ You can attach a photo or video.</translation>
     </message>
     <message>
         <location line="+173"/>
-        <location line="+59"/>
+        <location line="+63"/>
         <source>этап 1/3 · тест коннекта…</source>
         <translation>stage 1/3 · connect test…</translation>
     </message>
     <message>
-        <location line="-55"/>
+        <location line="-59"/>
         <source>этап 1/3 · подключаю Tribe…</source>
         <translation>stage 1/3 · connecting Tribe…</translation>
     </message>
     <message>
-        <location line="+50"/>
+        <location line="+54"/>
         <source>этап 2/3 · включи Amnezia и нажми «Продолжить»</source>
         <translation>stage 2/3 · turn on Amnezia and tap «Continue»</translation>
     </message>
@@ -3881,7 +3945,7 @@ You can attach a photo or video.</translation>
         <translation>stage 2/3 · turn on Amnezia (our key) and tap «Continue»</translation>
     </message>
     <message>
-        <location line="+9"/>
+        <location line="+13"/>
         <source>этап 3/3 · выключи ВСЕ VPN и нажми «Продолжить» (или пропусти)</source>
         <translation>stage 3/3 · turn off ALL VPNs and tap «Continue» (or skip)</translation>
     </message>
@@ -3906,19 +3970,19 @@ You can attach a photo or video.</translation>
         <translation>baseline and amnezia see the same egress (%1) — looks like the VPN wasn&apos;t off during the baseline measurement</translation>
     </message>
     <message>
-        <location line="+1188"/>
-        <location line="+330"/>
-        <location line="+1194"/>
+        <location line="+1268"/>
+        <location line="+404"/>
+        <location line="+1331"/>
         <source>Служба VPN установлена, но не запустилась</source>
         <translation>The VPN service is installed but did not start</translation>
     </message>
     <message>
-        <location line="-1502"/>
+        <location line="-1710"/>
         <source>Установка службы VPN отменена</source>
         <translation>VPN service installation cancelled</translation>
     </message>
     <message>
-        <location line="+958"/>
+        <location line="+1116"/>
         <source>Не удалось отключить VPN. Повторите или отключите его в Настройках iOS.</source>
         <translation>Could not turn off the VPN. Try again or turn it off in iOS Settings.</translation>
     </message>
@@ -3954,19 +4018,20 @@ You can attach a photo or video.</translation>
         <translation>This server is unavailable right now — connecting another one</translation>
     </message>
     <message>
-        <location line="-4603"/>
-        <location line="+4615"/>
+        <location line="-7925"/>
+        <location line="+3016"/>
+        <location line="+4921"/>
         <source>Нет сети — подключимся, когда она появится</source>
         <translation>No network — we will connect when it is back</translation>
     </message>
     <message>
-        <location line="-742"/>
-        <location line="+1208"/>
+        <location line="-828"/>
+        <location line="+1344"/>
         <source>Без службы VPN подключиться нельзя</source>
         <translation>The VPN cannot connect without its service</translation>
     </message>
     <message>
-        <location line="-464"/>
+        <location line="-514"/>
         <source>Этот сервер сейчас недоступен — выберите другой или «Авто»</source>
         <translation>This server is not available right now — choose another one or “Auto”</translation>
     </message>
@@ -3976,12 +4041,12 @@ You can attach a photo or video.</translation>
         <translation>No servers available — refresh the server list</translation>
     </message>
     <message>
-        <location line="+133"/>
+        <location line="+150"/>
         <source>Недостаточно живых серверов для переключения</source>
         <translation>Not enough live servers to switch</translation>
     </message>
     <message>
-        <location line="+775"/>
+        <location line="+810"/>
         <source>Xray недоступен в этой версии приложения</source>
         <translation>Xray is not available in this app version</translation>
     </message>
@@ -4057,7 +4122,7 @@ You can attach a photo or video.</translation>
         <translation>Could not activate the key</translation>
     </message>
     <message>
-        <location line="+712"/>
+        <location line="+725"/>
         <source>Не указано устройство</source>
         <translation>No device specified</translation>
     </message>

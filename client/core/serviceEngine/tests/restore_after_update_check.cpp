@@ -26,5 +26,8 @@ int main()
         assert(!restore(QStringLiteral("invalid"), true));
         assert(!restore(current, true));
         assert(!restore(QStringLiteral("5.1.123.1"), true));
+        // The relaunch after an update the app handed over itself: the version does not matter (rolled back, refused).
+        for (const auto &from : {previous, current, QStringLiteral("5.1.123.1")})
+            assert(avpn::shouldRestoreAfterUpdate(from, current, true, mask & 1, mask & 2, mask & 4, mask & 8, true) == (mask == 7));
     }
 }

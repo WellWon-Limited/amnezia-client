@@ -255,7 +255,10 @@ Item {
                 }
                 Text {
                     Layout.fillWidth: true
-                    text: qsTr("Ставим новую версию сами, VPN выключать не нужно. Если что-то пойдёт не так — вернём прежнюю.")
+                    // Windows: the installer closes the VPN, so a silent update waits until it is off.
+                    text: Qt.platform.os === "windows"
+                          ? qsTr("Ставим новую версию сами, когда VPN выключен. Если что-то пойдёт не так — вернём прежнюю.")
+                          : qsTr("Ставим новую версию сами, VPN выключать не нужно. Если что-то пойдёт не так — вернём прежнюю.")
                     textFormat: Text.PlainText
                     color: Theme.color.text3
                     font.family: Theme.font.body

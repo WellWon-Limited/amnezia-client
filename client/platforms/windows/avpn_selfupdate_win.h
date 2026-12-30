@@ -52,6 +52,9 @@ public:
         // Last gate before the stage request and again before the commit (background: the tunnel is
         // still off). false = deferred.
         std::function<bool()> mayCommit;
+        // The person asked for this install (read at the commit: a tap joins a running background one).
+        // Without it the service refuses while a tunnel is up.
+        std::function<bool()> asked;
         // The app's fresh signed config as it is now (what the service is shown as the offer).
         std::function<void(QByteArray *body, QByteArray *signature)> currentConfig;
         // Asks /v1/config with the service's challenge and answers with exactly that body.
