@@ -31,6 +31,19 @@ public:
     // true после первого конфига, пришедшего из сети (подпись проверена); LKG-кеш — false.
     // Тихая установка и подтверждение «жива» опираются только на свежий конфиг (ревью 2026-09-22).
     bool isFresh() const { return m_fresh; }
+#if defined(Q_OS_WIN)
+    // AVPN (release 148): the exact signed bytes and X-Tribe-Sig of the config applied from the network
+    // in THIS run (the cached copy is stored without its signature). The Windows service re-verifies
+    // them before it stages a silent update (WinUpdatePolicy.h). Empty until a fresh config is applied.
+    QByteArray freshSignedBody() const { return m_fresh ? m_signedBody : QByteArray(); }
+    QByteArray freshSignature() const { return m_fresh ? m_signedSig : QByteArray(); }
+    // /v1/config asked with the Windows service's one-time update challenge
+    // (?windows_update_nonce=<nonce>; WinUpdatePolicy.h invariant 5): the body that repeats it and its
+    // X-Tribe-Sig, exactly as received - for the service, which judges them itself. One request to
+    // the edge in use; both empty = no answer. The body is NOT applied as the app's config.
+    void fetchUpdateAuthorization(const QString &nonce,
+                                  std::function<void(const QByteArray &body, const QByteArray &signature)> done);
+#endif
     bool isPinned() const { return m_pinned; }
     // The edge requests go to: the session edge while a tunnel carries requests (EdgeWalk.h::apiSessionEdgeFor), else
     // the walk's direct edge.
@@ -171,6 +184,10 @@ private:
     void walkPauseElapsed();
     bool leaveWalkPause();
     QString      m_pubKeyHex;
+#if defined(Q_OS_WIN)
+    QByteArray   m_signedBody;   // AVPN (release 148): see freshSignedBody()
+    QByteArray   m_signedSig;
+#endif
     QStringList  m_bakedEdges;
     RemoteConfig m_config;
     int          m_failStreak = 0;

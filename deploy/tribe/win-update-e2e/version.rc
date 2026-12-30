@@ -1,0 +1,21 @@
+// The version the test installation has: older than any build under test (windows-update-e2e.ps1 $OldVersion).
+1 VERSIONINFO
+FILEVERSION 5,1,100,1
+PRODUCTVERSION 5,1,100,1
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "Tribe VPN update test client"
+            VALUE "FileVersion", "5.1.100.1"
+            VALUE "ProductVersion", "5.1.100.1"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

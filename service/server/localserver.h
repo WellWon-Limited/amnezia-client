@@ -15,6 +15,9 @@
 
 #ifdef Q_OS_WIN
 #include "windows/daemon/windowsdaemon.h"
+#ifndef AVPN_WIN7
+#include "tribe_update_win.h" // AVPN (release 148): silent self-update, its own named pipe
+#endif
 #endif
 
 #ifdef Q_OS_LINUX
@@ -49,6 +52,9 @@ public:
 #ifdef Q_OS_WIN
     DaemonLocalServer server{qApp};
     WindowsDaemon daemon;
+#ifndef AVPN_WIN7
+    avpn::TribeUpdateHost m_updateHost; // AVPN (release 148)
+#endif
 #endif
 #ifdef Q_OS_MAC
     DaemonLocalServer server{qApp};

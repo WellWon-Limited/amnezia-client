@@ -188,6 +188,11 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
 #ifdef Q_OS_MACOS
     DnsUtilsMacos::clearLeftovers(); // AVPN (release 157): before the daemon and any session (macdnsrestore.h)
 #endif
+#if defined(Q_OS_WIN) && !defined(AVPN_WIN7)
+    // AVPN (release 148): the silent self-update endpoint - a named pipe of its own, not a QtRO source:
+    // the service must know which client is connected (tribe_update_win.h).
+    m_updateHost.listen();
+#endif
 
     // Init Mozilla Wireguard Daemon
     if (!server.initialize()) {

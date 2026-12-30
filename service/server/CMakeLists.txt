@@ -412,6 +412,31 @@ target_sources(${PROJECT} PRIVATE
 )
 qt_add_repc_sources(${PROJECT} ${CMAKE_CURRENT_LIST_DIR}/../../ipc/ipc_scan_interface.rep)
 
+# AVPN (release 148): Windows silent self-update - the privileged half (tribe_update_win.{h,cpp}) behind its
+# own named pipe (WinUpdatePolicy.h kPipeName; started in localserver.cpp), where it reads the caller from the
+# connected client's token. It verifies the signed /v1/config body itself (Ed25519Verify.cpp, the same key
+# header as the app) and writes the runner script compiled in here into a SYSTEM-only directory.
+# Pure decisions: client/core/serviceEngine/WinUpdatePolicy.h. Not in the Windows 7 line (AVPN_WIN7): it keeps
+# the download link (its PowerShell cannot run the runner and its installer is another file).
+if(WIN32 AND NOT AVPN_WIN7)
+    target_sources(${PROJECT} PRIVATE
+        ${CMAKE_CURRENT_LIST_DIR}/tribe_update_win.h
+        ${CMAKE_CURRENT_LIST_DIR}/tribe_update_win.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../../client/core/serviceEngine/WinUpdatePolicy.h
+        ${CMAKE_CURRENT_LIST_DIR}/../../client/core/serviceEngine/ConfigPubKey.h
+        ${CMAKE_CURRENT_LIST_DIR}/../../client/core/serviceEngine/Ed25519Verify.h
+        ${CMAKE_CURRENT_LIST_DIR}/../../client/core/serviceEngine/Ed25519Verify.cpp
+    )
+    qt_add_resources(${PROJECT} "tribe_update_runner"
+        PREFIX "/tribe"
+        BASE ${CMAKE_SOURCE_DIR}/deploy/tribe
+        FILES ${CMAKE_SOURCE_DIR}/deploy/tribe/tribe-update-runner.ps1
+    )
+    # GetFileVersionInfoW / VerQueryValueW: the version of the app on disk, for the health gate of a new stage;
+    # WinVerifyTrust and the signer's name: wintrust, crypt32; SHGetKnownFolderPath: shell32, ole32.
+    target_link_libraries(${PROJECT} PRIVATE version wintrust crypt32 shell32 ole32)
+endif()
+
 add_custom_command(TARGET ${PROJECT} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${CONAN_EXECS} ${CONAN_BINS}

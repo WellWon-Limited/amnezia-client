@@ -14,6 +14,9 @@
 #include "platforms/windows/windowscommons.h"
 #include "platforms/windows/windowsutils.h"
 #include "windowsdaemon.h"
+#if !defined(AVPN_WIN7)
+#include "../../../../service/server/tribe_update_win.h"  // AVPN (release 157)
+#endif
 
 // AVPN: суффикс пайпа = имя туннеля (TribeVPN), иначе общий пайп с официальной Amnezia
 #define TUNNEL_NAMED_PIPE \
@@ -118,6 +121,12 @@ void WindowsTunnelService::timeout() {
 
 bool WindowsTunnelService::start(const QString& configData) {
   logger.debug() << "Starting the tunnel service";
+#if !defined(AVPN_WIN7)
+  if (!avpn::updateLetsTunnelStart()) {
+    logger.warning() << "An update is being installed: no tunnel until it ends";
+    return false;
+  }
+#endif
 
   m_logworker = new WindowsTunnelLogger(WindowsCommons::tunnelLogFile());
   m_logworker->moveToThread(&m_logthread);

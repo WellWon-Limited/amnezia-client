@@ -19,6 +19,7 @@ SRC=(
   "$CLIENT/core/serviceEngine"
   "$CLIENT/platforms/macos/TribeMenuBar.cpp"                # AVPN: the macOS menu bar
   "$CLIENT/platforms/android/avpn_selfupdate_android.cpp" # AVPN (2026-11-16): site APK self-update texts
+  "$CLIENT/platforms/windows/avpn_selfupdate_win.cpp" # AVPN (2026-12-30): Windows silent update texts
 )
 
 "$QT_BIN/lupdate" -locations relative -no-obsolete \

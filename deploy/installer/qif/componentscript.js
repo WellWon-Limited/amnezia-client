@@ -37,6 +37,16 @@ function runningOnLinux()
     return (systemInfo.kernelType === "linux");
 }
 
+// AVPN (release 148): the Windows silent self-update runs this installer as LocalSystem from a
+// one-shot scheduled task (deploy/tribe/tribe-update-runner.ps1 passes TribeSilentUpdate=1). Then
+// there is no person in this session: the app is not started here (it would run as SYSTEM in
+// session 0; the runner relaunches it in the person's session) and no desktop shortcut is written
+// into the system profile (the app restores the person's own shortcut after the relaunch).
+function silentSystemUpdate()
+{
+    return installer.value("TribeSilentUpdate") === "1";
+}
+
 function vcRuntimeIsInstalled()
 {
     return (installer.findPath("msvcp140.dll", [installer.value("RootDir")+ "\\Windows\\System32\\"]).length !== 0)
@@ -67,9 +77,11 @@ Component.prototype.createOperations = function()
 
     if (runningOnWindows()) {
 
-        component.addOperation("CreateShortcut", "@TargetDir@/" + appExecutableFileName(),
-                               QDesktopServices.storageLocation(QDesktopServices.DesktopLocation) + "/" + appName() + ".lnk",
-                               "workingDirectory=@TargetDir@", "iconPath=@TargetDir@\\" + appExecutableFileName(), "iconId=0");
+        if (!silentSystemUpdate()) {
+            component.addOperation("CreateShortcut", "@TargetDir@/" + appExecutableFileName(),
+                                   QDesktopServices.storageLocation(QDesktopServices.DesktopLocation) + "/" + appName() + ".lnk",
+                                   "workingDirectory=@TargetDir@", "iconPath=@TargetDir@\\" + appExecutableFileName(), "iconId=0");
+        }
 
 
         component.addElevatedOperation("CreateShortcut", "@TargetDir@/" + appExecutableFileName(),
@@ -131,6 +143,10 @@ Component.prototype.installationFinished = function()
 
         installer.dropAdminRights()
 
+        if (silentSystemUpdate()) {
+            console.log("Silent update: the app is relaunched by the update runner in the person's session");
+            return;
+        }
         processStatus = installer.executeDetached(command, args, installer.value("TargetDir"));
     }
 }

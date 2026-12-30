@@ -86,6 +86,59 @@
     </message>
 </context>
 <context>
+    <name>AvpnWinUpdate</name>
+    <message>
+        <location filename="../../core/serviceEngine/WinUpdatePolicy.h" line="+1213"/>
+        <source>Скачанный файл повреждён — установка отменена.</source>
+        <translation>El archivo descargado está dañado; no se ha instalado nada.</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>У вас уже последняя версия.</source>
+        <translation>Ya tienes la última versión.</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Обновление уже устанавливается. Подождите пару минут.</source>
+        <translation>La actualización ya se está instalando. Espera un par de minutos.</translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Tribe открыт у другого пользователя этого компьютера. Закройте его там и обновите ещё раз.</source>
+        <translation>Tribe está abierto en la sesión de otro usuario de este equipo. Ciérralo allí y vuelve a actualizar.</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Не удалось скачать обновление. Открываем страницу загрузки.</source>
+        <translation>No se pudo descargar la actualización. Abrimos la página de descarga.</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Не хватило места или доступа для обновления. Открываем страницу загрузки.</source>
+        <translation>Falta espacio o acceso para la actualización. Abrimos la página de descarga.</translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Служба Tribe не ответила — возможно, обновление уже устанавливается. Подождите пару минут и не запускайте установщик вручную.</source>
+        <translation>El servicio de Tribe no respondió; puede que la actualización ya se esté instalando. Espera un par de minutos y no ejecutes el instalador por tu cuenta.</translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>Обновить автоматически не получилось. Открываем страницу загрузки.</source>
+        <translation>La actualización automática no funcionó. Abrimos la página de descarga.</translation>
+    </message>
+    <message>
+        <location line="+17"/>
+        <source>Версия %1 не установилась — вернули %2. Скачайте установщик с сайта.</source>
+        <translation>La versión %1 no se pudo instalar y se restauró la %2. Descarga el instalador desde el sitio web.</translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <source>Версия %1 не установилась. Скачайте установщик с сайта.</source>
+        <translation>La versión %1 no se pudo instalar. Descarga el instalador desde el sitio web.</translation>
+    </message>
+</context>
+<context>
     <name>ChatBubble</name>
     <message>
         <location filename="../../ui/qml/Tribe/components/ChatBubble.qml" line="+152"/>
@@ -3576,6 +3629,11 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Descargamos la nueva versión por Wi-Fi y la instalamos cuando la VPN está apagada y la aplicación cerrada. A veces Android pedirá confirmación.</translation>
     </message>
     <message>
+        <location line="+2"/>
+        <source>Ставим новую версию сами, когда VPN выключен. Если что-то пойдёт не так — вернём прежнюю.</source>
+        <translation>Instalamos la nueva versión cuando la VPN está apagada. Si algo sale mal, restauramos la anterior.</translation>
+    </message>
+    <message>
         <location line="+1"/>
         <source>Ставим новую версию сами, VPN выключать не нужно. Если что-то пойдёт не так — вернём прежнюю.</source>
         <translation>Instalamos las nuevas versiones nosotros mismos, no hace falta apagar la VPN. Si algo sale mal, restauraremos la anterior.</translation>
@@ -3617,7 +3675,7 @@ Puedes adjuntar una foto o un video.</translation>
 <context>
     <name>avpn::AvpnEngineQml</name>
     <message>
-        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5565"/>
+        <location filename="../../core/serviceEngine/AvpnEngineQml.cpp" line="+5944"/>
         <source>Метка «%1» — замер БЕЗ нашего туннеля. Сначала отключи Tribe VPN.</source>
         <translation>Etiqueta «%1»: medición SIN nuestro túnel. Primero apaga Tribe VPN.</translation>
     </message>
@@ -3717,7 +3775,7 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Reporte enviado al desarrollador ✓</translation>
     </message>
     <message>
-        <location line="-3690"/>
+        <location line="-4007"/>
         <source>Предыдущей версии для возврата нет</source>
         <translation>No hay una versión anterior a la que volver</translation>
     </message>
@@ -3732,13 +3790,13 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Restaurando la versión anterior…</translation>
     </message>
     <message>
-        <location line="+167"/>
-        <location line="+5403"/>
+        <location line="+197"/>
+        <location line="+5690"/>
         <source>Готово, перезапускаем приложение…</source>
         <translation>Listo, reiniciando la aplicación…</translation>
     </message>
     <message>
-        <location line="-5383"/>
+        <location line="-5666"/>
         <source>Обновление внутри приложения тут недоступно</source>
         <translation>Las actualizaciones dentro de la aplicación no están disponibles aquí</translation>
     </message>
@@ -3773,7 +3831,17 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Descargando la actualización…</translation>
     </message>
     <message>
-        <location line="+534"/>
+        <location line="+75"/>
+        <source>Во время установки VPN отключится на минуту-две и включится снова.</source>
+        <translation>Durante la instalación la VPN se apagará uno o dos minutos y volverá a encenderse.</translation>
+    </message>
+    <message>
+        <location line="+76"/>
+        <source>Устанавливаем — Tribe откроется сам через минуту-две…</source>
+        <translation>Instalando. Tribe se abrirá solo en uno o dos minutos…</translation>
+    </message>
+    <message>
+        <location line="+666"/>
         <source>Текущий сервер</source>
         <translation>Servidor actual</translation>
     </message>
@@ -3993,8 +4061,8 @@ Puedes adjuntar una foto o un video.</translation>
         <translation>Este servidor no está disponible ahora: conectando otro</translation>
     </message>
     <message>
-        <location line="-7658"/>
-        <location line="+2749"/>
+        <location line="-7996"/>
+        <location line="+3087"/>
         <location line="+4921"/>
         <source>Нет сети — подключимся, когда она появится</source>
         <translation>Sin red: nos conectaremos cuando vuelva</translation>

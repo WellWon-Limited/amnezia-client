@@ -256,6 +256,8 @@ Item {
                     Layout.fillWidth: true
                     text: Qt.platform.os === "android"
                         ? qsTr("Скачиваем новую версию по Wi-Fi и ставим, когда VPN выключен, а приложение закрыто. Иногда Android попросит подтвердить.")
+                        : Qt.platform.os === "windows" // the installer closes the VPN: a silent update waits until it is off
+                        ? qsTr("Ставим новую версию сами, когда VPN выключен. Если что-то пойдёт не так — вернём прежнюю.")
                         : qsTr("Ставим новую версию сами, VPN выключать не нужно. Если что-то пойдёт не так — вернём прежнюю.")
                     textFormat: Text.PlainText
                     color: Theme.color.text3

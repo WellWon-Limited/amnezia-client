@@ -14,6 +14,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QUrlQuery>
 
 namespace avpn {
 
@@ -388,6 +389,10 @@ void ConfigService::applyBody(const QByteArray &body, const QByteArray &sigB64, 
     m_appliedOrder = order;
     m_config = c;
     m_fresh = true;
+#if defined(Q_OS_WIN)
+    m_signedBody = body; // AVPN (release 148): Windows silent self-update hands these to the service
+    m_signedSig = sigB64;
+#endif
     // 5.1.109: the fresh signed value is in force as it is ("off" wins at once, "on" for this run);
     // the receive time is stored with the body - the next cold start trusts a cached "on" only for a
     // bounded time after it (ConfigCachePolicy.h).
@@ -435,6 +440,34 @@ bool ConfigService::reportNetworkSuccess(bool directRoute)
     }
     return false;
 }
+
+#if defined(Q_OS_WIN)
+// AVPN (Windows silent self-update): see the header. Nothing here is trusted or stored by the app.
+void ConfigService::fetchUpdateAuthorization(const QString &nonce,
+                                             std::function<void(const QByteArray &body, const QByteArray &signature)> done)
+{
+    if (!m_nam) {
+        done(QByteArray(), QByteArray());
+        return;
+    }
+    QUrl url(activeBaseUrl() + QStringLiteral("/v1/config"));
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("windows_update_nonce"), nonce);
+    url.setQuery(query);
+    QNetworkReply *reply = m_nam->get(QNetworkRequest{url});
+    armTimeout(reply);
+    connect(reply, &QNetworkReply::finished, this, [reply, done]() {
+        reply->deleteLater();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() != QNetworkReply::NoError || code != 200) {
+            done(QByteArray(), QByteArray());
+            return;
+        }
+        const QByteArray body = reply->readAll();
+        done(body, reply->rawHeader(QByteArrayLiteral("X-Tribe-Sig")));
+    });
+}
+#endif
 
 void ConfigService::refreshIfStale(qint64 maxAgeMs)
 {

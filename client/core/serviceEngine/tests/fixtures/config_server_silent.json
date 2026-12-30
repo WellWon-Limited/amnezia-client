@@ -1,0 +1,147 @@
+{
+ "blocked_versions": {
+  "android": [
+   "5.1.83"
+  ],
+  "ios": [
+   "5.1.83"
+  ],
+  "macos": [
+   "5.1.83"
+  ],
+  "windows": [
+   "5.1.83"
+  ]
+ },
+ "edges": [
+  "https://api.tribevpn.com",
+  "https://vpn.wellwon.hk"
+ ],
+ "features": {
+  "android_service_watch": false,
+  "android_split_reapply_adopted": false,
+  "android_userspace_split": false,
+  "announce_onboarding_quiet": true,
+  "attempt_churn_guard": false,
+  "desktop_awg_live_stats": false,
+  "doctor_legacy": false,
+  "failover_race_android": false,
+  "failover_race_ios": false,
+  "failover_race_macos": false,
+  "failover_race_windows": false,
+  "failover_race_windows7": false,
+  "failover_retry_android": false,
+  "failover_retry_ios": false,
+  "failover_retry_macos": true,
+  "failover_retry_windows": false,
+  "failover_retry_windows7": false,
+  "ios_keep_intent_system_stop": false,
+  "ios_tunnel_watch": false,
+  "ios_tunnel_watch_switch": false,
+  "ios_userspace_split": false,
+  "ipv6_notice": true,
+  "network_identity_windows": false,
+  "network_watch_windows": false,
+  "node_leave_hint": false,
+  "node_scan": true,
+  "orphan_watch_macos": false,
+  "orphan_watch_windows": false,
+  "path_fresh_rank_android": false,
+  "path_fresh_rank_ios": false,
+  "path_fresh_rank_macos": false,
+  "path_fresh_rank_windows": false,
+  "path_fresh_rank_windows7": false,
+  "path_race": false,
+  "path_race_desktop": false,
+  "promised_day": true,
+  "restore_after_update": true,
+  "scanner": true,
+  "scanner_android_probe_process": false,
+  "scanner_android_probe_process_v2": true,
+  "scanner_awg_mini": true,
+  "scanner_connect_on_open": true,
+  "scanner_return_home": false,
+  "subscription_grace_enforce": true,
+  "subscription_reseed_pool": true,
+  "tiers_ui": true,
+  "transport_auto_pick": true,
+  "tunnel_crash_recover_windows": false,
+  "upstream_fast_tier_open": true,
+  "upstream_nodes": true,
+  "upstream_unverifiable_strict": false,
+  "v1_awg31_nodes": true,
+  "v1_scanner": true,
+  "v1_upstream_nodes": true,
+  "v1_xray_nodes": true,
+  "xray_client": true,
+  "xray_client_android": true,
+  "xray_client_windows": false,
+  "xray_client_windows7": false,
+  "xray_client_windows_v2": true,
+  "xray_ipv6_capture": true
+ },
+ "lists": {
+  "never_bypass": [
+   "0.0.0.0/8",
+   "10.0.0.0/8",
+   "100.64.0.0/10",
+   "127.0.0.0/8",
+   "169.254.0.0/16",
+   "172.16.0.0/12",
+   "192.168.0.0/16",
+   "17.0.0.0/8",
+   "::1/128",
+   "fc00::/7",
+   "fe80::/10"
+  ]
+ },
+ "min_app_version": {
+  "android": "5.1.67",
+  "ios": "5.1.67",
+  "linux": "5.1.67",
+  "macos": "5.1.93",
+  "windows": "5.1.67"
+ },
+ "numbers": {
+  "announce_onboarding_quiet_min": 60.0,
+  "chip_reach_timeout_ms": 9000.0,
+  "edge_fail_threshold": 6.0,
+  "ios_roam_pause_after_s": 0.0,
+  "scan_awg_concurrency": 2.0,
+  "scan_budget_cellular_bytes_per_hour": 104857600.0,
+  "subscription_grace_hours": 24.0,
+  "upstream_acquire_timeout_ms": 6000.0,
+  "upstream_fast_open_window_s": 60.0,
+  "upstream_lease_ttl_s": 3600.0,
+  "upstream_nodes_cache_max_age_h": 72.0,
+  "upstream_probe_ttl_s": 60.0,
+  "upstream_renew_interval_s": 300.0,
+  "upstream_standby_max_age_s": 259200.0,
+  "upstream_standby_refresh_s": 21600.0,
+  "upstream_tier_k": 6.0,
+  "upstream_verify_bytes": 32768.0,
+  "xray_hev_max_session_count": 1200.0,
+  "xray_hev_task_stack_size": 24576.0,
+  "xray_hev_tcp_buffer_size": 4096.0,
+  "xray_memory_limit_mib": 30.0
+ },
+ "probe_targets": [],
+ "recommended_version": {
+  "android": "5.1.124",
+  "ios": "5.1.124",
+  "linux": "5.1.71",
+  "macos": "5.1.126",
+  "windows": "5.1.121",
+  "windows7": "5.1.121"
+ },
+ "subscription_refresh_interval_s": 43200,
+ "urls": {
+  "diag_ru_speed_url": "https://mirror.yandex.ru/debian/ls-lR.gz",
+  "macos_dmg_url": "https://tribevpn.com/dl/TribeVPN-5.1.126-156.dmg",
+  "store_android": "https://tribevpn.com/dl/TribeVPN.apk",
+  "store_ios": "https://testflight.apple.com/join/zTb1UwwA",
+  "store_windows": "https://tribevpn.com/dl/TribeVPN.exe",
+  "store_windows7": "https://tribevpn.com/dl/TribeVPN-windows7.exe",
+  "tunnel_api_base": "https://vpn.wellwon.hk"
+ }
+}

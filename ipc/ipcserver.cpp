@@ -21,6 +21,9 @@
 #ifdef Q_OS_WIN
     #include "tapcontroller_win.h"
     #include "xrayrusplit_win.h" // AVPN (release 148): the RU split of the Xray session
+    #ifndef AVPN_WIN7
+        #include "tribe_update_win.h" // AVPN (release 157): updateLetsTunnelStart
+    #endif
 #endif
 
 
@@ -447,6 +450,11 @@ bool IpcServer::xrayStart(const QString& cfg)
     qDebug() << "IpcServer::xrayStart";
 #endif
 
+#if defined(Q_OS_WIN) && !defined(AVPN_WIN7)
+    // AVPN (release 157): the installer is at work and would end the session in a moment
+    if (!avpn::updateLetsTunnelStart())
+        return false;
+#endif
     m_scanHost.stopAllBeforeTunnelChange("xray_start"); // AVPN (Scanner)
 #ifdef Q_OS_MACOS
     // AVPN (release 148): a session that never stopped ends here (Xray::startXray closes its core) - its routes with it,
