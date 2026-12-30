@@ -1,9 +1,9 @@
 #!/bin/bash
-# Release 157 on a clean hosted Mac: 156 installed and connected, 157 put over it, real connections, DNS after stop.
+# Release 158 on a clean hosted Mac: 157 installed and connected, 158 put over it, real connections, DNS after stop.
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 H="$(cd "$(dirname "$0")" && pwd)"; W="$RUNNER_TEMP/tv"; SHOT="$RUNNER_TEMP/shots"; mkdir -p "$W" "$SHOT"
 APP="/Applications/Tribe VPN.app"; DOM=org.avpn.AVPN; DEST=/Library/PrivilegedHelperTools/TribeVPN; FAIL=0
-S157=cad095978eb318fa80422ad9c9e8b31df70bd322a0b98a6030b5251893113867; S156=387692c20991667092352aec1101611edbab9c3f49104fab2d5cfeeb8914edca
+S158=8c3e3ac2ff50140859453e6f21cf2b84756349afa9de4aa74dcfca4ddf6180b2; S157=cad095978eb318fa80422ad9c9e8b31df70bd322a0b98a6030b5251893113867
 log() { echo "$(date -u +%H:%M:%S) $*"; }
 ok() { log "PASS: $*"; }; bad() { log "FAIL: $*"; FAIL=1; }
 apid() { pgrep -f '^/Applications/Tribe VPN.app/Contents/MacOS/TribeVPN' | head -1; }
@@ -38,23 +38,24 @@ stopped() { # <label>
   case "$(trace)" in *loc=US*) true;; *) [ "$e" = "$BASE" ];; esac && ok "$1: direct exit back $(trace)" || bad "$1: exit after stop $(trace)"; }
 
 log "macOS $(sw_vers -productVersion) $(uname -m)"; touch "$W/mark"; BASE="$(eip)"; DNS0="$(dns)"; log "direct exit $(trace) DNS $DNS0"
-put 156 https://tribevpn.com/dl/TribeVPN-5.1.126-156.dmg $S156 & put 157 https://tribevpn.com/dl/TribeVPN-5.1.127-157.dmg $S157 & wait
-[ -d "$W/m157/Tribe VPN.app" ] && [ -d "$W/m156/Tribe VPN.app" ] || { bad "images"; exit 1; }
-app 156; svc; defaults write $DOM AvpnSettings.autoUpdate -bool false
-open -a "$APP"; sleep 15; shot 1-first-run-156
-connect auto "156 before the update"
-log "== update over the running, connected 156"; I0="$(stat -f %i $DEST/Tribe-service)"; app 157; svc
+put 157 https://tribevpn.com/dl/TribeVPN-5.1.127-157.dmg $S157 & put 158 https://tribevpn.com/dl/TribeVPN-5.1.128-158.dmg $S158 & wait
+[ -d "$W/m158/Tribe VPN.app" ] && [ -d "$W/m157/Tribe VPN.app" ] || { bad "images"; exit 1; }
+app 157; svc; defaults write $DOM AvpnSettings.autoUpdate -bool false
+open -a "$APP"; sleep 15; shot 1-first-run-157
+connect auto "157 before the update"
+log "== update over the running, connected 157"; I0="$(stat -f %i $DEST/Tribe-service)"; app 158; svc
 for k in $(seq 1 10); do pgrep -x Tribe-service >/dev/null || bad "service died after the update"; sleep 2; done
 [ "$(stat -f %i $DEST/Tribe-service)" != "$I0" ] && ok "service file replaced, alive 20 s" || bad "service file not replaced"
-[ "$(cat $DEST/VERSION)" = df819ce1e6b11be8 ] && ok "service marker is 157's" || bad "marker $(cat $DEST/VERSION)"
+[ "$(cat $DEST/VERSION)" = df819ce1e6b11be8 ] && ok "service marker is 158's" || bad "marker $(cat $DEST/VERSION)"
 stopped "after the update"
-connect awg "157"; sites "157 awg"; shot 2-awg-157; stopped "157 awg"
-connect xray "157"; sites "157 xray"; shot 3-xray-157
+connect awg "158"; sites "158 awg"; shot 2-awg-158; stopped "158 awg"
+connect xray "158"; sites "158 xray"; shot 3-xray-158
 log "== load through Xray: 60 connections at once, 3 rounds"
 for k in 1 2 3; do for i in $(seq 1 60); do curl -s -o /dev/null -m 20 -w '%{http_code}\n' "https://www.google.com/generate_204?$k$i" & done | sort | uniq -c | tr '\n' ' '; echo; done
 sudo pfctl -a 'tribe/400.allowPIA' -sr 2>/dev/null | sed -E 's/([0-9]+\.[0-9]+)\.[0-9]+\.[0-9]+/\1.x.x/g' | head -5; sudo pfctl -sA 2>/dev/null | head -5
-log "== quick reconnects"; for k in 1 2 3 4; do connect xray "157 reconnect $k"; done
-connect auto "157 auto"; sites "157 auto"; stopped "157 end"
+log "== quick reconnects"; for k in 1 2 3 4; do connect xray "158 reconnect $k"; done
+connect auto "158 auto"; sites "158 auto"; stopped "158 end"
+log "== two launches at once"; stopapp; for k in 1 2; do "$APP/Contents/MacOS/TribeVPN" >/dev/null 2>&1 & sleep 0.2; done; sleep 10; [ "$(pgrep -f '^/Applications/Tribe VPN.app/Contents/MacOS/TribeVPN' | wc -l | tr -d ' ')" = 1 ] && ok "two launches: one app runs" || bad "two launches: $(apid)"; stopapp
 C="$(sudo find /Library/Logs/DiagnosticReports ~/Library/Logs/DiagnosticReports -newer "$W/mark" \( -iname '*tribe*' -o -iname '*tun2socks*' -o -iname '*amneziawg*' -o -iname '*.panic' \) 2>/dev/null)"
 [ -z "$C" ] && ok "no crash reports" || bad "crash reports: $C"
 sudo pfctl -sr 2>/dev/null | grep -i tribe | head -3; log "RESULT FAIL=$FAIL"; exit $FAIL
