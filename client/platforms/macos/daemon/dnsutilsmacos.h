@@ -47,6 +47,7 @@ class DnsUtilsMacos final : public DnsUtils {
     QStringList m_search;
     QStringList m_servers;
     QStringList m_sortlist;
+    QByteArray m_raw;  // AVPN (release 157): the whole entry, other keys included
   };
 
   SCDynamicStoreRef m_scStore = nullptr;

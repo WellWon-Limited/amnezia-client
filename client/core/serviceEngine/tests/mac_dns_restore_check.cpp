@@ -14,6 +14,8 @@ int main()
     const MacServiceDns session{"lan", {}, {"1.1.1.1", "1.0.0.1"}, {}};
     const MacServiceDns byHand{{}, {}, {"1.1.1.1", "8.8.8.8"}, {}};
     const MacServiceDns none;
+    MacServiceDns marked = session;
+    marked.marked = true;
     const MacServiceDns otherVpn{"corp.example", {"corp.example"}, {"10.0.0.53"}, {}};
 
     // The complaint: an earlier session was never restored, so the store held ours when this one began.
@@ -29,12 +31,21 @@ int main()
     CHECK(macDnsGiveBack(otherVpn, byHand) == MacDnsGiveBack::Remembered);
 
     // The service start: only a session's entry is a leftover.
-    CHECK(isLeftoverSessionDns(session, none));
-    CHECK(isLeftoverSessionDns(session, byHand));
-    CHECK(!isLeftoverSessionDns(byHand, byHand));
-    CHECK(!isLeftoverSessionDns(otherVpn, none));
-    CHECK(!isLeftoverSessionDns(none, none));
-    CHECK(!isLeftoverSessionDns(session, session)); // on record exactly so: the person's
+    CHECK(isLeftoverSessionDns(session, none, false));
+    CHECK(isLeftoverSessionDns(session, byHand, false));
+    CHECK(!isLeftoverSessionDns(byHand, byHand, false));
+    CHECK(!isLeftoverSessionDns(otherVpn, none, false));
+    CHECK(!isLeftoverSessionDns(none, none, false));
+    CHECK(!isLeftoverSessionDns(session, session, false)); // on record exactly so: the person's
+    // Amnezia writes the same entry without our mark: while a tunnel carries the traffic it may be its live one.
+    CHECK(!isLeftoverSessionDns(session, none, true));
+    CHECK(isLeftoverSessionDns(marked, none, true)); // ours for certain
+
+    // A second setup without a stop: what was there before our own entry stays remembered.
+    CHECK(macDnsRemember(none, false));
+    CHECK(macDnsRemember(session, false));
+    CHECK(!macDnsRemember(marked, true));
+    CHECK(macDnsRemember(otherVpn, true));
     const MacServiceDns searchToo{"lan", {"lan"}, {"192.168.1.1"}, {}};
     CHECK(!isSessionDns(searchToo));
     CHECK(!isSessionDns(MacServiceDns{"lan", {}, {}, {}}));
