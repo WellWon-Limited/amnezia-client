@@ -1,2 +1,6 @@
 # Allow traffic by configured identity (set by CMake)
-pass out proto { tcp, udp } @AMN_PF_RULE_IDENTITY@ flags any no state
+# AVPN: the fallback of a session whose tun is unknown; a session with its own tun writes the same rules with
+# "on ! <its tun>" and its server in the table (macospfanchors.h servicePassRules - why the owner is not asked for them).
+table <tribepassed> const { 10.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255/32, fc00::/7, fe80::/10, ff00::/8 }
+pass out proto { tcp, udp } to ! <tribepassed> @AMN_PF_RULE_IDENTITY@ flags any no state
+pass out proto { tcp, udp } to <tribepassed> port 53 @AMN_PF_RULE_IDENTITY@ flags any no state

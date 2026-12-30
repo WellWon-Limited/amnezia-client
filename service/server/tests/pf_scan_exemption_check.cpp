@@ -53,10 +53,12 @@ struct Rule {
     bool quick = false;
     QString dir; // "" = both
     QSet<QString> on;
+    bool notOn = false;   // on ! <interface>
     int af = 0;
     QSet<QString> protos;
     int fromPort = -1;
     QString toTable;
+    bool notTo = false;   // to ! <table>
     QStringList toAddrs; // CIDRs; empty + no table = any
     QSet<int> toPorts;
     QSet<QString> groups;
@@ -113,6 +115,10 @@ static bool parseRule(const QStringList &t, Rule &r)
             ++i;
         } else if (w == QLatin1String("on")) {
             ++i;
+            if (i < t.size() && t[i] == QLatin1String("!")) {
+                r.notOn = true;
+                ++i;
+            }
             for (const QString &s : listAt(t, i))
                 r.on << s;
         } else if (w == QLatin1String("inet")) {
@@ -135,6 +141,10 @@ static bool parseRule(const QStringList &t, Rule &r)
             }
         } else if (w == QLatin1String("to")) {
             ++i;
+            if (i < t.size() && t[i] == QLatin1String("!")) {
+                r.notTo = true;
+                ++i;
+            }
             if (i < t.size() && t[i] == QLatin1String("port")) {
                 // "to port N": any address
             } else if (i < t.size() && t[i].startsWith(QLatin1Char('<'))) {
@@ -158,6 +168,8 @@ static bool parseRule(const QStringList &t, Rule &r)
             for (const QString &s : listAt(t, i))
                 r.users << s;
         } else if (w == QLatin1String("flags")) {
+            if (t.value(i + 1) != QLatin1String("any"))
+                return false;
             i += 2;
         } else if (w == QLatin1String("no")) {
             r.stateless = t.value(i + 1) == QLatin1String("state");
@@ -182,11 +194,13 @@ static bool inAny(const QString &ip, const QStringList &cidrs)
     return false;
 }
 
+static int g_ownerLookups = 0; // packets of evaluate() that reached an owner criterion
+
 static bool matches(const Rule &r, const Anchor &an, const Packet &p)
 {
     if (!r.dir.isEmpty() && r.dir != QLatin1String("out"))
         return false;
-    if (!r.on.isEmpty() && !r.on.contains(p.ifname))
+    if (!r.on.isEmpty() && r.on.contains(p.ifname) == r.notOn)
         return false;
     if (r.af && r.af != p.af)
         return false;
@@ -194,12 +208,15 @@ static bool matches(const Rule &r, const Anchor &an, const Packet &p)
         return false;
     if (r.fromPort >= 0 && r.fromPort != p.srcPort)
         return false;
-    if (!r.toTable.isEmpty() && !inAny(p.dst, an.tables.value(r.toTable)))
+    if (!r.toTable.isEmpty() && inAny(p.dst, an.tables.value(r.toTable)) == r.notTo)
         return false;
     if (!r.toAddrs.isEmpty() && !inAny(p.dst, r.toAddrs))
         return false;
     if (!r.toPorts.isEmpty() && !r.toPorts.contains(p.dstPort))
         return false;
+    // Here the kernel looks the packet's socket up, whatever the answer (pf_socket_lookup): after every other criterion.
+    if (!r.groups.isEmpty() || !r.users.isEmpty())
+        ++g_ownerLookups;
     if (!r.groups.isEmpty() && !r.groups.contains(p.group))
         return false;
     if (!r.users.isEmpty() && !r.users.contains(p.user))
@@ -229,6 +246,8 @@ static Anchor parseAnchor(const QString &text)
         if (t.value(0) == QLatin1String("table")) {
             const QString name = t.value(1).mid(1, t.value(1).size() - 2);
             int i = 2;
+            while (i < t.size() && (t[i] == QLatin1String("const") || t[i] == QLatin1String("persist")))
+                ++i;
             an.tables.insert(name, listAt(t, i));
             continue;
         }
@@ -307,6 +326,10 @@ int main(int argc, char **argv)
             CHECK(r.stateless);
         }
     }
+
+    // The table of what passes for everyone is the LAN file's own list, in the code and in the static file.
+    CHECK(fileAnchor(QStringLiteral("300.allowLAN")).tables.value(QStringLiteral("lanips")) == avpn::pf::lanRanges());
+    CHECK(fileAnchor(QStringLiteral("400.allowPIA")).tables.value(QStringLiteral("tribepassed")) == avpn::pf::lanRanges());
 
     // The exemption rule itself: one quick pass, the service's identity, the uplink; unsafe names give none.
     const QStringList ex = MacOSFirewall::scanExemptionRules(QStringLiteral("en0"));
@@ -486,6 +509,47 @@ int main(int argc, char **argv)
         CHECK(svcPass == (c.rs.enabled.contains(QStringLiteral("400.allowPIA")) || c.rs.enabled.contains(QStringLiteral("160.allowScan"))));
     }
     std::printf("dns: a user's query to the session resolver on en0 is dropped in %d kill switch cases\n", int(dnsCases.size()));
+
+    // --- The owner lookups (30.12.2026, macospfanchors.h servicePassRules): the packets that make the kernel look a
+    // socket up under the lock of pf. The verdicts are those of the old rule; the lookups are not.
+    Ruleset own = withDns(xr, rulesAnchor(avpn::pf::dnsSessionRules(QStringLiteral("utun22"))));
+    own.enabled[QStringLiteral("200.allowVPN")] = rulesAnchor({QStringLiteral("pass out on utun22 flags any no state")});
+    Ruleset old = own;
+    old.enabled[QStringLiteral("400.allowPIA")] = rulesAnchor({QStringLiteral("pass out proto { tcp, udp } group { tribevpn } flags any no state")});
+    own.enabled[QStringLiteral("400.allowPIA")] =
+            rulesAnchor(avpn::pf::servicePassRules(QStringLiteral("utun22"), MacOSFirewall::scanExemptionIdentity(), {peer}));
+    int compared = 0;
+    for (const QString &ifname : {QStringLiteral("en0"), QStringLiteral("en5"), QStringLiteral("utun22"), QStringLiteral("utun7")})
+        for (const QString &group : {QStringLiteral("tribevpn"), QStringLiteral("staff")})
+            for (const QString &proto : {QStringLiteral("tcp"), QStringLiteral("udp")})
+                for (const QString &dst : {peer, probeNode, resolver, lanDns, QStringLiteral("10.8.1.1"), QStringLiteral("2001:db8::9"),
+                                           QStringLiteral("fe80::1"), QStringLiteral("224.0.0.251")})
+                    for (const int port : {53, 443, 5353}) {
+                            Packet p;
+                            p.ifname = ifname;
+                            p.group = group;
+                            p.proto = proto;
+                            p.dst = dst;
+                            p.af = dst.contains(QLatin1Char(':')) ? 6 : 4;
+                            p.dstPort = port;
+                            const bool before = evaluate(old, p);
+                            g_ownerLookups = 0;
+                            QString how;
+                            const bool now = evaluate(own, p, &how);
+                            ++compared;
+                            // The one difference: on the session's own tun the service gets what everyone gets there - DNS to the
+                            // session's resolvers only and no IPv6 (the old rule passed both; its own sockets are bound to the uplink).
+                            const bool onTun = ifname == QLatin1String("utun22") && group == QLatin1String("tribevpn")
+                                    && (port == 53 || p.af == 6);
+                            if (now != before && !onTun)
+                                std::fprintf(stderr, "  %s %s %s:%d %s: before %d, now %d (%s)\n", qPrintable(ifname), qPrintable(proto),
+                                             qPrintable(dst), port, qPrintable(group), before, now, qPrintable(how));
+                            CHECK(now == before || onTun);
+                            const bool lan = inAny(dst, avpn::pf::lanRanges());
+                            if (ifname == QLatin1String("utun22") || ((dst == peer || lan) && port != 53))
+                                CHECK(g_ownerLookups == 0);
+                        }
+    std::printf("owner pass: %d packets decided as by the old rule\n", compared);
 
     CHECK(g_skipped == 0);
     std::printf("pf_scan_exemption_check: %d checks, %d failed\n", g_checks, g_failed);

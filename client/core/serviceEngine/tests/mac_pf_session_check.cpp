@@ -44,6 +44,9 @@
 //   P17 a createTun no session takes is dropped by the next session opened or by a stop
 //   P18 strict turned on over a live session keeps its rules; the block outlives it; strict off = no pf
 //   P19 the table model itself (the man page lines above)
+//   P21 the service's own sockets (400.allowPIA): every interface but the session's tun, the owner is not asked for the
+//       LAN and the session's addresses, a changed allow list keeps the session's addresses (30.12.2026, the pf
+//       deadlock)
 //   P20 DNS passes to the session's resolvers only through its own tun (static file: tunnels only) - review N1
 // Build and run: tests/build_mac_pf_session.sh. PF_CHECK_API_57F10A133 builds the same sequences against the
 // entry points of commit 57f10a133 (setTunnelInterface / clearTunnelInterface, AWG through applySessionRules).
@@ -419,6 +422,14 @@ static QStringList dnsRules(const QString &ifname)
              QStringLiteral("pass out on %1 proto { tcp, udp } to <dnsaddr> port 53 flags any no state").arg(ifname) };
 }
 
+// 400.allowPIA of a session with its own tun (30.12.2026): not on the tun, not for what passes for everyone.
+static QStringList serviceRules(const QString &ifname)
+{
+    const QString on = QStringLiteral("pass out on ! %1 proto { tcp, udp } to ").arg(ifname);
+    const QString id = QStringLiteral(" group { tribevpn } flags any no state");
+    return { on + QStringLiteral("! <tribepassed>") + id, on + QStringLiteral("<tribepassed> port 53") + id };
+}
+
 // Documentation addresses only (RFC 5737).
 static const QString kAwgPeer = QStringLiteral("192.0.2.10");
 static const QString kAwgDns = QStringLiteral("198.51.100.53");
@@ -512,7 +523,9 @@ static void checkXray(const QString &tun)
 {
     CHECK_EQ(rulesOf(QStringLiteral("200.allowVPN")), pass(tun));
     CHECK_EQ(rulesOf(QStringLiteral("100.blockAll")), fileRules(QStringLiteral("100.blockAll")));
-    CHECK_EQ(rulesOf(QStringLiteral("400.allowPIA")), fileRules(QStringLiteral("400.allowPIA")));
+    CHECK_EQ(rulesOf(QStringLiteral("400.allowPIA")), serviceRules(tun));
+    CHECK_EQ(tableOf(QStringLiteral("400.allowPIA"), QStringLiteral("tribepassed")),
+             avpn::pf::lanRanges() + QStringList { kXrayServer });
     CHECK_EQ(tableOf(QStringLiteral("110.allowNets"), QStringLiteral("allownets")), QStringList { kXrayServer });
     CHECK_EQ(tableOf(QStringLiteral("310.blockDNS"), QStringLiteral("dnsaddr")), (QStringList { kXrayDns1, kXrayDns2 }));
     CHECK_EQ(rulesOf(QStringLiteral("310.blockDNS")), dnsRules(tun)); // N1: never a pass on the physical interface
@@ -594,6 +607,16 @@ int main(int argc, char **argv)
     const QString tA = QStringLiteral("utun4"), tB = QStringLiteral("utun5"), xray = QStringLiteral("utun22");
     reboot();
     setStrict(false);
+
+    g_case = "P21 the service's own sockets";
+    reboot();
+    xrayStart(xray);
+    checkXray(xray);
+    CHECK(ks()->addAllowedRange({ QStringLiteral("192.0.2.77") }));
+    CHECK_EQ(tableOf(QStringLiteral("110.allowNets"), QStringLiteral("allownets")),
+             (QStringList { QStringLiteral("192.0.2.77"), kXrayServer }));
+    xrayStop(xray);
+    checkAllGone();
 
     g_case = "P1 reboot -> AWG";
     reboot();

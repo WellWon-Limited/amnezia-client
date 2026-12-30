@@ -61,7 +61,7 @@ inline const QList<AnchorSpec> &anchors()
         { "300.allowLAN", AnchorKind::Static, false },                    // static table <lanips>
         { "310.blockDNS", AnchorKind::SessionRuleSessionTable, false },   // its tun + table <dnsaddr>
         { "350.allowHnsd", AnchorKind::Unused, false },
-        { "400.allowPIA", AnchorKind::Static, false },
+        { "400.allowPIA", AnchorKind::SessionRule, false },             // every interface but its tun
         { "999.quarantine", AnchorKind::Retired, false },                 // 7d36adc96 .. a69449817 (Aug-Sep 2026)
     };
     return list;
@@ -155,6 +155,45 @@ inline QStringList dnsSessionRules(const QString &ifname)
     return { QStringLiteral("block return out proto { tcp, udp } to port 53 flags any no state"),
              QStringLiteral("table <dnsaddr> {}"),
              QStringLiteral("pass out on %1 proto { tcp, udp } to <dnsaddr> port 53 flags any no state").arg(ifname) };
+}
+
+// The LAN and multicast ranges of tribe.300.allowLAN.conf (the check compares them with the file).
+inline QStringList lanRanges()
+{
+    return { QStringLiteral("10.0.0.0/8"),    QStringLiteral("169.254.0.0/16"), QStringLiteral("172.16.0.0/12"),
+             QStringLiteral("192.168.0.0/16"), QStringLiteral("224.0.0.0/4"),    QStringLiteral("255.255.255.255/32"),
+             QStringLiteral("fc00::/7"),       QStringLiteral("fe80::/10"),      QStringLiteral("ff00::/8") };
+}
+
+// 400.allowPIA of an Xray session: the service's own sockets, matched by their owner. Every packet that reaches a
+// "group" rule makes the kernel look up its socket while it holds the lock of the whole pf, and that lookup can
+// deadlock with the locks of the TCP stack: the test Mac froze for 2.5 hours and was reset by its watchdog (30.12.2026:
+// Tribe-service in pf's lookup waiting for the TCP connection list; a thread that closes a loopback connection holding
+// its socket and waiting for pf; loopback input holding the list and waiting for that socket). The rule used to be one
+// pass for any interface and address, i.e. a lookup for every outgoing packet of every program, in the tunnel and on the
+// network. pf asks the owner after every other criterion, so the rule now names only the packets whose verdict depends
+// on it:
+//  - not on the session's own tun (200.allowVPN passes it already) - "on ! <tun>";
+//  - not for destinations that pass for everyone before this rule (the LAN, the session's server and exclusions) -
+//    "to ! <tribepassed>"; only their port 53 is asked, because 310.blockDNS blocks it after they pass.
+// What is left are the service's direct connections (sites that go outside the tunnel). Stateless like every other rule:
+// a state would outlive the rule that made it, and a full state table (10000) drops new flows - both were tried and
+// rejected on 30.12.2026.
+// passed = addresses 110.allowNets lets through for everyone. IPv4 only: 250.blockIPv6 comes after 110, so an IPv6
+// server passes only by this rule. Empty = the tun is unknown or not a tun name; the caller then writes the static file
+// (the same rules without the interface and the session's addresses).
+inline QStringList servicePassRules(const QString &ifname, const QString &identity, const QStringList &passed)
+{
+    if (!isTunnelIfname(ifname))
+        return {};
+    QStringList table = lanRanges();
+    for (const QString &a : passed) {
+        if (!a.isEmpty() && !a.contains(QLatin1Char(':')) && !table.contains(a))
+            table << a;
+    }
+    return { QStringLiteral("table <tribepassed> const { %1 }").arg(table.join(QStringLiteral(", "))),
+             QStringLiteral("pass out on ! %1 proto { tcp, udp } to ! <tribepassed> %2 flags any no state").arg(ifname, identity),
+             QStringLiteral("pass out on ! %1 proto { tcp, udp } to <tribepassed> port 53 %2 flags any no state").arg(ifname, identity) };
 }
 
 } // namespace pf

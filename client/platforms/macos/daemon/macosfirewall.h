@@ -83,6 +83,9 @@ private:
     // AVPN (round mac-C, review N1): 310.blockDNS of a session: DNS to its resolvers only through its own tun; an
     // unknown tun gets the static file (every utun, never a physical interface).
     static void setDnsPass(const QString &tunnelIfname);
+    // AVPN (30.12.2026, macospfanchors.h servicePassRules): 400.allowPIA of one session - the service's own sockets pass on
+    // every interface but the session's tun; passed = what 110.allowNets lets through for everyone.
+    static void setServicePass(bool enabled, const QString &tunnelIfname, const QStringList &passed);
 
 public:
     // AVPN (pf state ownership): the command seam of the host check

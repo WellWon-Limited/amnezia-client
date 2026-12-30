@@ -298,6 +298,22 @@ void MacOSFirewall::setDnsPass(const QString& tunnelIfname)
     reloadAnchor(QStringLiteral("310.blockDNS"));
 }
 
+// AVPN (30.12.2026, macospfanchors.h servicePassRules): 400.allowPIA of one session; an unknown tun gets the static file.
+void MacOSFirewall::setServicePass(bool enabled, const QString& tunnelIfname, const QStringList& passed)
+{
+    const QString anchor = QStringLiteral("400.allowPIA");
+    if (!enabled) {
+        disableAnchor(anchor);
+        return;
+    }
+    const QStringList rules = avpn::pf::servicePassRules(tunnelIfname, scanExemptionIdentity(), passed);
+    if (!rules.isEmpty()) {
+        setAnchorWithRules(anchor, true, rules);
+        return;
+    }
+    reloadAnchor(anchor);
+}
+
 void MacOSFirewall::applySessionRules(const FirewallParams& params, const QString& tunnelIfname)
 {
     // double-check + ensure our firewall is installed and enabled. This is necessary as
@@ -320,7 +336,8 @@ void MacOSFirewall::applySessionRules(const FirewallParams& params, const QStrin
     setAnchorTable(QStringLiteral("310.blockDNS"), true, QStringLiteral("dnsaddr"), params.dnsServers);
     // Set either way: the AmneziaWG kill switch never passes the service's group, and an Xray session's
     // pass must not outlive it.
-    setAnchorEnabled(QStringLiteral("400.allowPIA"), params.allowPIA);
+    // 120.blockNets comes after 110.allowNets: with it on, the session's addresses are not known to pass.
+    setServicePass(params.allowPIA, tunnelIfname, params.allowNets && !params.blockNets ? params.allowAddrs : QStringList());
 }
 
 void MacOSFirewall::applyStrictBlock()

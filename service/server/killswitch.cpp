@@ -268,7 +268,15 @@ bool KillSwitch::resetAllowedRange(const QStringList &ranges) {
 
 #ifdef Q_OS_MACOS
     MacOSFirewall::setAnchorEnabled(QStringLiteral("110.allowNets"), true);
-    MacOSFirewall::setAnchorTable(QStringLiteral("110.allowNets"), true, QStringLiteral("allownets"), m_allowedRanges);
+    // AVPN (30.12.2026): the live session's own addresses stay - its 400.allowPIA leaves them to this table
+    // (macospfanchors.h servicePassRules).
+    QStringList pass = m_allowedRanges;
+    if (m_sessionOpen) {
+        for (const QString &a : m_sessionAllowAddrs)
+            if (!pass.contains(a))
+                pass << a;
+    }
+    MacOSFirewall::setAnchorTable(QStringLiteral("110.allowNets"), true, QStringLiteral("allownets"), pass);
 #endif
 
 #ifdef Q_OS_WIN
