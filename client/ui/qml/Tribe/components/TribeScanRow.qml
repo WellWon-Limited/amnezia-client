@@ -20,6 +20,7 @@ Rectangle {
     property string speed: "none"         // fast | medium | slow | none
     property int bars: 0
     property int ms: -1
+    property int viaMs: -1                // no ms to the server itself: the measured round trip through it
     property bool cached: false           // the last result shown while no scan can run (drawn at 55 %)
     property bool dimmed: false           // «Не удалось» (50 %)
     property bool tappable: true
@@ -81,8 +82,10 @@ Rectangle {
     Behavior on opacity { NumberAnimation { duration: Theme.motion.fast } }
 
     Accessible.role: Accessible.Button
-    readonly property bool msViaVpn: connectedNow && ms >= 0 && !cached && !liveUnverified
-    Accessible.name: label + (premium ? ", Premium" : "") + ", " + badgeText + (msViaVpn ? ", " + ScanTexts.liveMsNote : "")
+    readonly property bool viaOnly: ms < 0 && viaMs >= 0 && !hideFigures && !failed
+    readonly property bool msViaVpn: viaOnly || (connectedNow && ms >= 0 && !cached && !liveUnverified)
+    Accessible.name: label + (premium ? ", Premium" : "") + ", " + badgeText + (viaOnly ? ", " + ScanTexts.ms.arg(viaMs) + " " + ScanTexts.liveMsShort
+                                                                                       : msViaVpn ? ", " + ScanTexts.liveMsNote : "")
 
     // owner 02.12: the row the person tapped shows a light running along its border while it connects (until
     // «Подключено» or «Не удалось»); reduced motion - a steady accent border
@@ -195,7 +198,8 @@ Rectangle {
             }
             Text {
                 Layout.alignment: Qt.AlignHCenter
-                text: (row.liveUnverified || row.ms < 0) ? "—"
+                text: row.viaOnly ? ScanTexts.ms.arg(row.viaMs)
+                      : (row.liveUnverified || row.ms < 0) ? "—"
                       : (row.notVerified ? ScanTexts.msApprox.arg(row.ms) : ScanTexts.ms.arg(row.ms))
                 textFormat: Text.PlainText
                 color: Theme.color.text3

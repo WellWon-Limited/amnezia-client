@@ -190,6 +190,20 @@ static void classify()
         CHECK(scanClassify(ownIn(af, ScanProbeKind::AwgMini), t).ms == 35);
         CHECK(scanClassify(ownIn(goodData(300, 0)), t).ms == -1); // no path_ms: no ping shown (the warm request is not it)
         CHECK(scanClassify(ownIn(goodData(300, 0)), t).speed == ScanSpeed::Fast); // ...while the speed class still has it
+        // no path_ms (a composite provider profile): the measured round trip through the path, apart from the ping
+        CHECK(scanClassify(ownIn(goodData(300, 0)), t).viaMs == 300 && pv.viaMs == -1);
+        CHECK(scanClassify(ownIn(goodData(-1, 100, 300)), t).viaMs == -1); // ttfb1 carries the handshakes: never shown
+        {
+            ScanRowView rv;
+            rv.viaMs = 300;
+            CHECK(scanRowViewToJson(rv).value(QLatin1String("via_ms")).toInt(-1) == 300);
+            rv.ms = 42;
+            CHECK(!scanRowViewToJson(rv).contains(QLatin1String("via_ms")));
+            ScanCachedRow cr, crBack;
+            cr.id = QStringLiteral("up:x");
+            cr.viaMs = 300;
+            CHECK(scanCachedRowFromJson(scanCachedRowToJson(cr), crBack) && crBack.viaMs == 300 && crBack.ms == -1);
+        }
         // the wire: path_ms optional both ways
         ScanProbeFacts back;
         pf.seq = 1;

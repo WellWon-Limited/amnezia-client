@@ -934,6 +934,7 @@ struct ScanCachedRow {
     ScanClass cls = ScanClass::Works;
     ScanSpeed speed = ScanSpeed::None;
     int ms = -1;
+    int viaMs = -1;           // ScanVerdict::viaMs
     bool crowdWorks = false;
     int batch = 0;            // the batch of the series the row was shown in (0 = unknown: the newest); a reopened
                               // list keeps each batch's own cap, so every row the person saw comes back
@@ -1008,6 +1009,8 @@ inline QJsonObject scanCachedRowToJson(const ScanCachedRow &r)
     o.insert(QStringLiteral("class"), QLatin1String(scanClassName(r.cls)));
     o.insert(QStringLiteral("speed"), QLatin1String(scanSpeedName(r.speed)));
     o.insert(QStringLiteral("ms"), r.ms);
+    if (r.viaMs >= 0)
+        o.insert(QStringLiteral("via_ms"), r.viaMs);
     if (r.crowdWorks)
         o.insert(QStringLiteral("crowd_works"), true);
     if (r.fullProof)
@@ -1034,6 +1037,7 @@ inline bool scanCachedRowFromJson(const QJsonObject &o, ScanCachedRow &r)
     r.cls = scanClassFrom(o.value(QLatin1String("class")).toString());
     r.speed = scanSpeedFrom(o.value(QLatin1String("speed")).toString());
     r.ms = o.value(QLatin1String("ms")).toInt(-1);
+    r.viaMs = qMax(-1, o.value(QLatin1String("via_ms")).toInt(-1));
     r.crowdWorks = o.value(QLatin1String("crowd_works")).toBool(false);
     r.batch = qBound(0, o.value(QLatin1String("batch")).toInt(0), kScanCacheBatchMax);
     r.fullProof = o.value(QLatin1String("full")).toBool(false);
