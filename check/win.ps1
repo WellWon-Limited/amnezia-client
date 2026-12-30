@@ -29,13 +29,25 @@ Get-File ($dl + 'TribeVPN_5.1.127.157-d4118f01a_windows_x64.exe') "$W\new.exe" '
 Get-File ($dl + 'TribeVPN_5.1.127.157-e6a14e976_windows7_x64_signed.exe') "$W\win7.exe" '8da110e7c58e71312247c501722abe7a36fced010371cd16ce1186ef928fcdb3'
 foreach ($f in 'new', 'win7') { $g = Get-AuthenticodeSignature "$W\$f.exe"; Check ($g.Status -eq 'Valid' -and $g.SignerCertificate.Subject -match 'Wellwon Limited' -and $g.TimeStamperCertificate) "Windows trusts the signature of ${f}: $($g.Status), $(($g.SignerCertificate.Subject -split ',')[0])" }
 $base = Trace; Log "direct exit $($base.text)"
-foreach ($f in 'old', 'new') { $p = Start-Process "$W\$f.exe" -ArgumentList 'install', '--accept-licenses', '--accept-messages', '--confirm-command' -PassThru -NoNewWindow -RedirectStandardOutput "$W\$f.log" -RedirectStandardError "$W\$f.err"; $null = $p.Handle; $done = $p.WaitForExit(300000); Check ($done -and $p.ExitCode -eq 0) "install $f exit $($p.ExitCode)" }
+# The old version as a person has it: installed, its service and window running.
+$p = Start-Process "$W\old.exe" -ArgumentList 'install', '--accept-licenses', '--accept-messages', '--confirm-command' -PassThru -NoNewWindow -RedirectStandardOutput "$W\old.log" -RedirectStandardError "$W\old.err"; $null = $p.Handle; $done = $p.WaitForExit(300000); Check ($done -and $p.ExitCode -eq 0) "install old exit $($p.ExitCode)"
+Start-Service Tribe-service; Start-Process (Join-Path $env:ProgramFiles 'TribeVPN\AmneziaVPN.exe'); Start-Sleep 8
+Log "151 before: service $((Get-Service Tribe-service).Status), window $(@(Get-Process AmneziaVPN -EA SilentlyContinue).Count), version $((Get-Item (Join-Path $env:ProgramFiles 'TribeVPN\AmneziaVPN.exe')).VersionInfo.FileVersion)"
+# 157 through the installer's own windows, Enter on each of them.
+Start-Process "$W\new.exe"; $ok = $false; $sh = New-Object -ComObject WScript.Shell
+foreach ($i in 1..60) { Start-Sleep 2
+  $v = (Get-Item (Join-Path $env:ProgramFiles 'TribeVPN\AmneziaVPN.exe') -EA SilentlyContinue).VersionInfo.FileVersion
+  if ($v -eq '5.1.127.157' -and (Get-Service Tribe-service -EA SilentlyContinue).Status -eq 'Running' -and (Get-Process AmneziaVPN -EA SilentlyContinue)) { $ok = $true; break }
+  $q = Get-Process new -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
+  if ($i -le 24) { $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $m = New-Object System.Drawing.Bitmap $b.Width, $b.Height; $g = [System.Drawing.Graphics]::FromImage($m); $g.CopyFromScreen(0, 0, 0, 0, $m.Size); $m.Save((Join-Path $S ('0-inst{0:d2}.png' -f $i))); $g.Dispose(); $m.Dispose() }
+  if ($q) { $sh.AppActivate($q.Id) | Out-Null; Start-Sleep -Milliseconds 300; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}') } }
+Check $ok "157 installed through its windows over the running 151, service and app started by the installer, $($i * 2)s"
 function Svc($when) { $x = $null; foreach ($i in 1..30) { $x = Get-Service Tribe-service -EA SilentlyContinue; if ($x.Status -eq 'Running') { break }; Start-Sleep 1 }
   Check ($x.Status -eq 'Running') "service runs ${when}: status=$($x.Status) start=$($x.StartType) after ${i}s" }
 Svc 'after the install'; sc.exe qc Tribe-service | ForEach-Object { Log "  $_" }; sc.exe queryex Tribe-service | ForEach-Object { Log "  $_" }
 Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager' } -MaxEvents 400 -EA SilentlyContinue | Where-Object Message -match 'Tribe' | Select-Object -First 8 | ForEach-Object { Log "  $($_.TimeCreated.ToUniversalTime().ToString('HH:mm:ss')) $($_.Id) $($_.Message -replace '\s+', ' ')" }
 $exe = Join-Path $env:ProgramFiles 'TribeVPN\AmneziaVPN.exe'; Log "app version $((Get-Item $exe).VersionInfo.FileVersion)"
-Start-Process $exe; Start-Sleep 15; Shot '1-first'
+if (-not (Get-Process AmneziaVPN -EA SilentlyContinue)) { Start-Process $exe }; Start-Sleep 15; Shot '1-first'
 foreach ($i in 1..3) { Click 190 667; Start-Sleep 3; Shot "2-next$i" }
 Start-Sleep 5; Shot '3-home'; Svc 'with the app open'
 $n0 = @(Ring).Count; $res = $null
