@@ -354,6 +354,7 @@ void IosHybridScanHost::sendMessage(const QByteArray &request, ReplyFn reply)
                            {QStringLiteral("tunnel_down"), st.tunnelDown},
                            {QStringLiteral("ext_running"), st.extensionRunning},
                            {QStringLiteral("bind_if"), double(st.bindIndex)},
+                           {QStringLiteral("path_ok"), st.pathSatisfied},
                            {QStringLiteral("kinds"), k},
                            {QStringLiteral("footprint_mb"), footprintMb()},
                            {QStringLiteral("avail_mb"), availableMb()}});

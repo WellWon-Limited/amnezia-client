@@ -194,7 +194,7 @@ struct IosAppScanState {
     bool extensionRunning = false; // the extension answers (Connected / Reasserting)
     bool foreground = true;        // the app is in front (an in-app probe needs a running process)
     unsigned bindIndex = 0;        // the app path's physical interface (0 = none)
-    bool pathSatisfied = false;
+    bool pathSatisfied = false;    // journal only: false beside any VPN, ours or another app's
     bool awgBesideTunnelRefuse = false; // IosAppScanControl::awgBesideTunnelRefuse
     IosLivePeer livePeer = IosLivePeer::Unknown; // of this process's own start (see IosLivePeer)
 };
@@ -215,9 +215,11 @@ inline IosAppScanRoute iosAppScanRouteStart(const IosAppScanState &s, bool hasAw
 {
     if (s.mode == IosAppScanMode::Off)
         return IosAppScanRoute::Extension;
-    // With our own tunnel up the app's monitor (which prohibits the utun's type) sees the physical interface but
-    // reports the path unsatisfied (the default route is the utun): beside a tunnel the interface alone is enough.
-    const bool appPath = s.bindIndex > 0 && (s.pathSatisfied || !s.tunnelDown);
+    // While any VPN holds the default route - ours or another app's - the app's monitor (which prohibits the utun's
+    // type) sees the physical interface but reports the path unsatisfied: the interface alone is enough, the engine
+    // binds its sockets to it. Owner 30.12 (iPhone 64, 5.1.127, Happ on): asking for a satisfied path too while OUR
+    // tunnel was down refused every start, on Wi-Fi and LTE alike. No network at all has no interface (bindIndex 0).
+    const bool appPath = s.bindIndex > 0;
     if (s.tunnelDown) {
         if (!s.foreground && s.extensionRunning)
             return IosAppScanRoute::Extension; // cannot happen with the tunnel down; kept total
