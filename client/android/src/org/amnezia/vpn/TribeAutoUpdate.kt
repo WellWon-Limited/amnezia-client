@@ -44,7 +44,7 @@ private const val STATE_FILE = "org.tribevpn.update"
 private const val KEY_URL = "url"
 private const val KEY_VERSION = "version"
 private const val KEY_READY_AT = "readyAt"            // > 0: the file is complete and passed the checks at that time
-private const val KEY_LAST_MODIFIED = "lastModified"  // the site's stamp of the (partial or complete) file
+private const val KEY_ETAG = "etag"                  // the site's mark of the (partial or complete) file
 private const val KEY_ASKED = "asked"
 private const val KEY_FAILURES = "failures"
 private const val KEY_SESSION = "session"
@@ -205,7 +205,7 @@ object TribeAutoUpdate {
         val s = state(app)
         val part = partFile(app)
         val ready = readyFile(app)
-        val stamp = s.getString(KEY_LAST_MODIFIED, null)
+        val etag = s.getString(KEY_ETAG, null)
         part.parentFile?.mkdirs()
         val connection = URL(url).openConnection() as HttpURLConnection
         try {
@@ -213,12 +213,12 @@ object TribeAutoUpdate {
             connection.connectTimeout = TIMEOUT_MS
             connection.readTimeout = TIMEOUT_MS
             connection.setRequestProperty("Accept-Encoding", "identity")
-            if (stamp != null) {
+            if (etag != null) {
                 if (ready.isFile) {
-                    connection.setRequestProperty("If-Modified-Since", stamp)
+                    connection.setRequestProperty("If-None-Match", etag)
                 } else if (part.length() > 0) {
                     connection.setRequestProperty("Range", "bytes=${part.length()}-")
-                    connection.setRequestProperty("If-Range", stamp)
+                    connection.setRequestProperty("If-Range", etag)
                 }
             }
             val code = connection.responseCode
@@ -229,7 +229,7 @@ object TribeAutoUpdate {
                 throw IOException("HTTP $code")
             }
             ready.delete()
-            s.edit().remove(KEY_READY_AT).putString(KEY_LAST_MODIFIED, connection.getHeaderField("Last-Modified")).commit()
+            s.edit().remove(KEY_READY_AT).putString(KEY_ETAG, connection.getHeaderField("ETag")).commit()
             val total = connection.contentLengthLong + if (append) part.length() else 0
             if (total > TribeUpdatePolicy.MAX_APK_BYTES) throw IllegalStateException("size $total")
             Log.i(TAG, "download: HTTP $code, $total bytes" + if (append) ", from ${part.length()}" else "")
