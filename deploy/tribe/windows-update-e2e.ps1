@@ -291,6 +291,34 @@ public class Broken { public static int Main() {
     $who = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
     Check ($acl.AreAccessRulesProtected -and ($who -join ' ') -eq 'S-1-5-18 S-1-5-32-544') "the stage directory belongs to SYSTEM and administrators only ($($who -join ' '))"
 
+    Step 'The runner was killed in the middle of an installation: the next request has it finished'
+    $line = (StageText 'result.txt') -split '\s+'
+    $copy = Join-Path $stageRoot 'previous'
+    New-Item -ItemType Directory -Force -Path (Join-Path $copy 'reg') | Out-Null
+    & robocopy.exe $installDir (Join-Path $copy 'files') /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+    Set-Content -LiteralPath (Join-Path $copy 'version.txt') -Value "$oldVersion.1" -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $copy 'complete') -Value $line[3] -Encoding ASCII
+    Remove-Item -LiteralPath (Join-Path $installDir 'maintenancetool.exe') -Force
+    Set-Content -LiteralPath (Join-Path $stageRoot 'result.txt') -Value "installing $($line[1]) $($line[2]) $($line[3])" -Encoding ASCII
+    Offer $Installer 'TribeVPN-good.exe' $ours $realVersion
+    $r = RunClient 'asked'
+    Check ($r -eq 'failed 7') "killed runner: the new request is told that an install is not finished ($r)"
+    $s = WaitResult
+    Check ($s -eq 'rolled_back') "killed runner: finished by the restore ($s)"
+    Check ((InstalledVersion) -eq $oldVersion -and (ServiceState) -eq 'Running' -and (Test-Path -LiteralPath (Join-Path $installDir 'maintenancetool.exe'))) 'killed runner: the previous installation is complete and its service runs'
+    Check (-not (RunnerTask)) 'killed runner: no update task is left'
+
+    Step 'The service died between its commit and the start of the runner'
+    Stop-Service -Name 'Tribe-service' -Force
+    Remove-Item -LiteralPath (Join-Path $stageRoot 'result.txt'), (Join-Path $stageRoot 'started') -Force -ErrorAction SilentlyContinue
+    Set-Content -LiteralPath (Join-Path $stageRoot 'go') -Value $line[3] -Encoding ASCII
+    Check ((StageText 'stage.json') -ne '') 'dead commit: its record is there'
+    Start-Service -Name 'Tribe-service'
+    Start-Sleep -Seconds 5
+    $answer = [RawPipe]::Ask('{"op":"status","id":"' + $line[3] + '"}')
+    Check ($answer -match '"state":"unknown"') "dead commit: the app hears that nothing was committed ($answer)"
+    Check (-not (Test-Path -LiteralPath (Join-Path $stageRoot 'go')) -and (StageText 'stage.json') -eq '') 'dead commit: the permission and the record are gone'
+
     Step 'The good update, asked for with the tunnel up'
     if ((Get-Service -Name $tunnel -ErrorAction SilentlyContinue) -eq $null) {   # the rollback removes the tunnel service
         New-Service -Name $tunnel -BinaryPathName "`"$fake`"" -StartupType Manual | Out-Null
