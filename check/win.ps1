@@ -29,7 +29,7 @@ Get-File ($dl + 'TribeVPN_5.1.121.151-98a6a1e49_windows_x64.exe') "$W\old.exe" '
 New-Item -ItemType Directory -Force "$W\a", "$W\a7" | Out-Null
 $ver = '5.1.128.158'
 if ($env:RED157) { $ver = '5.1.127.157'; Get-File ($dl + 'TribeVPN_5.1.127.157-d4118f01a_windows_x64.exe') "$W\new.exe" '9e65bc4bb7c8a8ca3854fa26269b0fd9e6e12894ae14c46c3e6cb522178c8a00' }
-else { $run = if ($env:LINE -eq '7') { $env:RUN7 } else { $env:RUN10 }; $mask = if ($env:LINE -eq '7') { 'windows7_x64' } else { 'windows_x64' }
+elseif ($env:LINE -ne '151') { $run = if ($env:LINE -eq '7') { $env:RUN7 } else { $env:RUN10 }; $mask = if ($env:LINE -eq '7') { 'windows7_x64' } else { 'windows_x64' }
   # The artifact is the raw exe, not a zip: gh run download cannot take it.
   $art = (gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$run/artifacts" | ConvertFrom-Json).artifacts | Where-Object name -match "$mask.*\.exe" | Select-Object -First 1
   curl.exe -fsSL -m 400 -H "Authorization: Bearer $env:GH_TOKEN" -o "$W\new.exe" "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($art.id)/zip"
@@ -54,10 +54,11 @@ function Install($f, $ver) { $t0 = Get-Date; Start-Process "$W\$f.exe"; $ok = $f
   Check $w1 "$ver the window opened by the installer is there: pid=$($w1.Id)"; Full "0-after-$f"; Crashes $t0 "$ver after its installer"
   if (-not $w1) { $t1 = Get-Date; Start-Process $exe; Start-Sleep 12; $w1 = Get-Process AmneziaVPN -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0; Check $w1 "$ver opened by hand: pid=$($w1.Id)"; Full "0-hand-$f"; Crashes $t1 "$ver opened by hand" } }
 Install 'old' '5.1.121.151'
-Install 'new' $ver
+if ($env:LINE -eq '151') { $script:inst = $true } else { Install 'new' $ver }
 if (-not $script:inst) { Log 'RESULT FAIL=1'; exit 1 }
 # The start crash of 157 itself: a second copy knocks while the first one is starting.
-foreach ($gap in 0, 150, 400, 800, 1500, 2500) { Get-Process AmneziaVPN -EA SilentlyContinue | Stop-Process -Force; Start-Sleep 2; $t2 = Get-Date
+$gaps = if ($env:LINE -eq '151') { @() } else { 0, 150, 400, 800, 1500, 2500 }
+foreach ($gap in $gaps) { Get-Process AmneziaVPN -EA SilentlyContinue | Stop-Process -Force; Start-Sleep 2; $t2 = Get-Date
   Start-Process $exe; Start-Sleep -Milliseconds $gap; Start-Process $exe; Start-Sleep 9
   $w2 = @(Get-Process AmneziaVPN -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0); Check ($w2.Count -ge 1) "two launches $gap ms apart: windows=$($w2.Count)"
   Crashes $t2 "two launches $gap ms apart" }
@@ -79,7 +80,8 @@ Start-Sleep 5; Shot '3-home'; Svc 'with the app open'
 $n0 = @(Ring).Count; $res = $null
 foreach ($y in 340, 380, 300, 420) { Click 190 $y; Start-Sleep 2; Shot "4-tap$y"; if (@(Ring | Where-Object { $_ -match 'orb_tap|attempt_start|attempt_begin' }).Count) { Log "the button is at y=$y"; break } }
 foreach ($k in 1..50) { $res = Ring | Where-Object { $_ -match 'attempt_result ' } | Select-Object -Last 1; if ($res) { break }; Start-Sleep 1 }
-Start-Sleep 2; Shot '5-connected'; $t = Trace; Log "verdict: $res"; Check ($res -match 'result=connected') 'the app says connected'
+Start-Sleep 2; Shot '5-connected'; foreach ($k in 1..8) { Log ("  first requests: " + (curl.exe -s -o NUL -m 6 -w 'code=%{http_code} dns=%{time_namelookup} tcp=%{time_connect} tls=%{time_appconnect} all=%{time_total} err=%{errormsg}' https://www.cloudflare.com/cdn-cgi/trace)); Start-Sleep -Milliseconds 500 }
+foreach ($k in 1..3) { $t = Trace; if ($t.ip) { break }; Start-Sleep 2 }; Log "verdict: $res"; Check ($res -match 'result=connected') 'the app says connected'
 Check ($t.ip -and $t.ip -ne $base.ip) "exit through the VPN: $($t.text)"
 foreach ($u in 'https://www.google.com/generate_204', 'https://www.youtube.com/', 'https://github.com/', 'https://ya.ru/') { $c = curl.exe -s -o NUL -m 12 -w '%{http_code} %{time_total}s' $u; Check ($c -match '^[23]') "$u $c" }
 Get-NetAdapter | Where-Object InterfaceDescription -match 'WireGuard|Wintun|Tribe|Amnezia' | ForEach-Object { Log "adapter $($_.Name) $($_.Status)" }

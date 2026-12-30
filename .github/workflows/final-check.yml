@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        line: ${{ fromJSON(contains(github.event.head_commit.message, '[line7]') && '["7"]' || contains(github.event.head_commit.message, '[line10]') && '["10"]' || '["10","7"]') }}
+        line: ${{ fromJSON(contains(github.event.head_commit.message, '[line7]') && '["7"]' || contains(github.event.head_commit.message, '[base]') && '["10","7","151"]' || contains(github.event.head_commit.message, '[line10]') && '["10"]' || '["10","7"]') }}
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
