@@ -3,6 +3,9 @@
 //       runs WinSelfUpdate the way AvpnEngineQml::startWindowsSelfUpdate does: the offer from the signed
 //       config, the download from the site, stage, the server's answer to the challenge, commit. Writes one
 //       line: "committed <id>" | "failed <code>" | "settled <state>", and exits (the app quits for the runner).
+//   AmneziaVPN.exe <config url> <outcome file> raw <installer> [badsig]
+//       an app that checks nothing: sends <installer> with the config as it came to the service and commits
+//       with the same body. Writes "raw stage=<code>[ commit=<code>]" - the service's own answers.
 //   AmneziaVPN.exe
 //       what the runner's relaunch starts: appends "relaunched session=<n> user=<name>" to the file
 //       %ProgramData%\tribe-update-e2e\relaunched.txt and exits.
@@ -16,6 +19,7 @@
 #include <QNetworkReply>
 #include <QTimer>
 #include <QUrlQuery>
+#include <QUuid>
 
 #include <cstdio>
 
@@ -34,6 +38,39 @@ static void put(const QString &path, const QByteArray &line, bool append = false
         f.write(line + "\n");
     std::printf("%s\n", line.constData());
     std::fflush(stdout);
+}
+
+// One question to the service, one answer; -1 = no answer.
+static int askRaw(const QJsonObject &question)
+{
+    const HANDLE pipe = CreateFileW(L"\\\\.\\pipe\\TribeUpdateV1", GENERIC_READ | FILE_WRITE_DATA, 0, nullptr, OPEN_EXISTING,
+                                    SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE)
+        return -1;
+    const QByteArray frame = avpn::WinUpdate::frameOf(question);
+    DWORD n = 0;
+    QByteArray in;
+    QJsonObject answer;
+    int got = 0;
+    if (WriteFile(pipe, frame.constData(), DWORD(frame.size()), &n, nullptr)) {
+        char chunk[4096];
+        while ((got = avpn::WinUpdate::takeFrame(in, &answer)) == 0 && ReadFile(pipe, chunk, sizeof(chunk), &n, nullptr) && n > 0)
+            in.append(chunk, qsizetype(n));
+    }
+    CloseHandle(pipe);
+    return got == 1 ? answer.value(QLatin1String("code")).toInt(-1) : -1;
+}
+
+static QByteArray runRaw(const QString &installer, const QByteArray &body, QByteArray signature, bool spoil)
+{
+    if (spoil)
+        signature = QByteArray(64, 'x').toBase64();
+    const QString id = QUuid::createUuid().toString(QUuid::Id128);
+    const int stage = askRaw(avpn::WinUpdate::stageRequest(id, installer, body, signature));
+    QByteArray out = "raw stage=" + QByteArray::number(stage);
+    if (stage == int(avpn::WinUpdate::Code::Challenged))
+        out += " commit=" + QByteArray::number(askRaw(avpn::WinUpdate::commitRequest(id, body, signature, true)));
+    return out;
 }
 
 int main(int argc, char *argv[])
@@ -90,6 +127,11 @@ int main(int argc, char *argv[])
     fetch(QString(), [&](const QByteArray &b, const QByteArray &s) {
         body = b;
         signature = s;
+        if (args.at(3) == QLatin1String("raw")) {
+            put(out, runRaw(args.value(4), body, signature, args.value(5) == QLatin1String("badsig")));
+            QCoreApplication::exit(0);
+            return;
+        }
         avpn::WinSelfUpdate::Request rq;
         rq.offer = avpn::WinUpdate::parseOffer(body);
         rq.ownVersion = QStringLiteral("5.1.100.1");

@@ -397,20 +397,31 @@ bool runnerActive(const QString &root)
     return false;
 }
 
+std::wstring stagePath(const QString &root, const char *name)
+{
+    return (root + QLatin1Char('\\') + QLatin1String(name)).toStdWString();
+}
+
+// Takes the permission back by the same rename the runner would have made. false = the runner has it (or it
+// cannot be said that it does not): the request then stays with the runner and is asked about by its id.
+bool permissionTakenBack(const QString &root)
+{
+    return MoveFileExW(stagePath(root, WinUpdate::kGoFile).c_str(), stagePath(root, WinUpdate::kRevokedFile).c_str(),
+                       MOVEFILE_REPLACE_EXISTING) != 0;
+}
+
 // Waits for the runner to claim the request (WinUpdatePolicy.h invariant 11). false = it did not and now
-// cannot: the permission was taken back by the same rename the runner would have made.
+// cannot.
 bool runnerClaimed(const QString &root)
 {
-    const auto nameOf = [&root](const char *name) { return (root + QLatin1Char('\\') + QLatin1String(name)).toStdWString(); };
-    const std::wstring go = nameOf(WinUpdate::kGoFile), started = nameOf(WinUpdate::kStartedFile), revoked = nameOf(WinUpdate::kRevokedFile);
+    const std::wstring started = stagePath(root, WinUpdate::kStartedFile);
     const ULONGLONG until = GetTickCount64() + ULONGLONG(WinUpdate::kRunnerClaimMs);
     while (GetTickCount64() < until) {
         if (GetFileAttributesW(started.c_str()) != INVALID_FILE_ATTRIBUTES)
             return true;
         QThread::msleep(200);
     }
-    // Anything but a rename that worked leaves the request with the runner: its status is then asked by id.
-    return !MoveFileExW(go.c_str(), revoked.c_str(), MOVEFILE_REPLACE_EXISTING);
+    return !permissionTakenBack(root);
 }
 
 // What this service sees of its own installation right now (WinUpdatePolicy.h installationHealthy).
@@ -493,6 +504,50 @@ struct TribeUpdateHost::Pipe
     DWORD lastCreateError = 0; // said once per change, not at every retry
 };
 
+namespace {
+
+// The runner and its task as this build has them, in the protected directory.
+bool writeRunnerFiles(const QString &root)
+{
+    QFile source(QStringLiteral(":/tribe/tribe-update-runner.ps1"));
+    if (!source.open(QIODevice::ReadOnly))
+        return false;
+    const QString runner = root + QStringLiteral("\\runner.ps1");
+    const QString powershell = systemDir() + QStringLiteral("\\WindowsPowerShell\\v1.0\\powershell.exe");
+    return writeFile(runner, source.readAll())
+           && writeFile(root + QStringLiteral("\\task.xml"), utf16Bom(WinUpdate::runnerTaskXml(powershell, runner, root)));
+}
+
+int runnerTask(const QStringList &verb, QString *output = nullptr)
+{
+    return runTool(systemDir() + QStringLiteral("\\schtasks.exe"),
+                   QStringList{verb.first(), QStringLiteral("/TN"), QString::fromLatin1(WinUpdate::kRunnerTaskName)} + verb.mid(1), output);
+}
+
+int createRunnerTask(const QString &root, QString *output = nullptr)
+{
+    return runnerTask({QStringLiteral("/Create"), QStringLiteral("/XML"), root + QStringLiteral("\\task.xml"), QStringLiteral("/F")}, output);
+}
+
+// A permission nobody has claimed when this service starts belongs to a commit that died with the service
+// before it (a commit is answered only after the claim). It is taken back, so that the app that asks about it
+// hears "not committed" and does not quit for a runner that is not there.
+void dropUnclaimedCommit(const QString &root)
+{
+    const auto there = [&root](const char *name) { return GetFileAttributesW(stagePath(root, name).c_str()) != INVALID_FILE_ATTRIBUTES; };
+    if (there(WinUpdate::kGoFile) && !permissionTakenBack(root))
+        return;
+    if (there(WinUpdate::kStartedFile) || !readStageRecord(root).present
+        || WinUpdate::parseRunResult(readFirstLine(root + QStringLiteral("\\result.txt"))).status != WinUpdate::RunStatus::None)
+        return;
+    qWarning() << "[update] a request of the previous service was never started: dropped";
+    QFile::remove(root + QStringLiteral("\\stage.json"));
+    QFile::remove(root + QStringLiteral("\\TribeVPN-Setup.exe"));
+    runnerTask({QStringLiteral("/Delete"), QStringLiteral("/F")});
+}
+
+} // namespace
+
 QString TribeUpdateHost::stageRoot()
 {
     return systemDir() + QStringLiteral("\\config\\systemprofile\\AppData\\Local\\TribeVPN\\update");
@@ -518,6 +573,7 @@ bool TribeUpdateHost::listen()
 {
     if (m_pipe)
         return m_pipe->listener != INVALID_HANDLE_VALUE;
+    dropUnclaimedCommit(stageRoot());
     m_pipe = new Pipe;
     m_pipe->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!m_pipe->event) {
@@ -787,6 +843,10 @@ WinUpdate::Code TribeUpdateHost::stage(const WinUpdate::Request &rq, QLocalSocke
                                     || QFileInfo::exists(root + QStringLiteral("\\previous.old"));
         switch (WinUpdate::stageGate(last.status, retainedBackup, WinUpdate::installationHealthy(installFacts(installDir)))) {
         case WinUpdate::StageGate::Installing:
+            // Its runner was killed (an antivirus, a person): it is started again and finishes - keeps a
+            // healthy new version, puts the previous one back otherwise. It would do so at the next boot.
+            if (!runnerActive(root) && writeRunnerFiles(root) && createRunnerTask(root) == 0)
+                runnerTask({QStringLiteral("/Run")});
             return answer(Code::Busy, QStringLiteral("an install is not finished"));
         case WinUpdate::StageGate::Unhealthy:
             return answer(Code::Unhealthy, QStringLiteral("the installation is not proven healthy (last result %1, kept copy %2)")
@@ -880,16 +940,8 @@ WinUpdate::Code TribeUpdateHost::stage(const WinUpdate::Request &rq, QLocalSocke
 
     // 6. What the runner needs; all of it decided here. The person (SID, session, process) is the
     //    pipe client found in step 1. The stage record itself is written by the commit.
-    QFile runnerSrc(QStringLiteral(":/tribe/tribe-update-runner.ps1"));
-    if (!runnerSrc.open(QIODevice::ReadOnly)) {
-        QFile::remove(copy);
-        return answer(Code::FileError, QStringLiteral("runner resource missing"));
-    }
-    const QString runner = root + QStringLiteral("\\runner.ps1");
-    const QString powershell = systemDir() + QStringLiteral("\\WindowsPowerShell\\v1.0\\powershell.exe");
     const QString explorer = windowsDir() + QStringLiteral("\\explorer.exe");
-    if (!writeFile(runner, runnerSrc.readAll())
-        || !writeFile(root + QStringLiteral("\\task.xml"), utf16Bom(WinUpdate::runnerTaskXml(powershell, runner, root)))
+    if (!writeRunnerFiles(root)
         || !writeFile(root + QStringLiteral("\\relaunch.xml"),
                       utf16Bom(WinUpdate::relaunchTaskXml(peer.sid, explorer, appExe, installDir)))
         || !writeFile(root + QStringLiteral("\\download.xml"),
@@ -976,30 +1028,24 @@ WinUpdate::Code TribeUpdateHost::commit(const WinUpdate::Request &rq, QLocalSock
         return answer(Code::FileError, QStringLiteral("stage record"));
     }
     // The one-shot SYSTEM task: not a child of this service, so it outlives the installer stopping us.
-    const QString schtasks = systemDir() + QStringLiteral("\\schtasks.exe");
-    const QString task = QString::fromLatin1(WinUpdate::kRunnerTaskName);
-    QString out;
-    int rc = runTool(schtasks, {QStringLiteral("/Create"), QStringLiteral("/TN"), task, QStringLiteral("/XML"),
-                                root + QStringLiteral("\\task.xml"), QStringLiteral("/F")}, &out);
-    if (rc == 0) {
-        rc = runTool(schtasks, {QStringLiteral("/Run"), QStringLiteral("/TN"), task}, &out);
-        if (rc != 0)
-            runTool(schtasks, {QStringLiteral("/Delete"), QStringLiteral("/TN"), task, QStringLiteral("/F")});
-    }
-    if (rc != 0) {
-        QFile::remove(goFile);
-        QFile::remove(stageFile);
-        QFile::remove(copy);
-        return answer(Code::TaskError, QStringLiteral("task %1: %2").arg(rc).arg(out));
-    }
     // "Committed" is said only for a runner that is really there. A PC that does not let it start (a policy
-    // against PowerShell scripts, say) ends here with nothing touched and the app still open.
-    if (!runnerClaimed(root)) {
-        runTool(schtasks, {QStringLiteral("/End"), QStringLiteral("/TN"), task});
-        runTool(schtasks, {QStringLiteral("/Delete"), QStringLiteral("/TN"), task, QStringLiteral("/F")});
+    // against PowerShell scripts, say) ends here with nothing touched and the app still open. A /Run that
+    // reports a failure (or answers too late) decides nothing by itself: the permission does.
+    QString out;
+    int rc = createRunnerTask(root, &out);
+    bool claimed = false;
+    if (rc == 0) {
+        rc = runnerTask({QStringLiteral("/Run")}, &out);
+        claimed = rc == 0 ? runnerClaimed(root) : !permissionTakenBack(root);
+    } else {
+        QFile::remove(goFile);
+    }
+    if (!claimed) {
+        runnerTask({QStringLiteral("/End")});
+        runnerTask({QStringLiteral("/Delete"), QStringLiteral("/F")});
         QFile::remove(stageFile);
         QFile::remove(copy);
-        return answer(Code::TaskError, QStringLiteral("the runner did not start"));
+        return answer(Code::TaskError, QStringLiteral("the runner did not start (task %1: %2)").arg(rc).arg(out));
     }
     return answer(Code::Staged, QStringLiteral("%1 -> %2 for %3").arg(QStringLiteral(APP_VERSION), taken.offer.version, peer.sid));
 }

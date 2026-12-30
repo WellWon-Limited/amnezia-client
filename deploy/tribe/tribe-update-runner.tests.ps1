@@ -454,6 +454,25 @@ Check ((Called $w 'installer') -eq 0 -and (Called $w 'schtasks /Delete /TN \Trib
 Check ((Called $w 'schtasks /Create /TN \TribeVPN\Relaunch /XML *relaunch.xml /F') -eq 1) 'reboot before the installer: the app is given back'
 Remove-World $w
 
+# the machine went down in the installer and the line "installing" never reached the disk (or came back as
+# garbage): the installation itself says what to do
+foreach ($line in @('', "`0`0`0`0", 'instal')) {
+    $w = New-World
+    Move-Item -LiteralPath (Join-Path $w.Stage 'go') -Destination (Join-Path $w.Stage 'started')
+    New-KeptCopy $w 'copy taken before the installer' 'previous' $w.Old
+    Remove-Item -LiteralPath (Join-Path $w.Install 'Tribe-service.exe')
+    if ($line) { Set-Content -LiteralPath (Join-Path $w.Stage 'result.txt') -Value $line -Encoding ASCII }
+    Invoke-RunnerIn $w
+    Check ((Status $w) -eq 'rolled_back' -and (InstalledApp $w) -eq 'copy taken before the installer') "power cut, no record of the state ($($line.Length) bytes): the broken installation is restored"
+    Remove-World $w
+}
+$w = New-World
+Move-Item -LiteralPath (Join-Path $w.Stage 'go') -Destination (Join-Path $w.Stage 'started')
+New-KeptCopy $w 'copy taken before the installer' 'previous' $w.Old
+Invoke-RunnerIn $w
+Check ((Status $w) -eq 'refused' -and (Called $w 'restore*') -eq 0 -and (Called $w 'stop installed') -eq 0) 'power cut before the installer: a healthy installation is left alone'
+Remove-World $w
+
 # a second runner while one is at work
 $w = New-World
 $held = [System.IO.File]::Open((Join-Path $w.Stage 'runner.lock'), [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
@@ -488,6 +507,8 @@ $source = Get-Content -LiteralPath $RunnerScript -Raw
 $body = $source.Substring($source.IndexOf('function RunInstaller'))
 $at = $body.IndexOf('$env:TEMP = $InstallerTemp')
 Check ($at -gt 0 -and $at -lt $body.IndexOf('Start-Process') -and $body.IndexOf('$env:TMP = $InstallerTemp') -lt $body.IndexOf('Start-Process')) 'the installer never unpacks into a folder ordinary users can write to'
+
+Check ($body.IndexOf('$env:PATH = ') -gt 0 -and $body.IndexOf('$env:PATH = ') -lt $body.IndexOf('Start-Process')) 'the installer finds system tools only in the folders of Windows'
 
 Write-Host ''
 if ($script:Failures.Count -gt 0) {

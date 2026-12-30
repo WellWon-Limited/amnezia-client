@@ -91,7 +91,8 @@ for clock in 'currentSecsSinceEpoch(), &offer' 'offerFresh' 'judgeOfferNow' 'kOf
     has "$SVC$POLICY$APP" "$clock" && bad "W4: a wall-clock acceptance is back ($clock)"
 done
 has "$stage" 'writeFileDurable' && bad "W4: the stage step must not write the stage record"
-has "$stage" 'QStringLiteral("/Run")' && bad "W4: the stage step must not start the task"
+[ "$(printf '%s\n' "$stage" | grep -c 'QStringLiteral("/Run")')" -le 1 ] && flat "$stage" | grep -F 'case WinUpdate::StageGate::Installing: if (!runnerActive(root) && writeRunnerFiles(root) && createRunnerTask(root) == 0) runnerTask({QStringLiteral("/Run")}); return answer(Code::Busy,' > /dev/null \
+    || bad "W4: the stage step starts the task only to finish an installation whose runner died"
 has "$stage" 'schtasks' && bad "W4: the stage step must not touch Task Scheduler"
 hash="$(at "$stage" 'WinUpdate::sha256Equal(got, offer.sha256)')"
 made="$(at "$stage" 'm_challenge.nonce = newNonce();')"
@@ -236,11 +237,14 @@ has "$sig" 'if (WinVerifyTrust(noWindow, &action, &data) == ERROR_SUCCESS) {' ||
 
 # ---- W11: the VPN gate and the claim ----
 gateVpn="$(at "$commit" 'WinUpdate::vpnForbidsCommit(rq.asked, vpnUp())')"
-go="$(at "$commit" 'writeFileDurable(goFile,')"; claim="$(at "$commit" 'if (!runnerClaimed(root))')"
+go="$(at "$commit" 'writeFileDurable(goFile,')"; claim="$(at "$commit" 'claimed = rc == 0 ? runnerClaimed(root) : !permissionTakenBack(root);')"
 staged="$(at "$commit" 'return answer(Code::Staged,')"
 { [ "$gateVpn" -gt "$judge" ] && [ "$go" -gt "$gateVpn" ] && [ "$claim" -gt "$run" ] && [ "$staged" -gt "$claim" ]; } \
     || bad "W11: judgeCommit -> VPN gate -> permission -> task -> the runner's claim -> 'committed' (got $judge $gateVpn $go $run $claim $staged)"
-has "$SVC" 'return !MoveFileExW(go.c_str(), revoked.c_str(), MOVEFILE_REPLACE_EXISTING);' || bad "W11: the permission is taken back by the rename the runner would make"
+flat "$SVC" | grep -F 'return MoveFileExW(stagePath(root, WinUpdate::kGoFile).c_str(), stagePath(root, WinUpdate::kRevokedFile).c_str(), MOVEFILE_REPLACE_EXISTING) != 0;' > /dev/null \
+    || bad "W11: the permission is taken back by the rename the runner would make"
+drop="$(at "$SVC" 'dropUnclaimedCommit(stageRoot());')"; pipe="$(at "$SVC" 'm_pipe = new Pipe;')"
+{ [ "$drop" -gt 0 ] && [ "$pipe" -gt "$drop" ]; } || bad "W11: a commit that died with the last service is dropped before anyone can ask about it"
 has "$stage" 'runnerActive(root)' || bad "W11: a new stage must wait for the last runner to end"
 name='L"AmneziaWGTunnel$TribeVPN"'
 { has "$SVC" "$name" && has "$(code "$CLIENT/platforms/windows/daemon/windowsdaemon.h")" "#define TUNNEL_SERVICE_NAME $name"; } \

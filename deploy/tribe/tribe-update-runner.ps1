@@ -92,7 +92,10 @@ function Log([string]$Text) {
 
 function WriteResult([string]$Status, [string]$Detail) {
     $line = ('{0} {1} {2} {3} {4}' -f $Status, $script:Version, $script:StagedAt, $script:RequestId, $Detail).Trim()
-    Set-Content -LiteralPath $ResultFile -Value $line -Encoding ASCII
+    # On disk before anything it announces happens: after a power cut this line decides what the next boot does.
+    $bytes = [System.Text.Encoding]::ASCII.GetBytes($line + "`r`n")
+    $stream = [System.IO.File]::Open($ResultFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
     Log "result: $line"
 }
 
@@ -100,7 +103,9 @@ function ReadResultStatus {
     if (-not (Test-Path -LiteralPath $ResultFile)) { return '' }
     $line = (Get-Content -LiteralPath $ResultFile -Raw -ErrorAction SilentlyContinue)
     if (-not $line) { return '' }
-    return ($line.Trim() -split '\s+')[0]
+    $status = ($line.Trim() -split '\s+')[0]
+    if (@('installing', 'ok', 'rolled_back', 'failed', 'refused') -cnotcontains $status) { return '' }   # a torn write says nothing
+    return $status
 }
 
 function Marketing([string]$V) {
@@ -196,6 +201,8 @@ function CloseApp([int]$GuiPid) {
     }
     OurProcesses 'AmneziaVPN' | Stop-Process -Force -ErrorAction SilentlyContinue
 }
+
+function AppOpen { return (@(OurProcesses 'AmneziaVPN').Count -gt 0) }  # seam
 
 function StopOurAppsInSession0 {
     # The installer must not leave a GUI running as SYSTEM (componentscript.js skips the launch in
@@ -331,6 +338,9 @@ function RunInstaller {
     New-Item -ItemType Directory -Path $InstallerTemp -Force | Out-Null
     $env:TEMP = $InstallerTemp
     $env:TMP = $InstallerTemp
+    # Its scripts start powershell.exe by name: only Windows' own folders are searched, whatever the machine PATH has.
+    $sys = Join-Path $env:SystemRoot 'System32'
+    $env:PATH = @($sys, $env:SystemRoot, "$sys\Wbem", "$sys\WindowsPowerShell\v1.0") -join ';'
     $p = Start-Process -FilePath $Installer -ArgumentList $InstallerArgs -PassThru -NoNewWindow `
         -RedirectStandardOutput $out -RedirectStandardError "$out.err"
     $null = $p.Handle
@@ -555,12 +565,14 @@ function Invoke-Locked {
 
         $status = ReadResultStatus
         if ($status -eq 'installing') {
-            # The machine went down in the middle (boot trigger). Finish: keep a healthy new version,
-            # otherwise put the old one back.
+            # The machine went down in the middle (boot trigger), or this script was killed and the service
+            # started it again. Finish: keep a healthy new version, otherwise put the old one back. An app
+            # that was open and had to be closed for that is given back.
             StopOurAppsInSession0
+            $wasOpen = AppOpen
             $settled = SettledByInstall
             if ($settled) { WriteResult $settled 'after reboot' } else { Rollback 'interrupted by reboot' }
-            Finish $false
+            Finish ($wasOpen -and -not (AppOpen))
             return
         }
         if ($status -eq 'failed' -and (BackupUsable)) {
@@ -586,7 +598,12 @@ function Invoke-Locked {
         try {
             [System.IO.File]::Move($GoFile, $StartedFile)
         } catch {
-            if (Test-Path -LiteralPath $StartedFile) {
+            if ((Test-Path -LiteralPath $StartedFile) -and (BackupUsable) -and -not (InstallHealthy (BackupVersion))) {
+                # Claimed, and the disk does not say how far that run got: the installation does.
+                $settled = SettledByInstall
+                if ($settled) { WriteResult $settled 'after reboot, no record of the state' } else { Rollback 'interrupted, no record of the state' }
+                Finish $false
+            } elseif (Test-Path -LiteralPath $StartedFile) {
                 # Claimed by a run that ended before it installed anything (the machine went down).
                 WriteResult 'refused' 'interrupted before the installation started'
                 Finish $true

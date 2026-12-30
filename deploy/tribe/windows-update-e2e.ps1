@@ -66,13 +66,13 @@ function Offer($From, $Name, $Cert, $Version, [switch]$Recalled) {
 }
 
 # The test client runs from the install folder as this session's user, like the app. Returns its outcome line.
-function RunClient([string]$How) {
+function RunClient([string]$How, [string[]]$More = @()) {
     $out = Join-Path $work 'outcome.txt'
     Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $relaunched -Force -ErrorAction SilentlyContinue
     $log = Join-Path $work 'client.log'
     $env:QT_FORCE_STDERR_LOGGING = '1'
-    $p = Start-Process -FilePath $appExe -ArgumentList @('http://127.0.0.1:18480/v1/config', "`"$out`"", $How) -PassThru -NoNewWindow `
+    $p = Start-Process -FilePath $appExe -ArgumentList (@('http://127.0.0.1:18480/v1/config', "`"$out`"", $How) + $More) -PassThru -NoNewWindow `
         -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     $null = $p.Handle
     if (-not $p.WaitForExit(600 * 1000)) { $p.Kill() }
@@ -204,6 +204,24 @@ public static class RawPipe {
     $answer = [RawPipe]::Ask('{"op":"stage","id":"' + $id + '","path":"C:\\\\Windows\\\\System32\\\\cmd.exe","body":"e30=","sig":"c2ln"}')
     Check ($answer -match '"code":8') "a stage request from a process that is not our app is refused ($answer)"
 
+    Step 'An app that checks nothing itself: every refusal is the service''s own'
+    $asUser = Join-Path $relaunchDir 'raw.exe'
+    Offer $Installer 'TribeVPN-good.exe' $ours $realVersion
+    Copy-Item -LiteralPath (Join-Path $site 'TribeVPN-good.exe') -Destination $asUser -Force
+    $r = RunClient 'raw' @("`"$asUser`"")
+    Check ($r -eq 'raw stage=11 commit=9') "raw: an ordinary signed config does not commit, only the answer to the challenge does ($r)"
+    CheckUntouched 'raw, no challenge answered'
+    $r = RunClient 'raw' @("`"$asUser`"", 'badsig')
+    Check ($r -eq 'raw stage=2') "raw: a config with a wrong signature is refused ($r)"
+    [System.IO.File]::AppendAllText($asUser, 'x')
+    $r = RunClient 'raw' @("`"$asUser`"")
+    Check ($r -eq 'raw stage=3') "raw: another file than the signed config names is refused ($r)"
+    Offer $Installer 'TribeVPN-good.exe' $ours '5.1.99'
+    Copy-Item -LiteralPath (Join-Path $site 'TribeVPN-good.exe') -Destination $asUser -Force
+    $r = RunClient 'raw' @("`"$asUser`"")
+    Check ($r -eq 'raw stage=4') "raw: an older version is refused ($r)"
+    CheckUntouched 'raw'
+
     Step 'An installer without a signature, though its hash is in the signed config'
     Offer $Installer 'TribeVPN-unsigned.exe' $null $realVersion
     $r = RunClient 'asked'
@@ -254,7 +272,7 @@ public class FakeTunnel : ServiceBase {
 public class Broken { public static int Main() {
     foreach (var name in new[] { "maintenancetool.exe", "Qt6Core.dll", "tunnel.dll" })
         try { System.IO.File.Delete(System.IO.Path.Combine(System.Environment.GetEnvironmentVariable("ProgramFiles"), "TribeVPN", name)); } catch { }
-    System.IO.File.WriteAllText(System.IO.Path.Combine(System.Environment.GetEnvironmentVariable("ProgramData"), "tribe-update-e2e", "temp.txt"), System.IO.Path.GetTempPath());
+    System.IO.File.WriteAllText(System.IO.Path.Combine(System.Environment.GetEnvironmentVariable("ProgramData"), "tribe-update-e2e", "temp.txt"), System.Environment.GetEnvironmentVariable("TEMP"));
     return 7; } }
 '@
     $before = @(Get-ChildItem -LiteralPath $installDir -Recurse -File).Count

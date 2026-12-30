@@ -3183,7 +3183,9 @@ void AvpnEngineQml::startWindowsSelfUpdate(bool background)
                 const QString attemptsKey = QStringLiteral("AvpnUpdate/attempts_") + m_selfUpdateTarget;
                 if (tunnelCancel || up->lastFailureDeferred())
                     st.setValue(attemptsKey, qMax(0, st.value(attemptsKey, 0).toInt() - 1));
-                if (!tunnelCancel)
+                // VpnUp from the service = a tunnel this app does not know about (another person of this PC):
+                // the pause holds too, or the whole installer would be downloaded at every config refresh.
+                if (!tunnelCancel || c == avpn::WinUpdate::Code::VpnUp)
                     st.setValue(QStringLiteral("AvpnUpdate/lastFail_") + m_selfUpdateTarget, QDateTime::currentSecsSinceEpoch());
                 qWarning() << "[selfupdate-win] background update failed:" << reason << code;
             } else {

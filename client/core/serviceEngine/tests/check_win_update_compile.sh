@@ -45,4 +45,5 @@ compile() { # <label> <source> [extra include dirs...]
 }
 compile "service/server/tribe_update_win.cpp" "$REPO/service/server/tribe_update_win.cpp" "$REPO/service/server"
 compile "client/platforms/windows/avpn_selfupdate_win.cpp" "$CLIENT/platforms/windows/avpn_selfupdate_win.cpp" "$CLIENT"
+compile "deploy/tribe/win-update-e2e/main.cpp" "$REPO/deploy/tribe/win-update-e2e/main.cpp" "$CLIENT" "$CLIENT/core/serviceEngine"
 exit $fail
