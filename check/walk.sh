@@ -30,6 +30,11 @@ mark 9-tunnel-process-dies on; if [ "$MODE" = xray ]; then sudo pkill -KILL -x t
 mark 10-settled on; sleep 8
 mark 11-service-dies on; sudo pkill -KILL -x Tribe-service; sleep 20; wait_up 30 "after the service died"
 mark 12-settled on; sleep 8
+elif [ "$PART" = c ]; then # the default route is lost and back at once, the way a Wi-Fi flap does it
+GW="$(netstat -rn -f inet | awk '$1=="default" && $4 ~ /^en/ {print $2; exit}')"; log "gateway known: $([ -n "$GW" ] && echo yes || echo no), routes $(netstat -rn -f inet | wc -l | tr -d ' ')"
+for G in 0.05 0.3 0.8 2.5; do
+mark "flap-$G" on; sudo route -n delete default >/dev/null; sleep "$G"; sudo route -n add default "$GW" >/dev/null; sleep 2; log "routes $(netstat -rn -f inet | wc -l | tr -d ' ') server route $(netstat -rn -f inet | grep -c '/32\|UGHS')"; sleep 33
+log "settled: routes $(netstat -rn -f inet | wc -l | tr -d ' ')"; done
 else # b: the network goes away under the session (8 s, then 2 s), then the service is replaced under the running app
 EN="$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')"; EN="$(ifconfig -l | tr ' ' '\n' | grep -m1 '^en0$')"
 mark 15-network-lost any; sudo ifconfig "$EN" down; sleep 8; sudo ifconfig "$EN" up

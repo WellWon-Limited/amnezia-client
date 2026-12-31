@@ -34,8 +34,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-26, macos-15-intel]
-        mode: [awg, xray]
-        part: [b]
+        mode: [awg]
+        part: [c]
     permissions: { contents: write } # a draft release is readable only so
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
