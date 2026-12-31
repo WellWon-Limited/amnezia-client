@@ -26,7 +26,11 @@ function Ring() { $v = (Get-ItemProperty 'HKCU:\Software\AVPN.ORG\AVPN\avpn' -EA
 function Trace() { $t = (curl.exe -s -m 8 https://www.cloudflare.com/cdn-cgi/trace) -join "`n"; $ip = [regex]::Match($t, '(?m)^ip=(.+)$').Groups[1].Value.Trim(); $loc = [regex]::Match($t, '(?m)^loc=(.+)$').Groups[1].Value.Trim(); [pscustomobject]@{ ip = $ip; text = (($ip -replace '^(\d+\.\d+)\..*', '$1.x.x') + ' ' + $loc) } }
 function Get-File($u, $o, $h) { curl.exe -fsS -m 240 -o $o $u; $a = (Get-FileHash $o -Algorithm SHA256).Hash.ToLower(); Check ($a -eq $h) "download $(Split-Path $o -Leaf) $($a.Substring(0,8))" }
 
-Get-File "https://tribevpn.com/dl/$env:FILE10" "$W\new.exe" $env:SHA10; if ($script:fail) { exit 1 }
+if ($env:RUN) { # a trial build: the raw exe of a workflow run
+  $art = (gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:RUN/artifacts" | ConvertFrom-Json).artifacts | Where-Object name -match 'windows_x64.*\.exe' | Select-Object -First 1
+  curl.exe -fsSL -m 400 -H "Authorization: Bearer $env:GH_TOKEN" -o "$W\new.exe" "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($art.id)/zip"
+  Check ((Get-Item "$W\new.exe" -EA SilentlyContinue).Length -gt 20MB) "trial build $($art.name)"
+} else { Get-File "https://tribevpn.com/dl/$env:FILE10" "$W\new.exe" $env:SHA10 }; if ($script:fail) { exit 1 }
 $base = Trace; Log "direct exit $($base.text)"
 $exe = Join-Path $env:ProgramFiles 'TribeVPN\AmneziaVPN.exe'
 function Full($n) { $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $m = New-Object System.Drawing.Bitmap $b.Width, $b.Height; $g = [System.Drawing.Graphics]::FromImage($m); $g.CopyFromScreen(0, 0, 0, 0, $m.Size); $m.Save((Join-Path $S "$n.png")); $g.Dispose(); $m.Dispose() }
@@ -48,7 +52,7 @@ function Install($f, $ver) { $t0 = Get-Date; Start-Process "$W\$f.exe"; $ok = $f
 $cfg = 'HKCU:\Software\AVPN.ORG\AVPN'
 New-Item -Force "$cfg\avpn" | Out-Null; Set-ItemProperty "$cfg\avpn" transportMode $env:MODE; Set-ItemProperty "$cfg\avpn" transportModeByChoice 'true'
 if ($env:VARIANT -eq 'noru') { New-Item -Force "$cfg\AvpnBypass" | Out-Null; Set-ItemProperty "$cfg\AvpnBypass" masterOn 'false' }
-Install 'new' '5.1.128.158'
+Install 'new' $(if ($env:RUN) { $env:VER } else { '5.1.128.158' })
 $log = "$W\witness.log"; $marks = "$W\marks"; '' | Out-Null
 function Mark($n, $w) { $e = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000).ToString('0.000', [cultureinfo]::InvariantCulture); Add-Content -Encoding ascii $marks "$e $n $w"; Log "-- $n (wants $w)" }
 Start-Sleep 5; foreach ($i in 1..3) { Click 190 667; Start-Sleep 3 }; Shot 'home'

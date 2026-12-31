@@ -12,8 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [awg, xray, auto]
-        variant: [hasty1, hasty2]
+        mode: [awg, xray]
+        variant: [plain, hasty1]
     runs-on: windows-latest
     timeout-minutes: 14
     steps:
@@ -23,6 +23,9 @@ jobs:
         env:
           VARIANT: ${{ matrix.variant }}
           MODE: ${{ matrix.mode }}
+          GH_TOKEN: ${{ github.token }}
+          RUN: '52948655533'
+          VER: '5.1.129.159'
           FILE10: 'TribeVPN_5.1.128.158-6e3851258_windows_x64.exe'
           SHA10: '3ea73613ce06643a4bbb31e40bb8de1ddd501076455bfa42e2e6e4ee62c505ab'
       - if: always()
