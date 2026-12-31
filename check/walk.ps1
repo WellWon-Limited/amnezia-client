@@ -51,6 +51,9 @@ function Install($f, $ver) { $t0 = Get-Date; Start-Process "$W\$f.exe"; $ok = $f
 
 $cfg = 'HKCU:\Software\AVPN.ORG\AVPN'
 New-Item -Force "$cfg\avpn" | Out-Null; Set-ItemProperty "$cfg\avpn" transportMode $env:MODE; Set-ItemProperty "$cfg\avpn" transportModeByChoice 'true'
+if ($env:WALK_IDS) { # one lasting test device per lane, as in walk.sh: hosted machines share one hardware fingerprint, 7 new trials a day
+  $lane = "windows-$env:MODE-$env:VARIANT"; $id = ($env:WALK_IDS | ConvertFrom-Json).$lane; $env:WALK_IDS = ''
+  if ($id) { New-Item -Force "$cfg\Conf" | Out-Null; Set-ItemProperty "$cfg\Conf" installationUuid $id.uuid; Set-ItemProperty "$cfg\avpn" clientPrivKey $id.priv; Set-ItemProperty "$cfg\avpn" clientPubKey $id.pub; Log "the lane's own device: $lane" } }
 if ($env:VARIANT -eq 'noru') { New-Item -Force "$cfg\AvpnBypass" | Out-Null; Set-ItemProperty "$cfg\AvpnBypass" masterOn 'false' }
 Install 'new' $(if ($env:RUN) { $env:VER } else { '5.1.128.158' })
 $log = "$W\witness.log"; $marks = "$W\marks"; '' | Out-Null

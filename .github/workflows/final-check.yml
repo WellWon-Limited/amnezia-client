@@ -24,6 +24,7 @@ jobs:
           VARIANT: ${{ matrix.variant }}
           MODE: ${{ matrix.mode }}
           GH_TOKEN: ${{ github.token }}
+          WALK_IDS: ${{ secrets.WALK_IDS }}
           RUN: '52948655533'
           VER: '5.1.129.159'
           FILE10: 'TribeVPN_5.1.128.158-6e3851258_windows_x64.exe'
