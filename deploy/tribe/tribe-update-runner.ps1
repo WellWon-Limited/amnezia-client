@@ -368,9 +368,13 @@ function StopInstalled {
     Invoke-ScExe @('stop', $TunnelService) | Out-Null
     Invoke-ScExe @('stop', $ServiceName) | Out-Null
     Wait-Secs 2
-    foreach ($n in @('Tribe-service', 'AmneziaVPN', 'tun2socks')) {
+    foreach ($n in @('Tribe-service', 'AmneziaVPN')) {
         OurProcesses $n | Stop-Process -Force -ErrorAction SilentlyContinue
     }
+    # tun2socks ends by itself once the service is gone. Killed with packets in the wintun driver it can stop Windows
+    # with a blue screen (recipes/tun2socks/files/wintun_drain.go), so that is only the last resort.
+    for ($i = 0; $i -lt 10 -and @(OurProcesses 'tun2socks').Count -gt 0; $i++) { Wait-Secs 1 }
+    OurProcesses 'tun2socks' | Stop-Process -Force -ErrorAction SilentlyContinue
     Invoke-ScExe @('delete', $TunnelService) | Out-Null
     Invoke-ScExe @('delete', $ServiceName) | Out-Null
 }

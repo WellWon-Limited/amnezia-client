@@ -7,9 +7,7 @@
 
 #ifndef Q_OS_IOS
 #include "rep_ipc_process_interface_source.h"
-#ifndef Q_OS_WIN
 #include "ipcprocessowner.h" // AVPN
-#endif
 
 class IpcServerProcess : public IpcProcessInterfaceSource
 {
@@ -57,6 +55,9 @@ public:
 signals:
 
 private:
+#ifdef Q_OS_WIN
+    bool endInOrder(); // AVPN: tun2socks only
+#endif
     amnezia::PermittedProcess m_program = amnezia::PermittedProcess::Invalid;
     QSharedPointer<QProcess> m_process;
 #ifndef Q_OS_WIN

@@ -10,6 +10,9 @@
 //       controller asked for the end; another controller left, or the child not running -> Keep;
 //   P5  (review F2) a lost client's tun2socks ends the Xray session only when it was started in the session
 //       that is still open: a newer client's session started first is never touched, the current one is ended.
+//   P6  (Windows blue screen 0x50, 01.01.2027) EndRequest::CloseInput: the child sees the end of its input and
+//       leaves by itself (exit code, not a signal), without blocking; one that ignores it is killed after the grace;
+//       the end of a child that already restarted under the same object never kills the new one.
 // The old start (pkill <full path>, which matched nothing) fails P1; the previous lost-client rule (any
 // abandoned tun2socks ends the session) fails P5. Run by build_ipc_process_owner.sh.
 #include "ipcprocessowner.h"
@@ -140,6 +143,39 @@ static void endLaterNeverBlocks()
     endChildLater(nullptr); // no child, no crash
 }
 
+// cat stands in for our tun2socks on Windows: it ends when its standard input does.
+static void endedByItsInput()
+{
+    const auto cat = [](const char *script) {
+        auto *p = new QProcess;
+        p->start(QStringLiteral("/bin/sh"), { QStringLiteral("-c"), QString::fromLatin1(script) });
+        p->waitForStarted(3000);
+        g_spawned.append(p);
+        return p;
+    };
+    QProcess *orderly = cat("cat >/dev/null; exit 7");
+    QProcess *deaf = cat("exec /bin/sleep 30");
+    QElapsedTimer t;
+    t.start();
+    endChildLater(orderly, 300, EndRequest::CloseInput);
+    endChildLater(orderly, 300, EndRequest::CloseInput); // kill() and close() of one stop
+    endChildLater(deaf, 300, EndRequest::CloseInput);
+    CHECK(t.elapsed() < 100);
+    pump(150);
+    CHECK(orderly->state() == QProcess::NotRunning);
+    CHECK(orderly->exitStatus() == QProcess::NormalExit && orderly->exitCode() == 7);
+    CHECK(deaf->state() == QProcess::Running);
+    orderly->start(QStringLiteral("/bin/sleep"), { QStringLiteral("30") }); // the same object, the next instance
+    orderly->waitForStarted(3000);
+    pump(500);
+    CHECK(deaf->state() == QProcess::NotRunning && deaf->exitStatus() == QProcess::CrashExit);
+    CHECK(orderly->state() == QProcess::Running);
+
+    QProcess *now = cat("cat >/dev/null; exit 7");
+    CHECK(endChildNow(now, 3000, 1000, EndRequest::CloseInput));
+    CHECK(now->exitStatus() == QProcess::NormalExit && now->exitCode() == 7);
+}
+
 static void controllerRule()
 {
     ChildControl c;
@@ -268,6 +304,7 @@ int main(int argc, char **argv)
     previousInstanceEnded();
     stubbornPreviousKilled();
     endLaterNeverBlocks();
+    endedByItsInput();
     for (QProcess *p : std::as_const(g_spawned)) { // by handle only
         if (p->state() != QProcess::NotRunning) {
             p->kill();

@@ -25,16 +25,16 @@ IpcServerProcess::IpcServerProcess(QObject *parent) :
     connect(m_process.data(), &QProcess::readyReadStandardError, this, [this]() { noteFirstOutput("stderr", m_firstErrNoted); });
     connect(m_process.data(), &QProcess::readyReadStandardOutput, this, [this]() { noteFirstOutput("stdout", m_firstOutNoted); });
 
-#ifndef Q_OS_WIN
     avpn::OwnedChildren::service().add(m_process.data(), m_program); // AVPN
-#endif
 }
 
 IpcServerProcess::~IpcServerProcess()
 {
     qDebug() << "IpcServerProcess::~IpcServerProcess";
-#ifndef Q_OS_WIN
     avpn::OwnedChildren::service().remove(m_process.data()); // AVPN
+#ifdef Q_OS_WIN
+    if (m_program == amnezia::PermittedProcess::Tun2Socks)
+        avpn::endChildNow(m_process.data()); // AVPN: before ~QProcess kills it (ipcprocessowner.h, Windows)
 #endif
 }
 
@@ -45,7 +45,12 @@ void IpcServerProcess::start()
     }
 
 #ifdef Q_OS_WIN
-    Utils::killProcessByName(m_process->program());
+    // AVPN: the previous tun2socks, by its handle and in order (ipcprocessowner.h). killProcessByName compared a full
+    // path with a file name and never matched here.
+    if (m_program == amnezia::PermittedProcess::Tun2Socks) {
+        if (const int ended = avpn::OwnedChildren::service().endOthersOf(m_program, m_process.data()))
+            qDebug() << "IpcServerProcess ended the previous instance(s):" << ended;
+    }
 #else
     // AVPN (macOS orphan tun2socks 24.11.2026): the previous instance of this program is one of our own
     // children - ended by its handle and reaped before the start, so its TUN device is free. Never a search by
@@ -80,15 +85,32 @@ void IpcServerProcess::noteFirstOutput(const char *channel, bool &noted)
                              .arg(m_startClock.isValid() ? m_startClock.elapsed() : -1);
 }
 
+#ifdef Q_OS_WIN
+// AVPN (blue screen 0x50, ipcprocessowner.h): every request to end tun2socks is the ordered one. Never waits.
+bool IpcServerProcess::endInOrder()
+{
+    if (m_program != amnezia::PermittedProcess::Tun2Socks)
+        return false;
+    avpn::endChildLater(m_process.data());
+    return true;
+}
+#endif
+
 void IpcServerProcess::terminate() {
-#ifndef Q_OS_WIN
+#ifdef Q_OS_WIN
+    if (endInOrder()) // AVPN
+        return;
+#else
     m_control.onEndRequested(); // AVPN
 #endif
     m_process->terminate();
 }
 
 void IpcServerProcess::kill() {
-#ifndef Q_OS_WIN
+#ifdef Q_OS_WIN
+    if (endInOrder()) // AVPN
+        return;
+#else
     m_control.onEndRequested(); // AVPN
 #endif
     m_process->kill();
@@ -96,7 +118,10 @@ void IpcServerProcess::kill() {
 
 void IpcServerProcess::close()
 {
-#ifndef Q_OS_WIN
+#ifdef Q_OS_WIN
+    if (endInOrder()) // AVPN
+        return;
+#else
     m_control.onEndRequested(); // AVPN
 #endif
     m_process->close();
@@ -163,9 +188,7 @@ void IpcServerProcess::setProgram(int programId)
     m_program = static_cast<amnezia::PermittedProcess>(programId);
     m_process->setProgram(amnezia::permittedProcessPath(m_program));
     m_process->setArguments({});
-#ifndef Q_OS_WIN
     avpn::OwnedChildren::service().setProgram(m_process.data(), m_program); // AVPN
-#endif
 }
 
 void IpcServerProcess::setWorkingDirectory(const QString &dir)

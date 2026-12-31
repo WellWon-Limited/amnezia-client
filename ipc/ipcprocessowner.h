@@ -18,7 +18,13 @@
 //
 // Pure parts and the ending itself are tested with real child processes by
 // client/core/serviceEngine/tests/ipc_process_owner_check.cpp (build_ipc_process_owner.sh); call sites -
-// check_xray_quit_wiring.sh. Windows keeps its own path (IpcServerProcess::start, killProcessByName).
+// check_xray_quit_wiring.sh.
+//
+// Windows (blue screen 0x50, 01.01.2027): only tun2socks is owned this way there. It holds a wintun session, and a
+// session cut off by TerminateProcess while the driver still has its packets makes the driver write into freed
+// memory (recipes/tun2socks/files/wintun_drain.go). So it is asked to end - its standard input closes - and is killed
+// only after a grace longer than its own bounds. Windows has no SIGTERM for a program without a window:
+// QProcess::terminate() does nothing there, which is why the path used to be kill().
 
 #include <QHash>
 #include <QPointer>
@@ -105,28 +111,53 @@ inline LostControllerStep decideLostController(ControllerLoss loss, bool isTun2S
     return LostControllerStep::EndChild;
 }
 
+// How a child is asked to end by itself.
+enum class EndRequest {
+    Terminate,  // SIGTERM
+    CloseInput, // the end of its standard input (our tun2socks on Windows)
+};
+
+#ifdef Q_OS_WIN
+inline constexpr EndRequest kEndRequest = EndRequest::CloseInput;
+// The drain of the wintun session is bounded by 5 s (wintun_drain.go), then the adapter is removed.
+inline constexpr int kChildTermGraceMs = 8000;
+inline constexpr int kChildEndNowGraceMs = kChildTermGraceMs;
+#else
+inline constexpr EndRequest kEndRequest = EndRequest::Terminate;
 inline constexpr int kChildTermGraceMs = 1000; // SIGTERM first; SIGKILL if it still runs after this
+inline constexpr int kChildEndNowGraceMs = kChildTermGraceMs / 2;
+#endif
 inline constexpr int kChildKillWaitMs = 1000;
 
-// Ends one child without blocking the event loop: SIGTERM now, SIGKILL after graceMs if it still runs.
-inline void endChildLater(QProcess *child, int graceMs = kChildTermGraceMs)
+inline void askToEnd(QProcess *child, EndRequest request)
+{
+    if (request == EndRequest::CloseInput)
+        child->closeWriteChannel();
+    else
+        child->terminate();
+}
+
+// Ends one child without blocking the event loop: asked now, killed after graceMs if it still runs.
+inline void endChildLater(QProcess *child, int graceMs = kChildTermGraceMs, EndRequest request = kEndRequest)
 {
     if (!child || child->state() == QProcess::NotRunning)
         return;
-    child->terminate();
-    QTimer::singleShot(graceMs, child, [child]() {
-        if (child->state() != QProcess::NotRunning)
+    askToEnd(child, request);
+    const qint64 pid = child->processId();
+    QTimer::singleShot(graceMs, child, [child, pid]() {
+        if (child->state() != QProcess::NotRunning && child->processId() == pid) // not a later start of this object
             child->kill();
     });
 }
 
-// Ends one child before the caller goes on (the next instance needs its device): SIGTERM, SIGKILL after
+// Ends one child before the caller goes on (the next instance needs its device): asked, killed after
 // graceMs, then waits for the reap. Bounded: graceMs + killWaitMs at most. True when it is gone.
-inline bool endChildNow(QProcess *child, int graceMs = kChildTermGraceMs / 2, int killWaitMs = kChildKillWaitMs)
+inline bool endChildNow(QProcess *child, int graceMs = kChildEndNowGraceMs, int killWaitMs = kChildKillWaitMs,
+                        EndRequest request = kEndRequest)
 {
     if (!child || child->state() == QProcess::NotRunning)
         return true;
-    child->terminate();
+    askToEnd(child, request);
     if (child->waitForFinished(graceMs))
         return true;
     child->kill();

@@ -1,6 +1,6 @@
 from conan import ConanFile
 from conan.tools.layout import basic_layout
-from conan.tools.files import get, copy, chdir
+from conan.tools.files import get, copy, chdir, replace_in_file, save, load
 from conan.errors import ConanInvalidConfiguration
 from conan.tools.apple import XCRun
 from conan.tools.gnu import Autotools, AutotoolsToolchain
@@ -14,9 +14,15 @@ import shlex
 
 class Tun2Socks(ConanFile):
     name = "tun2socks"
-    version = "2.6.0"
+    # AVPN tribe.1 (Windows blue screen 0x50): the wintun session is drained before it ends, and on Windows the end of
+    # standard input stops the program in order (files/, native/docs CONNECT-INVARIANTS section 41).
+    version = "2.6.0-tribe.1"
+    _upstream_version = "2.6.0"
+    _WINTUN_GO = "0.0.0-20230126152724-0fa3db229ce2"  # the version go.mod of 2.6.0 pins
     package_type = "application"
     settings = "os", "arch"
+
+    exports_sources = "files/*"
 
     _binary_name = "tun2socks"
 
@@ -78,9 +84,39 @@ class Tun2Socks(ConanFile):
             self.requires("wintun/[*]")
 
     def source(self):
-        get(self, f"https://github.com/xjasonlyu/tun2socks/archive/refs/tags/v{self.version}.zip",
+        get(self, f"https://github.com/xjasonlyu/tun2socks/archive/refs/tags/v{self._upstream_version}.zip",
             sha256="a7ef9cec1c30dfe9971af89a8aac767fd3d2a4df833e92b635642c2f0204c701", strip_root=True
         )
+        self._add_ordered_stop()
+
+    # AVPN: see `version`. The pinned wintun module becomes a local copy (go.mod `replace`), every edit is strict.
+    def _add_ordered_stop(self):
+        src = self.source_folder
+        files = os.path.join(self.export_sources_folder, "files")
+        module = os.path.join(src, "third_party", "wintun")
+        get(self, f"https://proxy.golang.org/golang.zx2c4.com/wintun/@v/v{self._WINTUN_GO}.zip",
+            sha256="06599222daa6af8547045c446cefa9a2bab19d57bde1fc6436114308d79a2b4b",
+            destination=os.path.join(src, "third_party", "unpacked"))
+        copy(self, "*", dst=module,
+             src=os.path.join(src, "third_party", "unpacked", "golang.zx2c4.com", f"wintun@v{self._WINTUN_GO}"))
+        copy(self, "wintun_drain*.go", src=files, dst=module)
+        copy(self, "stop_*.go", src=files, dst=src)
+
+        session = os.path.join(module, "session.go")
+        replace_in_file(self, session, "type Session struct {\n\thandle uintptr\n}",
+                        "type Session struct {\n\thandle uintptr\n\tring   *sendRing\n}", strict=True)
+        replace_in_file(self, session, "session = Session{r0}", "session = Session{r0, &sendRing{}}", strict=True)
+        replace_in_file(self, session, "func (session Session) End() {\n",
+                        "func (session Session) End() {\n\tsession.ring.drain()\n", strict=True)
+        replace_in_file(self, session,
+                        "uintptr(packetSize), 0)\n\tif r0 == 0 {\n\t\terr = e1\n\t\treturn\n\t}\n",
+                        "uintptr(packetSize), 0)\n\tif r0 == 0 {\n\t\terr = e1\n\t\treturn\n\t}\n"
+                        "\tsession.ring.allocated(r0)\n", strict=True)
+
+        replace_in_file(self, os.path.join(src, "main.go"), "\t<-sigCh\n",
+                        "\tselect {\n\tcase <-sigCh:\n\tcase <-inputClosed():\n\t}\n", strict=True)
+        go_mod = os.path.join(src, "go.mod")
+        save(self, go_mod, load(self, go_mod) + "\nreplace golang.zx2c4.com/wintun => ./third_party/wintun\n")
 
     def generate(self):
         tc = AutotoolsToolchain(self)

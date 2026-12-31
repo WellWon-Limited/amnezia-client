@@ -34,7 +34,7 @@ class AmneziaVPN(ConanFile):
             # tribe.4 (release 152): tribe.3 (path_ms, core 0017 + engine 0016, fork PR #34) built with Go 1.27.5 (fork
             # PR #32's tribe.2 = tribe.1 on Go 1.27.5); one version carries both.
             self.requires("amnezia-xray-bindings/1.4.0-tribe.4")
-            self.requires("tun2socks/2.6.0")
+            self.requires("tun2socks/2.6.0-tribe.1")  # AVPN: ordered end of the wintun session
             self.requires("openvpn/2.7.10")
             # AVPN: the one pinned, cut geo pair (v2fly, tags private/category-ru/tiktok/
             # speedtest/youtube + private/ru); installed next to Tribe-service on every desktop OS

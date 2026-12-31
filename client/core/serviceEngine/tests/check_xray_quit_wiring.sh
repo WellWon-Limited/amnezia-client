@@ -97,16 +97,22 @@ has "$endb" 'std::exchange(m_tun2socksProcess, {});' || bad "Q4: the replica is 
 # ---- Q5 ------------------------------------------------------------------------------------------------
 pstart="$(body "$PROC" 'void IpcServerProcess::start()')"
 w=$(at "$pstart" '#ifdef Q_OS_WIN')
-k=$(at "$pstart" 'Utils::killProcessByName(m_process->program());')
+k=$(at "$pstart" 'if (m_program == amnezia::PermittedProcess::Tun2Socks) {')
 e=$(at "$pstart" '#else')
-o=$(at "$pstart" 'avpn::OwnedChildren::service().endOthersOf(m_program, m_process.data())')
+eo='avpn::OwnedChildren::service().endOthersOf(m_program, m_process.data())'
+o=$(printf '%s\n' "$pstart" | grep -nF "$eo" | tail -1 | cut -d: -f1); o=${o:-0}
+[ "$(cnt "$pstart" "$eo")" = "2" ] || bad "Q5: both Windows and the others end the previous instance through its owner"
 s=$(at "$pstart" 'm_process->start();')
 [ "$w" -gt 0 ] && [ "$k" -gt "$w" ] && [ "$e" -gt "$k" ] && [ "$o" -gt "$e" ] && [ "$s" -gt "$o" ] \
     || bad "Q5: IpcServerProcess::start does not end the previous instance by handle (pkill by name outside Windows?)"
-[ "$(code "$PROC" | grep -cF 'killProcessByName')" = "1" ] || bad "Q5: killProcessByName is called outside the Windows branch"
+[ "$(code "$PROC" | grep -cF 'killProcessByName')" = "0" ] || bad "Q5: a process is ended by its name"
 for f in terminate kill close; do
   has "$(body "$PROC" "void IpcServerProcess::$f()")" 'm_control.onEndRequested();' || bad "Q5: $f() does not count as a requested end"
+  # Windows blue screen 0x50: a tun2socks killed with packets in the wintun driver
+  has "$(body "$PROC" "void IpcServerProcess::$f()")" 'if (endInOrder())' || bad "Q5: on Windows $f() cuts the wintun session off"
 done
+has "$(body "$PROC" 'IpcServerProcess::~IpcServerProcess()')" 'avpn::endChildNow(m_process.data());' \
+    || bad "Q5: on Windows the service's own end cuts the wintun session off"
 code "$PROC" | grep -qF 'avpn::OwnedChildren::service().add(m_process.data(), m_program);' || bad "Q5: a child is not registered"
 code "$PROC" | grep -qF 'avpn::OwnedChildren::service().remove(m_process.data());' || bad "Q5: a child is not unregistered"
 has "$(body "$PROC" 'void IpcServerProcess::setProgram(int programId)')" 'avpn::OwnedChildren::service().setProgram(m_process.data(), m_program);' \

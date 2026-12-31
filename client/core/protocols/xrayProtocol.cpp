@@ -384,7 +384,8 @@ bool XrayProtocol::endSession(bool reportDisconnected)
         // AVPN (round mac-D2): a replica that lost its source (the service is gone) has no one to send to.
         if (QThread::currentThread() == process->thread() && process->isReplicaValid()) {
 #ifdef Q_OS_WIN
-            // AVPN: Windows needs kill. Dropping the replica immediately can discard both queued requests.
+            // AVPN: the service ends tun2socks in order whichever request comes (IpcServerProcess::endInOrder).
+            // Dropping the replica immediately can discard both queued requests.
             process->kill();
 #else
             process->terminate();
