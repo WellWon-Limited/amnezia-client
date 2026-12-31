@@ -281,13 +281,19 @@ void MacosRouteMonitor::handleRtmUpdate(const struct rt_msghdr* rtm,
   const struct sockaddr* dst =
       reinterpret_cast<const struct sockaddr*>(addrlist[0].constData());
   QAbstractSocket::NetworkLayerProtocol protocol;
-  bool changed = false;  // AVPN (31.12.2026): another uplink than the last one known (or one after a loss)
+  // AVPN (31.12.2026): moved = another uplink than before, or one after a loss. The first one the monitor learns is the
+  // answer to its own question at the start: the routes are added then, and the session is as new as they are.
+  bool& known = dst->sa_family == AF_INET6 ? m_knownIpv6 : m_knownIpv4;
+  const bool first = !known;
+  bool changed = false;
   if (dst->sa_family == AF_INET) {
+    known = true;
     changed = m_defaultIfindexIpv4 != static_cast<unsigned int>(ifindex) || m_defaultGatewayIpv4 != addrlist[1];
     m_defaultGatewayIpv4 = addrlist[1];
     m_defaultIfindexIpv4 = ifindex;
     protocol = QAbstractSocket::IPv4Protocol;
   } else if (dst->sa_family == AF_INET6) {
+    known = true;
     changed = m_defaultIfindexIpv6 != static_cast<unsigned int>(ifindex) || m_defaultGatewayIpv6 != addrlist[1];
     m_defaultGatewayIpv6 = addrlist[1];
     m_defaultIfindexIpv6 = ifindex;
@@ -308,7 +314,7 @@ void MacosRouteMonitor::handleRtmUpdate(const struct rt_msghdr* rtm,
     if (prefix->address().protocol() != protocol) {
       continue;
     }
-    if (rtmSendRoute(RTM_CHANGE, *prefix, ifindex, addrlist[1].constData())) {
+    if (!first && rtmSendRoute(RTM_CHANGE, *prefix, ifindex, addrlist[1].constData())) {
       ++moved;
     } else if (rtmSendRoute(RTM_ADD, *prefix, ifindex, addrlist[1].constData())) {
       ++added;
@@ -317,7 +323,7 @@ void MacosRouteMonitor::handleRtmUpdate(const struct rt_msghdr* rtm,
     }
   }
   logger.info() << "Exclusion routes moved:" << moved << "added:" << added << "failed:" << failed; // AVPN (волна-3): сводка вместо построчного лога
-  if (changed && moved + added > 0) {
+  if (!first && changed && moved + added > 0) {
     emit uplinkChanged();  // AVPN (31.12.2026)
   }
 }

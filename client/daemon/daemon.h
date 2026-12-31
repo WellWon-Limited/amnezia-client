@@ -60,6 +60,7 @@ class Daemon : public QObject {
   // AVPN (F8): the live session's server switch network_watch_windows (tribesessionflags.h); false without a session.
   bool sessionNetworkWatch() const;
   void networkMoved();  // AVPN (31.12.2026)
+  bool sessionWithoutApp(InterfaceConfig* config) const;  // AVPN (31.12.2026): a session is up and no app is attached
   // AVPN (F8): the live session's server switch tunnel_crash_recover_windows; false without a session.
   bool sessionTunnelCrashRecover() const;
 

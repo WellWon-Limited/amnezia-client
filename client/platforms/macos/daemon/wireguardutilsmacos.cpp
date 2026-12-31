@@ -255,6 +255,7 @@ bool WireguardUtilsMacos::addInterface(const InterfaceConfig& config) {
 bool WireguardUtilsMacos::deleteInterface() {
   m_renewTimer.stop();  // AVPN (31.12.2026)
   m_peerMessage.clear();
+  m_handshakeKept = 0;
   if (m_rtmonitor) {
     delete m_rtmonitor;
     m_rtmonitor = nullptr;
@@ -332,6 +333,7 @@ bool WireguardUtilsMacos::updatePeer(const InterfaceConfig& config) {
     logger.error() << "Peer configuration failed:" << strerror(err);
   } else if (config.m_hopType != InterfaceConfig::MultiHopExit) {
     m_peerMessage = message;
+    m_handshakeKept = 0;
   }
   return (err == 0);
 }
@@ -377,7 +379,7 @@ void WireguardUtilsMacos::renewSession(const char* why) {
 void WireguardUtilsMacos::renewStep() {
   if (m_renewLeft < WG_RENEW_TRIES) {
     for (const PeerStatus& peer : getPeerStatus()) {
-      if (peer.m_handshake > 0) {  // the peer was set anew: any handshake it shows is on the new flow
+      if (peer.m_handshake > m_handshakeKept) {  // later than everything the old flow had
         logger.info() << "[renew] a handshake on the new flow, try" << (WG_RENEW_TRIES - m_renewLeft);
         return;
       }
@@ -408,6 +410,11 @@ bool WireguardUtilsMacos::rebindEndpointSocket() {
   if (m_peerMessage.isEmpty()) {
     logger.warning() << "rebind: no peer yet";
     return false;
+  }
+  // The peer set anew starts with no handshake at all; the last one of the session stays known until the next, or the
+  // watch of a session without an app would take the renewal itself for a dead tunnel (orphanwatchpolicy.h).
+  for (const PeerStatus& peer : getPeerStatus()) {
+    m_handshakeKept = std::max(m_handshakeKept, peer.m_handshake);
   }
   // The old peer goes first: nothing under its keys leaves by the new socket.
   int err = uapiErrno(uapiCommand("set=1\nreplace_peers=true\nlisten_port=0\n" + m_peerMessage));
@@ -454,6 +461,11 @@ QList<WireguardUtils::PeerStatus> WireguardUtilsMacos::getPeerStatus() {
   }
   if (!status.m_pubkey.isEmpty()) {
     peerList.append(status);
+  }
+  if (m_handshakeKept > 0) {  // AVPN (31.12.2026): see rebindEndpointSocket
+    for (PeerStatus& peer : peerList) {
+      peer.m_handshake = std::max(peer.m_handshake, m_handshakeKept);
+    }
   }
 
   return peerList;

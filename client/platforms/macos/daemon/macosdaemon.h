@@ -6,6 +6,7 @@
 #define MACOSDAEMON_H
 
 #include "daemon/daemon.h"
+#include "../../../core/protocols/TunnelCrashPolicy.h"  // AVPN (31.12.2026)
 #include "dnsutilsmacos.h"
 #include "iputilsmacos.h"
 #include "wireguardutilsmacos.h"
@@ -29,6 +30,7 @@ class MacOSDaemon final : public Daemon {
   WireguardUtilsMacos* m_wgutils = nullptr;
   DnsUtilsMacos* m_dnsutils = nullptr;
   IPUtilsMacos* m_iputils = nullptr;
+  avpn::TunnelCrashBudget m_crashBudget;  // AVPN (31.12.2026): the restarts without an app
 };
 
 #endif  // MACOSDAEMON_H

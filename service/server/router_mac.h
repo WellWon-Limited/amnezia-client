@@ -49,6 +49,7 @@ private:
 
     QList<Route> m_addedRoutes;
     bool m_dialsIpv6 = false; // AVPN (H-16)
+    bool m_refusalPlaced = false; // AVPN (H-16): StopRoutingIpv6 put its routes
     QString m_sessionTun; // AVPN (H-16): the tun of the session being up; the IPv6 refusal goes on it, and away with it
     DnsUtilsMacos *m_dnsUtil;    
 };

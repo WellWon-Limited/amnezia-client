@@ -132,16 +132,25 @@ constexpr qint64 kSessionLifetimeS = 180;
 // 31.12.2026: the patience of the normal schedule was 22.5 s without internet (4 s a probe, 4 s between two) before a dead
 // flow was given up. The macOS service now renews the flow itself within ~6 s of the event (WireguardUtilsMacos
 // renewSession), so three probes over 13 s tell whether that helped; a radio dip of a mesh is shorter than that.
+// Windows and Linux have no such renewal yet: there the patience stays as it was.
 struct WakeProbePlan {
+#if defined(Q_OS_MACOS)
     int timeoutMs = 2500;    // the transfer timeout of one probe
     int stepMs = 1500;       // the wait before the next one
+#else
+    int timeoutMs = 4000;
+    int stepMs = 4000;
+#endif
     bool needUplink = false; // the long-sleep plan: no probe and no verdict without the physical uplink, and no retry
 };
 
 inline WakeProbePlan wakeProbePlan(qint64 asleepS)
 {
     WakeProbePlan plan;
-    plan.needUplink = asleepS >= kSessionLifetimeS;
+    if (asleepS >= kSessionLifetimeS) {
+        plan.timeoutMs = 2500;
+        plan.needUplink = true;
+    }
     return plan;
 }
 

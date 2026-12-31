@@ -62,6 +62,8 @@ class MacosRouteMonitor final : public QObject {
   QByteArray m_defaultGatewayIpv6;
   unsigned int m_defaultIfindexIpv4 = 0;
   unsigned int m_defaultIfindexIpv6 = 0;
+  bool m_knownIpv4 = false;  // AVPN (31.12.2026): a default route was seen since the start
+  bool m_knownIpv6 = false;
 
   QString m_ifname;
   unsigned int m_ifindex = 0;

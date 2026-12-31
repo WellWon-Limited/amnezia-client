@@ -67,6 +67,7 @@ class WireguardUtilsMacos final : public WireguardUtils {
   QString m_peerMessage;  // the UAPI lines of the live peer, as updatePeer sent them
   QTimer m_renewTimer;
   int m_renewLeft = 0;
+  qint64 m_handshakeKept = 0;  // the last handshake before a renewal, ms since epoch
   QString m_ifname;
   QProcess m_tunnel;
   MacosRouteMonitor* m_rtmonitor = nullptr;

@@ -818,6 +818,14 @@ void Daemon::networkMoved() {
   }
 }
 
+bool Daemon::sessionWithoutApp(InterfaceConfig* config) const {
+  if (m_attachedApps > 0 || m_connections.isEmpty()) {
+    return false;
+  }
+  *config = m_connections.first().m_config;
+  return true;
+}
+
 void avpn::tribeDaemonNetworkMoved() {
   if (s_daemon) {
     s_daemon->networkMoved();

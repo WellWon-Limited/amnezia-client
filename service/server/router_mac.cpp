@@ -190,6 +190,7 @@ bool RouterMac::StopRoutingIpv6()
         qInfo().noquote() << "IPv6 refusal: not placed - the session's server has an IPv6 address";
         return true;
     }
+    m_refusalPlaced = true;
     const bool on = avpnRunQuiet(QStringLiteral("/sbin/ifconfig"), { m_sessionTun, "inet6", "fd58:baa6:dead::1", "prefixlen", "128" })
             && avpnIpv6Refusal("add", m_sessionTun);
     qInfo().noquote() << "IPv6 refusal on" << m_sessionTun << (on ? "placed" : "NOT placed - the pf block alone");
@@ -198,8 +199,9 @@ bool RouterMac::StopRoutingIpv6()
 
 bool RouterMac::StartRoutingIpv6()
 {
-    if (!m_sessionTun.isEmpty())
+    if (m_refusalPlaced) // the kernel looks at the destination alone: never another program's route of the same shape
         avpnIpv6Refusal("delete", m_sessionTun);
+    m_refusalPlaced = false;
     m_sessionTun.clear();
     return true;
 }
