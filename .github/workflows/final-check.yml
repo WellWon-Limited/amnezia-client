@@ -46,6 +46,8 @@ jobs:
         env:
           MODE: ${{ matrix.mode }}
           PART: ${{ matrix.part }}
+          OS: ${{ matrix.os }}
+          WALK_IDS: ${{ secrets.WALK_IDS }}
           GH_TOKEN: ${{ github.token }}
           BUILD: '159'
           URL: draft:walk-159
