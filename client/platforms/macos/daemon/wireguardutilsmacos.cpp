@@ -421,8 +421,11 @@ bool WireguardUtilsMacos::updateRoutePrefix(const IPAddress& prefix) {
            m_rtmonitor->insertRoute(IPAddress("128.0.0.0/1"));
   }
   if (prefix.type() == QAbstractSocket::IPv6Protocol) {
-    return m_rtmonitor->insertRoute(IPAddress("::/1")) &&
-           m_rtmonitor->insertRoute(IPAddress("8000::/1"));
+    // AVPN (31.12.2026): the tunnel carries no IPv6 (CONNECT-INVARIANTS §24), so its route says so: connect() gets
+    // ENETUNREACH. A pf block alone lies to the program - macOS returns a positive number from connect() with errno 0,
+    // and Go takes the socket for connected: an IPv4 slower than its 300 ms fallback was replaced by a dead IPv6.
+    return m_rtmonitor->insertRoute(IPAddress("::/1"), RTF_REJECT) &&
+           m_rtmonitor->insertRoute(IPAddress("8000::/1"), RTF_REJECT);
   }
 
   return false;
