@@ -66,20 +66,22 @@ def v6(out):
 
 
 def name(out):
+    # dns: no such name; dns4: a real name, IPv4 asked; dnsu: a real IPv4-only name asked as a browser asks (any family).
+    # Every name is new, so no cache answers for the resolver. Windows waits for its other adapters on a negative answer.
+    def one(kind, t):
+        r = random.getrandbits
+        host = "w%x.example.com" % r(40) if kind == "dns" else "%x.%d-%d-%d-%d.sslip.io" % (r(32), 20 + r(5), r(8), r(8), 1 + r(7))
+        try:
+            socket.getaddrinfo(host, 443, socket.AF_UNSPEC if kind == "dnsu" else socket.AF_INET, socket.SOCK_STREAM)
+            res = "ok"
+        except socket.gaierror as e:
+            res = "ok" if kind == "dns" and e.errno == socket.EAI_NONAME else "fail"
+        out(kind, t, res, now() - t, "")
+
     while True:
-        t = now()
-
-        def one(t=t):
-            host = "w%x.example.com" % random.getrandbits(40)  # answered (NXDOMAIN) by a resolver, never from a cache
-            try:
-                socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
-                r = "ok"
-            except socket.gaierror as e:
-                r = "ok" if e.errno == socket.EAI_NONAME else "fail"
-            out("dns", t, r, now() - t, "")
-
-        threading.Thread(target=one, daemon=True).start()
-        time.sleep(0.5)
+        for kind in ("dns", "dns4", "dnsu"):
+            threading.Thread(target=one, args=(kind, now()), daemon=True).start()
+            time.sleep(0.2)
 
 
 def run(path):
@@ -116,6 +118,11 @@ def report(path, marks):
         flag = " <<<" if want == "on" and (direct or lies) else ""
         print("%-34s %-4s %7s %7.1fs %8d %6.1fs %7d %6d%s" % (ph, want, "%d/%d" % (direct, len(v)), gap, sum(r[3] > 1 for r in d),
               max([r[3] for r in d] or [0]), sum(r[2] == "fail" for r in d), lies, flag))
+        for k in ("dns4", "dnsu"):
+            d = sorted(r[3] for r in w if r[1] == k)
+            if d:
+                print("      %s: %d names, median %.2fs, over 1s %d, longest %.1fs, unanswered %d" % (k, len(d), d[len(d) // 2],
+                      sum(x > 1 for x in d), d[-1], sum(r[2] == "fail" for r in w if r[1] == k)))
         t0 = [r[0] - a for r in v if r[2] == "DIRECT"]
         if want == "on" and t0:
             print("      past the tunnel from +%.1fs to +%.1fs" % (min(t0), max(t0)))

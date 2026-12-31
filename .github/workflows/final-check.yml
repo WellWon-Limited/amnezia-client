@@ -12,6 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        mode: [awg, xray]
         variant: [plain, metric, noru]
     runs-on: windows-latest
     timeout-minutes: 14
@@ -21,11 +22,12 @@ jobs:
         run: ./check/walk.ps1
         env:
           VARIANT: ${{ matrix.variant }}
+          MODE: ${{ matrix.mode }}
           FILE10: 'TribeVPN_5.1.128.158-6e3851258_windows_x64.exe'
           SHA10: '3ea73613ce06643a4bbb31e40bb8de1ddd501076455bfa42e2e6e4ee62c505ab'
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with: { name: "walkwin-${{ matrix.variant }}", path: "${{ runner.temp }}/shots", retention-days: 3 }
+        with: { name: "walkwin-${{ matrix.mode }}-${{ matrix.variant }}", path: "${{ runner.temp }}/shots", retention-days: 3 }
   walk:
     if: ${{ contains(github.event.head_commit.message, '[walk]') }}
     strategy:

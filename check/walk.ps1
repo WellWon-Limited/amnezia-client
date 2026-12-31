@@ -1,5 +1,5 @@
 # The walk on a clean hosted Windows: the public build, the real button, check/witness.py as the ordinary program beside it.
-# VARIANT: plain | metric (the tunnel adapter gets the lowest metric, so its resolver is asked first) | noru (no RU ranges).
+# MODE: awg | xray. VARIANT: plain | metric (the tunnel adapter gets the lowest metric, so its resolver is asked first) | noru (no RU ranges).
 # H-14: which of the two makes the first name slow - or neither.
 $ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'
 $W = Join-Path $env:RUNNER_TEMP 'tv'; $S = Join-Path $env:RUNNER_TEMP 'shots'; New-Item -ItemType Directory -Force $W, $S | Out-Null
@@ -46,6 +46,7 @@ function Install($f, $ver) { $t0 = Get-Date; Start-Process "$W\$f.exe"; $ok = $f
   if (-not $w1) { $t1 = Get-Date; Start-Process $exe; Start-Sleep 12; $w1 = Get-Process AmneziaVPN -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0; Check $w1 "$ver opened by hand: pid=$($w1.Id)"; Full "0-hand-$f"; Crashes $t1 "$ver opened by hand" } }
 
 $cfg = 'HKCU:\Software\AVPN.ORG\AVPN'
+New-Item -Force "$cfg\avpn" | Out-Null; Set-ItemProperty "$cfg\avpn" transportMode $env:MODE; Set-ItemProperty "$cfg\avpn" transportModeByChoice 'true'
 if ($env:VARIANT -eq 'noru') { New-Item -Force "$cfg\AvpnBypass" | Out-Null; Set-ItemProperty "$cfg\AvpnBypass" masterOn 'false' }
 Install 'new' '5.1.128.158'
 $log = "$W\witness.log"; $marks = "$W\marks"; '' | Out-Null
@@ -58,12 +59,12 @@ $y = $null
 foreach ($c in 340, 380, 300, 420) { $n = @(Ring).Count; Click 190 $c; Start-Sleep 2; if (@(Ring | Where-Object { $_ -match 'orb_tap' }).Count) { $y = $c; break } }
 Log "the button is at y=$y"; Click 190 $y; Start-Sleep 6
 function Results() { @(Ring | Where-Object { $_ -match 'attempt_result ' }) }
-foreach ($c in 1..7) {
+foreach ($c in 1..3) {
   $last = Results | Select-Object -Last 1; Mark "$c-connecting" 'any'; Click 190 $y
   foreach ($k in 1..160) { $r = Results | Select-Object -Last 1; if ($r -and $r -ne $last) { break }; Start-Sleep -Milliseconds 250 }
   Mark "$c-connected" 'on'; if ($c -eq 1) { Log "$r"; Get-NetIPInterface -AddressFamily IPv4 | Sort-Object InterfaceMetric | ForEach-Object { Log "   $($_.InterfaceAlias) metric $($_.InterfaceMetric)" }; Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object ServerAddresses | ForEach-Object { Log "   dns $($_.InterfaceAlias) $($_.ServerAddresses -join ',')" } }
   Start-Sleep 12
-  if ($c -eq 7 -and $env:VARIANT -eq 'plain') { Mark '7-service-killed' 'on'; Get-Process Tribe-service -EA SilentlyContinue | Stop-Process -Force; Start-Sleep 25; Log "after the service died: $((Trace).text), app says $((Ring | Select-Object -Last 3) -join ' // ')" }
+  if ($c -eq 3 -and $env:VARIANT -eq 'plain') { Mark '3-service-killed' 'on'; Get-Process Tribe-service -EA SilentlyContinue | Stop-Process -Force; Start-Sleep 25; Log "after the service died: $((Trace).text), app says $((Ring | Select-Object -Last 3) -join ' // ')" }
   Mark "$c-off" 'any'; Click 190 $y; Start-Sleep 5 }
 Stop-Process $py -Force
 python "$PSScriptRoot\witness.py" report $log $marks | ForEach-Object { Write-Host $_ }
