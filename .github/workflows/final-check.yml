@@ -35,8 +35,8 @@ jobs:
       matrix:
         os: [macos-26, macos-15-intel]
         mode: [awg, xray]
-        part: [a, b, c]
-        exclude: [{ mode: xray, part: c }]
+        part: ${{ fromJSON(contains(github.event.head_commit.message, '[again]') && '["a","a1","a2","a3"]' || '["a","b","c"]') }}
+        exclude: [{ mode: xray, part: c }, { mode: xray, part: a1 }, { mode: xray, part: a2 }, { mode: xray, part: a3 }]
     permissions: { contents: write } # a draft release is readable only so
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15

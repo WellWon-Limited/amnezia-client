@@ -20,7 +20,11 @@ DNS0="$(dns)"; python3 "$H/witness.py" run "$LOG" & WP=$!
 mark 1-off-before off; sleep 6
 mark 2-connecting any; start "first connect"
 mark 3-connected on; sleep 20
-if [ "${PART:-a}" = a ]; then
+echo "== the app's decisions of the first connect"; ring "$S0" | grep -vE "api_|scan|svc_logs" | tail -70 | cut -c1-230
+echo "== the service"; sudo cat /var/log/AVPN/Tribe-service.log 2>/dev/null | grep -hE "renew|rebind|tunnel wait|tunnel process|uplink|Lost default|kill switch hold|under a live" | sed -E 's/([0-9]{1,3}\.[0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}/\1.x.x/g' | tail -40 | cut -c1-200
+case "$PART" in a?) PART=n;; esac # a1..a3: the first connect alone, repeated
+if [ "$PART" = n ]; then for R in 1 2 3; do mark "3x$R-off" any; stopapp; python3 "$H/dsock.py" deactivate >/dev/null 2>&1; sleep 4; mark "3x$R-connecting" any; start "connect $R"; mark "3x$R-connected" on; sleep 14; echo "== connect $R"; ring "$S0" | grep -vE "api_|scan|svc_logs" | tail -40 | cut -c1-230; done
+elif [ "${PART:-a}" = a ]; then
 mark 4-app-quit-and-back on; stopapp; sleep 4; again; open -a "$APP"; sleep 14; wait_up 20 "after quit"
 mark 5-settled on; sleep 8
 mark 6-app-crash on; kill -KILL "$(apid)"; sleep 12
