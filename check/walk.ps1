@@ -26,6 +26,7 @@ function Ring() { $v = (Get-ItemProperty 'HKCU:\Software\AVPN.ORG\AVPN\avpn' -EA
 function Trace() { $t = (curl.exe -s -m 8 https://www.cloudflare.com/cdn-cgi/trace) -join "`n"; $ip = [regex]::Match($t, '(?m)^ip=(.+)$').Groups[1].Value.Trim(); $loc = [regex]::Match($t, '(?m)^loc=(.+)$').Groups[1].Value.Trim(); [pscustomobject]@{ ip = $ip; text = (($ip -replace '^(\d+\.\d+)\..*', '$1.x.x') + ' ' + $loc) } }
 function Get-File($u, $o, $h) { curl.exe -fsS -m 240 -o $o $u; $a = (Get-FileHash $o -Algorithm SHA256).Hash.ToLower(); Check ($a -eq $h) "download $(Split-Path $o -Leaf) $($a.Substring(0,8))" }
 
+if ($env:CONTROL) { Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PSScriptRoot\watch.ps1", "$W\watch.log", 20 -WindowStyle Hidden | Out-Null; Start-Sleep 45; Log 'control: restart'; Restart-Computer -Force; Start-Sleep 600 }
 if ($env:RUN) { # a trial build: the raw exe of a workflow run
   $art = (gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:RUN/artifacts" | ConvertFrom-Json).artifacts | Where-Object name -match 'windows_x64.*\.exe' | Select-Object -First 1
   curl.exe -fsSL -m 400 -H "Authorization: Bearer $env:GH_TOKEN" -o "$W\new.exe" "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($art.id)/zip"
@@ -61,6 +62,7 @@ function Mark($n, $w) { $e = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() 
 Start-Sleep 5; foreach ($i in 1..3) { Click 190 667; Start-Sleep 3 }; Shot 'home'
 if ($env:VARIANT -eq 'metric') { Start-Job { while ($true) { Get-NetIPInterface -EA SilentlyContinue | Where-Object { $_.InterfaceAlias -match 'Tribe|AVPN|tun2' -and $_.InterfaceMetric -ne 1 } | Set-NetIPInterface -InterfaceMetric 1 -EA SilentlyContinue; Start-Sleep -Milliseconds 50 } } | Out-Null }
 Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PSScriptRoot\watch.ps1", "$W\watch.log", 190 -WindowStyle Hidden | Out-Null
+Start-Sleep 6; Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PSScriptRoot\beat.ps1" -WindowStyle Hidden | Out-Null
 $py = Start-Process python -ArgumentList "$PSScriptRoot\witness.py", 'run', $log -PassThru -WindowStyle Hidden
 Mark '0-off' 'off'; Start-Sleep 5
 $y = $null

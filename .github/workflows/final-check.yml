@@ -12,10 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [xray]
-        variant: [plain]
-        build: ['158', '159']
-        rep: ['1']
+        case: [control, plain, noru, fresh]
     permissions: { contents: write, actions: read }
     runs-on: windows-latest
     timeout-minutes: 17
@@ -24,19 +21,20 @@ jobs:
       - shell: pwsh
         run: ./check/walk.ps1
         env:
-          VARIANT: ${{ matrix.variant }}
-          MODE: ${{ matrix.mode }}
-          TAG: ${{ matrix.build }}-${{ matrix.rep }}
+          VARIANT: ${{ matrix.case == 'noru' && 'noru' || 'plain' }}
+          CONTROL: ${{ matrix.case == 'control' && '1' || '' }}
+          MODE: xray
+          TAG: ${{ matrix.case }}
           GH_TOKEN: ${{ github.token }}
-          WALK_IDS: ${{ secrets.WALK_IDS }}
-          RUN: ${{ matrix.build == '159' && '52948655533' || '' }}
-          LANE: ${{ format('windows-{0}-{1}', matrix.build == '159' && 'xray' || 'awg', matrix.rep == '1' && 'plain' || 'hasty1') }}
+          WALK_IDS: ${{ matrix.case != 'fresh' && secrets.WALK_IDS || '' }}
+          RUN: ''
+          LANE: ${{ matrix.case == 'noru' && 'windows-xray-plain' || 'windows-awg-plain' }}
           VER: '5.1.129.159'
           FILE10: 'TribeVPN_5.1.128.158-6e3851258_windows_x64.exe'
           SHA10: '3ea73613ce06643a4bbb31e40bb8de1ddd501076455bfa42e2e6e4ee62c505ab'
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with: { name: "walkwin-${{ matrix.build }}-${{ matrix.rep }}", path: "${{ runner.temp }}/shots", retention-days: 3 }
+        with: { name: "walkwin-${{ matrix.case }}", path: "${{ runner.temp }}/shots", retention-days: 3 }
   walk:
     if: ${{ contains(github.event.head_commit.message, '[walk]') }}
     strategy:
