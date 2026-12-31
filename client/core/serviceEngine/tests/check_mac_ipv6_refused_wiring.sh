@@ -6,6 +6,7 @@
 #   V2  the Xray session's: RouterMac places both halves on the session's own tun with -reject and removes them at its end;
 #   V3  Router sends both calls to RouterMac on macOS (upstream: "return true;// todo fixme");
 #   V4  the Xray session asks for it after its tun exists, and ends it in the stop and in the lost-client teardown;
+#   V6  a session whose server has an IPv6 address keeps the pf block alone (the refusal would stop the service's own dial);
 #   V5  ::/0 stays captured: without it the real IPv6 address would leave past the VPN (CONNECT-INVARIANTS section 24).
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/../../../.." && pwd)"
@@ -31,6 +32,8 @@ t=$(at "$xp" 'iface->createTun(tunName'); s=$(at "$xp" 'iface->StopRoutingIpv6()
 [ "${t:-0}" -gt 0 ] && [ "${s:-0}" -gt "${t:-0}" ] || bad "V4: the refusal is asked for before the tun exists"
 code "$ROOT/client/core/protocols/xrayProtocol.cpp" | grep -F 'iface->StartRoutingIpv6()' > /dev/null || bad "V4: the stop leaves the refusal"
 has "$(body "$ROOT/ipc/ipcserver.cpp" 'void IpcServer::onProcessControllerLost(')" 'StartRoutingIpv6();' || bad "V4: a lost client leaves the refusal"
+has "$(body "$ROOT/ipc/ipcserver.cpp" 'bool IpcServer::xrayStart(')" 'setSessionDialsIpv6(avpn::xrayDialsIpv6Address(cfg));' || bad "V6: the session's server is not looked at"
+has "$(body "$rm" 'bool RouterMac::StopRoutingIpv6(')" 'if (m_dialsIpv6) {' || bad "V6: a server with an IPv6 address becomes unreachable for the service"
 code "$ROOT/client/mozilla/localsocketcontroller.cpp" | grep -F 'range_ipv6.insert("address", "::");' > /dev/null || bad "V5: ::/0 is not captured"
 [ "$fail" = 0 ] && echo "check_mac_ipv6_refused_wiring: OK"
 exit "$fail"

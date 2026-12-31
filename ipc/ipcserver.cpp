@@ -30,6 +30,8 @@
 #ifdef Q_OS_MACOS
 #include <QTimer>
 
+#include "router_mac.h" // AVPN (H-16)
+#include "xrayipv6endpoint.h" // AVPN (H-16)
 #include "../client/core/utils/constants/protocolConstants.h"
 
 namespace {
@@ -460,6 +462,7 @@ bool IpcServer::xrayStart(const QString& cfg)
     // AVPN (release 148): a session that never stopped ends here (Xray::startXray closes its core) - its routes with it,
     // before the new session places its own.
     m_sessionRoutes.onCoreStart(avpn::XraySessionLedger::service().open);
+    RouterMac::Instance().setSessionDialsIpv6(avpn::xrayDialsIpv6Address(cfg)); // AVPN (H-16), read by StopRoutingIpv6
 #endif
 #ifdef Q_OS_WIN
     XrayRuSplitWin::instance().stop("xray start"); // AVPN (release 148): a new core = a new session
