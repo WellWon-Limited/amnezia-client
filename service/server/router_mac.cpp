@@ -157,27 +157,38 @@ bool RouterMac::createTun(const QString &dev, const QString &subnet) {
 // AVPN (H-16): the session carries no IPv6 (CONNECT-INVARIANTS section 24), so the route itself refuses it: connect()
 // gets ENETUNREACH. A pf block alone lies to the program - macOS returns a positive number from connect() with errno 0,
 // and Go takes the socket for connected. The AmneziaWG session does the same (WireguardUtilsMacos::updateRoutePrefix).
-// On the session's own utun, so a service that dies leaves nothing: the routes go with the interface. Never fails the
-// session: without the routes the pf block still holds, as before.
+// On the session's own utun, so a service that dies leaves nothing: the routes go with the interface. The kernel takes an
+// IPv6 route only on an interface with an IPv6 address, hence the AmneziaWG session's own one (localsocketcontroller.cpp:
+// a private address that leads nowhere). Never fails the session: without the routes the pf block still holds, as before.
+static bool avpnRunQuiet(const QString &program, const QStringList &args)
+{
+    QProcess p;
+    p.setProcessChannelMode(QProcess::MergedChannels);
+    p.start(program, args);
+    const bool done = p.waitForFinished(2000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+    const QByteArray out = p.readAll().trimmed();
+    // route(8) exits 0 when the kernel refused the route: the refusal is only in its words.
+    if (done && !out.contains("writing to routing socket"))
+        return true;
+    qDebug().noquote() << "IPv6 refusal:" << args.join(QLatin1Char(' ')) << "failed:" << out;
+    return false;
+}
+
 static bool avpnIpv6Refusal(const char *action, const QString &tun)
 {
     bool ok = true;
-    for (const char *half : { "::/1", "8000::/1" }) {
-        QProcess route;
-        route.setProcessChannelMode(QProcess::MergedChannels);
-        route.start(QStringLiteral("/sbin/route"), { "-q", "-n", action, "-inet6", half, "-interface", tun, "-reject" });
-        if (!route.waitForFinished(2000) || route.exitStatus() != QProcess::NormalExit || route.exitCode() != 0) {
-            qDebug().noquote() << "IPv6 refusal:" << action << half << "on" << tun << "failed:" << route.readAll().trimmed();
-            ok = false;
-        }
-    }
+    for (const char *half : { "::/1", "8000::/1" })
+        ok = avpnRunQuiet(QStringLiteral("/sbin/route"), { "-q", "-n", action, "-inet6", half, "-interface", tun, "-reject" }) && ok;
     return ok;
 }
 
 bool RouterMac::StopRoutingIpv6()
 {
-    if (!m_sessionTun.isEmpty() && avpnIpv6Refusal("add", m_sessionTun))
-        qInfo().noquote() << "IPv6 refusal: on" << m_sessionTun;
+    if (m_sessionTun.isEmpty())
+        return true;
+    const bool on = avpnRunQuiet(QStringLiteral("/sbin/ifconfig"), { m_sessionTun, "inet6", "fd58:baa6:dead::1", "prefixlen", "128" })
+            && avpnIpv6Refusal("add", m_sessionTun);
+    qInfo().noquote() << "IPv6 refusal on" << m_sessionTun << (on ? "placed" : "NOT placed - the pf block alone");
     return true;
 }
 
