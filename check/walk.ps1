@@ -52,7 +52,7 @@ function Install($f, $ver) { $t0 = Get-Date; Start-Process "$W\$f.exe"; $ok = $f
 $cfg = 'HKCU:\Software\AVPN.ORG\AVPN'
 New-Item -Force "$cfg\avpn" | Out-Null; Set-ItemProperty "$cfg\avpn" transportMode $env:MODE; Set-ItemProperty "$cfg\avpn" transportModeByChoice 'true'
 if ($env:WALK_IDS) { # one lasting test device per lane, as in walk.sh: hosted machines share one hardware fingerprint, 7 new trials a day
-  $lane = "windows-$env:MODE-$env:VARIANT"; $id = ($env:WALK_IDS | ConvertFrom-Json).$lane; $env:WALK_IDS = ''
+  $lane = $(if ($env:LANE) { $env:LANE } else { "windows-$env:MODE-$env:VARIANT" }); $id = ($env:WALK_IDS | ConvertFrom-Json).$lane; $env:WALK_IDS = ''
   if ($id) { New-Item -Force "$cfg\Conf" | Out-Null; Set-ItemProperty "$cfg\Conf" installationUuid $id.uuid; Set-ItemProperty "$cfg\avpn" clientPrivKey $id.priv; Set-ItemProperty "$cfg\avpn" clientPubKey $id.pub; Log "the lane's own device: $lane" } }
 if ($env:VARIANT -eq 'noru') { New-Item -Force "$cfg\AvpnBypass" | Out-Null; Set-ItemProperty "$cfg\AvpnBypass" masterOn 'false' }
 Install 'new' $(if ($env:RUN) { $env:VER } else { '5.1.128.158' })
@@ -60,6 +60,7 @@ $log = "$W\witness.log"; $marks = "$W\marks"; '' | Out-Null
 function Mark($n, $w) { $e = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000).ToString('0.000', [cultureinfo]::InvariantCulture); Add-Content -Encoding ascii $marks "$e $n $w"; Log "-- $n (wants $w)" }
 Start-Sleep 5; foreach ($i in 1..3) { Click 190 667; Start-Sleep 3 }; Shot 'home'
 if ($env:VARIANT -eq 'metric') { Start-Job { while ($true) { Get-NetIPInterface -EA SilentlyContinue | Where-Object { $_.InterfaceAlias -match 'Tribe|AVPN|tun2' -and $_.InterfaceMetric -ne 1 } | Set-NetIPInterface -InterfaceMetric 1 -EA SilentlyContinue; Start-Sleep -Milliseconds 50 } } | Out-Null }
+Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PSScriptRoot\watch.ps1", "$W\watch.log", 330 -WindowStyle Hidden | Out-Null
 $py = Start-Process python -ArgumentList "$PSScriptRoot\witness.py", 'run', $log -PassThru -WindowStyle Hidden
 Mark '0-off' 'off'; Start-Sleep 5
 $y = $null
@@ -87,4 +88,6 @@ foreach ($c in 1..3) {
 Stop-Process $py -Force
 python "$PSScriptRoot\witness.py" report $log $marks | ForEach-Object { Write-Host $_ }
 Copy-Item $log, $marks $S; Ring | Select-Object -Last $(if ($env:VARIANT -like 'hasty*') { 400 } else { 25 }) | ForEach-Object { Write-Host "   $($_.Substring(0, [Math]::Min(200, $_.Length)))" }
+Log '== the network, every few seconds'; Get-Content "$W\watch.log" -EA SilentlyContinue | ForEach-Object { Write-Host ($_ -replace '(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}(?!/)', '$1.x.x') }
+Log '== the service'; Get-ChildItem "$env:ProgramData" -Recurse -Filter '*service*.log' -EA SilentlyContinue | Where-Object FullName -match 'AVPN|Tribe' | ForEach-Object { Get-Content $_.FullName -Tail 4000 | Where-Object { $_ -match 'metric|adapter first|route|resolver|killswitch|kill switch|xray|tun2socks|network change|error|fail' -and $_ -notmatch 'token|password|private|uuid|"id"' } | Select-Object -Last 120 | ForEach-Object { $x = $_ -replace '(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}', '$1.x.x'; Write-Host $x.Substring(0, [Math]::Min(200, $x.Length)) } }
 Log "RESULT FAIL=$script:fail"; exit 0

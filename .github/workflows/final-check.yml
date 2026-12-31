@@ -12,10 +12,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [awg, xray]
-        variant: [plain, hasty1]
+        mode: [xray]
+        variant: [plain]
+        build: ['158', '159']
+        rep: ['1', '2']
     runs-on: windows-latest
-    timeout-minutes: 14
+    timeout-minutes: 17
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - shell: pwsh
@@ -25,13 +27,14 @@ jobs:
           MODE: ${{ matrix.mode }}
           GH_TOKEN: ${{ github.token }}
           WALK_IDS: ${{ secrets.WALK_IDS }}
-          RUN: '52948655533'
+          RUN: ${{ matrix.build == '159' && '52948655533' || '' }}
+          LANE: ${{ format('windows-{0}-{1}', matrix.build == '159' && 'xray' || 'awg', matrix.rep == '1' && 'plain' || 'hasty1') }}
           VER: '5.1.129.159'
           FILE10: 'TribeVPN_5.1.128.158-6e3851258_windows_x64.exe'
           SHA10: '3ea73613ce06643a4bbb31e40bb8de1ddd501076455bfa42e2e6e4ee62c505ab'
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with: { name: "walkwin-${{ matrix.mode }}-${{ matrix.variant }}", path: "${{ runner.temp }}/shots", retention-days: 3 }
+        with: { name: "walkwin-${{ matrix.build }}-${{ matrix.rep }}", path: "${{ runner.temp }}/shots", retention-days: 3 }
   walk:
     if: ${{ contains(github.event.head_commit.message, '[walk]') }}
     strategy:
