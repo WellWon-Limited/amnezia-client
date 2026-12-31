@@ -34,6 +34,8 @@ public:
     bool deleteTun(const QString &dev);
     bool updateResolvers(const QString& ifname, const QList<QHostAddress>& resolvers);
     bool restoreResolvers();
+    bool StartRoutingIpv6(); // AVPN (H-16)
+    bool StopRoutingIpv6();  // AVPN (H-16)
     bool routeAddXray(const QString& ifname, const QString& gateway);
     bool routeDeleteXray(const QString& ifname, const QString& gateway);
     
@@ -45,6 +47,7 @@ private:
     RouterMac& operator= (RouterMac const&) = delete;
 
     QList<Route> m_addedRoutes;
+    QString m_sessionTun; // AVPN (H-16): the tun of the session being up; the IPv6 refusal goes on it, and away with it
     DnsUtilsMacos *m_dnsUtil;    
 };
 
