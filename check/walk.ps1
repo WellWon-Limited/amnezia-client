@@ -52,9 +52,10 @@ function Install($f, $ver) { $t0 = Get-Date; Start-Process "$W\$f.exe"; $ok = $f
 
 $cfg = 'HKCU:\Software\AVPN.ORG\AVPN'
 New-Item -Force "$cfg\avpn" | Out-Null; Set-ItemProperty "$cfg\avpn" transportMode $env:MODE; Set-ItemProperty "$cfg\avpn" transportModeByChoice 'true'
+New-Item -Force "$cfg\Conf" | Out-Null; Set-ItemProperty "$cfg\Conf" saveLogs 'true'; Set-ItemProperty "$cfg\Conf" logEnableDate (Get-Date -Format s)
 if ($env:WALK_IDS) { # one lasting test device per lane, as in walk.sh: hosted machines share one hardware fingerprint, 7 new trials a day
   $lane = $(if ($env:LANE) { $env:LANE } else { "windows-$env:MODE-$env:VARIANT" }); $id = ($env:WALK_IDS | ConvertFrom-Json).$lane; $env:WALK_IDS = ''
-  if ($id) { New-Item -Force "$cfg\Conf" | Out-Null; Set-ItemProperty "$cfg\Conf" installationUuid $id.uuid; Set-ItemProperty "$cfg\avpn" clientPrivKey $id.priv; Set-ItemProperty "$cfg\avpn" clientPubKey $id.pub; Log "the lane's own device: $lane" } }
+  if ($id) { Set-ItemProperty "$cfg\Conf" installationUuid $id.uuid; Set-ItemProperty "$cfg\avpn" clientPrivKey $id.priv; Set-ItemProperty "$cfg\avpn" clientPubKey $id.pub; Log "the lane's own device: $lane" } }
 if ($env:VARIANT -eq 'noru') { New-Item -Force "$cfg\AvpnBypass" | Out-Null; Set-ItemProperty "$cfg\AvpnBypass" masterOn 'false' }
 Install 'new' $(if ($env:RUN) { $env:VER } else { '5.1.128.158' })
 $log = "$W\witness.log"; $marks = "$W\marks"; '' | Out-Null
@@ -62,7 +63,7 @@ function Mark($n, $w) { $e = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() 
 Start-Sleep 5; foreach ($i in 1..3) { Click 190 667; Start-Sleep 3 }; Shot 'home'
 if ($env:VARIANT -eq 'metric') { Start-Job { while ($true) { Get-NetIPInterface -EA SilentlyContinue | Where-Object { $_.InterfaceAlias -match 'Tribe|AVPN|tun2' -and $_.InterfaceMetric -ne 1 } | Set-NetIPInterface -InterfaceMetric 1 -EA SilentlyContinue; Start-Sleep -Milliseconds 50 } } | Out-Null }
 Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PSScriptRoot\watch.ps1", "$W\watch.log", 190 -WindowStyle Hidden | Out-Null
-Start-Sleep 6; Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PSScriptRoot\beat.ps1" -WindowStyle Hidden | Out-Null
+Start-Sleep 6; Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PSScriptRoot\beat.ps1", $W -WindowStyle Hidden | Out-Null
 $py = Start-Process python -ArgumentList "$PSScriptRoot\witness.py", 'run', $log -PassThru -WindowStyle Hidden
 Mark '0-off' 'off'; Start-Sleep 5
 $y = $null
@@ -84,7 +85,7 @@ foreach ($c in 1..3) {
   foreach ($k in 1..160) { $r = Results | Select-Object -Last 1; if ($r -and $r -ne $last) { break }; Start-Sleep -Milliseconds 250 }
   Mark "$c-connected" 'on'; if ($c -eq 1) { Log "$r"; Get-NetIPInterface -AddressFamily IPv4 | Sort-Object InterfaceMetric | ForEach-Object { Log "   $($_.InterfaceAlias) metric $($_.InterfaceMetric)" }; Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object ServerAddresses | ForEach-Object { Log "   dns $($_.InterfaceAlias) $($_.ServerAddresses -join ',')" } }
   Start-Sleep 12
-  if ($c -eq 3 -and $env:VARIANT -eq 'plain') { Mark '3-service-killed' 'on'; Get-Process Tribe-service -EA SilentlyContinue | Stop-Process -Force; Start-Sleep 25; Log "after the service died: $((Trace).text), app says $((Ring | Select-Object -Last 3) -join ' // ')" }
+  if ($c -eq 3 -and $env:KILL) { Mark '3-service-killed' 'on'; Get-Process Tribe-service -EA SilentlyContinue | Stop-Process -Force; Start-Sleep 25; Log "after the service died: $((Trace).text), app says $((Ring | Select-Object -Last 3) -join ' // ')" }
   Mark "$c-off" 'any'; Click 190 $y; Start-Sleep 5 }
 }
 Stop-Process $py -Force

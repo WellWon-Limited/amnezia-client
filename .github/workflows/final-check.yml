@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [control, plain, noru, fresh]
+        case: [ru1, ru2, norukill, awgkill]
     permissions: { contents: write, actions: read }
     runs-on: windows-latest
     timeout-minutes: 17
@@ -21,14 +21,14 @@ jobs:
       - shell: pwsh
         run: ./check/walk.ps1
         env:
-          VARIANT: ${{ matrix.case == 'noru' && 'noru' || 'plain' }}
-          CONTROL: ${{ matrix.case == 'control' && '1' || '' }}
-          MODE: xray
+          VARIANT: ${{ matrix.case == 'norukill' && 'noru' || 'plain' }}
+          KILL: ${{ contains(matrix.case, 'kill') && '1' || '' }}
+          MODE: ${{ matrix.case == 'awgkill' && 'awg' || 'xray' }}
           TAG: ${{ matrix.case }}
           GH_TOKEN: ${{ github.token }}
-          WALK_IDS: ${{ matrix.case != 'fresh' && secrets.WALK_IDS || '' }}
+          WALK_IDS: ${{ secrets.WALK_IDS }}
           RUN: ''
-          LANE: ${{ matrix.case == 'noru' && 'windows-xray-plain' || 'windows-awg-plain' }}
+          LANE: ${{ matrix.case == 'ru1' && 'windows-xray-plain' || matrix.case == 'ru2' && 'windows-xray-hasty1' || matrix.case == 'norukill' && 'windows-awg-hasty1' || 'windows-awg-plain' }}
           VER: '5.1.129.159'
           FILE10: 'TribeVPN_5.1.128.158-6e3851258_windows_x64.exe'
           SHA10: '3ea73613ce06643a4bbb31e40bb8de1ddd501076455bfa42e2e6e4ee62c505ab'
