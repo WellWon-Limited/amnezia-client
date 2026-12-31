@@ -59,6 +59,16 @@ $y = $null
 foreach ($c in 340, 380, 300, 420) { $n = @(Ring).Count; Click 190 $c; Start-Sleep 2; if (@(Ring | Where-Object { $_ -match 'orb_tap' }).Count) { $y = $c; break } }
 Log "the button is at y=$y"; Click 190 $y; Start-Sleep 6
 function Results() { @(Ring | Where-Object { $_ -match 'attempt_result ' }) }
+function State($n) { Log "   state $n"; Get-NetAdapter -IncludeHidden -EA SilentlyContinue | Where-Object { $_.InterfaceDescription -match 'WireGuard|Amnezia|Wintun|tun2|Tunnel' -or $_.Name -match 'Tribe|tun2' } | ForEach-Object { Log "     adapter $($_.Name) $($_.Status)" }
+  Get-Service | Where-Object Name -match 'AmneziaWGTunnel|Tribe' | ForEach-Object { Log "     service $($_.Name) $($_.Status)" }; Get-Process tun2socks, Tribe-service -EA SilentlyContinue | ForEach-Object { Log "     process $($_.Name) $($_.Id) $($_.StartTime.ToString('HH:mm:ss'))" }
+  Get-NetRoute -AddressFamily IPv4 -EA SilentlyContinue | Where-Object { $_.DestinationPrefix -match '/0$|/1$' } | ForEach-Object { Log "     route $($_.DestinationPrefix) $($_.InterfaceAlias) $($_.NextHop) metric $($_.RouteMetric)" } }
+if ($env:VARIANT -like 'hasty*') {
+  # A person taps Connect, changes their mind within seconds and taps it again.
+  foreach ($d in 700, 1500, 2500, 4000) { Mark "tap-off-tap-$d" 'any'; Click 190 $y; Start-Sleep -Milliseconds $d; Click 190 $y; Start-Sleep -Milliseconds 700; $last = Results | Select-Object -Last 1; Click 190 $y
+    foreach ($k in 1..240) { $r = Results | Select-Object -Last 1; if ($r -and $r -ne $last -and $r -match 'result=connected') { break }; Start-Sleep -Milliseconds 250 }
+    Mark "after-$d" 'on'; Log "$r"; State $d; Start-Sleep 6
+    $on = @(Ring | Where-Object { $_ -match 'native_state=' }) | Select-Object -Last 1; Mark "off-$d" 'any'; if ($on -match 'native_state=[34]') { Click 190 $y }; Start-Sleep 6; State "off-$d" }
+} else {
 foreach ($c in 1..3) {
   $last = Results | Select-Object -Last 1; Mark "$c-connecting" 'any'; Click 190 $y
   foreach ($k in 1..160) { $r = Results | Select-Object -Last 1; if ($r -and $r -ne $last) { break }; Start-Sleep -Milliseconds 250 }
@@ -66,7 +76,8 @@ foreach ($c in 1..3) {
   Start-Sleep 12
   if ($c -eq 3 -and $env:VARIANT -eq 'plain') { Mark '3-service-killed' 'on'; Get-Process Tribe-service -EA SilentlyContinue | Stop-Process -Force; Start-Sleep 25; Log "after the service died: $((Trace).text), app says $((Ring | Select-Object -Last 3) -join ' // ')" }
   Mark "$c-off" 'any'; Click 190 $y; Start-Sleep 5 }
+}
 Stop-Process $py -Force
 python "$PSScriptRoot\witness.py" report $log $marks | ForEach-Object { Write-Host $_ }
-Copy-Item $log, $marks $S; Ring | Select-Object -Last 25 | ForEach-Object { Write-Host "   $($_.Substring(0, [Math]::Min(200, $_.Length)))" }
+Copy-Item $log, $marks $S; Ring | Select-Object -Last $(if ($env:VARIANT -like 'hasty*') { 400 } else { 25 }) | ForEach-Object { Write-Host "   $($_.Substring(0, [Math]::Min(200, $_.Length)))" }
 Log "RESULT FAIL=$script:fail"; exit 0

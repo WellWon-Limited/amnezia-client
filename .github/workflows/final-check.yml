@@ -12,8 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [awg, xray]
-        variant: [plain, metric, noru]
+        mode: [awg, xray, auto]
+        variant: [hasty1, hasty2]
     runs-on: windows-latest
     timeout-minutes: 14
     steps:
