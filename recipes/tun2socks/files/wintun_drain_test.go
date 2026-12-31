@@ -56,8 +56,12 @@ func TestDrainIsBounded(t *testing.T) {
 }
 
 func TestDrainEndsWithARemovedAdapter(t *testing.T) {
-	if !drainRing(&ringHeader{head: ringInvalid, tail: 8}, time.Hour, time.Hour, time.Millisecond) {
+	start := time.Now()
+	if !drainRing(&ringHeader{head: ringInvalid, tail: 8}, 20*time.Millisecond, time.Hour, time.Millisecond) {
 		t.Fatal("waited for a removed adapter")
+	}
+	if took := time.Since(start); took < 20*time.Millisecond || took > 2*time.Second {
+		t.Fatalf("took %v: the late write needs its settle time here too", took)
 	}
 }
 

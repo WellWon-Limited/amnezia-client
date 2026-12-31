@@ -18,11 +18,13 @@ cp -R "$ROOT/recipes/tun2socks/." "$W/recipe/"
 conan source "$W/recipe/conanfile.py" >"$W/source.log" 2>&1 || { tail -20 "$W/source.log"; exit 1; }
 SRC="$W/recipe"
 [ -f "$SRC/main.go" ] || SRC="$W/recipe/src"
-[ "$(grep -c 'session.ring.' "$SRC/third_party/wintun/session.go")" = 2 ] || { echo "FAIL: the session is not drained"; exit 1; }
-grep -q 'case <-inputClosed():' "$SRC/main.go" || { echo "FAIL: the end of input does not stop the program"; exit 1; }
-cd "$SRC"
+WSRC="$SRC/windows"
+[ "$(grep -c 'session.ring.' "$WSRC/third_party/wintun/session.go")" = 2 ] || { echo "FAIL: the session is not drained"; exit 1; }
+grep -q 'case <-inputEnd:' "$WSRC/main.go" || { echo "FAIL: the end of input does not stop the program"; exit 1; }
+! grep -rqE 'inputClosed|third_party' "$SRC/main.go" "$SRC/go.mod" || { echo "FAIL: macOS and Linux get edited sources"; exit 1; }
 unset GOFLAGS
 for t in windows/amd64 windows/386 windows/arm64 darwin/arm64 linux/amd64; do
+  case $t in windows/*) cd "$WSRC" ;; *) cd "$SRC" ;; esac
   GOOS="${t%/*}" GOARCH="${t#*/}" CGO_ENABLED=0 "$GO" build -trimpath -o "$W/out-${t//\//-}" .
   echo "built $t"
 done

@@ -87,34 +87,36 @@ class Tun2Socks(ConanFile):
         get(self, f"https://github.com/xjasonlyu/tun2socks/archive/refs/tags/v{self._upstream_version}.zip",
             sha256="a7ef9cec1c30dfe9971af89a8aac767fd3d2a4df833e92b635642c2f0204c701", strip_root=True
         )
-        self._add_ordered_stop()
+        self._add_windows_sources()
 
-    # AVPN: see `version`. The pinned wintun module becomes a local copy (go.mod `replace`), every edit is strict.
-    def _add_ordered_stop(self):
-        src = self.source_folder
+    # AVPN: see `version`. A copy of the sources in windows/ gets the ordered end of the wintun session; the other systems
+    # build the untouched ones. The pinned wintun module becomes a local copy (go.mod `replace`), every edit is strict.
+    def _add_windows_sources(self):
+        src = os.path.join(self.source_folder, "windows")
+        copy(self, "*", src=self.source_folder, dst=src, excludes=("windows/*", "files/*", "conanfile.py"))
         files = os.path.join(self.export_sources_folder, "files")
         module = os.path.join(src, "third_party", "wintun")
+        unpacked = os.path.join(src, "third_party", "unpacked")
         get(self, f"https://proxy.golang.org/golang.zx2c4.com/wintun/@v/v{self._WINTUN_GO}.zip",
-            sha256="06599222daa6af8547045c446cefa9a2bab19d57bde1fc6436114308d79a2b4b",
-            destination=os.path.join(src, "third_party", "unpacked"))
-        copy(self, "*", dst=module,
-             src=os.path.join(src, "third_party", "unpacked", "golang.zx2c4.com", f"wintun@v{self._WINTUN_GO}"))
+            sha256="06599222daa6af8547045c446cefa9a2bab19d57bde1fc6436114308d79a2b4b", destination=unpacked)
+        copy(self, "*", src=os.path.join(unpacked, "golang.zx2c4.com", f"wintun@v{self._WINTUN_GO}"), dst=module)
         copy(self, "wintun_drain*.go", src=files, dst=module)
         copy(self, "stop_*.go", src=files, dst=src)
 
-        session = os.path.join(module, "session.go")
-        replace_in_file(self, session, "type Session struct {\n\thandle uintptr\n}",
-                        "type Session struct {\n\thandle uintptr\n\tring   *sendRing\n}", strict=True)
-        replace_in_file(self, session, "session = Session{r0}", "session = Session{r0, &sendRing{}}", strict=True)
-        replace_in_file(self, session, "func (session Session) End() {\n",
-                        "func (session Session) End() {\n\tsession.ring.drain()\n", strict=True)
-        replace_in_file(self, session,
-                        "uintptr(packetSize), 0)\n\tif r0 == 0 {\n\t\terr = e1\n\t\treturn\n\t}\n",
-                        "uintptr(packetSize), 0)\n\tif r0 == 0 {\n\t\terr = e1\n\t\treturn\n\t}\n"
-                        "\tsession.ring.allocated(r0)\n", strict=True)
+        def edit(path, before, after):
+            replace_in_file(self, os.path.join(src, path), before, after, strict=True)
 
-        replace_in_file(self, os.path.join(src, "main.go"), "\t<-sigCh\n",
-                        "\tselect {\n\tcase <-sigCh:\n\tcase <-inputClosed():\n\t}\n", strict=True)
+        session = os.path.join("third_party", "wintun", "session.go")
+        edit(session, "type Session struct {\n\thandle uintptr\n}",
+             "type Session struct {\n\thandle uintptr\n\tring   *sendRing\n}")
+        edit(session, "session = Session{r0}", "session = Session{r0, &sendRing{}}")
+        edit(session, "func (session Session) End() {\n", "func (session Session) End() {\n\tsession.ring.drain()\n")
+        allocated = "uintptr(packetSize), 0)\n\tif r0 == 0 {\n\t\terr = e1\n\t\treturn\n\t}\n"
+        edit(session, allocated, allocated + "\tsession.ring.allocated(r0)\n")
+
+        # Listening starts before the adapter exists: a stop that comes during a slow start is not missed.
+        edit("main.go", "\tengine.Start()\n", "\tinputEnd := inputClosed()\n\n\tengine.Start()\n")
+        edit("main.go", "\t<-sigCh\n", "\tselect {\n\tcase <-sigCh:\n\tcase <-inputEnd:\n\t}\n")
         go_mod = os.path.join(src, "go.mod")
         save(self, go_mod, load(self, go_mod) + "\nreplace golang.zx2c4.com/wintun => ./third_party/wintun\n")
 
@@ -133,7 +135,8 @@ class Tun2Socks(ConanFile):
         tc.generate(env)
 
     def build(self):
-        with chdir(self, self.source_folder):
+        sources = os.path.join(self.source_folder, "windows") if self._is_windows else self.source_folder
+        with chdir(self, sources):
             for arch in self._archs:
                 build_dir = os.path.join(self.build_folder, arch) if self._is_multiarch else self.build_folder
                 goarch = self._arch_map.get(arch)

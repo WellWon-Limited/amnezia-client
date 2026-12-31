@@ -65,6 +65,7 @@ func drainRing(ring *ringHeader, settle, timeout, poll time.Duration) bool {
 		now := time.Now()
 		head := atomic.LoadUint32(&ring.head)
 		if head == ringInvalid {
+			time.Sleep(settle) // the adapter is going away; the late write may still be on its way
 			return true
 		}
 		if head != atomic.LoadUint32(&ring.tail) {
