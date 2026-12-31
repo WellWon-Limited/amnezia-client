@@ -5,12 +5,12 @@ witness.py run <log>            probes until killed: IPv4 connect (which way it 
 witness.py report <log> <marks> per phase: packets past the tunnel, longest silence, slow names, IPv6 that lies
 marks: "<epoch> <phase> <on|off|any>" - what the person wants from then on.
 """
-import ctypes, os, random, socket, sys, threading, time
+import ctypes, random, socket, sys, threading, time
 
 TUN = ("100.64.", "10.33.", "10.8.")
 V4 = ["1.1.1.1", "9.9.9.9", "149.112.112.112", "1.0.0.1"]
 V6 = "2001:4860:4847:400::"
-libc = ctypes.CDLL(None, use_errno=True)
+libc = None if sys.platform == "win32" else ctypes.CDLL(None, use_errno=True)
 
 
 def now():
@@ -33,7 +33,24 @@ def v4(out):
         time.sleep(max(0, 0.25 - (now() - t)))
 
 
+def v6win(out):
+    while True:
+        t = now()
+        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        s.settimeout(1.5)
+        try:
+            s.connect((V6, 443))
+            way, e = "LIES", 0
+        except OSError as x:
+            way, e = ("waits" if isinstance(x, TimeoutError) else "refused"), x.errno
+        out("v6", t, way, now() - t, str(e))
+        s.close()
+        time.sleep(0.5)
+
+
 def v6(out):
+    if libc is None:
+        return v6win(out)
     a = bytes([28, socket.AF_INET6]) + (443).to_bytes(2, "big") + bytes(4) + socket.inet_pton(socket.AF_INET6, V6) + bytes(4)
     while True:
         t = now()

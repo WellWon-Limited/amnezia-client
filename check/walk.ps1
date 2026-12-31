@@ -1,0 +1,71 @@
+# The walk on a clean hosted Windows: the public build, the real button, check/witness.py as the ordinary program beside it.
+# VARIANT: plain | metric (the tunnel adapter gets the lowest metric, so its resolver is asked first) | noru (no RU ranges).
+# H-14: which of the two makes the first name slow - or neither.
+$ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'
+$W = Join-Path $env:RUNNER_TEMP 'tv'; $S = Join-Path $env:RUNNER_TEMP 'shots'; New-Item -ItemType Directory -Force $W, $S | Out-Null
+$script:fail = 0
+function Log($t) { Write-Host ((Get-Date).ToUniversalTime().ToString('HH:mm:ss') + ' ' + $t) }
+function Check($c, $t) { if ($c) { Log "PASS: $t" } else { Log "FAIL: $t"; $script:fail = 1 } }
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class U {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
+}
+'@
+[U]::SetProcessDPIAware() | Out-Null
+function Shot($n) { $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $m = New-Object System.Drawing.Bitmap 420, $b.Height; $g = [System.Drawing.Graphics]::FromImage($m); $g.CopyFromScreen(0, 0, 0, 0, $m.Size); $m.Save((Join-Path $S "$n.png")); $g.Dispose(); $m.Dispose() }
+function Click($x, $y) { $p = Get-Process AmneziaVPN -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1; $r = New-Object U+RECT; [U]::GetWindowRect($p.MainWindowHandle, [ref]$r) | Out-Null
+  [U]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; [U]::SetCursorPos($r.L + $x, $r.T + $y) | Out-Null; Start-Sleep -Milliseconds 200; [U]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80; [U]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero) }
+function Ring() { $v = (Get-ItemProperty 'HKCU:\Software\AVPN.ORG\AVPN\avpn' -EA SilentlyContinue).reliabilityLog; @($v) | Where-Object { $_ -and $_ -notmatch 'token|private|password|secret|uuid' } | ForEach-Object { ($_ -replace '(\d+\.\d+)\.\d+\.\d+', '$1.x.x') -replace ' mono_ms=\d+', '' } }
+function Trace() { $t = (curl.exe -s -m 8 https://www.cloudflare.com/cdn-cgi/trace) -join "`n"; $ip = [regex]::Match($t, '(?m)^ip=(.+)$').Groups[1].Value.Trim(); $loc = [regex]::Match($t, '(?m)^loc=(.+)$').Groups[1].Value.Trim(); [pscustomobject]@{ ip = $ip; text = (($ip -replace '^(\d+\.\d+)\..*', '$1.x.x') + ' ' + $loc) } }
+function Get-File($u, $o, $h) { curl.exe -fsS -m 240 -o $o $u; $a = (Get-FileHash $o -Algorithm SHA256).Hash.ToLower(); Check ($a -eq $h) "download $(Split-Path $o -Leaf) $($a.Substring(0,8))" }
+
+Get-File "https://tribevpn.com/dl/$env:FILE10" "$W\new.exe" $env:SHA10; if ($script:fail) { exit 1 }
+$base = Trace; Log "direct exit $($base.text)"
+$exe = Join-Path $env:ProgramFiles 'TribeVPN\AmneziaVPN.exe'
+function Full($n) { $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $m = New-Object System.Drawing.Bitmap $b.Width, $b.Height; $g = [System.Drawing.Graphics]::FromImage($m); $g.CopyFromScreen(0, 0, 0, 0, $m.Size); $m.Save((Join-Path $S "$n.png")); $g.Dispose(); $m.Dispose() }
+function Crashes($from, $what) { $e = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001, 1026; StartTime = $from } -EA SilentlyContinue | Where-Object Message -match 'Tribe|AmneziaVPN')
+  foreach ($x in $e) { Log "  event $($x.Id) $($x.TimeCreated.ToUniversalTime().ToString('HH:mm:ss')) $(($x.Message -replace '\s+', ' ').Substring(0, [Math]::Min(900, ($x.Message -replace '\s+', ' ').Length)))" }
+  Check ($e.Count -eq 0) "no crashes: $what" }
+function Install($f, $ver) { $t0 = Get-Date; Start-Process "$W\$f.exe"; $ok = $false; $sh = New-Object -ComObject WScript.Shell
+  foreach ($i in 1..60) { Start-Sleep 2; $v = (Get-Item $exe -EA SilentlyContinue).VersionInfo.FileVersion
+    if ($v -eq $ver -and (Get-Service Tribe-service -EA SilentlyContinue).Status -eq 'Running' -and -not (Get-Process $f, 'TribeVPN-installer' -EA SilentlyContinue)) { $ok = $true; break }
+    $q = Get-Process 'TribeVPN-installer', $f -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1; if ($i -in 3, 8, 20) { Full "i-$f-$i" }
+    if ($q) { $sh.AppActivate($q.Id) | Out-Null; Start-Sleep -Milliseconds 300; [System.Windows.Forms.SendKeys]::SendWait($(if ($q.ProcessName -eq $f -and $f -eq 'new' -and $env:LINE -eq '7') { 'y' } else { '{ENTER}' })) } }
+  if (-not $ok) { Full "i-$f-end" }
+  $script:inst = $ok; Check $ok "$ver installed through its windows, service running, $($i * 2)s"
+  foreach ($i in 1..12) { $w1 = Get-Process AmneziaVPN -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0; if ($w1) { break }; Start-Sleep 1 }
+  Start-Sleep 6; $w1 = Get-Process AmneziaVPN -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0
+  Check $w1 "$ver the window opened by the installer is there: pid=$($w1.Id)"; Full "0-after-$f"; Crashes $t0 "$ver after its installer"
+  if (-not $w1) { $t1 = Get-Date; Start-Process $exe; Start-Sleep 12; $w1 = Get-Process AmneziaVPN -EA SilentlyContinue | Where-Object MainWindowHandle -ne 0; Check $w1 "$ver opened by hand: pid=$($w1.Id)"; Full "0-hand-$f"; Crashes $t1 "$ver opened by hand" } }
+
+$cfg = 'HKCU:\Software\AVPN.ORG\AVPN'
+if ($env:VARIANT -eq 'noru') { New-Item -Force "$cfg\AvpnBypass" | Out-Null; Set-ItemProperty "$cfg\AvpnBypass" masterOn 'false' }
+Install 'new' '5.1.128.158'
+$log = "$W\witness.log"; $marks = "$W\marks"; '' | Out-Null
+function Mark($n, $w) { $e = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000).ToString('0.000', [cultureinfo]::InvariantCulture); Add-Content -Encoding ascii $marks "$e $n $w"; Log "-- $n (wants $w)" }
+Start-Sleep 5; foreach ($i in 1..3) { Click 190 667; Start-Sleep 3 }; Shot 'home'
+if ($env:VARIANT -eq 'metric') { Start-Job { while ($true) { Get-NetIPInterface -EA SilentlyContinue | Where-Object { $_.InterfaceAlias -match 'Tribe|AVPN|tun2' -and $_.InterfaceMetric -ne 1 } | Set-NetIPInterface -InterfaceMetric 1 -EA SilentlyContinue; Start-Sleep -Milliseconds 50 } } | Out-Null }
+$py = Start-Process python -ArgumentList "$PSScriptRoot\witness.py", 'run', $log -PassThru -WindowStyle Hidden
+Mark '0-off' 'off'; Start-Sleep 5
+$y = $null
+foreach ($c in 340, 380, 300, 420) { $n = @(Ring).Count; Click 190 $c; Start-Sleep 2; if (@(Ring | Where-Object { $_ -match 'orb_tap' }).Count) { $y = $c; break } }
+Log "the button is at y=$y"; Click 190 $y; Start-Sleep 6
+function Results() { @(Ring | Where-Object { $_ -match 'attempt_result ' }) }
+foreach ($c in 1..7) {
+  $last = Results | Select-Object -Last 1; Mark "$c-connecting" 'any'; Click 190 $y
+  foreach ($k in 1..160) { $r = Results | Select-Object -Last 1; if ($r -and $r -ne $last) { break }; Start-Sleep -Milliseconds 250 }
+  Mark "$c-connected" 'on'; if ($c -eq 1) { Log "$r"; Get-NetIPInterface -AddressFamily IPv4 | Sort-Object InterfaceMetric | ForEach-Object { Log "   $($_.InterfaceAlias) metric $($_.InterfaceMetric)" }; Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object ServerAddresses | ForEach-Object { Log "   dns $($_.InterfaceAlias) $($_.ServerAddresses -join ',')" } }
+  Start-Sleep 12
+  if ($c -eq 7 -and $env:VARIANT -eq 'plain') { Mark '7-service-killed' 'on'; Get-Process Tribe-service -EA SilentlyContinue | Stop-Process -Force; Start-Sleep 25; Log "after the service died: $((Trace).text), app says $((Ring | Select-Object -Last 3) -join ' // ')" }
+  Mark "$c-off" 'any'; Click 190 $y; Start-Sleep 5 }
+Stop-Process $py -Force
+python "$PSScriptRoot\witness.py" report $log $marks | ForEach-Object { Write-Host $_ }
+Copy-Item $log, $marks $S; Ring | Select-Object -Last 25 | ForEach-Object { Write-Host "   $($_.Substring(0, [Math]::Min(200, $_.Length)))" }
+Log "RESULT FAIL=$script:fail"; exit 0
