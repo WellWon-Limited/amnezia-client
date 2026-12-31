@@ -39,6 +39,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN10: '52846231952'
           RUN7: '52846577488'
+          SIGNED: ${{ contains(github.event.head_commit.message, '[signed]') && '1' || '' }}
+          FILE10: 'TribeVPN_5.1.128.158-6e3851258_windows_x64.exe'
+          SHA10: '3ea73613ce06643a4bbb31e40bb8de1ddd501076455bfa42e2e6e4ee62c505ab'
+          FILE7: 'TribeVPN_5.1.128.158-6e3851258_windows7_x64_signed.exe'
+          SHA7: 'dcbeb828984a6551d373ee5c9fa74ebb4d79faaa78cef960850eeb35babdd097'
           LINE: ${{ matrix.line }}
           RED157: ${{ contains(github.event.head_commit.message, '[red157]') && matrix.line == '10' && '1' || '' }}
           STACK_ONLY: ${{ contains(github.event.head_commit.message, '[stack]') && '1' || '' }}

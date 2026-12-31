@@ -29,6 +29,13 @@ Get-File ($dl + 'TribeVPN_5.1.121.151-98a6a1e49_windows_x64.exe') "$W\old.exe" '
 New-Item -ItemType Directory -Force "$W\a", "$W\a7" | Out-Null
 $ver = '5.1.128.158'
 if ($env:RED157) { $ver = '5.1.127.157'; Get-File ($dl + 'TribeVPN_5.1.127.157-d4118f01a_windows_x64.exe') "$W\new.exe" '9e65bc4bb7c8a8ca3854fa26269b0fd9e6e12894ae14c46c3e6cb522178c8a00' }
+elseif ($env:SIGNED) {
+  # The signed files from tribevpn.com/dl: name and sha256 come from the workflow, the signature must be valid here.
+  $f, $h = if ($env:LINE -eq '7') { $env:FILE7, $env:SHA7 } else { $env:FILE10, $env:SHA10 }
+  Get-File ($dl + $f) "$W\new.exe" $h
+  $a = Get-AuthenticodeSignature "$W\new.exe"
+  Check ($a.Status -eq 'Valid' -and $a.TimeStamperCertificate) "signature $($a.Status), signer $($a.SignerCertificate.Subject), timestamp $($a.TimeStamperCertificate.Subject)"
+  if ($script:fail) { exit 1 } }
 elseif ($env:LINE -ne '151') { $run = if ($env:LINE -eq '7') { $env:RUN7 } else { $env:RUN10 }; $mask = if ($env:LINE -eq '7') { 'windows7_x64' } else { 'windows_x64' }
   # The artifact is the raw exe, not a zip: gh run download cannot take it.
   $art = (gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$run/artifacts" | ConvertFrom-Json).artifacts | Where-Object name -match "$mask.*\.exe" | Select-Object -First 1
