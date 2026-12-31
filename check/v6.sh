@@ -33,6 +33,20 @@ for fam,a in ((socket.AF_INET6,'2001:4860:4847:400::'),(socket.AF_INET,'203.0.11
 PY
 }
 try() { echo "== $1"; printf '%s\n' "$2" | sudo pfctl -q -f - ; sudo pfctl -q -e 2>/dev/null; sudo pfctl -sr 2>/dev/null | sed 's/^/  rule: /'; probe; sudo pfctl -q -d; }
+if [ -n "${ROUTE_FORM:-1}" ]; then
+  today="block return out inet6 flags any no state"
+  echo "== the interface route marked as refused (what the service would install)"
+  for n in ::/1 8000::/1; do sudo route -q -n delete -inet6 $n; sudo route -q -n add -inet6 $n -interface "$IF" -reject; done
+  netstat -rn -f inet6 | grep -E '^(::/1|8000::/1)'; probe
+  try "the same with today's rule" "$today"
+  echo "== the tunnel's own address and loopback still answer"
+  ping6 -c1 ::1 | sed -n 2p; ping6 -c1 fd58:baa6:dead::1 | sed -n 2p
+  echo "== both addresses of one name: IPv6 refused, IPv4 answers"
+  curl -s -o /dev/null -m 10 --resolve 'x.test:443:[2001:4860:4847:400::],1.1.1.1' -k -w '  curl %{http_code} %{remote_ip} connect=%{time_connect} err=%{errormsg}\n' https://x.test/
+  for n in ::/1 8000::/1; do sudo route -q -n delete -inet6 $n; done
+  echo "  left after removal: $(netstat -rn -f inet6 | grep -cE '^(::/1|8000::/1)')"
+  exit 0
+fi
 echo "== no rule"; probe
 try "today: block return" "block return out inet6 flags any no state"
 try "today, IPv4 too" "block return out inet to 203.0.113.0/24 flags any no state"
