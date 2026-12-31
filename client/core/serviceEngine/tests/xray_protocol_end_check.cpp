@@ -264,8 +264,14 @@ static void failureAlive(FakeService &svc)
     tun->writeErr(kStackLine);
     CHECK(waitFor([&]() { return proto->connectionState() == Vpn::ConnectionState::Connected; }));
     const int stopsBefore = svc.count(QStringLiteral("xrayStop"));
-    int lost = 0; // round mac-D3: a tun2socks crash with the service alive is not the loss of the service
-    proto->setServiceLostHandler([&lost]() { ++lost; });
+    // 31.12.2026: a dead tun2socks under a running session is a component loss (TunnelCrashGate.h), told before the Error
+    // state. It used to be told as nothing: the facade read the Error as the person's stop and the VPN stayed off.
+    QStringList order;
+    proto->setServiceLostHandler([&order]() { order << QStringLiteral("component_lost"); });
+    QObject::connect(proto.get(), &VpnProtocol::connectionStateChanged, [&order](Vpn::ConnectionState st) {
+        if (st == Vpn::ConnectionState::Error)
+            order << QStringLiteral("error");
+    });
     tun->exit(1, QProcess::CrashExit);
     CHECK(waitFor([&]() { return proto->connectionState() == Vpn::ConnectionState::Error; }));
     pump(200);
@@ -275,7 +281,7 @@ static void failureAlive(FakeService &svc)
     proto->stop(); // VpnConnection's stop after the error: no second teardown
     CHECK(svc.count(QStringLiteral("xrayStop")) == stopsBefore + 1);
     CHECK(proto->connectionState() == Vpn::ConnectionState::Disconnected);
-    CHECK(lost == 0);
+    CHECK(order == (QStringList{QStringLiteral("component_lost"), QStringLiteral("error")}));
 }
 
 static void destructorQuiet(FakeService &svc)

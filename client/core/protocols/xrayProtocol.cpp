@@ -1,5 +1,6 @@
 #include "xrayProtocol.h"
 
+#include "core/protocols/TunnelCrashGate.h" // AVPN (31.12.2026)
 #include "core/protocols/protocolUtils.h"
 #include "core/utils/constants/configKeys.h"
 #include "core/utils/constants/protocolConstants.h"
@@ -562,6 +563,10 @@ void XrayProtocol::onTun2SocksExit(quint64 session, bool resourceBusy, int exitC
     } else {
         qCritical() << QString("Tun2socks process was closed with %1 exit code").arg(exitCode);
     }
+    // AVPN (31.12.2026): our own process died under the running session - not the person's stop (TunnelCrashGate.h). Told
+    // before the Error state, as for a lost service. A failure while the session is starting stays the attempt's own.
+    if (connectionState() == Vpn::Connected && m_serviceLost && avpn::tunnelCrashIsComponentLoss("tun2socks"))
+        m_serviceLost();
     failSession(ErrorCode::Tun2SockExecutableCrashed);
 }
 
