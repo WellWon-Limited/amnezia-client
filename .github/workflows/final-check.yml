@@ -15,7 +15,8 @@ jobs:
         mode: [xray]
         variant: [plain]
         build: ['158', '159']
-        rep: ['1', '2']
+        rep: ['1']
+    permissions: { contents: write, actions: read }
     runs-on: windows-latest
     timeout-minutes: 17
     steps:
@@ -25,6 +26,7 @@ jobs:
         env:
           VARIANT: ${{ matrix.variant }}
           MODE: ${{ matrix.mode }}
+          TAG: ${{ matrix.build }}-${{ matrix.rep }}
           GH_TOKEN: ${{ github.token }}
           WALK_IDS: ${{ secrets.WALK_IDS }}
           RUN: ${{ matrix.build == '159' && '52948655533' || '' }}
