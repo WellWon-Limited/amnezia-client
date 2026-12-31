@@ -35,6 +35,8 @@ jobs:
       matrix:
         os: [macos-26, macos-15-intel]
         mode: [awg, xray]
+        part: [b]
+    permissions: { contents: write } # a draft release is readable only so
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -42,12 +44,14 @@ jobs:
       - run: bash check/walk.sh
         env:
           MODE: ${{ matrix.mode }}
+          PART: ${{ matrix.part }}
+          GH_TOKEN: ${{ github.token }}
           BUILD: '158'
           URL: https://tribevpn.com/dl/TribeVPN-5.1.128-158.dmg
           SHA: 8c3e3ac2ff50140859453e6f21cf2b84756349afa9de4aa74dcfca4ddf6180b2
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with: { name: "walk-${{ matrix.os }}-${{ matrix.mode }}", path: "${{ runner.temp }}/shots", retention-days: 3 }
+        with: { name: "walk-${{ matrix.os }}-${{ matrix.mode }}-${{ matrix.part }}", path: "${{ runner.temp }}/shots", retention-days: 3 }
   mac:
     if: ${{ !contains(github.event.head_commit.message, '[win]') && !contains(github.event.head_commit.message, '[walk') }}
     strategy:

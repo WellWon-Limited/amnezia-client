@@ -1,6 +1,6 @@
 #!/bin/bash
 # The walk: every transition of the VPN on a clean hosted Mac, with check/witness.py as the ordinary program beside it.
-# MODE=awg|xray, BUILD + SHA + URL = the build under test, BASE_* = the build it updates (phase "service update").
+# PART=a (app, tunnel, service) | b (network, service replaced). MODE=awg|xray, BUILD + SHA + URL = the build under test, BASE_* = the build it updates (phase "service update").
 HERE0="$(cd "$(dirname "$0")" && pwd)"
 sed '/^log "macOS/,$d' "$HERE0/mac.sh" > "$HERE0/lib.gen.sh"; . "$HERE0/lib.gen.sh"
 LOG="$W/witness.log"; MARKS="$W/marks"; : > "$MARKS"
@@ -13,12 +13,14 @@ again() { # the app opens and brings the VPN back, the way it does after its own
 start() { S0="$(date -u +%Y-%m-%dT%H:%M:%S)"; if [ "$MODE" = xray ]; then open -a "$APP"; sleep 12; click >/dev/null; else again; open -a "$APP"; fi; wait_up 60 "$1"; }
 
 log "macOS $(sw_vers -productVersion) $(uname -m) build $BUILD mode $MODE"; touch "$W/mark"
+case "$URL" in draft:*) gh release download "${URL#draft:}" -R "$GITHUB_REPOSITORY" -p "*-$BUILD.dmg" -O "$W/draft.dmg" || { bad "draft download"; exit 1; }; URL="file://$W/draft.dmg";; esac
 put "$BUILD" "$URL" "$SHA"; app "$BUILD"; svc; prefs; stopapp
 . "$H/v6.sh"
 DNS0="$(dns)"; python3 "$H/witness.py" run "$LOG" & WP=$!
 mark 1-off-before off; sleep 6
 mark 2-connecting any; start "first connect"
 mark 3-connected on; sleep 20
+if [ "${PART:-a}" = a ]; then
 mark 4-app-quit-and-back on; stopapp; sleep 4; again; open -a "$APP"; sleep 14; wait_up 20 "after quit"
 mark 5-settled on; sleep 8
 mark 6-app-crash on; kill -KILL "$(apid)"; sleep 12
@@ -28,12 +30,17 @@ mark 9-tunnel-process-dies on; if [ "$MODE" = xray ]; then sudo pkill -KILL -x t
 mark 10-settled on; sleep 8
 mark 11-service-dies on; sudo pkill -KILL -x Tribe-service; sleep 20; wait_up 30 "after the service died"
 mark 12-settled on; sleep 8
-mark 13-service-reinstalled on; svc; sleep 20; wait_up 30 "after the service was replaced"
-mark 14-settled on; sleep 8
+else # b: the network goes away under the session (8 s, then 2 s), then the service is replaced under the running app
 EN="$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')"; EN="$(ifconfig -l | tr ' ' '\n' | grep -m1 '^en0$')"
 mark 15-network-lost any; sudo ifconfig "$EN" down; sleep 8; sudo ifconfig "$EN" up
 mark 16-network-back on; sleep 25; wait_up 40 "after the network came back"
 mark 17-settled on; sleep 8
+mark 15b-network-lost any; sudo ifconfig "$EN" down; sleep 2; sudo ifconfig "$EN" up
+mark 16b-network-back on; sleep 25; wait_up 40 "after the network came back"
+mark 17b-settled on; sleep 8
+mark 13-service-reinstalled on; svc; sleep 20; wait_up 30 "after the service was replaced"
+mark 14-settled on; sleep 8
+fi
 mark 18-switching-off any; stopapp; python3 "$H/dsock.py" deactivate >/dev/null 2>&1; sleep 4
 mark 19-off off; sleep 8
 kill "$WP"
