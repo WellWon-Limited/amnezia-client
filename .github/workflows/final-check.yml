@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [ru1, ru2, norukill, awgkill]
+        case: [ru1, ru2, ru3, ru4]
     permissions: { contents: write, actions: read }
     runs-on: windows-latest
     timeout-minutes: 17
@@ -28,7 +28,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           WALK_IDS: ${{ secrets.WALK_IDS }}
           RUN: ''
-          LANE: ${{ matrix.case == 'ru1' && 'windows-xray-plain' || matrix.case == 'ru2' && 'windows-xray-hasty1' || matrix.case == 'norukill' && 'windows-awg-hasty1' || 'windows-awg-plain' }}
+          LANE: ${{ matrix.case == 'ru1' && 'windows-xray-plain' || matrix.case == 'ru2' && 'windows-xray-hasty1' || matrix.case == 'ru3' && 'windows-awg-hasty1' || 'windows-awg-plain' }}
           VER: '5.1.129.159'
           FILE10: 'TribeVPN_5.1.128.158-6e3851258_windows_x64.exe'
           SHA10: '3ea73613ce06643a4bbb31e40bb8de1ddd501076455bfa42e2e6e4ee62c505ab'
