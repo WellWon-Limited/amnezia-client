@@ -7,6 +7,22 @@ permissions:
   contents: read
   actions: read
 jobs:
+  bench:
+    if: ${{ contains(github.event.head_commit.message, '[walkbench]') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [old1, old2, old3, new1, new2, new3]
+    permissions: { contents: write }
+    runs-on: windows-latest
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - shell: pwsh
+        run: ./check/t2sbench.ps1
+        env:
+          CASE: ${{ matrix.case }}
+          GH_TOKEN: ${{ github.token }}
   walkwin:
     if: ${{ contains(github.event.head_commit.message, '[walkwin]') }}
     strategy:
