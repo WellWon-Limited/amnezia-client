@@ -1,0 +1,44 @@
+#!/bin/bash
+# The walk: every transition of the VPN on a clean hosted Mac, with check/witness.py as the ordinary program beside it.
+# MODE=awg|xray, BUILD + SHA + URL = the build under test, BASE_* = the build it updates (phase "service update").
+HERE0="$(cd "$(dirname "$0")" && pwd)"
+sed '/^log "macOS/,$d' "$HERE0/mac.sh" > "$HERE0/lib.gen.sh"; . "$HERE0/lib.gen.sh"
+LOG="$W/witness.log"; MARKS="$W/marks"; : > "$MARKS"
+mark() { echo "$(python3 -c 'import time;print("%.3f"%time.time())') $1 $2" >> "$MARKS"; log "-- $1 (wants $2)"; }
+tunup() { [ -n "$(netstat -rn -f inet | awk '$1=="0/1"||$1=="1"{print}')" ]; }
+wait_up() { local k; for k in $(seq 1 "${1:-40}"); do tunup && return 0; sleep 0.5; done; bad "$2: the tunnel did not come back"; ring "$S0" | grep -E "attempt|native|intent|svc|daemon|loss|adopt" | tail -15; return 1; }
+prefs() { defaults write $DOM avpn.transportMode -string "$MODE"; defaults write $DOM avpn.transportModeByChoice -bool true; defaults write $DOM AvpnOnboarding.done -bool true; defaults write $DOM AvpnSettings.autoUpdate -bool false; }
+again() { # the app opens and brings the VPN back, the way it does after its own update
+  defaults write $DOM AvpnRestartConnect.writtenMs -int "$(perl -MTime::HiRes=time -e 'printf "%d", time*1000')"; defaults write $DOM AvpnRestartConnect.kind -string connect; defaults write $DOM AvpnRestartConnect.row -string ""; }
+start() { S0="$(date -u +%Y-%m-%dT%H:%M:%S)"; if [ "$MODE" = xray ]; then open -a "$APP"; sleep 12; click >/dev/null; else again; open -a "$APP"; fi; wait_up 60 "$1"; }
+
+log "macOS $(sw_vers -productVersion) $(uname -m) build $BUILD mode $MODE"; touch "$W/mark"
+put "$BUILD" "$URL" "$SHA"; app "$BUILD"; svc; prefs; stopapp
+. "$H/v6.sh"
+DNS0="$(dns)"; python3 "$H/witness.py" run "$LOG" & WP=$!
+mark 1-off-before off; sleep 6
+mark 2-connecting any; start "first connect"
+mark 3-connected on; sleep 20
+mark 4-app-quit-and-back on; stopapp; sleep 4; again; open -a "$APP"; sleep 14; wait_up 20 "after quit"
+mark 5-settled on; sleep 8
+mark 6-app-crash on; kill -KILL "$(apid)"; sleep 12
+mark 7-app-back-after-crash on; S0="$(date -u +%Y-%m-%dT%H:%M:%S)"; again; open -a "$APP"; sleep 14; wait_up 20 "after the crash"
+mark 8-settled on; sleep 8
+mark 9-tunnel-process-dies on; if [ "$MODE" = xray ]; then sudo pkill -KILL -x tun2socks; else sudo pkill -KILL -x amneziawg-go; fi; sleep 16; wait_up 20 "after the tunnel process died"
+mark 10-settled on; sleep 8
+mark 11-service-dies on; sudo pkill -KILL -x Tribe-service; sleep 20; wait_up 30 "after the service died"
+mark 12-settled on; sleep 8
+mark 13-service-reinstalled on; svc; sleep 20; wait_up 30 "after the service was replaced"
+mark 14-settled on; sleep 8
+EN="$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')"; EN="$(ifconfig -l | tr ' ' '\n' | grep -m1 '^en0$')"
+mark 15-network-lost any; sudo ifconfig "$EN" down; sleep 8; sudo ifconfig "$EN" up
+mark 16-network-back on; sleep 25; wait_up 40 "after the network came back"
+mark 17-settled on; sleep 8
+mark 18-switching-off any; stopapp; python3 "$H/dsock.py" deactivate >/dev/null 2>&1; sleep 4
+mark 19-off off; sleep 8
+kill "$WP"
+python3 "$H/witness.py" report "$LOG" "$MARKS"; cp "$LOG" "$MARKS" "$SHOT/"
+[ "$(dns)" = "$DNS0" ] && ok "DNS back" || bad "DNS now $(dns), was $DNS0"; v6off "off"
+[ -z "$(sudo pfctl -a 'tribe/100.blockAll' -sr 2>/dev/null)" ] && ok "no block left" || bad "the block is left"
+C="$(sudo find /Library/Logs/DiagnosticReports ~/Library/Logs/DiagnosticReports -newer "$W/mark" \( -iname '*tribe*' -o -iname '*tun2socks*' \) 2>/dev/null)"; [ -z "$C" ] && ok "no crash reports" || log "crash reports: $C"
+log "RESULT FAIL=$FAIL"; exit 0
