@@ -13,7 +13,7 @@ again() { # the app opens and brings the VPN back, the way it does after its own
 start() { S0="$(date -u +%Y-%m-%dT%H:%M:%S)"; if [ "$MODE" = xray ]; then open -a "$APP"; sleep 12; click >/dev/null; else again; open -a "$APP"; fi; wait_up 60 "$1"; }
 
 log "macOS $(sw_vers -productVersion) $(uname -m) build $BUILD mode $MODE"; touch "$W/mark"
-case "$URL" in draft:*) gh release download "${URL#draft:}" -R "$GITHUB_REPOSITORY" -p "*-$BUILD.dmg" -O "$W/draft.dmg" || { bad "draft download"; exit 1; }; URL="file://$W/draft.dmg";; esac
+case "$URL" in draft:*) PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" gh release download "${URL#draft:}" -R "$GITHUB_REPOSITORY" -p "*-$BUILD.dmg" -O "$W/draft.dmg" || { bad "draft download"; exit 1; }; URL="file://$W/draft.dmg";; esac
 put "$BUILD" "$URL" "$SHA"; app "$BUILD"; svc; prefs; stopapp
 . "$H/v6.sh"
 DNS0="$(dns)"; python3 "$H/witness.py" run "$LOG" & WP=$!
