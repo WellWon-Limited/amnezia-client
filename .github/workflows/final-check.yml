@@ -34,8 +34,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-26, macos-15-intel]
-        mode: [awg]
-        part: [c]
+        mode: [awg, xray]
+        part: [a, b, c]
+        exclude: [{ mode: xray, part: c }]
     permissions: { contents: write } # a draft release is readable only so
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -46,9 +47,9 @@ jobs:
           MODE: ${{ matrix.mode }}
           PART: ${{ matrix.part }}
           GH_TOKEN: ${{ github.token }}
-          BUILD: '158'
-          URL: https://tribevpn.com/dl/TribeVPN-5.1.128-158.dmg
-          SHA: 8c3e3ac2ff50140859453e6f21cf2b84756349afa9de4aa74dcfca4ddf6180b2
+          BUILD: '159'
+          URL: draft:walk-159
+          SHA: 7fdc82110c388170bac46900fde9cd7ae8d9010a33fff28d72962c6a4c5ab0f6
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with: { name: "walk-${{ matrix.os }}-${{ matrix.mode }}-${{ matrix.part }}", path: "${{ runner.temp }}/shots", retention-days: 3 }
