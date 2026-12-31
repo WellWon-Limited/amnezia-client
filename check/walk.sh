@@ -17,7 +17,7 @@ case "$URL" in draft:*) PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" gh release
 put "$BUILD" "$URL" "$SHA"; app "$BUILD"; svc; prefs; stopapp
 # One lasting test device per lane (secret WALK_IDS): the server knows it and answers a replay, no new trial is spent. Until
 # 31.12.2026 every machine was a new trial device: ~90 of them in two days, then the server's daily cap (429) ended the walks.
-if [ -n "$WALK_IDS" ]; then L="$OS-$MODE-$PART"; id() { python3 -c 'import json,os,sys; print(json.loads(os.environ["WALK_IDS"])[sys.argv[1]][sys.argv[2]])' "$L" "$1"; }
+if [ -n "$WALK_IDS" ]; then L="$OS-$MODE-$(echo "$PART" | sed "s/a1/a/;s/a2/b/;s/a3/c/")"; id() { python3 -c 'import json,os,sys; print(json.loads(os.environ["WALK_IDS"])[sys.argv[1]][sys.argv[2]])' "$L" "$1"; }
 defaults write $DOM avpn.clientPrivKey -string "$(id priv)"; defaults write $DOM avpn.clientPubKey -string "$(id pub)"; defaults write $DOM Conf.installationUuid -string "$(id uuid)"; log "the lane's own device: $L"; unset WALK_IDS; fi
 . "$H/v6.sh"
 DNS0="$(dns)"; python3 "$H/witness.py" run "$LOG" & WP=$!
