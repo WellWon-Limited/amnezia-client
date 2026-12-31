@@ -1,0 +1,18 @@
+# Temporary: how a refused IPv6 connection looks to a program on macOS. Branch check/mac-v6-refusal only.
+name: v6 refusal
+on:
+  push:
+    branches: [check/mac-v6-refusal]
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: bash check/v6.sh
