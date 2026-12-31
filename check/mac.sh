@@ -3,7 +3,7 @@
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 H="$(cd "$(dirname "$0")" && pwd)"; W="$RUNNER_TEMP/tv"; SHOT="$RUNNER_TEMP/shots"; mkdir -p "$W" "$SHOT"
 APP="/Applications/Tribe VPN.app"; DOM=org.avpn.AVPN; DEST=/Library/PrivilegedHelperTools/TribeVPN; FAIL=0
-S159=__SHA__; S158=8c3e3ac2ff50140859453e6f21cf2b84756349afa9de4aa74dcfca4ddf6180b2
+S159=04a0a2b1ecc7e371c0ea06806239191b8dda443ff1fc8aa1722869f1953008f1; S158=8c3e3ac2ff50140859453e6f21cf2b84756349afa9de4aa74dcfca4ddf6180b2
 log() { echo "$(date -u +%H:%M:%S) $*"; }
 ok() { log "PASS: $*"; }; bad() { log "FAIL: $*"; FAIL=1; }
 apid() { pgrep -f '^/Applications/Tribe VPN.app/Contents/MacOS/TribeVPN' | head -1; }
@@ -60,7 +60,7 @@ connect auto "158 before the update"; v6 "158 AmneziaWG" lies
 log "== update over the running, connected 158"; I0="$(stat -f %i $DEST/Tribe-service)"; app 159; svc
 for k in $(seq 1 10); do pgrep -x Tribe-service >/dev/null || bad "service died after the update"; sleep 2; done
 [ "$(stat -f %i $DEST/Tribe-service)" != "$I0" ] && ok "service file replaced, alive 20 s" || bad "service file not replaced"
-[ "$(cat $DEST/VERSION)" = __MARK__ ] && ok "service marker is 159's" || bad "marker $(cat $DEST/VERSION)"
+[ "$(cat $DEST/VERSION)" = abaaebac5b324395 ] && ok "service marker is 159's" || bad "marker $(cat $DEST/VERSION)"
 stopped "after the update"; v6off "after the update"
 if [ -n "$XRAY_ONLY" ]; then xray 159; xray "159 again"; stopapp; python3 "$H/dsock.py" deactivate >/dev/null 2>&1; sleep 3; connect awg "159"; stopped "159 awg"; connect awg "159 again"; log "RESULT FAIL=$FAIL"; exit $FAIL; fi
 connect awg "159"; v6 "159 AmneziaWG" honest; sites "159 awg"; shot 2-awg-159; stopped "159 awg"; v6off "159 awg"
