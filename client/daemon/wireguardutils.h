@@ -53,6 +53,10 @@ class WireguardUtils : public QObject {
   // (GUI это переживает — HealthLoop уйдёт в failover). Переопределяет WireguardUtilsMacos.
   virtual bool rebindEndpointSocket() { return false; }
 
+  // AVPN (31.12.2026): another access point, or a full wake - the flow of the live session may be dead although every
+  // route is in place. Overridden by WireguardUtilsMacos; elsewhere the app's own check decides, as before.
+  virtual void networkMoved() {}
+
   // AVPN (F9, orphanwatchpolicy.h): is there a physical default route under the tunnel? 1 yes, 0 no, -1 unknown (the
   // base: the orphan watch then never stops a session). Overridden by WireguardUtilsMacos and WireguardUtilsWindows.
   virtual int physicalUplinkState() { return -1; }

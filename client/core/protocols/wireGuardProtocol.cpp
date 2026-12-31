@@ -58,6 +58,8 @@ WireguardProtocol::WireguardProtocol(const QJsonObject &configuration, QObject *
         static avpn::TunnelCrashBudget budget; // across sessions: a tunnel service that keeps crashing is shown
 #if defined(Q_OS_WIN)
         const bool flagOn = avpn::TuningStore::flag(QString::fromLatin1(avpn::kTunnelCrashRecoverFlag), false);
+#elif defined(Q_OS_MACOS)
+        const bool flagOn = true; // 31.12.2026: amneziawg-go died; before this nobody told the app and it sat in a dead session
 #else
         const bool flagOn = false;
 #endif

@@ -114,7 +114,8 @@ static void testRouting()
         check(iosAppScanRouteStart(s, false) == IosAppScanRoute::RefuseNoPath, "no physical interface: refused");
         s.bindIndex = 4;
         s.pathSatisfied = false;
-        check(iosAppScanRouteStart(s, false) == IosAppScanRoute::RefuseNoPath, "unusable path: refused");
+        // Another app's VPN holds the default route: the interface is there, the path reads unsatisfied (owner 30.12).
+        check(iosAppScanRouteStart(s, false) == IosAppScanRoute::App, "an unsatisfied path with an interface: in the app");
         s.pathSatisfied = true;
     }
 

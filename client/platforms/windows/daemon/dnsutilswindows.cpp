@@ -65,12 +65,40 @@ bool DnsUtilsWindows::updateResolvers(const QString& ifname,
     return false;
   }
   m_luid = entry.InterfaceLuid.Value;
+  preferInterface();  // AVPN (31.12.2026)
 
   logger.debug() << "Configuring DNS for" << ifname;
   if (m_setInterfaceDnsSettingsProcAddr == nullptr) {
     return updateResolversNetsh(entry.InterfaceIndex, resolvers);
   }
   return updateResolversWin32(entry.InterfaceGuid, resolvers);
+}
+
+// AVPN (31.12.2026): the tunnel's adapter comes first. Windows gives it the automatic metric 5; a network card (or another
+// virtual adapter) with the same metric is then asked for every name beside it, our kill switch blocks its resolver, and
+// Windows waits for that answer: 8-12 s for each site on a clean Windows Server, 0.1-0.2 s as soon as the tunnel's metric
+// is lower (measured over AmneziaWG and Xray alike). WireGuard for Windows sets 0 for the same reason. Here, because
+// both transports pass here and before their routes, whose metrics are counted from this one. The adapter is gone with
+// the session, so there is nothing to put back.
+void DnsUtilsWindows::preferInterface() {
+  for (ADDRESS_FAMILY family : {AF_INET, AF_INET6}) {
+    MIB_IPINTERFACE_ROW row;
+    InitializeIpInterfaceEntry(&row);
+    row.Family = family;
+    row.InterfaceLuid.Value = m_luid;
+    DWORD result = GetIpInterfaceEntry(&row);
+    if (result == NO_ERROR && (row.UseAutomaticMetric || row.Metric != 0)) {
+      if (family == AF_INET) {
+        row.SitePrefixLength = 0;  // Windows refuses the row it returned for IPv4 otherwise
+      }
+      row.UseAutomaticMetric = FALSE;
+      row.Metric = 0;
+      result = SetIpInterfaceEntry(&row);
+    }
+    if (result != NO_ERROR && family == AF_INET) {
+      logger.error() << "Failed to put the tunnel's adapter first:" << result;
+    }
+  }
 }
 
 bool DnsUtilsWindows::updateResolversWin32(

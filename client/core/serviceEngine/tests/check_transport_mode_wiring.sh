@@ -136,8 +136,11 @@ grep -q 'void noteStartupTunnelObserved() { applyModeChange(m_engine.noteStartup
 probe_body="$(body_of 'void AvpnEngineQml::probeDaemonTunnelOnStartup()')"
 [ "$(printf '%s\n' "$probe_body" | grep -c 'noteStartupTunnelObserved();')" = "5" ] \
     || bad "every way the daemon probe ends must report the startup observation (2 early returns, the answer, the error, the timeout)"
-[ "$(count 'noteStartupTunnelObserved();')" = "6" ] \
-    || bad "noteStartupTunnelObserved() call sites: the daemon probe (5) and the m_daemonProbed moment (1)"
+[ "$(count 'noteStartupTunnelObserved();')" = "7" ] \
+    || bad "noteStartupTunnelObserved() call sites: the daemon probe (5), the m_daemonProbed moment (1), Windows at launch (1)"
+# 31.12.2026: a restart that brings the VPN back waits until the chosen mode is in force
+printf '%s\n' "$(body_of 'void AvpnEngineQml::takeRestartConnectAtLaunch()')" | grep -qF 'm_engine.transportModeChoicePending()' \
+    || bad "the connect after a restart must wait for the chosen transport mode"
 code | grep -B2 -A2 'm_daemonProbed = true;' | grep -q 'noteStartupTunnelObserved();' \
     || bad "the m_daemonProbed moment must report the startup observation (the backstop)"
 

@@ -590,12 +590,24 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                     return ErrorCode::InternalError;
                 }
 
-                if (ended()) return ErrorCode::NoError; // AVPN
-                auto updateResolvers = iface->updateResolvers(tunName, m_dnsServers);
-                if (!updateResolvers.waitForFinished() || !updateResolvers.returnValue()) {
+                // AVPN (31.12.2026): on macOS the resolvers of the session come LAST, when their way into the tunnel is
+                // open. Set here, as upstream does, they are asked at once: past the tunnel in clear while there are no
+                // routes yet, and then in vain behind the kill switch, after which the system backs off - the first names
+                // of a new session took up to 13 s. A change of the resolvers makes macOS send every waiting question
+                // again, so the names asked meanwhile are answered as soon as the tunnel can. Windows keeps the place: the
+                // adapter's metric set there is read by the routes below (dnsutilswindows.cpp preferInterface).
+                const auto setResolvers = [&]() {
+                    auto updateResolvers = iface->updateResolvers(tunName, m_dnsServers);
+                    if (updateResolvers.waitForFinished() && updateResolvers.returnValue())
+                        return ErrorCode::NoError;
                     qCritical() << "Failed to set DNS resolvers for TUN";
                     return ErrorCode::InternalError;
-                }
+                };
+#ifndef Q_OS_MACOS
+                if (ended()) return ErrorCode::NoError; // AVPN
+                if (const ErrorCode dns = setResolvers(); dns != ErrorCode::NoError)
+                    return dns;
+#endif
 
 #ifdef Q_OS_WIN
                 if (ended()) return ErrorCode::NoError; // AVPN: updateResolvers ran the event loop.
@@ -731,6 +743,12 @@ ErrorCode XrayProtocol::setupRouting(quint64 session)
                     qCritical() << "Failed to disable IPv6 routing";
                     return ErrorCode::InternalError;
                 }
+
+#ifdef Q_OS_MACOS
+                if (ended()) return ErrorCode::NoError; // AVPN
+                if (const ErrorCode dns = setResolvers(); dns != ErrorCode::NoError)
+                    return dns;
+#endif
 
 #ifdef Q_OS_WIN
                 if (ended()) return ErrorCode::NoError; // AVPN

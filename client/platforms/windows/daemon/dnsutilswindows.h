@@ -25,6 +25,7 @@ class DnsUtilsWindows final : public DnsUtils {
 
  private:
   quint64 m_luid = 0;
+  void preferInterface();  // AVPN (31.12.2026): the tunnel's adapter is asked first
   DWORD (*m_setInterfaceDnsSettingsProcAddr)(GUID, const void*) = nullptr;
 
   bool updateResolversWin32(GUID, const QList<QHostAddress>& resolvers);

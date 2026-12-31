@@ -129,17 +129,23 @@ inline WakeProbe wakeProbeDecision(bool intentOn, bool tunnelUp, bool engineConn
 // wakeup while already awake, networkChanged, Windows, Linux) - the schedule of before, unchanged.
 constexpr qint64 kSessionLifetimeS = 180;
 
+// 31.12.2026: the patience of the normal schedule was 22.5 s without internet (4 s a probe, 4 s between two) before a dead
+// flow was given up. The macOS service now renews the flow itself within ~6 s of the event (WireguardUtilsMacos
+// renewSession), so three probes over 13 s tell whether that helped; a radio dip of a mesh is shorter than that.
 struct WakeProbePlan {
-    int timeoutMs = 4000;    // the transfer timeout of one probe
+    int timeoutMs = 2500;    // the transfer timeout of one probe
+    int stepMs = 1500;       // the wait before the next one
     bool needUplink = false; // the long-sleep plan: no probe and no verdict without the physical uplink, and no retry
 };
 
 inline WakeProbePlan wakeProbePlan(qint64 asleepS)
 {
-    return asleepS >= kSessionLifetimeS ? WakeProbePlan{ 2500, true } : WakeProbePlan{ 4000, false };
+    WakeProbePlan plan;
+    plan.needUplink = asleepS >= kSessionLifetimeS;
+    return plan;
 }
 
-// Failed probes that are tried again (4 s apart) before the verdict "dead". tunedNow: numbers.wake_probe_retries as it
+// Failed probes that are tried again (stepMs apart) before the verdict "dead". tunedNow: numbers.wake_probe_retries as it
 // is at THIS failure - a refreshed config applies to the chain in flight.
 inline int wakeProbeRetries(const WakeProbePlan &plan, int tunedNow)
 {

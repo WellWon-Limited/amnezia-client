@@ -35,6 +35,11 @@ constexpr const int WG_TUN_NAME_TIMEOUT = 2000;
 constexpr const int WG_UAPI_TIMEOUT = 1000;
 constexpr const int WG_TUN_STOP_TIMEOUT = 3000;
 constexpr const int WG_TUN_KILL_TIMEOUT = 2000;
+// AVPN (31.12.2026), renewSession: the network needs a moment to settle (an access point change is a short radio gap,
+// and several events come in a row); then a handshake that got no answer is repeated sooner than the engine's own 5 s.
+constexpr const int WG_RENEW_SETTLE_MSEC = 300;
+constexpr const int WG_RENEW_STEP_MSEC = 1500;
+constexpr const int WG_RENEW_TRIES = 4;
 constexpr const char* WG_RUNTIME_DIR = "/var/run/amneziawg"; // AVPN: ДОЛЖЕН совпадать с зашитым в amneziawg-go каталогом UAPI-сокета (/var/run/amneziawg), иначе waitForTunnelName не находит <ifname>.sock → таймаут. Изоляция от upstream сохраняется: у официальной Amnezia wireguard-go = /var/run/wireguard
 
 namespace {
@@ -51,6 +56,20 @@ WireguardUtilsMacos::WireguardUtilsMacos(QObject* parent)
           SLOT(tunnelStdoutReady()));
   connect(&m_tunnel, SIGNAL(errorOccurred(QProcess::ProcessError)), this,
           SLOT(tunnelErrorOccurred(QProcess::ProcessError)));
+  // AVPN (31.12.2026): the end of amneziawg-go under a live session - a crash or an exit of its own. m_rtmonitor lives
+  // from addInterface to deleteInterface, so a start that failed and a stop of ours report nothing.
+  connect(&m_tunnel, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+          [this](int code, QProcess::ExitStatus status) {
+            if (m_rtmonitor == nullptr) {
+              return;
+            }
+            logger.error() << "the tunnel process ended under a live session: exit" << code << "crashed"
+                           << (status == QProcess::CrashExit);
+            emit backendFailure();
+          });
+
+  m_renewTimer.setSingleShot(true);
+  connect(&m_renewTimer, &QTimer::timeout, this, &WireguardUtilsMacos::renewStep);
 }
 
 WireguardUtilsMacos::~WireguardUtilsMacos() {
@@ -70,7 +89,6 @@ void WireguardUtilsMacos::tunnelStdoutReady() {
 
 void WireguardUtilsMacos::tunnelErrorOccurred(QProcess::ProcessError error) {
   logger.warning() << "Tunnel process encountered an error:" << error;
-  emit backendFailure();
 }
 
 bool WireguardUtilsMacos::addInterface(const InterfaceConfig& config) {
@@ -126,6 +144,7 @@ bool WireguardUtilsMacos::addInterface(const InterfaceConfig& config) {
 
   // Start the routing table monitor.
   m_rtmonitor = new MacosRouteMonitor(m_ifname, this);
+  connect(m_rtmonitor, &MacosRouteMonitor::uplinkChanged, this, [this]() { renewSession("uplink"); }, Qt::QueuedConnection);  // AVPN (31.12.2026)
 
   // Send a UAPI command to configure the interface
   QString message("set=1\n");
@@ -234,24 +253,26 @@ bool WireguardUtilsMacos::addInterface(const InterfaceConfig& config) {
 }
 
 bool WireguardUtilsMacos::deleteInterface() {
+  m_renewTimer.stop();  // AVPN (31.12.2026)
+  m_peerMessage.clear();
   if (m_rtmonitor) {
     delete m_rtmonitor;
     m_rtmonitor = nullptr;
   }
 
-  if (m_tunnel.state() == QProcess::NotRunning) {
-    return false;
+  // AVPN (31.12.2026): a process that has already died is no reason to skip what follows. Upstream returned here, so
+  // after a crash of amneziawg-go the kill switch outlived its session and Stop left the Mac without any network.
+  if (m_tunnel.state() != QProcess::NotRunning) {
+    // Attempt to terminate gracefully.
+    QElapsedTimer stopTimer; // AVPN (round mac-B review M3)
+    stopTimer.start();
+    m_tunnel.terminate();
+    if (!m_tunnel.waitForFinished(WG_TUN_STOP_TIMEOUT)) {
+      m_tunnel.kill();
+      m_tunnel.waitForFinished(WG_TUN_KILL_TIMEOUT);
+    }
+    logger.info() << "[tunnel wait] process ended" << stopTimer.elapsed() << "ms";
   }
-
-  // Attempt to terminate gracefully.
-  QElapsedTimer stopTimer; // AVPN (round mac-B review M3)
-  stopTimer.start();
-  m_tunnel.terminate();
-  if (!m_tunnel.waitForFinished(WG_TUN_STOP_TIMEOUT)) {
-    m_tunnel.kill();
-    m_tunnel.waitForFinished(WG_TUN_KILL_TIMEOUT);
-  }
-  logger.info() << "[tunnel wait] process ended" << stopTimer.elapsed() << "ms";
 
   // Garbage collect.
   QDir wgRuntimeDir(WG_RUNTIME_DIR);
@@ -274,9 +295,8 @@ bool WireguardUtilsMacos::updatePeer(const InterfaceConfig& config) {
                  << "via" << config.m_serverIpv4AddrIn;
 
   // Update/create the peer config
-  QString message;
+  QString message;  // AVPN (31.12.2026): the peer alone, "set=1" comes at the write - rebindEndpointSocket sends it again
   QTextStream out(&message);
-  out << "set=1\n";
   out << "public_key=" << QString(publicKey.toHex()) << "\n";
   if (!config.m_serverPskKey.isNull()) {
     out << "preshared_key=" << QString(pskKey.toHex()) << "\n";
@@ -306,9 +326,12 @@ bool WireguardUtilsMacos::updatePeer(const InterfaceConfig& config) {
     m_rtmonitor->addExclusionRoute(IPAddress(config.m_serverIpv6AddrIn));
   }
 
-  int err = uapiErrno(uapiCommand(message));
+  out.flush();
+  int err = uapiErrno(uapiCommand("set=1\n" + message));
   if (err != 0) {
     logger.error() << "Peer configuration failed:" << strerror(err);
+  } else if (config.m_hopType != InterfaceConfig::MultiHopExit) {
+    m_peerMessage = message;
   }
   return (err == 0);
 }
@@ -337,10 +360,38 @@ bool WireguardUtilsMacos::deletePeer(const InterfaceConfig& config) {
   return (err == 0);
 }
 
-// AVPN (BUG-4 auto-heal): пересоздать UDP-сокет живого awg-go с новым эфемерным локальным
-// портом. UAPI-строка listen_port=0 → device.BindUpdate(): сокет закрывается и открывается
-// заново, следующий handshake уходит с нового порта = новый 5-tuple flow (лечит сессионный
-// блок ТСПУ; эквивалент режима полёта). Пиры/ключи/маршруты не трогаются.
+// AVPN (BUG-4 auto-heal; order of 31.12.2026): a new flow of the live session - a new UDP socket on a new local port
+// (listen_port=0 -> device.BindUpdate) and the peer set anew, so the first packet of that flow is a handshake. Until
+// 31.12 only the socket was opened: its first packet was data under the old keys, and such a flow is cut after 12-25
+// packets on Russian networks (measured on the iPhone, recipes/awg-apple "tribe.22 behaviour"). The interface, the
+// routes, DNS and the kill switch are not touched; open connections of the programs live on.
+void WireguardUtilsMacos::renewSession(const char* why) {
+  if (m_peerMessage.isEmpty() || m_tunnel.state() != QProcess::Running) {
+    return;
+  }
+  logger.info() << "[renew] the network moved under the session:" << why;
+  m_renewLeft = WG_RENEW_TRIES;
+  m_renewTimer.start(WG_RENEW_SETTLE_MSEC);
+}
+
+void WireguardUtilsMacos::renewStep() {
+  if (m_renewLeft < WG_RENEW_TRIES) {
+    for (const PeerStatus& peer : getPeerStatus()) {
+      if (peer.m_handshake > 0) {  // the peer was set anew: any handshake it shows is on the new flow
+        logger.info() << "[renew] a handshake on the new flow, try" << (WG_RENEW_TRIES - m_renewLeft);
+        return;
+      }
+    }
+  }
+  if (m_renewLeft <= 0) {
+    logger.warning() << "[renew] no handshake on the new flow - the app's own check decides";
+    return;
+  }
+  --m_renewLeft;
+  rebindEndpointSocket();
+  m_renewTimer.start(WG_RENEW_STEP_MSEC);
+}
+
 // AVPN (F9, orphanwatchpolicy.h): 1 = the route monitor knows a physical default route, 0 = none, -1 = no monitor yet.
 int WireguardUtilsMacos::physicalUplinkState() {
   if (m_rtmonitor == nullptr) {
@@ -354,15 +405,16 @@ bool WireguardUtilsMacos::rebindEndpointSocket() {
     logger.warning() << "rebind: tunnel process is not running";
     return false;
   }
-  QString message;
-  QTextStream out(&message);
-  out << "set=1\n";
-  out << "listen_port=0\n";
-  int err = uapiErrno(uapiCommand(message));
+  if (m_peerMessage.isEmpty()) {
+    logger.warning() << "rebind: no peer yet";
+    return false;
+  }
+  // The old peer goes first: nothing under its keys leaves by the new socket.
+  int err = uapiErrno(uapiCommand("set=1\nreplace_peers=true\nlisten_port=0\n" + m_peerMessage));
   if (err != 0) {
-    logger.error() << "rebind: listen_port rebind failed:" << strerror(err);
+    logger.error() << "rebind: a new flow failed:" << strerror(err);
   } else {
-    logger.debug() << "rebind: socket rebound to a new ephemeral port";
+    logger.info() << "rebind: a new flow, handshake first";
   }
   return (err == 0);
 }

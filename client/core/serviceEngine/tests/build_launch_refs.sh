@@ -10,6 +10,6 @@ for arc in "" "-fobjc-arc"; do
     -framework Foundation -framework CoreServices -framework Security -o "$OUT"
   echo ">>> build ok: $OUT"
   # A notarized release and a Developer-ID-signed but not notarized dev build, when this Mac has them.
-  REL="/Applications/Tribe VPN.app"; DEV="${AVPN_DEV_APP:-$HOME/amnezia-worktrees/mac-release-149/deploy/build-macos-desktop/client/TribeVPN.app}"
+  REL="/Applications/Tribe VPN.app"; DEV="${AVPN_DEV_APP:-}" # a named build only: one found by path gets notarized one day
   env AVPN_LAUNCHGUARD_CPP="$HERE/../LaunchGuard.cpp" ${REL:+AVPN_RELEASE_APP="$REL"} $( [ -d "$DEV" ] && echo AVPN_DEV_APP="$DEV" ) "$OUT"
 done

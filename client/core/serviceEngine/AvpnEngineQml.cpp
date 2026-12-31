@@ -2172,6 +2172,12 @@ AvpnEngineQml::AvpnEngineQml(VpnConnection *conn, SecureAppSettingsRepository *s
     });
 #else
     m_daemonProbed = true;
+#if defined(Q_OS_WIN)
+    // 31.12.2026: Windows reports no tunnel state while the VPN is off, and nobody told the gate that startup is over: a
+    // chosen "Xray" was not in force for the first connect after every launch - it went out as "Auto", over AmneziaWG.
+    // The restore after an update asks at 1.2 s, so the observation comes before it.
+    QTimer::singleShot(0, this, [this] { noteStartupTunnelObserved(); });
+#endif
 #endif
 
     // AVPN (LKG, C-7): мгновенный бейдж/пул из последнего удачного ответа /v1/subscription —
@@ -8698,8 +8704,12 @@ void AvpnEngineQml::takeRestartConnectAtLaunch()
     connect(wait, &QTimer::timeout, this, [this, wait, polls, r]() {
         const bool valid = IpcClient::interfaceValid();
         const bool incompatible = IpcClient::interfaceIncompatible();
-        if (!valid && !incompatible && ++*polls < 40)
-            return; // the handshake has not answered yet
+        // 31.12.2026: a chosen "Xray" comes into force only once the daemon probe has told that no tunnel outlived the
+        // last process (TransportModeGate.h), and never under an intent. A start before that ran as "Auto" for the whole
+        // session: after its own update the app came back over AmneziaWG although the person had chosen Xray.
+        const bool notReady = (!valid && !incompatible) || m_engine.transportModeChoicePending();
+        if (notReady && ++*polls < 40)
+            return; // the handshake or the probe has not answered yet
         wait->stop();
         wait->deleteLater();
         const avpn::RestartConnectStep step = avpn::restartConnectStep(r, QDateTime::currentMSecsSinceEpoch(),
@@ -8999,13 +9009,13 @@ void AvpnEngineQml::wakeLivenessProbe(int epoch)
             return;
         // AVPN seamless roaming (§23.9): смена BSSID на mesh — секундный провал радио; одна
         // неудачная проба через 2.5 с = ещё не «мёртв». Повторяем пробу (кап
-        // numbers.wake_probe_retries, 0 = как раньше) с шагом 4 с и только потом рестарт.
+        // numbers.wake_probe_retries, 0 = как раньше) с шагом stepMs и только потом рестарт.
         // After a long sleep there is no retry: the first probe decides (SystemAwake.h wakeProbeRetries).
         if (m_wakeProbeAttempt < avpn::wakeProbeRetries(m_wakeProbePlan, avpn::wakeProbeRetriesTuned())) {
             ++m_wakeProbeAttempt;
             m_wakeProbing = true;
             qInfo() << "[wake] probe failed — retry" << m_wakeProbeAttempt << "before restart";
-            QTimer::singleShot(4000, this, [this, epoch]() { wakeLivenessProbe(epoch); });
+            QTimer::singleShot(m_wakeProbePlan.stepMs, this, [this, epoch]() { wakeLivenessProbe(epoch); });
             return;
         }
         m_wakeProbeAttempt = 0;

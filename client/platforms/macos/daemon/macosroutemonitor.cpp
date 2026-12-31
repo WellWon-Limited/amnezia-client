@@ -39,6 +39,14 @@ MacosRouteMonitor::MacosRouteMonitor(const QString& ifname, QObject* parent)
     return;
   }
 
+  // AVPN (31.12.2026): our own writes are not echoed to this socket. One pass over the ~8,700 RU ranges filled the 8 KB
+  // receive buffer with its echoes, so the kernel dropped everything else - "the default route is back" among it, and
+  // the tunnel stayed without its server's route until the app restarted it (~25 s). rtmFetchRoutes turns the echo on for
+  // its one request: its answer comes the same way.
+  setOwnEcho(false);
+  int buffer = 1024 * 1024;  // another program's bulk of routes must not hide the default route either
+  setsockopt(m_rtsock, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
+
   m_ifindex = if_nametoindex(qPrintable(ifname));
 
   m_notifier = new QSocketNotifier(m_rtsock, QSocketNotifier::Read, this);
@@ -174,17 +182,12 @@ void MacosRouteMonitor::handleRtmDelete(const struct rt_msghdr* rtm,
     return;
   }
 
-  logger.debug() << "Lost default route via" << ifname
-                 << logger.sensitive(addrToString(addrlist[1]));
-  int removed = 0;
-  for (const IPAddress& prefix : m_exclusionRoutes) {
-    if (prefix.address().protocol() == protocol) {
-      rtmSendRoute(RTM_DELETE, prefix, rtm->rtm_index, nullptr);
-      ++removed;
-    }
-  }
-  // AVPN (волна-3): одна сводка вместо строки на маршрут (8,7 тыс. строк на событие → 85 МБ лога).
-  logger.debug() << "Removed exclusion routes:" << removed;
+  // AVPN (31.12.2026): the exclusion routes stay. Upstream removed every one of them here: with ~8,700 RU ranges that is
+  // 1.3 s of the service's only thread on every Wi-Fi flap, and the server's own route went with them. A route whose
+  // gateway is away leads nowhere (the same as no network); handleRtmUpdate points it at the default route that returns.
+  logger.info() << "Lost default route via" << ifname
+                << logger.sensitive(addrToString(addrlist[1])) << "ipv6" << (protocol == QAbstractSocket::IPv6Protocol)
+                << "- the exclusion routes wait for the next one";
 }
 
 void MacosRouteMonitor::handleRtmUpdate(const struct rt_msghdr* rtm,
@@ -278,18 +281,14 @@ void MacosRouteMonitor::handleRtmUpdate(const struct rt_msghdr* rtm,
   const struct sockaddr* dst =
       reinterpret_cast<const struct sockaddr*>(addrlist[0].constData());
   QAbstractSocket::NetworkLayerProtocol protocol;
-  int rtm_type = RTM_ADD;
+  bool changed = false;  // AVPN (31.12.2026): another uplink than the last one known (or one after a loss)
   if (dst->sa_family == AF_INET) {
-    if (m_defaultIfindexIpv4 != 0) {
-      rtm_type = RTM_CHANGE;
-    }
+    changed = m_defaultIfindexIpv4 != static_cast<unsigned int>(ifindex) || m_defaultGatewayIpv4 != addrlist[1];
     m_defaultGatewayIpv4 = addrlist[1];
     m_defaultIfindexIpv4 = ifindex;
     protocol = QAbstractSocket::IPv4Protocol;
   } else if (dst->sa_family == AF_INET6) {
-    if (m_defaultIfindexIpv6 != 0) {
-      rtm_type = RTM_CHANGE;
-    }
+    changed = m_defaultIfindexIpv6 != static_cast<unsigned int>(ifindex) || m_defaultGatewayIpv6 != addrlist[1];
     m_defaultGatewayIpv6 = addrlist[1];
     m_defaultIfindexIpv6 = ifindex;
     protocol = QAbstractSocket::IPv6Protocol;
@@ -298,16 +297,29 @@ void MacosRouteMonitor::handleRtmUpdate(const struct rt_msghdr* rtm,
   }
 
   // Update the exclusion routes with the new default route.
-  logger.debug() << "Updating default route via" << ifname
-                 << addrToString(addrlist[1]);
-  int updated = 0;
-  for (const IPAddress& prefix : m_exclusionRoutes) {
-    if (prefix.address().protocol() == protocol) {
-      rtmSendRoute(rtm_type, prefix, ifindex, addrlist[1].constData());
-      ++updated;
+  logger.info() << "Updating default route via" << ifname
+                << logger.sensitive(addrToString(addrlist[1]));
+  // AVPN (31.12.2026): each route is moved, or added when the kernel dropped it with the interface; the caller does not
+  // have to know which. Last to first: the peer's own route is added after the RU ranges, so the tunnel is back first.
+  int moved = 0;
+  int added = 0;
+  int failed = 0;
+  for (auto prefix = m_exclusionRoutes.crbegin(); prefix != m_exclusionRoutes.crend(); ++prefix) {
+    if (prefix->address().protocol() != protocol) {
+      continue;
+    }
+    if (rtmSendRoute(RTM_CHANGE, *prefix, ifindex, addrlist[1].constData())) {
+      ++moved;
+    } else if (rtmSendRoute(RTM_ADD, *prefix, ifindex, addrlist[1].constData())) {
+      ++added;
+    } else {
+      ++failed;
     }
   }
-  logger.debug() << "Updated exclusion routes:" << updated; // AVPN (волна-3): сводка вместо построчного лога
+  logger.info() << "Exclusion routes moved:" << moved << "added:" << added << "failed:" << failed; // AVPN (волна-3): сводка вместо построчного лога
+  if (changed && moved + added > 0) {
+    emit uplinkChanged();  // AVPN (31.12.2026)
+  }
 }
 
 void MacosRouteMonitor::handleIfaceInfo(const struct if_msghdr* ifm,
@@ -486,8 +498,16 @@ bool MacosRouteMonitor::rtmSendRoute(int action, const IPAddress& prefix,
   if ((action == RTM_DELETE) && (errno == ESRCH)) {
     return true;
   }
+  if ((action == RTM_CHANGE) && (errno == ESRCH)) {
+    return false;  // AVPN (31.12.2026): no such route - the caller adds it
+  }
   logger.warning() << "Failed to send routing message:" << strerror(errno);
   return false;
+}
+
+void MacosRouteMonitor::setOwnEcho(bool on) {
+  int value = on ? 1 : 0;
+  setsockopt(m_rtsock, SOL_SOCKET, SO_USELOOPBACK, &value, sizeof(value));
 }
 
 bool MacosRouteMonitor::rtmFetchRoutes(int family) {
@@ -527,7 +547,11 @@ bool MacosRouteMonitor::rtmFetchRoutes(int family) {
   }
 
   // Send the routing message into the kernel.
+  setOwnEcho(true);  // AVPN: the answer to RTM_GET is an echo; the kernel queues it before write() returns
   int len = write(m_rtsock, rtm, rtm->rtm_msglen);
+  const int writeErrno = errno;
+  setOwnEcho(false);
+  errno = writeErrno;
   if (len == rtm->rtm_msglen) {
     return true;
   }

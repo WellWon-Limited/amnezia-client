@@ -270,7 +270,7 @@ static void wakeProbePlanTable()
     for (const int tunedNow : { 0, 2, 5 }) {
         for (const qint64 asleepS : { qint64(-1), qint64(0), qint64(179) }) {
             const WakeProbePlan p = wakeProbePlan(asleepS);
-            CHECK(p.timeoutMs == 4000 && !p.needUplink && wakeProbeRetries(p, tunedNow) == tunedNow);
+            CHECK(p.timeoutMs == 2500 && p.stepMs == 1500 && !p.needUplink && wakeProbeRetries(p, tunedNow) == tunedNow);
         }
         for (const qint64 asleepS : { qint64(180), qint64(7200) }) {
             const WakeProbePlan p = wakeProbePlan(asleepS);

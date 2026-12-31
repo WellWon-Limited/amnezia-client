@@ -7,6 +7,7 @@
 
 #include <QObject>
 #include <QProcess>
+#include <QTimer>
 
 #include "daemon/wireguardutils.h"
 #include "macosroutemonitor.h"
@@ -38,8 +39,9 @@ class WireguardUtilsMacos final : public WireguardUtils {
 
   bool excludeLocalNetworks(const QList<IPAddress>& lanAddressRanges) override;
 
-  // AVPN (BUG-4 auto-heal): UAPI listen_port=0 живому awg-go → BindUpdate → новый локальный порт.
+  // AVPN (BUG-4 auto-heal): a new flow of the live session, handshake first (31.12.2026).
   bool rebindEndpointSocket() override;
+  void networkMoved() override { renewSession("event"); }
   // AVPN (F9): the route monitor's physical default route (orphanwatchpolicy.h); -1 before the interface exists.
   int physicalUplinkState() override;
 
@@ -59,6 +61,12 @@ class WireguardUtilsMacos final : public WireguardUtils {
   // AVPN: гасит чужие VPN-туннели (utun, держащие дефолт-маршрут), кроме selfIfname,
   // чтобы при нашем подключении остался ровно один активный VPN.
 
+  void renewSession(const char* why);
+  void renewStep();
+
+  QString m_peerMessage;  // the UAPI lines of the live peer, as updatePeer sent them
+  QTimer m_renewTimer;
+  int m_renewLeft = 0;
   QString m_ifname;
   QProcess m_tunnel;
   MacosRouteMonitor* m_rtmonitor = nullptr;

@@ -36,6 +36,15 @@ MacOSDaemon::MacOSDaemon() : Daemon(nullptr) {
   m_dnsutils = new DnsUtilsMacos(this);
   m_iputils = new IPUtilsMacos(this);
 
+  // AVPN (31.12.2026): amneziawg-go died under a live session. Upstream connects this on Windows only: here nobody
+  // heard it, the kill switch held the Mac without any network and the app went on showing "connected" (measured on two
+  // clean Macs). The crash is named before the disconnected of deactivate(), so the app takes it for the loss of our own
+  // component and starts a new session at once (TunnelCrashPolicy.h); its lease keeps the block between the two.
+  connect(m_wgutils, &WireguardUtilsMacos::backendFailure, this, [this]() {
+    emit backendFailure(DaemonError::ERROR_TUNNEL_SERVICE_CRASHED);
+    deactivate();
+  }, Qt::QueuedConnection);
+
   Q_ASSERT(s_daemon == nullptr);
   s_daemon = this;
 }

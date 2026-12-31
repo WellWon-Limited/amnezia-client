@@ -437,8 +437,8 @@ static void toggledUnderChain(F &f, int started)
     f.pass(2400); // no timer of the old chain sends a probe meanwhile
     CHECK(f.probes() == probes && f.m_wakeProbing);
     f.pass(200);
-    CHECK(f.probes() == probes + 1 && f.probe(probes).timeoutMs == 4000);
-    f.pass(2 * 8000); // the second and the third probe: the old chain's attempts do not count
+    CHECK(f.probes() == probes + 1 && f.probe(probes).timeoutMs == 2500);
+    f.pass(2 * 4000); // the second and the third probe: the old chain's attempts do not count
     CHECK(f.probes() == probes + 3 && f.m_tunnel.downs == 1 && f.count("wake_lost") == 0);
     CHECK(!requestOnTheWay || f.probe(probes - 1).answered);
     f.lastProbeAlive();
@@ -469,8 +469,8 @@ struct WindowsWake : WakeSim {
 #include "wake_windows.inc"
 };
 
-// Every desktop: the service's wakeup / networkChanged keep the schedule of before (2.5 s, then three probes of 4 s,
-// 4 s apart), and the verdict goes to the owner of the session.
+// Every desktop: the service's wakeup / networkChanged keep the normal schedule (2.5 s, then three probes of 2.5 s,
+// 1.5 s apart: 13 s to the verdict, 22.5 s until 31.12.2026), and the verdict goes to the owner of the session.
 template <typename F>
 static void wakeScenarios()
 {
@@ -479,7 +479,7 @@ static void wakeScenarios()
         F f;
         f.onDaemonNetworkChanged();
         f.pass(2600);
-        CHECK(f.probes() == 1 && f.probe(0).timeoutMs == 4000);
+        CHECK(f.probes() == 1 && f.probe(0).timeoutMs == 2500);
         CHECK(f.count("wake_probe plan=normal asleep_s=-1 uplink=1") == 1);
         f.lastProbeAlive();
         f.pass(30000);
@@ -489,7 +489,7 @@ static void wakeScenarios()
         F f;
         f.onDaemonWakeup();
         f.onDaemonNetworkChanged(); // the pair of one wake: one chain
-        f.pass(2500 + 5 * 4000 - 100);
+        f.pass(2500 + 3 * 2500 + 2 * 1500 - 100);
         CHECK(f.probes() == 3 && f.m_tunnel.downs == 0 && f.count("wake_lost") == 0);
         f.pass(2000);
         CHECK(f.count("wake_lost node=9 why=wake_probe") == 1);
@@ -523,8 +523,8 @@ static void wakeScenarios()
         CHECK(f.live() && f.facadeStarts == 0 && !f.everWakeRestart);
     }
     // Review R1: the session is replaced while the chain is at its delay (500 ms), has its request on the way (2600), or
-    // waits before a retry (2500 + 4000 + 500).
-    for (const int at : { 500, 2600, 7000 }) {
+    // waits before a retry (2500 + 2500 + 500).
+    for (const int at : { 500, 2600, 5500 }) {
         F f;
         f.onDaemonWakeup();
         f.pass(at);
@@ -549,7 +549,7 @@ static void wakeScenarios()
         replacementUntouched(f, 2, downs);
     }
     // Review R1, the person's toggle: at the start delay, with the request on the way, in the wait before a retry.
-    for (const int started : { 300, 2600, 7000 }) {
+    for (const int started : { 300, 2600, 5500 }) {
         F f;
         f.onDaemonWakeup();
         toggledUnderChain(f, started);
@@ -673,7 +673,7 @@ static void macWakeScenarios()
         MacWake f;
         f.sleepFor(179'000);
         f.pass(2600);
-        CHECK(f.count("wake_probe plan=normal asleep_s=179 uplink=1") == 1 && f.probe(0).timeoutMs == 4000);
+        CHECK(f.count("wake_probe plan=normal asleep_s=179 uplink=1") == 1 && f.probe(0).timeoutMs == 2500);
         f.pass(4000);
         CHECK(f.count("wake_lost") == 0 && f.m_wakeProbing); // a retry is due
     }

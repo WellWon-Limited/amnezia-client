@@ -108,7 +108,7 @@ has "$upv" 'm_tunnel.upstreamTick();' || bad "S2: the second renewal driver is n
 has "$wakeEv" 'const int epoch = ++m_wakeProbeEpoch;' || bad "S3: the wake probe chain gets no epoch"
 first "$probe" | grep -qF 'if (epoch != m_wakeProbeEpoch)' || bad "S3: a probe step of an ended chain still runs"
 [ "$(cnt "$probe" 'if (epoch != m_wakeProbeEpoch)')" = "2" ] || bad "S3: the probe's answer is judged without its epoch"
-has "$probe" 'QTimer::singleShot(4000, this, [this, epoch]() { wakeLivenessProbe(epoch); });' \
+has "$probe" 'QTimer::singleShot(m_wakeProbePlan.stepMs, this, [this, epoch]() { wakeLivenessProbe(epoch); });' \
     || bad "S3: the probe's retry loses its epoch"
 
 # ---- S4 ------------------------------------------------------------------------------------------------

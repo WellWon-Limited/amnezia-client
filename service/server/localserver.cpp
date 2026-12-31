@@ -204,6 +204,10 @@ LocalServer::LocalServer(QObject *parent) : QObject(parent),
     m_networkWatcher.initialize();
     connect(&m_networkWatcher, &NetworkWatcher::networkChanged, &m_ipcServer, &IpcServer::networkChanged);
     connect(&m_networkWatcher, &NetworkWatcher::wakeup, &m_ipcServer, &IpcServer::wakeup);
+    // AVPN (31.12.2026): the service renews the flow of its AmneziaWG session itself. The app only asks through the tunnel
+    // 2.5 s later and took ~25 s to give a dead flow up (owner's Mac: every access point change that cut the VPN).
+    connect(&m_networkWatcher, &NetworkWatcher::networkChanged, this, []() { avpn::tribeDaemonNetworkMoved(); });
+    connect(&m_networkWatcher, &NetworkWatcher::wakeup, this, []() { avpn::tribeDaemonNetworkMoved(); });
     KillSwitch::instance()->init();
 #ifdef Q_OS_WIN
     // AVPN (release 148): exclusion routes a crashed service left (an Xray session's RU split or AmneziaWG's) - its WFP

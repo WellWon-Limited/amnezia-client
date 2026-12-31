@@ -811,6 +811,19 @@ bool Daemon::sessionTunnelCrashRecover() const {
 
 bool avpn::tribeDaemonSessionNetworkWatch() { return s_daemon && s_daemon->sessionNetworkWatch(); }
 
+// AVPN (31.12.2026)
+void Daemon::networkMoved() {
+  if (!m_connections.isEmpty() && wgutils() != nullptr) {
+    wgutils()->networkMoved();
+  }
+}
+
+void avpn::tribeDaemonNetworkMoved() {
+  if (s_daemon) {
+    s_daemon->networkMoved();
+  }
+}
+
 void avpn::tribeDaemonAppAttached(bool attached) {
   if (s_daemon) {
     s_daemon->appAttached(attached);

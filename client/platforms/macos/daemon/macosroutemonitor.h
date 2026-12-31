@@ -34,6 +34,10 @@ class MacosRouteMonitor final : public QObject {
   // AVPN (F9): a physical default route (not via our interface) is known - the gateway the exclusion routes use.
   bool hasDefaultRoute() const { return m_defaultIfindexIpv4 != 0 || m_defaultIfindexIpv6 != 0; }
 
+ signals:
+  // AVPN (31.12.2026): the exclusion routes (the peer's own among them) now lead through a new default route.
+  void uplinkChanged();
+
  private:
   void handleRtmDelete(const struct rt_msghdr* msg, const QByteArray& payload);
   void handleRtmUpdate(const struct rt_msghdr* msg, const QByteArray& payload);
@@ -41,6 +45,7 @@ class MacosRouteMonitor final : public QObject {
   bool rtmSendRoute(int action, const IPAddress& prefix, unsigned int ifindex,
                     const void* gateway, int flags = 0);
   bool rtmFetchRoutes(int family);
+  void setOwnEcho(bool on);  // AVPN (31.12.2026)
   static void rtmAppendAddr(struct rt_msghdr* rtm, size_t maxlen, int rtaddr,
                             const void* sa);
   static QList<QByteArray> parseAddrList(const QByteArray& data);

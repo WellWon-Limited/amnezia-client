@@ -59,6 +59,7 @@ class Daemon : public QObject {
 
   // AVPN (F8): the live session's server switch network_watch_windows (tribesessionflags.h); false without a session.
   bool sessionNetworkWatch() const;
+  void networkMoved();  // AVPN (31.12.2026)
   // AVPN (F8): the live session's server switch tunnel_crash_recover_windows; false without a session.
   bool sessionTunnelCrashRecover() const;
 
@@ -141,6 +142,9 @@ namespace avpn {
 bool tribeDaemonSessionNetworkWatch();
 // AVPN (F9): Daemon::appAttached when a daemon exists (a connection can outlive it at shutdown).
 void tribeDaemonAppAttached(bool attached);
+// AVPN (31.12.2026): the network moved under the service (another access point, a full wake) - WireguardUtils::networkMoved
+// of a live AmneziaWG session; nothing without a daemon or a session.
+void tribeDaemonNetworkMoved();
 }  // namespace avpn
 
 #endif  // DAEMON_H
