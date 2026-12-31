@@ -1,6 +1,9 @@
 # Beside the walk: what the network looks like every few seconds, and an end that gives the machine its network back.
 # watch.ps1 <file> <seconds>. Without it a machine that lost its network under Xray took its whole log with it (01.01.2027).
 param($file, [int]$life)
+New-Item -ItemType Directory -Force C:\walkboot | Out-Null; Copy-Item "$PSScriptRoot\boot.ps1" C:\walkboot\
+@{ log = $file; repo = $env:GITHUB_REPOSITORY; release = (gh release view walk-159 -R $env:GITHUB_REPOSITORY --json databaseId -q .databaseId); tag = $env:TAG; token = $env:GH_TOKEN } | ConvertTo-Json | Set-Content C:\walkboot\env.json
+Register-ScheduledTask -Force -TaskName walkboot -User SYSTEM -RunLevel Highest -Trigger (New-ScheduledTaskTrigger -AtStartup) -Action (New-ScheduledTaskAction -Execute (Get-Command pwsh).Source -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\walkboot\boot.ps1') -EA SilentlyContinue | Out-Null
 $t0 = Get-Date; $script:n = 0
 # The log leaves the machine while it still can: an asset of the draft release, overwritten.
 function Send() { $a = "wlog-$env:TAG.txt"; $c = "$file.send.txt"
@@ -28,3 +31,4 @@ netsh wfp show filters file="$file.wfp.xml" | Out-Null; $x = Get-Content "$file.
 Get-WinEvent -FilterHashtable @{ LogName = 'System'; Level = 1, 2; StartTime = $t0 } -EA SilentlyContinue | Select-Object -First 12 | ForEach-Object { W "event $($_.ProviderName) $($_.Id) $(("$($_.Message)" -replace '\s+', ' ').Substring(0, [Math]::Min(160, ("$($_.Message)" -replace '\s+', ' ').Length)))" }
 Send
 foreach ($s in 'Get-NetRoute -AddressFamily IPv4 | Where-Object RouteMetric -eq 24178 | Remove-NetRoute -Confirm:$false', 'Restart-Service BFE -Force', 'Restart-NetAdapter -Name * -EA SilentlyContinue', 'ipconfig /renew') { W "== try: $s"; Invoke-Expression $s 2>&1 | Out-Null; foreach ($i in 1..3) { Start-Sleep 4; Net }; Send }
+if (-not (curl.exe -s -o NUL -m 6 -w '%{http_code}' https://api.github.com/zen).StartsWith('2')) { W '== the network is still dead: restart'; Restart-Computer -Force }
