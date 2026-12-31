@@ -28,6 +28,7 @@ PY
 echo "== no rule"; c6; bound
 echo "block return out inet6 flags any no state" | sudo pfctl -q -f -; sudo pfctl -q -e 2>/dev/null
 echo "== red: pf block alone"; c6
+sudo ifconfig "$SES" inet6 fd58:baa6:dead::1 prefixlen 128; echo "  address exit $?"
 for n in ::/1 8000::/1; do sudo /sbin/route -q -n add -inet6 $n -interface "$SES" -reject; echo "  add $n exit $?"; done
 echo "== green: with the refusing routes"; c6; netstat -rn -f inet6 | grep -E '^(::/1|8000::/1|default)'
 sudo pfctl -q -d; echo "== the service's own socket (no pf rule against it)"; bound
