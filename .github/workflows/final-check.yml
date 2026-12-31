@@ -54,7 +54,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD: '159'
           URL: draft:walk-159
-          SHA: 7fdc82110c388170bac46900fde9cd7ae8d9010a33fff28d72962c6a4c5ab0f6
+          SHA: 04a0a2b1ecc7e371c0ea06806239191b8dda443ff1fc8aa1722869f1953008f1
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with: { name: "walk-${{ matrix.os }}-${{ matrix.mode }}-${{ matrix.part }}", path: "${{ runner.temp }}/shots", retention-days: 3 }
