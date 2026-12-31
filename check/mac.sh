@@ -54,6 +54,8 @@ log "macOS $(sw_vers -productVersion) $(uname -m)"; touch "$W/mark"; BASE="$(eip
 put 158 https://tribevpn.com/dl/TribeVPN-5.1.128-158.dmg $S158 & put 159 https://tribevpn.com/dl/TribeVPN-5.1.129-159.dmg $S159 & wait
 [ -d "$W/m159/Tribe VPN.app" ] && [ -d "$W/m158/Tribe VPN.app" ] || { bad "images"; exit 1; }
 app 158; svc; defaults write $DOM AvpnSettings.autoUpdate -bool false
+if [ -n "$WALK_IDS" ]; then id() { python3 -c 'import json,os,sys; print(json.loads(os.environ["WALK_IDS"])[sys.argv[1]][sys.argv[2]])' "$LANE" "$1"; } # a lasting test device, see walk.sh
+defaults write $DOM avpn.clientPrivKey -string "$(id priv)"; defaults write $DOM avpn.clientPubKey -string "$(id pub)"; defaults write $DOM Conf.installationUuid -string "$(id uuid)"; unset WALK_IDS; log "own device $LANE"; fi
 open -a "$APP"; sleep 15; shot 1-first-run-158
 . "$H/v6.sh"
 connect auto "158 before the update"; v6 "158 AmneziaWG" lies

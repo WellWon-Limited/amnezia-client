@@ -71,6 +71,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: bash check/mac.sh
         env:
+          WALK_IDS: ${{ secrets.WALK_IDS }}
+          LANE: ${{ matrix.os == 'macos-15' && 'macos-26-awg-b' || format('{0}-awg-a', matrix.os) }}
           XRAY_ONLY: ${{ contains(github.event.head_commit.message, '[xray]') && '1' || '' }}
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
