@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [ru1, ru2, ru3, ru4]
+        case: [cycles1, cycles2, cycles3, cycleskill, plain, hasty, awg]
     permissions: { contents: write, actions: read }
     runs-on: windows-latest
     timeout-minutes: 17
@@ -37,14 +37,14 @@ jobs:
       - shell: pwsh
         run: ./check/walk.ps1
         env:
-          VARIANT: ${{ matrix.case == 'norukill' && 'noru' || 'plain' }}
+          VARIANT: ${{ startsWith(matrix.case, 'cycles') && 'cycles' || matrix.case == 'hasty' && 'hasty1' || 'plain' }}
           KILL: ${{ contains(matrix.case, 'kill') && '1' || '' }}
-          MODE: ${{ matrix.case == 'awgkill' && 'awg' || 'xray' }}
+          MODE: ${{ matrix.case == 'awg' && 'awg' || 'xray' }}
           TAG: ${{ matrix.case }}
           GH_TOKEN: ${{ github.token }}
           WALK_IDS: ${{ secrets.WALK_IDS }}
-          RUN: ''
-          LANE: ${{ matrix.case == 'ru1' && 'windows-xray-plain' || matrix.case == 'ru2' && 'windows-xray-hasty1' || matrix.case == 'ru3' && 'windows-awg-hasty1' || 'windows-awg-plain' }}
+          RUN: '53056795563'
+          LANE: ${{ fromJSON('{"cycles1":"windows-xray-plain","cycles2":"windows-xray-hasty1","cycles3":"macos-26-xray-a","cycleskill":"macos-26-xray-b","plain":"macos-15-intel-xray-a","hasty":"macos-15-intel-xray-b","awg":"windows-awg-plain"}')[matrix.case] }}
           VER: '5.1.129.159'
           FILE10: 'TribeVPN_5.1.128.158-6e3851258_windows_x64.exe'
           SHA10: '3ea73613ce06643a4bbb31e40bb8de1ddd501076455bfa42e2e6e4ee62c505ab'
