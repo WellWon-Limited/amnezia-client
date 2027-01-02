@@ -28,23 +28,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [cycles1, cycles2, cycles3, cycleskill, plain, hasty, awg]
+        case: [cycles1, cycles2, cycles3, cycleskill, flip1, flip2, old1, old2]
     permissions: { contents: write, actions: read }
     runs-on: windows-latest
-    timeout-minutes: 17
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - shell: pwsh
         run: ./check/walk.ps1
         env:
-          VARIANT: ${{ startsWith(matrix.case, 'cycles') && 'cycles' || matrix.case == 'hasty' && 'hasty1' || 'plain' }}
+          VARIANT: ${{ startsWith(matrix.case, 'cycles') && 'cycles' || 'flip' }}
           KILL: ${{ contains(matrix.case, 'kill') && '1' || '' }}
-          MODE: ${{ matrix.case == 'awg' && 'awg' || 'xray' }}
+          MODE: xray
           TAG: ${{ matrix.case }}
           GH_TOKEN: ${{ github.token }}
           WALK_IDS: ${{ secrets.WALK_IDS }}
-          RUN: '53056795563'
-          LANE: ${{ fromJSON('{"cycles1":"windows-xray-plain","cycles2":"windows-xray-hasty1","cycles3":"macos-26-xray-a","cycleskill":"macos-26-xray-b","plain":"macos-15-intel-xray-a","hasty":"macos-15-intel-xray-b","awg":"windows-awg-plain"}')[matrix.case] }}
+          RUN: ${{ !startsWith(matrix.case, 'old') && '53056795563' || '' }}
+          LANE: ${{ fromJSON('{"cycles1":"windows-xray-plain","cycles2":"windows-xray-hasty1","cycles3":"macos-26-xray-a","cycleskill":"macos-26-xray-b","flip1":"macos-15-intel-xray-a","flip2":"macos-15-intel-xray-b","old1":"windows-awg-plain","old2":"windows-awg-hasty1"}')[matrix.case] }}
           VER: '5.1.129.159'
           FILE10: 'TribeVPN_5.1.128.158-6e3851258_windows_x64.exe'
           SHA10: '3ea73613ce06643a4bbb31e40bb8de1ddd501076455bfa42e2e6e4ee62c505ab'

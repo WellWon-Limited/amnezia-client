@@ -62,8 +62,8 @@ $log = "$W\witness.log"; $marks = "$W\marks"; '' | Out-Null
 function Mark($n, $w) { $e = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000).ToString('0.000', [cultureinfo]::InvariantCulture); Add-Content -Encoding ascii $marks "$e $n $w"; Log "-- $n (wants $w)" }
 Start-Sleep 5; foreach ($i in 1..3) { Click 190 667; Start-Sleep 3 }; Shot 'home'
 if ($env:VARIANT -eq 'metric') { Start-Job { while ($true) { Get-NetIPInterface -EA SilentlyContinue | Where-Object { $_.InterfaceAlias -match 'Tribe|AVPN|tun2' -and $_.InterfaceMetric -ne 1 } | Set-NetIPInterface -InterfaceMetric 1 -EA SilentlyContinue; Start-Sleep -Milliseconds 50 } } | Out-Null }
-Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PSScriptRoot\watch.ps1", "$W\watch.log", 190 -WindowStyle Hidden | Out-Null
-Start-Sleep 6; Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PSScriptRoot\beat.ps1", $W -WindowStyle Hidden | Out-Null
+Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PSScriptRoot\watch.ps1", "$W\watch.log", $(if ($env:VARIANT -in 'cycles', 'flip') { 760 } else { 190 }) -WindowStyle Hidden | Out-Null
+Start-Sleep 6; if ($env:VARIANT -notin 'cycles', 'flip') { Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PSScriptRoot\beat.ps1", $W -WindowStyle Hidden | Out-Null }
 $py = Start-Process python -ArgumentList "$PSScriptRoot\witness.py", 'run', $log -PassThru -WindowStyle Hidden
 Mark '0-off' 'off'; Start-Sleep 5
 $y = $null
@@ -79,18 +79,27 @@ if ($env:VARIANT -like 'hasty*') {
     foreach ($k in 1..240) { $r = Results | Select-Object -Last 1; if ($r -and $r -ne $last -and $r -match 'result=connected') { break }; Start-Sleep -Milliseconds 250 }
     Mark "after-$d" 'on'; Log "$r"; State $d; Start-Sleep 6
     $on = @(Ring | Where-Object { $_ -match 'native_state=' }) | Select-Object -Last 1; Mark "off-$d" 'any'; if ($on -match 'native_state=[34]') { Click 190 $y }; Start-Sleep 6; State "off-$d" }
-} elseif ($env:VARIANT -eq 'cycles') {
-  # Off with packets in flight, many times: the blue screen 0x50 (wintun) needs nothing else.
+} elseif ($env:VARIANT -in 'cycles', 'flip') {
+  # cycles: off with packets in flight, many times - the blue screen 0x50 (wintun) needs nothing else.
+  # flip: on again about a second after off - does the new session carry data on its first path?
+  # Every tap is decided by the app's own state, so a lost tap never turns the rest upside down.
+  function Native() { $n = Ring | Where-Object { $_ -match 'native_state=(\d)' } | Select-Object -Last 1; if ($n -match 'native_state=(\d)') { [int]$Matches[1] } else { 1 } }
+  function Until($want, $sec) { $w = [Diagnostics.Stopwatch]::StartNew(); while ((Native) -ne $want -and $w.Elapsed.TotalSeconds -lt $sec) { Start-Sleep -Milliseconds 100 }; (Native) -eq $want }
+  function Gone($sec) { $w = [Diagnostics.Stopwatch]::StartNew(); while ((Get-Process tun2socks -EA SilentlyContinue) -and $w.Elapsed.TotalSeconds -lt $sec) { Start-Sleep -Milliseconds 50 }; $w.Elapsed.TotalSeconds }
+  $tStart = Get-Date; $flip = $env:VARIANT -eq 'flip'
   1..4 | ForEach-Object { Start-Process pwsh -ArgumentList '-NoProfile', '-Command', "while (`$true) { curl.exe -s -m 20 -o NUL 'https://speed.cloudflare.com/__down?bytes=20000000'; Start-Sleep -Milliseconds 300 }" -WindowStyle Hidden }
-  foreach ($c in 1..14) {
-    $last = Results | Select-Object -Last 1; Mark "$c-connecting" 'any'; Click 190 $y
-    foreach ($k in 1..160) { $r = Results | Select-Object -Last 1; if ($r -and $r -ne $last) { break }; Start-Sleep -Milliseconds 250 }
-    Check ($r -match 'result=connected') "cycle $c connected"; Mark "$c-connected" 'on'; Start-Sleep 5
-    $t = @(Get-Process tun2socks -EA SilentlyContinue)
-    if ($env:KILL -and $c % 4 -eq 0) { Mark "$c-service-killed" 'any'; Get-Process Tribe-service -EA SilentlyContinue | Stop-Process -Force; $sw = [Diagnostics.Stopwatch]::StartNew(); while ((Get-Process -Id $t.Id -EA SilentlyContinue) -and $sw.Elapsed.TotalSeconds -lt 12) { Start-Sleep -Milliseconds 50 }; Check ($sw.Elapsed.TotalSeconds -lt 6) "cycle $c the tunnel program left by itself after its service was killed, $([int]$sw.Elapsed.TotalMilliseconds) ms"; Start-Sleep 20 }
-    $t = @(Get-Process tun2socks -EA SilentlyContinue); Check ($t.Count -eq 1) "cycle $c one tun2socks: $($t.Count)"
-    Mark "$c-off" 'any'; Click 190 $y; $sw = [Diagnostics.Stopwatch]::StartNew(); while ((Get-Process tun2socks -EA SilentlyContinue) -and $sw.Elapsed.TotalSeconds -lt 12) { Start-Sleep -Milliseconds 50 }
-    Check ($sw.Elapsed.TotalSeconds -lt 6) "cycle $c tun2socks gone $([int]$sw.Elapsed.TotalMilliseconds) ms after the tap"; Start-Sleep 4 }
+  if ((Native) -ne 1) { Click 190 $y; Until 1 10 | Out-Null }
+  foreach ($c in 1..18) { if (((Get-Date) - $tStart).TotalMinutes -gt 9) { break }
+    $last = Results | Select-Object -Last 1; Mark "$c-connecting" 'any'; Click 190 $y; $r = $last
+    foreach ($k in 1..120) { $r = Results | Select-Object -Last 1; if ($r -and $r -ne $last) { break }; Start-Sleep -Milliseconds 250 }
+    $fresh = $r -and $r -ne $last -and $r -match 'result=connected'; Check $fresh "cycle $c connected $([regex]::Match("$r", 'node=\S+').Value) $([regex]::Match("$r", 'paths=\d+').Value) $([regex]::Match("$r", ' ms=\d+').Value)"
+    if (-not $fresh) { State "cycle $c"; Ring | Select-Object -Last 12 | ForEach-Object { Write-Host "   $($_.Substring(0, [Math]::Min(190, $_.Length)))" } }
+    Mark "$c-connected" 'on'; Start-Sleep $(if ($flip) { 2 } else { 5 })
+    if ($env:KILL -and $c % 4 -eq 0) { Mark "$c-service-killed" 'any'; $n = @(Get-Process tun2socks -EA SilentlyContinue).Count; Get-Process Tribe-service -EA SilentlyContinue | Stop-Process -Force; $g = Gone 12
+      Check ($n -eq 1 -and $g -lt 6) "cycle $c the service was killed, its $n tunnel program left by itself in $([int]($g * 1000)) ms"; Start-Sleep 20; State "cycle $c, 20 s after"; Log "app state $(Native)"; Mark "$c-after-kill" 'any' }
+    if ((Native) -eq 4) { Mark "$c-off" 'any'; Click 190 $y; $g = Gone 12; Check ($g -lt 8) "cycle $c tun2socks gone $([int]($g * 1000)) ms after the tap"; Check (Until 1 10) "cycle $c the app says off" }
+    Start-Sleep -Milliseconds $(if ($flip) { 300 } else { 3000 }) }
+  Crashes $tStart 'during the cycles'; State 'the end'
 } else {
 foreach ($c in 1..3) {
   $last = Results | Select-Object -Last 1; Mark "$c-connecting" 'any'; Click 190 $y
