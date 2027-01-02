@@ -27,6 +27,7 @@ clean() { # <label>: nothing of the update is left
   grep -q '^stage=ok' "$SD/update-state" && ok "$1: record ok" || bad "$1: record $(tr '\n' ' ' < "$SD/update-state")"; }
 blocked() { sudo pfctl -a 'tribe/100.blockAll' -sr 2>/dev/null | grep -q block; }
 ask() { printf '%s\n' "$1" | nc -w 8 -U "$SOCK" 2>/dev/null; }
+askup() { local k r; for k in $(seq 1 40); do r="$(ask "update $1")"; [ "$r" = "refused why=busy" ] || break; sleep 0.5; done; echo "$r"; }
 refuses() { local r; r="$(ask "$1")"; [ "$r" = "refused why=$2" ] && ok "$3: $r" || bad "$3: '$r', expected $2"; }
 later() { # <wanted reason> <label>: accepted, then refused by the check of the copy
   local k r; for k in $(seq 1 80); do r="$(ask status)"; case "$r" in *stage=refused*) break;; *stage=ok*|*stage=failed*) break;; esac; sleep 0.5; done
@@ -74,11 +75,11 @@ old)
 off)
   U="$W/m161/Tribe VPN.app"; M0="$(marker)"; log "release $(cat $DEST/RELEASE)"; ls -ld "$SD" "$SOCK"
   [ "$(stat -f '%u' "$SOCK")" = 0 ] && ok "the socket is root's" || bad "the socket's owner"
-  ask "update $APP"; later not_newer "the same version"
+  askup "$APP"; later not_newer "the same version"
   refuses "update /etc/../Applications/x.app" bad_path "a path with .."; refuses "hello" bad_request "another word"
-  cp -R "$U" "$W/t1.app"; echo >> "$W/t1.app/Contents/Resources/tribe-svc-install.sh"; ask "update $(cd "$W" && pwd -P)/t1.app"; later signature "a changed script"
-  cp -R "$U" "$W/t2.app"; codesign --force --deep -s - "$W/t2.app" 2>/dev/null; ask "update $(cd "$W" && pwd -P)/t2.app"; later signature "signed by nobody"
-  ln -s "$U" "$W/t3.app"; ask "update $(cd "$W" && pwd -P)/t3.app"; later copy_ "a link instead of the app"
+  cp -R "$U" "$W/t1.app"; echo >> "$W/t1.app/Contents/Resources/tribe-svc-install.sh"; askup "$(cd "$W" && pwd -P)/t1.app"; later signature "a changed script"
+  cp -R "$U" "$W/t2.app"; codesign --force --deep -s - "$W/t2.app" 2>/dev/null; askup "$(cd "$W" && pwd -P)/t2.app"; later signature "signed by nobody"
+  ln -s "$U" "$W/t3.app"; askup "$(cd "$W" && pwd -P)/t3.app"; later copy_ "a link instead of the app"
   sudo sysadminctl -addUser walker -password "walk-$RANDOM-$RANDOM" >/dev/null 2>&1; r="$(printf 'update %s\n' "$APP" | sudo -u walker nc -w 5 -U "$SOCK")"; [ "$r" = "refused why=caller" ] && ok "another user of this Mac: $r" || bad "another user: '$r'"
   mark 1-off off; swap 161; pressed; S0="$(date -u +%Y-%m-%dT%H:%M:%S)"; open -a "$APP"; wait_marker 60 "VPN off, by the button"; quiet "VPN off, by the button"; clean "first"; tell | grep svc
   mark 2-still-off off; sleep 6; mark 3-connect any; click >/dev/null; wait_up 60 "first connect after it"; sleep 4; quiet "the first connect"; mark 4-connected on; sleep 8
