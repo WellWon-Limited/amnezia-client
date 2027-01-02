@@ -19,9 +19,9 @@ marker() { cat "$DEST/VERSION" 2>/dev/null; }
 bundled() { cat "$APP/Contents/Resources/tribe-svc.version"; }
 wait_marker() { # <seconds> <label>: the installed service is this app's
   local k; for k in $(seq 1 $(( $1 * 2 ))); do [ "$(marker)" = "$(bundled)" ] && { ok "$2: the service is this app's after $((k/2)) s, release $(cat $DEST/RELEASE 2>/dev/null)"; return 0; }; sleep 0.5; done; bad "$2: service $(marker), the app brings $(bundled)"; tell; return 1; }
-asks() { "$W/ui" windows | grep -E "SecurityAgent|coreauth|osascript|^dialog" ; } # a question on the screen, the system's or ours
+asks() { "$W/ui" windows | grep -E "SecurityAgent|coreauth|osascript|UserNotificationCenter|^dialog" ; } # a question on the screen, the system's or ours
 quiet() { [ -z "$(asks)" ] && ok "$1: nobody is asked for anything" || { bad "$1: a question on the screen: $(asks | tr '\n' ';')"; shot "asks-$RANDOM"; }; }
-wait_dialog() { local k; for k in $(seq 1 $(( $1 * 2 ))); do "$W/ui" windows | grep -q '^dialog' && { log "the dialog is there after $((k/2)) s"; sleep 1; shot "dialog-$2"; return 0; }; sleep 0.5; done; bad "$2: no dialog"; "$W/ui" windows | head; tell; shot "nodialog-$2"; return 1; }
+wait_dialog() { local k; for k in $(seq 1 $(( $1 * 2 ))); do "$W/ui" windows | grep -q '^dialog' && { log "the dialog is there after $((k/2)) s"; sleep 1; shot "dialog-$2"; "$W/ui" windows | grep -q UserNotificationCenter && bad "$2: the system asks something too"; return 0; }; sleep 0.5; done; bad "$2: no dialog"; "$W/ui" windows | head; tell; shot "nodialog-$2"; return 1; }
 clean() { # <label>: nothing of the update is left
   sleep 3; [ ! -e "$SD/update" ] && ok "$1: no staging left" || bad "$1: staging left: $(sudo ls "$SD/update")"
   grep -q '^stage=ok' "$SD/update-state" && ok "$1: record ok" || bad "$1: record $(tr '\n' ' ' < "$SD/update-state")"; }
