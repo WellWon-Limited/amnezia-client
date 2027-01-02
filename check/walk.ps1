@@ -28,7 +28,7 @@ function Get-File($u, $o, $h) { curl.exe -fsS -m 240 -o $o $u; $a = (Get-FileHas
 
 if ($env:CONTROL) { Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PSScriptRoot\watch.ps1", "$W\watch.log", 20 -WindowStyle Hidden | Out-Null; Start-Sleep 45; Log 'control: restart'; Restart-Computer -Force; Start-Sleep 600 }
 if ($env:RUN) { # a trial build: the raw exe of a workflow run
-  $art = (gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:RUN/artifacts" | ConvertFrom-Json).artifacts | Where-Object name -match 'windows_x64.*\.exe' | Select-Object -First 1
+  $art = (gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:RUN/artifacts" | ConvertFrom-Json).artifacts | Where-Object name -match $(if ($env:LINE -eq '7') { 'windows7.*\.exe' } else { 'windows_x64.*\.exe' }) | Select-Object -First 1
   curl.exe -fsSL -m 400 -H "Authorization: Bearer $env:GH_TOKEN" -o "$W\new.exe" "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($art.id)/zip"
   Check ((Get-Item "$W\new.exe" -EA SilentlyContinue).Length -gt 20MB) "trial build $($art.name)"
 } else { Get-File "https://tribevpn.com/dl/$env:FILE10" "$W\new.exe" $env:SHA10 }; if ($script:fail) { exit 1 }

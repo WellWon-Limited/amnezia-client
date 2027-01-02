@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [cycles1, cycles2, cycles3, cycleskill, flip1, flip2, old1, old2]
+        case: [seven1, seven2]
     permissions: { contents: write, actions: read }
     runs-on: windows-latest
     timeout-minutes: 20
@@ -43,8 +43,9 @@ jobs:
           TAG: ${{ matrix.case }}
           GH_TOKEN: ${{ github.token }}
           WALK_IDS: ${{ secrets.WALK_IDS }}
-          RUN: ${{ !startsWith(matrix.case, 'old') && '53056795563' || '' }}
-          LANE: ${{ fromJSON('{"cycles1":"windows-xray-plain","cycles2":"windows-xray-hasty1","cycles3":"macos-26-xray-a","cycleskill":"macos-26-xray-b","flip1":"macos-15-intel-xray-a","flip2":"macos-15-intel-xray-b","old1":"windows-awg-plain","old2":"windows-awg-hasty1"}')[matrix.case] }}
+          LINE: '7'
+          RUN: '53056799163'
+          LANE: ${{ fromJSON('{"seven1":"windows-xray-plain","seven2":"windows-xray-hasty1","cycles3":"macos-26-xray-a","cycleskill":"macos-26-xray-b","flip1":"macos-15-intel-xray-a","flip2":"macos-15-intel-xray-b","old1":"windows-awg-plain","old2":"windows-awg-hasty1"}')[matrix.case] }}
           VER: '5.1.129.159'
           FILE10: 'TribeVPN_5.1.128.158-6e3851258_windows_x64.exe'
           SHA10: '3ea73613ce06643a4bbb31e40bb8de1ddd501076455bfa42e2e6e4ee62c505ab'
