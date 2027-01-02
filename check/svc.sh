@@ -37,7 +37,7 @@ log "macOS $(sw_vers -productVersion) $(uname -m) case $CASE"; touch "$W/mark"; 
 PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; export PATH
 # The test apps are patches against the public 159 (check/../mac-delta.sh made them): m<build>/Tribe VPN.app on the disk.
 mkdir -p "$W/m159"; curl -fsS -m 240 -o "$W/159.dmg" https://tribevpn.com/dl/TribeVPN-5.1.129-159.dmg && hdiutil attach -readonly -nobrowse "$W/159.dmg" -mountpoint "$W/m159" >/dev/null || { bad "download 159"; exit 1; }
-case "$CASE" in old) L="159 160";; off) L="160 161 163";; on) L="160 161 163";; broken) L="160 162 163";; esac
+case "$CASE" in old) L="159 160";; off) L="160 161 163";; on) L="160 161 163";; broken) L="160 162 163";; slow) L="159 160 161";; esac
 ( cd "$W" && gh release download walk-159 -R "$GITHUB_REPOSITORY" -p "16?.zst" -p apps.sha256 ) || { bad "download the patches"; exit 1; }
 command -v zstd >/dev/null || brew install -q zstd >/dev/null 2>&1
 ( export LC_ALL=C; cd "$W/m159/Tribe VPN.app" && find . -type f | sort | tr '\n' '\0' | xargs -0 cat; gunzip -c "$W/m159/Tribe VPN.app/Contents/Resources/tribe-svc.tar.gz" ) > "$W/base159"
@@ -94,6 +94,16 @@ on)
   [ "$(marker)" = "$M1" ] && ok "a background update leaves the live VPN alone" || bad "the service was replaced under the VPN"; quiet "background"
   mark 5-off-and-on-by-the-menu any; click >/dev/null; sleep 8; shot menu-off; tunup && { log "the first item did not switch it off"; python3 "$H/dsock.py" deactivate >/dev/null 2>&1; sleep 5; }; click >/dev/null
   wait_marker 60 "the next start"; wait_up 60 "the next start"; sleep 6; mark 6-connected on; sleep 8; quiet "the next start"; tell | grep svc
+  ;;
+slow) # the window's first drawing holds the app past the 5 s mark of its launch (a slow Mac): everything that came due fires at once
+  hang() { local k p; for k in $(seq 1 60); do p="$(apid)"; [ -n "$p" ] && break; sleep 0.1; done; sleep "${1:-1.3}"; kill -STOP "$p"; sleep 7; kill -CONT "$p"; log "the app was held for 7 s"; }
+  for D in 0.6 1.3 2; do # the same first update from 159, held at other moments
+    stopapp; sudo /bin/bash "$W/m159/Tribe VPN.app/Contents/Resources/tribe-svc-install.sh" "$W/m159/Tribe VPN.app/Contents/Resources/tribe-svc.tar.gz" >/dev/null 2>&1
+    mark "off-$D" off; swap 160; pend 5.1.129 5.1.130 manual; S0="$(date -u +%Y-%m-%dT%H:%M:%S)"; open -a "$APP"; hang "$D"; P0="$(apid)"
+    if wait_dialog 40 "slow-$D"; then sleep 9; "$W/ui" key 36; log "agreed"; fi; wait_marker 70 "held at $D s, the last password"; sleep 3
+    [ -n "$P0" ] && [ "$(apid)" = "$P0" ] && ok "held at $D s: the app is alive after the answer" || { bad "held at $D s: the app is gone after the answer"; tell; }; done
+  mark connect any; click >/dev/null; wait_up 60 "after the slow launches"; sleep 6; mark connected on; sleep 6
+  mark the-button-under-the-vpn on; swap 161; pressed; again; S0="$(date -u +%Y-%m-%dT%H:%M:%S)"; open -a "$APP"; hang 1.3; wait_marker 80 "held, VPN on, by the button"; wait_up 60 "held, after the update"; quiet "held, VPN on"; sleep 8; mark settled on; sleep 6
   ;;
 broken)
   up0; mark 1-connected-by-160 on; sleep 8

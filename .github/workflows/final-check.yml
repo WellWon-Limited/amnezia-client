@@ -85,7 +85,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [xcode-27, macos-15-intel]
-        case: [old, off, on, broken]
+        case: [old, off, on, broken, slow]
     permissions: { contents: write } # a draft release is readable only so
     runs-on: ${{ matrix.os }}
     timeout-minutes: 16
@@ -94,7 +94,7 @@ jobs:
       - run: bash check/svc.sh
         env:
           CASE: ${{ matrix.case }}
-          LANE: ${{ format('{0}-{1}', matrix.os == 'xcode-27' && 'macos-26' || matrix.os, fromJSON('{"old":"awg-a","off":"awg-b","on":"awg-c","broken":"xray-a"}')[matrix.case]) }}
+          LANE: ${{ format('{0}-{1}', matrix.os == 'xcode-27' && 'macos-26' || matrix.os, fromJSON('{"old":"awg-a","off":"awg-b","on":"awg-c","broken":"xray-a","slow":"xray-b"}')[matrix.case]) }}
           WALK_IDS: ${{ secrets.WALK_IDS }}
           GH_TOKEN: ${{ github.token }}
       - if: always()
